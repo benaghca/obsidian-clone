@@ -136,14 +136,16 @@ export function buildGraph(src: GraphSource, opts: GraphOptions): GraphModel {
   for (const path of src.notes) if (include(path)) add(path, nameOf(path), "note", path);
   if (opts.showAttachments) for (const path of src.attachments) if (include(path)) add(path, nameOf(path), "attachment", path);
 
-  // Directed edges, deduplicated: "a\0b" for a links to b.
-  const directed = new Set<string>();
+  // Directed edges, deduplicated. A set of numbers stays off the string
+  // allocator; indices only grow, so each source keeps its own target set.
+  const directed = new Map<number, Set<number>>();
   const edges: [number, number][] = [];
   const link = (from: number, to: number) => {
     if (from === to) return;
-    const key = `${from}\0${to}`;
-    if (directed.has(key)) return;
-    directed.add(key);
+    let seen = directed.get(from);
+    if (!seen) directed.set(from, (seen = new Set()));
+    if (seen.has(to)) return;
+    seen.add(to);
     edges.push([from, to]);
   };
   const noteCount = nodes.length;
@@ -170,13 +172,15 @@ export function buildGraph(src: GraphSource, opts: GraphOptions): GraphModel {
   if (opts.local) ({ keep, traversed } = neighbourhood(nodes.length, edges, index.get(opts.local.center), opts.local));
 
   // One undirected link per pair; `both` when it points both ways.
-  const pairs = new Map<string, GraphLink>();
+  // `span` is final here: every node already exists, so lo * span + hi is unique.
+  const span = nodes.length || 1;
+  const pairs = new Map<number, GraphLink>();
   for (const [a, b] of edges) {
     if (keep && (!keep[a] || !keep[b])) continue;
     const lo = Math.min(a, b);
     const hi = Math.max(a, b);
-    const key = `${lo}\0${hi}`;
-    if (traversed && !opts.local!.neighbors && !traversed.has(key)) continue;
+    const key = lo * span + hi;
+    if (traversed && !opts.local!.neighbors && !traversed.has(`${lo}\0${hi}`)) continue;
     const seen = pairs.get(key);
     if (seen) {
       if (seen.source !== a) seen.both = true;

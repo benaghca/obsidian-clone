@@ -1,0 +1,84 @@
+# R2 P4: the graph settles off the UI thread
+
+The force simulation used to tick inside the graph view's frame callback, on the same thread that draws the canvas. At 5,000 notes that tick was most of the frame, and enough frames missed a vsync to fail the feel budget. At 20,000 the tick was the whole frame. The simulation now runs in a module worker. When the browser can transfer the canvas, that same worker draws the frame too, so the UI thread does not stroke the links. Nodes, colours, forces, the settled layout, the controls, filters, groups, drag, pan, zoom, hover, and local-graph depth are unchanged. A hidden graph pauses. A closed graph terminates the worker. Level of detail (skipping arrows or labels when zoomed out) was left out: it would change the look.
+
+P2a's name maps were already merged. `index.rs`, `search.rs`, and the link-index refresh path were not edited.
+
+## Design
+
+`graph/sim.ts` is unchanged as a layout. It still cools over about 300 ticks, and the same seeded sequence places nodes, so an existing vault still opens the same way. The generator state is readable (`rng`) so the UI thread and the worker stay on one sequence.
+
+`graph/simPort.ts` is the message protocol. The worker owns one `Simulation`. A `graph` message is a snapshot taken after placement: ids, link endpoints as two transferred `Int32Array`s, positions, velocities, forces, alpha, and the generator state. The worker treats every node as already placed, so it does not roll the generator again, then stores that generator state. Later ticks use it. The view folds the heat for that build (a fresh graph starts hot, a mostly known one only warms up) into the same message, so the worker cannot tick the new graph once at the wrong alpha. While the graph is open and still cooling, the worker schedules a tick about every 16 ms, which is the pace the layout used on the UI thread. At 20,000 notes one tick takes longer than that, so it simply runs as fast as the tick. Each tick posts new position buffers. The worker keeps its own copy.
+
+`graph/simClient.ts` is the UI-thread end. `setGraph` still returns with positions filled in, then posts the snapshot. Incoming states replace those arrays. A state from an older graph, or from before the latest pin, is ignored. Dragging writes the node's position immediately and pins it in the worker (`fixed`, zero velocity, `alphaTarget` 0.3, reheat). Moves that arrive for a node that is not pinned are ignored. While a pin is held, any accepted state has that node's coordinates written back over it, so the pointer does not wait on a round trip. Dropping the node clears the pin.
+
+`graph/simWorker.ts` is the module worker, built by Vite from that file (`new Worker(new URL("./simWorker.ts", import.meta.url), { type: "module" })`). The constructor lives in `view.ts`, which the unit tests do not import. There is no blob URL and no new package. `worker-src` is `'self'` in both the release CSP and the dev CSP. `child-src` stays `'none'`. `frame-src` is unchanged.
+
+Moving the tick off the UI thread was not enough. On a quiet machine the warm 5,000-note feel run still missed `max <= 33`: p95 16.8 ms, max 33.4 ms, 7 frames over 20 ms, no long task. The frame callback itself was about 1–2 ms. The dropped vsyncs were the CPU raster of the link stroke, after the callback, inside the browser's paint. Skipping that stroke in a diagnostic cleared the gaps. Clipping each link to the canvas (plus a small pad) does not change which pixels are covered, and on this Chromium it did not remove the dropped frames; the clip stays because the picture matches and a CPU rasterizer that does not clip on its own can use it. Labels were not the per-frame cost.
+
+Where `HTMLCanvasElement.transferControlToOffscreen` works, the view transfers the canvas before taking a 2d context and the worker draws with the same `drawGraph`. Links and nodes are one bitmap, from the positions that worker just ticked. The page still owns hit testing, the camera, zoom easing, hover, and the typing yield. It posts the labels, colours, and links when the model changes, and a small frame (camera, hover, fade, colours) when those change. A new graph keeps the previous bitmap until that picture arrives, so a tick cannot draw new positions with the previous labels. The model build runs at the start of an animation frame, and the drawable snapshot is posted on the frame after that, so the key handler that opens the graph does not straddle a vsync. A browser without the transfer keeps the old path: the page holds the 2d context and draws each frame, including the slow-canvas resolution drop.
+
+The frame loop no longer calls `sim.tick()`. It keeps drawing until the worker reports that the layout has cooled. Pausing for typing, hiding the tab, or closing the sidebar pauses the worker. `dispose` terminates it. An empty graph does not schedule ticks. Tick and paint share the worker thread, so a heavy stroke delays the next tick. The layout math is the same; it just advances a little slower while the picture is expensive.
+
+The dev probe records `__graphSimTicks` and `__graphSimLive` so a test can see that the worker posted, and that a hidden graph went quiet.
+
+## Measurements
+
+Headless Chromium (`--headless --disable-gpu`, device scale 1), synthetic vault. The warm protocol matches `scripts/test-feel.mjs`: open, wait 200 ms, close, reset the frame log, open, and sample four seconds. UI work is the time inside the frame callback (`__graphWork`). The tick column on the before runs is twelve direct `Simulation.tick()` calls after the graph was closed, so it is the algorithm cost, not the frame. Test vaults were the in-page synthetic vault only.
+
+5,000 notes, before (simulation and drawing both on the UI thread):
+
+| | frames | p50 | p95 | max | over 20 ms | fps | long tasks | UI work p50 / max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| cold | 207 | 16.7 | 33.4 | 50.1 | 35 | 51.1 | 0 | 7.2 / 11.1 ms |
+| warm | 219 | 16.7 | 33.3 | 33.4 | 23 | 54.3 | 0 | 7.1 / 11.8 ms |
+
+The isolated tick was 6.7 ms (max 7.0).
+
+5,000 notes, after (simulation and the link stroke on the worker; canvas control was transferred). Load was about 0.8 when the sample started and the CPU was idle. This is the feel protocol, not a long first open:
+
+| | frames | p50 | p95 | max | over 20 ms | fps | long tasks | UI work p50 / max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| warm | 252 | 16.7 | 16.7 | 16.8 | 0 | 60.0 | 0 | 0 / 13 ms |
+
+The worker posted 165 ticks in those four seconds (the first 400 ms are the typing pause) and was still running. 5,013 nodes, 15,502 links. A screenshot at 800 ms showed nodes, labels, links, and the settings panel. `scripts/test-feel.mjs` enforces p95 ≤ 17 ms and max ≤ 33 ms on every run. The old `GROVE_FEEL_STRICT_GRAPH` escape is gone. The 13 ms of UI work is the model build at the start of one frame; the gap after it stayed on 16.7 ms.
+
+20,000 notes, before:
+
+| | frames | p50 | p95 | max | over 20 ms | fps | long tasks | UI work p50 / max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| cold | 77 | 66.6 | 83.4 | 150 | 58 | 18.5 | 59 (max 98) | 38.9 / 43.9 ms |
+| warm | 93 | 50.0 | 66.7 | 100 | 71 | 22.6 | 72 (max 62) | 32.8 / 34.6 ms |
+
+The isolated tick was 34.1 ms (max 35.7), which matched the UI work.
+
+20,000 notes, after the simulation had moved and drawing was still on the UI thread. This was not re-run after the canvas transfer. It is not gated in `npm test`, and level of detail was not added.
+
+| | frames | p50 | p95 | max | over 20 ms | fps | long tasks | UI work p50 / max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| cold | 178 | 16.7 | 33.4 | 100 | 59 | 43.2 | 5 (max 75) | 1.7 / 4.6 ms |
+| warm | 197 | 16.7 | 33.4 | 83.4 | 46 | 48.0 | 1 (max 70) | 1.7 / 2.8 ms |
+
+The isolated tick was still about 33 ms, on the worker. The warm max of 83.4 ms was the reopen. The remaining over-20 ms gaps were dropped frames while the UI thread composited a 20,000-node canvas.
+
+## Tests
+
+`src/graph/simPort.test.ts` drives the protocol over a `MessageChannel` (no real `Worker`). Positions stay in lockstep with a `Simulation` on the test thread, including a second `setGraph` that adds a node from the shared generator state. Heat set in the same turn as the graph is the heat that ticks. A pin holds the node, a move keeps it there, and unpin lets it leave, matching the reference. An automatic timer freezes when the client pauses and stays frozen after dispose. A depth-1 local graph around `C.md` (A, C, D) lays out the same way.
+
+`src/graph/draw.test.ts` checks the link clip: a segment inside the pad is unchanged, a miss is dropped, and horizontal, vertical, and diagonal segments are cut to the pad.
+
+`scripts/test-graph-worker.mjs` is in `npm test`, after the feel check. On the sample vault it opens the global graph, waits until the real worker has posted a tick, drags a node and checks the centre stays on the pointer, switches to the note's tab and checks ticks stop, shows the graph again and checks they resume, closes the tab and checks they stay stopped, then opens the local graph and checks that worker posts its own ticks. `scripts/test-feel.mjs` records the 5,000-note frame budget and fails the suite if the warm graph misses it.
+
+## How it was run
+
+Commands started in `rebuild/app` except the Rust suite, which started in `rebuild/app/src-tauri`. No Grove window was opened. The headless numbers above are Chromium, not WebKitGTK. A WebKitGTK module worker was not launched. The worker is a same-origin module script and `worker-src 'self'` allows that. If a WebKit build has no `transferControlToOffscreen`, the page draws the canvas itself, as before.
+
+- `cargo test --offline`: 212 passed, 0 failed, 6 ignored. That includes `csp_does_not_allow_the_unused_asset_protocol`. No Rust algorithm changed after that run. `worker-src` is not what that test asserts; it still checks that the asset protocol is absent.
+- `npx vitest run src/graph/draw.test.ts src/graph/graph.test.ts src/graph/simPort.test.ts`: 20 passed, before the dev-only fill report. The full `vitest run` inside the npm suite below is the later run and includes that report.
+- `node scripts/test-graph-worker.mjs`: passed after the canvas transfer (real module worker, drag pin, hide, close, local graph), and again as part of the suite below.
+- `flock /tmp/grove-npm-test.lock npm test` from `rebuild/app`, started 2026-11-19T14:28:39-08:00 at load 0.38, exit 0, including posttest. The 5,000-note graph sample in that run was 240 frames, p50 16.7 ms, p95 16.7 ms, max 16.8 ms, 0 frames over 20 ms, 0 long tasks (4 slow events, event max 32 ms). Vitest reported 113 files and 1699 tests passed. The search colour-group check passed by reading the worker's fill styles (`#e05252`). An earlier full run on a busier machine missed only the graph line (max 66.6 ms, one long task of 75 ms). A quiet `test-feel.mjs` rerun cleared that (max 16.8 ms, 0 long tasks), and this suite did too. The 62 screenshots that run rewrote under `rebuild/round*-shots` were restored and are not in the commit.
+- `npm run audit:offline`: passed (`tsc --noEmit`, then the Vite build, then the audit). The audit printed `Offline audit passed: 241 source files, dist/, CSP, capabilities and dependencies checked.` The worker chunk is `dist/assets/simWorker-BrHn2oHB.js`. The built graph view opens it with `new Worker(new URL("/assets/simWorker-BrHn2oHB.js", import.meta.url), { type: "module" })`, a same-origin module URL resolved from the page. The built bundle has no `blob:` worker and no `importScripts`. Both the release CSP and the dev CSP set `worker-src` to `'self'`.
+
+## Not covered
+
+The Tauri window and WebKitGTK were not opened. The 20,000-note frame sample was taken while drawing was still on the UI thread, and it is not part of `npm test`.

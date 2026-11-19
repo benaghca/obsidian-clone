@@ -6,10 +6,13 @@
 // or the right sidebar. Drag empty space to pan, the wheel or a pinch to
 // zoom around the pointer, drag a node to move it (its neighbours follow).
 //
-// Work is done only while something moves: each frame ticks the simulation
-// (while it is still cooling), eases the zoom and the hover fade, and draws.
+// Work is done only while something moves: the force simulation ticks on a
+// worker (while it is still cooling). When the browser can hand the canvas
+// to that worker, the worker draws the latest positions there too, links and
+// nodes in one bitmap, so the UI thread does not stroke them. Otherwise the
+// page draws each frame. Zoom and the hover fade still ease on the page.
 // When all of that has settled no frame is requested at all, and a hidden
-// graph (a background tab, a closed sidebar) does nothing until shown.
+// graph (a background tab, a closed sidebar) pauses the worker until shown.
 //
 // The webview's canvas is drawn on the CPU in WebKitGTK. While the graph
 // moves, a canvas far too slow to draw at full resolution is drawn at one
@@ -29,9 +32,11 @@ import { type GraphModel, type GraphNode, neighbours, nodeColor, nodeRadius } fr
 import { type Colors, drawGraph, readGraphColors } from "./draw";
 import { graphInput } from "./input";
 import { createGraphPanel } from "./panel";
-import { devStats, setProbe } from "./probe";
+import { devStats, noteSim, setProbe } from "./probe";
 import { changedIn, DATA_KEYS, FORCE_KEYS, graphSettings, resetGraphSettings, setGraphSetting } from "./settings";
-import { Simulation } from "./sim";
+import { createSimClient, type SimBox } from "./simClient";
+import type { PaintFrame, PaintToWorker } from "./simPaint";
+import type { SimToMain } from "./simPort";
 import { type ColorRule, createGraphSource, type Facts } from "./source";
 import type { GraphSettings } from "../settings/schema";
 import { settings } from "../settings/store";
@@ -86,7 +91,20 @@ const layouts = new Map<string, Map<string, [number, number]>>();
 export function createGraphView(host: GraphHost) {
   const { ws, local } = host;
   const canvas = h("canvas", { class: "graph-canvas" });
-  const ctx = canvas.getContext("2d", { alpha: false })!;
+  const box = openSimWorker();
+  // Transfer before getContext. A context already on the element cannot be moved.
+  let offscreen = false;
+  let ctx: CanvasRenderingContext2D | null = null;
+  if (canTransferCanvas(canvas)) {
+    try {
+      const off = canvas.transferControlToOffscreen();
+      box.paint({ type: "canvas", canvas: off }, [off]);
+      offscreen = true;
+    } catch {
+      offscreen = false;
+    }
+  }
+  if (!offscreen) ctx = canvas.getContext("2d", { alpha: false })!;
   let cfg: GraphSettings = graphSettings(local);
   const panel = createGraphPanel({
     local,
@@ -105,7 +123,12 @@ export function createGraphView(host: GraphHost) {
 
   let active = false;
   let disposed = false;
-  const sim = new Simulation();
+  const sim = createSimClient(() => box);
+  sim.onSettle = () => rememberLayout();
+  sim.onUpdate = () => {
+    if (active && !disposed) invalidate();
+  };
+  if (import.meta.env.DEV) sim.onActivity = noteSim;
   let model: GraphModel = { nodes: [], links: [], index: new Map() };
   /** Per node: base radius, colour (index into `palette`), and alpha (unresolved nodes are fainter). */
   let radius = new Float64Array(0);
@@ -118,6 +141,11 @@ export function createGraphView(host: GraphHost) {
   let order = new Int32Array(0);
   let signature = "";
   let built = false;
+  /** The worker's drawable snapshot is older than `model`. */
+  let pictureDirty = false;
+  /** Last camera and hover snapshot posted to the worker. */
+  let postedFrame = "";
+  let sentHover = Number.NaN;
 
   const cam = camera(cfg.scale);
   /** The screen's device pixels per CSS pixel. */
@@ -153,25 +181,33 @@ export function createGraphView(host: GraphHost) {
   let refreshTimer = 0;
   let seq = 0;
   let stale = true;
+  /** A rebuild is in flight (including the synchronous part of an async one). */
+  let modelWait = false;
 
   /**
    * Rebuild the model from the vault and options. Runs synchronously when
    * nothing has to be asked of the backend (no tags, no text search), so the
-   * first frame of a new graph already has its nodes.
+   * frame that asked for it already has its nodes.
    */
   async function rebuild() {
     const mine = ++seq;
     stale = false;
-    let facts: Facts | null = null;
-    const asked = source.facts(cfg);
-    if (asked) {
-      facts = await asked;
+    modelWait = true;
+    try {
+      let facts: Facts | null = null;
+      const asked = source.facts(cfg);
+      if (asked) {
+        facts = await asked;
+        if (mine !== seq || disposed) return;
+      }
+      const center = local ? (host.file?.() ?? null) : null;
+      const shown = reveal ? new Set(reveal.order.slice(0, reveal.shown)) : null;
+      const { model: next, groups } = source.build(cfg, facts, center, shown);
       if (mine !== seq || disposed) return;
+      setModel(next, groups);
+    } finally {
+      if (mine === seq) modelWait = false;
     }
-    const center = local ? (host.file?.() ?? null) : null;
-    const shown = reveal ? new Set(reveal.order.slice(0, reveal.shown)) : null;
-    const { model: next, groups } = source.build(cfg, facts, center, shown);
-    setModel(next, groups);
   }
 
   function setModel(next: GraphModel, groups: ColorRule[]) {
@@ -206,14 +242,19 @@ export function createGraphView(host: GraphHost) {
           if (p) known++;
           return p ? [p[0], p[1], 0, 0] : undefined;
         },
+        // A first build from scratch starts hot; one that mostly knows where
+        // things are (a reopened graph, an edit) only warms up a little.
+        (layout) => {
+          if (!built) layout.alpha = n && known / n > 0.9 ? 0.3 : 1;
+          else layout.reheat(reveal ? 0.5 : 0.3);
+        },
       );
-      // A first build from scratch starts hot; one that mostly knows where
-      // things are (a reopened graph, an edit) only warms up a little.
-      if (!built) sim.alpha = n && known / n > 0.9 ? 0.3 : 1;
-      else sim.reheat(reveal ? 0.5 : 0.3);
       hovered = shownHover = -1;
     }
     built = true;
+    // The snapshot is posted on the following frame. This frame already spent
+    // its budget placing the nodes; posting every label here too can miss a vsync.
+    if (offscreen) pictureDirty = true;
     invalidate();
   }
 
@@ -255,24 +296,34 @@ export function createGraphView(host: GraphHost) {
   function step(now: number) {
     const started = performance.now();
     frame = 0;
+    // Opening the graph used to build the model inside the key handler, and
+    // that task straddled a vsync. Build it at the start of this frame
+    // instead, and post the drawable snapshot on the frame after that.
+    const wantModel = !built && !modelWait;
+    if (wantModel) void rebuild();
+    if (wantModel && offscreen && built && !stale) {
+      devStats?.(performance.now() - started, model.nodes.length, !sim.settled);
+      return;
+    }
     // Nobody is touching the graph and someone is typing: let the editor have
     // the frames, and carry on settling once the typing pauses. (A graph
     // whose nodes aren't on screen yet is drawn first.)
     if (!input.drag && !input.panning && cam.zoomAt === null && drawnModel === model && started - lastKey < TYPING_PAUSE) {
       lastFrame = 0;
+      sim.pause();
       clearTimeout(typingWait);
-      typingWait = window.setTimeout(invalidate, TYPING_PAUSE - (started - lastKey) + 10);
+      typingWait = window.setTimeout(() => {
+        if (!disposed && active && performance.now() - lastKey >= TYPING_PAUSE) sim.resume();
+        invalidate();
+      }, TYPING_PAUSE - (started - lastKey) + 10);
       return;
     }
     const dt = lastFrame ? Math.min(64, now - lastFrame) : 16;
     lastFrame = now;
     let more = false;
     if (reveal) more = advanceTimelapse() || more;
-    if (!sim.settled) {
-      sim.tick();
-      more = true;
-      if (sim.settled) rememberLayout();
-    }
+    // The worker ticks on its own. Keep drawing until it cools.
+    if (!sim.settled) more = true;
     // Zoom eases to its target around the point it was aimed at.
     if (cam.scale !== cam.target) {
       easeZoom(cam, dt, duration("fast") <= 0);
@@ -333,7 +384,11 @@ export function createGraphView(host: GraphHost) {
     if (!cam.width || !cam.height) return;
     const c = colors ?? readColors();
     drawnModel = model;
-    drawGraph(ctx, {
+    if (offscreen) {
+      publish(c);
+      return;
+    }
+    drawGraph(ctx!, {
       width: cam.width,
       height: cam.height,
       ratio,
@@ -357,6 +412,90 @@ export function createGraphView(host: GraphHost) {
       focus: focusId === null ? -1 : (model.index.get(focusId) ?? -1),
       follow,
     });
+  }
+
+  /** Send the worker a new snapshot of what to draw. Positions stay on the worker. */
+  function postPicture() {
+    pictureDirty = false;
+    sentHover = Number.NaN;
+    postedFrame = "";
+    const labels = new Array<string>(model.nodes.length);
+    for (let i = 0; i < model.nodes.length; i++) labels[i] = model.nodes[i].label;
+    const m = model.links.length;
+    const ls = new Int32Array(m);
+    const lt = new Int32Array(m);
+    const both = new Uint8Array(m);
+    for (let i = 0; i < m; i++) {
+      ls[i] = model.links[i].source;
+      lt[i] = model.links[i].target;
+      both[i] = model.links[i].both ? 1 : 0;
+    }
+    const radiusCopy = radius.slice();
+    const colorCopy = colorOf.slice();
+    const orderCopy = order.slice();
+    box.paint(
+      { type: "picture", labels, ls, lt, both, radius: radiusCopy, colorOf: colorCopy, order: orderCopy },
+      [ls.buffer, lt.buffer, both.buffer, radiusCopy.buffer, colorCopy.buffer, orderCopy.buffer],
+    );
+  }
+
+  function publish(c: Colors) {
+    if (pictureDirty) postPicture();
+    const focus = focusId === null ? -1 : (model.index.get(focusId) ?? -1);
+    const bg = getBackground();
+    const stamp = [
+      cam.width,
+      cam.height,
+      ratio,
+      cam.scale,
+      cam.offX,
+      cam.offY,
+      shownHover,
+      hoverFade,
+      focus,
+      follow ? 1 : 0,
+      bg,
+      c.line,
+      c.node,
+      c.text,
+      c.font,
+      c.highlight,
+      c.lineHighlight,
+      c.focused,
+      c.arrow,
+      palette.join("\0"),
+      paletteAlpha.join("\0"),
+      cfg.showArrow ? 1 : 0,
+      cfg.textFadeMultiplier,
+      cfg.nodeSizeMultiplier,
+      cfg.lineSizeMultiplier,
+    ].join("|");
+    const hoverChanged = shownHover !== sentHover;
+    if (stamp === postedFrame && !hoverChanged) return;
+    postedFrame = stamp;
+    const msg: PaintFrame = {
+      type: "frame",
+      width: cam.width,
+      height: cam.height,
+      ratio,
+      background: bg,
+      colors: c,
+      cfg,
+      palette,
+      paletteAlpha,
+      scale: cam.scale,
+      offX: cam.offX,
+      offY: cam.offY,
+      hover: shownHover,
+      fade: hoverFade,
+      focus,
+      follow,
+    };
+    if (hoverChanged) {
+      msg.highlighted = highlighted;
+      sentHover = shownHover;
+    }
+    box.paint(msg);
   }
 
   let background = "";
@@ -386,17 +525,13 @@ export function createGraphView(host: GraphHost) {
     nodeAt,
     hover: setHover,
     dragNode(i, x, y, first) {
-      if (first) {
-        sim.fixed[i] = 1;
-        sim.alphaTarget = 0.3;
-        sim.reheat(0.3);
-      }
-      [sim.x[i], sim.y[i]] = toWorld(cam, x, y);
+      const [wx, wy] = toWorld(cam, x, y);
+      if (first) sim.pin(i, wx, wy);
+      else sim.move(i, wx, wy);
       invalidate();
     },
     dropNode(i) {
-      sim.fixed[i] = 0;
-      sim.alphaTarget = 0;
+      sim.unpin(i);
       invalidate();
     },
     click: (i, where) => openNode(model.nodes[i], where),
@@ -445,7 +580,7 @@ export function createGraphView(host: GraphHost) {
     paths.sort((a, b) => (mtime.get(a) ?? 0) - (mtime.get(b) ?? 0) || a.localeCompare(b));
     reveal = { order: paths, shown: 0, perFrame: Math.max(1, Math.ceil(paths.length / 240)) };
     signature = "";
-    sim.alpha = 1;
+    sim.setAlpha(1);
     invalidate();
   }
 
@@ -474,8 +609,9 @@ export function createGraphView(host: GraphHost) {
     dpr = device;
     setRatio(dpr, true);
     // Resizing clears the canvas: draw now, before the frame is painted, and
-    // once more next frame (see step).
-    draw();
+    // once more next frame (see step). A graph that is not built yet has
+    // nothing to draw; the frame that builds it paints.
+    if (built || !offscreen) draw();
     invalidate();
   }
 
@@ -491,10 +627,16 @@ export function createGraphView(host: GraphHost) {
   function setRatio(r: number, force = false): boolean {
     if (r === ratio && !force) return false;
     ratio = r;
-    canvas.width = Math.max(1, Math.round(cam.width * r));
-    canvas.height = Math.max(1, Math.round(cam.height * r));
-    canvas.style.width = `${canvas.width / r}px`;
-    canvas.style.height = `${canvas.height / r}px`;
+    const w = Math.max(1, Math.round(cam.width * r));
+    const hgt = Math.max(1, Math.round(cam.height * r));
+    // A transferred canvas throws if the page sets its bitmap size. The worker
+    // sets that from the frame message; the element only keeps the CSS size.
+    if (!offscreen) {
+      canvas.width = w;
+      canvas.height = hgt;
+    }
+    canvas.style.width = `${w / r}px`;
+    canvas.style.height = `${hgt / r}px`;
     return true;
   }
 
@@ -527,7 +669,7 @@ export function createGraphView(host: GraphHost) {
     applyForces();
     if (changedIn(before, cfg, FORCE_KEYS)) {
       sim.reheat(0.3);
-      sim.alphaTarget = 0;
+      sim.setAlphaTarget(0);
     }
     if (changedIn(before, cfg, DATA_KEYS)) {
       void rebuild();
@@ -536,7 +678,7 @@ export function createGraphView(host: GraphHost) {
   });
 
   function applyForces() {
-    sim.forces = { center: cfg.centerStrength, repel: cfg.repelStrength, link: cfg.linkStrength, distance: cfg.linkDistance };
+    sim.setForces({ center: cfg.centerStrength, repel: cfg.repelStrength, link: cfg.linkStrength, distance: cfg.linkDistance });
   }
   applyForces();
 
@@ -568,6 +710,7 @@ export function createGraphView(host: GraphHost) {
       if (next === active || disposed) return;
       active = next;
       if (!active) {
+        sim.pause();
         cancelAnimationFrame(frame);
         frame = 0;
         lastFrame = 0;
@@ -580,8 +723,12 @@ export function createGraphView(host: GraphHost) {
       colors = null;
       background = "";
       measure();
-      if (stale || !built) void rebuild();
+      // The model is built on the next frame (see step), not in this turn.
+      // A key handler that built it here straddled a vsync. resume() before
+      // that build only records that the worker should run; the graph message
+      // then carries run: true. A key that just landed leaves it paused.
       invalidate();
+      if (performance.now() - lastKey >= TYPING_PAUSE) sim.resume();
     },
     /** The local graph's note changed. */
     refresh() {
@@ -597,6 +744,7 @@ export function createGraphView(host: GraphHost) {
       disposed = true;
       active = false;
       rememberLayout();
+      sim.dispose();
       cancelAnimationFrame(frame);
       clearTimeout(refreshTimer);
       clearTimeout(scaleTimer);
@@ -606,6 +754,53 @@ export function createGraphView(host: GraphHost) {
       offSettings();
       offWorkspace();
       el.remove();
+    },
+  };
+}
+
+/**
+ * The simulation's module worker. It lives here, not in the client, so the
+ * test runner never constructs a Worker (Vite only bundles this URL when the
+ * graph view itself loads). Same origin, so the CSP `worker-src 'self'`
+ * allows it. No blob URL and no network.
+ */
+function canTransferCanvas(canvas: HTMLCanvasElement): boolean {
+  if (typeof canvas.transferControlToOffscreen !== "function" || typeof OffscreenCanvas === "undefined") return false;
+  try {
+    return new OffscreenCanvas(1, 1).getContext("2d") !== null;
+  } catch {
+    return false;
+  }
+}
+
+function openSimWorker(): SimBox & { paint(data: PaintToWorker, transfer?: Transferable[]): void } {
+  const worker = new Worker(new URL("./simWorker.ts", import.meta.url), { type: "module" });
+  let handler: ((data: SimToMain) => void) | null = null;
+  worker.onmessage = (event: MessageEvent<SimToMain | { type: "fills"; fills: string[] }>) => {
+    const data = event.data;
+    if (import.meta.env.DEV && data && data.type === "fills") {
+      (window as unknown as { __graphPaintColors?: string[] }).__graphPaintColors = data.fills;
+      return;
+    }
+    handler?.(data as SimToMain);
+  };
+  worker.onerror = (event) => console.error(event.message);
+  const send = (data: unknown, transfer?: Transferable[]) => {
+    if (transfer) worker.postMessage(data, transfer);
+    else worker.postMessage(data);
+  };
+  return {
+    post(data, transfer) {
+      send(data, transfer);
+    },
+    paint(data, transfer) {
+      send(data, transfer);
+    },
+    close() {
+      worker.terminate();
+    },
+    set onmessage(fn: ((data: SimToMain) => void) | null) {
+      handler = fn;
     },
   };
 }

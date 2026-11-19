@@ -56,7 +56,8 @@ export class Simulation {
   private bias = new Float64Array(0);
   private strength = new Float64Array(0);
   private tree = new QuadTree();
-  private random = lcg(1);
+  /** Deterministic generator state, shared by placement and the overlap jiggle. */
+  private seed = 1;
 
   /** Whether it has cooled down: nothing moves any more, so nothing needs to tick. */
   get settled() {
@@ -187,16 +188,28 @@ export class Simulation {
     }
   }
 
+  /**
+   * Generator state after the last placement or jiggle. The UI thread reads it
+   * so a later edit places new nodes the same way a single simulation would.
+   */
+  get rng() {
+    return this.seed;
+  }
+
+  set rng(seed: number) {
+    this.seed = seed >>> 0;
+  }
+
   /** Two nodes in exactly the same place push apart in a random direction. */
   private jiggle() {
     return (this.random() - 0.5) * 1e-6;
   }
-}
 
-/** A small deterministic random number generator, so a layout is the same every time. */
-function lcg(seed: number) {
-  let s = seed;
-  return () => (s = (1664525 * s + 1013904223) % 4294967296) / 4294967296;
+  /** The same sequence `lcg(1)` produced: the layout opens the same way every time. */
+  private random() {
+    this.seed = (1664525 * this.seed + 1013904223) % 4294967296;
+    return this.seed / 4294967296;
+  }
 }
 
 /**

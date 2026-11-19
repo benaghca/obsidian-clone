@@ -5,7 +5,14 @@
 import { type Camera, toScreen } from "./camera";
 import type { GraphModel } from "./data";
 
-type DevWindow = { __graphWork?: number[]; __graphNodes?: number; __graphRunning?: boolean; __graphProbe?: () => unknown };
+type DevWindow = {
+  __graphWork?: number[];
+  __graphNodes?: number;
+  __graphRunning?: boolean;
+  __graphProbe?: () => unknown;
+  __graphSimTicks?: number;
+  __graphSimLive?: boolean;
+};
 const dev = window as unknown as DevWindow;
 
 /** Each frame's work (ms). */
@@ -16,6 +23,13 @@ export const devStats = import.meta.env.DEV
       dev.__graphRunning = running;
     }
   : null;
+
+/** Dev builds: the worker's tick count, and whether that simulation is still running. */
+export function noteSim(ticks: number, live: boolean) {
+  if (!import.meta.env.DEV) return;
+  dev.__graphSimTicks = ticks;
+  dev.__graphSimLive = live;
+}
 
 /** Make this graph the one `__graphProbe()` reads: a node's and an empty spot's client coordinates. */
 export function setProbe(canvas: HTMLCanvasElement, cam: Camera, view: () => { model: GraphModel; x: Float64Array; y: Float64Array }, nodeAt: (x: number, y: number) => number) {
