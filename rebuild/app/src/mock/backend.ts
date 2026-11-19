@@ -6,6 +6,7 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
 import { editProperty, type PropertyEdit } from "../editor/propertyEdit";
 import { linkResolver, linkSpellings, markdownURL } from "../links/internal";
 import { tagsInText } from "../shell/linksTags";
+import { applySave, DEFAULT_POLICY, eligibleNote, newestFirst, prune, renameSnapshots, type RecoveryPolicy, type RecoverySnap } from "../fileRecovery/model";
 import { fileName, isNoteFile, noteName } from "../paths";
 import { createSearchVault } from "../shell/searchVault";
 import { sampleVault, syntheticVault } from "./sampleVault";
@@ -183,6 +184,30 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
   const FOREIGN_KEY = "grove.mock.foreign:";
   const FOREIGN = new Set(["cinder/settings.json", "obsidian/daily-notes.json", "obsidian/templates.json", "obsidian/app.json"]);
   const CONFIG_MAX = 1 << 20;
+  // In-memory File recovery, so `npm run dev` can browse snapshots. Same rules
+  // as the Rust store. Nothing is written into the vault. Delete keeps them.
+  const snaps = new Map<string, RecoverySnap[]>();
+  const mockPolicy = (): RecoveryPolicy => {
+    const policy = { ...DEFAULT_POLICY };
+    try {
+      const plugins = JSON.parse(localStorage.getItem(configName("core-plugins.json")) ?? "null") as { "file-recovery"?: unknown } | null;
+      if (plugins && plugins["file-recovery"] === false) policy.enabled = false;
+      const raw = JSON.parse(localStorage.getItem(configName("file-recovery.json")) ?? "null") as { interval?: unknown; retention?: unknown } | null;
+      if (raw && Number.isInteger(raw.interval) && (raw.interval as number) >= 1 && (raw.interval as number) <= 60) policy.intervalMs = (raw.interval as number) * 60 * 1000;
+      if (raw && Number.isInteger(raw.retention) && (raw.retention as number) >= 1 && (raw.retention as number) <= 365) {
+        policy.retentionMs = (raw.retention as number) * 24 * 60 * 60 * 1000;
+      }
+    } catch {
+      // missing storage, or a bad file: the defaults
+    }
+    return policy;
+  };
+  const remember = (path: string, previous: string | null, next: string) => {
+    if (!eligibleNote(path)) return;
+    const nextSnaps = applySave(snaps.get(path) ?? [], previous, next, Date.now(), mockPolicy());
+    if (nextSnaps.length) snaps.set(path, nextSnaps);
+    else snaps.delete(path);
+  };
 
 
   function entry(path: string): FileEntry {
@@ -456,11 +481,14 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       return entry(path);
     },
     write_note: ({ path, content }) => {
+      const prev = files.has(path) ? files.get(path)!.content : null;
       put(path, content);
+      remember(String(path), prev, String(content));
     },
     create_note: ({ path, content }) => {
       if (files.has(path)) throw new Error(`Already exists: ${path}`);
       put(path, content);
+      remember(String(path), null, String(content));
       for (const dir of [...emptyDirs]) if (path.startsWith(dir + "/")) emptyDirs.delete(dir);
       return entry(path);
     },
@@ -486,8 +514,10 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
         }
       }
       keepEmptyParents(from);
+      renameSnapshots(snaps, String(from), String(to));
     },
     // `permanent` makes no difference here: the mock has no .trash.
+    // Snapshots stay, including after a delete, so the note can be restored.
     delete_path: ({ path }) => {
       const under = (p: string) => p === path || p.startsWith(path + "/");
       for (const p of [...files.keys()]) if (under(p) && files.delete(p)) revision++;
@@ -562,6 +592,30 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       const text = localStorage.getItem(FOREIGN_KEY + id);
       if (text !== null && new TextEncoder().encode(text).length > CONFIG_MAX) throw new Error(`not a settings file: ${id}`);
       return text;
+    },
+    list_snapshots: () => {
+      const policy = mockPolicy();
+      const now = Date.now();
+      const out: { path: string; snapshots: { id: number; size: number }[] }[] = [];
+      for (const path of [...snaps.keys()].sort()) {
+        const kept = prune(snaps.get(path) ?? [], now, policy);
+        if (!kept.length) {
+          snaps.delete(path);
+          continue;
+        }
+        snaps.set(path, kept);
+        out.push({ path, snapshots: newestFirst(kept).map(({ id, size }) => ({ id, size })) });
+      }
+      return out;
+    },
+    read_snapshot: ({ path, id }) => {
+      const snap = (snaps.get(String(path)) ?? []).find((item) => item.id === Number(id));
+      if (!snap) throw new Error(`no such snapshot: ${path} ${id}`);
+      if (snap.size > DEFAULT_POLICY.maxNoteBytes) throw new Error("snapshot is too large");
+      return snap.text;
+    },
+    clear_file_recovery: () => {
+      snaps.clear();
     },
     write_config: ({ name, content }) => {
       const key = configName(name);

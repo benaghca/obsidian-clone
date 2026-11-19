@@ -57,6 +57,9 @@ pub struct Vault {
     /// that was indexed.
     ids: HashMap<String, (u64, u64)>,
     rescan: Option<Arc<()>>,
+    /// Text a successful `write_note` replaced, taken by the command in the
+    /// same locked closure and snapshotted only after the lock is dropped.
+    recovery_previous: Option<(String, Option<String>)>,
 }
 
 impl Vault {
@@ -76,6 +79,7 @@ impl Vault {
             formats: Mutex::new(HashMap::new()),
             ids: HashMap::new(),
             rescan: None,
+            recovery_previous: None,
         })
     }
 
@@ -139,7 +143,42 @@ impl Vault {
         let md = receipt.metadata();
         self.index.upsert_note(&self.root, &rel, &written, Stamp::of(md));
         self.record_own(&rel, md);
+        self.recovery_previous = Some((rel, existing.map(Self::editor_text)));
         Ok(())
+    }
+
+    /// The path and previous editor text from the last successful `write_note`.
+    /// `None` in the pair means the file was created. Clears the slot.
+    pub fn take_recovery_previous(&mut self) -> Option<(String, Option<String>)> {
+        self.recovery_previous.take()
+    }
+
+    /// Editor form of bytes already on disk: drop a leading BOM and turn CR/CRLF into LF.
+    fn editor_text(raw: String) -> String {
+        let raw = match raw.strip_prefix('\u{feff}') {
+            Some(rest) => rest.to_string(),
+            None => raw,
+        };
+        if !raw.contains('\r') {
+            return raw;
+        }
+        let mut out = String::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' {
+                out.push('\n');
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+            } else {
+                let Some(ch) = raw[i..].chars().next() else { break };
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
     }
 
     fn observe_format(&self, rel: &str, existing: Option<&str>) -> NoteFormat {

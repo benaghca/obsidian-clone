@@ -18,6 +18,7 @@ import { openDailyNote } from "./editorHost";
 import { newBase } from "./bases/new";
 import { baseNotice } from "./bases/notice";
 import { copyNote, createDrawing, deleteFile, newCanvas, newDrawing, newNote } from "./fileOps";
+import { openFileRecovery } from "./fileRecovery/modal";
 import { copyDrawingPng, exportDrawing } from "./drawing/export";
 import { linkAt } from "./editor/linkAt";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
@@ -579,6 +580,7 @@ export function registerAppCommands(parts: AppParts) {
         if (!templateFolder()) return parts.openSettings("templates");
         openTemplatePrompt(templateNotes(), (path) => void createFromTemplate(path), "to create");
       }),
+    pluginAction("file-recovery", "file-recovery:open", "File recovery: Open saved snapshots", "history", () => void openFileRecovery(ws)),
     // Also from Reading view and from a field in the block, as in Obsidian.
     conditionalAction("markdown:add-metadata-property", "Add file property", "list-plus", () => {
         if (openNewProperty(ws.view) || ws.active.mode === "reading") return;

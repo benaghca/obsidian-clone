@@ -58,6 +58,18 @@ export interface NoteProperties {
   lines: string[];
 }
 
+/** One saved snapshot. `id` is the unix time in milliseconds it was recorded. */
+export interface SnapshotInfo {
+  id: number;
+  size: number;
+}
+
+/** Snapshots of one note, newest first. */
+export interface SnapshotFile {
+  path: string;
+  snapshots: SnapshotInfo[];
+}
+
 interface VaultChange {
   kind: "create" | "modify" | "remove" | "rename";
   paths: string[];
@@ -184,6 +196,12 @@ export const api = {
   renamePath: (from: string, to: string) => call<void>("rename_path", { from, to }),
   /** Move to the vault's .trash, or with `permanent` remove for good. */
   deletePath: (path: string, permanent = false) => call<void>("delete_path", { path, permanent }),
+  /** Saved snapshots for this vault, newest first within each note. */
+  listSnapshots: () => call<SnapshotFile[]>("list_snapshots"),
+  /** The text of one snapshot. `id` is its timestamp. */
+  readSnapshot: (path: string, id: number) => call<string>("read_snapshot", { path, id }),
+  /** Delete every snapshot for this vault. Notes are left as they are. */
+  clearFileRecovery: () => call<void>("clear_file_recovery"),
   search: (query: string, limit: number) => call<SearchHit[]>("search", { query, limit }),
   searchNotes: (query: string, matchCase = false, request?: number) =>
     call<SearchNote[]>("search_notes", request === undefined ? { query, matchCase } : { query, matchCase, request }),

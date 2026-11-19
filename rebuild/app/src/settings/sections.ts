@@ -6,11 +6,15 @@
 // tells the app at once, so changes apply live.
 
 import { version } from "../../package.json";
+import { api } from "../api";
 import { commands } from "../commands";
+import { openFileRecovery } from "../fileRecovery/modal";
 import { writeClipboard } from "../editor/clipboard";
 import { noteName, parentDir, systemPath, trimSlashes } from "../paths";
+import { confirmDialog } from "../shell/confirm";
 import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
+import { notice } from "../shell/notice";
 import type { Workspace } from "../workspace";
 import { formatDate } from "./dateFormat";
 import { button, dropdown, extraButton, group, row, slider, type SliderOptions, textInput, toggle } from "./controls";
@@ -467,6 +471,56 @@ function dailyNotes(ctx: SettingsContext): HTMLElement[] {
   ];
 }
 
+async function clearFileHistory() {
+  const answer = await confirmDialog({
+    title: "Clear history",
+    message: "Delete every saved snapshot for this vault? This cannot be undone.",
+    confirm: "Clear",
+    warning: true,
+  });
+  if (!answer.ok) return;
+  try {
+    await api.clearFileRecovery();
+    notice(["Cleared file recovery history."]);
+  } catch (err) {
+    notice([`Couldn't clear history. ${err}`]);
+  }
+}
+
+function fileRecovery(ctx: SettingsContext): HTMLElement[] {
+  return [
+    group(
+      null,
+      sliderRow("Snapshot interval", "The minimum amount of time, in minutes, between snapshots.", {
+        min: 1,
+        max: 60,
+        step: 1,
+        value: get("file-recovery.json", "interval"),
+        defaultValue: 5,
+        format: (v) => String(v),
+        onInput: (v) => set("file-recovery.json", "interval")(v),
+      }),
+      sliderRow("History length", "How long, in days, to keep snapshots.", {
+        min: 1,
+        max: 365,
+        step: 1,
+        value: get("file-recovery.json", "retention"),
+        defaultValue: 7,
+        format: (v) => String(v),
+        onInput: (v) => set("file-recovery.json", "retention")(v),
+      }),
+      row(
+        { name: "Snapshots", desc: "Browse snapshots and restore a note to an earlier version." },
+        button("View", () => void openFileRecovery(ctx.ws)),
+      ),
+      row(
+        { name: "Clear history", desc: "Permanently delete every saved snapshot for this vault." },
+        button("Clear", () => void clearFileHistory()),
+      ),
+    ),
+  ];
+}
+
 function templates(ctx: SettingsContext): HTMLElement[] {
   return [
     pathList(ctx.ws, "grove-folder-list", "folder"),
@@ -505,6 +559,7 @@ export function settingsSections(ctx: SettingsContext): SettingsSection[] {
       build: () => group(null, toggleRow("note-composer.json", "askBeforeMerging", "Confirm file merge", "Prompt before merging two files.")),
     },
     { id: "templates", name: "Templates", icon: "files", group: "plugins", shown: plugin("templates"), build: () => templates(ctx) },
+    { id: "file-recovery", name: "File recovery", icon: "history", group: "plugins", shown: plugin("file-recovery"), build: () => fileRecovery(ctx) },
   ];
   return [
     { id: "general", name: "General", icon: "circle-user", group: "options", build: () => general(ctx) },

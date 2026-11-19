@@ -24,6 +24,7 @@ mod edit_fuzz;
 #[cfg(test)]
 mod smoke;
 mod fsutil;
+mod history;
 /// Fix B (piece HZ, prototype): `GROVE_FRAME_PACING=compositor`.
 #[cfg(target_os = "linux")]
 mod frame_pacing;
@@ -120,7 +121,8 @@ pub fn run() {
             create_note, create_folder, rename_path, delete_path, search, search_notes,
             search_lines, search_match, link_index, backlinks, link_sources, frontmatter,
             properties, tags, read_config, write_config, read_foreign_config,
-            open_note_window, allow_frame_origin,
+            open_note_window, allow_frame_origin, list_snapshots, read_snapshot,
+            clear_file_recovery,
         ]))
         .build(tauri::generate_context!())
         .expect("error while building grove")
@@ -350,8 +352,23 @@ fn bytes_from_body(body: &tauri::ipc::InvokeBody) -> Result<&[u8], String> {
 
 #[tauri::command(async)]
 fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, path: String, content: String) -> impl Future<Output = Result<(), String>> {
-    let fut = write_vault(&state, ticket, move |v| v.write_note(&path, &content).map(|()| path));
-    async move { emit_other_windows(&window, model::ChangeKind::Modify, fut.await?); Ok(()) }
+    // Clone before the write lock. The snapshot is queued after the lock drops and cannot fail the save.
+    let config_dir = read(&state.inner).config_dir.clone();
+    let fut = write_vault(&state, ticket, move |v| {
+        v.write_note(&path, &content)?;
+        let taken = v.take_recovery_previous();
+        let rel = taken.as_ref().map(|(p, _)| p.clone()).unwrap_or(path);
+        let previous = taken.and_then(|(_, prev)| prev);
+        Ok((v.root.clone(), rel, content, previous))
+    });
+    async move {
+        let (vault_root, path, content, previous) = fut.await?;
+        if history::eligible(&path) {
+            history::submit(history::Job::Saved { config_dir, vault_root, path: path.clone(), content, previous });
+        }
+        emit_other_windows(&window, model::ChangeKind::Modify, path);
+        Ok(())
+    }
 }
 
 /// Fresh-file property CAS, off the GTK thread; only real writes notify other windows.
@@ -402,8 +419,19 @@ fn allow_frame_origin(origins: State<'_, lockdown::FrameOrigins>, origin: String
 }
 
 #[tauri::command(async)]
-fn create_note(ticket: WriteTicket, state: State<'_, AppState>, path: String, content: String) -> Reply<Result<FileEntry, String>> {
-    write_vault(&state, ticket, move |v| v.create_note(&path, &content))
+fn create_note(ticket: WriteTicket, state: State<'_, AppState>, path: String, content: String) -> impl Future<Output = Result<FileEntry, String>> {
+    let config_dir = read(&state.inner).config_dir.clone();
+    let fut = write_vault(&state, ticket, move |v| {
+        let entry = v.create_note(&path, &content)?;
+        Ok((v.root.clone(), entry, content))
+    });
+    async move {
+        let (vault_root, entry, content) = fut.await?;
+        if history::eligible(&entry.path) {
+            history::submit(history::Job::Saved { config_dir, vault_root, path: entry.path.clone(), content, previous: None });
+        }
+        Ok(entry)
+    }
 }
 
 #[tauri::command(async)]
@@ -412,8 +440,45 @@ fn create_folder(ticket: WriteTicket, state: State<'_, AppState>, path: String) 
 }
 
 #[tauri::command(async)]
-fn rename_path(ticket: WriteTicket, state: State<'_, AppState>, from: String, to: String) -> Reply<Result<(), String>> {
-    write_vault(&state, ticket, move |v| v.rename_path(&from, &to))
+fn rename_path(ticket: WriteTicket, state: State<'_, AppState>, from: String, to: String) -> impl Future<Output = Result<(), String>> {
+    let config_dir = read(&state.inner).config_dir.clone();
+    let fut = write_vault(&state, ticket, move |v| {
+        v.rename_path(&from, &to)?;
+        Ok((v.root.clone(), from, to))
+    });
+    async move {
+        let (vault_root, from, to) = fut.await?;
+        // Move history even when the plugin is off, so a rename does not orphan it.
+        history::submit(history::Job::Renamed { config_dir, vault_root, from, to });
+        Ok(())
+    }
+}
+
+fn snapshot_store(state: &AppState) -> Result<(history::Store, std::path::PathBuf), String> {
+    let inner = read(&state.inner);
+    let root = inner.vault.as_ref().ok_or("no vault open")?.root.clone();
+    Ok((history::Store::new(&inner.config_dir, &root), root))
+}
+
+/// Snapshots for this vault, newest first within each note. Also drops ones past the age and size caps.
+#[tauri::command(async)]
+fn list_snapshots(state: State<'_, AppState>) -> Result<Vec<history::SnapshotFile>, String> {
+    let (store, root) = snapshot_store(&state)?;
+    history::list(&store, history::now_ms(), &history::policy_from_vault(&root))
+}
+
+/// The text of one snapshot. The path is vault-relative; `id` is the snapshot's timestamp.
+#[tauri::command(async)]
+fn read_snapshot(state: State<'_, AppState>, path: String, id: u64) -> Result<String, String> {
+    let (store, _) = snapshot_store(&state)?;
+    history::read(&store, &path, id)
+}
+
+/// Delete every snapshot for the open vault. Does not change notes.
+#[tauri::command(async)]
+fn clear_file_recovery(state: State<'_, AppState>) -> Result<(), String> {
+    let (store, _) = snapshot_store(&state)?;
+    history::clear(&store)
 }
 
 /// `permanent` (optional, default false) removes the file instead of moving it to `.trash/`.

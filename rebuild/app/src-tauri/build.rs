@@ -40,6 +40,9 @@ fn main() {
             "read_foreign_config",
             "open_note_window",
             "allow_frame_origin",
+            "list_snapshots",
+            "read_snapshot",
+            "clear_file_recovery",
         ]),
     ))
     .expect("failed to run tauri-build");
