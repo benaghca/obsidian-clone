@@ -236,6 +236,14 @@ export function paintLines(p: Painted, parent: HTMLElement) {
     parent.append(el);
     n++;
   }
+  // A block widget at the end of the text (the footnote list) is not on a line start
+  // when the text doesn't end with an empty line. The loop above only sees line starts.
+  const end = doc.length;
+  if (doc.line(doc.lines).from !== end) {
+    p.decos.between(end, end + 1, (f, _t, deco) => {
+      if (f === end && deco.spec.block && deco.spec.widget) parent.append(widgetDom(p, deco.spec.widget, f));
+    });
+  }
 }
 
 /** Markdown rendered into `parent`; returns the painting, to `release` when the DOM goes. */
