@@ -17,6 +17,7 @@ import { Decoration, type DecorationSet, EditorView, keymap, ViewPlugin, type Wi
 import type { Tree } from "@lezer/common";
 import { CalloutWidget, calloutHeader } from "./callouts";
 import { BaseWidget, baseBlockYaml } from "./embeds";
+import { QueryWidget, queryBlockSource } from "./queryBlock";
 import { frontmatterField } from "./frontmatter";
 import { filesChanged } from "./livePreview";
 import { embedChain, paintWith, readingMode } from "./render";
@@ -51,9 +52,11 @@ function scan(state: EditorState, from: number, to: number): Block[] {
       let widget: WidgetType | null = null;
       const version = text.includes("![") ? files : 0;
       const base = n.name === "FencedCode" ? baseBlockYaml(text) : null;
+      const query = base === null && n.name === "FencedCode" ? queryBlockSource(text) : null;
       if (n.name === "Table") widget = new TableWidget(text, chain, version);
       else if (n.name === "Blockquote" && calloutHeader(doc.lineAt(n.from).text)) widget = new CalloutWidget(text, chain, version);
       else if (base !== null) widget = new BaseWidget(base, null, "", chain);
+      else if (query !== null) widget = new QueryWidget(query);
       else if (n.name !== "CommentBlock") return false;
       out.push({ from: start, to: end, widget, deco: widget ? Decoration.replace({ widget, block: true }) : hiddenBlock });
       return false;
@@ -168,6 +171,17 @@ const enter = (dir: 1 | -1) => (view: EditorView) => {
 
 // Rendered text draws its blocks too (a table in a callout, a callout in an embedded note).
 paintWith((state) => scan(state, 0, state.doc.length).map((b) => b.deco.range(b.from, b.to)));
+
+/** Whether a ```query fence is drawn as a result list. A focused caret inside the fence shows the source instead. */
+export function queryBlockReplaced(state: EditorState, focused: boolean): boolean {
+  const list = scan(state, 0, state.doc.length);
+  if (!list.some((block) => block.widget instanceof QueryWidget)) return false;
+  let drawn = 0;
+  decorations(state, list, focused).between(0, state.doc.length, () => {
+    drawn++;
+  });
+  return drawn > 0;
+}
 
 export const blocks = [
   blocksField,

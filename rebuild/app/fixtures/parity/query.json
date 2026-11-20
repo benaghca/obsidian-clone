@@ -258,27 +258,79 @@
         "text": "foo:bar",
         "field": "any"
       },
-      "note": "An unknown operator is one word. Grove has no regex search, so /abc/ is a word too."
+      "note": "An unknown operator name stays one word. foo is not file, path, tag, content, line, section, block, task, or match-case."
     },
     {
-      "name": "task: is a word",
+      "name": "task: matches a checkbox",
       "input": "task:x",
       "expected": {
-        "op": "term",
-        "text": "task:x",
-        "field": "any"
+        "op": "task",
+        "kind": "any",
+        "part": {
+          "op": "term",
+          "text": "x",
+          "field": "any"
+        }
       },
-      "note": "Grove has no task: operator; this is the word task:x. Obsidian's search help (help.obsidian.md/plugins/search) lists task:, block: and section:. No Obsidian result is recorded; that page was not re-checked for this corpus."
+      "note": "task: is a search operator. Its argument is the word x. task-todo: and task-done: are the open and checked forms."
     },
     {
-      "name": "slashes are not a regex",
+      "name": "a closed slash pair is a regex",
       "input": "/abc/",
       "expected": {
-        "op": "term",
-        "text": "/abc/",
+        "op": "regex",
+        "source": "abc",
+        "flags": "i",
         "field": "any"
       },
-      "note": "A slash-wrapped word is not a regex."
+      "note": "A token that opens and closes with / is a regular expression. Case-insensitive search stores i on the pattern. path:/Projects/ has no metacharacter, so it stays a path word. An unclosed /foo stays the word /foo."
+    },
+    {
+      "name": "section and block group their argument",
+      "input": "section:(a b)",
+      "expected": {
+        "op": "section",
+        "part": {
+          "op": "and",
+          "parts": [
+            { "op": "term", "text": "a", "field": "any" },
+            { "op": "term", "text": "b", "field": "any" }
+          ]
+        }
+      },
+      "note": "section: requires one heading section to hold every part. block: is the same shape for one block."
+    },
+    {
+      "name": "an empty task matches every task of that kind",
+      "input": "task-todo:",
+      "expected": {
+        "op": "task",
+        "kind": "todo",
+        "part": null
+      },
+      "note": "An empty task, task-todo, or task-done still matches. An empty section: or line: is nothing to search for."
+    },
+    {
+      "name": "match-case is stored only when it differs",
+      "input": "match-case:Foo",
+      "expected": {
+        "op": "term",
+        "text": "Foo",
+        "field": "any",
+        "sensitive": true
+      },
+      "note": "The global search is case-insensitive, so match-case: records sensitive true. A term parsed with Match case on omits sensitive."
+    },
+    {
+      "name": "a file path with a metacharacter is a regex",
+      "input": "file:/^Page/",
+      "expected": {
+        "op": "regex",
+        "source": "^Page",
+        "flags": "i",
+        "field": "file"
+      },
+      "note": "The legacy slash-stripping rule is only for path: and only when the pattern has no metacharacter. file:/^Page/ searches the file name."
     },
     {
       "name": "a negated term in an operator group",

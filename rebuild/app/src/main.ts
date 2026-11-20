@@ -27,6 +27,7 @@ import { countsField } from "./editor/counts";
 import { frontmatterField } from "./editor/frontmatter";
 import { openDailyNote } from "./editorHost";
 import { filesChanged } from "./editor/livePreview";
+import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { refreshPropertyTypes } from "./editor/properties";
 import { fileSettings, newNote } from "./fileOps";
@@ -285,6 +286,7 @@ ws.on((change) => {
   }
   if (change === "doc" || change === "tabs" || change === "show") renderCounts();
   if (change === "links" || change === "tabs" || change === "show") renderBacklinks();
+  if (change === "links" || change === "files") refreshEmbeddedQueries();
   if (change === "tabs" || change === "show" || change === "mode") renderEditorStatus();
 });
 

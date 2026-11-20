@@ -8,7 +8,7 @@
 import { isNoteFile } from "../paths";
 import { readProperties, splitFrontmatter } from "../editor/frontmatter";
 import { tagsInText } from "./linksTags";
-import { type Facts, highlightsOf, type Line, matchCount, matches, needs, parseQuery, propertyLine, shownLines, termLines } from "./searchQuery";
+import { type Facts, type Line, matches, needs, parseQuery, propertyLine, resultCount, shownLines, termLines } from "./searchQuery";
 
 export interface NoteMatch {
   count: number;
@@ -111,7 +111,7 @@ export function searchVault(
     }
   }
 
-  const facts: Facts = { lines, tags, props, matchCase };
+  const facts: Facts = { lines, tags, props, matchCase, document: (path) => (isNoteFile(path) ? content(path) : undefined) };
   const out: Record<string, NoteMatch | Record<string, never>> = {};
   for (const path of paths) {
     if (!matches(path, q, facts)) continue;
@@ -120,7 +120,7 @@ export function searchVault(
       continue;
     }
     const shown = shownLines(path, q, facts, (key) => propertyLine(fronts.get(path), key));
-    out[path] = { count: matchCount(shown, highlightsOf(q), matchCase), lines: shown.map((line) => line.line) };
+    out[path] = { count: resultCount(shown, q, matchCase), lines: shown.map((line) => line.line) };
   }
   return out;
 }

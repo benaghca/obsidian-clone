@@ -18,6 +18,8 @@ export interface LinkDocument { path: string | null; state: EditorState; current
 export interface EditorHost {
   /** Follow a [[wikilink]] target (note name, optionally with #heading), from the pane of `view`. */
   openLink(target: string, where: LinkTarget, view?: EditorView): void;
+  /** Open a vault path that already exists, at a 1-based line. Missing paths are left alone (a query block must not create a note). */
+  openFile?(path: string, line?: number): void;
   openUrl(url: string): void;
   /** Let an embedded frame load an http(s) origin (W1's `allow_frame_origin`), before a web embed frames it. Without it, pages stay unloaded. */
   allowFrameOrigin?(origin: string): Promise<void>;

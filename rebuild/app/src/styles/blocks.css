@@ -506,3 +506,28 @@ button.web-embed-ask {
   white-space: nowrap;
   color: var(--text-muted);
 }
+
+.embedded-query {
+  margin: 0.5em 0;
+  padding: 0.35em 0.5em 0.2em;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
+  cursor: default;
+  user-select: text;
+}
+.embedded-query-title {
+  margin-bottom: 0.25em;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-family: var(--font-monospace);
+  white-space: pre-wrap;
+}
+.embedded-query-empty {
+  padding: 0.15em 0 0.4em;
+  color: var(--text-faint);
+  font-size: var(--font-ui-small);
+}
+.embedded-query .search-result {
+  margin: 0;
+}

@@ -1,6 +1,6 @@
 {
   "about": "Which files a query matches in a small vault, with each note's match count and every shown line number. An attachment that matches maps to {}. null means the query has nothing to search for. Keys are a map: order is not part of the result.",
-  "typescript": "searchVault in src/shell/searchVault.ts, over parseQuery, matches, shownLines and matchCount",
+  "typescript": "searchVault in src/shell/searchVault.ts, over parseQuery, matches, shownLines and resultCount",
   "rust": "Index::search_notes + search_lines + passes (index/search.rs)",
   "vaults": {
     "obsidian-1.14.4": {
@@ -227,6 +227,32 @@
       "Real.md": [
         "secretprobe also"
       ]
+    },
+    "syntax": {
+      "Notes/Page.md": [
+        "---",
+        "status: open",
+        "---",
+        "Intro alpha",
+        "",
+        "# Title",
+        "",
+        "Body beta",
+        "",
+        "## Nested",
+        "",
+        "- [ ] buy milk",
+        "  extra alpha",
+        "- [x] shipped",
+        "",
+        "```",
+        "code alpha",
+        "```",
+        "",
+        "| col | alpha |",
+        "| --- | --- |"
+      ],
+      "alpha.png": "pixels"
     }
   },
   "cases": [
@@ -1605,6 +1631,75 @@
         ".MD": {}
       },
       "note": "Match case compares the file name as typed. .MD contains MD and Real.md does not, so only .MD matches, as an attachment. path:.MD with match case is the same. file:md with match case matches only Real.md, because .MD does not contain the lowercase letters md."
+    },
+    {
+      "name": "a todo task shows the line that holds the word",
+      "vault": "syntax",
+      "input": "task-todo:milk",
+      "expected": {
+        "Notes/Page.md": { "count": 1, "lines": [12] }
+      },
+      "note": "The open task is the list item. The continuation does not contain milk, so only the checkbox line is shown."
+    },
+    {
+      "name": "an empty task-todo shows the first line and counts nothing",
+      "vault": "syntax",
+      "input": "task-todo:",
+      "expected": {
+        "Notes/Page.md": { "count": 0, "lines": [12] }
+      },
+      "note": "There is no word to highlight, so the count stays 0 and the task's first line is shown."
+    },
+    {
+      "name": "a section shows the line that holds the words",
+      "vault": "syntax",
+      "input": "section:(Body beta)",
+      "expected": {
+        "Notes/Page.md": { "count": 2, "lines": [8] }
+      },
+      "note": "The level-1 section includes the nested heading. Body and beta each occur once on line 8."
+    },
+    {
+      "name": "a regex shows its line and counts the match",
+      "vault": "syntax",
+      "input": "/milk/",
+      "expected": {
+        "Notes/Page.md": { "count": 1, "lines": [12] }
+      },
+      "note": "The pattern is case-insensitive. An invalid pattern matches nothing and does not throw."
+    },
+    {
+      "name": "a file regex shows no content line",
+      "vault": "syntax",
+      "input": "file:/^Page/",
+      "expected": {
+        "Notes/Page.md": { "count": 0, "lines": [] }
+      },
+      "note": "The file name Page.md matches. File and path patterns do not show content lines."
+    },
+    {
+      "name": "a regex matches an attachment name",
+      "vault": "syntax",
+      "input": "/alpha/",
+      "expected": {
+        "Notes/Page.md": { "count": 4, "lines": [4, 13, 17, 20] },
+        "alpha.png": {}
+      },
+      "note": "The note's four alpha lines count once each. The attachment matches on its name and has no lines."
+    },
+    {
+      "name": "match-case misses a lower-case word",
+      "vault": "syntax",
+      "input": "match-case:Alpha",
+      "expected": {},
+      "note": "match-case: applies only to the next word. Alpha does not occur."
+    },
+    {
+      "name": "a bad regex matches nothing",
+      "vault": "syntax",
+      "input": "/[/",
+      "expected": {},
+      "note": "The pattern does not compile. The search returns no files."
     }
   ]
 }
