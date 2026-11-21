@@ -122,6 +122,17 @@ mod tests {
     }
 
     #[test]
+    fn an_embedded_query_does_not_cancel_the_search_view() {
+        let slots = SearchSlots::default();
+        let (main, owned) = slots.claim("main", 3);
+        assert!(owned);
+        assert!(slots.claim("embedded", 1).1);
+        assert_eq!(main.load(Ordering::Acquire), 3);
+        assert!(!slots.claim("embedded", 1).1);
+        assert_eq!(main.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
     fn superseded_search_stops_early_and_a_save_is_not_blocked() {
         let dir = crate::fsutil::tmp_dir("search-cancel");
         for i in 0..80 {

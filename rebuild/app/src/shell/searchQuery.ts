@@ -170,9 +170,19 @@ export function parseQuery(input: string, matchCase = false): Query | null {
     if (op) {
       const name = op[1].toLowerCase();
       if (name === "match-case" || name === "ignore-case") {
-        at += op[0].length;
-        space();
-        return unary(field, name === "match-case");
+        // A run of case prefixes is one override: the innermost flag wins.
+        // Recursing once per prefix throws on a long chain.
+        let next = sensitive;
+        while (true) {
+          const again = /^([a-z]+(?:-[a-z]+)*):/i.exec(input.slice(at));
+          if (!again) break;
+          const which = again[1].toLowerCase();
+          if (which !== "match-case" && which !== "ignore-case") break;
+          at += again[0].length;
+          space();
+          next = which === "match-case";
+        }
+        return unary(field, next);
       }
       const task = name === "task" ? "any" : name === "task-todo" ? "todo" : name === "task-done" ? "done" : null;
       if (FIELDS.has(name) || name === "section" || name === "block" || task) {
@@ -281,28 +291,29 @@ export function termsOf(q: Query | null, out = new Set<string>()): Set<string> {
   return out;
 }
 
-/** Whether the query needs to know: the notes' tags, their properties. */
+/** Whether the query needs to know: the notes' tags, their properties. A tag or property inside a group counts. */
 export function needs(q: Query | null): { tags: boolean; props: boolean } {
-  const all = [...leaves(q)].map(([l]) => l);
-  return {
-    tags: all.some((l) => l.op === "term" && l.field === "tag") || walk(q, (n) => n.op === "regex" && n.field === "tag"),
-    props: all.some((l) => l.op === "prop"),
+  const out = { tags: false, props: false };
+  const visit = (node: Query | null) => {
+    if (!node) return;
+    if (node.op === "and" || node.op === "or") for (const p of node.parts) visit(p);
+    else if (node.op === "not" || node.op === "line" || node.op === "section" || node.op === "block") visit(node.part);
+    else if (node.op === "task") visit(node.part);
+    else if (node.op === "prop") {
+      out.props = true;
+      visit(node.value);
+    } else if (node.op === "term" && node.field === "tag") out.tags = true;
+    else if (node.op === "regex" && node.field === "tag") out.tags = true;
   };
-}
-
-function walk(q: Query | null, test: (q: Query) => boolean): boolean {
-  if (!q) return false;
-  if (test(q)) return true;
-  if (q.op === "and" || q.op === "or") return q.parts.some((p) => walk(p, test));
-  if (q.op === "not" || q.op === "line" || q.op === "section" || q.op === "block") return walk(q.part, test);
-  if (q.op === "task" || q.op === "prop") return walk(q.op === "prop" ? q.value : q.part, test);
-  return false;
+  visit(q);
+  return out;
 }
 
 /**
- * True when a file/path-only graph filter cannot decide this locally.
+ * True when a graph filter cannot be decided from the file name alone.
  * `line:` always qualifies: `line:(file:a)` has no text term, and the local
- * facts have no line text.
+ * facts have no line text. A file or path regular expression qualifies too:
+ * matching it here would run JavaScript's backtracking engine.
  */
 export function needsIndex(q: Query | null): boolean {
   if (!q) return false;
@@ -320,10 +331,51 @@ export function needsIndex(q: Query | null): boolean {
     case "task":
       return true;
     case "regex":
-      return q.field !== "file" && q.field !== "path";
+      return true;
     case "term":
       return false;
   }
+}
+
+/** Lookaround, named groups, and backreferences. The linear matcher cannot run them. */
+export function unsupportedRegex(source: string): boolean {
+  let inClass = false;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    if (c === "\\") {
+      const n = source[i + 1];
+      if (!inClass && n && (/[1-9]/.test(n) || n === "k")) return true;
+      if (n) i++;
+      continue;
+    }
+    if (c === "[" && !inClass) {
+      inClass = true;
+      continue;
+    }
+    if (c === "]" && inClass) {
+      inClass = false;
+      continue;
+    }
+    if (!inClass && (source.startsWith("(?=", i) || source.startsWith("(?!", i) || source.startsWith("(?<", i) || source.startsWith("(?P=", i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const REGEX_NOTICE = "This regular expression uses syntax Grove cannot run.";
+
+/** A sentence when the query contains a regular expression the matcher will not run. */
+export function regexNotice(q: Query | null): string | null {
+  const visit = (node: Query | null): boolean => {
+    if (!node) return false;
+    if (node.op === "and" || node.op === "or") return node.parts.some(visit);
+    if (node.op === "not" || node.op === "line" || node.op === "section" || node.op === "block") return visit(node.part);
+    if (node.op === "task") return visit(node.part);
+    if (node.op === "prop") return visit(node.value);
+    return node.op === "regex" && unsupportedRegex(node.source);
+  };
+  return visit(q) ? REGEX_NOTICE : null;
 }
 
 /** A line of a note (1-based), as the backend's search returns it. */
@@ -383,7 +435,7 @@ function usableFlags(flags: string): string | null {
 }
 
 function buildRegExp(q: Extract<Query, { op: "regex" }>): RegExp | null {
-  if (!q.source || q.source.length > MAX_PATTERN) return null;
+  if (!q.source || q.source.length > MAX_PATTERN || unsupportedRegex(q.source)) return null;
   const flags = usableFlags(q.flags);
   if (flags === null) return null;
   try {
@@ -439,37 +491,74 @@ function holds(q: Query, raw: string, matchCase: boolean, root: Query): boolean 
   }
 }
 
-/** A line group that is not only words has to see every line, not the word index. */
-function needsFull(q: Query): boolean {
+/**
+ * Words a matching line must contain, when that set cannot drop a valid line.
+ * Null means every line in the window has to be read: a bare negation, a
+ * note-level predicate, or an `OR` branch with no word.
+ */
+function textCover(q: Query): string[] | null {
+  switch (q.op) {
+    case "term": {
+      if ((q.field === "any" || q.field === "content") && q.sensitive === undefined && q.text) {
+        const needle = textOf(q);
+        return needle ? [needle] : null;
+      }
+      return null;
+    }
+    case "and": {
+      for (const part of q.parts) {
+        const cover = textCover(part);
+        if (cover) return cover;
+      }
+      return null;
+    }
+    case "or": {
+      const all: string[] = [];
+      for (const part of q.parts) {
+        const cover = textCover(part);
+        if (!cover) return null;
+        all.push(...cover);
+      }
+      return all;
+    }
+    default:
+      return null;
+  }
+}
+
+/** One line of a `line:` group. File, path, tag, and property tests use the note, not the line text. */
+function lineHolds(path: string, q: Query, raw: string, facts: Facts, root: Query): boolean {
+  const matchCase = facts.matchCase === true;
   switch (q.op) {
     case "and":
+      return q.parts.every((p) => lineHolds(path, p, raw, facts, root));
     case "or":
-      return q.parts.some(needsFull);
+      return q.parts.some((p) => lineHolds(path, p, raw, facts, root));
     case "not":
-      return needsFull(q.part);
+      return !lineHolds(path, q.part, raw, facts, root);
     case "term":
-      return q.sensitive !== undefined;
+      if (q.field === "file" || q.field === "path" || q.field === "tag") return termMatches(path, q, facts, null, root);
+      return holds(q, raw, matchCase, root);
     case "regex":
-    case "section":
-    case "block":
-    case "task":
-    case "line":
-      return true;
+      if (q.field === "file" || q.field === "path" || q.field === "tag") return regexMatches(path, q, facts, null, root);
+      return regexTest(q, raw, root);
+    case "prop":
+      return propMatches(path, q, facts, root);
     default:
       return false;
   }
 }
 
-/** The lines of a note where a line: group holds, using the word index when the group is only words. */
+/** The lines of a note where a line: group holds. The word index is used only when it cannot drop a match. */
 function lineHits(path: string, q: Query, facts: Facts, scope: readonly Line[] | null, root: Query): Line[] {
-  const matchCase = facts.matchCase === true;
-  if (scope) return scope.filter((l) => holds(q, l.text, matchCase, root));
-  if (!needsFull(q)) {
-    const seen = new Map<number, Line>();
-    for (const t of termsOf(q)) for (const l of facts.lines(t)?.get(path) ?? []) seen.set(l.line, l);
-    return [...seen.values()].filter((l) => holds(q, l.text, matchCase, root));
+  const cover = textCover(q);
+  if (scope || !cover) {
+    const source = scope ?? facts.document?.(path) ?? [];
+    return source.filter((l) => lineHolds(path, q, l.text, facts, root));
   }
-  return (facts.document?.(path) ?? []).filter((l) => holds(q, l.text, matchCase, root));
+  const seen = new Map<number, Line>();
+  for (const t of cover) for (const l of facts.lines(t)?.get(path) ?? []) seen.set(l.line, l);
+  return [...seen.values()].filter((l) => lineHolds(path, q, l.text, facts, root));
 }
 
 function joined(lines: readonly Line[]): string {
@@ -515,7 +604,8 @@ function scopeHits(path: string, q: Extract<Query, { op: "section" | "block" | "
   const regions = regionsOf(q, lines);
   if (regions.length === 1 && joined(regions[0]) === joined(lines)) {
     let inner: Query | null = q.part;
-    while (inner && inner.op === q.op) inner = inner.op === "task" ? inner.part : inner.part;
+    // Different task kinds stay. `task-todo:(task-done:…)` still has to be done.
+    while (inner && inner.op === q.op && (q.op !== "task" || inner.kind === q.kind)) inner = inner.part;
     if (!inner) return q.op === "task" ? regions : [];
     return evalQuery(path, inner, facts, regions[0], root, depth + 1) ? regions : [];
   }
@@ -544,7 +634,9 @@ function regexMatches(path: string, q: Extract<Query, { op: "regex" }>, facts: F
   if (q.field === "tag") return (facts.tags?.get(path) ?? []).some((t) => regexTest(q, t, root));
   const lines = scope ?? facts.document?.(path) ?? [];
   if (q.field === "any" && !scope && fileName(path).toLowerCase() !== ".md" && regexTest(q, noteName(path), root)) return true;
-  return lines.some((l) => regexTest(q, l.text, root));
+  // Content patterns see the whole window, so a match can cross a line break.
+  // `line:` does not come through here; it tests one line at a time.
+  return lines.length > 0 && regexTest(q, lines.map((l) => l.text).join("\n"), root);
 }
 
 function propMatches(path: string, q: Extract<Query, { op: "prop" }>, facts: Facts, root: Query): boolean {
@@ -637,15 +729,69 @@ export function shownLines(path: string, q: Query | null, facts: Facts, propLine
       else for (const line of facts.document?.(path) ?? []) if (holds(l, line.text, matchCase, q!)) add(line);
     } else if (l.op === "regex") {
       if (l.field === "file" || l.field === "path" || l.field === "tag") continue;
-      for (const line of facts.document?.(path) ?? []) if (regexTest(l, line.text, q!)) add(line);
+      for (const line of regexLines(facts.document?.(path) ?? [], l, q!)) add(line);
     } else if (l.op === "section" || l.op === "block" || l.op === "task") {
       for (const region of scopeHits(path, l, facts, null, q!, 0)) {
         if (!l.part || !hasPositive(l.part)) add(region[0]);
-        else for (const line of region) if (lineRelevant(line.text, l.part, matchCase, q!)) add(line);
+        else {
+          for (const line of region) if (lineRelevant(line.text, l.part, matchCase, q!)) add(line);
+          for (const line of scopedRegexLines(region, l.part, q!)) add(line);
+        }
       }
     }
   }
   return [...out.values()].sort((a, b) => a.line - b.line);
+}
+
+/** Lines a content regular expression overlaps, including a match that crosses a newline. */
+function regexLines(lines: readonly Line[], q: Extract<Query, { op: "regex" }>, root: Query): Line[] {
+  const re = regexOf(q, root);
+  if (!re || !lines.length) return [];
+  let source = "";
+  const offsets: number[] = [];
+  lines.forEach((line, i) => {
+    if (i) source += "\n";
+    offsets.push(source.length);
+    source += line.text;
+  });
+  const flags = re.flags.includes("g") ? re.flags : `${re.flags}g`;
+  let pattern: RegExp;
+  try {
+    pattern = new RegExp(re.source, flags);
+  } catch {
+    return [];
+  }
+  const hit = new Set<number>();
+  for (const m of source.matchAll(pattern)) {
+    if (m.index === undefined || m[0].length === 0) continue;
+    const from = m.index;
+    const to = from + m[0].length;
+    offsets.forEach((off, n) => {
+      const next = n + 1 < offsets.length ? offsets[n + 1] : source.length;
+      if (from < next && to > off) hit.add(n);
+    });
+  }
+  return [...hit].sort((a, b) => a - b).map((n) => lines[n]);
+}
+
+/** Content patterns inside a region, except ones under `line:`, which stay on one line. */
+function scopedRegexLines(region: readonly Line[], q: Query, root: Query): Line[] {
+  const out = new Map<number, Line>();
+  const visit = (node: Query, inLine: boolean) => {
+    if (node.op === "and" || node.op === "or") for (const p of node.parts) visit(p, inLine);
+    else if (node.op === "not") return;
+    else if (node.op === "line") visit(node.part, true);
+    else if (node.op === "section" || node.op === "block") visit(node.part, inLine);
+    else if (node.op === "task") {
+      if (node.part) visit(node.part, inLine);
+    } else if (node.op === "prop") {
+      if (node.value) visit(node.value, inLine);
+    } else if (!inLine && node.op === "regex" && (node.field === "any" || node.field === "content")) {
+      for (const line of regexLines(region, node, root)) out.set(line.line, line);
+    }
+  };
+  visit(q, false);
+  return [...out.values()];
 }
 
 /** The words and phrases to highlight in shown lines (as the terms are, longest first). */

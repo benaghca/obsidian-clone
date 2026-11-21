@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { needsIndex, parseQuery, resultCount, resultSpans, spansOf, highlightsOf, matchCount } from "./searchQuery";
+import { needsIndex, parseQuery, regexNotice, resultCount, resultSpans, spansOf, highlightsOf, matchCount } from "./searchQuery";
 import { blockRegions, sectionRegions, taskRegions } from "./searchRegions";
 import { searchVault } from "./searchVault";
 import type { Line } from "./searchQuery";
@@ -139,6 +139,51 @@ describe("search syntax", () => {
     expect(needsIndex(parseQuery("line:(file:a)"))).toBe(true);
     expect(needsIndex(parseQuery("task-todo:"))).toBe(true);
     expect(needsIndex(parseQuery("/a/"))).toBe(true);
-    expect(needsIndex(parseQuery("file:/a/"))).toBe(false);
+    expect(needsIndex(parseQuery("file:/a/"))).toBe(true);
+    expect(needsIndex(parseQuery("path:/^a/"))).toBe(true);
+  });
+
+  it("keeps a nested task's kind on a one-task note", () => {
+    const todo = { "T.md": "- [ ] milk" };
+    const done = { "T.md": "- [x] milk" };
+    expect(searchVault(todo, "task-todo:(task-done:milk)")).toEqual({});
+    expect(searchVault(todo, "task-done:(task-todo:milk)")).toEqual({});
+    expect(searchVault(todo, "task-todo:(task-todo:milk)")?.["T.md"]).toBeTruthy();
+    expect(searchVault(todo, "task-todo:(task-done:)")).toEqual({});
+    expect(searchVault(done, "task-done:(task-todo:milk)")).toEqual({});
+    expect(searchVault(done, "task-todo:(task-done:milk)")).toEqual({});
+    expect(searchVault(done, "task-done:(task-done:milk)")?.["T.md"]).toBeTruthy();
+  });
+
+  it("keeps file, tag and negation meaning inside line:", () => {
+    const files = { "Project.md": "alpha", "Other.md": "Project alpha" };
+    expect(searchVault(files, "line:(file:Project alpha)")?.["Project.md"]?.lines).toEqual([1]);
+    expect(searchVault(files, "line:(file:Project alpha)")?.["Other.md"]).toBeUndefined();
+    expect(searchVault({ "N.md": "present\nnope" }, "line:(-absent)")?.["N.md"]?.lines).toEqual([1, 2]);
+    const tagged = { "Line.md": "a\nb\n#x\nx\na b" };
+    expect(searchVault(tagged, "line:(tag:x)")?.["Line.md"]?.lines).toEqual([1, 2, 3, 4, 5]);
+    expect(searchVault(tagged, "line:(tag:x)")?.["Line.md"]?.count).toBe(1);
+  });
+
+  it("matches a content regular expression across lines and keeps line: on one line", () => {
+    const cross = { "N.md": "start\nend" };
+    expect(searchVault(cross, "content:/start\\s+end/")?.["N.md"]?.lines).toEqual([1, 2]);
+    expect(searchVault(cross, "content:/start.*end/s")?.["N.md"]?.lines).toEqual([1, 2]);
+    expect(searchVault(cross, "content:/start.*end/")).toEqual({});
+    expect(searchVault(cross, "/^end/")).toEqual({});
+    expect(searchVault(cross, "/^end/m")?.["N.md"]?.lines).toEqual([2]);
+    expect(searchVault(cross, "line:/start\\s+end/")).toEqual({});
+    expect(searchVault(cross, "/^END/ims")?.["N.md"]?.lines).toEqual([2]);
+    expect(searchVault(cross, "/^END/i")).toEqual({});
+    expect(searchVault({ "N.md": "fooXYZ bar" }, "/foo.*bar/")?.["N.md"]?.lines).toEqual([1]);
+    expect(searchVault({ "y.md": "y" }, "/[^x]/")?.["y.md"]).toBeTruthy();
+    expect(searchVault({ "x.md": "x" }, "/[^x]/")).toEqual({});
+    expect(searchVault({ "N.md": "a-b" }, "/\\W/")?.["N.md"]).toBeTruthy();
+    expect(searchVault({ "abc.md": "abc" }, "/\\W/")).toEqual({});
+    expect(searchVault({ "é.md": "é" }, "/\\w/")).toEqual({});
+    expect(searchVault({ "N.md": "a" }, "/(?=a)/")).toEqual({});
+    expect(regexNotice(parseQuery("/(?=a)/"))).toBe("This regular expression uses syntax Grove cannot run.");
+    expect(regexNotice(parseQuery("/foo/"))).toBeNull();
+    expect(regexNotice(parseQuery("/(?:a)/"))).toBeNull();
   });
 });

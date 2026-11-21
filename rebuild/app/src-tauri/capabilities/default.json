@@ -28,6 +28,7 @@
     "allow-search-notes",
     "allow-search-lines",
     "allow-search-match",
+    "allow-search-embedded",
     "allow-link-index",
     "allow-backlinks",
     "allow-link-sources",

@@ -9,11 +9,11 @@
 // together. Listeners share one in-flight request.
 
 import type { EditorView } from "@codemirror/view";
-import { api } from "../api";
+import { api, type SearchSpan } from "../api";
 import { noteName } from "../paths";
 import { h } from "../shell/dom";
 import { highlighted } from "../shell/sideView";
-import { parseQuery, resultSpans } from "../shell/searchQuery";
+import { parseQuery, regexNotice } from "../shell/searchQuery";
 import { editorHost } from "./host";
 import { DrawnWidget, onDestroy } from "./render";
 
@@ -25,7 +25,7 @@ const REFRESH_DELAY = 400;
 
 export interface QueryRow {
   path: string;
-  lines: { line: number; text: string }[];
+  lines: { line: number; text: string; spans?: SearchSpan[] }[];
 }
 
 export interface QueryView {
@@ -51,13 +51,17 @@ interface Entry {
   timer: ReturnType<typeof setTimeout> | null;
   running: boolean;
   again: boolean;
-  generation: number;
+  /** Bumped when the vault changes, before the delayed refresh runs. */
+  revision: number;
+  /** The request id of the search this entry is waiting on. */
+  inflight: number;
 }
 
 const cache = new Map<string, Entry>();
 let queue: string[] = [];
 let pumping = false;
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+let issued = 0;
 
 function emptyView(message: string): QueryView {
   return { message, rows: [] };
@@ -71,7 +75,7 @@ export function watchQuery(query: string, fn: (view: QueryView) => void): () => 
   }
   let entry = cache.get(query);
   if (!entry) {
-    entry = { listeners: new Set(), view: null, timer: null, running: false, again: false, generation: 0 };
+    entry = { listeners: new Set(), view: null, timer: null, running: false, again: false, revision: 0, inflight: 0 };
     cache.set(query, entry);
   }
   entry.listeners.add(fn);
@@ -89,7 +93,6 @@ export function watchQuery(query: string, fn: (view: QueryView) => void): () => 
     current.listeners.delete(fn);
     if (current.listeners.size) return;
     if (current.timer) clearTimeout(current.timer);
-    current.generation++;
     cache.delete(query);
   };
 }
@@ -108,29 +111,37 @@ async function pump() {
     if (!entry || !entry.listeners.size) continue;
     entry.running = true;
     entry.again = false;
-    const generation = ++entry.generation;
-    const view = await runQuery(query);
+    const revision = entry.revision;
+    const request = ++issued;
+    entry.inflight = request;
+    const view = await runQuery(query, request);
     const current = cache.get(query);
-    if (!current || current.generation !== generation) continue;
-    current.running = false;
-    current.view = view;
-    for (const listener of current.listeners) listener(view);
-    if (current.again && current.listeners.size) enqueue(query);
+    // A listener that left and came back owns a new entry. Leave that one alone.
+    if (!current || current !== entry) continue;
+    if (current.inflight === request) current.running = false;
+    const currentRequest = current.inflight === request;
+    if (currentRequest && current.revision === revision && view && current.listeners.size) {
+      current.view = view;
+      for (const listener of current.listeners) listener(view);
+    }
+    if (currentRequest && current.listeners.size && (current.revision !== revision || current.again)) enqueue(query);
   }
   pumping = false;
 }
 
-async function runQuery(query: string): Promise<QueryView> {
+function cancelled(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return message.includes("cancelled");
+}
+
+async function runQuery(query: string, request: number): Promise<QueryView | null> {
   try {
-    const [paths = []] = await api.searchMatch([query]);
-    const ranked = [...paths].sort((a, b) => noteName(a).localeCompare(noteName(b)) || a.localeCompare(b)).slice(0, NOTES);
-    if (!ranked.length) return emptyView("No matches.");
-    const lines = await api.searchLines(query, false, ranked, LINES);
-    return {
-      message: null,
-      rows: ranked.map((path) => ({ path, lines: lines[path] ?? [] })),
-    };
+    const rows = (await api.searchEmbedded(query, request)).slice(0, NOTES);
+    const notice = regexNotice(parseQuery(query, false));
+    if (!rows.length) return emptyView(notice ?? "No matches.");
+    return { message: notice, rows: rows.map((row) => ({ ...row, lines: row.lines.slice(0, LINES) })) };
   } catch (err) {
+    if (cancelled(err)) return null;
     console.error("Could not run an embedded query", err);
     return emptyView("Could not search.");
   }
@@ -138,29 +149,32 @@ async function runQuery(query: string): Promise<QueryView> {
 
 /** Run the visible queries again after the vault's links or files change. One shared delay, one search at a time. */
 export function refreshEmbeddedQueries() {
+  for (const entry of cache.values()) {
+    entry.revision++;
+    entry.again = true;
+  }
   if (refreshTimer) clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
     for (const [query, entry] of cache) {
-      if (!entry.listeners.size) continue;
-      if (entry.running) entry.again = true;
-      else enqueue(query);
+      if (!entry.listeners.size || entry.running) continue;
+      enqueue(query);
     }
   }, REFRESH_DELAY);
 }
 
 /** Draw `view` into `parent`. Clicks open an existing file; they do not go through `openLink`. */
-export function fillEmbeddedQuery(parent: HTMLElement, query: string, view: QueryView, open: (path: string, line: number) => void) {
+export function fillEmbeddedQuery(parent: HTMLElement, _query: string, view: QueryView, open: (path: string, line: number) => void) {
   parent.replaceChildren();
-  if (view.message) {
+  if (view.message && !view.rows.length) {
     parent.append(h("div", { class: "embedded-query-empty" }, view.message));
     return;
   }
-  const parsed = parseQuery(query, false);
+  if (view.message) parent.append(h("div", { class: "embedded-query-empty" }, view.message));
   for (const row of view.rows) {
     const matches = h("div", { class: "search-result-file-matches" });
     for (const line of row.lines) {
-      const spans = resultSpans(line.text, parsed, false);
+      const spans = line.spans ?? [];
       matches.append(h(
         "div",
         {

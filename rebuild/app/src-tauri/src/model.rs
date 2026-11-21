@@ -97,8 +97,25 @@ pub struct SearchNote {
     pub count: u32,
 }
 
+/// UTF-16 columns into a shown line, the same indexes the page uses for a highlight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchSpan {
+    pub from: u32,
+    pub to: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchLine {
     pub line: u32,
     pub text: String,
+    /// Empty when the line has nothing to mark. Omitted from JSON in that case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<SearchSpan>,
+}
+
+/// One note in an embedded query block. `lines` is empty when only the name matched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EmbeddedHit {
+    pub path: String,
+    pub lines: Vec<SearchLine>,
 }

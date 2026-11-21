@@ -32,9 +32,21 @@ export interface SearchNote {
   count: number;
 }
 
+export interface SearchSpan {
+  from: number;
+  to: number;
+}
+
 export interface SearchLine {
   line: number;
   text: string;
+  /** UTF-16 columns. Absent when the line has nothing to mark. */
+  spans?: SearchSpan[];
+}
+
+export interface EmbeddedHit {
+  path: string;
+  lines: SearchLine[];
 }
 
 export interface Backlink {
@@ -189,6 +201,8 @@ export const api = {
     call<SearchNote[]>("search_notes", request === undefined ? { query, matchCase } : { query, matchCase, request }),
   searchLines: (query: string, matchCase: boolean, paths: string[], limit: number) => call<Record<string, SearchLine[]>>("search_lines", { query, matchCase, paths, limit }),
   searchMatch: (queries: string[]) => call<string[][]>("search_match", { queries }),
+  /** Embedded ```query blocks. `request` orders overlapping scans of that block list. */
+  searchEmbedded: (query: string, request: number) => call<EmbeddedHit[]>("search_embedded", { query, request }),
   linkIndex: () => call<LinkIndex>("link_index"),
   /** Linked mentions for the requested targets only; targets with none are omitted. */
   backlinks: (paths: string[]) => call<Record<string, Backlink[]>>("backlinks", { paths }),

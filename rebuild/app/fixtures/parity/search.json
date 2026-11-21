@@ -837,7 +837,7 @@
       "vault": "obsidian-1.14.4",
       "input": "line:(file:x)",
       "expected": {},
-      "note": "file: is not looked up in the text, so the line group has no candidate line."
+      "note": "file: is matched against the note name, not the line text. No note in this vault is named x, so the result stays empty."
     },
     {
       "name": "alpha, any case",
@@ -1152,11 +1152,32 @@
       "note": "A number property is the text 1, not a JS number."
     },
     {
-      "name": "line: of a negation matches nothing",
+      "name": "line: of a negation matches lines without the word",
       "vault": "text",
       "input": "line:(-a)",
-      "expected": {},
-      "note": "line: only considers lines that contain the group's terms. Those lines fail the negation, and lines without the term are not considered, so it matches nothing."
+      "expected": {
+        "Bare.md": {
+          "count": 0,
+          "lines": [1]
+        },
+        "Bom.md": {
+          "count": 0,
+          "lines": [1, 4, 5]
+        },
+        "Crlf.md": {
+          "count": 0,
+          "lines": [1, 3, 4]
+        },
+        "Fence.md": {
+          "count": 0,
+          "lines": [1, 2, 4]
+        },
+        "Line.md": {
+          "count": 0,
+          "lines": [2, 3, 4]
+        }
+      },
+      "note": "A negated word is not a candidate filter. Every line that does not contain the word matches. The count stays 0 because a negated word is not highlighted."
     },
     {
       "name": "line: of an OR",
@@ -1211,18 +1232,16 @@
       "note": "Phrase.md contains a and b on each line, so it matches too."
     },
     {
-      "name": "line:(tag:) compares the text",
+      "name": "line:(tag:) uses the note's tags",
       "vault": "text",
       "input": "line:(tag:x)",
       "expected": {
         "Line.md": {
           "count": 1,
-          "lines": [
-            3
-          ]
+          "lines": [1, 2, 3, 4, 5]
         }
       },
-      "note": "Inside line:, the tag term is compared as the text x, and the candidate line has to contain #x. The line that is only x does not match."
+      "note": "tag: inside line: is the note's tag, not the text x. Line.md is tagged x, so every line holds. The highlight is still #x, once."
     },
     {
       "name": "a phrase is one substring",

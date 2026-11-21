@@ -295,9 +295,16 @@ impl<'a> Parser<'a> {
             return q.map_or(Unary::None, Unary::Query);
         }
         if let Some((op, len)) = operator(&self.input[self.at..]) {
-            if let Op::Case(next) = op {
-                self.at += len;
-                self.space();
+            // A run of case prefixes is one override: the innermost flag wins.
+            // Recursing once per prefix overflows the stack on a long chain.
+            if matches!(op, Op::Case(_)) {
+                let mut next = sensitive;
+                while let Some((Op::Case(flag), len)) = operator(&self.input[self.at..]) {
+                    self.at += len;
+                    self.space();
+                    next = flag;
+                }
+                let _ = len;
                 return self.unary(field, next);
             }
             self.at += len;
@@ -578,5 +585,31 @@ mod tests {
         let group = tree("match-case:(Foo Bar)", false);
         assert_eq!(group["parts"][0]["sensitive"], true);
         assert_eq!(group["parts"][1]["text"], "Bar");
+    }
+
+    #[test]
+    fn a_long_case_chain_keeps_the_innermost_flag() {
+        let chain = "match-case:".repeat(10_000);
+        assert_eq!(
+            tree(&format!("{chain}Foo"), false),
+            serde_json::json!({"op": "term", "text": "Foo", "field": "any", "sensitive": true})
+        );
+        // The innermost prefix wins. A long match-case: run equals one match-case:.
+        assert_eq!(
+            tree(&format!("ignore-case:{chain}Bar"), true),
+            serde_json::json!({"op": "term", "text": "Bar", "field": "any"})
+        );
+        assert_eq!(
+            tree(&format!("{chain}ignore-case:Bar"), true),
+            serde_json::json!({"op": "term", "text": "bar", "field": "any", "sensitive": false})
+        );
+        assert_eq!(
+            tree("match-case:ignore-case:Foo", false),
+            serde_json::json!({"op": "term", "text": "foo", "field": "any"})
+        );
+        assert_eq!(
+            tree("ignore-case:match-case:Foo", false),
+            serde_json::json!({"op": "term", "text": "Foo", "field": "any", "sensitive": true})
+        );
     }
 }

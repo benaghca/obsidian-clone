@@ -12,7 +12,7 @@ import { h, iconButton } from "./dom";
 import { icon, moreOptionsGlyph } from "./icons";
 import { showMenu, type MenuEntry } from "./menu";
 import { searchReader, searchResults, type SearchRequest } from "./searchRead";
-import { explainQuery, parseQuery, resultSpans } from "./searchQuery";
+import { explainQuery, highlightsOf, parseQuery, regexNotice, spansOf } from "./searchQuery";
 import { bindResultKeys, hitColumns, highlighted, linesAround, noteText, pagedRows, resultGroup } from "./sideView";
 
 const LINES = 5;
@@ -157,12 +157,13 @@ export function createSearchView(ws: Workspace): { el: HTMLElement; search(query
     const { seq: mine, query, matchCase: caseSensitive } = request;
     if (mine !== seq) return;
     const q = parseQuery(query, caseSensitive)!;
+    const notice = regexNotice(q);
     const found = searchResults(ws.vault.files, notes, path => ws.vault.isExcluded(path), sort);
     if (collapse) for (const n of found) collapsed.add(n.path);
     texts.clear();
     const lines = new Map<string, SearchLine[]>();
-    const matchRow = (path: string, hit: { line: number; text: string }) => {
-      const spans = resultSpans(hit.text, q, caseSensitive);
+    const matchRow = (path: string, hit: SearchLine) => {
+      const spans = hit.spans?.length ? hit.spans : spansOf(hit.text, highlightsOf(q), caseSensitive);
       const around = wantsContext(path, hit.line) ? linesAround(texts.get(path) ?? "", hit.line) : { before: "", after: "" };
       const open = wantsContext(path, hit.line) && !!(around.before || around.after);
       const chevron = h(
@@ -203,9 +204,10 @@ export function createSearchView(ws: Workspace): { el: HTMLElement; search(query
     countLabel.textContent = `${total.toLocaleString()} result${total === 1 ? "" : "s"}`;
     results.replaceChildren();
     if (!found.length) {
-      results.append(h("div", { class: "pane-empty" }, "No matches found."));
+      results.append(h("div", { class: "pane-empty" }, notice ?? "No matches found."));
       return;
     }
+    if (notice) results.append(h("div", { class: "pane-empty" }, notice));
     pagedRows(results, found, row, PAGE, AT_ONCE, async batch => {
       const shown = await api.searchLines(query, caseSensitive, batch.map(n => n.path), LINES);
       if (mine !== seq) return false;

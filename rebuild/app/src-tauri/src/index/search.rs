@@ -7,7 +7,7 @@ use super::regions::{blocks, sections, tasks};
 use regex::{Regex, RegexBuilder};
 use super::tags::is_js_space;
 use super::{basename, is_note_path, nameless_md, Index, Node};
-use crate::model::{SearchLine, SearchNote};
+use crate::model::{EmbeddedHit, SearchLine, SearchNote, SearchSpan};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -68,6 +68,21 @@ impl NoteSnap {
                 .map(|(path, node)| (path.as_ref(), node.as_ref())),
             query,
             match_case,
+            live,
+        )
+    }
+
+    /// Query-block page. The caller drops the vault lock before this walks notes.
+    pub(crate) fn search_embedded(
+        &self,
+        query: &str,
+        live: impl FnMut() -> bool,
+    ) -> Result<Vec<EmbeddedHit>, ()> {
+        embedded_rows(
+            self.notes
+                .iter()
+                .map(|(path, node)| (path.as_ref(), node.as_ref())),
+            query,
             live,
         )
     }
@@ -157,9 +172,13 @@ impl Index {
                 .shown_lines()
                 .into_iter()
                 .take(limit as usize)
-                .map(|(line, text)| SearchLine {
-                    line,
-                    text: text.to_string(),
+                .map(|(line, text)| {
+                    let spans = eval.display_spans(line, text, SPAN_CAP);
+                    SearchLine {
+                        line,
+                        text: text.to_string(),
+                        spans,
+                    }
                 })
                 .collect();
             if !lines.is_empty() {
@@ -167,6 +186,25 @@ impl Index {
             }
         }
         found
+    }
+
+    /// Query blocks. Case-insensitive, attachments included, folders omitted.
+    #[cfg(test)]
+    pub fn search_embedded(&self, query: &str) -> Result<Vec<EmbeddedHit>, ()> {
+        self.search_embedded_live(query, || true)
+    }
+
+    #[cfg(test)]
+    fn search_embedded_live(
+        &self,
+        query: &str,
+        live: impl FnMut() -> bool,
+    ) -> Result<Vec<EmbeddedHit>, ()> {
+        embedded_rows(
+            self.files.iter().map(|(path, node)| (path.as_str(), node)),
+            query,
+            live,
+        )
     }
 
     pub fn search_match(&self, queries: &[String]) -> Vec<Vec<String>> {
@@ -401,6 +439,12 @@ impl<'q> Plan<'q> {
 
 const MAX_REGEX: usize = 64;
 const MAX_PATTERN: usize = 1024;
+/// Search-view highlight payload. The match count is taken before this cap.
+const SPAN_CAP: usize = 128;
+const EMBED_NOTES: usize = 50;
+const EMBED_LINES: usize = 5;
+const EMBED_SCALARS: usize = 240;
+const EMBED_SPANS: usize = 16;
 
 /// `v`, a duplicate, or any other flag rejects the pattern. `g` `y` `d` do not change a match.
 fn usable_flags(flags: &str) -> Option<String> {
@@ -419,20 +463,137 @@ fn usable_flags(flags: &str) -> Option<String> {
     Some(out)
 }
 
+/// Lookaround, named groups, and backreferences. The linear engine cannot run them.
+fn unsupported_syntax(source: &str) -> bool {
+    let b = source.as_bytes();
+    let mut i = 0;
+    let mut class = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' {
+            if i + 1 >= b.len() {
+                return false;
+            }
+            let n = b[i + 1];
+            if !class && ((n.is_ascii_digit() && n != b'0') || n == b'k') {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if c == b'[' && !class {
+            class = true;
+            i += 1;
+            continue;
+        }
+        if c == b']' && class {
+            class = false;
+            i += 1;
+            continue;
+        }
+        if !class && c == b'(' {
+            let rest = &source[i..];
+            if rest.starts_with("(?=")
+                || rest.starts_with("(?!")
+                || rest.starts_with("(?<")
+                || rest.starts_with("(?P=")
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// When a non-Unicode pattern is rejected for matching invalid UTF-8, compile it
+/// as Unicode scalars and keep ASCII class escapes ASCII. `.` and `[^x]` then match.
+fn relax_ascii(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut class = 0i32;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let Some(n) = chars.next() else {
+                out.push('\\');
+                break;
+            };
+            if class == 0 {
+                let repl = match n {
+                    'w' => "[A-Za-z0-9_]",
+                    'W' => "[^A-Za-z0-9_]",
+                    'd' => "[0-9]",
+                    'D' => "[^0-9]",
+                    's' => "[ \t\n\r\u{000c}]",
+                    'S' => "[^ \t\n\r\u{000c}]",
+                    _ => {
+                        out.push('\\');
+                        out.push(n);
+                        continue;
+                    }
+                };
+                out.push_str(repl);
+            } else {
+                out.push('\\');
+                out.push(n);
+            }
+            continue;
+        }
+        if c == '[' {
+            class += 1;
+        } else if c == ']' && class > 0 {
+            class -= 1;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn compile_regex(source: &str, flags: &str) -> Option<Regex> {
-    if source.is_empty() || source.len() > MAX_PATTERN {
+    if source.is_empty() || source.len() > MAX_PATTERN || unsupported_syntax(source) {
         return None;
     }
     let flags = usable_flags(flags)?;
-    RegexBuilder::new(source)
-        .case_insensitive(flags.contains('i'))
-        .multi_line(flags.contains('m'))
-        .dot_matches_new_line(flags.contains('s'))
-        .unicode(flags.contains('u'))
-        .size_limit(1 << 20)
-        .dfa_size_limit(1 << 20)
-        .build()
-        .ok()
+    let build = |pattern: &str, unicode: bool| {
+        RegexBuilder::new(pattern)
+            .case_insensitive(flags.contains('i'))
+            .multi_line(flags.contains('m'))
+            .dot_matches_new_line(flags.contains('s'))
+            .unicode(unicode)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .build()
+            .ok()
+    };
+    let unicode = flags.contains('u');
+    if let Some(re) = build(source, unicode) {
+        return Some(re);
+    }
+    if unicode {
+        return None;
+    }
+    // `.`, `[^x]`, and `\W` are rejected when Unicode mode is off. Retry on scalars.
+    build(&relax_ascii(source), true)
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegexStatus {
+    Ready,
+    Unsupported,
+    Invalid,
+}
+
+#[cfg(test)]
+fn regex_status(source: &str, flags: &str) -> RegexStatus {
+    if unsupported_syntax(source) {
+        return RegexStatus::Unsupported;
+    }
+    if compile_regex(source, flags).is_some() {
+        RegexStatus::Ready
+    } else {
+        RegexStatus::Invalid
+    }
 }
 
 fn collect_regexes(q: &Query, out: &mut HashMap<String, Option<Regex>>) {
@@ -472,18 +633,31 @@ fn regex_of<'a>(plan: &'a Plan<'_>, source: &str, flags: &str) -> Option<&'a Reg
         .and_then(|re| re.as_ref())
 }
 
-/// A line group that is not only words has to see every line, not the word index.
-fn needs_full(q: &Query) -> bool {
+/// Words a matching line must contain, when that set cannot drop a valid line.
+/// `None` means every line has to be read.
+fn text_cover<'a>(q: &'a Query) -> Option<Vec<&'a str>> {
     match q {
-        Query::And { parts } | Query::Or { parts } => parts.iter().any(needs_full),
-        Query::Not { part } => needs_full(part),
-        Query::Term { sensitive, .. } => sensitive.is_some(),
-        Query::Regex { .. }
-        | Query::Section { .. }
-        | Query::Block { .. }
-        | Query::Task { .. }
-        | Query::Line { .. } => true,
-        Query::Prop { .. } => false,
+        Query::Term {
+            text,
+            field: Field::Any | Field::Content,
+            sensitive: None,
+        } if !text.is_empty() => Some(vec![text.as_str()]),
+        Query::And { parts } => {
+            for part in parts {
+                if let Some(words) = text_cover(part) {
+                    return Some(words);
+                }
+            }
+            None
+        }
+        Query::Or { parts } => {
+            let mut all = Vec::new();
+            for part in parts {
+                all.extend(text_cover(part)?);
+            }
+            Some(all)
+        }
+        _ => None,
     }
 }
 
@@ -496,12 +670,12 @@ fn direct_part(q: &Query) -> Option<&Query> {
 }
 
 fn same_scope(a: &Query, b: &Query) -> bool {
-    matches!(
-        (a, b),
-        (Query::Section { .. }, Query::Section { .. })
-            | (Query::Block { .. }, Query::Block { .. })
-            | (Query::Task { .. }, Query::Task { .. })
-    )
+    match (a, b) {
+        (Query::Section { .. }, Query::Section { .. }) | (Query::Block { .. }, Query::Block { .. }) => true,
+        // A different task kind is a real predicate. Unwrapping it would drop todo versus done.
+        (Query::Task { kind: left, .. }, Query::Task { kind: right, .. }) => left == right,
+        _ => false,
+    }
 }
 
 /// Nested operators of the same kind unwrap. The first different node is what remains.
@@ -588,6 +762,9 @@ struct Evaluation<'a, 'q> {
     scope: Option<(usize, usize)>,
     /// Nested section, block, and task queries. Past 32, a region does not match.
     depth: u32,
+    /// Byte spans of content and line regular expressions on each note line.
+    /// `shown_lines` fills this so the count and the highlight share one pass.
+    regex_spans: Vec<Vec<(usize, usize)>>,
 }
 impl<'a, 'q> Evaluation<'a, 'q> {
     fn new(plan: &'a Plan<'q>, path: &'a str, note: &'a Note) -> Self {
@@ -604,6 +781,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
             line_hits: vec![None; plan.line_groups.len()],
             scope: None,
             depth: 0,
+            regex_spans: Vec::new(),
         }
     }
     /// termLines: case-insensitive per-word prefilter ALWAYS runs, including Match case.
@@ -629,57 +807,120 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                 .collect()
         })
     }
-    fn line_hits(&mut self, q: &Query) -> &[usize] {
+    /// One line of a `line:` group. File, path, tag, and property tests use the note.
+    fn line_holds(&self, q: &Query, raw: &str, lower: &str) -> bool {
+        match q {
+            Query::And { parts } => parts.iter().all(|p| self.line_holds(p, raw, lower)),
+            Query::Or { parts } => parts.iter().any(|p| self.line_holds(p, raw, lower)),
+            Query::Not { part } => !self.line_holds(part, raw, lower),
+            Query::Term {
+                text,
+                field,
+                sensitive,
+            } => match field {
+                Field::File => basename(&self.folded_path(*sensitive)).contains(text),
+                Field::Path => self.folded_path(*sensitive).contains(text),
+                Field::Tag => self.note.tags.iter().any(|tag| {
+                    let lower = tag.to_lowercase();
+                    lower == *text
+                        || lower
+                            .strip_prefix(text)
+                            .is_some_and(|tail| tail.starts_with('/'))
+                }),
+                Field::Any | Field::Content => {
+                    term_holds(text, *sensitive, self.plan.match_case, raw, lower)
+                }
+            },
+            Query::Regex { source, flags, field } => {
+                let Some(re) = regex_of(self.plan, source, flags) else {
+                    return false;
+                };
+                match field {
+                    Field::File => re.is_match(basename(self.raw_path)),
+                    Field::Path => re.is_match(self.raw_path),
+                    Field::Tag => self.note.tags.iter().any(|tag| re.is_match(tag)),
+                    Field::Any | Field::Content => re.is_match(raw),
+                }
+            }
+            Query::Prop { key, value } => self.note.props.as_ref().is_some_and(|fm| {
+                fm.props.iter().any(|p| {
+                    p.key.to_lowercase() == *key
+                        && value.as_ref().is_none_or(|inner| {
+                            let test = |text: &str| {
+                                let folded = text.to_lowercase();
+                                holds(inner, text, &folded, self.plan)
+                            };
+                            match &p.value {
+                                PropertyValue::Text(s) => test(s),
+                                PropertyValue::Checkbox(b) => test(if *b { "true" } else { "false" }),
+                                PropertyValue::List(items) => items.iter().any(|s| test(s)),
+                            }
+                        })
+                })
+            }),
+            Query::Line { .. } | Query::Section { .. } | Query::Block { .. } | Query::Task { .. } => {
+                false
+            }
+        }
+    }
+    fn cached_line_indexes(&mut self, q: &Query) -> Vec<usize> {
         let group = self
             .plan
             .line_groups
             .iter()
             .position(|(part, _)| std::ptr::eq(*part, q))
             .expect("prepared line group");
-        if self.line_hits[group].is_none() {
-            let note = self.note;
-            let mut seen = vec![false; note.lines.len()];
-            for &id in &self.plan.line_groups[group].1 {
+        if let Some(hit) = &self.line_hits[group] {
+            return hit.clone();
+        }
+        let cover = text_cover(q);
+        let mut seen = vec![false; self.note.lines.len()];
+        let mut scan_all = cover.is_none();
+        if let Some(words) = &cover {
+            for word in words {
+                let Some(&id) = self.plan.ids.get(*word) else {
+                    scan_all = true;
+                    break;
+                };
                 for &i in self.term_lines(id) {
                     seen[i] = true;
                 }
             }
-            let hits = {
-                let plan = self.plan;
-                seen.into_iter()
-                    .enumerate()
-                    .filter(|(i, yes)| {
-                        *yes && holds(q, &note.lines[*i].text, &note.lines[*i].lower, plan)
-                    })
-                    .map(|(i, _)| i)
-                    .collect()
-            };
-            self.line_hits[group] = Some(hits);
         }
-        self.line_hits[group].as_deref().unwrap()
+        if scan_all {
+            seen.fill(true);
+        }
+        let mut hits = Vec::new();
+        for (i, yes) in seen.into_iter().enumerate() {
+            if !yes {
+                continue;
+            }
+            let raw = self.note.lines[i].text.clone();
+            let lower = self.note.lines[i].lower.clone();
+            if self.line_holds(q, &raw, &lower) {
+                hits.push(i);
+            }
+        }
+        self.line_hits[group] = Some(hits.clone());
+        hits
     }
-    /// `line:` inside a region scans that region. A word-only group keeps the candidate index.
+    /// `line:` inside a region scans that region. A word cover uses the candidate index.
     fn line_query_matches(&mut self, q: &Query) -> bool {
-        if self.scope.is_some() || needs_full(q) {
-            let (start, end) = self.scope.unwrap_or((0, self.note.lines.len()));
-            return (start..end).any(|i| {
-                let line = &self.note.lines[i];
-                holds(q, &line.text, &line.lower, self.plan)
-            });
-        }
-        !self.line_hits(q).is_empty()
+        !self.line_query_indexes(q).is_empty()
     }
     fn line_query_indexes(&mut self, q: &Query) -> Vec<usize> {
-        if self.scope.is_some() || needs_full(q) {
-            let (start, end) = self.scope.unwrap_or((0, self.note.lines.len()));
-            return (start..end)
-                .filter(|&i| {
-                    let line = &self.note.lines[i];
-                    holds(q, &line.text, &line.lower, self.plan)
-                })
-                .collect();
+        if let Some((start, end)) = self.scope {
+            let mut hits = Vec::new();
+            for i in start..end {
+                let raw = self.note.lines[i].text.clone();
+                let lower = self.note.lines[i].lower.clone();
+                if self.line_holds(q, &raw, &lower) {
+                    hits.push(i);
+                }
+            }
+            return hits;
         }
-        self.line_hits(q).to_vec()
+        self.cached_line_indexes(q)
     }
     fn passes(&mut self, q: &Query) -> bool {
         match q {
@@ -797,7 +1038,13 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                     }
                 }
                 let (start, end) = self.scope.unwrap_or((0, self.note.lines.len()));
-                (start..end).any(|i| re.is_match(&self.note.lines[i].text))
+                // The window is one string, so a match can cross a line break.
+                // `line:` does not come through here; it tests one line at a time.
+                if start >= end {
+                    return false;
+                }
+                let (hay, _) = join_lines(&self.note.lines[start..end]);
+                re.is_match(&hay)
             }
         }
     }
@@ -873,12 +1120,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
             }
             match leaf.query {
                 Query::Line { part } => {
-                    let indexes = if self.scope.is_none() && !needs_full(part) {
-                        self.line_hits(part).to_vec()
-                    } else {
-                        self.line_query_indexes(part)
-                    };
-                    for i in indexes {
+                    for i in self.line_query_indexes(part) {
                         out[i] = Some(note.lines[i].text.as_str());
                     }
                 }
@@ -929,10 +1171,8 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                 } => {}
                 Query::Regex { source, flags, .. } => {
                     if let Some(re) = regex_of(self.plan, source, flags) {
-                        for (i, line) in note.lines.iter().enumerate() {
-                            if re.is_match(&line.text) {
-                                out[i] = Some(line.text.as_str());
-                            }
+                        for i in scan_regex(&note.lines, 0, note.lines.len(), re).0 {
+                            out[i] = Some(note.lines[i].text.as_str());
                         }
                     }
                 }
@@ -949,21 +1189,31 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                             continue;
                         }
                         let Some(part) = part else { continue };
-                        for i in a..b.min(note.lines.len()) {
+                        let end = b.min(note.lines.len());
+                        for i in a..end {
                             let line = &note.lines[i];
                             if line_relevant(&line.text, &line.lower, part, self.plan) {
                                 out[i] = Some(line.text.as_str());
                             }
+                        }
+                        // A pattern under `line:` stays on one line. The rest may cross.
+                        let mut crossed = Vec::new();
+                        content_overlap(&note.lines, part, self.plan, a, end, false, &mut crossed);
+                        for i in crossed {
+                            out[i] = Some(note.lines[i].text.as_str());
                         }
                     }
                 }
                 Query::And { .. } | Query::Or { .. } | Query::Not { .. } => {}
             }
         }
-        out.into_iter()
+        let shown = out
+            .into_iter()
             .enumerate()
             .filter_map(|(i, text)| text.map(|text| (i as u32 + 1, text)))
-            .collect()
+            .collect();
+        self.regex_spans = self.collect_regex_spans();
+        shown
     }
     fn match_count(&self, shown: &[(u32, &str)]) -> u32 {
         if !self.plan.extra {
@@ -986,6 +1236,20 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                 );
             }
             extra_spans(self.plan, text, &folded, &mut spans);
+            // Clipped haystack matches. A single-line hit is already in `extra_spans`;
+            // the overlap merge counts it once. A match that crosses a newline is not.
+            if line > 0 {
+                if let Some(extra) = self.regex_spans.get(line as usize - 1) {
+                    if self
+                        .note
+                        .lines
+                        .get(line as usize - 1)
+                        .is_some_and(|l| l.text == text)
+                    {
+                        spans.extend_from_slice(extra);
+                    }
+                }
+            }
             spans.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
             let mut end = 0;
             for &(start, to) in &spans {
@@ -996,6 +1260,106 @@ impl<'a, 'q> Evaluation<'a, 'q> {
             }
         }
         count
+    }
+    /// UTF-16 highlight columns for one shown line. At most `cap` spans.
+    fn display_spans(&self, line: u32, text: &str, cap: usize) -> Vec<SearchSpan> {
+        let mut spans = Vec::new();
+        let folded = self.folded_line(line, text);
+        for word in &self.plan.highlights {
+            push_utf16_finds(&folded, word, &mut spans);
+        }
+        push_sensitive_spans(self.plan, text, &folded, &mut spans);
+        if line > 0 {
+            if let Some(extra) = self.regex_spans.get(line as usize - 1) {
+                if self
+                    .note
+                    .lines
+                    .get(line as usize - 1)
+                    .is_some_and(|l| l.text == text)
+                {
+                    for &(start, end) in extra {
+                        if let Some((from, to)) = byte_span_to_utf16(text, start, end) {
+                            spans.push(SearchSpan { from, to });
+                        }
+                    }
+                }
+            }
+        }
+        spans.sort_by(|a, b| a.from.cmp(&b.from).then(a.to.cmp(&b.to)));
+        spans.dedup();
+        if spans.len() > cap {
+            spans.truncate(cap);
+        }
+        spans
+    }
+    /// Byte spans for every content regex, clipped onto the lines they overlap.
+    fn collect_regex_spans(&mut self) -> Vec<Vec<(usize, usize)>> {
+        let n = self.note.lines.len();
+        let mut spans = vec![Vec::new(); n];
+        let root = self.plan.root;
+        self.walk_regex_spans(root, false, None, &mut spans);
+        spans
+    }
+    fn walk_regex_spans(
+        &mut self,
+        q: &Query,
+        in_line: bool,
+        region: Option<(usize, usize)>,
+        spans: &mut Vec<Vec<(usize, usize)>>,
+    ) {
+        match q {
+            Query::And { parts } | Query::Or { parts } => {
+                for p in parts {
+                    self.walk_regex_spans(p, in_line, region, spans);
+                }
+            }
+            Query::Not { .. } => {}
+            Query::Line { part } => self.walk_regex_spans(part, true, region, spans),
+            Query::Section { .. } | Query::Block { .. } | Query::Task { .. } => {
+                if in_line {
+                    return;
+                }
+                let Some(part) = direct_part(q) else {
+                    return;
+                };
+                if region.is_none() {
+                    let ranges = self.region_ranges(q);
+                    for range in ranges {
+                        self.walk_regex_spans(part, false, Some(range), spans);
+                    }
+                } else {
+                    // Already inside a matching region. Nested operators keep that window,
+                    // which is also the window shown lines search.
+                    self.walk_regex_spans(part, false, region, spans);
+                }
+            }
+            Query::Prop { value, .. } => {
+                if let Some(value) = value {
+                    self.walk_regex_spans(value, true, region, spans);
+                }
+            }
+            Query::Regex {
+                source,
+                flags,
+                field: Field::Any | Field::Content,
+            } => {
+                let Some(re) = regex_of(self.plan, source, flags) else {
+                    return;
+                };
+                let (start, end) = region.unwrap_or((0, self.note.lines.len()));
+                let found = if in_line {
+                    per_line_spans(&self.note.lines, start, end, re)
+                } else {
+                    scan_regex(&self.note.lines, start, end, re).1
+                };
+                for (i, a, b) in found {
+                    if let Some(slot) = spans.get_mut(i) {
+                        slot.push((a, b));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     /// The word-only count. A query with no regex and no per-term case uses only this.
     fn word_count(&self, shown: &[(u32, &str)]) -> u32 {
@@ -1052,6 +1416,272 @@ impl<'a, 'q> Evaluation<'a, 'q> {
             Cow::Owned(text.to_lowercase())
         }
     }
+}
+
+fn join_lines(lines: &[super::parse::Line]) -> (String, Vec<usize>) {
+    let mut hay = String::new();
+    let mut offs = Vec::with_capacity(lines.len());
+    for (n, line) in lines.iter().enumerate() {
+        if n > 0 {
+            hay.push('\n');
+        }
+        offs.push(hay.len());
+        hay.push_str(&line.text);
+    }
+    (hay, offs)
+}
+
+/// Lines a match overlaps, and the byte span of that match inside each line's text.
+/// The line's range includes the newline before the next line, so a match that is
+/// only that newline still selects the line. The span itself stops at the text.
+fn scan_regex(
+    lines: &[super::parse::Line],
+    start: usize,
+    end: usize,
+    re: &Regex,
+) -> (Vec<usize>, Vec<(usize, usize, usize)>) {
+    let end = end.min(lines.len());
+    if start >= end {
+        return (Vec::new(), Vec::new());
+    }
+    let (hay, offs) = join_lines(&lines[start..end]);
+    let mut show = Vec::new();
+    let mut spans = Vec::new();
+    for m in re.find_iter(&hay) {
+        if m.range().is_empty() {
+            continue;
+        }
+        let (from, to) = (m.start(), m.end());
+        for (n, &off) in offs.iter().enumerate() {
+            let len = lines[start + n].text.len();
+            let next = if n + 1 < offs.len() {
+                offs[n + 1]
+            } else {
+                hay.len()
+            };
+            if from < next && to > off {
+                show.push(start + n);
+            }
+            let content_end = off + len;
+            if from < content_end && to > off {
+                let a = from.max(off) - off;
+                let b = to.min(content_end) - off;
+                if a < b {
+                    spans.push((start + n, a, b));
+                }
+            }
+        }
+    }
+    show.sort_unstable();
+    show.dedup();
+    (show, spans)
+}
+
+fn per_line_spans(
+    lines: &[super::parse::Line],
+    start: usize,
+    end: usize,
+    re: &Regex,
+) -> Vec<(usize, usize, usize)> {
+    let end = end.min(lines.len());
+    let mut spans = Vec::new();
+    for i in start..end {
+        for m in re.find_iter(&lines[i].text) {
+            if !m.range().is_empty() {
+                spans.push((i, m.start(), m.end()));
+            }
+        }
+    }
+    spans
+}
+
+/// Content patterns inside a region, except ones under `line:`, which stay on one line.
+fn content_overlap(
+    lines: &[super::parse::Line],
+    q: &Query,
+    plan: &Plan,
+    start: usize,
+    end: usize,
+    in_line: bool,
+    out: &mut Vec<usize>,
+) {
+    match q {
+        Query::And { parts } | Query::Or { parts } => {
+            for p in parts {
+                content_overlap(lines, p, plan, start, end, in_line, out);
+            }
+        }
+        Query::Not { .. } => {}
+        Query::Line { part } => content_overlap(lines, part, plan, start, end, true, out),
+        Query::Section { part } | Query::Block { part } => {
+            if !in_line {
+                content_overlap(lines, part, plan, start, end, false, out);
+            }
+        }
+        Query::Task { part, .. } => {
+            if !in_line {
+                if let Some(part) = part {
+                    content_overlap(lines, part, plan, start, end, false, out);
+                }
+            }
+        }
+        Query::Prop { value, .. } => {
+            if let Some(value) = value {
+                content_overlap(lines, value, plan, start, end, true, out);
+            }
+        }
+        Query::Regex {
+            source,
+            flags,
+            field: Field::Any | Field::Content,
+        } if !in_line => {
+            if let Some(re) = regex_of(plan, source, flags) {
+                out.extend(scan_regex(lines, start, end, re).0);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn byte_span_to_utf16(text: &str, start: usize, end: usize) -> Option<(u32, u32)> {
+    if start > end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return None;
+    }
+    let from = text[..start].encode_utf16().count() as u32;
+    let to = from + text[start..end].encode_utf16().count() as u32;
+    (from < to).then_some((from, to))
+}
+
+fn push_utf16_finds(hay: &str, needle: &str, spans: &mut Vec<SearchSpan>) {
+    if needle.is_empty() {
+        return;
+    }
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(needle) {
+        let start = from + i;
+        let end = start + needle.len();
+        if let Some((a, b)) = byte_span_to_utf16(hay, start, end) {
+            spans.push(SearchSpan { from: a, to: b });
+        }
+        if end <= from {
+            break;
+        }
+        from = end;
+    }
+}
+
+fn push_sensitive_spans(plan: &Plan, text: &str, lower: &str, spans: &mut Vec<SearchSpan>) {
+    fn visit(node: &Query, text: &str, lower: &str, spans: &mut Vec<SearchSpan>) {
+        match node {
+            Query::And { parts } | Query::Or { parts } => {
+                for p in parts {
+                    visit(p, text, lower, spans);
+                }
+            }
+            Query::Not { .. } => {}
+            Query::Line { part } | Query::Section { part } | Query::Block { part } => {
+                visit(part, text, lower, spans)
+            }
+            Query::Task { part, .. } => {
+                if let Some(part) = part {
+                    visit(part, text, lower, spans);
+                }
+            }
+            Query::Prop { value, .. } => {
+                if let Some(value) = value {
+                    visit(value, text, lower, spans);
+                }
+            }
+            Query::Term {
+                text: needle,
+                sensitive: Some(flag),
+                field: Field::Any | Field::Content,
+            } => push_utf16_finds(if *flag { text } else { lower }, needle, spans),
+            _ => {}
+        }
+    }
+    visit(plan.root, text, lower, spans);
+}
+
+fn prefix_scalars(text: &str, max: usize) -> &str {
+    text.char_indices()
+        .nth(max)
+        .map(|(i, _)| &text[..i])
+        .unwrap_or(text)
+}
+
+fn clip_embedded(text: &str, spans: Vec<SearchSpan>) -> (String, Vec<SearchSpan>) {
+    let cut = prefix_scalars(text, EMBED_SCALARS);
+    let limit = cut.encode_utf16().count() as u32;
+    let mut kept = Vec::new();
+    for span in spans {
+        if span.from >= limit {
+            continue;
+        }
+        let to = span.to.min(limit);
+        if span.from < to {
+            kept.push(SearchSpan { from: span.from, to });
+        }
+        if kept.len() == EMBED_SPANS {
+            break;
+        }
+    }
+    (cut.to_string(), kept)
+}
+
+fn embedded_sort_key(path: &str) -> String {
+    let name = basename(path);
+    let stem = if is_note_path(name) {
+        &name[..name.len() - 3]
+    } else {
+        name
+    };
+    stem.to_lowercase()
+}
+
+/// Matching notes and attachments, display order, then at most 50 snippets.
+fn embedded_rows<'a>(
+    files: impl Iterator<Item = (&'a str, &'a Node)>,
+    query: &str,
+    mut live: impl FnMut() -> bool,
+) -> Result<Vec<EmbeddedHit>, ()> {
+    let Some(q) = parse_query(query, false) else {
+        return Ok(Vec::new());
+    };
+    let plan = Plan::new(&q, false);
+    let mut matched: Vec<(&str, &Note)> = Vec::new();
+    for (path, node) in files {
+        if !live() {
+            return Err(());
+        }
+        if node.is_dir {
+            continue;
+        }
+        let mut eval = Evaluation::new(&plan, path, &node.note);
+        if eval.passes(&q) {
+            matched.push((path, &node.note));
+        }
+    }
+    matched.sort_by(|a, b| embedded_sort_key(a.0).cmp(&embedded_sort_key(b.0)).then(a.0.cmp(b.0)));
+    matched.truncate(EMBED_NOTES);
+    let mut hits = Vec::with_capacity(matched.len());
+    for (path, note) in matched {
+        if !live() {
+            return Err(());
+        }
+        let mut eval = Evaluation::new(&plan, path, note);
+        let mut lines = Vec::new();
+        for (line, text) in eval.shown_lines().into_iter().take(EMBED_LINES) {
+            let spans = eval.display_spans(line, text, usize::MAX);
+            let (text, spans) = clip_embedded(text, spans);
+            lines.push(SearchLine { line, text, spans });
+        }
+        hits.push(EmbeddedHit {
+            path: path.to_string(),
+            lines,
+        });
+    }
+    Ok(hits)
 }
 
 fn term_holds(needle: &str, sensitive: Option<bool>, match_case: bool, raw: &str, lower: &str) -> bool {
@@ -1363,8 +1993,10 @@ code alpha
         assert_eq!(index.search_notes("path:/Notes/", false)[0].count, 0);
         assert!(lines_of(&index, "section:(task-todo:shipped)", false).is_empty());
         assert!(index.passes("alpha.png", &parse_query("/alpha/", false).unwrap(), false));
-        assert!(lines_of(&index, "line:(-milk)", false).is_empty());
-        assert!(index.search_notes("line:(-absent)", false).is_empty());
+        let negated = lines_of(&index, "line:(-milk)", false);
+        assert!(negated.contains(&4), "a line without milk stays: {negated:?}");
+        assert!(!negated.contains(&12), "the milk line is excluded: {negated:?}");
+        assert!(!index.search_notes("line:(-absent)", false).is_empty());
         assert_eq!(lines_of(&index, "section:(section:(Body beta))", false), vec![8]);
         assert!(lines_of(&index, "block:(extra -milk)", false).is_empty());
         assert_eq!(lines_of(&index, "open", false), vec![2]);
@@ -1424,5 +2056,123 @@ code alpha
             };
         }
         assert!(!index.passes("N.md", &q, false));
+    }
+
+    #[test]
+    fn nested_task_kinds_do_not_unwrap_into_each_other() {
+        let todo = Index::from_notes(&[("T.md", "- [ ] milk\n")]);
+        let done = Index::from_notes(&[("T.md", "- [x] milk\n")]);
+        assert!(todo.search_notes("task-todo:(task-done:milk)", false).is_empty());
+        assert!(todo.search_notes("task-done:(task-todo:milk)", false).is_empty());
+        assert_eq!(todo.search_notes("task-todo:(task-todo:milk)", false).len(), 1);
+        assert!(todo.search_notes("task-todo:(task-done:)", false).is_empty());
+        assert!(done.search_notes("task-todo:(task-done:milk)", false).is_empty());
+        assert!(done.search_notes("task-done:(task-todo:milk)", false).is_empty());
+        assert_eq!(done.search_notes("task-done:(task-done:milk)", false).len(), 1);
+    }
+
+    #[test]
+    fn line_groups_keep_fields_and_negation() {
+        let index = Index::from_notes(&[
+            ("Project.md", "alpha\n"),
+            ("Other.md", "Project alpha\n"),
+            ("N.md", "present\nnope\n"),
+        ]);
+        assert_eq!(
+            index
+                .search_lines("line:(file:Project alpha)", false, &["Project.md".into(), "Other.md".into()], 10)
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["Project.md".to_string()]
+        );
+        let lines = index.search_lines("line:(-absent)", false, &["N.md".into()], 10);
+        assert_eq!(
+            lines["N.md"].iter().map(|l| l.line).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn common_regexes_compile_and_can_cross_lines() {
+        let dot = Index::from_notes(&[("N.md", "fooXYZ bar\n"), ("No.md", "foo\nbar\n")]);
+        assert_eq!(dot.search_notes("/foo.*bar/", false).iter().map(|n| n.path.as_str()).collect::<Vec<_>>(), ["N.md"]);
+        assert!(dot.search_notes("content:/foo.*bar/", false).iter().any(|n| n.path == "N.md"));
+        let class = Index::from_notes(&[("Y.md", "y\n"), ("X.md", "x\n")]);
+        assert_eq!(class.search_notes("/[^x]/", false).len(), 1);
+        assert_eq!(class.search_notes("/[^x]/", false)[0].path, "Y.md");
+        let word = Index::from_notes(&[("Dash.md", "a-b\n"), ("Word.md", "abc\n"), ("é.md", "é\n")]);
+        assert_eq!(
+            word.search_notes(r"/\W/", false).iter().map(|n| n.path.as_str()).collect::<Vec<_>>(),
+            ["Dash.md", "é.md"]
+        );
+        assert!(word.search_notes(r"/\w/", false).iter().all(|n| n.path != "é.md"));
+        assert!(word.search_notes(r"content:/\w/", false).iter().all(|n| n.path != "é.md"));
+        assert!(word.search_notes(r"/\w/u", false).iter().any(|n| n.path == "é.md"));
+        assert!(word.search_notes(r"content:/\w/u", false).iter().any(|n| n.path == "é.md"));
+        let cross = Index::from_notes(&[("N.md", "start\nend\n")]);
+        let paths = |q: &str| cross.search_notes(q, false).len();
+        assert_eq!(paths(r"content:/start\s+end/"), 1);
+        assert_eq!(paths("content:/start.*end/s"), 1);
+        assert_eq!(paths("content:/start.*end/"), 0);
+        assert_eq!(paths("/^end/"), 0);
+        assert_eq!(paths("/^end/m"), 1);
+        assert_eq!(paths(r"line:/start\s+end/"), 0);
+        assert_eq!(paths("/^END/ims"), 1);
+        assert_eq!(paths("/^END/i"), 0);
+        assert!(cross.search_notes("/(?=a)/", false).is_empty());
+        assert_eq!(regex_status("(?=a)", "i"), RegexStatus::Unsupported);
+        assert_eq!(regex_status("(?:a)", "i"), RegexStatus::Ready);
+        assert_eq!(regex_status("[", "i"), RegexStatus::Invalid);
+        let shown = cross.search_lines(r"content:/start\s+end/", false, &["N.md".into()], 10);
+        assert_eq!(shown["N.md"].iter().map(|l| l.line).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn highlights_use_utf16_columns_and_a_linear_matcher() {
+        let accent = Index::from_notes(&[("N.md", "é c\n")]);
+        let line = &accent.search_lines("/c/", false, &["N.md".into()], 5)["N.md"][0];
+        assert_eq!(line.spans, vec![SearchSpan { from: 2, to: 3 }]);
+        let text = format!("{}c", "a".repeat(40));
+        let boom = Index::from_notes(&[("N.md", text.as_str())]);
+        let started = std::time::Instant::now();
+        let hit = boom.search_lines("/(a+)+b|c/", false, &["N.md".into()], 5);
+        assert!(started.elapsed().as_secs() < 2, "catastrophic pattern took too long");
+        assert!(hit["N.md"][0].spans.iter().any(|s| s.from == 40 && s.to == 41));
+    }
+
+    #[test]
+    fn embedded_search_caps_sorts_and_cancels() {
+        let mut owned = Vec::new();
+        for i in 0..60 {
+            owned.push((format!("N{i:02}.md"), "alpha\n".to_string()));
+        }
+        let notes: Vec<(&str, &str)> = owned.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        let index = Index::from_notes(&notes);
+        let page = index.search_embedded("alpha").unwrap();
+        assert_eq!(page.len(), 50);
+        assert_eq!(page[0].path, "N00.md");
+        assert_eq!(page[49].path, "N49.md");
+        assert!(page[0].lines[0].text.chars().count() <= 240);
+        assert!(page[0].lines.len() <= 5);
+        let order = Index::from_notes(&[("B note.md", "alpha\n"), ("A note.md", "alpha\n")]);
+        let ranked = order.search_embedded("alpha").unwrap();
+        assert_eq!(
+            ranked.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            ["A note.md", "B note.md"]
+        );
+        let long = "alpha ".to_string() + &"x".repeat(300);
+        let clipped = Index::from_notes(&[("L.md", long.as_str())]);
+        let row = &clipped.search_embedded("alpha").unwrap()[0].lines[0];
+        assert!(row.text.chars().count() <= 240);
+        assert!(row.spans.len() <= 16);
+        assert!(row.spans.iter().all(|s| (s.to as usize) <= row.text.encode_utf16().count()));
+        let wide = Index::from_notes(&[("A.md", "alpha\n"), ("B.md", "alpha\n"), ("C.md", "alpha\n")]);
+        let mut checks = 0;
+        let err = wide.search_embedded_live("alpha", || {
+            checks += 1;
+            checks <= 1
+        });
+        assert!(err.is_err(), "a stopped scan must not return a partial page");
     }
 }

@@ -7,14 +7,12 @@ import { readingMode } from "./render";
 import { markdownSyntax } from "./syntax";
 
 const io = vi.hoisted(() => ({
-  searchMatch: vi.fn(),
-  searchLines: vi.fn(),
+  searchEmbedded: vi.fn(),
 }));
 
 vi.mock("../api", () => ({
   api: {
-    searchMatch: (...args: unknown[]) => io.searchMatch(...args),
-    searchLines: (...args: unknown[]) => io.searchLines(...args),
+    searchEmbedded: (...args: unknown[]) => io.searchEmbedded(...args),
   },
 }));
 
@@ -71,8 +69,7 @@ function find(el: El, pred: (node: El) => boolean): El | undefined {
 }
 
 beforeEach(() => {
-  io.searchMatch.mockReset();
-  io.searchLines.mockReset();
+  io.searchEmbedded.mockReset();
   vi.stubGlobal("document", { createElement });
   vi.stubGlobal("window", new EventTarget());
   vi.useFakeTimers();
@@ -128,24 +125,23 @@ describe("query block drawing", () => {
 
 describe("embedded query search", () => {
   test("waits, shares one search, and draws matches without writing", async () => {
-    io.searchMatch.mockResolvedValue([["B note.md", "A note.md"]]);
-    io.searchLines.mockResolvedValue({
-      "A note.md": [{ line: 2, text: "alpha hit" }],
-      "B note.md": [{ line: 1, text: "beta" }],
-    });
+    io.searchEmbedded.mockResolvedValue([
+      { path: "A note.md", lines: [{ line: 2, text: "alpha hit", spans: [{ from: 0, to: 5 }] }] },
+      { path: "B note.md", lines: [{ line: 1, text: "beta", spans: [{ from: 0, to: 4 }] }] },
+    ]);
     const seen: { message: string | null; rows: { path: string; lines: { line: number; text: string }[] }[] }[] = [];
     const stop = watchQuery("alpha", (view) => seen.push(view));
     const again: typeof seen = [];
     let stop2 = () => {};
     try {
-      expect(io.searchMatch).not.toHaveBeenCalled();
+      expect(io.searchEmbedded).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(70);
-      expect(io.searchMatch).toHaveBeenCalledTimes(1);
-      expect(io.searchMatch).toHaveBeenCalledWith(["alpha"]);
+      expect(io.searchEmbedded).toHaveBeenCalledTimes(1);
+      expect(io.searchEmbedded.mock.calls[0][0]).toBe("alpha");
       expect(seen.at(-1)?.rows.map((row) => row.path)).toEqual(["A note.md", "B note.md"]);
 
       stop2 = watchQuery("alpha", (view) => again.push(view));
-      expect(io.searchMatch).toHaveBeenCalledTimes(1);
+      expect(io.searchEmbedded).toHaveBeenCalledTimes(1);
       expect(again[0]?.rows).toHaveLength(2);
 
       const parent = createElement("div");
@@ -156,10 +152,12 @@ describe("embedded query search", () => {
       find(parent, (node) => node.attrs["data-line"] === "2")!.click();
       expect(open).toHaveBeenCalledTimes(1);
       expect(open).toHaveBeenCalledWith("A note.md", 2);
+      expect(find(parent, (node) => node.attrs["data-from"] === "0")?.children).toContain("alpha");
 
       refreshEmbeddedQueries();
       await vi.advanceTimersByTimeAsync(400);
-      expect(io.searchMatch).toHaveBeenCalledTimes(2);
+      expect(io.searchEmbedded).toHaveBeenCalledTimes(2);
+      expect(io.searchEmbedded.mock.calls[1][1]).toBeGreaterThan(io.searchEmbedded.mock.calls[0][1] as number);
     } finally {
       stop();
       stop2();
@@ -170,17 +168,17 @@ describe("embedded query search", () => {
     const empty: string[] = [];
     const stopEmpty = watchQuery("   ", (view) => empty.push(view.message ?? ""));
     expect(empty).toEqual(["Nothing to search for."]);
-    expect(io.searchMatch).not.toHaveBeenCalled();
+    expect(io.searchEmbedded).not.toHaveBeenCalled();
     stopEmpty();
 
-    io.searchMatch.mockResolvedValue([[]]);
+    io.searchEmbedded.mockResolvedValue([]);
     const none: string[] = [];
     const stopNone = watchQuery("missing", (view) => none.push(view.message ?? ""));
     await vi.advanceTimersByTimeAsync(70);
     expect(none).toEqual(["No matches."]);
     stopNone();
 
-    io.searchMatch.mockRejectedValue(new Error("down"));
+    io.searchEmbedded.mockRejectedValue(new Error("down"));
     const errors: string[] = [];
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     const stopBad = watchQuery("boom", (view) => errors.push(view.message ?? ""));
@@ -193,5 +191,80 @@ describe("embedded query search", () => {
     const parent = createElement("div");
     fillEmbeddedQuery(parent, "missing", { message: "No matches.", rows: [] }, () => {});
     expect(find(parent, (node) => node.className === "embedded-query-empty")?.children).toEqual(["No matches."]);
+  });
+
+  test("drops a reply that started before a vault refresh", async () => {
+    let resolveFirst: (rows: unknown) => void = () => {};
+    let resolveSecond: (rows: unknown) => void = () => {};
+    io.searchEmbedded.mockImplementation(() => new Promise((resolve) => {
+      if (!io.searchEmbedded.mock.calls[1]) resolveFirst = resolve;
+      else resolveSecond = resolve;
+    }));
+    const seen: string[] = [];
+    const stop = watchQuery("alpha", (view) => seen.push(view.rows[0]?.path ?? view.message ?? ""));
+    try {
+      await vi.advanceTimersByTimeAsync(70);
+      expect(io.searchEmbedded).toHaveBeenCalledTimes(1);
+      refreshEmbeddedQueries();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(io.searchEmbedded).toHaveBeenCalledTimes(1);
+      resolveFirst([{ path: "Stale.md", lines: [] }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen).toEqual([]);
+      expect(io.searchEmbedded).toHaveBeenCalledTimes(2);
+      expect(io.searchEmbedded.mock.calls[1][1]).toBeGreaterThan(io.searchEmbedded.mock.calls[0][1] as number);
+      resolveSecond([{ path: "Fresh.md", lines: [] }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen).toEqual(["Fresh.md"]);
+    } finally {
+      stop();
+    }
+  });
+
+  test("a cancelled search is not a failure", async () => {
+    io.searchEmbedded.mockRejectedValue(new Error("cancelled"));
+    const seen: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const stop = watchQuery("alpha", (view) => seen.push(view.message ?? ""));
+    try {
+      await vi.advanceTimersByTimeAsync(70);
+      expect(seen).toEqual([]);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      stop();
+    }
+  });
+
+  test("draws server spans and does not compile the pattern", () => {
+    const text = "a".repeat(32) + "c";
+    const parent = createElement("div");
+    fillEmbeddedQuery(parent, "/(a+)+b|c/", {
+      message: null,
+      rows: [{ path: "N.md", lines: [{ line: 1, text, spans: [{ from: 32, to: 33 }] }] }],
+    }, () => {});
+    const hit = find(parent, (node) => node.attrs["data-from"] === "32");
+    expect(hit?.children).toEqual(["c"]);
+  });
+
+  test("says when a regular expression cannot run", async () => {
+    io.searchEmbedded.mockResolvedValue([]);
+    const none: string[] = [];
+    const stop = watchQuery("/(?=a)/", (view) => none.push(view.message ?? ""));
+    try {
+      await vi.advanceTimersByTimeAsync(70);
+      expect(none).toEqual(["This regular expression uses syntax Grove cannot run."]);
+    } finally {
+      stop();
+    }
+    const parent = createElement("div");
+    fillEmbeddedQuery(parent, "/(?=a)/ OR kept", {
+      message: "This regular expression uses syntax Grove cannot run.",
+      rows: [{ path: "A.md", lines: [{ line: 1, text: "kept", spans: [{ from: 0, to: 4 }] }] }],
+    }, () => {});
+    expect(find(parent, (node) => node.className === "embedded-query-empty")?.children).toEqual([
+      "This regular expression uses syntax Grove cannot run.",
+    ]);
+    expect(find(parent, (node) => node.attrs["data-path"] === "A.md")).toBeTruthy();
   });
 });

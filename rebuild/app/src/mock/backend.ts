@@ -7,6 +7,7 @@ import { editProperty, type PropertyEdit } from "../editor/propertyEdit";
 import { linkResolver, linkSpellings, markdownURL } from "../links/internal";
 import { tagsInText } from "../shell/linksTags";
 import { fileName, isNoteFile, noteName } from "../paths";
+import { highlightsOf, parseQuery, spansOf } from "../shell/searchQuery";
 import { createSearchVault } from "../shell/searchVault";
 import { sampleVault, syntheticVault } from "./sampleVault";
 
@@ -500,6 +501,25 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     search_match: ({ queries }) => {
       const source = searchFiles();
       return queries.map((query: string) => Object.keys(matchVault(source, query) ?? {}).sort(pathOrder));
+    },
+    // Word spans only. A regular expression is highlighted by the Rust command, not here.
+    search_embedded: ({ query }) => {
+      const source = searchFiles();
+      const text = String(query);
+      const matches = matchVault(source, text) ?? {};
+      const paths = Object.keys(matches)
+        .sort((a, b) => noteName(a).localeCompare(noteName(b)) || a.localeCompare(b))
+        .slice(0, 50);
+      const words = highlightsOf(parseQuery(text, false));
+      return paths.map((path) => {
+        const shown = searchLines(text, false, [path], 5)[path] ?? [];
+        const lines = shown.map((line) => {
+          const clipped = Array.from(line.text).slice(0, 240).join("");
+          const spans = spansOf(clipped, words, false).filter((span) => span.from < span.to).slice(0, 16);
+          return { line: line.line, text: clipped, spans };
+        });
+        return { path, lines };
+      });
     },
     // Copies, as IPC hands the page a fresh reply: the walk is kept for the next call.
     link_index: () => structuredClone(linkData().links),
