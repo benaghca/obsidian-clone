@@ -9,7 +9,8 @@
 // through each change, with only the stretch the change touched (and the
 // top-level nodes around it, before and after) looked at again, and the
 // tree's newly parsed part once the parser gets further. Typing doesn't walk
-// the document, and a widget is drawn again only when its own text changes.
+// the document. A widget is drawn again when its own text changes, or when
+// the footnote numbers and previews inside a callout or table change.
 
 import { syntaxTree } from "@codemirror/language";
 import { type EditorState, type Range, StateEffect, StateField, type Transaction } from "@codemirror/state";
@@ -17,6 +18,7 @@ import { Decoration, type DecorationSet, EditorView, keymap, ViewPlugin, type Wi
 import type { Tree } from "@lezer/common";
 import { CalloutWidget, calloutHeader } from "./callouts";
 import { BaseWidget, baseBlockYaml } from "./embeds";
+import { footnoteBlockKey } from "./footnoteView";
 import { frontmatterField } from "./frontmatter";
 import { filesChanged } from "./livePreview";
 import { embedChain, paintWith, readingMode } from "./render";
@@ -51,8 +53,9 @@ function scan(state: EditorState, from: number, to: number): Block[] {
       let widget: WidgetType | null = null;
       const version = text.includes("![") ? files : 0;
       const base = n.name === "FencedCode" ? baseBlockYaml(text) : null;
-      if (n.name === "Table") widget = new TableWidget(text, chain, version);
-      else if (n.name === "Blockquote" && calloutHeader(doc.lineAt(n.from).text)) widget = new CalloutWidget(text, chain, version);
+      const key = n.name === "Table" || (n.name === "Blockquote" && calloutHeader(doc.lineAt(n.from).text)) ? footnoteBlockKey(state, start, end) : "";
+      if (n.name === "Table") widget = new TableWidget(text, chain, version, start, key);
+      else if (n.name === "Blockquote" && calloutHeader(doc.lineAt(n.from).text)) widget = new CalloutWidget(text, chain, version, start, key);
       else if (base !== null) widget = new BaseWidget(base, null, "", chain);
       else if (n.name !== "CommentBlock") return false;
       out.push({ from: start, to: end, widget, deco: widget ? Decoration.replace({ widget, block: true }) : hiddenBlock });
@@ -109,6 +112,19 @@ function remap(list: Block[], tr: Transaction): Block[] {
   return [...kept, ...scan(tr.state, lo, Math.min(hi, tree.length))].sort((a, b) => a.from - b.from);
 }
 
+/** A kept callout or table keeps its widget until the footnotes it shows change. Its origin moves with the block. */
+function refreshFootnotes(state: EditorState, block: Block): Block {
+  const widget = block.widget;
+  if (!(widget instanceof CalloutWidget) && !(widget instanceof TableWidget)) return block;
+  const key = footnoteBlockKey(state, block.from, block.to);
+  widget.origin = block.from;
+  if (widget.fnKey === key) return block;
+  const next = widget instanceof CalloutWidget
+    ? new CalloutWidget(widget.text, widget.chain, widget.files, block.from, key)
+    : new TableWidget(widget.text, widget.chain, widget.files, block.from, key);
+  return { ...block, widget: next, deco: Decoration.replace({ widget: next, block: true }) };
+}
+
 const blocksField = StateField.define<Blocks>({
   create(state) {
     const list = scan(state, 0, syntaxTree(state).length);
@@ -119,7 +135,7 @@ const blocksField = StateField.define<Blocks>({
     for (const e of tr.effects) if (e.is(focusEffect)) focused = e.value;
     const length = syntaxTree(tr.state).length;
     if (tr.docChanged) {
-      list = remap(list, tr);
+      list = remap(list, tr).map((b) => refreshFootnotes(tr.state, b));
       scanned = Math.min(tr.changes.mapPos(scanned), length);
     }
     if (tr.effects.some((e) => e.is(filesChanged))) {

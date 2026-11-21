@@ -76,3 +76,25 @@ Sync, save, the link index, search, and media viewers. `insertFootnote`. Source 
 - If the same callout text occurs twice in the note, the fragment cannot be tied to one parent span, so it numbers itself.
 - A table nested in a callout is not a contiguous slice of the parent (the `>` prefixes sit in between), so it numbers itself.
 - The parser keeps one blank line inside a definition. A longer blank run is kept by the scan when a continuation follows, and the two agree on the usual one-blank case.
+
+## Review round 1
+
+Codex review 1 failed on eight findings. The fixes stay in the renderer: the note text, Source mode, shortcuts, theme, and `insertFootnote` are unchanged.
+
+**Code and math.** Markers inside fenced code, indented code, and inline code stay as typed, including a code span that crosses lines, a fence whose closer is indented by up to three spaces, a fence nested in another fence, and a fence inside a list item or a blockquote. Those ranges come from the markdown parser (`FencedCode`, `CodeBlock`, `InlineCode`). `$...$`, `$$...$$`, and a `$$` block are math and are skipped the same way. A dollar sign inside code stays code. A definition-shaped line inside math or code stays ordinary text. A continuation of a definition stays part of that definition even at four spaces, so a marker on that line counts. A fence on the following line stays a fence. The scan parses code and math only when the note contains a backtick, a tilde, a dollar, or an indented line. A plain note is walked by line and is left as one document.
+
+**Edits.** The index keeps the masked marker candidates, so deleting a fence (or a comment, or frontmatter) around a marker scans again instead of leaving the index empty. An edit that touches a reference, a definition, or a masked marker includes the edges: `:` typed immediately after `[^a]`, or `\` typed immediately before it, matches a fresh parse. `:` is not structural on its own; it rescans when the line before or after the edit is a definition. `$` and `\` are structural, because they can open math or escape a marker. An ordinary character strictly inside one definition body, or inside one inline footnote, rereads that body and does not scan the rest of the note. `footnoteScans` still counts only full scans.
+
+**Navigation.** In the main editor, a superscript and a back-link scroll with `EditorView.scrollIntoView` to the definition or the citation's document position. Reading view does not move the caret. A row that is already mounted is scrolled into view after that, and a row inside `.markdown-embed` is not used for the note on screen. An embedded note sets `embedded` on its superscripts and its list, and those clicks stay inside that embed. A callout or a table uses the parent note's positions.
+
+**Embed painting.** A block range that ends at the next line's start resumes on that line, so the line after a hidden definition stays visible. A range that ends on a line's last character still covers that line (callouts and tables). The footnote list at `doc.length` is painted on its own, including when a definition's range consumed the final empty line.
+
+**Inline footnotes.** The closing `]` is the one that balances unescaped brackets. A backslash escapes the next character, so `^[foo \]` bar]` includes the escaped bracket. A code span inside the footnote is part of the body, so a `]` in that span does not end it. An empty `^[]` is still not a note.
+
+**Callouts and tables.** Each block remembers where it sits and a key of the footnote numbers, ordinals, and preview bodies in that span. The widget is drawn again when the key changes, even if the callout or table text did not. The origin is not part of widget equality, so a block with no footnotes is not redrawn merely because text was inserted before it. Two copies of the same callout take their citation ordinals from those positions. A table nested in a callout is still not a contiguous slice of the parent, so it still numbers itself.
+
+**Cost.** The decoration pass reads `notes[n - 1]` and a signature stored on the index. Refs are queried by position. The label map and the refs inside each note body are cached on the index, and the Reading-view list builds that cache once. Typing inside a definition on a long note does not increment `footnoteScans` and matches a fresh parse. Opening Reading view on a note of 400 footnotes stays under half a second.
+
+**Label.** The Live Preview mark for a definition label is `[^id]:`, colon included, both when it is dimmed and when the caret reveals it.
+
+The limits above that say a multi-line inline code span is not masked, and that a repeated callout numbers itself, are superseded by this round. The other limits still hold.

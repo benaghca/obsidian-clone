@@ -69,8 +69,9 @@ export class CalloutWidget extends BlockWidget {
     const kind = calloutKind(header.type);
     // The title is markdown too: painted from the header line, after "[!type] ".
     const titleText = header.title || header.type[0].toUpperCase() + header.type.slice(1);
+    const at = this.origin >= 0 ? this.origin : undefined;
     const titled: Painted = header.title
-      ? withCalloutFootnotes(this.text, "title", view.state, () => decorate(titleText, view, this.chain))
+      ? withCalloutFootnotes(this.text, "title", view.state, () => decorate(titleText, view, this.chain), at)
       : decorate(titleText, view, this.chain);
     const inner = h("div", { class: "callout-title-inner" });
     paintRange(titled, inner, 0, titleText.length);
@@ -82,7 +83,7 @@ export class CalloutWidget extends BlockWidget {
     let painted: Painted | null = null;
     if (body.trim()) {
       // Its tasks can be ticked: line k of the body is line k + 1 of the callout.
-      painted = withCalloutFootnotes(this.text, "body", view.state, () => decorate(body, view, this.chain, (line) => this.tick(view, dom, line + 1)));
+      painted = withCalloutFootnotes(this.text, "body", view.state, () => decorate(body, view, this.chain, (line) => this.tick(view, dom, line + 1)), at);
       paintLines(painted, content);
     }
     const fold = header.fold ? h("div", { class: "callout-fold" }, icon("chevron-down")) : null;

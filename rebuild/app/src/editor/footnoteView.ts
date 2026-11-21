@@ -36,10 +36,58 @@ export function footnotePreview(node: Node): FootnotePreview | null {
   return host ? previews.get(host) ?? null : null;
 }
 
-/** Changes when any footnote's number or text changes, so a stale hover is redrawn. */
-function signature(index: FootnoteIndex) {
+/** The note numbered `n`, or null. Numbers are contiguous from 1, so this is a direct lookup. */
+export function noteByNumber(index: FootnoteIndex, n: number): FootnoteNote | null {
+  const note = index.notes[n - 1];
+  return note && note.n === n ? note : null;
+}
+
+/** Where a Reading-view superscript scrolls: the definition body, or just inside an inline footnote. */
+export function footnoteJump(index: FootnoteIndex, n: number): number | null {
+  const note = noteByNumber(index, n);
+  return note ? note.jump : null;
+}
+
+/** Where a back-link scrolls: that citation's position in the note. */
+export function footnoteBackPos(index: FootnoteIndex, n: number, ordinal: number): number | null {
+  const note = noteByNumber(index, n);
+  const ref = note ? index.refs[note.refs[ordinal]] : undefined;
+  return ref && ref.n === n && ref.ordinal === ordinal ? ref.from : null;
+}
+
+/** First ref whose end is past `pos`. Refs are in document order. */
+function firstRefAt(refs: readonly FootnoteRef[], pos: number) {
+  let lo = 0;
+  let hi = refs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (refs[mid].to <= pos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function refsBetween(refs: readonly FootnoteRef[], from: number, to: number) {
+  const out: FootnoteRef[] = [];
+  for (let i = firstRefAt(refs, from); i < refs.length && refs[i].from < to; i++) {
+    const ref = refs[i];
+    if (ref.from >= from && ref.to <= to) out.push(ref);
+  }
+  return out;
+}
+
+/**
+ * What a callout or table is showing for the footnotes in `[from, to)`.
+ * Empty when that block has none. The block is drawn again when this changes.
+ */
+export function footnoteBlockKey(state: EditorState, from: number, to: number): string {
+  const index = footnotesIn(state);
   let s = "";
-  for (const note of index.notes) s += `${note.n}\0${note.refs.length}\0${note.body}\0`;
+  for (const ref of refsBetween(index.refs, from, to)) {
+    if (ref.n <= 0) continue;
+    const note = noteByNumber(index, ref.n);
+    s += `${ref.from - from}:${ref.n}:${ref.ordinal}:${note?.body ?? ""}\0`;
+  }
   return s;
 }
 
@@ -79,12 +127,15 @@ function segmentLocal(segs: { local: number; parent: number; len: number }[], po
   return null;
 }
 
-/** A callout's title or body, mapped back onto the note so `[^id]` keeps the note's number. */
-export function withCalloutFootnotes<T>(raw: string, part: "title" | "body", parent: EditorState, fn: () => T): T {
+/**
+ * A callout's title or body, mapped back onto the note so `[^id]` keeps the note's number.
+ * `origin` is where `raw` sits in the note. Without it, a callout whose text occurs once is found by searching.
+ */
+export function withCalloutFootnotes<T>(raw: string, part: "title" | "body", parent: EditorState, fn: () => T, origin?: number): T {
   if (!raw.includes("[^") && !raw.includes("^[")) return fn();
-  const origin = locateUnique(parent.doc, raw);
-  if (origin == null) return fn();
-  const slice = part === "title" ? titleSlice(raw, origin, footnotesIn(parent)) : bodySlice(raw, origin, footnotesIn(parent));
+  const at = origin ?? locateUnique(parent.doc, raw);
+  if (at == null || at < 0) return fn();
+  const slice = part === "title" ? titleSlice(raw, at, footnotesIn(parent)) : bodySlice(raw, at, footnotesIn(parent));
   return slice ? withFrame({ kind: "slice", slice }, fn) : fn();
 }
 
@@ -152,9 +203,23 @@ function project(slice: Slice, length: number): FootnoteRef[] {
   return out;
 }
 
-function lookupFor(index: FootnoteIndex, note: FootnoteNote): Lookup {
-  const labels = new Map<string, number>();
+const labelCache = new WeakMap<FootnoteIndex, Map<string, number>>();
+const lookupCache = new WeakMap<FootnoteIndex, Map<number, Lookup>>();
+
+function labelsOf(index: FootnoteIndex) {
+  let labels = labelCache.get(index);
+  if (labels) return labels;
+  labels = new Map();
   for (const item of index.notes) if (item.label) labels.set(item.label, item.n);
+  labelCache.set(index, labels);
+  return labels;
+}
+
+function lookupFor(index: FootnoteIndex, note: FootnoteNote): Lookup {
+  let cache = lookupCache.get(index);
+  if (!cache) lookupCache.set(index, (cache = new Map()));
+  const hit = cache.get(note.n);
+  if (hit) return hit;
   let from = 0;
   let to = 0;
   if (note.label) {
@@ -162,12 +227,14 @@ function lookupFor(index: FootnoteIndex, note: FootnoteNote): Lookup {
     from = def?.bodyFrom ?? 0;
     to = def?.contentTo ?? 0;
   } else {
-    const ref = index.refs.find((r) => r.n === note.n && !r.label);
-    from = ref ? ref.from + 2 : 0;
-    to = ref ? ref.to - 1 : 0;
+    const ref = index.refs[note.refs[0]];
+    from = ref && !ref.label ? ref.from + 2 : 0;
+    to = ref && !ref.label ? ref.to - 1 : 0;
   }
-  const inside = index.refs.filter((r) => r.n > 0 && r.from >= from && r.to <= to);
-  return { index, labels, inside };
+  const inside = refsBetween(index.refs, from, to).filter((ref) => ref.n > 0);
+  const lookup = { index, labels: labelsOf(index), inside };
+  cache.set(note.n, lookup);
+  return lookup;
 }
 
 function applyLookup(own: FootnoteIndex, lookup: Lookup): FootnoteRef[] {
@@ -197,21 +264,47 @@ export function paintFootnote(parent: HTMLElement, view: EditorView, index: Foot
   return painted;
 }
 
-function goTo(view: EditorView, n: number) {
-  const index = footnotesIn(view.state);
-  const note = index.notes.find((item) => item.n === n);
-  if (!note) return;
-  if (view.state.facet(readingMode)) {
-    view.dom.querySelector(`[data-fn-def="${n}"]`)?.scrollIntoView({ block: "nearest" });
+/** A row painted for this embed, not one that belongs to the note on screen. */
+function inScope(scope: ParentNode, selector: string): HTMLElement | null {
+  return scope.querySelector<HTMLElement>(selector);
+}
+
+function outsideEmbed(root: ParentNode, selector: string): HTMLElement | null {
+  const all = root.querySelectorAll<HTMLElement>(selector);
+  for (const el of all) if (!el.closest(".markdown-embed")) return el;
+  return null;
+}
+
+function goTo(view: EditorView, n: number, scope: ParentNode | null) {
+  if (scope) {
+    inScope(scope, `[data-fn-def="${n}"]`)?.scrollIntoView({ block: "nearest" });
     return;
   }
-  const pos = Math.max(0, Math.min(note.jump, view.state.doc.length));
-  view.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
+  const index = footnotesIn(view.state);
+  if (!noteByNumber(index, n)) return;
+  if (view.state.facet(readingMode)) {
+    const pos = view.state.doc.length;
+    view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: "nearest" }) });
+    const settle = () => outsideEmbed(view.dom, `[data-fn-def="${n}"]`)?.scrollIntoView({ block: "nearest" });
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(settle);
+    else settle();
+    return;
+  }
+  const jump = footnoteJump(index, n);
+  if (jump == null) return;
+  const pos = Math.max(0, Math.min(jump, view.state.doc.length));
+  view.dispatch({ selection: { anchor: pos }, scrollIntoView: true, effects: EditorView.scrollIntoView(pos, { y: "nearest" }) });
   view.focus();
 }
 
-function goBack(view: EditorView, id: string) {
-  view.dom.querySelector(`[data-fn-ref="${id}"]`)?.scrollIntoView({ block: "nearest" });
+function goBack(view: EditorView, n: number, ordinal: number, scope: ParentNode | null) {
+  if (scope) {
+    inScope(scope, `[data-fn-ref="${n}:${ordinal}"]`)?.scrollIntoView({ block: "nearest" });
+    return;
+  }
+  const pos = footnoteBackPos(footnotesIn(view.state), n, ordinal);
+  if (pos == null) return;
+  view.dispatch({ effects: EditorView.scrollIntoView(Math.max(0, Math.min(pos, view.state.doc.length)), { y: "nearest" }) });
 }
 
 const formatting = Decoration.mark({ class: "cm-formatting" });
@@ -224,11 +317,13 @@ class FootnoteRefWidget extends WidgetType {
     readonly ordinal: number,
     readonly preview: FootnotePreview,
     readonly sig: string,
+    /** An embedded note numbers itself and scrolls inside its own `.markdown-embed`. */
+    readonly embedded = false,
   ) {
     super();
   }
   eq(other: FootnoteRefWidget) {
-    return other.n === this.n && other.ordinal === this.ordinal && other.sig === this.sig;
+    return other.n === this.n && other.ordinal === this.ordinal && other.embedded === this.embedded && other.sig === this.sig;
   }
   toDOM(view: EditorView) {
     const sup = h("sup", { class: "cm-footnote-ref" });
@@ -249,7 +344,8 @@ class FootnoteRefWidget extends WidgetType {
     a.addEventListener("mousedown", stop);
     a.addEventListener("click", (e) => {
       stop(e);
-      goTo(EditorView.findFromDOM(a) ?? view, this.n);
+      const host = EditorView.findFromDOM(a) ?? view;
+      goTo(host, this.n, this.embedded ? a.closest(".markdown-embed") : null);
     });
     return sup;
   }
@@ -261,12 +357,17 @@ class FootnoteRefWidget extends WidgetType {
 class FootnoteSectionWidget extends WidgetType {
   readonly sig: string;
   private painted: Painted[] = [];
-  constructor(readonly index: FootnoteIndex) {
+  constructor(
+    readonly index: FootnoteIndex,
+    /** An embedded note's list scrolls inside its own `.markdown-embed`. */
+    readonly embedded = false,
+  ) {
     super();
-    this.sig = signature(index);
+    this.sig = index.sig;
+    for (const note of index.notes) lookupFor(index, note);
   }
   eq(other: FootnoteSectionWidget) {
-    return other.sig === this.sig;
+    return other.embedded === this.embedded && other.sig === this.sig;
   }
   toDOM(view: EditorView) {
     const ol = h("ol", { class: "cm-footnote-list" });
@@ -288,7 +389,8 @@ class FootnoteSectionWidget extends WidgetType {
         a.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
-          goBack(EditorView.findFromDOM(a) ?? view, id);
+          const host = EditorView.findFromDOM(a) ?? view;
+          goBack(host, note.n, ref.ordinal, this.embedded ? a.closest(".markdown-embed") : null);
         });
         backs.append(a);
       }
@@ -313,7 +415,7 @@ function readingBlocks(state: EditorState, index: FootnoteIndex): DecorationSet 
   for (const def of index.defs) {
     if (def.from >= 0 && def.to > def.from && def.to <= len) out.push(defHide.range(def.from, def.to));
   }
-  if (index.notes.length) out.push(Decoration.widget({ widget: new FootnoteSectionWidget(index), block: true, side: 1 }).range(len));
+  if (index.notes.length) out.push(Decoration.widget({ widget: new FootnoteSectionWidget(index, false), block: true, side: 1 }).range(len));
   return out.length ? Decoration.set(out, true) : Decoration.none;
 }
 
@@ -371,7 +473,15 @@ function hits(ranges: readonly { from: number; to: number }[], from: number, to:
 }
 
 function insideDef(defs: readonly FootnoteDef[], from: number, to: number) {
-  return defs.some((def) => from >= def.from && to <= def.to);
+  let lo = 0;
+  let hi = defs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (defs[mid].to <= from) lo = mid + 1;
+    else hi = mid;
+  }
+  const def = defs[lo];
+  return !!def && from >= def.from && to <= def.to;
 }
 
 /**
@@ -415,18 +525,30 @@ export function footnoteDecorations(
     skipInDefs = reading;
     dim = !reading;
   }
-  const sig = signature(index);
+  const sig = index.sig;
+  const embedded = section;
   const skipDrawn = state === view.state && !active ? drawnCovers(state, ranges, sel, reading, tableLine) : () => false;
   const out: Range<Decoration>[] = [];
   const reveal = (from: number, to: number) => !reading && sel.some((r) => r.from <= to && r.to >= from);
-  for (const ref of refs) {
-    if (ref.n <= 0 || ref.from >= ref.to || ref.from < 0 || ref.to > len) continue;
-    if (skipInDefs && insideDef(index.defs, ref.from, ref.to)) continue;
-    if (skipDrawn(ref.from, ref.to) || !hits(ranges, ref.from, ref.to)) continue;
-    const note = index.notes.find((item) => item.n === ref.n);
-    if (!note) continue;
-    if (!active && reveal(ref.from, ref.to)) out.push(formatting.range(ref.from, ref.to));
-    else out.push(Decoration.replace({ widget: new FootnoteRefWidget(ref.n, ref.ordinal, { body: note.body, index, note }, sig) }).range(ref.from, ref.to));
+  const ordered = ranges.length < 2 ? ranges : [...ranges].sort((a, b) => a.from - b.from);
+  let cursor = 0;
+  let emitted = -1;
+  for (const range of ordered) {
+    if (cursor < refs.length && refs[cursor].from >= range.to) continue;
+    while (cursor < refs.length && refs[cursor].to <= range.from) cursor++;
+    for (let i = cursor; i < refs.length && refs[i].from < range.to; i++) {
+      if (i <= emitted) continue;
+      emitted = i;
+      const ref = refs[i];
+      if (ref.n <= 0 || ref.from >= ref.to || ref.from < 0 || ref.to > len) continue;
+      if (ref.to <= range.from) continue;
+      if (skipInDefs && insideDef(index.defs, ref.from, ref.to)) continue;
+      if (skipDrawn(ref.from, ref.to)) continue;
+      const note = noteByNumber(index, ref.n);
+      if (!note) continue;
+      if (!active && reveal(ref.from, ref.to)) out.push(formatting.range(ref.from, ref.to));
+      else out.push(Decoration.replace({ widget: new FootnoteRefWidget(ref.n, ref.ordinal, { body: note.body, index, note }, sig, embedded) }).range(ref.from, ref.to));
+    }
   }
   if (dim) {
     for (const def of index.defs) {
@@ -439,6 +561,6 @@ export function footnoteDecorations(
       if (def.from >= 0 && def.to > def.from && def.to <= len) out.push(defHide.range(def.from, def.to));
     }
   }
-  if (section && index.notes.length) out.push(Decoration.widget({ widget: new FootnoteSectionWidget(index), block: true, side: 1 }).range(len));
+  if (section && index.notes.length) out.push(Decoration.widget({ widget: new FootnoteSectionWidget(index, true), block: true, side: 1 }).range(len));
   return out;
 }

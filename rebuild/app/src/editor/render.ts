@@ -86,13 +86,21 @@ const outerTasks = new WeakMap<Element, (line: number) => void>();
 
 /** A callout or a table, drawn in place of its lines (blocks.ts) from their text. */
 export abstract class BlockWidget extends DrawnWidget {
+  /** Where this block sits in the note. Not part of equality: moving it does not redraw it. */
+  origin = -1;
+  /** Footnote numbers and previews this block is showing. A change draws it again. */
+  readonly fnKey: string;
   constructor(
     readonly text: string,
     readonly chain: readonly string[],
     /** Bumped to draw it again when files its embeds point at may have changed. */
     readonly files = 0,
+    origin = -1,
+    fnKey = "",
   ) {
     super();
+    this.fnKey = fnKey;
+    Object.defineProperty(this, "origin", { value: origin, writable: true, enumerable: false, configurable: true });
   }
   /**
    * Its box, with "Edit this block": a click on it (not on a link, nor one
@@ -207,11 +215,35 @@ export function paintRange(p: Painted, parent: HTMLElement, from: number, to: nu
   text(to);
 }
 
+function paintEndWidgets(p: Painted, parent: HTMLElement) {
+  const end = p.state.doc.length;
+  p.decos.between(end, end + 1, (f, _t, deco) => {
+    if (f === end && deco.spec.block && deco.spec.widget) parent.append(widgetDom(p, deco.spec.widget, f));
+  });
+}
+
 /** Paint the lines of `p` into `parent`, block widgets in place of the lines they cover. */
 export function paintLines(p: Painted, parent: HTMLElement) {
   const doc = p.state.doc;
+  // A block range that ends at the next line's start covers up to that line, not through it.
+  // A range that ends at a line's last character covers that line. The widget at `doc.length`
+  // is painted on its own, including when a definition's range consumed the final empty line.
+  let skippedEnd = false;
   for (let n = 1; n <= doc.lines; ) {
     const line = doc.line(n);
+    if (line.from === doc.length) {
+      let replaced = false;
+      p.decos.between(line.from, line.from, (f, _t, deco) => {
+        if (f === line.from && deco.spec.block) replaced = true;
+      });
+      if (replaced) skippedEnd = true;
+      else {
+        const el = h("div", { class: "cm-line", "data-line": String(n) });
+        el.append(h("br"));
+        parent.append(el);
+      }
+      break;
+    }
     const el = h("div", { class: "cm-line", "data-line": String(n) });
     let blockEnd = -1;
     p.decos.between(line.from, line.from, (f, t, deco) => {
@@ -228,7 +260,12 @@ export function paintLines(p: Painted, parent: HTMLElement) {
       if (f === t && !deco.spec.widget && deco.spec.class) el.classList.add(...deco.spec.class.split(" "));
     });
     if (blockEnd >= 0) {
-      n = doc.lineAt(blockEnd).number + 1;
+      let resume = doc.lines + 1;
+      if (blockEnd < doc.length) {
+        const at = doc.lineAt(blockEnd);
+        resume = at.from === blockEnd ? at.number : at.number + 1;
+      } else skippedEnd = true;
+      n = Math.max(line.number + 1, resume);
       continue;
     }
     paintRange(p, el, line.from, line.to);
@@ -236,14 +273,8 @@ export function paintLines(p: Painted, parent: HTMLElement) {
     parent.append(el);
     n++;
   }
-  // A block widget at the end of the text (the footnote list) is not on a line start
-  // when the text doesn't end with an empty line. The loop above only sees line starts.
   const end = doc.length;
-  if (doc.line(doc.lines).from !== end) {
-    p.decos.between(end, end + 1, (f, _t, deco) => {
-      if (f === end && deco.spec.block && deco.spec.widget) parent.append(widgetDom(p, deco.spec.widget, f));
-    });
-  }
+  if (doc.line(doc.lines).from !== end || skippedEnd) paintEndWidgets(p, parent);
 }
 
 /** Markdown rendered into `parent`; returns the painting, to `release` when the DOM goes. */
