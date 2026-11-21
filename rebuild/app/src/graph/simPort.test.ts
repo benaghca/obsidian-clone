@@ -335,3 +335,20 @@ test("a busy page keeps one position snapshot and a drag does not wait", async (
     await shutdown(sim);
   }
 }, 60_000);
+
+test("a built graph with no nodes is settled and does not keep ticking", async () => {
+  const sim = client(false);
+  try {
+    sim.resume();
+    sim.setGraph([], [], () => undefined);
+    expect(sim.settled).toBe(true);
+    const ticks = sim.ticks;
+    await sleep(80);
+    expect(sim.settled).toBe(true);
+    expect(sim.ticks).toBe(ticks);
+    sim.setGraph(["a", "b"], pair, () => undefined);
+    expect(sim.settled).toBe(false);
+  } finally {
+    await shutdown(sim);
+  }
+});

@@ -22,6 +22,8 @@ export interface PaintPicture {
 
 export interface PaintFrame {
   type: "frame";
+  /** Identifies this camera snapshot. The page hit-tests the last one that finished painting. */
+  gen: number;
   width: number;
   height: number;
   ratio: number;
@@ -64,8 +66,15 @@ export function isPaintMessage(data: { type?: string } | null | undefined): data
  * Paint onto a transferred canvas. A new graph holds the previous bitmap
  * until its picture arrives, so a tick cannot draw the new positions with
  * the previous labels.
+ *
+ * `onPresented` runs after a paint finishes, with that frame's gen and the
+ * positions that were drawn. Hit testing on the page uses those, not whatever
+ * the page has moved on to since.
  */
-export function createGraphPainter(onFills?: (fills: string[]) => void) {
+export function createGraphPainter(
+  onFills?: (fills: string[]) => void,
+  onPresented?: (gen: number, x: Float64Array, y: Float64Array) => void,
+) {
   let surface: OffscreenCanvas | null = null;
   let ctx: OffscreenCanvasRenderingContext2D | null = null;
   let picture: PaintPicture | null = null;
@@ -74,17 +83,20 @@ export function createGraphPainter(onFills?: (fills: string[]) => void) {
   let highlighted: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
   let live: LiveSim | null = null;
   let pictureStale = false;
-  let scheduled = false;
+  let paintTimer: ReturnType<typeof setTimeout> | null = null;
   let reportFills: (() => void) | null = null;
   let ready = false;
 
+  // A microtask would paint at the end of this message, before the next camera
+  // frame or drag move already waiting on the port. One timer lets those
+  // messages land first, so a slow draw is followed by the latest picture
+  // instead of every superseded one.
   const schedule = () => {
-    if (scheduled || !ctx) return;
-    scheduled = true;
-    queueMicrotask(() => {
-      scheduled = false;
+    if (paintTimer !== null || !ctx) return;
+    paintTimer = setTimeout(() => {
+      paintTimer = null;
       paint();
-    });
+    }, 0);
   };
 
   const paint = () => {
@@ -123,8 +135,14 @@ export function createGraphPainter(onFills?: (fills: string[]) => void) {
       });
     } catch (err) {
       console.error("graph worker paint", err);
+      return;
     }
     reportFills?.();
+    if (onPresented) {
+      const x = new Float64Array(live.x);
+      const y = new Float64Array(live.y);
+      onPresented(frame.gen, x, y);
+    }
   };
 
   return {

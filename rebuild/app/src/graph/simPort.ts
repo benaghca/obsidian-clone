@@ -65,7 +65,8 @@ export type SimToMain =
       alpha: number;
       alphaTarget: number;
       settled: boolean;
-    };
+    }
+  | { type: "presented"; gen: number; x: Float64Array; y: Float64Array };
 
 export interface SimScope {
   postMessage(message: SimToMain, transfer: Transferable[]): void;

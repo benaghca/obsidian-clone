@@ -5,10 +5,15 @@
 import { createGraphPainter, isPaintMessage, type PaintToWorker } from "./simPaint";
 import { attachSim, type SimScope, type SimToMain, type SimToWorker } from "./simPort";
 
-const painter = createGraphPainter((fills) => {
-  if (!import.meta.env.DEV) return;
-  (self as unknown as SimScope).postMessage({ type: "fills", fills } as unknown as SimToMain, []);
-});
+const painter = createGraphPainter(
+  (fills) => {
+    if (!import.meta.env.DEV) return;
+    (self as unknown as SimScope).postMessage({ type: "fills", fills } as unknown as SimToMain, []);
+  },
+  (gen, x, y) => {
+    (self as unknown as SimScope).postMessage({ type: "presented", gen, x, y }, [x.buffer, y.buffer]);
+  },
+);
 const simSide: SimScope = {
   postMessage(message, transfer) {
     (self as unknown as SimScope).postMessage(message, transfer);

@@ -29,6 +29,7 @@ interface FakeNode {
   removeAttribute(name: string): void;
   addEventListener(type: string, fn: Fn, opts?: unknown): void;
   removeEventListener(type: string, fn: Fn): void;
+  dispatchEvent(event: { type: string; preventDefault?: () => void } & Record<string, unknown>): void;
   append(...nodes: unknown[]): void;
   appendChild(node: FakeNode): FakeNode;
   replaceChildren(...nodes: unknown[]): void;
@@ -87,8 +88,8 @@ function make(tag: string): FakeNode {
     isConnected: true,
     offsetWidth: 240,
     offsetHeight: 80,
-    width: 0,
-    height: 0,
+    width: tag === "canvas" ? 300 : 0,
+    height: tag === "canvas" ? 150 : 0,
     transferred: false,
     textContent: "",
     idNum: ++seq,
@@ -154,6 +155,10 @@ function make(tag: string): FakeNode {
     },
     removeEventListener(type, fn) {
       listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      if (typeof event.preventDefault !== "function") event.preventDefault = () => {};
+      for (const fn of listeners.get(event.type) ?? []) fn(event);
     },
     append(...parts) {
       for (const part of parts) {
@@ -579,4 +584,152 @@ test("a transfer or a worker context failure replaces the canvas and still draws
   expect(ids()).toEqual(["A.md"]);
   failed.dispose();
   expect(FakeWorker.all[0].terminated).toBe(1);
+});
+
+function armOffscreen() {
+  transferEnabled = true;
+  (globalThis as unknown as { OffscreenCanvas: new (w: number, h: number) => { getContext(): unknown } }).OffscreenCanvas = class {
+    constructor(_w: number, _h: number) {}
+    getContext() {
+      return {};
+    }
+  };
+}
+
+function cssSize(node: FakeNode): { width: number; height: number; styleWidth: string; styleHeight: string } {
+  const style = node.style as unknown as { width: string; height: string };
+  return { width: node.width, height: node.height, styleWidth: style.width, styleHeight: style.height };
+}
+
+test("a paint failure or worker error after measuring replaces the canvas at the pane size", async () => {
+  useWorker();
+  armOffscreen();
+  const ws = () => host(workspace([note("A.md"), note("B.md")], { outgoing: { "A.md": ["B.md"] } }), false);
+
+  const painted = createGraphView(ws());
+  painted.setActive(true);
+  flushFrames();
+  const paintWorker = FakeWorker.all[0];
+  paintWorker.onmessage?.({ data: { type: "paint", ok: false } });
+  const paintCanvas = canvases(painted.el as unknown as FakeNode)[0];
+  expect(cssSize(paintCanvas)).toEqual({ width: 800, height: 600, styleWidth: "800px", styleHeight: "600px" });
+  expect(paintCanvas.transferred).toBe(false);
+  painted.dispose();
+
+  useWorker();
+  const broken = createGraphView(ws());
+  broken.setActive(true);
+  flushFrames();
+  const errWorker = FakeWorker.all[0];
+  errWorker.onerror?.({ message: "worker died", error: new Error("worker died") });
+  const errCanvas = canvases(broken.el as unknown as FakeNode)[0];
+  expect(cssSize(errCanvas)).toEqual({ width: 800, height: 600, styleWidth: "800px", styleHeight: "600px" });
+  expect(errCanvas.width).not.toBe(300);
+  expect(errCanvas.height).not.toBe(150);
+  broken.dispose();
+});
+
+test("a click hits the node on the last presented frame", async () => {
+  useWorker();
+  armOffscreen();
+  const opened: string[] = [];
+  const viewHost = host(workspace([note("A.md"), note("B.md")], { outgoing: { "A.md": ["B.md"] } }), false);
+  viewHost.open = ((path: string) => opened.push(path)) as unknown as ViewHost["open"];
+  const view = createGraphView(viewHost);
+  view.setActive(true);
+  flushFrames();
+  const worker = FakeWorker.all[0];
+  const frame = [...worker.messages].reverse().find((msg) => msg.type === "frame") as { gen: number } | undefined;
+  const graph = [...worker.messages].reverse().find((msg) => msg.type === "graph") as { gen: number; ctrl: number } | undefined;
+  expect(frame?.gen).toBeGreaterThan(0);
+  // Screen centre-left is world (-300, -200) at the measured 800×600 camera.
+  // The bitmap shows B there. The page has since moved A there and zoomed.
+  worker.onmessage?.({
+    data: { type: "presented", gen: frame!.gen, x: Float64Array.of(10000, -300), y: Float64Array.of(10000, -200) },
+  });
+  worker.onmessage?.({
+    data: {
+      type: "state",
+      gen: graph!.gen,
+      ctrl: graph!.ctrl,
+      tick: 1,
+      x: Float64Array.of(-300, 10000),
+      y: Float64Array.of(-200, 10000),
+      vx: new Float64Array(2),
+      vy: new Float64Array(2),
+      rng: 1,
+      alpha: 1,
+      alphaTarget: 0,
+      settled: false,
+    },
+  });
+  const canvas = canvases(view.el as unknown as FakeNode)[0];
+  canvas.dispatchEvent({ type: "wheel", clientX: 100, clientY: 100, deltaY: -200, deltaMode: 0, ctrlKey: false, preventDefault() {} });
+  const at = { clientX: 100, clientY: 100, button: 0, pointerId: 1, ctrlKey: false, metaKey: false, altKey: false, preventDefault() {} };
+  canvas.dispatchEvent({ ...at, type: "pointerdown" });
+  canvas.dispatchEvent({ ...at, type: "pointerup" });
+  expect(opened).toEqual(["B.md"]);
+  view.dispose();
+});
+
+function dropGraphSettingsWrite() {
+  const store = settings as unknown as {
+    timers: Map<string, number>;
+    retryTimers: Map<string, number>;
+    failed: Set<string>;
+  };
+  const pending = store.timers.get("graph.json");
+  if (pending) clearTimeout(pending);
+  store.timers.delete("graph.json");
+  const retry = store.retryTimers.get("graph.json");
+  if (retry) clearTimeout(retry);
+  store.retryTimers.delete("graph.json");
+  store.failed.delete("graph.json");
+}
+
+test("an empty filter draws its empty state and the frame queue drains before and after clearing it", async () => {
+  useWorker();
+  armOffscreen();
+  const prev = (settings.get("graph.json") as { search: string }).search;
+  try {
+    expect(settings.set("graph.json", "search", "file:zzzz-none")).toBe(true);
+    dropGraphSettingsWrite();
+    const view = createGraphView(host(workspace([note("A.md"), note("B.md")], { outgoing: { "A.md": ["B.md"] } }), false));
+    view.setActive(true);
+    flushFrames(8);
+    expect(ids()).toEqual([]);
+    expect(FakeWorker.all[0].messages.some((msg) => msg.type === "picture" || msg.type === "frame")).toBe(true);
+    expect(frames.some(Boolean)).toBe(false);
+
+    expect(settings.set("graph.json", "search", "")).toBe(true);
+    dropGraphSettingsWrite();
+    flushFrames(3);
+    expect(ids()).toEqual(["A.md", "B.md"]);
+    expect(frames.some(Boolean)).toBe(true);
+
+    const worker = FakeWorker.all[0];
+    const graph = [...worker.messages].reverse().find((msg) => msg.type === "graph") as { gen: number; ctrl: number };
+    worker.onmessage?.({
+      data: {
+        type: "state",
+        gen: graph.gen,
+        ctrl: graph.ctrl,
+        tick: 1,
+        x: new Float64Array(2),
+        y: new Float64Array(2),
+        vx: new Float64Array(2),
+        vy: new Float64Array(2),
+        rng: 1,
+        alpha: 0,
+        alphaTarget: 0,
+        settled: true,
+      },
+    });
+    flushFrames(8);
+    expect(frames.some(Boolean)).toBe(false);
+    view.dispose();
+  } finally {
+    settings.set("graph.json", "search", prev);
+    dropGraphSettingsWrite();
+  }
 });

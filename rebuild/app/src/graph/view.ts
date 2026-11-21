@@ -98,6 +98,9 @@ export function createGraphView(host: GraphHost) {
     onPaint(ok: boolean) {
       if (!ok) usePageDrawing();
     },
+    onPresented(gen: number, x: Float64Array, y: Float64Array) {
+      notePresented(gen, x, y);
+    },
   };
   const box = openSimWorker(hooks);
   // Transfer before getContext. A context already on the element cannot be moved.
@@ -109,6 +112,18 @@ export function createGraphView(host: GraphHost) {
   let pictureDirty = false;
   /** Last camera and hover snapshot posted to the worker. */
   let postedFrame = "";
+  /** Bumps each time a camera snapshot is posted. The worker echoes the one it finished painting. */
+  let paintGen = 0;
+  interface HitSnap {
+    gen: number;
+    model: GraphModel;
+    radius: Float64Array;
+    cam: ReturnType<typeof camera>;
+    sizeMult: number;
+  }
+  /** Model, positions and camera of the bitmap on screen. Clicks use this, not the page's newer state. */
+  let presented: (HitSnap & { x: Float64Array; y: Float64Array }) | null = null;
+  const pendingHits = new Map<number, HitSnap>();
   if (box.started && canTransferCanvas(canvas)) {
     let handed = false;
     try {
@@ -359,9 +374,10 @@ export function createGraphView(host: GraphHost) {
     }
     if (hoverFade === 0 && hovered < 0) shownHover = -1;
     if (follow) followFocus();
-    // Nodes may have moved under a still pointer.
+    // Nodes may have moved under a still pointer. Hover indices have to match
+    // the model the next paint will draw; a click still uses the picture on screen.
     const { pointer } = input;
-    if (pointer && !input.drag && !input.panning && more) setHover(nodeAt(pointer.x, pointer.y));
+    if (pointer && !input.drag && !input.panning && more && shownHit().model === model) setHover(nodeAt(pointer.x, pointer.y));
     // Settling on its own with a slow canvas: draw every other frame.
     const touched = !!input.drag?.moved || input.panning || cam.zoomAt !== null || hoverFade !== want;
     if (!more || touched || lastCost < SLOW_FRAME || ++frameCount % 2 === 0) {
@@ -495,8 +511,17 @@ export function createGraphView(host: GraphHost) {
     const hoverChanged = shownHover !== sentHover;
     if (stamp === postedFrame && !hoverChanged) return;
     postedFrame = stamp;
+    const gen = ++paintGen;
+    pendingHits.set(gen, {
+      gen,
+      model,
+      radius,
+      cam: { width: cam.width, height: cam.height, scale: cam.scale, target: cam.scale, offX: cam.offX, offY: cam.offY, zoomAt: null },
+      sizeMult: cfg.nodeSizeMultiplier,
+    });
     const msg: PaintFrame = {
       type: "frame",
+      gen,
       width: cam.width,
       height: cam.height,
       ratio,
@@ -525,8 +550,28 @@ export function createGraphView(host: GraphHost) {
 
   // ----- hit testing and hover -----
 
-  /** The node under a point (canvas pixels), or -1. */
-  const nodeAt = (px: number, py: number) => hitTest(cam, px, py, sim.x, sim.y, radius, cfg.nodeSizeMultiplier);
+  /** The picture on screen while the worker is drawing, otherwise the page's live graph. */
+  function shownHit() {
+    if (offscreen && presented) return presented;
+    return { model, x: sim.x, y: sim.y, radius, cam, sizeMult: cfg.nodeSizeMultiplier };
+  }
+
+  function notePresented(gen: number, x: Float64Array, y: Float64Array) {
+    if (presented && presented.gen === gen) {
+      presented = { ...presented, x, y };
+      return;
+    }
+    const snap = pendingHits.get(gen);
+    if (!snap) return;
+    presented = { ...snap, x, y };
+    for (const key of [...pendingHits.keys()]) if (key <= gen) pendingHits.delete(key);
+  }
+
+  /** The node under a point (canvas pixels), or -1. Matches the last painted frame. */
+  const nodeAt = (px: number, py: number) => {
+    const hit = shownHit();
+    return hitTest(hit.cam, px, py, hit.x, hit.y, hit.radius, hit.sizeMult);
+  };
 
   function setHover(i: number) {
     if (i === hovered) return;
@@ -536,7 +581,8 @@ export function createGraphView(host: GraphHost) {
       highlighted.fill(0);
       highlighted[i] = 1;
       for (let k = adjStart[i]; k < adjStart[i + 1]; k++) highlighted[adj[k]] = 1;
-      canvas.title = model.nodes[i].path ?? model.nodes[i].label;
+      const node = shownHit().model.nodes[i];
+      canvas.title = node?.path ?? node?.label ?? "";
     } else canvas.removeAttribute("title");
     invalidate();
   }
@@ -556,7 +602,7 @@ export function createGraphView(host: GraphHost) {
       sim.unpin(i);
       invalidate();
     },
-    click: (i, where) => openNode(model.nodes[i], where),
+    click: (i, where) => openNode(shownHit().model.nodes[i], where),
     panStart() {
       follow = false;
       el.classList.add("is-panning");
@@ -576,7 +622,7 @@ export function createGraphView(host: GraphHost) {
       invalidate();
     },
     menu(i, at) {
-      const node = model.nodes[i];
+      const node = shownHit().model.nodes[i];
       if (node?.path && node.kind === "note") host.menu(node.path, at);
     },
   });
@@ -739,6 +785,12 @@ export function createGraphView(host: GraphHost) {
       postedFrame = "";
     }
     ctx = contextOf(canvas);
+    // The replacement is a fresh element: 300×150 and no CSS size. measure()
+    // will not run again when the pane size is unchanged, and setRatio()
+    // skips when the ratio is unchanged, so the next frame would clip.
+    presented = null;
+    pendingHits.clear();
+    setRatio(ratio, true);
     if (active) {
       setProbe(canvas, cam, () => ({ model, x: sim.x, y: sim.y }), nodeAt);
       invalidate();
@@ -860,7 +912,10 @@ function failedWorker(err: unknown): WorkerBox {
   };
 }
 
-function openSimWorker(hooks: { onPaint(ok: boolean): void }): WorkerBox {
+function openSimWorker(hooks: {
+  onPaint(ok: boolean): void;
+  onPresented(gen: number, x: Float64Array, y: Float64Array): void;
+}): WorkerBox {
   let worker: Worker;
   try {
     worker = new Worker(new URL("./simWorker.ts", import.meta.url), { type: "module" });
@@ -884,6 +939,10 @@ function openSimWorker(hooks: { onPaint(ok: boolean): void }): WorkerBox {
     }
     if ("type" in data && data.type === "paint") {
       hooks.onPaint(data.ok === true);
+      return;
+    }
+    if ("type" in data && data.type === "presented") {
+      hooks.onPresented(data.gen, data.x, data.y);
       return;
     }
     if ("type" in data && data.type === "ready") return;

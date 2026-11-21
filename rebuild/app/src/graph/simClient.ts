@@ -151,7 +151,13 @@ export function createSimClient(open: () => SimBox): GraphSim {
     onActivity: null,
     onLost: null,
     get settled() {
-      return alpha < ALPHA_MIN && alphaTarget === 0 && pins.size === 0;
+      // Nothing to integrate. The worker (and the page fallback) both skip
+      // ticking zero nodes, so a hot alpha would never cool and the view
+      // would keep asking for frames. An empty vault and a filter with no
+      // matches are already at rest.
+      if (pins.size > 0) return false;
+      if (local.n === 0) return true;
+      return alpha < ALPHA_MIN && alphaTarget === 0;
     },
     setGraph(ids, links, known, adjust) {
       gen++;
