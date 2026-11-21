@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { needsIndex, parseQuery, regexNotice, resultCount, resultSpans, spansOf, highlightsOf, matchCount } from "./searchQuery";
+import { lineHighlights } from "./searchView";
 import { blockRegions, sectionRegions, taskRegions } from "./searchRegions";
 import { searchVault } from "./searchVault";
 import type { Line } from "./searchQuery";
@@ -185,5 +186,44 @@ describe("search syntax", () => {
     expect(regexNotice(parseQuery("/(?=a)/"))).toBe("This regular expression uses syntax Grove cannot run.");
     expect(regexNotice(parseQuery("/foo/"))).toBeNull();
     expect(regexNotice(parseQuery("/(?:a)/"))).toBeNull();
+  });
+
+  it("keeps class escapes ASCII inside a class and outside one", () => {
+    expect(searchVault({ "é.md": "é" }, "/[\\w]/")).toEqual({});
+    expect(searchVault({ "é.md": "é" }, "/.*[\\w]/")).toEqual({});
+    expect(searchVault({ "é.md": "é" }, "/[\\W]/")?.["é.md"]).toBeTruthy();
+    expect(searchVault({ "D.md": "-" }, "/[\\W]/")?.["D.md"]).toBeTruthy();
+    expect(searchVault({ "A.md": "a" }, "/[\\w]/")?.["A.md"]).toBeTruthy();
+    expect(searchVault({ "A.md": "a" }, "/.*[\\w]/")?.["A.md"]).toBeTruthy();
+  });
+
+  it("shows the branch that matched a section, not a per-line anchor", () => {
+    const files = { "N.md": "start\nend" };
+    const hit = searchVault(files, "section:(/^end/ OR start)")?.["N.md"];
+    expect(hit?.lines).toEqual([1]);
+    expect(hit?.count).toBe(1);
+    // The paragraph `end\\nstart` is one block, so `/^end/` matches that window and
+    // only the line the match overlaps. The heading line stays out.
+    const nested = { "N.md": "# H\nend\nstart" };
+    expect(searchVault(nested, "section:(block:(/^end/))")?.["N.md"]?.lines).toEqual([2]);
+    // A wider section also contains `start\\nxx\\nend`. Only the block whose joined
+    // text is `start\\nend` is the match window.
+    const wider = { "N.md": "# H\nstart\nxx\nend\n\nstart\nend" };
+    expect(searchVault(wider, "section:(block:(/^start\\nend/))")?.["N.md"]?.lines).toEqual([6, 7]);
+  });
+
+  it("highlights every plain-query occurrence when the command sent no spans", () => {
+    const text = Array.from({ length: 129 }, () => "a").join(" ");
+    expect(lineHighlights(text, [], ["a"], false)).toHaveLength(129);
+    expect(lineHighlights(text, undefined, ["a"], false)).toHaveLength(129);
+    expect(lineHighlights(text, [{ from: 0, to: 1 }], ["a"], false)).toEqual([{ from: 0, to: 1 }]);
+  });
+
+  it("matches a nested quantifier without the backtracking engine", () => {
+    const text = `${"a".repeat(40)}c`;
+    const started = Date.now();
+    const hit = searchVault({ "N.md": text }, "/(a+)+b|c/");
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(hit?.["N.md"]?.lines).toEqual([1]);
   });
 });

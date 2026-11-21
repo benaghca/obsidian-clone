@@ -62,6 +62,21 @@ let queue: string[] = [];
 let pumping = false;
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 let issued = 0;
+let sessionSerial = 0;
+
+function mintSession(): string {
+  sessionSerial += 1;
+  return `q${sessionSerial.toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+/** One id per page load. A reload mints another, so its first request is not an old one. */
+let session = mintSession();
+
+/** Test hook: a reload resets the request counter and the session the backend keys on. */
+export function resetEmbeddedQuerySession(): void {
+  issued = 0;
+  session = mintSession();
+}
 
 function emptyView(message: string): QueryView {
   return { message, rows: [] };
@@ -124,7 +139,11 @@ async function pump() {
       current.view = view;
       for (const listener of current.listeners) listener(view);
     }
-    if (currentRequest && current.listeners.size && (current.revision !== revision || current.again)) enqueue(query);
+    // While the refresh timer is armed it is the only scheduler. Completing the
+    // scan early must not also enqueue, or the timer would run that query twice.
+    if (currentRequest && current.listeners.size && (current.revision !== revision || current.again)) {
+      if (!refreshTimer) enqueue(query);
+    }
   }
   pumping = false;
 }
@@ -136,7 +155,7 @@ function cancelled(err: unknown): boolean {
 
 async function runQuery(query: string, request: number): Promise<QueryView | null> {
   try {
-    const rows = (await api.searchEmbedded(query, request)).slice(0, NOTES);
+    const rows = (await api.searchEmbedded(query, request, session)).slice(0, NOTES);
     const notice = regexNotice(parseQuery(query, false));
     if (!rows.length) return emptyView(notice ?? "No matches.");
     return { message: notice, rows: rows.map((row) => ({ ...row, lines: row.lines.slice(0, LINES) })) };

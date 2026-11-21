@@ -501,20 +501,29 @@ fn search_match(state: State<'_, AppState>, queries: Vec<String>) -> Result<Vec<
     read_vault(&state, |v| Ok(v.index.search_match(&queries)))
 }
 
-/// Embedded ```query blocks. A separate request id from the search view, so the two
-/// do not cancel each other. The snapshot is taken under the read lock and the
-/// scan runs after that lock is dropped. `request` is the page's order; an older
-/// id is `cancelled` and does not move the id.
+/// Embedded ```query blocks. The request id is per window and per page load (`session`),
+/// so one note window does not cancel another, and a reload starts again at request 1.
+/// The search view uses a different slot, so the two do not cancel each other.
+/// The snapshot includes attachments, is taken under the read lock, and the scan runs
+/// after that lock is dropped. An older id on the same session is `cancelled`.
 #[tauri::command(async)]
-fn search_embedded(state: State<'_, AppState>, query: String, request: u64) -> Result<Vec<EmbeddedHit>, String> {
-    let (slot, owned) = state.search_gen.claim("embedded", request);
+fn search_embedded<R: tauri::Runtime>(
+    window: tauri::Window<R>,
+    state: State<'_, AppState>,
+    query: String,
+    request: u64,
+    session: Option<String>,
+) -> Result<Vec<EmbeddedHit>, String> {
+    let session = session.unwrap_or_default();
+    let key = search_scan::embedded_slot_key(window.label(), &session);
+    let (slot, owned) = state.search_gen.claim(&key, request);
     if !owned {
         return Err("cancelled".to_string());
     }
     let snap = {
         let guard = read(&state.inner);
         let vault = guard.vault.as_ref().ok_or_else(|| "no vault open".to_string())?;
-        vault.index.search_snap()
+        vault.index.search_embedded_snap()
     };
     snap.search_embedded(&query, || slot.load(std::sync::atomic::Ordering::Acquire) == request)
         .map_err(|()| "cancelled".to_string())

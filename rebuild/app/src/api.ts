@@ -201,8 +201,12 @@ export const api = {
     call<SearchNote[]>("search_notes", request === undefined ? { query, matchCase } : { query, matchCase, request }),
   searchLines: (query: string, matchCase: boolean, paths: string[], limit: number) => call<Record<string, SearchLine[]>>("search_lines", { query, matchCase, paths, limit }),
   searchMatch: (queries: string[]) => call<string[][]>("search_match", { queries }),
-  /** Embedded ```query blocks. `request` orders overlapping scans of that block list. */
-  searchEmbedded: (query: string, request: number) => call<EmbeddedHit[]>("search_embedded", { query, request }),
+  /**
+   * Embedded ```query blocks. `request` orders scans that share one window and
+   * one page load (`session`). A new window or a reload has its own session.
+   */
+  searchEmbedded: (query: string, request: number, session: string) =>
+    call<EmbeddedHit[]>("search_embedded", { query, request, session }),
   linkIndex: () => call<LinkIndex>("link_index"),
   /** Linked mentions for the requested targets only; targets with none are omitted. */
   backlinks: (paths: string[]) => call<Record<string, Backlink[]>>("backlinks", { paths }),

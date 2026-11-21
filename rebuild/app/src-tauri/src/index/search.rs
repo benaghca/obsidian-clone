@@ -9,11 +9,10 @@ use super::tags::is_js_space;
 use super::{basename, is_note_path, nameless_md, Index, Node};
 use crate::model::{EmbeddedHit, SearchLine, SearchNote, SearchSpan};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
-
-#[cfg(test)]
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::mem;
+use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! {
@@ -37,6 +36,154 @@ fn on_search_note(index: usize) {
     let _ = index;
 }
 
+/// Steps one note may spend inside regular-expression matching before the scan stops.
+const STEP_BUDGET: u64 = 2_000_000;
+
+/// Per-thread budget and cancel hook for the scan currently on this thread.
+/// `data` points at the closure `arm_gate` borrowed. [`GateGuard`] keeps that borrow alive.
+struct Gate {
+    armed: bool,
+    steps: u64,
+    dead: bool,
+    /// Embedded snippets stop after the page's line and span caps.
+    snippet: bool,
+    data: *mut (),
+    call: fn(*mut ()) -> bool,
+}
+
+fn live_noop(_: *mut ()) -> bool {
+    true
+}
+
+fn live_call<F: FnMut() -> bool>(data: *mut ()) -> bool {
+    unsafe { (*data.cast::<F>())() }
+}
+
+fn fresh_gate() -> Gate {
+    Gate {
+        armed: false,
+        steps: 0,
+        dead: false,
+        snippet: false,
+        data: std::ptr::null_mut(),
+        call: live_noop,
+    }
+}
+
+thread_local! {
+    static GATE: RefCell<Gate> = RefCell::new(fresh_gate());
+}
+
+struct GateGuard {
+    prev: Gate,
+}
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        let prev = mem::replace(&mut self.prev, fresh_gate());
+        GATE.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+fn arm_gate<F: FnMut() -> bool>(live: &mut F, snippet: bool) -> GateGuard {
+    let data = live as *mut F as *mut ();
+    GATE.with(|cell| {
+        let prev = mem::replace(
+            &mut *cell.borrow_mut(),
+            Gate {
+                armed: true,
+                steps: 0,
+                dead: false,
+                snippet,
+                data,
+                call: live_call::<F>,
+            },
+        );
+        GateGuard { prev }
+    })
+}
+
+enum GateStep {
+    Ok,
+    Stop,
+    Ask(*mut (), fn(*mut ()) -> bool),
+}
+
+fn charge(cost: u64) -> bool {
+    let step = GATE.with(|cell| {
+        let mut gate = cell.borrow_mut();
+        if !gate.armed {
+            return GateStep::Ok;
+        }
+        if gate.dead {
+            return GateStep::Stop;
+        }
+        gate.steps = gate.steps.saturating_add(cost.max(1));
+        if gate.steps > STEP_BUDGET {
+            gate.dead = true;
+            return GateStep::Stop;
+        }
+        GateStep::Ask(gate.data, gate.call)
+    });
+    match step {
+        GateStep::Ok => true,
+        GateStep::Stop => false,
+        GateStep::Ask(data, call) => {
+            let ok = call(data);
+            if !ok {
+                GATE.with(|cell| cell.borrow_mut().dead = true);
+            }
+            ok
+        }
+    }
+}
+
+/// One cancel check that does not spend the step budget. Word scans use only this.
+fn gate_alive() -> bool {
+    let step = GATE.with(|cell| {
+        let gate = cell.borrow();
+        if !gate.armed {
+            return GateStep::Ok;
+        }
+        if gate.dead {
+            return GateStep::Stop;
+        }
+        GateStep::Ask(gate.data, gate.call)
+    });
+    match step {
+        GateStep::Ok => true,
+        GateStep::Stop => false,
+        GateStep::Ask(data, call) => {
+            let ok = call(data);
+            if !ok {
+                GATE.with(|cell| cell.borrow_mut().dead = true);
+            }
+            ok
+        }
+    }
+}
+
+fn gate_dead() -> bool {
+    GATE.with(|cell| cell.borrow().dead)
+}
+
+/// Each note gets its own budget. A note that already stopped the scan stays stopped.
+fn gate_reset_steps() {
+    GATE.with(|cell| {
+        let mut gate = cell.borrow_mut();
+        if gate.armed && !gate.dead {
+            gate.steps = 0;
+        }
+    });
+}
+
+fn snippet_scan() -> bool {
+    GATE.with(|cell| {
+        let gate = cell.borrow();
+        gate.armed && gate.snippet
+    })
+}
+
 /// Notes shared so a scan can run after the vault lock is dropped.
 pub(crate) struct NoteSnap {
     notes: Arc<Vec<(Arc<str>, Arc<Node>)>>,
@@ -47,6 +194,35 @@ impl Index {
         NoteSnap {
             notes: self.files.cached_search_notes(),
         }
+    }
+
+    /// Notes and attachments, still without directories. Query blocks use this.
+    /// The search view keeps [`search_snap`], which is notes only.
+    pub(crate) fn search_embedded_snap(&self) -> EmbedSnap {
+        EmbedSnap {
+            files: self.files.cached_search_files(),
+        }
+    }
+}
+
+/// Files a query block can name. Directories stay out. A search-view snapshot does not use this.
+pub(crate) struct EmbedSnap {
+    files: Arc<Vec<(Arc<str>, Arc<Node>)>>,
+}
+
+impl EmbedSnap {
+    pub(crate) fn search_embedded(
+        &self,
+        query: &str,
+        live: impl FnMut() -> bool,
+    ) -> Result<Vec<EmbeddedHit>, ()> {
+        embedded_rows(
+            self.files
+                .iter()
+                .map(|(path, node)| (path.as_ref(), node.as_ref())),
+            query,
+            live,
+        )
     }
 }
 
@@ -72,7 +248,9 @@ impl NoteSnap {
         )
     }
 
-    /// Query-block page. The caller drops the vault lock before this walks notes.
+    /// Notes-only page. The command uses [`EmbedSnap`]; this stays so a test can show
+    /// an attachment is absent from the search-view snapshot.
+    #[cfg(test)]
     pub(crate) fn search_embedded(
         &self,
         query: &str,
@@ -97,13 +275,15 @@ fn search_note_rows<'a>(
     let Some(q) = parse_query(query, match_case) else {
         return Ok(Vec::new());
     };
+    let _gate = arm_gate(&mut live, false);
     let plan = Plan::new(&q, match_case);
     let mut out = Vec::new();
     let mut seen = 0usize;
     for (path, node) in notes {
-        if !live() {
+        if !gate_alive() {
             return Err(());
         }
+        gate_reset_steps();
         on_search_note(seen);
         seen += 1;
         let mut eval = Evaluation::new(&plan, path, &node.note);
@@ -122,6 +302,9 @@ fn search_note_rows<'a>(
             path: path.to_string(),
             count,
         });
+        if gate_dead() {
+            return Err(());
+        }
     }
     Ok(out)
 }
@@ -156,16 +339,25 @@ impl Index {
         if limit == 0 {
             return found;
         }
+        let mut live = || true;
+        let _gate = arm_gate(&mut live, false);
         let plan = Plan::new(&q, match_case);
         for path in paths {
-            if found.contains_key(path) || !is_note_path(path) {
+            if gate_dead() || found.contains_key(path) || !is_note_path(path) {
+                if gate_dead() {
+                    break;
+                }
                 continue;
             }
+            gate_reset_steps();
             let Some(node) = self.files.get(path).filter(|n| !n.is_dir) else {
                 continue;
             };
             let mut eval = Evaluation::new(&plan, path, &node.note);
             if !eval.passes(&q) {
+                if gate_dead() {
+                    break;
+                }
                 continue;
             }
             let lines: Vec<_> = eval
@@ -173,7 +365,15 @@ impl Index {
                 .into_iter()
                 .take(limit as usize)
                 .map(|(line, text)| {
-                    let spans = eval.display_spans(line, text, SPAN_CAP);
+                    // Regex and per-term case keep at most SPAN_CAP native spans.
+                    // A plain word query sends its spans only when they all fit. Past the cap
+                    // the page's own highlighter marks every occurrence, which the cap would clip.
+                    let spans = if plan.extra {
+                        eval.display_spans(line, text, SPAN_CAP)
+                    } else {
+                        let spans = eval.display_spans(line, text, SPAN_CAP + 1);
+                        if spans.len() > SPAN_CAP { Vec::new() } else { spans }
+                    };
                     SearchLine {
                         line,
                         text: text.to_string(),
@@ -183,6 +383,9 @@ impl Index {
                 .collect();
             if !lines.is_empty() {
                 found.insert(path.clone(), lines);
+            }
+            if gate_dead() {
+                break;
             }
         }
         found
@@ -208,6 +411,8 @@ impl Index {
     }
 
     pub fn search_match(&self, queries: &[String]) -> Vec<Vec<String>> {
+        let mut live = || true;
+        let _gate = arm_gate(&mut live, false);
         queries
             .iter()
             .map(|query| {
@@ -219,6 +424,10 @@ impl Index {
                     .iter()
                     .filter(|(_, n)| !n.is_dir)
                     .filter_map(|(path, node)| {
+                        if gate_dead() {
+                            return None;
+                        }
+                        gate_reset_steps();
                         Evaluation::new(&plan, path, &node.note)
                             .passes(&q)
                             .then(|| path.clone())
@@ -231,6 +440,8 @@ impl Index {
     /// Also used by the parity runner for attachments with Match case on.
     #[cfg(test)]
     pub(super) fn passes(&self, path: &str, q: &Query, match_case: bool) -> bool {
+        let mut live = || true;
+        let _gate = arm_gate(&mut live, false);
         let plan = Plan::new(q, match_case);
         self.files
             .get(path)
@@ -506,44 +717,86 @@ fn unsupported_syntax(source: &str) -> bool {
     false
 }
 
-/// When a non-Unicode pattern is rejected for matching invalid UTF-8, compile it
-/// as Unicode scalars and keep ASCII class escapes ASCII. `.` and `[^x]` then match.
-fn relax_ascii(source: &str) -> String {
+/// ASCII class bodies. Negated escapes become a nested class so they keep JS meaning inside `[...]`.
+fn ascii_class(kind: char) -> Option<(&'static str, bool)> {
+    match kind {
+        'w' => Some(("A-Za-z0-9_", false)),
+        'W' => Some(("A-Za-z0-9_", true)),
+        'd' => Some(("0-9", false)),
+        'D' => Some(("0-9", true)),
+        's' => Some((" \t\n\r\u{000c}", false)),
+        'S' => Some((" \t\n\r\u{000c}", true)),
+        _ => None,
+    }
+}
+
+/// One UTF-8-safe pattern. Without `u`, `\w\W\d\D\s\S` are ASCII both inside and outside classes.
+/// A `[` already inside a class is escaped so the crate does not open a nested class of its own.
+/// `]` right after `[` or `[^` stays a literal. The first later `]` closes the class.
+fn translate_ascii_classes(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();
-    let mut class = 0i32;
+    let mut class = false;
+    let mut at_start = false;
     while let Some(c) = chars.next() {
         if c == '\\' {
             let Some(n) = chars.next() else {
                 out.push('\\');
                 break;
             };
-            if class == 0 {
-                let repl = match n {
-                    'w' => "[A-Za-z0-9_]",
-                    'W' => "[^A-Za-z0-9_]",
-                    'd' => "[0-9]",
-                    'D' => "[^0-9]",
-                    's' => "[ \t\n\r\u{000c}]",
-                    'S' => "[^ \t\n\r\u{000c}]",
-                    _ => {
-                        out.push('\\');
-                        out.push(n);
-                        continue;
-                    }
-                };
-                out.push_str(repl);
-            } else {
+            if n == '\\' {
                 out.push('\\');
-                out.push(n);
+                out.push('\\');
+                at_start = false;
+                continue;
+            }
+            if let Some((body, neg)) = ascii_class(n) {
+                at_start = false;
+                if class && !neg {
+                    out.push_str(body);
+                } else if neg {
+                    out.push_str("[^");
+                    out.push_str(body);
+                    out.push(']');
+                } else {
+                    out.push('[');
+                    out.push_str(body);
+                    out.push(']');
+                }
+                continue;
+            }
+            out.push('\\');
+            out.push(n);
+            at_start = false;
+            continue;
+        }
+        if c == '[' && !class {
+            class = true;
+            at_start = true;
+            out.push('[');
+            if chars.peek() == Some(&'^') {
+                out.push('^');
+                chars.next();
             }
             continue;
         }
-        if c == '[' {
-            class += 1;
-        } else if c == ']' && class > 0 {
-            class -= 1;
+        if c == '[' && class {
+            out.push('\\');
+            out.push('[');
+            at_start = false;
+            continue;
         }
+        if c == ']' && class {
+            if at_start {
+                out.push(']');
+                at_start = false;
+                continue;
+            }
+            class = false;
+            out.push(']');
+            continue;
+        }
+        at_start = false;
         out.push(c);
     }
     out
@@ -554,26 +807,24 @@ fn compile_regex(source: &str, flags: &str) -> Option<Regex> {
         return None;
     }
     let flags = usable_flags(flags)?;
-    let build = |pattern: &str, unicode: bool| {
-        RegexBuilder::new(pattern)
-            .case_insensitive(flags.contains('i'))
-            .multi_line(flags.contains('m'))
-            .dot_matches_new_line(flags.contains('s'))
-            .unicode(unicode)
-            .size_limit(1 << 20)
-            .dfa_size_limit(1 << 20)
-            .build()
-            .ok()
+    // One Unicode compile. Without `u`, class escapes are rewritten first so `\w` stays ASCII
+    // while `.` and `[^x]` still match a whole scalar.
+    let translated;
+    let pattern = if flags.contains('u') {
+        source
+    } else {
+        translated = translate_ascii_classes(source);
+        translated.as_str()
     };
-    let unicode = flags.contains('u');
-    if let Some(re) = build(source, unicode) {
-        return Some(re);
-    }
-    if unicode {
-        return None;
-    }
-    // `.`, `[^x]`, and `\W` are rejected when Unicode mode is off. Retry on scalars.
-    build(&relax_ascii(source), true)
+    RegexBuilder::new(pattern)
+        .case_insensitive(flags.contains('i'))
+        .multi_line(flags.contains('m'))
+        .dot_matches_new_line(flags.contains('s'))
+        .unicode(true)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()
+        .ok()
 }
 
 #[cfg(test)]
@@ -836,10 +1087,10 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                     return false;
                 };
                 match field {
-                    Field::File => re.is_match(basename(self.raw_path)),
-                    Field::Path => re.is_match(self.raw_path),
-                    Field::Tag => self.note.tags.iter().any(|tag| re.is_match(tag)),
-                    Field::Any | Field::Content => re.is_match(raw),
+                    Field::File => regex_is_match(re, basename(self.raw_path)),
+                    Field::Path => regex_is_match(re, self.raw_path),
+                    Field::Tag => self.note.tags.iter().any(|tag| regex_is_match(re, tag)),
+                    Field::Any | Field::Content => regex_is_match(re, raw),
                 }
             }
             Query::Prop { key, value } => self.note.props.as_ref().is_some_and(|fm| {
@@ -1022,9 +1273,9 @@ impl<'a, 'q> Evaluation<'a, 'q> {
             return false;
         };
         match field {
-            Field::File => re.is_match(basename(self.raw_path)),
-            Field::Path => re.is_match(self.raw_path),
-            Field::Tag => self.note.tags.iter().any(|tag| re.is_match(tag)),
+            Field::File => regex_is_match(re, basename(self.raw_path)),
+            Field::Path => regex_is_match(re, self.raw_path),
+            Field::Tag => self.note.tags.iter().any(|tag| regex_is_match(re, tag)),
             Field::Any | Field::Content => {
                 if *field == Field::Any && self.scope.is_none() && !nameless_md(self.raw_path) {
                     let name = basename(self.raw_path);
@@ -1033,7 +1284,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                     } else {
                         name
                     };
-                    if re.is_match(stem) {
+                    if regex_is_match(re, stem) {
                         return true;
                     }
                 }
@@ -1044,7 +1295,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                     return false;
                 }
                 let (hay, _) = join_lines(&self.note.lines[start..end]);
-                re.is_match(&hay)
+                regex_is_match(re, &hay)
             }
         }
     }
@@ -1180,28 +1431,17 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                     let ranges = self.region_ranges(leaf.query);
                     let part = direct_part(leaf.query);
                     let positive = part.is_some_and(has_positive);
-                    for (a, b) in ranges {
-                        if a >= note.lines.len() {
+                    for range in ranges {
+                        if range.0 >= note.lines.len() {
                             continue;
                         }
                         if !positive {
-                            out[a] = Some(note.lines[a].text.as_str());
+                            out[range.0] = Some(note.lines[range.0].text.as_str());
                             continue;
                         }
                         let Some(part) = part else { continue };
-                        let end = b.min(note.lines.len());
-                        for i in a..end {
-                            let line = &note.lines[i];
-                            if line_relevant(&line.text, &line.lower, part, self.plan) {
-                                out[i] = Some(line.text.as_str());
-                            }
-                        }
-                        // A pattern under `line:` stays on one line. The rest may cross.
-                        let mut crossed = Vec::new();
-                        content_overlap(&note.lines, part, self.plan, a, end, false, &mut crossed);
-                        for i in crossed {
-                            out[i] = Some(note.lines[i].text.as_str());
-                        }
+                        // Lines, counts, and highlights come from this region's own window.
+                        self.region_cover(range, part, false, &mut out);
                     }
                 }
                 Query::And { .. } | Query::Or { .. } | Query::Not { .. } => {}
@@ -1262,13 +1502,16 @@ impl<'a, 'q> Evaluation<'a, 'q> {
         count
     }
     /// UTF-16 highlight columns for one shown line. At most `cap` spans.
+    /// Word offsets are into the folded line. Regex offsets are into `text`.
+    /// Each coordinate space is capped and converted in one walk.
     fn display_spans(&self, line: u32, text: &str, cap: usize) -> Vec<SearchSpan> {
-        let mut spans = Vec::new();
         let folded = self.folded_line(line, text);
+        let mut folded_bytes = Vec::new();
+        let mut raw_bytes = Vec::new();
         for word in &self.plan.highlights {
-            push_utf16_finds(&folded, word, &mut spans);
+            push_finds(folded.as_ref(), word, &mut folded_bytes);
         }
-        push_sensitive_spans(self.plan, text, &folded, &mut spans);
+        push_sensitive_spans(self.plan, text, folded.as_ref(), &mut raw_bytes, &mut folded_bytes);
         if line > 0 {
             if let Some(extra) = self.regex_spans.get(line as usize - 1) {
                 if self
@@ -1277,14 +1520,16 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                     .get(line as usize - 1)
                     .is_some_and(|l| l.text == text)
                 {
-                    for &(start, end) in extra {
-                        if let Some((from, to)) = byte_span_to_utf16(text, start, end) {
-                            spans.push(SearchSpan { from, to });
-                        }
-                    }
+                    raw_bytes.extend_from_slice(extra);
                 }
             }
         }
+        if folded.as_ref() == text {
+            folded_bytes.append(&mut raw_bytes);
+            return finish_spans(text, folded_bytes, cap);
+        }
+        let mut spans = finish_spans(folded.as_ref(), folded_bytes, cap);
+        spans.extend(finish_spans(text, raw_bytes, cap));
         spans.sort_by(|a, b| a.from.cmp(&b.from).then(a.to.cmp(&b.to)));
         spans.dedup();
         if spans.len() > cap {
@@ -1322,15 +1567,15 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                 let Some(part) = direct_part(q) else {
                     return;
                 };
-                if region.is_none() {
-                    let ranges = self.region_ranges(q);
-                    for range in ranges {
-                        self.walk_regex_spans(part, false, Some(range), spans);
-                    }
-                } else {
-                    // Already inside a matching region. Nested operators keep that window,
-                    // which is also the window shown lines search.
-                    self.walk_regex_spans(part, false, region, spans);
+                // A nested section, block, or task uses its own ranges inside the parent window.
+                let saved = self.scope;
+                if let Some(parent) = region {
+                    self.scope = Some(parent);
+                }
+                let ranges = self.region_ranges(q);
+                self.scope = saved;
+                for range in ranges {
+                    self.walk_regex_spans(part, false, Some(range), spans);
                 }
             }
             Query::Prop { value, .. } => {
@@ -1416,6 +1661,96 @@ impl<'a, 'q> Evaluation<'a, 'q> {
             Cow::Owned(text.to_lowercase())
         }
     }
+    /// Lines inside `region` that a positive part matches.
+    /// A content regular expression uses the joined text. Per-line matching is only under `line:`.
+    /// A nested region uses its own ranges, intersected with this window.
+    fn region_cover(&mut self, region: (usize, usize), q: &Query, in_line: bool, out: &mut [Option<&'a str>]) {
+        if gate_dead() || region.0 >= region.1 {
+            return;
+        }
+        let end = region.1.min(self.note.lines.len());
+        let start = region.0.min(end);
+        match q {
+            Query::And { parts } | Query::Or { parts } => {
+                for part in parts {
+                    self.region_cover((start, end), part, in_line, out);
+                }
+            }
+            Query::Not { .. } => {}
+            Query::Line { part } => {
+                for i in start..end {
+                    let line = &self.note.lines[i];
+                    if self.line_holds(part, &line.text, &line.lower) {
+                        out[i] = Some(line.text.as_str());
+                    }
+                }
+            }
+            Query::Section { .. } | Query::Block { .. } | Query::Task { .. } => {
+                if in_line {
+                    return;
+                }
+                let saved = self.scope;
+                self.scope = Some((start, end));
+                let ranges = self.region_ranges(q);
+                self.scope = saved;
+                let part = direct_part(q);
+                let positive = part.is_some_and(has_positive);
+                for (a, b) in ranges {
+                    if a >= self.note.lines.len() {
+                        continue;
+                    }
+                    if !positive {
+                        out[a] = Some(self.note.lines[a].text.as_str());
+                        continue;
+                    }
+                    if let Some(part) = part {
+                        self.region_cover((a, b), part, false, out);
+                    }
+                }
+            }
+            Query::Prop { value, .. } => {
+                if let Some(value) = value {
+                    self.region_cover((start, end), value, true, out);
+                }
+            }
+            Query::Term { .. } => {
+                if text_of(q).is_none_or(|t| t.is_empty()) {
+                    return;
+                }
+                for i in start..end {
+                    let line = &self.note.lines[i];
+                    if holds(q, &line.text, &line.lower, self.plan) {
+                        out[i] = Some(line.text.as_str());
+                    }
+                }
+            }
+            Query::Regex {
+                source,
+                flags,
+                field: Field::Any | Field::Content,
+            } => {
+                let Some(re) = regex_of(self.plan, source, flags) else {
+                    return;
+                };
+                if in_line {
+                    for i in start..end {
+                        let line = &self.note.lines[i];
+                        if regex_is_match(re, &line.text) {
+                            out[i] = Some(line.text.as_str());
+                        }
+                        if gate_dead() {
+                            return;
+                        }
+                    }
+                } else {
+                    for i in scan_regex(&self.note.lines, start, end, re).0 {
+                        out[i] = Some(self.note.lines[i].text.as_str());
+                    }
+                }
+            }
+            Query::Regex { .. } => {}
+        }
+    }
 }
 
 fn join_lines(lines: &[super::parse::Line]) -> (String, Vec<usize>) {
@@ -1434,6 +1769,23 @@ fn join_lines(lines: &[super::parse::Line]) -> (String, Vec<usize>) {
 /// Lines a match overlaps, and the byte span of that match inside each line's text.
 /// The line's range includes the newline before the next line, so a match that is
 /// only that newline still selects the line. The span itself stops at the text.
+fn regex_is_match(re: &Regex, hay: &str) -> bool {
+    // One step per call so a vault of ordinary notes does not share one budget.
+    // The scan loop charges again between matches, which is where a long note can be cancelled.
+    if !charge(1) {
+        return false;
+    }
+    re.is_match(hay)
+}
+
+fn advance_char(hay: &str, pos: usize) -> usize {
+    hay[pos..]
+        .chars()
+        .next()
+        .map(|ch| pos + ch.len_utf8())
+        .unwrap_or(hay.len())
+}
+
 fn scan_regex(
     lines: &[super::parse::Line],
     start: usize,
@@ -1447,29 +1799,75 @@ fn scan_regex(
     let (hay, offs) = join_lines(&lines[start..end]);
     let mut show = Vec::new();
     let mut spans = Vec::new();
-    for m in re.find_iter(&hay) {
+    let cap = snippet_scan();
+    let mut cursor = 0usize;
+    let mut pos = 0usize;
+    while pos <= hay.len() {
+        let Some(m) = re.find_at(&hay, pos) else {
+            let _ = charge(1);
+            break;
+        };
+        if !charge(1) {
+            break;
+        }
         if m.range().is_empty() {
+            let next = advance_char(&hay, pos);
+            if next <= pos {
+                break;
+            }
+            pos = next;
             continue;
         }
         let (from, to) = (m.start(), m.end());
-        for (n, &off) in offs.iter().enumerate() {
-            let len = lines[start + n].text.len();
+        while cursor + 1 < offs.len() && offs[cursor + 1] <= from {
+            cursor += 1;
+        }
+        let mut n = cursor;
+        while n < offs.len() {
+            let off = offs[n];
             let next = if n + 1 < offs.len() {
                 offs[n + 1]
             } else {
                 hay.len()
             };
+            let line = start + n;
+            let len = lines[line].text.len();
             if from < next && to > off {
-                show.push(start + n);
+                // Lines are visited in order, so the newest line is the last one recorded.
+                let new_line = show.last() != Some(&line);
+                if cap && new_line && show.len() >= EMBED_LINES {
+                    show.sort_unstable();
+                    show.dedup();
+                    return (show, spans);
+                }
+                if new_line {
+                    show.push(line);
+                }
             }
             let content_end = off + len;
             if from < content_end && to > off {
                 let a = from.max(off) - off;
                 let b = to.min(content_end) - off;
-                if a < b {
-                    spans.push((start + n, a, b));
+                if a < b && (!cap || spans.iter().rev().take_while(|span| span.0 == line).count() < EMBED_SPANS)
+                {
+                    spans.push((line, a, b));
                 }
             }
+            if to <= next {
+                break;
+            }
+            n += 1;
+        }
+        while cursor + 1 < offs.len() && offs[cursor + 1] < to {
+            cursor += 1;
+        }
+        if m.end() <= pos {
+            pos = advance_char(&hay, pos);
+            if pos > hay.len() {
+                break;
+            }
+        } else {
+            pos = m.end();
         }
     }
     show.sort_unstable();
@@ -1485,122 +1883,161 @@ fn per_line_spans(
 ) -> Vec<(usize, usize, usize)> {
     let end = end.min(lines.len());
     let mut spans = Vec::new();
+    let cap = snippet_scan();
+    let mut lines_hit = 0usize;
     for i in start..end {
-        for m in re.find_iter(&lines[i].text) {
-            if !m.range().is_empty() {
+        if gate_dead() || (cap && lines_hit >= EMBED_LINES) {
+            break;
+        }
+        let text = lines[i].text.as_str();
+        let mut pos = 0usize;
+        let mut on_line = 0usize;
+        let mut hit_this = false;
+        while pos <= text.len() {
+            let Some(m) = re.find_at(text, pos) else {
+                let _ = charge(1);
+                break;
+            };
+            if !charge(1) {
+                break;
+            }
+            if m.range().is_empty() {
+                let next = advance_char(text, pos);
+                if next <= pos {
+                    break;
+                }
+                pos = next;
+                continue;
+            }
+            if !hit_this {
+                hit_this = true;
+                lines_hit += 1;
+            }
+            if !cap || on_line < EMBED_SPANS {
                 spans.push((i, m.start(), m.end()));
+                on_line += 1;
+            } else if cap {
+                break;
+            }
+            if m.end() <= pos {
+                pos = advance_char(text, pos);
+            } else {
+                pos = m.end();
             }
         }
     }
     spans
 }
 
-/// Content patterns inside a region, except ones under `line:`, which stay on one line.
-fn content_overlap(
-    lines: &[super::parse::Line],
-    q: &Query,
-    plan: &Plan,
-    start: usize,
-    end: usize,
-    in_line: bool,
-    out: &mut Vec<usize>,
-) {
-    match q {
-        Query::And { parts } | Query::Or { parts } => {
-            for p in parts {
-                content_overlap(lines, p, plan, start, end, in_line, out);
-            }
-        }
-        Query::Not { .. } => {}
-        Query::Line { part } => content_overlap(lines, part, plan, start, end, true, out),
-        Query::Section { part } | Query::Block { part } => {
-            if !in_line {
-                content_overlap(lines, part, plan, start, end, false, out);
-            }
-        }
-        Query::Task { part, .. } => {
-            if !in_line {
-                if let Some(part) = part {
-                    content_overlap(lines, part, plan, start, end, false, out);
-                }
-            }
-        }
-        Query::Prop { value, .. } => {
-            if let Some(value) = value {
-                content_overlap(lines, value, plan, start, end, true, out);
-            }
-        }
-        Query::Regex {
-            source,
-            flags,
-            field: Field::Any | Field::Content,
-        } if !in_line => {
-            if let Some(re) = regex_of(plan, source, flags) {
-                out.extend(scan_regex(lines, start, end, re).0);
-            }
-        }
-        _ => {}
+fn finish_spans(text: &str, mut spans: Vec<(usize, usize)>, cap: usize) -> Vec<SearchSpan> {
+    if spans.is_empty() || cap == 0 {
+        return Vec::new();
     }
+    spans.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    spans.dedup();
+    if spans.len() > cap {
+        spans.truncate(cap);
+    }
+    spans_to_utf16(text, &spans)
 }
 
-fn byte_span_to_utf16(text: &str, start: usize, end: usize) -> Option<(u32, u32)> {
-    if start > end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
-        return None;
+/// UTF-16 columns for byte spans that already sit on char boundaries. One walk of `text`.
+fn spans_to_utf16(text: &str, spans: &[(usize, usize)]) -> Vec<SearchSpan> {
+    if spans.is_empty() {
+        return Vec::new();
     }
-    let from = text[..start].encode_utf16().count() as u32;
-    let to = from + text[start..end].encode_utf16().count() as u32;
-    (from < to).then_some((from, to))
-}
-
-fn push_utf16_finds(hay: &str, needle: &str, spans: &mut Vec<SearchSpan>) {
-    if needle.is_empty() {
-        return;
+    let mut points = Vec::with_capacity(spans.len() * 2);
+    for &(start, end) in spans {
+        points.push(start);
+        points.push(end);
     }
-    let mut from = 0;
-    while let Some(i) = hay[from..].find(needle) {
-        let start = from + i;
-        let end = start + needle.len();
-        if let Some((a, b)) = byte_span_to_utf16(hay, start, end) {
-            spans.push(SearchSpan { from: a, to: b });
-        }
-        if end <= from {
+    points.sort_unstable();
+    points.dedup();
+    let mut utf_at = vec![None; points.len()];
+    let mut pi = 0usize;
+    let mut utf16 = 0u32;
+    while pi < points.len() && points[pi] == 0 {
+        utf_at[pi] = Some(0);
+        pi += 1;
+    }
+    for (i, ch) in text.char_indices() {
+        if pi >= points.len() {
             break;
         }
-        from = end;
+        while pi < points.len() && points[pi] < i {
+            pi += 1;
+        }
+        while pi < points.len() && points[pi] == i {
+            utf_at[pi] = Some(utf16);
+            pi += 1;
+        }
+        utf16 += ch.len_utf16() as u32;
     }
+    while pi < points.len() && points[pi] == text.len() {
+        utf_at[pi] = Some(utf16);
+        pi += 1;
+    }
+    let mut out = Vec::with_capacity(spans.len());
+    for &(start, end) in spans {
+        let Ok(from_i) = points.binary_search(&start) else {
+            continue;
+        };
+        let Ok(to_i) = points.binary_search(&end) else {
+            continue;
+        };
+        let (Some(from), Some(to)) = (utf_at[from_i], utf_at[to_i]) else {
+            continue;
+        };
+        if from < to {
+            out.push(SearchSpan { from, to });
+        }
+    }
+    out
 }
 
-fn push_sensitive_spans(plan: &Plan, text: &str, lower: &str, spans: &mut Vec<SearchSpan>) {
-    fn visit(node: &Query, text: &str, lower: &str, spans: &mut Vec<SearchSpan>) {
+fn push_sensitive_spans(
+    plan: &Plan,
+    text: &str,
+    lower: &str,
+    raw: &mut Vec<(usize, usize)>,
+    folded: &mut Vec<(usize, usize)>,
+) {
+    fn visit(
+        node: &Query,
+        text: &str,
+        lower: &str,
+        raw: &mut Vec<(usize, usize)>,
+        folded: &mut Vec<(usize, usize)>,
+    ) {
         match node {
             Query::And { parts } | Query::Or { parts } => {
                 for p in parts {
-                    visit(p, text, lower, spans);
+                    visit(p, text, lower, raw, folded);
                 }
             }
             Query::Not { .. } => {}
             Query::Line { part } | Query::Section { part } | Query::Block { part } => {
-                visit(part, text, lower, spans)
+                visit(part, text, lower, raw, folded)
             }
             Query::Task { part, .. } => {
                 if let Some(part) = part {
-                    visit(part, text, lower, spans);
+                    visit(part, text, lower, raw, folded);
                 }
             }
             Query::Prop { value, .. } => {
                 if let Some(value) = value {
-                    visit(value, text, lower, spans);
+                    visit(value, text, lower, raw, folded);
                 }
             }
             Query::Term {
                 text: needle,
                 sensitive: Some(flag),
                 field: Field::Any | Field::Content,
-            } => push_utf16_finds(if *flag { text } else { lower }, needle, spans),
+            } => push_finds(if *flag { text } else { lower }, needle, if *flag { raw } else { folded }),
             _ => {}
         }
     }
-    visit(plan.root, text, lower, spans);
+    visit(plan.root, text, lower, raw, folded);
 }
 
 fn prefix_scalars(text: &str, max: usize) -> &str {
@@ -1648,12 +2085,14 @@ fn embedded_rows<'a>(
     let Some(q) = parse_query(query, false) else {
         return Ok(Vec::new());
     };
+    let _gate = arm_gate(&mut live, true);
     let plan = Plan::new(&q, false);
     let mut matched: Vec<(&str, &Note)> = Vec::new();
     for (path, node) in files {
-        if !live() {
+        if !gate_alive() {
             return Err(());
         }
+        gate_reset_steps();
         if node.is_dir {
             continue;
         }
@@ -1661,18 +2100,22 @@ fn embedded_rows<'a>(
         if eval.passes(&q) {
             matched.push((path, &node.note));
         }
+        if gate_dead() {
+            return Err(());
+        }
     }
     matched.sort_by(|a, b| embedded_sort_key(a.0).cmp(&embedded_sort_key(b.0)).then(a.0.cmp(b.0)));
     matched.truncate(EMBED_NOTES);
     let mut hits = Vec::with_capacity(matched.len());
     for (path, note) in matched {
-        if !live() {
+        if !gate_alive() {
             return Err(());
         }
+        gate_reset_steps();
         let mut eval = Evaluation::new(&plan, path, note);
         let mut lines = Vec::new();
         for (line, text) in eval.shown_lines().into_iter().take(EMBED_LINES) {
-            let spans = eval.display_spans(line, text, usize::MAX);
+            let spans = eval.display_spans(line, text, EMBED_SPANS);
             let (text, spans) = clip_embedded(text, spans);
             lines.push(SearchLine { line, text, spans });
         }
@@ -1680,6 +2123,9 @@ fn embedded_rows<'a>(
             path: path.to_string(),
             lines,
         });
+        if gate_dead() {
+            return Err(());
+        }
     }
     Ok(hits)
 }
@@ -1691,49 +2137,6 @@ fn term_holds(needle: &str, sensitive: Option<bool>, match_case: bool, raw: &str
     } else {
         lower.contains(needle)
     }
-}
-
-/// Whether one line of a region holds a word or content pattern the query asks for.
-fn line_relevant(raw: &str, lower: &str, q: &Query, plan: &Plan) -> bool {
-    let mut all = Vec::new();
-    leaves(q, false, &mut all);
-    for (leaf, negated) in all {
-        if negated {
-            continue;
-        }
-        match leaf {
-            Query::Term { .. } => {
-                if text_of(leaf).is_some_and(|t| !t.is_empty()) && holds(leaf, raw, lower, plan) {
-                    return true;
-                }
-            }
-            Query::Regex {
-                field: Field::Any | Field::Content,
-                ..
-            } => {
-                if holds(leaf, raw, lower, plan) {
-                    return true;
-                }
-            }
-            Query::Line { part } | Query::Section { part } | Query::Block { part } => {
-                if line_relevant(raw, lower, part, plan) {
-                    return true;
-                }
-            }
-            Query::Task { part: Some(part), .. } => {
-                if line_relevant(raw, lower, part, plan) {
-                    return true;
-                }
-            }
-            Query::Prop { value: Some(value), .. } => {
-                if line_relevant(raw, lower, value, plan) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn push_finds(hay: &str, needle: &str, spans: &mut Vec<(usize, usize)>) {
@@ -1754,25 +2157,25 @@ fn push_finds(hay: &str, needle: &str, spans: &mut Vec<(usize, usize)>) {
 
 /// Regex and per-term case spans. A `not` contributes nothing, same as the word highlights.
 fn extra_spans(plan: &Plan, text: &str, lower: &str, spans: &mut Vec<(usize, usize)>) {
-    fn visit(plan: &Plan, node: &Query, text: &str, lower: &str, spans: &mut Vec<(usize, usize)>) {
+    fn visit(node: &Query, text: &str, lower: &str, spans: &mut Vec<(usize, usize)>) {
         match node {
             Query::And { parts } | Query::Or { parts } => {
                 for p in parts {
-                    visit(plan, p, text, lower, spans);
+                    visit(p, text, lower, spans);
                 }
             }
             Query::Not { .. } => {}
             Query::Line { part } | Query::Section { part } | Query::Block { part } => {
-                visit(plan, part, text, lower, spans);
+                visit(part, text, lower, spans);
             }
             Query::Task { part, .. } => {
                 if let Some(part) = part {
-                    visit(plan, part, text, lower, spans);
+                    visit(part, text, lower, spans);
                 }
             }
             Query::Prop { value, .. } => {
                 if let Some(value) = value {
-                    visit(plan, value, text, lower, spans);
+                    visit(value, text, lower, spans);
                 }
             }
             Query::Term {
@@ -1780,23 +2183,12 @@ fn extra_spans(plan: &Plan, text: &str, lower: &str, spans: &mut Vec<(usize, usi
                 sensitive: Some(flag),
                 field: Field::Any | Field::Content,
             } => push_finds(if *flag { text } else { lower }, needle, spans),
-            Query::Regex {
-                source,
-                flags,
-                field: Field::Any | Field::Content,
-            } => {
-                if let Some(re) = regex_of(plan, source, flags) {
-                    for m in re.find_iter(text) {
-                        if !m.range().is_empty() {
-                            spans.push((m.start(), m.end()));
-                        }
-                    }
-                }
-            }
+            // Regex counts come from `regex_spans`, which uses the same window as the match.
+            Query::Regex { .. } => {}
             _ => {}
         }
     }
-    visit(plan, plan.root, text, lower, spans);
+    visit(plan.root, text, lower, spans);
 }
 
 /// holds ignores field semantics. Scope operators do not apply to one string.
@@ -1811,7 +2203,9 @@ fn holds(q: &Query, raw: &str, lower: &str, plan: &Plan) -> bool {
             sensitive,
             ..
         } => term_holds(needle, *sensitive, plan.match_case, raw, lower),
-        Query::Regex { source, flags, .. } => regex_of(plan, source, flags).is_some_and(|re| re.is_match(raw)),
+        Query::Regex { source, flags, .. } => {
+            regex_of(plan, source, flags).is_some_and(|re| regex_is_match(re, raw))
+        }
         _ => false,
     }
 }
@@ -2174,5 +2568,86 @@ code alpha
             checks <= 1
         });
         assert!(err.is_err(), "a stopped scan must not return a partial page");
+    }
+
+    #[test]
+    fn a_long_regex_note_stays_inside_its_budget() {
+        let body = "a\n".repeat(40_000);
+        let index = Index::from_notes(&[("N.md", body.as_str())]);
+        let started = std::time::Instant::now();
+        let notes = index.search_notes("content:/a/", false);
+        assert!(started.elapsed().as_secs() < 5, "line mapping took {:?}", started.elapsed());
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].count, 40_000);
+        let mut checks = 0u32;
+        let err = index.search_embedded_live("content:/a/", || {
+            checks += 1;
+            checks <= 1
+        });
+        assert!(err.is_err(), "cancelling during one note's regex returns no page");
+        assert!(checks > 1, "the scan asked again while that note was still matching");
+    }
+
+    #[test]
+    fn class_escapes_stay_ascii_inside_and_outside_a_class() {
+        let index = Index::from_notes(&[("N.md", "é\n"), ("A.md", "a\n"), ("D.md", "-\n"), ("B.md", "b\n")]);
+        let paths = |q: &str| {
+            index
+                .search_notes(q, false)
+                .into_iter()
+                .map(|n| n.path)
+                .collect::<Vec<_>>()
+        };
+        assert!(paths(r"content:/[\w]/").iter().all(|p| p != "N.md"));
+        assert!(paths(r"content:/.*[\w]/").iter().all(|p| p != "N.md"));
+        assert!(paths(r"content:/[\W]/").iter().any(|p| p == "N.md"));
+        assert!(paths(r"content:/[\W]/").iter().any(|p| p == "D.md"));
+        assert!(paths(r"content:/[\w]/").iter().any(|p| p == "A.md"));
+        assert!(paths(r"content:/.*[\w]/").iter().any(|p| p == "A.md"));
+        assert!(paths(r"content:/[\w]/u").iter().any(|p| p == "N.md"));
+        assert!(paths(r"content:/[a\W]/").iter().any(|p| p == "N.md"));
+        assert!(paths(r"content:/[a\W]/").iter().any(|p| p == "A.md"));
+        assert!(paths(r"content:/[a\W]/").iter().any(|p| p == "D.md"));
+        assert!(paths(r"content:/[a\W]/").iter().all(|p| p != "B.md"));
+    }
+
+    #[test]
+    fn regex_snippets_use_the_window_that_matched() {
+        let plain = Index::from_notes(&[("N.md", "start\nend\n")]);
+        let shown = plain.search_lines("section:(/^end/ OR start)", false, &["N.md".into()], 10);
+        assert_eq!(shown["N.md"].iter().map(|l| l.line).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(plain.search_notes("section:(/^end/ OR start)", false)[0].count, 1);
+        let nested = Index::from_notes(&[("N.md", "# H\nend\nstart\n")]);
+        let lines = nested.search_lines("section:(block:(/^end/))", false, &["N.md".into()], 10);
+        assert_eq!(lines["N.md"].iter().map(|l| l.line).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(nested.search_notes("section:(block:(/^end/))", false)[0].count, 1);
+        let wider = Index::from_notes(&[("N.md", "# H\nstart\nxx\nend\n\nstart\nend\n")]);
+        let only = wider.search_lines(r"section:(block:(/^start\nend/))", false, &["N.md".into()], 10);
+        assert_eq!(only["N.md"].iter().map(|l| l.line).collect::<Vec<_>>(), vec![6, 7]);
+    }
+
+    #[test]
+    fn plain_query_highlights_are_not_capped_by_native_spans() {
+        let text = (0..129).map(|_| "a").collect::<Vec<_>>().join(" ");
+        let index = Index::from_notes(&[("N.md", text.as_str())]);
+        let plain = &index.search_lines("a", false, &["N.md".into()], 5)["N.md"][0];
+        assert!(plain.spans.is_empty(), "a word query leaves highlighting to the page");
+        assert_eq!(index.search_notes("a", false)[0].count, 129);
+        let regex = &index.search_lines("/a/", false, &["N.md".into()], 5)["N.md"][0];
+        assert_eq!(regex.spans.len(), 128);
+        assert_eq!(index.search_notes("/a/", false)[0].count, 129);
+    }
+
+    #[test]
+    fn embedded_snapshot_keeps_attachments() {
+        let index = Index::from_notes(&[("Notes/Page.md", "hello\n"), ("alpha.png", "pixels")]);
+        let notes_only = index.search_snap().search_embedded("file:alpha.png", || true).unwrap();
+        assert!(notes_only.iter().all(|hit| hit.path != "alpha.png"));
+        let page = index
+            .search_embedded_snap()
+            .search_embedded("file:alpha.png", || true)
+            .unwrap();
+        assert!(page.iter().any(|hit| hit.path == "alpha.png"));
+        assert!(index.search_snap().search_notes("file:alpha.png", false, || true).unwrap().is_empty());
     }
 }

@@ -24,6 +24,7 @@
 // The query is parsed once; what the notes contain is handed in as facts.
 
 import { fileName, isUnder, noteName } from "../paths";
+import { compileBounded, type BoundedRegex } from "./boundedRegex";
 import type { Span } from "./mentions";
 import { blockRegions, sectionRegions, taskMark, type Region } from "./searchRegions";
 
@@ -415,7 +416,7 @@ export interface Facts {
   document?(path: string): readonly Line[] | undefined;
 }
 
-const plans = new WeakMap<Query, Map<string, RegExp | null>>();
+const plans = new WeakMap<Query, Map<string, BoundedRegex | null>>();
 
 function regexKey(q: Extract<Query, { op: "regex" }>): string {
   return `${q.flags}\0${q.source}`;
@@ -434,18 +435,14 @@ function usableFlags(flags: string): string | null {
   return out;
 }
 
-function buildRegExp(q: Extract<Query, { op: "regex" }>): RegExp | null {
+function buildRegExp(q: Extract<Query, { op: "regex" }>): BoundedRegex | null {
   if (!q.source || q.source.length > MAX_PATTERN || unsupportedRegex(q.source)) return null;
   const flags = usableFlags(q.flags);
   if (flags === null) return null;
-  try {
-    return new RegExp(q.source, flags);
-  } catch {
-    return null;
-  }
+  return compileBounded(q.source, flags);
 }
 
-function regexPlan(root: Query): Map<string, RegExp | null> {
+function regexPlan(root: Query): Map<string, BoundedRegex | null> {
   let plan = plans.get(root);
   if (plan) return plan;
   plan = new Map();
@@ -462,7 +459,7 @@ function regexPlan(root: Query): Map<string, RegExp | null> {
   return plan;
 }
 
-function regexOf(q: Extract<Query, { op: "regex" }>, root: Query): RegExp | null {
+function regexOf(q: Extract<Query, { op: "regex" }>, root: Query): BoundedRegex | null {
   return regexPlan(root).get(regexKey(q)) ?? null;
 }
 
@@ -690,17 +687,50 @@ function hasPositive(q: Query | null): boolean {
   return false;
 }
 
-function lineRelevant(text: string, q: Query, matchCase: boolean, root: Query): boolean {
-  for (const [l, negated] of leaves(q)) {
-    if (negated) continue;
-    if (l.op === "term" && textOf(l) && holds(l, text, matchCase, root)) return true;
-    if (l.op === "regex" && (l.field === "any" || l.field === "content") && regexTest(l, text, root)) return true;
-    if (l.op === "line" || l.op === "section" || l.op === "block") {
-      if (lineRelevant(text, l.part, matchCase, root)) return true;
-    } else if (l.op === "task" && l.part && lineRelevant(text, l.part, matchCase, root)) return true;
-    else if (l.op === "prop" && l.value && lineRelevant(text, l.value, matchCase, root)) return true;
-  }
-  return false;
+/**
+ * Lines inside `region` that a positive part actually matches.
+ * A content regular expression is tested on the joined text of this region.
+ * Per-line testing is only for `line:`. A nested section, block, or task uses
+ * its own ranges, not the enclosing window.
+ */
+function coverLines(path: string, region: readonly Line[], q: Query, facts: Facts, root: Query, inLine: boolean, out: Map<number, Line>) {
+  const matchCase = facts.matchCase === true;
+  const visit = (node: Query, insideLine: boolean) => {
+    if (node.op === "and" || node.op === "or") {
+      for (const part of node.parts) visit(part, insideLine);
+      return;
+    }
+    if (node.op === "not") return;
+    if (node.op === "line") {
+      for (const line of region) if (lineHolds(path, node.part, line.text, facts, root)) out.set(line.line, line);
+      return;
+    }
+    if (node.op === "section" || node.op === "block" || node.op === "task") {
+      if (insideLine) return;
+      for (const inner of scopeHits(path, node, facts, region, root, 0)) {
+        if (!node.part || !hasPositive(node.part)) {
+          if (inner[0]) out.set(inner[0].line, inner[0]);
+        } else coverLines(path, inner, node.part, facts, root, false, out);
+      }
+      return;
+    }
+    if (node.op === "prop") {
+      if (node.value) visit(node.value, true);
+      return;
+    }
+    if (node.op === "term") {
+      for (const line of region) if (holds(node, line.text, matchCase, root)) out.set(line.line, line);
+      return;
+    }
+    if (node.op === "regex" && (node.field === "any" || node.field === "content")) {
+      if (insideLine) {
+        for (const line of region) if (regexTest(node, line.text, root)) out.set(line.line, line);
+      } else {
+        for (const line of regexLines(region, node, root)) out.set(line.line, line);
+      }
+    }
+  };
+  visit(q, inLine);
 }
 
 /**
@@ -733,10 +763,7 @@ export function shownLines(path: string, q: Query | null, facts: Facts, propLine
     } else if (l.op === "section" || l.op === "block" || l.op === "task") {
       for (const region of scopeHits(path, l, facts, null, q!, 0)) {
         if (!l.part || !hasPositive(l.part)) add(region[0]);
-        else {
-          for (const line of region) if (lineRelevant(line.text, l.part, matchCase, q!)) add(line);
-          for (const line of scopedRegexLines(region, l.part, q!)) add(line);
-        }
+        else coverLines(path, region, l.part, facts, q!, false, out);
       }
     }
   }
@@ -754,44 +781,21 @@ function regexLines(lines: readonly Line[], q: Extract<Query, { op: "regex" }>, 
     offsets.push(source.length);
     source += line.text;
   });
-  const flags = re.flags.includes("g") ? re.flags : `${re.flags}g`;
-  let pattern: RegExp;
-  try {
-    pattern = new RegExp(re.source, flags);
-  } catch {
-    return [];
-  }
   const hit = new Set<number>();
-  for (const m of source.matchAll(pattern)) {
-    if (m.index === undefined || m[0].length === 0) continue;
-    const from = m.index;
-    const to = from + m[0].length;
-    offsets.forEach((off, n) => {
+  let cursor = 0;
+  for (const m of re.spans(source)) {
+    while (cursor + 1 < offsets.length && offsets[cursor + 1] <= m.from) cursor++;
+    let n = cursor;
+    while (n < offsets.length) {
+      const off = offsets[n];
       const next = n + 1 < offsets.length ? offsets[n + 1] : source.length;
-      if (from < next && to > off) hit.add(n);
-    });
+      if (m.from < next && m.to > off) hit.add(n);
+      if (n + 1 >= offsets.length || m.to <= offsets[n + 1]) break;
+      n++;
+    }
+    while (cursor + 1 < offsets.length && offsets[cursor + 1] < m.to) cursor++;
   }
   return [...hit].sort((a, b) => a - b).map((n) => lines[n]);
-}
-
-/** Content patterns inside a region, except ones under `line:`, which stay on one line. */
-function scopedRegexLines(region: readonly Line[], q: Query, root: Query): Line[] {
-  const out = new Map<number, Line>();
-  const visit = (node: Query, inLine: boolean) => {
-    if (node.op === "and" || node.op === "or") for (const p of node.parts) visit(p, inLine);
-    else if (node.op === "not") return;
-    else if (node.op === "line") visit(node.part, true);
-    else if (node.op === "section" || node.op === "block") visit(node.part, inLine);
-    else if (node.op === "task") {
-      if (node.part) visit(node.part, inLine);
-    } else if (node.op === "prop") {
-      if (node.value) visit(node.value, inLine);
-    } else if (!inLine && node.op === "regex" && (node.field === "any" || node.field === "content")) {
-      for (const line of regexLines(region, node, root)) out.set(line.line, line);
-    }
-  };
-  visit(q, false);
-  return [...out.values()];
 }
 
 /** The words and phrases to highlight in shown lines (as the terms are, longest first). */
@@ -836,11 +840,7 @@ function extraSpans(text: string, q: Query | null, matchCase: boolean): Span[] {
     } else if (node.op === "regex" && (node.field === "any" || node.field === "content")) {
       const re = regexOf(node, q!);
       if (!re) return;
-      const flags = re.flags.includes("g") ? re.flags : `${re.flags}g`;
-      for (const m of text.matchAll(new RegExp(re.source, flags))) {
-        if (m.index === undefined || m[0].length === 0) continue;
-        spans.push({ from: m.index, to: m.index + m[0].length });
-      }
+      for (const m of re.spans(text)) spans.push(m);
     }
   };
   visit(q);

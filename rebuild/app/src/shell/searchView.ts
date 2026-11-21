@@ -13,6 +13,16 @@ import { icon, moreOptionsGlyph } from "./icons";
 import { showMenu, type MenuEntry } from "./menu";
 import { searchReader, searchResults, type SearchRequest } from "./searchRead";
 import { explainQuery, highlightsOf, parseQuery, regexNotice, spansOf } from "./searchQuery";
+
+/** Native spans win when the command sent some. An empty list is a plain query: highlight every word. */
+export function lineHighlights(
+  text: string,
+  native: readonly { from: number; to: number }[] | undefined,
+  words: string[],
+  matchCase: boolean,
+) {
+  return native?.length ? native : spansOf(text, words, matchCase);
+}
 import { bindResultKeys, hitColumns, highlighted, linesAround, noteText, pagedRows, resultGroup } from "./sideView";
 
 const LINES = 5;
@@ -163,7 +173,7 @@ export function createSearchView(ws: Workspace): { el: HTMLElement; search(query
     texts.clear();
     const lines = new Map<string, SearchLine[]>();
     const matchRow = (path: string, hit: SearchLine) => {
-      const spans = hit.spans?.length ? hit.spans : spansOf(hit.text, highlightsOf(q), caseSensitive);
+      const spans = lineHighlights(hit.text, hit.spans, highlightsOf(q), caseSensitive);
       const around = wantsContext(path, hit.line) ? linesAround(texts.get(path) ?? "", hit.line) : { before: "", after: "" };
       const open = wantsContext(path, hit.line) && !!(around.before || around.after);
       const chevron = h(

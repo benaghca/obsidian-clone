@@ -2,7 +2,7 @@ import { ensureSyntaxTree } from "@codemirror/language";
 import { EditorState } from "@codemirror/state";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { queryBlockReplaced } from "./blocks";
-import { fillEmbeddedQuery, queryBlockSource, QueryWidget, refreshEmbeddedQueries, watchQuery } from "./queryBlock";
+import { fillEmbeddedQuery, queryBlockSource, QueryWidget, refreshEmbeddedQueries, resetEmbeddedQuerySession, watchQuery } from "./queryBlock";
 import { readingMode } from "./render";
 import { markdownSyntax } from "./syntax";
 
@@ -245,6 +245,55 @@ describe("embedded query search", () => {
     }, () => {});
     const hit = find(parent, (node) => node.attrs["data-from"] === "32");
     expect(hit?.children).toEqual(["c"]);
+  });
+
+  test("a refresh that finishes before the timer schedules one replacement", async () => {
+    let resolveFirst: (rows: unknown) => void = () => {};
+    let resolveSecond: (rows: unknown) => void = () => {};
+    io.searchEmbedded.mockImplementation(() => new Promise((resolve) => {
+      if (!io.searchEmbedded.mock.calls[1]) resolveFirst = resolve;
+      else resolveSecond = resolve;
+    }));
+    const seen: string[] = [];
+    const stop = watchQuery("alpha", (view) => seen.push(view.rows[0]?.path ?? view.message ?? ""));
+    try {
+      await vi.advanceTimersByTimeAsync(70);
+      expect(io.searchEmbedded).toHaveBeenCalledTimes(1);
+      refreshEmbeddedQueries();
+      resolveFirst([{ path: "Stale.md", lines: [] }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(io.searchEmbedded).toHaveBeenCalledTimes(1);
+      expect(seen).toEqual([]);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(io.searchEmbedded).toHaveBeenCalledTimes(2);
+      resolveSecond([{ path: "Fresh.md", lines: [] }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen).toEqual(["Fresh.md"]);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(io.searchEmbedded).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+    }
+  });
+
+  test("a reloaded page starts a new embedded session at request 1", async () => {
+    io.searchEmbedded.mockResolvedValue([]);
+    const stop = watchQuery("alpha", () => {});
+    try {
+      await vi.advanceTimersByTimeAsync(70);
+      const firstSession = io.searchEmbedded.mock.calls.at(-1)?.[2];
+      expect(io.searchEmbedded.mock.calls.at(-1)?.[1]).toBeGreaterThan(0);
+      stop();
+      resetEmbeddedQuerySession();
+      const again = watchQuery("reload", () => {});
+      await vi.advanceTimersByTimeAsync(70);
+      expect(io.searchEmbedded.mock.calls.at(-1)?.[0]).toBe("reload");
+      expect(io.searchEmbedded.mock.calls.at(-1)?.[1]).toBe(1);
+      expect(io.searchEmbedded.mock.calls.at(-1)?.[2]).not.toBe(firstSession);
+      again();
+    } finally {
+      stop();
+    }
   });
 
   test("says when a regular expression cannot run", async () => {
