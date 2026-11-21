@@ -18,7 +18,7 @@ import { Decoration, type DecorationSet, EditorView, keymap, ViewPlugin, type Wi
 import type { Tree } from "@lezer/common";
 import { CalloutWidget, calloutHeader } from "./callouts";
 import { BaseWidget, baseBlockYaml } from "./embeds";
-import { footnoteBlockKey } from "./footnoteView";
+import { duringFragmentPaint, footnoteBlockKey, footnotePaintFor, footnotesField, fragmentPaintActive, rememberFragment, setFootnotePaint } from "./footnoteView";
 import { frontmatterField } from "./frontmatter";
 import { filesChanged } from "./livePreview";
 import { embedChain, paintWith, readingMode } from "./render";
@@ -56,6 +56,11 @@ function scan(state: EditorState, from: number, to: number): Block[] {
       const key = n.name === "Table" || (n.name === "Blockquote" && calloutHeader(doc.lineAt(n.from).text)) ? footnoteBlockKey(state, start, end) : "";
       if (n.name === "Table") widget = new TableWidget(text, chain, version, start, key);
       else if (n.name === "Blockquote" && calloutHeader(doc.lineAt(n.from).text)) widget = new CalloutWidget(text, chain, version, start, key);
+      if (widget instanceof CalloutWidget || widget instanceof TableWidget) {
+        const paint = footnotePaintFor(state, start, end);
+        if (paint && widget instanceof TableWidget) setFootnotePaint(widget, paint);
+        if (fragmentPaintActive()) rememberFragment(widget, state);
+      }
       else if (base !== null) widget = new BaseWidget(base, null, "", chain);
       else if (n.name !== "CommentBlock") return false;
       out.push({ from: start, to: end, widget, deco: widget ? Decoration.replace({ widget, block: true }) : hiddenBlock });
@@ -135,7 +140,23 @@ const blocksField = StateField.define<Blocks>({
     for (const e of tr.effects) if (e.is(focusEffect)) focused = e.value;
     const length = syntaxTree(tr.state).length;
     if (tr.docChanged) {
-      list = remap(list, tr).map((b) => refreshFootnotes(tr.state, b));
+      const mapped = remap(list, tr);
+      const sigChanged = (tr.startState.field(footnotesField, false)?.index.sig ?? "") !== (tr.state.field(footnotesField, false)?.index.sig ?? "");
+      let lo = Infinity;
+      let hi = -Infinity;
+      tr.changes.iterChangedRanges((_fromA, _toA, fromB, toB) => {
+        lo = Math.min(lo, fromB);
+        hi = Math.max(hi, toB);
+      });
+      list = mapped.map((b) => {
+        const widget = b.widget;
+        const outside = !sigChanged && (b.to < lo || b.from > hi);
+        if (outside) {
+          if (widget instanceof CalloutWidget || widget instanceof TableWidget) widget.origin = b.from;
+          return b;
+        }
+        return refreshFootnotes(tr.state, b);
+      });
       scanned = Math.min(tr.changes.mapPos(scanned), length);
     }
     if (tr.effects.some((e) => e.is(filesChanged))) {
@@ -183,7 +204,7 @@ const enter = (dir: 1 | -1) => (view: EditorView) => {
 };
 
 // Rendered text draws its blocks too (a table in a callout, a callout in an embedded note).
-paintWith((state) => scan(state, 0, state.doc.length).map((b) => b.deco.range(b.from, b.to)));
+paintWith((state) => duringFragmentPaint(() => scan(state, 0, state.doc.length).map((b) => b.deco.range(b.from, b.to))));
 
 export const blocks = [
   blocksField,

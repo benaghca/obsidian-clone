@@ -12,7 +12,7 @@ import { h } from "../shell/dom";
 import { autoConvertHTML, clipboard } from "./clipboard";
 import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
-import { withFootnoteSlice } from "./footnoteView";
+import { footnotePaintOf, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
 import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release } from "./render";
 
 export type Align = "left" | "center" | "right" | "";
@@ -137,10 +137,12 @@ export class TableWidget extends BlockWidget {
         if (painted) release(painted);
         const origin = start();
         const text = widget.text;
-        // A table drawn inside a callout is not a raw slice of the note. It numbers itself.
-        const matched = view.state.sliceDoc(origin, origin + text.length) === text;
         const draw = () => decorate(text, view, widget.chain, (line) => widget.tick(view, dom, line));
-        painted = matched ? withFootnoteSlice(origin, text.length, view.state, draw) : draw();
+        const paint = footnotePaintOf(widget);
+        // A fragment (an embed, or a table inside a callout) keeps the note that owns it.
+        // The note on screen matches the widget text at its live position.
+        const matched = !paint && view.state.sliceDoc(origin, origin + text.length) === text;
+        painted = paint ? withFootnotePaint(paint, draw) : matched ? withFootnoteSlice(origin, text.length, view.state, draw) : draw();
         const lines = widget.text.split("\n");
         const align = alignments(lines[1] ?? "");
         const columns = splitRow(lines[0]).length;

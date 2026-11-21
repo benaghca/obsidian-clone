@@ -149,116 +149,199 @@ function needsProtect(text: string) {
   return /^(?: {4,}|\t)/m.test(text);
 }
 
-/** Code ranges from the markdown parser, then `$` / `$$` math outside them. Empty when the note has neither. */
+/** Code ranges from the markdown parser. Math is added afterwards, outside code, comments, and frontmatter. */
 function buildProtect(text: string): ProtectSpan[] {
   if (!needsProtect(text)) return [];
+  const code = codeSpans(text);
+  if (!text.includes("$")) return code;
+  return mergeSpans(code, mathSpans(text, code));
+}
+
+function codeSpans(text: string): ProtectSpan[] {
+  if (!text.includes("`") && !text.includes("~") && !/^(?: {4,}|\t)/m.test(text)) return [];
   const spans: ProtectSpan[] = [];
-  if (text.includes("`") || text.includes("~") || /^(?: {4,}|\t)/m.test(text)) {
-    markdownParser.parse(text).iterate({
-      enter(n) {
-        if (n.name === "FencedCode" || n.name === "InlineCode") {
-          spans.push({ from: n.from, to: n.to, kind: "code" });
-          return false;
-        }
-        if (n.name === "CodeBlock") {
-          spans.push({ from: n.from, to: n.to, kind: "indent" });
-          return false;
-        }
-      },
-    });
-  }
-  if (text.includes("$")) mathSpans(text, spans);
+  markdownParser.parse(text).iterate({
+    enter(n) {
+      if (n.name === "FencedCode" || n.name === "InlineCode") {
+        spans.push({ from: n.from, to: n.to, kind: "code" });
+        return false;
+      }
+      if (n.name === "CodeBlock") {
+        spans.push({ from: n.from, to: n.to, kind: "indent" });
+        return false;
+      }
+    },
+  });
   spans.sort((a, b) => a.from - b.from || a.to - b.to);
   return spans;
 }
 
-function covered(spans: readonly ProtectSpan[], from: number, to: number) {
-  let lo = 0;
-  let hi = spans.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (spans[mid].to <= from) lo = mid + 1;
-    else hi = mid;
+function mergeSpans(code: readonly ProtectSpan[], math: readonly ProtectSpan[]): ProtectSpan[] {
+  const out: ProtectSpan[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < code.length && j < math.length) {
+    if (code[i].from < math[j].from || (code[i].from === math[j].from && code[i].to <= math[j].to)) out.push(code[i++]);
+    else out.push(math[j++]);
   }
-  for (let i = lo; i < spans.length && spans[i].from < to; i++) {
-    if (spans[i].from < to && spans[i].to > from) return true;
-  }
-  return false;
+  while (i < code.length) out.push(code[i++]);
+  while (j < math.length) out.push(math[j++]);
+  return out;
 }
 
-function mathSpans(text: string, spans: ProtectSpan[]) {
+/** `$$` on its own line, and not inside a code span. The dollars may sit after indentation. */
+function blockMathDelim(line: string, at: number, code: readonly ProtectSpan[]) {
+  if (line.trim() !== "$$") return false;
+  const dollar = line.indexOf("$$");
+  return dollar >= 0 && !codeCovers(code, at + dollar);
+}
+
+function codeCovers(code: readonly ProtectSpan[], at: number) {
+  let lo = 0;
+  let hi = code.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (code[mid].to <= at) lo = mid + 1;
+    else hi = mid;
+  }
+  const span = code[lo];
+  return !!span && span.from <= at && at < span.to;
+}
+
+/**
+ * Math ranges. Code stays in its own array, so a probe never walks math or the whole note.
+ * A `$$` inside frontmatter or a `%%` comment is not math: those are resolved first, in source order.
+ */
+function mathSpans(text: string, code: readonly ProtectSpan[]): ProtectSpan[] {
+  const math: ProtectSpan[] = [];
   let pos = 0;
+  let lineNo = 0;
+  let frontOpen = false;
+  let frontKnown = false;
+  let comment = false;
   let blockFrom = -1;
-  const pushLine = (from: number, to: number) => spans.push({ from, to, kind: "math" });
+  const cursor = { i: 0 };
   while (pos <= text.length) {
     let nl = text.indexOf("\n", pos);
     if (nl < 0) nl = text.length;
     let end = nl;
     if (end > pos && text[end - 1] === "\r") end--;
     const line = text.slice(pos, end);
-    const trimmed = line.trim();
-    const blockDelim = trimmed === "$$" && !covered(spans, pos + line.indexOf("$$"), pos + line.indexOf("$$") + 2);
-    if (blockFrom >= 0) {
-      if (blockDelim) {
-        pushLine(blockFrom, nl);
+    if (!frontKnown) {
+      frontKnown = true;
+      frontOpen = line.trim() === "---" && frontmatterCloses(text, nl + 1);
+    }
+    if (frontOpen) {
+      if (lineNo > 0 && line.trim() === "---") frontOpen = false;
+    } else if (comment) {
+      if (line.includes("%%")) comment = false;
+    } else if (line.startsWith("%%") && !line.includes("%%", 2)) {
+      comment = true;
+    } else if (blockFrom >= 0) {
+      if (blockMathDelim(line, pos, code)) {
+        math.push({ from: blockFrom, to: nl, kind: "math" });
         blockFrom = -1;
       }
-    } else if (blockDelim) {
+    } else if (blockMathDelim(line, pos, code)) {
       blockFrom = pos;
     } else if (line.includes("$")) {
-      inlineMath(line, pos, spans);
+      inlineMath(line, pos, code, cursor, math);
     }
+    lineNo++;
     if (nl >= text.length) break;
     pos = nl + 1;
   }
-  if (blockFrom >= 0) pushLine(blockFrom, text.length);
+  if (blockFrom >= 0) math.push({ from: blockFrom, to: text.length, kind: "math" });
+  return math;
 }
 
-function inlineMath(line: string, base: number, spans: ProtectSpan[]) {
-  const inCode = (i: number) => {
-    const at = base + i;
-    for (let s = 0; s < spans.length; s++) {
-      const span = spans[s];
-      if (span.kind === "math") continue;
-      if (at >= span.from && at < span.to) return span.to - base;
+/** A closing `---` within 2000 lines. An unclosed opener is not frontmatter. */
+function frontmatterCloses(text: string, from: number) {
+  let pos = from;
+  for (let n = 0; n < 2000 && pos <= text.length; n++) {
+    let nl = text.indexOf("\n", pos);
+    if (nl < 0) nl = text.length;
+    let end = nl;
+    if (end > pos && text[end - 1] === "\r") end--;
+    if (text.slice(pos, end).trim() === "---") return true;
+    if (nl >= text.length) return false;
+    pos = nl + 1;
+  }
+  return false;
+}
+
+/** `$...$` / `$$...$$` on one line, outside this line's code spans and inline `%%` comments. */
+function inlineMath(line: string, base: number, code: readonly ProtectSpan[], cursor: { i: number }, math: ProtectSpan[]) {
+  const lineEnd = base + line.length;
+  while (cursor.i < code.length && code[cursor.i].to <= base) cursor.i++;
+  const first = cursor.i;
+  let last = first;
+  while (last < code.length && code[last].from < lineEnd) last++;
+  const inCode = (col: number) => {
+    const at = base + col;
+    for (let s = first; s < last; s++) {
+      if (at >= code[s].from && at < code[s].to) return code[s].to - base;
     }
     return -1;
   };
-  for (let i = 0; i < line.length; i++) {
+  // Once a search hits the end of the line, no later opener of that width can close either.
+  let noDouble = false;
+  let noSingle = false;
+  for (let i = 0; i < line.length; ) {
     const jump = inCode(i);
     if (jump >= 0) {
-      i = jump - 1;
+      i = Math.max(jump, i + 1);
       continue;
     }
     if (line[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (line[i] === "%" && line[i + 1] === "%") {
+      const close = line.indexOf("%%", i + 2);
+      i = close < 0 ? i + 2 : close + 2;
+      continue;
+    }
+    if (line[i] !== "$") {
       i++;
       continue;
     }
-    if (line[i] !== "$") continue;
-    const two = line[i + 1] === "$";
+    const two = !noDouble && line[i + 1] === "$";
+    if (!two && noSingle) break;
     const openLen = two ? 2 : 1;
     let j = i + openLen;
     let closed = -1;
     while (j < line.length) {
       const jcode = inCode(j);
       if (jcode >= 0) {
-        j = jcode;
+        j = Math.max(jcode, j + 1);
         continue;
       }
       if (line[j] === "\\") {
         j += 2;
         continue;
       }
+      if (line[j] === "%" && line[j + 1] === "%") {
+        const comment = line.indexOf("%%", j + 2);
+        j = comment < 0 ? j + 2 : comment + 2;
+        continue;
+      }
       if (two ? line[j] === "$" && line[j + 1] === "$" : line[j] === "$") {
-        closed = j + (two ? 2 : 1);
+        closed = j + openLen;
         break;
       }
       j++;
     }
-    if (closed < 0) continue;
-    spans.push({ from: base + i, to: base + closed, kind: "math" });
-    i = closed - 1;
+    if (closed < 0) {
+      if (two) noDouble = true;
+      else noSingle = true;
+      i++;
+      continue;
+    }
+    math.push({ from: base + i, to: base + closed, kind: "math" });
+    i = closed;
   }
+  cursor.i = last;
 }
 
 /** Byte mask of protected spans and inline %%comments%% on one line. Null when the line has neither. */
@@ -325,97 +408,100 @@ function pushMask(out: FootnoteMask[], from: number, to: number) {
   out.push({ from, to });
 }
 
-/** A `[^label]` or `^[...]` that this line would have been, recorded because it sits in a mask. */
-function maskMarker(line: string, i: number, base: number, out: FootnoteMask[]) {
-  if (line[i] === "[" && line[i + 1] === "^" && !escaped(line, i)) {
-    const m = /^\[\^([^\s\]]+)\]/.exec(line.slice(i));
-    pushMask(out, base + i, base + i + (m ? m[0].length : 2));
-    return m ? m[0].length : 2;
-  }
-  if (line[i] === "^" && line[i + 1] === "[" && !escaped(line, i)) {
-    const end = closeInline(line, i + 2, null);
-    pushMask(out, base + i, base + (end > i + 2 ? end + 1 : i + 2));
-    return end > i + 2 ? end + 1 - i : 2;
-  }
-  return 0;
-}
-
 function collectMasked(line: string, base: number, out: FootnoteMask[]) {
   if (!line.includes("[^") && !line.includes("^[")) return;
-  for (let i = 0; i < line.length - 1; i++) {
-    const n = maskMarker(line, i, base, out);
-    if (n > 1) i += n - 1;
-  }
+  scanMarkers(line, base, null, 0, null, out);
 }
 
 /** References and inline footnotes on one line, outside `skip`. `fromCol` skips a definition's label. */
 function scanRefs(line: string, base: number, skip: Uint8Array | null, fromCol: number, out: RawRef[], masked: FootnoteMask[]) {
-  for (let i = fromCol; i < line.length; ) {
+  scanMarkers(line, base, skip, fromCol, out, masked);
+}
+
+/**
+ * One left-to-right pass. Brackets are paired once, so a line of unclosed `^[` or `[^`
+ * does not rescan its suffix for every opener. An escaped opener is kept as a mask.
+ */
+function scanMarkers(line: string, base: number, skip: Uint8Array | null, fromCol: number, out: RawRef[] | null, masked: FootnoteMask[], startLimit = line.length) {
+  const limit = line.length;
+  if (fromCol >= startLimit || fromCol >= limit) return;
+  const hasClose = line.indexOf("]", fromCol) >= 0;
+  const match = hasClose && (line.includes("^[") || !out) ? matchBrackets(line, skip, fromCol) : null;
+  let namedExhausted = !hasClose;
+  for (let i = fromCol; i < startLimit && i < limit; ) {
     if (skip?.[i]) {
-      const n = maskMarker(line, i, base, masked);
-      i += Math.max(1, n);
+      let j = i + 1;
+      while (j < startLimit && j < limit && skip[j]) j++;
+      // The mask hid these openers. Their closers may sit just after the mask, so read the whole line once.
+      scanMarkers(line, base, null, i, null, masked, j);
+      i = j;
       continue;
     }
-    if (line[i] === "^" && line[i + 1] === "[" && !escaped(line, i) && !skip?.[i + 1]) {
-      const end = closeInline(line, i + 2, skip);
+    const caret = line[i] === "^" && line[i + 1] === "[";
+    const named = line[i] === "[" && line[i + 1] === "^";
+    if ((caret || named) && escaped(line, i)) {
+      pushMask(masked, base + i - 1, base + i + 2);
+      i += 2;
+      continue;
+    }
+    if (caret && !skip?.[i + 1]) {
+      const end = match ? match[i + 1] : -1;
       if (end > i + 2) {
-        out.push({ from: base + i, to: base + end + 1, label: "", body: line.slice(i + 2, end) });
+        if (out) out.push({ from: base + i, to: base + end + 1, label: "", body: line.slice(i + 2, end) });
+        else pushMask(masked, base + i, base + end + 1);
         i = end + 1;
         continue;
       }
     }
-    if (line[i] === "[" && line[i + 1] === "^" && !escaped(line, i)) {
-      const m = /^\[\^([^\s\]]+)\]/.exec(line.slice(i));
-      if (m && !skipped(skip, i, i + m[0].length)) {
-        out.push({ from: base + i, to: base + i + m[0].length, label: m[1], body: "" });
-        i += m[0].length;
+    if (named && !namedExhausted) {
+      const end = namedClose(line, i, skip);
+      if (end > 0 && !skipped(skip, i, end)) {
+        if (out) out.push({ from: base + i, to: base + end, label: line.slice(i + 2, end - 1), body: "" });
+        else pushMask(masked, base + i, base + end);
+        i = end;
         continue;
       }
+      if (end < 0) namedExhausted = true;
     }
-    i++;
+    if ((caret || named) && !out) pushMask(masked, base + i, base + i + 2);
+    i += caret || named ? 2 : 1;
   }
 }
 
+/** Index just after the closing `]`, 0 when the label stops early, -1 when no `]` remains on the line. */
+function namedClose(line: string, i: number, skip: Uint8Array | null) {
+  let j = i + 2;
+  while (j < line.length) {
+    if (skip?.[j]) return 0;
+    const c = line[j];
+    if (c === " " || c === "\t") return 0;
+    if (c === "]") return j > i + 2 ? j + 1 : 0;
+    j++;
+  }
+  return -1;
+}
+
 /**
- * Index of the closing `]` of an inline footnote, or -1.
- * Brackets nest, a backslash escapes the next character, and a protected span
- * (code or math) is part of the body instead of ending the footnote.
+ * `match[open] = close` for unescaped brackets from `fromCol`.
+ * A protected span is body text, not a bracket. A backslash escapes the next character.
  */
-function closeInline(line: string, start: number, skip: Uint8Array | null) {
-  let i = start;
-  let any = false;
-  let depth = 0;
-  while (i < line.length) {
-    if (skip?.[i]) {
-      const j = i;
-      while (i < line.length && skip[i]) i++;
-      if (i > j) any = true;
-      continue;
-    }
-    if (line[i] === "\\" && i + 1 < line.length) {
-      any = true;
-      i += 2;
-      continue;
-    }
-    if (line[i] === "[") {
-      depth++;
-      any = true;
+function matchBrackets(line: string, skip: Uint8Array | null, fromCol: number) {
+  const match = new Int32Array(line.length);
+  match.fill(-1);
+  const stack: number[] = [];
+  for (let i = fromCol; i < line.length; i++) {
+    if (skip?.[i]) continue;
+    if (line[i] === "\\" && i + 1 < line.length && !skip?.[i + 1]) {
       i++;
       continue;
     }
-    if (line[i] === "]") {
-      if (depth > 0) {
-        depth--;
-        any = true;
-        i++;
-        continue;
-      }
-      return any ? i : -1;
+    if (line[i] === "[") stack.push(i);
+    else if (line[i] === "]") {
+      const open = stack.pop();
+      if (open !== undefined) match[open] = i;
     }
-    any = true;
-    i++;
   }
-  return -1;
+  return match;
 }
 
 function column(line: string) {
@@ -430,10 +516,22 @@ function column(line: string) {
 
 const LIST_ITEM = /^( {0,3})(?:[-*+]|\d{1,9}[.)])[ \t]+/;
 
+function noteSig(note: FootnoteNote) {
+  return `${note.n}\0${note.refs.length}\0${note.body}\0`;
+}
+
 function makeSig(notes: readonly FootnoteNote[]) {
   let s = "";
-  for (const note of notes) s += `${note.n}\0${note.refs.length}\0${note.body}\0`;
+  for (const note of notes) s += noteSig(note);
   return s;
+}
+
+/** Replace one note's piece of an existing signature. Earlier notes keep their text. */
+function spliceSig(sig: string, prev: readonly FootnoteNote[], at: number, next: FootnoteNote) {
+  let pos = 0;
+  for (let i = 0; i < at; i++) pos += noteSig(prev[i]).length;
+  const oldLen = noteSig(prev[at]).length;
+  return sig.slice(0, pos) + noteSig(next) + sig.slice(pos + oldLen);
 }
 
 function finish(rawRefs: RawRef[], defs: FootnoteDef[], masked: FootnoteMask[]): FootnoteIndex {
@@ -771,8 +869,9 @@ function localPatch(prev: FootnoteIndex, doc: Text, changes: ChangeSet): Footnot
   if (!mapped) return null;
 
   let inlineAt = -1;
-  for (let i = 0; i < prev.refs.length; i++) {
+  for (let i = firstRefPast(prev.refs, fromA); i < prev.refs.length; i++) {
     const ref = prev.refs[i];
+    if (ref.from > toA) break;
     if (fromA > ref.to || toA < ref.from) continue;
     const interior = !ref.label && fromA > ref.from + 2 && toA < ref.to - 1;
     if (!interior || inlineAt >= 0) return null;
@@ -783,10 +882,17 @@ function localPatch(prev: FootnoteIndex, doc: Text, changes: ChangeSet): Footnot
     if (doc.sliceString(ref.from, ref.from + 2) !== "^[" || doc.sliceString(ref.to - 1, ref.to) !== "]") return null;
     const body = doc.sliceString(ref.from + 2, ref.to - 1);
     const refs = mapped.refs.map((item, i) => (i === inlineAt ? { ...item, body } : item));
-    let notes = mapped.notes.map((note) => (note.n === ref.n && !note.label ? { ...note, body } : note));
+    const inlineNote = prev.notes[ref.n - 1];
+    const splices: { at: number; next: FootnoteNote }[] = [];
+    let notes = mapped.notes;
+    if (inlineNote && inlineNote.n === ref.n && !inlineNote.label) {
+      const next = { ...mapped.notes[ref.n - 1], body };
+      notes = mapped.notes.map((note, i) => (i === ref.n - 1 ? next : note));
+      splices.push({ at: ref.n - 1, next });
+    }
     let defs = mapped.defs;
     let byLabel = mapped.byLabel;
-    const defAt = prev.defs.findIndex((def) => !def.duplicate && fromA >= def.bodyFrom && toA <= def.contentTo);
+    const defAt = defContaining(prev.defs, fromA, toA);
     if (defAt >= 0) {
       const read = rereadDef(doc, mapped.defs[defAt]);
       if (!read) return null;
@@ -794,9 +900,17 @@ function localPatch(prev: FootnoteIndex, doc: Text, changes: ChangeSet): Footnot
       byLabel = new Map();
       for (const def of defs) if (!def.duplicate && !byLabel.has(def.label)) byLabel.set(def.label, def);
       const label = defs[defAt].label;
-      notes = notes.map((note) => (note.label === label ? { ...note, body: read.body, jump: read.bodyFrom } : note));
+      const noteAt = prev.notes.findIndex((note) => note.label === label);
+      if (noteAt >= 0) {
+        const next = { ...mapped.notes[noteAt], body: read.body, jump: read.bodyFrom };
+        notes = notes.map((note, i) => (i === noteAt ? next : note));
+        splices.push({ at: noteAt, next });
+      }
     }
-    return { ...mapped, refs, defs, notes, byLabel, sig: makeSig(notes) };
+    splices.sort((a, b) => b.at - a.at);
+    let sig = prev.sig;
+    for (const splice of splices) sig = spliceSig(sig, prev.notes, splice.at, splice.next);
+    return { ...mapped, refs, defs, notes, byLabel, sig };
   }
 
   let defAt = -1;
@@ -814,8 +928,36 @@ function localPatch(prev: FootnoteIndex, doc: Text, changes: ChangeSet): Footnot
   const byLabel = new Map<string, FootnoteDef>();
   for (const def of defs) if (!def.duplicate && !byLabel.has(def.label)) byLabel.set(def.label, def);
   const label = defs[defAt].label;
-  const notes = mapped.notes.map((note) => (note.label === label ? { ...note, body: read.body, jump: read.bodyFrom } : note));
-  return { ...mapped, defs, notes, byLabel, sig: makeSig(notes) };
+  const noteAt = prev.notes.findIndex((note) => note.label === label);
+  const next = noteAt >= 0 ? { ...mapped.notes[noteAt], body: read.body, jump: read.bodyFrom } : null;
+  const notes = next ? mapped.notes.map((note, i) => (i === noteAt ? next : note)) : mapped.notes;
+  const sig = next ? spliceSig(prev.sig, prev.notes, noteAt, next) : prev.sig;
+  return { ...mapped, defs, notes, byLabel, sig };
+}
+
+function firstRefPast(refs: readonly { to: number }[], pos: number) {
+  let lo = 0;
+  let hi = refs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (refs[mid].to <= pos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** The definition whose body strictly contains the edit, or -1. */
+function defContaining(defs: readonly FootnoteDef[], fromA: number, toA: number) {
+  let lo = 0;
+  let hi = defs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (defs[mid].to <= fromA) lo = mid + 1;
+    else hi = mid;
+  }
+  const def = defs[lo];
+  if (!def || def.duplicate || fromA < def.bodyFrom || toA > def.contentTo) return -1;
+  return lo;
 }
 
 /**
@@ -823,15 +965,52 @@ function localPatch(prev: FootnoteIndex, doc: Text, changes: ChangeSet): Footnot
  * positions. Typing inside one footnote body rereads that body. Anything
  * that could create, destroy, or renumber a footnote scans again.
  */
+/** A `[^` or `^[` pair that the edit creates, destroys, or straddles, in the old text or the new. */
+function boundaryMarker(doc: Text, before: Text, changes: ChangeSet) {
+  const crosses = (text: Text, from: number, to: number) => {
+    const start = Math.max(0, from - 1);
+    const end = Math.min(text.length, Math.max(to, from) + 1);
+    const sample = text.sliceString(start, end);
+    for (let i = 0; i < sample.length - 1; i++) {
+      const pair = sample[i] + sample[i + 1];
+      if (pair !== "[^" && pair !== "^[") continue;
+      const abs = start + i;
+      if (abs < (from === to ? from + 1 : to) && abs + 2 > from) return true;
+    }
+    return false;
+  };
+  let hit = false;
+  changes.iterChanges((fromA, toA, fromB, toB) => {
+    if (crosses(before, fromA, toA) || crosses(doc, fromB, toB)) hit = true;
+  });
+  return hit;
+}
+
+/** A one-line edit that turns a standalone `$$` into ordinary text, or the reverse. The math span is not stored on the index. */
+function blockContextChanged(doc: Text, before: Text, changes: ChangeSet) {
+  let hit = false;
+  changes.iterChanges((fromA, toA, fromB, toB, insert) => {
+    const ins = insert.toString();
+    const del = before.sliceString(fromA, toA);
+    if (ins.includes("\n") || del.includes("\n") || ins.includes("\r") || del.includes("\r")) return;
+    const prev = before.lineAt(Math.max(0, Math.min(fromA, before.length))).text.trim() === "$$";
+    const next = doc.lineAt(Math.max(0, Math.min(fromB, doc.length))).text.trim() === "$$";
+    if (prev !== next) hit = true;
+  });
+  return hit;
+}
+
 export function advanceFootnotes(prev: FootnoteIndex, doc: Text, changes: ChangeSet, before: Text): FootnoteIndex {
   const change = structuralChange(changes, before);
-  if (!prev.hot && !change.marker) return EMPTY_FOOTNOTES;
+  const boundary = boundaryMarker(doc, before, changes);
+  const context = blockContextChanged(doc, before, changes);
+  if (!prev.hot && !change.marker && !change.structural && !boundary && !context) return EMPTY_FOOTNOTES;
   const defLine = formsDef(doc, changes, before);
-  if (prev.hot && !change.structural && !defLine && !touches(prev, changes)) {
+  if (prev.hot && !change.structural && !defLine && !boundary && !context && !touches(prev, changes)) {
     const mapped = mapIndex(prev, changes);
     if (mapped) return mapped;
   }
-  if (!change.structural && !defLine) {
+  if (!change.structural && !defLine && !boundary && !context) {
     const local = localPatch(prev, doc, changes);
     if (local) return local;
   }

@@ -4,10 +4,10 @@ import { Decoration, EditorView, type ViewUpdate } from "@codemirror/view";
 import { expect, test } from "vitest";
 import { blocks } from "./blocks";
 import { calloutBody } from "./callouts";
-import { footnoteBackPos, footnoteDecorations, footnoteJump, footnotesField, withCalloutFootnotes, withFootnoteSlice } from "./footnoteView";
+import { footnoteBackPos, footnoteDecorations, footnoteInScope, footnoteJump, footnotePaintFor, footnotesField, readingBackOrdinals, withCalloutFootnotes, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
 import { advanceFootnotes, footnoteScans, scanFootnotes, type FootnoteIndex } from "./footnotes";
 import { LivePreview } from "./livePreview";
-import { paintLines, readingMode, type Painted } from "./render";
+import { embedChain, paintLines, readingMode, type Painted } from "./render";
 import { markdownSyntax } from "./syntax";
 
 function index(doc: string): FootnoteIndex {
@@ -506,4 +506,133 @@ test("typing inside a definition does not rescan, and reading view with many foo
   expect(performance.now() - started).toBeLessThan(500);
   const listed = widgets(reading.view.state.field(footnotesField).blocks, reading.view.state.doc.length).find((w) => w.name === "FootnoteSectionWidget");
   expect(listed?.from).toBe(reading.view.state.doc.length);
+});
+
+test("a line of unclosed footnote openers stays linear", () => {
+  const tail = "\n\n[^a]\n\n[^a]: yes\n";
+  const plain = "^[".repeat(20000) + tail;
+  const named = "[^".repeat(20000) + "\n";
+  const fenced = "```\n" + "^[".repeat(20000) + "\n```" + tail;
+  const started = performance.now();
+  const found = scanFootnotes(plain);
+  const namedAt = performance.now();
+  scanFootnotes(named);
+  const fencedAt = performance.now();
+  const masked = scanFootnotes(fenced);
+  const done = performance.now();
+  expect(done - started).toBeLessThan(250);
+  expect(namedAt - started).toBeLessThan(150);
+  expect(fencedAt - namedAt).toBeLessThan(150);
+  expect(done - fencedAt).toBeLessThan(150);
+  expect(found.refs.map((r) => [r.label, r.n])).toEqual([["a", 1]]);
+  expect(masked.refs.map((r) => r.label)).toEqual(["a"]);
+  expect(scanFootnotes("See ^[foo [^x] bar] end.\n").refs.map((r) => r.body)).toEqual(["foo [^x] bar"]);
+});
+
+test("mixed code and math stays linear", () => {
+  const line = "code: `x`, math: $y$\n";
+  const note = (n: number) => line.repeat(n) + "[^a]\n\n[^a]: yes\n";
+  const t1 = performance.now();
+  const small = scanFootnotes(note(1500));
+  const d1 = performance.now() - t1;
+  const t2 = performance.now();
+  const large = scanFootnotes(note(6000));
+  const d2 = performance.now() - t2;
+  expect(small.refs.map((r) => r.n)).toEqual([1]);
+  expect(large.refs.map((r) => r.n)).toEqual([1]);
+  expect(large.refs[0].from).toBeGreaterThan(small.refs[0].from);
+  expect(d2).toBeLessThan(d1 * 8 + 80);
+});
+
+test("incremental index matches a fresh parse when a marker or a math block appears", () => {
+  const opened = edited("\\^[body]\n", { from: 0, to: 1, insert: "" });
+  expect(opened.fresh.refs.map((r) => r.body)).toEqual(["body"]);
+  expect(opened.scans).toBeGreaterThan(opened.before);
+
+  const joined = edited("^x[body]\n", { from: 1, to: 2, insert: "" });
+  expect(joined.fresh.refs.map((r) => r.body)).toEqual(["body"]);
+
+  const spaced = [" $$", "[^a]", "", "[^a]: yes", "$$"].join("\n");
+  const released = edited(spaced, { from: 0, to: 0, insert: "a" });
+  expect(released.fresh.refs.map((r) => r.n)).toEqual([1]);
+  expect(released.fresh.defs[0].body).toBe("yes");
+  expect(scanFootnotes(spaced).refs).toEqual([]);
+});
+
+test("a math delimiter inside a comment or frontmatter does not mask the rest of the note", () => {
+  const comment = ["%%", "$$", "%%", "", "See [^a].", "", "[^a]: yes"].join("\n");
+  const front = ["---", "$$", "---", "", "See [^a].", "", "[^a]: yes"].join("\n");
+  for (const text of [comment, front]) {
+    const found = scanFootnotes(text);
+    expect(found.refs.map((r) => r.n)).toEqual([1]);
+    expect(text.slice(found.refs[0].from, found.refs[0].to)).toBe("[^a]");
+    expect(found.defs[0].body).toBe("yes");
+  }
+});
+
+test("embedded callouts and tables keep that note's numbers, and back-links skip hidden citations", () => {
+  const hostText = "Host [^a].\n\n[^a]: host body\n";
+  const table = "| cell [^b] |\n| --- |\n| x |";
+  const raw = "> [!note] T\n> Callout [^a].";
+  const nestedRaw = ["> [!note] T", "> " + table.split("\n")[0], "> " + table.split("\n")[1], "> " + table.split("\n")[2]].join("\n");
+  const embed = ["Embed [^a] and [^b].", "", raw, "", table, "", nestedRaw, "", "[^a]: embed A", "[^b]: embed B"].join("\n");
+  const host = EditorState.create({ doc: hostText, extensions: [markdownSyntax, footnotesField] });
+  const embedState = EditorState.create({ doc: embed, extensions: [markdownSyntax, footnotesField, embedChain.of(["Inner.md"])] });
+  const view = { state: host } as EditorView;
+  const body = calloutBody(raw);
+  const bodyState = EditorState.create({ doc: body, extensions: [markdownSyntax, footnotesField, embedChain.of(["Inner.md"])] });
+  const marks = withCalloutFootnotes(raw, "body", embedState, () => footnoteDecorations(bodyState, view, [{ from: 0, to: body.length }], [], true), embed.indexOf(raw));
+  expect(marks.find((d) => d.value.spec.widget?.n)?.value.spec.widget).toMatchObject({ n: 1, embedded: true, preview: { body: "embed A" } });
+
+  const tableState = EditorState.create({ doc: table, extensions: [markdownSyntax, footnotesField, embedChain.of(["Inner.md"])] });
+  const cells = withFootnoteSlice(embed.indexOf(table), table.length, embedState, () => footnoteDecorations(tableState, view, [{ from: 0, to: table.length }], [], true));
+  expect(cells.find((d) => d.value.spec.widget?.n)?.value.spec.widget).toMatchObject({ n: 2, embedded: true, preview: { body: "embed B" } });
+
+  const nestedBody = calloutBody(nestedRaw);
+  const nestedState = EditorState.create({ doc: nestedBody, extensions: [markdownSyntax, footnotesField, embedChain.of(["Inner.md"])] });
+  const nested = withCalloutFootnotes(nestedRaw, "body", embedState, () => {
+    const from = nestedBody.indexOf("|");
+    const paint = footnotePaintFor(nestedState, from, from + table.length);
+    expect(paint?.navEmbed).toBe(true);
+    return paint ? withFootnotePaint(paint, () => footnoteDecorations(tableState, view, [{ from: 0, to: table.length }], [], true)) : [];
+  }, embed.indexOf(nestedRaw));
+  expect(nested.find((d) => d.value.spec.widget?.n)?.value.spec.widget).toMatchObject({ n: 2, embedded: true, preview: { body: "embed B" } });
+
+  const hidden = ["See [^a].", "", "[^a]: cites [^b].", "[^b]: shown", "[^c]: hidden [^a]"].join("\n");
+  const index = scanFootnotes(hidden);
+  expect(readingBackOrdinals(index, 1)).toEqual([0]);
+  expect(readingBackOrdinals(index, 2)).toEqual([0]);
+  const dup = ["[^a]", "", "[^a]: cites [^b]", "[^a]: dup [^b]", "[^b]: bee"].join("\n");
+  expect(readingBackOrdinals(scanFootnotes(dup), 2)).toEqual([0]);
+
+  const hostEl = { closest: () => null };
+  const outer = { closest: () => outer };
+  const inner = { closest: () => inner };
+  expect(footnoteInScope(hostEl as unknown as Element, null)).toBe(true);
+  expect(footnoteInScope(outer as unknown as Element, null)).toBe(false);
+  expect(footnoteInScope(inner as unknown as Element, outer as unknown as ParentNode)).toBe(false);
+  expect(footnoteInScope(outer as unknown as Element, outer as unknown as ParentNode)).toBe(true);
+});
+
+test("typing at the end of a note full of callouts and tables stays cheap", () => {
+  const parts: string[] = [];
+  for (let i = 0; i < 200; i++) {
+    parts.push(`[^n${i}]`, "", `> [!note] C${i}`, `> body [^n${i}]`, "", `| c [^n${i}] |`, `| --- |`, `| z |`, "", `[^n${i}]: body ${i}`, "");
+  }
+  parts.push("tail");
+  const text = parts.join("\n");
+  let state = EditorState.create({ doc: text, extensions: [markdownSyntax, footnotesField, blocks, readingMode.of(true)] });
+  ensureSyntaxTree(state, state.doc.length);
+  state = state.update({}).state;
+  const before = footnoteScans;
+  const started = performance.now();
+  const tr = state.update({ changes: { from: state.doc.length, to: state.doc.length, insert: "x" } });
+  tr.state.field(footnotesField);
+  tr.state.facet(EditorView.decorations);
+  expect(performance.now() - started).toBeLessThan(250);
+  expect(footnoteScans).toBe(before);
+  const view = { state: tr.state } as EditorView;
+  const drew = performance.now();
+  footnoteDecorations(tr.state, view, [{ from: tr.state.doc.length - 4, to: tr.state.doc.length }], [], true);
+  expect(performance.now() - drew).toBeLessThan(40);
 });

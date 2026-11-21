@@ -13,7 +13,7 @@ import { Decoration, type EditorView } from "@codemirror/view";
 import { kept } from "../memo";
 import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
-import { withCalloutFootnotes } from "./footnoteView";
+import { fragmentOf, withCalloutFootnotes } from "./footnoteView";
 import { BlockWidget, decorate, onDestroy, type Painted, paintLines, paintRange, paintWith, release } from "./render";
 
 export interface CalloutHeader {
@@ -69,9 +69,10 @@ export class CalloutWidget extends BlockWidget {
     const kind = calloutKind(header.type);
     // The title is markdown too: painted from the header line, after "[!type] ".
     const titleText = header.title || header.type[0].toUpperCase() + header.type.slice(1);
+    const owner = fragmentOf(this) ?? view.state;
     const at = this.origin >= 0 ? this.origin : undefined;
     const titled: Painted = header.title
-      ? withCalloutFootnotes(this.text, "title", view.state, () => decorate(titleText, view, this.chain), at)
+      ? withCalloutFootnotes(this.text, "title", owner, () => decorate(titleText, view, this.chain), at)
       : decorate(titleText, view, this.chain);
     const inner = h("div", { class: "callout-title-inner" });
     paintRange(titled, inner, 0, titleText.length);
@@ -83,7 +84,7 @@ export class CalloutWidget extends BlockWidget {
     let painted: Painted | null = null;
     if (body.trim()) {
       // Its tasks can be ticked: line k of the body is line k + 1 of the callout.
-      painted = withCalloutFootnotes(this.text, "body", view.state, () => decorate(body, view, this.chain, (line) => this.tick(view, dom, line + 1)), at);
+      painted = withCalloutFootnotes(this.text, "body", owner, () => decorate(body, view, this.chain, (line) => this.tick(view, dom, line + 1)), at);
       paintLines(painted, content);
     }
     const fold = header.fold ? h("div", { class: "callout-fold" }, icon("chevron-down")) : null;

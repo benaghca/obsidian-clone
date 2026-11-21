@@ -74,7 +74,7 @@ Sync, save, the link index, search, and media viewers. `insertFootnote`. Source 
 - A `>` typed in the middle of a line does not force a rescan. A `>` at column 0 does.
 - The line immediately after a definition is not treated as indented code, even at four spaces. A fence there is still a fence.
 - If the same callout text occurs twice in the note, the fragment cannot be tied to one parent span, so it numbers itself.
-- A table nested in a callout is not a contiguous slice of the parent (the `>` prefixes sit in between), so it numbers itself.
+- A table nested in a callout is not a raw slice of the parent (the `>` prefixes sit in between). Review round 2 still gives it the owning note's numbers through the callout's mapping.
 - The parser keeps one blank line inside a definition. A longer blank run is kept by the scan when a continuation follows, and the two agree on the usual one-blank case.
 
 ## Review round 1
@@ -98,3 +98,23 @@ Codex review 1 failed on eight findings. The fixes stay in the renderer: the not
 **Label.** The Live Preview mark for a definition label is `[^id]:`, colon included, both when it is dimmed and when the caret reveals it.
 
 The limits above that say a multi-line inline code span is not masked, and that a repeated callout numbers itself, are superseded by this round. The other limits still hold.
+
+## Review round 2
+
+Codex review 2 failed on seven findings. The fixes stay in the renderer.
+
+**Hostile lines.** A line of unclosed `^[` or `[^` openers is paired in one pass. A named label stops at a space, a tab, or the end of the line, and once that search reaches the end no later opener on the line searches again. Brackets inside an inline footnote are matched once, escapes included, and a protected span stays body text. The same pass records masked markers, including an escaped `\^[` or `\[^`, so deleting the backslash scans again.
+
+**Protection.** Code spans and math spans stay in separate lists and are merged after the math pass. Each line looks only at the code spans that overlap it. Frontmatter and `%%` comments are decided before math, in source order, so a `$$` inside either of them does not mask the rest of the note. Inline `%%...%%` is skipped while pairing dollars on that line.
+
+**Incremental index.** A cold note still scans when the edit creates or straddles `[^` or `^[`, including deleting the `x` in `^x[body]` or the backslash in `\^[body]`. A one-line edit that changes whether the line is a standalone `$$` scans too, because that math range is not stored on the index. Each of those cases is compared with a fresh parse of the whole index.
+
+**Embeds.** A callout drawn inside an embed keeps that embed's document, so its title and body use the embed's numbers and not the host's. A table drawn in an embed, or inside a callout, keeps a mapping back to the owning note, including a table nested under a callout. Superscripts in that fragment are marked as embedded. A DOM lookup accepts a match only when the nearest `.markdown-embed` is the embed that owns the click, so a nested embed with the same number does not steal it.
+
+**Back-links.** Reading view builds `↩` from citations that are actually drawn: one in the note, or one inside the body of a cited definition (drawn in the footer). A citation inside an uncited or duplicate definition has no back-link. In Reading view the back-link scrolls to that superscript, including one that lives in the footer, rather than to the hidden source.
+
+**Offscreen work.** A viewport and a block fragment binary-search references and definition labels. A callout maps a citation through its line segments with a binary search. A body edit splices that note's signature instead of copying every body. A keystroke rebuilds the footnote key of a callout or table only when the signature changed or the edit landed in that block. Typing at the end of a note of 200 callouts and tables does not scan again.
+
+The limit that said a table nested in a callout numbers itself is superseded by this round. The other limits still hold.
+
+`heavy flock /tmp/grove-npm-test.lock npm test` in `rebuild/app` exited 0 after these fixes. No Rust changed.
