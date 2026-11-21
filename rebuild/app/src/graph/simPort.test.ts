@@ -336,6 +336,55 @@ test("a busy page keeps one position snapshot and a drag does not wait", async (
   }
 }, 60_000);
 
+test("a shrink during a drag settles and the page accepts the cooled state", async () => {
+  const channel = new MessageChannel();
+  const sent: SimToWorker[] = [];
+  attachSim(channel.port1 as unknown as SimScope, { manual: true });
+  const sim = createSimClient(() => ({
+    post(data, transfer) {
+      sent.push(data);
+      if (transfer) channel.port2.postMessage(data, transfer);
+      else channel.port2.postMessage(data);
+    },
+    close() {
+      setTimeout(() => {
+        channel.port1.close();
+        channel.port2.close();
+      }, 30);
+    },
+    set onmessage(fn: ((data: SimToMain) => void) | null) {
+      channel.port2.onmessage = (event: MessageEvent<SimToMain>) => fn?.(event.data);
+    },
+  }));
+  try {
+    sim.resume();
+    sim.setGraph(["a", "b", "c"], [{ source: 0, target: 1 }, { source: 1, target: 2 }], () => undefined);
+    await adopted(sim);
+    sim.pin(2, 5, 6);
+    sim.setGraph(["a"], [], () => undefined, (layout) => {
+      layout.alpha = 0.0012;
+    });
+    sim.unpin(2);
+    const pinAt = sent.findIndex((msg) => msg.type === "pin");
+    const graph = sent.slice(pinAt + 1).find((msg) => msg.type === "graph");
+    expect(graph && graph.type === "graph" && graph.alphaTarget).toBe(0);
+    expect(sent.slice(pinAt + 1).some((msg) => msg.type === "unpin")).toBe(false);
+    const placed = sim.x;
+    await waitUntil(() => sim.x !== placed && sim.x.length === 1, "the shrunk graph's state was rejected");
+    let guard = 0;
+    while (!sim.settled && guard < 40) {
+      const seen = sim.ticks;
+      sim.step();
+      await waitUntil(() => sim.ticks !== seen || sim.settled, "step did not land");
+      guard++;
+    }
+    expect(sim.settled).toBe(true);
+    expect(guard).toBeLessThan(40);
+  } finally {
+    await shutdown(sim);
+  }
+});
+
 test("a built graph with no nodes is settled and does not keep ticking", async () => {
   const sim = client(false);
   try {

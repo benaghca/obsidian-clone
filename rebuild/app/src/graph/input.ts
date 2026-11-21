@@ -11,12 +11,14 @@ const CLICK_SLOP = 4;
 interface GraphGestures {
   /** The node under a point, or -1. */
   nodeAt(x: number, y: number): number;
+  /** Identity of a hit from `nodeAt`, or "" when that index is not a node. */
+  nodeId(node: number): string;
   hover(node: number): void;
-  /** A node is dragged to a point (`first`: it just started moving). */
-  dragNode(node: number, x: number, y: number, first: boolean): void;
+  /** The pressed node is dragged to a point (`first`: it just started moving). */
+  dragNode(id: string, x: number, y: number, first: boolean): void;
   /** A node that was dragged is let go. */
-  dropNode(node: number): void;
-  click(node: number, where: OpenWhere): void;
+  dropNode(id: string): void;
+  click(id: string, where: OpenWhere): void;
   /** Empty space is pressed (a pan starts), then dragged by a distance. */
   panStart(): void;
   panBy(dx: number, dy: number): void;
@@ -28,17 +30,20 @@ interface GraphGestures {
 
 interface GraphInput {
   /** The node being dragged (`moved` once past the click slop), or null. */
-  readonly drag: { node: number; moved: boolean } | null;
+  readonly drag: { id: string; moved: boolean } | null;
   readonly panning: boolean;
   /** Where the pointer is over the canvas, or null when it is outside. */
   readonly pointer: { x: number; y: number } | null;
+  /** The press is over: a rebuild dropped its node. No click and no drop follow. */
+  cancel(): void;
   /** The canvas was replaced (a transferred one could not be drawn). */
   retarget(canvas: HTMLCanvasElement): void;
 }
 
 export function graphInput(canvas: HTMLCanvasElement, g: GraphGestures): GraphInput {
   let target = canvas;
-  let drag: { node: number; pointerId: number; startX: number; startY: number; moved: boolean; button: number } | null = null;
+  // The id from pointer-down, not the index. A filter can renumber the graph before release.
+  let drag: { id: string; pointerId: number; startX: number; startY: number; moved: boolean; button: number } | null = null;
   let pan: { pointerId: number; x: number; y: number } | null = null;
   let pointer: { x: number; y: number } | null = null;
   const listen: Array<[string, EventListener, AddEventListenerOptions | undefined]> = [];
@@ -64,7 +69,8 @@ export function graphInput(canvas: HTMLCanvasElement, g: GraphGestures): GraphIn
       // a synthetic event: moves still arrive while over the canvas
     }
     if (node >= 0) {
-      drag = { node, pointerId: e.pointerId, startX: p.x, startY: p.y, moved: false, button: e.button };
+      const id = g.nodeId(node);
+      if (id) drag = { id, pointerId: e.pointerId, startX: p.x, startY: p.y, moved: false, button: e.button };
       g.hover(node);
     } else if (e.button === 0) {
       pan = { pointerId: e.pointerId, x: p.x, y: p.y };
@@ -77,7 +83,8 @@ export function graphInput(canvas: HTMLCanvasElement, g: GraphGestures): GraphIn
     pointer = p;
     if (drag && e.pointerId === drag.pointerId) {
       if (!drag.moved && Math.hypot(p.x - drag.startX, p.y - drag.startY) < CLICK_SLOP) return;
-      g.dragNode(drag.node, p.x, p.y, !drag.moved);
+      g.dragNode(drag.id, p.x, p.y, !drag.moved);
+      if (!drag) return;
       drag.moved = true;
       return;
     }
@@ -95,8 +102,8 @@ export function graphInput(canvas: HTMLCanvasElement, g: GraphGestures): GraphIn
     if (drag && e.pointerId === drag.pointerId) {
       const d = drag;
       drag = null;
-      if (d.moved) g.dropNode(d.node);
-      else if (!cancelled) g.click(d.node, d.button === 1 ? "tab" : whereFromEvent(e)); // middle or Ctrl/Cmd: a new tab
+      if (d.moved) g.dropNode(d.id);
+      else if (!cancelled) g.click(d.id, d.button === 1 ? "tab" : whereFromEvent(e)); // middle or Ctrl/Cmd: a new tab
     }
     if (pan && e.pointerId === pan.pointerId) {
       pan = null;
@@ -137,6 +144,9 @@ export function graphInput(canvas: HTMLCanvasElement, g: GraphGestures): GraphIn
     },
     get pointer() {
       return pointer;
+    },
+    cancel() {
+      drag = null;
     },
     retarget(next) {
       if (next === target) return;

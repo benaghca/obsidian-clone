@@ -121,9 +121,13 @@ export function createGraphView(host: GraphHost) {
     cam: ReturnType<typeof camera>;
     sizeMult: number;
   }
-  /** Model, positions and camera of the bitmap on screen. Clicks use this, not the page's newer state. */
+  /** Model, positions and camera of the bitmap on screen. Hits use this while it is showing. */
   let presented: (HitSnap & { x: Float64Array; y: Float64Array }) | null = null;
   const pendingHits = new Map<number, HitSnap>();
+  /** One camera frame is in the worker. A newer one waits here until that paint finishes. */
+  let frameBusy = false;
+  let frameGenInFlight = 0;
+  let frameWaiting: { gen: number; msg: PaintFrame; snap: HitSnap } | null = null;
   if (box.started && canTransferCanvas(canvas)) {
     let handed = false;
     try {
@@ -280,6 +284,7 @@ export function createGraphView(host: GraphHost) {
         },
       );
       hovered = shownHover = -1;
+      holdDrag(next);
     }
     built = true;
     // The snapshot is posted on the following frame. This frame already spent
@@ -478,7 +483,8 @@ export function createGraphView(host: GraphHost) {
   }
 
   function publish(c: Colors) {
-    if (pictureDirty) postPicture();
+    const newPicture = pictureDirty;
+    if (newPicture) postPicture();
     const focus = focusId === null ? -1 : (model.index.get(focusId) ?? -1);
     const bg = getBackground();
     const stamp = [
@@ -512,13 +518,13 @@ export function createGraphView(host: GraphHost) {
     if (stamp === postedFrame && !hoverChanged) return;
     postedFrame = stamp;
     const gen = ++paintGen;
-    pendingHits.set(gen, {
+    const snap: HitSnap = {
       gen,
       model,
       radius,
       cam: { width: cam.width, height: cam.height, scale: cam.scale, target: cam.scale, offX: cam.offX, offY: cam.offY, zoomAt: null },
       sizeMult: cfg.nodeSizeMultiplier,
-    });
+    };
     const msg: PaintFrame = {
       type: "frame",
       gen,
@@ -542,7 +548,31 @@ export function createGraphView(host: GraphHost) {
       msg.highlighted = highlighted;
       sentHover = shownHover;
     }
+    // A new picture has to go with its camera. Other frames wait: the worker
+    // is already painting, and a slow paint must not queue every superseded one.
+    if (frameBusy && !newPicture) {
+      if (frameWaiting) pendingHits.delete(frameWaiting.gen);
+      frameWaiting = { gen, msg, snap };
+      pendingHits.set(gen, snap);
+      return;
+    }
+    if (frameWaiting) pendingHits.delete(frameWaiting.gen);
+    frameWaiting = null;
+    frameBusy = true;
+    frameGenInFlight = gen;
+    pendingHits.set(gen, snap);
     box.paint(msg);
+  }
+
+  function releaseCamera() {
+    frameBusy = false;
+    frameGenInFlight = 0;
+    const next = frameWaiting;
+    frameWaiting = null;
+    if (!next || !pendingHits.has(next.gen)) return;
+    frameBusy = true;
+    frameGenInFlight = next.gen;
+    box.paint(next.msg);
   }
 
   let background = "";
@@ -557,14 +587,22 @@ export function createGraphView(host: GraphHost) {
   }
 
   function notePresented(gen: number, x: Float64Array, y: Float64Array) {
+    const arrived = gen === frameGenInFlight;
     if (presented && presented.gen === gen) {
       presented = { ...presented, x, y };
-      return;
+    } else {
+      const snap = pendingHits.get(gen);
+      if (!snap) {
+        if (arrived) releaseCamera();
+        sim.painted();
+        return;
+      }
+      presented = { ...snap, x, y };
+      for (const key of [...pendingHits.keys()]) if (key <= gen) pendingHits.delete(key);
+      if (frameWaiting && !pendingHits.has(frameWaiting.gen)) frameWaiting = null;
     }
-    const snap = pendingHits.get(gen);
-    if (!snap) return;
-    presented = { ...snap, x, y };
-    for (const key of [...pendingHits.keys()]) if (key <= gen) pendingHits.delete(key);
+    if (arrived) releaseCamera();
+    sim.painted();
   }
 
   /** The node under a point (canvas pixels), or -1. Matches the last painted frame. */
@@ -573,36 +611,87 @@ export function createGraphView(host: GraphHost) {
     return hitTest(hit.cam, px, py, hit.x, hit.y, hit.radius, hit.sizeMult);
   };
 
+  /** A hit index from the picture, as an index of the live model, or -1. */
+  function shownIndex(i: number): number {
+    if (i < 0) return -1;
+    const hit = shownHit();
+    if (hit.model === model) return i < model.nodes.length ? i : -1;
+    const id = hit.model.nodes[i]?.id;
+    if (!id) return -1;
+    const live = model.index.get(id);
+    return live === undefined ? -1 : live;
+  }
+
   function setHover(i: number) {
-    if (i === hovered) return;
-    hovered = i;
-    if (i >= 0) {
-      shownHover = i;
+    const live = shownIndex(i);
+    if (live === hovered) return;
+    hovered = live;
+    if (live >= 0) {
+      shownHover = live;
       highlighted.fill(0);
-      highlighted[i] = 1;
-      for (let k = adjStart[i]; k < adjStart[i + 1]; k++) highlighted[adj[k]] = 1;
-      const node = shownHit().model.nodes[i];
+      highlighted[live] = 1;
+      for (let k = adjStart[live]; k < adjStart[live + 1]; k++) highlighted[adj[k]] = 1;
+      const node = model.nodes[live];
       canvas.title = node?.path ?? node?.label ?? "";
     } else canvas.removeAttribute("title");
     invalidate();
+  }
+
+  /** The pressed note's index now, or -1 when a filter has dropped it. */
+  function dragIndex(id: string): number {
+    const i = model.index.get(id);
+    return i === undefined ? -1 : i;
+  }
+
+  /**
+   * `setGraph` dropped every pin. Put the pressed note back at its new index,
+   * or end the gesture when the note is gone so release cannot unpin a stale one.
+   */
+  function holdDrag(next: GraphModel) {
+    const dragging = input.drag;
+    if (!dragging) return;
+    const i = next.index.get(dragging.id);
+    if (i === undefined) {
+      input.cancel();
+      return;
+    }
+    if (!dragging.moved) return;
+    const p = input.pointer;
+    const [wx, wy] = p ? toWorld(cam, p.x, p.y) : [sim.x[i], sim.y[i]];
+    sim.pin(i, wx, wy);
   }
 
   // ----- pointer -----
 
   input = graphInput(canvas, {
     nodeAt,
+    nodeId(i) {
+      const node = shownHit().model.nodes[i];
+      return node?.id ?? "";
+    },
     hover: setHover,
-    dragNode(i, x, y, first) {
+    dragNode(id, x, y, first) {
+      const i = dragIndex(id);
+      if (i < 0) {
+        input.cancel();
+        return;
+      }
       const [wx, wy] = toWorld(cam, x, y);
       if (first) sim.pin(i, wx, wy);
       else sim.move(i, wx, wy);
       invalidate();
     },
-    dropNode(i) {
+    dropNode(id) {
+      const i = dragIndex(id);
+      if (i < 0) return;
       sim.unpin(i);
       invalidate();
     },
-    click: (i, where) => openNode(shownHit().model.nodes[i], where),
+    click(id, where) {
+      const i = dragIndex(id);
+      if (i < 0) return;
+      openNode(model.nodes[i], where);
+    },
     panStart() {
       follow = false;
       el.classList.add("is-panning");
@@ -790,6 +879,10 @@ export function createGraphView(host: GraphHost) {
     // skips when the ratio is unchanged, so the next frame would clip.
     presented = null;
     pendingHits.clear();
+    frameBusy = false;
+    frameGenInFlight = 0;
+    frameWaiting = null;
+    sim.painted();
     setRatio(ratio, true);
     if (active) {
       setProbe(canvas, cam, () => ({ model, x: sim.x, y: sim.y }), nodeAt);

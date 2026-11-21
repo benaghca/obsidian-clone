@@ -45,6 +45,8 @@ export interface GraphSim {
   pin(i: number, x: number, y: number): void;
   move(i: number, x: number, y: number): void;
   unpin(i: number): void;
+  /** The worker finished a paint. A drag point held while it was busy can go out. */
+  painted(): void;
   pause(): void;
   resume(): void;
   /** One worker tick. Tests use it; the view never does. */
@@ -68,6 +70,18 @@ export function createSimClient(open: () => SimBox): GraphSim {
   let alphaTarget = local.alphaTarget;
   let forces: Forces = { ...local.forces };
   const pins = new Map<number, { x: number; y: number }>();
+  /** One drag move is posted. A newer point waits until the worker answers. */
+  let moveFlight = false;
+  let pendingMove: { gen: number; i: number; x: number; y: number } | null = null;
+
+  function endMoveFlight() {
+    moveFlight = false;
+    const next = pendingMove;
+    pendingMove = null;
+    if (!next || next.gen !== gen || !pins.has(next.i) || mode !== "worker") return;
+    moveFlight = true;
+    post({ type: "move", gen: next.gen, i: next.i, x: next.x, y: next.y });
+  }
 
   const clearLocalTimer = () => {
     if (localTimer !== null) clearTimeout(localTimer);
@@ -111,6 +125,8 @@ export function createSimClient(open: () => SimBox): GraphSim {
   function failLocal(err: unknown) {
     if (mode === "local") return;
     mode = "local";
+    pendingMove = null;
+    moveFlight = false;
     console.error("graph worker unavailable; simulating on the page", err);
     if (sim.x !== local.x && local.n > 0 && local.n === sim.x.length) {
       local.x.set(sim.x);
@@ -162,7 +178,13 @@ export function createSimClient(open: () => SimBox): GraphSim {
     setGraph(ids, links, known, adjust) {
       gen++;
       ctrl++;
+      // A drag's heat is the pin. The pin map is about to be cleared, so the
+      // graph message must not carry that 0.3 or the worker stays hot after
+      // the node is gone and every later state is rejected.
+      const droppedPins = pins.size > 0;
       pins.clear();
+      pendingMove = null;
+      if (droppedPins) alphaTarget = 0;
       local.rng = rng;
       local.forces = forces;
       local.alpha = alpha;
@@ -260,6 +282,7 @@ export function createSimClient(open: () => SimBox): GraphSim {
       post({ type: "forces", gen, forces });
     },
     pin(i, x, y) {
+      pendingMove = null;
       pins.set(i, { x, y });
       alphaTarget = 0.3;
       alpha = Math.max(alpha, 0.3);
@@ -309,9 +332,26 @@ export function createSimClient(open: () => SimBox): GraphSim {
         sim.x[i] = x;
         sim.y[i] = y;
       }
+      if (moveFlight) {
+        pendingMove = { gen, i, x, y };
+        return;
+      }
+      moveFlight = true;
       post({ type: "move", gen, i, x, y });
     },
     unpin(i) {
+      const pending = pendingMove;
+      pendingMove = null;
+      // The node left this graph. Bumping ctrl for an unpin the worker
+      // rejects would leave the page ahead of every later state.
+      if (i < 0 || i >= local.n) {
+        pins.delete(i);
+        return;
+      }
+      if (pending && pending.i === i && pending.gen === gen && mode === "worker" && pins.has(i)) {
+        post({ type: "move", gen, i, x: pending.x, y: pending.y });
+        moveFlight = true;
+      }
       pins.delete(i);
       alphaTarget = 0;
       ctrl++;
@@ -323,6 +363,9 @@ export function createSimClient(open: () => SimBox): GraphSim {
         return;
       }
       post({ type: "unpin", gen, ctrl, i });
+    },
+    painted() {
+      endMoveFlight();
     },
     pause() {
       if (!running) return;
@@ -377,6 +420,7 @@ export function createSimClient(open: () => SimBox): GraphSim {
 
   function onState(msg: SimToMain) {
     if (msg.type !== "state") return;
+    endMoveFlight();
     if (!disposed && mode === "worker") post({ type: "ack" });
     sim.ticks = msg.tick;
     if (disposed) {

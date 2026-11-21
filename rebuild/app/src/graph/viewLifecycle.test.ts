@@ -672,6 +672,39 @@ test("a click hits the node on the last presented frame", async () => {
   view.dispose();
 });
 
+function lastMsg<T>(worker: FakeWorker, type: string): T {
+  const msg = [...worker.messages].reverse().find((item) => item.type === type);
+  if (!msg) throw new Error(`no ${type} message`);
+  return msg as T;
+}
+
+function pointerAt(canvas: FakeNode, type: string, x: number, y: number) {
+  canvas.dispatchEvent({
+    type,
+    clientX: x,
+    clientY: y,
+    button: 0,
+    pointerId: 1,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    preventDefault() {},
+  });
+}
+
+function presentAt(worker: FakeWorker, gen: number, x: Float64Array, y: Float64Array) {
+  worker.onmessage?.({ data: { type: "presented", gen, x, y } });
+}
+
+/** Screen (100, 100) is world (-300, -200) on the 800×600 camera. */
+function place(n: number, at: number): { x: Float64Array; y: Float64Array } {
+  const x = new Float64Array(n).fill(10000);
+  const y = new Float64Array(n).fill(10000);
+  x[at] = -300;
+  y[at] = -200;
+  return { x, y };
+}
+
 function dropGraphSettingsWrite() {
   const store = settings as unknown as {
     timers: Map<string, number>;
@@ -732,4 +765,219 @@ test("an empty filter draws its empty state and the frame queue drains before an
     settings.set("graph.json", "search", prev);
     dropGraphSettingsWrite();
   }
+});
+
+test("a filter between press and release opens the pressed note", async () => {
+  useWorker();
+  armOffscreen();
+  const opened: string[] = [];
+  const files = [note("A.md"), note("B.md"), note("C.md")];
+  const links: { outgoing: Record<string, string[]> } = { outgoing: { "A.md": ["B.md"], "B.md": ["C.md"] } };
+  const viewHost = host(workspace(files, links), false);
+  viewHost.open = ((path: string) => opened.push(path)) as unknown as ViewHost["open"];
+  const view = createGraphView(viewHost);
+  view.setActive(true);
+  flushFrames();
+  const worker = FakeWorker.all[0];
+  const first = lastMsg<{ gen: number }>(worker, "frame");
+  const shown = place(3, 1);
+  presentAt(worker, first.gen, shown.x, shown.y);
+  const canvas = canvases(view.el as unknown as FakeNode)[0];
+  pointerAt(canvas, "pointerdown", 100, 100);
+  files.splice(0, 1);
+  delete links.outgoing["A.md"];
+  view.refresh();
+  flushFrames();
+  expect(ids()).toEqual(["B.md", "C.md"]);
+  const next = lastMsg<{ gen: number }>(worker, "frame");
+  presentAt(worker, next.gen, place(2, 1).x, place(2, 1).y);
+  pointerAt(canvas, "pointerup", 100, 100);
+  expect(opened).toEqual(["B.md"]);
+  view.dispose();
+});
+
+test("a press opens nothing when its note leaves the graph before release", async () => {
+  useWorker();
+  armOffscreen();
+  const opened: string[] = [];
+  const files = [note("A.md"), note("B.md"), note("C.md")];
+  const links: { outgoing: Record<string, string[]> } = { outgoing: { "A.md": ["B.md"], "B.md": ["C.md"] } };
+  const viewHost = host(workspace(files, links), false);
+  viewHost.open = ((path: string) => opened.push(path)) as unknown as ViewHost["open"];
+  const view = createGraphView(viewHost);
+  view.setActive(true);
+  flushFrames();
+  const worker = FakeWorker.all[0];
+  const first = lastMsg<{ gen: number }>(worker, "frame");
+  presentAt(worker, first.gen, place(3, 1).x, place(3, 1).y);
+  const canvas = canvases(view.el as unknown as FakeNode)[0];
+  pointerAt(canvas, "pointerdown", 100, 100);
+  files.splice(1, 1);
+  links.outgoing = { "A.md": ["C.md"] };
+  view.refresh();
+  flushFrames();
+  expect(ids()).toEqual(["A.md", "C.md"]);
+  const next = lastMsg<{ gen: number }>(worker, "frame");
+  presentAt(worker, next.gen, place(2, 0).x, place(2, 0).y);
+  pointerAt(canvas, "pointerup", 100, 100);
+  expect(opened).toEqual([]);
+  view.dispose();
+});
+
+test("a drag on the old bitmap moves the pressed note", async () => {
+  useWorker();
+  armOffscreen();
+  const files = [note("A.md"), note("B.md"), note("C.md")];
+  const links: { outgoing: Record<string, string[]> } = { outgoing: { "A.md": ["B.md"], "B.md": ["C.md"] } };
+  const view = createGraphView(host(workspace(files, links), false));
+  view.setActive(true);
+  flushFrames();
+  const worker = FakeWorker.all[0];
+  const first = lastMsg<{ gen: number }>(worker, "frame");
+  presentAt(worker, first.gen, place(3, 1).x, place(3, 1).y);
+  files.splice(0, 1);
+  delete links.outgoing["A.md"];
+  view.refresh();
+  flushFrames();
+  expect(ids()).toEqual(["B.md", "C.md"]);
+  const canvas = canvases(view.el as unknown as FakeNode)[0];
+  pointerAt(canvas, "pointerdown", 100, 100);
+  pointerAt(canvas, "pointermove", 120, 100);
+  const pins = worker.messages.filter((msg) => msg.type === "pin") as Array<{ i: number }>;
+  expect(pins.map((msg) => msg.i)).toEqual([0]);
+  view.dispose();
+});
+
+test("a hover on the old bitmap lights the pressed note in the new graph", async () => {
+  useWorker();
+  armOffscreen();
+  const files = [note("A.md"), note("B.md"), note("C.md")];
+  const links: { outgoing: Record<string, string[]> } = { outgoing: { "A.md": ["B.md"], "B.md": ["C.md"] } };
+  const view = createGraphView(host(workspace(files, links), false));
+  view.setActive(true);
+  flushFrames();
+  const worker = FakeWorker.all[0];
+  const first = lastMsg<{ gen: number }>(worker, "frame");
+  presentAt(worker, first.gen, place(3, 1).x, place(3, 1).y);
+  files.splice(0, 1);
+  delete links.outgoing["A.md"];
+  view.refresh();
+  flushFrames();
+  const posted = lastMsg<{ gen: number }>(worker, "frame");
+  const canvas = canvases(view.el as unknown as FakeNode)[0];
+  pointerAt(canvas, "pointermove", 100, 100);
+  flushFrames();
+  presentAt(worker, posted.gen, place(2, 0).x, place(2, 0).y);
+  const hover = lastMsg<{ gen: number; hover: number }>(worker, "frame");
+  expect(hover.gen).toBeGreaterThan(posted.gen);
+  expect(hover.hover).toBe(0);
+  expect(canvas.title).toBe("B.md");
+  view.dispose();
+});
+
+test("a reorder during a drag keeps that note pinned", async () => {
+  useWorker();
+  armOffscreen();
+  const files = [note("A.md"), note("B.md"), note("C.md")];
+  const links: { outgoing: Record<string, string[]> } = { outgoing: { "A.md": ["B.md"], "B.md": ["C.md"] } };
+  const view = createGraphView(host(workspace(files, links), false));
+  view.setActive(true);
+  flushFrames();
+  const worker = FakeWorker.all[0];
+  const first = lastMsg<{ gen: number }>(worker, "frame");
+  presentAt(worker, first.gen, place(3, 1).x, place(3, 1).y);
+  const canvas = canvases(view.el as unknown as FakeNode)[0];
+  pointerAt(canvas, "pointerdown", 100, 100);
+  pointerAt(canvas, "pointermove", 120, 100);
+  const [a, b, c] = files;
+  files.splice(0, 3, b, a, c);
+  view.refresh();
+  flushFrames();
+  expect(ids()).toEqual(["A.md", "B.md", "C.md"]);
+  pointerAt(canvas, "pointerup", 120, 100);
+  const pins = worker.messages.filter((msg) => msg.type === "pin") as Array<{ i: number }>;
+  expect(pins.map((msg) => msg.i)).toEqual([1, 0]);
+  const second = worker.messages.findIndex((msg, at) => msg.type === "pin" && at > worker.messages.findIndex((item) => item.type === "pin"));
+  const graph = [...worker.messages.slice(0, second)].reverse().find((msg) => msg.type === "graph") as { alphaTarget: number; ids: string[] };
+  expect(graph.alphaTarget).toBe(0);
+  expect(graph.ids[0]).toBe("B.md");
+  const unpins = worker.messages.filter((msg) => msg.type === "unpin") as Array<{ i: number }>;
+  expect(unpins.map((msg) => msg.i)).toEqual([0]);
+  view.dispose();
+});
+
+test("a shrink during a drag does not release a stale index", async () => {
+  useWorker();
+  armOffscreen();
+  const files = [note("A.md"), note("B.md"), note("C.md")];
+  const links: { outgoing: Record<string, string[]> } = { outgoing: { "A.md": ["B.md"], "B.md": ["C.md"] } };
+  const view = createGraphView(host(workspace(files, links), false));
+  view.setActive(true);
+  flushFrames();
+  const worker = FakeWorker.all[0];
+  const first = lastMsg<{ gen: number }>(worker, "frame");
+  presentAt(worker, first.gen, place(3, 2).x, place(3, 2).y);
+  const canvas = canvases(view.el as unknown as FakeNode)[0];
+  pointerAt(canvas, "pointerdown", 100, 100);
+  pointerAt(canvas, "pointermove", 120, 100);
+  files.pop();
+  delete links.outgoing["B.md"];
+  view.refresh();
+  flushFrames();
+  expect(ids()).toEqual(["A.md", "B.md"]);
+  pointerAt(canvas, "pointerup", 120, 100);
+  const graphAt = worker.messages.findLastIndex((msg) => msg.type === "graph");
+  const graph = worker.messages[graphAt] as { alphaTarget: number; ids: string[] };
+  expect(graph.alphaTarget).toBe(0);
+  expect(graph.ids).toEqual(["A.md", "B.md"]);
+  const pinAt = worker.messages.findIndex((msg) => msg.type === "pin");
+  expect(pinAt).toBeGreaterThanOrEqual(0);
+  expect(pinAt).toBeLessThan(graphAt);
+  expect((worker.messages[pinAt] as { i: number }).i).toBe(2);
+  expect(worker.messages.slice(graphAt + 1).some((msg) => msg.type === "pin" || msg.type === "move" || msg.type === "unpin")).toBe(false);
+  view.dispose();
+});
+
+test("a slow painter receives one camera frame and one drag move", async () => {
+  useWorker();
+  armOffscreen();
+  const view = createGraphView(host(workspace([note("A.md"), note("B.md")], { outgoing: { "A.md": ["B.md"] } }), false));
+  view.setActive(true);
+  flushFrames();
+  const worker = FakeWorker.all[0];
+  const first = lastMsg<{ gen: number }>(worker, "frame");
+  presentAt(worker, first.gen, place(2, 0).x, place(2, 0).y);
+  const canvas = canvases(view.el as unknown as FakeNode)[0];
+  pointerAt(canvas, "pointerdown", 100, 100);
+  const framesAtPress = worker.messages.filter((msg) => msg.type === "frame").length;
+  for (let i = 0; i < 6; i++) pointerAt(canvas, "pointermove", 110 + i * 20, 100);
+  const movesWhileBusy = worker.messages.filter((msg) => msg.type === "move");
+  expect(movesWhileBusy).toHaveLength(1);
+  expect(worker.messages.filter((msg) => msg.type === "frame").length - framesAtPress).toBeLessThanOrEqual(1);
+  pointerAt(canvas, "pointerup", 210, 100);
+  const moves = worker.messages.filter((msg) => msg.type === "move") as Array<{ x: number; y: number }>;
+  const unpins = worker.messages.filter((msg) => msg.type === "unpin");
+  expect(moves).toHaveLength(2);
+  expect(moves[1].x).toBe(210 - 400);
+  expect(moves[1].y).toBe(100 - 300);
+  expect(unpins).toHaveLength(1);
+  const unpinAt = worker.messages.findIndex((msg) => msg.type === "unpin");
+  const lastMoveAt = worker.messages.findLastIndex((msg) => msg.type === "move");
+  expect(lastMoveAt).toBeLessThan(unpinAt);
+  const pinAt = worker.messages.findIndex((msg) => msg.type === "pin");
+  expect(pinAt).toBeGreaterThanOrEqual(0);
+  expect(pinAt).toBeLessThan(worker.messages.findIndex((msg) => msg.type === "move"));
+
+  const framesBeforeZoom = worker.messages.filter((msg) => msg.type === "frame").length;
+  for (let i = 0; i < 6; i++) {
+    canvas.dispatchEvent({ type: "wheel", clientX: 100, clientY: 100, deltaY: -40, deltaMode: 0, ctrlKey: false, preventDefault() {} });
+    flushFrames(3);
+  }
+  const framesWhileBusy = worker.messages.filter((msg) => msg.type === "frame").length;
+  expect(framesWhileBusy - framesBeforeZoom).toBeLessThanOrEqual(1);
+  const inflight = lastMsg<{ gen: number }>(worker, "frame");
+  presentAt(worker, inflight.gen, place(2, 0).x, place(2, 0).y);
+  expect(worker.messages.filter((msg) => msg.type === "frame").length - framesWhileBusy).toBe(1);
+  view.dispose();
+  dropGraphSettingsWrite();
 });
