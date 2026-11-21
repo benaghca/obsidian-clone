@@ -6,7 +6,7 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
 import { editProperty, type PropertyEdit } from "../editor/propertyEdit";
 import { linkResolver, linkSpellings, markdownURL } from "../links/internal";
 import { tagsInText } from "../shell/linksTags";
-import { applySave, DEFAULT_POLICY, eligibleNote, newestFirst, prune, renameSnapshots, type RecoveryPolicy, type RecoverySnap } from "../fileRecovery/model";
+import { applySave, captureDue, DEFAULT_POLICY, eligibleNote, emptyHistory, forceSnapshot, newestFirst, type NoteHistory, type RecoveryPolicy } from "../fileRecovery/model";
 import { fileName, isNoteFile, noteName } from "../paths";
 import { createSearchVault } from "../shell/searchVault";
 import { sampleVault, syntheticVault } from "./sampleVault";
@@ -186,7 +186,7 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
   const CONFIG_MAX = 1 << 20;
   // In-memory File recovery, so `npm run dev` can browse snapshots. Same rules
   // as the Rust store. Nothing is written into the vault. Delete keeps them.
-  const snaps = new Map<string, RecoverySnap[]>();
+  const snaps = new Map<string, NoteHistory>();
   const mockPolicy = (): RecoveryPolicy => {
     const policy = { ...DEFAULT_POLICY };
     try {
@@ -204,9 +204,29 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
   };
   const remember = (path: string, previous: string | null, next: string) => {
     if (!eligibleNote(path)) return;
-    const nextSnaps = applySave(snaps.get(path) ?? [], previous, next, Date.now(), mockPolicy());
-    if (nextSnaps.length) snaps.set(path, nextSnaps);
+    const nextHistory = applySave(snaps.get(path) ?? emptyHistory(), previous, next, Date.now(), mockPolicy());
+    if (nextHistory.snaps.length || nextHistory.pending) snaps.set(path, nextHistory);
     else snaps.delete(path);
+  };
+  const renameHistories = (from: string, to: string) => {
+    if (!from || from === to) return;
+    for (const path of [...snaps.keys()]) {
+      if (path !== from && !path.startsWith(`${from}/`)) continue;
+      const next = to + path.slice(from.length);
+      const src = snaps.get(path);
+      if (!src) continue;
+      snaps.delete(path);
+      const dest = snaps.get(next);
+      if (!dest) {
+        snaps.set(next, src);
+        continue;
+      }
+      const ids = new Set(dest.snaps.map((snap) => snap.id));
+      for (const snap of src.snaps) if (!ids.has(snap.id)) dest.snaps.push(snap);
+      dest.snaps.sort((a, b) => a.id - b.id);
+      if (!dest.pending && src.pending) dest.pending = src.pending;
+      if (dest.clock === null) dest.clock = src.clock;
+    }
   };
 
 
@@ -514,7 +534,7 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
         }
       }
       keepEmptyParents(from);
-      renameSnapshots(snaps, String(from), String(to));
+      renameHistories(String(from), String(to));
     },
     // `permanent` makes no difference here: the mock has no .trash.
     // Snapshots stay, including after a delete, so the note can be restored.
@@ -593,26 +613,48 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       if (text !== null && new TextEncoder().encode(text).length > CONFIG_MAX) throw new Error(`not a settings file: ${id}`);
       return text;
     },
-    list_snapshots: () => {
+    list_snapshots: ({ noteOffset, noteLimit, path, revisionOffset, revisionLimit } = {}) => {
       const policy = mockPolicy();
       const now = Date.now();
-      const out: { path: string; snapshots: { id: number; size: number }[] }[] = [];
-      for (const path of [...snaps.keys()].sort()) {
-        const kept = prune(snaps.get(path) ?? [], now, policy);
-        if (!kept.length) {
-          snaps.delete(path);
-          continue;
-        }
-        snaps.set(path, kept);
-        out.push({ path, snapshots: newestFirst(kept).map(({ id, size }) => ({ id, size })) });
+      for (const key of [...snaps.keys()]) {
+        const next = captureDue(snaps.get(key) ?? emptyHistory(), now, policy);
+        if (next.snaps.length || next.pending) snaps.set(key, next);
+        else snaps.delete(key);
       }
-      return out;
+      const notes = [...snaps.keys()]
+        .filter((key) => (snaps.get(key)?.snaps.length ?? 0) > 0)
+        .sort()
+        .map((key) => ({ path: key, count: snaps.get(key)?.snaps.length ?? 0 }));
+      const start = Number(noteOffset) || 0;
+      const limit = Math.min(100, Math.max(1, Number(noteLimit) || 40));
+      const revStart = Number(revisionOffset) || 0;
+      const revLimit = Math.min(100, Math.max(1, Number(revisionLimit) || 30));
+      const all = path ? newestFirst(snaps.get(String(path))?.snaps ?? []) : [];
+      return {
+        notes: notes.slice(start, start + limit),
+        note_offset: start,
+        note_total: notes.length,
+        revisions: all.slice(revStart, revStart + revLimit).map(({ id, size }) => ({ id, size })),
+        revision_offset: revStart,
+        revision_total: all.length,
+      };
+    },
+    read_note_preview: ({ path, maxBytes }) => {
+      const max = Math.min(200_000, Number(maxBytes) || 0);
+      const file = files.get(String(path));
+      if (!file) return { text: "", too_big: false, missing: true };
+      if (file.content.length > max) return { text: "", too_big: true, missing: false };
+      return { text: file.content, too_big: false, missing: false };
     },
     read_snapshot: ({ path, id }) => {
-      const snap = (snaps.get(String(path)) ?? []).find((item) => item.id === Number(id));
+      const snap = (snaps.get(String(path))?.snaps ?? []).find((item) => item.id === Number(id));
       if (!snap) throw new Error(`no such snapshot: ${path} ${id}`);
       if (snap.size > DEFAULT_POLICY.maxNoteBytes) throw new Error("snapshot is too large");
       return snap.text;
+    },
+    preserve_snapshot: ({ path, text }) => {
+      const key = String(path);
+      snaps.set(key, forceSnapshot(snaps.get(key) ?? emptyHistory(), String(text), Date.now(), mockPolicy()));
     },
     clear_file_recovery: () => {
       snaps.clear();

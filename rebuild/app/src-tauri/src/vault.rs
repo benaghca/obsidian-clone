@@ -15,6 +15,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+/// A bounded read for File recovery's comparison. `too_big` means the file was
+/// not loaded. `missing` is a deleted note, compared as empty text.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct NotePreview {
+    pub text: String,
+    pub too_big: bool,
+    pub missing: bool,
+}
+
 /// Largest image `read_file_bytes` hands to an embed.
 pub const IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 /// The files `read_file_bytes` reads: images an embed can show.
@@ -143,42 +152,45 @@ impl Vault {
         let md = receipt.metadata();
         self.index.upsert_note(&self.root, &rel, &written, Stamp::of(md));
         self.record_own(&rel, md);
-        self.recovery_previous = Some((rel, existing.map(Self::editor_text)));
+        // Raw on-disk text. File recovery normalizes it off this call.
+        self.recovery_previous = Some((rel, existing));
         Ok(())
     }
 
-    /// The path and previous editor text from the last successful `write_note`.
+    /// The path and previous on-disk text from the last successful `write_note`.
     /// `None` in the pair means the file was created. Clears the slot.
     pub fn take_recovery_previous(&mut self) -> Option<(String, Option<String>)> {
         self.recovery_previous.take()
     }
 
-    /// Editor form of bytes already on disk: drop a leading BOM and turn CR/CRLF into LF.
-    fn editor_text(raw: String) -> String {
-        let raw = match raw.strip_prefix('\u{feff}') {
-            Some(rest) => rest.to_string(),
-            None => raw,
-        };
-        if !raw.contains('\r') {
-            return raw;
-        }
-        let mut out = String::with_capacity(raw.len());
-        let bytes = raw.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\r' {
-                out.push('\n');
-                i += 1;
-                if i < bytes.len() && bytes[i] == b'\n' {
-                    i += 1;
-                }
-            } else {
-                let Some(ch) = raw[i..].chars().next() else { break };
-                out.push(ch);
-                i += ch.len_utf8();
+    /// The note text, or a too-large/missing marker, without reading past `max_bytes`.
+    pub fn read_note_preview(&self, path: &str, max_bytes: u64) -> Result<NotePreview, String> {
+        let max_bytes = max_bytes.min(200_000);
+        let (_rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
+        let file = match fs::File::open(&full) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(NotePreview { text: String::new(), too_big: false, missing: true });
             }
+            Err(err) => return Err(err.to_string()),
+        };
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("no such file: {path}"));
         }
-        out
+        if meta.len() > max_bytes {
+            return Ok(NotePreview { text: String::new(), too_big: true, missing: false });
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > max_bytes {
+            return Ok(NotePreview { text: String::new(), too_big: true, missing: false });
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+        Ok(NotePreview { text, too_big: false, missing: false })
     }
 
     fn observe_format(&self, rel: &str, existing: Option<&str>) -> NoteFormat {

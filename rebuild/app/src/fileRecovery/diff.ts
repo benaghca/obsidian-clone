@@ -12,6 +12,16 @@ export interface DiffLine {
 /** Combined characters, or line count, past which the comparison is not drawn. */
 export const DIFF_MAX_CHARS = 200_000;
 export const DIFF_MAX_LINES = 8_000;
+/** Myers trace above this is not allocated. Two disjoint 4,000-line notes are past it. */
+export const MAX_TRACE_BYTES = 8 * 1024 * 1024;
+/** At or under this, the comparison stays on the caller. Larger work goes to a worker. */
+export const SYNC_TRACE_BYTES = 64 * 1024;
+
+/** Bytes the Myers trace would allocate for line counts `n` and `m`. */
+export function traceBytes(n: number, m: number): number {
+  const max = n + m;
+  return (max + 1) * (2 * max + 1) * 4;
+}
 
 export const DIFF_TOO_BIG = "This note is too large to compare here. You can still copy or restore the snapshot.";
 
@@ -21,11 +31,71 @@ export const DIFF_TOO_BIG = "This note is too large to compare here. You can sti
  * `null` when the notes are too large to compare here.
  */
 export function lineDiff(snapshot: string, current: string): DiffLine[] | null {
+  const prepared = prepareDiff(snapshot, current);
+  if (!prepared) return null;
+  return myers(prepared.a, prepared.b);
+}
+
+/**
+ * Compare off the UI thread when the trace is large enough to hitch.
+ * Over the memory budget, returns null instead of allocating the trace.
+ */
+export function compareAsync(snapshot: string, current: string): Promise<DiffLine[] | null> {
+  const prepared = prepareDiff(snapshot, current);
+  if (!prepared) return Promise.resolve(null);
+  if (prepared.bytes <= SYNC_TRACE_BYTES) return Promise.resolve(myers(prepared.a, prepared.b));
+  return workerDiff(snapshot, current);
+}
+
+function prepareDiff(snapshot: string, current: string): { a: string[]; b: string[]; bytes: number } | null {
   if (snapshot.length + current.length > DIFF_MAX_CHARS) return null;
   const a = snapshot.split("\n");
   const b = current.split("\n");
   if (a.length + b.length > DIFF_MAX_LINES) return null;
-  return myers(a, b);
+  const bytes = traceBytes(a.length, b.length);
+  if (bytes > MAX_TRACE_BYTES) return null;
+  return { a, b, bytes };
+}
+
+let worker: Worker | null = null;
+let workerSeq = 0;
+const workerWait = new Map<number, (diff: DiffLine[] | null) => void>();
+
+function workerDiff(snapshot: string, current: string): Promise<DiffLine[] | null> {
+  return new Promise((resolve) => {
+    let thread: Worker;
+    try {
+      thread = diffWorker();
+    } catch {
+      resolve(null);
+      return;
+    }
+    const id = ++workerSeq;
+    workerWait.set(id, resolve);
+    try {
+      thread.postMessage({ id, snapshot, current });
+    } catch {
+      workerWait.delete(id);
+      resolve(null);
+    }
+  });
+}
+
+function diffWorker(): Worker {
+  if (!worker) {
+    worker = new Worker(new URL("./diffWorker.ts", import.meta.url), { type: "module" });
+    worker.onmessage = (event: MessageEvent<{ id: number; diff: DiffLine[] | null }>) => {
+      const wait = workerWait.get(event.data.id);
+      workerWait.delete(event.data.id);
+      wait?.(event.data.diff);
+    };
+    worker.onerror = () => {
+      for (const wait of workerWait.values()) wait(null);
+      workerWait.clear();
+      worker = null;
+    };
+  }
+  return worker;
 }
 
 function myers(a: string[], b: string[]): DiffLine[] {

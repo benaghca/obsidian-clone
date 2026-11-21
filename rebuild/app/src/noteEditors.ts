@@ -431,6 +431,17 @@ export class NoteEditors {
     return this.owners.get(path)?.state.doc ?? this.states.get(path)?.doc;
   }
 
+  /** Dirty flag, in-flight save, and edit generation, for a restore that must not drop unsaved text. */
+  recoveryStatus(path: string): { text: string | null; dirty: boolean; inFlight: boolean; revision: number } {
+    const slot = this.slots.get(path);
+    return {
+      text: this.doc(path)?.toString() ?? null,
+      dirty: this.dirty.has(path),
+      inFlight: !!slot?.job || this.saveTimers.has(path) || this.retryTimers.has(path),
+      revision: pathGen(path),
+    };
+  }
+
   /** The text of a note: from the editor if it is loaded (unsaved edits included), else from disk. */
   async text(path: string): Promise<string> {
     return this.states.get(path)?.doc.toString() ?? (await api.readNote(path));

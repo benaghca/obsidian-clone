@@ -122,7 +122,7 @@ pub fn run() {
             search_lines, search_match, link_index, backlinks, link_sources, frontmatter,
             properties, tags, read_config, write_config, read_foreign_config,
             open_note_window, allow_frame_origin, list_snapshots, read_snapshot,
-            clear_file_recovery,
+            read_note_preview, clear_file_recovery, preserve_snapshot,
         ]))
         .build(tauri::generate_context!())
         .expect("error while building grove")
@@ -207,7 +207,8 @@ fn install_vault(state: &AppState, ticket: WriteTicket, prepare: impl FnOnce() -
         let config_dir = read(&inner).config_dir.clone();
         config::remember(&config_dir, &root)?;
         lock(&inner).vault = Some(opened);
-        let _ = watch_tx.send(WatchMsg::Watch(root));
+        let _ = watch_tx.send(WatchMsg::Watch(root.clone()));
+        history::submit_maintain(config_dir, root);
         Ok(info)
     })
 }
@@ -352,20 +353,20 @@ fn bytes_from_body(body: &tauri::ipc::InvokeBody) -> Result<&[u8], String> {
 
 #[tauri::command(async)]
 fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, path: String, content: String) -> impl Future<Output = Result<(), String>> {
-    // Clone before the write lock. The snapshot is queued after the lock drops and cannot fail the save.
+    // The history event is queued on this writer, before the reply, so it cannot
+    // be overtaken by a later rename or clear. The worker does the I/O.
     let config_dir = read(&state.inner).config_dir.clone();
     let fut = write_vault(&state, ticket, move |v| {
         v.write_note(&path, &content)?;
-        let taken = v.take_recovery_previous();
-        let rel = taken.as_ref().map(|(p, _)| p.clone()).unwrap_or(path);
-        let previous = taken.and_then(|(_, prev)| prev);
-        Ok((v.root.clone(), rel, content, previous))
+        let (rel, previous) = match v.take_recovery_previous() {
+            Some((rel, previous)) => (rel, previous),
+            None => (path, None),
+        };
+        history::submit_save(config_dir, v.root.clone(), rel.clone(), content, previous);
+        Ok(rel)
     });
     async move {
-        let (vault_root, path, content, previous) = fut.await?;
-        if history::eligible(&path) {
-            history::submit(history::Job::Saved { config_dir, vault_root, path: path.clone(), content, previous });
-        }
+        let path = fut.await?;
         emit_other_windows(&window, model::ChangeKind::Modify, path);
         Ok(())
     }
@@ -423,15 +424,10 @@ fn create_note(ticket: WriteTicket, state: State<'_, AppState>, path: String, co
     let config_dir = read(&state.inner).config_dir.clone();
     let fut = write_vault(&state, ticket, move |v| {
         let entry = v.create_note(&path, &content)?;
-        Ok((v.root.clone(), entry, content))
-    });
-    async move {
-        let (vault_root, entry, content) = fut.await?;
-        if history::eligible(&entry.path) {
-            history::submit(history::Job::Saved { config_dir, vault_root, path: entry.path.clone(), content, previous: None });
-        }
+        history::submit_save(config_dir, v.root.clone(), entry.path.clone(), content, None);
         Ok(entry)
-    }
+    });
+    async move { fut.await }
 }
 
 #[tauri::command(async)]
@@ -444,14 +440,11 @@ fn rename_path(ticket: WriteTicket, state: State<'_, AppState>, from: String, to
     let config_dir = read(&state.inner).config_dir.clone();
     let fut = write_vault(&state, ticket, move |v| {
         v.rename_path(&from, &to)?;
-        Ok((v.root.clone(), from, to))
-    });
-    async move {
-        let (vault_root, from, to) = fut.await?;
         // Move history even when the plugin is off, so a rename does not orphan it.
-        history::submit(history::Job::Renamed { config_dir, vault_root, from, to });
+        history::submit_rename(config_dir, v.root.clone(), from, to);
         Ok(())
-    }
+    });
+    async move { fut.await }
 }
 
 fn snapshot_store(state: &AppState) -> Result<(history::Store, std::path::PathBuf), String> {
@@ -460,11 +453,49 @@ fn snapshot_store(state: &AppState) -> Result<(history::Store, std::path::PathBu
     Ok((history::Store::new(&inner.config_dir, &root), root))
 }
 
-/// Snapshots for this vault, newest first within each note. Also drops ones past the age and size caps.
+/// One page of notes, and one page of revisions for `path` when it is set.
+/// Offsets are clamped. The reply never lists the whole history.
+#[derive(serde::Serialize)]
+struct RecoveryPage {
+    notes: Vec<history::RecoveryNote>,
+    note_offset: u64,
+    note_total: u64,
+    revisions: Vec<history::SnapshotInfo>,
+    revision_offset: u64,
+    revision_total: u64,
+}
+
 #[tauri::command(async)]
-fn list_snapshots(state: State<'_, AppState>) -> Result<Vec<history::SnapshotFile>, String> {
+fn list_snapshots(
+    state: State<'_, AppState>,
+    note_offset: Option<u32>,
+    note_limit: Option<u32>,
+    path: Option<String>,
+    revision_offset: Option<u32>,
+    revision_limit: Option<u32>,
+) -> Result<RecoveryPage, String> {
     let (store, root) = snapshot_store(&state)?;
-    history::list(&store, history::now_ms(), &history::policy_from_vault(&root))
+    let now = history::now_ms();
+    let policy = history::policy_from_vault(&root);
+    let notes = history::list_notes(&store, now, &policy, note_offset.unwrap_or(0), note_limit.unwrap_or(40))?;
+    let revisions = match path {
+        Some(path) => history::list_revisions(&store, now, &policy, &path, revision_offset.unwrap_or(0), revision_limit.unwrap_or(30))?,
+        None => history::RevisionPage { snapshots: Vec::new(), offset: 0, total: 0 },
+    };
+    Ok(RecoveryPage {
+        notes: notes.notes,
+        note_offset: notes.offset,
+        note_total: notes.total,
+        revisions: revisions.snapshots,
+        revision_offset: revisions.offset,
+        revision_total: revisions.total,
+    })
+}
+
+/// A note body for the comparison, or a too-large/missing marker. Never reads past the cap.
+#[tauri::command(async)]
+fn read_note_preview(state: State<'_, AppState>, path: String, max_bytes: u64) -> Result<vault::NotePreview, String> {
+    read_vault(&state, |v| v.read_note_preview(&path, max_bytes))
 }
 
 /// The text of one snapshot. The path is vault-relative; `id` is the snapshot's timestamp.
@@ -475,10 +506,42 @@ fn read_snapshot(state: State<'_, AppState>, path: String, id: u64) -> Result<St
 }
 
 /// Delete every snapshot for the open vault. Does not change notes.
+/// Waits until the delete has run after every history event already queued.
 #[tauri::command(async)]
-fn clear_file_recovery(state: State<'_, AppState>) -> Result<(), String> {
-    let (store, _) = snapshot_store(&state)?;
-    history::clear(&store)
+fn clear_file_recovery(ticket: WriteTicket, state: State<'_, AppState>) -> impl Future<Output = Result<(), String>> {
+    let config_dir = read(&state.inner).config_dir.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fut = write_vault(&state, ticket, move |v| {
+        history::submit_clear(config_dir, v.root.clone(), tx);
+        Ok(())
+    });
+    async move {
+        fut.await?;
+        match tauri::async_runtime::spawn_blocking(move || rx.recv()).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("file recovery stopped".into()),
+            Err(err) => Err(format!("{err}")),
+        }
+    }
+}
+
+/// Keep `text` as a snapshot before a restore replaces it. Finishes before the caller continues.
+#[tauri::command(async)]
+fn preserve_snapshot(ticket: WriteTicket, state: State<'_, AppState>, path: String, text: String) -> impl Future<Output = Result<(), String>> {
+    let config_dir = read(&state.inner).config_dir.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fut = write_vault(&state, ticket, move |v| {
+        history::submit_preserve(config_dir, v.root.clone(), path, text, tx);
+        Ok(())
+    });
+    async move {
+        fut.await?;
+        match tauri::async_runtime::spawn_blocking(move || rx.recv()).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("file recovery stopped".into()),
+            Err(err) => Err(format!("{err}")),
+        }
+    }
 }
 
 /// `permanent` (optional, default false) removes the file instead of moving it to `.trash/`.

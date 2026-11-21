@@ -65,3 +65,35 @@ Vitest covers the shared model (interval, age, size, oversize, disabled, rename 
 `flock /tmp/grove-npm-test.lock npm test` in `rebuild/app` exited 0, including posttest. Vitest reported 114 files and 1707 tests, all passed. The headless browser scripts in that suite also passed. Screenshots and fixture files the suite rewrote under `rebuild/round*-shots` were restored and are not in the commit.
 
 `index.rs`, `search.rs`, and the root Cinder tree were not edited. No new crates or packages.
+
+## Review round 1
+
+Codex review 1 was FAIL. All eight findings are fixed.
+
+Restore uses one loaded record: `{ path, id, text, preview }`. Changing the file or the snapshot clears that record and disables Copy and Restore before the next read finishes. A click uses the record only when it still matches the selection, and a second click does nothing while a restore is in progress.
+
+A restore checks the editor at commit time. If the note is dirty, a save is in flight, or the text no longer matches the preview, it asks first. The current text is written into File recovery and that write has to succeed before the editor is replaced. If the document changes again during that step, the editor is left alone. The replacement is still one undoable editor change. A missing note is still created, then opened.
+
+History walks every ancestor with `openat` and `O_NOFOLLOW`, then reads, writes, renames, and deletes through the directory file descriptor it opened. On this kernel a directory symlink opened with `O_DIRECTORY|O_NOFOLLOW` returns `ENOTDIR`, so that error is refused the same way as `ELOOP`. A symlink at `file-recovery`, at `notes`, or on a rename source is not followed. Tests plant sentinel files in the target and check they stay byte for byte.
+
+A save of an existing note keeps the text it replaced the first time, and that copy does not start the interval. The text just written is the periodic capture. The first time a note has no periodic clock, that text is written immediately, so closing the app after one save still has it. Further saves inside the interval replace one pending copy. When the interval elapses, or the app opens the vault again and maintenance runs, the pending copy becomes a snapshot. Intermediate texts from the same window are not kept.
+
+The vault writer no longer turns CR/CRLF into LF for recovery. It enqueues at most the new text and, when it differs and fits, the replaced text. A note over 2 MiB raw is not queued. The plugin being off queues nothing. The queue holds 32 events. Another save of the same note replaces the one already waiting, and it does not cross a rename or a clear. Rename and clear are not dropped to make room. The worker skips the global prune on a throttled save. Age, size, and the entry cap run when the vault opens, on a 30 second cadence, and when the list is read. Recording being off still expires old snapshots.
+
+Each snapshot counts its bytes plus 4 KiB, and one vault keeps at most 2,048 snapshots. The list command returns one page of notes (default 40, at most 100) and, when a path is set, one page of that note's revisions (default 30, at most 100). The modal asks for the next page with Show more.
+
+The line diff refuses a trace that would pass 8 MiB, which includes two disjoint 4,000-line notes, and says the note is too large to compare. A comparison inside that budget but over 64 KiB runs in a module worker. `worker-src` is `'self'` in the release CSP and the dev CSP so that worker can load. `child-src` stays `'none'`. An unloaded note is previewed with a read that stops at 200,000 bytes and does not send the rest.
+
+Save, rename, and clear history events are pushed from the vault writer before its reply. Clear's reply waits until the history worker has applied that clear, so a save already accepted cannot recreate history afterwards. A save accepted after the clear still records.
+
+## How review round 1 was run
+
+Commands started one at a time through `heavy`. No Grove window was opened.
+
+- `heavy cargo test --offline --lib history::` in `rebuild/app/src-tauri`: 18 passed.
+- `heavy cargo test --offline` in `rebuild/app/src-tauri`: 230 passed, 0 failed, 6 ignored.
+- `heavy ./node_modules/.bin/vitest run src/fileRecovery` in `rebuild/app`: 4 files, 24 tests passed.
+- `heavy ./node_modules/.bin/tsc --noEmit --pretty false` in `rebuild/app`: exit 0.
+- `heavy npm test` in `rebuild/app`: the first run stopped in `scripts/test-friction.mjs` on sidebar long tasks. The rerun passed vitest (115 files, 1715 tests) and the browser scripts, then `posttest`'s `scripts/test-bases-kanban-move.mjs` missed `maxEvent <= 1` by 0.2 ms (`handlerMaxMs` 1.2) during a 10,000-card drag. `heavy node scripts/test-bases-kanban-move.mjs` alone then passed (`handlerMaxMs` 0.9). Screenshot and fixture files the suite rewrote under `rebuild/round*-shots` were restored and are not in the commit.
+
+`index.rs`, `search.rs`, and the link-index refresh path were not edited. No new crates or packages.

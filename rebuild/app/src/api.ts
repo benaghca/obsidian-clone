@@ -70,6 +70,23 @@ export interface SnapshotFile {
   snapshots: SnapshotInfo[];
 }
 
+/** One page of the recovery list. Revisions are for `path` when that argument was set. */
+export interface RecoveryPage {
+  notes: { path: string; count: number }[];
+  note_offset: number;
+  note_total: number;
+  revisions: SnapshotInfo[];
+  revision_offset: number;
+  revision_total: number;
+}
+
+/** A bounded note read for the comparison. `too_big` was not loaded. */
+export interface NotePreview {
+  text: string;
+  too_big: boolean;
+  missing: boolean;
+}
+
 interface VaultChange {
   kind: "create" | "modify" | "remove" | "rename";
   paths: string[];
@@ -196,12 +213,17 @@ export const api = {
   renamePath: (from: string, to: string) => call<void>("rename_path", { from, to }),
   /** Move to the vault's .trash, or with `permanent` remove for good. */
   deletePath: (path: string, permanent = false) => call<void>("delete_path", { path, permanent }),
-  /** Saved snapshots for this vault, newest first within each note. */
-  listSnapshots: () => call<SnapshotFile[]>("list_snapshots"),
+  /** One page of saved snapshots. `path` also pages that note's revisions. */
+  listSnapshots: (page: { noteOffset?: number; noteLimit?: number; path?: string; revisionOffset?: number; revisionLimit?: number } = {}) =>
+    call<RecoveryPage>("list_snapshots", page),
   /** The text of one snapshot. `id` is its timestamp. */
   readSnapshot: (path: string, id: number) => call<string>("read_snapshot", { path, id }),
+  /** Note text for a comparison, or a too-large/missing marker. Does not read past `maxBytes`. */
+  readNotePreview: (path: string, maxBytes: number) => call<NotePreview>("read_note_preview", { path, maxBytes }),
   /** Delete every snapshot for this vault. Notes are left as they are. */
   clearFileRecovery: () => call<void>("clear_file_recovery"),
+  /** Keep `text` as a snapshot before a restore replaces it. */
+  preserveSnapshot: (path: string, text: string) => call<void>("preserve_snapshot", { path, text }),
   search: (query: string, limit: number) => call<SearchHit[]>("search", { query, limit }),
   searchNotes: (query: string, matchCase = false, request?: number) =>
     call<SearchNote[]>("search_notes", request === undefined ? { query, matchCase } : { query, matchCase, request }),

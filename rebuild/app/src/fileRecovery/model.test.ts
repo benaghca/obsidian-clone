@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { defaults, FILES, sanitize, serialize } from "../settings/schema";
-import { applySave, DEFAULT_POLICY, eligibleNote, prune, renameSnapshots, type RecoveryPolicy, type RecoverySnap, utf8Length } from "./model";
+import { applySave, captureDue, DEFAULT_ENTRY_OVERHEAD, DEFAULT_POLICY, eligibleNote, emptyHistory, prune, renameSnapshots, type NoteHistory, type RecoveryPolicy, type RecoverySnap, utf8Length } from "./model";
 
 const day = 24 * 60 * 60 * 1000;
 
@@ -8,39 +8,56 @@ function policy(over: Partial<RecoveryPolicy> = {}): RecoveryPolicy {
   return { ...DEFAULT_POLICY, retentionMs: 365 * day, ...over };
 }
 
-test("interval keeps one snapshot until the interval elapses, and an equal text does not add another", () => {
+function texts(state: NoteHistory): string[] {
+  return [...state.snaps].sort((a, b) => b.id - a.id).map((snap) => snap.text);
+}
+
+test("the saved text is captured when due, and the pre-change copy does not use up the interval", () => {
   const intervalMs = 60_000;
-  let snaps = applySave([], "old", "one", 0, policy({ intervalMs }));
-  snaps = applySave(snaps, "one", "two", intervalMs - 1, policy({ intervalMs }));
-  expect(snaps.map((snap) => snap.text)).toEqual(["old"]);
-  snaps = applySave(snaps, "two", "three", intervalMs, policy({ intervalMs }));
-  expect(snaps.map((snap) => snap.text)).toEqual(["old", "two"]);
-  snaps = applySave(snaps, "two", "again", intervalMs * 2, policy({ intervalMs }));
-  expect(snaps.map((snap) => snap.text)).toEqual(["old", "two"]);
+  const rules = policy({ intervalMs });
+  let state = applySave(emptyHistory(), "A", "B", 0, rules);
+  expect(texts(state)).toEqual(["B", "A"]);
+  state = applySave(state, "B", "C", 1_000, rules);
+  state = applySave(state, "C", "D", 2_000, rules);
+  expect(texts(state)).toEqual(["B", "A"]);
+  expect(state.pending?.text).toBe("D");
+  state = captureDue(state, intervalMs, rules);
+  expect(texts(state)).toEqual(["D", "B", "A"]);
+  state = applySave(state, "D", "D", intervalMs * 3, rules);
+  expect(texts(state).filter((text) => text === "D")).toEqual(["D"]);
 });
 
 test("age drops snapshots older than the retention and keeps one whose id equals the cutoff", () => {
   const now = 30 * day;
   const retentionMs = 7 * day;
-  let snaps = applySave([], "old", "x", now - 8 * day, policy({ intervalMs: 0, retentionMs }));
-  snaps = applySave(snaps, "mid", "x", now - day, policy({ intervalMs: 0, retentionMs }));
-  expect(snaps.map((snap) => snap.text)).toEqual(["old", "mid"]);
-  snaps = applySave(snaps, "new", "x", now, policy({ intervalMs: 0, retentionMs }));
-  expect(snaps.map((snap) => snap.text)).toEqual(["mid", "new"]);
+  const rules = policy({ intervalMs: 0, retentionMs });
+  let state = applySave(emptyHistory(), "old", "old", now - 8 * day, rules);
+  state = applySave(state, "mid", "mid", now - day, rules);
+  state = applySave(state, "new", "new", now, rules);
+  expect(texts(state)).toEqual(["new", "mid"]);
+  const kept = prune([{ id: now - retentionMs, text: "edge", size: 4 }], now, rules);
+  expect(kept.map((snap) => snap.text)).toEqual(["edge"]);
 });
 
-test("size cap drops the oldest snapshots", () => {
-  const capped = policy({ intervalMs: 0, maxTotalBytes: 25, maxNoteBytes: 100 });
-  let snaps: RecoverySnap[] = [];
-  for (const [i, ch] of ["a", "b", "c", "d"].entries()) snaps = applySave(snaps, ch.repeat(10), "next", i + 1, capped);
-  expect(snaps.map((snap) => snap.text)).toEqual(["c".repeat(10), "d".repeat(10)]);
-  expect(snaps.reduce((sum, snap) => sum + snap.size, 0)).toBeLessThanOrEqual(25);
+test("size cap drops the oldest snapshots, and empty ones are not free", () => {
+  const capped = policy({ intervalMs: 0, maxTotalBytes: 25, maxNoteBytes: 100, entryOverhead: 0 });
+  let state = emptyHistory();
+  for (const [i, ch] of ["a", "b", "c", "d"].entries()) {
+    const text = ch.repeat(10);
+    state = applySave(state, text, text, i + 1, capped);
+  }
+  expect(texts(state)).toEqual(["d".repeat(10), "c".repeat(10)]);
+  expect(state.snaps.reduce((sum, snap) => sum + snap.size, 0)).toBeLessThanOrEqual(25);
+  const empty = policy({ intervalMs: 0, maxTotalBytes: DEFAULT_ENTRY_OVERHEAD + 1, entryOverhead: DEFAULT_ENTRY_OVERHEAD, maxEntries: 8 });
+  let blanks = applySave(emptyHistory(), null, "a", 20, empty);
+  blanks = applySave(blanks, "a", "b", 21, empty);
+  expect(texts(blanks)).toEqual(["b"]);
 });
 
 test("a note over the per-note cap is skipped, and a disabled policy does not record or prune", () => {
-  expect(applySave([], "hello", "x", 1, policy({ maxNoteBytes: 4 }))).toEqual([]);
-  const kept = applySave([], "keep", "x", 1, policy({ intervalMs: 0 }));
-  const later = applySave(kept, "next", "x", kept[0].id + 8 * day, policy({ enabled: false, retentionMs: day }));
+  expect(applySave(emptyHistory(), "hello", "hello", 1, policy({ maxNoteBytes: 4 })).snaps).toEqual([]);
+  const kept = applySave(emptyHistory(), "keep", "keep", 1, policy({ intervalMs: 0 }));
+  const later = applySave(kept, "next", "x", kept.snaps[0].id + 8 * day, policy({ enabled: false, retentionMs: day }));
   expect(later).toBe(kept);
 });
 
@@ -72,11 +89,11 @@ test("hidden paths, attachments and escapes are not notes", () => {
 
 test("snapshot size counts UTF-8 bytes", () => {
   expect(utf8Length("é")).toBe(2);
-  const snaps = applySave([], "é", "x", 1, policy({ intervalMs: 0, maxNoteBytes: 1 }));
-  expect(snaps).toEqual([]);
-  const kept = applySave([], "é", "x", 1, policy({ intervalMs: 0 }));
-  expect(kept[0].size).toBe(2);
-  expect(prune(kept, 1, policy({ maxTotalBytes: 1 })).map((snap) => snap.text)).toEqual([]);
+  const snaps = applySave(emptyHistory(), "é", "é", 1, policy({ intervalMs: 0, maxNoteBytes: 1 }));
+  expect(snaps.snaps).toEqual([]);
+  const kept = applySave(emptyHistory(), "é", "é", 1, policy({ intervalMs: 0 }));
+  expect(kept.snaps[0].size).toBe(2);
+  expect(prune(kept.snaps, 1, policy({ maxTotalBytes: 1, entryOverhead: 0 })).map((snap) => snap.text)).toEqual([]);
 });
 
 test("file recovery settings use the same ranges as the store and omit defaults", () => {

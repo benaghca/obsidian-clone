@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { lineDiff } from "./diff";
+import { lineDiff, traceBytes, MAX_TRACE_BYTES } from "./diff";
 import { RECOVERY_COPY, RECOVERY_RESTORE, RECOVERY_TITLE, fileLabel, formatSnapshotTime, recoveryView } from "./model";
 
 const files = [
@@ -61,6 +61,13 @@ test("a note that is too large to compare still names copy and restore", () => {
   expect(view.tooBig).toMatch(/copy or restore/i);
   expect(view.copyLabel).toBe("Copy");
   expect(view.restoreLabel).toBe("Restore");
+});
+
+test("two long disjoint notes are not diffed on the caller", () => {
+  const snapshot = Array.from({ length: 4000 }, (_, i) => `s${i}`).join("\n");
+  const current = Array.from({ length: 4000 }, (_, i) => `c${i}`).join("\n");
+  expect(traceBytes(4000, 4000)).toBeGreaterThan(MAX_TRACE_BYTES);
+  expect(lineDiff(snapshot, current)).toBeNull();
 });
 
 test("with no snapshots the modal says so and does not invent a file", () => {

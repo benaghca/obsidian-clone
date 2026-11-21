@@ -42,7 +42,9 @@ fn main() {
             "allow_frame_origin",
             "list_snapshots",
             "read_snapshot",
+            "read_note_preview",
             "clear_file_recovery",
+            "preserve_snapshot",
         ]),
     ))
     .expect("failed to run tauri-build");
