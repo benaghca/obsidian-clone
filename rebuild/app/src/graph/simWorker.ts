@@ -28,7 +28,12 @@ scope.onmessage = (ev) => {
   const data = ev.data;
   if (isPaintMessage(data)) {
     painter.handle(data);
+    if (data.type === "canvas") {
+      (self as unknown as SimScope).postMessage({ type: "paint", ok: painter.ok }, []);
+    }
     return;
   }
   simSide.onmessage?.call(simSide, ev as MessageEvent<SimToWorker>);
 };
+
+(self as unknown as SimScope).postMessage({ type: "ready" }, []);

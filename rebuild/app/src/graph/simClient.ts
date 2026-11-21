@@ -12,6 +12,8 @@ export interface SimBox {
   post(data: SimToWorker, transfer?: Transferable[]): void;
   close(): void;
   onmessage: ((data: SimToMain) => void) | null;
+  /** The client sets this. The box calls it when the worker fails to start or dies. */
+  onfailure?: ((err: unknown) => void) | null;
 }
 
 export interface LayoutTune {
@@ -33,6 +35,8 @@ export interface GraphSim {
   onSettle: (() => void) | null;
   /** Dev probe: how many ticks the worker has posted, and whether it is still running. */
   onActivity: ((ticks: number, live: boolean) => void) | null;
+  /** The worker never started, or it died. Ticks continue on this thread. */
+  onLost: (() => void) | null;
   setGraph(ids: readonly string[], links: readonly SimLink[], known: (id: string) => Place | undefined, adjust?: (layout: LayoutTune) => void): void;
   reheat(alpha: number): void;
   setAlpha(alpha: number): void;
@@ -55,12 +59,86 @@ export function createSimClient(open: () => SimBox): GraphSim {
   let ctrl = 0;
   let running = false;
   let disposed = false;
+  /** "worker" until construction or a later failure hands the ticks back to `local`. */
+  let mode: "worker" | "local" = "worker";
+  let localTimer: ReturnType<typeof setTimeout> | null = null;
   let wasSettled = false;
   let rng = 1;
   let alpha = local.alpha;
   let alphaTarget = local.alphaTarget;
   let forces: Forces = { ...local.forces };
   const pins = new Map<number, { x: number; y: number }>();
+
+  const clearLocalTimer = () => {
+    if (localTimer !== null) clearTimeout(localTimer);
+    localTimer = null;
+  };
+
+  function armLocal() {
+    if (mode !== "local" || !running || disposed || localTimer !== null || local.n === 0 || local.settled) return;
+    localTimer = setTimeout(() => {
+      localTimer = null;
+      if (mode !== "local" || !running || disposed || local.n === 0) return;
+      if (!local.settled) {
+        local.tick();
+        sim.ticks++;
+      }
+      alpha = local.alpha;
+      alphaTarget = local.alphaTarget;
+      rng = local.rng;
+      note();
+      armLocal();
+    }, 16);
+  }
+
+  function closeBox() {
+    const current = box;
+    if (!current) return;
+    box = null;
+    try {
+      current.post({ type: "stop" });
+    } catch {
+      // The port can already be closed.
+    }
+    try {
+      current.close();
+    } catch {
+      // terminate can throw once the worker is gone
+    }
+  }
+
+  /** Copy the positions the view is showing into the on-thread simulation and keep ticking there. */
+  function failLocal(err: unknown) {
+    if (mode === "local") return;
+    mode = "local";
+    console.error("graph worker unavailable; simulating on the page", err);
+    if (sim.x !== local.x && local.n > 0 && local.n === sim.x.length) {
+      local.x.set(sim.x);
+      local.y.set(sim.y);
+      local.vx.set(sim.vx);
+      local.vy.set(sim.vy);
+      sim.x = local.x;
+      sim.y = local.y;
+      sim.vx = local.vx;
+      sim.vy = local.vy;
+    }
+    local.alpha = alpha;
+    local.alphaTarget = alphaTarget;
+    local.rng = rng;
+    if (local.n > 0) local.fixed.fill(0);
+    for (const [i, pin] of pins) {
+      if (i >= 0 && i < local.n) {
+        local.fixed[i] = 1;
+        local.x[i] = pin.x;
+        local.y[i] = pin.y;
+        local.vx[i] = 0;
+        local.vy[i] = 0;
+      }
+    }
+    closeBox();
+    if (!disposed) sim.onLost?.();
+    if (running) armLocal();
+  }
 
   const sim: GraphSim = {
     x: local.x,
@@ -71,6 +149,7 @@ export function createSimClient(open: () => SimBox): GraphSim {
     onUpdate: null,
     onSettle: null,
     onActivity: null,
+    onLost: null,
     get settled() {
       return alpha < ALPHA_MIN && alphaTarget === 0 && pins.size === 0;
     },
@@ -102,6 +181,10 @@ export function createSimClient(open: () => SimBox): GraphSim {
       alphaTarget = local.alphaTarget;
       rng = local.rng;
       wasSettled = sim.settled;
+      if (mode === "local") {
+        if (running) armLocal();
+        return;
+      }
       const x = local.x.slice();
       const y = local.y.slice();
       const vx = local.vx.slice();
@@ -137,38 +220,66 @@ export function createSimClient(open: () => SimBox): GraphSim {
       local.reheat(value);
       alpha = local.alpha;
       if (!sim.settled) wasSettled = false;
+      if (mode === "local") {
+        if (running) armLocal();
+        return;
+      }
       if (gen === 0) return;
       post({ type: "reheat", gen, alpha: value });
     },
     setAlpha(value) {
       local.alpha = alpha = value;
       if (!sim.settled) wasSettled = false;
+      if (mode === "local") {
+        if (running) armLocal();
+        return;
+      }
       if (gen === 0) return;
       post({ type: "alpha", gen, alpha: value });
     },
     setAlphaTarget(value) {
       local.alphaTarget = alphaTarget = value;
       if (!sim.settled) wasSettled = false;
+      if (mode === "local") {
+        if (running) armLocal();
+        return;
+      }
       if (gen === 0) return;
       post({ type: "target", gen, alphaTarget: value });
     },
     setForces(next) {
       forces = { ...next };
       local.forces = forces;
-      if (gen === 0) return;
+      if (mode === "local" || gen === 0) return;
       post({ type: "forces", gen, forces });
     },
     pin(i, x, y) {
       pins.set(i, { x, y });
+      alphaTarget = 0.3;
+      alpha = Math.max(alpha, 0.3);
+      ctrl++;
+      if (mode === "local") {
+        if (i >= 0 && i < local.n) {
+          local.fixed[i] = 1;
+          local.x[i] = x;
+          local.y[i] = y;
+          local.vx[i] = 0;
+          local.vy[i] = 0;
+          local.alphaTarget = 0.3;
+          local.reheat(0.3);
+          alpha = local.alpha;
+          alphaTarget = local.alphaTarget;
+        }
+        if (running) armLocal();
+        note();
+        return;
+      }
       if (i < sim.x.length) {
         sim.x[i] = x;
         sim.y[i] = y;
         sim.vx[i] = 0;
         sim.vy[i] = 0;
       }
-      alphaTarget = 0.3;
-      alpha = Math.max(alpha, 0.3);
-      ctrl++;
       post({ type: "pin", gen, ctrl, i, x, y });
       note();
     },
@@ -177,6 +288,16 @@ export function createSimClient(open: () => SimBox): GraphSim {
       if (pin) {
         pin.x = x;
         pin.y = y;
+      }
+      if (mode === "local") {
+        if (i >= 0 && i < local.n && local.fixed[i]) {
+          local.x[i] = x;
+          local.y[i] = y;
+          local.vx[i] = 0;
+          local.vy[i] = 0;
+        }
+        note();
+        return;
       }
       if (i < sim.x.length) {
         sim.x[i] = x;
@@ -188,52 +309,69 @@ export function createSimClient(open: () => SimBox): GraphSim {
       pins.delete(i);
       alphaTarget = 0;
       ctrl++;
+      if (mode === "local") {
+        if (i >= 0 && i < local.n) local.fixed[i] = 0;
+        local.alphaTarget = 0;
+        if (running) armLocal();
+        note();
+        return;
+      }
       post({ type: "unpin", gen, ctrl, i });
     },
     pause() {
       if (!running) return;
       running = false;
-      if (gen !== 0) post({ type: "pause" });
+      clearLocalTimer();
+      if (mode === "worker" && gen !== 0) post({ type: "pause" });
       sim.onActivity?.(sim.ticks, false);
     },
     resume() {
       if (disposed || running) return;
       running = true;
+      if (mode === "local") {
+        armLocal();
+        sim.onActivity?.(sim.ticks, !sim.settled);
+        return;
+      }
       if (gen === 0) return;
       post({ type: "resume" });
       sim.onActivity?.(sim.ticks, !sim.settled);
     },
     step() {
       if (gen === 0) return;
+      if (mode === "local") {
+        if (!running || local.n === 0 || local.settled) return;
+        local.tick();
+        sim.ticks++;
+        alpha = local.alpha;
+        alphaTarget = local.alphaTarget;
+        rng = local.rng;
+        note();
+        return;
+      }
       post({ type: "step" });
     },
     dispose() {
       disposed = true;
       running = false;
-      if (box) {
-        try {
-          box.post({ type: "stop" });
-        } catch {
-          // The port can already be closed.
-        }
-        box.close();
-        box = null;
-      }
+      clearLocalTimer();
+      closeBox();
       sim.onActivity?.(sim.ticks, false);
     },
   };
 
   function post(data: SimToWorker, transfer?: Transferable[]) {
-    if (disposed) return;
-    if (!box) {
-      box = open();
-      box.onmessage = onState;
+    if (disposed || mode !== "worker" || !box) return;
+    try {
+      box.post(data, transfer);
+    } catch (err) {
+      failLocal(err);
     }
-    box.post(data, transfer);
   }
 
   function onState(msg: SimToMain) {
     if (msg.type !== "state") return;
+    if (!disposed && mode === "worker") post({ type: "ack" });
     sim.ticks = msg.tick;
     if (disposed) {
       sim.onActivity?.(sim.ticks, false);
@@ -267,6 +405,17 @@ export function createSimClient(open: () => SimBox): GraphSim {
     wasSettled = settled;
     sim.onActivity?.(sim.ticks, running && !settled && !disposed);
     if (!disposed) sim.onUpdate?.();
+  }
+
+  // Own the worker before the first graph message, so closing during the
+  // opening frame still terminates it. A constructor failure ticks here.
+  try {
+    box = open();
+    box.onmessage = onState;
+    box.onfailure = (err) => failLocal(err);
+  } catch (err) {
+    box = null;
+    queueMicrotask(() => failLocal(err));
   }
 
   return sim;

@@ -32,25 +32,34 @@ interface GraphInput {
   readonly panning: boolean;
   /** Where the pointer is over the canvas, or null when it is outside. */
   readonly pointer: { x: number; y: number } | null;
+  /** The canvas was replaced (a transferred one could not be drawn). */
+  retarget(canvas: HTMLCanvasElement): void;
 }
 
 export function graphInput(canvas: HTMLCanvasElement, g: GraphGestures): GraphInput {
+  let target = canvas;
   let drag: { node: number; pointerId: number; startX: number; startY: number; moved: boolean; button: number } | null = null;
   let pan: { pointerId: number; x: number; y: number } | null = null;
   let pointer: { x: number; y: number } | null = null;
+  const listen: Array<[string, EventListener, AddEventListenerOptions | undefined]> = [];
+  const on = (type: string, fn: (e: PointerEvent) => void, opts?: AddEventListenerOptions) => {
+    const listener = fn as EventListener;
+    listen.push([type, listener, opts]);
+    target.addEventListener(type, listener, opts);
+  };
 
   const local = (e: { clientX: number; clientY: number }) => {
-    const rect = canvas.getBoundingClientRect();
+    const rect = target.getBoundingClientRect();
     return { x: e.clientX - rect.left, y: e.clientY - rect.top };
   };
 
-  canvas.addEventListener("pointerdown", (e) => {
+  on("pointerdown", (e) => {
     if (e.button === 1) e.preventDefault(); // no autoscroll
     if (e.button !== 0 && e.button !== 1) return;
     const p = local(e);
     const node = g.nodeAt(p.x, p.y);
     try {
-      canvas.setPointerCapture(e.pointerId);
+      target.setPointerCapture((e as PointerEvent).pointerId);
     } catch {
       // a synthetic event: moves still arrive while over the canvas
     }
@@ -63,7 +72,7 @@ export function graphInput(canvas: HTMLCanvasElement, g: GraphGestures): GraphIn
     }
   });
 
-  canvas.addEventListener("pointermove", (e) => {
+  on("pointermove", (e) => {
     const p = local(e);
     pointer = p;
     if (drag && e.pointerId === drag.pointerId) {
@@ -94,26 +103,27 @@ export function graphInput(canvas: HTMLCanvasElement, g: GraphGestures): GraphIn
       g.panEnd();
     }
   };
-  canvas.addEventListener("pointerup", (e) => endPointer(e, false));
-  canvas.addEventListener("pointercancel", (e) => endPointer(e, true));
-  canvas.addEventListener("pointerleave", () => {
+  on("pointerup", (e) => endPointer(e as PointerEvent, false));
+  on("pointercancel", (e) => endPointer(e as PointerEvent, true));
+  on("pointerleave", () => {
     pointer = null;
     if (!drag) g.hover(-1);
   });
-  canvas.addEventListener("mousedown", (e) => {
-    if (e.button === 1) e.preventDefault();
+  on("mousedown", (e) => {
+    if ((e as MouseEvent).button === 1) e.preventDefault();
   });
-  canvas.addEventListener("contextmenu", (e) => {
+  on("contextmenu", (e) => {
     e.preventDefault();
-    const p = local(e);
-    g.menu(g.nodeAt(p.x, p.y), { x: e.clientX, y: e.clientY });
+    const p = local(e as MouseEvent);
+    g.menu(g.nodeAt(p.x, p.y), { x: (e as MouseEvent).clientX, y: (e as MouseEvent).clientY });
   });
-  canvas.addEventListener(
+  on(
     "wheel",
     (e) => {
-      e.preventDefault();
-      const p = local(e);
-      g.wheel(p.x, p.y, e);
+      const wheel = e as unknown as WheelEvent;
+      wheel.preventDefault();
+      const p = local(wheel);
+      g.wheel(p.x, p.y, wheel);
     },
     { passive: false },
   );
@@ -127,6 +137,12 @@ export function graphInput(canvas: HTMLCanvasElement, g: GraphGestures): GraphIn
     },
     get pointer() {
       return pointer;
+    },
+    retarget(next) {
+      if (next === target) return;
+      for (const [type, fn] of listen) target.removeEventListener(type, fn);
+      target = next;
+      for (const [type, fn, opts] of listen) target.addEventListener(type, fn, opts);
     },
   };
 }

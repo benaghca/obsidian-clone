@@ -82,3 +82,25 @@ Commands started in `rebuild/app` except the Rust suite, which started in `rebui
 ## Not covered
 
 The Tauri window and WebKitGTK were not opened. The 20,000-note frame sample was taken while drawing was still on the UI thread, and it is not part of `npm test`.
+
+## Review round 1
+
+Codex review 1 was PASS-WITH-FIXES. All four findings are fixed. The layout math in `sim.ts` is unchanged. `index.rs`, `search.rs`, and the link-index refresh path were not edited.
+
+Showing a graph that went stale while it was hidden rebuilds on the next animation frame. `setActive(true)` sets that once when the model is stale or has never been built. The frame starts the rebuild only when none is already in flight, then posts the offscreen picture on the frame after, as before. A hidden file or link event, and `refresh()` on a hidden local graph, still only mark the model stale. A rebuild that rejects is logged once and is not started again on every following frame. The next time the graph is shown, an unbuilt model is marked again.
+
+The UI client takes the worker when the view is constructed, before the first `setGraph`. `dispose` terminates that worker once. Closing on the first frame, or while the first `facts()` call is still pending, terminates it once and posts no graph message. A second `dispose` does not terminate again.
+
+If `new Worker` throws, or the worker reports an asynchronous startup error, the page keeps a `Simulation` and ticks it on a 16 ms timer. Positions, pins, and heat stay on that simulation. The canvas stays on the page. If handing the canvas to the worker throws, or the worker reports that it could not get a 2d context, the view replaces that canvas and draws on the page. The simulation worker is kept in that case: a paint failure does not terminate it. The worker posts `{ type: "ready" }` after it is wired; the view does not time that out, so a slow start is not simulated twice. A browser without `OffscreenCanvas` still draws on the UI thread, including the slow-canvas resolution drop.
+
+Position snapshots stay at one in flight. The page acknowledges each state, including one from an older graph, so the worker slot frees. Ticks in between overwrite one held snapshot, so the next send is the latest positions and the latest settled flag. A new graph drops the held snapshot and still waits when one snapshot is already in flight. A drag writes the pin on the page arrays before any message returns.
+
+The 20,000-node check uses a synchronous fake worker under `heavy` (nice and ionice). Queue depth stayed 1 across 3 ticks. The snapshot delivered after the acknowledgement was tick 3. A 2-node graph stepped 400 times with no acknowledgement stayed at one posted message, and that message was settled. Pinning node 0 wrote `placed + 30` before the call returned: 1.96 ms, then 2.04 ms on the passing run. Those three ticks took 12,444.8 ms, then 12,467.4 ms. That wall time is the locked, niced process. The earlier isolated tick of about 34 ms was a different run and is still the feel number for the algorithm.
+
+## How review round 1 was run
+
+Commands started in `rebuild/app`, one `heavy` job at a time. No Grove window was opened. WebKitGTK was not launched. The full npm suite and `cargo test` were not rerun.
+
+- `heavy ./node_modules/.bin/vitest run src/graph/viewLifecycle.test.ts`: 7 passed, 345 ms. Covers a hidden global edit, a hidden local neighbourhood edit, a hidden local note change through `refresh()`, close before the first frame, close while the first rebuild is pending, a rejected rebuild that is not retried, a worker constructor that throws, an asynchronous worker error, a transfer that throws, and a worker paint acknowledgement of `ok: false`. The failure-path tests log the expected worker and transfer errors.
+- `heavy ./node_modules/.bin/vitest run src/graph/simPort.test.ts`: 7 passed, about 14 s. The five protocol tests from the first commit stayed green. The new ones are close-before-the-first-graph and the 20,000-node queue. The queue test's own limit is 60 s because three real ticks of 20,000 nodes exceed the default 5 s under `heavy`.
+- `heavy ./node_modules/.bin/tsc --noEmit --pretty false`: exit 0. An earlier run failed on types only (a wheel-event cast, the input handle's definite assignment, the worker box setters, and the view-lifecycle fixture). Those edits do not change runtime behavior, so the two vitest files were not rerun after this typecheck.

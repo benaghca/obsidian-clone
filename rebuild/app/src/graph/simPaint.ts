@@ -76,6 +76,7 @@ export function createGraphPainter(onFills?: (fills: string[]) => void) {
   let pictureStale = false;
   let scheduled = false;
   let reportFills: (() => void) | null = null;
+  let ready = false;
 
   const schedule = () => {
     if (scheduled || !ctx) return;
@@ -127,6 +128,10 @@ export function createGraphPainter(onFills?: (fills: string[]) => void) {
   };
 
   return {
+    /** True once a transferred canvas has produced a 2d context. */
+    get ok() {
+      return ready;
+    },
     note(sim: LiveSim, why: PaintChange) {
       live = sim;
       if (why === "graph") {
@@ -145,6 +150,7 @@ export function createGraphPainter(onFills?: (fills: string[]) => void) {
           ctx = null;
         }
         if (!ctx) ctx = surface.getContext("2d");
+        ready = !!ctx;
         if (!ctx) {
           console.error("graph worker: OffscreenCanvas has no 2d context");
           return;

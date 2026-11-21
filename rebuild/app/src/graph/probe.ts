@@ -52,6 +52,13 @@ export function setProbe(canvas: HTMLCanvasElement, cam: Camera, view: () => { m
     for (let gy = 40; gy < cam.height - 40 && !empty; gy += 20) {
       for (let gx = 40; gx < cam.width - 300 && !empty; gx += 20) if (nodeAt(gx, gy) < 0) empty = [rect.left + gx, rect.top + gy];
     }
-    return { node: best >= 0 ? at(best) : null, empty, scale: cam.scale, nodes: model.nodes.length, links: model.links.length };
+    return {
+      node: best >= 0 ? at(best) : null,
+      empty,
+      scale: cam.scale,
+      nodes: model.nodes.length,
+      links: model.links.length,
+      ids: model.nodes.map((n) => n.id),
+    };
   };
 }

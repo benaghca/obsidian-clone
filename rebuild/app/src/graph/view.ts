@@ -90,21 +90,39 @@ const layouts = new Map<string, Map<string, [number, number]>>();
 
 export function createGraphView(host: GraphHost) {
   const { ws, local } = host;
-  const canvas = h("canvas", { class: "graph-canvas" });
-  const box = openSimWorker();
+  let canvas = h("canvas", { class: "graph-canvas" });
+  let input!: ReturnType<typeof graphInput>;
+  let active = false;
+  let disposed = false;
+  const hooks = {
+    onPaint(ok: boolean) {
+      if (!ok) usePageDrawing();
+    },
+  };
+  const box = openSimWorker(hooks);
   // Transfer before getContext. A context already on the element cannot be moved.
+  // If that transfer fails, or the worker cannot paint, the element is replaced:
+  // a canvas that has given up control throws from getContext.
   let offscreen = false;
   let ctx: CanvasRenderingContext2D | null = null;
-  if (canTransferCanvas(canvas)) {
+  /** The worker's drawable snapshot is older than `model`. */
+  let pictureDirty = false;
+  /** Last camera and hover snapshot posted to the worker. */
+  let postedFrame = "";
+  if (box.started && canTransferCanvas(canvas)) {
+    let handed = false;
     try {
       const off = canvas.transferControlToOffscreen();
-      box.paint({ type: "canvas", canvas: off }, [off]);
+      handed = true;
       offscreen = true;
-    } catch {
+      box.paint({ type: "canvas", canvas: off }, [off]);
+    } catch (err) {
+      console.error("graph canvas transfer", err);
       offscreen = false;
+      if (handed) canvas = h("canvas", { class: "graph-canvas" });
     }
   }
-  if (!offscreen) ctx = canvas.getContext("2d", { alpha: false })!;
+  if (!offscreen) ctx = contextOf(canvas);
   let cfg: GraphSettings = graphSettings(local);
   const panel = createGraphPanel({
     local,
@@ -121,9 +139,8 @@ export function createGraphView(host: GraphHost) {
   }
   const el = h("div", { class: `graph-view${local ? " mod-local" : ""}` }, canvas, panel.shadow, panel.el);
 
-  let active = false;
-  let disposed = false;
   const sim = createSimClient(() => box);
+  sim.onLost = () => usePageDrawing();
   sim.onSettle = () => rememberLayout();
   sim.onUpdate = () => {
     if (active && !disposed) invalidate();
@@ -141,10 +158,8 @@ export function createGraphView(host: GraphHost) {
   let order = new Int32Array(0);
   let signature = "";
   let built = false;
-  /** The worker's drawable snapshot is older than `model`. */
-  let pictureDirty = false;
-  /** Last camera and hover snapshot posted to the worker. */
-  let postedFrame = "";
+  /** Set when shown, if the model is stale or has never been built. One frame consumes it. */
+  let showRebuild = false;
   let sentHover = Number.NaN;
 
   const cam = camera(cfg.scale);
@@ -299,8 +314,14 @@ export function createGraphView(host: GraphHost) {
     // Opening the graph used to build the model inside the key handler, and
     // that task straddled a vsync. Build it at the start of this frame
     // instead, and post the drawable snapshot on the frame after that.
-    const wantModel = !built && !modelWait;
-    if (wantModel) void rebuild();
+    // A hidden edit only sets `stale`. Showing again rebuilds on this frame,
+    // once. A rebuild already in flight is left to finish; a failed one is
+    // not retried on every following frame.
+    const wantModel = showRebuild && !modelWait;
+    if (wantModel) {
+      showRebuild = false;
+      void rebuild().catch((err) => console.error("graph rebuild", err));
+    }
     if (wantModel && offscreen && built && !stale) {
       devStats?.(performance.now() - started, model.nodes.length, !sim.settled);
       return;
@@ -388,7 +409,8 @@ export function createGraphView(host: GraphHost) {
       publish(c);
       return;
     }
-    drawGraph(ctx!, {
+    if (!ctx) return;
+    drawGraph(ctx, {
       width: cam.width,
       height: cam.height,
       ratio,
@@ -521,7 +543,7 @@ export function createGraphView(host: GraphHost) {
 
   // ----- pointer -----
 
-  const input = graphInput(canvas, {
+  input = graphInput(canvas, {
     nodeAt,
     hover: setHover,
     dragNode(i, x, y, first) {
@@ -703,6 +725,26 @@ export function createGraphView(host: GraphHost) {
   // The current note: the local graph's middle, or the note last shown in the global graph's place.
   focusId = local ? (host.file?.() ?? null) : (ws.active.path ?? ws.recent[0] ?? null);
 
+  /** The worker could not paint. A transferred canvas cannot be used here, so it is replaced. */
+  function usePageDrawing() {
+    if (disposed) return;
+    if (!offscreen && ctx) return;
+    if (offscreen) {
+      const next = h("canvas", { class: "graph-canvas" });
+      canvas.replaceWith(next);
+      canvas = next;
+      input?.retarget(next);
+      offscreen = false;
+      pictureDirty = false;
+      postedFrame = "";
+    }
+    ctx = contextOf(canvas);
+    if (active) {
+      setProbe(canvas, cam, () => ({ model, x: sim.x, y: sim.y }), nodeAt);
+      invalidate();
+    }
+  }
+
   return {
     el,
     /** Shown or hidden: a hidden graph does no work at all. */
@@ -724,9 +766,12 @@ export function createGraphView(host: GraphHost) {
       background = "";
       measure();
       // The model is built on the next frame (see step), not in this turn.
-      // A key handler that built it here straddled a vsync. resume() before
-      // that build only records that the worker should run; the graph message
-      // then carries run: true. A key that just landed leaves it paused.
+      // A key handler that built it here straddled a vsync. A stale graph
+      // (edited while hidden, or never built) is rebuilt on that same frame.
+      // resume() before that build only records that the worker should run;
+      // the graph message then carries run: true. A key that just landed
+      // leaves it paused.
+      if (stale || !built) showRebuild = true;
       invalidate();
       if (performance.now() - lastKey >= TYPING_PAUSE) sim.resume();
     },
@@ -764,6 +809,18 @@ export function createGraphView(host: GraphHost) {
  * graph view itself loads). Same origin, so the CSP `worker-src 'self'`
  * allows it. No blob URL and no network.
  */
+function contextOf(surface: HTMLCanvasElement): CanvasRenderingContext2D | null {
+  try {
+    return surface.getContext("2d", { alpha: false });
+  } catch {
+    try {
+      return surface.getContext("2d");
+    } catch {
+      return null;
+    }
+  }
+}
+
 function canTransferCanvas(canvas: HTMLCanvasElement): boolean {
   if (typeof canvas.transferControlToOffscreen !== "function" || typeof OffscreenCanvas === "undefined") return false;
   try {
@@ -773,34 +830,101 @@ function canTransferCanvas(canvas: HTMLCanvasElement): boolean {
   }
 }
 
-function openSimWorker(): SimBox & { paint(data: PaintToWorker, transfer?: Transferable[]): void } {
-  const worker = new Worker(new URL("./simWorker.ts", import.meta.url), { type: "module" });
+interface WorkerBox extends SimBox {
+  paint(data: PaintToWorker, transfer?: Transferable[]): void;
+  /** False when `new Worker` threw. The view then ticks on the page. */
+  readonly started: boolean;
+}
+
+function failedWorker(err: unknown): WorkerBox {
+  let failure: ((err: unknown) => void) | null = null;
+  let noted = false;
+  return {
+    started: false,
+    post() {},
+    paint() {
+      throw err instanceof Error ? err : new Error("graph worker failed");
+    },
+    close() {},
+    onmessage: null,
+    get onfailure() {
+      return failure;
+    },
+    set onfailure(fn) {
+      failure = fn;
+      if (fn && !noted) {
+        noted = true;
+        queueMicrotask(() => fn(err));
+      }
+    },
+  };
+}
+
+function openSimWorker(hooks: { onPaint(ok: boolean): void }): WorkerBox {
+  let worker: Worker;
+  try {
+    worker = new Worker(new URL("./simWorker.ts", import.meta.url), { type: "module" });
+  } catch (err) {
+    return failedWorker(err);
+  }
   let handler: ((data: SimToMain) => void) | null = null;
+  let failure: ((err: unknown) => void) | null = null;
+  let failed = false;
+  const fail = (err: unknown) => {
+    if (failed) return;
+    failed = true;
+    failure?.(err);
+  };
   worker.onmessage = (event: MessageEvent<SimToMain | { type: "fills"; fills: string[] }>) => {
     const data = event.data;
-    if (import.meta.env.DEV && data && data.type === "fills") {
+    if (!data || typeof data !== "object") return;
+    if ("type" in data && data.type === "fills" && import.meta.env.DEV) {
       (window as unknown as { __graphPaintColors?: string[] }).__graphPaintColors = data.fills;
       return;
     }
+    if ("type" in data && data.type === "paint") {
+      hooks.onPaint(data.ok === true);
+      return;
+    }
+    if ("type" in data && data.type === "ready") return;
     handler?.(data as SimToMain);
   };
-  worker.onerror = (event) => console.error(event.message);
+  worker.onerror = (event) => {
+    console.error(event.message);
+    fail(event.error ?? event.message ?? "graph worker failed");
+  };
   const send = (data: unknown, transfer?: Transferable[]) => {
     if (transfer) worker.postMessage(data, transfer);
     else worker.postMessage(data);
   };
   return {
+    started: true,
     post(data, transfer) {
-      send(data, transfer);
+      try {
+        send(data, transfer);
+      } catch (err) {
+        fail(err);
+      }
     },
     paint(data, transfer) {
+      // A throw here is a transfer failure. The worker itself may still be alive,
+      // so this does not count as the worker dying; the view replaces the canvas.
       send(data, transfer);
     },
     close() {
       worker.terminate();
     },
+    get onmessage() {
+      return handler;
+    },
     set onmessage(fn: ((data: SimToMain) => void) | null) {
       handler = fn;
+    },
+    get onfailure() {
+      return failure;
+    },
+    set onfailure(fn: ((err: unknown) => void) | null) {
+      failure = fn;
     },
   };
 }

@@ -5,7 +5,9 @@
 // strokes the links either.
 //
 // Positions travel as transferred Float64Arrays. The simulation keeps its own
-// copy, so the next tick still has them after the transfer.
+// copy, so the next tick still has them after the transfer. One snapshot is
+// in flight at a time: the page acks when it has applied one, and any ticks
+// in between collapse into the latest positions, including the settled one.
 
 import type { PaintChange } from "./simPaint";
 import { type Forces, Simulation } from "./sim";
@@ -44,22 +46,26 @@ export type SimToWorker =
   | { type: "pause" }
   | { type: "resume" }
   | { type: "stop" }
-  | { type: "step" };
+  | { type: "step" }
+  | { type: "ack" };
 
-export interface SimToMain {
-  type: "state";
-  gen: number;
-  ctrl: number;
-  tick: number;
-  x: Float64Array;
-  y: Float64Array;
-  vx: Float64Array;
-  vy: Float64Array;
-  rng: number;
-  alpha: number;
-  alphaTarget: number;
-  settled: boolean;
-}
+export type SimToMain =
+  | { type: "ready" }
+  | { type: "paint"; ok: boolean }
+  | {
+      type: "state";
+      gen: number;
+      ctrl: number;
+      tick: number;
+      x: Float64Array;
+      y: Float64Array;
+      vx: Float64Array;
+      vy: Float64Array;
+      rng: number;
+      alpha: number;
+      alphaTarget: number;
+      settled: boolean;
+    };
 
 export interface SimScope {
   postMessage(message: SimToMain, transfer: Transferable[]): void;
@@ -84,27 +90,59 @@ export function attachSim(scope: SimScope, opts?: { manual?: boolean; afterChang
   let paused = true;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  /** Snapshots the page has not acked. Further ticks overwrite `held` instead of queueing. */
+  let inflight = 0;
+  let held: Extract<SimToMain, { type: "state" }> | null = null;
+
+  const snapshot = (): Extract<SimToMain, { type: "state" }> => ({
+    type: "state",
+    gen,
+    ctrl,
+    tick,
+    x: new Float64Array(sim.x),
+    y: new Float64Array(sim.y),
+    vx: new Float64Array(sim.vx),
+    vy: new Float64Array(sim.vy),
+    rng: sim.rng,
+    alpha: sim.alpha,
+    alphaTarget: sim.alphaTarget,
+    settled: sim.settled,
+  });
+
+  const deliver = (msg: Extract<SimToMain, { type: "state" }>) => {
+    inflight++;
+    scope.postMessage(msg, [msg.x.buffer, msg.y.buffer, msg.vx.buffer, msg.vy.buffer]);
+  };
 
   const postState = () => {
-    const x = new Float64Array(sim.x);
-    const y = new Float64Array(sim.y);
-    const vx = new Float64Array(sim.vx);
-    const vy = new Float64Array(sim.vy);
-    const msg: SimToMain = {
-      type: "state",
-      gen,
-      ctrl,
-      tick,
-      x,
-      y,
-      vx,
-      vy,
-      rng: sim.rng,
-      alpha: sim.alpha,
-      alphaTarget: sim.alphaTarget,
-      settled: sim.settled,
-    };
-    scope.postMessage(msg, [x.buffer, y.buffer, vx.buffer, vy.buffer]);
+    if (stopped) return;
+    if (inflight >= 1) {
+      if (!held || held.x.length !== sim.n) held = snapshot();
+      else {
+        held.gen = gen;
+        held.ctrl = ctrl;
+        held.tick = tick;
+        held.x.set(sim.x);
+        held.y.set(sim.y);
+        held.vx.set(sim.vx);
+        held.vy.set(sim.vy);
+        held.rng = sim.rng;
+        held.alpha = sim.alpha;
+        held.alphaTarget = sim.alphaTarget;
+        held.settled = sim.settled;
+      }
+      return;
+    }
+    deliver(snapshot());
+  };
+
+  const release = () => {
+    if (inflight > 0) inflight--;
+    if (held && inflight < 1) {
+      const msg = held;
+      held = null;
+      deliver(msg);
+    }
   };
 
   const clearTimer = () => {
@@ -158,6 +196,7 @@ export function attachSim(scope: SimScope, opts?: { manual?: boolean; afterChang
         sim.rng = msg.rng;
         paused = !msg.run;
         clearTimer();
+        held = null;
         postState();
         changed("graph");
         arm();
@@ -222,7 +261,11 @@ export function attachSim(scope: SimScope, opts?: { manual?: boolean; afterChang
       case "stop":
         stopped = true;
         paused = true;
+        held = null;
         clearTimer();
+        break;
+      case "ack":
+        release();
         break;
       case "step":
         if (!manual || paused || stopped) return;

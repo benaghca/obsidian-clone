@@ -3,7 +3,7 @@ import type { LinkIndex } from "../api";
 import { buildGraph } from "./data";
 import { Simulation } from "./sim";
 import { createSimClient, type GraphSim } from "./simClient";
-import { attachSim, type SimScope, type SimToMain } from "./simPort";
+import { attachSim, type SimScope, type SimToMain, type SimToWorker } from "./simPort";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -212,3 +212,126 @@ test("the local graph's neighbourhood is what the worker lays out", async () => 
     await shutdown(sim);
   }
 });
+
+test("closing before the first graph message terminates the worker once", () => {
+  let opened = 0;
+  let closed = 0;
+  const sim = createSimClient(() => {
+    opened++;
+    return {
+      post() {},
+      close() {
+        closed++;
+      },
+      set onmessage(_fn: ((data: SimToMain) => void) | null) {},
+    };
+  });
+  expect(opened).toBe(1);
+  sim.dispose();
+  sim.resume();
+  sim.setGraph(["a", "b"], pair, () => undefined);
+  sim.dispose();
+  expect(opened).toBe(1);
+  expect(closed).toBe(1);
+});
+
+test("a busy page keeps one position snapshot and a drag does not wait", async () => {
+  const n = 20_000;
+  const ids = Array.from({ length: n }, (_, i) => String(i));
+  const forces = new Simulation().forces;
+  const zeros = () => new Float64Array(n);
+  const posted: Extract<SimToMain, { type: "state" }>[] = [];
+  let unacked = 0;
+  let maxUnacked = 0;
+  const scope: SimScope = {
+    postMessage(message) {
+      if (message.type !== "state") return;
+      posted.push(message);
+      unacked++;
+      maxUnacked = Math.max(maxUnacked, unacked);
+    },
+    onmessage: null,
+  };
+  attachSim(scope, { manual: true });
+  const send = (data: SimToWorker) => {
+    if (data.type === "ack" && unacked > 0) unacked--;
+    scope.onmessage?.call(scope, { data } as MessageEvent<SimToWorker>);
+  };
+  send({
+    type: "graph",
+    gen: 1,
+    ctrl: 1,
+    run: true,
+    ids,
+    ls: Int32Array.of(0),
+    lt: Int32Array.of(1),
+    x: zeros(),
+    y: zeros(),
+    vx: zeros(),
+    vy: zeros(),
+    rng: 1,
+    alpha: 1,
+    alphaTarget: 0,
+    forces,
+  });
+  const started = performance.now();
+  for (let i = 0; i < 3; i++) send({ type: "step" });
+  const tickMs = performance.now() - started;
+  expect(posted).toHaveLength(1);
+  expect(maxUnacked).toBe(1);
+  expect(posted[0].tick).toBe(0);
+  send({ type: "ack" });
+  expect(posted).toHaveLength(2);
+  expect(posted[1].tick).toBe(3);
+  expect(posted[1].x.length).toBe(n);
+  expect(maxUnacked).toBe(1);
+  expect(unacked).toBe(1);
+
+  // The settled snapshot is the one that is kept, not an intermediate tick.
+  const small: SimScope = {
+    postMessage(message) {
+      if (message.type === "state") smallPosted.push(message);
+    },
+    onmessage: null,
+  };
+  const smallPosted: Extract<SimToMain, { type: "state" }>[] = [];
+  attachSim(small, { manual: true });
+  const stepSmall = (data: SimToWorker) => small.onmessage?.call(small, { data } as MessageEvent<SimToWorker>);
+  stepSmall({
+    type: "graph",
+    gen: 1,
+    ctrl: 1,
+    run: true,
+    ids: ["a", "b"],
+    ls: Int32Array.of(0),
+    lt: Int32Array.of(1),
+    x: new Float64Array(2),
+    y: new Float64Array(2),
+    vx: new Float64Array(2),
+    vy: new Float64Array(2),
+    rng: 1,
+    alpha: 1,
+    alphaTarget: 0,
+    forces,
+  });
+  for (let i = 0; i < 400; i++) stepSmall({ type: "step" });
+  expect(smallPosted).toHaveLength(1);
+  stepSmall({ type: "ack" });
+  expect(smallPosted).toHaveLength(2);
+  expect(smallPosted[1].settled).toBe(true);
+
+  const sim = client(true);
+  try {
+    sim.resume();
+    const pinAt = performance.now();
+    sim.setGraph(ids, [{ source: 0, target: 1 }], () => undefined);
+    const placed = sim.x[0];
+    sim.pin(0, placed + 30, -4);
+    const pinMs = performance.now() - pinAt;
+    expect(sim.x[0]).toBe(placed + 30);
+    expect(sim.y[0]).toBe(-4);
+    console.log(`p4 queue depth 1 across 3 ticks of ${n} (${tickMs.toFixed(1)} ms); pin ${pinMs.toFixed(2)} ms`);
+  } finally {
+    await shutdown(sim);
+  }
+}, 60_000);
