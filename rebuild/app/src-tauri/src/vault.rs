@@ -11,6 +11,7 @@ use crate::model::{push_change, ChangeKind, FileEntry, VaultChanged};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -23,6 +24,28 @@ pub struct NotePreview {
     pub too_big: bool,
     pub missing: bool,
 }
+
+/// Identity of one note file. A restore save writes only when the file is still this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DiskVersion {
+    pub mtime_ms: u64,
+    pub size: u64,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Result of a note write that may be conditional on [`DiskVersion`].
+pub enum NoteWrite {
+    Saved,
+    /// Disk was not the expected file. `preserved` is its text when that text fit in a snapshot.
+    Conflict { preserved: Option<String> },
+}
+
+/// Linux open flags. A fifo opened without `O_NONBLOCK` waits for a writer.
+const O_NONBLOCK: i32 = 2048;
+const O_NOFOLLOW: i32 = 131_072;
+/// Same bound as file recovery's per-note snapshot. A larger displaced file is not copied.
+const RESTORE_PRESERVE_MAX: u64 = 1024 * 1024;
 
 /// Largest image `read_file_bytes` hands to an embed.
 pub const IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -44,6 +67,39 @@ impl NoteFormat {
         let body = if self.crlf { body.replace("\r\n", "\n").replace('\n', "\r\n") } else { body.to_string() };
         (if self.bom { format!("\u{feff}{body}") } else { body }).into()
     }
+}
+
+fn disk_version(meta: &fs::Metadata) -> DiskVersion {
+    DiskVersion {
+        mtime_ms: fsutil::mtime_ms(meta),
+        size: meta.len(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+/// Open a regular file without following a symlink or blocking on a fifo.
+fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK | O_NOFOLLOW).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
+fn preserve_body(file: &mut fs::File, len: u64) -> Result<Option<String>, String> {
+    if len > RESTORE_PRESERVE_MAX {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(RESTORE_PRESERVE_MAX.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > RESTORE_PRESERVE_MAX {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
 }
 
 /// Stamp of a file Grove itself wrote. The watcher ignores an event for this
@@ -138,14 +194,42 @@ impl Vault {
     }
 
     pub fn write_note(&mut self, path: &str, content: &str) -> Result<(), String> {
+        match self.write_note_expected(path, content, None)? {
+            NoteWrite::Saved => Ok(()),
+            NoteWrite::Conflict { .. } => Err("note-changed-on-disk".into()),
+        }
+    }
+
+    /// Like [`write_note`]. When `expected` is set, a different file on disk is left
+    /// in place and returned so the caller can snapshot it before asking again.
+    pub fn write_note_expected(&mut self, path: &str, content: &str, expected: Option<DiskVersion>) -> Result<NoteWrite, String> {
         let (rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
         if full.is_dir() {
             return Err(format!("not a file: {path}"));
         }
-        let existing = match fs::read(&full) {
-            Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| "Note is not UTF-8".to_string())?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string()),
+        let opened = match open_regular(&full) {
+            Ok(file) => Some(file),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.to_string()),
+        };
+        let existing = match opened {
+            Some(mut file) => {
+                let meta = file.metadata().map_err(|e| e.to_string())?;
+                if let Some(expected) = expected {
+                    if disk_version(&meta) != expected {
+                        return Ok(NoteWrite::Conflict { preserved: preserve_body(&mut file, meta.len())? });
+                    }
+                }
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                Some(String::from_utf8(bytes).map_err(|_| "Note is not UTF-8".to_string())?)
+            }
+            None => {
+                if expected.is_some() {
+                    return Ok(NoteWrite::Conflict { preserved: None });
+                }
+                None
+            }
         };
         let written = self.observe_format(&rel, existing.as_deref()).apply(content);
         let receipt = atomic_write(&full, written.as_bytes()).map_err(|e| e.to_string())?;
@@ -154,7 +238,25 @@ impl Vault {
         self.record_own(&rel, md);
         // Raw on-disk text. File recovery normalizes it off this call.
         self.recovery_previous = Some((rel, existing));
-        Ok(())
+        Ok(NoteWrite::Saved)
+    }
+
+    /// The open vault is the one `asked` names. Empty and any other path are refused.
+    pub fn serves(&self, asked: &str) -> bool {
+        !asked.is_empty() && asked == crate::model::VaultInfo::from_path(&self.root).path
+    }
+
+    /// File identity for a restore save, or `None` when the note is not on disk.
+    pub fn note_version(&self, path: &str) -> Result<Option<DiskVersion>, String> {
+        let (_rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
+        match open_regular(&full) {
+            Ok(file) => {
+                let meta = file.metadata().map_err(|e| e.to_string())?;
+                Ok(Some(disk_version(&meta)))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     /// The path and previous on-disk text from the last successful `write_note`.
@@ -167,7 +269,7 @@ impl Vault {
     pub fn read_note_preview(&self, path: &str, max_bytes: u64) -> Result<NotePreview, String> {
         let max_bytes = max_bytes.min(200_000);
         let (_rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
-        let file = match fs::File::open(&full) {
+        let file = match open_regular(&full) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(NotePreview { text: String::new(), too_big: false, missing: true });

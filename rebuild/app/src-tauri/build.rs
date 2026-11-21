@@ -43,6 +43,7 @@ fn main() {
             "list_snapshots",
             "read_snapshot",
             "read_note_preview",
+            "note_version",
             "clear_file_recovery",
             "preserve_snapshot",
         ]),

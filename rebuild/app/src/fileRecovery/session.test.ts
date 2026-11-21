@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { actionsReady, beginRestore, createSession, endRestore, publish, selectPath, selectSnapshot } from "./session";
+import { actionsReady, beginRestore, createSession, endRestore, finishFlight, publish, selectPath, selectSnapshot } from "./session";
 
 test("changing the file drops the previous snapshot before the next one loads", () => {
   let session = selectPath(createSession(), "A.md", 1);
@@ -13,7 +13,9 @@ test("changing the file drops the previous snapshot before the next one loads", 
   session = publish(session, generation, "from A", "current A");
   expect(session.loaded).toBeNull();
   session = publish(session, session.generation, "from B", "current B");
-  expect(beginRestore(session).loaded).toEqual({ path: "B.md", id: 2, text: "from B", preview: "current B" });
+  const begun = beginRestore(session);
+  expect(begun.loaded).toEqual({ path: "B.md", id: 2, text: "from B", preview: "current B", vault: "" });
+  endRestore(begun.session);
 });
 
 test("a second restore does nothing while the first is still running", () => {
@@ -23,7 +25,9 @@ test("a second restore does nothing while the first is still running", () => {
   expect(first.loaded?.text).toBe("snap");
   expect(beginRestore(session).loaded).toBeNull();
   session = endRestore(session);
-  expect(beginRestore(session).loaded?.text).toBe("snap");
+  const again = beginRestore(session);
+  expect(again.loaded?.text).toBe("snap");
+  endRestore(again.session);
 });
 
 test("changing the snapshot drops the loaded text", () => {
@@ -31,4 +35,26 @@ test("changing the snapshot drops the loaded text", () => {
   session = selectSnapshot(session, 2);
   expect(actionsReady(session)).toBe(false);
   expect(beginRestore(session).loaded).toBeNull();
+});
+
+test("a selection change or a dismissed dialog does not clear the in-flight restore", () => {
+  let session = publish(selectPath(createSession("vault-a"), "A.md", 1), 1, "snap", "now");
+  const first = beginRestore(session);
+  expect(first.flight).toBeGreaterThan(0);
+  session = selectPath(first.session, "B.md", 2);
+  expect(session.restoring).toBe(true);
+  expect(session.flight).toBe(first.flight);
+  expect(beginRestore(session).loaded).toBeNull();
+  const other = publish(selectPath(createSession("vault-a"), "C.md", 3), 1, "other", "disk");
+  expect(beginRestore(other).loaded).toBeNull();
+  finishFlight(first.flight);
+  expect(beginRestore(other).loaded?.text).toBe("other");
+  endRestore(other);
+});
+
+test("a restore whose vault does not match the session is refused", () => {
+  let session = publish(selectPath(createSession("vault-a"), "A.md", 1), 1, "snap", "now");
+  session = { ...session, vault: "vault-b" };
+  expect(beginRestore(session).loaded).toBeNull();
+  expect(actionsReady(session)).toBe(false);
 });

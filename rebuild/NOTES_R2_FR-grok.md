@@ -97,3 +97,33 @@ Commands started one at a time through `heavy`. No Grove window was opened.
 - `heavy npm test` in `rebuild/app`: the first run stopped in `scripts/test-friction.mjs` on sidebar long tasks. The rerun passed vitest (115 files, 1715 tests) and the browser scripts, then `posttest`'s `scripts/test-bases-kanban-move.mjs` missed `maxEvent <= 1` by 0.2 ms (`handlerMaxMs` 1.2) during a 10,000-card drag. `heavy node scripts/test-bases-kanban-move.mjs` alone then passed (`handlerMaxMs` 0.9). Screenshot and fixture files the suite rewrote under `rebuild/round*-shots` were restored and are not in the commit.
 
 `index.rs`, `search.rs`, and the link-index refresh path were not edited. No new crates or packages.
+
+## Review round 2
+
+Codex review 2 was FAIL. All seven findings are fixed.
+
+A restore remembers that the note was dirty or saving when it started. Flushing that save does not drop the question, and the text that would be replaced is written as a real snapshot before the editor changes, including a clean note. If the text changes while the in-flight save settles, or while that snapshot is taken, the restore stops. The replacement is one CodeMirror history island, so one undo returns to the text from before the restore.
+
+The restore save carries the disk version it captured: mtime, size, device, and inode. A different file is left in place. When its text fits in 1 MiB it is snapshotted, the editor shows that file, and the question is asked once more. A second mismatch, or a file that could not be kept, stops the restore. Ordinary saves still call `write_note` with no expected version.
+
+Policy JSON is read once and cached before the vault write lock. On the writer, a save only checks that cache. A miss still enqueues, and the worker reads the files. Bodies replaced by coalescing are moved aside and dropped after the history mutex is released.
+
+Prune counts numbered snapshots and pending bodies, including directories whose names start with a dot. A pending copy expires from its capture time. A clock and an empty directory go away when the note has no snapshot and no pending body. Maintenance uses a deadline that a wake does not move. Admitting a snapshot also prunes, on that record's clock. Live clocks are not charged as 4 KiB entries, and the recovery list still skips dot names.
+
+A rename onto history that already has the same snapshot id keeps both texts: the source is written under a fresh id. Two different pending bodies are both kept. The destination pending becomes a snapshot first, then the source pending replaces it. Source entries are removed only after that merge succeeds.
+
+One restore stays in force across a selection change and after the dialog closes, until that restore finishes. List, read, preview, clear, preserve, and the new version command take the vault that opened the dialog and refuse a different open vault. The editor is replaced only while that vault is still the one on screen.
+
+History and the note preview open with `O_NONBLOCK` and `O_NOFOLLOW`, then require a regular file. A snapshot read stops at the per-note cap before it allocates.
+
+## How review round 2 was run
+
+Commands started one at a time through `heavy`. No Grove window was opened.
+
+- `heavy cargo test --offline --lib history::` in `rebuild/app/src-tauri`: 25 passed.
+- `heavy cargo test --offline` in `rebuild/app/src-tauri`: 237 passed, 0 failed, 6 ignored.
+- `heavy ./node_modules/.bin/vitest run src/fileRecovery` in `rebuild/app`: 4 files, 33 tests passed.
+- `heavy ./node_modules/.bin/tsc --noEmit --pretty false` in `rebuild/app`: exit 0.
+- `heavy npm test` in `rebuild/app`: the first run stopped in vitest. Ordinary saves were passing an extra `undefined` into `writeNote`, so 21 assertions in `saveBarrier`, `saveBoundary`, and `saveLoss` failed. The call now omits that argument unless a restore save has a disk version. The rerun exited 0. Vitest reported 115 files and 1724 tests, all passed, and the headless browser scripts and posttest passed. Screenshot and fixture files the suite rewrote under `rebuild/round*-shots` were restored and are not in the commit.
+
+`index.rs`, `search.rs`, and the link-index refresh path were not edited. No new crates or packages.

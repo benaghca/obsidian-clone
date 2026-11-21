@@ -15,13 +15,13 @@
 import { redo, undo } from "@codemirror/commands";
 import { Annotation, EditorSelection, type EditorState, Prec, type Text, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
-import { api } from "./api";
+import { api, type DiskVersion } from "./api";
 import { configEffects } from "./editor/config";
 import { retryDelay } from "./fileSave";
 import { drainAllows, pathHeld, popPathHold, pushPathHold } from "./holdDrain";
 import { writesSealed } from "./saveSeal";
 import { bumpPathGen, pageOwnsDisk, pageVault, pathGen, sourceVault } from "./vaultRoot";
-import { authoritativeNote, queuedNote, writeVaultNote } from "./vaultWrite";
+import { authoritativeNote, isDiskConflict, queuedNote, writeVaultNote } from "./vaultWrite";
 import { countsField } from "./editor/counts";
 import { createNoteState, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
 import type { EditorHost } from "./editor/host";
@@ -49,6 +49,12 @@ interface SaveSlot {
   job?: Promise<boolean>;
   /** Generation of the edit this slot is saving. A newer one wins. */
   gen?: number;
+  /** Disk identity the restore save must still match. */
+  expected?: DiskVersion;
+  /** `gen` the expected version belongs to. A newer edit does not reuse it. */
+  expectedGen?: number;
+  /** Set just before the restore edit. The next local change binds `expected`. */
+  expectPending?: boolean;
 }
 
 /** What the editors tell the workspace. */
@@ -340,10 +346,7 @@ export class NoteEditors {
     for (const tr of trs) {
       if (!tr.docChanged || tr.annotation(copied)) continue;
       this.forward(path, tr, view);
-      if (!tr.isUserEvent("external")) {
-        this.slot(path).gen = bumpPathGen(path);
-        this.scheduleSave(path);
-      }
+      if (!tr.isUserEvent("external")) this.noteEdited(path);
     }
     this.events.changed();
   }
@@ -458,10 +461,45 @@ export class NoteEditors {
     if (!state) return;
     const tr = state.update(spec);
     this.states.set(path, tr.state);
-    if (tr.docChanged && !tr.isUserEvent("external")) {
-      this.slot(path).gen = bumpPathGen(path);
-      this.scheduleSave(path);
+    if (tr.docChanged && !tr.isUserEvent("external")) this.noteEdited(path);
+  }
+
+  /**
+   * The next save of `path` must still match `expected`. Called immediately
+   * before the restore edit, so the debounced save and a flush both see it.
+   */
+  armRestore(path: string, expected: DiskVersion) {
+    const slot = this.slot(path);
+    slot.expected = expected;
+    slot.expectedGen = undefined;
+    slot.expectPending = true;
+  }
+
+  /** Take `text` from disk. It does not schedule a save of its own. */
+  acceptDisk(path: string, text: string) {
+    const doc = this.doc(path);
+    if (doc && doc.toString() !== text) {
+      this.change(path, { changes: { from: 0, to: doc.length, insert: text }, userEvent: "external" });
     }
+    this.dirty.delete(path);
+    this.clearTimer(this.saveTimers, path);
+    this.clearTimer(this.retryTimers, path);
+    this.retryAttempt.delete(path);
+    const slot = this.slots.get(path);
+    if (!slot) return;
+    slot.expected = undefined;
+    slot.expectedGen = undefined;
+    slot.expectPending = false;
+  }
+
+  private noteEdited(path: string) {
+    const slot = this.slot(path);
+    slot.gen = bumpPathGen(path);
+    if (slot.expectPending) {
+      slot.expectedGen = slot.gen;
+      slot.expectPending = false;
+    }
+    this.scheduleSave(path);
   }
 
   /** A loaded note changed on disk (not by us, nothing unsaved): take the new text. */
@@ -644,15 +682,35 @@ export class NoteEditors {
       return !queued;
     }
     const text = state.doc.toString();
+    if (slot.expectedGen !== undefined && pathGen(path) > slot.expectedGen) {
+      slot.expected = undefined;
+      slot.expectedGen = undefined;
+      slot.expectPending = false;
+    }
+    let expected: DiskVersion | undefined;
+    if (slot.expected && slot.expectedGen === slot.gen && slot.gen === pathGen(path)) {
+      expected = slot.expected;
+      slot.expected = undefined;
+      slot.expectedGen = undefined;
+    }
     let failed = false;
     try {
-      const status = await writeVaultNote(path, text, undefined, slot.gen, sourceVault());
+      const status = await writeVaultNote(path, text, undefined, slot.gen, sourceVault(), expected);
       if (status !== "sent") {
+        if (expected) {
+          slot.expected = expected;
+          slot.expectedGen = slot.gen;
+        }
         this.dirty.add(path);
         this.scheduleSave(path);
         return false;
       }
     } catch (err) {
+      if (isDiskConflict(err)) {
+        this.dirty.delete(path);
+        this.retryAttempt.delete(path);
+        throw err;
+      }
       console.error(`Could not save ${path}`, err);
       failed = true;
     }

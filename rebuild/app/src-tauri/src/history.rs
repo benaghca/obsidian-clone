@@ -21,14 +21,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Default minutes between snapshots of one note (Obsidian's File recovery).
 pub const DEFAULT_INTERVAL_MIN: u64 = 5;
@@ -61,6 +61,8 @@ const O_RDONLY: i32 = 0;
 const O_WRONLY: i32 = 1;
 const O_CREAT: i32 = 64;
 const O_EXCL: i32 = 128;
+/// A fifo opened for reading without this flag waits until some writer opens it.
+const O_NONBLOCK: i32 = 2048;
 const O_NOFOLLOW: i32 = 131_072;
 const O_DIRECTORY: i32 = 65_536;
 const O_CLOEXEC: i32 = 524_288;
@@ -183,20 +185,47 @@ pub fn eligible(rel: &str) -> bool {
 /// `.grove` is not followed. Invalid numbers are ignored.
 pub fn policy_from_vault(vault_root: &Path) -> Policy {
     let mut policy = Policy::default();
-    if json_bool(vault_root, "core-plugins.json", "file-recovery") == Some(false) {
-        policy.enabled = false;
-    }
-    if let Some(mins) = json_i64(vault_root, "file-recovery.json", "interval") {
-        if (MIN_INTERVAL_MIN..=MAX_INTERVAL_MIN).contains(&mins) {
-            policy.interval_ms = (mins as u64) * 60 * 1000;
+    // Each settings file is read once. The old helpers re-read it per field.
+    if let Some(plugins) = json_value(vault_root, "core-plugins.json") {
+        if plugins.get("file-recovery").and_then(|value| value.as_bool()) == Some(false) {
+            policy.enabled = false;
         }
     }
-    if let Some(days) = json_i64(vault_root, "file-recovery.json", "retention") {
-        if (MIN_RETENTION_DAYS..=MAX_RETENTION_DAYS).contains(&days) {
-            policy.retention_ms = (days as u64) * 24 * 60 * 60 * 1000;
+    if let Some(file) = json_value(vault_root, "file-recovery.json") {
+        if let Some(mins) = file.get("interval").and_then(|value| value.as_i64()) {
+            if (MIN_INTERVAL_MIN..=MAX_INTERVAL_MIN).contains(&mins) {
+                policy.interval_ms = (mins as u64) * 60 * 1000;
+            }
+        }
+        if let Some(days) = file.get("retention").and_then(|value| value.as_i64()) {
+            if (MIN_RETENTION_DAYS..=MAX_RETENTION_DAYS).contains(&days) {
+                policy.retention_ms = (days as u64) * 24 * 60 * 60 * 1000;
+            }
         }
     }
     policy
+}
+
+/// Read the policy outside the vault write lock and remember whether history is on.
+/// [`submit_save`] then checks only this cache. The worker reads the files again.
+pub fn refresh_policy_cache(vault_root: &Path) {
+    let enabled = policy_from_vault(vault_root).enabled;
+    let mut guard = policy_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((vault_root.to_path_buf(), enabled));
+}
+
+fn cached_enabled(vault_root: &Path) -> bool {
+    let guard = policy_cache().lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some((root, enabled)) if root == vault_root => *enabled,
+        // No cache yet: enqueue. The worker is the authority and skips when history is off.
+        _ => true,
+    }
+}
+
+fn policy_cache() -> &'static Mutex<Option<(PathBuf, bool)>> {
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 /// The save already succeeded. `snapshot` may fail; that failure is logged and
@@ -239,8 +268,8 @@ pub fn normalize_editor(raw: &str) -> String {
 }
 
 /// Queue one save. Called on the vault writer, before that write's reply, so
-/// history stays in writer order. Returns immediately. Disabled history and
-/// oversize notes enqueue nothing, and the note text is not normalized here.
+/// history stays in writer order. Returns immediately. A cached-off history and
+/// oversize notes enqueue nothing. This does not read settings files.
 pub fn submit_save(
     config_dir: PathBuf,
     vault_root: PathBuf,
@@ -248,7 +277,7 @@ pub fn submit_save(
     content: String,
     previous: Option<String>,
 ) {
-    if !eligible(&path) || !policy_from_vault(&vault_root).enabled {
+    if !eligible(&path) || !cached_enabled(&vault_root) {
         return;
     }
     let content_ok = content.len() as u64 <= HANDOFF_MAX;
@@ -455,11 +484,11 @@ pub fn preserve(store: &Store, rel: &str, text: &str, now: u64, policy: &Policy)
         let notes = open_notes(&root, true)?.ok_or("file recovery history is not a directory")?;
         let note = open_rel(&notes, rel, true)?.ok_or("snapshot path is not a directory")?;
         sweep_tmps(&note);
-        if newest_text(&note)?.as_deref() == Some(text.as_str()) {
-            return Ok(());
+        if newest_text(&note)?.as_deref() != Some(text.as_str()) {
+            write_text_snap(&note, now, &text)?;
+            write_clock(&note, now)?;
         }
-        write_text_snap(&note, now, &text)?;
-        write_clock(&note, now)?;
+        prune_notes(&notes, now, policy)?;
         Ok(())
     })
 }
@@ -503,10 +532,12 @@ fn record_locked(
         }
     }
     if new.len() as u64 > policy.max_note_bytes {
+        prune_notes(&notes, now, policy)?;
         return Ok(());
     }
     if newest_text(&note)?.as_deref() == Some(new.as_str()) {
         clear_pending(&note)?;
+        prune_notes(&notes, now, policy)?;
         return Ok(());
     }
     let clock = read_clock(&note)?;
@@ -519,7 +550,9 @@ fn record_locked(
         let at = clock.unwrap_or(now).saturating_add(policy.interval_ms);
         write_bytes(&note, "pending.snap", new.as_bytes())?;
         write_bytes(&note, "pending.due", at.to_string().as_bytes())?;
+        write_bytes(&note, "pending.at", now.to_string().as_bytes())?;
     }
+    prune_notes(&notes, now, policy)?;
     Ok(())
 }
 
@@ -620,7 +653,8 @@ fn promote_all(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
         promote_one(dir, now, policy)?;
     }
     for name in names {
-        if name.to_string_lossy().starts_with('.') {
+        let label = name.to_string_lossy();
+        if label == "." || label == ".." || (label.starts_with('.') && label.ends_with(".tmp")) {
             continue;
         }
         if dir.classify(&name).ok() == Some(Kind::Dir) {
@@ -654,42 +688,198 @@ fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChargeKind {
+    Snap,
+    Pending,
+}
+
+#[derive(Clone)]
+struct Charge {
+    rel: String,
+    id: u64,
+    bytes: u64,
+    kind: ChargeKind,
+}
+
+/// Age, bytes, and entry count. Pending files and clocks count. Dot-prefixed
+/// directories are walked, so a renamed history tree cannot hide snapshots.
+/// Runs on the worker, including at the end of each admitted write.
 fn prune_notes(notes: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
-    let mut rows = Vec::new();
-    collect(notes, "", &mut rows)?;
     let cutoff = now.saturating_sub(policy.retention_ms);
-    let mut keep = Vec::new();
-    let mut drop_rows = Vec::new();
-    for (path, id, size) in rows {
-        if id < cutoff {
-            drop_rows.push((path, id));
-        } else {
-            keep.push((id, size, path));
-        }
-    }
-    keep.sort_by_key(|(id, _, _)| *id);
-    let mut total: u64 = keep
-        .iter()
-        .map(|(_, size, _)| size.saturating_add(policy.entry_overhead))
-        .sum();
-    let mut count = keep.len();
-    let mut i = 0;
-    while i < keep.len() && (total > policy.max_total_bytes || count > policy.max_entries) {
-        total = total.saturating_sub(keep[i].1.saturating_add(policy.entry_overhead));
-        drop_rows.push((keep[i].2.clone(), keep[i].0));
+    expire_tree(notes, cutoff, policy.interval_ms)?;
+    drop_obsolete_meta(notes)?;
+    let mut charges = Vec::new();
+    account_tree(notes, "", &mut charges)?;
+    charges.sort_by_key(|charge| charge.id);
+    let mut total: u64 = charges.iter().map(|charge| charge.bytes.saturating_add(policy.entry_overhead)).sum();
+    let mut count = charges.len();
+    let mut drop = Vec::new();
+    let mut index = 0;
+    while index < charges.len() && (total > policy.max_total_bytes || count > policy.max_entries) {
+        total = total.saturating_sub(charges[index].bytes.saturating_add(policy.entry_overhead));
+        drop.push(charges[index].clone());
         count = count.saturating_sub(1);
-        i += 1;
+        index += 1;
     }
-    for (path, id) in drop_rows {
-        if let Some(dir) = open_rel(notes, &path, false)? {
-            let name = format!("{id}.snap");
-            if dir.classify(OsStr::new(&name)).ok() == Some(Kind::File) {
-                dir.unlink(OsStr::new(&name), false).map_err(map_io)?;
+    for charge in drop {
+        let Some(dir) = walk_rel(notes, &charge.rel)? else { continue };
+        match charge.kind {
+            ChargeKind::Pending => clear_pending(&dir)?,
+            ChargeKind::Snap => {
+                let name = format!("{}.snap", charge.id);
+                if dir.classify(OsStr::new(&name)).ok() == Some(Kind::File) {
+                    dir.unlink(OsStr::new(&name), false).map_err(map_io)?;
+                }
             }
         }
     }
+    drop_obsolete_meta(notes)?;
     remove_empty(notes)?;
     Ok(())
+}
+
+fn pending_captured(dir: &Dir, interval_ms: u64) -> Result<Option<u64>, String> {
+    if let Some(at) = read_clock_file(dir, "pending.at")? {
+        return Ok(Some(at));
+    }
+    // Older pending files stored only the due time. The capture is due minus
+    // the interval, or the due time itself when the interval is zero.
+    let Some(due) = read_clock_file(dir, "pending.due")? else {
+        return Ok(None);
+    };
+    if interval_ms == 0 {
+        return Ok(Some(due));
+    }
+    Ok(Some(due.saturating_sub(interval_ms)))
+}
+
+fn expire_tree(dir: &Dir, cutoff: u64, interval_ms: u64) -> Result<(), String> {
+    let names = dir.entries().map_err(map_io)?;
+    if dir.classify(OsStr::new("pending.snap")).ok() == Some(Kind::File) {
+        if pending_captured(dir, interval_ms)?.is_some_and(|at| at < cutoff) {
+            clear_pending(dir)?;
+        }
+    }
+    for name in names {
+        let label = name.to_string_lossy();
+        if skip_walk(&label) {
+            continue;
+        }
+        match dir.classify(&name) {
+            Err(err) if is_missing(&err) => continue,
+            Err(err) => return Err(map_io(err)),
+            Ok(Kind::Dir) => {
+                let child = dir.open_dir_child(&name).map_err(map_io)?;
+                expire_tree(&child, cutoff, interval_ms)?;
+            }
+            Ok(Kind::File) => {
+                if let Some(id) = label.strip_suffix(".snap").and_then(|text| text.parse::<u64>().ok()) {
+                    if id < cutoff {
+                        dir.unlink(&name, false).map_err(map_io)?;
+                    }
+                }
+            }
+            Ok(Kind::Symlink) | Ok(Kind::Other) => {}
+        }
+    }
+    Ok(())
+}
+
+fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>) -> Result<(), String> {
+    let names = dir.entries().map_err(map_io)?;
+    let mut pending_bytes: Option<u64> = None;
+    let mut pending_id: Option<u64> = None;
+    for name in names {
+        let label = name.to_string_lossy();
+        if skip_walk(&label) {
+            continue;
+        }
+        match dir.classify(&name).map_err(map_io)? {
+            Kind::Symlink | Kind::Other => {}
+            Kind::Dir => {
+                let child = dir.open_dir_child(&name).map_err(map_io)?;
+                let child_rel = if rel.is_empty() { label.into_owned() } else { format!("{rel}/{label}") };
+                account_tree(&child, &child_rel, out)?;
+            }
+            Kind::File if !rel.is_empty() => {
+                if let Some(id) = label.strip_suffix(".snap").and_then(|text| text.parse::<u64>().ok()) {
+                    if let Some(bytes) = file_len(dir, &name)? {
+                        out.push(Charge { rel: rel.to_string(), id, bytes, kind: ChargeKind::Snap });
+                    }
+                } else if label == "pending.snap" {
+                    pending_bytes = file_len(dir, &name)?;
+                } else if label == "pending.at" {
+                    pending_id = read_clock_file(dir, "pending.at")?;
+                }
+            }
+            Kind::File => {}
+        }
+    }
+    if let Some(bytes) = pending_bytes {
+        out.push(Charge {
+            rel: rel.to_string(),
+            id: pending_id.unwrap_or(0),
+            bytes,
+            kind: ChargeKind::Pending,
+        });
+    }
+    Ok(())
+}
+
+/// A note directory with no snapshot and no pending body does not keep a clock.
+fn drop_obsolete_meta(dir: &Dir) -> Result<(), String> {
+    let names = dir.entries().map_err(map_io)?;
+    let mut snaps = false;
+    let mut pending = false;
+    let mut children = Vec::new();
+    for name in &names {
+        let label = name.to_string_lossy();
+        if skip_walk(&label) {
+            continue;
+        }
+        match dir.classify(name).map_err(map_io)? {
+            Kind::Dir => children.push(name.clone()),
+            Kind::File if label == "pending.snap" => pending = true,
+            Kind::File if label.strip_suffix(".snap").is_some_and(|id| id.parse::<u64>().is_ok()) => snaps = true,
+            _ => {}
+        }
+    }
+    if !snaps && !pending {
+        for name in ["clock", "pending.due", "pending.at"] {
+            if dir.classify(OsStr::new(name)).ok() == Some(Kind::File) {
+                dir.unlink(OsStr::new(name), false).map_err(map_io)?;
+            }
+        }
+    }
+    for name in children {
+        let child = dir.open_dir_child(&name).map_err(map_io)?;
+        drop_obsolete_meta(&child)?;
+    }
+    Ok(())
+}
+
+fn skip_walk(label: &str) -> bool {
+    label == "." || label == ".." || (label.starts_with('.') && label.ends_with(".tmp"))
+}
+
+/// Descend `rel`, including a component that starts with `.`. `.` and `..` are refused.
+fn walk_rel(notes: &Dir, rel: &str) -> Result<Option<Dir>, String> {
+    if rel.is_empty() {
+        return Ok(Some(notes.try_clone().map_err(map_io)?));
+    }
+    let mut dir = notes.try_clone().map_err(map_io)?;
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("invalid snapshot path: {rel}"));
+        }
+        match dir.open_dir_child(OsStr::new(part)) {
+            Ok(child) => dir = child,
+            Err(err) if is_missing(&err) || is_not_dir(&err) => return Ok(None),
+            Err(err) => return Err(map_io(err)),
+        }
+    }
+    Ok(Some(dir))
 }
 
 fn confine(store: &Store) -> Result<(), String> {
@@ -892,7 +1082,7 @@ fn read_clock_file(dir: &Dir, name: &str) -> Result<Option<u64>, String> {
 }
 
 fn clear_pending(dir: &Dir) -> Result<(), String> {
-    for name in ["pending.snap", "pending.due"] {
+    for name in ["pending.snap", "pending.due", "pending.at"] {
         if dir.classify(OsStr::new(name)).ok() == Some(Kind::File) {
             dir.unlink(OsStr::new(name), false).map_err(map_io)?;
         }
@@ -926,8 +1116,17 @@ fn read_file_opt(dir: &Dir, name: &str) -> Result<Option<String>, String> {
         Err(err) => Err(map_io(err)),
         Ok(Kind::File) => {
             let mut file = dir.open_file(OsStr::new(name)).map_err(map_io)?;
+            let len = file.metadata().map_err(|e| e.to_string())?.len();
+            if len > DEFAULT_MAX_NOTE_BYTES {
+                return Err("snapshot is too large".into());
+            }
             let mut bytes = Vec::new();
-            io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| e.to_string())?;
+            io::Read::take(&mut file, DEFAULT_MAX_NOTE_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > DEFAULT_MAX_NOTE_BYTES {
+                return Err("snapshot is too large".into());
+            }
             Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
         }
         Ok(_) => Err("snapshot path is not a real file".into()),
@@ -939,6 +1138,53 @@ fn file_len(dir: &Dir, name: &OsStr) -> Result<Option<u64>, String> {
         Ok(file) => Ok(Some(file.metadata().map_err(|e| e.to_string())?.len())),
         Err(err) if is_missing(&err) || is_eloop(&err) => Ok(None),
         Err(err) => Err(map_io(err)),
+    }
+}
+
+fn merge_file(src: &Dir, dst: &Dir, name: &OsStr) -> Result<(), String> {
+    let label = name.to_string_lossy();
+    let snap_id = label.strip_suffix(".snap").and_then(|id| id.parse::<u64>().ok());
+    let pending = label == "pending.snap";
+    let meta = label == "clock" || label == "pending.due" || label == "pending.at";
+    if snap_id.is_none() && !pending && !meta {
+        return Ok(());
+    }
+    match dst.classify(name) {
+        Err(err) if is_missing(&err) => {
+            // The rename removes the source only once the destination has the file.
+            rename_at(src, name, dst, name).map_err(map_io)?;
+            Ok(())
+        }
+        Err(err) => Err(map_io(err)),
+        Ok(Kind::Symlink) | Ok(Kind::Other) => Err("file recovery refused to follow a symlink".into()),
+        Ok(Kind::Dir) => Err("snapshot destination is not a file".into()),
+        Ok(Kind::File) if meta => Ok(()),
+        Ok(Kind::File) if pending => {
+            let src_text = read_file(src, "pending.snap")?;
+            let dst_text = read_file(dst, "pending.snap")?;
+            if src_text != dst_text {
+                // The destination pending may belong to a deleted note. Keep it
+                // as a snapshot, then the note being renamed owns the pending slot.
+                if newest_text(dst)?.as_deref() != Some(dst_text.as_str()) {
+                    let at = pending_captured(dst, 0)?.unwrap_or_else(now_ms);
+                    write_text_snap(dst, at, &dst_text)?;
+                }
+                write_bytes(dst, "pending.snap", src_text.as_bytes())?;
+            }
+            Ok(())
+        }
+        Ok(Kind::File) => {
+            let id = snap_id.ok_or_else(|| "snapshot path is not a file".to_string())?;
+            let src_name = format!("{id}.snap");
+            let src_text = read_file(src, &src_name)?;
+            let dst_text = read_file(dst, &src_name)?;
+            if src_text != dst_text {
+                // A fresh id when the timestamps collide. The source file stays
+                // until this merge returns and the caller clears it.
+                write_text_snap(dst, id, &src_text)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -962,17 +1208,7 @@ fn merge_dirs(src: &Dir, dst: &Dir) -> Result<(), String> {
                 Err(err) => return Err(map_io(err)),
             },
             Kind::File => {
-                let label = name.to_string_lossy();
-                let keep = label == "clock"
-                    || label == "pending.snap"
-                    || label == "pending.due"
-                    || label.strip_suffix(".snap").is_some_and(|id| id.parse::<u64>().is_ok());
-                if !keep {
-                    continue;
-                }
-                if dst.classify(&name).err().is_some_and(|err| is_missing(&err)) {
-                    rename_at(src, &name, dst, &name).map_err(map_io)?;
-                }
+                merge_file(src, dst, &name)?;
             }
         }
     }
@@ -1081,7 +1317,8 @@ impl Dir {
     fn classify(&self, name: &OsStr) -> io::Result<Kind> {
         // No O_DIRECTORY: a symlink fails with ELOOP instead of ENOTDIR, so it
         // cannot be mistaken for a file and then opened by following it.
-        match self.open_at(name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) {
+        // O_NONBLOCK: a fifo with no writer must not stall the history lock.
+        match self.open_at(name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC) {
             Ok(fd) => {
                 let file = unsafe { File::from_raw_fd(fd) };
                 let meta = file.metadata()?;
@@ -1130,8 +1367,13 @@ impl Dir {
     }
 
     fn open_file(&self, name: &OsStr) -> io::Result<File> {
-        let fd = self.open_at(name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)?;
-        Ok(unsafe { File::from_raw_fd(fd) })
+        let fd = self.open_at(name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)?;
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok(file)
     }
 
     fn same_dir(&self, name: &OsStr, child: &Dir) -> Result<bool, String> {
@@ -1216,14 +1458,6 @@ fn json_value(vault_root: &Path, name: &str) -> Option<serde_json::Value> {
     serde_json::from_str(&text).ok()
 }
 
-fn json_bool(vault_root: &Path, name: &str, key: &str) -> Option<bool> {
-    json_value(vault_root, name)?.get(key)?.as_bool()
-}
-
-fn json_i64(vault_root: &Path, name: &str, key: &str) -> Option<i64> {
-    json_value(vault_root, name)?.get(key)?.as_i64()
-}
-
 fn vault_key(vault: &Path) -> String {
     let raw = vault.to_string_lossy();
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -1294,7 +1528,18 @@ enum Item {
 
 struct Shared {
     items: VecDeque<Item>,
+    /// Bodies replaced by coalescing. The worker drops them, so the vault writer only moves pointers.
+    discard: Vec<String>,
     wake: SyncSender<()>,
+}
+
+/// True once `now` has reached `deadline`. An early wake must not move `deadline`.
+fn maintenance_ready(now: Instant, deadline: Instant) -> bool {
+    now >= deadline
+}
+
+fn next_maintenance(now: Instant) -> Instant {
+    now + MAINTAIN_EVERY
 }
 
 fn enqueue(item: Item) {
@@ -1303,8 +1548,9 @@ fn enqueue(item: Item) {
         return;
     };
     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-    push_item(&mut guard.items, item);
-    let _ = guard.wake.try_send(());
+    let state = &mut *guard;
+    push_item(&mut state.items, &mut state.discard, item);
+    let _ = state.wake.try_send(());
 }
 
 fn fail_ack(item: Item, err: &str) {
@@ -1318,15 +1564,26 @@ fn fail_ack(item: Item, err: &str) {
     }
 }
 
-fn push_item(items: &mut VecDeque<Item>, item: Item) {
-    if let Item::Save(save) = &item {
-        if let Some(index) = coalesce_index(items, save) {
+fn stash(discard: &mut Vec<String>, text: Option<String>) {
+    if let Some(text) = text {
+        discard.push(text);
+    }
+}
+
+fn push_item(items: &mut VecDeque<Item>, discard: &mut Vec<String>, mut item: Item) {
+    if let Item::Save(save) = item {
+        if let Some(index) = coalesce_index(items, &save) {
             if let Some(Item::Save(existing)) = items.get_mut(index) {
-                existing.content.clone_from(&save.content);
-                existing.safeguard.clone_from(&save.safeguard);
+                stash(discard, existing.content.take());
+                stash(discard, existing.safeguard.take());
+                existing.content = save.content;
+                existing.safeguard = save.safeguard;
+                existing.config_dir = save.config_dir;
+                existing.vault_root = save.vault_root;
             }
             return;
         }
+        item = Item::Save(save);
     }
     if let Item::Maintain { vault_root, .. } = &item {
         if let Some(index) = items.iter().position(|queued| {
@@ -1337,7 +1594,10 @@ fn push_item(items: &mut VecDeque<Item>, item: Item) {
     }
     while items.len() >= QUEUE_CAP {
         if let Some(index) = items.iter().position(|queued| matches!(queued, Item::Save(_))) {
-            items.remove(index);
+            if let Some(Item::Save(save)) = items.remove(index) {
+                stash(discard, save.content);
+                stash(discard, save.safeguard);
+            }
             continue;
         }
         match item {
@@ -1393,6 +1653,7 @@ fn shared() -> Option<&'static Mutex<Shared>> {
             {
                 Ok(_) => Some(Mutex::new(Shared {
                     items: VecDeque::new(),
+                    discard: Vec::new(),
                     wake,
                 })),
                 Err(err) => {
@@ -1406,19 +1667,30 @@ fn shared() -> Option<&'static Mutex<Shared>> {
 
 fn worker(rx: Receiver<()>) {
     let mut seen: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut deadline = next_maintenance(Instant::now());
     loop {
-        let woken = rx.recv_timeout(MAINTAIN_EVERY);
+        let now = Instant::now();
+        let wait = if maintenance_ready(now, deadline) {
+            Duration::ZERO
+        } else {
+            deadline.saturating_duration_since(now)
+        };
+        let woken = rx.recv_timeout(wait);
         loop {
-            let next = {
+            let (next, discarded) = {
                 let shared = shared().expect("worker started");
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                guard.items.pop_front()
+                let next = guard.items.pop_front();
+                let discarded = std::mem::take(&mut guard.discard);
+                (next, discarded)
             };
+            drop(discarded);
             let Some(item) = next else { break };
             remember(&mut seen, &item);
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_item(item)));
         }
-        if woken.is_err() {
+        // Wakes do not postpone this. A burst of saves still prunes once the deadline is due.
+        if maintenance_ready(Instant::now(), deadline) {
             for (config_dir, vault_root) in &seen {
                 let store = Store::new(config_dir, vault_root);
                 let policy = policy_from_vault(vault_root);
@@ -1426,16 +1698,10 @@ fn worker(rx: Receiver<()>) {
                     eprintln!("file recovery: {err}");
                 }
             }
+            deadline = next_maintenance(Instant::now());
         }
-        if woken.is_err() && rx.try_recv().is_err() && shared().is_some_and(|s| {
-            s.lock().unwrap_or_else(|e| e.into_inner()).items.is_empty()
-        }) {
-            // Timeout with an empty queue: maintenance above already ran.
-            // A disconnected channel ends the thread. The static sender stays.
-            match rx.recv_timeout(Duration::from_millis(0)) {
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                _ => {}
-            }
+        if matches!(woken, Err(mpsc::RecvTimeoutError::Disconnected)) {
+            break;
         }
     }
 }
@@ -1830,16 +2096,17 @@ mod tests {
     #[test]
     fn saves_coalesce_and_clear_stays_after_earlier_saves() {
         let mut items = VecDeque::new();
+        let mut discard = Vec::new();
         let vault = PathBuf::from("/tmp/vault");
         let config = PathBuf::from("/tmp/config");
-        push_item(&mut items, Item::Save(SaveBody {
+        push_item(&mut items, &mut discard, Item::Save(SaveBody {
             config_dir: config.clone(),
             vault_root: vault.clone(),
             path: "A.md".into(),
             content: Some("one".into()),
             safeguard: Some("zero".into()),
         }));
-        push_item(&mut items, Item::Save(SaveBody {
+        push_item(&mut items, &mut discard, Item::Save(SaveBody {
             config_dir: config.clone(),
             vault_root: vault.clone(),
             path: "A.md".into(),
@@ -1847,13 +2114,15 @@ mod tests {
             safeguard: None,
         }));
         assert_eq!(items.len(), 1);
-        push_item(&mut items, Item::Rename {
+        assert!(discard.iter().any(|text| text == "one"), "the replaced body is moved, not cloned: {discard:?}");
+        assert!(discard.iter().any(|text| text == "zero"), "{discard:?}");
+        push_item(&mut items, &mut discard, Item::Rename {
             config_dir: config.clone(),
             vault_root: vault.clone(),
             from: "A.md".into(),
             to: "B.md".into(),
         });
-        push_item(&mut items, Item::Save(SaveBody {
+        push_item(&mut items, &mut discard, Item::Save(SaveBody {
             config_dir: config.clone(),
             vault_root: vault.clone(),
             path: "A.md".into(),
@@ -1861,7 +2130,7 @@ mod tests {
             safeguard: None,
         }));
         let (ack_tx, ack_rx) = mpsc::channel();
-        push_item(&mut items, Item::Clear {
+        push_item(&mut items, &mut discard, Item::Clear {
             config_dir: config,
             vault_root: vault,
             ack: Some(ack_tx),
@@ -1885,26 +2154,27 @@ mod tests {
         let vault = tmp_dir("fr-order-v");
         let config = tmp_dir("fr-order-c");
         let mut items = VecDeque::new();
-        push_item(&mut items, Item::Save(SaveBody {
+        let mut discard = Vec::new();
+        push_item(&mut items, &mut discard, Item::Save(SaveBody {
             config_dir: config.path.clone(),
             vault_root: vault.path.clone(),
             path: "A.md".into(),
             content: Some("after".into()),
             safeguard: Some("before".into()),
         }));
-        push_item(&mut items, Item::Rename {
+        push_item(&mut items, &mut discard, Item::Rename {
             config_dir: config.path.clone(),
             vault_root: vault.path.clone(),
             from: "A.md".into(),
             to: "B.md".into(),
         });
         let (ack_tx, ack_rx) = mpsc::channel();
-        push_item(&mut items, Item::Clear {
+        push_item(&mut items, &mut discard, Item::Clear {
             config_dir: config.path.clone(),
             vault_root: vault.path.clone(),
             ack: Some(ack_tx),
         });
-        push_item(&mut items, Item::Save(SaveBody {
+        push_item(&mut items, &mut discard, Item::Save(SaveBody {
             config_dir: config.path.clone(),
             vault_root: vault.path.clone(),
             path: "A.md".into(),
@@ -2035,5 +2305,142 @@ mod tests {
         assert!(revisions.total > 2, "{}", revisions.total);
         assert_eq!(revisions.snapshots.len(), 2);
         assert_eq!(revisions.offset, 1);
+    }
+
+    #[test]
+    fn an_early_wake_does_not_move_the_maintenance_deadline() {
+        let start = Instant::now();
+        let deadline = next_maintenance(start);
+        let early = start + Duration::from_secs(1);
+        assert!(!maintenance_ready(early, deadline));
+        assert_eq!(deadline, start + MAINTAIN_EVERY);
+        assert!(maintenance_ready(deadline, deadline));
+    }
+
+    #[test]
+    fn a_disabled_cache_does_not_read_the_policy_file_on_save() {
+        let vault = tmp_dir("fr-cache-v");
+        let cfg = tmp_dir("fr-cache-c");
+        let grove = vault.path.join(".grove");
+        fs::create_dir(&grove).unwrap();
+        let plugins = grove.join("core-plugins.json");
+        fs::write(&plugins, r#"{"file-recovery": false}"#).unwrap();
+        refresh_policy_cache(&vault.path);
+        fs::remove_file(&plugins).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&plugins).status().unwrap().success());
+        let (tx, rx) = mpsc::channel();
+        let root = vault.path.clone();
+        let config = cfg.path.clone();
+        std::thread::spawn(move || {
+            submit_save(config, root, "A.md".into(), "text".into(), None);
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "submit_save read the policy file");
+    }
+
+    #[test]
+    fn renaming_onto_existing_history_keeps_colliding_snapshots_and_both_pendings() {
+        let vault = tmp_dir("fr-merge2-v");
+        let hist = tmp_dir("fr-merge2-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let policy = Policy { interval_ms: 60_000, ..fast() };
+        let t = 5_000u64;
+        record(&store, "Gone.md", None, "dest-snap", t, &policy).unwrap();
+        record(&store, "Gone.md", Some("dest-snap"), "dest-pending", t + 1, &policy).unwrap();
+        record(&store, "Live.md", None, "src-snap", t, &policy).unwrap();
+        record(&store, "Live.md", Some("src-snap"), "src-pending", t + 1, &policy).unwrap();
+        relocate(&store, "Live.md", "Gone.md").unwrap();
+        let snaps = texts(&store, "Gone.md", t + 10, &policy);
+        assert!(snaps.contains(&"dest-snap".to_string()), "{snaps:?}");
+        assert!(snaps.contains(&"src-snap".to_string()), "{snaps:?}");
+        assert!(snaps.contains(&"dest-pending".to_string()), "{snaps:?}");
+        let pending = store.history_root.join("notes").join("Gone.md").join("pending.snap");
+        assert_eq!(fs::read_to_string(pending).unwrap(), "src-pending");
+        assert!(!store.history_root.join("notes").join("Live.md").exists());
+    }
+
+    #[test]
+    fn dot_directories_pending_and_clocks_stay_inside_the_budget() {
+        let vault = tmp_dir("fr-dot-v");
+        let hist = tmp_dir("fr-dot-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let day = 24 * 60 * 60 * 1000;
+        let now = 30 * day;
+        let policy = Policy {
+            interval_ms: 60_000,
+            retention_ms: 7 * day,
+            max_entries: 1,
+            ..fast()
+        };
+        record(&store, "Old.md", None, "old", now - day, &policy).unwrap();
+        record(&store, "New.md", None, "new", now, &policy).unwrap();
+        let notes = store.history_root.join("notes");
+        let hidden = notes.join(".hidden").join("Old.md");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(hidden.join(format!("{}.snap", now - day)), "hidden").unwrap();
+        fs::write(hidden.join("clock"), (now - day).to_string()).unwrap();
+        let live = notes.join("New.md");
+        fs::write(live.join("pending.snap"), "stale").unwrap();
+        fs::write(live.join("pending.at"), (now - 8 * day).to_string()).unwrap();
+        let off = Policy { enabled: false, ..policy };
+        maintain(&store, now, &off).unwrap();
+        assert!(!hidden.join(format!("{}.snap", now - day)).exists(), "a dot directory is not exempt from the cap");
+        assert!(!hidden.join("clock").exists(), "a clock does not outlive its snapshots");
+        assert!(!live.join("pending.snap").exists(), "pending expires while recording is off");
+        assert_eq!(texts(&store, "New.md", now, &fast()), vec!["new".to_string()]);
+    }
+
+    #[test]
+    fn a_fifo_in_history_does_not_block_listing() {
+        let vault = tmp_dir("fr-fifo-hist-v");
+        let hist = tmp_dir("fr-fifo-hist-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        record(&store, "A.md", None, "ok", 1, &fast()).unwrap();
+        let fifo = store.history_root.join("notes").join("A.md").join("blocked");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = mpsc::channel();
+        let again = Store::at(store.history_root.clone(), store.vault_root.clone());
+        std::thread::spawn(move || {
+            let result = list(&again, 10, &fast());
+            let _ = tx.send(result.is_ok());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).ok(), Some(true), "list blocked on a fifo");
+    }
+
+    #[test]
+    fn a_fifo_preview_returns_without_blocking() {
+        let dir = tmp_dir("fr-fifo-preview");
+        let vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        let fifo = dir.path.join("Pipe.md");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = vault.read_note_preview("Pipe.md", 100);
+            let _ = tx.send(result.is_err());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).ok(), Some(true), "preview blocked on a fifo");
+    }
+
+    #[test]
+    fn a_restore_save_keeps_a_newer_disk_version() {
+        let dir = tmp_dir("fr-disk-v");
+        let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        vault.create_note("A.md", "old").unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        fs::write(dir.path.join("A.md"), "newer").unwrap();
+        match vault.write_note_expected("A.md", "restored", Some(version)).unwrap() {
+            crate::vault::NoteWrite::Conflict { preserved } => assert_eq!(preserved.as_deref(), Some("newer")),
+            crate::vault::NoteWrite::Saved => panic!("the newer file was overwritten"),
+        }
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "newer");
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        assert!(matches!(
+            vault.write_note_expected("A.md", "restored", Some(version)).unwrap(),
+            crate::vault::NoteWrite::Saved
+        ));
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "restored");
+        assert!(vault.serves(dir.path.to_str().unwrap()));
+        assert!(!vault.serves("/tmp/other-vault"));
+        assert!(!vault.serves(""));
     }
 }

@@ -87,6 +87,14 @@ export interface NotePreview {
   missing: boolean;
 }
 
+/** Identity of a note file. A restore save refuses to replace any other file. */
+export interface DiskVersion {
+  mtime_ms: number;
+  size: number;
+  dev: number;
+  ino: number;
+}
+
 interface VaultChange {
   kind: "create" | "modify" | "remove" | "rename";
   paths: string[];
@@ -171,7 +179,8 @@ export const api = {
   readNote: (path: string) => call<string>("read_note", { path }),
   /** An image file's bytes (vault images only, at most 20 MB), for an embed. */
   readFileBytes: (path: string) => call<ArrayBuffer>("read_file_bytes", { path }),
-  writeNote: (path: string, content: string) => call<void>("write_note", { path, content }),
+  writeNote: (path: string, content: string, expected?: DiskVersion) =>
+    call<void>("write_note", expected ? { path, content, expected } : { path, content }),
   /**
    * A new attachment (at most 20 MB). Fails if `path` exists.
    * The desktop app sends the raw bytes and the path in `x-grove-path`.
@@ -213,17 +222,19 @@ export const api = {
   renamePath: (from: string, to: string) => call<void>("rename_path", { from, to }),
   /** Move to the vault's .trash, or with `permanent` remove for good. */
   deletePath: (path: string, permanent = false) => call<void>("delete_path", { path, permanent }),
-  /** One page of saved snapshots. `path` also pages that note's revisions. */
-  listSnapshots: (page: { noteOffset?: number; noteLimit?: number; path?: string; revisionOffset?: number; revisionLimit?: number } = {}) =>
+  /** One page of saved snapshots for `vault`. `path` also pages that note's revisions. */
+  listSnapshots: (page: { vault: string; noteOffset?: number; noteLimit?: number; path?: string; revisionOffset?: number; revisionLimit?: number }) =>
     call<RecoveryPage>("list_snapshots", page),
   /** The text of one snapshot. `id` is its timestamp. */
-  readSnapshot: (path: string, id: number) => call<string>("read_snapshot", { path, id }),
+  readSnapshot: (vault: string, path: string, id: number) => call<string>("read_snapshot", { vault, path, id }),
   /** Note text for a comparison, or a too-large/missing marker. Does not read past `maxBytes`. */
-  readNotePreview: (path: string, maxBytes: number) => call<NotePreview>("read_note_preview", { path, maxBytes }),
+  readNotePreview: (vault: string, path: string, maxBytes: number) => call<NotePreview>("read_note_preview", { vault, path, maxBytes }),
+  /** mtime, size, and file identity, or null when the note is not on disk. */
+  noteVersion: (vault: string, path: string) => call<DiskVersion | null>("note_version", { vault, path }),
   /** Delete every snapshot for this vault. Notes are left as they are. */
-  clearFileRecovery: () => call<void>("clear_file_recovery"),
+  clearFileRecovery: (vault: string) => call<void>("clear_file_recovery", { vault }),
   /** Keep `text` as a snapshot before a restore replaces it. */
-  preserveSnapshot: (path: string, text: string) => call<void>("preserve_snapshot", { path, text }),
+  preserveSnapshot: (vault: string, path: string, text: string) => call<void>("preserve_snapshot", { vault, path, text }),
   search: (query: string, limit: number) => call<SearchHit[]>("search", { query, limit }),
   searchNotes: (query: string, matchCase = false, request?: number) =>
     call<SearchNote[]>("search_notes", request === undefined ? { query, matchCase } : { query, matchCase, request }),

@@ -3,6 +3,7 @@
 // Hotkeys wait while it is open.
 
 import { api, type RecoveryPage } from "../api";
+import { backendRoot } from "../vaultRoot";
 import { writeClipboard } from "../editor/clipboard";
 import { animateOut } from "../motion";
 import { settings } from "../settings/store";
@@ -25,7 +26,7 @@ import {
   recoveryView,
 } from "./model";
 import { restoreSnapshot } from "./restore";
-import { actionsReady, beginRestore, createSession, endRestore, publish, selectPath, selectSnapshot, type RecoverySession } from "./session";
+import { actionsReady, beginRestore, createSession, endRestore, finishFlight, publish, selectPath, selectSnapshot, type RecoverySession } from "./session";
 
 let openCount = 0;
 
@@ -38,6 +39,7 @@ export const isRecoveryOpen = () => openCount > 0;
 export async function openFileRecovery(ws: Workspace): Promise<void> {
   if (openCount > 0) return;
   openCount++;
+  const vault = backendRoot();
   const restoreFocus = document.activeElement as HTMLElement | null;
   const status = h("p", { class: "file-recovery-status" }, RECOVERY_LOADING);
   const fileSelect = h("select", { class: "file-recovery-files", "aria-label": "File" });
@@ -63,7 +65,7 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
   let listed: ListedFile[] = [];
   let noteTotal = 0;
   let revTotal = 0;
-  let session: RecoverySession = createSession();
+  let session: RecoverySession = createSession(vault);
   let diffLines: { kind: "same" | "add" | "del"; text: string }[] | null = null;
   let diffPending = false;
   let tooBig = false;
@@ -129,7 +131,7 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
       if (text.length > 200_000) return { text: "", tooBig: true };
       return { text, tooBig: false };
     }
-    const preview = await api.readNotePreview(path, 200_000);
+    const preview = await api.readNotePreview(vault, path, 200_000);
     if (preview.too_big) return { text: "", tooBig: true };
     return { text: preview.missing ? "" : preview.text, tooBig: false };
   }
@@ -144,7 +146,7 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
     }
     status.textContent = RECOVERY_LOADING;
     try {
-      const [current, text] = await Promise.all([currentOf(path), api.readSnapshot(path, id)]);
+      const [current, text] = await Promise.all([currentOf(path), api.readSnapshot(vault, path, id)]);
       if (generation !== session.generation || finished) return;
       tooBig = current.tooBig;
       session = publish(session, generation, text, current.text);
@@ -188,7 +190,7 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
   }
 
   async function loadNotes(offset: number) {
-    const page = await api.listSnapshots({ noteOffset: offset, noteLimit: NOTE_PAGE });
+    const page = await api.listSnapshots({ vault, noteOffset: offset, noteLimit: NOTE_PAGE });
     if (finished) return;
     rememberNotes(page, offset > 0);
     if (!session.path) {
@@ -200,6 +202,7 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
 
   async function loadRevisions(path: string, offset: number) {
     const page = await api.listSnapshots({
+      vault,
       noteOffset: 0,
       noteLimit: 1,
       path,
@@ -246,18 +249,20 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
     const begun = beginRestore(session);
     session = begun.session;
     if (!begun.loaded) return;
+    const flight = begun.flight;
     paint();
     const loaded = begun.loaded;
-    void restoreSnapshot(recoveryHost(ws), loaded.path, loaded.text, loaded.preview)
+    void restoreSnapshot(recoveryHost(ws, vault), loaded.path, loaded.text, loaded.preview, vault)
       .then(() => {
         notice(["Restored the snapshot."]);
         done();
       })
       .catch((err) => {
         session = endRestore(session);
-        paint();
+        if (!finished) paint();
         notice([`Couldn't restore the snapshot. ${err}`]);
-      });
+      })
+      .finally(() => finishFlight(flight));
   });
   overlay.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
@@ -279,7 +284,7 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
   } catch (err) {
     if (finished) return;
     listed = [];
-    session = createSession();
+    session = createSession(vault);
     paint();
     status.textContent = `Couldn't load snapshots. ${err}`;
   }

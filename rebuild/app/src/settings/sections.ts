@@ -7,6 +7,7 @@
 
 import { version } from "../../package.json";
 import { api } from "../api";
+import { backendRoot } from "../vaultRoot";
 import { commands } from "../commands";
 import { openFileRecovery } from "../fileRecovery/modal";
 import { writeClipboard } from "../editor/clipboard";
@@ -480,7 +481,7 @@ async function clearFileHistory() {
   });
   if (!answer.ok) return;
   try {
-    await api.clearFileRecovery();
+    await api.clearFileRecovery(backendRoot());
     notice(["Cleared file recovery history."]);
   } catch (err) {
     notice([`Couldn't clear history. ${err}`]);

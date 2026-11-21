@@ -5,7 +5,7 @@
 // reads every page's record. The switch keeps the page when that write does
 // not acknowledge.
 
-import { api, type FileEntry } from "./api";
+import { api, type DiskVersion, type FileEntry } from "./api";
 import { retryDelay } from "./fileSave";
 import {
   ackKey,
@@ -499,13 +499,19 @@ function decodeBytes(b64: string): Uint8Array {
   return out;
 }
 
-export async function writeVaultNote(path: string, text: string, notify?: () => void, gen?: number, source = sourceVault()): Promise<"queued" | "sent"> {
+/** The save found a newer file and did not replace it. */
+export function isDiskConflict(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return message.includes("note-changed-on-disk");
+}
+
+export async function writeVaultNote(path: string, text: string, notify?: () => void, gen?: number, source = sourceVault(), expected?: DiskVersion): Promise<"queued" | "sent"> {
   const version = gen ?? bumpPathGen(path);
   if (!canSubmit(source, path)) {
     rememberNote({ vault: source, path, text, gen: version, notify, key: STORE });
     return "queued";
   }
-  await track(api.writeNote(path, text));
+  await track(expected ? api.writeNote(path, text, expected) : api.writeNote(path, text));
   try { notify?.(); } catch { /* the bytes landed; a listener can fail on its own */ }
   return "sent";
 }
