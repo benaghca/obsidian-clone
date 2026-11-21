@@ -316,7 +316,7 @@ test("a sealed copy waits for the vault it was accepted on", async () => {
   unsealWrites();
   await flushHandoff();
   await pending;
-  expect(api.createNote).toHaveBeenCalledWith("Note 1.md", "page-a");
+  expect(api.createNote).toHaveBeenCalledWith("Note 1.md", "page-a", "/vault-a");
 });
 
 test("rename and delete resume against the vault they started on", async () => {

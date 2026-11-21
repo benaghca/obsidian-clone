@@ -95,6 +95,12 @@ export interface DiskVersion {
   ino: number;
 }
 
+/** Text and identity read from the same descriptor. `text` is null when the file is too large or not UTF-8. */
+export interface NoteDisk {
+  version: DiskVersion;
+  text: string | null;
+}
+
 interface VaultChange {
   kind: "create" | "modify" | "remove" | "rename";
   paths: string[];
@@ -176,11 +182,16 @@ export const api = {
   createVault: (path: string) => call<VaultInfo>("create_vault", { path }),
   lastVault: () => call<VaultInfo | null>("last_vault"),
   listFiles: () => call<FileEntry[]>("list_files"),
-  readNote: (path: string) => call<string>("read_note", { path }),
+  readNote: (path: string, vault?: string) => call<string>("read_note", vault !== undefined ? { path, vault } : { path }),
   /** An image file's bytes (vault images only, at most 20 MB), for an embed. */
   readFileBytes: (path: string) => call<ArrayBuffer>("read_file_bytes", { path }),
-  writeNote: (path: string, content: string, expected?: DiskVersion) =>
-    call<void>("write_note", expected ? { path, content, expected } : { path, content }),
+  writeNote: (path: string, content: string, expected?: DiskVersion, vault?: string, approved?: string[]) => {
+    const args: Record<string, unknown> = { path, content };
+    if (expected) args.expected = expected;
+    if (vault !== undefined) args.vault = vault;
+    if (approved !== undefined) args.approved = approved;
+    return call<void>("write_note", args);
+  },
   /**
    * A new attachment (at most 20 MB). Fails if `path` exists.
    * The desktop app sends the raw bytes and the path in `x-grove-path`.
@@ -217,7 +228,8 @@ export const api = {
    */
   readClipboardImage: () =>
     call<ArrayBuffer | null>("read_clipboard_image").then((packed) => (packed ? new Uint8Array(packed) : null)),
-  createNote: (path: string, content: string) => call<FileEntry>("create_note", { path, content }),
+  createNote: (path: string, content: string, vault?: string) =>
+    call<FileEntry>("create_note", vault !== undefined ? { path, content, vault } : { path, content }),
   createFolder: (path: string) => call<FileEntry>("create_folder", { path }),
   renamePath: (from: string, to: string) => call<void>("rename_path", { from, to }),
   /** Move to the vault's .trash, or with `permanent` remove for good. */
@@ -230,7 +242,7 @@ export const api = {
   /** Note text for a comparison, or a too-large/missing marker. Does not read past `maxBytes`. */
   readNotePreview: (vault: string, path: string, maxBytes: number) => call<NotePreview>("read_note_preview", { vault, path, maxBytes }),
   /** mtime, size, and file identity, or null when the note is not on disk. */
-  noteVersion: (vault: string, path: string) => call<DiskVersion | null>("note_version", { vault, path }),
+  noteVersion: (vault: string, path: string) => call<NoteDisk | null>("note_version", { vault, path }),
   /** Delete every snapshot for this vault. Notes are left as they are. */
   clearFileRecovery: (vault: string) => call<void>("clear_file_recovery", { vault }),
   /** Keep `text` as a snapshot before a restore replaces it. */

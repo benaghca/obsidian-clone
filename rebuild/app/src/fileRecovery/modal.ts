@@ -26,7 +26,7 @@ import {
   recoveryView,
 } from "./model";
 import { restoreSnapshot } from "./restore";
-import { actionsReady, beginRestore, createSession, endRestore, finishFlight, publish, selectPath, selectSnapshot, type RecoverySession } from "./session";
+import { actionsReady, beginRestore, copyReady, createSession, endRestore, finishFlight, publish, selectPath, selectSnapshot, watchFlight, type RecoverySession } from "./session";
 
 let openCount = 0;
 
@@ -69,9 +69,13 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
   let diffLines: { kind: "same" | "add" | "del"; text: string }[] | null = null;
   let diffPending = false;
   let tooBig = false;
+  const unwatch = watchFlight(() => {
+    if (!finished) paint();
+  });
 
   function done() {
     if (finished) return;
+    unwatch();
     finished = true;
     session = selectPath(session, "", null);
     openCount--;
@@ -110,9 +114,8 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
     const shown = listed.find((file) => file.path === session.path)?.snapshots.length ?? 0;
     moreSnaps.hidden = !session.path || shown >= revTotal;
     diffHost.replaceChildren(renderDiff(view.diff, view.tooBig));
-    const ready = actionsReady(session);
-    copy.disabled = !ready;
-    restore.disabled = !ready;
+    copy.disabled = !copyReady(session);
+    restore.disabled = !actionsReady(session);
   }
 
   function chooseSnapshot(id: number) {
@@ -241,7 +244,7 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
   });
   copy.addEventListener("click", () => {
     const loaded = session.loaded;
-    if (!actionsReady(session) || !loaded) return;
+    if (!copyReady(session) || !loaded) return;
     writeClipboard(loaded.text);
     notice(["Copied the snapshot to the clipboard."]);
   });

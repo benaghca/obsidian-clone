@@ -208,6 +208,7 @@ fn install_vault(state: &AppState, ticket: WriteTicket, prepare: impl FnOnce() -
         config::remember(&config_dir, &root)?;
         lock(&inner).vault = Some(opened);
         let _ = watch_tx.send(WatchMsg::Watch(root.clone()));
+        history::refresh_policy_cache(&root);
         history::submit_maintain(config_dir, root);
         Ok(info)
     })
@@ -249,8 +250,15 @@ fn list_files(state: State<'_, AppState>) -> Result<Vec<FileEntry>, String> {
 }
 
 #[tauri::command(async)]
-fn read_note(state: State<'_, AppState>, path: String) -> Result<String, String> {
-    read_vault(&state, |v| v.read_note(&path))
+fn read_note(state: State<'_, AppState>, path: String, vault: Option<String>) -> Result<String, String> {
+    read_vault(&state, |v| {
+        if let Some(asked) = vault.as_deref() {
+            if !v.serves(asked) {
+                return Err("file recovery is for a different vault".into());
+            }
+        }
+        v.read_note(&path)
+    })
 }
 
 /// Sent as raw bytes (an ArrayBuffer in the page), not as a JSON array of numbers.
@@ -351,24 +359,50 @@ fn bytes_from_body(body: &tauri::ipc::InvokeBody) -> Result<&[u8], String> {
     }
 }
 
+enum WriteOutcome {
+    Saved(String),
+    /// `text` is the disk body when it fit in a snapshot. The page retries from this view.
+    Conflict { version: Option<vault::DiskVersion>, text: Option<String> },
+}
+
+fn disk_conflict_message(version: Option<vault::DiskVersion>, text: Option<&str>) -> String {
+    let Some(text) = text else {
+        return "note-changed-on-disk: couldn't preserve the file on disk".into();
+    };
+    let view = serde_json::json!({
+        "version": version,
+        "text": history::normalize_editor(text),
+    });
+    format!("note-changed-on-disk\n{view}")
+}
+
 #[tauri::command(async)]
-fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, path: String, content: String, expected: Option<vault::DiskVersion>) -> impl Future<Output = Result<(), String>> {
+fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, path: String, content: String, expected: Option<vault::DiskVersion>, vault: Option<String>, approved: Option<Vec<String>>) -> impl Future<Output = Result<(), String>> {
     // The history event is queued on this writer, before the reply, so it cannot
     // be overtaken by a later rename or clear. The worker does the I/O.
-    // Policy is refreshed here, off the vault write lock. `expected` is only
-    // set by a restore save; other writers still replace the file.
+    // Policy is refreshed when the vault opens and when its settings change.
+    // `expected` is only set by a restore save; other writers still replace the file.
     let config_dir = read(&state.inner).config_dir.clone();
-    if let Some(root) = read(&state.inner).vault.as_ref().map(|v| v.root.clone()) {
-        history::refresh_policy_cache(&root);
-    }
     let (tx, rx) = std::sync::mpsc::channel();
+    let approved: Vec<String> = approved.unwrap_or_default().iter().map(|text| history::normalize_editor(text)).collect();
     let fut = write_vault(&state, ticket, move |v| {
+        if let Some(asked) = vault.as_deref() {
+            if !v.serves(asked) {
+                return Err("file recovery is for a different vault".into());
+            }
+        }
         let outcome = match expected {
             None => {
                 v.write_note(&path, &content)?;
                 vault::NoteWrite::Saved
             }
-            Some(version) => v.write_note_expected(&path, &content, Some(version))?,
+            Some(version) => {
+                let root = v.root.clone();
+                let config = config_dir.clone();
+                v.write_note_expected(&path, &content, Some(version), &approved, &mut |rel, text| {
+                    history::preserve(&history::Store::new(&config, &root), rel, text, history::now_ms(), &history::policy_from_vault(&root))
+                })?
+            }
         };
         match outcome {
             vault::NoteWrite::Saved => {
@@ -377,27 +411,31 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
                     None => (path.clone(), None),
                 };
                 history::submit_save(config_dir, v.root.clone(), rel.clone(), content, previous);
-                Ok(Some(rel))
+                Ok(WriteOutcome::Saved(rel))
             }
-            vault::NoteWrite::Conflict { preserved: Some(text) } => {
-                history::submit_preserve(config_dir, v.root.clone(), path, text, tx);
-                Ok(None)
+            vault::NoteWrite::Conflict { preserved: Some(text), version } => {
+                history::submit_preserve(config_dir, v.root.clone(), path, text.clone(), tx);
+                Ok(WriteOutcome::Conflict { version, text: Some(text) })
             }
-            vault::NoteWrite::Conflict { preserved: None } => Err("note-changed-on-disk: couldn't preserve the file on disk".into()),
+            vault::NoteWrite::Conflict { preserved: None, version } => Ok(WriteOutcome::Conflict { version, text: None }),
         }
     });
     async move {
         match fut.await? {
-            Some(path) => {
+            WriteOutcome::Saved(path) => {
                 emit_other_windows(&window, model::ChangeKind::Modify, path);
                 Ok(())
             }
-            None => match tauri::async_runtime::spawn_blocking(move || rx.recv()).await {
-                Ok(Ok(Ok(()))) => Err("note-changed-on-disk".into()),
-                Ok(Ok(Err(err))) => Err(format!("note-changed-on-disk: {err}")),
-                Ok(Err(_)) => Err("note-changed-on-disk: file recovery stopped".into()),
-                Err(err) => Err(format!("note-changed-on-disk: {err}")),
-            },
+            WriteOutcome::Conflict { version, text: Some(text) } => {
+                let message = disk_conflict_message(version, Some(&text));
+                match tauri::async_runtime::spawn_blocking(move || rx.recv()).await {
+                    Ok(Ok(Ok(()))) => Err(message),
+                    Ok(Ok(Err(err))) => Err(format!("note-changed-on-disk: {err}")),
+                    Ok(Err(_)) => Err("note-changed-on-disk: file recovery stopped".into()),
+                    Err(err) => Err(format!("note-changed-on-disk: {err}")),
+                }
+            }
+            WriteOutcome::Conflict { text: None, .. } => Err("note-changed-on-disk: couldn't preserve the file on disk".into()),
         }
     }
 }
@@ -450,12 +488,14 @@ fn allow_frame_origin(origins: State<'_, lockdown::FrameOrigins>, origin: String
 }
 
 #[tauri::command(async)]
-fn create_note(ticket: WriteTicket, state: State<'_, AppState>, path: String, content: String) -> impl Future<Output = Result<FileEntry, String>> {
+fn create_note(ticket: WriteTicket, state: State<'_, AppState>, path: String, content: String, vault: Option<String>) -> impl Future<Output = Result<FileEntry, String>> {
     let config_dir = read(&state.inner).config_dir.clone();
-    if let Some(root) = read(&state.inner).vault.as_ref().map(|v| v.root.clone()) {
-        history::refresh_policy_cache(&root);
-    }
     let fut = write_vault(&state, ticket, move |v| {
+        if let Some(asked) = vault.as_deref() {
+            if !v.serves(asked) {
+                return Err("file recovery is for a different vault".into());
+            }
+        }
         let entry = v.create_note(&path, &content)?;
         history::submit_save(config_dir, v.root.clone(), entry.path.clone(), content, None);
         Ok(entry)
@@ -543,12 +583,18 @@ fn read_note_preview(state: State<'_, AppState>, vault: String, path: String, ma
 
 /// File identity for a restore save, or null when the note is not a regular file.
 #[tauri::command(async)]
-fn note_version(state: State<'_, AppState>, vault: String, path: String) -> Result<Option<vault::DiskVersion>, String> {
+fn note_version(state: State<'_, AppState>, vault: String, path: String) -> Result<Option<vault::NoteDisk>, String> {
     read_vault(&state, |v| {
         if !v.serves(&vault) {
             return Err("file recovery is for a different vault".into());
         }
-        v.note_version(&path)
+        let mut disk = v.note_disk(&path)?;
+        if let Some(disk) = disk.as_mut() {
+            if let Some(text) = disk.text.as_mut() {
+                *text = history::normalize_editor(text);
+            }
+        }
+        Ok(disk)
     })
 }
 
@@ -619,7 +665,13 @@ fn read_config(state: State<'_, AppState>, name: String) -> Result<Option<String
 /// Write a settings file (JSON) into the vault's `.grove/` folder, atomically.
 #[tauri::command(async)]
 fn write_config(ticket: WriteTicket, state: State<'_, AppState>, name: String, content: String) -> Reply<Result<(), String>> {
-    write_vault(&state, ticket, move |v| v.write_config(&name, &content))
+    write_vault(&state, ticket, move |v| {
+        v.write_config(&name, &content)?;
+        if name == "core-plugins.json" || name == "file-recovery.json" {
+            history::refresh_policy_cache(&v.root);
+        }
+        Ok(())
+    })
 }
 
 /// One allowlisted Cinder or Obsidian settings file (`None` if missing). Never writes.

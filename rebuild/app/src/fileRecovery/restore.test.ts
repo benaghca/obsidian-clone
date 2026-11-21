@@ -29,15 +29,17 @@ function host(over: Partial<RestoreHost> = {}): RestoreHost & { calls: string[] 
     open: async () => {
       calls.push("open");
     },
-    version: async () => {
-      calls.push("version");
-      return "v1";
+    disk: async (path) => {
+      calls.push("disk");
+      const now = (over.inspect ?? (() => current))(path);
+      return { version: "v1", text: now.text };
     },
     commit: async (_path, text, version) => {
       calls.push(`commit:${text}:${version}`);
     },
-    refresh: async () => {
+    refresh: async (_path, text) => {
       calls.push("refresh");
+      if (typeof text === "string") current = { ...current, text, dirty: false, inFlight: false };
     },
     create: async (_path, text) => {
       calls.push(`create:${text}`);
@@ -55,7 +57,7 @@ function host(over: Partial<RestoreHost> = {}): RestoreHost & { calls: string[] 
 test("an existing note is preserved and replaced in the editor, and not created", async () => {
   const h = host();
   await expect(restoreSnapshot(h, "A.md", "snapshot", "current", "vault")).resolves.toBe("editor");
-  expect(h.calls).toEqual(["open", "preserve:current:1", "version", "commit:snapshot:v1"]);
+  expect(h.calls).toEqual(["open", "preserve:current:1", "disk", "commit:snapshot:v1"]);
 });
 
 test("the same text is opened and left in place so undo is not cleared", async () => {
@@ -84,7 +86,7 @@ test("unsaved text is confirmed and preserved before the snapshot replaces it", 
   const seen = status({ text: "typed", dirty: true, revision: 4 });
   const h = host({ inspect: () => seen });
   await expect(restoreSnapshot(h, "A.md", "snapshot", "typed", "vault")).resolves.toBe("editor");
-  expect(h.calls).toEqual(["open", "confirm", "preserve:typed:4", "version", "commit:snapshot:v1"]);
+  expect(h.calls).toEqual(["open", "confirm", "preserve:typed:4", "disk", "commit:snapshot:v1"]);
 });
 
 test("a declined confirm does not preserve or replace", async () => {
@@ -119,7 +121,7 @@ test("a flush that leaves the preview text still confirms and preserves the text
     },
   });
   await expect(restoreSnapshot(h, "A.md", "snapshot", "current", "vault")).resolves.toBe("editor");
-  expect(h.calls).toEqual(["open", "settle", "confirm", "preserve:current:1", "version", "commit:snapshot:v1"]);
+  expect(h.calls).toEqual(["open", "settle", "confirm", "preserve:current:1", "disk", "commit:snapshot:v1"]);
 });
 
 test("a note whose text changes while the in-flight save settles is left alone", async () => {
@@ -141,34 +143,28 @@ test("a clean note that matches the preview and differs from the snapshot is pre
   expect(h.calls).toContain("preserve:current:1");
 });
 
+const raced = JSON.stringify({ version: { mtime_ms: 2, size: 2, dev: 1, ino: 8 }, text: "newer" });
+
 test("a newer disk version is preserved by the failed save, then the restore asks once and retries", async () => {
   let stage = 0;
   const h = host({
-    version: async () => {
-      h.calls.push("version");
-      return stage === 0 ? "v1" : "v2";
-    },
     commit: async (_path, text, version) => {
       h.calls.push(`commit:${text}:${version}`);
       if (stage === 0) {
         stage = 1;
-        throw new Error("note-changed-on-disk");
+        throw new Error(`note-changed-on-disk\n${raced}`);
       }
-    },
-    refresh: async () => {
-      h.calls.push("refresh");
     },
   });
   await expect(restoreSnapshot(h, "A.md", "snapshot", "current", "vault")).resolves.toBe("editor");
   expect(h.calls).toEqual([
     "open",
     "preserve:current:1",
-    "version",
+    "disk",
     "commit:snapshot:v1",
     "refresh",
     "confirm",
-    "version",
-    "commit:snapshot:v2",
+    "commit:snapshot:" + JSON.stringify({ mtime_ms: 2, size: 2, dev: 1, ino: 8 }),
   ]);
 });
 
@@ -176,7 +172,7 @@ test("a second disk conflict aborts without writing the snapshot over the newer 
   const h = host({
     commit: async () => {
       h.calls.push("commit");
-      throw new Error("note-changed-on-disk");
+      throw new Error(`note-changed-on-disk\n${raced}`);
     },
   });
   await expect(restoreSnapshot(h, "A.md", "snapshot", "current", "vault")).rejects.toThrow("changed");
@@ -205,7 +201,7 @@ test("a restore stops when the vault changes before the editor is replaced", asy
     },
   });
   await expect(restoreSnapshot(h, "A.md", "snapshot", "current", "vault")).rejects.toThrow("different vault");
-  expect(h.calls).not.toContain("version");
+  expect(h.calls).not.toContain("disk");
 });
 
 test("one undo returns to the text from before the restore", () => {
@@ -225,4 +221,52 @@ test("one undo returns to the text from before the restore", () => {
   expect(view.state.doc.toString()).toBe("AB");
   expect(undo(view)).toBe(true);
   expect(view.state.doc.toString()).toBe("A");
+});
+
+test("disk text the editor has not seen is preserved, and its identity is what the save publishes", async () => {
+  const h = host({
+    disk: async () => {
+      h.calls.push("disk");
+      return { version: "vC", text: "from-disk" };
+    },
+  });
+  await expect(restoreSnapshot(h, "A.md", "snapshot", "current", "vault")).resolves.toBe("editor");
+  expect(h.calls).toEqual([
+    "open",
+    "preserve:current:1",
+    "disk",
+    "confirm",
+    "preserve:from-disk:1",
+    "commit:snapshot:vC",
+  ]);
+});
+
+test("an edit during the disk read does not commit", async () => {
+  let revision = 1;
+  const h = host({
+    inspect: () => status({ revision, text: revision === 1 ? "current" : "typed" }),
+    disk: async () => {
+      h.calls.push("disk");
+      revision = 2;
+      return { version: "v1", text: "current" };
+    },
+  });
+  await expect(restoreSnapshot(h, "A.md", "snapshot", "current", "vault")).rejects.toThrow("changed");
+  expect(h.calls).not.toContain("commit:snapshot:v1");
+  expect(h.calls.filter((call) => call.startsWith("commit"))).toHaveLength(0);
+});
+
+test("an edit during a disk conflict is left dirty and is not refreshed", async () => {
+  let dirty = false;
+  const h = host({
+    inspect: () => status({ dirty, revision: dirty ? 2 : 1, text: dirty ? "typed-more" : "current" }),
+    commit: async () => {
+      h.calls.push("commit");
+      dirty = true;
+      throw new Error(`note-changed-on-disk\n${raced}`);
+    },
+  });
+  await expect(restoreSnapshot(h, "A.md", "snapshot", "current", "vault")).rejects.toThrow("changed");
+  expect(h.calls).not.toContain("refresh");
+  expect(h.calls.filter((call) => call === "commit")).toHaveLength(1);
 });

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { actionsReady, beginRestore, createSession, endRestore, finishFlight, publish, selectPath, selectSnapshot } from "./session";
+import { actionsReady, beginRestore, copyReady, createSession, endRestore, finishFlight, publish, selectPath, selectSnapshot, watchFlight } from "./session";
 
 test("changing the file drops the previous snapshot before the next one loads", () => {
   let session = selectPath(createSession(), "A.md", 1);
@@ -48,8 +48,35 @@ test("a selection change or a dismissed dialog does not clear the in-flight rest
   const other = publish(selectPath(createSession("vault-a"), "C.md", 3), 1, "other", "disk");
   expect(beginRestore(other).loaded).toBeNull();
   finishFlight(first.flight);
-  expect(beginRestore(other).loaded?.text).toBe("other");
-  endRestore(other);
+  const begun = beginRestore(other);
+  expect(begun.loaded?.text).toBe("other");
+  endRestore(begun.session);
+});
+
+test("copy stays ready while a restore flight is active", () => {
+  const session = publish(selectPath(createSession("vault-a"), "A.md", 1), 1, "snap", "now");
+  const first = beginRestore(session);
+  expect(copyReady(first.session)).toBe(true);
+  expect(actionsReady(first.session)).toBe(false);
+  finishFlight(first.flight);
+  expect(actionsReady(first.session)).toBe(false);
+  expect(copyReady(first.session)).toBe(true);
+});
+
+test("watchFlight fires once when the flight settles", () => {
+  const session = publish(selectPath(createSession("vault-a"), "A.md", 1), 1, "snap", "now");
+  const first = beginRestore(session);
+  let hits = 0;
+  const stop = watchFlight(() => {
+    hits += 1;
+  });
+  finishFlight(first.flight);
+  finishFlight(first.flight);
+  expect(hits).toBe(1);
+  stop();
+  const next = publish(selectPath(createSession("vault-a"), "C.md", 3), 1, "other", "disk");
+  expect(actionsReady(next)).toBe(true);
+  expect(copyReady(next)).toBe(true);
 });
 
 test("a restore whose vault does not match the session is refused", () => {

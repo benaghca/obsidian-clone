@@ -34,11 +34,19 @@ pub struct DiskVersion {
     pub ino: u64,
 }
 
+/// Text and identity read from one open file.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct NoteDisk {
+    pub version: DiskVersion,
+    pub text: Option<String>,
+}
+
 /// Result of a note write that may be conditional on [`DiskVersion`].
 pub enum NoteWrite {
     Saved,
     /// Disk was not the expected file. `preserved` is its text when that text fit in a snapshot.
-    Conflict { preserved: Option<String> },
+    /// `version` is the identity read from that same file.
+    Conflict { preserved: Option<String>, version: Option<DiskVersion> },
 }
 
 /// Linux open flags. A fifo opened without `O_NONBLOCK` waits for a writer.
@@ -86,6 +94,14 @@ fn open_regular(path: &Path) -> std::io::Result<fs::File> {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
     Ok(file)
+}
+
+fn read_displaced(path: &Path) -> Result<(DiskVersion, Option<String>), String> {
+    let mut file = open_regular(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let version = disk_version(&meta);
+    let text = preserve_body(&mut file, meta.len())?;
+    Ok((version, text))
 }
 
 fn preserve_body(file: &mut fs::File, len: u64) -> Result<Option<String>, String> {
@@ -194,50 +210,115 @@ impl Vault {
     }
 
     pub fn write_note(&mut self, path: &str, content: &str) -> Result<(), String> {
-        match self.write_note_expected(path, content, None)? {
+        match self.write_note_expected(path, content, None, &[], &mut |_, _| Ok(()))? {
             NoteWrite::Saved => Ok(()),
             NoteWrite::Conflict { .. } => Err("note-changed-on-disk".into()),
         }
     }
 
-    /// Like [`write_note`]. When `expected` is set, a different file on disk is left
-    /// in place and returned so the caller can snapshot it before asking again.
-    pub fn write_note_expected(&mut self, path: &str, content: &str, expected: Option<DiskVersion>) -> Result<NoteWrite, String> {
+    /// Like [`write_note`]. When `expected` is set, the text and identity are read
+    /// from one descriptor. A different file is left in place. Publication exchanges
+    /// so the inode actually displaced stays linked until `preserve` has stored it,
+    /// or until it matches `approved` (already reconciled) and can be released.
+    /// `approved` is editor-normalized text.
+    pub fn write_note_expected(
+        &mut self,
+        path: &str,
+        content: &str,
+        expected: Option<DiskVersion>,
+        approved: &[String],
+        preserve: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    ) -> Result<NoteWrite, String> {
         let (rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
         if full.is_dir() {
             return Err(format!("not a file: {path}"));
         }
-        let opened = match open_regular(&full) {
+        if expected.is_none() {
+            return self.replace_note(&rel, &full, content);
+        }
+        let expected = expected.expect("expected");
+        let mut file = match open_regular(&full) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(NoteWrite::Conflict { preserved: None, version: None });
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        let version = disk_version(&meta);
+        let body = preserve_body(&mut file, meta.len())?;
+        drop(file);
+        if version != expected {
+            return Ok(NoteWrite::Conflict { preserved: body, version: Some(version) });
+        }
+        let Some(existing) = body else {
+            return Ok(NoteWrite::Conflict { preserved: None, version: Some(version) });
+        };
+        let seen_norm = crate::history::normalize_editor(&existing);
+        let written = self.observe_format(&rel, Some(&existing)).apply(content);
+        let (receipt, displaced) = match fsutil::publish_exchange(&full, written.as_bytes()) {
+            Ok(pair) => pair,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(2) => {
+                return Ok(NoteWrite::Conflict { preserved: None, version: None });
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let decision = read_displaced(&displaced);
+        let (release, conflict_version) = match &decision {
+            Ok((displaced_version, displaced_body)) => {
+                let displaced_norm = displaced_body.as_deref().map(crate::history::normalize_editor);
+                let seen = *displaced_version == expected && displaced_norm.as_deref() == Some(seen_norm.as_str());
+                let approved_hit = displaced_norm.as_deref().is_some_and(|text| approved.iter().any(|item| item == text));
+                if seen || approved_hit {
+                    (true, None)
+                } else if let Some(text) = displaced_body.as_deref() {
+                    match preserve(&rel, text) {
+                        Ok(()) => (true, None),
+                        Err(_) => (false, Some(*displaced_version)),
+                    }
+                } else {
+                    (false, Some(*displaced_version))
+                }
+            }
+            Err(_) => (false, None),
+        };
+        if !release {
+            // The temp name still holds the inode we displaced. Put it back before
+            // dropping our unpublished bytes. If the swap fails, leave the temp:
+            // that inode has not been preserved.
+            if fsutil::exchange_paths(&displaced, &full).is_ok() {
+                let _ = fs::remove_file(&displaced);
+            }
+            return Ok(NoteWrite::Conflict { preserved: None, version: conflict_version });
+        }
+        let _ = fs::remove_file(&displaced);
+        let md = receipt.metadata();
+        self.index.upsert_note(&self.root, &rel, &written, Stamp::of(md));
+        self.record_own(&rel, md);
+        self.recovery_previous = Some((rel, Some(existing)));
+        Ok(NoteWrite::Saved)
+    }
+
+    fn replace_note(&mut self, rel: &str, full: &Path, content: &str) -> Result<NoteWrite, String> {
+        let opened = match open_regular(full) {
             Ok(file) => Some(file),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(err.to_string()),
         };
         let existing = match opened {
             Some(mut file) => {
-                let meta = file.metadata().map_err(|e| e.to_string())?;
-                if let Some(expected) = expected {
-                    if disk_version(&meta) != expected {
-                        return Ok(NoteWrite::Conflict { preserved: preserve_body(&mut file, meta.len())? });
-                    }
-                }
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
                 Some(String::from_utf8(bytes).map_err(|_| "Note is not UTF-8".to_string())?)
             }
-            None => {
-                if expected.is_some() {
-                    return Ok(NoteWrite::Conflict { preserved: None });
-                }
-                None
-            }
+            None => None,
         };
-        let written = self.observe_format(&rel, existing.as_deref()).apply(content);
-        let receipt = atomic_write(&full, written.as_bytes()).map_err(|e| e.to_string())?;
+        let written = self.observe_format(rel, existing.as_deref()).apply(content);
+        let receipt = atomic_write(full, written.as_bytes()).map_err(|e| e.to_string())?;
         let md = receipt.metadata();
-        self.index.upsert_note(&self.root, &rel, &written, Stamp::of(md));
-        self.record_own(&rel, md);
-        // Raw on-disk text. File recovery normalizes it off this call.
-        self.recovery_previous = Some((rel, existing));
+        self.index.upsert_note(&self.root, rel, &written, Stamp::of(md));
+        self.record_own(rel, md);
+        self.recovery_previous = Some((rel.to_string(), existing));
         Ok(NoteWrite::Saved)
     }
 
@@ -248,11 +329,18 @@ impl Vault {
 
     /// File identity for a restore save, or `None` when the note is not on disk.
     pub fn note_version(&self, path: &str) -> Result<Option<DiskVersion>, String> {
+        Ok(self.note_disk(path)?.map(|disk| disk.version))
+    }
+
+    /// Text and identity from one descriptor, or `None` when the note is not on disk.
+    pub fn note_disk(&self, path: &str) -> Result<Option<NoteDisk>, String> {
         let (_rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
         match open_regular(&full) {
-            Ok(file) => {
+            Ok(mut file) => {
                 let meta = file.metadata().map_err(|e| e.to_string())?;
-                Ok(Some(disk_version(&meta)))
+                let version = disk_version(&meta);
+                let text = preserve_body(&mut file, meta.len())?;
+                Ok(Some(NoteDisk { version, text }))
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.to_string()),
@@ -370,7 +458,13 @@ impl Vault {
         if full.exists() {
             return Err(format!("already exists: {rel}"));
         }
-        let receipt = atomic_write(&full, content.as_bytes()).map_err(|e| e.to_string())?;
+        let receipt = match fsutil::publish_noreplace(&full, content.as_bytes()) {
+            Ok(receipt) => receipt,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => {
+                return Err(format!("already exists: {rel}"));
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         self.remove_formats(&rel);
         self.observe_format(&rel, Some(content));
         let md = receipt.metadata();

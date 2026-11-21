@@ -25,6 +25,22 @@ export interface RecoverySession {
 
 let nextFlight = 1;
 let activeFlight = 0;
+let flightListener: { id: object; fn: () => void } | null = null;
+
+/** The open dialog hears when the in-flight restore releases the guard. */
+export function watchFlight(listener: () => void): () => void {
+  const id = {};
+  flightListener = { id, fn: listener };
+  return () => {
+    if (flightListener?.id === id) flightListener = null;
+  };
+}
+
+function releaseFlight(flight: number): void {
+  if (flight === 0 || flight !== activeFlight) return;
+  activeFlight = 0;
+  flightListener?.fn();
+}
 
 export function createSession(vault = ""): RecoverySession {
   return { path: null, id: null, vault, loaded: null, restoring: false, flight: 0, generation: 0 };
@@ -73,16 +89,25 @@ export function beginRestore(session: RecoverySession): { session: RecoverySessi
 }
 
 export function endRestore(session: RecoverySession): RecoverySession {
-  if (session.flight !== 0 && session.flight === activeFlight) activeFlight = 0;
-  return { ...session, restoring: false, flight: 0 };
+  const flight = session.flight;
+  const next = { ...session, restoring: false, flight: 0 };
+  releaseFlight(flight);
+  return next;
 }
 
 /**
  * The dialog that started `flight` has finished, even when that dialog's
  * session was already replaced. A flight of 0 is not a restore.
+ * A second release of the same flight does not notify again.
  */
 export function finishFlight(flight: number): void {
-  if (flight !== 0 && flight === activeFlight) activeFlight = 0;
+  releaseFlight(flight);
+}
+
+/** Copy may run while a restore flight is active. Restore uses {@link actionsReady}. */
+export function copyReady(session: RecoverySession): boolean {
+  const loaded = session.loaded;
+  return !!loaded && loaded.path === session.path && loaded.id === session.id && loaded.vault === session.vault;
 }
 
 export function actionsReady(session: RecoverySession): boolean {

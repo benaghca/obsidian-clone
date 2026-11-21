@@ -127,3 +127,37 @@ Commands started one at a time through `heavy`. No Grove window was opened.
 - `heavy npm test` in `rebuild/app`: the first run stopped in vitest. Ordinary saves were passing an extra `undefined` into `writeNote`, so 21 assertions in `saveBarrier`, `saveBoundary`, and `saveLoss` failed. The call now omits that argument unless a restore save has a disk version. The rerun exited 0. Vitest reported 115 files and 1724 tests, all passed, and the headless browser scripts and posttest passed. Screenshot and fixture files the suite rewrote under `rebuild/round*-shots` were restored and are not in the commit.
 
 `index.rs`, `search.rs`, and the link-index refresh path were not edited. No new crates or packages.
+
+## Review round 3
+
+Codex review 3 was FAIL. All ten findings are fixed.
+
+A restore reads the note's text and identity from one descriptor. When that text differs from the editor, the preview, and the snapshot, the user confirms and the disk text is preserved before the snapshot is published. The publish exchanges the new file with the one on disk and unlinks the displaced inode only after that text is already approved or has been preserved. A missing note is created with a no-replace publish, so a file that appears in the gap stays where it is.
+
+The restore is bound to the editor text and generation it saw, and dispatch rechecks that pair before the write. A conflict clears the dirty flag and the save timers only for that same generation. An edit that arrived during the lookup or the conflicting save stays dirty, and the next save of that newer text is an ordinary write.
+
+The disk-version guard stays on the slot until the conditional write succeeds or the restore aborts. A failed write retries with the same expected identity. A sealed vault and a backend mismatch persist the guard and replay it. After a successful conditional write, a newer edit keeps the guard for the follow-up save.
+
+Policy is refreshed when a vault is installed and when `core-plugins.json` or `file-recovery.json` is written. A save checks the cache. The writer rejects an oversized previous body by length before it compares the text. Admission updates a ledger and leaves the history walk to maintenance. The worker runs maintenance between queued items when the deadline is due, and an early wake leaves that deadline in place. A pending body expires by its capture time before promotion, and the snapshot id is that capture time.
+
+A note renamed into a hidden folder stays listed. Path parts that start with `~` or `.` are encoded, and collection decodes them. A directory whose name looks like a temp file is still walked and counted toward the cap. Classification uses a metadata-only handle, so a fifo or a device node stays closed. Ordinary symlinked history ancestors stay rejected.
+
+Merging a pending history promotes the destination body under its own capture time, then copies the source capture time, due time, and the later interval clock with the source body.
+
+Restore reads, the expected write, and a missing-note create send the vault that opened the dialog, and the backend checks that identity when it runs. After an await, the page and the editor are checked again. Ordinary writes omit the expected version and the vault bind.
+
+Bodies displaced by queue coalescing are returned from the queue operation and dropped after the history lock is released.
+
+A recovery dialog that opens while a restore is still in flight hears when that flight reaches zero. Copy stays enabled. Restore stays disabled until the flight is done, and the open dialog paints again.
+
+## How review round 3 was run
+
+Commands started one at a time through `heavy`. No Grove window was opened.
+
+- `heavy cargo test --offline --lib history::` in `rebuild/app/src-tauri`: 35 passed.
+- `heavy cargo test --offline` in `rebuild/app/src-tauri`: 247 passed, 0 failed, 6 ignored.
+- `heavy ./node_modules/.bin/vitest run src/fileRecovery src/saveEpoch.test.ts src/saveBoundary.test.ts src/saveLoss.test.ts src/saveBarrier.test.ts` in `rebuild/app`: 9 files, 109 tests passed.
+- `heavy ./node_modules/.bin/tsc --noEmit --pretty false` in `rebuild/app`: exit 0.
+- `heavy npm test` in `rebuild/app`: the first run stopped in `scripts/test-friction.mjs` on `enter_list_item` at 17 ms with a slowest input of 24 ms (budget 16). The rerun passed vitest (116 files, 1734 tests) and the browser scripts through `scripts/test-bases-kanban.mjs`. The graph check stayed on its known gap (p95 33.4 ms, max 33.5 ms, 63 of 181 frames over 20 ms). `scripts/test-bases-kanban-move.mjs` then stopped on the "list new note" wait. `heavy node scripts/test-bases-kanban-move.mjs` alone passed, including the column add and the 10,000-card drag (handler max 0.600 ms). The posttest scripts after that file passed through `scripts/fuzz-property-edit.mjs`. `scripts/test-bases-edge.mjs` missed its 10,000-row scroll budget once (p95 16.8 ms, max 33.2 ms, max budget 25 ms). `heavy node scripts/test-bases-edge.mjs` alone then passed (p95 16.8 ms, max 16.8 ms). Screenshot and fixture files the suite rewrote under `rebuild/round*-shots` were restored and are not in the commit.
+
+`index.rs`, `search.rs`, and the link-index refresh path were not edited. No new crates or packages.

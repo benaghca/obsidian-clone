@@ -34,6 +34,9 @@ interface NoteHandoff {
   text: string;
   gen: number;
   key: string;
+  /** Set only for a restore save. Replay keeps the write conditional. */
+  expected?: DiskVersion;
+  approved?: string[];
   notify?: () => void;
 }
 
@@ -91,6 +94,8 @@ interface DirtySnap {
   path: string;
   text: string;
   gen: number;
+  expected?: DiskVersion;
+  approved?: string[];
 }
 
 interface ConfigSnap {
@@ -111,7 +116,9 @@ interface RawHandoff {
   b64?: string;
   edit?: unknown;
   ord?: number;
-  notes?: { vault: string; path: string; text: string; gen?: number }[];
+  notes?: { vault: string; path: string; text: string; gen?: number; expected?: DiskVersion; approved?: string[] }[];
+  expected?: DiskVersion;
+  approved?: string[];
   configs?: { vault: string; name: string; text: string }[];
   structural?: { vault: string; kind: string; path: string; content?: string }[];
   bytes?: { vault: string; path: string; op: string; b64: string }[];
@@ -224,7 +231,7 @@ export function retargetHandoff(vault: string, under: (path: string) => boolean,
     }));
     if (!prev || prev.gen <= saved.gen) {
       notes.set(id, saved);
-      if (itemKind(saved.key)) writeItem(saved.key, { vault: saved.vault, path: saved.path, text: saved.text, gen: saved.gen });
+      if (itemKind(saved.key)) writeItem(saved.key, noteRecord(saved));
     }
   }
   for (const job of structural) if (job.vault === vault && under(job.path)) {
@@ -316,7 +323,7 @@ function persistOwn(): boolean {
   };
   for (const note of notes.values()) {
     if (!note.key.startsWith(STORE + ".")) continue;
-    put(note.key, { vault: note.vault, path: note.path, text: note.text, gen: note.gen });
+    put(note.key, noteRecord(note));
   }
   for (const config of configs.values()) {
     if (!config.key.startsWith(STORE + ".")) continue;
@@ -372,6 +379,37 @@ function releaseLosers(): void {
   }
 }
 
+function sendNote(path: string, text: string, expected?: DiskVersion, vault?: string, approved?: string[]): Promise<void> {
+  if (!expected) return api.writeNote(path, text);
+  if (approved !== undefined) return api.writeNote(path, text, expected, vault, approved);
+  if (vault !== undefined) return api.writeNote(path, text, expected, vault);
+  return api.writeNote(path, text, expected);
+}
+
+function noteRecord(note: NoteHandoff): { vault: string; path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] } {
+  const body: { vault: string; path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] } = {
+    vault: note.vault,
+    path: note.path,
+    text: note.text,
+    gen: note.gen,
+  };
+  if (note.expected) body.expected = note.expected;
+  if (note.approved) body.approved = note.approved;
+  return body;
+}
+
+function diskVersionOf(value: unknown): DiskVersion | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const version = value as DiskVersion;
+  if (typeof version.mtime_ms !== "number" || typeof version.size !== "number" || typeof version.dev !== "number" || typeof version.ino !== "number") return undefined;
+  return { mtime_ms: version.mtime_ms, size: version.size, dev: version.dev, ino: version.ino };
+}
+
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) return undefined;
+  return value;
+}
+
 function rememberNote(saved: NoteHandoff, write = true): void {
   const id = noteKey(saved.vault, saved.path);
   const prev = notes.get(id);
@@ -392,15 +430,27 @@ function rememberConfig(saved: ConfigHandoff, write = true): void {
  */
 export function preserveAccepted(vault: string): boolean {
   if (!vault) return false;
-  for (const snap of captureDirty()) rememberNote({ vault, path: snap.path, text: snap.text, gen: snap.gen, key: STORE }, false);
+  for (const snap of captureDirty()) {
+    rememberNote({ vault, path: snap.path, text: snap.text, gen: snap.gen, key: STORE, expected: snap.expected, approved: snap.approved }, false);
+  }
   for (const cfg of captureConfig()) rememberConfig({ vault, name: cfg.name, text: cfg.text, key: STORE }, false);
   return persistOwn();
 }
 
-function takeNote(key: string, note: { vault?: string; path?: string; text?: string; gen?: number } | undefined): void {
+function takeNote(key: string, note: { vault?: string; path?: string; text?: string; gen?: number; expected?: unknown; approved?: unknown } | undefined): void {
   if (!note || typeof note.vault !== "string" || typeof note.path !== "string" || typeof note.text !== "string") return;
   const id = noteKey(note.vault, note.path);
-  const next: NoteHandoff = { vault: note.vault, path: note.path, text: note.text, gen: note.gen ?? 0, key };
+  const expected = diskVersionOf(note.expected);
+  const approved = stringList(note.approved);
+  const next: NoteHandoff = {
+    vault: note.vault,
+    path: note.path,
+    text: note.text,
+    gen: note.gen ?? 0,
+    key,
+    ...(expected ? { expected } : {}),
+    ...(approved ? { approved } : {}),
+  };
   const prev = notes.get(id);
   if (prev && prev.gen > next.gen) return;
   notes.set(id, next);
@@ -505,13 +555,13 @@ export function isDiskConflict(err: unknown): boolean {
   return message.includes("note-changed-on-disk");
 }
 
-export async function writeVaultNote(path: string, text: string, notify?: () => void, gen?: number, source = sourceVault(), expected?: DiskVersion): Promise<"queued" | "sent"> {
+export async function writeVaultNote(path: string, text: string, notify?: () => void, gen?: number, source = sourceVault(), expected?: DiskVersion, vault?: string, approved?: string[]): Promise<"queued" | "sent"> {
   const version = gen ?? bumpPathGen(path);
   if (!canSubmit(source, path)) {
-    rememberNote({ vault: source, path, text, gen: version, notify, key: STORE });
+    rememberNote({ vault: source, path, text, gen: version, notify, key: STORE, expected, approved });
     return "queued";
   }
-  await track(expected ? api.writeNote(path, text, expected) : api.writeNote(path, text));
+  await track(sendNote(path, text, expected, vault, approved));
   try { notify?.(); } catch { /* the bytes landed; a listener can fail on its own */ }
   return "sent";
 }
@@ -645,7 +695,7 @@ export async function flushHandoff(): Promise<boolean> {
       }
       sending.set(id, saved.text);
       try {
-        await track(api.writeNote(saved.path, saved.text));
+        await track(sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved));
         try { saved.notify?.(); } catch { /* the bytes landed */ }
         ack(saved.key, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path && (note.gen ?? 0) <= saved.gen)) }));
       } catch {
@@ -668,7 +718,7 @@ export async function flushHandoff(): Promise<boolean> {
       try {
         const entry = job.kind === "folder"
           ? await track(api.createFolder(job.path))
-          : await track(api.createNote(job.path, job.content));
+          : await track(api.createNote(job.path, job.content, job.vault));
         ack(job.key, (body) => ({ ...body, structural: (body.structural ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.kind === job.kind)) }));
         job.resolve?.(entry);
       } catch {
@@ -702,7 +752,7 @@ export async function flushHandoff(): Promise<boolean> {
           if (!copies.includes(job)) copies.push(job);
           return;
         }
-        const entry = await api.createNote(job.path, content);
+        const entry = await api.createNote(job.path, content, job.vault);
         ack(job.key, (body) => body);
         job.resolve?.(entry);
       } catch {

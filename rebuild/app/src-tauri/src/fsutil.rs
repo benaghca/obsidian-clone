@@ -1,9 +1,22 @@
 //! Path checks and atomic file writes. User paths stay inside the vault.
 
+use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// `renameat2` flags. A missing-note restore must not replace a file that
+/// appeared after the existence check. An expected restore exchanges so the
+/// inode it displaces stays linked until that text is preserved.
+const RENAME_NOREPLACE: u32 = 1;
+const RENAME_EXCHANGE: u32 = 2;
+const AT_FDCWD: i32 = -100;
+
+extern "C" {
+    fn renameat2(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8, flags: u32) -> i32;
+}
 
 /// Marker on temp files created by [`atomic_write`]. The watcher ignores these.
 pub const TEMP_MARK: &str = ".grove-tmp";
@@ -241,6 +254,103 @@ fn replace(path: &Path, bytes: &[u8], sync_dir: bool) -> io::Result<WriteReceipt
     write_res
 }
 
+fn rename_with(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
+    let from_c = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))?;
+    let to_c = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))?;
+    if unsafe { renameat2(AT_FDCWD, from_c.as_ptr(), AT_FDCWD, to_c.as_ptr(), flags) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Write `bytes` to a temp file next to `path` and sync it. The caller publishes it.
+fn stage_temp(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File, fs::Metadata)> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = temp_path_for(path);
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let staged = (|| -> io::Result<fs::Metadata> {
+        let permissions = match fs::metadata(path) {
+            Ok(old) => Some(old.permissions()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        file.write_all(bytes)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        sync_file(&file)?;
+        file.metadata()
+    })();
+    match staged {
+        Ok(metadata) => Ok((tmp, file, metadata)),
+        Err(err) => {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
+}
+
+/// Publish `bytes` only when `path` is absent. An existing file, including one
+/// created after this temp was written, is left in place.
+pub fn publish_noreplace(path: &Path, bytes: &[u8]) -> io::Result<WriteReceipt> {
+    let (tmp, file, metadata) = stage_temp(path, bytes)?;
+    drop(file);
+    #[cfg(test)]
+    if take_crash(CrashPoint::BeforeRename) {
+        return Err(io::Error::new(io::ErrorKind::Other, "injected crash before rename"));
+    }
+    #[cfg(test)]
+    fire_before_rename(path);
+    match rename_with(&tmp, path, RENAME_NOREPLACE) {
+        Ok(()) => {
+            #[cfg(test)]
+            fire_after_publish(path);
+            Ok(WriteReceipt { metadata })
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
+}
+
+/// Exchange `bytes` onto `path`. The inode that was at `path` stays at the
+/// returned temp path until the caller preserves it or puts it back.
+pub fn publish_exchange(path: &Path, bytes: &[u8]) -> io::Result<(WriteReceipt, PathBuf)> {
+    let (tmp, file, metadata) = stage_temp(path, bytes)?;
+    drop(file);
+    #[cfg(test)]
+    if take_crash(CrashPoint::BeforeRename) {
+        return Err(io::Error::new(io::ErrorKind::Other, "injected crash before rename"));
+    }
+    #[cfg(test)]
+    fire_before_rename(path);
+    match rename_with(&tmp, path, RENAME_EXCHANGE) {
+        Ok(()) => {
+            #[cfg(test)]
+            fire_after_publish(path);
+            Ok((WriteReceipt { metadata }, tmp))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
+}
+
+/// Swap the two paths. Used to put a displaced inode back when it could not be preserved.
+pub fn exchange_paths(left: &Path, right: &Path) -> io::Result<()> {
+    rename_with(left, right, RENAME_EXCHANGE)
+}
+
 /// Where a test build aborts [`atomic_write`] / [`atomic_write_durable`]. Release builds have
 /// neither the flag nor the checks.
 #[cfg(test)]
@@ -287,6 +397,28 @@ thread_local! {
 #[cfg(test)]
 fn fire_after_publish(path: &Path) {
     AFTER_PUBLISH.with(|slot| {
+        if let Some(mut hook) = slot.borrow_mut().take() {
+            hook(path);
+        }
+    });
+}
+
+/// Runs once, after the temp file is synced and before it is published.
+/// A test uses this to put another file at `path` in that window.
+/// Release builds have no hook.
+#[cfg(test)]
+pub fn before_rename(hook: Option<Box<dyn FnMut(&Path)>>) {
+    BEFORE_RENAME.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_before_rename(path: &Path) {
+    BEFORE_RENAME.with(|slot| {
         if let Some(mut hook) = slot.borrow_mut().take() {
             hook(path);
         }

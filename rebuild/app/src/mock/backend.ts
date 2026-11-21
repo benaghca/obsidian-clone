@@ -478,7 +478,10 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     },
     last_vault: () => ({ path: vault.path, name: vault.name }),
     list_files: () => listFiles(),
-    read_note: ({ path }) => need(path).content,
+    read_note: ({ path, vault }) => {
+      if (vault !== undefined) sameVault(vault);
+      return need(path).content;
+    },
     write_clipboard_image: ({ bytes }) => {
       const raw = Uint8Array.from(bytes as number[]);
       if (![137, 80, 78, 71, 13, 10, 26, 10].every((b, i) => raw[i] === b)) throw new Error("not a PNG image");
@@ -510,7 +513,8 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       for (const dir of [...emptyDirs]) if (path.startsWith(dir + "/")) emptyDirs.delete(dir);
       return entry(path);
     },
-    write_note: ({ path, content, expected }) => {
+    write_note: ({ path, content, expected, vault }) => {
+      if (vault !== undefined) sameVault(vault);
       const prev = files.has(path) ? files.get(path)! : null;
       if (expected) {
         const version = diskVersion(String(path));
@@ -521,9 +525,10 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
           && asked.dev === version.dev
           && asked.ino === version.ino;
         if (!matches) {
-          if (prev && prev.content.length <= DEFAULT_POLICY.maxNoteBytes) {
+          if (prev && prev.content.length <= DEFAULT_POLICY.maxNoteBytes && version) {
             snaps.set(String(path), forceSnapshot(snaps.get(String(path)) ?? emptyHistory(), prev.content, Date.now(), mockPolicy()));
-            throw new Error("note-changed-on-disk");
+            const payload = JSON.stringify({ version, text: prev.content });
+            throw new Error(`note-changed-on-disk\n${payload}`);
           }
           throw new Error("note-changed-on-disk: couldn't preserve the file on disk");
         }
@@ -532,7 +537,8 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       put(path, content);
       remember(String(path), previous, String(content));
     },
-    create_note: ({ path, content }) => {
+    create_note: ({ path, content, vault }) => {
+      if (vault !== undefined) sameVault(vault);
       if (files.has(path)) throw new Error(`Already exists: ${path}`);
       put(path, content);
       remember(String(path), null, String(content));
@@ -693,7 +699,9 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     },
     note_version: ({ vault: asked, path }) => {
       sameVault(asked);
-      return diskVersion(String(path));
+      const version = diskVersion(String(path));
+      if (!version) return null;
+      return { version, text: files.get(String(path))?.content ?? null };
     },
     write_config: ({ name, content }) => {
       const key = configName(name);

@@ -44,7 +44,9 @@ pub(crate) async fn run<R: Runtime>(
             let path = arg::<String, R>(&message, &acl, "write_note", "path")?;
             let content = arg::<String, R>(&message, &acl, "write_note", "content")?;
             let expected = arg::<Option<crate::vault::DiskVersion>, R>(&message, &acl, "write_note", "expected")?;
-            settle(write_note(ticket, window, state, path, content, expected).await)
+            let vault = arg::<Option<String>, R>(&message, &acl, "write_note", "vault")?;
+            let approved = arg::<Option<Vec<String>>, R>(&message, &acl, "write_note", "approved")?;
+            settle(write_note(ticket, window, state, path, content, expected, vault, approved).await)
         }
         "set_property" => {
             let window = arg::<tauri::Window<R>, R>(&message, &acl, "set_property", "window")?;
@@ -65,7 +67,8 @@ pub(crate) async fn run<R: Runtime>(
             let state = arg::<State<'_, AppState>, R>(&message, &acl, "create_note", "state")?;
             let path = arg::<String, R>(&message, &acl, "create_note", "path")?;
             let content = arg::<String, R>(&message, &acl, "create_note", "content")?;
-            settle(create_note(ticket, state, path, content).await)
+            let vault = arg::<Option<String>, R>(&message, &acl, "create_note", "vault")?;
+            settle(create_note(ticket, state, path, content, vault).await)
         }
         "create_folder" => {
             let state = arg::<State<'_, AppState>, R>(&message, &acl, "create_folder", "state")?;

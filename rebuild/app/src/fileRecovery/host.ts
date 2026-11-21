@@ -6,7 +6,6 @@
 import { api, type DiskVersion } from "../api";
 import { createNote } from "../fileOps";
 import { backendRoot, pageVault } from "../vaultRoot";
-import { isDiskConflict } from "../vaultWrite";
 import type { Workspace } from "../workspace";
 import { restoreEdit, type RestoreHost, type RestoreStatus } from "./restore";
 
@@ -35,32 +34,35 @@ export function recoveryHost(ws: Workspace, vault: string): RestoreHost {
       if (after.revision !== revision || after.text !== text) throw new Error("The note changed.");
     },
     open: (path) => ws.open(path).then(() => undefined),
-    version: async (path) => {
+    disk: async (path) => {
       if (!sameVault()) throw new Error("File recovery is for a different vault.");
-      const version = await api.noteVersion(vault, path);
-      return version ? JSON.stringify(version) : null;
+      const disk = await api.noteVersion(vault, path);
+      if (!sameVault()) throw new Error("File recovery is for a different vault.");
+      if (!disk) return null;
+      return { version: JSON.stringify(disk.version), text: disk.text };
     },
-    commit: async (path, text, version) => {
+    commit: async (path, text, version, revision, editorText, approved) => {
       if (!sameVault()) throw new Error("File recovery is for a different vault.");
+      const now = inspect(path);
+      if (now.revision !== revision || now.text !== editorText) throw new Error("The note changed.");
       const doc = ws.editors.doc(path);
       if (!doc) throw new Error(`Couldn't open ${path}`);
-      if (doc.toString() === text) return;
       const expected = JSON.parse(version) as DiskVersion;
-      ws.editors.armRestore(path, expected);
-      ws.editors.change(path, restoreEdit(doc.length, text));
-      try {
-        const ok = await ws.editors.flush((note) => note === path);
-        if (!ok) throw new Error("Couldn't save the restored note.");
-      } catch (err) {
-        if (isDiskConflict(err)) throw err;
-        throw err;
-      }
+      ws.editors.armRestore(path, expected, vault, approved);
+      if (doc.toString() !== text) ws.editors.change(path, restoreEdit(doc.length, text));
+      const ok = await ws.editors.flush((note) => note === path);
+      if (!ok) throw new Error("Couldn't save the restored note.");
     },
-    refresh: async (path) => {
+    refresh: async (path, text, revision) => {
       if (!sameVault()) throw new Error("File recovery is for a different vault.");
-      const text = await api.readNote(path);
-      ws.editors.acceptDisk(path, text);
+      let body = text;
+      if (body === null) {
+        body = await api.readNote(path, vault);
+        if (!sameVault()) throw new Error("File recovery is for a different vault.");
+      }
+      if (inspect(path).revision !== revision) throw new Error("The note changed.");
+      ws.editors.acceptDisk(path, body, revision);
     },
-    create: (path, text) => createNote(ws, path, text).then(() => undefined),
+    create: (path, text) => createNote(ws, path, text, vault, vault).then(() => undefined),
   };
 }

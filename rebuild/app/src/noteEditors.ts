@@ -49,9 +49,13 @@ interface SaveSlot {
   job?: Promise<boolean>;
   /** Generation of the edit this slot is saving. A newer one wins. */
   gen?: number;
-  /** Disk identity the restore save must still match. */
+  /** Disk identity the restore save must still match. Kept until that save lands or aborts. */
   expected?: DiskVersion;
-  /** `gen` the expected version belongs to. A newer edit does not reuse it. */
+  /** Vault the restore was opened for. Ordinary saves leave this unset. */
+  vault?: string;
+  /** Texts already kept, so a raced copy of one of them is not stored again. */
+  approved?: string[];
+  /** `gen` the expected version belongs to. A newer edit does not clear `expected`. */
   expectedGen?: number;
   /** Set just before the restore edit. The next local change binds `expected`. */
   expectPending?: boolean;
@@ -468,15 +472,21 @@ export class NoteEditors {
    * The next save of `path` must still match `expected`. Called immediately
    * before the restore edit, so the debounced save and a flush both see it.
    */
-  armRestore(path: string, expected: DiskVersion) {
+  armRestore(path: string, expected: DiskVersion, vault?: string, approved?: string[]) {
     const slot = this.slot(path);
     slot.expected = expected;
+    slot.vault = vault;
+    slot.approved = approved;
     slot.expectedGen = undefined;
     slot.expectPending = true;
   }
 
-  /** Take `text` from disk. It does not schedule a save of its own. */
-  acceptDisk(path: string, text: string) {
+  /**
+   * Take `text` from disk. It does not schedule a save of its own.
+   * A `revision` that is no longer current leaves the newer document dirty.
+   */
+  acceptDisk(path: string, text: string, revision?: number) {
+    if (revision !== undefined && pathGen(path) !== revision) return;
     const doc = this.doc(path);
     if (doc && doc.toString() !== text) {
       this.change(path, { changes: { from: 0, to: doc.length, insert: text }, userEvent: "external" });
@@ -488,6 +498,8 @@ export class NoteEditors {
     const slot = this.slots.get(path);
     if (!slot) return;
     slot.expected = undefined;
+    slot.vault = undefined;
+    slot.approved = undefined;
     slot.expectedGen = undefined;
     slot.expectPending = false;
   }
@@ -682,33 +694,30 @@ export class NoteEditors {
       return !queued;
     }
     const text = state.doc.toString();
-    if (slot.expectedGen !== undefined && pathGen(path) > slot.expectedGen) {
-      slot.expected = undefined;
-      slot.expectedGen = undefined;
-      slot.expectPending = false;
-    }
-    let expected: DiskVersion | undefined;
-    if (slot.expected && slot.expectedGen === slot.gen && slot.gen === pathGen(path)) {
-      expected = slot.expected;
-      slot.expected = undefined;
-      slot.expectedGen = undefined;
-    }
+    const genAtWrite = slot.gen;
+    const expected = slot.expected;
+    const source = slot.vault || sourceVault();
     let failed = false;
     try {
-      const status = await writeVaultNote(path, text, undefined, slot.gen, sourceVault(), expected);
+      const status = await writeVaultNote(path, text, undefined, slot.gen, source, expected, slot.vault, slot.approved);
       if (status !== "sent") {
-        if (expected) {
-          slot.expected = expected;
-          slot.expectedGen = slot.gen;
-        }
         this.dirty.add(path);
         this.scheduleSave(path);
         return false;
       }
     } catch (err) {
       if (isDiskConflict(err)) {
-        this.dirty.delete(path);
-        this.retryAttempt.delete(path);
+        slot.expected = undefined;
+        slot.vault = undefined;
+        slot.approved = undefined;
+        slot.expectedGen = undefined;
+        slot.expectPending = false;
+        if (pathGen(path) === genAtWrite) {
+          this.dirty.delete(path);
+          this.retryAttempt.delete(path);
+          this.clearTimer(this.saveTimers, path);
+          this.clearTimer(this.retryTimers, path);
+        }
         throw err;
       }
       console.error(`Could not save ${path}`, err);
@@ -740,6 +749,11 @@ export class NoteEditors {
       if (!this.saveTimers.has(landed) && !this.retryTimers.has(landed)) this.scheduleSave(landed);
       return false;
     }
+    slot.expected = undefined;
+    slot.vault = undefined;
+    slot.approved = undefined;
+    slot.expectedGen = undefined;
+    slot.expectPending = false;
     this.dirty.delete(landed);
     this.retryAttempt.delete(landed);
     this.events.saved(landed);
@@ -747,12 +761,20 @@ export class NoteEditors {
   }
 
   /** Dirty note text, for a vault handoff that has to survive reload. */
-  snapshot(): { path: string; text: string; gen: number }[] {
-    const out: { path: string; text: string; gen: number }[] = [];
+  snapshot(): { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] }[] {
+    const out: { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] }[] = [];
     for (const path of this.dirty) {
       const text = this.states.get(path)?.doc.toString();
       if (text === undefined) continue;
-      out.push({ path, text, gen: this.slots.get(path)?.gen ?? pathGen(path) });
+      const slot = this.slots.get(path);
+      const snap: { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] } = {
+        path,
+        text,
+        gen: slot?.gen ?? pathGen(path),
+      };
+      if (slot?.expected) snap.expected = slot.expected;
+      if (slot?.approved) snap.approved = slot.approved;
+      out.push(snap);
     }
     return out;
   }
