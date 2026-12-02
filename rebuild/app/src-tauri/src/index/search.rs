@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 thread_local! {
@@ -39,12 +40,25 @@ fn on_search_note(index: usize) {
 /// Steps one note may spend inside regular-expression matching before the scan stops.
 const STEP_BUDGET: u64 = 2_000_000;
 
+/// Time one note may spend in the all-matches loops (`scan_regex`, `per_line_spans`).
+/// One `find_at` can read to the end of the text, and the bytes it reads are not
+/// visible from outside the regex crate, so `/(.*x)?/s` over a long note is O(n²)
+/// while costing only n steps. The clock bounds that work; ordinary patterns are
+/// linear and stay far below it. Snippets need only a few lines, so they get less.
+const SCAN_TIME: Duration = Duration::from_millis(250);
+const SNIPPET_SCAN_TIME: Duration = Duration::from_millis(25);
+
 /// Per-thread budget and cancel hook for the scan currently on this thread.
 /// `data` points at the closure `arm_gate` borrowed. [`GateGuard`] keeps that borrow alive.
 struct Gate {
     armed: bool,
     steps: u64,
     dead: bool,
+    /// This note's budget is spent. Its scan stops, but the request is not cancelled:
+    /// lines and counts found so far are kept, and the next note starts fresh.
+    over: bool,
+    /// When this note's first all-matches loop started.
+    scan_start: Option<Instant>,
     /// Embedded snippets stop after the page's line and span caps.
     snippet: bool,
     data: *mut (),
@@ -64,6 +78,8 @@ fn fresh_gate() -> Gate {
         armed: false,
         steps: 0,
         dead: false,
+        over: false,
+        scan_start: None,
         snippet: false,
         data: std::ptr::null_mut(),
         call: live_noop,
@@ -94,6 +110,8 @@ fn arm_gate<F: FnMut() -> bool>(live: &mut F, snippet: bool) -> GateGuard {
                 armed: true,
                 steps: 0,
                 dead: false,
+                over: false,
+                scan_start: None,
                 snippet,
                 data,
                 call: live_call::<F>,
@@ -115,12 +133,12 @@ fn charge(cost: u64) -> bool {
         if !gate.armed {
             return GateStep::Ok;
         }
-        if gate.dead {
+        if gate.dead || gate.over {
             return GateStep::Stop;
         }
         gate.steps = gate.steps.saturating_add(cost.max(1));
         if gate.steps > STEP_BUDGET {
-            gate.dead = true;
+            gate.over = true;
             return GateStep::Stop;
         }
         GateStep::Ask(gate.data, gate.call)
@@ -163,16 +181,44 @@ fn gate_alive() -> bool {
     }
 }
 
+/// One step of an all-matches loop: the step budget, then this note's scan clock.
+fn charge_scan() -> bool {
+    let late = GATE.with(|cell| {
+        let mut gate = cell.borrow_mut();
+        if !gate.armed || gate.dead || gate.over {
+            return false;
+        }
+        let limit = if gate.snippet { SNIPPET_SCAN_TIME } else { SCAN_TIME };
+        if gate.scan_start.get_or_insert_with(Instant::now).elapsed() > limit {
+            gate.over = true;
+            return true;
+        }
+        false
+    });
+    !late && charge(1)
+}
+
+/// This note's work stopped: cancelled, or its budget is spent.
 fn gate_dead() -> bool {
+    GATE.with(|cell| {
+        let gate = cell.borrow();
+        gate.dead || gate.over
+    })
+}
+
+/// The request itself was cancelled (or stopped while deciding which notes match).
+fn gate_cancelled() -> bool {
     GATE.with(|cell| cell.borrow().dead)
 }
 
-/// Each note gets its own budget. A note that already stopped the scan stays stopped.
+/// Each note gets its own budget. A cancelled scan stays stopped.
 fn gate_reset_steps() {
     GATE.with(|cell| {
         let mut gate = cell.borrow_mut();
         if gate.armed && !gate.dead {
             gate.steps = 0;
+            gate.over = false;
+            gate.scan_start = None;
         }
     });
 }
@@ -287,7 +333,12 @@ fn search_note_rows<'a>(
         on_search_note(seen);
         seen += 1;
         let mut eval = Evaluation::new(&plan, path, &node.note);
-        if !eval.passes(&q) {
+        let passes = eval.passes(&q);
+        // A stop while deciding the match would make the answer wrong, so it cancels.
+        if gate_dead() {
+            return Err(());
+        }
+        if !passes {
             continue;
         }
         // A query with no highlight and no regex still matches; its count stays 0.
@@ -302,7 +353,8 @@ fn search_note_rows<'a>(
             path: path.to_string(),
             count,
         });
-        if gate_dead() {
+        // A spent budget while counting keeps the count so far; only a cancel stops.
+        if gate_cancelled() {
             return Err(());
         }
     }
@@ -343,8 +395,8 @@ impl Index {
         let _gate = arm_gate(&mut live, false);
         let plan = Plan::new(&q, match_case);
         for path in paths {
-            if gate_dead() || found.contains_key(path) || !is_note_path(path) {
-                if gate_dead() {
+            if gate_cancelled() || found.contains_key(path) || !is_note_path(path) {
+                if gate_cancelled() {
                     break;
                 }
                 continue;
@@ -384,7 +436,7 @@ impl Index {
             if !lines.is_empty() {
                 found.insert(path.clone(), lines);
             }
-            if gate_dead() {
+            if gate_cancelled() {
                 break;
             }
         }
@@ -1804,10 +1856,10 @@ fn scan_regex(
     let mut pos = 0usize;
     while pos <= hay.len() {
         let Some(m) = re.find_at(&hay, pos) else {
-            let _ = charge(1);
+            let _ = charge_scan();
             break;
         };
-        if !charge(1) {
+        if !charge_scan() {
             break;
         }
         if m.range().is_empty() {
@@ -1895,10 +1947,10 @@ fn per_line_spans(
         let mut hit_this = false;
         while pos <= text.len() {
             let Some(m) = re.find_at(text, pos) else {
-                let _ = charge(1);
+                let _ = charge_scan();
                 break;
             };
-            if !charge(1) {
+            if !charge_scan() {
                 break;
             }
             if m.range().is_empty() {
@@ -2123,7 +2175,8 @@ fn embedded_rows<'a>(
             path: path.to_string(),
             lines,
         });
-        if gate_dead() {
+        // A spent budget keeps the lines so far; only a cancel stops.
+        if gate_cancelled() {
             return Err(());
         }
     }
@@ -2649,5 +2702,46 @@ code alpha
             .unwrap();
         assert!(page.iter().any(|hit| hit.path == "alpha.png"));
         assert!(index.search_snap().search_notes("file:alpha.png", false, || true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn all_matches_scans_are_bounded_by_time_not_calls() {
+        use std::time::{Duration, Instant};
+        // 200 KB, no `x`. `/(.*x)?/s` is an empty match at every position and each
+        // find_at reads to the end looking for `x`. `/(w.*x|w)/s` matches one `w` at a
+        // time, but each match also reads to the end. Both are O(n²) in n calls.
+        let long = "word ".repeat(40_000);
+        let index = Index::from_notes(&[("Long.md", long.as_str()), ("Short.md", "wx marks\n")]);
+        let paths = ["Long.md".to_string(), "Short.md".to_string()];
+        let quick = Duration::from_secs(3);
+        for query in [r"/(.*x)?/s", r"/(w.*x|w)/s"] {
+            let started = Instant::now();
+            let page = index.search_embedded(query).expect("a spent budget is not a cancel");
+            assert!(started.elapsed() < quick, "{query}: query block took {:?}", started.elapsed());
+            assert!(page.iter().any(|hit| hit.path == "Long.md"), "{query}: the note still matches");
+            let started = Instant::now();
+            let notes = index.search_notes(query, false);
+            assert!(started.elapsed() < quick, "{query}: counts took {:?}", started.elapsed());
+            assert!(notes.iter().any(|n| n.path == "Long.md"));
+            let started = Instant::now();
+            let lines = index.search_lines(query, false, &paths, 5);
+            assert!(started.elapsed() < quick, "{query}: shown lines took {:?}", started.elapsed());
+            // A spent budget on one note does not cancel the next one.
+            assert!(lines.contains_key("Short.md"), "{query}: the next note still gets its lines");
+        }
+        let lines = index.search_lines(r"/(.*x)?/s", false, &paths, 5);
+        assert!(lines["Short.md"][0].spans.iter().any(|s| s.from == 0 && s.to == 2));
+        let notes = index.search_notes(r"/(.*x)?/s", false);
+        assert!(notes.iter().any(|n| n.path == "Short.md" && n.count >= 1));
+    }
+
+    #[test]
+    fn ordinary_regex_counts_stay_exact_under_the_scan_clock() {
+        // 90 KB with 25,000 matches: linear work, far below the clock.
+        let text = "one e two e three\n".repeat(5_000);
+        let index = Index::from_notes(&[("N.md", text.as_str())]);
+        assert_eq!(index.search_notes("/e/", false)[0].count, 25_000);
+        let page = index.search_embedded("/e/").unwrap();
+        assert_eq!(page[0].lines.len(), 5);
     }
 }
