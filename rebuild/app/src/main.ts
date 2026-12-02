@@ -145,12 +145,13 @@ const rightSidebar = createRightSidebar(
 
 // Obsidian's ribbon: its actions are commands, and right-clicking it lists
 // them with a check to show or hide each one. These are Obsidian's, in its
-// order and with its glyphs, where Grove has the feature (Bases comes later).
-// A core plugin that is off takes its button away too.
+// order and with its glyphs, where Grove has the feature. A core plugin that
+// is off takes its button away too (Bases and Canvas have no switch here).
 const RIBBON: { id: string; label: string; icon: IconName; plugin?: PluginId }[] = [
   { id: "switcher:open", label: "Open quick switcher", icon: "file-search", plugin: "switcher" },
   { id: "graph:open", label: "Open graph view", icon: "git-fork", plugin: "graph" },
   { id: "canvas:new-file", label: "Create new canvas", icon: "layout-dashboard" },
+  { id: "bases:new-file", label: "Create new base", icon: "table" },
   { id: "daily-notes", label: "Open today's daily note", icon: "calendar", plugin: "daily-notes" },
   { id: "templates:insert-template", label: "Insert template", icon: "files", plugin: "templates" },
   { id: "command-palette:open", label: "Open command palette", icon: "terminal", plugin: "command-palette" },
