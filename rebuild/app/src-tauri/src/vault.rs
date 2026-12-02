@@ -1336,6 +1336,85 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path.join("Board.canvas")).unwrap(), source);
     }
 
+    /// Clears the publish test hooks on drop, so a failing assertion does not leak them.
+    struct PublishHooks;
+    impl Drop for PublishHooks {
+        fn drop(&mut self) {
+            fsutil::refuse_noreplace(None);
+            fsutil::refuse_hard_link(None);
+            fsutil::before_rename(None);
+        }
+    }
+
+    fn temps_in(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(fsutil::TEMP_MARK))
+            .collect()
+    }
+
+    /// A filesystem that refuses `renameat2(RENAME_NOREPLACE)` (NFS, FUSE, 9p: EINVAL, ENOSYS,
+    /// EOPNOTSUPP) still creates notes, as main did, and never replaces an existing file:
+    /// neither one that was there before nor one that appears while the create is under way.
+    #[test]
+    fn create_falls_back_when_the_filesystem_refuses_noreplace() {
+        let _hooks = PublishHooks;
+        let dir = tmp_dir("create-fallback");
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        for (i, errno) in [22, 38, 95].into_iter().enumerate() {
+            fsutil::refuse_noreplace(Some(errno));
+            let name = format!("Hard link {i}.md");
+            vault.create_note(&name, "made through a hard link\n").unwrap();
+            assert_eq!(fs::read_to_string(dir.path.join(&name)).unwrap(), "made through a hard link\n");
+            assert_eq!(vault.read_note(&name).unwrap(), "made through a hard link\n");
+        }
+        // Hard links refused too: the last resort is main's rename of the synced temp.
+        fsutil::refuse_noreplace(Some(22));
+        fsutil::refuse_hard_link(Some(1));
+        vault.create_note("Renamed.md", "made by rename\n").unwrap();
+        assert_eq!(fs::read_to_string(dir.path.join("Renamed.md")).unwrap(), "made by rename\n");
+        assert!(vault.list_files().iter().any(|f| f.path == "Renamed.md"));
+        assert!(temps_in(&dir.path).is_empty(), "temps left: {:?}", temps_in(&dir.path));
+    }
+
+    #[test]
+    fn create_fallback_never_overwrites_an_existing_file() {
+        let _hooks = PublishHooks;
+        let dir = tmp_dir("create-fallback-exists");
+        fs::write(dir.path.join("Kept.md"), "already here\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        for hard_link in [None, Some(1)] {
+            fsutil::refuse_noreplace(Some(22));
+            fsutil::refuse_hard_link(hard_link);
+            // There before the create started.
+            let err = vault.create_note("Kept.md", "replacement\n").unwrap_err();
+            assert!(err.starts_with("already exists"), "{err}");
+            assert_eq!(fs::read_to_string(dir.path.join("Kept.md")).unwrap(), "already here\n");
+            // Appears after the existence check, while the temp is being published.
+            let name = format!("Raced {}.md", hard_link.is_some());
+            let at = dir.path.join(&name);
+            fsutil::before_rename(Some(Box::new(move |_| fs::write(&at, "written meanwhile\n").unwrap())));
+            let err = vault.create_note(&name, "replacement\n").unwrap_err();
+            assert!(err.starts_with("already exists"), "{err}");
+            assert_eq!(fs::read_to_string(dir.path.join(&name)).unwrap(), "written meanwhile\n");
+        }
+        assert!(temps_in(&dir.path).is_empty(), "temps left: {:?}", temps_in(&dir.path));
+    }
+
+    /// Any other publish error is still the create's error, as before: no fallback, nothing left.
+    #[test]
+    fn create_reports_other_publish_errors() {
+        let _hooks = PublishHooks;
+        let dir = tmp_dir("create-fallback-other");
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        fsutil::refuse_noreplace(Some(13));
+        assert!(vault.create_note("Denied.md", "nope\n").is_err());
+        assert!(!dir.path.join("Denied.md").exists());
+        assert!(temps_in(&dir.path).is_empty(), "temps left: {:?}", temps_in(&dir.path));
+    }
+
     /// An ordinary save of a note that is a symlink to another note in the vault saves, as on
     /// main: the old text is read through the link (it is what File recovery keeps), the new
     /// text lands at the link's path, and the file the link pointed at keeps its text.

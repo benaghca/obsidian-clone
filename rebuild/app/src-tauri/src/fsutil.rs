@@ -266,6 +266,14 @@ fn rename_with(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     }
 }
 
+fn noreplace_rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(errno) = REFUSE_NOREPLACE.with(|slot| slot.get()) {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    rename_with(from, to, RENAME_NOREPLACE)
+}
+
 /// Write `bytes` to a temp file next to `path` and sync it. The caller publishes it.
 fn stage_temp(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File, fs::Metadata)> {
     if let Some(parent) = path.parent() {
@@ -298,8 +306,41 @@ fn stage_temp(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File, fs::M
     }
 }
 
+/// Errnos from `renameat2` on a filesystem that does not support its flags: EINVAL (NFS,
+/// FUSE without rename2, 9p), ENOSYS, EOPNOTSUPP.
+fn flag_refused(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(22 | 38 | 95))
+}
+
+/// [`publish_noreplace`] where `RENAME_NOREPLACE` is refused. A hard link does not replace
+/// either, and NFS supports it. Without hard links, the last resort is main's create: the
+/// path is checked again, then the synced temp is renamed onto it. An existing file is
+/// always an `AlreadyExists` error and stays as it is.
+fn publish_without_noreplace(tmp: &Path, path: &Path) -> io::Result<()> {
+    match hard_link(tmp, path) {
+        Ok(()) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
+        Err(_) => {}
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Err(io::Error::from_raw_os_error(17)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    fs::rename(tmp, path)
+}
+
+fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(errno) = REFUSE_HARD_LINK.with(|slot| slot.get()) {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    fs::hard_link(from, to)
+}
+
 /// Publish `bytes` only when `path` is absent. An existing file, including one
-/// created after this temp was written, is left in place.
+/// created after this temp was written, is left in place. On a filesystem without
+/// `RENAME_NOREPLACE` it falls back to a hard link, then to main's rename.
 pub fn publish_noreplace(path: &Path, bytes: &[u8]) -> io::Result<WriteReceipt> {
     let (tmp, file, metadata) = stage_temp(path, bytes)?;
     drop(file);
@@ -309,7 +350,16 @@ pub fn publish_noreplace(path: &Path, bytes: &[u8]) -> io::Result<WriteReceipt> 
     }
     #[cfg(test)]
     fire_before_rename(path);
-    match rename_with(&tmp, path, RENAME_NOREPLACE) {
+    let published = match noreplace_rename(&tmp, path) {
+        Err(err) if flag_refused(&err) => {
+            let fallback = publish_without_noreplace(&tmp, path);
+            // After a hard link the temp is a second name; after a rename it is already gone.
+            let _ = fs::remove_file(&tmp);
+            fallback
+        }
+        other => other,
+    };
+    match published {
         Ok(()) => {
             #[cfg(test)]
             fire_after_publish(path);
@@ -423,6 +473,25 @@ fn fire_before_rename(path: &Path) {
             hook(path);
         }
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE_NOREPLACE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static REFUSE_HARD_LINK: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: [`publish_noreplace`] gets this errno from `renameat2` instead of calling it,
+/// as on a filesystem that refuses `RENAME_NOREPLACE` (NFS, FUSE, 9p). `None` clears it.
+#[cfg(test)]
+pub fn refuse_noreplace(errno: Option<i32>) {
+    REFUSE_NOREPLACE.with(|slot| slot.set(errno));
+}
+
+/// Tests only: the hard-link fallback of [`publish_noreplace`] fails with this errno.
+#[cfg(test)]
+pub fn refuse_hard_link(errno: Option<i32>) {
+    REFUSE_HARD_LINK.with(|slot| slot.set(errno));
 }
 
 #[cfg(test)]
