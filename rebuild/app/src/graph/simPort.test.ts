@@ -97,6 +97,41 @@ test("positions stay in lockstep with a simulation on this thread, including a n
   }
 });
 
+test("a graph prepared in steps keeps the worker's latest positions for the nodes it keeps", async () => {
+  const ref = new Simulation();
+  const sim = client(true);
+  try {
+    ref.setGraph(["a", "b"], pair, () => undefined);
+    sim.resume();
+    sim.setGraph(["a", "b"], pair, () => undefined);
+    await adopted(sim);
+    for (let i = 0; i < 20; i++) await both(sim, ref);
+    same(sim, ref);
+
+    // The view's update path: kept nodes are named by their current index and read
+    // when the graph goes in, so they must be the worker's positions, not the ones
+    // the page placed at the first install.
+    const links = [{ source: 0, target: 1 }, { source: 2, target: 1 }];
+    const kept = (id: string) => ({ a: 0, b: 1 } as Record<string, number>)[id];
+    const prepared = sim.prepareGraph(["a", "b", "c"], links, kept);
+    const refPrepared = ref.prepareGraph(["a", "b", "c"], links, kept);
+    let step = prepared.next();
+    while (!step.done) step = prepared.next();
+    let refStep = refPrepared.next();
+    while (!refStep.done) refStep = refPrepared.next();
+    const atA = [ref.x[0], ref.y[0]];
+    ref.installGraph(refStep.value);
+    sim.installGraph(step.value);
+    expect([sim.x[0], sim.y[0]]).toEqual(atA);
+    same(sim, ref);
+    await adopted(sim);
+    for (let i = 0; i < 5; i++) await both(sim, ref);
+    same(sim, ref);
+  } finally {
+    await shutdown(sim);
+  }
+});
+
 test("heat set in the same turn as the graph is the heat that ticks", async () => {
   const ref = new Simulation();
   const sim = client(true);
