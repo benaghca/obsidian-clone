@@ -33,3 +33,17 @@ Review round 1 found that the regex step budget counted `find_at` calls, not wor
 - P2 done as well: when a note's budget runs out while counting or building lines, the request keeps what it found and moves to the next note instead of reporting "cancelled". A stop while deciding which notes match still cancels, so match results never depend on the budget.
 - Tests: `all_matches_scans_are_bounded_by_time_not_calls` (200 KB note with no `x`; `/(.*x)?/s` and `/(w.*x|w)/s` through query blocks, counts and shown lines, each under 3 s; the next note still gets its lines) and `ordinary_regex_counts_stay_exact_under_the_scan_clock` (`/e/` count of 25,000 on a 90 KB note). With the clock disabled, the first test fails: the query block took 44 s.
 - Checks: cargo test 269 passed, 0 failed, 7 ignored; tsc pass; vitest src/parity.test.ts 456 pass. Full npm test skipped: the browser scripts use the TS mock backend, and the Rust result format did not change.
+
+## Round 3 fix (commit 766ba2b): nested region queries memoized
+Review round 2 found that nested `section:` queries were combinatorial. Inside a scope, `sections()` returns the scope's own section and every deeper one, so a 32-level query over a note with six heading levels revisited the same (scope, query node) about C(37,5) times, each over the whole scope.
+- `Evaluation` (one per note per request) now memoizes:
+  - `region_ranges` by (scope, query node, depth). Depth is in the key because of the depth cap.
+  - The section/block/task split of a scope by (scope, kind).
+  - Word-term answers by (scope, query node).
+- `region_cover` (shown lines) and `walk_regex_spans` (regex spans) skip a (region, node, in_line) they already did in the same pass. Every write in `region_cover` is "line i's text", and repeated spans are merged, so skipping changes nothing.
+- `matching_ranges` now checks for cancel, so a new keystroke can stop a note mid-evaluation.
+- I did not charge the step budget per scope line. With the memo the work is polynomial, and a charge could cancel a legitimate section query over a very large note.
+- Tests:
+  - `nested_region_queries_are_memoized_and_unchanged`: 37 queries (sections nested 1 to 8 deep around words, phrases, negation, regex, block, task and line) plus 20 at depths 30 to 33 on a two-level note. Notes, lines and query-block results must be identical with the memo on and off.
+  - `deeply_nested_sections_over_a_long_note_return_quickly`: a 32-level query over `# a`..`###### f` plus 4,000 body lines gives the right answer in about 80 ms in a debug build. With the memo off it did not finish within 4 minutes.
+- Checks: cargo test 271 passed, 0 failed, 7 ignored; tsc pass; vitest src/parity.test.ts 456 pass. No full npm test (per instructions).
