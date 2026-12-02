@@ -119,7 +119,7 @@ describe("query block drawing", () => {
     const alpha = new QueryWidget("alpha");
     expect(alpha.eq(new QueryWidget("alpha"))).toBe(true);
     expect(alpha.eq(new QueryWidget("beta"))).toBe(false);
-    expect(alpha.ignoreEvent({} as Event)).toBe(true);
+    expect(alpha.ignoreEvent()).toBe(true);
   });
 });
 
@@ -146,7 +146,7 @@ describe("embedded query search", () => {
 
       const parent = createElement("div");
       const open = vi.fn();
-      fillEmbeddedQuery(parent, "alpha", seen.at(-1)!, open);
+      fillEmbeddedQuery(parent as unknown as HTMLElement, "alpha", seen.at(-1)!, open);
       expect(find(parent, (node) => node.className.includes("search-result"))).toBeTruthy();
       expect(parent.attrs.contenteditable).toBeUndefined();
       find(parent, (node) => node.attrs["data-line"] === "2")!.click();
@@ -189,7 +189,7 @@ describe("embedded query search", () => {
     stopBad();
 
     const parent = createElement("div");
-    fillEmbeddedQuery(parent, "missing", { message: "No matches.", rows: [] }, () => {});
+    fillEmbeddedQuery(parent as unknown as HTMLElement, "missing", { message: "No matches.", rows: [] }, () => {});
     expect(find(parent, (node) => node.className === "embedded-query-empty")?.children).toEqual(["No matches."]);
   });
 
@@ -239,7 +239,7 @@ describe("embedded query search", () => {
   test("draws server spans and does not compile the pattern", () => {
     const text = "a".repeat(32) + "c";
     const parent = createElement("div");
-    fillEmbeddedQuery(parent, "/(a+)+b|c/", {
+    fillEmbeddedQuery(parent as unknown as HTMLElement, "/(a+)+b|c/", {
       message: null,
       rows: [{ path: "N.md", lines: [{ line: 1, text, spans: [{ from: 32, to: 33 }] }] }],
     }, () => {});
@@ -307,7 +307,7 @@ describe("embedded query search", () => {
       stop();
     }
     const parent = createElement("div");
-    fillEmbeddedQuery(parent, "/(?=a)/ OR kept", {
+    fillEmbeddedQuery(parent as unknown as HTMLElement, "/(?=a)/ OR kept", {
       message: "This regular expression uses syntax Grove cannot run.",
       rows: [{ path: "A.md", lines: [{ line: 1, text: "kept", spans: [{ from: 0, to: 4 }] }] }],
     }, () => {});

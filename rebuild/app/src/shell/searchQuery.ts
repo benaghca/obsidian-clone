@@ -270,13 +270,20 @@ export function parseQuery(input: string, matchCase = false): Query | null {
 const all = (parts: Query[]): Query | null => (parts.length > 1 ? { op: "and", parts } : (parts[0] ?? null));
 
 type Leaf = Extract<Query, { op: "term" | "prop" | "line" | "section" | "block" | "task" | "regex" }>;
+/**
+ * A section, block or task group. Typed with the shared line/section/block
+ * member (TypeScript does not narrow a member whose `op` is a union), so the
+ * task reads below are narrowed by hand.
+ */
+type TaskQuery = Extract<Query, { op: "task" }>;
+type Scoped = TaskQuery | Extract<Query, { op: "line" | "section" | "block" }>;
 
 /** The terms, properties and groups in a query, depth first, each with whether it sits under a "-". */
 function* leaves(q: Query | null, negated = false): Generator<[Leaf, boolean]> {
   if (!q) return;
   if (q.op === "and" || q.op === "or") for (const p of q.parts) yield* leaves(p, negated);
   else if (q.op === "not") yield* leaves(q.part, !negated);
-  else yield [q, negated];
+  else yield [q as Leaf, negated];
 }
 
 /** What a term is looked for as in the text (a tag as "#tag"); null for file: and path:, which aren't. */
@@ -582,11 +589,11 @@ function cachedRegions(lines: readonly Line[]) {
   return hit;
 }
 
-function regionsOf(q: Extract<Query, { op: "section" | "block" | "task" }>, lines: readonly Line[]): Region[] {
+function regionsOf(q: Scoped, lines: readonly Line[]): Region[] {
   const cached = cachedRegions(lines);
   if (q.op === "section") return cached.section;
   if (q.op === "block") return cached.block;
-  return cached.task[q.kind];
+  return cached.task[(q as TaskQuery).kind];
 }
 
 /**
@@ -595,14 +602,14 @@ function regionsOf(q: Extract<Query, { op: "section" | "block" | "task" }>, line
  * inner query is tested once. That keeps `section:(section:(a))` finite when
  * the note is a single section.
  */
-function scopeHits(path: string, q: Extract<Query, { op: "section" | "block" | "task" }>, facts: Facts, scope: readonly Line[] | null, root: Query, depth: number): Region[] {
+function scopeHits(path: string, q: Scoped, facts: Facts, scope: readonly Line[] | null, root: Query, depth: number): Region[] {
   const lines = scope ?? facts.document?.(path);
   if (!lines?.length) return [];
   const regions = regionsOf(q, lines);
   if (regions.length === 1 && joined(regions[0]) === joined(lines)) {
     let inner: Query | null = q.part;
     // Different task kinds stay. `task-todo:(task-done:…)` still has to be done.
-    while (inner && inner.op === q.op && (q.op !== "task" || inner.kind === q.kind)) inner = inner.part;
+    while (inner && inner.op === q.op && (q.op !== "task" || (inner as TaskQuery).kind === (q as TaskQuery).kind)) inner = inner.part;
     if (!inner) return q.op === "task" ? regions : [];
     return evalQuery(path, inner, facts, regions[0], root, depth + 1) ? regions : [];
   }
@@ -824,7 +831,7 @@ export function spansOf(text: string, words: string[], matchCase = false): Span[
   return spans.sort((a, b) => a.from - b.from);
 }
 
-function extraSpans(text: string, q: Query | null, matchCase: boolean): Span[] {
+function extraSpans(text: string, q: Query | null, _matchCase: boolean): Span[] {
   const spans: Span[] = [];
   const visit = (node: Query | null) => {
     if (!node) return;

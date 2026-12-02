@@ -240,7 +240,7 @@ function parse(source: string, flags: Flags): { ast: Ast; flags: Flags } | null 
       return { t: "atom", atom: { k: "dot" } };
     }
     if (c === "\\") {
-      const atom = escapeAtom(false);
+      const atom = escapeAtom(false) as Atom | null;
       return atom ? { t: "atom", atom } : null;
     }
     i++;
@@ -288,12 +288,13 @@ function parse(source: string, flags: Flags): { ast: Ast; flags: Flags } | null 
   };
   const classChar = (): string | ClassItem | null => {
     if (i >= source.length) return null;
-    if (peek() === "\\") return escapeAtom(true);
+    if (peek() === "\\") return escapeAtom(true) as string | ClassItem | null;
     const ch = source[i];
     i++;
     return ch;
   };
-  const escapeAtom = (inClass: boolean): Atom | ClassItem | null => {
+  // Inside a class, a plain escaped character comes back as that character (a string).
+  const escapeAtom = (inClass: boolean): Atom | ClassItem | string | null => {
     if (peek() !== "\\") return null;
     i++;
     if (i >= source.length) return null;

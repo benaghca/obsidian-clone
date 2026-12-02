@@ -21,7 +21,7 @@ export function lineHighlights(
   words: string[],
   matchCase: boolean,
 ) {
-  return native?.length ? native : spansOf(text, words, matchCase);
+  return native?.length ? native.slice() : spansOf(text, words, matchCase);
 }
 import { bindResultKeys, hitColumns, highlighted, linesAround, noteText, pagedRows, resultGroup } from "./sideView";
 
