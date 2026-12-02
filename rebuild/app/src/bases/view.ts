@@ -19,13 +19,15 @@ import { baseMenus, type BaseFile } from "./menus";
 import { createCardGrid } from "./cards";
 import { createKanban } from "./kanban";
 import { createList } from "./list";
-import { columnControls } from "./columns";
+import { columnControls, columnWidth, type ColumnSample, type ColumnWidthInput } from "./columns";
 import { cellEditor } from "./cells";
 import { baseModel, baseNoteFiles, noteKey, propertyId, viewGlyph, type Row } from "./model";
-import type { Value } from "./expression";
+import type { Reads, Value } from "./expression";
+import { linkEntryOf } from "../links/linkDelta";
 import { mapping, readYaml, type Yaml } from "./yaml";
 import { createGroupedView, runSliced, type Entry } from "./groups";
 import { searchWork, rowText } from "./search";
+import { entryText, exportCsv, tableOf, type ShownTable } from "./results";
 import { settings } from "../settings/store";
 
 /** How long a burst of typing waits before the open base rebuilds. Matches the note save delay. */
@@ -153,6 +155,25 @@ export const readsChanged = (source: string, host: string | null, changed: reado
  * (KANBAN_PLAN §4.5 step 5). `file.backlinks` is the case the plan names.
  */
 export const readsOtherFiles = (source: string) => /\bfile\.(?:backlinks|links|embeds)\b|\.hasLink\s*\(/.test(source);
+
+/** True when a formula, filter, sort or column reads tags (`vaultTags`, re-read on each link refresh). */
+export const readsTags = (source: string) => /file\.(?:tags|hasTag)/.test(source);
+
+/**
+ * Whether a link refresh that changed `touched` notes' entries (null: unknown)
+ * can change a base that reads `reads` (null: unknown). Rows read the link index
+ * only through `hasLink` (and `file.links` and kin), so a refresh that changed no
+ * entry, or a base that reads no links, has nothing to redo. Tags are re-read on
+ * a link refresh (`vaultTags`), so a base that reads them rebuilds, as before.
+ * `reads` comes from the compiled filters, formulas and keys (`baseReads`), not
+ * from the YAML's spelling (review 2: `file. hasLink("Hub")` is a valid filter).
+ */
+export const linkRefreshMatters = (touched: ReadonlySet<string> | null, reads: Readonly<Reads> | null) =>
+  !touched || !reads || reads.tags || (touched.size > 0 && reads.links);
+
+/** A base's reads: its compiled model's, widened by the YAML text checks used before (either is enough). */
+export const baseReads = (model: { reads: Readonly<Reads> }, source: string): Reads =>
+  ({ links: model.reads.links || readsOtherFiles(source), tags: model.reads.tags || readsTags(source) });
 
 /** Frontmatter the board painted versus the property index's re-read of that note. */
 export function sameProperties(a: readonly Property[] | undefined, b: readonly Property[] | undefined): boolean {
@@ -306,7 +327,15 @@ export function createBase(ws: Workspace, o: BaseOptions) {
   let source = "", reload = true, gone = false, running = false, dirty = false, timer = 0, frame = 0, start = -1;
   const cards = () => model?.type === "cards", kanban = () => model?.type === "kanban", isList = () => model?.type === "list";
   const error = (e: unknown) => { notice.hidden = false; notice.textContent = e instanceof Error ? e.message : String(e); };
-  const menus = baseMenus(ws, file, () => model!, () => types, error, async (index?: number) => { if (index !== undefined) { viewIndex = index; o.remember?.(index); scroller.scrollTop = 0; } reload = true; await update(); }, () => (layout().rows() ?? drawn).map(entry => model!.columns.map(key => entry.context.get(key))), next => { query = next; void refilter(); }, key => inferred.get(noteKey(key)) ?? "text", { groups: () => layout().groups(), hiddenRows: () => layout().hiddenRows() });
+  const menus = baseMenus(ws, file, () => model!, () => types, error, async (index?: number) => { if (index !== undefined) { viewIndex = index; o.remember?.(index); scroller.scrollTop = 0; } reload = true; await update(); }, shownTable, next => { query = next; void refilter(); }, key => inferred.get(noteKey(key)) ?? "text", { groups: () => layout().groups(), hiddenRows: () => layout().hiddenRows() }, () => void exportView());
+  /** The rows shown (after the limit, the Search box and hidden groups), in their order, as their cells read, under the shown columns' display names. */
+  function shownTable(): ShownTable {
+    if (!model) return { headers: [], rows: [] };
+    return tableOf(model.columns, model.label, layout().rows() ?? drawn, (key, entry) => entryText(key, entry, index.host.typeOf(noteKey(key)), type));
+  }
+  /** Export as CSV: the Results menu, the tab's More options and "Bases: Export as CSV" all come here. */
+  const exportView = () => model ? exportCsv(ws, { source: o.watch ?? hostPath(), view: model.name, table: shownTable() }) : Promise.resolve(null);
+  Object.assign(el, { exportCsv: exportView });
   /** Draw the toolbar's buttons, once: moving them would blur the Search box. */
   const drawToolbar = () => { const items = menus.toolbar(); if (items.some((item, i) => toolbar.children[i] !== item)) toolbar.replaceChildren(...items); };
   let automatic: number[] = [];
@@ -321,7 +350,17 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     [...columns.children].forEach((col,i)=>(col as HTMLElement).style.width=`${widths[i]}px`);
     table.style.width=`${widths.reduce((sum,n)=>sum+n,0)}px`;
   }
-  const controls=columnControls(head,applySizes,(key,width)=>menus.size(key,width),change=>menus.order(change),schedule);
+  // A double-click passes no width. Fit the column to its rows and store that
+  // width the way a drag stores one. A fit that matches the automatic width
+  // still clears the saved size. A smaller fit is kept: opening a tag or list
+  // column can count a pill from a hidden or search-filtered row.
+  const controls=columnControls(head,applySizes,(key,width)=>{
+    if(width===undefined){
+      const fit=fitWidth(key);
+      if(fit&&fit.fitted!==fit.header){applySizes(key,fit.fitted);return menus.size(key,fit.fitted);}
+    }
+    return menus.size(key,width);
+  },change=>menus.order(change),schedule);
   const field = (node: EventTarget | null) => node instanceof Element && body.contains(node) && node.matches('input:not([type="checkbox"]),[contenteditable="plaintext-only"]');
   const editing = () => controls.active || field(document.activeElement);
   // Work out the rows' text while the Search box is focused, before the first key.
@@ -337,6 +376,83 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     if (key === "file.tags") return "tags";
     if (key === "file.size" || typeof value === "number") return "number";
     return types.get(noteKey(key)) ?? (Array.isArray(value) ? "list" : typeof value === "boolean" ? "checkbox" : "text");
+  }
+  function columnSpec(key: string): ColumnWidthInput {
+    const kind = type(key);
+    const list = kind === "tags" || kind === "list" || kind === "aliases";
+    const pills: string[][] = [];
+    // Opening still lets a bad list value fail the base. A fit skips that cell.
+    if (list) for (const entry of selected) {
+      const value = entry.context.get(key);
+      if (Array.isArray(value)) pills.push(value.map(item => String(item)));
+    }
+    return { key, label: model!.label(key), sorted: model!.sorts.some(s => noteKey(s.property) === noteKey(key)), type: kind, pills };
+  }
+  /** The kind and value this cell draws. Mirrors `cell` and the property editor's per-row fallback. */
+  function renderedSample(key: string, entry: Entry): ColumnSample | undefined {
+    let value: Value;
+    try { value = entry.context.get(key); }
+    catch (error) { return { kind: "text", text: error instanceof Error ? error.message : String(error) }; }
+    const prop = entry.row.props.find(p => p.key === noteKey(key));
+    const want = index.host.typeOf(noteKey(key));
+    if (prop && want && fits(prop, want)) value = asType(prop, want);
+    if (value instanceof Error) return { kind: "text", text: String(value) };
+    const kind = type(key, value);
+    if (!/^(file|formula)\./.test(key) && kind !== "unknown") {
+      const p: Property = prop ?? { key: noteKey(key), type: kind, value: ["tags", "list", "aliases"].includes(kind) ? [] : kind === "checkbox" ? false : "", line: 0, count: 0 };
+      const shown = fits(p, kind) ? kind : p.type;
+      const displayed = fits(p, kind) ? asType(p, kind) : p.value;
+      return sampleFrom(shown, displayed);
+    }
+    if (value == null || value === "") return;
+    if (key === "file.name") return { kind: "text", text: String(value) };
+    if (kind === "date" || kind === "datetime") return { kind };
+    if (typeof value === "boolean") return { kind: "checkbox" };
+    if (Array.isArray(value)) return value.length ? { kind: "list", pills: value.map(item => String(item)) } : undefined;
+    return { kind: "text", text: String(value) };
+  }
+  function sampleFrom(kind: string, value: Property["value"]): ColumnSample | undefined {
+    if (kind === "date" || kind === "datetime" || kind === "checkbox") return { kind };
+    if (kind === "tags" || kind === "list" || kind === "aliases") {
+      const pills = Array.isArray(value) ? value.map(item => String(item)) : [];
+      return pills.length ? { kind, pills } : undefined;
+    }
+    if (value == null || value === "") return;
+    return { kind: "text", text: String(value) };
+  }
+  /** Rows a fit measures. Collapsed groups are skipped. Unpainted rows of expanded groups stay. A table that is not grouped uses the search result. */
+  function fitRows(): readonly Entry[] {
+    return groupedView.fitRows() ?? drawn;
+  }
+  /** Header width already on screen, and the fit width, from one canvas. */
+  function fitWidth(key: string): { header: number; fitted: number } | undefined {
+    if (!model) return;
+    const header = automatic[model.columns.indexOf(key)];
+    if (header === undefined) return;
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (!ctx) return;
+    ctx.font = `13.125px ${getComputedStyle(table).fontFamily}`;
+    const textWidth = (sample: string) => ctx.measureText(sample).width;
+    const samples: ColumnSample[] = [];
+    for (const entry of fitRows()) {
+      const sample = renderedSample(key, entry);
+      if (sample) samples.push(sample);
+    }
+    let fitted = columnWidth(textWidth, { key, label: model.label(key), sorted: model.sorts.some(s => noteKey(s.property) === noteKey(key)), type: type(key), samples });
+    // Summary rows stack a 10px label on a 13px result, each with 8px of side padding.
+    const family = getComputedStyle(table).fontFamily;
+    const seen = new Set<string>();
+    const summary = groupedView.fitSummaryText(key);
+    const widen = (px: number, text: string) => {
+      const id = `${px}\0${text}`;
+      if (seen.has(id)) return;
+      seen.add(id);
+      ctx.font = `${px}px ${family}`;
+      fitted = Math.max(fitted, Math.ceil(ctx.measureText(text).width + 16));
+    };
+    for (const text of summary.labels) widen(10, text);
+    for (const text of summary.values) widen(13, text);
+    return { header, fitted };
   }
   function cell(key: string, entry: typeof selected[number]) {
     let value = entry.context.get(key);
@@ -408,7 +524,8 @@ export function createBase(ws: Workspace, o: BaseOptions) {
   const resize = new ResizeObserver(() => { if(!cards()&&!isList()&&!controls.active)applySizes();paint(true); }); resize.observe(scroller);
   // Own-write reconcile (K6). `lastMs` is the update work, not the scheduling delay.
   const ECHO_MS = 500;
-  const reconcile = { full: 0, skip: 0, lastMs: 0 };
+  // `slice`: the longest task of the last full pass's sliced part (review 3; 0 when it ran at once).
+  const reconcile = { full: 0, skip: 0, lastMs: 0, slice: 0 };
   Object.assign(el, { reconcile });
   // Armed only for a loaded note, and only with the text the skip already saw. A closed note has no later save to absorb.
   const echoed = new Map<string, { at: number; text: string }>();
@@ -440,7 +557,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
       own: own !== undefined,
       echo,
       readsThis: notice.paths.length === 1 && readsChanged(source, hostPath(), notice.paths),
-      readsOther: readsOtherFiles(source),
+      readsOther: model ? baseReads(model, source).links : readsOtherFiles(source),
     });
     if (decision === "links") { reconcile.skip++; reconcile.lastMs = 0; return true; }
     if (decision !== "own" || !path) { echoed.clear(); return false; }
@@ -478,6 +595,8 @@ export function createBase(ws: Workspace, o: BaseOptions) {
         if (dirty) continue;
         const iterationStart = performance.now();
         let countFull = false;
+        // Time this pass spent waiting between its slices: not work (`lastMs` is the work).
+        let idle = 0;
         try {
         if (reload || !model) {
           reload = false; source = await file.read(); model = baseModel(source, viewIndex);
@@ -488,12 +607,22 @@ export function createBase(ws: Workspace, o: BaseOptions) {
           viewIndex = model.viewIndex; o.remember?.(viewIndex);
         }
         const properties = await index.notes();
-        const needsTags = /file\.(?:tags|hasTag)/.test(source);
+        const needsTags = baseReads(model!, source).tags;
         const tags = needsTags ? await vaultTags(ws).read() : new Map<string, string[]>();
         if (gone || dirty) continue;
         if (editing()) { dirty = false; break; }
-        types = new Map(); inferred = new Map();
-        for (const { props } of properties.values()) for (const p of props) if (!types.has(p.key)) { types.set(p.key, index.host.typeOf(p.key) ?? p.type); inferred.set(p.key, p.type); }
+        // Rows and their selection, in steps (review 3). A Base already on screen takes them in
+        // slices a frame apart, so a link change at 50k notes is no single long task; the
+        // first pass runs at once. Every read below is of this pass's snapshot (`links`), so
+        // the slices agree with each other.
+        const links = ws.vault.links, m = model!;
+        const pass = function* () {
+        const nextTypes = new Map<string, PropertyType>(), nextInferred = new Map<string, PropertyType>();
+        let seen = 0;
+        for (const { props } of properties.values()) {
+          for (const p of props) if (!nextTypes.has(p.key)) { nextTypes.set(p.key, index.host.typeOf(p.key) ?? p.type); nextInferred.set(p.key, p.type); }
+          if ((++seen & 127) === 0) yield;
+        }
         const linkCache = new Map<string, string | null>();
         const row = (file: FileEntry): Row => {
           const props = properties.get(file.path)?.props ?? [];
@@ -505,17 +634,34 @@ export function createBase(ws: Workspace, o: BaseOptions) {
           return { file, props, tags: allTags, hasLink: link => {
             const cacheKey = `${parentDir(file.path)}\0${link}`;
             if (!linkCache.has(cacheKey)) linkCache.set(cacheKey, ws.resolve(link.replace(/^\[\[|\]\]$/g, ""), file.path));
-            const target = linkCache.get(cacheKey), links = ws.vault.links;
-            return !!target && [...links.outgoing[file.path] ?? [], ...links.markdown?.[file.path] ?? []].includes(target);
+            // One note's entry, without building the whole maps (review 2).
+            const target = linkCache.get(cacheKey), entry = linkEntryOf(links, file.path);
+            return !!target && [...entry.outgoing ?? [], ...entry.markdown ?? []].includes(target);
           } };
         };
-        const rows = baseNoteFiles(ws.vault.files, (path) => ws.vault.isExcluded(path)).map(row);
+        const files = baseNoteFiles(ws.vault.files, (path) => ws.vault.isExcluded(path)), rows: Row[] = [];
+        for (let i = 0; i < files.length; i++) { rows.push(row(files[i])); if ((i & 127) === 127) yield; }
         // `this`, when the YAML reads it: its note's row (a copy, so its context has no `this` of its own), or any file's, such as the .base itself.
         const hostNow = hostPath();
         const hostFile = hostNow === null || !/\bthis\b/.test(source) ? undefined : rows.find(r => r.file.path === hostNow)?.file ?? ws.vault.entry(hostNow);
-        host = hostFile && row(hostFile);
-        if (host) for (const r of rows) r.host = host;
-        const matches = model!.select(rows,true);model!.total=matches.length;
+        const hostRow = hostFile && row(hostFile);
+        if (hostRow) for (const r of rows) r.host = hostRow;
+        const matches = yield* m.selectWork(rows, true);
+        return { matches, hostRow, nextTypes, nextInferred };
+        };
+        let done, longest = 0;
+        if (reconcile.full === 0) done = drain(pass());
+        else {
+          const sliced = performance.now();
+          let worked = 0;
+          try { done = await runSliced(pass(), { cancelled: () => gone || dirty || model !== m, onSlice: (ms) => { worked += ms; longest = Math.max(longest, ms); } }); }
+          catch (error) { if (error instanceof Error && error.name === "AbortError") continue; throw error; }
+          idle = Math.max(0, performance.now() - sliced - worked);
+        }
+        const { matches, hostRow, nextTypes, nextInferred } = done;
+        reconcile.slice = longest;
+        types = nextTypes; inferred = nextInferred; host = hostRow;
+        model!.total=matches.length;
         countFull = true;
         selected = typeof model!.view.limit === "number" ? matches.slice(0,model!.view.limit) : matches;
         const found = query ? await searched(selected, () => gone || dirty) : selected;
@@ -551,26 +697,18 @@ export function createBase(ws: Workspace, o: BaseOptions) {
           const th = h("th", { "data-property": key, oncontextmenu: (e: MouseEvent) => menus.header(e, key) }, h("div", { class: "bases-header" }, icon(key === "file.name" ? "info" : key.startsWith("formula.") ? "square-function" : TYPE_ICONS[type(key)], 14), h("span", null, model!.label(key)), sort ? icon(sort.direction === 1 ? "chevron-up" : "chevron-down", 14) : null));
           controls.attach(th,key);return th;
         })));
-        // Measure the interface font; reserve a sort glyph and native date width.
+        // Header, date and pill widths. Cell text is measured on fit, not here, so opening a base stays header-sized.
         const measure = document.createElement("canvas").getContext("2d")!;
         measure.font = `13.125px ${getComputedStyle(table).fontFamily}`;
-        automatic = model!.columns.map(key => {
-            const sort = model!.sorts.some(s => noteKey(s.property) === noteKey(key));
-            let width = Math.max(key === "file.name" ? 78 : 60, Math.ceil(measure.measureText(model!.label(key)).width + 34 + (sort ? 16 : 0)));
-            if (["date", "datetime"].includes(type(key))) width = type(key) === "date" ? 128 : 210;
-            if (["tags", "list", "aliases"].includes(type(key))) for (const entry of selected) {
-              const v = entry.context.get(key);
-              if (Array.isArray(v)) width = Math.max(width, Math.ceil(v.reduce<number>((sum, item) => sum + measure.measureText(String(item)).width + 44, 16)));
-            }
-            return width;
-        });
+        const textWidth = (sample: string) => measure.measureText(sample).width;
+        automatic = model!.columns.map(key => columnWidth(textWidth, columnSpec(key)));
         columns.replaceChildren(...model!.columns.map(()=>h("col")));applySizes();
         if (!await groupedView.update(model!, drawn, types, () => gone || dirty)) continue;
         counted(); paint(true);
         } finally {
           if (countFull) {
             reconcile.full++;
-            reconcile.lastMs = performance.now() - iterationStart;
+            reconcile.lastMs = performance.now() - iterationStart - idle;
           }
         }
       }
@@ -647,6 +785,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
   const outside = (changed: string[], before: (note: string) => string | null) => !readsChanged(source, hostPath(), changed) && docsOutsideFilter(changed, source, viewIndex,
     note => ws.editors.isLoaded(note) ? ws.editors.doc(note)?.toString() ?? null : null,
     note => selected.some(entry => entry.row.file.path === note), before);
+  const linksMatter = (touched: ReadonlySet<string> | null) => reload || !model || linkRefreshMatters(touched, baseReads(model, source));
   const unwatch = ws.vault.onModified(changed => {
     const before = changedFrom.get(changed) ?? null;
     changedFrom.delete(changed);
@@ -656,6 +795,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     schedule();
   });
   const off = ws.on(change => {
+    if (change === "links" && !linksMatter(ws.vault.linkTouch)) return;
     const changed = change === "doc" && shown() ? changedNotes() : null;
     const next = baseChange({
       change,
@@ -686,6 +826,14 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     reload() { reload = true; schedule(); },
     dispose() { gone = true; controls.dispose(); menus.dispose(); groupedView.dispose(); board.dispose(); listPane.dispose(); unwatch(); off(); unsettle(); resize.disconnect(); clearTimeout(timer); cancelAnimationFrame(frame); el.remove(); },
   };
+}
+
+/** Run steps to the end at once. */
+function drain<T>(work: Generator<void, T>): T {
+  for (;;) {
+    const step = work.next();
+    if (step.done) return step.value;
+  }
 }
 
 const viewsByTab = new WeakMap<Tab, Map<string, number>>();

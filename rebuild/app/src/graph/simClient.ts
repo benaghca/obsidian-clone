@@ -5,7 +5,7 @@
 // tick, so the pointer never waits on a round trip and the springs see the
 // same point.
 
-import { ALPHA_MIN, type Forces, Simulation } from "./sim";
+import { ALPHA_MIN, type Forces, type SimGraph, Simulation } from "./sim";
 import type { SimLink, SimToMain, SimToWorker } from "./simPort";
 
 export interface SimBox {
@@ -23,6 +23,9 @@ export interface LayoutTune {
 
 type Place = [number, number, number, number];
 
+/** A graph prepared in steps (`GraphSim.prepareGraph`) for `GraphSim.installGraph`. */
+export type PreparedGraph = SimGraph & { ids: readonly string[] };
+
 export interface GraphSim {
   x: Float64Array;
   y: Float64Array;
@@ -38,6 +41,14 @@ export interface GraphSim {
   /** The worker never started, or it died. Ticks continue on this thread. */
   onLost: (() => void) | null;
   setGraph(ids: readonly string[], links: readonly SimLink[], known: (id: string) => Place | undefined, adjust?: (layout: LayoutTune) => void): void;
+  /**
+   * `setGraph` in two parts: this works out the new graph in steps (it yields) without
+   * touching the layout. `known` gives a node's place and speed, or the index of the
+   * current node whose place and speed it keeps (read when it is installed).
+   */
+  prepareGraph(ids: readonly string[], links: readonly SimLink[], known: (id: string) => number | Place | undefined): Generator<void, PreparedGraph>;
+  /** Put a prepared graph in place, then hand it to the worker. */
+  installGraph(g: PreparedGraph, adjust?: (layout: LayoutTune) => void): void;
   reheat(alpha: number): void;
   setAlpha(alpha: number): void;
   setAlphaTarget(alphaTarget: number): void;
@@ -176,6 +187,17 @@ export function createSimClient(open: () => SimBox): GraphSim {
       return alpha < ALPHA_MIN && alphaTarget === 0;
     },
     setGraph(ids, links, known, adjust) {
+      const steps = sim.prepareGraph(ids, links, known);
+      for (;;) {
+        const step = steps.next();
+        if (step.done) return sim.installGraph(step.value, adjust);
+      }
+    },
+    *prepareGraph(ids, links, known) {
+      const g = yield* local.prepareGraph(ids, links, known);
+      return { ...g, ids: [...ids] };
+    },
+    installGraph(g, adjust) {
       gen++;
       ctrl++;
       // A drag's heat is the pin. The pin map is about to be cleared, so the
@@ -185,11 +207,19 @@ export function createSimClient(open: () => SimBox): GraphSim {
       pins.clear();
       pendingMove = null;
       if (droppedPins) alphaTarget = 0;
+      // Nodes kept from the current graph keep the places on screen: the worker's
+      // latest positions (pins written over them), not the ones placed at the last install.
+      if (sim.x !== local.x && sim.x.length === local.n) {
+        local.x.set(sim.x);
+        local.y.set(sim.y);
+        local.vx.set(sim.vx);
+        local.vy.set(sim.vy);
+      }
       local.rng = rng;
       local.forces = forces;
       local.alpha = alpha;
       local.alphaTarget = alphaTarget;
-      local.setGraph(ids, links, known);
+      local.installGraph(g);
       adjust?.({
         get alpha() {
           return local.alpha;
@@ -217,19 +247,16 @@ export function createSimClient(open: () => SimBox): GraphSim {
       const y = local.y.slice();
       const vx = local.vx.slice();
       const vy = local.vy.slice();
-      const ls = new Int32Array(links.length);
-      const lt = new Int32Array(links.length);
-      for (let i = 0; i < links.length; i++) {
-        ls[i] = links[i].source;
-        lt[i] = links[i].target;
-      }
+      // Copies: the page's simulation keeps its own link arrays.
+      const ls = g.ls.slice();
+      const lt = g.lt.slice();
       post(
         {
           type: "graph",
           gen,
           ctrl,
           run: running,
-          ids: [...ids],
+          ids: [...g.ids],
           ls,
           lt,
           x,

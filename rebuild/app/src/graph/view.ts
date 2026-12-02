@@ -14,6 +14,9 @@
 // When all of that has settled no frame is requested at all, and a hidden
 // graph (a background tab, a closed sidebar) pauses the worker until shown.
 //
+// The page never ticks, so a tick of any length (about 95 ms at 50,000 nodes)
+// costs the page nothing. An update's rebuild is still sliced across frames.
+//
 // The webview's canvas is drawn on the CPU in WebKitGTK. While the graph
 // moves, a canvas far too slow to draw at full resolution is drawn at one
 // pixel per CSS pixel, then once more at full resolution when it comes to
@@ -21,20 +24,22 @@
 // drawn every other frame, leaving the rest of each frame to the editor.
 // The graph follows the vault through the workspace's "links" and "files"
 // changes (which come a moment after a save, never on a keystroke), and an
-// update keeps every node that is still there where it is.
+// update keeps every node that is still there where it is. A "links" change
+// that changed no note this graph can show is skipped (`linksMatter`).
 
+import { linkEntryOf } from "../links/linkDelta";
 import { duration } from "../motion";
 import { h } from "../shell/dom";
 import type { OpenWhere } from "../tabs";
 import type { Workspace } from "../workspace";
 import { camera, easeZoom, fitAround, hitTest, panBy, toWorld, wheelZoom } from "./camera";
-import { type GraphModel, type GraphNode, neighbours, nodeColor, nodeRadius } from "./data";
+import { drawOrder, type GraphModel, type GraphNode, localLinksMatter, neighbourSteps, nodeColor, nodeRadius, sameShape } from "./data";
 import { type Colors, drawGraph, readGraphColors } from "./draw";
 import { graphInput } from "./input";
 import { createGraphPanel } from "./panel";
-import { devStats, noteSim, setProbe } from "./probe";
+import { devBuildHold, devBuildHolding, devBuilt, devHold, devStats, noteSim, setProbe } from "./probe";
 import { changedIn, DATA_KEYS, FORCE_KEYS, graphSettings, resetGraphSettings, setGraphSetting } from "./settings";
-import { createSimClient, type SimBox } from "./simClient";
+import { createSimClient, type PreparedGraph, type SimBox } from "./simClient";
 import type { PaintFrame, PaintToWorker } from "./simPaint";
 import type { SimToMain } from "./simPort";
 import { type ColorRule, createGraphSource, type Facts } from "./source";
@@ -62,6 +67,8 @@ interface GraphHost {
 export type GraphView = ReturnType<typeof createGraphView>;
 
 const REFRESH_DELAY = 200;
+/** Longest stretch of an update's rebuild in one task (ms). */
+const SLICE_MS = 6;
 /** A canvas slower than this (ms) to draw is drawn every other frame while it settles on its own. */
 const SLOW_FRAME = 10;
 /**
@@ -175,7 +182,8 @@ export function createGraphView(host: GraphHost) {
   let palette: string[] = [];
   let paletteAlpha: number[] = [];
   let order = new Int32Array(0);
-  let signature = "";
+  /** The next install lays the graph out again even when its shape is the same (a timelapse). */
+  let relayout = true;
   let built = false;
   /** Set when shown, if the model is stale or has never been built. One frame consumes it. */
   let showRebuild = false;
@@ -217,6 +225,23 @@ export function createGraphView(host: GraphHost) {
   let stale = true;
   /** A rebuild is in flight (including the synchronous part of an async one). */
   let modelWait = false;
+  /**
+   * The sliced rebuild under way (its `seq`), from the links as they were when it started; 0
+   * for none. Review 7: one cancelled by `scheduleRebuild` is no longer under way, and only a
+   * build's own `seq` clears it, so an older one stopping never clears a newer one's.
+   */
+  let building = 0;
+  /** A rebuild's new layout graph, held back by a test (dev only, `devHold`) until a later frame (`step`). */
+  let waiting: Prepared | null = null;
+  /**
+   * Review 8: link changes made while the build under way runs, checked against its model
+   * before it goes in, so changes it cannot show don't start it over. Null when it can't be
+   * checked that way (a first build, the global graph, a build reading note text or showing a
+   * timelapse): a link change then cancels it, as before.
+   */
+  let heldTouch: Set<string> | null = null;
+  /** Whether `waiting` came from such a build (and was checked when it was done). */
+  let waitingChecked = false;
 
   /**
    * Rebuild the model from the vault and options. Runs synchronously when
@@ -228,61 +253,158 @@ export function createGraphView(host: GraphHost) {
     stale = false;
     modelWait = true;
     try {
+      // This rebuild starts from what is shown, so one still waiting is superseded.
+      waiting = null;
       let facts: Facts | null = null;
       const asked = source.facts(cfg);
       if (asked) {
         facts = await asked;
         if (mine !== seq || disposed) return;
       }
+      const started = performance.now();
       const center = local ? (host.file?.() ?? null) : null;
       const shown = reveal ? new Set(reveal.order.slice(0, reveal.shown)) : null;
-      const { model: next, groups } = source.build(cfg, facts, center, shown);
+      // A first build runs to the end now, so a new graph's first frame has its nodes. An
+      // update of a graph already on screen runs in slices of at most SLICE_MS, a frame apart,
+      // while the old one stays up (review 2): a 50k-note rebuild no longer takes one long task.
+      // Review 3: so does preparing it for the screen (`prepare`); only `install` is left for
+      // the last slice.
+      const built_ = source.buildSteps(cfg, facts, center, shown);
+      const steps = (function* () {
+        const { model: next, groups } = yield* built_;
+        return yield* prepare(next, groups);
+      })();
+      // The build reads the vault's links once, in its first step (`buildSteps`).
+      const read = ws.vault.links;
+      const checked = built && local && !reveal && !source.readsText(cfg);
+      building = mine;
+      heldTouch = checked ? new Set() : null;
+      let step = steps.next();
+      let slice = performance.now();
+      let work = 0;
+      let longest = 0;
+      for (;;) {
+        // Tests (dev only): held after its first step, and (review 8) after each later one.
+        if (built && devBuildHold && devBuildHolding?.()) {
+          await devBuildHold(mine);
+          if (mine !== seq || disposed) return;
+          slice = performance.now();
+        }
+        if (step.done) break;
+        if (built && !reveal && performance.now() - slice > SLICE_MS) {
+          longest = Math.max(longest, performance.now() - slice);
+          work += performance.now() - slice;
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (mine !== seq || disposed) return;
+          slice = performance.now();
+        }
+        step = steps.next();
+      }
       if (mine !== seq || disposed) return;
-      setModel(next, groups);
+      if (building === mine) {
+        building = 0;
+        const touched = heldTouch;
+        heldTouch = null;
+        // A link change made meanwhile that reaches this model's notes (by their old links or
+        // their new ones): build again from the links as they now are.
+        if (touched?.size && localLinksMatter(touched, step.value.next.index, false, cfg.hideUnresolved, (path) => linkEntryOf(ws.vault.links, path), (path) => linkEntryOf(read, path))) {
+          source.forget();
+          scheduleRebuild();
+          return;
+        }
+      }
+      const installing = performance.now();
+      // The layout ticks on the worker, so the page never has a tick under way and a new
+      // graph goes in now. Tests (dev only, `devHold`) can still hold it for the next frame.
+      if (step.value.graph && devHold?.()) {
+        waiting = step.value;
+        waitingChecked = checked;
+        invalidate();
+      } else install(step.value);
+      devBuilt?.(work + performance.now() - slice, performance.now() - started, Math.max(longest, performance.now() - slice), performance.now() - installing);
     } finally {
       if (mine === seq) modelWait = false;
     }
   }
 
-  function setModel(next: GraphModel, groups: ColorRule[]) {
-    const sig = next.nodes.map((n) => n.id).join("\n") + "\n" + next.links.map((l) => `${l.source},${l.target}`).join(" ");
-    const changed = sig !== signature;
+  /** A model made ready for the screen by `prepare`, for `install`. */
+  interface Prepared {
+    next: GraphModel;
+    groups: ColorRule[];
+    radius: Float64Array<ArrayBuffer>;
+    adjStart: Int32Array<ArrayBuffer>;
+    adj: Int32Array<ArrayBuffer>;
+    colorOf: Int16Array<ArrayBuffer>;
+    order: Int32Array<ArrayBuffer>;
+    /** The layout's new graph, when the nodes or links differ from the shown ones. */
+    graph: PreparedGraph | null;
+    known: number;
+  }
+
+  /**
+   * Everything a new model needs on screen that does not depend on where the shown
+   * nodes are now, in steps, without touching what is shown (review 3).
+   */
+  function* prepare(next: GraphModel, groups: ColorRule[]): Generator<void, Prepared> {
     const prev = model;
-    model = next;
+    const changed = relayout || !(yield* sameShape(prev, next));
     const n = next.nodes.length;
-    radius = new Float64Array(n);
-    for (let i = 0; i < n; i++) radius[i] = nodeRadius(next.nodes[i].weight);
-    ({ start: adjStart, adj } = neighbours(n, next.links)); // for hover
-    highlighted = new Uint8Array(n);
-    applyColors(groups);
+    const radius = new Float64Array(n);
+    const colorOf = new Int16Array(n);
+    // Each node's colour: its group's (the first that matches), else by kind (nodeColor).
+    for (let i = 0; i < n; i++) {
+      if ((i & 1023) === 1023) yield;
+      radius[i] = nodeRadius(next.nodes[i].weight);
+      colorOf[i] = nodeColor(next.nodes[i], groups);
+    }
+    const { start, adj } = yield* neighbourSteps(n, next.links); // for hover
+    // Draw order: by colour, so each colour is one path (each colour's nodes in index order,
+    // as the stable sort by colour this replaces gave).
+    const order = drawOrder(colorOf);
+    let graph: PreparedGraph | null = null;
+    let known = 0;
     if (changed) {
-      signature = sig;
-      const ox = sim.x;
-      const oy = sim.y;
-      const ovx = sim.vx;
-      const ovy = sim.vy;
       const saved = !local ? layouts.get(ws.vault.path) : undefined;
-      let known = 0;
-      sim.setGraph(
+      const shown = sim.x.length;
+      graph = yield* sim.prepareGraph(
         next.nodes.map((node) => node.id),
         next.links,
         (id) => {
           const i = prev.index.get(id);
-          if (i !== undefined && i < ox.length) {
+          if (i !== undefined && i < shown) {
             known++;
-            return [ox[i], oy[i], ovx[i], ovy[i]];
+            return i;
           }
           const p = saved?.get(id);
           if (p) known++;
           return p ? [p[0], p[1], 0, 0] : undefined;
         },
-        // A first build from scratch starts hot; one that mostly knows where
-        // things are (a reopened graph, an edit) only warms up a little.
-        (layout) => {
-          if (!built) layout.alpha = n && known / n > 0.9 ? 0.3 : 1;
-          else layout.reheat(reveal ? 0.5 : 0.3);
-        },
       );
+    }
+    return { next, groups, radius, adjStart: start, adj, colorOf, order, graph, known };
+  }
+
+  /** Show a prepared model. The layout's nodes keep their current places. */
+  function install(p: Prepared) {
+    const { next, groups, graph } = p;
+    model = next;
+    const n = next.nodes.length;
+    radius = p.radius;
+    adjStart = p.adjStart;
+    adj = p.adj;
+    highlighted = new Uint8Array(n);
+    applyPalette(groups);
+    colorOf = p.colorOf;
+    order = p.order;
+    if (graph) {
+      relayout = false;
+      // A first build from scratch starts hot; one that mostly knows where
+      // things are (a reopened graph, an edit) only warms up a little. The heat
+      // goes to the worker with the graph, so it never ticks the new graph at the wrong alpha.
+      sim.installGraph(graph, (layout) => {
+        if (!built) layout.alpha = n && p.known / n > 0.9 ? 0.3 : 1;
+        else layout.reheat(reveal ? 0.5 : 0.3);
+      });
       hovered = shownHover = -1;
       holdDrag(next);
     }
@@ -293,17 +415,12 @@ export function createGraphView(host: GraphHost) {
     invalidate();
   }
 
-  /** Each node's colour: its group's (the first that matches), else by kind (nodeColor). */
-  function applyColors(groups: ColorRule[]) {
+  function applyPalette(groups: ColorRule[]) {
     const c = colors ?? readColors();
     palette = [c.node, c.unresolved, c.tag, c.attachment, ...groups.map((g) => `#${g.rgb.toString(16).padStart(6, "0")}`)];
     paletteAlpha = [1, 0.5, 1, 1, ...groups.map(() => 1)];
-    const n = model.nodes.length;
-    colorOf = new Int16Array(n);
-    model.nodes.forEach((node, i) => (colorOf[i] = nodeColor(node, groups)));
-    // Draw order: by colour, so each colour is one path.
-    order = Int32Array.from({ length: n }, (_, i) => i).sort((a, b) => colorOf[a] - colorOf[b]);
   }
+
 
   function readColors(): Colors {
     const read = readGraphColors(el);
@@ -316,6 +433,20 @@ export function createGraphView(host: GraphHost) {
 
   function scheduleRebuild(delay = REFRESH_DELAY) {
     stale = true;
+    // A model still waiting to go in is older than what asked for this rebuild: drop it, and
+    // the shown one stays up until the rebuild is done (review 5). So is one still being built
+    // (review 6): it stops at its next slice instead of going in, and (review 7) no longer
+    // counts as under way for `linksMatter`. A first build still finishes, so a new graph is
+    // never left empty.
+    waiting = null;
+    if (built) {
+      seq++;
+      building = 0;
+      heldTouch = null;
+      // The cancelled rebuild returns without clearing it (its `seq` is old), so a frame
+      // that shows the graph again must not wait on it.
+      modelWait = false;
+    }
     clearTimeout(refreshTimer);
     if (active) refreshTimer = window.setTimeout(() => void rebuild(), delay);
   }
@@ -348,8 +479,9 @@ export function createGraphView(host: GraphHost) {
     }
     // Nobody is touching the graph and someone is typing: let the editor have
     // the frames, and carry on settling once the typing pauses. (A graph
-    // whose nodes aren't on screen yet is drawn first.)
-    if (!input.drag && !input.panning && cam.zoomAt === null && drawnModel === model && started - lastKey < TYPING_PAUSE) {
+    // whose nodes aren't on screen yet is drawn first, one held back by a
+    // test included.)
+    if (!input.drag && !input.panning && cam.zoomAt === null && drawnModel === model && !waiting && started - lastKey < TYPING_PAUSE) {
       lastFrame = 0;
       sim.pause();
       clearTimeout(typingWait);
@@ -365,6 +497,14 @@ export function createGraphView(host: GraphHost) {
     if (reveal) more = advanceTimelapse() || more;
     // The worker ticks on its own. Keep drawing until it cools.
     if (!sim.settled) more = true;
+    // A new graph held back by a test (dev only, `devHold`) goes in once it is let go.
+    // The page never ticks, so nothing else holds one back.
+    if (waiting && !devHold?.()) {
+      const p = waiting;
+      waiting = null;
+      install(p);
+      more = true;
+    } else if (waiting) more = true;
     // Zoom eases to its target around the point it was aimed at.
     if (cam.scale !== cam.target) {
       easeZoom(cam, dt, duration("fast") <= 0);
@@ -736,7 +876,7 @@ export function createGraphView(host: GraphHost) {
     const paths = ws.vault.files.filter((f) => !f.is_dir).map((f) => f.path);
     paths.sort((a, b) => (mtime.get(a) ?? 0) - (mtime.get(b) ?? 0) || a.localeCompare(b));
     reveal = { order: paths, shown: 0, perFrame: Math.max(1, Math.ceil(paths.length / 240)) };
-    signature = "";
+    relayout = true;
     sim.setAlpha(1);
     invalidate();
   }
@@ -839,9 +979,37 @@ export function createGraphView(host: GraphHost) {
   }
   applyForces();
 
+  /** Whether a link refresh that changed `touched` notes' entries can change this graph (`localLinksMatter`). */
+  function linksMatter(touched: ReadonlySet<string> | null): boolean {
+    // A rebuild in flight read older links than these: judge nothing against the old model.
+    // Nor while a rebuilt model waits to go in (review 5): it was built from links before these,
+    // and the shown model says nothing about the notes it adds.
+    // Review 8: a model that was checked when its build was done is judged instead of the shown
+    // one, since it is what goes in.
+    if (building !== 0 || (waiting && !waitingChecked)) return true;
+    const { links, linkPrev } = ws.vault;
+    return localLinksMatter(
+      touched,
+      local ? (waiting?.next ?? model).index : null,
+      source.readsText(cfg),
+      cfg.hideUnresolved,
+      (path) => linkEntryOf(links, path),
+      (path) => linkEntryOf(linkPrev, path),
+    );
+  }
+
   // The vault changed (a moment after a save, never on a keystroke): update in place.
   const onChange = (change: string) => {
     if (disposed) return;
+    if (change === "links") {
+      const touched = ws.vault.linkTouch;
+      if (building !== 0 && heldTouch && touched) {
+        // Review 8: checked against the build under way's model when it is done (`rebuild`).
+        for (const path of touched) heldTouch.add(path);
+        return;
+      }
+      if (!linksMatter(touched)) return;
+    }
     if (change === "links" || change === "files") {
       source.forget();
       scheduleRebuild();
