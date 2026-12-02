@@ -9,7 +9,8 @@
 // through each change, with only the stretch the change touched (and the
 // top-level nodes around it, before and after) looked at again, and the
 // tree's newly parsed part once the parser gets further. Typing doesn't walk
-// the document, and a widget is drawn again only when its own text changes.
+// the document. A widget is drawn again when its own text changes, or when
+// the footnote numbers and previews inside a callout or table change.
 
 import { syntaxTree } from "@codemirror/language";
 import { type EditorState, type Range, StateEffect, StateField, type Transaction } from "@codemirror/state";
@@ -18,6 +19,7 @@ import type { Tree } from "@lezer/common";
 import { CalloutWidget, calloutHeader } from "./callouts";
 import { BaseWidget, baseBlockYaml } from "./embeds";
 import { QueryWidget, queryBlockSource } from "./queryBlock";
+import { duringFragmentPaint, footnoteBlockKey, footnotePaintFor, footnotesField, fragmentPaintActive, rememberFragment, setFootnotePaint } from "./footnoteView";
 import { frontmatterField } from "./frontmatter";
 import { filesChanged } from "./livePreview";
 import { embedChain, paintWith, readingMode } from "./render";
@@ -53,8 +55,14 @@ function scan(state: EditorState, from: number, to: number): Block[] {
       const version = text.includes("![") ? files : 0;
       const base = n.name === "FencedCode" ? baseBlockYaml(text) : null;
       const query = base === null && n.name === "FencedCode" ? queryBlockSource(text) : null;
-      if (n.name === "Table") widget = new TableWidget(text, chain, version);
-      else if (n.name === "Blockquote" && calloutHeader(doc.lineAt(n.from).text)) widget = new CalloutWidget(text, chain, version);
+      const key = n.name === "Table" || (n.name === "Blockquote" && calloutHeader(doc.lineAt(n.from).text)) ? footnoteBlockKey(state, start, end) : "";
+      if (n.name === "Table") widget = new TableWidget(text, chain, version, start, key);
+      else if (n.name === "Blockquote" && calloutHeader(doc.lineAt(n.from).text)) widget = new CalloutWidget(text, chain, version, start, key);
+      if (widget instanceof CalloutWidget || widget instanceof TableWidget) {
+        const paint = footnotePaintFor(state, start, end);
+        if (paint && widget instanceof TableWidget) setFootnotePaint(widget, paint);
+        if (fragmentPaintActive()) rememberFragment(widget, state);
+      }
       else if (base !== null) widget = new BaseWidget(base, null, "", chain);
       else if (query !== null) widget = new QueryWidget(query);
       else if (n.name !== "CommentBlock") return false;
@@ -112,6 +120,19 @@ function remap(list: Block[], tr: Transaction): Block[] {
   return [...kept, ...scan(tr.state, lo, Math.min(hi, tree.length))].sort((a, b) => a.from - b.from);
 }
 
+/** A kept callout or table keeps its widget until the footnotes it shows change. Its origin moves with the block. */
+function refreshFootnotes(state: EditorState, block: Block): Block {
+  const widget = block.widget;
+  if (!(widget instanceof CalloutWidget) && !(widget instanceof TableWidget)) return block;
+  const key = footnoteBlockKey(state, block.from, block.to);
+  widget.origin = block.from;
+  if (widget.fnKey === key) return block;
+  const next = widget instanceof CalloutWidget
+    ? new CalloutWidget(widget.text, widget.chain, widget.files, block.from, key)
+    : new TableWidget(widget.text, widget.chain, widget.files, block.from, key);
+  return { ...block, widget: next, deco: Decoration.replace({ widget: next, block: true }) };
+}
+
 const blocksField = StateField.define<Blocks>({
   create(state) {
     const list = scan(state, 0, syntaxTree(state).length);
@@ -122,7 +143,23 @@ const blocksField = StateField.define<Blocks>({
     for (const e of tr.effects) if (e.is(focusEffect)) focused = e.value;
     const length = syntaxTree(tr.state).length;
     if (tr.docChanged) {
-      list = remap(list, tr);
+      const mapped = remap(list, tr);
+      const sigChanged = (tr.startState.field(footnotesField, false)?.index.sig ?? "") !== (tr.state.field(footnotesField, false)?.index.sig ?? "");
+      let lo = Infinity;
+      let hi = -Infinity;
+      tr.changes.iterChangedRanges((_fromA, _toA, fromB, toB) => {
+        lo = Math.min(lo, fromB);
+        hi = Math.max(hi, toB);
+      });
+      list = mapped.map((b) => {
+        const widget = b.widget;
+        const outside = !sigChanged && (b.to < lo || b.from > hi);
+        if (outside) {
+          if (widget instanceof CalloutWidget || widget instanceof TableWidget) widget.origin = b.from;
+          return b;
+        }
+        return refreshFootnotes(tr.state, b);
+      });
       scanned = Math.min(tr.changes.mapPos(scanned), length);
     }
     if (tr.effects.some((e) => e.is(filesChanged))) {
@@ -170,7 +207,7 @@ const enter = (dir: 1 | -1) => (view: EditorView) => {
 };
 
 // Rendered text draws its blocks too (a table in a callout, a callout in an embedded note).
-paintWith((state) => scan(state, 0, state.doc.length).map((b) => b.deco.range(b.from, b.to)));
+paintWith((state) => duringFragmentPaint(() => scan(state, 0, state.doc.length).map((b) => b.deco.range(b.from, b.to))));
 
 /** Whether a ```query fence is drawn as a result list. A focused caret inside the fence shows the source instead. */
 export function queryBlockReplaced(state: EditorState, focused: boolean): boolean {

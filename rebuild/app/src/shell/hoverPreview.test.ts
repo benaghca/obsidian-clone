@@ -9,11 +9,18 @@ const mocks = vi.hoisted(() => ({
   // Every popover made, and the ones still attached to the body.
   popups: [] as Popup[], open: new Set<Popup>(),
 }));
-vi.mock("@codemirror/view", async (original) => ({ ...await original<typeof import("@codemirror/view")>(), EditorView: class {
-  static findFromDOM() { return mocks.view; }
-  constructor(readonly options: unknown) {}
-  destroy() { mocks.destroy(); }
-} }));
+vi.mock("@codemirror/view", async (original) => {
+  const real = await original<typeof import("@codemirror/view")>();
+  // Footnote widgets read EditorView.decorations while this module loads.
+  // Keep the real statics; only the constructor and findFromDOM are stubbed.
+  class EditorView {
+    static findFromDOM() { return mocks.view; }
+    constructor(readonly options: unknown) {}
+    destroy() { mocks.destroy(); }
+  }
+  Object.setPrototypeOf(EditorView, real.EditorView);
+  return { ...real, EditorView };
+});
 vi.mock("../editor/embeds", async (original) => ({ ...await original<typeof import("../editor/embeds")>(),
   NoteEmbedWidget: class { constructor(target: string) { mocks.target = target; } toDOM() { mocks.draw(); return {}; } destroy() {} },
 }));

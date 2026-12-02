@@ -5,7 +5,20 @@
 import { type Camera, toScreen } from "./camera";
 import type { GraphModel } from "./data";
 
-type DevWindow = { __graphWork?: number[]; __graphBuilds?: { at: number; ms: number; span: number; slice: number; install: number }[]; __graphNodes?: number; __graphRunning?: boolean; __graphProbe?: () => unknown; __graphHold?: boolean; __graphBuildHold?: boolean; __graphBuildHeld?: number; __graphBuildPass?: number; __graphBuildHeldBy?: number };
+type DevWindow = {
+  __graphWork?: number[];
+  __graphBuilds?: { at: number; ms: number; span: number; slice: number; install: number }[];
+  __graphNodes?: number;
+  __graphRunning?: boolean;
+  __graphProbe?: () => unknown;
+  __graphSimTicks?: number;
+  __graphSimLive?: boolean;
+  __graphHold?: boolean;
+  __graphBuildHold?: boolean;
+  __graphBuildHeld?: number;
+  __graphBuildPass?: number;
+  __graphBuildHeldBy?: number;
+};
 const dev = window as unknown as DevWindow;
 
 /** Each frame's work (ms). */
@@ -16,6 +29,13 @@ export const devStats = import.meta.env.DEV
       dev.__graphRunning = running;
     }
   : null;
+
+/** Dev builds: the worker's tick count, and whether that simulation is still running. */
+export function noteSim(ticks: number, live: boolean) {
+  if (!import.meta.env.DEV) return;
+  dev.__graphSimTicks = ticks;
+  dev.__graphSimLive = live;
+}
 
 /** Each model rebuild: when it ended (performance.now), its work (ms, summed over its slices), the time from start to installed (ms), its longest slice (ms, the install included), and the install alone (ms). */
 export const devBuilt = import.meta.env.DEV
@@ -45,7 +65,14 @@ export function setProbe(canvas: HTMLCanvasElement, cam: Camera, view: () => { m
     for (let gy = 40; gy < cam.height - 40 && !empty; gy += 20) {
       for (let gx = 40; gx < cam.width - 300 && !empty; gx += 20) if (nodeAt(gx, gy) < 0) empty = [rect.left + gx, rect.top + gy];
     }
-    return { node: best >= 0 ? at(best) : null, empty, scale: cam.scale, nodes: model.nodes.length, links: model.links.length };
+    return {
+      node: best >= 0 ? at(best) : null,
+      empty,
+      scale: cam.scale,
+      nodes: model.nodes.length,
+      links: model.links.length,
+      ids: model.nodes.map((n) => n.id),
+    };
   };
 }
 

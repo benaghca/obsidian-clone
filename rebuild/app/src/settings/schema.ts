@@ -97,6 +97,8 @@ export const CORE_PLUGINS = {
   "word-count": field(true, bool),
   /** Obsidian keeps "Show editing mode in status bar" (Settings → Editor) as this hidden core plugin. */
   "editor-status": field(true, bool),
+  /** On by default, as in Obsidian. Off stops new snapshots; saved ones stay until cleared. */
+  "file-recovery": field(true, bool),
 };
 
 const DAILY_NOTES = {
@@ -191,6 +193,12 @@ const NOTE_COMPOSER = {
   askBeforeMerging: field(true, bool),
 };
 
+/** File recovery: minutes between snapshots, and days to keep them. */
+const FILE_RECOVERY = {
+  interval: field(5, num(1, 60, 1)),
+  retention: field(7, num(1, 365, 1)),
+};
+
 type Spec = Record<string, Field<unknown>>;
 export type Values<S extends Spec> = { -readonly [K in keyof S]: S[K]["default"] };
 
@@ -205,6 +213,7 @@ export const FILES = {
   "note-composer.json": NOTE_COMPOSER,
   "graph.json": GRAPH,
   "canvas.json": { snapToGrid: field(true, bool), snapToObjects: field(true, bool) },
+  "file-recovery.json": FILE_RECOVERY,
 } satisfies Record<string, Spec>;
 
 export type FileName = keyof typeof FILES;

@@ -18,6 +18,7 @@ import "./styles/graph.css";
 import "./styles/canvas.css";
 import "./styles/bases.css";
 import "./styles/drawing.css";
+import "./styles/fileRecovery.css";
 import { isTauri } from "./api";
 import { type AppParts, registerAppCommands } from "./appCommands";
 import { Bookmarks } from "./bookmarks";
@@ -48,6 +49,7 @@ import { bindSettings, isSettingsOpen, openSettings } from "./settings/gate";
 import type { PluginId } from "./settings/schema";
 import { type SettingsFile, settings } from "./settings/store";
 import { preloadKinds, warmHeavyViews } from "./viewLoad";
+import { isRecoveryOpen } from "./fileRecovery/modal";
 import { confirmDialog, isConfirmOpen } from "./shell/confirm";
 import { installTooltips, h, iconButton } from "./shell/dom";
 import { icon, type IconName } from "./shell/icons";
@@ -96,7 +98,7 @@ registerAppCommands(parts);
 installHitchMeter();
 // Modals (settings, confirmations) have the keyboard too: hotkeys wait.
 const suspended = commands.suspended;
-commands.suspended = () => suspended() || isSettingsOpen() || isConfirmOpen();
+commands.suspended = () => suspended() || isSettingsOpen() || isConfirmOpen() || isRecoveryOpen();
 commands.pluginEnabled = (plugin) => settings.get("core-plugins.json")[plugin as PluginId] ?? true;
 if (import.meta.env.DEV) Object.assign(window, { ws, grove: commands, settings }); // for poking at from devtools
 
@@ -146,12 +148,13 @@ const rightSidebar = createRightSidebar(
 
 // Obsidian's ribbon: its actions are commands, and right-clicking it lists
 // them with a check to show or hide each one. These are Obsidian's, in its
-// order and with its glyphs, where Grove has the feature (Bases comes later).
-// A core plugin that is off takes its button away too.
+// order and with its glyphs, where Grove has the feature. A core plugin that
+// is off takes its button away too (Bases and Canvas have no switch here).
 const RIBBON: { id: string; label: string; icon: IconName; plugin?: PluginId }[] = [
   { id: "switcher:open", label: "Open quick switcher", icon: "file-search", plugin: "switcher" },
   { id: "graph:open", label: "Open graph view", icon: "git-fork", plugin: "graph" },
   { id: "canvas:new-file", label: "Create new canvas", icon: "layout-dashboard" },
+  { id: "bases:new-file", label: "Create new base", icon: "table" },
   { id: "daily-notes", label: "Open today's daily note", icon: "calendar", plugin: "daily-notes" },
   { id: "templates:insert-template", label: "Insert template", icon: "files", plugin: "templates" },
   { id: "command-palette:open", label: "Open command palette", icon: "terminal", plugin: "command-palette" },

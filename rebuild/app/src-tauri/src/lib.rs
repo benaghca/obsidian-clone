@@ -26,6 +26,7 @@ mod link_page_tests;
 #[cfg(test)]
 mod smoke;
 mod fsutil;
+mod history;
 /// Fix B (piece HZ, prototype): `GROVE_FRAME_PACING=compositor`.
 #[cfg(target_os = "linux")]
 mod frame_pacing;
@@ -138,7 +139,8 @@ pub fn run() {
             create_note, create_folder, rename_path, delete_path, search, search_notes,
             search_lines, search_match, search_embedded, link_index, link_changes, backlinks, link_sources, frontmatter,
             properties, tags, read_config, write_config, read_foreign_config,
-            open_note_window, allow_frame_origin, allow_pdf_blob, release_pdf_blob,
+            open_note_window, allow_frame_origin, allow_pdf_blob, release_pdf_blob, list_snapshots,
+            read_snapshot, read_note_preview, note_version, clear_file_recovery, preserve_snapshot,
         ]))
         .build(tauri::generate_context!())
         .expect("error while building grove")
@@ -224,7 +226,9 @@ fn install_vault(state: &AppState, ticket: WriteTicket, prepare: impl FnOnce() -
         let config_dir = read(&inner).config_dir.clone();
         config::remember(&config_dir, &root)?;
         write_lock(&inner).vault = Some(opened);
-        let _ = watch_tx.send(WatchMsg::Watch(root));
+        let _ = watch_tx.send(WatchMsg::Watch(root.clone()));
+        history::refresh_policy_cache(&root);
+        history::submit_maintain(config_dir, root);
         Ok(info)
     })
 }
@@ -265,8 +269,15 @@ fn list_files(state: State<'_, AppState>) -> Result<Vec<FileEntry>, String> {
 }
 
 #[tauri::command(async)]
-fn read_note(state: State<'_, AppState>, path: String) -> Result<String, String> {
-    read_vault(&state, |v| v.read_note(&path))
+fn read_note(state: State<'_, AppState>, path: String, vault: Option<String>) -> Result<String, String> {
+    read_vault(&state, |v| {
+        if let Some(asked) = vault.as_deref() {
+            if !v.serves(asked) {
+                return Err("file recovery is for a different vault".into());
+            }
+        }
+        v.read_note(&path)
+    })
 }
 
 /// Sent as raw bytes (an ArrayBuffer in the page), not as a JSON array of numbers.
@@ -367,10 +378,85 @@ fn bytes_from_body(body: &tauri::ipc::InvokeBody) -> Result<&[u8], String> {
     }
 }
 
+enum WriteOutcome {
+    Saved(String),
+    /// `text` is the disk body when it fit in a snapshot. The page retries from this view.
+    Conflict { version: Option<vault::DiskVersion>, text: Option<String> },
+}
+
+fn disk_conflict_message(version: Option<vault::DiskVersion>, text: Option<&str>) -> String {
+    let Some(text) = text else {
+        return "note-changed-on-disk: couldn't preserve the file on disk".into();
+    };
+    let view = serde_json::json!({
+        "version": version,
+        "text": history::normalize_editor(text),
+    });
+    format!("note-changed-on-disk\n{view}")
+}
+
 #[tauri::command(async)]
-fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, path: String, content: String) -> impl Future<Output = Result<(), String>> {
-    let fut = write_vault(&state, ticket, move |v| v.write_note(&path, &content).map(|()| path));
-    async move { emit_other_windows(&window, model::ChangeKind::Modify, fut.await?); Ok(()) }
+fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, path: String, content: String, expected: Option<vault::DiskVersion>, vault: Option<String>, approved: Option<Vec<String>>) -> impl Future<Output = Result<(), String>> {
+    // The history event is queued on this writer, before the reply, so it cannot
+    // be overtaken by a later rename or clear. The worker does the I/O.
+    // Policy is refreshed when the vault opens and when its settings change.
+    // `expected` is only set by a restore save; other writers still replace the file.
+    let config_dir = read(&state.inner).config_dir.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let approved: Vec<String> = approved.unwrap_or_default().iter().map(|text| history::normalize_editor(text)).collect();
+    let fut = write_vault(&state, ticket, move |v| {
+        if let Some(asked) = vault.as_deref() {
+            if !v.serves(asked) {
+                return Err("file recovery is for a different vault".into());
+            }
+        }
+        let outcome = match expected {
+            None => {
+                v.write_note(&path, &content)?;
+                vault::NoteWrite::Saved
+            }
+            Some(version) => {
+                let root = v.root.clone();
+                let config = config_dir.clone();
+                v.write_note_expected(&path, &content, Some(version), &approved, &mut |rel, text| {
+                    history::preserve(&history::Store::new(&config, &root), rel, text, history::now_ms(), &history::policy_from_vault(&root))
+                })?
+            }
+        };
+        match outcome {
+            vault::NoteWrite::Saved => {
+                let (rel, previous) = match v.take_recovery_previous() {
+                    Some(pair) => pair,
+                    None => (path.clone(), None),
+                };
+                history::submit_save(config_dir, v.root.clone(), rel.clone(), content, previous);
+                Ok(WriteOutcome::Saved(rel))
+            }
+            vault::NoteWrite::Conflict { preserved: Some(text), version } => {
+                history::submit_preserve(config_dir, v.root.clone(), path, text.clone(), tx);
+                Ok(WriteOutcome::Conflict { version, text: Some(text) })
+            }
+            vault::NoteWrite::Conflict { preserved: None, version } => Ok(WriteOutcome::Conflict { version, text: None }),
+        }
+    });
+    async move {
+        match fut.await? {
+            WriteOutcome::Saved(path) => {
+                emit_other_windows(&window, model::ChangeKind::Modify, path);
+                Ok(())
+            }
+            WriteOutcome::Conflict { version, text: Some(text) } => {
+                let message = disk_conflict_message(version, Some(&text));
+                match tauri::async_runtime::spawn_blocking(move || rx.recv()).await {
+                    Ok(Ok(Ok(()))) => Err(message),
+                    Ok(Ok(Err(err))) => Err(format!("note-changed-on-disk: {err}")),
+                    Ok(Err(_)) => Err("note-changed-on-disk: file recovery stopped".into()),
+                    Err(err) => Err(format!("note-changed-on-disk: {err}")),
+                }
+            }
+            WriteOutcome::Conflict { text: None, .. } => Err("note-changed-on-disk: couldn't preserve the file on disk".into()),
+        }
+    }
 }
 
 /// Fresh-file property CAS, off the GTK thread; only real writes notify other windows.
@@ -445,8 +531,19 @@ fn release_pdf_blob<R: tauri::Runtime>(
 }
 
 #[tauri::command(async)]
-fn create_note(ticket: WriteTicket, state: State<'_, AppState>, path: String, content: String) -> Reply<Result<FileEntry, String>> {
-    write_vault(&state, ticket, move |v| v.create_note(&path, &content))
+fn create_note(ticket: WriteTicket, state: State<'_, AppState>, path: String, content: String, vault: Option<String>) -> impl Future<Output = Result<FileEntry, String>> {
+    let config_dir = read(&state.inner).config_dir.clone();
+    let fut = write_vault(&state, ticket, move |v| {
+        if let Some(asked) = vault.as_deref() {
+            if !v.serves(asked) {
+                return Err("file recovery is for a different vault".into());
+            }
+        }
+        let entry = v.create_note(&path, &content)?;
+        history::submit_save(config_dir, v.root.clone(), entry.path.clone(), content, None);
+        Ok(entry)
+    });
+    async move { fut.await }
 }
 
 #[tauri::command(async)]
@@ -455,8 +552,145 @@ fn create_folder(ticket: WriteTicket, state: State<'_, AppState>, path: String) 
 }
 
 #[tauri::command(async)]
-fn rename_path(ticket: WriteTicket, state: State<'_, AppState>, from: String, to: String) -> Reply<Result<(), String>> {
-    write_vault(&state, ticket, move |v| v.rename_path(&from, &to))
+fn rename_path(ticket: WriteTicket, state: State<'_, AppState>, from: String, to: String) -> impl Future<Output = Result<(), String>> {
+    let config_dir = read(&state.inner).config_dir.clone();
+    let fut = write_vault(&state, ticket, move |v| {
+        v.rename_path(&from, &to)?;
+        // Move history even when the plugin is off, so a rename does not orphan it.
+        history::submit_rename(config_dir, v.root.clone(), from, to);
+        Ok(())
+    });
+    async move { fut.await }
+}
+
+fn snapshot_store(state: &AppState, vault: &str) -> Result<(history::Store, std::path::PathBuf), String> {
+    let inner = read(&state.inner);
+    let opened = inner.vault.as_ref().ok_or("no vault open")?;
+    if !opened.serves(vault) {
+        return Err("file recovery is for a different vault".into());
+    }
+    let root = opened.root.clone();
+    Ok((history::Store::new(&inner.config_dir, &root), root))
+}
+
+/// One page of notes, and one page of revisions for `path` when it is set.
+/// Offsets are clamped. The reply never lists the whole history.
+#[derive(serde::Serialize)]
+struct RecoveryPage {
+    notes: Vec<history::RecoveryNote>,
+    note_offset: u64,
+    note_total: u64,
+    revisions: Vec<history::SnapshotInfo>,
+    revision_offset: u64,
+    revision_total: u64,
+}
+
+#[tauri::command(async)]
+fn list_snapshots(
+    state: State<'_, AppState>,
+    vault: String,
+    note_offset: Option<u32>,
+    note_limit: Option<u32>,
+    path: Option<String>,
+    revision_offset: Option<u32>,
+    revision_limit: Option<u32>,
+) -> Result<RecoveryPage, String> {
+    let (store, root) = snapshot_store(&state, &vault)?;
+    let now = history::now_ms();
+    let policy = history::policy_from_vault(&root);
+    let notes = history::list_notes(&store, now, &policy, note_offset.unwrap_or(0), note_limit.unwrap_or(40))?;
+    let revisions = match path {
+        Some(path) => history::list_revisions(&store, now, &policy, &path, revision_offset.unwrap_or(0), revision_limit.unwrap_or(30))?,
+        None => history::RevisionPage { snapshots: Vec::new(), offset: 0, total: 0 },
+    };
+    Ok(RecoveryPage {
+        notes: notes.notes,
+        note_offset: notes.offset,
+        note_total: notes.total,
+        revisions: revisions.snapshots,
+        revision_offset: revisions.offset,
+        revision_total: revisions.total,
+    })
+}
+
+/// A note body for the comparison, or a too-large/missing marker. Never reads past the cap.
+#[tauri::command(async)]
+fn read_note_preview(state: State<'_, AppState>, vault: String, path: String, max_bytes: u64) -> Result<vault::NotePreview, String> {
+    read_vault(&state, |v| {
+        if !v.serves(&vault) {
+            return Err("file recovery is for a different vault".into());
+        }
+        v.read_note_preview(&path, max_bytes)
+    })
+}
+
+/// File identity for a restore save, or null when the note is not a regular file.
+#[tauri::command(async)]
+fn note_version(state: State<'_, AppState>, vault: String, path: String) -> Result<Option<vault::NoteDisk>, String> {
+    read_vault(&state, |v| {
+        if !v.serves(&vault) {
+            return Err("file recovery is for a different vault".into());
+        }
+        let mut disk = v.note_disk(&path)?;
+        if let Some(disk) = disk.as_mut() {
+            if let Some(text) = disk.text.as_mut() {
+                *text = history::normalize_editor(text);
+            }
+        }
+        Ok(disk)
+    })
+}
+
+/// The text of one snapshot. The path is vault-relative; `id` is the snapshot's timestamp.
+#[tauri::command(async)]
+fn read_snapshot(state: State<'_, AppState>, vault: String, path: String, id: u64) -> Result<String, String> {
+    let (store, _) = snapshot_store(&state, &vault)?;
+    history::read(&store, &path, id)
+}
+
+/// Delete every snapshot for the open vault. Does not change notes.
+/// Waits until the delete has run after every history event already queued.
+#[tauri::command(async)]
+fn clear_file_recovery(ticket: WriteTicket, state: State<'_, AppState>, vault: String) -> impl Future<Output = Result<(), String>> {
+    let config_dir = read(&state.inner).config_dir.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fut = write_vault(&state, ticket, move |v| {
+        if !v.serves(&vault) {
+            return Err("file recovery is for a different vault".into());
+        }
+        history::submit_clear(config_dir, v.root.clone(), tx);
+        Ok(())
+    });
+    async move {
+        fut.await?;
+        match tauri::async_runtime::spawn_blocking(move || rx.recv()).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("file recovery stopped".into()),
+            Err(err) => Err(format!("{err}")),
+        }
+    }
+}
+
+/// Keep `text` as a snapshot before a restore replaces it. Finishes before the caller continues.
+#[tauri::command(async)]
+fn preserve_snapshot(ticket: WriteTicket, state: State<'_, AppState>, vault: String, path: String, text: String) -> impl Future<Output = Result<(), String>> {
+    let config_dir = read(&state.inner).config_dir.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fut = write_vault(&state, ticket, move |v| {
+        if !v.serves(&vault) {
+            return Err("file recovery is for a different vault".into());
+        }
+        history::submit_preserve(config_dir, v.root.clone(), path, text, tx);
+        Ok(())
+    });
+    async move {
+        fut.await?;
+        match tauri::async_runtime::spawn_blocking(move || rx.recv()).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("file recovery stopped".into()),
+            Err(err) => Err(format!("{err}")),
+        }
+    }
 }
 
 /// `permanent` (optional, default false) removes the file instead of moving it to `.trash/`.
@@ -474,7 +708,13 @@ fn read_config(state: State<'_, AppState>, name: String) -> Result<Option<String
 /// Write a settings file (JSON) into the vault's `.grove/` folder, atomically.
 #[tauri::command(async)]
 fn write_config(ticket: WriteTicket, state: State<'_, AppState>, name: String, content: String) -> Reply<Result<(), String>> {
-    write_vault(&state, ticket, move |v| v.write_config(&name, &content))
+    write_vault(&state, ticket, move |v| {
+        v.write_config(&name, &content)?;
+        if name == "core-plugins.json" || name == "file-recovery.json" {
+            history::refresh_policy_cache(&v.root);
+        }
+        Ok(())
+    })
 }
 
 /// One allowlisted Cinder or Obsidian settings file (`None` if missing). Never writes.

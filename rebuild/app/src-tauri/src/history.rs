@@ -1,0 +1,2886 @@
+//! File recovery snapshots, outside the vault.
+//!
+//! A successful save can hand the text it wrote to a background worker. The
+//! worker keeps at most one new snapshot of that note per interval, plus a
+//! separate pre-change copy the first time a note is saved, so the safeguard
+//! does not use up the periodic capture. Snapshots stay outside the vault.
+//! History I/O never runs on the vault writer: the writer only enqueues, and
+//! the queue is bounded. A failure is logged. The save has already finished.
+//!
+//! Layout, under the app config dir (never the vault):
+//!
+//! ```text
+//! file-recovery/<vault-key>/notes/<vault-relative path>/<unix-ms>.snap
+//! ```
+//!
+//! `<vault-key>` is the vault folder's name plus a hash of its path. Each
+//! `.snap` file is the note's text (UTF-8, no BOM, LF). The id is when that
+//! version was recorded. `clock` is the last periodic capture. `pending.snap`
+//! is the latest text still waiting for its interval.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Default minutes between snapshots of one note (Obsidian's File recovery).
+pub const DEFAULT_INTERVAL_MIN: u64 = 5;
+/// Default days a snapshot is kept.
+pub const DEFAULT_RETENTION_DAYS: u64 = 7;
+pub const MIN_INTERVAL_MIN: i64 = 1;
+pub const MAX_INTERVAL_MIN: i64 = 60;
+pub const MIN_RETENTION_DAYS: i64 = 1;
+pub const MAX_RETENTION_DAYS: i64 = 365;
+pub const DEFAULT_INTERVAL_MS: u64 = DEFAULT_INTERVAL_MIN * 60 * 1000;
+pub const DEFAULT_RETENTION_MS: u64 = DEFAULT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+/// All of one vault's snapshots, together, counting per-file overhead.
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// A larger note is not snapshotted.
+pub const DEFAULT_MAX_NOTE_BYTES: u64 = 1024 * 1024;
+/// Counted against the cap for every snapshot, so an empty file is not free.
+pub const DEFAULT_ENTRY_OVERHEAD: u64 = 4096;
+/// Hard cap on how many snapshots one vault keeps.
+pub const DEFAULT_MAX_ENTRIES: usize = 2048;
+/// Raw bytes accepted onto the history queue before normalization. CRLF
+/// shrinks, so this is above the stored cap and still bounded.
+const HANDOFF_MAX: u64 = DEFAULT_MAX_NOTE_BYTES * 2;
+/// Ordered history events held at once. Further saves of a note replace the
+/// one already waiting. A rename or clear is never dropped to make room.
+const QUEUE_CAP: usize = 32;
+const PAGE_MAX: u32 = 100;
+const MAINTAIN_EVERY: Duration = Duration::from_secs(30);
+
+const O_RDONLY: i32 = 0;
+const O_WRONLY: i32 = 1;
+const O_CREAT: i32 = 64;
+const O_EXCL: i32 = 128;
+/// A fifo opened for reading without this flag waits until some writer opens it.
+const O_NONBLOCK: i32 = 2048;
+const O_NOFOLLOW: i32 = 131_072;
+const O_DIRECTORY: i32 = 65_536;
+const O_CLOEXEC: i32 = 524_288;
+/// Metadata only. Classify uses this so a device node is not opened.
+const O_PATH: i32 = 0o10000000;
+const AT_FDCWD: i32 = -100;
+const AT_REMOVEDIR: i32 = 0x200;
+
+extern "C" {
+    fn openat(dirfd: i32, pathname: *const i8, flags: i32, mode: u32) -> i32;
+    fn mkdirat(dirfd: i32, pathname: *const i8, mode: u32) -> i32;
+    fn unlinkat(dirfd: i32, pathname: *const i8, flags: i32) -> i32;
+    fn renameat(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8) -> i32;
+}
+
+#[derive(Clone, Debug)]
+pub struct Policy {
+    pub enabled: bool,
+    pub interval_ms: u64,
+    pub retention_ms: u64,
+    pub max_total_bytes: u64,
+    pub max_note_bytes: u64,
+    pub entry_overhead: u64,
+    pub max_entries: usize,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_ms: DEFAULT_INTERVAL_MS,
+            retention_ms: DEFAULT_RETENTION_MS,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            max_note_bytes: DEFAULT_MAX_NOTE_BYTES,
+            entry_overhead: DEFAULT_ENTRY_OVERHEAD,
+            max_entries: DEFAULT_MAX_ENTRIES,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SnapshotInfo {
+    pub id: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SnapshotFile {
+    pub path: String,
+    /// Newest first.
+    pub snapshots: Vec<SnapshotInfo>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RecoveryNote {
+    pub path: String,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct NotePage {
+    pub notes: Vec<RecoveryNote>,
+    pub offset: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RevisionPage {
+    pub snapshots: Vec<SnapshotInfo>,
+    pub offset: u64,
+    pub total: u64,
+}
+
+/// Where one vault's snapshots live, and the vault they must not be written into.
+pub struct Store {
+    pub history_root: PathBuf,
+    pub vault_root: PathBuf,
+}
+
+impl Store {
+    pub fn new(config_dir: &Path, vault_root: &Path) -> Self {
+        Self {
+            history_root: config_dir.join("file-recovery").join(vault_key(vault_root)),
+            vault_root: vault_root.to_path_buf(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn at(history_root: PathBuf, vault_root: PathBuf) -> Self {
+        Self {
+            history_root,
+            vault_root,
+        }
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Markdown notes only, and not inside a hidden folder (`.trash`, `.grove`, `.obsidian`, …).
+pub fn eligible(rel: &str) -> bool {
+    if rel.len() > 1024 || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return false;
+    }
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    if base.len() <= 3
+        || !base
+            .get(base.len() - 3..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".md"))
+    {
+        return false;
+    }
+    rel.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != ".." && !part.starts_with('.'))
+}
+
+/// Settings from `.grove/`, or the defaults when a file is missing. A symlinked
+/// `.grove` is not followed. Invalid numbers are ignored.
+pub fn policy_from_vault(vault_root: &Path) -> Policy {
+    let mut policy = Policy::default();
+    // Each settings file is read once. The old helpers re-read it per field.
+    if let Some(plugins) = json_value(vault_root, "core-plugins.json") {
+        if plugins.get("file-recovery").and_then(|value| value.as_bool()) == Some(false) {
+            policy.enabled = false;
+        }
+    }
+    if let Some(file) = json_value(vault_root, "file-recovery.json") {
+        if let Some(mins) = file.get("interval").and_then(|value| value.as_i64()) {
+            if (MIN_INTERVAL_MIN..=MAX_INTERVAL_MIN).contains(&mins) {
+                policy.interval_ms = (mins as u64) * 60 * 1000;
+            }
+        }
+        if let Some(days) = file.get("retention").and_then(|value| value.as_i64()) {
+            if (MIN_RETENTION_DAYS..=MAX_RETENTION_DAYS).contains(&days) {
+                policy.retention_ms = (days as u64) * 24 * 60 * 60 * 1000;
+            }
+        }
+    }
+    policy
+}
+
+/// Read the policy outside the vault write lock and remember whether history is on.
+/// [`submit_save`] then checks only this cache. The worker reads the files again.
+pub fn refresh_policy_cache(vault_root: &Path) {
+    let enabled = policy_from_vault(vault_root).enabled;
+    let mut guard = policy_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((vault_root.to_path_buf(), enabled));
+}
+
+fn cached_enabled(vault_root: &Path) -> bool {
+    let guard = policy_cache().lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some((root, enabled)) if root == vault_root => *enabled,
+        // No cache yet: enqueue. The worker is the authority and skips when history is off.
+        _ => true,
+    }
+}
+
+fn policy_cache() -> &'static Mutex<Option<(PathBuf, bool)>> {
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// The save already succeeded. `snapshot` may fail; that failure is logged and
+/// does not change the returned result.
+#[cfg(test)]
+pub fn after_success<T>(
+    saved: Result<T, String>,
+    snapshot: impl FnOnce() -> Result<(), String>,
+) -> Result<T, String> {
+    let value = saved?;
+    if let Err(err) = snapshot() {
+        eprintln!("file recovery: {err}");
+    }
+    Ok(value)
+}
+
+/// Editor form of on-disk text: drop a leading BOM and turn CR/CRLF into LF.
+pub fn normalize_editor(raw: &str) -> String {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    if !raw.contains('\r') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push('\n');
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
+        } else {
+            let ch = raw[i..].chars().next().unwrap_or('\u{fffd}');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Queue one save. Called on the vault writer, before that write's reply, so
+/// history stays in writer order. Returns immediately. A cached-off history and
+/// oversize notes enqueue nothing. This does not read settings files.
+pub fn submit_save(
+    config_dir: PathBuf,
+    vault_root: PathBuf,
+    path: String,
+    content: String,
+    previous: Option<String>,
+) {
+    if !eligible(&path) || !cached_enabled(&vault_root) {
+        return;
+    }
+    let content_ok = content.len() as u64 <= HANDOFF_MAX;
+    let safeguard = safeguard_text(&content, previous);
+    if !content_ok && safeguard.is_none() {
+        return;
+    }
+    enqueue(Item::Save(SaveBody {
+        config_dir,
+        vault_root,
+        path,
+        content: if content_ok { Some(content) } else { None },
+        safeguard,
+    }));
+}
+
+/// The replaced body is kept only when it fits the handoff cap. Length is
+/// checked before any byte compare, so an oversize previous note does not
+/// walk the saved text.
+fn safeguard_text(content: &str, previous: Option<String>) -> Option<String> {
+    previous.filter(|prev| prev.len() as u64 <= HANDOFF_MAX && prev != content)
+}
+
+/// Queue a history move. Same ordering rule as [`submit_save`].
+pub fn submit_rename(config_dir: PathBuf, vault_root: PathBuf, from: String, to: String) {
+    enqueue(Item::Rename {
+        config_dir,
+        vault_root,
+        from,
+        to,
+    });
+}
+
+/// Queue a clear after every history event the writer has already accepted.
+/// `ack` fires when the delete has finished, so a save queued earlier cannot
+/// land afterwards.
+pub fn submit_clear(config_dir: PathBuf, vault_root: PathBuf, ack: Sender<Result<(), String>>) {
+    enqueue(Item::Clear {
+        config_dir,
+        vault_root,
+        ack: Some(ack),
+    });
+}
+
+/// Queue an immediate snapshot of text the user is about to replace.
+pub fn submit_preserve(
+    config_dir: PathBuf,
+    vault_root: PathBuf,
+    path: String,
+    text: String,
+    ack: Sender<Result<(), String>>,
+) {
+    enqueue(Item::Preserve {
+        config_dir,
+        vault_root,
+        path,
+        text,
+        ack: Some(ack),
+    });
+}
+
+/// Queue age and size maintenance for one vault. Startup and the worker's
+/// timer both use this. It does not wait for the scan.
+pub fn submit_maintain(config_dir: PathBuf, vault_root: PathBuf) {
+    enqueue(Item::Maintain {
+        config_dir,
+        vault_root,
+    });
+}
+
+/// Record `new` when its interval is due. The first save of an existing note
+/// also keeps `previous`, and that copy does not count as the periodic capture.
+/// Text saved again inside the interval is remembered and written when it is due.
+pub fn record(
+    store: &Store,
+    rel: &str,
+    previous: Option<&str>,
+    new: &str,
+    now: u64,
+    policy: &Policy,
+) -> Result<(), String> {
+    with_lock(|| record_locked(store, rel, previous, new, now, policy))
+}
+
+/// Promote due text, drop expired and over-cap snapshots, and return every note.
+pub fn list(store: &Store, now: u64, policy: &Policy) -> Result<Vec<SnapshotFile>, String> {
+    with_lock(|| {
+        let mut rows = scan_locked(store, now, policy)?;
+        let mut map: BTreeMap<String, Vec<SnapshotInfo>> = BTreeMap::new();
+        for (path, id, size) in rows.drain(..) {
+            map.entry(path).or_default().push(SnapshotInfo { id, size });
+        }
+        Ok(map
+            .into_iter()
+            .map(|(path, mut snapshots)| {
+                snapshots.sort_by(|a, b| b.id.cmp(&a.id));
+                SnapshotFile { path, snapshots }
+            })
+            .collect())
+    })
+}
+
+pub fn list_notes(
+    store: &Store,
+    now: u64,
+    policy: &Policy,
+    offset: u32,
+    limit: u32,
+) -> Result<NotePage, String> {
+    let files = list(store, now, policy)?;
+    let total = files.len() as u64;
+    let offset = offset as usize;
+    let limit = clamp_page(limit);
+    let notes = files
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|file| RecoveryNote {
+            count: file.snapshots.len() as u64,
+            path: file.path,
+        })
+        .collect();
+    Ok(NotePage {
+        notes,
+        offset: offset as u64,
+        total,
+    })
+}
+
+pub fn list_revisions(
+    store: &Store,
+    now: u64,
+    policy: &Policy,
+    rel: &str,
+    offset: u32,
+    limit: u32,
+) -> Result<RevisionPage, String> {
+    let files = list(store, now, policy)?;
+    let snapshots = files
+        .into_iter()
+        .find(|file| file.path == rel)
+        .map(|file| file.snapshots)
+        .unwrap_or_default();
+    let total = snapshots.len() as u64;
+    let offset = offset as usize;
+    let limit = clamp_page(limit);
+    let snapshots = snapshots.into_iter().skip(offset).take(limit).collect();
+    Ok(RevisionPage {
+        snapshots,
+        offset: offset as u64,
+        total,
+    })
+}
+
+pub fn read(store: &Store, rel: &str, id: u64) -> Result<String, String> {
+    with_lock(|| {
+        confine(store)?;
+        if !readable_rel(rel) {
+            return Err(format!("not a note: {rel}"));
+        }
+        let rel = encode_rel(rel);
+        let root = match open_existing(&store.history_root)? {
+            Some(dir) => dir,
+            None => return Err(format!("no such snapshot: {rel} {id}")),
+        };
+        let notes = open_notes(&root, false)?;
+        let Some(notes) = notes else {
+            return Err(format!("no such snapshot: {rel} {id}"));
+        };
+        let note = open_rel(&notes, &rel, false)?;
+        let Some(note) = note else {
+            return Err(format!("no such snapshot: {rel} {id}"));
+        };
+        let name = format!("{id}.snap");
+        match note.classify(OsStr::new(&name)).map_err(map_io)? {
+            Kind::File => {}
+            _ => return Err("snapshot path is not a real file".into()),
+        }
+        let text = read_file(&note, &name)?;
+        if text.len() as u64 > DEFAULT_MAX_NOTE_BYTES {
+            return Err("snapshot is too large".into());
+        }
+        Ok(text)
+    })
+}
+
+/// Move snapshots when a note or a folder is renamed. A missing history is fine.
+/// Deleting a note does not call this: its snapshots stay so it can be restored.
+pub fn relocate(store: &Store, from: &str, to: &str) -> Result<(), String> {
+    with_lock(|| relocate_locked(store, from, to))
+}
+
+pub fn clear(store: &Store) -> Result<(), String> {
+    with_lock(|| clear_locked(store))
+}
+
+/// Write `text` now, even inside the interval. Used when a restore is about to
+/// replace unsaved text and that text has to be durable first.
+pub fn preserve(store: &Store, rel: &str, text: &str, now: u64, policy: &Policy) -> Result<(), String> {
+    with_lock(|| {
+        if !eligible(rel) {
+            return Err(format!("not a note: {rel}"));
+        }
+        let text = normalize_editor(text);
+        if text.len() as u64 > policy.max_note_bytes {
+            return Err("snapshot is too large".into());
+        }
+        confine(store)?;
+        let root = open_creating(&store.history_root)?;
+        let notes = open_notes(&root, true)?.ok_or("file recovery history is not a directory")?;
+        let note = open_rel(&notes, rel, true)?.ok_or("snapshot path is not a directory")?;
+        sweep_tmps(&note);
+        if newest_text(&note)?.as_deref() != Some(text.as_str()) {
+            write_text_snap(&note, now, &text)?;
+            write_clock(&note, now)?;
+        }
+        prune_notes(&notes, now, policy, &store.history_root)?;
+        Ok(())
+    })
+}
+
+/// Promote due captures and prune. Runs even when recording is off, so disabled
+/// history does not sit on disk past the retention. Promotion itself waits until
+/// recording is on.
+pub fn maintain(store: &Store, now: u64, policy: &Policy) -> Result<(), String> {
+    with_lock(|| {
+        let _ = scan_locked(store, now, policy)?;
+        Ok(())
+    })
+}
+
+fn record_locked(
+    store: &Store,
+    rel: &str,
+    previous: Option<&str>,
+    new: &str,
+    now: u64,
+    policy: &Policy,
+) -> Result<(), String> {
+    if !policy.enabled || !eligible(rel) {
+        return Ok(());
+    }
+    let previous = previous.map(normalize_editor);
+    let new = normalize_editor(new);
+    confine(store)?;
+    let root = open_creating(&store.history_root)?;
+    let notes = open_notes(&root, true)?.ok_or("file recovery history is not a directory")?;
+    let note = open_rel(&notes, rel, true)?.ok_or("snapshot path is not a directory")?;
+    sweep_tmps(&note);
+    let ids = snap_ids(&note)?;
+    if let Some(prev) = previous.as_deref() {
+        if prev != new.as_str()
+            && ids.is_empty()
+            && prev.len() as u64 <= policy.max_note_bytes
+            && newest_text(&note)?.as_deref() != Some(prev)
+        {
+            write_text_snap(&note, now, prev)?;
+            adjust_known(&store.history_root, None, Some(prev.len() as u64));
+        }
+    }
+    if new.len() as u64 > policy.max_note_bytes {
+        return Ok(());
+    }
+    if newest_text(&note)?.as_deref() == Some(new.as_str()) {
+        let pending_before = counted_len(&store.history_root, &note, "pending.snap");
+        clear_pending(&note)?;
+        if let Some(old) = pending_before {
+            adjust_known(&store.history_root, Some(old), None);
+        }
+        return Ok(());
+    }
+    let clock = read_clock(&note)?;
+    let due = clock.is_none_or(|stamp| now.saturating_sub(stamp) >= policy.interval_ms);
+    if due {
+        let pending_before = counted_len(&store.history_root, &note, "pending.snap");
+        write_text_snap(&note, now, &new)?;
+        write_clock(&note, now)?;
+        clear_pending(&note)?;
+        adjust_known(&store.history_root, None, Some(new.len() as u64));
+        if let Some(old) = pending_before {
+            adjust_known(&store.history_root, Some(old), None);
+        }
+    } else {
+        let pending_before = counted_len(&store.history_root, &note, "pending.snap");
+        let at = clock.unwrap_or(now).saturating_add(policy.interval_ms);
+        write_bytes(&note, "pending.snap", new.as_bytes())?;
+        write_bytes(&note, "pending.due", at.to_string().as_bytes())?;
+        write_bytes(&note, "pending.at", now.to_string().as_bytes())?;
+        adjust_known(&store.history_root, pending_before, Some(new.len() as u64));
+    }
+    Ok(())
+}
+
+fn relocate_locked(store: &Store, from: &str, to: &str) -> Result<(), String> {
+    if from.is_empty() || from == to {
+        return Ok(());
+    }
+    if !readable_rel(from) || !readable_rel(to) {
+        return Err(format!("invalid snapshot path: {from}"));
+    }
+    let from = encode_rel(from);
+    let to = encode_rel(to);
+    if from == to {
+        return Ok(());
+    }
+    confine(store)?;
+    let Some(root) = open_existing(&store.history_root)? else {
+        return Ok(());
+    };
+    let Some(notes) = open_notes(&root, false)? else {
+        return Ok(());
+    };
+    let Some(src) = open_rel(&notes, &from, false)? else {
+        return Ok(());
+    };
+    let src_parent = parent_rel(&notes, &from)?;
+    let src_name = OsStr::new(from.rsplit('/').next().unwrap_or(&from)).to_os_string();
+    if src_parent.classify(&src_name).map_err(map_io)? != Kind::Dir {
+        return Err("file recovery refused to follow a symlink".into());
+    }
+    let dst_parent = parent_rel_create(&notes, &to)?;
+    let dst_name = OsStr::new(to.rsplit('/').next().unwrap_or(&to)).to_os_string();
+    match dst_parent.classify(&dst_name) {
+        Err(e) if is_missing(&e) => {
+            rename_at(&src_parent, &src_name, &dst_parent, &dst_name).map_err(map_io)?;
+            Ok(())
+        }
+        Err(e) => Err(map_io(e)),
+        Ok(Kind::Symlink) | Ok(Kind::Other) => Err("file recovery refused to follow a symlink".into()),
+        Ok(Kind::File) => Err("snapshot destination is not a directory".into()),
+        Ok(Kind::Dir) => {
+            let dst = dst_parent.open_dir_child(&dst_name).map_err(map_io)?;
+            merge_dirs(&src, &dst)?;
+            clear_contents(&src)?;
+            if src_parent.same_dir(&src_name, &src)? {
+                src_parent.unlink(&src_name, true).map_err(map_io)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn clear_locked(store: &Store) -> Result<(), String> {
+    confine(store)?;
+    // A partial delete must not leave a known total that no longer matches the tree.
+    forget_ledger(&store.history_root);
+    let Some(parent_path) = store.history_root.parent() else {
+        return Err("file recovery path escapes".into());
+    };
+    let Some(name) = store.history_root.file_name() else {
+        return Err("file recovery path escapes".into());
+    };
+    let parent = match open_existing(parent_path)? {
+        Some(dir) => dir,
+        None => {
+            reset_ledger(&store.history_root);
+            return Ok(());
+        }
+    };
+    let child = match parent.open_dir_child(name) {
+        Ok(dir) => dir,
+        Err(e) if is_missing(&e) => {
+            reset_ledger(&store.history_root);
+            return Ok(());
+        }
+        Err(e) if is_not_dir(&e) => {
+            return Err("file recovery history path is a symlink".into());
+        }
+        Err(e) => return Err(map_io(e)),
+    };
+    clear_contents(&child)?;
+    if parent.same_dir(name, &child)? {
+        parent.unlink(name, true).map_err(map_io)?;
+    }
+    reset_ledger(&store.history_root);
+    Ok(())
+}
+
+fn scan_locked(store: &Store, now: u64, policy: &Policy) -> Result<Vec<(String, u64, u64)>, String> {
+    confine(store)?;
+    let Some(root) = open_existing(&store.history_root)? else {
+        return Ok(Vec::new());
+    };
+    let Some(notes) = open_notes(&root, false)? else {
+        return Ok(Vec::new());
+    };
+    let cutoff = now.saturating_sub(policy.retention_ms);
+    expire_tree(&notes, cutoff, policy.interval_ms)?;
+    if policy.enabled {
+        promote_all(&notes, now, policy)?;
+    }
+    prune_notes(&notes, now, policy, &store.history_root)?;
+    let Some(notes) = open_notes(&root, false)? else {
+        return Ok(Vec::new());
+    };
+    let mut rows = Vec::new();
+    collect(&notes, "", &mut rows)?;
+    Ok(rows)
+}
+
+fn promote_all(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
+    let names = dir.entries().map_err(map_io)?;
+    if names.iter().any(|name| name == "pending.snap") {
+        promote_one(dir, now, policy)?;
+    }
+    for name in names {
+        let label = name.to_string_lossy();
+        if label == "." || label == ".." {
+            continue;
+        }
+        if dir.classify(&name).ok() == Some(Kind::Dir) {
+            let child = dir.open_dir_child(&name).map_err(map_io)?;
+            promote_all(&child, now, policy)?;
+        }
+    }
+    Ok(())
+}
+
+fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
+    let Some(due) = read_clock_file(dir, "pending.due")? else {
+        return Ok(());
+    };
+    if now < due {
+        return Ok(());
+    }
+    let Some(captured) = pending_captured(dir, policy.interval_ms)? else {
+        clear_pending(dir)?;
+        return Ok(());
+    };
+    // A capture that is already past retention is deleted, not published under a fresh id.
+    if captured < now.saturating_sub(policy.retention_ms) {
+        clear_pending(dir)?;
+        return Ok(());
+    }
+    let text = match read_file_opt(dir, "pending.snap")? {
+        Some(text) => text,
+        None => {
+            clear_pending(dir)?;
+            return Ok(());
+        }
+    };
+    if text.len() as u64 <= policy.max_note_bytes && newest_text(dir)?.as_deref() != Some(text.as_str())
+    {
+        write_text_snap(dir, captured, &text)?;
+        write_clock(dir, now)?;
+    }
+    clear_pending(dir)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChargeKind {
+    Snap,
+    Pending,
+}
+
+#[derive(Clone)]
+struct Charge {
+    rel: String,
+    id: u64,
+    bytes: u64,
+    kind: ChargeKind,
+}
+
+/// Age, bytes, and entry count. Pending files and clocks count. Dot-prefixed
+/// directories are walked, so a renamed history tree cannot hide snapshots.
+/// The full walk runs on maintenance and list. A save updates the ledger only
+/// when that total is already known.
+fn prune_notes(notes: &Dir, now: u64, policy: &Policy, history_root: &Path) -> Result<(), String> {
+    let cutoff = now.saturating_sub(policy.retention_ms);
+    expire_tree(notes, cutoff, policy.interval_ms)?;
+    drop_obsolete_meta(notes)?;
+    let mut charges = Vec::new();
+    account_tree(notes, "", &mut charges)?;
+    charges.sort_by_key(|charge| charge.id);
+    let mut total: u64 = charges.iter().map(|charge| charge.bytes.saturating_add(policy.entry_overhead)).sum();
+    let mut count = charges.len();
+    let mut drop = Vec::new();
+    let mut index = 0;
+    while index < charges.len() && (total > policy.max_total_bytes || count > policy.max_entries) {
+        total = total.saturating_sub(charges[index].bytes.saturating_add(policy.entry_overhead));
+        drop.push(charges[index].clone());
+        count = count.saturating_sub(1);
+        index += 1;
+    }
+    for charge in drop {
+        let Some(dir) = walk_rel(notes, &charge.rel)? else { continue };
+        match charge.kind {
+            ChargeKind::Pending => clear_pending(&dir)?,
+            ChargeKind::Snap => {
+                let name = format!("{}.snap", charge.id);
+                if dir.classify(OsStr::new(&name)).ok() == Some(Kind::File) {
+                    dir.unlink(OsStr::new(&name), false).map_err(map_io)?;
+                }
+            }
+        }
+    }
+    drop_obsolete_meta(notes)?;
+    remove_empty(notes)?;
+    remember_ledger(history_root, &charges[index..]);
+    Ok(())
+}
+
+/// Byte and entry totals for one history root. Unknown totals are not scanned
+/// on the save path; list and maintenance reconcile the tree and mark them known.
+struct Ledger {
+    bytes: u64,
+    entries: usize,
+    known: bool,
+}
+
+fn ledgers() -> &'static Mutex<HashMap<PathBuf, Ledger>> {
+    static LEDGERS: OnceLock<Mutex<HashMap<PathBuf, Ledger>>> = OnceLock::new();
+    LEDGERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_ledger(root: &Path, charges: &[Charge]) {
+    let bytes = charges.iter().fold(0u64, |sum, charge| sum.saturating_add(charge.bytes));
+    ledgers().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        root.to_path_buf(),
+        Ledger {
+            bytes,
+            entries: charges.len(),
+            known: true,
+        },
+    );
+}
+
+fn forget_ledger(root: &Path) {
+    if let Some(ledger) = ledgers().lock().unwrap_or_else(|e| e.into_inner()).get_mut(root) {
+        ledger.known = false;
+    }
+}
+
+fn reset_ledger(root: &Path) {
+    ledgers().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        root.to_path_buf(),
+        Ledger {
+            bytes: 0,
+            entries: 0,
+            known: true,
+        },
+    );
+}
+
+/// `before` is the pending body being replaced or removed. `after` is the body
+/// just written. A missing ledger, or one marked unknown, is left alone.
+fn adjust_known(root: &Path, before: Option<u64>, after: Option<u64>) {
+    let mut map = ledgers().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ledger) = map.get_mut(root) else { return };
+    if !ledger.known {
+        return;
+    }
+    match (before, after) {
+        (Some(old), Some(new)) => {
+            ledger.bytes = ledger.bytes.saturating_sub(old).saturating_add(new);
+        }
+        (Some(old), None) => {
+            ledger.bytes = ledger.bytes.saturating_sub(old);
+            ledger.entries = ledger.entries.saturating_sub(1);
+        }
+        (None, Some(new)) => {
+            ledger.bytes = ledger.bytes.saturating_add(new);
+            ledger.entries = ledger.entries.saturating_add(1);
+        }
+        (None, None) => {}
+    }
+}
+
+/// Length of a snapshot file. A stat failure marks the ledger unknown instead of
+/// guessing that the file is absent.
+fn counted_len(root: &Path, dir: &Dir, name: &str) -> Option<u64> {
+    match file_len(dir, OsStr::new(name)) {
+        Ok(len) => len,
+        Err(_) => {
+            forget_ledger(root);
+            None
+        }
+    }
+}
+
+fn pending_captured(dir: &Dir, interval_ms: u64) -> Result<Option<u64>, String> {
+    if let Some(at) = read_clock_file(dir, "pending.at")? {
+        return Ok(Some(at));
+    }
+    // Older pending files stored only the due time. The capture is due minus
+    // the interval, or the due time itself when the interval is zero.
+    let Some(due) = read_clock_file(dir, "pending.due")? else {
+        return Ok(None);
+    };
+    if interval_ms == 0 {
+        return Ok(Some(due));
+    }
+    Ok(Some(due.saturating_sub(interval_ms)))
+}
+
+fn expire_tree(dir: &Dir, cutoff: u64, interval_ms: u64) -> Result<(), String> {
+    let names = dir.entries().map_err(map_io)?;
+    if dir.classify(OsStr::new("pending.snap")).ok() == Some(Kind::File) {
+        if pending_captured(dir, interval_ms)?.is_some_and(|at| at < cutoff) {
+            clear_pending(dir)?;
+        }
+    }
+    for name in names {
+        let label = name.to_string_lossy();
+        if skip_walk(&label) {
+            continue;
+        }
+        match dir.classify(&name) {
+            Err(err) if is_missing(&err) => continue,
+            Err(err) => return Err(map_io(err)),
+            Ok(Kind::Dir) => {
+                let child = dir.open_dir_child(&name).map_err(map_io)?;
+                expire_tree(&child, cutoff, interval_ms)?;
+            }
+            Ok(Kind::File) => {
+                if let Some(id) = label.strip_suffix(".snap").and_then(|text| text.parse::<u64>().ok()) {
+                    if id < cutoff {
+                        dir.unlink(&name, false).map_err(map_io)?;
+                    }
+                }
+            }
+            Ok(Kind::Symlink) | Ok(Kind::Other) => {}
+        }
+    }
+    Ok(())
+}
+
+fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>) -> Result<(), String> {
+    let names = dir.entries().map_err(map_io)?;
+    let mut pending_bytes: Option<u64> = None;
+    let mut pending_id: Option<u64> = None;
+    for name in names {
+        let label = name.to_string_lossy();
+        if skip_walk(&label) {
+            continue;
+        }
+        match dir.classify(&name).map_err(map_io)? {
+            Kind::Symlink | Kind::Other => {}
+            Kind::Dir => {
+                let child = dir.open_dir_child(&name).map_err(map_io)?;
+                let child_rel = if rel.is_empty() { label.into_owned() } else { format!("{rel}/{label}") };
+                account_tree(&child, &child_rel, out)?;
+            }
+            Kind::File if !rel.is_empty() => {
+                if let Some(id) = label.strip_suffix(".snap").and_then(|text| text.parse::<u64>().ok()) {
+                    if let Some(bytes) = file_len(dir, &name)? {
+                        out.push(Charge { rel: rel.to_string(), id, bytes, kind: ChargeKind::Snap });
+                    }
+                } else if label == "pending.snap" {
+                    pending_bytes = file_len(dir, &name)?;
+                } else if label == "pending.at" {
+                    pending_id = read_clock_file(dir, "pending.at")?;
+                }
+            }
+            Kind::File => {}
+        }
+    }
+    if let Some(bytes) = pending_bytes {
+        out.push(Charge {
+            rel: rel.to_string(),
+            id: pending_id.unwrap_or(0),
+            bytes,
+            kind: ChargeKind::Pending,
+        });
+    }
+    Ok(())
+}
+
+/// A note directory with no snapshot and no pending body does not keep a clock.
+fn drop_obsolete_meta(dir: &Dir) -> Result<(), String> {
+    let names = dir.entries().map_err(map_io)?;
+    let mut snaps = false;
+    let mut pending = false;
+    let mut children = Vec::new();
+    for name in &names {
+        let label = name.to_string_lossy();
+        if skip_walk(&label) {
+            continue;
+        }
+        match dir.classify(name).map_err(map_io)? {
+            Kind::Dir => children.push(name.clone()),
+            Kind::File if label == "pending.snap" => pending = true,
+            Kind::File if label.strip_suffix(".snap").is_some_and(|id| id.parse::<u64>().is_ok()) => snaps = true,
+            _ => {}
+        }
+    }
+    if !snaps && !pending {
+        for name in ["clock", "pending.due", "pending.at"] {
+            if dir.classify(OsStr::new(name)).ok() == Some(Kind::File) {
+                dir.unlink(OsStr::new(name), false).map_err(map_io)?;
+            }
+        }
+    }
+    for name in children {
+        let child = dir.open_dir_child(&name).map_err(map_io)?;
+        drop_obsolete_meta(&child)?;
+    }
+    Ok(())
+}
+
+fn skip_walk(label: &str) -> bool {
+    label == "." || label == ".."
+}
+
+/// Descend `rel`, including a component that starts with `.`. `.` and `..` are refused.
+fn walk_rel(notes: &Dir, rel: &str) -> Result<Option<Dir>, String> {
+    if rel.is_empty() {
+        return Ok(Some(notes.try_clone().map_err(map_io)?));
+    }
+    let mut dir = notes.try_clone().map_err(map_io)?;
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("invalid snapshot path: {rel}"));
+        }
+        match dir.open_dir_child(OsStr::new(part)) {
+            Ok(child) => dir = child,
+            Err(err) if is_missing(&err) || is_not_dir(&err) => return Ok(None),
+            Err(err) => return Err(map_io(err)),
+        }
+    }
+    Ok(Some(dir))
+}
+
+fn confine(store: &Store) -> Result<(), String> {
+    if !store.history_root.is_absolute()
+        || store
+            .history_root
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("file recovery path escapes".into());
+    }
+    if store.history_root == store.vault_root || store.history_root.starts_with(&store.vault_root) {
+        return Err("file recovery refused to write inside the vault".into());
+    }
+    Ok(())
+}
+
+fn open_existing(path: &Path) -> Result<Option<Dir>, String> {
+    match open_chain(path, false) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(err) if is_absent_msg(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn open_creating(path: &Path) -> Result<Dir, String> {
+    open_chain(path, true)
+}
+
+fn open_chain(path: &Path, create: bool) -> Result<Dir, String> {
+    if !path.is_absolute() {
+        return Err("file recovery path escapes".into());
+    }
+    let mut dir = Dir::root()?;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => dir = step(&dir, name, create)?,
+            _ => return Err("file recovery path escapes".into()),
+        }
+    }
+    Ok(dir)
+}
+
+fn step(parent: &Dir, name: &OsStr, create: bool) -> Result<Dir, String> {
+    match parent.open_dir_child(name) {
+        Ok(child) => Ok(child),
+        // A symlink opened with O_DIRECTORY|O_NOFOLLOW is ENOTDIR here, and ELOOP
+        // on other kernels. A real file is ENOTDIR too. Either way, do not descend.
+        Err(err) if is_not_dir(&err) => Err("file recovery refused to follow a symlink".into()),
+        Err(err) if is_missing(&err) && create => {
+            parent.mkdir(name).map_err(map_io)?;
+            match parent.open_dir_child(name) {
+                Ok(child) => Ok(child),
+                Err(err) if is_not_dir(&err) => Err("file recovery refused to follow a symlink".into()),
+                Err(err) => Err(map_io(err)),
+            }
+        }
+        Err(err) => Err(map_io(err)),
+    }
+}
+
+fn open_notes(root: &Dir, create: bool) -> Result<Option<Dir>, String> {
+    match step(root, OsStr::new("notes"), create) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(err) if !create && is_absent_msg(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn open_rel(notes: &Dir, rel: &str, create: bool) -> Result<Option<Dir>, String> {
+    if !safe_rel(rel) {
+        return Err(format!("invalid snapshot path: {rel}"));
+    }
+    let mut dir = notes.try_clone().map_err(map_io)?;
+    for part in rel.split('/') {
+        match step(&dir, OsStr::new(part), create) {
+            Ok(child) => dir = child,
+            Err(err) if !create && is_absent_msg(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Some(dir))
+}
+
+fn parent_rel(notes: &Dir, rel: &str) -> Result<Dir, String> {
+    match rel.rsplit_once('/') {
+        Some((parent, _)) => open_rel(notes, parent, false)?.ok_or_else(|| "snapshot path is not a directory".into()),
+        None => notes.try_clone().map_err(map_io),
+    }
+}
+
+fn parent_rel_create(notes: &Dir, rel: &str) -> Result<Dir, String> {
+    match rel.rsplit_once('/') {
+        Some((parent, _)) => {
+            open_rel(notes, parent, true)?.ok_or_else(|| "snapshot path is not a directory".into())
+        }
+        None => notes.try_clone().map_err(map_io),
+    }
+}
+
+fn safe_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && rel.len() <= 1024
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && !rel.contains('\0')
+        && rel
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != ".." && !part.starts_with('.'))
+}
+
+/// A vault path that may contain a hidden component. New snapshots still use
+/// [`eligible`], which refuses those. A rename keeps the history under an
+/// encoded name so it stays listed and inside the cap.
+fn readable_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && rel.len() <= 1024
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && !rel.contains('\0')
+        && rel.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn encode_part(part: &str) -> String {
+    if let Some(rest) = part.strip_prefix('~') {
+        format!("~~{rest}")
+    } else if let Some(rest) = part.strip_prefix('.') {
+        format!("~.{rest}")
+    } else {
+        part.to_string()
+    }
+}
+
+fn decode_part(part: &str) -> String {
+    if let Some(rest) = part.strip_prefix("~~") {
+        format!("~{rest}")
+    } else if let Some(rest) = part.strip_prefix("~.") {
+        format!(".{rest}")
+    } else {
+        part.to_string()
+    }
+}
+
+fn encode_rel(rel: &str) -> String {
+    rel.split('/').map(encode_part).collect::<Vec<_>>().join("/")
+}
+
+fn decode_rel_part(label: &str) -> String {
+    decode_part(label)
+}
+
+fn collect(dir: &Dir, rel: &str, out: &mut Vec<(String, u64, u64)>) -> Result<(), String> {
+    for name in dir.entries().map_err(map_io)? {
+        let label = name.to_string_lossy();
+        if label.starts_with('.') {
+            continue;
+        }
+        let shown = decode_rel_part(&label);
+        match dir.classify(&name).map_err(map_io)? {
+            Kind::Symlink | Kind::Other => continue,
+            Kind::Dir => {
+                let child = dir.open_dir_child(&name).map_err(map_io)?;
+                let child_rel = if rel.is_empty() {
+                    shown
+                } else {
+                    format!("{rel}/{shown}")
+                };
+                collect(&child, &child_rel, out)?;
+            }
+            Kind::File if !rel.is_empty() => {
+                if let Some(id) = label.strip_suffix(".snap").and_then(|s| s.parse::<u64>().ok()) {
+                    if let Some(size) = file_len(dir, &name)? {
+                        out.push((rel.to_string(), id, size));
+                    }
+                }
+            }
+            Kind::File => {}
+        }
+    }
+    Ok(())
+}
+
+fn snap_ids(dir: &Dir) -> Result<Vec<u64>, String> {
+    let mut ids = Vec::new();
+    for name in dir.entries().map_err(map_io)? {
+        let label = name.to_string_lossy();
+        let Some(id) = label.strip_suffix(".snap").and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if dir.classify(&name).ok() == Some(Kind::File) {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+fn newest_text(dir: &Dir) -> Result<Option<String>, String> {
+    let ids = snap_ids(dir)?;
+    let Some(id) = ids.last() else {
+        return Ok(None);
+    };
+    read_file_opt(dir, &format!("{id}.snap"))
+}
+
+fn write_text_snap(dir: &Dir, now: u64, text: &str) -> Result<u64, String> {
+    let mut id = now;
+    loop {
+        let name = format!("{id}.snap");
+        match dir.classify(OsStr::new(&name)) {
+            Err(err) if is_missing(&err) => {
+                write_bytes(dir, &name, text.as_bytes())?;
+                return Ok(id);
+            }
+            Ok(Kind::File) => {
+                let next = id.saturating_add(1);
+                if next == id {
+                    return Err("snapshot id overflow".into());
+                }
+                id = next;
+            }
+            Ok(Kind::Symlink) => return Err("snapshot path is a symlink".into()),
+            Ok(_) => return Err("snapshot path is not a file".into()),
+            Err(err) => return Err(map_io(err)),
+        }
+    }
+}
+
+fn write_clock(dir: &Dir, now: u64) -> Result<(), String> {
+    write_bytes(dir, "clock", now.to_string().as_bytes())
+}
+
+fn read_clock(dir: &Dir) -> Result<Option<u64>, String> {
+    read_clock_file(dir, "clock")
+}
+
+fn read_clock_file(dir: &Dir, name: &str) -> Result<Option<u64>, String> {
+    Ok(read_file_opt(dir, name)?
+        .and_then(|text| text.trim().parse::<u64>().ok()))
+}
+
+/// Copy one pending timestamp as part of the pending body. A missing source
+/// file removes the destination's stale stamp so the body and its capture time stay together.
+fn copy_pending_time(src: &Dir, dst: &Dir, name: &str) -> Result<(), String> {
+    match read_clock_file(src, name)? {
+        Some(value) => write_bytes(dst, name, value.to_string().as_bytes()),
+        None => {
+            if dst.classify(OsStr::new(name)).ok() == Some(Kind::File) {
+                dst.unlink(OsStr::new(name), false).map_err(map_io)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn clear_pending(dir: &Dir) -> Result<(), String> {
+    for name in ["pending.snap", "pending.due", "pending.at"] {
+        if dir.classify(OsStr::new(name)).ok() == Some(Kind::File) {
+            dir.unlink(OsStr::new(name), false).map_err(map_io)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> Result<(), String> {
+    match dir.classify(OsStr::new(name)) {
+        Ok(Kind::Symlink) => return Err("file recovery refused to follow a symlink".into()),
+        Ok(Kind::Dir) => return Err("snapshot path is not a file".into()),
+        Ok(Kind::File) | Ok(Kind::Other) | Err(_) => {}
+    }
+    let tmp = format!(".{}.{}.tmp", name.trim_start_matches('.'), std::process::id());
+    let mut file = dir.create_new(OsStr::new(&tmp)).map_err(map_io)?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    dir.rename_child(OsStr::new(&tmp), dir, OsStr::new(name))
+        .map_err(map_io)?;
+    Ok(())
+}
+
+fn read_file(dir: &Dir, name: &str) -> Result<String, String> {
+    read_file_opt(dir, name)?.ok_or_else(|| format!("no such snapshot: {name}"))
+}
+
+fn read_file_opt(dir: &Dir, name: &str) -> Result<Option<String>, String> {
+    match dir.classify(OsStr::new(name)) {
+        Err(err) if is_missing(&err) => Ok(None),
+        Err(err) => Err(map_io(err)),
+        Ok(Kind::File) => {
+            let mut file = dir.open_file(OsStr::new(name)).map_err(map_io)?;
+            let len = file.metadata().map_err(|e| e.to_string())?.len();
+            if len > DEFAULT_MAX_NOTE_BYTES {
+                return Err("snapshot is too large".into());
+            }
+            let mut bytes = Vec::new();
+            io::Read::take(&mut file, DEFAULT_MAX_NOTE_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > DEFAULT_MAX_NOTE_BYTES {
+                return Err("snapshot is too large".into());
+            }
+            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+        Ok(_) => Err("snapshot path is not a real file".into()),
+    }
+}
+
+fn file_len(dir: &Dir, name: &OsStr) -> Result<Option<u64>, String> {
+    match dir.open_file(name) {
+        Ok(file) => Ok(Some(file.metadata().map_err(|e| e.to_string())?.len())),
+        Err(err) if is_missing(&err) || is_eloop(&err) => Ok(None),
+        Err(err) => Err(map_io(err)),
+    }
+}
+
+fn merge_file(src: &Dir, dst: &Dir, name: &OsStr) -> Result<(), String> {
+    let label = name.to_string_lossy();
+    let snap_id = label.strip_suffix(".snap").and_then(|id| id.parse::<u64>().ok());
+    let pending = label == "pending.snap";
+    let meta = label == "clock" || label == "pending.due" || label == "pending.at";
+    if snap_id.is_none() && !pending && !meta {
+        return Ok(());
+    }
+    match dst.classify(name) {
+        Err(err) if is_missing(&err) => {
+            // The rename removes the source only once the destination has the file.
+            rename_at(src, name, dst, name).map_err(map_io)?;
+            Ok(())
+        }
+        Err(err) => Err(map_io(err)),
+        Ok(Kind::Symlink) | Ok(Kind::Other) => Err("file recovery refused to follow a symlink".into()),
+        Ok(Kind::Dir) => Err("snapshot destination is not a file".into()),
+        Ok(Kind::File) if label == "clock" => {
+            let src_clock = read_clock_file(src, "clock")?;
+            let dst_clock = read_clock_file(dst, "clock")?;
+            let merged = match (src_clock, dst_clock) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, dst_only) => dst_only,
+            };
+            if let Some(value) = merged {
+                if dst_clock != Some(value) {
+                    write_clock(dst, value)?;
+                }
+            }
+            Ok(())
+        }
+        Ok(Kind::File) if label == "pending.at" || label == "pending.due" => Ok(()),
+        Ok(Kind::File) if pending => {
+            let src_text = read_file(src, "pending.snap")?;
+            let dst_text = read_file(dst, "pending.snap")?;
+            if src_text != dst_text {
+                // The destination pending may belong to a deleted note. Keep it
+                // as a snapshot, then the note being renamed owns the pending slot.
+                if newest_text(dst)?.as_deref() != Some(dst_text.as_str()) {
+                    let at = pending_captured(dst, 0)?.unwrap_or_else(now_ms);
+                    write_text_snap(dst, at, &dst_text)?;
+                }
+                write_bytes(dst, "pending.snap", src_text.as_bytes())?;
+            }
+            copy_pending_time(src, dst, "pending.at")?;
+            copy_pending_time(src, dst, "pending.due")?;
+            Ok(())
+        }
+        Ok(Kind::File) => {
+            let id = snap_id.ok_or_else(|| "snapshot path is not a file".to_string())?;
+            let src_name = format!("{id}.snap");
+            let src_text = read_file(src, &src_name)?;
+            let dst_text = read_file(dst, &src_name)?;
+            if src_text != dst_text {
+                // A fresh id when the timestamps collide. The source file stays
+                // until this merge returns and the caller clears it.
+                write_text_snap(dst, id, &src_text)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn merge_dirs(src: &Dir, dst: &Dir) -> Result<(), String> {
+    for name in src.entries().map_err(map_io)? {
+        match src.classify(&name).map_err(map_io)? {
+            Kind::Symlink | Kind::Other => continue,
+            Kind::Dir => match dst.classify(&name) {
+                Err(err) if is_missing(&err) => {
+                    rename_at(src, &name, dst, &name).map_err(map_io)?;
+                }
+                Ok(Kind::Dir) => {
+                    let child_src = src.open_dir_child(&name).map_err(map_io)?;
+                    let child_dst = dst.open_dir_child(&name).map_err(map_io)?;
+                    merge_dirs(&child_src, &child_dst)?;
+                }
+                Ok(Kind::Symlink) | Ok(Kind::Other) => {
+                    return Err("file recovery refused to follow a symlink".into());
+                }
+                Ok(_) => return Err("snapshot destination is not a directory".into()),
+                Err(err) => return Err(map_io(err)),
+            },
+            Kind::File => {
+                merge_file(src, dst, &name)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clear_contents(dir: &Dir) -> Result<(), String> {
+    for name in dir.entries().map_err(map_io)? {
+        match dir.classify(&name).map_err(map_io)? {
+            Kind::Symlink | Kind::File | Kind::Other => {
+                dir.unlink(&name, false).map_err(map_io)?;
+            }
+            Kind::Dir => {
+                let child = dir.open_dir_child(&name).map_err(map_io)?;
+                clear_contents(&child)?;
+                if dir.same_dir(&name, &child)? {
+                    dir.unlink(&name, true).map_err(map_io)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_empty(dir: &Dir) -> Result<(), String> {
+    for name in dir.entries().map_err(map_io)? {
+        if dir.classify(&name).ok() == Some(Kind::Dir) {
+            let child = dir.open_dir_child(&name).map_err(map_io)?;
+            remove_empty(&child)?;
+            if child.entries().map_err(map_io)?.is_empty() && dir.same_dir(&name, &child)? {
+                dir.unlink(&name, true).map_err(map_io)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sweep_tmps(dir: &Dir) {
+    let Ok(names) = dir.entries() else { return };
+    for name in names {
+        let label = name.to_string_lossy();
+        if label.starts_with('.') && label.ends_with(".tmp") && dir.classify(&name).ok() == Some(Kind::File)
+        {
+            let _ = dir.unlink(&name, false);
+        }
+    }
+}
+
+fn clamp_page(limit: u32) -> usize {
+    limit.clamp(1, PAGE_MAX) as usize
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Dir,
+    File,
+    Symlink,
+    Other,
+}
+
+struct Dir {
+    file: File,
+}
+
+impl Dir {
+    fn root() -> Result<Self, String> {
+        let fd = unsafe { openat(AT_FDCWD, c"/".as_ptr().cast(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(map_io(io::Error::last_os_error()));
+        }
+        Ok(Self {
+            file: unsafe { File::from_raw_fd(fd) },
+        })
+    }
+
+    fn raw(&self) -> i32 {
+        self.file.as_raw_fd()
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+        })
+    }
+
+    fn open_dir_child(&self, name: &OsStr) -> io::Result<Self> {
+        let fd = self.open_at(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)?;
+        Ok(Self {
+            file: unsafe { File::from_raw_fd(fd) },
+        })
+    }
+
+    fn mkdir(&self, name: &OsStr) -> io::Result<()> {
+        let c = c_name(name)?;
+        let rc = unsafe { mkdirat(self.raw(), c.as_ptr(), 0o755) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn classify(&self, name: &OsStr) -> io::Result<Kind> {
+        // O_PATH does not open the inode, so a device node or a fifo cannot
+        // block or invoke a driver. O_NOFOLLOW plus O_PATH yields the symlink
+        // itself on Linux; other kernels return ELOOP. Neither is a file.
+        match self.open_at(name, O_PATH | O_NOFOLLOW | O_CLOEXEC) {
+            Ok(fd) => {
+                let file = unsafe { File::from_raw_fd(fd) };
+                let kind = file.metadata()?.file_type();
+                if kind.is_symlink() {
+                    Ok(Kind::Symlink)
+                } else if kind.is_dir() {
+                    Ok(Kind::Dir)
+                } else if kind.is_file() {
+                    Ok(Kind::File)
+                } else {
+                    Ok(Kind::Other)
+                }
+            }
+            Err(err) if is_eloop(&err) => Ok(Kind::Symlink),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn entries(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        let proc = format!("/proc/self/fd/{}", self.raw());
+        let mut names = Vec::new();
+        for entry in fs::read_dir(proc)? {
+            names.push(entry?.file_name());
+        }
+        Ok(names)
+    }
+
+    fn unlink(&self, name: &OsStr, directory: bool) -> io::Result<()> {
+        let c = c_name(name)?;
+        let flags = if directory { AT_REMOVEDIR } else { 0 };
+        if unsafe { unlinkat(self.raw(), c.as_ptr(), flags) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn rename_child(&self, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
+        rename_at(self, from, to_dir, to)
+    }
+
+    fn create_new(&self, name: &OsStr) -> io::Result<File> {
+        let fd = self.open_at(name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)?;
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn open_file(&self, name: &OsStr) -> io::Result<File> {
+        let fd = self.open_at(name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)?;
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok(file)
+    }
+
+    fn same_dir(&self, name: &OsStr, child: &Dir) -> Result<bool, String> {
+        let again = match self.open_dir_child(name) {
+            Ok(dir) => dir,
+            Err(err) if is_missing(&err) || is_not_dir(&err) => return Ok(false),
+            Err(err) => return Err(map_io(err)),
+        };
+        let left = ident(&again.file).map_err(|e| e.to_string())?;
+        let right = ident(&child.file).map_err(|e| e.to_string())?;
+        Ok(left == right)
+    }
+
+    fn open_at(&self, name: &OsStr, flags: i32) -> io::Result<i32> {
+        let c = c_name(name)?;
+        let fd = unsafe { openat(self.raw(), c.as_ptr(), flags, 0o644) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(fd)
+        }
+    }
+}
+
+fn rename_at(from_dir: &Dir, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
+    let left = c_name(from)?;
+    let right = c_name(to)?;
+    if unsafe { renameat(from_dir.raw(), left.as_ptr(), to_dir.raw(), right.as_ptr()) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn c_name(name: &OsStr) -> io::Result<CString> {
+    CString::new(name.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in name"))
+}
+
+fn ident(file: &File) -> io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn is_missing(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(2)
+}
+
+fn is_eloop(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(40)
+}
+
+/// O_DIRECTORY|O_NOFOLLOW on a symlink is ENOTDIR (20) on this kernel and ELOOP
+/// (40) on others. A regular file is also ENOTDIR. Neither may be treated as missing.
+fn is_not_dir(err: &io::Error) -> bool {
+    is_eloop(err) || err.raw_os_error() == Some(20)
+}
+
+fn map_io(err: io::Error) -> String {
+    if is_not_dir(&err) {
+        "file recovery refused to follow a symlink".into()
+    } else {
+        err.to_string()
+    }
+}
+
+fn is_absent_msg(err: &str) -> bool {
+    err.ends_with("(os error 2)") || err.contains("No such file")
+}
+
+fn json_value(vault_root: &Path, name: &str) -> Option<serde_json::Value> {
+    let dir = vault_root.join(".grove");
+    let dir_meta = fs::symlink_metadata(&dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    let full = dir.join(name);
+    let meta = fs::symlink_metadata(&full).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1_048_576 {
+        return None;
+    }
+    let text = fs::read_to_string(full).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn vault_key(vault: &Path) -> String {
+    let raw = vault.to_string_lossy();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in raw.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let name: String = vault
+        .file_name()
+        .map(|n| {
+            n.to_string_lossy()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(40)
+                .collect()
+        })
+        .unwrap_or_default();
+    let name = if name.is_empty() { "vault".to_string() } else { name };
+    format!("{name}-{hash:016x}")
+}
+
+fn with_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+struct SaveBody {
+    config_dir: PathBuf,
+    vault_root: PathBuf,
+    path: String,
+    content: Option<String>,
+    safeguard: Option<String>,
+}
+
+enum Item {
+    Save(SaveBody),
+    Rename {
+        config_dir: PathBuf,
+        vault_root: PathBuf,
+        from: String,
+        to: String,
+    },
+    Clear {
+        config_dir: PathBuf,
+        vault_root: PathBuf,
+        ack: Option<Sender<Result<(), String>>>,
+    },
+    Preserve {
+        config_dir: PathBuf,
+        vault_root: PathBuf,
+        path: String,
+        text: String,
+        ack: Option<Sender<Result<(), String>>>,
+    },
+    Maintain {
+        config_dir: PathBuf,
+        vault_root: PathBuf,
+    },
+}
+
+struct Shared {
+    items: VecDeque<Item>,
+    wake: SyncSender<()>,
+}
+
+/// True once `now` has reached `deadline`. An early wake must not move `deadline`.
+fn maintenance_ready(now: Instant, deadline: Instant) -> bool {
+    now >= deadline
+}
+
+fn next_maintenance(now: Instant) -> Instant {
+    now + MAINTAIN_EVERY
+}
+
+fn enqueue(item: Item) {
+    let Some(shared) = shared() else {
+        fail_ack(item, "file recovery: snapshot worker is gone");
+        return;
+    };
+    let displaced = {
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let displaced = push_item(&mut guard.items, item);
+        let _ = guard.wake.try_send(());
+        displaced
+    };
+    // Dropped after the lock, so a stalled worker cannot pin every replaced body.
+    drop(displaced);
+}
+
+fn fail_ack(item: Item, err: &str) {
+    match item {
+        Item::Clear { ack, .. } | Item::Preserve { ack, .. } => {
+            if let Some(ack) = ack {
+                let _ = ack.send(Err(err.into()));
+            }
+        }
+        _ => eprintln!("{err}"),
+    }
+}
+
+fn take_text(displaced: &mut Vec<String>, text: Option<String>) {
+    if let Some(text) = text {
+        displaced.push(text);
+    }
+}
+
+/// Returns the note bodies this call displaced. The caller drops them after releasing the queue lock.
+fn push_item(items: &mut VecDeque<Item>, mut item: Item) -> Vec<String> {
+    let mut displaced = Vec::new();
+    if let Item::Save(save) = item {
+        if let Some(index) = coalesce_index(items, &save) {
+            if let Some(Item::Save(existing)) = items.get_mut(index) {
+                take_text(&mut displaced, existing.content.take());
+                take_text(&mut displaced, existing.safeguard.take());
+                existing.content = save.content;
+                existing.safeguard = save.safeguard;
+                existing.config_dir = save.config_dir;
+                existing.vault_root = save.vault_root;
+            }
+            return displaced;
+        }
+        item = Item::Save(save);
+    }
+    if let Item::Maintain { vault_root, .. } = &item {
+        if let Some(index) = items.iter().position(|queued| {
+            matches!(queued, Item::Maintain { vault_root: root, .. } if root == vault_root)
+        }) {
+            items.remove(index);
+        }
+    }
+    while items.len() >= QUEUE_CAP {
+        if let Some(index) = items.iter().position(|queued| matches!(queued, Item::Save(_))) {
+            if let Some(Item::Save(save)) = items.remove(index) {
+                take_text(&mut displaced, save.content);
+                take_text(&mut displaced, save.safeguard);
+            }
+            continue;
+        }
+        match item {
+            Item::Save(_) => {
+                eprintln!("file recovery: dropped a snapshot; history queue is full");
+            }
+            Item::Maintain { .. } => {}
+            other => fail_ack(other, "file recovery queue is full"),
+        }
+        return displaced;
+    }
+    items.push_back(item);
+    displaced
+}
+
+fn coalesce_index(items: &VecDeque<Item>, save: &SaveBody) -> Option<usize> {
+    for (index, item) in items.iter().enumerate().rev() {
+        match item {
+            Item::Save(existing)
+                if existing.vault_root == save.vault_root && existing.path == save.path =>
+            {
+                return Some(index);
+            }
+            Item::Rename { vault_root, from, to, .. }
+                if vault_root == &save.vault_root && path_hits(&save.path, from, to) =>
+            {
+                return None;
+            }
+            Item::Clear { vault_root, .. } if vault_root == &save.vault_root => return None,
+            Item::Preserve { vault_root, path, .. }
+                if vault_root == &save.vault_root && path == &save.path =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn path_hits(path: &str, from: &str, to: &str) -> bool {
+    let under = |prefix: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
+    under(from) || under(to)
+}
+
+fn shared() -> Option<&'static Mutex<Shared>> {
+    static SHARED: OnceLock<Option<Mutex<Shared>>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let (wake, rx) = mpsc::sync_channel(1);
+            match std::thread::Builder::new()
+                .name("file-recovery".into())
+                .spawn(move || worker(rx))
+            {
+                Ok(_) => Some(Mutex::new(Shared {
+                    items: VecDeque::new(),
+                    wake,
+                })),
+                Err(err) => {
+                    eprintln!("file recovery: {err}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn run_maintenance(seen: &[(PathBuf, PathBuf)]) {
+    for (config_dir, vault_root) in seen {
+        let store = Store::new(config_dir, vault_root);
+        let policy = policy_from_vault(vault_root);
+        if let Err(err) = maintain(&store, now_ms(), &policy) {
+            eprintln!("file recovery: {err}");
+        }
+    }
+}
+
+fn worker(rx: Receiver<()>) {
+    let mut seen: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut deadline = next_maintenance(Instant::now());
+    loop {
+        let now = Instant::now();
+        let wait = if maintenance_ready(now, deadline) {
+            Duration::ZERO
+        } else {
+            deadline.saturating_duration_since(now)
+        };
+        let woken = rx.recv_timeout(wait);
+        loop {
+            let next = {
+                let shared = shared().expect("worker started");
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.items.pop_front()
+            };
+            let Some(item) = next else { break };
+            remember(&mut seen, &item);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_item(item)));
+            // A queue that keeps refilling still promotes and expires once the deadline is due.
+            // An early wake leaves `deadline` where it is.
+            if maintenance_ready(Instant::now(), deadline) {
+                run_maintenance(&seen);
+                deadline = next_maintenance(Instant::now());
+            }
+        }
+        if maintenance_ready(Instant::now(), deadline) {
+            run_maintenance(&seen);
+            deadline = next_maintenance(Instant::now());
+        }
+        if matches!(woken, Err(mpsc::RecvTimeoutError::Disconnected)) {
+            break;
+        }
+    }
+}
+
+fn remember(seen: &mut Vec<(PathBuf, PathBuf)>, item: &Item) {
+    let pair = match item {
+        Item::Save(save) => (save.config_dir.clone(), save.vault_root.clone()),
+        Item::Rename { config_dir, vault_root, .. }
+        | Item::Clear { config_dir, vault_root, .. }
+        | Item::Preserve { config_dir, vault_root, .. }
+        | Item::Maintain { config_dir, vault_root, .. } => (config_dir.clone(), vault_root.clone()),
+    };
+    if !seen.contains(&pair) {
+        seen.push(pair);
+    }
+}
+
+fn apply_item(item: Item) {
+    let result = match item {
+        Item::Save(save) => apply_save(save),
+        Item::Rename { config_dir, vault_root, from, to } => {
+            relocate(&Store::new(&config_dir, &vault_root), &from, &to)
+        }
+        Item::Clear { config_dir, vault_root, ack } => {
+            let result = clear(&Store::new(&config_dir, &vault_root));
+            if let Some(ack) = ack {
+                let _ = ack.send(result);
+            }
+            return;
+        }
+        Item::Preserve { config_dir, vault_root, path, text, ack } => {
+            let store = Store::new(&config_dir, &vault_root);
+            let policy = policy_from_vault(&vault_root);
+            let result = preserve(&store, &path, &text, now_ms(), &policy);
+            if let Some(ack) = ack {
+                let _ = ack.send(result);
+            }
+            return;
+        }
+        Item::Maintain { config_dir, vault_root } => {
+            let store = Store::new(&config_dir, &vault_root);
+            let policy = policy_from_vault(&vault_root);
+            maintain(&store, now_ms(), &policy)
+        }
+    };
+    if let Err(err) = result {
+        eprintln!("file recovery: {err}");
+    }
+}
+
+fn apply_save(save: SaveBody) -> Result<(), String> {
+    let store = Store::new(&save.config_dir, &save.vault_root);
+    let policy = policy_from_vault(&save.vault_root);
+    let now = now_ms();
+    match (save.content, save.safeguard) {
+        (None, None) => Ok(()),
+        (Some(content), previous) => record(&store, &save.path, previous.as_deref(), &content, now, &policy),
+        // The note itself was over the handoff cap. Keep the replaced text only.
+        (None, Some(previous)) => record(&store, &save.path, Some(&previous), &previous, now, &policy),
+    }
+}
+
+#[cfg(test)]
+fn take_items(items: &mut VecDeque<Item>) -> Vec<Item> {
+    items.drain(..).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsutil::tmp_dir;
+    use std::os::unix::fs::symlink;
+
+    fn fast() -> Policy {
+        Policy {
+            interval_ms: 0,
+            retention_ms: 365 * 24 * 60 * 60 * 1000,
+            ..Policy::default()
+        }
+    }
+
+    fn files_under(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            let Ok(rd) = fs::read_dir(dir) else { return };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    out.push(format!("link:{rel}"));
+                } else if meta.is_dir() {
+                    out.push(format!("dir:{rel}"));
+                    walk(root, &path, out);
+                } else {
+                    out.push(rel);
+                }
+            }
+        }
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    fn texts(store: &Store, rel: &str, now: u64, policy: &Policy) -> Vec<String> {
+        let files = list(store, now, policy).unwrap();
+        let Some(file) = files.into_iter().find(|f| f.path == rel) else {
+            return Vec::new();
+        };
+        file.snapshots
+            .into_iter()
+            .map(|s| read(store, rel, s.id).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn latest_text_is_captured_when_due_and_the_safeguard_does_not_use_the_interval() {
+        let vault = tmp_dir("fr-interval-v");
+        let hist = tmp_dir("fr-interval-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let policy = Policy {
+            interval_ms: DEFAULT_INTERVAL_MS,
+            ..fast()
+        };
+        let t0 = 1_700_000_000_000;
+        record(&store, "A.md", Some("A"), "B", t0, &policy).unwrap();
+        let first = texts(&store, "A.md", t0, &policy);
+        assert!(first.contains(&"A".to_string()), "safeguard of the replaced text: {first:?}");
+        assert!(first.contains(&"B".to_string()), "the saved text is captured immediately when nothing periodic exists yet: {first:?}");
+        record(&store, "A.md", Some("B"), "C", t0 + 60_000, &policy).unwrap();
+        record(&store, "A.md", Some("C"), "D", t0 + 120_000, &policy).unwrap();
+        let waiting = texts(&store, "A.md", t0 + 120_000, &policy);
+        assert!(!waiting.contains(&"C".to_string()) && !waiting.contains(&"D".to_string()), "{waiting:?}");
+        maintain(&store, t0 + DEFAULT_INTERVAL_MS, &policy).unwrap();
+        let due = texts(&store, "A.md", t0 + DEFAULT_INTERVAL_MS, &policy);
+        assert!(due.contains(&"D".to_string()), "the trailing capture is the latest text, not the one discarded inside the window: {due:?}");
+        assert!(!due.contains(&"C".to_string()), "{due:?}");
+        record(&store, "A.md", Some("D"), "D", t0 + DEFAULT_INTERVAL_MS * 3, &policy).unwrap();
+        let again = texts(&store, "A.md", t0 + DEFAULT_INTERVAL_MS * 3, &policy);
+        assert_eq!(again.iter().filter(|text| text.as_str() == "D").count(), 1);
+    }
+
+    #[test]
+    fn age_prunes_snapshots_older_than_retention() {
+        let vault = tmp_dir("fr-age-v");
+        let hist = tmp_dir("fr-age-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let day = 24 * 60 * 60 * 1000;
+        let now = 30 * day;
+        let policy = Policy {
+            interval_ms: 0,
+            retention_ms: 7 * day,
+            ..fast()
+        };
+        record(&store, "A.md", Some("old"), "old", now - 8 * day, &policy).unwrap();
+        record(&store, "A.md", Some("mid"), "mid", now - day, &policy).unwrap();
+        record(&store, "A.md", Some("new"), "new", now, &policy).unwrap();
+        assert_eq!(texts(&store, "A.md", now, &policy), vec!["new".to_string(), "mid".to_string()]);
+    }
+
+    #[test]
+    fn size_cap_drops_the_oldest_snapshots_and_empty_ones_are_not_free() {
+        let vault = tmp_dir("fr-size-v");
+        let hist = tmp_dir("fr-size-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let policy = Policy {
+            interval_ms: 0,
+            max_total_bytes: 25,
+            max_note_bytes: 100,
+            entry_overhead: 0,
+            ..fast()
+        };
+        let body = |c: char| c.to_string().repeat(10);
+        for (i, c) in ['a', 'b', 'c', 'd'].into_iter().enumerate() {
+            let text = body(c);
+            record(&store, "A.md", Some(&text), &text, (i as u64) + 1, &policy).unwrap();
+        }
+        let files = list(&store, 10, &policy).unwrap();
+        let snaps = &files[0].snapshots;
+        let total: u64 = snaps.iter().map(|s| s.size).sum();
+        assert!(total <= 25, "{total}");
+        assert_eq!(texts(&store, "A.md", 10, &policy), vec![body('d'), body('c')]);
+
+        let empty = Policy {
+            interval_ms: 0,
+            max_total_bytes: DEFAULT_ENTRY_OVERHEAD,
+            entry_overhead: DEFAULT_ENTRY_OVERHEAD,
+            max_entries: 8,
+            ..fast()
+        };
+        record(&store, "Empty.md", None, "", 20, &empty).unwrap();
+        record(&store, "Other.md", None, "", 21, &empty).unwrap();
+        let files = list(&store, 30, &empty).unwrap();
+        let empty_files: Vec<_> = files.into_iter().filter(|f| f.path == "Empty.md" || f.path == "Other.md").collect();
+        let kept: u64 = empty_files.iter().map(|f| f.snapshots.len() as u64).sum();
+        assert_eq!(kept, 1, "two empty snapshots cost two overhead units");
+    }
+
+    #[test]
+    fn entry_cap_drops_the_oldest_even_when_bytes_fit() {
+        let vault = tmp_dir("fr-entries-v");
+        let hist = tmp_dir("fr-entries-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let policy = Policy {
+            interval_ms: 0,
+            max_total_bytes: 10_000_000,
+            entry_overhead: 0,
+            max_entries: 2,
+            ..fast()
+        };
+        for i in 1..=4 {
+            let text = format!("n{i}");
+            record(&store, "A.md", Some(&text), &text, i, &policy).unwrap();
+        }
+        assert_eq!(texts(&store, "A.md", 10, &policy), vec!["n4".to_string(), "n3".to_string()]);
+    }
+
+    #[test]
+    fn rename_moves_a_note_and_a_folder_and_merges() {
+        let vault = tmp_dir("fr-rename-v");
+        let hist = tmp_dir("fr-rename-h");
+        let before = files_under(&vault.path);
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let policy = fast();
+        record(&store, "A.md", Some("from-a"), "na", 1, &policy).unwrap();
+        record(&store, "Sub/C.md", Some("from-c"), "nc", 2, &policy).unwrap();
+        relocate(&store, "A.md", "Sub/B.md").unwrap();
+        assert!(texts(&store, "A.md", 10, &policy).is_empty());
+        let moved = texts(&store, "Sub/B.md", 10, &policy);
+        assert!(moved.contains(&"from-a".to_string()) && moved.contains(&"na".to_string()), "{moved:?}");
+        relocate(&store, "Sub", "Other").unwrap();
+        assert!(texts(&store, "Other/B.md", 10, &policy).contains(&"from-a".to_string()));
+        assert!(texts(&store, "Other/C.md", 10, &policy).contains(&"from-c".to_string()));
+        assert!(texts(&store, "Sub/B.md", 10, &policy).is_empty());
+
+        record(&store, "Left.md", Some("left"), "x", 3, &policy).unwrap();
+        record(&store, "Right.md", Some("right"), "y", 4, &policy).unwrap();
+        relocate(&store, "Left.md", "Right.md").unwrap();
+        let right = texts(&store, "Right.md", 10, &policy);
+        assert!(right.contains(&"left".to_string()) && right.contains(&"right".to_string()), "{right:?}");
+        assert_eq!(files_under(&vault.path), before, "rename must not write in the vault");
+    }
+
+    #[test]
+    fn deleted_notes_keep_their_snapshots_outside_the_vault() {
+        let vault = tmp_dir("fr-delete-v");
+        let hist = tmp_dir("fr-delete-h");
+        let note = vault.path.join("A.md");
+        fs::write(&note, "live").unwrap();
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let before = files_under(&vault.path);
+        record(&store, "A.md", Some("saved"), "live", 5, &fast()).unwrap();
+        assert_eq!(files_under(&vault.path), before, "a snapshot must not add a file in the vault");
+        fs::remove_file(&note).unwrap();
+        let kept = texts(&store, "A.md", 10, &fast());
+        assert!(kept.contains(&"saved".to_string()) && kept.contains(&"live".to_string()), "{kept:?}");
+        assert!(files_under(&vault.path).iter().all(|p| !p.ends_with(".snap")));
+        assert!(!hist.path.starts_with(&vault.path));
+    }
+
+    #[test]
+    fn nothing_is_written_through_a_symlink_or_inside_the_vault() {
+        let vault = tmp_dir("fr-link-v");
+        let hist = tmp_dir("fr-link-h");
+        fs::write(vault.path.join("A.md"), "note").unwrap();
+        fs::write(vault.path.join("secret"), "secret").unwrap();
+        let before = files_under(&vault.path);
+
+        let inside = Store::at(vault.path.join("snaps"), vault.path.clone());
+        let err = record(&inside, "A.md", Some("x"), "y", 1, &fast()).unwrap_err();
+        assert!(err.contains("inside the vault"), "{err}");
+        assert!(!vault.path.join("snaps").exists());
+
+        let link = hist.path.join("linked");
+        symlink(vault.path.join("leak"), &link).unwrap();
+        let via = Store::at(link, vault.path.clone());
+        assert!(record(&via, "A.md", Some("x"), "y", 1, &fast()).is_err());
+        assert!(!vault.path.join("leak").exists());
+
+        let parent = hist.path.join("jump");
+        symlink(&vault.path, &parent).unwrap();
+        let nested = Store::at(parent.join("child"), vault.path.clone());
+        assert!(record(&nested, "A.md", Some("x"), "y", 1, &fast()).is_err());
+
+        let real = Store::at(hist.path.join("real"), vault.path.clone());
+        fs::create_dir_all(real.history_root.join("notes")).unwrap();
+        symlink(&vault.path, real.history_root.join("notes").join("A.md")).unwrap();
+        assert!(record(&real, "A.md", Some("x"), "y", 1, &fast()).is_err());
+
+        let planted = hist.path.join("planted");
+        let store = Store::at(planted, vault.path.clone());
+        record(&store, "A.md", Some("ok"), "ok", 7, &fast()).unwrap();
+        let snap = store.history_root.join("notes").join("A.md").join("9.snap");
+        symlink(vault.path.join("secret"), &snap).unwrap();
+        assert!(record(&store, "A.md", Some("next"), "y", 9, &fast()).is_err());
+        assert_eq!(fs::read_to_string(vault.path.join("secret")).unwrap(), "secret");
+        assert!(fs::symlink_metadata(&snap).unwrap().file_type().is_symlink());
+
+        record(&store, "../A.md", Some("nope"), "y", 9, &fast()).unwrap();
+        record(&store, "pic.png", Some("nope"), "y", 9, &fast()).unwrap();
+        record(&store, ".trash/A.md", Some("nope"), "y", 9, &fast()).unwrap();
+        assert_eq!(files_under(&vault.path), before);
+        assert_eq!(read(&store, "A.md", 7).unwrap(), "ok");
+    }
+
+    #[test]
+    fn symlinked_ancestors_are_not_followed_and_sentinels_stay() {
+        let vault = tmp_dir("fr-anc-v");
+        let scratch = tmp_dir("fr-anc-s");
+        let outside = tmp_dir("fr-anc-out");
+        fs::create_dir_all(outside.path.join("file-recovery").join("notes")).unwrap();
+        fs::write(outside.path.join("sentinel"), "stay").unwrap();
+        fs::write(outside.path.join("file-recovery").join("notes").join("keep"), "stay").unwrap();
+        let config = scratch.path.join("config");
+        fs::create_dir(&config).unwrap();
+        symlink(outside.path.join("file-recovery"), config.join("file-recovery")).unwrap();
+        let store = Store::new(&config, &vault.path);
+        assert!(record(&store, "A.md", Some("x"), "y", 1, &fast()).is_err());
+        assert!(list(&store, 10, &fast()).is_err());
+        assert!(clear(&store).is_err());
+        assert_eq!(fs::read_to_string(outside.path.join("sentinel")).unwrap(), "stay");
+        assert_eq!(fs::read_to_string(outside.path.join("file-recovery").join("notes").join("keep")).unwrap(), "stay");
+
+        let real = Store::at(scratch.path.join("real"), vault.path.clone());
+        record(&real, "Kept.md", Some("kept"), "kept", 2, &fast()).unwrap();
+        let target = tmp_dir("fr-anc-notes");
+        fs::write(target.path.join("sentinel"), "stay").unwrap();
+        fs::create_dir_all(target.path.join("A.md")).unwrap();
+        fs::write(target.path.join("A.md").join("1.snap"), "secret").unwrap();
+        symlink(&target.path, real.history_root.join("notes").join("Sub")).unwrap();
+        assert!(record(&real, "Sub/A.md", Some("x"), "y", 3, &fast()).is_err());
+        assert!(relocate(&real, "Sub", "Other").is_err());
+        assert!(relocate(&real, "Sub/A.md", "B.md").is_err());
+        list(&real, 10, &fast()).unwrap();
+        assert_eq!(fs::read_to_string(target.path.join("sentinel")).unwrap(), "stay");
+        assert_eq!(fs::read_to_string(target.path.join("A.md").join("1.snap")).unwrap(), "secret");
+        assert!(texts(&real, "Kept.md", 10, &fast()).contains(&"kept".to_string()));
+
+        let notes_target = tmp_dir("fr-anc-notelink");
+        fs::write(notes_target.path.join("sentinel"), "stay").unwrap();
+        fs::create_dir_all(notes_target.path.join("A.md")).unwrap();
+        fs::write(notes_target.path.join("A.md").join("4.snap"), "secret").unwrap();
+        let linked = Store::at(scratch.path.join("linked-notes"), vault.path.clone());
+        fs::create_dir_all(&linked.history_root).unwrap();
+        symlink(&notes_target.path, linked.history_root.join("notes")).unwrap();
+        assert!(list(&linked, 10, &fast()).is_err());
+        assert!(record(&linked, "A.md", Some("x"), "y", 4, &fast()).is_err());
+        clear(&linked).unwrap();
+        assert_eq!(fs::read_to_string(notes_target.path.join("sentinel")).unwrap(), "stay");
+        assert_eq!(fs::read_to_string(notes_target.path.join("A.md").join("4.snap")).unwrap(), "secret");
+    }
+
+    #[test]
+    fn a_failing_snapshot_does_not_fail_the_save() {
+        let vault = tmp_dir("fr-fail-v");
+        let note = vault.path.join("A.md");
+        let blocked = tmp_dir("fr-fail-h");
+        let blocker = blocked.path.join("not-a-dir");
+        fs::write(&blocker, "blocked").unwrap();
+        let store = Store::at(blocker, vault.path.clone());
+        let save = fs::write(&note, "saved").map_err(|e| e.to_string());
+        let result = after_success(save, || record(&store, "A.md", Some("old"), "saved", 1, &fast()));
+        assert!(result.is_ok());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "saved");
+        assert_eq!(files_under(&vault.path), vec!["A.md".to_string()]);
+    }
+
+    #[test]
+    fn clear_removes_history_and_refuses_a_symlink() {
+        let vault = tmp_dir("fr-clear-v");
+        let hist = tmp_dir("fr-clear-h");
+        let store = Store::at(hist.path.join("h"), vault.path.clone());
+        record(&store, "A.md", Some("keep"), "n", 1, &fast()).unwrap();
+        clear(&store).unwrap();
+        assert!(texts(&store, "A.md", 10, &fast()).is_empty());
+
+        let target = tmp_dir("fr-clear-target");
+        fs::write(target.path.join("secret"), "secret").unwrap();
+        let link = hist.path.join("alias");
+        symlink(&target.path, &link).unwrap();
+        let aliased = Store::at(link, vault.path.clone());
+        assert!(clear(&aliased).is_err());
+        assert_eq!(fs::read_to_string(target.path.join("secret")).unwrap(), "secret");
+    }
+
+    #[test]
+    fn saves_coalesce_and_clear_stays_after_earlier_saves() {
+        let mut items = VecDeque::new();
+        let vault = PathBuf::from("/tmp/vault");
+        let config = PathBuf::from("/tmp/config");
+        let first = push_item(&mut items, Item::Save(SaveBody {
+            config_dir: config.clone(),
+            vault_root: vault.clone(),
+            path: "A.md".into(),
+            content: Some("one".into()),
+            safeguard: Some("zero".into()),
+        }));
+        assert!(first.is_empty());
+        let displaced = push_item(&mut items, Item::Save(SaveBody {
+            config_dir: config.clone(),
+            vault_root: vault.clone(),
+            path: "A.md".into(),
+            content: Some("two".into()),
+            safeguard: None,
+        }));
+        assert_eq!(items.len(), 1);
+        assert!(displaced.iter().any(|text| text == "one"), "the replaced body is moved, not cloned: {displaced:?}");
+        assert!(displaced.iter().any(|text| text == "zero"), "{displaced:?}");
+        drop(displaced);
+        push_item(&mut items, Item::Rename {
+            config_dir: config.clone(),
+            vault_root: vault.clone(),
+            from: "A.md".into(),
+            to: "B.md".into(),
+        });
+        push_item(&mut items, Item::Save(SaveBody {
+            config_dir: config.clone(),
+            vault_root: vault.clone(),
+            path: "A.md".into(),
+            content: Some("three".into()),
+            safeguard: None,
+        }));
+        let (ack_tx, ack_rx) = mpsc::channel();
+        push_item(&mut items, Item::Clear {
+            config_dir: config,
+            vault_root: vault,
+            ack: Some(ack_tx),
+        });
+        let applied = take_items(&mut items);
+        assert!(matches!(applied[0], Item::Save(_)));
+        if let Item::Save(save) = &applied[0] {
+            assert_eq!(save.content.as_deref(), Some("two"));
+        }
+        assert!(matches!(applied[1], Item::Rename { .. }));
+        assert!(matches!(applied[2], Item::Save(_)));
+        assert!(matches!(applied[3], Item::Clear { .. }));
+        drop(applied);
+        // The acknowledgement sender was dropped with the unapplied clear, so
+        // the receiver sees a disconnect rather than a success that raced ahead.
+        assert!(ack_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_ordered_clear_drops_snapshots_queued_before_it() {
+        let vault = tmp_dir("fr-order-v");
+        let config = tmp_dir("fr-order-c");
+        let mut items = VecDeque::new();
+        push_item(&mut items, Item::Save(SaveBody {
+            config_dir: config.path.clone(),
+            vault_root: vault.path.clone(),
+            path: "A.md".into(),
+            content: Some("after".into()),
+            safeguard: Some("before".into()),
+        }));
+        push_item(&mut items, Item::Rename {
+            config_dir: config.path.clone(),
+            vault_root: vault.path.clone(),
+            from: "A.md".into(),
+            to: "B.md".into(),
+        });
+        let (ack_tx, ack_rx) = mpsc::channel();
+        push_item(&mut items, Item::Clear {
+            config_dir: config.path.clone(),
+            vault_root: vault.path.clone(),
+            ack: Some(ack_tx),
+        });
+        push_item(&mut items, Item::Save(SaveBody {
+            config_dir: config.path.clone(),
+            vault_root: vault.path.clone(),
+            path: "A.md".into(),
+            content: Some("later".into()),
+            safeguard: None,
+        }));
+        for item in take_items(&mut items) {
+            apply_item(item);
+        }
+        assert!(ack_rx.recv_timeout(Duration::from_secs(2)).unwrap().is_ok());
+        let store = Store::new(&config.path, &vault.path);
+        let policy = Policy::default();
+        let left = texts(&store, "A.md", now_ms().saturating_add(1), &policy);
+        let right = texts(&store, "B.md", now_ms().saturating_add(1), &policy);
+        assert!(left.contains(&"later".to_string()), "a save queued after clear is kept: {left:?}");
+        assert!(!left.iter().any(|t| t == "before" || t == "after"), "{left:?}");
+        assert!(right.is_empty(), "the renamed history was cleared: {right:?}");
+    }
+
+    #[test]
+    fn normalize_editor_strips_a_bom_and_crlf_off_the_save_path() {
+        assert_eq!(normalize_editor("\u{feff}before\r\nline\r\n"), "before\nline\n");
+        assert_eq!(normalize_editor("plain\n"), "plain\n");
+    }
+
+    #[test]
+    fn policy_reads_settings_and_does_not_follow_a_symlinked_grove() {
+        let vault = tmp_dir("fr-policy");
+        let grove = vault.path.join(".grove");
+        fs::create_dir(&grove).unwrap();
+        fs::write(grove.join("core-plugins.json"), r#"{"file-recovery": false, "other": true}"#).unwrap();
+        fs::write(grove.join("file-recovery.json"), r#"{"interval": 12, "retention": 9}"#).unwrap();
+        let policy = policy_from_vault(&vault.path);
+        assert!(!policy.enabled);
+        assert_eq!(policy.interval_ms, 12 * 60 * 1000);
+        assert_eq!(policy.retention_ms, 9 * 24 * 60 * 60 * 1000);
+        fs::write(grove.join("file-recovery.json"), r#"{"interval": 0, "retention": 9999}"#).unwrap();
+        let policy = policy_from_vault(&vault.path);
+        assert_eq!(policy.interval_ms, DEFAULT_INTERVAL_MS);
+        assert_eq!(policy.retention_ms, DEFAULT_RETENTION_MS);
+
+        let outside = tmp_dir("fr-policy-out");
+        fs::create_dir(outside.path.join(".grove")).unwrap();
+        fs::write(outside.path.join(".grove").join("core-plugins.json"), r#"{"file-recovery": false}"#).unwrap();
+        fs::remove_dir_all(&grove).unwrap();
+        symlink(outside.path.join(".grove"), &grove).unwrap();
+        assert!(policy_from_vault(&vault.path).enabled);
+
+        let store = Store::at(tmp_dir("fr-policy-h").path.clone(), vault.path.clone());
+        record(&store, "A.md", Some("x"), "y", 1, &policy_from_vault(&vault.path)).unwrap();
+        let off = Policy { enabled: false, ..fast() };
+        record(&store, "B.md", Some("nope"), "y", 2, &off).unwrap();
+        assert!(texts(&store, "B.md", 10, &fast()).is_empty());
+    }
+
+    #[test]
+    fn write_note_keeps_the_raw_text_it_replaced() {
+        let dir = tmp_dir("fr-basis");
+        let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        vault.create_note("A.md", "before\r\nline\r\n").unwrap();
+        vault.write_note("A.md", "after\n").unwrap();
+        let (path, previous) = vault.take_recovery_previous().unwrap();
+        assert_eq!(path, "A.md");
+        assert_eq!(previous.as_deref(), Some("before\r\nline\r\n"));
+        vault.create_note("Bom.md", "\u{feff}before\n").unwrap();
+        vault.write_note("Bom.md", "after\n").unwrap();
+        assert_eq!(vault.take_recovery_previous().unwrap().1.as_deref(), Some("\u{feff}before\n"));
+        vault.write_note("New.md", "fresh\n").unwrap();
+        assert_eq!(vault.take_recovery_previous().unwrap().1, None);
+    }
+
+    #[test]
+    fn a_snapshot_is_written_off_the_caller_and_not_in_the_vault() {
+        let vault = tmp_dir("fr-async-v");
+        let cfg = tmp_dir("fr-async-c");
+        fs::write(vault.path.join("A.md"), "now").unwrap();
+        let before = files_under(&vault.path);
+        submit_save(cfg.path.clone(), vault.path.clone(), "A.md".into(), "now".into(), Some("before".into()));
+        let store = Store::new(&cfg.path, &vault.path);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut found = false;
+        while std::time::Instant::now() < deadline {
+            let got = texts(&store, "A.md", now_ms().saturating_add(1_000), &Policy::default());
+            if got.iter().any(|t| t == "before") && got.iter().any(|t| t == "now") {
+                found = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(found, "background snapshot did not land");
+        assert_eq!(fs::read_to_string(vault.path.join("A.md")).unwrap(), "now");
+        assert_eq!(files_under(&vault.path), before);
+        assert!(!store.history_root.starts_with(&vault.path));
+    }
+
+    #[test]
+    fn a_too_large_note_is_skipped() {
+        let vault = tmp_dir("fr-big-v");
+        let hist = tmp_dir("fr-big-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let policy = Policy { max_note_bytes: 4, ..fast() };
+        record(&store, "A.md", Some("hello"), "hello", 1, &policy).unwrap();
+        assert!(texts(&store, "A.md", 10, &policy).is_empty());
+        record(&store, "A.md", Some("hello"), "x", 2, &policy).unwrap();
+        assert_eq!(texts(&store, "A.md", 10, &policy), vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn pages_do_not_return_every_note_or_revision() {
+        let vault = tmp_dir("fr-page-v");
+        let hist = tmp_dir("fr-page-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let policy = fast();
+        for i in 0..5 {
+            let path = format!("N{i}.md");
+            let text = format!("t{i}");
+            record(&store, &path, Some(&text), &text, i + 1, &policy).unwrap();
+        }
+        for i in 10..15 {
+            let text = format!("r{i}");
+            record(&store, "N0.md", Some(&text), &text, i, &policy).unwrap();
+        }
+        let notes = list_notes(&store, 20, &policy, 1, 2).unwrap();
+        assert_eq!(notes.total, 5);
+        assert_eq!(notes.notes.len(), 2);
+        assert_eq!(notes.offset, 1);
+        let revisions = list_revisions(&store, 20, &policy, "N0.md", 1, 2).unwrap();
+        assert!(revisions.total > 2, "{}", revisions.total);
+        assert_eq!(revisions.snapshots.len(), 2);
+        assert_eq!(revisions.offset, 1);
+    }
+
+    #[test]
+    fn an_early_wake_does_not_move_the_maintenance_deadline() {
+        let start = Instant::now();
+        let deadline = next_maintenance(start);
+        let early = start + Duration::from_secs(1);
+        assert!(!maintenance_ready(early, deadline));
+        assert_eq!(deadline, start + MAINTAIN_EVERY);
+        assert!(maintenance_ready(deadline, deadline));
+    }
+
+    #[test]
+    fn a_disabled_cache_does_not_read_the_policy_file_on_save() {
+        let vault = tmp_dir("fr-cache-v");
+        let cfg = tmp_dir("fr-cache-c");
+        let grove = vault.path.join(".grove");
+        fs::create_dir(&grove).unwrap();
+        let plugins = grove.join("core-plugins.json");
+        fs::write(&plugins, r#"{"file-recovery": false}"#).unwrap();
+        refresh_policy_cache(&vault.path);
+        fs::remove_file(&plugins).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&plugins).status().unwrap().success());
+        let (tx, rx) = mpsc::channel();
+        let root = vault.path.clone();
+        let config = cfg.path.clone();
+        std::thread::spawn(move || {
+            submit_save(config, root, "A.md".into(), "text".into(), None);
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "submit_save read the policy file");
+    }
+
+    #[test]
+    fn renaming_onto_existing_history_keeps_colliding_snapshots_and_both_pendings() {
+        let vault = tmp_dir("fr-merge2-v");
+        let hist = tmp_dir("fr-merge2-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let policy = Policy { interval_ms: 60_000, ..fast() };
+        let t = 5_000u64;
+        record(&store, "Gone.md", None, "dest-snap", t, &policy).unwrap();
+        record(&store, "Gone.md", Some("dest-snap"), "dest-pending", t + 1, &policy).unwrap();
+        record(&store, "Live.md", None, "src-snap", t, &policy).unwrap();
+        record(&store, "Live.md", Some("src-snap"), "src-pending", t + 1, &policy).unwrap();
+        relocate(&store, "Live.md", "Gone.md").unwrap();
+        let snaps = texts(&store, "Gone.md", t + 10, &policy);
+        assert!(snaps.contains(&"dest-snap".to_string()), "{snaps:?}");
+        assert!(snaps.contains(&"src-snap".to_string()), "{snaps:?}");
+        assert!(snaps.contains(&"dest-pending".to_string()), "{snaps:?}");
+        let pending = store.history_root.join("notes").join("Gone.md").join("pending.snap");
+        assert_eq!(fs::read_to_string(pending).unwrap(), "src-pending");
+        assert!(!store.history_root.join("notes").join("Live.md").exists());
+    }
+
+    #[test]
+    fn dot_directories_pending_and_clocks_stay_inside_the_budget() {
+        let vault = tmp_dir("fr-dot-v");
+        let hist = tmp_dir("fr-dot-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let day = 24 * 60 * 60 * 1000;
+        let now = 30 * day;
+        let policy = Policy {
+            interval_ms: 60_000,
+            retention_ms: 7 * day,
+            max_entries: 1,
+            ..fast()
+        };
+        record(&store, "Old.md", None, "old", now - day, &policy).unwrap();
+        record(&store, "New.md", None, "new", now, &policy).unwrap();
+        let notes = store.history_root.join("notes");
+        let hidden = notes.join(".hidden").join("Old.md");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(hidden.join(format!("{}.snap", now - day)), "hidden").unwrap();
+        fs::write(hidden.join("clock"), (now - day).to_string()).unwrap();
+        let live = notes.join("New.md");
+        fs::write(live.join("pending.snap"), "stale").unwrap();
+        fs::write(live.join("pending.at"), (now - 8 * day).to_string()).unwrap();
+        let off = Policy { enabled: false, ..policy };
+        maintain(&store, now, &off).unwrap();
+        assert!(!hidden.join(format!("{}.snap", now - day)).exists(), "a dot directory is not exempt from the cap");
+        assert!(!hidden.join("clock").exists(), "a clock does not outlive its snapshots");
+        assert!(!live.join("pending.snap").exists(), "pending expires while recording is off");
+        assert_eq!(texts(&store, "New.md", now, &fast()), vec!["new".to_string()]);
+    }
+
+    #[test]
+    fn a_fifo_in_history_does_not_block_listing() {
+        let vault = tmp_dir("fr-fifo-hist-v");
+        let hist = tmp_dir("fr-fifo-hist-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        record(&store, "A.md", None, "ok", 1, &fast()).unwrap();
+        let fifo = store.history_root.join("notes").join("A.md").join("blocked");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = mpsc::channel();
+        let again = Store::at(store.history_root.clone(), store.vault_root.clone());
+        std::thread::spawn(move || {
+            let result = list(&again, 10, &fast());
+            let _ = tx.send(result.is_ok());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).ok(), Some(true), "list blocked on a fifo");
+    }
+
+    #[test]
+    fn a_fifo_preview_returns_without_blocking() {
+        let dir = tmp_dir("fr-fifo-preview");
+        let vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        let fifo = dir.path.join("Pipe.md");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = vault.read_note_preview("Pipe.md", 100);
+            let _ = tx.send(result.is_err());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).ok(), Some(true), "preview blocked on a fifo");
+    }
+
+    #[test]
+    fn a_restore_save_keeps_a_newer_disk_version() {
+        let dir = tmp_dir("fr-disk-v");
+        let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        vault.create_note("A.md", "old").unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        fs::write(dir.path.join("A.md"), "newer").unwrap();
+        match vault.write_note_expected("A.md", "restored", Some(version), &[], &mut |_, _| Ok(())).unwrap() {
+            crate::vault::NoteWrite::Conflict { preserved, .. } => assert_eq!(preserved.as_deref(), Some("newer")),
+            crate::vault::NoteWrite::Saved => panic!("the newer file was overwritten"),
+        }
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "newer");
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        assert!(matches!(
+            vault.write_note_expected("A.md", "restored", Some(version), &[], &mut |_, _| Ok(())).unwrap(),
+            crate::vault::NoteWrite::Saved
+        ));
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "restored");
+        assert!(vault.serves(dir.path.to_str().unwrap()));
+        assert!(!vault.serves("/tmp/other-vault"));
+        assert!(!vault.serves(""));
+    }
+
+    fn grove_temps(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("grove-tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn exchange_keeps_a_file_replaced_after_the_identity_check() {
+        let dir = tmp_dir("fr-xchg");
+        let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        vault.create_note("A.md", "seen").unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        let mut kept = Vec::new();
+        crate::fsutil::before_rename(Some(Box::new(|path| {
+            fs::write(path, "unseen").unwrap();
+        })));
+        let result = vault
+            .write_note_expected("A.md", "restored", Some(version), &[], &mut |rel, text| {
+                assert_eq!(rel, "A.md");
+                kept.push(text.to_string());
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(result, crate::vault::NoteWrite::Saved));
+        assert_eq!(kept, vec!["unseen".to_string()]);
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "restored");
+        assert!(grove_temps(&dir.path).is_empty(), "{:?}", grove_temps(&dir.path));
+    }
+
+    #[test]
+    fn a_failed_preserve_puts_the_displaced_file_back() {
+        let dir = tmp_dir("fr-xchg-back");
+        let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        vault.create_note("A.md", "seen").unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        crate::fsutil::before_rename(Some(Box::new(|path| {
+            fs::write(path, "unseen").unwrap();
+        })));
+        let result = vault
+            .write_note_expected("A.md", "restored", Some(version), &[], &mut |_, _| Err("full".into()))
+            .unwrap();
+        assert!(matches!(result, crate::vault::NoteWrite::Conflict { preserved: None, .. }));
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "unseen");
+        assert!(grove_temps(&dir.path).is_empty(), "{:?}", grove_temps(&dir.path));
+    }
+
+    #[test]
+    fn an_approved_crlf_body_is_not_preserved_again() {
+        let dir = tmp_dir("fr-xchg-ok");
+        let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        vault.create_note("A.md", "a\nb").unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        let mut called = false;
+        crate::fsutil::before_rename(Some(Box::new(|path| {
+            fs::write(path, "a\r\nb").unwrap();
+        })));
+        let result = vault
+            .write_note_expected("A.md", "restored", Some(version), &["a\nb".into()], &mut |_, _| {
+                called = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!called);
+        assert!(matches!(result, crate::vault::NoteWrite::Saved));
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "restored");
+    }
+
+    #[test]
+    fn create_note_noreplace_leaves_a_file_that_appears_before_rename() {
+        let dir = tmp_dir("fr-noreplace");
+        let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        crate::fsutil::before_rename(Some(Box::new(|path| {
+            fs::write(path, "external").unwrap();
+        })));
+        let err = vault.create_note("A.md", "ours").unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "external");
+        assert!(grove_temps(&dir.path).is_empty(), "{:?}", grove_temps(&dir.path));
+    }
+
+    #[test]
+    fn an_overdue_pending_is_deleted_and_not_published_as_now() {
+        let vault = tmp_dir("fr-overdue-v");
+        let hist = tmp_dir("fr-overdue-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let day = 24 * 60 * 60 * 1000;
+        let now = 30 * day;
+        let policy = Policy {
+            interval_ms: 60_000,
+            retention_ms: 7 * day,
+            ..fast()
+        };
+        let note = store.history_root.join("notes").join("A.md");
+        fs::create_dir_all(&note).unwrap();
+        fs::write(note.join("pending.snap"), "stale").unwrap();
+        fs::write(note.join("pending.at"), (now - 10 * day).to_string()).unwrap();
+        fs::write(note.join("pending.due"), (now - 9 * day).to_string()).unwrap();
+        maintain(&store, now, &policy).unwrap();
+        assert!(!note.join("pending.snap").exists());
+        assert!(!note.join(format!("{now}.snap")).exists());
+        let snaps: Vec<String> = fs::read_dir(&note)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".snap"))
+            .collect();
+        assert!(snaps.is_empty(), "{snaps:?}");
+    }
+
+    #[test]
+    fn a_due_pending_promotes_under_its_capture_time() {
+        let vault = tmp_dir("fr-capture-v");
+        let hist = tmp_dir("fr-capture-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let day = 24 * 60 * 60 * 1000;
+        let now = 30 * day;
+        let captured = now - day;
+        let policy = Policy {
+            interval_ms: 60_000,
+            retention_ms: 7 * day,
+            ..fast()
+        };
+        let note = store.history_root.join("notes").join("A.md");
+        fs::create_dir_all(&note).unwrap();
+        fs::write(note.join("pending.snap"), "body").unwrap();
+        fs::write(note.join("pending.at"), captured.to_string()).unwrap();
+        fs::write(note.join("pending.due"), (now - 1000).to_string()).unwrap();
+        maintain(&store, now, &policy).unwrap();
+        assert_eq!(fs::read_to_string(note.join(format!("{captured}.snap"))).unwrap(), "body");
+        assert_eq!(fs::read_to_string(note.join("clock")).unwrap(), now.to_string());
+        assert!(!note.join("pending.snap").exists());
+        assert!(!note.join(format!("{now}.snap")).exists());
+    }
+
+    #[test]
+    fn a_rename_into_a_hidden_folder_stays_listed_and_a_dot_tmp_dir_is_capped() {
+        let vault = tmp_dir("fr-hide-v");
+        let hist = tmp_dir("fr-hide-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        record(&store, "Live.md", None, "body", 100, &fast()).unwrap();
+        relocate(&store, "Live.md", ".hidden/Live.md").unwrap();
+        let encoded = store.history_root.join("notes").join("~.hidden").join("Live.md");
+        assert!(encoded.join("100.snap").is_file());
+        let listed = texts(&store, ".hidden/Live.md", 1_000, &fast());
+        assert!(listed.contains(&"body".to_string()), "{listed:?}");
+        let archive = store.history_root.join("notes").join(".archive.tmp").join("Old.md");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(archive.join("50.snap"), "old").unwrap();
+        let policy = Policy {
+            max_entries: 1,
+            retention_ms: 10_000,
+            ..fast()
+        };
+        maintain(&store, 200, &policy).unwrap();
+        assert!(!archive.join("50.snap").exists(), "a .archive.tmp directory is walked and capped");
+        assert!(encoded.join("100.snap").is_file(), "the newer hidden history stays");
+    }
+
+    #[test]
+    fn merging_pending_keeps_the_newer_capture_time() {
+        let vault = tmp_dir("fr-merge-time-v");
+        let hist = tmp_dir("fr-merge-time-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let day = 24 * 60 * 60 * 1000;
+        let now = 30 * day;
+        let policy = Policy {
+            interval_ms: 60_000,
+            retention_ms: 7 * day,
+            ..fast()
+        };
+        let notes = store.history_root.join("notes");
+        let src = notes.join("Live.md");
+        let dst = notes.join("Gone.md");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("pending.snap"), "fresh").unwrap();
+        fs::write(src.join("pending.at"), (now - day).to_string()).unwrap();
+        fs::write(src.join("pending.due"), (now + 5 * day).to_string()).unwrap();
+        fs::write(src.join("clock"), (now - day).to_string()).unwrap();
+        fs::write(dst.join("pending.snap"), "stale").unwrap();
+        fs::write(dst.join("pending.at"), (now - 10 * day).to_string()).unwrap();
+        fs::write(dst.join("pending.due"), (now + 9 * day).to_string()).unwrap();
+        fs::write(dst.join("clock"), (now - 20 * day).to_string()).unwrap();
+        relocate(&store, "Live.md", "Gone.md").unwrap();
+        assert!(!src.exists());
+        let gone = notes.join("Gone.md");
+        assert_eq!(fs::read_to_string(gone.join("pending.snap")).unwrap(), "fresh");
+        assert_eq!(fs::read_to_string(gone.join("pending.at")).unwrap(), (now - day).to_string());
+        assert_eq!(fs::read_to_string(gone.join("pending.due")).unwrap(), (now + 5 * day).to_string());
+        assert_eq!(fs::read_to_string(gone.join("clock")).unwrap(), (now - day).to_string());
+        maintain(&store, now, &policy).unwrap();
+        assert_eq!(fs::read_to_string(gone.join("pending.snap")).unwrap(), "fresh");
+        assert!(!gone.join(format!("{now}.snap")).exists());
+    }
+
+    #[test]
+    fn push_item_returns_displaced_bodies_for_the_caller_to_drop() {
+        let mut items = VecDeque::new();
+        let vault = PathBuf::from("/tmp/vault");
+        let config = PathBuf::from("/tmp/config");
+        for i in 0..QUEUE_CAP {
+            let displaced = push_item(&mut items, Item::Save(SaveBody {
+                config_dir: config.clone(),
+                vault_root: vault.clone(),
+                path: format!("N{i}.md"),
+                content: Some(format!("body{i}")),
+                safeguard: None,
+            }));
+            assert!(displaced.is_empty(), "{displaced:?}");
+        }
+        let displaced = push_item(&mut items, Item::Save(SaveBody {
+            config_dir: config,
+            vault_root: vault,
+            path: "extra.md".into(),
+            content: Some("extra".into()),
+            safeguard: None,
+        }));
+        assert_eq!(displaced, vec!["body0".to_string()]);
+        assert_eq!(items.len(), QUEUE_CAP);
+    }
+
+    #[test]
+    fn an_oversize_previous_is_rejected_by_length() {
+        let big = "x".repeat((HANDOFF_MAX as usize) + 1);
+        assert!(safeguard_text("short", Some(big)).is_none());
+        assert!(safeguard_text("same", Some("same".into())).is_none());
+        assert_eq!(safeguard_text("new", Some("old".into())).as_deref(), Some("old"));
+    }
+}

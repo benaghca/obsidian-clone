@@ -262,7 +262,7 @@ test("a copy and a direct write after open keep the old vault through a failed r
   await flushHandoff();
   await copying;
   expect(api.writeNote).toHaveBeenCalledWith("Direct.md", "from-page-a");
-  expect(api.createNote).toHaveBeenCalledWith("Note 1.md", "page-a");
+  expect(api.createNote).toHaveBeenCalledWith("Note 1.md", "page-a", "/vault-a");
   expect(roots.every((root) => root === "/vault-a")).toBe(true);
 });
 
@@ -699,8 +699,8 @@ test("a closed note and a canvas copy read the vault the page still belongs to",
   await flushHandoff();
   await copyingNote;
   await copyingCanvas;
-  expect(api.createNote).toHaveBeenCalledWith("Closed 1.md", "note-a");
-  expect(api.createNote).toHaveBeenCalledWith("Board 1.canvas", "canvas-a");
+  expect(api.createNote).toHaveBeenCalledWith("Closed 1.md", "note-a", "/vault-a");
+  expect(api.createNote).toHaveBeenCalledWith("Board 1.canvas", "canvas-a", "/vault-a");
   expect(reads.every((line) => line.startsWith("/vault-a"))).toBe(true);
   expect(api.createNote).not.toHaveBeenCalledWith(expect.anything(), "from-b");
 });

@@ -83,4 +83,9 @@ export const PLUGINS: CorePlugin[] = [
     name: "Word count",
     desc: "Count the words and characters in the current note. Turning it off removes the counts from the status bar.",
   },
+  {
+    id: "file-recovery",
+    name: "File recovery",
+    desc: "Save snapshots of notes as you edit them, and restore or copy an earlier version. Turning it off stops new snapshots and removes the command; snapshots already saved stay until you clear them.",
+  },
 ];
