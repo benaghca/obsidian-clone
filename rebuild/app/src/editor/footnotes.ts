@@ -989,7 +989,7 @@ function boundaryMarker(doc: Text, before: Text, changes: ChangeSet) {
 /** A one-line edit that turns a standalone `$$` into ordinary text, or the reverse. The math span is not stored on the index. */
 function blockContextChanged(doc: Text, before: Text, changes: ChangeSet) {
   let hit = false;
-  changes.iterChanges((fromA, toA, fromB, toB, insert) => {
+  changes.iterChanges((fromA, toA, fromB, _toB, insert) => {
     const ins = insert.toString();
     const del = before.sliceString(fromA, toA);
     if (ins.includes("\n") || del.includes("\n") || ins.includes("\r") || del.includes("\r")) return;

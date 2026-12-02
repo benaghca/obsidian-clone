@@ -478,11 +478,11 @@ class FootnoteRefWidget extends WidgetType {
     const sup = h("sup", { class: "cm-footnote-ref" });
     const a = h("a", {
       class: "cm-footnote",
-      href: "#",
       "data-fn": String(this.n),
       "data-fn-ref": `${this.n}:${this.ordinal}`,
       "aria-label": `Footnote ${this.n}`,
     }, String(this.n));
+    a.setAttribute("href", "#");
     sup.append(a);
     previews.set(sup, this.preview);
     const stop = (e: MouseEvent) => {
@@ -530,7 +530,8 @@ class FootnoteSectionWidget extends WidgetType {
         const ref = this.index.refs[at];
         if (!ref || !readingRefVisible(this.index, ref)) continue;
         const id = `${note.n}:${ref.ordinal}`;
-        const a = h("a", { class: "cm-footnote-back", href: "#", "data-fn-back": id, "aria-label": "Back to reference" }, "↩");
+        const a = h("a", { class: "cm-footnote-back", "data-fn-back": id, "aria-label": "Back to reference" }, "↩");
+        a.setAttribute("href", "#");
         a.addEventListener("mousedown", (e) => {
           e.preventDefault();
           e.stopPropagation();

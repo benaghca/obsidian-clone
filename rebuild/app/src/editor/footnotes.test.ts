@@ -10,10 +10,6 @@ import { LivePreview } from "./livePreview";
 import { embedChain, paintLines, readingMode, type Painted } from "./render";
 import { markdownSyntax } from "./syntax";
 
-function index(doc: string): FootnoteIndex {
-  return EditorState.create({ doc, extensions: [markdownSyntax, footnotesField] }).field(footnotesField).index;
-}
-
 function editor(doc: string, caret: number, reading = false) {
   const view = {
     state: EditorState.create({
