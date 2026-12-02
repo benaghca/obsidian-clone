@@ -36,9 +36,15 @@ await withBrowser(async ({ run, fill, click, press, check }) => {
     const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
   }));
   await fill('.graph-color-group-query', 'c1bcolor');
-  await wait(() => run(() => __c1b.queries.some(q => q.length === 2 && q[0] === 'c1bfilter' && q[1] === 'c1bcolor') && __c1b.colors.includes('#e05252')), 'graph group text was not batched or painted');
+  // The stroke runs on the worker when the canvas was transferred, so the
+  // colour is either the page context's fill or the worker's reported fills.
+  const paintedGroup = () => run(() => {
+    const colors = __c1b.colors.concat(window.__graphPaintColors ?? []);
+    return __c1b.queries.some(q => q.length === 2 && q[0] === 'c1bfilter' && q[1] === 'c1bcolor') && colors.includes('#e05252');
+  });
+  await wait(paintedGroup, 'graph group text was not batched or painted');
   check(await run(() => window.__graphNodes === 2), 'graph text filter plus text colour group retains both matching notes');
-  check(await run(() => __c1b.colors.includes('#e05252')), 'the matching colour group is painted with its selected colour');
+  check(await run(() => __c1b.colors.concat(window.__graphPaintColors ?? []).includes('#e05252')), 'the matching colour group is painted with its selected colour');
   const beforeTags = await run(() => __c1b.queries.length);
   await click('.graph-controls [aria-label="Tags"]');
   await sleep(400);
