@@ -12,7 +12,7 @@ Branch rebuild/land-sq, from rebuild/r2-sq-grok (tip c0a0ab9). Brief: R2_SQ_TASK
 - CONTRACT.md has no `search_embedded` entry. The branch never added one, so this is not a merge loss.
 
 ## Fix after the merge (commit ae0f3da)
-`tsc --noEmit` failed with 19 errors already on the branch tip (main did not touch these files; same TypeScript 7.0.2). Types only, no runtime change except where noted:
+`tsc --noEmit` failed with 20 errors already on the branch tip (15 at first, 5 more in queryBlock.test.ts once those were fixed) (main did not touch these files; same TypeScript 7.0.2). Types only, no runtime change except where noted:
 - boundedRegex.ts: `escapeAtom` returns a plain char string inside a class; its type now says so, and the two callers narrow it.
 - searchQuery.ts: `Extract<Query, { op: "section" | "block" | "task" }>` dropped the shared line/section/block member, leaving only task. New `Scoped` type covers both; task `kind` reads narrowed by hand. A generator leaf narrowed with a cast. An unused parameter renamed `_matchCase`.
 - searchView.ts: `lineHighlights` returns `native.slice()` (a mutable copy) instead of the readonly array.
