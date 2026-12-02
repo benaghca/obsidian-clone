@@ -30,6 +30,7 @@ fn main() {
             "search_lines",
             "search_match",
             "link_index",
+            "link_changes",
             "backlinks",
             "link_sources",
             "frontmatter",
@@ -46,6 +47,8 @@ fn main() {
             "note_version",
             "clear_file_recovery",
             "preserve_snapshot",
+            "allow_pdf_blob",
+            "release_pdf_blob",
         ]),
     ))
     .expect("failed to run tauri-build");

@@ -1,4 +1,4 @@
-import { Text } from "@codemirror/state";
+import { ChangeSet, type ChangeSpec, EditorState, Text } from "@codemirror/state";
 import { beforeEach, expect, it, vi } from "vitest";
 import { api, type FileEntry, type LinkIndex, type SearchNote } from "./api";
 import { NoteEditors } from "./noteEditors";
@@ -48,9 +48,11 @@ it("keeps newer file and link refreshes when older replies arrive last", async (
 function reloadHost() {
   let doc = Text.of(["original"]);
   const host = {
-    states: new Map([["a.md", true]]), saveTimers: new Map(), retryTimers: new Map(), dirty: new Set(), slots: new Map(), reloads: new Map(), loadEpoch: new Map(),
+    states: new Map([["a.md", EditorState.create({ doc: "original" })]]), owners: new Map(), saveTimers: new Map(), retryTimers: new Map(), dirty: new Set(), slots: new Map(), reloads: new Map(), loadEpoch: new Map(),
     doc: () => doc,
-    change: vi.fn((_path: string, spec: { changes: { insert: string } }) => { doc = Text.of(spec.changes.insert.split("\n")); }),
+    change: vi.fn((_path: string, spec: { changes: ChangeSpec }) => { doc = ChangeSet.of(spec.changes, doc.length).apply(doc); }),
+    places: () => [],
+    keepHistory: () => {},
     events: { saved: vi.fn() },
   };
   return { host, type: () => { doc = Text.of(["unsaved typing"]); }, reload: () => NoteEditors.prototype.reload.call(host as never, "a.md") };
@@ -374,4 +376,33 @@ it("does not publish a note read that lost a disk change while it was in flight"
   fresh.resolve("fresh");
   await reloading;
   expect((await loading)?.doc.toString()).toBe("fresh");
+});
+
+it("tells link consumers which notes a links refresh changed (none for a prose save)", async () => {
+  const { linkReader } = await import("./links/linkDelta");
+  let version = 0;
+  let pending: Record<string, { outgoing?: string[] }> = {};
+  const read = linkReader(async (id, since) => {
+    if (id === null || since === null) return { id: 1, version, since: null, full: { outgoing: { "a.md": ["b.md"] }, markdown: {}, unresolved: {} }, changed: {} };
+    const changed = pending;
+    pending = {};
+    return { id: 1, version: ++version, since, full: null, changed };
+  });
+  vi.mocked(api.linkIndex).mockImplementation(read);
+  const changed = vi.fn(), vault = new Vault(changed, async () => {});
+  await vault.refreshLinks();
+  expect(vault.linkTouch).toBeNull();
+  // A save of prose: the backend lists the note (it was re-resolved), its entry is the same.
+  pending = { "a.md": { outgoing: ["b.md"] } };
+  await vault.refreshLinks();
+  expect(vault.linkTouch).toEqual(new Set());
+  pending = { "a.md": { outgoing: ["b.md", "c.md"] }, "c.md": { outgoing: ["a.md"] } };
+  await vault.refreshLinks();
+  expect(vault.linkTouch).toEqual(new Set(["a.md", "c.md"]));
+  expect(vault.links.outgoing).toEqual({ "a.md": ["b.md", "c.md"], "c.md": ["a.md"] });
+  expect(changed.mock.calls).toEqual([["links"], ["links"], ["links"]]);
+  // A whole index from elsewhere (a test's stub, another reader): unknown.
+  vi.mocked(api.linkIndex).mockResolvedValueOnce({ outgoing: {} });
+  await vault.refreshLinks();
+  expect(vault.linkTouch).toBeNull();
 });

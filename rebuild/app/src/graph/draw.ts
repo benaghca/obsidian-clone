@@ -67,6 +67,71 @@ interface GraphFrame {
 const DIM = 0.2;
 const LABEL_SIZE = 16;
 
+const LEFT = 1;
+const RIGHT = 2;
+const BOTTOM = 4;
+const TOP = 8;
+
+export interface ClipSeg {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+/**
+ * The part of a segment inside the box, written into `out`. A link across
+ * the graph can run thousands of pixels past the canvas; the CPU rasterizer
+ * costs length times width, and the canvas never shows that tail.
+ */
+export function clipSegment(
+  x1: number, y1: number, x2: number, y2: number,
+  minX: number, minY: number, maxX: number, maxY: number,
+  out: ClipSeg,
+): boolean {
+  const code = (x: number, y: number) =>
+    (x < minX ? LEFT : x > maxX ? RIGHT : 0) | (y < minY ? BOTTOM : y > maxY ? TOP : 0);
+  let c1 = code(x1, y1);
+  let c2 = code(x2, y2);
+  // A segment needs at most two edge clips, plus a couple of corner passes.
+  for (let n = 0; n < 6; n++) {
+    if ((c1 | c2) === 0) {
+      out.x1 = x1;
+      out.y1 = y1;
+      out.x2 = x2;
+      out.y2 = y2;
+      return true;
+    }
+    if (c1 & c2) return false;
+    const c = c1 || c2;
+    let x: number;
+    let y: number;
+    if (c & TOP) {
+      x = x1 + ((x2 - x1) * (maxY - y1)) / (y2 - y1);
+      y = maxY;
+    } else if (c & BOTTOM) {
+      x = x1 + ((x2 - x1) * (minY - y1)) / (y2 - y1);
+      y = minY;
+    } else if (c & RIGHT) {
+      y = y1 + ((y2 - y1) * (maxX - x1)) / (x2 - x1);
+      x = maxX;
+    } else {
+      y = y1 + ((y2 - y1) * (minX - x1)) / (x2 - x1);
+      x = minX;
+    }
+    if (c === c1) {
+      x1 = x;
+      y1 = y;
+      c1 = code(x1, y1);
+    } else {
+      x2 = x;
+      y2 = y;
+      c2 = code(x2, y2);
+    }
+  }
+  return false;
+}
+
 export function drawGraph(ctx: CanvasRenderingContext2D, f: GraphFrame) {
   const { width, height, ratio, colors: c, cfg, model, x, y, radius, colorOf, order, palette, paletteAlpha, highlighted, hover } = f;
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
@@ -87,9 +152,16 @@ export function drawGraph(ctx: CanvasRenderingContext2D, f: GraphFrame) {
   const pad = 40;
   const sx = (i: number) => cx + x[i] * s;
   const sy = (i: number) => cy + y[i] * s;
+  const minX = -pad;
+  const minY = -pad;
+  const maxX = width + pad;
+  const maxY = height + pad;
+  const seg: ClipSeg = { x1: 0, y1: 0, x2: 0, y2: 0 };
 
   // Links: one stroke for all of them, or dimmed ones and highlighted ones.
   // One device pixel on a dense screen at the default thickness (see the top).
+  // Each link is clipped to the cull margin first. The margin sits outside
+  // the canvas, so the visible pixels match the unclipped stroke.
   const lw = Math.max(0.3, cfg.lineSizeMultiplier * ns);
   ctx.lineWidth = ratio > 1 && lw <= 1.05 ? 1 / ratio : lw;
   const links = model.links;
@@ -100,13 +172,9 @@ export function drawGraph(ctx: CanvasRenderingContext2D, f: GraphFrame) {
       const b = links[k].target;
       const touches = hover >= 0 && (a === hover || b === hover);
       if (!want(touches)) continue;
-      const x1 = sx(a);
-      const y1 = sy(a);
-      const x2 = sx(b);
-      const y2 = sy(b);
-      if ((x1 < -pad && x2 < -pad) || (x1 > width + pad && x2 > width + pad) || (y1 < -pad && y2 < -pad) || (y1 > height + pad && y2 > height + pad)) continue;
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
+      if (!clipSegment(sx(a), sy(a), sx(b), sy(b), minX, minY, maxX, maxY, seg)) continue;
+      ctx.moveTo(seg.x1, seg.y1);
+      ctx.lineTo(seg.x2, seg.y2);
     }
   };
   ctx.strokeStyle = c.line;
