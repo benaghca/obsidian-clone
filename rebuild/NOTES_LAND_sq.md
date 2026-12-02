@@ -25,3 +25,11 @@ Branch rebuild/land-sq, from rebuild/r2-sq-grok (tip c0a0ab9). Brief: R2_SQ_TASK
 - Full npm test (once): pass, exit 0. vitest 120 files, 1873 tests. Graph feel p95 33.4 ms (known non-enforced gap).
 - audit:offline: build passes; audit reports only the 2 known main findings (PDF iframes in embeds.ts and pane.ts). Nothing new.
 - Regenerated screenshots restored with git checkout.
+
+## Round 2 fix (commit 2668505): regex scans bounded by work
+Review round 1 found that the regex step budget counted `find_at` calls, not work: one call can read to the end of the note, so `/(.*x)?/s` (an empty match at every position) over a long note was O(n²) and could run for minutes.
+- The all-matches loops (`scan_regex`, `per_line_spans`) now also stop after 250 ms per note (25 ms per note for query-block snippets, which need only 5 lines). The step budget stays.
+- Why time and not bytes: the regex crate does not report how far a call read. Charging the worst case (the text left after `pos`) per call would also stop ordinary scans, for example `/e/` over a 100 KB note would be charged about 5e8 bytes. Finding the next non-empty match in one call needs regex-automata as a direct dependency (a new crate). Non-empty matches can over-read too (`/(w.*x|w)/s`), so charging only empty matches would leave a gap.
+- P2 done as well: when a note's budget runs out while counting or building lines, the request keeps what it found and moves to the next note instead of reporting "cancelled". A stop while deciding which notes match still cancels, so match results never depend on the budget.
+- Tests: `all_matches_scans_are_bounded_by_time_not_calls` (200 KB note with no `x`; `/(.*x)?/s` and `/(w.*x|w)/s` through query blocks, counts and shown lines, each under 3 s; the next note still gets its lines) and `ordinary_regex_counts_stay_exact_under_the_scan_clock` (`/e/` count of 25,000 on a 90 KB note). With the clock disabled, the first test fails: the query block took 44 s.
+- Checks: cargo test 269 passed, 0 failed, 7 ignored; tsc pass; vitest src/parity.test.ts 456 pass. Full npm test skipped: the browser scripts use the TS mock backend, and the Rust result format did not change.
