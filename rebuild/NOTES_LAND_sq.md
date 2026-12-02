@@ -47,3 +47,28 @@ Review round 2 found that nested `section:` queries were combinatorial. Inside a
   - `nested_region_queries_are_memoized_and_unchanged`: 37 queries (sections nested 1 to 8 deep around words, phrases, negation, regex, block, task and line) plus 20 at depths 30 to 33 on a two-level note. Notes, lines and query-block results must be identical with the memo on and off.
   - `deeply_nested_sections_over_a_long_note_return_quickly`: a 32-level query over `# a`..`###### f` plus 4,000 body lines gives the right answer in about 80 ms in a debug build. With the memo off it did not finish within 4 minutes.
 - Checks: cargo test 271 passed, 0 failed, 7 ignored; tsc pass; vitest src/parity.test.ts 456 pass. No full npm test (per instructions).
+
+## Round 4 fix (commit 5e05222): line building shares the match phase's memo
+Review round 3 found that `region_cover` called `region_ranges` at depth 0 at every nesting level, so line building started a new chain of memo keys at each level: about 500 entries per heading on one `#` over many sibling `##` sections.
+- `region_cover` and `walk_regex_spans` (regex highlight spans, same pattern) now carry the nesting depth: 0 for a top-level leaf, +1 per section, block or task level. They set `self.depth` around `region_ranges`, so they hit the match phase's entries and honor the same 32-level cap.
+- Memo entries are `Rc<[(usize, usize)]>`; a hit is a reference count, not a `Vec` copy.
+- Test: `deeply_nested_sections_over_a_long_note_return_quickly` also runs 32 nested sections over `# top` plus 20,000 sibling `## sN foo` sections through `search_notes`, `search_lines`, `search_match` and `search_embedded`. It checks:
+  - the results equal `section:(foo)` (count 20,000)
+  - the region memo stays at or under 32 entries per section (actual 620,032, the match phase's own entries; line building adds none)
+  - all four calls finish in under 45 s
+- Measured in the debug test binary: before the fix, 66 s and 2.1 GB peak RSS. After it, about 12 s and 260 MB. Per call about 3 s; `search_match` (match phase only) is 1.1 s with the same memo peak.
+
+## Merge of main 798d294 (commit 84d78e2)
+- One conflict, src/editor/blocks.ts: kept main's footnote painting and sq's query block. The ```query check sits before the comment-block fallthrough.
+- Auto-merged and checked:
+  - lib.rs `generate_handler!` holds every command from both sides; build.rs and the capabilities file list them all.
+  - api.ts, mock/backend.ts, main.ts and CONTRACT.md lose nothing from main.
+  - package.json test chain: main's 90 scripts, all 88 of sq's in order, no duplicates.
+
+## Checks (round 4)
+- npm ci --offline: ok.
+- tsc --noEmit: pass.
+- cargo test --offline: 310 passed, 0 failed, 7 ignored. 4 dead-code warnings, none in search code.
+- vitest: search, query block, blocks, footnotes, parity, fileRecovery and mock: 17 files, 601 tests pass.
+- Browser: test-search-commands, test-search-props-edge and test-links-embeds-edge-browser pass. No browser script drives a query block; queryBlock.test.ts covers it.
+- Full chain skipped as asked. Tree clean.
