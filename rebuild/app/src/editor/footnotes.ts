@@ -528,20 +528,26 @@ function maskHidden(line: string, base: number, from: number, to: number, hidden
  * Closer of a `[^label]` for openers taken left to right on one line: the index just after the `]`,
  * 0 when the label stops early (a space, a tab, a mask or an empty label), -1 when no `]` remains.
  * When a label stops at a space, a tab or a mask, every later opener before that point stops there too;
- * when one runs off the line, all later ones do.
+ * when one reaches a `]`, every later opener before it closes there; when one runs off the line, all later ones do.
  */
 function labelCloser(line: string, skip: Uint8Array | null) {
   let stop = -1;
+  let found = -1;
   let none = false;
   return (i: number) => {
     if (none) return -1;
     if (i + 2 <= stop) return 0;
+    // The text from here to the last `]` found was already read and holds no stopper and no `]`.
+    if (i + 2 <= found) return found > i + 2 ? found + 1 : 0;
     let j = i + 2;
     for (; j < line.length; j++) {
       if (skip?.[j]) break;
       const c = line[j];
       if (c === " " || c === "\t") break;
-      if (c === "]") return j > i + 2 ? j + 1 : 0;
+      if (c === "]") {
+        found = j;
+        return j > i + 2 ? j + 1 : 0;
+      }
     }
     if (j >= line.length) {
       none = true;

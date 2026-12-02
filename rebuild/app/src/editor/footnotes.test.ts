@@ -548,20 +548,26 @@ test("one long line with many code spans stays linear", () => {
     ["openers inside the spans", (n) => "`[^a`".repeat(n) + "]" + tail],
     ["unclosed labels before a span", (n) => "[^a".repeat(n) + "`x` ]" + tail],
     ["unclosed labels before a space", (n) => "[^a".repeat(n) + " ]" + tail],
+    ["openers in separate spans", (n) => "`[^a`x".repeat(n) + "]" + tail],
   ];
+  // The fastest of three runs, so one pause does not decide the result.
+  const fastest = (text: string) => {
+    let best = Infinity;
+    let result = scanFootnotes(text);
+    for (let k = 0; k < 3; k++) {
+      const t = performance.now();
+      result = scanFootnotes(text);
+      best = Math.min(best, performance.now() - t);
+    }
+    return { best, result };
+  };
+  // 16 times the text: about 16 times the time when linear, 256 times when quadratic.
   for (const [name, make] of cases) {
-    const small = make(5000);
-    const large = make(20000);
-    scanFootnotes(small);
-    const t1 = performance.now();
-    const a = scanFootnotes(small);
-    const d1 = performance.now() - t1;
-    const t2 = performance.now();
-    const b = scanFootnotes(large);
-    const d2 = performance.now() - t2;
-    expect(a.refs.map((r) => r.label), name).toEqual(["a"]);
-    expect(b.refs.map((r) => r.label), name).toEqual(["a"]);
-    expect(d2, name).toBeLessThan(d1 * 8 + 80);
+    const a = fastest(make(2000));
+    const b = fastest(make(32000));
+    expect(a.result.refs.map((r) => r.label), name).toEqual(["a"]);
+    expect(b.result.refs.map((r) => r.label), name).toEqual(["a"]);
+    expect(b.best, name).toBeLessThan(a.best * 32 + 30);
   }
 });
 
