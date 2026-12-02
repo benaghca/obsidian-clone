@@ -6,6 +6,7 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
 import { editProperty, type PropertyEdit } from "../editor/propertyEdit";
 import { linkResolver, linkSpellings, markdownURL } from "../links/internal";
 import { tagsInText } from "../shell/linksTags";
+import { applySave, captureDue, DEFAULT_POLICY, eligibleNote, emptyHistory, forceSnapshot, newestFirst, type NoteHistory, type RecoveryPolicy } from "../fileRecovery/model";
 import { mediaBytesMatch, mediaKind } from "../media";
 import { fileName, isNoteFile, noteName } from "../paths";
 import { createSearchVault } from "../shell/searchVault";
@@ -108,12 +109,19 @@ async function imageBytes(content: string): Promise<ArrayBuffer> {
 }
 
 export function createMockBackend(): { invoke: Invoke; listen: Listen } {
-  const files = new Map<string, { content: string; mtime: number; ctime: number }>();
+  const files = new Map<string, { content: string; mtime: number; ctime: number; ino: number }>();
   /** Bumped on every change to `files`, so the link index is walked once per state of the vault. */
   let revision = 0;
+  let inode = 0;
   const put = (path: string, content: string) => {
     revision++;
-    files.set(path, { content, mtime: Date.now(), ctime: files.get(path)?.ctime ?? Date.now() });
+    inode += 1;
+    files.set(path, { content, mtime: Date.now(), ctime: files.get(path)?.ctime ?? Date.now(), ino: inode });
+  };
+  const diskVersion = (path: string) => {
+    const file = files.get(path);
+    if (!file) return null;
+    return { mtime_ms: file.mtime, size: file.content.length, dev: 1, ino: file.ino };
   };
   // `?synthetic=1000` on the dev page adds a generated 1,000-note vault (for measuring the graph).
   const synthetic = Number(new URLSearchParams(location.search).get("synthetic")) || 0;
@@ -138,6 +146,9 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
   };
   const saved = readSaved();
   const vault: VaultInfo = saved ?? { path: SAMPLE_PATH, name: "Sample Vault" };
+  const sameVault = (asked: unknown) => {
+    if (typeof asked !== "string" || asked !== vault.path) throw new Error("file recovery is for a different vault");
+  };
   if (vault.path === SAMPLE_PATH) {
     for (const [path, content] of Object.entries(vaultFiles)) put(path, content);
     // Opt-in files for the startup-chunk restore check. A normal load stays the sample vault.
@@ -187,6 +198,50 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
   const FOREIGN_KEY = "grove.mock.foreign:";
   const FOREIGN = new Set(["cinder/settings.json", "obsidian/daily-notes.json", "obsidian/templates.json", "obsidian/app.json"]);
   const CONFIG_MAX = 1 << 20;
+  // In-memory File recovery, so `npm run dev` can browse snapshots. Same rules
+  // as the Rust store. Nothing is written into the vault. Delete keeps them.
+  const snaps = new Map<string, NoteHistory>();
+  const mockPolicy = (): RecoveryPolicy => {
+    const policy = { ...DEFAULT_POLICY };
+    try {
+      const plugins = JSON.parse(localStorage.getItem(configName("core-plugins.json")) ?? "null") as { "file-recovery"?: unknown } | null;
+      if (plugins && plugins["file-recovery"] === false) policy.enabled = false;
+      const raw = JSON.parse(localStorage.getItem(configName("file-recovery.json")) ?? "null") as { interval?: unknown; retention?: unknown } | null;
+      if (raw && Number.isInteger(raw.interval) && (raw.interval as number) >= 1 && (raw.interval as number) <= 60) policy.intervalMs = (raw.interval as number) * 60 * 1000;
+      if (raw && Number.isInteger(raw.retention) && (raw.retention as number) >= 1 && (raw.retention as number) <= 365) {
+        policy.retentionMs = (raw.retention as number) * 24 * 60 * 60 * 1000;
+      }
+    } catch {
+      // missing storage, or a bad file: the defaults
+    }
+    return policy;
+  };
+  const remember = (path: string, previous: string | null, next: string) => {
+    if (!eligibleNote(path)) return;
+    const nextHistory = applySave(snaps.get(path) ?? emptyHistory(), previous, next, Date.now(), mockPolicy());
+    if (nextHistory.snaps.length || nextHistory.pending) snaps.set(path, nextHistory);
+    else snaps.delete(path);
+  };
+  const renameHistories = (from: string, to: string) => {
+    if (!from || from === to) return;
+    for (const path of [...snaps.keys()]) {
+      if (path !== from && !path.startsWith(`${from}/`)) continue;
+      const next = to + path.slice(from.length);
+      const src = snaps.get(path);
+      if (!src) continue;
+      snaps.delete(path);
+      const dest = snaps.get(next);
+      if (!dest) {
+        snaps.set(next, src);
+        continue;
+      }
+      const ids = new Set(dest.snaps.map((snap) => snap.id));
+      for (const snap of src.snaps) if (!ids.has(snap.id)) dest.snaps.push(snap);
+      dest.snaps.sort((a, b) => a.id - b.id);
+      if (!dest.pending && src.pending) dest.pending = src.pending;
+      if (dest.clock === null) dest.clock = src.clock;
+    }
+  };
 
 
   function entry(path: string): FileEntry {
@@ -452,7 +507,10 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     },
     last_vault: () => ({ path: vault.path, name: vault.name }),
     list_files: () => listFiles(),
-    read_note: ({ path }) => need(path).content,
+    read_note: ({ path, vault }) => {
+      if (vault !== undefined) sameVault(vault);
+      return need(path).content;
+    },
     write_clipboard_image: ({ bytes }) => {
       const raw = Uint8Array.from(bytes as number[]);
       if (![137, 80, 78, 71, 13, 10, 26, 10].every((b, i) => raw[i] === b)) throw new Error("not a PNG image");
@@ -520,12 +578,35 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       for (const dir of [...emptyDirs]) if (path.startsWith(dir + "/")) emptyDirs.delete(dir);
       return entry(path);
     },
-    write_note: ({ path, content }) => {
+    write_note: ({ path, content, expected, vault }) => {
+      if (vault !== undefined) sameVault(vault);
+      const prev = files.has(path) ? files.get(path)! : null;
+      if (expected) {
+        const version = diskVersion(String(path));
+        const asked = expected as { mtime_ms?: number; size?: number; dev?: number; ino?: number };
+        const matches = !!version
+          && asked.mtime_ms === version.mtime_ms
+          && asked.size === version.size
+          && asked.dev === version.dev
+          && asked.ino === version.ino;
+        if (!matches) {
+          if (prev && prev.content.length <= DEFAULT_POLICY.maxNoteBytes && version) {
+            snaps.set(String(path), forceSnapshot(snaps.get(String(path)) ?? emptyHistory(), prev.content, Date.now(), mockPolicy()));
+            const payload = JSON.stringify({ version, text: prev.content });
+            throw new Error(`note-changed-on-disk\n${payload}`);
+          }
+          throw new Error("note-changed-on-disk: couldn't preserve the file on disk");
+        }
+      }
+      const previous = prev ? prev.content : null;
       put(path, content);
+      remember(String(path), previous, String(content));
     },
-    create_note: ({ path, content }) => {
+    create_note: ({ path, content, vault }) => {
+      if (vault !== undefined) sameVault(vault);
       if (files.has(path)) throw new Error(`Already exists: ${path}`);
       put(path, content);
+      remember(String(path), null, String(content));
       for (const dir of [...emptyDirs]) if (path.startsWith(dir + "/")) emptyDirs.delete(dir);
       return entry(path);
     },
@@ -551,8 +632,10 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
         }
       }
       keepEmptyParents(from);
+      renameHistories(String(from), String(to));
     },
     // `permanent` makes no difference here: the mock has no .trash.
+    // Snapshots stay, including after a delete, so the note can be restored.
     delete_path: ({ path }) => {
       const under = (p: string) => p === path || p.startsWith(path + "/");
       for (const p of [...files.keys()]) if (under(p) && files.delete(p)) revision++;
@@ -636,6 +719,63 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       const text = localStorage.getItem(FOREIGN_KEY + id);
       if (text !== null && new TextEncoder().encode(text).length > CONFIG_MAX) throw new Error(`not a settings file: ${id}`);
       return text;
+    },
+    list_snapshots: ({ vault: asked, noteOffset, noteLimit, path, revisionOffset, revisionLimit } = {}) => {
+      sameVault(asked);
+      const policy = mockPolicy();
+      const now = Date.now();
+      for (const key of [...snaps.keys()]) {
+        const next = captureDue(snaps.get(key) ?? emptyHistory(), now, policy);
+        if (next.snaps.length || next.pending) snaps.set(key, next);
+        else snaps.delete(key);
+      }
+      const notes = [...snaps.keys()]
+        .filter((key) => (snaps.get(key)?.snaps.length ?? 0) > 0)
+        .sort()
+        .map((key) => ({ path: key, count: snaps.get(key)?.snaps.length ?? 0 }));
+      const start = Number(noteOffset) || 0;
+      const limit = Math.min(100, Math.max(1, Number(noteLimit) || 40));
+      const revStart = Number(revisionOffset) || 0;
+      const revLimit = Math.min(100, Math.max(1, Number(revisionLimit) || 30));
+      const all = path ? newestFirst(snaps.get(String(path))?.snaps ?? []) : [];
+      return {
+        notes: notes.slice(start, start + limit),
+        note_offset: start,
+        note_total: notes.length,
+        revisions: all.slice(revStart, revStart + revLimit).map(({ id, size }) => ({ id, size })),
+        revision_offset: revStart,
+        revision_total: all.length,
+      };
+    },
+    read_note_preview: ({ vault: asked, path, maxBytes }) => {
+      sameVault(asked);
+      const max = Math.min(200_000, Number(maxBytes) || 0);
+      const file = files.get(String(path));
+      if (!file) return { text: "", too_big: false, missing: true };
+      if (file.content.length > max) return { text: "", too_big: true, missing: false };
+      return { text: file.content, too_big: false, missing: false };
+    },
+    read_snapshot: ({ vault: asked, path, id }) => {
+      sameVault(asked);
+      const snap = (snaps.get(String(path))?.snaps ?? []).find((item) => item.id === Number(id));
+      if (!snap) throw new Error(`no such snapshot: ${path} ${id}`);
+      if (snap.size > DEFAULT_POLICY.maxNoteBytes) throw new Error("snapshot is too large");
+      return snap.text;
+    },
+    preserve_snapshot: ({ vault: asked, path, text }) => {
+      sameVault(asked);
+      const key = String(path);
+      snaps.set(key, forceSnapshot(snaps.get(key) ?? emptyHistory(), String(text), Date.now(), mockPolicy()));
+    },
+    clear_file_recovery: ({ vault: asked }) => {
+      sameVault(asked);
+      snaps.clear();
+    },
+    note_version: ({ vault: asked, path }) => {
+      sameVault(asked);
+      const version = diskVersion(String(path));
+      if (!version) return null;
+      return { version, text: files.get(String(path))?.content ?? null };
     },
     write_config: ({ name, content }) => {
       const key = configName(name);

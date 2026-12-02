@@ -18,6 +18,7 @@ import "./styles/graph.css";
 import "./styles/canvas.css";
 import "./styles/bases.css";
 import "./styles/drawing.css";
+import "./styles/fileRecovery.css";
 import { isTauri } from "./api";
 import { type AppParts, registerAppCommands } from "./appCommands";
 import { Bookmarks } from "./bookmarks";
@@ -47,6 +48,7 @@ import { bindSettings, isSettingsOpen, openSettings } from "./settings/gate";
 import type { PluginId } from "./settings/schema";
 import { type SettingsFile, settings } from "./settings/store";
 import { preloadKinds, warmHeavyViews } from "./viewLoad";
+import { isRecoveryOpen } from "./fileRecovery/modal";
 import { confirmDialog, isConfirmOpen } from "./shell/confirm";
 import { installTooltips, h, iconButton } from "./shell/dom";
 import { icon, type IconName } from "./shell/icons";
@@ -95,7 +97,7 @@ registerAppCommands(parts);
 installHitchMeter();
 // Modals (settings, confirmations) have the keyboard too: hotkeys wait.
 const suspended = commands.suspended;
-commands.suspended = () => suspended() || isSettingsOpen() || isConfirmOpen();
+commands.suspended = () => suspended() || isSettingsOpen() || isConfirmOpen() || isRecoveryOpen();
 commands.pluginEnabled = (plugin) => settings.get("core-plugins.json")[plugin as PluginId] ?? true;
 if (import.meta.env.DEV) Object.assign(window, { ws, grove: commands, settings }); // for poking at from devtools
 

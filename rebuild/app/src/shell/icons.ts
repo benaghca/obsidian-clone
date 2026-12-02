@@ -97,6 +97,7 @@ const ICONS = {
   "heading-5": lucide.Heading5,
   "heading-6": lucide.Heading6,
   highlighter: lucide.Highlighter,
+  history: lucide.History,
   image: lucide.Image,
   "image-down": lucide.ImageDown,
   "image-minus": lucide.ImageMinus,

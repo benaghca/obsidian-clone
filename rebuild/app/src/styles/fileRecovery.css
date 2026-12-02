@@ -1,0 +1,156 @@
+/* File recovery only. Shared modal rules stay as they are. */
+
+.modal-container.mod-file-recovery {
+  z-index: 60;
+  align-items: center;
+}
+
+.modal.mod-file-recovery {
+  align-self: center;
+  position: relative;
+  width: min(760px, calc(100vw - 32px));
+  max-height: min(80vh, 820px);
+  display: flex;
+  flex-direction: column;
+  padding: 16px 16px 12px;
+  background: var(--background-primary);
+  border: 1px solid var(--modal-border-color);
+  border-radius: var(--radius-l);
+  box-shadow: var(--shadow-l);
+  overflow: hidden;
+  font-size: var(--font-ui-medium);
+}
+
+.modal.mod-file-recovery .modal-close-button {
+  --icon-size: var(--icon-s);
+  --icon-stroke: var(--icon-s-stroke-width);
+  position: absolute;
+  top: 6px;
+  right: 12px;
+  z-index: 2;
+  width: 24px;
+  height: 24px;
+  padding: 4px;
+  color: var(--text-muted);
+}
+
+.modal.mod-file-recovery .modal-title {
+  margin: 0 32px 12px 0;
+  font-size: var(--font-ui-medium);
+  font-weight: 600;
+}
+
+.modal.mod-file-recovery .modal-content {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.modal.mod-file-recovery .file-recovery-status,
+.modal.mod-file-recovery .file-recovery-too-big,
+.modal.mod-file-recovery .file-recovery-empty,
+.modal.mod-file-recovery .file-recovery-same {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.modal.mod-file-recovery select.file-recovery-files {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  color: var(--text-normal);
+  background: var(--background-modifier-form-field);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+}
+
+.modal.mod-file-recovery .file-recovery-body {
+  display: flex;
+  gap: 12px;
+  min-height: 240px;
+  max-height: min(52vh, 520px);
+}
+
+.modal.mod-file-recovery .file-recovery-snaps {
+  flex: 0 0 220px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-right: 1px solid var(--background-modifier-border);
+  padding-right: 8px;
+}
+
+.modal.mod-file-recovery .file-recovery-snaps button {
+  text-align: left;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-normal);
+  cursor: var(--cursor, default);
+}
+
+.modal.mod-file-recovery .file-recovery-snaps button.is-active {
+  background: var(--background-modifier-hover);
+}
+
+.modal.mod-file-recovery .file-recovery-compare {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+}
+
+.modal.mod-file-recovery .file-recovery-diff {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.modal.mod-file-recovery .file-recovery-line {
+  padding: 0 6px;
+}
+
+.modal.mod-file-recovery .file-recovery-mark {
+  display: inline-block;
+  width: 1.2em;
+  color: var(--text-faint);
+}
+
+.modal.mod-file-recovery .file-recovery-line.is-del {
+  background: color-mix(in srgb, var(--color-red) 22%, transparent);
+}
+
+.modal.mod-file-recovery .file-recovery-line.is-add {
+  background: color-mix(in srgb, var(--color-green) 22%, transparent);
+}
+
+.modal.mod-file-recovery .modal-button-row {
+  display: flex;
+  margin-top: 12px;
+}
+
+.modal.mod-file-recovery .modal-button-container {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.modal.mod-file-recovery button {
+  padding: 4px 12px;
+}
+
+.modal.mod-file-recovery button.mod-cta {
+  color: var(--text-on-accent);
+  background: var(--interactive-accent);
+}
+
+.modal.mod-file-recovery button:disabled {
+  opacity: 0.5;
+}

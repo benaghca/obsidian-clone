@@ -11,9 +11,49 @@ use crate::model::{push_change, ChangeKind, FileEntry, VaultChanged};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+/// A bounded read for File recovery's comparison. `too_big` means the file was
+/// not loaded. `missing` is a deleted note, compared as empty text.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct NotePreview {
+    pub text: String,
+    pub too_big: bool,
+    pub missing: bool,
+}
+
+/// Identity of one note file. A restore save writes only when the file is still this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DiskVersion {
+    pub mtime_ms: u64,
+    pub size: u64,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Text and identity read from one open file.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct NoteDisk {
+    pub version: DiskVersion,
+    pub text: Option<String>,
+}
+
+/// Result of a note write that may be conditional on [`DiskVersion`].
+pub enum NoteWrite {
+    Saved,
+    /// Disk was not the expected file. `preserved` is its text when that text fit in a snapshot.
+    /// `version` is the identity read from that same file.
+    Conflict { preserved: Option<String>, version: Option<DiskVersion> },
+}
+
+/// Linux open flags. A fifo opened without `O_NONBLOCK` waits for a writer.
+const O_NONBLOCK: i32 = 2048;
+const O_NOFOLLOW: i32 = 131_072;
+/// Same bound as file recovery's per-note snapshot. A larger displaced file is not copied.
+const RESTORE_PRESERVE_MAX: u64 = 1024 * 1024;
 
 /// Largest file `read_file_bytes` returns: an image, or audio, video, or PDF.
 pub const IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -109,6 +149,61 @@ impl NoteFormat {
     }
 }
 
+fn disk_version(meta: &fs::Metadata) -> DiskVersion {
+    DiskVersion {
+        mtime_ms: fsutil::mtime_ms(meta),
+        size: meta.len(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+/// An ordinary save's read of the note it replaces. Unlike [`open_regular`] it follows a
+/// symlink, as main's save did (`resolve_in_vault` has already refused one that leads out
+/// of the vault), so a note that is a link to another note still saves. It still does not
+/// block on a fifo and still requires a regular file.
+fn open_note_for_save(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Open a regular file without following a symlink or blocking on a fifo.
+/// Restore and recovery reads use it; an ordinary save uses [`open_note_for_save`].
+fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK | O_NOFOLLOW).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
+fn read_displaced(path: &Path) -> Result<(DiskVersion, Option<String>), String> {
+    let mut file = open_regular(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let version = disk_version(&meta);
+    let text = preserve_body(&mut file, meta.len())?;
+    Ok((version, text))
+}
+
+fn preserve_body(file: &mut fs::File, len: u64) -> Result<Option<String>, String> {
+    if len > RESTORE_PRESERVE_MAX {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(RESTORE_PRESERVE_MAX.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > RESTORE_PRESERVE_MAX {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
+
 /// Stamp of a file Grove itself wrote. The watcher ignores an event for this
 /// path only while the file on disk is still that write.
 #[derive(Clone, Copy)]
@@ -129,6 +224,9 @@ pub struct Vault {
     /// that was indexed.
     ids: HashMap<String, (u64, u64)>,
     rescan: Option<Arc<()>>,
+    /// Text a successful `write_note` replaced, taken by the command in the
+    /// same locked closure and snapshotted only after the lock is dropped.
+    recovery_previous: Option<(String, Option<String>)>,
 }
 
 /// `O_NONBLOCK` for this process, from libc 0.2.191. `None` on Windows, which has no POSIX FIFO.
@@ -241,6 +339,7 @@ impl Vault {
             formats: Mutex::new(HashMap::new()),
             ids: HashMap::new(),
             rescan: None,
+            recovery_previous: None,
         })
     }
 
@@ -301,21 +400,177 @@ impl Vault {
     }
 
     pub fn write_note(&mut self, path: &str, content: &str) -> Result<(), String> {
+        match self.write_note_expected(path, content, None, &[], &mut |_, _| Ok(()))? {
+            NoteWrite::Saved => Ok(()),
+            NoteWrite::Conflict { .. } => Err("note-changed-on-disk".into()),
+        }
+    }
+
+    /// Like [`write_note`]. When `expected` is set, the text and identity are read
+    /// from one descriptor. A different file is left in place. Publication exchanges
+    /// so the inode actually displaced stays linked until `preserve` has stored it,
+    /// or until it matches `approved` (already reconciled) and can be released.
+    /// `approved` is editor-normalized text.
+    pub fn write_note_expected(
+        &mut self,
+        path: &str,
+        content: &str,
+        expected: Option<DiskVersion>,
+        approved: &[String],
+        preserve: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    ) -> Result<NoteWrite, String> {
         let (rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
         if full.is_dir() {
             return Err(format!("not a file: {path}"));
         }
-        let existing = match fs::read(&full) {
-            Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| "Note is not UTF-8".to_string())?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string()),
+        if expected.is_none() {
+            return self.replace_note(&rel, &full, content);
+        }
+        let expected = expected.expect("expected");
+        let mut file = match open_regular(&full) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(NoteWrite::Conflict { preserved: None, version: None });
+            }
+            Err(err) => return Err(err.to_string()),
         };
-        let written = self.observe_format(&rel, existing.as_deref()).apply(content);
-        let receipt = atomic_write(&full, written.as_bytes()).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        let version = disk_version(&meta);
+        let body = preserve_body(&mut file, meta.len())?;
+        drop(file);
+        if version != expected {
+            return Ok(NoteWrite::Conflict { preserved: body, version: Some(version) });
+        }
+        let Some(existing) = body else {
+            return Ok(NoteWrite::Conflict { preserved: None, version: Some(version) });
+        };
+        let seen_norm = crate::history::normalize_editor(&existing);
+        let written = self.observe_format(&rel, Some(&existing)).apply(content);
+        let (receipt, displaced) = match fsutil::publish_exchange(&full, written.as_bytes()) {
+            Ok(pair) => pair,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(2) => {
+                return Ok(NoteWrite::Conflict { preserved: None, version: None });
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let decision = read_displaced(&displaced);
+        let (release, conflict_version) = match &decision {
+            Ok((displaced_version, displaced_body)) => {
+                let displaced_norm = displaced_body.as_deref().map(crate::history::normalize_editor);
+                let seen = *displaced_version == expected && displaced_norm.as_deref() == Some(seen_norm.as_str());
+                let approved_hit = displaced_norm.as_deref().is_some_and(|text| approved.iter().any(|item| item == text));
+                if seen || approved_hit {
+                    (true, None)
+                } else if let Some(text) = displaced_body.as_deref() {
+                    match preserve(&rel, text) {
+                        Ok(()) => (true, None),
+                        Err(_) => (false, Some(*displaced_version)),
+                    }
+                } else {
+                    (false, Some(*displaced_version))
+                }
+            }
+            Err(_) => (false, None),
+        };
+        if !release {
+            // The temp name still holds the inode we displaced. Put it back before
+            // dropping our unpublished bytes. If the swap fails, leave the temp:
+            // that inode has not been preserved.
+            if fsutil::exchange_paths(&displaced, &full).is_ok() {
+                let _ = fs::remove_file(&displaced);
+            }
+            return Ok(NoteWrite::Conflict { preserved: None, version: conflict_version });
+        }
+        let _ = fs::remove_file(&displaced);
         let md = receipt.metadata();
         self.index.upsert_note(&self.root, &rel, &written, Stamp::of(md));
         self.record_own(&rel, md);
-        Ok(())
+        self.recovery_previous = Some((rel, Some(existing)));
+        Ok(NoteWrite::Saved)
+    }
+
+    fn replace_note(&mut self, rel: &str, full: &Path, content: &str) -> Result<NoteWrite, String> {
+        let opened = match open_note_for_save(full) {
+            Ok(file) => Some(file),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.to_string()),
+        };
+        let existing = match opened {
+            Some(mut file) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                Some(String::from_utf8(bytes).map_err(|_| "Note is not UTF-8".to_string())?)
+            }
+            None => None,
+        };
+        let written = self.observe_format(rel, existing.as_deref()).apply(content);
+        let receipt = atomic_write(full, written.as_bytes()).map_err(|e| e.to_string())?;
+        let md = receipt.metadata();
+        self.index.upsert_note(&self.root, rel, &written, Stamp::of(md));
+        self.record_own(rel, md);
+        self.recovery_previous = Some((rel.to_string(), existing));
+        Ok(NoteWrite::Saved)
+    }
+
+    /// The open vault is the one `asked` names. Empty and any other path are refused.
+    pub fn serves(&self, asked: &str) -> bool {
+        !asked.is_empty() && asked == crate::model::VaultInfo::from_path(&self.root).path
+    }
+
+    /// File identity for a restore save, or `None` when the note is not on disk.
+    pub fn note_version(&self, path: &str) -> Result<Option<DiskVersion>, String> {
+        Ok(self.note_disk(path)?.map(|disk| disk.version))
+    }
+
+    /// Text and identity from one descriptor, or `None` when the note is not on disk.
+    pub fn note_disk(&self, path: &str) -> Result<Option<NoteDisk>, String> {
+        let (_rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
+        match open_regular(&full) {
+            Ok(mut file) => {
+                let meta = file.metadata().map_err(|e| e.to_string())?;
+                let version = disk_version(&meta);
+                let text = preserve_body(&mut file, meta.len())?;
+                Ok(Some(NoteDisk { version, text }))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// The path and previous on-disk text from the last successful `write_note`.
+    /// `None` in the pair means the file was created. Clears the slot.
+    pub fn take_recovery_previous(&mut self) -> Option<(String, Option<String>)> {
+        self.recovery_previous.take()
+    }
+
+    /// The note text, or a too-large/missing marker, without reading past `max_bytes`.
+    pub fn read_note_preview(&self, path: &str, max_bytes: u64) -> Result<NotePreview, String> {
+        let max_bytes = max_bytes.min(200_000);
+        let (_rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
+        let file = match open_regular(&full) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(NotePreview { text: String::new(), too_big: false, missing: true });
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("no such file: {path}"));
+        }
+        if meta.len() > max_bytes {
+            return Ok(NotePreview { text: String::new(), too_big: true, missing: false });
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > max_bytes {
+            return Ok(NotePreview { text: String::new(), too_big: true, missing: false });
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+        Ok(NotePreview { text, too_big: false, missing: false })
     }
 
     fn observe_format(&self, rel: &str, existing: Option<&str>) -> NoteFormat {
@@ -393,7 +648,13 @@ impl Vault {
         if full.exists() {
             return Err(format!("already exists: {rel}"));
         }
-        let receipt = atomic_write(&full, content.as_bytes()).map_err(|e| e.to_string())?;
+        let receipt = match fsutil::publish_noreplace(&full, content.as_bytes()) {
+            Ok(receipt) => receipt,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => {
+                return Err(format!("already exists: {rel}"));
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         self.remove_formats(&rel);
         self.observe_format(&rel, Some(content));
         let md = receipt.metadata();
@@ -1073,6 +1334,117 @@ mod tests {
         assert!(vault.list_files().iter().any(|f| f.path == "Board.canvas"));
         assert_eq!(vault.read_note("Board.canvas").unwrap(), source);
         assert_eq!(fs::read_to_string(dir.path.join("Board.canvas")).unwrap(), source);
+    }
+
+    /// Clears the publish test hooks on drop, so a failing assertion does not leak them.
+    struct PublishHooks;
+    impl Drop for PublishHooks {
+        fn drop(&mut self) {
+            fsutil::refuse_noreplace(None);
+            fsutil::refuse_hard_link(None);
+            fsutil::before_rename(None);
+        }
+    }
+
+    fn temps_in(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(fsutil::TEMP_MARK))
+            .collect()
+    }
+
+    /// A filesystem that refuses `renameat2(RENAME_NOREPLACE)` (NFS, FUSE, 9p: EINVAL, ENOSYS,
+    /// EOPNOTSUPP) still creates notes, as main did, and never replaces an existing file:
+    /// neither one that was there before nor one that appears while the create is under way.
+    #[test]
+    fn create_falls_back_when_the_filesystem_refuses_noreplace() {
+        let _hooks = PublishHooks;
+        let dir = tmp_dir("create-fallback");
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        for (i, errno) in [22, 38, 95].into_iter().enumerate() {
+            fsutil::refuse_noreplace(Some(errno));
+            let name = format!("Hard link {i}.md");
+            vault.create_note(&name, "made through a hard link\n").unwrap();
+            assert_eq!(fs::read_to_string(dir.path.join(&name)).unwrap(), "made through a hard link\n");
+            assert_eq!(vault.read_note(&name).unwrap(), "made through a hard link\n");
+        }
+        // Hard links refused too: the last resort is main's rename of the synced temp.
+        fsutil::refuse_noreplace(Some(22));
+        fsutil::refuse_hard_link(Some(1));
+        vault.create_note("Renamed.md", "made by rename\n").unwrap();
+        assert_eq!(fs::read_to_string(dir.path.join("Renamed.md")).unwrap(), "made by rename\n");
+        assert!(vault.list_files().iter().any(|f| f.path == "Renamed.md"));
+        assert!(temps_in(&dir.path).is_empty(), "temps left: {:?}", temps_in(&dir.path));
+    }
+
+    #[test]
+    fn create_fallback_never_overwrites_an_existing_file() {
+        let _hooks = PublishHooks;
+        let dir = tmp_dir("create-fallback-exists");
+        fs::write(dir.path.join("Kept.md"), "already here\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        for hard_link in [None, Some(1)] {
+            fsutil::refuse_noreplace(Some(22));
+            fsutil::refuse_hard_link(hard_link);
+            // There before the create started.
+            let err = vault.create_note("Kept.md", "replacement\n").unwrap_err();
+            assert!(err.starts_with("already exists"), "{err}");
+            assert_eq!(fs::read_to_string(dir.path.join("Kept.md")).unwrap(), "already here\n");
+            // Appears after the existence check, while the temp is being published.
+            let name = format!("Raced {}.md", hard_link.is_some());
+            let at = dir.path.join(&name);
+            fsutil::before_rename(Some(Box::new(move |_| fs::write(&at, "written meanwhile\n").unwrap())));
+            let err = vault.create_note(&name, "replacement\n").unwrap_err();
+            assert!(err.starts_with("already exists"), "{err}");
+            assert_eq!(fs::read_to_string(dir.path.join(&name)).unwrap(), "written meanwhile\n");
+        }
+        assert!(temps_in(&dir.path).is_empty(), "temps left: {:?}", temps_in(&dir.path));
+    }
+
+    /// Any other publish error is still the create's error, as before: no fallback, nothing left.
+    #[test]
+    fn create_reports_other_publish_errors() {
+        let _hooks = PublishHooks;
+        let dir = tmp_dir("create-fallback-other");
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        fsutil::refuse_noreplace(Some(13));
+        assert!(vault.create_note("Denied.md", "nope\n").is_err());
+        assert!(!dir.path.join("Denied.md").exists());
+        assert!(temps_in(&dir.path).is_empty(), "temps left: {:?}", temps_in(&dir.path));
+    }
+
+    /// An ordinary save of a note that is a symlink to another note in the vault saves, as on
+    /// main: the old text is read through the link (it is what File recovery keeps), the new
+    /// text lands at the link's path, and the file the link pointed at keeps its text.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_note_inside_the_vault_saves() {
+        use std::os::unix::fs::symlink;
+        let dir = tmp_dir("save-symlink");
+        fs::create_dir(dir.path.join("Real")).unwrap();
+        fs::write(dir.path.join("Real").join("Target.md"), "old body\n").unwrap();
+        symlink(dir.path.join("Real").join("Target.md"), dir.path.join("Link.md")).unwrap();
+        let outside = tmp_dir("save-symlink-out");
+        fs::write(outside.path.join("Secret.md"), "outside\n").unwrap();
+        symlink(outside.path.join("Secret.md"), dir.path.join("Out.md")).unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+
+        assert_eq!(vault.read_note("Link.md").unwrap(), "old body\n");
+        vault.write_note("Link.md", "new body\n").unwrap();
+        assert_eq!(fs::read_to_string(dir.path.join("Link.md")).unwrap(), "new body\n");
+        assert_eq!(vault.read_note("Link.md").unwrap(), "new body\n");
+        // Nothing lost: the link's old target still has its text.
+        assert_eq!(fs::read_to_string(dir.path.join("Real").join("Target.md")).unwrap(), "old body\n");
+        assert_eq!(vault.take_recovery_previous(), Some(("Link.md".to_string(), Some("old body\n".to_string()))));
+        // A second save of the same path is an ordinary regular-file save.
+        vault.write_note("Link.md", "newer body\n").unwrap();
+        assert_eq!(fs::read_to_string(dir.path.join("Link.md")).unwrap(), "newer body\n");
+
+        // A link out of the vault is still refused, and the outside file is untouched.
+        assert!(vault.write_note("Out.md", "overwrite\n").is_err());
+        assert_eq!(fs::read_to_string(outside.path.join("Secret.md")).unwrap(), "outside\n");
     }
 
     #[test]

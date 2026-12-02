@@ -48,13 +48,15 @@ async function publish(ws: Workspace, entry: FileEntry, epoch?: number): Promise
   return entry;
 }
 
-export async function createNote(ws: Workspace, path: string, content = "", source = sourceVault()): Promise<FileEntry> {
+export async function createNote(ws: Workspace, path: string, content = "", source = sourceVault(), bindVault?: string): Promise<FileEntry> {
   const epoch = ws.vault?.fileEpoch?.() ?? 0;
   // The vault captured by the caller is checked in the same turn as the create.
+  // `bindVault` is set only by a restore, so ordinary creates omit it.
   if (writesSealed() || backendRoot() !== source) {
     return publish(ws, await queueVaultCreate("note", path, content, source), epoch);
   }
-  return publish(ws, await api.createNote(path, content), epoch);
+  const created = bindVault !== undefined ? api.createNote(path, content, bindVault) : api.createNote(path, content);
+  return publish(ws, await created, epoch);
 }
 
 async function makeFolder(path: string, source = sourceVault()): Promise<FileEntry> {
