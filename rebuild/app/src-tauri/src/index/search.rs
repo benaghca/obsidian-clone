@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1072,7 +1073,8 @@ struct Evaluation<'a, 'q> {
     /// returns the scope's own section and every deeper one, so nested `section:` queries
     /// reach the same (scope, node) along many paths. Without this, the work grows
     /// combinatorially with nesting depth.
-    region_memo: HashMap<RegionKey, Vec<(usize, usize)>>,
+    /// Entries are shared slices, so a memo hit is a reference count, not a copy.
+    region_memo: HashMap<RegionKey, Rc<[(usize, usize)]>>,
     /// The sections, blocks or tasks of a scope, by (scope, region kind). A pure function of
     /// the scope's lines, so nested queries split each scope once.
     split_memo: HashMap<((usize, usize), u8), Vec<(usize, usize)>>,
@@ -1092,6 +1094,8 @@ type RegionKey = (Option<(usize, usize)>, usize, u32);
 thread_local! {
     /// Tests turn the region memo and seen sets off to compare against the plain walk.
     static REGION_MEMO_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The most `region_memo` entries one `Evaluation` held on this thread, for memory tests.
+    static REGION_MEMO_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn memo_on() -> bool {
@@ -1402,19 +1406,24 @@ impl<'a, 'q> Evaluation<'a, 'q> {
         }
     }
     /// Ranges of `q` inside the current window. One unshrunk range unwraps same-kind operators.
-    fn region_ranges(&mut self, q: &Query) -> Vec<(usize, usize)> {
+    /// `self.depth` is the number of section, block and task queries around `q`. The match
+    /// phase gets it from the recursion; line building and regex spans set it the same way, so
+    /// all three share memo entries and the same 32-level cap.
+    fn region_ranges(&mut self, q: &Query) -> Rc<[(usize, usize)]> {
         if self.depth >= 32 {
-            return Vec::new();
+            return Rc::from([]);
         }
         let key = (self.scope, node_key(q), self.depth);
         if let Some(ranges) = self.region_memo.get(&key) {
             return ranges.clone();
         }
         self.depth += 1;
-        let ranges = self.matching_ranges(q);
+        let ranges: Rc<[(usize, usize)]> = self.matching_ranges(q).into();
         self.depth -= 1;
         if memo_on() {
             self.region_memo.insert(key, ranges.clone());
+            #[cfg(test)]
+            REGION_MEMO_PEAK.with(|peak| peak.set(peak.get().max(self.region_memo.len())));
         }
         ranges
     }
@@ -1557,10 +1566,11 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                     }
                 }
                 Query::Section { .. } | Query::Block { .. } | Query::Task { .. } => {
+                    // A top-level leaf is at depth 0, as in the match phase.
                     let ranges = self.region_ranges(leaf.query);
                     let part = direct_part(leaf.query);
                     let positive = part.is_some_and(has_positive);
-                    for range in ranges {
+                    for &range in ranges.iter() {
                         if range.0 >= note.lines.len() {
                             continue;
                         }
@@ -1570,7 +1580,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                         }
                         let Some(part) = part else { continue };
                         // Lines, counts, and highlights come from this region's own window.
-                        self.region_cover(range, part, false, &mut out);
+                        self.region_cover(range, part, false, 1, &mut out);
                     }
                 }
                 Query::And { .. } | Query::Or { .. } | Query::Not { .. } => {}
@@ -1672,7 +1682,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
         let mut spans = vec![Vec::new(); n];
         let root = self.plan.root;
         self.spans_seen.clear();
-        self.walk_regex_spans(root, false, None, &mut spans);
+        self.walk_regex_spans(root, false, None, 0, &mut spans);
         spans
     }
     fn walk_regex_spans(
@@ -1680,6 +1690,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
         q: &Query,
         in_line: bool,
         region: Option<(usize, usize)>,
+        depth: u32,
         spans: &mut Vec<Vec<(usize, usize)>>,
     ) {
         if !self.spans_seen.insert((region, node_key(q), in_line)) && memo_on() {
@@ -1688,11 +1699,11 @@ impl<'a, 'q> Evaluation<'a, 'q> {
         match q {
             Query::And { parts } | Query::Or { parts } => {
                 for p in parts {
-                    self.walk_regex_spans(p, in_line, region, spans);
+                    self.walk_regex_spans(p, in_line, region, depth, spans);
                 }
             }
             Query::Not { .. } => {}
-            Query::Line { part } => self.walk_regex_spans(part, true, region, spans),
+            Query::Line { part } => self.walk_regex_spans(part, true, region, depth, spans),
             Query::Section { .. } | Query::Block { .. } | Query::Task { .. } => {
                 if in_line {
                     return;
@@ -1701,19 +1712,20 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                     return;
                 };
                 // A nested section, block, or task uses its own ranges inside the parent window.
-                let saved = self.scope;
+                let saved = (self.scope, self.depth);
                 if let Some(parent) = region {
                     self.scope = Some(parent);
                 }
+                self.depth = depth;
                 let ranges = self.region_ranges(q);
-                self.scope = saved;
-                for range in ranges {
-                    self.walk_regex_spans(part, false, Some(range), spans);
+                (self.scope, self.depth) = saved;
+                for &range in ranges.iter() {
+                    self.walk_regex_spans(part, false, Some(range), depth + 1, spans);
                 }
             }
             Query::Prop { value, .. } => {
                 if let Some(value) = value {
-                    self.walk_regex_spans(value, true, region, spans);
+                    self.walk_regex_spans(value, true, region, depth, spans);
                 }
             }
             Query::Regex {
@@ -1797,7 +1809,15 @@ impl<'a, 'q> Evaluation<'a, 'q> {
     /// Lines inside `region` that a positive part matches.
     /// A content regular expression uses the joined text. Per-line matching is only under `line:`.
     /// A nested region uses its own ranges, intersected with this window.
-    fn region_cover(&mut self, region: (usize, usize), q: &Query, in_line: bool, out: &mut [Option<&'a str>]) {
+    /// `depth` counts the section, block and task queries around `q`, as in the match phase.
+    fn region_cover(
+        &mut self,
+        region: (usize, usize),
+        q: &Query,
+        in_line: bool,
+        depth: u32,
+        out: &mut [Option<&'a str>],
+    ) {
         if gate_dead() || region.0 >= region.1 {
             return;
         }
@@ -1809,7 +1829,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
         match q {
             Query::And { parts } | Query::Or { parts } => {
                 for part in parts {
-                    self.region_cover((start, end), part, in_line, out);
+                    self.region_cover((start, end), part, in_line, depth, out);
                 }
             }
             Query::Not { .. } => {}
@@ -1825,13 +1845,14 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                 if in_line {
                     return;
                 }
-                let saved = self.scope;
+                let saved = (self.scope, self.depth);
                 self.scope = Some((start, end));
+                self.depth = depth;
                 let ranges = self.region_ranges(q);
-                self.scope = saved;
+                (self.scope, self.depth) = saved;
                 let part = direct_part(q);
                 let positive = part.is_some_and(has_positive);
-                for (a, b) in ranges {
+                for &(a, b) in ranges.iter() {
                     if a >= self.note.lines.len() {
                         continue;
                     }
@@ -1840,13 +1861,13 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                         continue;
                     }
                     if let Some(part) = part {
-                        self.region_cover((a, b), part, false, out);
+                        self.region_cover((a, b), part, false, depth + 1, out);
                     }
                 }
             }
             Query::Prop { value, .. } => {
                 if let Some(value) = value {
-                    self.region_cover((start, end), value, true, out);
+                    self.region_cover((start, end), value, true, depth, out);
                 }
             }
             Query::Term { .. } => {
@@ -2930,5 +2951,41 @@ other foo
         assert!(lines["N.md"].iter().any(|l| l.text == "foo at the end"));
         assert_eq!(page.len(), 1);
         assert!(none.is_empty());
+
+        // One `#` over 20,000 sibling `##` sections, each with foo. Line building (counts,
+        // lines, snippets) must reuse the match phase's memo entries, not start new
+        // depth chains at every level: that held about 500 entries per heading.
+        const SIBLINGS: usize = 20_000;
+        let mut note = String::from("# top\n");
+        for i in 0..SIBLINGS {
+            note.push_str(&format!("## s{i} foo\n"));
+        }
+        let index = Index::from_notes(&[("W.md", note.as_str())]);
+        let paths = ["W.md".to_string()];
+        let run = |q: &String| {
+            (
+                index.search_notes(q, false),
+                index.search_lines(q, false, &paths, 50),
+                index.search_match(std::slice::from_ref(q)),
+                index.search_embedded(q).unwrap(),
+            )
+        };
+        let shallow = run(&"section:(foo)".to_string());
+        assert_eq!(shallow.0.len(), 1);
+        assert_eq!(shallow.0[0].count, SIBLINGS as u32);
+        assert_eq!(shallow.2, vec![vec!["W.md".to_string()]]);
+        REGION_MEMO_PEAK.with(|peak| peak.set(0));
+        let started = std::time::Instant::now();
+        let deep = run(&found);
+        let took = started.elapsed();
+        let peak = REGION_MEMO_PEAK.with(|peak| peak.get());
+        // Generous for a debug build under load: about 12 s here for all four calls, against
+        // 66 s and 2.1 GB before line building shared the match phase's memo entries.
+        assert!(took.as_secs() < 45, "20,000 sibling sections took {took:?}");
+        // The exact guard. The match phase stores about one entry per (scope, level): 31 levels
+        // of `# top` over its 20,001 sections (620,032 here). Line building now adds none;
+        // before, it added about 500 per heading.
+        assert!(peak <= 32 * (SIBLINGS + 1), "region memo held {peak} entries");
+        assert_eq!(deep, shallow, "32 nested sections answer like one");
     }
 }
