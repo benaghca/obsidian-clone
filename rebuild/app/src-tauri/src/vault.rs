@@ -158,7 +158,21 @@ fn disk_version(meta: &fs::Metadata) -> DiskVersion {
     }
 }
 
+/// An ordinary save's read of the note it replaces. Unlike [`open_regular`] it follows a
+/// symlink, as main's save did (`resolve_in_vault` has already refused one that leads out
+/// of the vault), so a note that is a link to another note still saves. It still does not
+/// block on a fifo and still requires a regular file.
+fn open_note_for_save(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
 /// Open a regular file without following a symlink or blocking on a fifo.
+/// Restore and recovery reads use it; an ordinary save uses [`open_note_for_save`].
 fn open_regular(path: &Path) -> std::io::Result<fs::File> {
     let file = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK | O_NOFOLLOW).open(path)?;
     let meta = file.metadata()?;
@@ -476,7 +490,7 @@ impl Vault {
     }
 
     fn replace_note(&mut self, rel: &str, full: &Path, content: &str) -> Result<NoteWrite, String> {
-        let opened = match open_regular(full) {
+        let opened = match open_note_for_save(full) {
             Ok(file) => Some(file),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(err.to_string()),
@@ -1320,6 +1334,38 @@ mod tests {
         assert!(vault.list_files().iter().any(|f| f.path == "Board.canvas"));
         assert_eq!(vault.read_note("Board.canvas").unwrap(), source);
         assert_eq!(fs::read_to_string(dir.path.join("Board.canvas")).unwrap(), source);
+    }
+
+    /// An ordinary save of a note that is a symlink to another note in the vault saves, as on
+    /// main: the old text is read through the link (it is what File recovery keeps), the new
+    /// text lands at the link's path, and the file the link pointed at keeps its text.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_note_inside_the_vault_saves() {
+        use std::os::unix::fs::symlink;
+        let dir = tmp_dir("save-symlink");
+        fs::create_dir(dir.path.join("Real")).unwrap();
+        fs::write(dir.path.join("Real").join("Target.md"), "old body\n").unwrap();
+        symlink(dir.path.join("Real").join("Target.md"), dir.path.join("Link.md")).unwrap();
+        let outside = tmp_dir("save-symlink-out");
+        fs::write(outside.path.join("Secret.md"), "outside\n").unwrap();
+        symlink(outside.path.join("Secret.md"), dir.path.join("Out.md")).unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+
+        assert_eq!(vault.read_note("Link.md").unwrap(), "old body\n");
+        vault.write_note("Link.md", "new body\n").unwrap();
+        assert_eq!(fs::read_to_string(dir.path.join("Link.md")).unwrap(), "new body\n");
+        assert_eq!(vault.read_note("Link.md").unwrap(), "new body\n");
+        // Nothing lost: the link's old target still has its text.
+        assert_eq!(fs::read_to_string(dir.path.join("Real").join("Target.md")).unwrap(), "old body\n");
+        assert_eq!(vault.take_recovery_previous(), Some(("Link.md".to_string(), Some("old body\n".to_string()))));
+        // A second save of the same path is an ordinary regular-file save.
+        vault.write_note("Link.md", "newer body\n").unwrap();
+        assert_eq!(fs::read_to_string(dir.path.join("Link.md")).unwrap(), "newer body\n");
+
+        // A link out of the vault is still refused, and the outside file is untouched.
+        assert!(vault.write_note("Out.md", "overwrite\n").is_err());
+        assert_eq!(fs::read_to_string(outside.path.join("Secret.md")).unwrap(), "outside\n");
     }
 
     #[test]
