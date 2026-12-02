@@ -38,7 +38,7 @@
         "form-action": "'none'",
         "frame-src": "https: http: blob: webkit-pdfjs-viewer:",
         "child-src": "'none'",
-        "worker-src": "'none'",
+        "worker-src": "'self'",
         "manifest-src": "'none'"
       },
       "devCsp": {
@@ -54,7 +54,7 @@
         "form-action": "'none'",
         "frame-src": "https: http: blob: webkit-pdfjs-viewer:",
         "child-src": "'none'",
-        "worker-src": "'none'",
+        "worker-src": "'self'",
         "manifest-src": "'none'"
       }
     }

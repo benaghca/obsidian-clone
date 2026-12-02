@@ -6,7 +6,6 @@ import assert from "node:assert/strict";
 import { sleep, withBrowser } from "./browser.mjs";
 
 const n = Number(process.env.GROVE_FEEL_N) || 5000;
-const STRICT_GRAPH = process.env.GROVE_FEEL_STRICT_GRAPH === "1";
 
 const median = (xs) => {
   const sorted = [...xs].sort((a, b) => a - b);
@@ -211,13 +210,6 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click }) => {
   budget(out.switcher.event_max <= 16 && out.switcher.gap_max <= 50, "switcher: input <=16 ms, results <=50 ms");
   budget(out.note_switch_ms.length === 6 && out.note_switch_ms.every((ms) => ms <= 50), "note switch: all six paints <=50 ms");
   budget(out.expand_folder.gap_p95 <= 17 && out.expand_folder.gap_max <= 33, "expand_folder: p95 <=17 ms and max <=33 ms");
-  const graphOk = out.graph.gap_p95 <= 17 && out.graph.gap_max <= 33;
-  if (STRICT_GRAPH) {
-    budget(graphOk, "graph: p95 <=17 ms and max <=33 ms");
-  } else if (!graphOk) {
-    console.log(
-      `KNOWN GAP (graph, held per Chris until after switch): p95=${out.graph.gap_p95} ms (budget <=17 ms), max=${out.graph.gap_max} ms (budget <=33 ms), over_20ms=${out.graph.over_20ms}/${out.graph.frames} (set GROVE_FEEL_STRICT_GRAPH=1 to enforce)`,
-    );
-  }
+  budget(out.graph.gap_p95 <= 17 && out.graph.gap_max <= 33, "graph: p95 <=17 ms and max <=33 ms");
   assert.deepEqual(misses, [], "visible hitch budgets (RUST_PERF_PLAN §1)");
 });
