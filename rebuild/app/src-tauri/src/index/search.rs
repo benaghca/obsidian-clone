@@ -2,7 +2,7 @@
 //! Results retain BTreeMap path order; locale sorting/exclusions belong to the frontend.
 use super::parse::Note;
 use super::props::PropertyValue;
-use super::query::{parse_query, Field, Query};
+use super::query::{parse_query, Field, Query, TaskKind};
 use super::regions::{blocks, sections, tasks};
 use regex::{Regex, RegexBuilder};
 use super::tags::is_js_space;
@@ -1068,6 +1068,41 @@ struct Evaluation<'a, 'q> {
     /// Byte spans of content and line regular expressions on each note line.
     /// `shown_lines` fills this so the count and the highlight share one pass.
     regex_spans: Vec<Vec<(usize, usize)>>,
+    /// `region_ranges` answers by (scope, query node, depth). Inside a scope, `sections()`
+    /// returns the scope's own section and every deeper one, so nested `section:` queries
+    /// reach the same (scope, node) along many paths. Without this, the work grows
+    /// combinatorially with nesting depth.
+    region_memo: HashMap<RegionKey, Vec<(usize, usize)>>,
+    /// The sections, blocks or tasks of a scope, by (scope, region kind). A pure function of
+    /// the scope's lines, so nested queries split each scope once.
+    split_memo: HashMap<((usize, usize), u8), Vec<(usize, usize)>>,
+    /// Word-term answers by (scope, query node). A term reads only its scope, the plan and the note.
+    term_memo: HashMap<(Option<(usize, usize)>, usize), bool>,
+    /// (region, query node, in_line) already covered by this `shown_lines` call. Every write
+    /// there is `out[i] = line i's text`, so a repeat writes nothing new.
+    cover_seen: HashSet<((usize, usize), usize, bool)>,
+    /// (region, query node, in_line) already walked by this `collect_regex_spans` call.
+    /// A repeat would only add duplicate spans, which the overlap merge drops.
+    spans_seen: HashSet<(Option<(usize, usize)>, usize, bool)>,
+}
+
+type RegionKey = (Option<(usize, usize)>, usize, u32);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests turn the region memo and seen sets off to compare against the plain walk.
+    static REGION_MEMO_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn memo_on() -> bool {
+    #[cfg(test)]
+    return !REGION_MEMO_OFF.with(|off| off.get());
+    #[cfg(not(test))]
+    true
+}
+
+fn node_key(q: &Query) -> usize {
+    q as *const Query as usize
 }
 impl<'a, 'q> Evaluation<'a, 'q> {
     fn new(plan: &'a Plan<'q>, path: &'a str, note: &'a Note) -> Self {
@@ -1085,6 +1120,11 @@ impl<'a, 'q> Evaluation<'a, 'q> {
             scope: None,
             depth: 0,
             regex_spans: Vec::new(),
+            region_memo: HashMap::new(),
+            split_memo: HashMap::new(),
+            term_memo: HashMap::new(),
+            cover_seen: HashSet::new(),
+            spans_seen: HashSet::new(),
         }
     }
     /// termLines: case-insensitive per-word prefilter ALWAYS runs, including Match case.
@@ -1257,7 +1297,17 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                 text,
                 field,
                 sensitive,
-            } => self.term_passes(text, field, *sensitive),
+            } => {
+                let key = (self.scope, node_key(q));
+                if let Some(&hit) = self.term_memo.get(&key) {
+                    return hit;
+                }
+                let hit = self.term_passes(text, field, *sensitive);
+                if memo_on() {
+                    self.term_memo.insert(key, hit);
+                }
+                hit
+            }
         }
     }
     /// A file or path term. Sensitive text uses the raw path; otherwise the folded one.
@@ -1356,30 +1406,56 @@ impl<'a, 'q> Evaluation<'a, 'q> {
         if self.depth >= 32 {
             return Vec::new();
         }
+        let key = (self.scope, node_key(q), self.depth);
+        if let Some(ranges) = self.region_memo.get(&key) {
+            return ranges.clone();
+        }
         self.depth += 1;
         let ranges = self.matching_ranges(q);
         self.depth -= 1;
+        if memo_on() {
+            self.region_memo.insert(key, ranges.clone());
+        }
         ranges
     }
     fn matching_ranges(&mut self, q: &Query) -> Vec<(usize, usize)> {
         let (start, end) = self.scope.unwrap_or((0, self.note.lines.len()));
-        if start >= end {
+        // A cancel point inside one note. The caller discards the answer once cancelled.
+        if start >= end || !gate_alive() {
             return Vec::new();
         }
-        let texts: Vec<&str> = self.note.lines[start..end]
-            .iter()
-            .map(|line| line.text.as_str())
-            .collect();
-        let local = match q {
-            Query::Section { .. } => sections(&texts),
-            Query::Block { .. } => blocks(&texts),
-            Query::Task { kind, .. } => tasks(&texts, *kind),
+        let kind = match q {
+            Query::Section { .. } => 0u8,
+            Query::Block { .. } => 1,
+            Query::Task { kind: TaskKind::Any, .. } => 2,
+            Query::Task { kind: TaskKind::Todo, .. } => 3,
+            Query::Task { kind: TaskKind::Done, .. } => 4,
             _ => return Vec::new(),
         };
-        let ranges: Vec<(usize, usize)> = local
-            .into_iter()
-            .map(|(a, b)| (a + start, b + start))
-            .collect();
+        let memo = memo_on();
+        let ranges = match self.split_memo.get(&((start, end), kind)) {
+            Some(ranges) if memo => ranges.clone(),
+            _ => {
+                let texts: Vec<&str> = self.note.lines[start..end]
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect();
+                let local = match q {
+                    Query::Section { .. } => sections(&texts),
+                    Query::Block { .. } => blocks(&texts),
+                    Query::Task { kind, .. } => tasks(&texts, *kind),
+                    _ => return Vec::new(),
+                };
+                let ranges: Vec<(usize, usize)> = local
+                    .into_iter()
+                    .map(|(a, b)| (a + start, b + start))
+                    .collect();
+                if memo {
+                    self.split_memo.insert(((start, end), kind), ranges.clone());
+                }
+                ranges
+            }
+        };
         if ranges.len() == 1 && ranges[0] == (start, end) {
             let Some(inner) = unwrap_same(q) else {
                 return if matches!(q, Query::Task { .. }) {
@@ -1412,6 +1488,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
         kept
     }
     fn shown_lines(&mut self) -> Vec<(u32, &'a str)> {
+        self.cover_seen.clear();
         let note = self.note;
         // A slot per indexed line unions hits without per-hit tree allocation.
         // Later leaves overwrite earlier ones, including normalized property text.
@@ -1594,6 +1671,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
         let n = self.note.lines.len();
         let mut spans = vec![Vec::new(); n];
         let root = self.plan.root;
+        self.spans_seen.clear();
         self.walk_regex_spans(root, false, None, &mut spans);
         spans
     }
@@ -1604,6 +1682,9 @@ impl<'a, 'q> Evaluation<'a, 'q> {
         region: Option<(usize, usize)>,
         spans: &mut Vec<Vec<(usize, usize)>>,
     ) {
+        if !self.spans_seen.insert((region, node_key(q), in_line)) && memo_on() {
+            return;
+        }
         match q {
             Query::And { parts } | Query::Or { parts } => {
                 for p in parts {
@@ -1722,6 +1803,9 @@ impl<'a, 'q> Evaluation<'a, 'q> {
         }
         let end = region.1.min(self.note.lines.len());
         let start = region.0.min(end);
+        if !self.cover_seen.insert(((start, end), node_key(q), in_line)) && memo_on() {
+            return;
+        }
         match q {
             Query::And { parts } | Query::Or { parts } => {
                 for part in parts {
@@ -2743,5 +2827,108 @@ code alpha
         assert_eq!(index.search_notes("/e/", false)[0].count, 25_000);
         let page = index.search_embedded("/e/").unwrap();
         assert_eq!(page[0].lines.len(), 5);
+    }
+
+    fn nested(kind: &str, depth: usize, leaf: &str) -> String {
+        format!("{}{}{}", format!("{kind}:(").repeat(depth), leaf, ")".repeat(depth))
+    }
+
+    #[test]
+    fn nested_region_queries_are_memoized_and_unchanged() {
+        // Small note: two heading chains, tasks and blocks, so regions overlap and repeat.
+        let note = "\
+# A
+intro foo
+## B
+- [ ] foo task
+### C
+para foo bar
+
+para baz
+#### D
+- [x] done foo
+##### E
+foo deep
+###### F
+last foo line
+## B2
+other foo
+### C2
+- [ ] bar
+";
+        let index = Index::from_notes(&[("N.md", note), ("M.md", "# T\nfoo\n## U\nbar\n")]);
+        // Two heading levels keep the plain walk cheap at the depth cap (32).
+        let shallow = Index::from_notes(&[("S.md", "# T\nfoo\n## U\nfoo bar\n- [ ] foo\n")]);
+        let paths = ["N.md".to_string(), "M.md".to_string(), "S.md".to_string()];
+        let mut queries = Vec::new();
+        for depth in [1, 2, 3, 5, 8] {
+            queries.push(nested("section", depth, "foo"));
+            queries.push(nested("section", depth, "(foo bar)"));
+            queries.push(nested("section", depth, "-baz"));
+            queries.push(nested("section", depth, "/fo+/"));
+            queries.push(nested("section", depth, "block:(foo)"));
+            queries.push(nested("section", depth, "task:(foo)"));
+            queries.push(nested("section", depth, "line:(foo)"));
+            queries.push(nested("section", depth, "nothere"));
+        }
+        queries.push("section:(block:(section:(foo)))".into());
+        queries.push("section:(foo) OR section:(section:(bar))".into());
+        let mut capped = Vec::new();
+        for depth in [30, 31, 32, 33] {
+            capped.push(nested("section", depth, "foo"));
+            capped.push(nested("section", depth, "(foo bar)"));
+            capped.push(nested("section", depth, "task:(foo)"));
+            capped.push(format!("section:(block:({}))", nested("section", depth, "foo")));
+            capped.push(nested("section", depth, "nothere"));
+        }
+        let run = |index: &Index, queries: &[String], off: bool| {
+            REGION_MEMO_OFF.with(|flag| flag.set(off));
+            let out: Vec<_> = queries
+                .iter()
+                .map(|q| {
+                    (
+                        index.search_notes(q, false),
+                        index.search_lines(q, false, &paths, 50),
+                        index.search_embedded(q).unwrap(),
+                    )
+                })
+                .collect();
+            REGION_MEMO_OFF.with(|flag| flag.set(false));
+            out
+        };
+        for (index, queries) in [(&index, &queries), (&shallow, &capped)] {
+            let plain = run(index, queries, true);
+            let memo = run(index, queries, false);
+            for (i, q) in queries.iter().enumerate() {
+                assert_eq!(memo[i], plain[i], "{q}: the memo changed the answer");
+            }
+            assert!(plain.iter().any(|(notes, _, _)| !notes.is_empty()), "the corpus has matches");
+            assert!(plain.iter().any(|(notes, _, _)| notes.is_empty()), "and some misses");
+        }
+    }
+
+    #[test]
+    fn deeply_nested_sections_over_a_long_note_return_quickly() {
+        // Six heading levels in one chain, then a few thousand body lines under the last.
+        let mut note = String::from("# a\n## b\n### c\n#### d\n##### e\n###### f\n");
+        for i in 0..4_000 {
+            note.push_str(&format!("body line {i}\n"));
+        }
+        note.push_str("foo at the end\n");
+        let index = Index::from_notes(&[("N.md", note.as_str())]);
+        let paths = ["N.md".to_string()];
+        let found = nested("section", 32, "foo");
+        let missing = nested("section", 32, "nothere");
+        let started = std::time::Instant::now();
+        let notes = index.search_notes(&found, false);
+        let lines = index.search_lines(&found, false, &paths, 5);
+        let page = index.search_embedded(&found).unwrap();
+        let none = index.search_notes(&missing, false);
+        assert!(started.elapsed().as_secs() < 3, "nested sections took {:?}", started.elapsed());
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].count >= 1);
+        assert!(lines["N.md"].iter().any(|l| l.text == "foo at the end"));
+        assert_eq!(page.len(), 1);
+        assert!(none.is_empty());
     }
 }
