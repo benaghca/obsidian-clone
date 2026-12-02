@@ -540,6 +540,31 @@ test("mixed code and math stays linear", () => {
   expect(d2).toBeLessThan(d1 * 8 + 80);
 });
 
+test("one long line with many code spans stays linear", () => {
+  const tail = "\n\n[^a]\n\n[^a]: yes\n";
+  const cases: [string, (n: number) => string][] = [
+    ["closer after the spans", (n) => "`x` ".repeat(n) + "]" + tail],
+    ["dollar after the spans", (n) => "`x` ".repeat(n) + "$" + tail],
+    ["openers inside the spans", (n) => "`[^a`".repeat(n) + "]" + tail],
+    ["unclosed labels before a span", (n) => "[^a".repeat(n) + "`x` ]" + tail],
+    ["unclosed labels before a space", (n) => "[^a".repeat(n) + " ]" + tail],
+  ];
+  for (const [name, make] of cases) {
+    const small = make(5000);
+    const large = make(20000);
+    scanFootnotes(small);
+    const t1 = performance.now();
+    const a = scanFootnotes(small);
+    const d1 = performance.now() - t1;
+    const t2 = performance.now();
+    const b = scanFootnotes(large);
+    const d2 = performance.now() - t2;
+    expect(a.refs.map((r) => r.label), name).toEqual(["a"]);
+    expect(b.refs.map((r) => r.label), name).toEqual(["a"]);
+    expect(d2, name).toBeLessThan(d1 * 8 + 80);
+  }
+});
+
 test("incremental index matches a fresh parse when a marker or a math block appears", () => {
   const opened = edited("\\^[body]\n", { from: 0, to: 1, insert: "" });
   expect(opened.fresh.refs.map((r) => r.body)).toEqual(["body"]);

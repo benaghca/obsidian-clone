@@ -277,18 +277,19 @@ function inlineMath(line: string, base: number, code: readonly ProtectSpan[], cu
   const first = cursor.i;
   let last = first;
   while (last < code.length && code[last].from < lineEnd) last++;
-  const inCode = (col: number) => {
-    const at = base + col;
-    for (let s = first; s < last; s++) {
-      if (at >= code[s].from && at < code[s].to) return code[s].to - base;
-    }
-    return -1;
+  // Code spans are sorted and do not overlap, and each scan only moves forward, so each keeps its own place in `code`.
+  const atI = { k: first };
+  const atJ = { k: first };
+  const inCode = (col: number, at: { k: number }) => {
+    const pos = base + col;
+    while (at.k < last && code[at.k].to <= pos) at.k++;
+    return at.k < last && code[at.k].from <= pos ? code[at.k].to - base : -1;
   };
   // Once a search hits the end of the line, no later opener of that width can close either.
   let noDouble = false;
   let noSingle = false;
   for (let i = 0; i < line.length; ) {
-    const jump = inCode(i);
+    const jump = inCode(i, atI);
     if (jump >= 0) {
       i = Math.max(jump, i + 1);
       continue;
@@ -311,8 +312,9 @@ function inlineMath(line: string, base: number, code: readonly ProtectSpan[], cu
     const openLen = two ? 2 : 1;
     let j = i + openLen;
     let closed = -1;
+    atJ.k = atI.k;
     while (j < line.length) {
-      const jcode = inCode(j);
+      const jcode = inCode(j, atJ);
       if (jcode >= 0) {
         j = Math.max(jcode, j + 1);
         continue;
@@ -422,18 +424,23 @@ function scanRefs(line: string, base: number, skip: Uint8Array | null, fromCol: 
  * One left-to-right pass. Brackets are paired once, so a line of unclosed `^[` or `[^`
  * does not rescan its suffix for every opener. An escaped opener is kept as a mask.
  */
-function scanMarkers(line: string, base: number, skip: Uint8Array | null, fromCol: number, out: RawRef[] | null, masked: FootnoteMask[], startLimit = line.length) {
+function scanMarkers(line: string, base: number, skip: Uint8Array | null, fromCol: number, out: RawRef[] | null, masked: FootnoteMask[]) {
   const limit = line.length;
-  if (fromCol >= startLimit || fromCol >= limit) return;
-  const hasClose = line.indexOf("]", fromCol) >= 0;
+  if (fromCol >= limit) return;
+  const lastClose = line.lastIndexOf("]");
+  const hasClose = lastClose >= fromCol;
   const match = hasClose && (line.includes("^[") || !out) ? matchBrackets(line, skip, fromCol) : null;
+  const close = labelCloser(line, skip);
+  // Openers inside masked runs share one table for the whole line, so many runs do not each rescan it.
+  let hidden: HiddenScan | null = null;
   let namedExhausted = !hasClose;
-  for (let i = fromCol; i < startLimit && i < limit; ) {
+  for (let i = fromCol; i < limit; ) {
     if (skip?.[i]) {
       let j = i + 1;
-      while (j < startLimit && j < limit && skip[j]) j++;
-      // The mask hid these openers. Their closers may sit just after the mask, so read the whole line once.
-      scanMarkers(line, base, null, i, null, masked, j);
+      while (j < limit && skip[j]) j++;
+      // The mask hid these openers. Their closers may sit just after the mask.
+      hidden ??= { match: null, close: labelCloser(line, null), lastClose };
+      maskHidden(line, base, i, j, hidden, masked);
       i = j;
       continue;
     }
@@ -454,7 +461,7 @@ function scanMarkers(line: string, base: number, skip: Uint8Array | null, fromCo
       }
     }
     if (named && !namedExhausted) {
-      const end = namedClose(line, i, skip);
+      const end = close(i);
       if (end > 0 && !skipped(skip, i, end)) {
         if (out) out.push({ from: base + i, to: base + end, label: line.slice(i + 2, end - 1), body: "" });
         else pushMask(masked, base + i, base + end);
@@ -468,17 +475,81 @@ function scanMarkers(line: string, base: number, skip: Uint8Array | null, fromCo
   }
 }
 
-/** Index just after the closing `]`, 0 when the label stops early, -1 when no `]` remains on the line. */
-function namedClose(line: string, i: number, skip: Uint8Array | null) {
-  let j = i + 2;
-  while (j < line.length) {
-    if (skip?.[j]) return 0;
-    const c = line[j];
-    if (c === " " || c === "\t") return 0;
-    if (c === "]") return j > i + 2 ? j + 1 : 0;
-    j++;
+interface HiddenScan {
+  /** Brackets of the whole line with no mask, built on first use. */
+  match: Int32Array | null;
+  close: (i: number) => number;
+  lastClose: number;
+}
+
+/**
+ * Masks for the openers in the masked run `[from, to)`, read as if nothing were masked.
+ * The pairing of a `[` does not depend on anything before it, so the table from column 0 serves every run.
+ */
+function maskHidden(line: string, base: number, from: number, to: number, hidden: HiddenScan, masked: FootnoteMask[]) {
+  const hasClose = hidden.lastClose >= from;
+  let namedExhausted = !hasClose;
+  for (let i = from; i < to; ) {
+    const caret = line[i] === "^" && line[i + 1] === "[";
+    const named = line[i] === "[" && line[i + 1] === "^";
+    if (!caret && !named) {
+      i++;
+      continue;
+    }
+    if (escaped(line, i)) {
+      pushMask(masked, base + i - 1, base + i + 2);
+      i += 2;
+      continue;
+    }
+    if (caret && hasClose) {
+      hidden.match ??= matchBrackets(line, null, 0);
+      const end = hidden.match[i + 1];
+      if (end > i + 2) {
+        pushMask(masked, base + i, base + end + 1);
+        i = end + 1;
+        continue;
+      }
+    }
+    if (named && !namedExhausted) {
+      const end = hidden.close(i);
+      if (end > 0) {
+        pushMask(masked, base + i, base + end);
+        i = end;
+        continue;
+      }
+      if (end < 0) namedExhausted = true;
+    }
+    pushMask(masked, base + i, base + i + 2);
+    i += 2;
   }
-  return -1;
+}
+
+/**
+ * Closer of a `[^label]` for openers taken left to right on one line: the index just after the `]`,
+ * 0 when the label stops early (a space, a tab, a mask or an empty label), -1 when no `]` remains.
+ * When a label stops at a space, a tab or a mask, every later opener before that point stops there too;
+ * when one runs off the line, all later ones do.
+ */
+function labelCloser(line: string, skip: Uint8Array | null) {
+  let stop = -1;
+  let none = false;
+  return (i: number) => {
+    if (none) return -1;
+    if (i + 2 <= stop) return 0;
+    let j = i + 2;
+    for (; j < line.length; j++) {
+      if (skip?.[j]) break;
+      const c = line[j];
+      if (c === " " || c === "\t") break;
+      if (c === "]") return j > i + 2 ? j + 1 : 0;
+    }
+    if (j >= line.length) {
+      none = true;
+      return -1;
+    }
+    stop = j;
+    return 0;
+  };
 }
 
 /**
