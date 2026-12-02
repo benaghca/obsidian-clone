@@ -450,8 +450,8 @@ fn query_search_orders_paths_and_limits_only_passing_note_lines() {
     assert_eq!(
         serde_json::to_value(&lines).unwrap(),
         json!({
-            "a/A.md": [{"line":1,"text":"Garden"}],
-            "z.MD": [{"line":1,"text":"garden"},{"line":2,"text":"garden garden"}]
+            "a/A.md": [{"line":1,"text":"Garden","spans":[{"from":0,"to":6}]}],
+            "z.MD": [{"line":1,"text":"garden","spans":[{"from":0,"to":6}]},{"line":2,"text":"garden garden","spans":[{"from":0,"to":6},{"from":7,"to":13}]}]
         })
     );
     assert!(idx.search_lines("garden", false, &paths, 0).is_empty());
@@ -515,7 +515,7 @@ fn query_search_counts_overlaps_adjacencies_and_unicode() {
     assert_eq!(
         serde_json::to_value(props.search_lines("[status:draft]", false, &["props.md".into()], 5))
             .unwrap(),
-        json!({"props.md":[{"line":2,"text":"status: draft"}]})
+        json!({"props.md":[{"line":2,"text":"status: draft","spans":[{"from":8,"to":13}]}]})
     );
 }
 

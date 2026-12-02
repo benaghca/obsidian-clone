@@ -29,6 +29,7 @@ fn main() {
             "search_notes",
             "search_lines",
             "search_match",
+            "search_embedded",
             "link_index",
             "link_changes",
             "backlinks",

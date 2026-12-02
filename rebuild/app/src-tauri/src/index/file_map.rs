@@ -32,6 +32,9 @@ pub(super) struct Files {
     /// Shared note list for a search that has dropped the vault lock.
     /// Cleared on every map change. The next search builds it once.
     snap: Mutex<Option<Arc<Vec<(Arc<str>, Arc<Node>)>>>>,
+    /// Notes and attachments for a query block. Directories stay out.
+    /// Cleared with `snap`. The search view does not read this list.
+    embed: Mutex<Option<Arc<Vec<(Arc<str>, Arc<Node>)>>>>,
 }
 
 pub(super) struct Walk<'a> {
@@ -116,8 +119,20 @@ impl Files {
         built
     }
 
+    /// Notes and attachments, in path order. Directories are omitted.
+    pub(super) fn cached_search_files(&self) -> Arc<Vec<(Arc<str>, Arc<Node>)>> {
+        let mut guard = self.embed.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(hit) = guard.as_ref() {
+            return Arc::clone(hit);
+        }
+        let built = Arc::new(search_file_arcs(&self.map));
+        *guard = Some(Arc::clone(&built));
+        built
+    }
+
     fn clear_snap(&mut self) {
         *self.snap.get_mut().unwrap_or_else(|err| err.into_inner()) = None;
+        *self.embed.get_mut().unwrap_or_else(|err| err.into_inner()) = None;
     }
 
     /// Every node, in path order. Each yield counts as a file-list visit.
@@ -193,6 +208,13 @@ impl Files {
 fn search_note_arcs(map: &BTreeMap<String, Arc<Node>>) -> Vec<(Arc<str>, Arc<Node>)> {
     map.iter()
         .filter(|(path, node)| !node.is_dir && super::is_note_path(path))
+        .map(|(path, node)| (Arc::<str>::from(path.as_str()), Arc::clone(node)))
+        .collect()
+}
+
+fn search_file_arcs(map: &BTreeMap<String, Arc<Node>>) -> Vec<(Arc<str>, Arc<Node>)> {
+    map.iter()
+        .filter(|(_, node)| !node.is_dir)
         .map(|(path, node)| (Arc::<str>::from(path.as_str()), Arc::clone(node)))
         .collect()
 }

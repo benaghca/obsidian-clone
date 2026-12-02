@@ -39,6 +39,12 @@ pub(crate) struct SearchSlots {
     windows: Mutex<HashMap<String, Arc<AtomicU64>>>,
 }
 
+/// Query-block slot. A new window, and a reload of the same window (a new `session`),
+/// each start at request 1. An older id on this same pair is still refused.
+pub(crate) fn embedded_slot_key(window: &str, session: &str) -> String {
+    format!("embedded\0{window}\0{session}")
+}
+
 impl SearchSlots {
     /// `true` when `request` is strictly newer than this window's current id.
     /// An older or repeated id is refused and leaves the atomic unchanged.
@@ -119,6 +125,32 @@ mod tests {
         assert!(slots.claim("main", 2).1);
         assert_eq!(main_slot.load(Ordering::Acquire), 2);
         assert_eq!(other_slot.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn embedded_slots_follow_the_window_and_the_page_session() {
+        let slots = SearchSlots::default();
+        let first = embedded_slot_key("note-a", "s1");
+        let other = embedded_slot_key("note-b", "s2");
+        let reloaded = embedded_slot_key("note-a", "s3");
+        assert!(slots.claim(&first, 10).1, "the first window accepts request 10");
+        assert!(slots.claim(&other, 1).1, "a second window starts at request 1");
+        assert!(slots.claim(&reloaded, 1).1, "a reload is a new session and starts at request 1");
+        assert!(!slots.claim(&first, 10).1, "the same session refuses a repeated id");
+        assert!(!slots.claim(&first, 9).1, "the same session refuses an older id");
+        assert!(slots.claim(&first, 11).1);
+        assert_eq!(slots.claim(&other, 1).0.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn an_embedded_query_does_not_cancel_the_search_view() {
+        let slots = SearchSlots::default();
+        let (main, owned) = slots.claim("main", 3);
+        assert!(owned);
+        assert!(slots.claim("embedded", 1).1);
+        assert_eq!(main.load(Ordering::Acquire), 3);
+        assert!(!slots.claim("embedded", 1).1);
+        assert_eq!(main.load(Ordering::Acquire), 3);
     }
 
     #[test]

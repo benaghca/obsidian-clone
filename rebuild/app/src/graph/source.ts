@@ -1,8 +1,9 @@
 // Graph data comes from vault files/links, saved tags, and one batched query
-// match request. File/path-only filters still build synchronously in TS.
+// match request. File and path word filters still build synchronously in TS.
+// A regular expression, including on file: or path:, goes to the backend.
 import { api } from "../api";
 import type { GraphSettings } from "../settings/schema";
-import { matches, needs, parseQuery, termsOf, type Query } from "../shell/searchQuery";
+import { matches, needs, needsIndex, parseQuery, termsOf, type Query } from "../shell/searchQuery";
 import { vaultTags } from "../shell/vaultTags";
 import type { Workspace } from "../workspace";
 import { buildGraphSteps, graphFileLists, type GraphModel, type GraphNode } from "./data";
@@ -18,7 +19,7 @@ export interface Facts {
 const NOTHING = { lines: () => undefined };
 const needsBackend = (q: Query | null) => {
   const want = needs(q);
-  return termsOf(q).size > 0 || want.tags || want.props;
+  return termsOf(q).size > 0 || want.tags || want.props || needsIndex(q);
 };
 const queriesOf = (cfg: GraphSettings) => {
   const query = parseQuery(cfg.search);

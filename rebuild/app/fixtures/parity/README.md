@@ -53,7 +53,7 @@ Required: `name`, `input` and `expected`. Optional: `rust`, `ts`, `obsidian`, `n
 
 The editor's `readFrontmatter` also requires the first line to start with `---` before it will call `splitFrontmatter`. This runner does not. Saved notes go through `splitFrontmatter` in the properties index, which is the path step 3 ports. A leading BOM or a leading space is the difference: see those cases.
 
-`query.json`: `input` is a query string. `expected` is `parseQuery(input, matchCase)` — a tree of `{op, parts}`, `{op:"not", part}`, `{op:"term", text, field}`, `{op:"line", part}` and `{op:"prop", key, value}` — or `null` when there is nothing to search for. `matchCase` defaults to false.
+`query.json`: `input` is a query string. `expected` is `parseQuery(input, matchCase)` — a tree of `{op, parts}`, `{op:"not", part}`, `{op:"term", text, field}` (optional `sensitive` when that term differs from `matchCase`), `{op:"line"|"section"|"block", part}`, `{op:"task", kind, part}`, `{op:"regex", source, flags, field}` and `{op:"prop", key, value}` — or `null` when there is nothing to search for. `matchCase` defaults to false.
 
 `search.json`: `input` is a query string, run by `searchVault` against `vaults[vault]`. `expected` is an object keyed by each file that passes:
 

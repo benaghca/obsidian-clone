@@ -45,7 +45,7 @@ mod watch;
 mod write_dispatch;
 
 use crate::index::NoteProperties;
-use crate::model::{Backlink, FileEntry, LinkChanges, LinkIndex, SearchHit, SearchNote, SearchLine, VaultInfo};
+use crate::model::{Backlink, EmbeddedHit, FileEntry, LinkChanges, LinkIndex, SearchHit, SearchNote, SearchLine, VaultInfo};
 use crate::queue::{invoke_key, Reply, WriteQueue, WriteTicket};
 use crate::watch::WatchMsg;
 use std::collections::BTreeMap;
@@ -137,7 +137,7 @@ pub fn run() {
             open_vault, create_vault, last_vault, list_files, read_note, read_file_bytes,
             read_clipboard_image, write_clipboard_image, set_property, write_note, write_file_bytes,
             create_note, create_folder, rename_path, delete_path, search, search_notes,
-            search_lines, search_match, link_index, link_changes, backlinks, link_sources, frontmatter,
+            search_lines, search_match, search_embedded, link_index, link_changes, backlinks, link_sources, frontmatter,
             properties, tags, read_config, write_config, read_foreign_config,
             open_note_window, allow_frame_origin, allow_pdf_blob, release_pdf_blob, list_snapshots,
             read_snapshot, read_note_preview, note_version, clear_file_recovery, preserve_snapshot,
@@ -790,6 +790,34 @@ fn search_lines(state: State<'_, AppState>, query: String, match_case: bool, pat
 #[tauri::command(async)]
 fn search_match(state: State<'_, AppState>, queries: Vec<String>) -> Result<Vec<Vec<String>>, String> {
     read_vault(&state, |v| Ok(v.index.search_match(&queries)))
+}
+
+/// Embedded ```query blocks. The request id is per window and per page load (`session`),
+/// so one note window does not cancel another, and a reload starts again at request 1.
+/// The search view uses a different slot, so the two do not cancel each other.
+/// The snapshot includes attachments, is taken under the read lock, and the scan runs
+/// after that lock is dropped. An older id on the same session is `cancelled`.
+#[tauri::command(async)]
+fn search_embedded<R: tauri::Runtime>(
+    window: tauri::Window<R>,
+    state: State<'_, AppState>,
+    query: String,
+    request: u64,
+    session: Option<String>,
+) -> Result<Vec<EmbeddedHit>, String> {
+    let session = session.unwrap_or_default();
+    let key = search_scan::embedded_slot_key(window.label(), &session);
+    let (slot, owned) = state.search_gen.claim(&key, request);
+    if !owned {
+        return Err("cancelled".to_string());
+    }
+    let snap = {
+        let guard = read(&state.inner);
+        let vault = guard.vault.as_ref().ok_or_else(|| "no vault open".to_string())?;
+        vault.index.search_embedded_snap()
+    };
+    snap.search_embedded(&query, || slot.load(std::sync::atomic::Ordering::Acquire) == request)
+        .map_err(|()| "cancelled".to_string())
 }
 
 /// Registers the commands the headless smoke invokes. The command macros exist

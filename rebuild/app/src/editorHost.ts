@@ -92,6 +92,11 @@ function dailyDate(iso: string): Date | null {
 export function createEditorHost(ws: Workspace): EditorHost & { embeds: EmbedHost } {
   return {
     openLink: (target, where, view) => void ws.openLink(target, where, view ? ws.editors.groupOfView(view) : undefined),
+    openFile: (path, line) => {
+      const entry = ws.vault.entry(path);
+      if (!entry || entry.is_dir) return;
+      void ws.open(path, line ? { line } : {});
+    },
     openUrl: (url) => void api.openExternal(url).catch((err) => console.error(`Could not open ${url}`, err)),
     allowFrameOrigin: (origin) => api.allowFrameOrigin(origin),
     linkCandidates: () => {

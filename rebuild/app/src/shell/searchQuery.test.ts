@@ -15,6 +15,16 @@ describe("search query", () => {
     expect([...termsOf(parseQuery('alpha -beta tag:#x line:(c "d e") file:f [p:q]'))]).toEqual(["alpha", "beta", "#x", "c", "d e"]);
   });
 
+  it("keeps the innermost case flag across a long chain", () => {
+    const chain = "match-case:".repeat(10_000);
+    expect(parseQuery(`${chain}Foo`)).toEqual({ op: "term", text: "Foo", field: "any", sensitive: true });
+    expect(parseQuery(`ignore-case:${chain}Bar`, true)).toEqual({ op: "term", text: "Bar", field: "any" });
+    expect(parseQuery(`${chain}ignore-case:Bar`, true)).toEqual({ op: "term", text: "bar", field: "any", sensitive: false });
+    expect(parseQuery("match-case:ignore-case:Foo")).toEqual({ op: "term", text: "foo", field: "any" });
+    expect(parseQuery("ignore-case:match-case:Foo")).toEqual({ op: "term", text: "Foo", field: "any", sensitive: true });
+    expect(parseQuery("match-case: ignore-case: Foo")).toEqual({ op: "term", text: "foo", field: "any" });
+  });
+
   it("parses a 10,000-word query into one and of every word", () => {
     const q = parseQuery(Array.from({ length: 10_000 }, (_, i) => `w${i}`).join(" "));
     expect(q?.op).toBe("and");

@@ -10,6 +10,7 @@ mod parse;
 pub(crate) mod props;
 pub use props::NoteProperties;
 mod query;
+mod regions;
 mod search;
 mod tags;
 mod backlinks;
