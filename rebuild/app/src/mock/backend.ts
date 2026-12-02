@@ -6,6 +6,7 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
 import { editProperty, type PropertyEdit } from "../editor/propertyEdit";
 import { linkResolver, linkSpellings, markdownURL } from "../links/internal";
 import { tagsInText } from "../shell/linksTags";
+import { mediaBytesMatch, mediaKind } from "../media";
 import { fileName, isNoteFile, noteName } from "../paths";
 import { highlightsOf, parseQuery, spansOf } from "../shell/searchQuery";
 import { createSearchVault } from "../shell/searchVault";
@@ -47,6 +48,9 @@ export function mockClipboardImageReads(): number {
 
 /** Origins registered with `allow_frame_origin`, in the form the Rust command stores (lowercase host, default port dropped). */
 const mockFrameOrigins = new Set<string>();
+
+/** PDF blob URLs registered with `allow_pdf_blob`, and how many holders each has. */
+const mockPdfBlobs = new Map<string, number>();
 
 /** The origins web embeds registered so far, in order, for browser tests. */
 export function mockAllowedFrameOrigins(): string[] {
@@ -302,6 +306,31 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     if (walked?.revision !== revision) walked = { revision, ...walkLinks() };
     return walked;
   }
+  // `link_changes`: a delta from a version this mock served, when every map kept
+  // its keys in the same order (only lists changed), so the page's patch equals
+  // the full reply exactly. Its maps are in file order, not the backend's path
+  // order, so any added or removed key gets the whole index instead.
+  const served = new Map<number, LinkIndex>();
+  function linkChanges(id: number | null, version: number | null) {
+    const now = linkData().links;
+    const before = id === 0 && version !== null ? served.get(version) : undefined;
+    served.set(revision, now);
+    for (const old of served.keys()) if (served.size > 8 && old !== revision) served.delete(old);
+    const fields = ["outgoing", "markdown", "unresolved"] as const;
+    const sameKeys = before && fields.every((f) => {
+      const a = Object.keys(before[f] ?? {}), b = Object.keys(now[f] ?? {});
+      return a.length === b.length && a.every((key, i) => key === b[i]);
+    });
+    if (!before || !sameKeys) return { id: 0, version: revision, since: null, full: structuredClone(now), changed: {} };
+    const changed: Record<string, { outgoing?: string[]; markdown?: string[]; unresolved?: string[] }> = {};
+    for (const f of fields) for (const path of Object.keys(now[f] ?? {})) {
+      if (JSON.stringify(before[f]![path]) === JSON.stringify(now[f]![path])) continue;
+      const entry: (typeof changed)[string] = {};
+      for (const g of fields) if (now[g]?.[path]?.length) entry[g] = structuredClone(now[g]![path]);
+      changed[path] = entry;
+    }
+    return { id: 0, version: revision, since: version, full: null, changed };
+  }
   // Each file's links, kept while its text and the vault's file list are unchanged:
   // the walk after an edit reads only the edited file again.
   type FileLinks = { content: string; out: string[]; md: string[]; missing: string[]; hits: [string, Backlink][] };
@@ -434,16 +463,52 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       mockFrameOrigins.add(mockFrameOrigin(String(origin ?? "")));
       return null;
     },
+    allow_pdf_blob: ({ url }) => {
+      const raw = String(url ?? "");
+      let parsed: URL;
+      try {
+        parsed = new URL(raw);
+      } catch {
+        throw new Error("pdf resource must be a blob: URL");
+      }
+      if (parsed.protocol !== "blob:") throw new Error("pdf resource must be a blob: URL");
+      mockPdfBlobs.set(parsed.href, (mockPdfBlobs.get(parsed.href) ?? 0) + 1);
+      return null;
+    },
+    release_pdf_blob: ({ url }) => {
+      let href = String(url ?? "");
+      try {
+        href = new URL(href).href;
+      } catch {
+        // An unknown URL is ignored, as in the Rust command.
+      }
+      const count = mockPdfBlobs.get(href);
+      if (count === undefined) return null;
+      if (count <= 1) mockPdfBlobs.delete(href);
+      else mockPdfBlobs.set(href, count - 1);
+      return null;
+    },
     read_clipboard_image: () => {
       mockClipboardReads += 1;
       if (!mockClipboardPacked) return null;
       return new Uint8Array(mockClipboardPacked).buffer;
     },
     read_file_bytes: ({ path }) => {
-      if (!/\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(path) || path.split("/").includes("..")) throw new Error(`not an image: ${path}`);
-      const content = need(path).content;
-      const binary = isBinary(content) ? base64ToBytes(content.slice(BYTE_MARK.length)) : null;
-      return binary ?? imageBytes(content);
+      const p = String(path ?? "");
+      if (p.split("/").includes("..")) throw new Error(`not an image: ${p}`);
+      const image = /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(p);
+      const kind = mediaKind(p);
+      if (!image && !kind) throw new Error(`not an image: ${p}`);
+      const content = need(p).content;
+      const binary = isBinary(content) ? new Uint8Array(base64ToBytes(content.slice(BYTE_MARK.length))) : null;
+      if (kind) {
+        const bytes = binary ?? new TextEncoder().encode(content);
+        if (bytes.byteLength > BYTE_MAX) throw new Error(`too large to show: ${p}`);
+        if (!mediaBytesMatch(p, bytes)) throw new Error(`not a media file: ${p}`);
+        return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      }
+      if (binary && binary.byteLength > BYTE_MAX) throw new Error(`too large to show: ${p}`);
+      return binary ? binary.buffer.slice(binary.byteOffset, binary.byteOffset + binary.byteLength) : imageBytes(content);
     },
     write_file_bytes: ({ path, bytes, replace }) => {
       const why = badPath(String(path ?? ""));
@@ -523,6 +588,15 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     },
     // Copies, as IPC hands the page a fresh reply: the walk is kept for the next call.
     link_index: () => structuredClone(linkData().links),
+    // Always the whole index: the mock keeps no history. Its maps are in file
+    // order, not path order, so patching them would not match its full reply.
+    link_changes: ({ id, version }) => {
+      // The time the Rust command would spend, for scripts/bench-link-refresh.mjs.
+      const started = performance.now();
+      const reply = linkChanges(id, version);
+      (globalThis as { __mockLinkMs?: number[] }).__mockLinkMs?.push(performance.now() - started);
+      return reply;
+    },
     backlinks: ({ paths }) => {
       const all = paths.length ? linkData().backlinks : {};
       return structuredClone(Object.fromEntries([...new Set(paths as string[])].filter((path) => all[path]).map((path) => [path, all[path]])));
