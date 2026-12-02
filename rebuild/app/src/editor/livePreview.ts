@@ -32,6 +32,8 @@ import { type HighlightColor, highlightColor } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
 import { markdownURL } from "../links/internal";
+import { footnoteDecorations, footnotesField } from "./footnoteView";
+import { tableSource } from "./tables";
 import { DrawnWidget, embedChain, paintWith, readingMode, tickLine } from "./render";
 import { isWebPage, webEmbedMode, WebEmbedWidget } from "./webEmbed";
 
@@ -517,12 +519,13 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     }
   }
 
+  decos.push(...footnoteDecorations(state, view, ranges, sel, reading, state.field(tableSource, false) ?? null));
   return decos;
 }
 
 
 // Rendered text (callout bodies, table cells, embedded notes) looks like Reading view.
-paintWith((state, view) => decorate(state, [{ from: 0, to: state.doc.length }], { sel: [], reading: true, view }), readingMode.of(true));
+paintWith((state, view) => decorate(state, [{ from: 0, to: state.doc.length }], { sel: [], reading: true, view }), [readingMode.of(true), footnotesField]);
 paintWith((state) => codeMarks(state, [{ from: 0, to: state.doc.length }]));
 
 /** The mouse button came up: markup is revealed around the selection again. */
@@ -677,4 +680,4 @@ const linkClicks = EditorView.domEventHandlers({
   },
 });
 
-export const livePreview = [editingEmbed, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks];
+export const livePreview = [editingEmbed, footnotesField, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks];

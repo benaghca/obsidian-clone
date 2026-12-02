@@ -511,6 +511,43 @@
 .cm-search-option:has(:focus-visible) {
   outline: 2px solid var(--interactive-accent);
 }
+
+/* Footnotes. The number is the citation order; the label stays in the note. */
+sup.cm-footnote-ref {
+  line-height: 0;
+}
+sup.cm-footnote-ref a.cm-footnote {
+  color: var(--text-accent);
+  cursor: pointer;
+  text-decoration: none;
+}
+.cm-footnote-def {
+  color: var(--text-faint);
+}
+.cm-footnotes {
+  margin-top: 1.5em;
+  padding-top: 0.75em;
+  border-top: 1px solid var(--background-modifier-border);
+  font-size: 0.9em;
+}
+.cm-footnotes > ol {
+  margin: 0;
+  padding-left: 1.5em;
+}
+.cm-footnotes li {
+  margin: 0.3em 0;
+}
+.cm-footnote-back {
+  margin-left: 0.35em;
+  color: var(--text-faint);
+  text-decoration: none;
+  cursor: pointer;
+}
+.hover-popover.cm-footnote-preview {
+  width: max-content;
+  max-width: min(450px, calc(100vw - 16px));
+  padding: 8px 12px;
+}
 .cm-search-replace {
   display: none;
   margin-top: 4px;

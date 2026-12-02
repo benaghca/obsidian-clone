@@ -11,9 +11,10 @@
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { NoteEmbedWidget, splitSubpath } from "../editor/embeds";
+import { footnotePreview, paintFootnote } from "../editor/footnoteView";
 import { editorHost } from "../editor/host";
 import { linkAt } from "../editor/linkAt";
-import { readingMode } from "../editor/render";
+import { readingMode, release } from "../editor/render";
 import { isNotePath } from "../links/external";
 import { isNoteFile } from "../paths";
 import { resolveLink } from "../links/internal";
@@ -122,6 +123,35 @@ export function installHoverPreviews(ws: Workspace) {
     layers.push(layer);
   }
 
+  function showFootnote(key: string, preview: NonNullable<ReturnType<typeof footnotePreview>>, source: EditorView, rect: DOMRect) {
+    const popup = h("div", { class: "hover-popover cm-footnote-preview is-reading-mode", role: "dialog", "aria-label": "Footnote" });
+    const painted = paintFootnote(popup, source, preview.index, preview.note);
+    const enter = () => leave(layers.indexOf(layer) + 1);
+    const exit = () => leave();
+    popup.addEventListener("mouseenter", enter);
+    popup.addEventListener("mouseleave", exit);
+    popup.addEventListener("pointerenter", enter);
+    popup.addEventListener("pointerleave", exit);
+    popup.addEventListener("click", (event) => {
+      if ((event.target as Element).closest("a")) event.preventDefault();
+    });
+    document.body.append(popup);
+    const place = () => {
+      const width = popup.offsetWidth, height = popup.offsetHeight;
+      const left = rect.left;
+      const top = rect.bottom + 6 + height <= innerHeight - 8 ? rect.bottom + 6 : rect.top - height - 6;
+      popup.style.left = `${Math.max(8, Math.min(left, innerWidth - width - 8))}px`;
+      popup.style.top = `${Math.max(8, Math.min(top, innerHeight - height - 8))}px`;
+    };
+    const size = new ResizeObserver(place);
+    size.observe(popup);
+    place();
+    const layer: Layer = { key, popup, origin: null, source, dispose: () => {
+      popup.remove(); size.disconnect(); release(painted);
+    } };
+    layers.push(layer);
+  }
+
   const hoverModifier = (event: { ctrlKey: boolean; metaKey: boolean }) =>
     /Mac|iPhone|iPad/.test(navigator.platform) ? event.metaKey : event.ctrlKey;
   let pointerX = 0, pointerY = 0, pointerSeen = false, buttons = 0;
@@ -133,6 +163,35 @@ export function installHoverPreviews(ws: Workspace) {
   document.addEventListener("pointerup", rememberButtons, { capture: true, passive: true });
   document.addEventListener("pointercancel", rememberButtons, { capture: true, passive: true });
 
+  function listen() {
+    if (unlisten) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const off = ws.on((change) => { if (change === "show" || change === "mode" || change === "files") close(); });
+    // Dismissal listeners exist only during a hover, never during ordinary typing.
+    unlisten = () => { controller.abort(); off(); };
+    // Outside the chain this closes it all. Inside layer i it closes only the
+    // previews stacked above i, whose links it may have just moved or covered.
+    const dismiss = (event: Event) => {
+      const at = layerOf(event.target as Node);
+      if (at < 0) return close();
+      drop(at + 1);
+      unpend();
+    };
+    document.addEventListener("keydown", (event) => {
+      if (!["Control", "Meta", "Shift", "Alt"].includes(event.key)) close();
+    }, { capture: true, signal });
+    document.addEventListener("input", close, { capture: true, signal });
+    document.addEventListener("scroll", dismiss, { capture: true, signal });
+    document.addEventListener("mousedown", dismiss, { capture: true, signal });
+    // A canvas click preventDefault's pointerdown, which can swallow the mousedown that used to dismiss.
+    document.addEventListener("pointerdown", dismiss, { capture: true, signal });
+    // Ctrl+wheel zooms the canvas without scrolling, so a wheel has to dismiss on its own.
+    document.addEventListener("wheel", dismiss, { capture: true, signal });
+    window.addEventListener("blur", close, { signal });
+    window.addEventListener("resize", close, { signal });
+  }
+
   function inspect(x: number, y: number, modified: boolean, el: HTMLElement | null) {
     if (!el || typeof el.closest !== "function") return leave();
     // Inside layer i, its links can open layer i + 1. A preview has no editor of its own.
@@ -142,6 +201,27 @@ export function installHoverPreviews(ws: Workspace) {
     const view = parent ? null : EditorView.findFromDOM(el);
     const allowed = modified || !!view?.state.facet(readingMode);
     if (!allowed && layers.length <= depth) return leave(depth);
+    const fnEl = el.closest<HTMLElement>("[data-fn]");
+    const preview = fnEl ? footnotePreview(fnEl) : null;
+    if (preview && fnEl) {
+      const source = parent?.source ?? view;
+      if (!allowed || !source) return leave(depth);
+      const rect = fnEl.getBoundingClientRect();
+      const next = `${depth}\nfn\n${preview.note.n}\n${preview.body}\n${rect.x},${rect.y}`;
+      if (layers[depth]?.key === next) return leave(depth + 1);
+      if (pendingKey === next) return;
+      clearTimeout(leaving);
+      drop(depth);
+      unpend();
+      pendingKey = next;
+      listen();
+      pending = window.setTimeout(() => {
+        pending = 0;
+        pendingKey = "";
+        showFootnote(next, preview, source, rect);
+      }, 350);
+      return;
+    }
     const sidebar = el.closest<HTMLElement>("[data-preview-path]");
     const link = el.closest<HTMLElement>("[data-href]");
     let target = sidebar?.dataset.previewPath ?? link?.dataset.href;
@@ -178,33 +258,7 @@ export function installHoverPreviews(ws: Workspace) {
     drop(depth);
     unpend();
     pendingKey = next;
-    if (!unlisten) {
-      const controller = new AbortController();
-      const { signal } = controller;
-      const off = ws.on((change) => { if (change === "show" || change === "mode" || change === "files") close(); });
-      // Dismissal listeners exist only during a hover, never during ordinary typing.
-      unlisten = () => { controller.abort(); off(); };
-      // Outside the chain this closes it all. Inside layer i it closes only the
-      // previews stacked above i, whose links it may have just moved or covered.
-      const dismiss = (event: Event) => {
-        const at = layerOf(event.target as Node);
-        if (at < 0) return close();
-        drop(at + 1);
-        unpend();
-      };
-      document.addEventListener("keydown", (event) => {
-        if (!["Control", "Meta", "Shift", "Alt"].includes(event.key)) close();
-      }, { capture: true, signal });
-      document.addEventListener("input", close, { capture: true, signal });
-      document.addEventListener("scroll", dismiss, { capture: true, signal });
-      document.addEventListener("mousedown", dismiss, { capture: true, signal });
-      // A canvas click preventDefault's pointerdown, which can swallow the mousedown that used to dismiss.
-      document.addEventListener("pointerdown", dismiss, { capture: true, signal });
-      // Ctrl+wheel zooms the canvas without scrolling, so a wheel has to dismiss on its own.
-      document.addEventListener("wheel", dismiss, { capture: true, signal });
-      window.addEventListener("blur", close, { signal });
-      window.addEventListener("resize", close, { signal });
-    }
+    listen();
     pending = window.setTimeout(() => {
       pending = 0;
       pendingKey = "";
@@ -240,7 +294,7 @@ export function installHoverPreviews(ws: Workspace) {
     if (!el || typeof (el as HTMLElement).closest !== "function") return false;
     if (layerOf(el) >= 0) return true;
     const node = el as HTMLElement;
-    if (node.closest("[data-href], [data-preview-path], [data-embed-href]")) return true;
+    if (node.closest("[data-href], [data-preview-path], [data-embed-href], [data-fn]")) return true;
     const view = EditorView.findFromDOM(node);
     if (!view) return false;
     const pos = view.posAtCoords({ x: pointerX, y: pointerY });
