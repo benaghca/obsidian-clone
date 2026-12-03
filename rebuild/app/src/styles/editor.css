@@ -609,3 +609,18 @@ sup.cm-footnote-ref a.cm-footnote {
   color: var(--text-muted);
   text-align: center;
 }
+
+/* ---- Math (editor/math.ts) ---- */
+.cm-math-inline { display: inline-block; vertical-align: baseline; }
+.cm-math-inline.is-display .katex-display { margin: 0; display: inline-block; }
+.cm-math-inline.is-pending, .cm-math-block.is-pending { font-family: var(--font-monospace); color: var(--text-faint); }
+.cm-math-source, .cm-math-source-line { font-family: var(--font-monospace); }
+.cm-math-preview { display: inline-block; margin-left: 0.5em; padding: 0 0.4em; border-radius: 4px; background: var(--background-secondary); vertical-align: baseline; }
+.cm-math-preview:empty { display: none; }
+.cm-math-block { padding: 0.4em 0; text-align: center; overflow-x: auto; overflow-y: hidden; }
+.cm-math-block .katex-display { margin: 0; }
+.cm-math-block.is-preview { cursor: default; background: var(--background-secondary); border-radius: 4px; margin: 2px 0; }
+.cm-math-block.is-preview:empty { display: none; }
+.cm-math-error { font-family: var(--font-monospace); color: var(--text-error, #e5484d); background: rgba(229, 72, 77, 0.12); border-radius: 3px; padding: 0 3px; white-space: pre-wrap; }
+.cm-math-empty { color: var(--text-faint); font-style: italic; }
+@media print { .cm-math-preview, .cm-math-block.is-preview { display: none; } }

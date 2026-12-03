@@ -34,6 +34,8 @@ import { editorHost } from "./host";
 import { markdownURL } from "../links/internal";
 import { footnoteDecorations, footnotesField } from "./footnoteView";
 import { tableSource } from "./tables";
+import { MathWidget } from "./math";
+import { mathTex } from "./mathSyntax";
 import { DrawnWidget, embedChain, paintWith, readingMode, tickLine } from "./render";
 import { isWebPage, webEmbedMode, WebEmbedWidget } from "./webEmbed";
 
@@ -260,6 +262,22 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
             }
             return;
           }
+
+          case "InlineMath": {
+            // A formula is drawn until the caret touches it, then its source shows with the drawing beside it.
+            const tex = mathTex(doc, node.node);
+            const display = doc.sliceString(node.from, node.from + 2) === "$$";
+            if (reading || !touches(node.from, node.to)) decos.push(Decoration.replace({ widget: new MathWidget(tex, display) }).range(node.from, node.to));
+            else {
+              mark("cm-math-source", node.from, node.to);
+              decos.push(Decoration.widget({ widget: new MathWidget(tex, display, true), side: 1 }).range(node.to));
+            }
+            return false;
+          }
+          case "MathBlock":
+            // Drawn in place of its lines by blocks.ts; while the caret is inside, its lines are source.
+            lineClass("cm-math-source-line", node.from, node.to);
+            return false;
 
           case "Comment":
             if (reading) hide(node.from, node.to);

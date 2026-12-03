@@ -13,6 +13,7 @@ import { copyImage, copySelection, paste, writeClipboard } from "../editor/clipb
 import { IMAGE_EXT, resetSize } from "../editor/embeds";
 import type { ImageRef } from "../editor/host";
 import { linkAt } from "../editor/linkAt";
+import { mathAt } from "../editor/mathSyntax";
 import { editTable, type TableOp, tableModel, tableOps } from "../editor/tables";
 import { newBase } from "../bases/new";
 import { copyNote, deleteFile, fileSettings, moveFile, newCanvas, newDrawing, newFolder } from "../fileOps";
@@ -229,6 +230,7 @@ export function createMenus(host: MenuHost) {
     const table = !reading && tableModel(view.state, pos);
     const cmd = (id: string, overrides?: Partial<MenuEntry>) => commands.menuItem(id, overrides);
     const linked = link?.kind === "internal" ? ws.resolve(link.target) : null;
+    const formula = mathAt(view.state, pos);
     const linkItems: MenuItems = !link
       ? []
       : link.kind === "internal"
@@ -250,6 +252,7 @@ export function createMenus(host: MenuHost) {
     };
     return [
       ...linkItems,
+      formula && { title: "Copy as LaTeX", icon: "copy", action: () => writeClipboard(formula.tex.trim()) },
       SEPARATOR,
       !reading && cmd("editor:insert-wikilink", { title: "Add link", icon: "link" }),
       !reading && cmd("editor:insert-link", { title: "Add external link", icon: "external-link" }),
