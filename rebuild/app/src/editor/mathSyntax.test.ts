@@ -1,0 +1,67 @@
+import { EditorState } from "@codemirror/state";
+import { syntaxTree } from "@codemirror/language";
+import { expect, test } from "vitest";
+import { mathAt, mathTex } from "./mathSyntax";
+import { markdownSyntax } from "./syntax";
+
+function math(doc: string): string[] {
+  const state = EditorState.create({ doc, extensions: [markdownSyntax] });
+  const out: string[] = [];
+  syntaxTree(state).iterate({
+    enter: (n) => {
+      if (n.name === "InlineMath" || n.name === "MathBlock") out.push(`${n.name}:${mathTex(state.doc, n.node)}`);
+    },
+  });
+  return out;
+}
+
+test("inline $...$ and \\(...\\)", () => {
+  expect(math("a $E=mc^2$ b")).toEqual(["InlineMath:E=mc^2"]);
+  expect(math("a \\(x+1\\) b")).toEqual(["InlineMath:x+1"]);
+  expect(math("$a$ and $b$")).toEqual(["InlineMath:a", "InlineMath:b"]);
+  expect(math("$$x^2$$ after on the line, then $y$")).toEqual(["InlineMath:x^2", "InlineMath:y"]);
+});
+
+test("money and stray dollars stay text", () => {
+  expect(math("it costs $5 and $10")).toEqual([]);
+  expect(math("one $ alone")).toEqual([]);
+  expect(math("$ x$ and $x $")).toEqual([]);
+  expect(math("escaped \\$a\\$ here")).toEqual([]);
+  expect(math("empty $$ here")).toEqual([]);
+});
+
+test("a formula does not cross a line break", () => {
+  expect(math("open $a\nb$ close")).toEqual([]);
+});
+
+test("code and comments are not math", () => {
+  expect(math("`$a$` and ``$b$``")).toEqual([]);
+  expect(math("```\n$a$\n$$\nx\n$$\n```")).toEqual([]);
+  expect(math("%% $a$ %%")).toEqual([]);
+});
+
+test("$$ blocks: several lines, one line, and \\[ ... \\]", () => {
+  expect(math("$$\nx^2\n$$")).toEqual(["MathBlock:\nx^2\n"]);
+  expect(math("$$x^2$$")).toEqual(["MathBlock:x^2"]);
+  expect(math("  $$ a $$  ")).toEqual(["MathBlock: a "]);
+  expect(math("\\[\na\n\\]")).toEqual(["MathBlock:\na\n"]);
+  expect(math("before\n\n$$\na\n$$\n\nafter $b$")).toEqual(["MathBlock:\na\n", "InlineMath:b"]);
+});
+
+test("an unclosed $$ is plain text and never swallows the note", () => {
+  expect(math("$$\nx\n\nmore text with $a$")).toEqual(["InlineMath:a"]);
+  expect(math("$$a$$ and more\n\n$$\nb\n$$")).toEqual(["InlineMath:a", "MathBlock:\nb\n"]);
+});
+
+test("math in a list or a quote is not a block", () => {
+  expect(math("- item\n  $$\n  a\n  $$")).toEqual([]);
+  expect(math("> $$\n> a\n> $$")).toEqual([]);
+});
+
+test("mathAt finds the formula touching a position", () => {
+  const state = EditorState.create({ doc: "a $x+1$ b\n\n$$\ny\n$$", extensions: [markdownSyntax] });
+  expect(mathAt(state, 4)).toMatchObject({ tex: "x+1", display: false });
+  expect(mathAt(state, 2)).toMatchObject({ tex: "x+1" });
+  expect(mathAt(state, 0)).toBeNull();
+  expect(mathAt(state, 14)).toMatchObject({ tex: "\ny\n", display: true });
+});

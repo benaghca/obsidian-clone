@@ -17,7 +17,19 @@ const cspHeader = (csp: Csp) =>
     .map(([directive, sources]) => `${directive} ${[sources].flat().join(" ")}`)
     .join("; ");
 
+// KaTeX's stylesheet lists each font three times (woff2, woff, ttf). The webview reads woff2,
+// so the other two are cut and only woff2 files are bundled.
+const katexWoff2Only = {
+  name: "grove-katex-woff2-only",
+  enforce: "pre" as const,
+  transform(code: string, id: string) {
+    if (!/katex\/dist\/katex(?:\.min)?\.css(?:\?|$)/.test(id)) return null;
+    return code.replace(/,url\([^)]*\.woff\) format\("woff"\),url\([^)]*\.ttf\) format\("truetype"\)/g, "");
+  },
+};
+
 export default defineConfig(({ mode }) => ({
+  plugins: [katexWoff2Only],
   clearScreen: false,
   server: {
     port: 1420,

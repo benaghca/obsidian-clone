@@ -19,6 +19,8 @@ import type { Tree } from "@lezer/common";
 import { CalloutWidget, calloutHeader } from "./callouts";
 import { BaseWidget, baseBlockYaml } from "./embeds";
 import { QueryWidget, queryBlockSource } from "./queryBlock";
+import { MathBlockWidget } from "./math";
+import { mathTex } from "./mathSyntax";
 import { duringFragmentPaint, footnoteBlockKey, footnotePaintFor, footnotesField, fragmentPaintActive, rememberFragment, setFootnotePaint } from "./footnoteView";
 import { frontmatterField } from "./frontmatter";
 import { filesChanged } from "./livePreview";
@@ -63,6 +65,7 @@ function scan(state: EditorState, from: number, to: number): Block[] {
         if (paint && widget instanceof TableWidget) setFootnotePaint(widget, paint);
         if (fragmentPaintActive()) rememberFragment(widget, state);
       }
+      else if (n.name === "MathBlock") widget = new MathBlockWidget(mathTex(doc, n.node));
       else if (base !== null) widget = new BaseWidget(base, null, "", chain);
       else if (query !== null) widget = new QueryWidget(query);
       else if (n.name !== "CommentBlock") return false;
@@ -93,7 +96,12 @@ function decorations(state: EditorState, list: Block[], focused: boolean): Decor
   const sel = reading || !focused ? [] : state.selection.ranges;
   const out: Range<Decoration>[] = [];
   for (const b of list) {
-    if (b.widget ? (!(b.widget instanceof TableWidget) || state.field(tableSource, false) === b.from) && sel.some((r) => r.from <= b.to && r.to >= b.from) : !reading) continue;
+    const touched = !!b.widget && (!(b.widget instanceof TableWidget) || state.field(tableSource, false) === b.from) && sel.some((r) => r.from <= b.to && r.to >= b.from);
+    if (touched || (!b.widget && !reading)) {
+      // A formula being edited keeps its drawing under the source.
+      if (b.widget instanceof MathBlockWidget) out.push(Decoration.widget({ widget: new MathBlockWidget(b.widget.tex, true), block: true, side: 1 }).range(b.to));
+      continue;
+    }
     out.push(b.deco.range(b.from, b.to));
   }
   return Decoration.set(out);
@@ -200,7 +208,8 @@ const enter = (dir: 1 | -1) => (view: EditorView) => {
   const line = state.doc.lineAt(head.head);
   const next = dir > 0 ? line.to + 1 : line.from - 1;
   const block = head.empty && !state.facet(readingMode) && state.field(blocksField).list.find((b) => b.widget && b.from <= next && b.to >= next);
-  if (!block || next < 0 || next > state.doc.length) return false;
+  // Already inside the block (its source is showing): the arrow key moves on as usual.
+  if (!block || next < 0 || next > state.doc.length || (block.from <= line.from && block.to >= line.to)) return false;
   const target = state.doc.lineAt(dir > 0 ? block.from : block.to);
   view.dispatch({ selection: { anchor: Math.min(target.to, target.from + head.head - line.from) }, scrollIntoView: true });
   return true;
