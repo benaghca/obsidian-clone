@@ -17,6 +17,11 @@ const NOTE = [
   '\\int_0^1 x^2\\,dx = \\frac13',
   '$$',
   '',
+  'A block right under text:',
+  '$$',
+  '\\alpha+\\beta',
+  '$$',
+  '',
   'Last line.',
 ].join('\n');
 
@@ -31,12 +36,11 @@ await withBrowser(async ({ send, run, point, move, click, press, chord, check, o
 
   // ---- Live Preview: drawn
   check(await wait('.cm-math-inline .katex', 3), 'inline formulas ($..$, \\(..\\), \\ce) are typeset');
-  check(await wait('.cm-math-block .katex-display', 1), 'the $$ block is typeset as a display formula');
+  check(await wait('.cm-math-block .katex-display', 2), 'both $$ blocks are typeset as display formulas, one of them directly under a line of text');
   check(await count('.cm-math-error') === 1, 'a formula KaTeX cannot read shows as its source in the error style');
   check(await run(() => document.querySelector('.cm-math-error').title.includes('notacommand')), 'the error says what was wrong');
   check(await run(() => document.querySelector('.cm-content').textContent.includes('It costs $5 and $10 today.')), '"$5 and $10" stays plain text');
-  check(await run(() => !document.querySelector('.cm-content').textContent.includes('E=mc^2') || !!document.querySelector('.katex-mathml, .katex')), 'the source of a drawn formula is not on the page as text');
-  check(await run(() => document.fonts.check('1em KaTeX_Main')), 'KaTeX fonts load from the app itself');
+  check(await run(async () => { await document.fonts.ready; return [...document.fonts].some(f => f.family.includes('KaTeX_Main') && f.status === 'loaded'); }), 'KaTeX fonts are loaded from the app itself');
 
   // ---- hover is harmless, click reveals source
   const first = '.cm-math-inline:not(.is-display)';
@@ -75,11 +79,10 @@ await withBrowser(async ({ send, run, point, move, click, press, chord, check, o
   // Arrow down out of the block (the drawing under the source is skipped, not stepped on).
   for (let i = 0; i < 8 && await count('.cm-math-source-line'); i++) { await press('ArrowDown'); await sleep(60); }
   await sleep(250);
-  console.log('caret after leaving:', JSON.stringify(await run(() => { const v = ws.view; return v.state.doc.lineAt(v.state.selection.main.head).text; })));
-  check(await count('.cm-math-source-line') === 0 || await run(() => !document.querySelector('.cm-math-block.is-preview')), 'moving out of the block draws it again');
+  check(await count('.cm-math-source-line') === 0 && await count('.cm-math-block.is-preview') === 0, 'moving out of the block draws it again');
   await click('.cm-line:first-child');
   await sleep(200);
-  check(await count('.cm-math-block:not(.is-preview) .katex-display') === 1, 'the block is drawn again after the caret leaves');
+  check(await count('.cm-math-block:not(.is-preview) .katex-display') === 2, 'both blocks are drawn again after the caret leaves');
 
   // ---- right-click: Copy as LaTeX
   await send('Browser.grantPermissions', { permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] }).catch(() => {});
@@ -122,11 +125,6 @@ await withBrowser(async ({ send, run, point, move, click, press, chord, check, o
   await sleep(300);
   await click('.cm-line:first-child');
   await press('End');
-  const per = await run(async () => {
-    const t0 = performance.now();
-    return t0;
-  });
-  void per;
   const t0 = Date.now();
   for (const ch of 'typing stays smooth here') {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch });
@@ -144,5 +142,4 @@ await withBrowser(async ({ send, run, point, move, click, press, chord, check, o
   });
   console.log(`scroll through 300 formulas: ${ms.toFixed(0)} ms`);
   check(ms < 8000, 'scrolling through 300 formulas completes');
-  void chord; void saved;
 });

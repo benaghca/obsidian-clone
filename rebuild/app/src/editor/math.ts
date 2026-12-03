@@ -46,7 +46,8 @@ export function loadMath(): Promise<void> {
     for (const redraw of [...waiting]) redraw();
     waiting.clear();
   })().catch((err) => {
-    loading = null;
+    // Remembered: later formulas stay as plain source rather than retrying the import on every draw.
+    waiting.clear();
     console.error("Could not load the math renderer", err);
   });
   return loading;

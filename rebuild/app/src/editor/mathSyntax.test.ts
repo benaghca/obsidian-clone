@@ -53,6 +53,26 @@ test("an unclosed $$ is plain text and never swallows the note", () => {
   expect(math("$$a$$ and more\n\n$$\nb\n$$")).toEqual(["InlineMath:a", "MathBlock:\nb\n"]);
 });
 
+test("a $$ block starts right under a line of text, and an unclosed one never pairs with a later $$", () => {
+  expect(math("where\n$$\nx\n$$")).toEqual(["MathBlock:\nx\n"]);
+  expect(math("- item\n$$\nx\n$$")).toEqual(["MathBlock:\nx\n"]);
+  expect(math("$$\nopen\n\n$$\nb\n$$")).toEqual(["MathBlock:\nb\n"]);
+  expect(math("$$\nopen\n\n```\n$$\n```")).toEqual([]);
+  expect(math("$$\nopen\n```\nx\n$$\n```")).toEqual([]);
+});
+
+test("an edit that adds the closer parses the same as a fresh parse", () => {
+  const before = EditorState.create({ doc: "$$\na\n\nb", extensions: [markdownSyntax] });
+  const after = before.update({ changes: { from: before.doc.length, insert: "\n$$" } }).state;
+  const fresh = EditorState.create({ doc: after.doc.toString(), extensions: [markdownSyntax] });
+  const names = (st: EditorState) => {
+    const out: string[] = [];
+    syntaxTree(st).iterate({ enter: (n) => void out.push(`${n.name}@${n.from}-${n.to}`) });
+    return out;
+  };
+  expect(names(after)).toEqual(names(fresh));
+});
+
 test("math in a list or a quote is not a block", () => {
   expect(math("- item\n  $$\n  a\n  $$")).toEqual([]);
   expect(math("> $$\n> a\n> $$")).toEqual([]);

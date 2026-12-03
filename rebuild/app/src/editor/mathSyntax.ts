@@ -25,18 +25,62 @@ const BACKSLASH = 92;
 const OPEN_PAREN = 40;
 /** How far past a line a formula's closing delimiter is looked for. */
 const LOOKAHEAD = 4000;
-const BLOCK_LOOKAHEAD = 200_000;
 
 const INLINE_DOUBLE = /^\$\$((?:\\.|[^\\$\n])+?)\$\$/;
 const INLINE_SINGLE = /^\$(?![\s$])((?:\\.|[^\\$\n])*?[^\s\\])\$(?!\d)/;
 const INLINE_PAREN = /^\\\(((?:\\.|[^\\\n])+?)\\\)/;
 
+type Input = { length: number; read(from: number, to: number): string };
+
 /** The delimiters of a block opened by `text` (the line from its first non-blank character), or null. */
-function blockOpen(text: string): { open: number; close: RegExp } | null {
-  if (text.startsWith("$$")) return { open: 2, close: /\$\$[ \t]*(?:\r?\n|$)/g };
-  if (text.startsWith("\\[")) return { open: 2, close: /\\\][ \t]*(?:\r?\n|$)/g };
+function blockOpen(text: string): { open: number; token: string } | null {
+  if (text.startsWith("$$")) return { open: 2, token: "$$" };
+  if (text.startsWith("\\[")) return { open: 2, token: "\\]" };
   return null;
 }
+
+const FENCE = /^\s*(?:```|~~~)/;
+/** Most lines a block may span. */
+const BLOCK_LINES = 2000;
+
+/**
+ * Where a block opened at `from` (its opener `open` characters long) closes: the offset just past a
+ * delimiter that ends a line. A block never spans a blank line or a code fence, so an unclosed `$$`
+ * cannot pair with a `$$` further down the note and swallow what lies between. Null when it never closes.
+ */
+function findClose(input: Input, from: number, open: number, token: string): number | null {
+  let pos = from + open;
+  for (let n = 0; n < BLOCK_LINES && pos <= input.length; n++) {
+    let end = pos;
+    // Read the line in small pieces; most lines are short.
+    let line = "";
+    while (end < input.length) {
+      const chunk = input.read(end, Math.min(input.length, end + 256));
+      const nl = chunk.indexOf("\n");
+      if (nl >= 0) {
+        line += chunk.slice(0, nl);
+        end += nl;
+        break;
+      }
+      line += chunk;
+      end += chunk.length;
+    }
+    const trimmed = line.replace(/[ \t\r]+$/, "");
+    if (n === 0) {
+      // "$$a$$ and more": the closer is not at the line end, so this is inline math, not a block.
+      if (trimmed.endsWith(token)) return pos + trimmed.length;
+      if (trimmed.includes(token)) return null;
+    } else {
+      if (trimmed.trim() === "" || FENCE.test(trimmed)) return null;
+      if (trimmed.endsWith(token) && !trimmed.endsWith("\\" + token)) return pos + trimmed.length;
+    }
+    pos = end + 1;
+  }
+  return null;
+}
+
+/** The parse context's input, which the typings keep private. */
+const inputOf = (cx: BlockContext) => (cx as unknown as { input: Input }).input;
 
 export const MathSyntax: MarkdownConfig = {
   defineNodes: [
@@ -51,7 +95,11 @@ export const MathSyntax: MarkdownConfig = {
       before: "Escape",
       parse(cx: InlineContext, next: number, pos: number) {
         if (next !== DOLLAR && !(next === BACKSLASH && cx.char(pos + 1) === OPEN_PAREN)) return -1;
-        const rest = cx.slice(pos, Math.min(cx.end, pos + LOOKAHEAD));
+        // A formula ends at the line break, so read no further than that.
+        let stop = Math.min(cx.end, pos + LOOKAHEAD);
+        const nl = cx.slice(pos, stop).indexOf("\n");
+        if (nl >= 0) stop = pos + nl;
+        const rest = cx.slice(pos, stop);
         const m = next === BACKSLASH ? INLINE_PAREN.exec(rest) : (INLINE_DOUBLE.exec(rest) ?? INLINE_SINGLE.exec(rest));
         if (!m) return -1;
         const mark = next === BACKSLASH || rest[1] === "$" ? 2 : 1;
@@ -67,30 +115,26 @@ export const MathSyntax: MarkdownConfig = {
       parse(cx: BlockContext, line: Line) {
         // Top level only: a formula in a list or a quote stays text that Live Preview does not draw.
         if (cx.depth > 1) return false;
-        const text = line.text.slice(line.pos);
-        const opening = blockOpen(text);
+        const opening = blockOpen(line.text.slice(line.pos));
         if (!opening) return false;
         const from = cx.lineStart + line.pos;
-        // The closing delimiter ends a line; look for it from after the opener.
-        const input = (cx as unknown as { input: { length: number; read(from: number, to: number): string } }).input;
-        const rest = input.read(from + opening.open, Math.min(input.length, from + opening.open + BLOCK_LOOKAHEAD));
-        opening.close.lastIndex = 0;
-        const close = opening.close.exec(rest);
-        if (!close) return false;
-        // A closer in the opening line that does not end it ("$$a$$ and more") is inline math, not a block.
-        const firstEnd = rest.indexOf("\n");
-        const token = text.slice(0, opening.open) === "$$" ? "$$" : "\\]";
-        const firstLine = firstEnd < 0 ? rest : rest.slice(0, firstEnd);
-        if (firstLine.includes(token) && close.index > firstLine.length) return false;
-        const closeFrom = from + opening.open + close.index;
-        let to = closeFrom + 2;
-        // Trailing blanks after the closer belong to the line, not the formula.
+        const to = findClose(inputOf(cx), from, opening.open, opening.token);
+        if (to === null) return false;
+        const closeFrom = to - opening.token.length;
+        // Take in the lines up to the one holding the closer.
         while (cx.lineStart + line.text.length < to) {
           if (!cx.nextLine()) break;
         }
         cx.addElement(cx.elt("MathBlock", from, to, [cx.elt("MathMark", from, from + opening.open), cx.elt("MathMark", closeFrom, to)]));
         cx.nextLine();
         return true;
+      },
+      // A `$$` line right under a line of text starts a block there, as a fence does.
+      endLeaf(cx: BlockContext, line: Line) {
+        // Inside a list the line only ends the item when it is not indented under it.
+        if (cx.depth > 1 && line.baseIndent > 0) return false;
+        const opening = blockOpen(line.text.slice(line.pos));
+        return !!opening && findClose(inputOf(cx), cx.lineStart + line.pos, opening.open, opening.token) !== null;
       },
     },
   ],
