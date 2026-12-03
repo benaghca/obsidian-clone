@@ -73,6 +73,33 @@ test("an edit that adds the closer parses the same as a fresh parse", () => {
   expect(names(after)).toEqual(names(fresh));
 });
 
+function incremental(before: string, change: { from: number; to?: number; insert: string }, expectBlock: boolean) {
+  const old = EditorState.create({ doc: before, extensions: [markdownSyntax] });
+  const after = old.update({ changes: change }).state;
+  const fresh = EditorState.create({ doc: after.doc.toString(), extensions: [markdownSyntax] });
+  const names = (st: EditorState) => {
+    const out: string[] = [];
+    syntaxTree(st).iterate({ enter: (n) => void out.push(`${n.name}@${n.from}-${n.to}`) });
+    return out;
+  };
+  expect(names(after)).toEqual(names(fresh));
+  expect(names(fresh).some((n) => n.startsWith("MathBlock")), after.doc.toString()).toBe(expectBlock);
+}
+
+test("typing or deleting a closer parses like a fresh parse, even past list and heading lines", () => {
+  const a = "$$\nf = a\n+ b x\n";
+  incremental(a, { from: a.length, insert: "$$" }, true);
+  incremental(a + "$$", { from: a.length, to: a.length + 2, insert: "" }, false);
+  const b = "text\n$$\na\n# h\n";
+  incremental(b, { from: b.length, insert: "$$" }, true);
+  incremental(b + "$$", { from: b.length, to: b.length + 2, insert: "" }, false);
+});
+
+test("a TeX line break before the closer does not hide it, and a %% comment stops the search", () => {
+  expect(math("$$\na \\\\$$")).toEqual(["MathBlock:\na \\\\"]);
+  expect(math("$$\nopen\n%%\nnote\n%%\nx\n$$")).toEqual([]);
+});
+
 test("math in a list or a quote is not a block", () => {
   expect(math("- item\n  $$\n  a\n  $$")).toEqual([]);
   expect(math("> $$\n> a\n> $$")).toEqual([]);

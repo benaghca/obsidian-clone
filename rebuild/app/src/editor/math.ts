@@ -34,6 +34,7 @@ const CACHE_SIZE = 400;
 
 let katex: Katex | null = null;
 let loading: Promise<void> | null = null;
+let failed = false;
 const waiting = new Set<() => void>();
 
 /** Load KaTeX, its chemistry add-on and its stylesheet, once. */
@@ -47,6 +48,7 @@ export function loadMath(): Promise<void> {
     waiting.clear();
   })().catch((err) => {
     // Remembered: later formulas stay as plain source rather than retrying the import on every draw.
+    failed = true;
     waiting.clear();
     console.error("Could not load the math renderer", err);
   });
@@ -98,6 +100,11 @@ function typeset(lib: Katex, tex: string, display: boolean): Typeset {
 export function drawMath(el: HTMLElement, tex: string, display: boolean, quiet = false) {
   const lib = katex;
   if (!lib) {
+    // Load failed earlier: show the source as it is and keep nothing waiting.
+    if (failed) {
+      if (!quiet) el.textContent = tex;
+      return;
+    }
     el.classList.add("is-pending");
     if (!quiet) el.textContent = tex;
     const redraw = () => {

@@ -32,24 +32,35 @@ const INLINE_PAREN = /^\\\(((?:\\.|[^\\\n])+?)\\\)/;
 
 type Input = { length: number; read(from: number, to: number): string };
 
-/** The delimiters of a block opened by `text` (the line from its first non-blank character), or null. */
-function blockOpen(text: string): { open: number; token: string } | null {
-  if (text.startsWith("$$")) return { open: 2, token: "$$" };
-  if (text.startsWith("\\[")) return { open: 2, token: "\\]" };
-  return null;
-}
-
 const FENCE = /^\s*(?:```|~~~)/;
 /** Most lines a block may span. */
 const BLOCK_LINES = 2000;
 
+/** A delimiter ends a line unless an odd number of backslashes sits before it (`\\$$` is a TeX line break, then the closer). */
+function closes(line: string, token: string): boolean {
+  if (!line.endsWith(token)) return false;
+  let slashes = 0;
+  for (let i = line.length - token.length - 1; i >= 0 && line[i] === "\\"; i--) slashes++;
+  return slashes % 2 === 0;
+}
+
+type Close =
+  /** The block ends at `to`, just past its closer. */
+  | { closed: true; to: number }
+  /** No closer: the opener and the lines up to `to` (which the search read) are plain text. */
+  | { closed: false; to: number };
+
 /**
- * Where a block opened at `from` (its opener `open` characters long) closes: the offset just past a
- * delimiter that ends a line. A block never spans a blank line or a code fence, so an unclosed `$$`
- * cannot pair with a `$$` further down the note and swallow what lies between. Null when it never closes.
+ * Where a block opened at `from` (its opener `open` characters long) closes: just past a delimiter
+ * that ends a line. A block never spans a blank line, a code fence or a `%%` comment opener, so an
+ * unclosed `$$` cannot pair with a `$$` further down the note and swallow what lies between.
+ * Without a closer the result says how far the search read, so the parser can take those lines as
+ * one paragraph: an edit anywhere in them then reparses them (Lezer reuses only untouched nodes).
+ * Null when the opening line is inline math or text on its own ("$$a$$ and more").
  */
-function findClose(input: Input, from: number, open: number, token: string): number | null {
+function findClose(input: Input, from: number, open: number, token: string): Close | null {
   let pos = from + open;
+  let last = pos;
   for (let n = 0; n < BLOCK_LINES && pos <= input.length; n++) {
     let end = pos;
     // Read the line in small pieces; most lines are short.
@@ -68,16 +79,19 @@ function findClose(input: Input, from: number, open: number, token: string): num
     const trimmed = line.replace(/[ \t\r]+$/, "");
     if (n === 0) {
       // "$$a$$ and more": the closer is not at the line end, so this is inline math, not a block.
-      if (trimmed.endsWith(token)) return pos + trimmed.length;
+      if (closes(trimmed, token)) return { closed: true, to: pos + trimmed.length };
       if (trimmed.includes(token)) return null;
     } else {
-      if (trimmed.trim() === "" || FENCE.test(trimmed)) return null;
-      if (trimmed.endsWith(token) && !trimmed.endsWith("\\" + token)) return pos + trimmed.length;
+      if (trimmed.trim() === "" || FENCE.test(trimmed) || (trimmed.startsWith("%%") && !trimmed.slice(2).includes("%%"))) break;
+      if (closes(trimmed, token)) return { closed: true, to: pos + trimmed.length };
     }
+    last = end;
     pos = end + 1;
   }
-  return null;
+  return { closed: false, to: last };
 }
+
+const opensBlock = (line: Line) => line.text.startsWith("$$", line.pos) || line.text.startsWith("\\[", line.pos);
 
 /** The parse context's input, which the typings keep private. */
 const inputOf = (cx: BlockContext) => (cx as unknown as { input: Input }).input;
@@ -114,27 +128,35 @@ export const MathSyntax: MarkdownConfig = {
       before: "FencedCode",
       parse(cx: BlockContext, line: Line) {
         // Top level only: a formula in a list or a quote stays text that Live Preview does not draw.
-        if (cx.depth > 1) return false;
-        const opening = blockOpen(line.text.slice(line.pos));
-        if (!opening) return false;
+        if (cx.depth > 1 || !opensBlock(line)) return false;
+        const open = 2;
+        const token = line.text.startsWith("$$", line.pos) ? "$$" : "\\]";
         const from = cx.lineStart + line.pos;
-        const to = findClose(inputOf(cx), from, opening.open, opening.token);
-        if (to === null) return false;
-        const closeFrom = to - opening.token.length;
-        // Take in the lines up to the one holding the closer.
-        while (cx.lineStart + line.text.length < to) {
+        const input = inputOf(cx);
+        const close = findClose(input, from, open, token);
+        if (!close) return false;
+        // Take in the lines up to the one where the search ended.
+        while (cx.lineStart + line.text.length < close.to) {
           if (!cx.nextLine()) break;
         }
-        cx.addElement(cx.elt("MathBlock", from, to, [cx.elt("MathMark", from, from + opening.open), cx.elt("MathMark", closeFrom, to)]));
+        if (!close.closed) {
+          // An opener with no closer: the lines the search read become one plain paragraph.
+          const text = input.read(from, close.to);
+          cx.addElement(cx.elt("Paragraph", from, close.to, cx.parser.parseInline(text, from)));
+        } else {
+          const closeFrom = close.to - token.length;
+          cx.addElement(cx.elt("MathBlock", from, close.to, [cx.elt("MathMark", from, from + open), cx.elt("MathMark", closeFrom, close.to)]));
+        }
         cx.nextLine();
         return true;
       },
-      // A `$$` line right under a line of text starts a block there, as a fence does.
+      // A `$$` line right under a line of text starts a block there, as a fence does, whether or
+      // not it closes: the paragraph above then never depends on lines further down.
       endLeaf(cx: BlockContext, line: Line) {
         // Inside a list the line only ends the item when it is not indented under it.
-        if (cx.depth > 1 && line.baseIndent > 0) return false;
-        const opening = blockOpen(line.text.slice(line.pos));
-        return !!opening && findClose(inputOf(cx), cx.lineStart + line.pos, opening.open, opening.token) !== null;
+        if (!opensBlock(line) || (cx.depth > 1 && line.baseIndent > 0)) return false;
+        const token = line.text.startsWith("$$", line.pos) ? "$$" : "\\]";
+        return findClose(inputOf(cx), cx.lineStart + line.pos, 2, token) !== null;
       },
     },
   ],
