@@ -100,6 +100,19 @@ test("a TeX line break before the closer does not hide it, and a %% comment stop
   expect(math("$$\nopen\n%%\nnote\n%%\nx\n$$")).toEqual([]);
 });
 
+test("\\[ in prose is an escaped bracket, not a block", () => {
+  const names = (doc: string) => {
+    const out: string[] = [];
+    syntaxTree(EditorState.create({ doc, extensions: [markdownSyntax] })).iterate({ enter: (n) => void out.push(n.name) });
+    return out;
+  };
+  expect(names("\\[x] note\n- a\n- b")).toContain("BulletList");
+  expect(names("\\[x] note\n- a\n- b")).not.toContain("MathBlock");
+  expect(names("text\n\\[x] note").filter((n) => n === "Paragraph")).toHaveLength(1);
+  expect(math("\\[\na\n\\]")).toEqual(["MathBlock:\na\n"]);
+  expect(math("\\[ x \\]")).toEqual(["MathBlock: x "]);
+});
+
 test("math in a list or a quote is not a block", () => {
   expect(math("- item\n  $$\n  a\n  $$")).toEqual([]);
   expect(math("> $$\n> a\n> $$")).toEqual([]);

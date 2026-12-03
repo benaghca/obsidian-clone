@@ -13,6 +13,12 @@
 // that never closes is not a block (typing `$$` must not turn the rest of
 // the note into a formula), and a formula never crosses a line break unless
 // it is a block.
+//
+// Trade-off: while a `$$` opener has no closer, the lines from it to the next
+// blank line (or code fence or %% comment) are read as one plain paragraph, so
+// a heading or list among them shows as text; and a `$$` line directly under
+// text starts a new paragraph. That keeps edits in step with a fresh parse.
+// `\[` opens a multi-line block only when it is alone on its line.
 
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState, Text } from "@codemirror/state";
@@ -81,8 +87,10 @@ function findClose(input: Input, from: number, open: number, token: string): Clo
       // "$$a$$ and more": the closer is not at the line end, so this is inline math, not a block.
       if (closes(trimmed, token)) return { closed: true, to: pos + trimmed.length };
       if (trimmed.includes(token)) return null;
+      // `\[TODO] tidy up` is an escaped bracket in prose, not a block: a multi-line `\[` has it alone on its line.
+      if (token === "\\]" && trimmed.trim() !== "") return null;
     } else {
-      if (trimmed.trim() === "" || FENCE.test(trimmed) || (trimmed.startsWith("%%") && !trimmed.slice(2).includes("%%"))) break;
+      if (trimmed.trim() === "" || FENCE.test(trimmed) || (trimmed.trimStart().startsWith("%%") && !trimmed.trimStart().slice(2).includes("%%"))) break;
       if (closes(trimmed, token)) return { closed: true, to: pos + trimmed.length };
     }
     last = end;
