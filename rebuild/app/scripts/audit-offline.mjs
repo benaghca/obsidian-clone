@@ -18,7 +18,9 @@ const fail = (where, message) => problems.push(`${where}: ${message}`);
 
 const RULES = [
   { id: "url", re: /\b(?:https?|wss?|ftp):\/\/[^\s"'`)<>\\]*/gi, what: "URL" },
-  { id: "fetch", re: /\bfetch\s*\(/g, what: "fetch()" },
+  // A network fetch always has a request argument. KaTeX's parser has a method named `fetch()` with
+  // none (it reads the next token), so only calls with an argument count.
+  { id: "fetch", re: /\bfetch\s*\((?!\s*\))/g, what: "fetch()" },
   { id: "xhr", re: /\bXMLHttpRequest\b/g, what: "XMLHttpRequest" },
   { id: "websocket", re: /\bWebSocket\b/g, what: "WebSocket" },
   { id: "eventsource", re: /\bEventSource\b/g, what: "EventSource" },
@@ -69,6 +71,12 @@ const ALLOW = [
     match: /^https?:\/\/\*$/,
     files: /^src-tauri\/capabilities\/[\w-]+\.json$/,
     why: "opener scope: which links a click may hand to the system browser",
+  },
+  {
+    rule: "url",
+    match: /^http:\/\/www\.w3\.org\/1998\/Math\/MathML$/,
+    files: /^dist\/assets\/katex-[\w-]+\.js$/,
+    why: "MathML XML namespace identifier in KaTeX's DOM builder; an identifier, never fetched",
   },
   // Embedded web pages (W1) plus a vault PDF (R2 M). Not an ALLOW row: frame-src
   // is the scheme sources "https:", "http:", "blob:", and "webkit-pdfjs-viewer:" with no
@@ -280,6 +288,10 @@ const NPM_DEPS = new Set([
   // Lucide icon path data (ISC, no dependencies, no runtime code that loads
   // anything). Only the icons named in src/shell/icons.ts are bundled.
   "lucide",
+  // KaTeX (MIT): math typesetting (src/editor/math.ts). One package that runs locally, with no
+  // network code; bundled and loaded from the app on the first formula. Its only dependency,
+  // commander, serves KaTeX's own command-line tool and is never imported by the app.
+  "katex",
   // build and test tooling; never shipped
   "@tauri-apps/cli",
   "typescript",
