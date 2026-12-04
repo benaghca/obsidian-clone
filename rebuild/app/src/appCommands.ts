@@ -21,6 +21,7 @@ import { copyNote, createDrawing, deleteFile, newCanvas, newDrawing, newNote } f
 import { openFileRecovery } from "./fileRecovery/modal";
 import { copyDrawingPng, exportDrawing } from "./drawing/export";
 import { linkAt } from "./editor/linkAt";
+import { insertMathBlock } from "./editor/mathHelp";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
 import { mergeTemplate, newNoteTemplate } from "./editor/templateMerge";
 import { openAlias, openNewProperty } from "./editor/properties";
@@ -534,7 +535,7 @@ export function registerAppCommands(parts: AppParts) {
       editorCommand(`editor:toggle-highlight-${c}`, `Toggle ${c} highlight`, "highlighter", toggleHighlight(c)),
     ),
     editorCommand("editor:toggle-code", "Toggle code", "code-xml", toggleWrap("`")),
-    editorCommand("editor:toggle-inline-math", "Toggle inline math", "sigma", toggleWrap("$")),
+    editorCommand("editor:toggle-inline-math", "Toggle inline math", "sigma", toggleWrap("$"), mod("m")),
     editorCommand("editor:toggle-comments", "Toggle comment", "percent", toggleWrap("%%"), mod("/")),
     {
       ...editorCommand("editor:clear-formatting", "Clear formatting", "eraser", clearFormatting),
@@ -573,7 +574,7 @@ export function registerAppCommands(parts: AppParts) {
     editorCommand("editor:insert-table", "Insert table", "table", insertBlock(BLOCKS.table.text, BLOCKS.table.caret)),
     editorCommand("editor:insert-callout", "Insert callout", "message-square-quote", insertBlock(BLOCKS.callout.text, BLOCKS.callout.caret)),
     editorCommand("editor:insert-codeblock", "Insert code block", "square-code", insertBlock(BLOCKS.codeBlock.text, BLOCKS.codeBlock.caret)),
-    editorCommand("editor:insert-mathblock", "Insert math block", "square-sigma", insertBlock(BLOCKS.mathBlock.text, BLOCKS.mathBlock.caret)),
+    editorCommand("editor:insert-mathblock", "Insert math block", "square-sigma", insertMathBlock, mod("m", { shift: true })),
     editorCommand("editor:insert-horizontal-rule", "Insert horizontal rule", "separator-horizontal", insertBlock(BLOCKS.rule.text, BLOCKS.rule.caret)),
     { ...editorCommand("insert-current-date", "Templates: Insert current date", "calendar-days", insertText(() => today())), plugin: "templates" },
     { ...editorCommand("insert-current-time", "Templates: Insert current time", "clock", insertText(() => nowTime())), plugin: "templates" },

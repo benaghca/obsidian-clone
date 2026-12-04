@@ -89,7 +89,7 @@ const folder = (v: string) => trimSlashes(trimSlashes(v).replace(/^(\.\/)+/, "")
 const LABELS: Record<ImportFile, Record<string, string>> = {
   "daily-notes.json": { folder: "Daily notes folder", format: "Daily note date format", template: "Daily note template" },
   "templates.json": { folder: "Template folder", dateFormat: "Template date format", timeFormat: "Template time format" },
-  "app.json": { attachmentFolderPath: "Attachment folder", newFileFolderPath: "New note folder", newFileLocation: "New notes go in", webEmbeds: "Embedded web pages" },
+  "app.json": { attachmentFolderPath: "Attachment folder", newFileFolderPath: "New note folder", newFileLocation: "New notes go in", webEmbeds: "Embedded web pages", mathShortcuts: "Math shortcuts" },
 };
 
 /** How a value reads in the notice. */
@@ -99,6 +99,7 @@ function shown(key: string, value: unknown): string {
     if (value === "./") return "the note's folder";
   }
   if (key === "newFileLocation") return value === "current" ? "the current note's folder" : value === "folder" ? "a set folder" : "the vault folder";
+  if (key === "mathShortcuts") return value ? "on" : "off";
   if (key === "webEmbeds") return value === "click" ? "click to load" : value === "off" ? "off (links only)" : "always load";
   if (value === "" && (key === "folder" || key === "newFileFolderPath")) return "the vault folder";
   return String(value);
@@ -168,6 +169,8 @@ function fromCinder(o: Record<string, unknown>): Mapped {
   values["app.json"].attachmentFolderPath = attach || "/";
   // A value Cinder doesn't have is passed on as it is, so the notice names it.
   values["app.json"].webEmbeds = CINDER_WEB_EMBEDS[get("webEmbeds")] ?? get("webEmbeds");
+  // Cinder's "Math shortcuts" is on unless its settings file says false.
+  if (o.mathSnippets === false) values["app.json"].mathShortcuts = false;
   const newNotes = folder(get("newNoteFolder"));
   if (newNotes) {
     values["app.json"].newFileLocation = "folder";
@@ -175,7 +178,7 @@ function fromCinder(o: Record<string, unknown>): Mapped {
   }
 
   const notImported: string[] = [];
-  const known = new Set<string>(Object.keys(CINDER_DEFAULTS));
+  const known = new Set<string>([...Object.keys(CINDER_DEFAULTS), "mathSnippets"]);
   for (const [label, defaults] of CINDER_NOT_IMPORTED) {
     let used = false;
     for (const [key, def] of Object.entries(defaults)) {

@@ -22,6 +22,7 @@ import { readingMode } from "./render";
 import { sourceMode } from "./sourceMode";
 import { markdownSyntax } from "./syntax";
 import { tableKeys } from "./tables";
+import { mathHelpers } from "./mathHelp";
 import { wikilinkCompletion } from "./wikilinkComplete";
 
 const baseTheme = EditorView.theme({
@@ -249,6 +250,7 @@ export function createNoteState({ doc, host, extensions = [], history: withHisto
       search({ top: true }),
       searchCounter,
       wikilinkCompletion,
+      mathHelpers,
       counts ? countsField.init(() => counts) : countsField,
       keymap.of([
         ...completionKeymap,

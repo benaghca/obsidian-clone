@@ -8,6 +8,7 @@ import type { SyntaxNode, Tree } from "@lezer/common";
 import { parentDir } from "../paths";
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
+import { latexSource, mathSuggestAt } from "./mathHelp";
 import { headingLabel, headingTarget } from "./headings";
 import { headingsFromTree, plainText } from "./outline";
 
@@ -234,9 +235,9 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
 
 export const wikilinkCompletion = [
   autocompletion({
-    override: [wikilinkSource, aliasSource], icons: false, activateOnTypingDelay: 0, selectOnOpen: false, maxRenderedOptions: 50,
+    override: [wikilinkSource, aliasSource, latexSource], icons: false, activateOnTypingDelay: 0, selectOnOpen: false, maxRenderedOptions: 50,
     optionClass: completion => `mod-link-${completion.type}`,
-    tooltipClass: () => "cm-link-suggest",
+    tooltipClass: (state) => (mathSuggestAt(state) ? "cm-link-suggest cm-math-suggest" : "cm-link-suggest"),
     addToOptions: [{ render: (completion) => completion.type === "alias" ? aliasArrow() : null, position: 90 }],
   }),
   linkSuggestLayout,

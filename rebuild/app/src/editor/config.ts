@@ -15,6 +15,7 @@ import { APP, defaults, type SettingsOf } from "../settings/schema";
 import { autoConvertHTML } from "./clipboard";
 import { backspaceList, closeCodeFence } from "./format";
 import { folding } from "./fold";
+import { mathShortcutsOn } from "./mathHelp";
 import { mathPairs } from "./mathPair";
 import { propertiesDisplay } from "./properties";
 import { webEmbedMode } from "./webEmbed";
@@ -22,7 +23,7 @@ import { webEmbedMode } from "./webEmbed";
 /** The settings that are the editor's, under their app.json names. */
 const KEYS = [
   "showLineNumber", "foldHeading", "foldIndent", "spellcheck", "autoPairBrackets",
-  "autoPairMarkdown", "autoConvertHTML", "smartIndentList", "useTab", "tabSize", "propertiesInDocument", "webEmbeds",
+  "autoPairMarkdown", "mathShortcuts", "autoConvertHTML", "smartIndentList", "useTab", "tabSize", "propertiesInDocument", "webEmbeds",
 ] as const;
 export type EditorConfig = Pick<SettingsOf<"app.json">, (typeof KEYS)[number]>;
 
@@ -124,6 +125,7 @@ const PARTS: { compartment: Compartment; ext: (c: EditorConfig) => Extension }[]
       ]),
   },
   { compartment: new Compartment(), ext: (c) => cached(`properties:${c.propertiesInDocument}`, () => propertiesDisplay.of(c.propertiesInDocument)) },
+  { compartment: new Compartment(), ext: (c) => cached(`mathkeys:${c.mathShortcuts}`, () => mathShortcutsOn.of(c.mathShortcuts)) },
   { compartment: new Compartment(), ext: (c) => cached(`web:${c.webEmbeds}`, () => webEmbedMode.of(c.webEmbeds)) },
 ];
 

@@ -15,8 +15,8 @@
 // a backslash. Only the dollars Grove wrote are treated as its own (`closers`), so a `$`
 // typed by hand is never removed or jumped over by a rule meant for the pair.
 
-import { type Command, EditorSelection, type EditorState, Prec, StateEffect, StateField, type TransactionSpec } from "@codemirror/state";
-import { EditorView, keymap } from "@codemirror/view";
+import { EditorSelection, type EditorState, Prec, StateEffect, StateField, type TransactionSpec } from "@codemirror/state";
+import { type Command, EditorView, keymap } from "@codemirror/view";
 import { syntaxTree } from "@codemirror/language";
 import type { SyntaxNode } from "@lezer/common";
 import { inLiteral, openAt } from "./mathContext";
