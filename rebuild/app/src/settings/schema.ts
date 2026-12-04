@@ -50,6 +50,8 @@ export const APP = {
   webEmbeds: field<"always" | "click" | "off">("always", oneOf("always", "click", "off")),
   autoPairBrackets: field(true, bool),
   autoPairMarkdown: field(true, bool),
+  /** Typing a formula: `//` makes a fraction, `@a` an alpha, `mk` and Tab starts one, and more (Cinder's "Math shortcuts"). */
+  mathShortcuts: field(true, bool),
   smartIndentList: field(true, bool),
   useTab: field(true, bool),
   tabSize: field(4, num(1, 8, 1)),
