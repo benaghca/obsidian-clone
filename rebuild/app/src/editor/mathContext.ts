@@ -10,14 +10,37 @@ import { frontmatterField } from "./frontmatter";
 
 const CODE = new Set(["InlineCode", "FencedCode", "CodeBlock", "CodeText", "Comment", "CommentBlock"]);
 
+/**
+ * Whether a code or comment node's last character is still its body, so the caret right at its end is
+ * inside it: an indented code block, or a fence or `%%` block that has not been closed.
+ */
+function openEnded(state: EditorState, n: SyntaxNode): boolean {
+  if (n.name === "CodeBlock") return true;
+  if (n.name === "FencedCode") {
+    const last = n.lastChild;
+    return !(last && last !== n.firstChild && last.name === "CodeMark");
+  }
+  if (n.name === "CommentBlock") {
+    const first = state.doc.lineAt(n.from);
+    const last = state.doc.lineAt(n.to);
+    return first.number === last.number || !last.text.includes("%%");
+  }
+  return false;
+}
+
 /** Whether `pos` is inside code, a comment or the note's properties, where `$` is only a character. */
 export function inLiteral(state: EditorState, pos: number): boolean {
   const fm = state.field(frontmatterField, false);
   if (fm && pos <= fm.end) return true;
   const tree = syntaxTree(state);
+  // An editor with no Markdown tree (a table cell): a code span is read from the backticks.
+  if (!tree.length) {
+    const line = state.doc.lineAt(pos);
+    return inCodeSpan(line.text, pos - line.from);
+  }
   for (const side of [-1, 1] as const) {
     for (let n: SyntaxNode | null = tree.resolveInner(pos, side); n; n = n.parent) {
-      if (CODE.has(n.name) && n.from < pos && pos < n.to) return true;
+      if (CODE.has(n.name) && n.from < pos && (pos < n.to || (pos === n.to && openEnded(state, n)))) return true;
     }
   }
   return false;
@@ -34,6 +57,27 @@ function codeSpanEnd(text: string, from: number, n: number): number {
     if (text[j - 1] !== "`" && text[j + n] !== "`") return j;
   }
   return -1;
+}
+
+/** Whether `at` in one line of `text` is inside a code span, read from the backticks alone. */
+export function inCodeSpan(text: string, at: number): boolean {
+  for (let i = 0; i < at; i++) {
+    if (text[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (text[i] !== "`") continue;
+    let n = 1;
+    while (text[i + n] === "`") n++;
+    const end = codeSpanEnd(text, i + n, n);
+    if (end < 0) {
+      i += n - 1;
+      continue;
+    }
+    if (at >= i + n && at <= end) return true;
+    i = end + n - 1;
+  }
+  return false;
 }
 
 /**
@@ -74,10 +118,32 @@ const BARRIER = /^\s*(?:```|~~~|%%)/;
 
 /**
  * The text from the start of the caret's paragraph (at most 100 lines or 4000 characters up) to `pos`.
- * It stops at a blank line, a code fence, a `%%` line and the note's properties, so a `$$` inside a
- * code block or a comment just above does not count as an open formula.
+ * It stops at a blank line, a code fence, a `%%` line and the properties, so a `$$` inside a
+ * code block or a comment just above does not count as an open formula. Code spans and `%%`
+ * comments the parser found inside it (one that crosses a line break too) are blanked out.
  */
 function paragraphBefore(state: EditorState, pos: number): string {
+  const doc = state.doc;
+  const from = paragraphStart(state, pos);
+  let text = doc.sliceString(from, pos);
+  const tree = syntaxTree(state);
+  if (!tree.length || !text.includes("$")) return text;
+  const blank: [number, number][] = [];
+  tree.iterate({
+    from,
+    to: pos,
+    enter: (n) => {
+      if (!CODE.has(n.name)) return;
+      blank.push([Math.max(n.from, from) - from, Math.min(n.to, pos) - from]);
+      return false;
+    },
+  });
+  for (const [a, b] of blank) text = text.slice(0, a) + text.slice(a, b).replace(/[^\n]/g, " ") + text.slice(b);
+  return text;
+}
+
+/** Where the scan for `paragraphBefore` starts. */
+function paragraphStart(state: EditorState, pos: number): number {
   const doc = state.doc;
   const line = doc.lineAt(pos);
   const fm = state.field(frontmatterField, false);
@@ -87,7 +153,7 @@ function paragraphBefore(state: EditorState, pos: number): string {
     if (!above.text.trim() || BARRIER.test(above.text) || (fm && above.from <= fm.end)) break;
     first--;
   }
-  return doc.sliceString(Math.max(doc.line(first).from, pos - 4000), pos);
+  return Math.max(doc.line(first).from, pos - 4000);
 }
 
 /** The formula open at `pos`, as `openMath` reads it from the text. */

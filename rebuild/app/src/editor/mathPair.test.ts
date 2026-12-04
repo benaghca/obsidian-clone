@@ -1,6 +1,7 @@
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { expect, test } from "vitest";
 import { backspaceInPair, closers, enterInDisplayPair, typedDigit, typedDollar } from "./mathPair";
+import { inCodeSpan } from "./mathContext";
 import { frontmatterField } from "./frontmatter";
 import { markdownSyntax } from "./syntax";
 
@@ -128,4 +129,23 @@ test("a deleted closer is not handed to a pasted $ next to it", () => {
 
 test("typing $$ over a block's closing $$ steps over both", () => {
   expect(show(type(start("$$\nx\n|$$"), "$$"))).toBe("$$\nx\n$$|");
+});
+
+test("the end of a code body that is not closed is still code", () => {
+  expect(show(type(start("```\necho |"), "$"))).toBe("```\necho $|");
+  expect(show(type(start("%%\nnote |"), "$"))).toBe("%%\nnote $|");
+  expect(show(type(start("para\n\n    code |"), "$"))).toBe("para\n\n    code $|");
+  expect(show(type(start("```\na\n```\n|"), "$"))).toBe("```\na\n```\n$|$");
+});
+
+test("with no Markdown tree (a table cell), a code span is read from the backticks", () => {
+  const cell = (text: string) => {
+    const at = text.indexOf("|");
+    return EditorState.create({ doc: text.replace("|", ""), selection: EditorSelection.cursor(at), extensions: [closers] });
+  };
+  expect(typedDollar(cell("`a |`"), 3)).toBeNull();
+  expect(show(type(cell("`a` |"), "$"))).toBe("`a` $|$");
+  expect(inCodeSpan("``a ` b``", 5)).toBe(true);
+  expect(inCodeSpan("`a` b", 4)).toBe(false);
+  expect(inCodeSpan("`open only", 5)).toBe(false);
 });

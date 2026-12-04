@@ -130,6 +130,13 @@ await withBrowser(async ({ send, run, key, press, click, point, move, check, ope
   check(await wait('.cm-tooltip.cm-math-suggest li'), 'typing \\fr in math opens the command list');
   check(await run(() => document.querySelector('.cm-math-suggest li[aria-selected] .cm-completionLabel')?.textContent.includes('\\frac')), 'the first command, \\frac, is picked');
   check(await wait('.cm-completionInfo .cm-math-info .katex'), 'the picked command is drawn beside the list');
+  await sleep(100);
+  check(await run(() => {
+    const info = document.querySelector('.cm-completionInfo .cm-math-info');
+    const r = info.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return r.width > 20 && r.height > 10 && !!hit && info.contains(hit);
+  }), 'and the drawing is really visible, not clipped by the list');
   check(await run(() => {
     const el = document.querySelector('.cm-tooltip.cm-math-suggest');
     const s = getComputedStyle(el);
@@ -243,6 +250,15 @@ await withBrowser(async ({ send, run, key, press, click, point, move, check, ope
   await reset('```\n$$\n```\nsum x');
   await type('1');
   await is('```\n$$\n```\nsum x1|', 'a $$ inside a code block above does not make the next line math');
+  await reset('Set `PATH\n$x` then sum x');
+  await type('1');
+  await is('Set `PATH\n$x` then sum x1|', 'a $ in a code span that crosses a line break does not make math');
+  await reset('Note %% $x %% then sum x');
+  await type('1');
+  await is('Note %% $x %% then sum x1|', 'a $ in a %% comment does not make math');
+  await reset('```\necho ');
+  await type('$');
+  await is('```\necho $|', 'at the end of a code block that is not closed, $ is just a dollar');
   await reset('$f(x)$', 4);
   await press('Tab');
   await is('$f(x)|$', 'Tab steps over a closing bracket inside math');

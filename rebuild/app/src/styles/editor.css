@@ -626,6 +626,10 @@ sup.cm-footnote-ref a.cm-footnote {
 @media print { .cm-math-preview, .cm-math-block.is-preview { display: none; } }
 
 /* The TeX command list (editor/mathHelp.ts): the [[ list's look, commands in the code font, each drawn beside the list. */
+/* CodeMirror puts the drawing (.cm-completionInfo) inside the list's tooltip, just outside its edge:
+   the [[ list's overflow: hidden would clip it, so the math list lets it show and its ul keeps the rounding. */
+.cm-editor .cm-tooltip.cm-link-suggest.cm-math-suggest { overflow: visible; }
+.cm-editor .cm-tooltip.cm-math-suggest > ul { border-radius: inherit; }
 .cm-editor .cm-tooltip.cm-math-suggest > ul > li { min-height: 28px; }
 .cm-editor .cm-tooltip.cm-math-suggest .cm-completionLabel { font-family: var(--font-monospace); font-size: 13px; }
 .cm-editor .cm-tooltip.cm-completionInfo:has(> .cm-math-info) {

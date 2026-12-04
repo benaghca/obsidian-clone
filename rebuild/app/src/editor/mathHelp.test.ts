@@ -49,6 +49,9 @@ test("inMath: formulas, unfinished formulas, and not code or prose", () => {
   expect(here("%%\n$$\n%%\nsum x|")).toBe(false);
   expect(here("---\nk: $$\n---\nsum x|")).toBe(false);
   expect(here("text\n$$\nsum x|")).toBe(true);
+  expect(here("Set `PATH\n$x` then sum x|")).toBe(false);
+  expect(here("Note %% $x %% then sum x|")).toBe(false);
+  expect(here("Note %% c %% then $x|")).toBe(true);
   expect(here("$x^2|$")).toBe(true);
   expect(here("$|$")).toBe(true);
   expect(here("$\\fr|")).toBe(true);
