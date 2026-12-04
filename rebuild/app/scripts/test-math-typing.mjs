@@ -95,18 +95,33 @@ await withBrowser(async ({ send, run, key, press, click, point, move, check, ope
 
   // ---- prose with stray dollars is left alone
   for (const prose of ['We raised $10M; in part sum ... https://x.y user@z a**b Q3 ', 'Set `$PATH` then sum x1 // ', 'paid 5$ each, sum x1 // ', 'in $ or sum x1 // ']) {
+    // What the same keys give with Math shortcuts off (the `*` pairing of main still applies) is the
+    // expected text; with shortcuts on it must be the same, and no `\` or `_` may appear.
+    await run(() => settings.set('app.json', 'mathShortcuts', false));
+    await sleep(150);
     await reset('');
     await type(prose);
-    assert.equal(await doc(), prose, `prose with a stray dollar is typed as it is: ${prose}`);
+    const plain = await doc();
+    await run(() => settings.set('app.json', 'mathShortcuts', true));
+    await sleep(150);
+    await reset('');
+    await type(prose);
+    const got = await doc();
+    assert.equal(got, plain, `prose with a stray dollar is typed as it is: ${prose}`);
+    assert.ok(!/[\\_]/.test(got) && got.startsWith(prose.split('*')[0]), `no shortcut fired in: ${JSON.stringify(got)}`);
     console.log('PASS prose stays as typed:', prose.slice(0, 40));
   }
   await reset('pay in ');
   await type('$ or');
   await is('pay in $ or|', 'a space right after $ gives up the pair: "pay in $ or"');
+  // (a reset joins the next keys' undo step, so type a word and pause before the `$`)
   await reset('');
+  await type('a ');
+  await sleep(700);
   await type('$');
+  await is('a $|$', 'the pair to undo');
   await ctrl('z');
-  await is('|', 'undo takes the whole pair back');
+  await is('a |', 'undo takes the whole pair back');
 
   // ---- the command list
   await reset('');
