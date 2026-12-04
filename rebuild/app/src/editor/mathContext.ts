@@ -69,12 +69,24 @@ export function openMath(text: string): "$" | "$$" | null {
   return open;
 }
 
-/** The text from the start of the caret's paragraph (at most 100 lines or 4000 characters up) to `pos`. */
+/** A line the paragraph scan does not read past: a code fence or a `%%` comment line (their contents are not prose). */
+const BARRIER = /^\s*(?:```|~~~|%%)/;
+
+/**
+ * The text from the start of the caret's paragraph (at most 100 lines or 4000 characters up) to `pos`.
+ * It stops at a blank line, a code fence, a `%%` line and the note's properties, so a `$$` inside a
+ * code block or a comment just above does not count as an open formula.
+ */
 function paragraphBefore(state: EditorState, pos: number): string {
   const doc = state.doc;
   const line = doc.lineAt(pos);
+  const fm = state.field(frontmatterField, false);
   let first = line.number;
-  while (first > 1 && line.number - first < 100 && doc.line(first - 1).text.trim()) first--;
+  while (first > 1 && line.number - first < 100) {
+    const above = doc.line(first - 1);
+    if (!above.text.trim() || BARRIER.test(above.text) || (fm && above.from <= fm.end)) break;
+    first--;
+  }
   return doc.sliceString(Math.max(doc.line(first).from, pos - 4000), pos);
 }
 

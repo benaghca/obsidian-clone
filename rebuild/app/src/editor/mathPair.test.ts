@@ -116,3 +116,16 @@ test("Enter in $$$$ inside code is just Enter", () => {
 test("the digit rule needs a pair Grove wrote", () => {
   expect(typedDigit(start("$|$"), 1, "5")).toBeNull();
 });
+
+test("a deleted closer is not handed to a pasted $ next to it", () => {
+  let s = type(start("|"), "$"); // $|$, Grove's closer at 1
+  s = s.update({ changes: { from: 2, insert: "$" } }).state; // paste a $ after it: $|$$
+  s = s.update({ changes: { from: 1, to: 2 } }).state; // Delete the closer: $|$ (the pasted one)
+  expect(show(s)).toBe("$|$");
+  expect(typedDigit(s, 1, "5")).toBeNull();
+  expect(show(type(s, "5"))).toBe("$5|$");
+});
+
+test("typing $$ over a block's closing $$ steps over both", () => {
+  expect(show(type(start("$$\nx\n|$$"), "$$"))).toBe("$$\nx\n$$|");
+});

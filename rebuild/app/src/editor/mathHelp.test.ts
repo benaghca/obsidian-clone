@@ -45,6 +45,10 @@ test("openMath follows the parser: prose with a stray dollar is not math", () =>
 test("inMath: formulas, unfinished formulas, and not code or prose", () => {
   expect(here("We raised $10M; the product |")).toBe(false);
   expect(here("Set `$PATH` then |")).toBe(false);
+  expect(here("```\n$$\n```\nsum x|")).toBe(false);
+  expect(here("%%\n$$\n%%\nsum x|")).toBe(false);
+  expect(here("---\nk: $$\n---\nsum x|")).toBe(false);
+  expect(here("text\n$$\nsum x|")).toBe(true);
   expect(here("$x^2|$")).toBe(true);
   expect(here("$|$")).toBe(true);
   expect(here("$\\fr|")).toBe(true);

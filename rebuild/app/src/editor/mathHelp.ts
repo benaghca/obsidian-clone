@@ -139,6 +139,19 @@ const shortcutInput = EditorView.inputHandler.of((view, from, to, text) => {
 });
 
 /**
+ * Inside a formula `*` is multiplication, not emphasis: it is typed without the Markdown pair, so
+ * `**` (to `\cdot`) leaves no stray `*` behind. Runs after the shortcuts, before Markdown pairing.
+ */
+const plainStar = EditorView.inputHandler.of((view, from, to, text) => {
+  const state = view.state;
+  if (text !== "*" || from !== to || view.composing || state.readOnly || !state.facet(mathShortcutsOn)) return false;
+  if (state.selection.ranges.length !== 1 || !state.selection.main.empty || state.selection.main.head !== from) return false;
+  if (!inMath(state, from)) return false;
+  view.dispatch({ changes: { from, insert: "*" }, selection: EditorSelection.cursor(from + 1), userEvent: "input.type", scrollIntoView: true });
+  return true;
+});
+
+/**
  * Tab: outside a formula, `mk` or `dm` before the caret expands; inside one, a closing
  * bracket or `$` after the caret is stepped over. Leaves Tab alone while a list is open or
  * a snippet has another place to go (those have their own Tab).
@@ -151,11 +164,21 @@ export const mathTab = (view: EditorView): boolean => {
     if (inLiteral(state, r.head)) return false;
     const line = state.doc.lineAt(r.head);
     const before = line.text.slice(0, r.head - line.from);
-    // "- dm" and Tab indents the item; the word expands anywhere else.
-    if (/^\s*(?:[-*+]|\d+[.)])\s+(?:\[.\]\s+)?\w+$/.test(before)) return false;
+    // "- dm" (or "> - dm" in a quote) and Tab indents the item; the word expands anywhere else.
+    if (/^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+(?:\[.\]\s+)?\w+$/.test(before)) return false;
     for (const [word, insert] of TAB_WORDS) {
       if (!new RegExp(`(^|[\\s(\\[])${word}$`).test(before)) continue;
-      snippet(insert)(view, null, r.head - word.length, r.head);
+      let from = r.head - word.length;
+      let text = insert;
+      if (word === "dm") {
+        // A block opens only on a line of its own: text before `dm` stays on its line, text after it
+        // goes below the block.
+        const lead = before.slice(0, -word.length).trimEnd();
+        const after = line.text.slice(r.head - line.from);
+        if (lead) from = line.from + lead.length;
+        text = `${lead ? "\n" : ""}$$\n\${}\n$$${after.trim() ? "\n" : ""}\${}`;
+      }
+      snippet(text)(view, null, from, r.head);
       return true;
     }
     return false;
@@ -193,6 +216,7 @@ export const insertMathBlock: StateCommand = (target) => {
 export const mathHelpers = [
   lastExpansion,
   Prec.high(shortcutInput),
+  Prec.high(plainStar),
   pickFirst,
   Prec.high(keymap.of([{ key: "Tab", run: mathTab }])),
 ];

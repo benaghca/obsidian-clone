@@ -28,8 +28,9 @@ export const closers = StateField.define<readonly number[]>({
   create: () => [],
   update(value, tr) {
     let next = value;
-    // A closer an edit deleted is gone: its position is not carried onto a `$` that was typed.
-    if (tr.docChanged && next.length) next = next.flatMap((p) => tr.changes.mapPos(p, 1, MapMode.TrackDel) ?? []);
+    // A closer is the character after its position: once an edit deletes it, it is gone, and its
+    // position is not carried onto a `$` that was typed or pasted next to it (TrackAfter).
+    if (tr.docChanged && next.length) next = next.flatMap((p) => tr.changes.mapPos(p, 1, MapMode.TrackAfter) ?? []);
     for (const e of tr.effects) if (e.is(addClosers)) next = [...new Set([...next, ...e.value])];
     if (next.length && (tr.docChanged || tr.selection)) {
       const doc = tr.state.doc;
@@ -49,11 +50,11 @@ function escaped(state: EditorState, pos: number): boolean {
   return n % 2 === 1;
 }
 
-/** Whether `pos` is on a formula's closing delimiter in the syntax tree. */
+/** Whether `pos` is on a formula's closing delimiter in the syntax tree (an inline formula's or a block's). */
 function onClosingMark(state: EditorState, pos: number): boolean {
   const tree = syntaxTree(state);
   for (let n: SyntaxNode | null = tree.resolveInner(pos, 1); n; n = n.parent) {
-    if (n.name !== "InlineMath") continue;
+    if (n.name !== "InlineMath" && n.name !== "MathBlock") continue;
     const close = n.lastChild;
     if (close && close !== n.firstChild && pos >= close.from && pos < close.to) return true;
   }
