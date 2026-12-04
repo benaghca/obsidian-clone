@@ -23,13 +23,25 @@ export function inLiteral(state: EditorState, pos: number): boolean {
   return false;
 }
 
-/** A `$` followed by an amount of money ("$5 ", "$1,000.50") rather than by TeX ("$2x", "$2^n"). */
-const MONEY = /^\$\d[\d,.]*(?![\d,.\w\\^_{(])/;
+/** A `$` followed by an amount of money ("$5 ", "$1,000.50", "$5k", "$3bn") rather than by TeX ("$2x", "$2^n"). */
+const MONEY = /^\$\d[\d,.]*(?:[kKmMbB]|bn|mm|MM)?(?![\d,.\w\\^_{(])/;
+
+/** Where the backticks that close a code span opened by a run of `n` at `from` start, or -1 (on the same line). */
+function codeSpanEnd(text: string, from: number, n: number): number {
+  const mark = "`".repeat(n);
+  for (let j = text.indexOf(mark, from); j >= 0; j = text.indexOf(mark, j + 1)) {
+    if (text.lastIndexOf("\n", j) >= from) return -1;
+    if (text[j - 1] !== "`" && text[j + n] !== "`") return j;
+  }
+  return -1;
+}
 
 /**
  * Which formula is still open at the end of `text`: "$" (inline), "$$", or null.
  * `text` runs from the start of a paragraph, so a `$$` block that spans lines counts.
- * An inline `$` ends at the line break; `\$` is a dollar sign; `$5` is money.
+ * It reads as the parser does (mathSyntax.ts): an inline `$` opens only before a non-space and is
+ * not an amount of money ("$5", "$10M"), ends at the line break, and is not read inside a code
+ * span; `\$` is a dollar sign. A `$` that ends the text is an opener: the caret is right after it.
  */
 export function openMath(text: string): "$" | "$$" | null {
   let open: "$" | "$$" | null = null;
@@ -38,23 +50,32 @@ export function openMath(text: string): "$" | "$$" | null {
     if (c === "\n") {
       if (open === "$") open = null;
     } else if (c === "\\") i++;
-    else if (c === "$") {
+    else if (c === "`") {
+      let n = 1;
+      while (text[i + n] === "`") n++;
+      const end = codeSpanEnd(text, i + n, n);
+      i = end >= 0 ? end + n - 1 : i + n - 1;
+    } else if (c === "$") {
       const kind = text[i + 1] === "$" ? "$$" : "$";
       if (kind === "$$") i++;
       if (open === kind) open = null;
-      else if (open === null && !(kind === "$" && MONEY.test(text.slice(i)))) open = kind;
+      else if (open === null) {
+        const after = text[i + 1];
+        if (kind === "$" && ((after !== undefined && /\s/.test(after)) || MONEY.test(text.slice(i, i + 24)))) continue;
+        open = kind;
+      }
     }
   }
   return open;
 }
 
-/** The text from the start of the caret's paragraph (at most 100 lines up) to `pos`. */
+/** The text from the start of the caret's paragraph (at most 100 lines or 4000 characters up) to `pos`. */
 function paragraphBefore(state: EditorState, pos: number): string {
   const doc = state.doc;
   const line = doc.lineAt(pos);
   let first = line.number;
   while (first > 1 && line.number - first < 100 && doc.line(first - 1).text.trim()) first--;
-  return doc.sliceString(doc.line(first).from, pos);
+  return doc.sliceString(Math.max(doc.line(first).from, pos - 4000), pos);
 }
 
 /** The formula open at `pos`, as `openMath` reads it from the text. */

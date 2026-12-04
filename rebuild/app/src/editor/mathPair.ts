@@ -15,7 +15,7 @@
 // a backslash. Only the dollars Grove wrote are treated as its own (`closers`), so a `$`
 // typed by hand is never removed or jumped over by a rule meant for the pair.
 
-import { EditorSelection, type EditorState, Prec, StateEffect, StateField, type TransactionSpec } from "@codemirror/state";
+import { EditorSelection, type EditorState, MapMode, Prec, StateEffect, StateField, type TransactionSpec } from "@codemirror/state";
 import { type Command, EditorView, keymap } from "@codemirror/view";
 import { syntaxTree } from "@codemirror/language";
 import type { SyntaxNode } from "@lezer/common";
@@ -28,7 +28,8 @@ export const closers = StateField.define<readonly number[]>({
   create: () => [],
   update(value, tr) {
     let next = value;
-    if (tr.docChanged && next.length) next = next.map((p) => tr.changes.mapPos(p, 1));
+    // A closer an edit deleted is gone: its position is not carried onto a `$` that was typed.
+    if (tr.docChanged && next.length) next = next.flatMap((p) => tr.changes.mapPos(p, 1, MapMode.TrackDel) ?? []);
     for (const e of tr.effects) if (e.is(addClosers)) next = [...new Set([...next, ...e.value])];
     if (next.length && (tr.docChanged || tr.selection)) {
       const doc = tr.state.doc;
@@ -102,10 +103,10 @@ export function typedDollar(state: EditorState, pos: number): TransactionSpec | 
   };
 }
 
-/** A digit typed in a fresh `$|$` is an amount: the closing `$` goes. */
+/** A digit or a space typed in a fresh `$|$` is an amount or a plain dollar sign ("costs $5", "pay in $ or"): the closing `$` goes. */
 export function typedDigit(state: EditorState, pos: number, digit: string): TransactionSpec | null {
   const at = (from: number, to: number) => state.sliceDoc(from, to);
-  if (!/^\d$/.test(digit) || at(pos - 1, pos) !== "$" || at(pos, pos + 1) !== "$") return null;
+  if (!/^[\d ]$/.test(digit) || at(pos - 1, pos) !== "$" || at(pos, pos + 1) !== "$") return null;
   if (!ownCloser(state, pos) || ownCloser(state, pos - 1) || at(pos - 2, pos - 1) === "$" || at(pos + 1, pos + 2) === "$") return null;
   return { changes: { from: pos, to: pos + 1, insert: digit }, selection: EditorSelection.cursor(pos + 1), userEvent: "input.type" };
 }
@@ -125,7 +126,7 @@ export function backspaceInPair(state: EditorState, pos: number): TransactionSpe
 /** Enter in `$$|$$` alone at the start of a line: a block, with the caret on the empty line inside it. */
 export function enterInDisplayPair(state: EditorState, pos: number): TransactionSpec | null {
   const line = state.doc.lineAt(pos);
-  if (line.from !== pos - 2 || line.text !== "$$$$") return null;
+  if (line.from !== pos - 2 || line.text !== "$$$$" || inLiteral(state, pos)) return null;
   return {
     changes: { from: line.from, to: line.to, insert: "$$\n\n$$" },
     selection: EditorSelection.cursor(line.from + 3),

@@ -29,7 +29,22 @@ test("openMath reads what is still open at the end of the text", () => {
   expect(openMath("$2 +")).toBeNull();
 });
 
+test("openMath follows the parser: prose with a stray dollar is not math", () => {
+  expect(openMath("Set `$PATH` then")).toBeNull();
+  expect(openMath("raised $10M; the product")).toBeNull();
+  expect(openMath("$5k and $3bn")).toBeNull();
+  expect(openMath("5$ each")).toBeNull();
+  expect(openMath("A$ 50 more")).toBeNull();
+  expect(openMath("pay in $ or")).toBeNull();
+  expect(openMath("a $")).toBe("$");
+  expect(openMath("a $x")).toBe("$");
+  expect(openMath("a `b` $x")).toBe("$");
+  expect(openMath("a `$x` $y")).toBe("$");
+});
+
 test("inMath: formulas, unfinished formulas, and not code or prose", () => {
+  expect(here("We raised $10M; the product |")).toBe(false);
+  expect(here("Set `$PATH` then |")).toBe(false);
   expect(here("$x^2|$")).toBe(true);
   expect(here("$|$")).toBe(true);
   expect(here("$\\fr|")).toBe(true);

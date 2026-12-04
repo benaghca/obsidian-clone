@@ -628,7 +628,7 @@ sup.cm-footnote-ref a.cm-footnote {
 /* The TeX command list (editor/mathHelp.ts): the [[ list's look, commands in the code font, each drawn beside the list. */
 .cm-editor .cm-tooltip.cm-math-suggest > ul > li { min-height: 28px; }
 .cm-editor .cm-tooltip.cm-math-suggest .cm-completionLabel { font-family: var(--font-monospace); font-size: 13px; }
-.cm-editor .cm-tooltip.cm-completionInfo {
+.cm-editor .cm-tooltip.cm-completionInfo:has(> .cm-math-info) {
   background: var(--background-primary);
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-m);

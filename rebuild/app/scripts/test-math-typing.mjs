@@ -93,6 +93,21 @@ await withBrowser(async ({ send, run, key, press, click, point, move, check, ope
   assert.equal(await doc(), '$x$ y', 'selected text is wrapped in $…$');
   console.log('PASS selected text is wrapped in $…$');
 
+  // ---- prose with stray dollars is left alone
+  for (const prose of ['We raised $10M; in part sum ... https://x.y user@z a**b Q3 ', 'Set `$PATH` then sum x1 // ', 'paid 5$ each, sum x1 // ', 'in $ or sum x1 // ']) {
+    await reset('');
+    await type(prose);
+    assert.equal(await doc(), prose, `prose with a stray dollar is typed as it is: ${prose}`);
+    console.log('PASS prose stays as typed:', prose.slice(0, 40));
+  }
+  await reset('pay in ');
+  await type('$ or');
+  await is('pay in $ or|', 'a space right after $ gives up the pair: "pay in $ or"');
+  await reset('');
+  await type('$');
+  await ctrl('z');
+  await is('|', 'undo takes the whole pair back');
+
   // ---- the command list
   await reset('');
   await type('$');
@@ -129,6 +144,27 @@ await withBrowser(async ({ send, run, key, press, click, point, move, check, ope
   await type('$\\alpha');
   await sleep(150);
   check(await count('.cm-tooltip.cm-math-suggest') === 0, 'a command typed out in full does not hold the list open');
+  // at human speed, where the list is already open while the name is still being typed
+  await reset('$$\n\n$$', 3);
+  for (const ch of '\\alpha') { await type(ch); await sleep(90); }
+  await sleep(150);
+  check(await count('.cm-tooltip.cm-math-suggest') === 0, 'typed slowly, the list closes once the command is complete');
+  await press('Enter');
+  await sleep(80);
+  assert.equal(await doc(), '$$\n\\alpha\n\n$$', 'so Enter makes a new line');
+  console.log('PASS Enter after a complete command is a new line');
+  await reset('');
+  await type('$\\fr');
+  await sleep(150);
+  await press('Tab');
+  await sleep(80);
+  assert.equal(await doc(), '$\\frac{num}{den}$', 'Tab accepts the picked command while the list is open');
+  console.log('PASS Tab accepts the picked command while the list is open');
+  await reset('');
+  await type('[[');
+  check(await wait('.cm-tooltip.cm-link-suggest li'), 'the [[ list still opens');
+  check(await count('.cm-tooltip.cm-math-suggest') === 0 && await count('.cm-link-suggest-footer') === 1, 'and keeps its own look and footer');
+  await press('Escape');
   await reset('plain \\fr', 9);
   await sleep(100);
   await type('a');
@@ -184,6 +220,13 @@ await withBrowser(async ({ send, run, key, press, click, point, move, check, ope
   await ctrl('m', true);
   assert.equal(await doc(), '$$\nabc\n$$\n def', 'Ctrl+Shift+M puts the selection in a $$ block');
   console.log('PASS Ctrl+Shift+M puts the selection in a $$ block');
+
+  // ---- Insert math block with nothing selected is the block insert it was
+  await reset('ab', 1);
+  await run(async () => { const { commands } = await import('/src/commands.ts'); commands.run('editor:insert-mathblock'); });
+  await sleep(100);
+  assert.equal(await doc(), 'ab\n$$\n\n$$', 'with nothing selected, Insert math block goes after the line and does not cut it');
+  console.log('PASS Insert math block with nothing selected goes after the line');
 
   // ---- the setting turns the shortcuts off, the pairing stays
   await run(() => settings.set('app.json', 'mathShortcuts', false));

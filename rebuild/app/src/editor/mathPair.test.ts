@@ -23,7 +23,7 @@ const show = (s: EditorState) => {
 function type(s: EditorState, keys: string): EditorState {
   for (const key of keys) {
     const pos = s.selection.main.head;
-    const spec = key === "$" ? typedDollar(s, pos) : /\d/.test(key) ? typedDigit(s, pos, key) : null;
+    const spec = key === "$" ? typedDollar(s, pos) : /[\d ]/.test(key) ? typedDigit(s, pos, key) : null;
     s = spec ? s.update(spec).state : s.update({ changes: { from: pos, insert: key }, selection: EditorSelection.cursor(pos + 1) }).state;
   }
   return s;
@@ -102,6 +102,15 @@ test("a formula already open on the line: the $ closes it", () => {
 
 test("a typed pair after a closer elsewhere on the line pairs afresh", () => {
   expect(show(type(start("$a$ and |"), "$"))).toBe("$a$ and $|$");
+});
+
+test("a space in a fresh pair is a plain dollar sign", () => {
+  expect(show(type(start("pay in |"), "$ or"))).toBe("pay in $ or|");
+});
+
+test("Enter in $$$$ inside code is just Enter", () => {
+  const s = start("```\n$$$$\n```").update({ selection: EditorSelection.cursor(6) }).state;
+  expect(enterInDisplayPair(s, 6)).toBeNull();
 });
 
 test("the digit rule needs a pair Grove wrote", () => {

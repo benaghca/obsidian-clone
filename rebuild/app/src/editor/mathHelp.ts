@@ -16,7 +16,8 @@ import { EditorSelection, type EditorState, Facet, Prec, StateEffect, StateField
 import { EditorView, keymap, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { h } from "../shell/dom";
 import { LATEX_COMMANDS, SHORTCUTS, TAB_WORDS } from "./latexCommands";
-import { inMath } from "./mathContext";
+import { BLOCKS, insertBlock } from "./format";
+import { inLiteral, inMath } from "./mathContext";
 import { drawMath } from "./math";
 
 /** Settings → Editor → Math shortcuts: the shortcuts and the Tab keys are live. */
@@ -63,6 +64,12 @@ function commandOptions(): Completion[] {
   return options;
 }
 
+/** A command typed out in full with nothing longer to choose: Enter is then Enter, not a no-op accept. */
+function finished(text: string): boolean {
+  const same = NAMES.filter((n) => n.startsWith(text));
+  return same.length === 1 && same[0] === text && !LATEX_COMMANDS.find(([n]) => `\\${n}` === text)?.[1];
+}
+
 /** Whether the list could be open at the caret: in a formula, after a backslash and a letter. */
 export function mathSuggestAt(state: EditorState): boolean {
   const head = state.selection.main.head;
@@ -72,14 +79,13 @@ export function mathSuggestAt(state: EditorState): boolean {
 /** The TeX commands, offered after `\` and a letter inside a formula. */
 export function latexSource(context: CompletionContext): CompletionResult | null {
   const { state } = context;
-  if (!inMath(state, context.pos)) return null;
-  if (state.field(lastExpansion, false)?.end === context.pos && !context.explicit) return null;
   const found = context.matchBefore(/\\[a-zA-Z]*[{(\[|]?/);
   if (!found || (found.text.length < 2 && !context.explicit)) return null;
-  // A command typed out in full, with nothing longer to choose: Enter is Enter, not a no-op accept.
-  const same = NAMES.filter((n) => n.startsWith(found.text));
-  if (same.length === 1 && same[0] === found.text && !LATEX_COMMANDS.find(([n]) => `\\${n}` === found.text)?.[1] && !context.explicit) return null;
-  return { from: found.from, options: commandOptions(), validFor: /^\\[a-zA-Z]*$/ };
+  if (!inMath(state, context.pos)) return null;
+  if (state.field(lastExpansion, false)?.end === context.pos && !context.explicit) return null;
+  if (finished(found.text) && !context.explicit) return null;
+  // Typing on keeps this list while the text still fits (`validFor`); a command typed out in full ends it.
+  return { from: found.from, options: commandOptions(), validFor: (text) => /^\\[a-zA-Z]*$/.test(text) && !finished(text) };
 }
 
 /** The list opens with its first command picked, so Enter takes it (the `[[` list opens with none). */
@@ -104,30 +110,32 @@ const shortcutInput = EditorView.inputHandler.of((view, from, to, text) => {
   if (from !== to || text.length !== 1 || view.composing || state.readOnly) return false;
   if (!state.facet(mathShortcutsOn) || state.selection.ranges.length !== 1 || !state.selection.main.empty) return false;
   if (!LAST_KEYS.has(text) && !/\d/.test(text)) return false;
-  if (!inMath(state, from)) return false;
   const last = state.field(lastExpansion, false);
   // `\le ` already ends in a space: a space typed straight after it is not doubled.
   if (text === " " && last?.spaced && last.end === from) {
     view.dispatch({ effects: expanded.of(null) });
     return true;
   }
+  // Does this key complete a shortcut? Cheap text checks first; the formula test (which reads the
+  // syntax tree and the paragraph) only for a key that does.
   const line = state.doc.lineAt(from);
   const typed = state.sliceDoc(Math.max(line.from, from - 10), from) + text;
-  for (const { trigger, insert, word } of SHORTCUTS) {
-    if (!typed.endsWith(trigger)) continue;
+  const hit = SHORTCUTS.find(({ trigger, word }) => {
+    if (!typed.endsWith(trigger)) return false;
     const start = from + 1 - trigger.length;
-    if (start < line.from) continue;
-    if (word && /[\\a-zA-Z]/.test(state.sliceDoc(start - 1, start))) continue;
-    snippet(insert)(view, null, start, from);
-    view.dispatch({ effects: expanded.of({ end: view.state.selection.main.head, spaced: insert.endsWith(" ") }) });
-    return true;
-  }
+    return start >= line.from && !(word && /[\\a-zA-Z]/.test(state.sliceDoc(start - 1, start)));
+  });
   // x1 → x_1: a single-letter name followed by a digit.
-  if (/\d/.test(text) && /(^|[^\\a-zA-Z])[a-zA-Z]$/.test(state.sliceDoc(Math.max(line.from, from - 2), from))) {
-    view.dispatch({ changes: { from, insert: `_${text}` }, selection: EditorSelection.cursor(from + 2), userEvent: "input.type" });
+  const subscript = !hit && /\d/.test(text) && /(^|[^\\a-zA-Z])[a-zA-Z]$/.test(state.sliceDoc(Math.max(line.from, from - 2), from));
+  if (!hit && !subscript) return false;
+  if (!inMath(state, from)) return false;
+  if (hit) {
+    snippet(hit.insert)(view, null, from + 1 - hit.trigger.length, from);
+    view.dispatch({ effects: expanded.of({ end: view.state.selection.main.head, spaced: hit.insert.endsWith(" ") }) });
     return true;
   }
-  return false;
+  view.dispatch({ changes: { from, insert: `_${text}` }, selection: EditorSelection.cursor(from + 2), userEvent: "input.type" });
+  return true;
 });
 
 /**
@@ -140,8 +148,11 @@ export const mathTab = (view: EditorView): boolean => {
   const r = state.selection.main;
   if (!r.empty || !state.facet(mathShortcutsOn) || hasNextSnippetField(state) || completionStatus(state) === "active") return false;
   if (!inMath(state, r.head)) {
+    if (inLiteral(state, r.head)) return false;
     const line = state.doc.lineAt(r.head);
     const before = line.text.slice(0, r.head - line.from);
+    // "- dm" and Tab indents the item; the word expands anywhere else.
+    if (/^\s*(?:[-*+]|\d+[.)])\s+(?:\[.\]\s+)?\w+$/.test(before)) return false;
     for (const [word, insert] of TAB_WORDS) {
       if (!new RegExp(`(^|[\\s(\\[])${word}$`).test(before)) continue;
       snippet(insert)(view, null, r.head - word.length, r.head);
@@ -157,8 +168,13 @@ export const mathTab = (view: EditorView): boolean => {
 
 // ----------------------------------------------------------------------------- Ctrl+Shift+M
 
-/** A `$$` block around the selection (or an empty one) with the caret inside it. */
-export const insertMathBlock: StateCommand = ({ state, dispatch }) => {
+/**
+ * A `$$` block around the selection, with the caret inside it. With nothing selected it is the
+ * block insert every other block has: on the caret's line if that is empty, else after it.
+ */
+export const insertMathBlock: StateCommand = (target) => {
+  const { state, dispatch } = target;
+  if (state.selection.ranges.every((r) => r.empty)) return insertBlock(BLOCKS.mathBlock.text, BLOCKS.mathBlock.caret)(target);
   dispatch(
     state.update(
       state.changeByRange((r) => {
