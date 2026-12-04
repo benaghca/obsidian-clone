@@ -15,6 +15,7 @@ import { APP, defaults, type SettingsOf } from "../settings/schema";
 import { autoConvertHTML } from "./clipboard";
 import { backspaceList, closeCodeFence } from "./format";
 import { folding } from "./fold";
+import { mathPairs } from "./mathPair";
 import { propertiesDisplay } from "./properties";
 import { webEmbedMode } from "./webEmbed";
 
@@ -95,7 +96,7 @@ const cached = (key: string, make: () => Extension) => kept(memo, key, make);
 export function pairingExtensions(c: EditorConfig = current): Extension {
   return cached(`pairs:${c.autoPairBrackets}:${c.autoPairMarkdown}`, () => [
     c.autoPairBrackets || c.autoPairMarkdown ? brackets(c.autoPairBrackets, c.autoPairMarkdown) : NONE,
-    c.autoPairMarkdown ? markdownPairs : NONE,
+    c.autoPairMarkdown ? [markdownPairs, mathPairs] : NONE,
   ]);
 }
 
