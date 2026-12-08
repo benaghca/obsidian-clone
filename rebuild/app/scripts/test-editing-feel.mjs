@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { withBrowser, sleep } from './browser.mjs';
 import { SPECIMEN } from './reading-specimen.mjs';
 
-await withBrowser(async ({ send, run, press, click, check, open }) => {
+await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   const caret = () => run(() => { const h = ws.view.state.selection.main.head, l = ws.view.state.doc.lineAt(h); return { line: l.number, col: h - l.from, inCell: !!document.activeElement.closest('.cm-table-cell') }; });
   const type = async text => {
     for (const ch of text) {
@@ -46,8 +46,13 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await sleep(150);
   const below = await caret();
   check(below.line === 6 && below.inCell && await run(() => ws.view.state.doc.lines) === TABLE.split('\n').length, `Enter in a cell goes to the cell below, adding no line (line ${below.line})`);
-  await press('Escape');
-  await sleep(100);
+  // Ctrl+E while a cell is being edited: Reading view shows the table, not the cell's editor
+  // (the table is kept across the toggle now, so it must close the editor itself).
+  await chord('e');
+  await sleep(200);
+  check(await run(() => ws.active.mode === 'reading' && !document.querySelector('.cm-table-widget .cm-editor') && document.querySelectorAll('.cm-content table').length === 1), 'Ctrl+E from inside a cell: Reading view draws the table with no cell editor left open');
+  await chord('e');
+  await sleep(200);
 
   // ---- B. the caret walks the whole note
   await open('Walk.md', SPECIMEN, 400);
