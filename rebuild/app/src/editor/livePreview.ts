@@ -206,10 +206,10 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   for (const { from, to } of ranges) {
     if (to < bodyFrom) continue;
     const visible = { from: Math.max(from, bodyFrom), to };
-    if (reading) {
-      mark("cm-reading-text", visible.from, visible.to);
-      decos.push(...rhythm(state, visible.from, visible.to, bodyFrom));
-    }
+    // Reading view's I-beam span, in Live Preview too (unstyled there): the lines keep one
+    // shape in both views, so Ctrl+E redraws no embed, image or formula inside them.
+    mark("cm-reading-text", visible.from, visible.to);
+    if (reading) decos.push(...rhythm(state, visible.from, visible.to, bodyFrom));
     const lineClass = (cls: string, from: number, to: number) => {
       const start = Math.max(from, visible.from);
       const end = Math.min(to, visible.to);

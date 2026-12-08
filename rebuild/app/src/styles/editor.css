@@ -407,7 +407,7 @@
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
-.cm-line > .cm-fold-indicator,
+:is(.cm-line, .cm-reading-text) > .cm-fold-indicator,
 .cm-line .cm-fold-indicator.is-collapsed {
   position: relative;
   display: inline-flex;

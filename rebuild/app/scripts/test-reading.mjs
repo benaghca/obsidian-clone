@@ -64,7 +64,19 @@ await withBrowser(async ({ send, run, chord, open, check }) => {
   });
   check(!drift.length, `Reading: CodeMirror's line heights match the drawn lines (${drift.join('; ')})`);
 
-  // ---- toggling
+  // ---- toggling draws nothing again: an image or embed drawn afresh is empty until its file
+  // loads (a flash, and everything under it jumps), so every drawn block keeps its node.
+  const drawn = ['.cm-callout', '.cm-table-widget', '.markdown-embed', '.image-embed', '.cm-math-block', '.cm-math-inline', '.cm-footnote-ref', '.cm-codeblock-begin'];
+  for (let k = 0; k < 2; k++) {
+    const from = await run(() => ws.active.mode), dir = `${from} → ${from === 'live' ? 'reading' : 'live'}`;
+    await run(sels => { window.drawnBefore = sels.map(s => document.querySelector('.cm-content ' + s)); }, drawn);
+    await chord('e');
+    await sleep(300);
+    const redrawn = await run(sels => sels.filter((s, i) => !window.drawnBefore[i] || !window.drawnBefore[i].isConnected), drawn);
+    check(!redrawn.length, `Ctrl+E ${dir} redraws no block (${redrawn.join(', ') || 'callout, table, embed, image, math, footnote and code all kept'})`);
+  }
+
+  // ---- toggling keeps the place
   await tall(800);
   await run(() => ws.setMode('live'));
   await sleep(200);
