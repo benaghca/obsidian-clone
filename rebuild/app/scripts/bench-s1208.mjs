@@ -78,6 +78,23 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move }) => 
     for (let i = 0; i < count; i++) { await send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY, modifiers }); await sleep(gap); }
   };
   const out = { n };
+  // Arm before a key: resolves with ms from that key's keydown to the first frame where
+  // \`ready(arg)\` holds (-1 after 3 s). \`ready\` runs in the page.
+  const arm = (ready, arg) => run((src, arg) => {
+    const ok = (0, eval)(src);
+    window.__ready = new Promise((resolve) => {
+      let start;
+      addEventListener("keydown", () => { start ??= performance.now(); }, { capture: true, once: true });
+      const tick = () => {
+        if (start !== undefined && ok(arg)) resolve(Math.round(performance.now() - start));
+        else if (start !== undefined && performance.now() - start > 3000) resolve(-1);
+        else requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+  }, String(ready), arg);
+  const key1 = async (ch) => { await send("Input.dispatchKeyEvent", { type: "keyDown", key: ch, text: ch }); await send("Input.dispatchKeyEvent", { type: "keyUp", key: ch }); };
+  const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
   const timed = async (fn, ...args) => run(async (src, args) => {
     const fn = (0, eval)(src);
     await new Promise((r) => requestAnimationFrame(r));
@@ -102,13 +119,23 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move }) => 
   }
 
   if (want("switcher")) {
+    // Per key: keydown to the first frame whose list was rebuilt for the new query.
     const trial = async () => {
       await reset();
       await chord("o");
       await sleep(150);
-      await typeText("river st", 110);
+      const results = [];
+      let typed = "";
+      for (const ch of "river st") {
+        typed += ch;
+        await run(() => { window.__top = document.querySelector(".prompt-results .suggestion-item"); });
+        await arm((q) => { const top = document.querySelector(".prompt-results .suggestion-item"); return document.querySelector(".prompt-input")?.value === q && !!top && top !== window.__top; }, typed);
+        await key1(ch);
+        results.push(await evaluate("window.__ready"));
+        await sleep(110);
+      }
       await sleep(300);
-      const r = await take();
+      const r = { results_ms: results, results_max: Math.max(...results), results_median: median(results), top: await evaluate("document.querySelector('.prompt-results .suggestion-item')?.textContent"), ...(await take()) };
       await press("Escape");
       await sleep(200);
       return r;
@@ -124,22 +151,23 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move }) => 
       await click(".search-view .search-input");
       await chord("a"); await press("Backspace"); await sleep(300);
       await reset();
-      const t0 = await evaluate("performance.now()");
+      // Results time: last keydown to the last change of the results pane (stable for 600 ms).
+      await run(() => {
+        const s = (window.__search = { key: 0, change: 0 });
+        s.keys = (e) => { s.key = performance.now(); };
+        addEventListener("keydown", s.keys, { capture: true });
+        s.obs = new MutationObserver(() => { s.change = performance.now(); });
+        s.obs.observe(document.querySelector(".search-view"), { childList: true, subtree: true, characterData: true });
+      });
       await typeText(q, 110);
-      // When the count shows the final query's results.
       const settled = await run(async () => {
-        const at = performance.now();
-        let last = "";
-        for (let i = 0; i < 200; i++) {
-          await new Promise((r) => setTimeout(r, 10));
-          const now = document.querySelector(".search-view .search-results-info, .search-view [class*=count]")?.textContent ?? "";
-          if (now && now === last && performance.now() - at > 60) break;
-          last = now;
-        }
-        return { count: last, rows: document.querySelectorAll(".search-view .tree-item.search-result").length };
+        const s = window.__search;
+        while (performance.now() - Math.max(s.key, s.change) < 600) await new Promise((r) => setTimeout(r, 20));
+        s.obs.disconnect(); removeEventListener("keydown", s.keys, { capture: true });
+        return { results_ms: Math.round(Math.max(0, s.change - s.key)), count: document.querySelector(".search-view .search-results-result-count")?.textContent ?? "" };
       });
       const r = await take();
-      return { q, ...settled, ...r, t0: undefined };
+      return { q, ...settled, ...r };
     };
     await trial("river");
     out.search = [await trial("river stone"), await trial("garden 12")];
@@ -221,10 +249,17 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move }) => 
     });
     const settle = async () => { for (let i = 0; i < 600 && !(await evaluate("window.__canvasProbe?.().pending === 0 && window.__canvasProbe?.().built")); i++) await sleep(15); };
     await reset();
+    // Shells: every card on the page. Settled: no canvas work left (bodies, edge batches).
     const t = Date.now();
-    await run(() => ws.open("Big.canvas"));
+    const shown = run(async () => {
+      const t0 = performance.now();
+      void ws.open("Big.canvas");
+      while (document.querySelectorAll(".canvas-node").length < 3000) await new Promise((r) => requestAnimationFrame(r));
+      return Math.round(performance.now() - t0);
+    });
+    const shells_ms = await shown;
     await settle();
-    out.canvas_open = { ms: Date.now() - t, ...(await take()) };
+    out.canvas_open = { shells_ms, settled_ms: Date.now() - t, ...(await take()) };
     const v = await run(() => { const r = document.querySelector(".canvas-view").getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
     // Zoom in to content mode and out again (ctrl+wheel), then settle.
     for (const [dy, label] of [[-100, "canvas_zoom_in"], [100, "canvas_zoom_out"], [-100, "canvas_zoom_in2"]]) {
@@ -252,11 +287,19 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move }) => 
       await ws.vault.refreshFiles();
     });
     await reset();
-    const t = Date.now();
-    await run(() => ws.open("Big.base"));
-    for (let i = 0; i < 600 && !(await evaluate("document.querySelectorAll('.bases-table tbody tr').length > 10")); i++) await sleep(15);
+    // Rows: ws.open to the first frame with table rows. Frames and long tasks then cover
+    // the open plus a fixed 800 ms after the rows (not part of rows_ms).
+    const rows_ms = await run(async () => {
+      const t0 = performance.now();
+      void ws.open("Big.base");
+      while (document.querySelectorAll(".bases-table tbody tr").length <= 10) {
+        if (performance.now() - t0 > 20000) return -1;
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      return Math.round(performance.now() - t0);
+    });
     await sleep(800);
-    out.base_open = { ms: Date.now() - t, ...(await take()) };
+    out.base_open = { rows_ms, ...(await take()) };
     const box = await run(() => { const el = document.querySelector(".bases-scroll, .bases-view"); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
     await reset();
     await wheel(box.x, box.y, 200, 30, 20);
