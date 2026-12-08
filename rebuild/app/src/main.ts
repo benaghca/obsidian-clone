@@ -586,7 +586,7 @@ if (ws.vault.path) {
 await replayHandoff();
 // The vault's own settings (its .grove folder) before the first note shows.
 await settings.load();
-// A vault Grove hasn't set up yet takes Cinder's or Obsidian's folders (once, in the main window).
+// A vault Grove hasn't set up yet takes Cinder's folders (once, in the main window); an Obsidian vault is read live.
 if (!popoutNote) await importForeignSettings();
 bookmarks.load();
 if (popoutNote) await ws.open(popoutNote);

@@ -136,7 +136,7 @@ class SettingsStore {
   /**
    * True after load() when the vault's .grove folder held none of Grove's
    * settings files (a vault Grove hasn't changed a setting in), so its first
-   * settings may come from Cinder's or Obsidian's. A file that exists but
+   * settings may come from Cinder's. Never true in an Obsidian vault. A file that exists but
    * doesn't read counts as there.
    */
   fresh = false;
@@ -216,7 +216,7 @@ class SettingsStore {
   }
 
   /**
-   * Take a vault's first settings (imported from Cinder or Obsidian) and
+   * Take a vault's first settings (imported from Cinder; an Obsidian vault is read live, never imported) and
    * write each of `files` now, so the import isn't offered again. Values
    * Grove would refuse are skipped. Resolves to the files that couldn't be
    * saved (the values still apply until the window closes).
