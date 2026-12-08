@@ -5,7 +5,7 @@
 //   `$` at a `$`   →  steps over a closing `$` instead of adding another
 //   Backspace      →  in an empty `$|$` or `$$|$$`, removes the pair
 //   Enter          →  in an empty `$$|$$` alone on a line, opens a block: `$$`, the caret, `$$`
-//   `$` on the empty line above that block's closing `$$`  →  steps onto it (no second closer)
+//   `$` on the empty line above the closing `$$` that Enter wrote  →  steps onto it (no second closer)
 //   selected text  →  wrapped in `$…$` (Markdown pairing, config.ts)
 //
 // Money stays money. A `$` is only paired where a formula could start (after a space,
@@ -42,6 +42,27 @@ export const closers = StateField.define<readonly number[]>({
   },
 });
 
+const setBlockCloser = StateEffect.define<number>();
+
+/**
+ * Where the closing `$$` line that Enter in `$$|$$` wrote starts, mapped through the typing of the
+ * block's body, until that line changes or the caret goes past it. Only this closer is stepped
+ * onto: a lone `$$` found by reading the lines could as well open the next block (S1208 RA review).
+ */
+export const blockCloser = StateField.define<number | null>({
+  create: () => null,
+  update(value, tr) {
+    let next = value;
+    if (next !== null && tr.docChanged) next = tr.changes.mapPos(next, 1, MapMode.TrackDel);
+    for (const e of tr.effects) if (e.is(setBlockCloser)) next = e.value;
+    if (next === null) return null;
+    const { doc } = tr.state;
+    const line = next <= doc.length ? doc.lineAt(next) : null;
+    if (!line || line.from !== next || line.text !== "$$" || tr.state.selection.main.head > line.to) return null;
+    return next;
+  },
+});
+
 const ownCloser = (state: EditorState, pos: number) => state.field(closers, false)?.includes(pos) ?? false;
 
 /** Whether `pos` is escaped by an odd run of backslashes before it. */
@@ -63,25 +84,18 @@ function onClosingMark(state: EditorState, pos: number): boolean {
 }
 
 /**
- * When the caret is on an empty line directly above a lone `$$` line that closes a `$$` block
- * opened further up (only text lines between, no blank line), where that closing line starts;
- * else null. Enter in `$$|$$` leaves the closer on its own line, so a `$$` typed there out of
- * habit is that closer, not a second one (which would open a block that never ends). Read from
- * the lines, not the syntax tree: the blank caret line splits the block there.
+ * When the caret is on an empty line directly above the closing `$$` that Enter in `$$|$$` wrote
+ * (`blockCloser`), where that line starts; else null. Enter leaves the closer on its own line, so a
+ * `$$` typed there out of habit is that closer, not a second one (which would open a block that
+ * never ends).
  */
 function closerBelow(state: EditorState, pos: number): number | null {
+  const tracked = state.field(blockCloser, false);
+  if (tracked === null || tracked === undefined) return null;
   const { doc } = state;
   const line = doc.lineAt(pos);
   if (line.text.trim() !== "" || line.number === doc.lines) return null;
-  const below = doc.line(line.number + 1);
-  if (below.text.trim() !== "$$") return null;
-  for (let n = line.number - 1; n >= 1; n--) {
-    const text = doc.line(n).text.trim();
-    if (text === "") return null;
-    if (text === "$$") return below.from;
-    if (text.endsWith("$$")) return null;
-  }
-  return null;
+  return doc.line(line.number + 1).from === tracked ? tracked : null;
 }
 
 const AFTER_OK = /[\s(\[{"'*_~=|>]/;
@@ -166,6 +180,7 @@ export function enterInDisplayPair(state: EditorState, pos: number): Transaction
   return {
     changes: { from: line.from, to: line.to, insert: "$$\n\n$$" },
     selection: EditorSelection.cursor(line.from + 3),
+    effects: setBlockCloser.of(line.from + 4),
     userEvent: "input",
     scrollIntoView: true,
   };
@@ -201,6 +216,7 @@ const rule =
 /** `$` pairing, with the keys that undo it. Shared by the note and its table cells. */
 export const mathPairs = [
   closers,
+  blockCloser,
   dollarInput,
   Prec.high(keymap.of([
     { key: "Backspace", run: rule(backspaceInPair) },
