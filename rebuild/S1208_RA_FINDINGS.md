@@ -49,7 +49,9 @@ Walked a working day in the real Tauri app (main's release build `grove-180a5b8`
      - a watcher echo of our own save changes nothing.
 
      `scripts/test-ra-day.mjs` part 2 types with real keys while a sync lands and checks both the editor and the file. Two older tests asserted the lossy behaviour and now assert the merge: `saveLoss.test.ts` ("a reload does not replace text whose save failed") and `readOrdering.test.ts` ("preserves typing done while a reload was in flight").
-   - Gap: if our own write is already on its way to disk when the outside write lands, and ours lands second, the outside text is still overwritten. Closing that needs a compare-and-swap write in the backend (the `expected` disk version used by file recovery could carry it). The window is the length of one write (milliseconds), against the whole typing burst before.
+   - Review round (S1208 RA r1) closed two holes in that fix:
+     - **An outside save that reaches disk before Grove's own save** is no longer overwritten when the watcher is late (it waits 100 ms or more, and the save delay is 300 ms). Every editor save now carries the text it last read or wrote, and the backend writes only over that text: it exchanges the new bytes in and checks the file it displaced, so a write that lands between the check and the publish is put back. A refused save merges what it found and writes again.
+     - **Both sides changing the same lines** no longer produces a mix of the two ("Meet at 91"). Hunks are whole lines: the same change on both sides is applied once (a task ticked on both is `[x]`, not `[xx]`). Different changes to the same lines keep the typed lines, and the whole outside version is first saved as "<note> (conflicted copy <date time>).md" next to the note, with a notice naming it.
 
 ### Broken daily flow
 
@@ -75,14 +77,14 @@ Walked a working day in the real Tauri app (main's release build `grove-180a5b8`
 4. **Closing a display-math block by typing `$$` leaves a stray `$$`.** *Fixed.*
    - Steps: on an empty line, type `$$`, Enter, `x^2`, Enter, `$$`.
    - Result: `$$\nx^2\n$$\n$$`. Enter in `$$|$$` had already put the closer on its own line, so the typed `$$` closed the block and the leftover `$$` became a stray opener under it. Any later `$$` block pairs with it wrongly.
-   - Fix: `mathPair.ts` treats a `$` typed on the empty line directly above the block's own closing `$$` as that closer: the line is joined and the caret steps over it.
+   - Fix: `mathPair.ts` remembers the closing `$$` that Enter in `$$|$$` wrote, mapped through the typing of the body. A `$` typed on the empty line directly above that closer joins the line and steps onto it. Only that closer counts: in review, a line scan also matched the blank line between two finished blocks.
    - Tests: `src/editor/mathPair.test.ts`, plus real keys in `scripts/test-ra-day.mjs` part 3.
 
 ### Rough spots
 
 5. **Ctrl+Z on AZERTY closes the tab** (Ctrl+A goes to the Ctrl+Q slot, and so on). *Fixed.*
    - Cause: `CommandRegistry.handleKeydown` also tries the physical key (`event.code`). That is meant for layouts that give no Latin letter, but it ran for every layout: AZERTY's Z sits on the US W key, so Ctrl+Z, which the editor handles and the registry does not, ran "Close current tab". This was found because wtype's mismatched keymap made Ctrl+Z run "Go to tab 1" in the real app.
-   - Fix: the physical key is only used when the layout's key is not a Latin letter or digit (for example Cyrillic, or a character that Shift or Alt produced).
+   - Fix: the physical key is only used when the layout's key is not a Latin letter or digit (for example Cyrillic, or a character that Shift or Alt produced). In review, the hotkey recorder still named AZERTY's Ctrl+Shift+Z as Ctrl+Shift+W; the recorder and the dispatcher now share one naming rule (`pressKey`).
    - Test: `src/commands.test.ts`.
 6. **Renaming a note asks "Update links?" although the vault's `.obsidian/app.json` has `alwaysUpdateLinks: true`.** The import notice lists it under "Not imported: alwaysUpdateLinks, promptDelete, showLineNumber, readableLineLength". *Logged for round OB* (reading `.obsidian` settings). Otherwise the rename was right: all 45 links in 45 files were updated, including the quoted YAML list items, and the backlinks pane followed.
 7. **Base table shows link properties as raw text** (`[[Ivo Brandt]]` in the owner column) instead of as links. *Logged* (Bases rendering; not a crash or a data risk).
