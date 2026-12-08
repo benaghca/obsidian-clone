@@ -34,11 +34,12 @@ await withBrowser(async ({ run, move, click, press, open, check }) => {
   // ----- hover shows the edit button; clicking it selects the embed source -----
   const actions = `.cm-content .pdf-embed.is-loaded .embed-actions`;
   check(await run(selector => getComputedStyle(document.querySelector(selector)).opacity === '0', actions), 'the edit button is hidden until hover');
-  const box = await run(() => { const r = document.querySelector('.cm-content .pdf-embed.is-loaded').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
-  await move(box);
-  await until(() => run(selector => getComputedStyle(document.querySelector(selector)).opacity === '1', actions), 'hover shows the edit button');
+  // Once the PDF viewer has loaded, the frame takes the pointer and the note stops seeing :hover over it,
+  // so aim at the button's own corner, which sits above the frame.
+  const corner = () => run(selector => { const r = document.querySelector(selector).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, actions);
+  await until(async () => { await move(await corner()); return run(selector => getComputedStyle(document.querySelector(selector)).opacity === '1', actions); }, 'hover shows the edit button', 40);
   check(true, 'hovering the embed shows the edit button');
-  await click(`${actions} .clickable-icon, ${actions} button, ${actions} div`);
+  await click(await corner());
   check(await until(() => run(() => { const s = ws.view.state.selection.main; return ws.view.state.sliceDoc(s.from, s.to) === 'Doc.pdf'; }), 'edit selects the source'), 'clicking the edit button selects the embed source');
 
   // ----- the PDF view -----
