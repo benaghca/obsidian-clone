@@ -21,16 +21,21 @@ await withBrowser(async({run,send,click,press,check})=>{
   window.cz3source=JSON.stringify({nodes:Array.from({length:3000},(_,i)=>({id:`n${i}`,type:i%5?'text':'file',...(i%5?{text:`## Card ${i}\n**body** [[Welcome]]`}:{file:'Lazy.md'}),x:i%60*280,y:Math.floor(i/60)*190,width:250,height:160})),edges:Array.from({length:4000},(_,i)=>({id:`e${i}`,fromNode:`n${i%3000}`,toNode:`n${(i*7+1)%3000}`,color:String(i%6+1),label:i%25===0?'edge':undefined}))});
   await api.createNote('Lazy.canvas',cz3source);await ws.vault.refreshFiles();
   window.cz3long=[];window.cz3observer=new PerformanceObserver(list=>cz3long.push(...list.getEntries().map(e=>e.duration)));cz3observer.observe({type:'longtask'});
+  // S1208: which frames put title batches on the page (WebKitGTK repaints every batch per such frame).
+  window.cz3frame=0;(function tick(){cz3frame++;requestAnimationFrame(tick);})();window.cz3batchFrames=new Set();
+  window.cz3edgeWatch=new MutationObserver(list=>{for(const m of list)for(const n of m.addedNodes)if(n.classList?.contains('canvas-edge-batch'))cz3batchFrames.add(cz3frame);});cz3edgeWatch.observe(document.body,{childList:true,subtree:true});
   window.cz3start=performance.now();await ws.open('Lazy.canvas');
  });
  await wait(()=>run(()=>document.querySelectorAll('.canvas-node').length===3000),'3000 shells');await settle();
- const open=await run(()=>({ms:performance.now()-cz3start,long:[...cz3long]})), fitted=await snapshot();console.log('CZ3_OPEN',JSON.stringify({open,...fitted}));
+ const open=await run(()=>({ms:performance.now()-cz3start,long:[...cz3long],batchFrames:cz3batchFrames.size})), fitted=await snapshot();console.log('CZ3_OPEN',JSON.stringify({open,...fitted}));
+ check(open.batchFrames===1,`Opening puts every title edge batch on the page in one frame (${open.batchFrames})`);
  check(fitted.contexts===0&&fitted.bodies===0&&fitted.hit===0&&fitted.ends===0&&fitted.batch>0&&fitted.batch<2000,'Fitted 3000-card board renders no Markdown or edge hit/handle DOM, with bounded edge batches');
  const openWithinBudget=open.long.every(n=>n<=50);
  await zoom(1);const content=await snapshot();console.log('CZ3_CONTENT',JSON.stringify(content));
  check(content.contexts<=2&&content.bodies>0&&content.retained<100&&content.culled>2900,'Only on-screen bodies render, sharing one context per origin');
  check(await run(()=>document.querySelectorAll('iframe').length===0),'The 3000-card board loads no frames');
- await zoom(.4);const titles=await snapshot();check(titles.hit===0&&titles.ends===0&&titles.batch>0,'Settling into title mode removes every individual edge hit path and end');
+ await run(()=>cz3batchFrames.clear());await zoom(.4);const titles=await snapshot();check(titles.hit===0&&titles.ends===0&&titles.batch>0,'Settling into title mode removes every individual edge hit path and end');
+ check(await run(()=>cz3batchFrames.size===1),'A title-mode settle swaps its edge batches in one frame');await run(()=>cz3edgeWatch.disconnect());
  await zoom(.6);await settle();
  const tails=await run(()=>[...cz3long]);console.log('CZ3_TASKS',JSON.stringify(tails));const settlesWithinBudget=tails.every(n=>n<=50);
  // Native wheel pan culls old bodies and renders a new part of the board.
