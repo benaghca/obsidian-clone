@@ -3,13 +3,17 @@
 // /tmp/grove-s1208-ob-*, are loaded into the mock backend (notes as notes,
 // .obsidian files as the mock's .obsidian folder). Then, with real clicks and
 // keys: today's daily note from the ribbon and from the vault's own Obsidian
-// hotkey, a new note, a pasted image, a setting changed in Settings and a
-// bookmark from the file menu. Each file must land where Obsidian would put
-// it, the changed settings must be in Obsidian's files with every key Grove
-// doesn't know kept, and every .obsidian file Grove didn't change must keep its
-// bytes.
+// hotkey, a new note, a pasted image, a setting changed in Settings, a
+// bookmark from the file menu (which must open at once, no animation), a
+// tab's hover-only close button, a drag into a folder (the bookmark follows)
+// and a rename from the menu (links update without asking, as the vault's
+// alwaysUpdateLinks says). Each file must land where Obsidian would put it,
+// the changed settings must be in Obsidian's files with every key Grove
+// doesn't know kept, and every .obsidian file Grove didn't change must keep
+// its bytes. Each run makes its own /tmp/grove-s1208-ob-XXXXXX folder and
+// removes only that one.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { withBrowser, sleep } from './browser.mjs';
 
@@ -18,13 +22,14 @@ const now = new Date();
 const iso = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 const dmy = `${pad(now.getDate())}-${pad(now.getMonth() + 1)}-${now.getFullYear()}`;
 const json = value => JSON.stringify(value, null, 2); // Obsidian's layout: two spaces, no newline at the end
+const scratch = await mkdtemp('/tmp/grove-s1208-ob-');
 
 // Vault A: daily notes in "10 - Timestamps" from a template, new notes in Inbox, attachments in "00 - System/Attachments".
 const VAULT_A = {
-  root: '/tmp/grove-s1208-ob-vault-a',
+  root: join(scratch, 'vault-a'),
   notes: {
     '00 - System/Templates/Daily.md': '---\ntype: daily\ncreated: {{date}}\n---\n# {{title}}\n\n## Log\n- \n',
-    'Inbox/Welcome.md': 'Start here.\n',
+    'Inbox/Welcome.md': 'Start here. See [[Grove]].\n',
     '10 - Timestamps/2026-12-01.md': '# 2026-12-01\n',
     'Projects/Grove.md': 'A project.\n',
   },
@@ -45,7 +50,7 @@ const VAULT_A = {
 // Vault B: Inbox, Daily, People, Notes, Templates and Attachments; Markdown links, relative paths;
 // core-plugins.json in Obsidian's older list form (graph off); a day-first daily note format.
 const VAULT_B = {
-  root: '/tmp/grove-s1208-ob-vault-b',
+  root: join(scratch, 'vault-b'),
   notes: {
     'Templates/Daily.md': '# {{date:dddd D MMMM}}\n\n- [ ] \n',
     'Templates/Person.md': '---\ntags: [person]\n---\n',
@@ -65,7 +70,6 @@ const VAULT_B = {
 
 /** Write a fixture vault to disk, as files a vanilla Obsidian would hold, and read it back. */
 async function fixture(vault) {
-  await rm(vault.root, { recursive: true, force: true });
   for (const [path, text] of Object.entries(vault.notes)) {
     await mkdir(dirname(join(vault.root, path)), { recursive: true });
     await writeFile(join(vault.root, path), text);
@@ -210,8 +214,28 @@ await withBrowser(async ({ run, send, click, key, press, chord, move, check }) =
   const noteRow = `.nav-files .tree-item-self[data-path="${newNote}"]`;
   if (!(await run(sel => !!document.querySelector(sel), noteRow))) await click('.nav-files .tree-item-self[data-path="Inbox"]');
   await until(() => run(sel => !!document.querySelector(sel), noteRow), 'the new note shows in the explorer', 40);
+  // The menu must be there, fully shown, in the same frame as the right-click: no animation, no lazy load.
+  const watchMenu = () => run(() => {
+    window.menuTiming = null;
+    const start = { t: 0 };
+    window.addEventListener('contextmenu', () => { start.t = performance.now(); }, { capture: true, once: true });
+    const observer = new MutationObserver(() => {
+      const menu = document.querySelector('.menu');
+      if (!menu || !start.t) return;
+      observer.disconnect();
+      window.menuTiming = { ms: performance.now() - start.t, animations: menu.getAnimations({ subtree: true }).length, opacity: getComputedStyle(menu).opacity, items: [...menu.querySelectorAll('.menu-item')].map(e => e.textContent.trim()) };
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+  const menuShown = async (label, item) => {
+    const m = await run(() => window.menuTiming);
+    assert.ok(m && m.ms < 16 && m.animations === 0 && m.opacity === '1' && m.items.includes(item), `${label}: ${JSON.stringify(m)}`);
+    assert.ok(await run(() => !!document.querySelector('.menu')), `${label}: still open`);
+    check(true, `${label}: the menu is up ${m.ms.toFixed(1)} ms after the right-click, opacity 1, no animation`);
+  };
+  await watchMenu();
   await click(noteRow, 'right');
-  await until(() => run(() => [...document.querySelectorAll('.menu .menu-item')].some(e => e.textContent.trim() === 'Bookmark')), 'the file menu opened', 40);
+  await menuShown('file menu', 'Bookmark');
   const bookmarkItem = await run(() => { const el = [...document.querySelectorAll('.menu .menu-item')].find(e => e.textContent.trim() === 'Bookmark'); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
   await click(bookmarkItem);
   const marks = await until(async () => { const text = (await obsidianFiles())['bookmarks.json']; const items = JSON.parse(text).items; return items.length === 3 ? items : null; }, 'bookmarks.json was written', 60);
@@ -219,6 +243,64 @@ await withBrowser(async ({ run, send, click, key, press, chord, move, check }) =
   assert.deepEqual({ type: marks[2].type, path: marks[2].path }, { type: 'file', path: newNote });
   check(typeof marks[2].ctime === 'number', "the bookmark is added to .obsidian/bookmarks.json in Obsidian's form, its group and search kept");
   check(await run(async () => (await import('/src/bookmarks.ts')).bookmarkedPaths(settings.bookmarks).includes('Projects/Grove.md')), "a bookmark inside an Obsidian group is one of Grove's bookmarks");
+
+  // A hover-only control: an inactive tab's close button is hidden until the pointer is over the tab, then closes it.
+  await run(async p => { ws.newTab(); await ws.open(p); }, dailyPath);
+  await until(() => run(() => document.querySelectorAll('.mod-root .workspace-tab-header').length >= 2), 'a second tab');
+  const tab = await run(() => {
+    const header = [...document.querySelectorAll('.mod-root .workspace-tab-header')].find(h => !h.classList.contains('is-active') && !h.classList.contains('is-pinned'));
+    header.setAttribute('data-hover-test', '');
+    const r = header.getBoundingClientRect();
+    return { title: header.textContent.trim(), x: r.x + r.width / 2, y: r.y + r.height / 2, count: document.querySelectorAll('.mod-root .workspace-tab-header').length };
+  });
+  const closeOpacity = () => run(() => getComputedStyle(document.querySelector('[data-hover-test] .workspace-tab-header-inner-close-button')).opacity);
+  await move({ x: 5, y: 500 });
+  await sleep(250);
+  assert.equal(await closeOpacity(), '0', 'hidden before hover');
+  await move(tab);
+  await until(async () => (await closeOpacity()) === '1', 'the close button shows on hover', 20);
+  const closeAt = await run(() => { const r = document.querySelector('[data-hover-test] .workspace-tab-header-inner-close-button').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  const activeBefore = await run(() => ws.active.path);
+  await click(closeAt);
+  await until(() => run(n => document.querySelectorAll('.mod-root .workspace-tab-header').length === n - 1, tab.count), 'the tab closed', 20);
+  check(await run(p => ws.active.path === p, activeBefore), `hover-only: an inactive tab's close button shows on hover (hidden before) and closes "${tab.title}"; the active note stays`);
+
+  // Drag the bookmarked new note onto Projects in the explorer: the file moves, and its bookmark follows in bookmarks.json.
+  const row = path => `.nav-files .tree-item-self[data-path=${JSON.stringify(path)}]`;
+  const from = await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, row(newNote));
+  const to = await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, row('Projects'));
+  await move(from);
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...from, button: 'left', clickCount: 1 });
+  for (let i = 1; i <= 8; i++) {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x + (to.x - from.x) * i / 8, y: from.y + (to.y - from.y) * i / 8, button: 'left', buttons: 1 });
+    await sleep(16);
+  }
+  check(await run(() => !!document.querySelector('.nav-folder.is-being-dragged-over > [data-path="Projects"]') && !!document.querySelector('.drag-ghost')), 'drag: Projects lights up under the dragged note');
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...to, button: 'left', clickCount: 1 });
+  const movedNote = 'Projects/Untitled.md';
+  await until(async () => (await paths()).includes(movedNote) && !(await paths()).includes(newNote), 'the note moved');
+  const movedMarks = await until(async () => { const items = JSON.parse((await obsidianFiles())['bookmarks.json']).items; return items[2]?.path === movedNote ? items : null; }, 'the bookmark followed', 60);
+  assert.deepEqual(movedMarks.slice(0, 2), JSON.parse(vaultA.obsidian['bookmarks.json']).items);
+  check(true, `drag: ${newNote} → ${movedNote}, and its bookmark in .obsidian/bookmarks.json follows; Obsidian's group and search kept`);
+
+  // Rename a linked note from its file menu: with the vault's alwaysUpdateLinks, links update and no dialog asks.
+  if (!(await run(sel => !!document.querySelector(sel), row('Projects/Grove.md')))) await click(row('Projects'));
+  await until(() => run(sel => !!document.querySelector(sel), row('Projects/Grove.md')), 'Projects/Grove.md shows', 40);
+  await watchMenu();
+  await click(row('Projects/Grove.md'), 'right');
+  await menuShown('rename menu', 'Rename...');
+  const renameItem = await run(() => { const el = [...document.querySelectorAll('.menu .menu-item')].find(e => e.textContent.trim() === 'Rename...'); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  await click(renameItem);
+  await until(() => run(() => !!document.activeElement?.closest('.tree-item-inner[contenteditable]')), 'the name is editable', 40);
+  await chord('a');
+  await send('Input.insertText', { text: 'Grove app' });
+  await press('Enter');
+  await until(async () => (await paths()).includes('Projects/Grove app.md'), 'the note was renamed');
+  const welcome = await until(() => run(async () => { const { api } = await import('/src/api.ts'); const t = await api.readNote('Inbox/Welcome.md'); return t.includes('[[Grove app]]') ? t : null; }), 'the link was updated', 60);
+  assert.equal(welcome, 'Start here. See [[Grove app]].\n');
+  check(await run(() => !document.querySelector('.modal, .modal-container')), 'rename: [[Grove]] in Inbox/Welcome.md becomes [[Grove app]] with no "Update links?" dialog (alwaysUpdateLinks from app.json)');
+  const renamedMarks = await until(async () => { const items = JSON.parse((await obsidianFiles())['bookmarks.json']).items; return items[0].items?.[0]?.path === 'Projects/Grove app.md' ? items : null; }, 'the grouped bookmark followed the rename', 60);
+  check(renamedMarks[0].title === 'Work' && renamedMarks[1].type === 'search', 'rename: the bookmark inside the Obsidian group follows the rename, the group and search kept');
 
   // Every other .obsidian file is byte-identical, and .grove holds none of Obsidian's settings.
   const after = await obsidianFiles();
@@ -287,6 +369,5 @@ await withBrowser(async ({ run, send, click, key, press, chord, move, check }) =
   await run(() => { for (const key of Object.keys(localStorage)) if (key.startsWith('grove.mock.')) localStorage.removeItem(key); sessionStorage.removeItem('grove.mock.openVault'); });
 });
 
-await rm(VAULT_A.root, { recursive: true, force: true });
-await rm(VAULT_B.root, { recursive: true, force: true });
+await rm(scratch, { recursive: true, force: true });
 console.log('TIMINGS', JSON.stringify(timings));
