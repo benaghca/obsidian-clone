@@ -382,6 +382,8 @@ enum WriteOutcome {
     Saved(String),
     /// `text` is the disk body when it fit in a snapshot. The page retries from this view.
     Conflict { version: Option<vault::DiskVersion>, text: Option<String> },
+    /// An ordinary save found other text than its `base` (S1208 RA): nothing was written.
+    Changed(String),
 }
 
 fn disk_conflict_message(version: Option<vault::DiskVersion>, text: Option<&str>) -> String {
@@ -396,11 +398,12 @@ fn disk_conflict_message(version: Option<vault::DiskVersion>, text: Option<&str>
 }
 
 #[tauri::command(async)]
-fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, path: String, content: String, expected: Option<vault::DiskVersion>, vault: Option<String>, approved: Option<Vec<String>>) -> impl Future<Output = Result<(), String>> {
+fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, path: String, content: String, expected: Option<vault::DiskVersion>, vault: Option<String>, approved: Option<Vec<String>>, base: Option<String>) -> impl Future<Output = Result<(), String>> {
     // The history event is queued on this writer, before the reply, so it cannot
     // be overtaken by a later rename or clear. The worker does the I/O.
     // Policy is refreshed when the vault opens and when its settings change.
-    // `expected` is only set by a restore save; other writers still replace the file.
+    // `expected` is only set by a restore save. `base` is set by an editor save: the text it last
+    // read or wrote, which is all it may replace. Other writers still replace the file.
     let config_dir = read(&state.inner).config_dir.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let approved: Vec<String> = approved.unwrap_or_default().iter().map(|text| history::normalize_editor(text)).collect();
@@ -411,10 +414,16 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
             }
         }
         let outcome = match expected {
-            None => {
-                v.write_note(&path, &content)?;
-                vault::NoteWrite::Saved
-            }
+            None => match base {
+                None => {
+                    v.write_note(&path, &content)?;
+                    vault::NoteWrite::Saved
+                }
+                Some(base) => match v.write_note_based(&path, &content, &base)? {
+                    None => vault::NoteWrite::Saved,
+                    Some(text) => return Ok(WriteOutcome::Changed(text)),
+                },
+            },
             Some(version) => {
                 let root = v.root.clone();
                 let config = config_dir.clone();
@@ -455,6 +464,7 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
                 }
             }
             WriteOutcome::Conflict { text: None, .. } => Err("note-changed-on-disk: couldn't preserve the file on disk".into()),
+            WriteOutcome::Changed(text) => Err(format!("note-changed-since-read\n{text}")),
         }
     }
 }

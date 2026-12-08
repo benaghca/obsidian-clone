@@ -550,18 +550,34 @@ function decodeBytes(b64: string): Uint8Array {
 }
 
 /** The save found a newer file and did not replace it. */
+const CHANGED_SINCE_READ = "note-changed-since-read\n";
+
+/**
+ * The text on disk when an ordinary save was refused because the note was no longer the text
+ * the page last read or wrote (S1208 RA), or null for any other error.
+ */
+export function changedSinceRead(err: unknown): string | null {
+  const message = err instanceof Error ? err.message : String(err);
+  const at = message.indexOf(CHANGED_SINCE_READ);
+  return at < 0 ? null : message.slice(at + CHANGED_SINCE_READ.length);
+}
+
 export function isDiskConflict(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
   return message.includes("note-changed-on-disk");
 }
 
-export async function writeVaultNote(path: string, text: string, notify?: () => void, gen?: number, source = sourceVault(), expected?: DiskVersion, vault?: string, approved?: string[]): Promise<"queued" | "sent"> {
+/**
+ * `base`: the text the editor last read or wrote. The backend then refuses (`changedSinceRead`)
+ * to replace any other text. A queued write is replayed later without it, as before.
+ */
+export async function writeVaultNote(path: string, text: string, notify?: () => void, gen?: number, source = sourceVault(), expected?: DiskVersion, vault?: string, approved?: string[], base?: string): Promise<"queued" | "sent"> {
   const version = gen ?? bumpPathGen(path);
   if (!canSubmit(source, path)) {
     rememberNote({ vault: source, path, text, gen: version, notify, key: STORE, expected, approved });
     return "queued";
   }
-  await track(sendNote(path, text, expected, vault, approved));
+  await track(base !== undefined && !expected ? api.writeNote(path, text, undefined, undefined, undefined, base) : sendNote(path, text, expected, vault, approved));
   try { notify?.(); } catch { /* the bytes landed; a listener can fail on its own */ }
   return "sent";
 }

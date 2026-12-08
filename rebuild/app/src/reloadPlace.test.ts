@@ -15,7 +15,7 @@ import { resetHandoffForTests } from "./vaultWrite";
 
 vi.mock("./api", () => ({
   isTauri: false,
-  api: { readNote: vi.fn(), writeNote: vi.fn() },
+  api: { readNote: vi.fn(), writeNote: vi.fn(), createNote: vi.fn() },
 }));
 
 const events = { shown() {}, loaded() {}, changed() {}, saved: vi.fn() };
@@ -232,7 +232,7 @@ test("undo after a reload takes back your own edit only, mapped past the synced 
   const at = text.indexOf("line 8 ");
   notes.change("A.md", { changes: { from: at, insert: "mine " }, userEvent: "input.type" });
   await notes.flush();
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", expect.stringContaining("mine line 8"));
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", expect.stringContaining("mine line 8")]);
   const typed = state().doc.toString();
   const synced = typed.replace("line 1 ", "synced\nline 1 ");
   await sync(synced);
@@ -277,7 +277,7 @@ test("a sync that deletes your saved edit leaves nothing to undo, so the old wor
   const { notes, state, sync } = await opened("status: draft", 0);
   notes.change("A.md", { changes: { from: 8, to: 13, insert: "ready" }, userEvent: "input.type" });
   await notes.flush();
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "status: ready");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", "status: ready"]);
   await sync("status: ");
   expect(state().doc.toString()).toBe("status: ");
   expect(undoDepth(state())).toBe(0);
@@ -358,7 +358,7 @@ test("a sync touching an older step keeps the newer, unrelated one: undo takes b
   notes.change("A.md", { changes: { from: 4, to: 7, insert: "TWO" }, userEvent: "input.type" });
   notes.change("A.md", { changes: { from: 0, insert: "zero " }, userEvent: "input.type", annotations: [isolateHistory.of("full")] });
   await notes.flush();
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "zero one TWO three");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", "zero one TWO three"]);
   expect(undoDepth(state())).toBe(2);
   // The sync rewrites the older edit's word.
   await sync("zero one 2 three");
@@ -368,7 +368,7 @@ test("a sync touching an older step keeps the newer, unrelated one: undo takes b
   await notes.flush();
   // Only "zero " went, and that is the one write.
   expect(vi.mocked(api.writeNote).mock.calls.length).toBe(writes + 1);
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "one 2 three");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", "one 2 three"]);
   // Nothing left that could bring "TWO" or "two" back.
   expect(undoDepth(state())).toBe(0);
   expect(step(state(), undo)).toBeNull();
@@ -417,7 +417,7 @@ async function threeSteps() {
     notes.change("A.md", { changes: { from, to, insert }, userEvent: "input.type", annotations: [isolateHistory.of("full")] });
   }
   await notes.flush();
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "ONE TWO THREE");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", "ONE TWO THREE"]);
   return opened3;
 }
 
@@ -491,7 +491,7 @@ async function threeSelected() {
   for (const [from, to, insert] of [[0, 3, "ONE"], [4, 7, "TWO"], [8, 13, "THREE"]] as const) typeOver(opened3.notes, EditorSelection.single(from, to), insert);
   opened3.notes.change("A.md", { selection: EditorSelection.single(1) });
   await opened3.notes.flush();
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "ONE TWO THREE");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", "ONE TWO THREE"]);
   return opened3;
 }
 
@@ -552,7 +552,7 @@ async function twoRanges() {
   typeOver(opened2.notes, EditorSelection.single(7, 4), "TWO");
   opened2.notes.change("A.md", { selection: EditorSelection.single(0) });
   await opened2.notes.flush();
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "ONE TWO THREE four");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", "ONE TWO THREE four"]);
   return opened2;
 }
 
@@ -913,12 +913,13 @@ test("a CRLF file with the same text is not a change", async () => {
 // then wrote over it. Now the outside change is merged into the unsaved text and saved with it.
 test("an outside change while an edit is pending its save is merged, and the save keeps both", async () => {
   vi.useFakeTimers();
-  const { notes, state, sync } = await opened("disk", 0);
+  const { notes, state, sync } = await opened("disk\nline", 0);
   notes.change("A.md", { changes: { from: 4, insert: " typed" }, userEvent: "input.type" });
-  await sync("outside");
-  expect(state().doc.toString()).toBe("outside typed");
+  await sync("disk\noutside");
+  expect(state().doc.toString()).toBe("disk typed\noutside");
   await vi.advanceTimersByTimeAsync(300);
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "outside typed");
+  // The save replaces only what it now knows is on disk.
+  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "disk typed\noutside", undefined, undefined, undefined, "disk\noutside");
 });
 
 test("a sync to another line while typing keeps both lines and the caret", async () => {
@@ -932,7 +933,7 @@ test("a sync to another line while typing keeps both lines and the caret", async
   // Typing goes on after the sync; the save has everything.
   notes.change("A.md", { changes: { from: state().doc.length, insert: "!" }, userEvent: "input.type" });
   await vi.advanceTimersByTimeAsync(300);
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "# Day\n\n## Plan\n- one\n- from phone\n\n## Notes\nTyping here!");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", "# Day\n\n## Plan\n- one\n- from phone\n\n## Notes\nTyping here!"]);
   // Nothing on disk is newer than what was just written: a watcher echo changes nothing.
   await sync("# Day\n\n## Plan\n- one\n- from phone\n\n## Notes\nTyping here!");
   expect(state().doc.toString()).toBe("# Day\n\n## Plan\n- one\n- from phone\n\n## Notes\nTyping here!");
@@ -943,21 +944,25 @@ test("after a save, the next outside change merges against what was written", as
   const { notes, state, sync } = await opened("a\nb\nc", 0);
   notes.change("A.md", { changes: { from: 1, insert: "1" }, userEvent: "input.type" });
   await vi.advanceTimersByTimeAsync(300);
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "a1\nb\nc");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", "a1\nb\nc"]);
   notes.change("A.md", { changes: { from: 6, insert: "2" }, userEvent: "input.type" }); // a1\nb\nc2, unsaved
   await sync("a1\nB\nc"); // the sync started from our save and changed b
   expect(state().doc.toString()).toBe("a1\nB\nc2");
   await vi.advanceTimersByTimeAsync(300);
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "a1\nB\nc2");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", "a1\nB\nc2"]);
 });
 
-test("the same line changed on both sides loses neither text", async () => {
+test("the same line changed on both sides keeps the typed line and the outside version as a copy", async () => {
   vi.useFakeTimers();
+  vi.mocked(api.createNote).mockImplementation(async (path, content) => ({ path, name: path, is_dir: false, mtime_ms: 0, ctime_ms: 0, size: content.length }));
   const { notes, state, sync } = await opened("Meet at 10", 0);
   notes.change("A.md", { changes: { from: 8, to: 10, insert: "11" }, userEvent: "input.type" });
   await sync("Meet at 9");
-  // Both sides replaced the same "10": each one's new characters are kept ("1" typed here, "9" synced).
-  expect(state().doc.toString()).toMatch(/^Meet at (91|19)$/);
+  // Never a mix of both ("Meet at 91"), which neither side wrote.
+  expect(state().doc.toString()).toBe("Meet at 11");
+  expect(api.createNote).toHaveBeenCalledWith(expect.stringMatching(/^A \(conflicted copy .*\)\.md$/), "Meet at 9");
+  await vi.advanceTimersByTimeAsync(300);
+  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "Meet at 11", undefined, undefined, undefined, "Meet at 9");
 });
 
 test("the reload marks the note's previews stale and schedules no save", async () => {

@@ -19,7 +19,7 @@ import { createEditorHost } from "./editorHost";
 import { type Edge, Layout } from "./layout";
 import { formatLink, type LinkStyle, resolveLink } from "./links/internal";
 import { listeners } from "./listeners";
-import { createNote, fileSettings } from "./fileOps";
+import { createNote, fileSettings, keepConflictCopy } from "./fileOps";
 import { NoteEditors } from "./noteEditors";
 import { fileName, isNoteFile } from "./paths";
 import { loadTab, type SavedTab, type SavedWorkspace, saveTab } from "./savedLayout";
@@ -88,6 +88,7 @@ export class Workspace {
       loaded: () => this.settle(),
       changed: () => this.emit("doc"),
       saved: (path) => this.vault.written(path),
+      keepCopy: (path, text) => keepConflictCopy(this, path, text),
     });
     this.layout = new Layout(this.blankTab());
     this.editors.viewOf(this.layout.activeGroup);

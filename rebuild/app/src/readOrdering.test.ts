@@ -47,15 +47,17 @@ it("keeps newer file and link refreshes when older replies arrive last", async (
 
 function reloadHost() {
   let doc = Text.of(["original"]);
-  const host = {
-    states: new Map([["a.md", EditorState.create({ doc: "original" })]]), owners: new Map(), saveTimers: new Map(), retryTimers: new Map(), dirty: new Set(), slots: new Map(), reloads: new Map(), loadEpoch: new Map(), disk: new Map(),
-    unsaved: (NoteEditors.prototype as unknown as { unsaved: unknown }).unsaved,
+  // NoteEditors' own methods, over just the state a reload reads.
+  const host = Object.assign(Object.create(NoteEditors.prototype) as object, {
+    states: new Map([["a.md", EditorState.create({ doc: "original" })]]), owners: new Map(), saveTimers: new Map(), retryTimers: new Map(), dirty: new Set(), slots: new Map(), reloads: new Map(), loadEpoch: new Map(), disk: new Map(), absorbing: new Map(),
     doc: () => doc,
     change: vi.fn((_path: string, spec: { changes: ChangeSpec }) => { doc = ChangeSet.of(spec.changes, doc.length).apply(doc); }),
     places: () => [],
     keepHistory: () => {},
-    events: { saved: vi.fn() },
-  };
+    scheduleSave: vi.fn(),
+    tellSaveNotice: () => {},
+    events: { saved: vi.fn(), keepCopy: vi.fn(async () => "a (conflicted copy).md") },
+  }) as { doc: () => Text; change: ReturnType<typeof vi.fn>; scheduleSave: ReturnType<typeof vi.fn>; events: { saved: ReturnType<typeof vi.fn>; keepCopy: ReturnType<typeof vi.fn> } };
   return { host, type: () => { doc = Text.of(["unsaved typing"]); }, reload: () => NoteEditors.prototype.reload.call(host as never, "a.md") };
 }
 
@@ -75,9 +77,11 @@ it("preserves typing done while a reload was in flight", async () => {
   vi.mocked(api.readNote).mockReturnValueOnce(pending.promise);
   const { host, reload, type } = reloadHost();
   const reading = reload(); type(); pending.resolve("disk"); await reading;
-  // S1208 RA: the typing stays, and the outside change is merged in rather than dropped.
-  expect(host.doc().toString()).toContain("unsaved typing");
-  expect(host.doc().toString()).toContain("disk");
+  // S1208 RA: the typing stays whole. Both sides changed the one line, so the version from disk
+  // is kept as a copy rather than dropped or mixed in, and the typing is saved.
+  expect(host.doc().toString()).toBe("unsaved typing");
+  expect(host.events.keepCopy).toHaveBeenCalledWith("a.md", "disk");
+  expect(host.scheduleSave).toHaveBeenCalledWith("a.md");
 });
 
 function workspace() {

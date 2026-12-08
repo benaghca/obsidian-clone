@@ -46,7 +46,8 @@ pub(crate) async fn run<R: Runtime>(
             let expected = arg::<Option<crate::vault::DiskVersion>, R>(&message, &acl, "write_note", "expected")?;
             let vault = arg::<Option<String>, R>(&message, &acl, "write_note", "vault")?;
             let approved = arg::<Option<Vec<String>>, R>(&message, &acl, "write_note", "approved")?;
-            settle(write_note(ticket, window, state, path, content, expected, vault, approved).await)
+            let base = arg::<Option<String>, R>(&message, &acl, "write_note", "base")?;
+            settle(write_note(ticket, window, state, path, content, expected, vault, approved, base).await)
         }
         "set_property" => {
             let window = arg::<tauri::Window<R>, R>(&message, &acl, "set_property", "window")?;

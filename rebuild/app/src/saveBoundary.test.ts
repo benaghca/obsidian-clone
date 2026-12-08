@@ -230,7 +230,7 @@ test("a failed rollback keeps the dirty bytes and does not write them onto the n
   unsealWrites();
   setBackendRoot("/vault-a");
   await flushHandoff();
-  expect(api.writeNote).toHaveBeenCalledWith("Note.md", "kept-bytes");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Note.md", "kept-bytes"]);
 });
 
 test("a rejected open flushes a queued direct write instead of stranding it", async () => {
@@ -251,7 +251,7 @@ test("a rejected open flushes a queued direct write instead of stranding it", as
     open,
     reload() {},
   })).resolves.toBe(false);
-  expect(api.writeNote).toHaveBeenCalledWith("Queued.md", "from-queue");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Queued.md", "from-queue"]);
   expect(writesSealed()).toBe(false);
   expect(handoffPending()).toBe(false);
   open.mockResolvedValue({ path: "/vault-c", name: "C" });
@@ -274,7 +274,7 @@ test("a failed handoff retries, and close flushes the queue", async () => {
   expect(handoffPending("/vault-a")).toBe(true);
   vi.mocked(api.writeNote).mockResolvedValue(undefined);
   await vi.advanceTimersByTimeAsync(500);
-  expect(api.writeNote).toHaveBeenCalledWith("Note.md", "later");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Note.md", "later"]);
 
   sealWrites();
   await writeVaultNote("Other.md", "on-close");
@@ -283,7 +283,7 @@ test("a failed handoff retries, and close flushes the queue", async () => {
   await expect(flushOpenSaves(async () => true)).resolves.toBe(false);
   vi.mocked(api.writeNote).mockResolvedValue(undefined);
   await expect(flushOpenSaves(async () => true)).resolves.toBe(true);
-  expect(api.writeNote).toHaveBeenCalledWith("Other.md", "on-close");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Other.md", "on-close"]);
 });
 
 test("an older queued snapshot does not overwrite a newer editor edit", async () => {
@@ -538,7 +538,7 @@ test("a peer rename updates the real tab and a lost DONE still delivers the edit
   expect(heard).toBe("New.md");
   peer.change("New.md", { changes: { from: 0, to: 5, insert: "arrived" } });
   await vi.advanceTimersByTimeAsync(300);
-  expect(api.writeNote).toHaveBeenCalledWith("New.md", "arrived");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["New.md", "arrived"]);
 });
 
 test("a peer delete clears the real tab", async () => {

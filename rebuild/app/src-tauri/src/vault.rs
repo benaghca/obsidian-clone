@@ -489,6 +489,60 @@ impl Vault {
         Ok(NoteWrite::Saved)
     }
 
+    /// An ordinary editor save (S1208 RA): replace the note only while it still holds `base`, the
+    /// text the editor last read or wrote, compared in editor form (no BOM, "\n" breaks).
+    /// Otherwise nothing is written and the text on disk is returned (in editor form) for the
+    /// editor to merge. The new bytes are exchanged in and the file they displaced is checked
+    /// again, so another writer's replace that lands between the check and the publish is put
+    /// back rather than lost. A missing note is created, as [`write_note`] does.
+    pub fn write_note_based(&mut self, path: &str, content: &str, base: &str) -> Result<Option<String>, String> {
+        let (rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
+        if full.is_dir() {
+            return Err(format!("not a file: {path}"));
+        }
+        let base = crate::history::normalize_editor(base);
+        let existing = match open_note_for_save(&full) {
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                String::from_utf8(bytes).map_err(|_| "Note is not UTF-8".to_string())?
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return self.replace_note(&rel, &full, content).map(|_| None),
+            Err(err) => return Err(err.to_string()),
+        };
+        let now = crate::history::normalize_editor(&existing);
+        if now != base {
+            return Ok(Some(now));
+        }
+        let written = self.observe_format(&rel, Some(&existing)).apply(content);
+        let (receipt, displaced) = match fsutil::publish_exchange(&full, written.as_bytes()) {
+            Ok(pair) => pair,
+            // Removed since the check: create it, as an ordinary save does.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return self.replace_note(&rel, &full, content).map(|_| None),
+            // A file system without RENAME_EXCHANGE (EINVAL, ENOSYS, EOPNOTSUPP): the check above
+            // still holds, only the publish is a plain replace.
+            Err(err) if matches!(err.raw_os_error(), Some(22 | 38 | 95)) => return self.replace_note(&rel, &full, content).map(|_| None),
+            Err(err) => return Err(err.to_string()),
+        };
+        let displaced_text = fs::read(&displaced)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|text| crate::history::normalize_editor(&text));
+        if displaced_text.as_deref() != Some(base.as_str()) {
+            // Put the other writer's file back. If that fails its bytes stay at the temp name.
+            if fsutil::exchange_paths(&displaced, &full).is_ok() {
+                let _ = fs::remove_file(&displaced);
+            }
+            return displaced_text.map(Some).ok_or_else(|| "the note changed on disk while saving".to_string());
+        }
+        let _ = fs::remove_file(&displaced);
+        let md = receipt.metadata();
+        self.index.upsert_note(&self.root, &rel, &written, Stamp::of(md));
+        self.record_own(&rel, md);
+        self.recovery_previous = Some((rel, Some(existing)));
+        Ok(None)
+    }
+
     fn replace_note(&mut self, rel: &str, full: &Path, content: &str) -> Result<NoteWrite, String> {
         let opened = match open_note_for_save(full) {
             Ok(file) => Some(file),
@@ -1500,6 +1554,42 @@ mod tests {
         assert_eq!(lossy, "caf\u{fffd}\r\n");
         assert!(vault.write_note("Latin1.md", &lossy.replace("\r\n", "\n")).is_err());
         assert_eq!(fs::read(dir.path.join("Latin1.md")).unwrap(), b"caf\xe9\r\n");
+    }
+
+    #[test]
+    fn an_editor_save_replaces_only_the_text_it_last_saw() {
+        // S1208 RA: another editor's save that reached disk before the watcher told Grove.
+        let dir = tmp_dir("based");
+        fs::write(dir.path.join("A.md"), "\u{feff}seen\r\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        // The same text in editor form: written, keeping the file's BOM and CRLF.
+        assert_eq!(vault.write_note_based("A.md", "mine\n", "seen\n").unwrap(), None);
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "\u{feff}mine\r\n");
+        // Another writer replaced it: nothing is written, and its text comes back in editor form.
+        fs::write(dir.path.join("A.md"), "theirs\r\n").unwrap();
+        assert_eq!(vault.write_note_based("A.md", "mine again\n", "mine\n").unwrap(), Some("theirs\n".to_string()));
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "theirs\r\n");
+        // Once the editor has merged that text, it is the base and the save goes through.
+        assert_eq!(vault.write_note_based("A.md", "theirs\nmine again\n", "theirs\n").unwrap(), None);
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "theirs\r\nmine again\r\n");
+        // A note deleted outside is created again, as an ordinary save does.
+        assert_eq!(vault.write_note_based("Gone.md", "fresh", "old").unwrap(), None);
+        assert_eq!(fs::read_to_string(dir.path.join("Gone.md")).unwrap(), "fresh");
+        assert!(temps_in(&dir.path).is_empty(), "{:?}", temps_in(&dir.path));
+    }
+
+    #[test]
+    fn an_editor_save_puts_back_a_replace_that_lands_after_its_check() {
+        let dir = tmp_dir("based-race");
+        fs::write(dir.path.join("A.md"), "seen").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        // The other writer lands after the text was compared and before the exchange.
+        crate::fsutil::before_rename(Some(Box::new(|path| {
+            fs::write(path, "unseen").unwrap();
+        })));
+        assert_eq!(vault.write_note_based("A.md", "mine", "seen").unwrap(), Some("unseen".to_string()));
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "unseen");
+        assert!(temps_in(&dir.path).is_empty(), "{:?}", temps_in(&dir.path));
     }
 
     #[test]

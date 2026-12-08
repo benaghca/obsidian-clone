@@ -17,6 +17,7 @@ import type { NoteRef } from "./editor/host";
 import { fileName, isUnder, movedPath, parentDir, viewFileExt } from "./paths";
 import type { OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
+import { conflictCopyStem } from "./editor/merge3";
 
 /** What these ask of the settings (Settings → Editor, Files and links, Note composer); set by the app. */
 export const fileSettings = {
@@ -57,6 +58,16 @@ export async function createNote(ws: Workspace, path: string, content = "", sour
   }
   const created = bindVault !== undefined ? api.createNote(path, content, bindVault) : api.createNote(path, content);
   return publish(ws, await created, epoch);
+}
+
+/**
+ * A version from disk the editor could not merge with its typing, kept as a new note next to the
+ * one it came from (S1208 RA review). Created like any note, so the explorer shows it at once.
+ */
+export async function keepConflictCopy(ws: Workspace, path: string, text: string): Promise<string> {
+  const slash = path.lastIndexOf("/"), dot = path.lastIndexOf(".");
+  const ext = dot > slash ? path.slice(dot) : "";
+  return (await createNote(ws, freeName(ws, conflictCopyStem(path, new Date()), ext), text)).path;
 }
 
 async function makeFolder(path: string, source = sourceVault()): Promise<FileEntry> {

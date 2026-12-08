@@ -126,7 +126,7 @@ test("a failing save is retried on the same backoff, and the notice waits for th
   notes.change("Daily.md", { changes: { from: 0, to: 3, insert: "kept" } });
   await notes.flush();
   expect(api.writeNote).toHaveBeenCalledTimes(1);
-  expect(api.writeNote).toHaveBeenCalledWith("Daily.md", "kept");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Daily.md", "kept"]);
   expect(noticeTexts()).toEqual([]);
   await vi.advanceTimersByTimeAsync(499);
   expect(api.writeNote).toHaveBeenCalledTimes(1);
@@ -153,7 +153,7 @@ test("the notice clears when the note saves, and a keystroke keeps the streak", 
   await notes.flush();
   notes.change("Daily.md", { changes: { from: 0, to: 3, insert: "two" } });
   await vi.advanceTimersByTimeAsync(300 + SAVE_NOTICE_COALESCE_MS);
-  expect(api.writeNote).toHaveBeenLastCalledWith("Daily.md", "two");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["Daily.md", "two"]);
   expect(noticeTexts()).toEqual([told]);
   vi.mocked(api.writeNote).mockResolvedValue(undefined);
   await vi.advanceTimersByTimeAsync(500 + SAVE_NOTICE_COALESCE_MS);
@@ -229,7 +229,7 @@ test("a rejection whose message cannot be read still retries", async () => {
   expect(api.writeNote).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(1);
   expect(api.writeNote).toHaveBeenCalledTimes(2);
-  expect(api.writeNote).toHaveBeenLastCalledWith("Daily.md", "kept");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["Daily.md", "kept"]);
   expect(noticeTexts()).toEqual([]);
   expect(spy).toHaveBeenCalledWith("Could not show a save notice", expect.anything());
   spy.mockRestore();
@@ -257,7 +257,7 @@ test("a confirmed retry does not make the next edit's first failure a streak", a
   expect(events.saved).not.toHaveBeenCalled();
   expect(notes.hasUnsaved()).toBe(true);
   await vi.advanceTimersByTimeAsync(300);
-  await vi.waitFor(() => expect(api.writeNote).toHaveBeenLastCalledWith("Daily.md", "two"));
+  await vi.waitFor(() => expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["Daily.md", "two"]));
   await vi.advanceTimersByTimeAsync(SAVE_NOTICE_COALESCE_MS);
   expect(noticeTexts()).toEqual([]);
   await vi.advanceTimersByTimeAsync(400);
@@ -293,7 +293,7 @@ test("the saved notice waits until the latest text reaches disk", async () => {
   expect(noticeTexts()).toEqual([told]);
   expect(events.saved).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(300);
-  await vi.waitFor(() => expect(api.writeNote).toHaveBeenLastCalledWith("Daily.md", "two"));
+  await vi.waitFor(() => expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["Daily.md", "two"]));
   expect(events.saved).toHaveBeenCalledWith("Daily.md");
   await vi.advanceTimersByTimeAsync(SAVE_NOTICE_COALESCE_MS);
   expect(noticeTexts()).toEqual([told, "Saved \u201CDaily\u201D."]);
@@ -313,8 +313,8 @@ test("a superseded retry retires the streak without saying the note saved", asyn
   await writeVaultNote("Daily.md", "newer");
   await vi.advanceTimersByTimeAsync(500 + SAVE_NOTICE_COALESCE_MS);
   expect(api.writeNote).toHaveBeenCalledTimes(2);
-  expect(api.writeNote).toHaveBeenNthCalledWith(1, "Daily.md", "kept");
-  expect(api.writeNote).toHaveBeenNthCalledWith(2, "Daily.md", "newer");
+  expect(vi.mocked(api.writeNote).mock.calls[1 - 1]?.slice(0, 2)).toEqual(["Daily.md", "kept"]);
+  expect(vi.mocked(api.writeNote).mock.calls[2 - 1]?.slice(0, 2)).toEqual(["Daily.md", "newer"]);
   expect(notes.hasUnsaved()).toBe(false);
   expect(noticeTexts()).toEqual([]);
   vi.mocked(api.writeNote).mockRejectedValue(denied);
@@ -365,7 +365,7 @@ test("a rename keeps one streak and the notice uses the new name", async () => {
   await notes.flush();
   notes.move((path) => path === "Old.md", (path) => (path === "Old.md" ? "New.md" : path));
   await vi.advanceTimersByTimeAsync(500 + SAVE_NOTICE_COALESCE_MS);
-  expect(api.writeNote).toHaveBeenLastCalledWith("New.md", "kept");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["New.md", "kept"]);
   expect(noticeTexts()).toEqual([
     "Couldn\u2019t save \u201CNew\u201D: Permission denied. Grove will keep trying.",
   ]);

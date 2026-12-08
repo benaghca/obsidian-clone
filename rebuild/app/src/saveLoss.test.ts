@@ -27,6 +27,7 @@ vi.mock("./api", () => ({
     deletePath: vi.fn(),
     renamePath: vi.fn(),
     linkSources: vi.fn(),
+    createNote: vi.fn(),
   },
 }));
 
@@ -106,8 +107,8 @@ test("a keystroke waiting out a rename is written to the new path", async () => 
   notes.change("Old.md", { changes: { from: 0, to: 3, insert: "typed" } });
   notes.move((path) => path === "Old.md", (path) => (path === "Old.md" ? "New.md" : path));
   await vi.advanceTimersByTimeAsync(300);
-  expect(api.writeNote).toHaveBeenCalledWith("New.md", "typed");
-  expect(api.writeNote).not.toHaveBeenCalledWith("Old.md", expect.anything());
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["New.md", "typed"]);
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).not.toContainEqual(["Old.md", expect.anything()]);
 });
 
 test("an in-flight save still lands the edited text on the new path", async () => {
@@ -121,11 +122,11 @@ test("an in-flight save still lands the edited text on the new path", async () =
   await notes.load("Old.md");
   notes.change("Old.md", { changes: { from: 0, to: 3, insert: "typed" } });
   const saving = notes.flush();
-  await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledWith("Old.md", "typed"));
+  await vi.waitFor(() => expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Old.md", "typed"]));
   notes.move((path) => path === "Old.md", (path) => (path === "Old.md" ? "New.md" : path));
   release();
   await saving;
-  expect(api.writeNote).toHaveBeenCalledWith("New.md", "typed");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["New.md", "typed"]);
   expect(notes.doc("New.md")!.toString()).toBe("typed");
 });
 
@@ -142,11 +143,11 @@ test("a flush writes text that arrives while the save is in flight", async () =>
   await notes.load("A.md");
   notes.change("A.md", { changes: { from: 0, to: 3, insert: "one" } });
   const saving = notes.flush();
-  await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledWith("A.md", "one"));
+  await vi.waitFor(() => expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["A.md", "one"]));
   notes.change("A.md", { changes: { from: 0, to: 3, insert: "two" } });
   release();
   await saving;
-  expect(api.writeNote).toHaveBeenCalledWith("A.md", "two");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["A.md", "two"]);
   expect(notes.doc("A.md")!.toString()).toBe("two");
 });
 
@@ -164,7 +165,7 @@ test("a failed write stays dirty, retries, and a later success clears it", async
   expect(api.writeNote).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(1);
   await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(2));
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "kept");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", "kept"]);
   expect(events.saved).toHaveBeenCalledWith("A.md");
   await expect(notes.flush()).resolves.toBe(true);
   expect(api.writeNote).toHaveBeenCalledTimes(2);
@@ -179,11 +180,14 @@ test("a reload does not replace text whose save failed", async () => {
   await notes.load("A.md");
   notes.change("A.md", { changes: { from: 0, to: 3, insert: "kept" } });
   await notes.flush();
+  const typed = notes.doc("A.md")!.toString();
   vi.mocked(api.readNote).mockResolvedValue("from-disk");
+  vi.mocked(api.createNote).mockImplementation(async (path, content) => ({ path, name: path, is_dir: false, mtime_ms: 0, ctime_ms: 0, size: content.length }));
   await notes.reload("A.md");
-  // The unsaved text stays; the outside change is merged in, not dropped (S1208 RA).
-  expect(notes.doc("A.md")!.toString()).toContain("kept");
-  expect(notes.doc("A.md")!.toString()).toContain("from-disk");
+  // The unsaved text stays whole. Both sides changed its one line, so the version from disk is
+  // kept as a copy, not dropped and not mixed in (S1208 RA).
+  expect(notes.doc("A.md")!.toString()).toBe(typed);
+  expect(api.createNote).toHaveBeenCalledWith(expect.stringMatching(/^A \(conflicted copy .*\)\.md$/), "from-disk");
   spy.mockRestore();
 });
 
@@ -314,7 +318,7 @@ test("a close request waits for a pending note, canvas, drawing and settings wri
   await Promise.resolve();
   expect(prevented).toBe(true);
   expect(destroy).not.toHaveBeenCalled();
-  expect(api.writeNote).toHaveBeenCalledWith("Note.md", "typed");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Note.md", "typed"]);
   expect(api.writeConfig).toHaveBeenCalled();
 
   // Enough turns for a finished write to reach destroy(). Each release leaves the others holding the close.
@@ -372,7 +376,7 @@ test("a vault switch writes a pending note before the new vault opens", async ()
     open,
     reload,
   })).resolves.toBe(true);
-  expect(api.writeNote).toHaveBeenCalledWith("Note.md", "from-a");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Note.md", "from-a"]);
   expect(seen).toEqual([1]);
   const landed = vi.mocked(api.writeNote).mock.calls.length;
   await vi.advanceTimersByTimeAsync(10_000);
@@ -404,7 +408,7 @@ test("a failed save blocks the vault switch and the retry stays on the old vault
   expect(api.writeNote).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(1);
   await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(2));
-  expect(api.writeNote).toHaveBeenLastCalledWith("Note.md", "from-a");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["Note.md", "from-a"]);
   spy.mockRestore();
 });
 
@@ -429,7 +433,7 @@ test("a vault switch does not open when a pop-out save fails", async () => {
     open,
     reload() {},
   }, { bus, others: ["note-1"], self: "main" })).resolves.toBe(false);
-  expect(api.writeNote).toHaveBeenCalledWith("Note.md", "from-popout");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Note.md", "from-popout"]);
   expect(open).not.toHaveBeenCalled();
   expect(reload).not.toHaveBeenCalled();
   expect(writesSealed()).toBe(false);
@@ -459,7 +463,7 @@ test("a vault switch writes a pop-out's pending note before opening", async () =
     open,
     reload() {},
   }, { bus, others: ["note-1"], self: "main" })).resolves.toBe(true);
-  expect(api.writeNote).toHaveBeenCalledWith("Note.md", "from-popout");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Note.md", "from-popout"]);
   expect(seen).toEqual([1]);
   expect(reload).toHaveBeenCalledOnce();
 });
@@ -495,7 +499,7 @@ test("typing while a rename is in flight is written only to the new path", async
   release();
   await pending;
   expect(api.writeNote).toHaveBeenCalledTimes(1);
-  expect(api.writeNote).toHaveBeenCalledWith("New.md", "newest");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["New.md", "newest"]);
 });
 
 test("a failed rename keeps the pending edit on the old path", async () => {
@@ -511,7 +515,7 @@ test("a failed rename keeps the pending edit on the old path", async () => {
   await expect(pending).rejects.toThrow("no");
   await vi.advanceTimersByTimeAsync(300);
   expect(api.writeNote).toHaveBeenCalledTimes(1);
-  expect(api.writeNote).toHaveBeenCalledWith("Old.md", "newest");
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Old.md", "newest"]);
 });
 
 test("a canvas edited during rename is written only to the new path", async () => {
@@ -529,7 +533,7 @@ test("a canvas edited during rename is written only to the new path", async () =
   release();
   await pending;
   expect(api.writeNote).toHaveBeenCalledTimes(1);
-  expect(api.writeNote).toHaveBeenCalledWith("New.canvas", '{"nodes":2}');
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["New.canvas", '{"nodes":2}']);
 });
 
 test("a failed canvas or drawing save refuses the delete and keeps the text", async () => {
@@ -551,7 +555,7 @@ test("a failed canvas or drawing save refuses the delete and keeps the text", as
     expect(owned.text()).toBe("v1");
     vi.mocked(api.writeNote).mockResolvedValue(undefined);
     await vi.advanceTimersByTimeAsync(1_000);
-    await vi.waitFor(() => expect(api.writeNote).toHaveBeenLastCalledWith(path, "v1"));
+    await vi.waitFor(() => expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual([path, "v1"]));
     discardCanvases(() => true);
     discardDrawings(() => true);
     vi.mocked(api.writeNote).mockRejectedValue(new Error("full"));
@@ -579,7 +583,7 @@ test("a closed canvas keeps a failed save and a reopen uses that writer", async 
   vi.mocked(api.writeNote).mockResolvedValue(undefined);
   await vi.advanceTimersByTimeAsync(300);
   expect(api.writeNote).toHaveBeenCalledTimes(3);
-  expect(api.writeNote).toHaveBeenLastCalledWith("Board.canvas", "v2");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["Board.canvas", "v2"]);
   spy.mockRestore();
 });
 
@@ -612,7 +616,7 @@ test("closing the window retries a canvas whose tab already closed", async () =>
   await vi.advanceTimersByTimeAsync(1);
   await closing;
   expect(destroy).toHaveBeenCalledOnce();
-  expect(api.writeNote).toHaveBeenLastCalledWith("Board.canvas", "v1");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["Board.canvas", "v1"]);
   spy.mockRestore();
 });
 
@@ -655,7 +659,7 @@ test("a close waits for a save that fails once and then succeeds", async () => {
   await vi.advanceTimersByTimeAsync(1);
   await closing;
   expect(destroy).toHaveBeenCalledOnce();
-  expect(api.writeNote).toHaveBeenLastCalledWith("Note.md", "kept");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["Note.md", "kept"]);
   spy.mockRestore();
 });
 
@@ -730,5 +734,5 @@ test("a keystroke during a save keeps the rest of its debounce", async () => {
   await vi.advanceTimersByTimeAsync(299);
   expect(api.writeNote).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(1);
-  await vi.waitFor(() => expect(api.writeNote).toHaveBeenLastCalledWith("B.md", "two"));
+  await vi.waitFor(() => expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["B.md", "two"]));
 });
