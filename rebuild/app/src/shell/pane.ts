@@ -652,14 +652,16 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
             ? baseViews.get()!.createBaseView(ws, board, group)
             : canvasViews.get()!.createCanvasView(ws, board, group, tab)
           : null;
-        if (canvas) { leaf.append(canvas.el); canvas.el.focus({ preventScroll: true }); }
+        // Only the active pane's board takes the keyboard. Drawn in another pane (a restored split),
+        // its focus would make that pane the active one and take the keys from the note (S1208 RA).
+        if (canvas) { leaf.append(canvas.el); if (group === ws.activeGroup) canvas.el.focus({ preventScroll: true }); }
       }
       if (drawingFile !== drawingPath || tab !== drawingTab) {
         drawing?.dispose();
         drawingPath = drawingFile;
         drawingTab = tab;
         drawing = drawingFile ? drawingViews.get()!.createDrawingView(ws, drawingFile, tab) : null;
-        if (drawing) { leaf.append(drawing.el); drawing.el.focus({ preventScroll: true }); }
+        if (drawing) { leaf.append(drawing.el); if (group === ws.activeGroup) drawing.el.focus({ preventScroll: true }); }
       }
       const graph = tab.type === "graph" || tab.type === "localgraph" ? graphFor(tab) : null;
       const links = tab.type === "backlinks" ? (tab.viewFile ?? null) : undefined;
