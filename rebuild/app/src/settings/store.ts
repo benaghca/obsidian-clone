@@ -6,8 +6,10 @@
 // commands change settings.
 //
 // In a vault with an .obsidian folder, the settings Obsidian has too are
-// read from .obsidian and a change to one is merged into Obsidian's file
-// (settings/obsidian.ts); .grove keeps only Grove's own.
+// read from .obsidian and a change to one is kept as an edit (key and value,
+// or a bookmark change) until it is merged into Obsidian's file as it is on
+// disk at that moment (settings/obsidianWrite.ts); .grove keeps only Grove's
+// own. An edit that can't be written yet stays pending, never dropped.
 
 import { api } from "../api";
 import { notice } from "../shell/notice";
@@ -15,7 +17,7 @@ import { retryDelay } from "../fileSave";
 import { listeners } from "../listeners";
 import { writesSealed } from "../saveSeal";
 import { backendRoot, pageVault } from "../vaultRoot";
-import { authoritativeConfig, writeVaultConfig } from "../vaultWrite";
+import { authoritativeConfig, pendingObsidianEdits, writeVaultConfig, writeVaultObsidian } from "../vaultWrite";
 import {
   defaults,
   FILES,
@@ -29,7 +31,23 @@ import {
   type SettingsOf,
   type StoredHotkey,
 } from "./schema";
-import { applyBookmarkOps, type BookmarkOp, type Changes, groveOnly, isSharedFile, isSharedKey, mergeObsidian, NO_OBSIDIAN, OBSIDIAN_FILES, readObsidian, type SharedFile } from "./obsidian";
+import {
+  applyBookmarkOps,
+  type BookmarkOp,
+  type Changes,
+  encodeChanges,
+  groveOnly,
+  isEmpty,
+  isSharedFile,
+  isSharedKey,
+  mergeObsidian,
+  NO_OBSIDIAN,
+  noChanges,
+  OBSIDIAN_FILES,
+  readObsidian,
+  type SharedFile,
+  withoutDone,
+} from "./obsidian";
 
 export type SettingsFile = FileName | "hotkeys.json" | "types.json" | "bookmarks.json";
 /** Where a file's text goes: .grove/<file>, or obsidian/<file> for .obsidian/<file>. */
@@ -56,10 +74,14 @@ class SettingsStore {
   private failed = new Set<Target>();
   /** Writes for one file run one after another, so a newer snapshot waits its turn. */
   private chains = new Map<Target, Promise<void>>();
-  /** Each .obsidian file's text as last read or written (null: missing), the base a merge starts from. */
-  private obsidianText = new Map<SharedFile, string | null>();
   /** What Grove changed in each .obsidian file and hasn't written yet. */
   private obsidianChanges = new Map<SharedFile, Changes>();
+  /** The last refusal shown for an .obsidian file, so a retry doesn't repeat the notice. */
+  private refused = new Map<SharedFile, string>();
+  /** Waiting for a file's changes to reach disk (whenSaved). */
+  private saveWaiters = new Map<Target, (() => void)[]>();
+  /** The bookmarks list as read from disk, before edits still being handed off. */
+  private diskBookmarks: unknown[] = [];
   /** True when the open vault has an .obsidian folder: Obsidian's settings are read from it and written to it. */
   obsidian = false;
   private changes = listeners<[file: SettingsFile | null, key: string | null]>();
@@ -92,6 +114,25 @@ class SettingsStore {
     return this.bookmarkList;
   }
 
+  /** The bookmarks the vault's file held when it was read, without edits not yet written. */
+  get bookmarksOnDisk(): readonly unknown[] {
+    return this.diskBookmarks;
+  }
+
+  /**
+   * Resolves once `file`'s changes are on disk: written, or already what the file says.
+   * Never resolves while they are only queued, handed off or refused.
+   */
+  whenSaved(file: SettingsFile): Promise<void> {
+    const target = this.targetOf(file);
+    if (!this.failed.has(target) && !this.timers.has(target) && !this.retryTimers.has(target)) return Promise.resolve();
+    return new Promise((resolve) => {
+      const list = this.saveWaiters.get(target) ?? [];
+      list.push(resolve);
+      this.saveWaiters.set(target, list);
+    });
+  }
+
   /**
    * True after load() when the vault's .grove folder held none of Grove's
    * settings files (a vault Grove hasn't changed a setting in), so its first
@@ -109,14 +150,13 @@ class SettingsStore {
     let found = false;
     let obsidian = true;
     const vault = pageVault() || backendRoot();
+    let diskBookmarks: unknown = null;
     // Disk first, then text still being handed off for this vault (it is newer than what was read).
-    const text = async (name: Target): Promise<string | null> => {
-      const disk = await api.readConfig(name);
-      return authoritativeConfig(vault, name) ?? disk;
-    };
     const read = async (name: SettingsFile) => {
       try {
-        const disk = await text(name);
+        const onDisk = await api.readConfig(name);
+        if (name === "bookmarks.json" && onDisk !== null) diskBookmarks = parseOr(onDisk);
+        const disk = authoritativeConfig(vault, name) ?? onDisk;
         if (disk !== null) found = true;
         return disk === null ? null : (JSON.parse(disk) as unknown);
       } catch (err) {
@@ -125,21 +165,25 @@ class SettingsStore {
         return null;
       }
     };
-    // Obsidian's files: kept as text (the base of a later merge) and parsed. A file that
-    // can't be read or parsed means Obsidian's defaults here, and it is never written.
+    // Obsidian's files, with the edits still being handed off for this vault merged in (they are
+    // newer than the file). A file that can't be read or parsed means Obsidian's defaults here;
+    // it is written only once a later read succeeds (settings/obsidianWrite.ts).
     const readObs = async (name: SharedFile): Promise<unknown> => {
       try {
-        const disk = await text(`${OBSIDIAN}${name}`);
-        this.obsidianText.set(name, disk);
-        return disk === null ? null : (JSON.parse(disk) as unknown);
+        const disk = await api.readConfig(`${OBSIDIAN}${name}`);
+        if (name === "bookmarks.json" && disk !== null) diskBookmarks = parseOr(disk);
+        const edits = pendingObsidianEdits(vault, name);
+        const merged = edits ? mergeObsidian(name, disk, edits) : null;
+        const text = merged && !("error" in merged) && merged.changed ? merged.text : disk;
+        return text === null ? null : (JSON.parse(text) as unknown);
       } catch (err) {
         if (String(err instanceof Error ? err.message : err).includes(NO_OBSIDIAN)) obsidian = false;
         else console.warn(`Settings: could not read .obsidian/${name}, using defaults`, err);
         return undefined;
       }
     };
-    this.obsidianText.clear();
     this.obsidianChanges.clear();
+    this.refused.clear();
     const files = Object.keys(FILES) as FileName[];
     const [grove, obs] = await Promise.all([
       Promise.all([read("hotkeys.json"), read("types.json"), read("bookmarks.json"), ...files.map(read)]),
@@ -164,6 +208,8 @@ class SettingsStore {
     this.typeMap = sanitizeTypes(shared("types.json", types));
     const marks = shared("bookmarks.json", bookmarks) as { items?: unknown } | null;
     this.bookmarkList = Array.isArray(marks?.items) ? marks.items : [];
+    const onDisk = diskBookmarks as { items?: unknown } | null;
+    this.diskBookmarks = Array.isArray(onDisk?.items) ? onDisk.items : [];
     // An Obsidian vault is set up already: nothing is imported into it.
     this.fresh = !found && !obsidian;
     this.changes.emit(null, null);
@@ -235,11 +281,22 @@ class SettingsStore {
     this.changed("bookmarks.json", "items");
   }
 
-  /** Files whose latest text has not reached disk, for the vault handoff. */
+  /**
+   * Files whose latest text has not reached disk, for the vault handoff: a .grove file's
+   * whole text, and for an .obsidian file its edits, which the handoff now owns (they are
+   * merged onto the file as it is when finally written, and this store forgets them).
+   */
   pendingText(): { name: Target; text: string }[] {
     const files = new Set<Target>([...this.timers.keys(), ...this.retryTimers.keys(), ...this.failed]);
     const out: { name: Target; text: string }[] = [];
     for (const name of files) {
+      const shared = sharedOf(name);
+      if (shared) {
+        const changes = this.obsidianChanges.get(shared);
+        if (changes && !isEmpty(changes)) out.push({ name, text: encodeChanges(changes) });
+        this.handedOff(name, changes ?? noChanges());
+        continue;
+      }
       const text = this.snapshot(name);
       if (text !== null) out.push({ name, text });
     }
@@ -267,8 +324,13 @@ class SettingsStore {
   /** What is waiting to be merged into one .obsidian file. */
   private pending(file: SharedFile): Changes {
     let changes = this.obsidianChanges.get(file);
-    if (!changes) this.obsidianChanges.set(file, (changes = { values: new Map(), bookmarks: [] }));
+    if (!changes) this.obsidianChanges.set(file, (changes = noChanges()));
     return changes;
+  }
+
+  /** Where a shared file's Obsidian settings are written: Obsidian's file in an Obsidian vault. */
+  private targetOf(file: SettingsFile): Target {
+    return this.obsidian && isSharedFile(file) ? `${OBSIDIAN}${file}` : file;
   }
 
   /**
@@ -301,6 +363,72 @@ class SettingsStore {
     return job;
   }
 
+  /** Edits `done` left this store (written, or handed off); what came in since stays pending. */
+  private forget(shared: SharedFile, done: Changes) {
+    const left = withoutDone(this.obsidianChanges.get(shared) ?? noChanges(), done);
+    if (isEmpty(left)) this.obsidianChanges.delete(shared);
+    else this.obsidianChanges.set(shared, left);
+    return isEmpty(left);
+  }
+
+  /** The handoff owns these edits now: nothing left for this store to write, but nothing confirmed on disk. */
+  private handedOff(file: Target, done: Changes) {
+    if (!this.forget(sharedOf(file)!, done)) return;
+    clearTimeout(this.timers.get(file));
+    this.timers.delete(file);
+    this.failed.delete(file);
+    this.retryAttempt.delete(file);
+    const retry = this.retryTimers.get(file);
+    if (retry) clearTimeout(retry);
+    this.retryTimers.delete(file);
+  }
+
+  private retryLater(file: Target) {
+    this.failed.add(file);
+    if (this.timers.has(file) || this.retryTimers.has(file)) return;
+    const n = this.retryAttempt.get(file) ?? 0;
+    this.retryAttempt.set(file, n + 1);
+    this.retryTimers.set(file, window.setTimeout(() => { void this.write(file); }, retryDelay(n)));
+  }
+
+  /** One attempt at an .obsidian file: merged onto the file as it is now, or kept for later. */
+  private async writeObsidian(file: Target, shared: SharedFile, source: string): Promise<void> {
+    const changes = this.obsidianChanges.get(shared);
+    if (!changes || isEmpty(changes)) {
+      this.landed(file);
+      return;
+    }
+    const taken: Changes = { values: new Map(changes.values), bookmarks: changes.bookmarks.slice() };
+    const result = await writeVaultObsidian(shared, taken, source);
+    if (result === "queued") {
+      this.handedOff(file, taken);
+      return;
+    }
+    if (result.ok) {
+      this.refused.delete(shared);
+      if (this.forget(shared, taken)) this.landed(file);
+      else this.retryLater(file);
+      return;
+    }
+    console.warn(`Settings: .obsidian/${shared} not saved yet (${result.reason}): ${result.error}`);
+    if (result.reason === "broken" && this.refused.get(shared) !== result.error) {
+      // Never overwrite a file Grove can't merge into safely: Obsidian would lose whatever it holds.
+      this.refused.set(shared, result.error);
+      notice([`Grove didn't save this setting to Obsidian: ${result.error}.`, "It applies here, and Grove tries again while the vault is open."]);
+    }
+    this.retryLater(file);
+  }
+
+  /** Nothing of `file` is waiting any more, and it is on disk. */
+  private landed(file: Target) {
+    if (this.timers.has(file)) return;
+    this.failed.delete(file);
+    this.retryAttempt.delete(file);
+    const waiters = this.saveWaiters.get(file) ?? [];
+    this.saveWaiters.delete(file);
+    for (const resolve of waiters) resolve();
+  }
+
   private async writeOnce(file: Target): Promise<void> {
     // Clear the timer only as this attempt takes its snapshot, so a change
     // that arrives while the write is in flight keeps the timer it just armed.
@@ -311,6 +439,8 @@ class SettingsStore {
     if (retry) clearTimeout(retry);
     this.retryTimers.delete(file);
     const source = pageVault() || backendRoot();
+    const shared = sharedOf(file);
+    if (shared) return this.writeObsidian(file, shared, source);
     if (writesSealed() || (pageVault() && backendRoot() !== pageVault())) {
       this.failed.add(file);
       const text = this.snapshot(file);
@@ -318,21 +448,7 @@ class SettingsStore {
       return;
     }
     const gen = this.generation.get(file) ?? 0;
-    const shared = sharedOf(file);
-    if (shared) {
-      // Merge into the file as it is now: Obsidian (or Obsidian Sync) may have changed it since.
-      try {
-        this.obsidianText.set(shared, await api.readConfig(file));
-      } catch (err) {
-        console.warn(`Settings: could not read .obsidian/${shared} before saving`, err);
-      }
-    }
-    const text = this.snapshot(file);
-    if (text === null) {
-      // Nothing to write: the change is already on disk, or the file can't be merged safely.
-      this.settled(file, gen);
-      return;
-    }
+    const text = this.snapshot(file)!;
     try {
       const status = await writeVaultConfig(file, text, source);
       if (status === "queued") {
@@ -349,32 +465,18 @@ class SettingsStore {
       this.retryTimers.set(file, window.setTimeout(() => { void this.write(file); }, retryDelay(n)));
       return;
     }
-    if (shared) this.obsidianText.set(shared, text);
     this.settled(file, gen);
   }
 
   /** The newest text is on disk (unless a newer change came in meanwhile). */
   private settled(file: Target, gen: number) {
-    if ((this.generation.get(file) ?? 0) !== gen || this.timers.has(file)) return;
-    this.failed.delete(file);
-    this.retryAttempt.delete(file);
-    const shared = sharedOf(file);
-    if (shared) this.obsidianChanges.delete(shared);
+    if ((this.generation.get(file) ?? 0) !== gen) return;
+    this.landed(file);
   }
 
-  /** The text to write, or null when there is nothing to write. */
+  /** A .grove file's text to write (null for an .obsidian one: those are written as edits). */
   private snapshot(file: Target): string | null {
-    const shared = sharedOf(file);
-    if (shared) {
-      const merged = mergeObsidian(shared, this.obsidianText.get(shared) ?? null, this.obsidianChanges.get(shared) ?? { values: new Map(), bookmarks: [] });
-      if ("error" in merged) {
-        // Never overwrite a file Grove can't read: Obsidian would lose whatever it holds.
-        console.warn(`Settings: not saved, ${merged.error}`);
-        notice([`Grove didn't save this setting to Obsidian: ${merged.error}.`, "It applies until Grove closes."]);
-        return null;
-      }
-      return merged.changed ? merged.text : null;
-    }
+    if (sharedOf(file)) return null;
     if (file === "hotkeys.json") return serializeHotkeys(this.hotkeyMap);
     if (file === "types.json") return serializeTypes(this.typeMap);
     if (file === "bookmarks.json") return JSON.stringify({ items: this.bookmarkList }, null, 2) + "\n";
@@ -383,6 +485,14 @@ class SettingsStore {
     return serialize(spec, this.values.get(name) as never, this.extras.get(name));
   }
 }
+
+const parseOr = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
 
 /** A copy of a map with one entry set, or removed (null). */
 function withEntry<T>(map: Record<string, T>, key: string, value: T | null): Record<string, T> {

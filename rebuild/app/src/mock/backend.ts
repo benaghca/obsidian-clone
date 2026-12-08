@@ -815,9 +815,15 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       if (!version) return null;
       return { version, text: files.get(String(path))?.content ?? null };
     },
-    write_config: ({ name, content }) => {
+    write_config: ({ name, content, base }) => {
       const key = configName(name);
       JSON.parse(content); // must be JSON, as in the backend
+      if (String(name).startsWith("obsidian/")) {
+        // As config_io::write: only onto the text it was merged onto.
+        const was = (base as { text?: string | null } | null | undefined)?.text;
+        if (was === undefined) throw new Error(`refused: a write to ${name} must name the text it replaces`);
+        if (localStorage.getItem(key) !== was) throw new Error("config-changed-on-disk");
+      }
       try {
         localStorage.setItem(key, content);
       } catch {

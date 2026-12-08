@@ -1,29 +1,52 @@
 // An Obsidian vault's settings, end to end through the settings store: each
 // setting Grove shares with Obsidian is read from .obsidian, a change made in
-// Grove is merged into Obsidian's file (keys Grove doesn't know survive, the
-// rest of the file keeps its bytes), files Grove didn't change are never
-// written, and Grove's own settings stay in .grove.
+// Grove is merged into Obsidian's file as it is when written (keys Grove
+// doesn't know keep their values and order), files Grove didn't change are
+// never written, a file Grove can't read or merge safely is never replaced,
+// and Grove's own settings stay in .grove.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 // The backend: .grove files by name, the vault's .obsidian folder by name (null: no folder), and every write.
+// `unreadable`: files whose read fails (not UTF-8, say). `afterRead`: runs once a read has
+// returned, as another writer (Obsidian Sync, another window) would between Grove's read and write.
 const disk = vi.hoisted(() => ({
   grove: new Map<string, string>(),
   obsidian: null as Map<string, string> | null,
   writes: [] as string[],
+  refused: [] as string[],
+  unreadable: new Set<string>(),
+  afterRead: null as ((name: string) => void) | null,
 }));
 vi.mock("../api", () => ({
   api: {
     readConfig: async (name: string) => {
       if (!name.startsWith("obsidian/")) return disk.grove.get(name) ?? null;
       if (!disk.obsidian) throw new Error("no-obsidian-folder");
-      return disk.obsidian.get(name.slice("obsidian/".length)) ?? null;
+      const file = name.slice("obsidian/".length);
+      if (disk.unreadable.has(file)) throw new Error(`not a settings file: ${name} isn't UTF-8`);
+      const text = disk.obsidian.get(file) ?? null;
+      const after = disk.afterRead;
+      disk.afterRead = null;
+      after?.(file);
+      return text;
     },
-    writeConfig: async (name: string, content: string) => {
+    // As config_io::write: an .obsidian write lands only on the text it was merged onto.
+    writeConfig: async (name: string, content: string, base?: { text: string | null }) => {
       JSON.parse(content);
+      if (!name.startsWith("obsidian/")) {
+        disk.writes.push(name);
+        disk.grove.set(name, content);
+        return;
+      }
+      if (!disk.obsidian) throw new Error("no-obsidian-folder");
+      const file = name.slice("obsidian/".length);
+      if (!base) throw new Error("refused: no base");
+      if (disk.unreadable.has(file) || (disk.obsidian.get(file) ?? null) !== base.text) {
+        disk.refused.push(name);
+        throw new Error("config-changed-on-disk");
+      }
       disk.writes.push(name);
-      if (!name.startsWith("obsidian/")) disk.grove.set(name, content);
-      else if (!disk.obsidian) throw new Error("no-obsidian-folder");
-      else disk.obsidian.set(name.slice("obsidian/".length), content);
+      disk.obsidian.set(file, content);
     },
   },
 }));
@@ -33,6 +56,11 @@ vi.mock("../shell/notice", () => ({ notice: (lines: unknown) => notices.push(lin
 (globalThis as { window?: unknown }).window ??= globalThis;
 
 const { settings } = await import("./store");
+const { FILES } = await import("./schema");
+const { isSharedKey } = await import("./obsidian");
+const { flushHandoff, preserveAccepted, queuedConfig, setConfigCapture } = await import("../vaultWrite");
+const { resetBackendRootForTests, setBackendRoot } = await import("../vaultRoot");
+const { sealWrites, unsealWrites } = await import("../saveSeal");
 
 // Fixture files as vanilla Obsidian writes them: two-space JSON, no newline at the end,
 // keys Grove doesn't know (Obsidian's own, or a newer version's) mixed in.
@@ -102,11 +130,17 @@ beforeEach(() => {
   disk.grove.clear();
   disk.obsidian = null;
   disk.writes.length = 0;
+  disk.refused.length = 0;
+  disk.unreadable.clear();
+  disk.afterRead = null;
   notices.length = 0;
 });
 
 afterEach(async () => {
+  disk.unreadable.clear();
+  unsealWrites();
   await settings.flush();
+  resetBackendRootForTests();
   vi.useRealTimers();
 });
 
@@ -123,7 +157,9 @@ test("each setting Grove shares with Obsidian is read from .obsidian", async () 
   const app = settings.get("app.json");
   expect([app.newFileLocation, app.newFileFolderPath, app.attachmentFolderPath]).toEqual(["folder", "Inbox", "00 - System/Attachments"]);
   expect([app.useMarkdownLinks, app.newLinkFormat, app.alwaysUpdateLinks, app.promptDelete]).toEqual([false, "shortest", true, false]);
-  expect([app.readableLineLength, app.spellcheck, app.defaultViewMode, app.showLineNumber, app.autoConvertHTML]).toEqual([false, false, "preview", true, false]);
+  expect([app.readableLineLength, app.spellcheck, app.defaultViewMode, app.showLineNumber]).toEqual([false, false, "preview", true]);
+  // Grove's own: Obsidian's key for it isn't confirmed, so app.json's autoConvertHtml is left alone.
+  expect(app.autoConvertHTML).toBe(true);
   const look = settings.get("appearance.json");
   expect([look.theme, look.accentColor, look.baseFontSize, look.showRibbon]).toEqual(["light", "#e0457b", 18, false]);
   const plugins = settings.get("core-plugins.json");
@@ -141,6 +177,54 @@ test("each setting Grove shares with Obsidian is read from .obsidian", async () 
   // Opening reads; it writes nothing anywhere.
   expect(disk.writes).toEqual([]);
   untouchedExcept();
+});
+
+/** Two values Grove accepts for a key, neither its default: one to read, one to write back. */
+function twoValues(spec: { default: unknown; valid(v: unknown): boolean }): [unknown, unknown] {
+  const d = spec.default;
+  const candidates: unknown[] =
+    typeof d === "boolean"
+      ? [!d, !d]
+      : typeof d === "number"
+        ? [d + 1, d + 2, d - 1, d / 2, 0.25, 0.75, 3, 7, 20, 100, 1.5]
+        : typeof d === "string"
+          ? ["preview", "hidden", "source", "folder", "current", "relative", "absolute", "none", "dark", "light", "#123456", "#abcdef", "Fira Code", "Inter", "Inbox/Sub", "D MMM YYYY", "x", "y"]
+          : [["Archive/"], ["Old/", "Tmp/"], [{ query: "tag:#a", color: { a: 1, rgb: 255 } }], [{ query: "path:x", color: { a: 1, rgb: 0 } }]];
+  const ok = candidates.filter((v) => spec.valid(v) && JSON.stringify(v) !== JSON.stringify(d));
+  return typeof d === "boolean" ? [!d, d] : [ok[0], ok[1] ?? d];
+}
+
+const THEME_IN_OBSIDIAN: Record<string, string> = { dark: "obsidian", light: "moonstone", system: "system" };
+const inObsidian = (file: string, key: string, v: unknown) => (file === "appearance.json" && key === "theme" ? THEME_IN_OBSIDIAN[v as string] : v);
+
+test("every shared key: read from Obsidian's file, and a change written back into it with an unknown key kept", async () => {
+  const shared = (Object.keys(FILES) as (keyof typeof FILES)[]).filter((file) => file !== "file-recovery.json");
+  let keys = 0;
+  for (const file of shared) {
+    const spec = FILES[file] as Record<string, { default: unknown; valid(v: unknown): boolean }>;
+    for (const [key, field] of Object.entries(spec)) {
+      if (!isSharedKey(file, key)) continue;
+      keys++;
+      const [read, write] = twoValues(field);
+      expect(read, `${file} ${key}`).not.toBeUndefined();
+      const fixture = file === "core-plugins.json"
+        ? JSON.stringify({ "unknown-plugin": true, [key]: read }, null, 2)
+        : JSON.stringify({ futureKey: { keep: [1, "two"] }, [key]: inObsidian(file, key, read) }, null, 2);
+      await openVault({ [file]: fixture });
+      expect((settings.get(file) as Record<string, unknown>)[key], `read ${file} ${key}`).toEqual(read);
+      disk.writes.length = 0;
+      (settings.set as (f: string, k: string, v: unknown) => boolean)(file, key, write);
+      await settle();
+      expect(disk.writes, `${file} ${key}`).toEqual([`obsidian/${file}`]);
+      const after = JSON.parse(disk.obsidian!.get(file)!);
+      expect(after[key], `write ${file} ${key}`).toEqual(inObsidian(file, key, write));
+      expect(Object.keys(after)[0]).toBe(file === "core-plugins.json" ? "unknown-plugin" : "futureKey");
+      if (file !== "core-plugins.json") expect(after.futureKey).toEqual({ keep: [1, "two"] });
+      expect(disk.grove.size, `${file} ${key}`).toBe(0);
+    }
+  }
+  // app 23, appearance 8, core plugins, daily notes 4, templates 3, backlink, graph 20, note composer, canvas 2.
+  expect(keys).toBeGreaterThan(70);
 });
 
 test("Obsidian's dark and system themes, and the older list form of core-plugins.json", async () => {
@@ -180,17 +264,15 @@ test("a change is merged into Obsidian's file: unknown keys survive, other files
   expect(disk.grove.size).toBe(0);
 });
 
-test("Grove's spelling and values become Obsidian's: autoConvertHtml, the theme names", async () => {
+test("Grove's theme names become Obsidian's; HTML paste stays Grove's own, never a guessed key in app.json", async () => {
   await openVault();
-  settings.set("app.json", "autoConvertHTML", true);
+  settings.set("app.json", "autoConvertHTML", false);
   settings.set("appearance.json", "theme", "dark");
   settings.set("appearance.json", "baseFontSize", 20);
   await settle();
-  const app = JSON.parse(disk.obsidian!.get("app.json")!);
-  expect(app.autoConvertHtml).toBe(true);
-  expect("autoConvertHTML" in app).toBe(false);
   expect(JSON.parse(disk.obsidian!.get("appearance.json")!)).toEqual({ ...JSON.parse(OBSIDIAN["appearance.json"]), theme: "obsidian", baseFontSize: 20 });
-  untouchedExcept("app.json", "appearance.json");
+  expect(JSON.parse(disk.grove.get("app.json")!)).toEqual({ autoConvertHTML: false });
+  untouchedExcept("appearance.json");
 });
 
 test("the merge starts from the file as it is now, so a change Obsidian Sync made meanwhile survives", async () => {
@@ -239,15 +321,167 @@ test("setting a value the file already holds writes nothing, and a compact file 
   expect(disk.obsidian!.get("backlink.json")).toBe('{"backlinkInDocument":false,"sortOrder":"alphabetical"}');
 });
 
-test("a broken .obsidian file is never overwritten: the change applies until Grove closes, and a notice says so", async () => {
+test("a broken .obsidian file is never overwritten: the change applies and stays pending, a notice says so once, and it lands once the file is fixed", async () => {
   await openVault({ ...OBSIDIAN, "templates.json": '{ "folder": "Tem' });
   expect(settings.get("templates.json").folder).toBe("");
   settings.set("templates.json", "folder", "Templates");
   await settle();
+  await vi.advanceTimersByTimeAsync(10_000);
   expect(disk.writes).toEqual([]);
   expect(disk.obsidian!.get("templates.json")).toBe('{ "folder": "Tem');
   expect(settings.get("templates.json").folder).toBe("Templates");
+  expect(notices).toHaveLength(1);
   expect(String(notices[0])).toContain(".obsidian/templates.json isn't valid JSON");
+  expect(settings.hasUnsaved()).toBe(true);
+  // Sync brings a good copy: the pending change is merged onto it.
+  disk.obsidian!.set("templates.json", '{\n  "folder": "T",\n  "dateFormat": "YYYY"\n}');
+  await settle();
+  expect(JSON.parse(disk.obsidian!.get("templates.json")!)).toEqual({ folder: "Templates", dateFormat: "YYYY" });
+  expect(settings.hasUnsaved()).toBe(false);
+});
+
+test("an existing file that is empty, or holds the wrong kind of container, is refused, never replaced", async () => {
+  const broken: Record<string, string> = {
+    "app.json": "",
+    "canvas.json": "  \n",
+    "types.json": '{"types":["status"],"x":1}',
+    "bookmarks.json": '{"items":{"0":{"type":"file","path":"A.md"}}}',
+  };
+  await openVault({ ...OBSIDIAN, ...broken });
+  settings.set("app.json", "spellcheck", false);
+  settings.set("canvas.json", "snapToGrid", false);
+  settings.setPropertyType("due", "date");
+  settings.editBookmarks([{ op: "add", item: { type: "file", ctime: 1, path: "B.md" } }]);
+  await settle();
+  expect(disk.writes).toEqual([]);
+  for (const [name, text] of Object.entries(broken)) expect(disk.obsidian!.get(name), name).toBe(text);
+  const said = notices.map(String).join("\n");
+  expect(said).toContain(".obsidian/app.json is empty");
+  expect(said).toContain(".obsidian/canvas.json is empty");
+  expect(said).toContain("types.json holds types Grove can't read");
+  expect(said).toContain("bookmarks.json holds bookmarks Grove can't read");
+});
+
+test("a file whose data a rewrite would alter (a big integer, integer-like keys) is refused; ordinary unknown values keep their values and order", async () => {
+  const big = '{\n  "spellcheck": true,\n  "pluginCounter": 9007199254740993\n}';
+  const ordered = '{\n  "showTags": false,\n  "b": 1,\n  "10": "ten",\n  "2": "two"\n}';
+  await openVault({ ...OBSIDIAN, "app.json": big, "graph.json": ordered });
+  settings.set("app.json", "spellcheck", false);
+  settings.set("graph.json", "showTags", true);
+  await settle();
+  expect(disk.writes).toEqual([]);
+  expect(disk.obsidian!.get("app.json")).toBe(big);
+  expect(disk.obsidian!.get("graph.json")).toBe(ordered);
+  expect(notices.map(String).join("\n")).toContain("number or key order Grove can't write back exactly");
+  // Unknown keys of every JSON kind, in the file's order, survive a change byte for byte in value.
+  const odd = '{"zeta":[1,2.5,-3e-7,{"k":null}],"spellcheck":true,"alpha":"\\u00e9\\n","10":2,"n":9007199254740992}';
+  await openVault({ ...OBSIDIAN, "app.json": odd });
+  settings.set("app.json", "spellcheck", false);
+  await settle();
+  // An array-index key ("10") moves to the front in JavaScript, so this one is refused too; without it, it goes through.
+  expect(disk.obsidian!.get("app.json")).toBe(odd);
+  const plain = '{"zeta":[1,2.5,-3e-7,{"k":null}],"spellcheck":true,"alpha":"\\u00e9\\n","n":9007199254740992}';
+  await openVault({ ...OBSIDIAN, "app.json": plain });
+  settings.set("app.json", "spellcheck", false);
+  await settle();
+  const after = disk.obsidian!.get("app.json")!;
+  expect(Object.keys(JSON.parse(after))).toEqual(["zeta", "spellcheck", "alpha", "n"]);
+  expect(JSON.parse(after)).toEqual({ ...JSON.parse(plain), spellcheck: false });
+  expect(after).toContain("9007199254740992");
+});
+
+test("a file that becomes unreadable between open and save is not written, and the change waits until it reads again", async () => {
+  await openVault();
+  disk.unreadable.add("app.json");
+  settings.set("app.json", "readableLineLength", true);
+  await settle();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(disk.writes).toEqual([]);
+  expect(disk.obsidian!.get("app.json")).toBe(OBSIDIAN["app.json"]);
+  expect(settings.hasUnsaved()).toBe(true);
+  disk.unreadable.delete("app.json");
+  await settle();
+  expect(JSON.parse(disk.obsidian!.get("app.json")!)).toEqual({ ...JSON.parse(OBSIDIAN["app.json"]), readableLineLength: true });
+  expect(settings.hasUnsaved()).toBe(false);
+});
+
+test("a writer that changes the file between Grove's read and write is never overwritten: Grove reads and merges again", async () => {
+  await openVault();
+  // Sync changes another key just after Grove's read.
+  disk.afterRead = (file) => {
+    if (file === "daily-notes.json") disk.obsidian!.set(file, JSON.stringify({ ...JSON.parse(OBSIDIAN["daily-notes.json"]), folder: "Daily" }, null, 2));
+  };
+  settings.set("daily-notes.json", "autorun", true);
+  await settle();
+  expect(disk.refused).toEqual(["obsidian/daily-notes.json"]);
+  expect(JSON.parse(disk.obsidian!.get("daily-notes.json")!)).toEqual({ folder: "Daily", format: "YYYY-MM-DD dddd", template: "00 - System/Templates/Daily", autorun: true });
+  // Sync leaves half a file just after Grove's read: refused, then the merge refuses the broken file.
+  disk.afterRead = (file) => disk.obsidian!.set(file, '{"folder": "Da');
+  settings.set("daily-notes.json", "autorun", false);
+  await settle();
+  expect(disk.obsidian!.get("daily-notes.json")).toBe('{"folder": "Da');
+  expect(settings.hasUnsaved()).toBe(true);
+});
+
+test("on a vault switch the pending edits are handed off, not a snapshot, and merged onto the file as it is when finally written", async () => {
+  setBackendRoot("/vault-a");
+  setConfigCapture(() => settings.pendingText());
+  await openVault();
+  settings.set("app.json", "readableLineLength", true);
+  settings.setPropertyType("due", "date");
+  // The switch seals writes and preserves what is pending.
+  sealWrites();
+  expect(preserveAccepted("/vault-a")).toBe(false); // no webview storage in this test: kept in memory only
+  expect(settings.hasUnsaved()).toBe(false);
+  const queued = JSON.parse(queuedConfig("/vault-a", "obsidian/app.json")!);
+  expect(queued).toEqual({ edits: 1, values: [["readableLineLength", true]], bookmarks: [] });
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(disk.writes).toEqual([]);
+  // Meanwhile Sync changes app.json and types.json.
+  const synced = { ...JSON.parse(OBSIDIAN["app.json"]), spellcheck: true, newKeyFromSync: 1 };
+  disk.obsidian!.set("app.json", JSON.stringify(synced, null, 2));
+  disk.obsidian!.set("types.json", JSON.stringify({ types: { status: "text", mood: "text" } }, null, 2));
+  // The next page opens the vault: its view includes the handed-off edits.
+  await settings.load();
+  expect(settings.get("app.json").readableLineLength).toBe(true);
+  expect(settings.get("app.json").spellcheck).toBe(true);
+  expect(settings.propertyTypes).toEqual({ status: "text", mood: "text", due: "date" });
+  unsealWrites();
+  expect(await flushHandoff()).toBe(true);
+  expect(JSON.parse(disk.obsidian!.get("app.json")!)).toEqual({ ...synced, readableLineLength: true });
+  expect(JSON.parse(disk.obsidian!.get("types.json")!)).toEqual({ types: { status: "text", mood: "text", due: "date" } });
+  expect(queuedConfig("/vault-a", "obsidian/app.json")).toBeUndefined();
+});
+
+test("handed-off edits that meet a broken file stay queued, and are not replayed as a snapshot", async () => {
+  setBackendRoot("/vault-a");
+  setConfigCapture(() => settings.pendingText());
+  await openVault();
+  settings.set("canvas.json", "snapToGrid", false);
+  sealWrites();
+  preserveAccepted("/vault-a");
+  disk.obsidian!.set("canvas.json", "{oops");
+  unsealWrites();
+  expect(await flushHandoff()).toBe(false);
+  expect(disk.obsidian!.get("canvas.json")).toBe("{oops");
+  expect(queuedConfig("/vault-a", "obsidian/canvas.json")).toBeDefined();
+  disk.obsidian!.set("canvas.json", '{"snapToGrid":true,"extra":[1]}');
+  expect(await flushHandoff()).toBe(true);
+  expect(JSON.parse(disk.obsidian!.get("canvas.json")!)).toEqual({ snapToGrid: false, extra: [1] });
+});
+
+test("whenSaved waits until the change is on disk: not while the file is refused", async () => {
+  await openVault({ ...OBSIDIAN, "bookmarks.json": "{broken" });
+  settings.editBookmarks([{ op: "add", item: { type: "file", ctime: 1, path: "A.md" } }]);
+  let saved = false;
+  void settings.whenSaved("bookmarks.json").then(() => (saved = true));
+  await settle();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(saved).toBe(false);
+  disk.obsidian!.set("bookmarks.json", '{"items":[]}');
+  await settle();
+  expect(saved).toBe(true);
+  expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!)).toEqual({ items: [{ type: "file", ctime: 1, path: "A.md" }] });
 });
 
 test("core plugins: one id flips in either form, Obsidian's other plugins untouched", async () => {

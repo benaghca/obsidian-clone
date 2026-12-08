@@ -190,11 +190,11 @@ pub fn eligible(rel: &str) -> bool {
 pub fn policy_from_vault(vault_root: &Path) -> Policy {
     let mut policy = Policy::default();
     // Each settings file is read once. The old helpers re-read it per field.
-    let obsidian = fs::symlink_metadata(vault_root.join(".obsidian")).is_ok_and(|md| md.is_dir());
-    let plugins = if obsidian {
-        json_value(vault_root, ".obsidian", "core-plugins.json")
-    } else {
-        json_value(vault_root, ".grove", "core-plugins.json")
+    // Obsidian's switch in an Obsidian vault; .grove's otherwise. A file that can't be read
+    // leaves history on (the default) rather than guessing.
+    let plugins = match json_value(vault_root, "obsidian/core-plugins.json") {
+        Err(err) if err == crate::fsutil::NO_OBSIDIAN => json_value(vault_root, "core-plugins.json").ok().flatten(),
+        other => other.ok().flatten(),
     };
     match plugins {
         Some(serde_json::Value::Array(ids)) => {
@@ -207,7 +207,7 @@ pub fn policy_from_vault(vault_root: &Path) -> Policy {
         }
         None => {}
     }
-    if let Some(file) = json_value(vault_root, ".grove", "file-recovery.json") {
+    if let Some(file) = json_value(vault_root, "file-recovery.json").ok().flatten() {
         if let Some(mins) = file.get("interval").and_then(|value| value.as_i64()) {
             if (MIN_INTERVAL_MIN..=MAX_INTERVAL_MIN).contains(&mins) {
                 policy.interval_ms = (mins as u64) * 60 * 1000;
@@ -1470,14 +1470,16 @@ fn clamp_page(limit: u32) -> usize {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Dir,
     File,
     Symlink,
     Other,
 }
 
-struct Dir {
+/// A directory held open by descriptor; children are opened relative to it, never
+/// following a symlink. Settings files (`config_io`) use it too.
+pub(crate) struct Dir {
     file: File,
 }
 
@@ -1492,6 +1494,23 @@ impl Dir {
         })
     }
 
+    /// The vault folder itself, by path (the trusted anchor; it may be reached through a symlink).
+    pub(crate) fn open_path(path: &Path) -> io::Result<Self> {
+        let c = c_name(path.as_os_str())?;
+        let fd = unsafe { openat(AT_FDCWD, c.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            file: unsafe { File::from_raw_fd(fd) },
+        })
+    }
+
+    /// Flush the folder's entries (a rename into it) to disk.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
     fn raw(&self) -> i32 {
         self.file.as_raw_fd()
     }
@@ -1502,14 +1521,14 @@ impl Dir {
         })
     }
 
-    fn open_dir_child(&self, name: &OsStr) -> io::Result<Self> {
+    pub(crate) fn open_dir_child(&self, name: &OsStr) -> io::Result<Self> {
         let fd = self.open_at(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)?;
         Ok(Self {
             file: unsafe { File::from_raw_fd(fd) },
         })
     }
 
-    fn mkdir(&self, name: &OsStr) -> io::Result<()> {
+    pub(crate) fn mkdir(&self, name: &OsStr) -> io::Result<()> {
         let c = c_name(name)?;
         let rc = unsafe { mkdirat(self.raw(), c.as_ptr(), 0o755) };
         if rc < 0 {
@@ -1522,7 +1541,7 @@ impl Dir {
         Ok(())
     }
 
-    fn classify(&self, name: &OsStr) -> io::Result<Kind> {
+    pub(crate) fn classify(&self, name: &OsStr) -> io::Result<Kind> {
         // O_PATH does not open the inode, so a device node or a fifo cannot
         // block or invoke a driver. O_NOFOLLOW plus O_PATH yields the symlink
         // itself on Linux; other kernels return ELOOP. Neither is a file.
@@ -1554,7 +1573,7 @@ impl Dir {
         Ok(names)
     }
 
-    fn unlink(&self, name: &OsStr, directory: bool) -> io::Result<()> {
+    pub(crate) fn unlink(&self, name: &OsStr, directory: bool) -> io::Result<()> {
         let c = c_name(name)?;
         let flags = if directory { AT_REMOVEDIR } else { 0 };
         if unsafe { unlinkat(self.raw(), c.as_ptr(), flags) } < 0 {
@@ -1567,16 +1586,16 @@ impl Dir {
         Ok(())
     }
 
-    fn rename_child(&self, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
+    pub(crate) fn rename_child(&self, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
         rename_at(self, from, to_dir, to)
     }
 
-    fn create_new(&self, name: &OsStr) -> io::Result<File> {
+    pub(crate) fn create_new(&self, name: &OsStr) -> io::Result<File> {
         let fd = self.open_at(name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)?;
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    fn open_file(&self, name: &OsStr) -> io::Result<File> {
+    pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<File> {
         let fd = self.open_at(name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)?;
         let file = unsafe { File::from_raw_fd(fd) };
         let meta = file.metadata()?;
@@ -1627,7 +1646,7 @@ fn ident(file: &File) -> io::Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
-fn is_missing(err: &io::Error) -> bool {
+pub(crate) fn is_missing(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(2)
 }
 
@@ -1637,7 +1656,7 @@ fn is_eloop(err: &io::Error) -> bool {
 
 /// O_DIRECTORY|O_NOFOLLOW on a symlink is ENOTDIR (20) on this kernel and ELOOP
 /// (40) on others. A regular file is also ENOTDIR. Neither may be treated as missing.
-fn is_not_dir(err: &io::Error) -> bool {
+pub(crate) fn is_not_dir(err: &io::Error) -> bool {
     is_eloop(err) || err.raw_os_error() == Some(20)
 }
 
@@ -1653,19 +1672,10 @@ fn is_absent_msg(err: &str) -> bool {
     err.ends_with("(os error 2)") || err.contains("No such file")
 }
 
-fn json_value(vault_root: &Path, folder: &str, name: &str) -> Option<serde_json::Value> {
-    let dir = vault_root.join(folder);
-    let dir_meta = fs::symlink_metadata(&dir).ok()?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return None;
-    }
-    let full = dir.join(name);
-    let meta = fs::symlink_metadata(&full).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1_048_576 {
-        return None;
-    }
-    let text = fs::read_to_string(full).ok()?;
-    serde_json::from_str(&text).ok()
+/// A settings file's JSON through the same anchored, no-link reads as the config commands
+/// (`config_io`): `Ok(None)` when missing or not JSON, `Err` when it can't be read.
+fn json_value(vault_root: &Path, name: &str) -> Result<Option<serde_json::Value>, String> {
+    Ok(crate::config_io::read(vault_root, name)?.and_then(|text| serde_json::from_str(&text).ok()))
 }
 
 fn vault_key(vault: &Path) -> String {

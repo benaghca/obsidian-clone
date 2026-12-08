@@ -18,6 +18,7 @@
 
 mod clipboard;
 mod config;
+mod config_io;
 mod edit;
 #[cfg(test)]
 mod edit_fuzz;
@@ -706,12 +707,19 @@ fn read_config(state: State<'_, AppState>, name: String) -> Result<Option<String
     read_vault(&state, |v| v.read_config(&name))
 }
 
+/// The text an `.obsidian` write was merged onto: `{ "text": null }` when the file was missing.
+#[derive(serde::Deserialize)]
+pub(crate) struct ConfigBase {
+    text: Option<String>,
+}
+
 /// Write a settings file (JSON) into the vault's `.grove/` folder, or `obsidian/<name>` into
-/// its existing `.obsidian/` folder, atomically.
+/// its existing `.obsidian/` folder, atomically. An `obsidian/` write needs `base` and is
+/// refused with `config-changed-on-disk` when the file no longer holds it.
 #[tauri::command(async)]
-fn write_config(ticket: WriteTicket, state: State<'_, AppState>, name: String, content: String) -> Reply<Result<(), String>> {
+fn write_config(ticket: WriteTicket, state: State<'_, AppState>, name: String, content: String, base: Option<ConfigBase>) -> Reply<Result<(), String>> {
     write_vault(&state, ticket, move |v| {
-        v.write_config(&name, &content)?;
+        v.write_config(&name, &content, base.as_ref().map(|b| b.text.as_deref()))?;
         if matches!(name.as_str(), "core-plugins.json" | "file-recovery.json" | "obsidian/core-plugins.json") {
             history::refresh_policy_cache(&v.root);
         }

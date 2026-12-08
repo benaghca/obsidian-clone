@@ -49,22 +49,30 @@ export class Bookmarks {
     });
   }
 
-  /** After the vault's settings are loaded: carry over bookmarks Grove kept in the webview's storage. */
+  /**
+   * After the vault's settings are loaded: carry over bookmarks Grove kept in the webview's
+   * storage. The old list is deleted only once the file on disk holds every one of them, so a
+   * refused or interrupted save (or one only handed off to another window) loses nothing.
+   */
   load() {
     const key = legacyKey(this.ws.vault.path);
     const saved = readStored(key, []);
+    const legacy = Array.isArray(saved) ? saved.filter((p): p is string => typeof p === "string") : [];
     if (Array.isArray(saved) && saved.length) {
-      const now = Date.now();
-      const known = new Set(bookmarkedPaths(settings.bookmarks));
-      settings.editBookmarks(
-        saved
-          .filter((p): p is string => typeof p === "string" && !known.has(p))
-          .map((path) => ({ op: "add", item: { type: this.ws.vault.entry(path)?.is_dir ? "folder" : "file", ctime: now, path } })),
-      );
-      try {
-        localStorage.removeItem(key);
-      } catch {
-        // storage disabled: nothing was there to carry over
+      const onDisk = new Set(bookmarkedPaths(settings.bookmarksOnDisk));
+      const missing = legacy.filter((path) => !onDisk.has(path));
+      const forget = () => {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          // storage disabled: nothing was there to carry over
+        }
+      };
+      if (!missing.length) forget();
+      else {
+        const now = Date.now();
+        settings.editBookmarks(missing.map((path) => ({ op: "add", item: { type: this.ws.vault.entry(path)?.is_dir ? "folder" : "file", ctime: now, path } })));
+        void settings.whenSaved("bookmarks.json").then(forget);
       }
     }
     this.refresh();

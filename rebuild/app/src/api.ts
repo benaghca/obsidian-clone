@@ -295,8 +295,12 @@ export const api = {
    * reads one of Obsidian's from .obsidian, and fails with "no-obsidian-folder" in a vault without one.
    */
   readConfig: (name: string) => call<string | null>("read_config", { name }),
-  /** Write a settings file (JSON) into the vault's .grove folder, or `obsidian/<name>` into its .obsidian folder. */
-  writeConfig: (name: string, content: string) => call<void>("write_config", { name, content }),
+  /**
+   * Write a settings file (JSON) into the vault's .grove folder, or `obsidian/<name>` into its
+   * .obsidian folder. An `obsidian/` write names the text it was merged onto (`base`, null text:
+   * the file was missing) and fails with "config-changed-on-disk" when the file no longer holds it.
+   */
+  writeConfig: (name: string, content: string, base?: { text: string | null }) => call<void>("write_config", { name, content, base: base ?? null }),
   /** Cinder's settings file, read only: `cinder`/`settings.json` (null if missing). */
   readForeignConfig: (source: "cinder", name: string) => call<string | null>("read_foreign_config", { source, name }),
   openExternal,

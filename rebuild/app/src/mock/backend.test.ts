@@ -239,13 +239,17 @@ test("obsidian/<name> reads and writes the allowlisted .obsidian files, and only
     vi.stubGlobal("localStorage", storageOf(new Map([["grove.mock.obsidian:workspace.json", "{}"]])));
     const obsidian = createMockBackend();
     expect(await obsidian.invoke("read_config", { name: "obsidian/app.json" })).toBeNull();
-    await obsidian.invoke("write_config", { name: "obsidian/app.json", content: '{\n  "spellcheck": false\n}' });
+    // As config_io::write: a write must name the text it replaces, and lands only on that text.
+    await expect(obsidian.invoke("write_config", { name: "obsidian/app.json", content: "{}" })).rejects.toThrow("must name the text");
+    await expect(obsidian.invoke("write_config", { name: "obsidian/app.json", content: "{}", base: { text: "{}" } })).rejects.toThrow("config-changed-on-disk");
+    await obsidian.invoke("write_config", { name: "obsidian/app.json", content: '{\n  "spellcheck": false\n}', base: { text: null } });
     expect(await obsidian.invoke("read_config", { name: "obsidian/app.json" })).toBe('{\n  "spellcheck": false\n}');
+    await expect(obsidian.invoke("write_config", { name: "obsidian/app.json", content: "{}", base: { text: null } })).rejects.toThrow("config-changed-on-disk");
     for (const name of ["obsidian/workspace.json", "obsidian/community-plugins.json", "obsidian/../app.json", "obsidian/plugins/x/data.json"]) {
       await expect(obsidian.invoke("read_config", { name })).rejects.toThrow("invalid config name");
       await expect(obsidian.invoke("write_config", { name, content: "{}" })).rejects.toThrow("invalid config name");
     }
-    await expect(obsidian.invoke("write_config", { name: "obsidian/app.json", content: "{nope" })).rejects.toThrow();
+    await expect(obsidian.invoke("write_config", { name: "obsidian/app.json", content: "{nope", base: { text: '{\n  "spellcheck": false\n}' } })).rejects.toThrow();
     expect(await obsidian.invoke("read_config", { name: "obsidian/app.json" })).toBe('{\n  "spellcheck": false\n}');
   } finally { vi.unstubAllGlobals(); }
 });

@@ -22,6 +22,8 @@ import {
   type StoredHandoff,
 } from "./handoffStore";
 import { drainAllows, pathHeld } from "./holdDrain";
+import { type Changes, combineChanges, decodeChanges, encodeChanges, type SharedFile } from "./settings/obsidian";
+import { commitObsidian, type Committed } from "./settings/obsidianWrite";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, bumpPathGen, pathGen, sourceVault } from "./vaultRoot";
 
@@ -43,9 +45,14 @@ interface NoteHandoff {
 interface ConfigHandoff {
   vault: string;
   name: string;
+  /** A .grove file's whole text; for an `obsidian/` name, the edits to merge (settings/obsidian.ts encodeChanges). */
   text: string;
   key: string;
 }
+
+const OBSIDIAN = "obsidian/";
+const isObsidian = (name: string) => name.startsWith(OBSIDIAN);
+const editsOf = (text: string | undefined): Changes | null => (text === undefined ? null : decodeChanges(text));
 
 interface StructHandoff {
   vault: string;
@@ -195,8 +202,18 @@ export function authoritativeNote(vault: string, path: string): string | undefin
   return sending.get(noteKey(vault, path)) ?? notes.get(noteKey(vault, path))?.text;
 }
 
+/** A .grove file's newest text still being handed off. Not for `obsidian/` names: see pendingObsidianEdits. */
 export function authoritativeConfig(vault: string, name: string): string | undefined {
+  if (isObsidian(name)) return undefined;
   return sendingConfig.get(configKey(vault, name)) ?? configs.get(configKey(vault, name))?.text;
+}
+
+/** Edits to one .obsidian file still being handed off (being sent first, then queued), or null. */
+export function pendingObsidianEdits(vault: string, file: SharedFile): Changes | null {
+  const id = configKey(vault, OBSIDIAN + file);
+  const sent = editsOf(sendingConfig.get(id));
+  const queued = editsOf(configs.get(id)?.text);
+  return sent && queued ? combineChanges(sent, queued) : (sent ?? queued);
 }
 
 function heldBack(path: string): boolean {
@@ -420,7 +437,15 @@ function rememberNote(saved: NoteHandoff, write = true): void {
 }
 
 function rememberConfig(saved: ConfigHandoff, write = true): void {
-  configs.set(configKey(saved.vault, saved.name), { ...saved, key: ownKey("c", configKey(saved.vault, saved.name)) });
+  const id = configKey(saved.vault, saved.name);
+  let text = saved.text;
+  if (isObsidian(saved.name)) {
+    // Edits, not a snapshot: newer ones go after those already waiting.
+    const older = editsOf(configs.get(id)?.text);
+    const newer = editsOf(text);
+    if (older && newer) text = encodeChanges(combineChanges(older, newer));
+  }
+  configs.set(id, { ...saved, text, key: ownKey("c", id) });
   if (write) persistOwn();
 }
 
@@ -566,6 +591,19 @@ export async function writeVaultNote(path: string, text: string, notify?: () => 
   return "sent";
 }
 
+/**
+ * Merge edits into one .obsidian file now (settings/obsidianWrite.ts), or hand them off when
+ * this page can't write to `source`. Handed-off edits are merged onto the file as it is when
+ * they are finally written, never a snapshot taken earlier.
+ */
+export async function writeVaultObsidian(file: SharedFile, changes: Changes, source = sourceVault()): Promise<"queued" | Committed> {
+  if (!canSubmit(source)) {
+    rememberConfig({ vault: source, name: OBSIDIAN + file, text: encodeChanges(changes), key: STORE });
+    return "queued";
+  }
+  return track(commitObsidian(file, changes));
+}
+
 export async function writeVaultConfig(name: string, text: string, source = sourceVault()): Promise<"queued" | "sent"> {
   if (!canSubmit(source)) {
     rememberConfig({ vault: source, name, text, key: STORE });
@@ -706,12 +744,31 @@ export async function flushHandoff(): Promise<boolean> {
     ...configEntries.map(async (saved) => {
       const id = configKey(saved.vault, saved.name);
       sendingConfig.set(id, saved.text);
+      const requeue = () => {
+        failed = true;
+        const newer = configs.get(id);
+        if (!newer) configs.set(id, saved);
+        else if (isObsidian(saved.name)) {
+          // Edits queued meanwhile go after these.
+          const both = editsOf(saved.text) && editsOf(newer.text) ? combineChanges(editsOf(saved.text)!, editsOf(newer.text)!) : null;
+          if (both) configs.set(id, { ...newer, text: encodeChanges(both) });
+        }
+      };
       try {
-        await track(api.writeConfig(saved.name, saved.text));
+        if (isObsidian(saved.name)) {
+          const edits = editsOf(saved.text);
+          // Merged onto the file as it is now; a refusal keeps the edits queued, never a stale snapshot.
+          const result = edits ? await track(commitObsidian(saved.name.slice(OBSIDIAN.length) as SharedFile, edits)) : { ok: true };
+          if (!result.ok) {
+            requeue();
+            return;
+          }
+        } else {
+          await track(api.writeConfig(saved.name, saved.text));
+        }
         ack(saved.key, (body) => ({ ...body, configs: (body.configs ?? []).filter((config) => !(config.vault === saved.vault && config.name === saved.name)) }));
       } catch {
-        failed = true;
-        if (!configs.has(id)) configs.set(id, saved);
+        requeue();
       } finally { sendingConfig.delete(id); }
     }),
     ...jobs.map(async (job) => {
