@@ -470,7 +470,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn fire_before_rename(path: &Path) {
+pub(crate) fn fire_before_rename(path: &Path) {
     BEFORE_RENAME.with(|slot| {
         if let Some(mut hook) = slot.borrow_mut().take() {
             hook(path);
@@ -552,12 +552,9 @@ pub fn sweep_temps(root: &Path) -> io::Result<usize> {
         let name = name.to_string_lossy();
         if kind.is_dir() {
             // Hidden folders Grove does not write into. `.grove` is the exception:
-            // settings saves leave temps there, and those are swept. So does the top of
-            // `.obsidian`, where Grove writes Obsidian's settings (never its plugin folders).
-            if name.as_ref() == OBSIDIAN_DIR {
-                removed += sweep_own_temps(&entry.path())?;
-                continue;
-            }
+            // settings saves leave temps there, and those are swept. `.obsidian` is never
+            // swept by path: `config_io` removes its own dead temps there, through the folder
+            // handle, for the allowlisted files only.
             let skipped = SKIP_DIRS.contains(&name.as_ref()) && name.as_ref() != CONFIG_DIR;
             if !skipped {
                 removed += sweep_temps(&entry.path())?;
@@ -577,28 +574,9 @@ pub fn sweep_temps(root: &Path) -> io::Result<usize> {
     Ok(removed)
 }
 
-/// Grove's dead temps directly in `dir`, not in its subfolders.
-fn sweep_own_temps(dir: &Path) -> io::Result<usize> {
-    let mut removed = 0;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(pid) = entry.file_type()?.is_file().then(|| temp_owner(&name.to_string_lossy())).flatten() else {
-            continue;
-        };
-        let live = pid == std::process::id()
-            || cfg!(target_os = "linux") && Path::new("/proc").join(pid.to_string()).exists();
-        if !live {
-            fs::remove_file(entry.path())?;
-            removed += 1;
-        }
-    }
-    Ok(removed)
-}
-
 /// The process that made a temp, when `name` is exactly [`temp_path_for`]'s
 /// `.{name}.{pid}.{nanos}.grove-tmp`. Any other file is not Grove's and is never swept.
-fn temp_owner(name: &str) -> Option<u32> {
+pub(crate) fn temp_owner(name: &str) -> Option<u32> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let (rest, nanos) = name.strip_suffix(TEMP_MARK)?.rsplit_once('.')?;
     let (rest, pid) = rest.rsplit_once('.')?;
@@ -847,17 +825,21 @@ mod tests {
         fs::create_dir_all(dir.path.join(".cinder")).unwrap();
         fs::create_dir_all(dir.path.join(".obsidian/plugins/x")).unwrap();
         fs::create_dir_all(dir.path.join(CONFIG_DIR)).unwrap();
+        let workspace = format!(".workspace.json.{}.1{TEMP_MARK}", u32::MAX);
+        let app = format!(".app.json.{}.1{TEMP_MARK}", u32::MAX);
         fs::write(dir.path.join(".cinder").join(&dead), "keep").unwrap();
-        fs::write(dir.path.join(".obsidian").join(&dead), "drop").unwrap();
+        fs::write(dir.path.join(".obsidian").join(&dead), "keep").unwrap();
+        fs::write(dir.path.join(".obsidian").join(&workspace), "keep").unwrap();
+        fs::write(dir.path.join(".obsidian").join(&app), "keep").unwrap();
         fs::write(dir.path.join(".obsidian/plugins/x").join(&dead), "keep").unwrap();
-        fs::write(dir.path.join(".obsidian/app.json"), "{}").unwrap();
         fs::write(dir.path.join(CONFIG_DIR).join(&dead), "drop").unwrap();
-        assert_eq!(sweep_temps(&dir.path).unwrap(), 2);
+        assert_eq!(sweep_temps(&dir.path).unwrap(), 1);
         assert!(dir.path.join(".cinder").join(&dead).is_file());
-        // Grove writes the top of .obsidian, so its dead temps there go; plugin folders are never touched.
-        assert!(!dir.path.join(".obsidian").join(&dead).exists());
+        // The path-based sweep never enters .obsidian (config_io cleans its own temps there).
+        for name in [&dead, &workspace, &app] {
+            assert!(dir.path.join(".obsidian").join(name).is_file(), "{name}");
+        }
         assert!(dir.path.join(".obsidian/plugins/x").join(&dead).is_file());
-        assert!(dir.path.join(".obsidian/app.json").is_file());
         assert!(!dir.path.join(CONFIG_DIR).join(&dead).exists());
     }
 

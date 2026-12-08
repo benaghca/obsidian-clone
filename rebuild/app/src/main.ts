@@ -521,7 +521,15 @@ if (isTauri) {
   void (async () => {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()));
+      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()), undefined, {
+        discard: async () =>
+          (await confirmDialog({
+            title: "Close without saving?",
+            message: "Some changes couldn't be saved, or kept to save the next time this vault opens. Close anyway and lose them?",
+            confirm: "Close anyway",
+            cancel: "Keep window open",
+          })).ok,
+      });
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }

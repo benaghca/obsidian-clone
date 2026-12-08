@@ -89,9 +89,11 @@ async function fixture(vault) {
   return { root: vault.root, notes, obsidian };
 }
 
+const timings = {};
+// The scratch folder goes whatever happens, a failed check included.
+try {
 const vaultA = await fixture(VAULT_A);
 const vaultB = await fixture(VAULT_B);
-const timings = {};
 
 await withBrowser(async ({ run, send, click, key, press, chord, move, check }) => {
   await send('Browser.grantPermissions', { permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
@@ -369,5 +371,7 @@ await withBrowser(async ({ run, send, click, key, press, chord, move, check }) =
   await run(() => { for (const key of Object.keys(localStorage)) if (key.startsWith('grove.mock.')) localStorage.removeItem(key); sessionStorage.removeItem('grove.mock.openVault'); });
 });
 
-await rm(scratch, { recursive: true, force: true });
+} finally {
+  await rm(scratch, { recursive: true, force: true });
+}
 console.log('TIMINGS', JSON.stringify(timings));

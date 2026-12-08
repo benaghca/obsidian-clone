@@ -76,7 +76,13 @@ extern "C" {
     fn mkdirat(dirfd: i32, pathname: *const i8, mode: u32) -> i32;
     fn unlinkat(dirfd: i32, pathname: *const i8, flags: i32) -> i32;
     fn renameat(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8) -> i32;
+    // glibc 2.28+. Settings files (config_io) publish with RENAME_NOREPLACE or RENAME_EXCHANGE.
+    fn renameat2(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8, flags: u32) -> i32;
+    fn linkat(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8, flags: i32) -> i32;
 }
+
+const RENAME_NOREPLACE: u32 = 1;
+const RENAME_EXCHANGE: u32 = 2;
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -1564,7 +1570,7 @@ impl Dir {
         }
     }
 
-    fn entries(&self) -> io::Result<Vec<std::ffi::OsString>> {
+    pub(crate) fn entries(&self) -> io::Result<Vec<std::ffi::OsString>> {
         let proc = format!("/proc/self/fd/{}", self.raw());
         let mut names = Vec::new();
         for entry in fs::read_dir(proc)? {
@@ -1588,6 +1594,37 @@ impl Dir {
 
     pub(crate) fn rename_child(&self, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
         rename_at(self, from, to_dir, to)
+    }
+
+    /// Rename `from` to `to` in this folder only if `to` doesn't exist (EEXIST otherwise), in one
+    /// step. A filesystem without RENAME_NOREPLACE gets a hard link (which also never replaces)
+    /// and an unlink of `from`.
+    pub(crate) fn rename_noreplace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        let (a, b) = (c_name(from)?, c_name(to)?);
+        if unsafe { renameat2(self.raw(), a.as_ptr(), self.raw(), b.as_ptr(), RENAME_NOREPLACE) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(22) | Some(38) | Some(95)) {
+            return Err(err);
+        }
+        if unsafe { linkat(self.raw(), a.as_ptr(), self.raw(), b.as_ptr(), 0) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.unlink(from, false)
+    }
+
+    /// Swap `a` and `b` in this folder in one step. `Ok(false)` when the filesystem can't.
+    pub(crate) fn exchange(&self, a: &OsStr, b: &OsStr) -> io::Result<bool> {
+        let (x, y) = (c_name(a)?, c_name(b)?);
+        if unsafe { renameat2(self.raw(), x.as_ptr(), self.raw(), y.as_ptr(), RENAME_EXCHANGE) } == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(22) | Some(38) | Some(95)) {
+            return Ok(false);
+        }
+        Err(err)
     }
 
     pub(crate) fn create_new(&self, name: &OsStr) -> io::Result<File> {

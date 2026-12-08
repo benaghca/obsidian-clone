@@ -139,11 +139,27 @@ export function withoutDone(changes: Changes, done: Changes): Changes {
   return { values, bookmarks };
 }
 
+/** A JSON number's exact decimal value as sign, digits and exponent ("" for zero's sign). */
+function exactNumber(raw: string): string | null {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(raw);
+  if (!m) return null;
+  let digits = (m[2] + (m[3] ?? "")).replace(/^0+/, "");
+  let exp = Number(m[4] ?? 0) - (m[3]?.length ?? 0);
+  if (!digits) return "0";
+  while (digits.endsWith("0")) {
+    digits = digits.slice(0, -1);
+    exp++;
+  }
+  return `${m[1]}${digits}e${exp}`;
+}
+
 /**
  * The text a parsed file gives back when written again, compact, if nothing were lost:
- * strings as JSON writes them, numbers as JavaScript reads them, except an integer
- * JavaScript can't hold exactly, which keeps its digits (so it can't match). Object keys
- * stay in the file's order, so keys JavaScript reorders (or repeats) don't match either.
+ * strings as JSON writes them, numbers as JavaScript writes them, except a number whose
+ * exact value JavaScript can't hold (9007199254740993, 9007199254740993.0, 1e400, a
+ * decimal with more digits than a double keeps), which keeps its own text, so it can't
+ * match. Object keys stay in the file's order, so keys JavaScript reorders (or repeats)
+ * don't match either.
  */
 function compactAsWritten(text: string): string {
   let out = "";
@@ -161,7 +177,7 @@ function compactAsWritten(text: string): string {
       number.lastIndex = i;
       const raw = number.exec(text)![0];
       const value = Number(raw);
-      const lost = !Number.isFinite(value) || (/^-?\d+$/.test(raw) && !Number.isSafeInteger(value) && String(value) !== raw);
+      const lost = !Number.isFinite(value) || exactNumber(raw) !== exactNumber(String(value));
       out += lost ? raw : JSON.stringify(value);
       i += raw.length;
     } else {

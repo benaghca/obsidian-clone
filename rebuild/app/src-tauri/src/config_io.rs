@@ -64,8 +64,9 @@ fn folder(root: &Path, name: &'static str, create: bool) -> Result<Option<Dir>, 
     }
 }
 
-/// A file's bytes in `dir`, `None` when missing. A link, a folder or a device is refused.
-fn read_in(dir: &Dir, file: &str, label: &str) -> Result<Option<Vec<u8>>, String> {
+/// A file's bytes and permission bits in `dir`, `None` when missing. A link, a folder or a
+/// device is refused.
+fn read_in(dir: &Dir, file: &str, label: &str) -> Result<Option<(Vec<u8>, u32)>, String> {
     let os = OsStr::new(file);
     match dir.classify(os) {
         Ok(Kind::File) => {}
@@ -79,6 +80,7 @@ fn read_in(dir: &Dir, file: &str, label: &str) -> Result<Option<Vec<u8>>, String
         Err(err) if is_missing(&err) => return Ok(None),
         Err(err) => return Err(err.to_string()),
     };
+    let mode = file.metadata().map(|md| md.permissions().mode() & 0o7777).unwrap_or(0o644);
     let mut bytes = Vec::new();
     file.take(CONFIG_MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -86,7 +88,7 @@ fn read_in(dir: &Dir, file: &str, label: &str) -> Result<Option<Vec<u8>>, String
     if bytes.len() > CONFIG_MAX_BYTES {
         return Err(format!("not a settings file: {label}"));
     }
-    Ok(Some(bytes))
+    Ok(Some((bytes, mode)))
 }
 
 /// A settings file's text; `None` if it is missing (or `.grove` is). Text that isn't
@@ -98,16 +100,26 @@ pub fn read(root: &Path, name: &str) -> Result<Option<String>, String> {
     };
     match read_in(&dir, file, name)? {
         None => Ok(None),
-        Some(bytes) => String::from_utf8(bytes)
+        Some((bytes, _)) => String::from_utf8(bytes)
             .map(Some)
             .map_err(|_| format!("not a settings file: {name} isn't UTF-8")),
     }
 }
 
-/// Replace a settings file with `content` (JSON), atomically: a temp file in the same
-/// folder, synced, then renamed over it, keeping its permissions. `.grove` is created when
-/// missing; `.obsidian` must exist. An `obsidian/` name needs `base`: the text the content
-/// was merged onto (`None` inside it: the file was missing).
+/// Replace a settings file with `content` (JSON), atomically, keeping its permissions.
+/// `.grove` is created when missing; `.obsidian` must exist.
+///
+/// An `obsidian/` name needs `base`: the text the content was merged onto (`None` inside it:
+/// the file was missing), and the file is replaced only while it holds exactly that:
+/// 1. the new text is written to a temp file in the same folder and synced (the slow part);
+/// 2. the file is read and compared with `base`;
+/// 3. a missing file is published with a rename that never replaces (a file Obsidian or
+///    Sync created meanwhile wins, and the write is refused); an existing one is swapped with
+///    the temp in one step, and what the swap took out is compared with `base` again. If it
+///    isn't `base` (a write landed between 2 and 3), it is swapped back, so the other
+///    writer's file stays, and the write is refused.
+///
+/// A refusal is [`CHANGED_ON_DISK`]: the front end reads, merges and tries again.
 pub fn write(root: &Path, name: &str, content: &str, base: Option<Option<&str>>) -> Result<(), String> {
     if content.len() > CONFIG_MAX_BYTES {
         return Err(format!("settings file too large: {name}"));
@@ -118,49 +130,135 @@ pub fn write(root: &Path, name: &str, content: &str, base: Option<Option<&str>>)
         return Err(format!("refused: a write to {name} must name the text it replaces"));
     }
     let dir = folder(root, folder_name, true)?.ok_or_else(|| format!("no folder for {name}"))?;
-    let current = match read_in(&dir, file, name) {
-        Ok(current) => current,
-        // A file Grove can't read is never replaced: it may hold anything.
-        Err(_) if base.is_some() => return Err(CHANGED_ON_DISK.into()),
-        Err(err) => return Err(err),
+    if folder_name == OBSIDIAN_DIR {
+        sweep_own_temps(&dir, file);
+    }
+    // A file Grove can't read is never replaced: it may hold anything.
+    let current = match (read_in(&dir, file, name), base) {
+        (Ok(current), _) => current,
+        (Err(_), Some(_)) => return Err(CHANGED_ON_DISK.into()),
+        (Err(err), None) => return Err(err),
+    };
+    let holds_base = |current: &Option<(Vec<u8>, u32)>, base: Option<&str>| {
+        current.as_ref().map(|(bytes, _)| bytes.as_slice()) == base.map(str::as_bytes)
     };
     if let Some(base) = base {
-        if current.as_deref() != base.map(str::as_bytes) {
+        if !holds_base(&current, base) {
             return Err(CHANGED_ON_DISK.into());
         }
     }
-    let mode = match current {
-        Some(_) => dir
-            .open_file(OsStr::new(file))
-            .and_then(|f| f.metadata())
-            .map(|md| md.permissions().mode() & 0o7777)
-            .unwrap_or(0o644),
-        None => 0o644,
-    };
+    let mode = current.as_ref().map_or(0o644, |(_, mode)| *mode);
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let temp = format!(".{file}.{}.{nanos}{TEMP_MARK}", std::process::id());
-    let temp = OsStr::new(&temp);
-    let written = (|| {
+    let temp_name = format!(".{file}.{}.{nanos}{TEMP_MARK}", std::process::id());
+    let temp = OsStr::new(&temp_name);
+    let target = OsStr::new(file);
+    let refuse = |dir: &Dir| {
+        let _ = dir.unlink(temp, false);
+        Err(CHANGED_ON_DISK.to_string())
+    };
+    // 1. Stage: everything slow happens before the file is looked at again.
+    let staged = (|| {
         let mut out = dir.create_new(temp)?;
         out.write_all(content.as_bytes())?;
         out.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        out.sync_all()?;
-        drop(out);
-        // A link put in the file's place since the read is not replaced either.
-        if matches!(dir.classify(OsStr::new(file)), Ok(Kind::Symlink)) {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the settings file became a link"));
-        }
-        dir.rename_child(temp, &dir, OsStr::new(file))?;
-        dir.sync()
+        out.sync_all()
     })();
-    if let Err(err) = written {
+    if let Err(err) = staged {
         let _ = dir.unlink(temp, false);
         return Err(err.to_string());
     }
-    Ok(())
+    let Some(base) = base else {
+        // A .grove file: Grove's own, replaced outright.
+        let done = dir.rename_child(temp, &dir, target).and_then(|()| dir.sync());
+        if let Err(err) = done {
+            let _ = dir.unlink(temp, false);
+            return Err(err.to_string());
+        }
+        return Ok(());
+    };
+    // 2. Compare again, now that the temp is ready.
+    match read_in(&dir, file, name) {
+        Ok(now) if holds_base(&now, base) => {}
+        _ => return refuse(&dir),
+    }
+    #[cfg(test)]
+    crate::fsutil::fire_before_rename(&root.join(folder_name).join(file));
+    // 3. Publish.
+    let Some(base) = base else {
+        return match dir.rename_noreplace(temp, target) {
+            Ok(()) => dir.sync().map_err(|e| e.to_string()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => refuse(&dir),
+            Err(err) => {
+                let _ = dir.unlink(temp, false);
+                Err(err.to_string())
+            }
+        };
+    };
+    match dir.exchange(temp, target) {
+        Ok(true) => {}
+        // No RENAME_EXCHANGE on this filesystem: replace, after the compare just made.
+        Ok(false) => {
+            return match dir.rename_child(temp, &dir, target).and_then(|()| dir.sync()) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    let _ = dir.unlink(temp, false);
+                    Err(err.to_string())
+                }
+            };
+        }
+        // The file went away since the compare (ENOENT): the write is refused.
+        Err(err) if is_missing(&err) => return refuse(&dir),
+        Err(err) => {
+            let _ = dir.unlink(temp, false);
+            return Err(err.to_string());
+        }
+    }
+    // The temp's name now holds what was the file. It must be exactly `base`.
+    let displaced = read_in(&dir, &temp_name, name).ok().flatten();
+    if displaced.as_ref().map(|(bytes, _)| bytes.as_slice()) == Some(base.as_bytes()) {
+        let _ = dir.unlink(temp, false);
+        return dir.sync().map_err(|e| e.to_string());
+    }
+    // Another writer's file was taken out: put it back. If yet another write replaced Grove's
+    // text in between, that newest file goes back in place instead.
+    let restored = if dir.exchange(temp, target).unwrap_or(false) {
+        let back = read_in(&dir, &temp_name, name).ok().flatten();
+        if back.as_ref().map(|(bytes, _)| bytes.as_slice()) != Some(content.as_bytes()) {
+            let _ = dir.exchange(temp, target);
+        }
+        true
+    } else {
+        // Over Grove's text, which loses nothing of anyone else's.
+        dir.rename_child(temp, &dir, target).is_ok()
+    };
+    let _ = dir.sync();
+    if !restored {
+        // Never delete the other writer's text: it stays under the temp's name.
+        return Err(format!("{name} changed while Grove wrote it; the other copy is kept as {temp_name}"));
+    }
+    refuse(&dir)
+}
+
+/// Grove's own dead temps for one allowlisted `.obsidian` file, `.{file}.{pid}.{nanos}.grove-tmp`
+/// from a process that is gone, removed through the folder handle. Nothing else in `.obsidian` is
+/// looked at: other names, links, folders and live temps stay.
+fn sweep_own_temps(dir: &Dir, file: &str) {
+    let Ok(names) = dir.entries() else { return };
+    for name in names {
+        let Some(text) = name.to_str() else { continue };
+        let Some(pid) = crate::fsutil::temp_owner(text) else { continue };
+        let ours = text
+            .strip_prefix('.')
+            .and_then(|rest| rest.strip_prefix(file))
+            .is_some_and(|rest| rest.starts_with('.') && rest.matches('.').count() == 3);
+        let live = pid == std::process::id() || Path::new("/proc").join(pid.to_string()).exists();
+        if ours && !live && matches!(dir.classify(&name), Ok(Kind::File)) {
+            let _ = dir.unlink(&name, false);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -244,6 +342,71 @@ mod tests {
         assert!(read(&dir.path, "obsidian/app.json").is_err());
         assert_eq!(write(&dir.path, "obsidian/app.json", "{\"a\":2}", Some(Some(&opened))).unwrap_err(), CHANGED_ON_DISK);
         assert_eq!(fs::read(&app).unwrap(), b"{\"a\":\"\xff\"}");
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_write_that_lands_after_the_compare_is_kept_and_grove_is_refused() {
+        let dir = tmp_dir("cfgio-race");
+        let obsidian = dir.path.join(".obsidian");
+        fs::create_dir(&obsidian).unwrap();
+        let app = obsidian.join("app.json");
+        fs::write(&app, "{\"a\":1}").unwrap();
+        // Sync replaces app.json (a rename, as Sync does) right after Grove's compare.
+        let synced = app.clone();
+        crate::fsutil::before_rename(Some(Box::new(move |_| {
+            let tmp = synced.with_file_name("sync.tmp");
+            fs::write(&tmp, "{\"a\":1,\"sync\":true}").unwrap();
+            fs::rename(&tmp, &synced).unwrap();
+        })));
+        assert_eq!(write(&dir.path, "obsidian/app.json", "{\"a\":2}", Some(Some("{\"a\":1}"))).unwrap_err(), CHANGED_ON_DISK);
+        assert_eq!(fs::read_to_string(&app).unwrap(), "{\"a\":1,\"sync\":true}");
+        // Obsidian writes app.json in place right after the compare.
+        let inplace = app.clone();
+        crate::fsutil::before_rename(Some(Box::new(move |_| fs::write(&inplace, "{\"obsidian\":1}").unwrap())));
+        assert_eq!(
+            write(&dir.path, "obsidian/app.json", "{\"a\":3}", Some(Some("{\"a\":1,\"sync\":true}"))).unwrap_err(),
+            CHANGED_ON_DISK
+        );
+        assert_eq!(fs::read_to_string(&app).unwrap(), "{\"obsidian\":1}");
+        // A file Obsidian creates while Grove prepares to create it is never replaced.
+        let created = obsidian.join("types.json");
+        let made = created.clone();
+        crate::fsutil::before_rename(Some(Box::new(move |_| fs::write(&made, "{\"types\":{\"x\":\"text\"}}").unwrap())));
+        assert_eq!(write(&dir.path, "obsidian/types.json", "{\"types\":{}}", Some(None)).unwrap_err(), CHANGED_ON_DISK);
+        assert_eq!(fs::read_to_string(&created).unwrap(), "{\"types\":{\"x\":\"text\"}}");
+        assert_eq!(names_in(&obsidian), ["app.json", "types.json"]);
+        // With nothing in the way, both kinds of write land.
+        write(&dir.path, "obsidian/app.json", "{\"a\":4}", Some(Some("{\"obsidian\":1}"))).unwrap();
+        write(&dir.path, "obsidian/graph.json", "{}", Some(None)).unwrap();
+        assert_eq!(fs::read_to_string(&app).unwrap(), "{\"a\":4}");
+        assert_eq!(names_in(&obsidian), ["app.json", "graph.json", "types.json"]);
+    }
+
+    #[test]
+    fn a_write_removes_only_its_own_dead_temps_through_the_folder_handle() {
+        let dir = tmp_dir("cfgio-sweep");
+        let obsidian = dir.path.join(".obsidian");
+        fs::create_dir_all(obsidian.join("plugins/x")).unwrap();
+        fs::write(obsidian.join("app.json"), "{}").unwrap();
+        let dead = |file: &str| format!(".{file}.{}.1{TEMP_MARK}", u32::MAX);
+        let live = format!(".app.json.{}.2{TEMP_MARK}", std::process::id());
+        for name in [dead("app.json"), dead("workspace.json"), dead("types.json"), live.clone()] {
+            fs::write(obsidian.join(&name), "x").unwrap();
+        }
+        fs::write(obsidian.join("plugins/x").join(dead("app.json")), "x").unwrap();
+        let linked = format!(".app.json.{}.3{TEMP_MARK}", u32::MAX);
+        symlink(obsidian.join("app.json"), obsidian.join(&linked)).unwrap();
+        write(&dir.path, "obsidian/app.json", "{\"a\":1}", Some(Some("{}"))).unwrap();
+        let mut keep = vec!["app.json".to_string(), dead("types.json"), dead("workspace.json"), linked, live, "plugins".into()];
+        keep.sort();
+        assert_eq!(names_in(&obsidian), keep);
+        assert!(obsidian.join("plugins/x").join(dead("app.json")).is_file());
     }
 
     #[test]

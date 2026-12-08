@@ -22,7 +22,7 @@ import {
   type StoredHandoff,
 } from "./handoffStore";
 import { drainAllows, pathHeld } from "./holdDrain";
-import { type Changes, combineChanges, decodeChanges, encodeChanges, type SharedFile } from "./settings/obsidian";
+import { type Changes, combineChanges, decodeChanges, encodeChanges, isEmpty, noChanges, type SharedFile, withoutDone } from "./settings/obsidian";
 import { commitObsidian, type Committed } from "./settings/obsidianWrite";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, bumpPathGen, pathGen, sourceVault } from "./vaultRoot";
@@ -44,15 +44,40 @@ interface NoteHandoff {
 
 interface ConfigHandoff {
   vault: string;
+  /** A .grove file's name. `obsidian/` names never come here: they have a lane (below). */
   name: string;
-  /** A .grove file's whole text; for an `obsidian/` name, the edits to merge (settings/obsidian.ts encodeChanges). */
   text: string;
   key: string;
 }
 
+/**
+ * Edits to one .obsidian file of one vault, from whoever made them: this page (its own
+ * batch, written to the durable record as each edit is accepted) and records left by
+ * earlier pages or windows (loaded at startup, oldest first). Every write of that file
+ * goes through the lane one at a time, and always takes every batch, oldest first, so an
+ * older edit can never land after a newer one.
+ */
+interface ObsBatch {
+  /** The durable record holding it. */
+  key: string;
+  /** When its first edit was accepted: batches apply in this order. */
+  at: number;
+  edits: Changes;
+  own: boolean;
+  /** For this page's batch: the record matches `edits`. */
+  stored: boolean;
+}
+
+interface ObsLane {
+  vault: string;
+  file: SharedFile;
+  batches: ObsBatch[];
+  chain: Promise<unknown>;
+}
+
 const OBSIDIAN = "obsidian/";
 const isObsidian = (name: string) => name.startsWith(OBSIDIAN);
-const editsOf = (text: string | undefined): Changes | null => (text === undefined ? null : decodeChanges(text));
+const lanes = new Map<string, ObsLane>();
 
 interface StructHandoff {
   vault: string;
@@ -165,6 +190,8 @@ export function setConfigCapture(fn: () => ConfigSnap[]): void {
 export function handoffPending(vault = backendRoot()): boolean {
   for (const note of notes.values()) if (note.vault === vault) return true;
   for (const config of configs.values()) if (config.vault === vault) return true;
+  // .obsidian edits in the durable record wait for their vault without holding anything up.
+  if (!obsidianDurable(vault)) return true;
   if (structural.some((job) => job.vault === vault)) return true;
   if (bytesJobs.some((job) => job.vault === vault)) return true;
   if (propJobs.some((job) => job.vault === vault)) return true;
@@ -208,12 +235,94 @@ export function authoritativeConfig(vault: string, name: string): string | undef
   return sendingConfig.get(configKey(vault, name)) ?? configs.get(configKey(vault, name))?.text;
 }
 
-/** Edits to one .obsidian file still being handed off (being sent first, then queued), or null. */
+const laneId = (vault: string, file: SharedFile) => configKey(vault, OBSIDIAN + file);
+
+const foldBatches = (batches: readonly ObsBatch[]): Changes => batches.reduce((all, batch) => combineChanges(all, batch.edits), noChanges());
+
+/** Every edit to one .obsidian file not yet on disk (any page's, oldest first), or null. */
 export function pendingObsidianEdits(vault: string, file: SharedFile): Changes | null {
-  const id = configKey(vault, OBSIDIAN + file);
-  const sent = editsOf(sendingConfig.get(id));
-  const queued = editsOf(configs.get(id)?.text);
-  return sent && queued ? combineChanges(sent, queued) : (sent ?? queued);
+  const lane = lanes.get(laneId(vault, file));
+  return lane?.batches.length ? foldBatches(lane.batches) : null;
+}
+
+/** True when every pending edit to `vault`'s .obsidian files is in the durable record. */
+export function obsidianDurable(vault: string, file?: SharedFile): boolean {
+  for (const lane of lanes.values()) {
+    if (lane.vault !== vault || (file && lane.file !== file)) continue;
+    if (lane.batches.some((batch) => !batch.stored)) return false;
+  }
+  return true;
+}
+
+/** True when `vault` has .obsidian edits not yet on disk. */
+export function obsidianPending(vault: string, file?: SharedFile): boolean {
+  for (const lane of lanes.values()) if (lane.vault === vault && (!file || lane.file === file) && lane.batches.length) return true;
+  return false;
+}
+
+function laneOf(vault: string, file: SharedFile): ObsLane {
+  const id = laneId(vault, file);
+  let lane = lanes.get(id);
+  if (!lane) lanes.set(id, (lane = { vault, file, batches: [], chain: Promise.resolve() }));
+  return lane;
+}
+
+function storeBatch(lane: ObsLane, batch: ObsBatch): boolean {
+  knownKeys.add(batch.key);
+  batch.stored = writeItem(batch.key, { vault: lane.vault, name: OBSIDIAN + lane.file, text: encodeChanges(batch.edits), at: batch.at });
+  return batch.stored;
+}
+
+/**
+ * Accept edits to one .obsidian file: added after every edit already waiting for it, and
+ * written to the durable record at once, so a close, a crash or a vault switch keeps them.
+ * False when the record couldn't be written (the edits are still kept in this page).
+ */
+export function stageObsidianEdits(vault: string, file: SharedFile, edits: Changes): boolean {
+  if (isEmpty(edits)) return true;
+  const lane = laneOf(vault, file);
+  let own = lane.batches.find((batch) => batch.own);
+  if (!own) {
+    const at = Math.max(Date.now(), ...lane.batches.map((batch) => batch.at + 1));
+    own = { key: ownKey("c", laneId(vault, file)), at, edits: noChanges(), own: true, stored: false };
+    lane.batches.push(own);
+  }
+  own.edits = combineChanges(own.edits, edits);
+  return storeBatch(lane, own);
+}
+
+/**
+ * Write every pending edit to one .obsidian file, oldest first, merged onto the file as it is
+ * now (settings/obsidianWrite.ts), after any write of that file already running. "queued" when
+ * this page can't write to `vault` now. On success the edits written leave the lane and their
+ * records; edits accepted meanwhile stay. On a refusal nothing leaves the lane.
+ */
+export function commitObsidianLane(vault: string, file: SharedFile): Promise<"queued" | Committed> {
+  const lane = laneOf(vault, file);
+  const run = async (): Promise<"queued" | Committed> => {
+    if (!canSubmit(vault)) return "queued";
+    // A record another window has already written (and removed) is not written again.
+    const disk = storage();
+    lane.batches = lane.batches.filter((batch) => batch.own || !disk || disk.getItem(batch.key) !== null);
+    if (!lane.batches.length) return { ok: true, wrote: false };
+    const taken = lane.batches.map((batch) => ({ batch, edits: { values: new Map(batch.edits.values), bookmarks: batch.edits.bookmarks.slice() } }));
+    const all = taken.reduce((sum, { edits }) => combineChanges(sum, edits), noChanges());
+    const result = await track(commitObsidian(file, all));
+    if (!result.ok) return result;
+    for (const { batch, edits } of taken) {
+      batch.edits = withoutDone(batch.edits, edits);
+      if (!isEmpty(batch.edits)) storeBatch(lane, batch);
+      else {
+        lane.batches = lane.batches.filter((other) => other !== batch);
+        dropKey(batch.key);
+      }
+    }
+    if (!lane.batches.length) lanes.delete(laneId(vault, file));
+    return result;
+  };
+  const job = lane.chain.then(run, run);
+  lane.chain = job.then(() => {}, () => {});
+  return job;
 }
 
 function heldBack(path: string): boolean {
@@ -346,6 +455,13 @@ function persistOwn(): boolean {
     if (!config.key.startsWith(STORE + ".")) continue;
     put(config.key, { vault: config.vault, name: config.name, text: config.text });
   }
+  for (const lane of lanes.values()) {
+    for (const batch of lane.batches) {
+      if (!batch.own) continue;
+      live.add(batch.key);
+      if (!batch.stored && !storeBatch(lane, batch)) ok = false;
+    }
+  }
   for (const job of structural) {
     if (!job.key.startsWith(STORE + ".")) continue;
     put(job.key, { vault: job.vault, kind: job.kind, path: job.path, content: job.content });
@@ -437,14 +553,14 @@ function rememberNote(saved: NoteHandoff, write = true): void {
 }
 
 function rememberConfig(saved: ConfigHandoff, write = true): void {
-  const id = configKey(saved.vault, saved.name);
-  let text = saved.text;
   if (isObsidian(saved.name)) {
-    // Edits, not a snapshot: newer ones go after those already waiting.
-    const older = editsOf(configs.get(id)?.text);
-    const newer = editsOf(text);
-    if (older && newer) text = encodeChanges(combineChanges(older, newer));
+    // Edits, never a snapshot: they join the file's lane after those already waiting.
+    const edits = decodeChanges(saved.text);
+    if (edits) stageObsidianEdits(saved.vault, saved.name.slice(OBSIDIAN.length) as SharedFile, edits);
+    return;
   }
+  const id = configKey(saved.vault, saved.name);
+  const text = saved.text;
   configs.set(id, { ...saved, text, key: ownKey("c", id) });
   if (write) persistOwn();
 }
@@ -493,6 +609,17 @@ function loadStored(): void {
     if (kind === "n") { takeNote(key, saved); continue; }
     if (kind === "c") {
       if (typeof saved.vault !== "string" || typeof saved.name !== "string" || typeof saved.text !== "string") continue;
+      if (isObsidian(saved.name)) {
+        // Every window's record for the file joins its lane; they are put in order below.
+        const edits = decodeChanges(saved.text);
+        const file = saved.name.slice(OBSIDIAN.length) as SharedFile;
+        const at = typeof (saved as { at?: unknown }).at === "number" ? (saved as { at: number }).at : 0;
+        if (edits) {
+          const lane = laneOf(saved.vault, file);
+          if (!lane.batches.some((batch) => batch.key === key)) lane.batches.push({ key, at, edits, own: key.startsWith(STORE + "."), stored: true });
+        }
+        continue;
+      }
       const id = configKey(saved.vault, saved.name);
       if (!configs.has(id)) configs.set(id, { vault: saved.vault, name: saved.name, text: saved.text, key });
       continue;
@@ -516,6 +643,8 @@ function loadStored(): void {
     for (const note of saved.notes ?? []) takeNote(key, note);
     for (const config of saved.configs ?? []) {
       if (!config || typeof config.vault !== "string" || typeof config.name !== "string" || typeof config.text !== "string") continue;
+      // The single-record form predates .obsidian edits; it never holds them.
+      if (isObsidian(config.name)) continue;
       const id = configKey(config.vault, config.name);
       if (!configs.has(id)) configs.set(id, { vault: config.vault, name: config.name, text: config.text, key });
     }
@@ -530,6 +659,7 @@ function loadStored(): void {
     for (const job of saved.props ?? []) takeProp(key, job);
   }
   propJobs.sort((a, b) => a.ord - b.ord);
+  for (const lane of lanes.values()) lane.batches.sort((a, b) => a.at - b.at || (a.key < b.key ? -1 : 1));
 }
 
 function takeProp(key: string, saved: { vault?: string; path?: string; edit?: unknown; ord?: number } | undefined): void {
@@ -548,7 +678,7 @@ function clearRetry(): void {
 }
 
 function scheduleRetry(): void {
-  if (retryTimer || writesSealed() || !handoffPending()) return;
+  if (retryTimer || writesSealed() || (!handoffPending() && !obsidianPending(backendRoot()))) return;
   if (typeof window === "undefined") return;
   const wait = retryDelay(retryAttempt);
   retryAttempt += 1;
@@ -589,19 +719,6 @@ export async function writeVaultNote(path: string, text: string, notify?: () => 
   await track(sendNote(path, text, expected, vault, approved));
   try { notify?.(); } catch { /* the bytes landed; a listener can fail on its own */ }
   return "sent";
-}
-
-/**
- * Merge edits into one .obsidian file now (settings/obsidianWrite.ts), or hand them off when
- * this page can't write to `source`. Handed-off edits are merged onto the file as it is when
- * they are finally written, never a snapshot taken earlier.
- */
-export async function writeVaultObsidian(file: SharedFile, changes: Changes, source = sourceVault()): Promise<"queued" | Committed> {
-  if (!canSubmit(source)) {
-    rememberConfig({ vault: source, name: OBSIDIAN + file, text: encodeChanges(changes), key: STORE });
-    return "queued";
-  }
-  return track(commitObsidian(file, changes));
 }
 
 export async function writeVaultConfig(name: string, text: string, source = sourceVault()): Promise<"queued" | "sent"> {
@@ -691,6 +808,7 @@ export async function flushHandoff(): Promise<boolean> {
   for (const job of deferred) pull(later, job);
   const ack = (key: string, edit: (body: StoredHandoff) => StoredHandoff) => ackKey(key, edit);
   let failed = false;
+  let retryLanes = false;
   // The tail stays in propJobs until each edit is sent, so handoffPending still
   // counts it. One tracked promise covers the whole sequence, and each send
   // rechecks the source vault, the seal, and a path hold in that same turn.
@@ -746,30 +864,24 @@ export async function flushHandoff(): Promise<boolean> {
       sendingConfig.set(id, saved.text);
       const requeue = () => {
         failed = true;
-        const newer = configs.get(id);
-        if (!newer) configs.set(id, saved);
-        else if (isObsidian(saved.name)) {
-          // Edits queued meanwhile go after these.
-          const both = editsOf(saved.text) && editsOf(newer.text) ? combineChanges(editsOf(saved.text)!, editsOf(newer.text)!) : null;
-          if (both) configs.set(id, { ...newer, text: encodeChanges(both) });
-        }
+        if (!configs.has(id)) configs.set(id, saved);
       };
       try {
-        if (isObsidian(saved.name)) {
-          const edits = editsOf(saved.text);
-          // Merged onto the file as it is now; a refusal keeps the edits queued, never a stale snapshot.
-          const result = edits ? await track(commitObsidian(saved.name.slice(OBSIDIAN.length) as SharedFile, edits)) : { ok: true };
-          if (!result.ok) {
-            requeue();
-            return;
-          }
-        } else {
-          await track(api.writeConfig(saved.name, saved.text));
-        }
+        await track(api.writeConfig(saved.name, saved.text));
         ack(saved.key, (body) => ({ ...body, configs: (body.configs ?? []).filter((config) => !(config.vault === saved.vault && config.name === saved.name)) }));
       } catch {
         requeue();
       } finally { sendingConfig.delete(id); }
+    }),
+    // Each .obsidian file's lane: every window's edits, oldest first, merged onto the file as it
+    // is now. A refusal keeps them all in the lane (and its durable records) for the next try;
+    // it holds a close or a switch up only if some edit isn't in the durable record.
+    ...[...lanes.values()].filter((lane) => lane.vault === vault).map(async (lane) => {
+      const result = await commitObsidianLane(lane.vault, lane.file);
+      if (result === "queued" || !result.ok) {
+        retryLanes = true;
+        if (!obsidianDurable(lane.vault, lane.file)) failed = true;
+      }
     }),
     ...jobs.map(async (job) => {
       try {
@@ -826,7 +938,7 @@ export async function flushHandoff(): Promise<boolean> {
       }
     }),
   ]);
-  if (failed) scheduleRetry();
+  if (failed || retryLanes) scheduleRetry();
   else if (!handoffPending(vault)) clearRetry();
   return !failed;
 }
@@ -845,6 +957,7 @@ export function restoreDurableHandoff(): void {
   later.splice(0);
   sending.clear();
   sendingConfig.clear();
+  lanes.clear();
   loadStored();
 }
 
@@ -856,6 +969,7 @@ export function resetHandoffForTests(): void {
   propJobs.splice(0);
   copies.splice(0);
   later.splice(0);
+  lanes.clear();
   propReplay = null;
   sending.clear();
   sendingConfig.clear();
