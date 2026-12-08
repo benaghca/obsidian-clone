@@ -45,6 +45,38 @@ test("a layout's own letter wins over the physical key (AZERTY Ctrl+Z is not Ctr
   expect(palette).toBe(1);
 });
 
+test("a hotkey recorded from a press runs when the same press comes again, on any layout", () => {
+  // S1208 RA review: on AZERTY, Ctrl+Shift+Z (key "Z" on the US W key) was recorded as
+  // Ctrl+Shift+W, but the dispatcher looked up Ctrl+Shift+Z.
+  const presses: { label: string; e: Partial<KeyboardEvent> }[] = [
+    { label: "AZERTY Ctrl+Shift+Z", e: { key: "Z", code: "KeyW", ctrlKey: true, shiftKey: true } },
+    { label: "AZERTY Ctrl+Z", e: { key: "z", code: "KeyW", ctrlKey: true } },
+    { label: "AZERTY Ctrl+Q", e: { key: "q", code: "KeyA", ctrlKey: true } },
+    { label: "US Ctrl+Shift+/", e: { key: "?", code: "Slash", ctrlKey: true, shiftKey: true } },
+    { label: "Russian Ctrl+з", e: { key: "з", code: "KeyP", ctrlKey: true } },
+    { label: "Russian Ctrl+Shift+З", e: { key: "З", code: "KeyP", ctrlKey: true, shiftKey: true } },
+    { label: "German Ctrl+ü", e: { key: "ü", code: "BracketLeft", ctrlKey: true } },
+    { label: "macOS Alt+P (π)", e: { key: "π", code: "KeyP", altKey: true } },
+    { label: "Ctrl+Shift+1 (!)", e: { key: "!", code: "Digit1", ctrlKey: true, shiftKey: true } },
+  ];
+  for (const { label, e } of presses) {
+    const hk = hotkeyFromEvent({ ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...e } as KeyboardEvent)!;
+    const reg = new CommandRegistry();
+    let ran = 0;
+    reg.register({ id: "recorded", name: "Recorded", hotkeys: [hk], run: () => ran++ });
+    expect(reg.handleKeydown(key(e)), `${label} (recorded as ${JSON.stringify(hk)})`).toBe(true);
+    expect(ran, label).toBe(1);
+  }
+  // Recording on AZERTY never names the US key at that place.
+  expect(hotkeyFromEvent({ key: "Z", code: "KeyW", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false } as KeyboardEvent))
+    .toEqual({ key: "z", mod: true, shift: true });
+  const reg = new CommandRegistry();
+  let closedAll = 0;
+  reg.register({ id: "close-all", name: "Close all", hotkeys: [{ mod: true, shift: true, key: "w" }], run: () => closedAll++ });
+  expect(reg.handleKeydown(key({ key: "Z", code: "KeyW", ctrlKey: true, shiftKey: true }))).toBe(false);
+  expect(closedAll).toBe(0);
+});
+
 test("hotkeys wait while a modal or menu has the keyboard, and ids are unique", () => {
   const reg = new CommandRegistry();
   reg.register({ id: "p", name: "P", hotkeys: [{ mod: true, key: "p" }], run: () => {} });
