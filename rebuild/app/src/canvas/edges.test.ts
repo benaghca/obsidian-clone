@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { canvasEdges } from "./edges";
 import { canvasWork } from "./work";
-import { edgeCurve, type CanvasNode } from "./model";
+import { edgeCurve, type CanvasEdge, type CanvasNode } from "./model";
 import { clippedEdge, edgeTiles } from "./edgeClip";
 afterEach(() => vi.unstubAllGlobals());
 class ElementStub {
@@ -21,7 +21,7 @@ function setup(count = 1) {
   vi.stubGlobal("document",{createElementNS:()=>new ElementStub(),createElement:()=>new ElementStub()});
   const world = new ElementStub(), svg = new ElementStub(), work = canvasWork(); world.append(svg);
   const a:CanvasNode={id:"a",type:"text",x:0,y:0,width:200,height:100},b={...a,id:"b",x:400};
-  const edges=Array.from({length:count},(_,i)=>({id:String(i),fromNode:"a",toNode:"b",toEnd:"none" as const}));
+  const edges:CanvasEdge[]=Array.from({length:count},(_,i)=>({id:String(i),fromNode:"a",toNode:"b",toEnd:"none" as const}));
   const drawing=canvasEdges(world as unknown as HTMLElement,svg as unknown as SVGSVGElement,edges,new Map([[a.id,a],[b.id,b]]),work,()=>"red");
   work.resume();const flush=()=>{while(frames.size){const [id,fn]=frames.entries().next().value!;frames.delete(id);fn(performance.now());}};
   return {drawing,work,svg,world,edges,a,flush};
@@ -37,7 +37,7 @@ function staged(count: number, bx: number) {
   const untilPublish = () => { while (jobs.size > 1 || jobs.keys().next().value instanceof Set) step(); };
   const world = new ElementStub(), svg = new ElementStub(); world.append(svg);
   const a:CanvasNode={id:"a",type:"text",x:0,y:0,width:200,height:100},b={...a,id:"b",x:bx};
-  const edges=Array.from({length:count},(_,i)=>({id:String(i),fromNode:"a",toNode:"b",toEnd:"none" as const}));
+  const edges:CanvasEdge[]=Array.from({length:count},(_,i)=>({id:String(i),fromNode:"a",toNode:"b",toEnd:"none" as const}));
   const drawing=canvasEdges(world as unknown as HTMLElement,svg as unknown as SVGSVGElement,edges,new Map([[a.id,a],[b.id,b]]),work as never,()=>"red");
   const live=()=>svg.children.filter(el=>el.classes.has("canvas-edge-batch"));
   // Batch grouping differs between a fresh build and drag repairs; the drawn path pieces must not.
