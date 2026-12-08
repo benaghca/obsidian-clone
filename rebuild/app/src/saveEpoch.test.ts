@@ -442,7 +442,7 @@ test("a note and a setting read during recovery keep the recovered bytes", async
     : Promise.resolve());
   vi.mocked(api.readConfig).mockImplementation((name: string) => name === "app.json"
     ? new Promise((resolve) => { releaseConfig = resolve; })
-    : Promise.resolve(null));
+    : name.startsWith("obsidian/") ? Promise.reject(new Error("no-obsidian-folder")) : Promise.resolve(null));
   vi.mocked(api.writeConfig).mockImplementation(() => holdWrites
     ? new Promise((resolve) => { configWrites.push(() => resolve(undefined)); })
     : Promise.resolve());

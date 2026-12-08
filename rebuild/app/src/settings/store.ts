@@ -109,7 +109,11 @@ class SettingsStore {
     let found = false;
     let obsidian = true;
     const vault = pageVault() || backendRoot();
-    const text = async (name: Target): Promise<string | null> => authoritativeConfig(vault, name) ?? (await api.readConfig(name));
+    // Disk first, then text still being handed off for this vault (it is newer than what was read).
+    const text = async (name: Target): Promise<string | null> => {
+      const disk = await api.readConfig(name);
+      return authoritativeConfig(vault, name) ?? disk;
+    };
     const read = async (name: SettingsFile) => {
       try {
         const disk = await text(name);
