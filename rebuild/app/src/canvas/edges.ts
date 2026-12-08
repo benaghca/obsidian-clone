@@ -18,7 +18,7 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
   let titles = false, band = 0, revision = 0, gone = false, initialized = false;
   let selected = new Set<string>(), viewport: Box | undefined, lastView = "";
   /** A title rebuild's new batches, put on the page together when it finishes. */
-  let stage: DocumentFragment | null = null;
+  let stage: SVGGElement | null = null;
   const paths = new Map<string,string>();
   const curves = new Map<string, ReturnType<typeof edgeCurve>>();
   const size = (el: Element) => { el.classList.add("canvas-band"); el.setAttribute("data-canvas-band", String(band)); };
@@ -106,7 +106,7 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
       batch.arrows.setAttribute("d", arrows.join(" "));
     } else { batch.arrows?.remove(); batch.arrows = undefined; }
   }
-  function addBatch(edges: CanvasEdge[], box?: Box, paths = new Map<string,string>(), parent: SVGSVGElement | DocumentFragment = drawing) {
+  function addBatch(edges: CanvasEdge[], box?: Box, paths = new Map<string,string>(), parent: Element = drawing) {
     const line = svg("path", { class: "canvas-edge canvas-edge-batch", fill: "none", stroke: color(edges[0].color) });
     const batch: Batch = { edges, line, box, paths }; parent.append(line); batches.add(batch);
     for (const edge of edges) { let set = membership.get(edge.id); if (!set) membership.set(edge.id, set = new Set()); set.add(batch); }
@@ -130,7 +130,7 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
     // Title batches are built off the page and go in with the old edges' removal in one
     // frame: WebKitGTK repaints every batch on the board for each frame that adds some, so
     // adding them over ~30 frames made a large board stutter for seconds on open and settle.
-    const staged = stage = document.createDocumentFragment();
+    const staged = stage = svg("g", {});
     const grouped = new Map<string, {edges: CanvasEdge[]; box?: Box; paths: Map<string,string>}>();
     for (let i = 0; i < edges.length; i += 4) queue(`edges:${i}`, () => {
       if (gone || token !== revision) return;
@@ -150,7 +150,7 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
       }, group.box ? 1 : 8);
       queue({}, () => {
         if (token !== revision) return;
-        if (stage === staged) { drawing.append(staged); stage = null; }
+        if (stage === staged) { drawing.append(...staged.children); stage = null; }
         for (const item of [...records.values()]) remove(item);
         oldBatches.forEach(removeBatch);
       });
