@@ -4,24 +4,30 @@
 # Never touches the user's session: its own XDG_RUNTIME_DIR and config dirs.
 # The dev hitch meter (VITE_GROVE_HITCH_MS) prints frame gaps and per-second
 # summaries to $OUT/vite.log; $OUT/marks.log times each step.
+# The vault must be a real directory of this round's scratch (/tmp/grove-s1208-sm-*):
+# no symlinks, no "..". Each run gets a new $OUT with its own app state.
 #
 #   CARGO_TARGET_DIR=/mnt/build/cargo/<tree> cargo build --release --offline   # loads devUrl
-#   node scripts/gen-vault.mjs /tmp/grove-feel-vault 20000
-#   node scripts/real-app-vault.mjs /tmp/grove-feel-vault
-#   BIN=/mnt/build/cargo/<tree>/release/grove VAULT=/tmp/grove-feel-vault bash scripts/real-app-feel.sh
+#   node scripts/gen-vault.mjs /tmp/grove-s1208-sm-feel-vault 20000
+#   node scripts/real-app-vault.mjs /tmp/grove-s1208-sm-feel-vault
+#   BIN=/mnt/build/cargo/<tree>/release/grove VAULT=/tmp/grove-s1208-sm-feel-vault bash scripts/real-app-feel.sh
 set -u
 APP=$(cd "$(dirname "$0")/.." && pwd)
+SCRATCH=/tmp/grove-s1208-sm-
 BIN=${BIN:?set BIN to a release build without custom-protocol}
-VAULT=${VAULT:?set VAULT to a scratch vault under /tmp}
-case "$VAULT" in /tmp/grove-*) ;; *) echo "VAULT must be a /tmp/grove-* scratch vault"; exit 1;; esac
-OUT=${OUT:-/tmp/grove-feel-out}
-RUN=$OUT-run
-XDG=$OUT-xdg
+VAULT=${VAULT:?set VAULT to a scratch vault under ${SCRATCH}*}
+real=$(realpath -e -- "$VAULT" 2>/dev/null) || { echo "VAULT does not exist"; exit 1; }
+case "$real" in "$SCRATCH"[!/]*) ;; *) echo "VAULT must be under ${SCRATCH}*"; exit 1;; esac
+[ "$real" = "$VAULT" ] && [ -d "$real" ] && [ -O "$real" ] || { echo "VAULT must be an absolute, symlink-free directory you own"; exit 1; }
+[ -z "$(find "$VAULT" -type l -print -quit)" ] || { echo "VAULT contains symlinks"; exit 1; }
+OUT=$(mktemp -d "${SCRATCH}feel.XXXXXX") || exit 1
+RUN=$OUT/run
+XDG=$OUT/xdg
+echo "output in $OUT"
 command -v sway wtype grim >/dev/null || { echo "needs sway, wtype and grim"; exit 1; }
 curl -s -o /dev/null http://localhost:1420/ && { echo "port 1420 is in use"; exit 1; }
-mkdir -p "$OUT" "$RUN" "$XDG/config/com.benaghca.grove" "$XDG/data" "$XDG/cache"; chmod 700 "$RUN"
+mkdir -p "$RUN" "$XDG/config/com.benaghca.grove" "$XDG/data" "$XDG/cache"; chmod 700 "$RUN"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
-rm -rf "$XDG/data"  # no restored workspace from a previous run
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
 unset DISPLAY WAYLAND_DISPLAY SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE I3SOCK
 export XDG_RUNTIME_DIR=$RUN
