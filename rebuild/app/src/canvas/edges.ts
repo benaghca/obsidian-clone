@@ -17,8 +17,10 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
   };
   let titles = false, band = 0, revision = 0, gone = false, initialized = false;
   let selected = new Set<string>(), viewport: Box | undefined, lastView = "";
-  /** A title rebuild's new batches, put on the page together when it finishes. */
-  let stage: SVGGElement | null = null;
+  /** A title rebuild's batches, built off the page and published together. They are
+   * not in `batches`/`membership` (which hold only what is on screen) until then;
+   * `moved` collects edges a drag changed meanwhile, reconciled at publication. */
+  let stage: { group: SVGGElement; batches: Batch[]; moved: Set<string> } | null = null;
   const paths = new Map<string,string>();
   const curves = new Map<string, ReturnType<typeof edgeCurve>>();
   const size = (el: Element) => { el.classList.add("canvas-band"); el.setAttribute("data-canvas-band", String(band)); };
@@ -40,6 +42,11 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
     const c = curve(item.edge); const path = pathOf(item.edge); item.line.setAttribute("d", path); item.hit.setAttribute("d", path);
     [c.p, c.q].forEach((p, i) => { if (item.ends[i]) Object.assign(item.ends[i].style, { left: `${p[0]}px`, top: `${p[1]}px` }); });
     if (item.label) Object.assign(item.label.style, { left: `${c.x}px`, top: `${c.y}px` });
+  }
+  /** Take an edge's hit path, handles and label off the board, leaving only its stroke. */
+  function retire(item: EdgeDrawing) {
+    item.hit.parentElement?.remove(); item.ends.forEach(e => e.remove()); item.ends = [];
+    if (!item.label?.classList.contains("is-editing")) { item.label?.remove(); item.label = undefined; }
   }
   function remove(item: EdgeDrawing) { item.line.remove(); item.hit.parentElement?.remove(); item.marker?.remove(); item.ends.forEach(e => e.remove()); item.ends = []; if (!item.label?.classList.contains("is-editing")) { item.label?.remove(); records.delete(item.edge.id); } }
   function select(item: EdgeDrawing) {
@@ -70,7 +77,8 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
   }
   function add(edge: CanvasEdge) {
     if (records.has(edge.id)) { const item = records.get(edge.id)!;
-      if (item.line.parentNode !== drawing) { const group = svg("g", {}); group.append(item.hit); drawing.append(group, ...item.marker ? [item.marker] : [], item.line); }
+      if (item.hit.parentElement?.parentNode !== drawing) { const group = svg("g", {}); group.append(item.hit); drawing.append(group); }
+      if (item.line.parentNode !== drawing) drawing.append(...item.marker ? [item.marker] : [], item.line);
       update(item); return;
     }
     const line = svg("path", { class: "canvas-edge", "data-edge-id": edge.id, fill: "none", "stroke-width": "2" });
@@ -106,17 +114,33 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
       batch.arrows.setAttribute("d", arrows.join(" "));
     } else { batch.arrows?.remove(); batch.arrows = undefined; }
   }
-  function addBatch(edges: CanvasEdge[], box?: Box, paths = new Map<string,string>(), parent: Element = drawing) {
+  function show(batch: Batch) {
+    batches.add(batch);
+    for (const edge of batch.edges) { let set = membership.get(edge.id); if (!set) membership.set(edge.id, set = new Set()); set.add(batch); }
+  }
+  function addBatch(edges: CanvasEdge[], box?: Box, paths = new Map<string,string>(), staged?: NonNullable<typeof stage>) {
     const line = svg("path", { class: "canvas-edge canvas-edge-batch", fill: "none", stroke: color(edges[0].color) });
-    const batch: Batch = { edges, line, box, paths }; parent.append(line); batches.add(batch);
-    for (const edge of edges) { let set = membership.get(edge.id); if (!set) membership.set(edge.id, set = new Set()); set.add(batch); }
+    const batch: Batch = { edges, line, box, paths };
+    if (staged) { staged.group.append(line); staged.batches.push(batch); } else { drawing.append(line); show(batch); }
     refreshBatch(batch); return batch;
+  }
+  /** Redraw moved title-mode edges in the batches on screen, adding any tile they now cross. */
+  function moveTitles(affected: CanvasEdge[]) {
+    const touched = new Set<Batch>();
+    for (const edge of affected) {
+      const old = membership.get(edge.id);
+      if (old) for (const batch of old) { batch.paths.delete(edge.id); touched.add(batch); }
+      for (const box of tiles(edge)) if (![...old ?? []].some(batch => batch.box?.x === box?.x && batch.box?.y === box?.y)) {
+        const path = box ? clippedEdge(curve(edge), box) : pathOf(edge);
+        if (path) addBatch([edge], box, new Map([[edge.id,path]]));
+      }
+    }
+    touched.forEach(refreshBatch);
   }
   const tiles = (edge: CanvasEdge): (Box | undefined)[] => edges.length >= 1000 && viewport ? edgeTiles(curve(edge), viewport, 1024) : [undefined];
   function rebuild(clearOld = false) {
     for (const key of jobs) work.cancel(key); jobs.clear();
-    // A cancelled rebuild's batches were never on the page: drop them.
-    if (stage) { for (const batch of [...batches]) if (batch.line.parentNode === stage) removeBatch(batch); stage = null; }
+    stage = null; // A cancelled rebuild's batches were never on the page.
     const token = ++revision, oldBatches = [...batches];
     if (clearOld && !titles) { oldBatches.forEach(removeBatch); oldBatches.length = 0; }
     if (!titles) {
@@ -130,7 +154,9 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
     // Title batches are built off the page and go in with the old edges' removal in one
     // frame: WebKitGTK repaints every batch on the board for each frame that adds some, so
     // adding them over ~30 frames made a large board stutter for seconds on open and settle.
-    const staged = stage = svg("g", {});
+    // The individual strokes stay until then; their hit paths, handles and labels go now.
+    for (const item of records.values()) retire(item);
+    const staged = stage = { group: svg("g", {}), batches: [] as Batch[], moved: new Set<string>() };
     const grouped = new Map<string, {edges: CanvasEdge[]; box?: Box; paths: Map<string,string>}>();
     for (let i = 0; i < edges.length; i += 4) queue(`edges:${i}`, () => {
       if (gone || token !== revision) return;
@@ -149,10 +175,12 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
         if (!gone && token === revision) addBatch(group.edges.slice(i, i + 256), group.box, group.paths, staged);
       }, group.box ? 1 : 8);
       queue({}, () => {
-        if (token !== revision) return;
-        if (stage === staged) { drawing.append(...staged.children); stage = null; }
+        if (token !== revision || stage !== staged) return;
+        stage = null; drawing.append(...staged.group.children);
         for (const item of [...records.values()]) remove(item);
-        oldBatches.forEach(removeBatch);
+        // Everything on screen goes, including batches a drag added while this was built.
+        [...batches].forEach(removeBatch); staged.batches.forEach(show);
+        if (staged.moved.size) moveTitles(edges.filter(edge => staged.moved.has(edge.id)));
       });
     });
   }
@@ -177,21 +205,15 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
       else { for (const item of records.values()) queue(item, () => { for (const el of [item.line, item.hit, ...item.ends]) size(el); }); for (const p of batches) queue(p, () => size(p.line), 8); }
     },
     select(ids: Set<string>) { const changed = ids.size !== selected.size || [...ids].some(id => !selected.has(id)); selected = new Set(ids); if (titles) { if (changed) rebuild(); return; } for (const item of records.values()) if (ids.has(item.edge.id) || item.ends.length) select(item); },
-    update(edge: CanvasEdge) { curves.delete(edge.id); paths.delete(edge.id); const item = records.get(edge.id); if (item) update(item); if (titles) rebuild(); else if (!item) add(edge); },
+    update(edge: CanvasEdge) { curves.delete(edge.id); paths.delete(edge.id); const item = records.get(edge.id); if (item && !titles) update(item); if (titles) rebuild(); else if (!item) add(edge); },
     changed(ids: Set<string>) {
       const affected = edges.filter(edge => ids.has(edge.fromNode) || ids.has(edge.toNode));
       for (const edge of affected) { curves.delete(edge.id); paths.delete(edge.id); }
       if (titles) {
-        const touched = new Set<Batch>();
-        for (const edge of affected) {
-          const old = membership.get(edge.id);
-          if (old) for (const batch of old) { batch.paths.delete(edge.id); touched.add(batch); }
-          for (const box of tiles(edge)) if (![...old ?? []].some(batch => batch.box?.x === box?.x && batch.box?.y === box?.y)) {
-            const path = box ? clippedEdge(curve(edge), box) : pathOf(edge);
-            if (path) addBatch([edge], box, new Map([[edge.id,path]]));
-          }
-        }
-        touched.forEach(refreshBatch);
+        // A pending stage was built from the old geometry: its moved edges are redone when it
+        // lands. Until then, edges still drawn as content-mode strokes move those strokes.
+        if (stage) for (const edge of affected) { stage.moved.add(edge.id); const item = records.get(edge.id); if (item) place(item); }
+        moveTitles(stage ? affected.filter(edge => !records.has(edge.id)) : affected);
       } else for (const edge of affected) {
         const item = records.get(edge.id);
         if (inView(edge)) { if (item) update(item); else add(edge); } else if (item) remove(item);
