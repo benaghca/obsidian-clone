@@ -383,6 +383,11 @@ pub fn publish_exchange(path: &Path, bytes: &[u8]) -> io::Result<(WriteReceipt, 
     }
     #[cfg(test)]
     fire_before_rename(path);
+    #[cfg(test)]
+    if let Some(errno) = REFUSE_EXCHANGE.with(|slot| slot.get()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io::Error::from_raw_os_error(errno));
+    }
     match rename_with(&tmp, path, RENAME_EXCHANGE) {
         Ok(()) => {
             #[cfg(test)]
@@ -394,6 +399,35 @@ pub fn publish_exchange(path: &Path, bytes: &[u8]) -> io::Result<(WriteReceipt, 
             Err(err)
         }
     }
+}
+
+/// Move `from` to `to` only when nothing is at `to`; an existing file is an `AlreadyExists`
+/// error and both stay as they are. Without `RENAME_NOREPLACE` it falls back as
+/// [`publish_noreplace`] does (a hard link, then a checked rename).
+pub fn move_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    match noreplace_rename(from, to) {
+        Err(err) if flag_refused(&err) => {
+            publish_without_noreplace(from, to)?;
+            // After a hard link `from` is a second name; after the rename it is already gone.
+            let _ = fs::remove_file(from);
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// A hidden name next to `path` for moving a note aside while it is checked. Unlike a temp it is
+/// never swept: if Grove stops between the two moves, the note's bytes are still there.
+pub fn aside_path(path: &Path) -> PathBuf {
+    let temp = temp_path_for(path);
+    let name = temp.file_name().unwrap_or_default().to_string_lossy();
+    temp.with_file_name(format!("{}.grove-aside", name.strip_suffix(TEMP_MARK).unwrap_or(&name)))
+}
+
+/// Whether an exchange failed because the file system has no `RENAME_EXCHANGE`
+/// (EINVAL, ENOSYS, EOPNOTSUPP: NFS, SMB, most FUSE, 9p).
+pub fn exchange_refused(err: &io::Error) -> bool {
+    flag_refused(err)
 }
 
 /// Swap the two paths. Used to put a displaced inode back when it could not be preserved.
@@ -483,6 +517,17 @@ thread_local! {
 
 /// Tests only: [`publish_noreplace`] gets this errno from `renameat2` instead of calling it,
 /// as on a filesystem that refuses `RENAME_NOREPLACE` (NFS, FUSE, 9p). `None` clears it.
+/// [`refuse_exchange`] does the same for [`publish_exchange`].
+#[cfg(test)]
+pub fn refuse_exchange(errno: Option<i32>) {
+    REFUSE_EXCHANGE.with(|slot| slot.set(errno));
+}
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE_EXCHANGE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 pub fn refuse_noreplace(errno: Option<i32>) {
     REFUSE_NOREPLACE.with(|slot| slot.set(errno));

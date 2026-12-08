@@ -419,10 +419,17 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
                     v.write_note(&path, &content)?;
                     vault::NoteWrite::Saved
                 }
-                Some(base) => match v.write_note_based(&path, &content, &base)? {
-                    None => vault::NoteWrite::Saved,
-                    Some(text) => return Ok(WriteOutcome::Changed(text)),
-                },
+                Some(base) => {
+                    let root = v.root.clone();
+                    let config = config_dir.clone();
+                    let mut keep = |rel: &str, text: &str| {
+                        history::preserve(&history::Store::new(&config, &root), rel, text, history::now_ms(), &history::policy_from_vault(&root))
+                    };
+                    match v.write_note_based(&path, &content, &base, &mut keep)? {
+                        None => vault::NoteWrite::Saved,
+                        Some(text) => return Ok(WriteOutcome::Changed(text)),
+                    }
+                }
             },
             Some(version) => {
                 let root = v.root.clone();
