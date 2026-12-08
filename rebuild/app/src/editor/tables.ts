@@ -192,7 +192,9 @@ export class TableWidget extends BlockWidget {
               if (!tr.docChanged || syncing) return tr;
               return cellTransaction(tr);
             }),
-            EditorView.domEventHandlers({ blur() { queueMicrotask(sync); }, keydown(e, cellView) {
+            // Ahead of the keymaps (clipboard's comes first and brings the default one's ArrowUp and
+            // ArrowDown, which count as handled even at the cell's edge): the arrows leave the cell.
+            Prec.highest(EditorView.domEventHandlers({ blur() { queueMicrotask(sync); }, keydown(e, cellView) {
               e.stopPropagation();
               if (e.key === "Escape") return leave(1);
               if ((e.ctrlKey || e.metaKey) && /^(z|y)$/i.test(e.key) && runScopeHandlers(view, e, "editor")) return true;
@@ -218,7 +220,7 @@ export class TableWidget extends BlockWidget {
               view.dispatch({ selection: { anchor: left || up ? dest.to : dest.from } });
               sync();
               return true;
-            } }),
+            } })),
             pairingExtensions(),
             keymap.of(defaultKeymap.filter((binding) => binding.key !== "Alt-ArrowUp" && binding.key !== "Alt-ArrowDown" && binding.key !== "Mod-Enter")),
           ] }),
