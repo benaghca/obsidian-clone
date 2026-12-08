@@ -30,9 +30,13 @@ export function pdfFrameProblems(source) {
     problems.push(`${PDF_FRAME_MAKER}: must make exactly one iframe, with createElement (found ${made.length})`);
   }
   const guarded = /if\s*\(\s*!\s*(\w+)\.startsWith\(\s*["']blob:["']\s*\)\s*\)\s*throw\b[^;]*;\s*\w+\.src\s*=\s*\1\s*;/.test(code);
-  const sets = code.match(/\.src\s*=(?!=)|\.srcdoc\b|\bsetAttribute\(\s*["'`]src|\bsetAttributeNS\b|\.(?:setHTML|innerHTML|outerHTML|insertAdjacentHTML)\b|\bObject\.assign\b|\.allow\s*=|\bsetAttribute\(\s*["'`]allow/g) ?? [];
+  // Every way to write a frame's src, srcdoc or allow: property, bracket or computed-key writes, any
+  // setAttribute call (HTML lowercases the name, so SRC counts too), markup, and bulk assignment.
+  const sets = code.match(
+    /\.(?:src|srcdoc|allow)\s*=(?!=)|\[[^\]\n]*\]\s*=(?!=)|\bsetAttribute\w*\s*\(|\.attributes\b|\.(?:setHTML\w*|innerHTML|outerHTML|insertAdjacentHTML)\b|\b(?:Object\.assign|Object\.defineProperty|Reflect\.set)\b/gi,
+  ) ?? [];
   if (!guarded || sets.length !== 1) {
-    problems.push(`${PDF_FRAME_MAKER}: the frame's src must be assigned once, from the value a blob: check that throws just passed (nothing else may set src, srcdoc, allow or markup)`);
+    problems.push(`${PDF_FRAME_MAKER}: the frame's src must be assigned once, from the value a blob: check that throws just passed (nothing else may set src, srcdoc, allow, an attribute or markup)`);
   }
   return problems;
 }

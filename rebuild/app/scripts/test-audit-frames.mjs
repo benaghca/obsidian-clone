@@ -42,6 +42,16 @@ for (const [name, extra] of [
   ['h()', 'export const viaH = () => h("iframe", { src: "https://example.com" });'],
   ['a second src assignment', 'export const again = (frame: HTMLIFrameElement, url: string) => { frame.src = url; };'],
   ['setAttribute src', 'export const attr = (frame: HTMLIFrameElement, url: string) => frame.setAttribute("src", url);'],
+  ['setAttribute SRC', 'export const attr = (frame: HTMLIFrameElement, url: string) => frame.setAttribute("SRC", url);'],
+  ['setAttribute SrcDoc', 'export const attr = (frame: HTMLIFrameElement) => frame.setAttribute("SrcDoc", "<p>x</p>");'],
+  ['setAttribute ALLOW', 'export const attr = (frame: HTMLIFrameElement) => frame.setAttribute("ALLOW", "camera");'],
+  ['setAttribute with a computed name', 'export const attr = (frame: HTMLIFrameElement, name: string, url: string) => frame.setAttribute(name, url);'],
+  ['setAttributeNS', 'export const attr = (frame: HTMLIFrameElement, url: string) => frame.setAttributeNS(null, "SRC", url);'],
+  ['a bracket src write', 'export const br = (frame: HTMLIFrameElement, url: string) => { frame["src"] = url; };'],
+  ['a single-quoted bracket srcdoc write', "export const br = (frame: HTMLIFrameElement) => { frame['srcdoc'] = 'x'; };"],
+  ['a computed-key write', 'export const br = (frame: HTMLIFrameElement, key: string, url: string) => { (frame as any)[key] = url; };'],
+  ['an allow property write', 'export const al = (frame: HTMLIFrameElement) => { frame.allow = "camera"; };'],
+  ['Object.assign', 'export const bulk = (frame: HTMLIFrameElement, url: string) => Object.assign(frame, { src: url });'],
   ['srcdoc', 'export const doc = (frame: HTMLIFrameElement) => { frame.srcdoc = "<p>x</p>"; };'],
 ]) {
   test(`an extra frame in the PDF module via ${name} fails`, () => {
