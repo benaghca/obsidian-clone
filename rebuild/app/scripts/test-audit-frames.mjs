@@ -59,6 +59,31 @@ for (const [name, extra] of [
   });
 }
 
+// Writes and frame makers that no list of mutators would name: each goes inside the guarded function,
+// on its own line and on the guarded assignment's own line.
+const inBody = line => pdf.replace('  frame.src = url;', `  frame.src = url;\n  ${line}`);
+const sameLine = line => pdf.replace('  frame.src = url;', `  frame.src = url; ${line}`);
+for (const [name, line] of [
+  ['srcdoc +=', 'frame.srcdoc += "<p>x</p>";'],
+  ['src +=', 'frame.src += "#page=2";'],
+  ['srcdoc ||=', 'frame.srcdoc ||= "<p>x</p>";'],
+  ['srcdoc ??=', 'frame.srcdoc ??= "<p>x</p>";'],
+  ['srcdoc &&=', 'frame.srcdoc &&= "<p>x</p>";'],
+  ['allow +=', 'frame.allow += "camera";'],
+  ['cloneNode', 'document.body.append(frame.cloneNode(true));'],
+  ['a bound mutator alias', 'const put = frame.setAttribute.bind(frame); put("SRCDOC", "<p>x</p>");'],
+  ['a destructured mutator alias', 'const { setAttribute: put } = frame; put.call(frame, "srcdoc", "<p>x</p>");'],
+  ['a Reflect alias', 'const set = Reflect["set"]; set(frame, "srcdoc", "x");'],
+  ['a second guarded-looking assignment', 'frame.src = url;'],
+  ['an import', 'import { api } from "./api";'],
+]) {
+  test(`${name} inside the PDF module fails, on its own line or the assignment's`, () => {
+    assert.notEqual(inBody(line), pdf);
+    assert.ok(pdfFrameProblems(inBody(line)).length > 0);
+    assert.ok(pdfFrameProblems(sameLine(line)).length > 0);
+  });
+}
+
 test('an extra frame in a comment of the PDF module is not code', () => {
   assert.deepEqual(pdfFrameProblems(withExtra('// h("iframe") and <iframe> are not allowed here')), []);
 });

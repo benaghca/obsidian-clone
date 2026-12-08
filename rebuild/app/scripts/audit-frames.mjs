@@ -17,26 +17,35 @@ export function strayFrames(files) {
     .map(({ file }) => `${file}: makes an iframe; only ${FRAME_MAKER} and ${PDF_FRAME_MAKER} may`);
 }
 
-/**
- * Problems in the source of the PDF frame module, which the stray-frame scan exempts. It makes
- * exactly one frame (with createElement), and the frame's src is assigned in exactly one place:
- * the very value that a `blob:` check just passed, after a check that throws.
- */
+// The PDF frame module, statement by statement. It is exempt from the stray-frame scan, and a list of
+// forbidden mutators can always be got around (compound writes, cloneNode, aliased methods), so instead
+// the module may hold exactly these lines, in this order, and nothing else. Add a line here on purpose.
+// The guard throws before the assignment, and both use the same variable.
+const PDF_FRAME_LINES = [
+  'export function createPdfFrame(title = ""): HTMLIFrameElement {',
+  'const frame = document.createElement("iframe");',
+  "if (title) frame.title = title;",
+  "return frame;",
+  "}",
+  "export function showPdf(frame: HTMLIFrameElement, url: string) {",
+  /^if \(!url\.startsWith\("blob:"\)\) throw new Error\("[\w .:]*"\);$/,
+  "frame.src = url;",
+  "}",
+];
+
+/** Problems in the source of the PDF frame module: any line that is not the next expected statement. */
 export function pdfFrameProblems(source) {
-  const code = stripComments(source);
+  const lines = stripComments(source).split("\n").map((line) => line.trim()).filter(Boolean);
   const problems = [];
-  const made = code.match(MAKES_FRAME) ?? [];
-  if (made.length !== 1 || !/^createElement/i.test(made[0])) {
-    problems.push(`${PDF_FRAME_MAKER}: must make exactly one iframe, with createElement (found ${made.length})`);
-  }
-  const guarded = /if\s*\(\s*!\s*(\w+)\.startsWith\(\s*["']blob:["']\s*\)\s*\)\s*throw\b[^;]*;\s*\w+\.src\s*=\s*\1\s*;/.test(code);
-  // Every way to write a frame's src, srcdoc or allow: property, bracket or computed-key writes, any
-  // setAttribute call (HTML lowercases the name, so SRC counts too), markup, and bulk assignment.
-  const sets = code.match(
-    /\.(?:src|srcdoc|allow)\s*=(?!=)|\[[^\]\n]*\]\s*=(?!=)|\bsetAttribute\w*\s*\(|\.attributes\b|\.(?:setHTML\w*|innerHTML|outerHTML|insertAdjacentHTML)\b|\b(?:Object\.assign|Object\.defineProperty|Reflect\.set)\b/gi,
-  ) ?? [];
-  if (!guarded || sets.length !== 1) {
-    problems.push(`${PDF_FRAME_MAKER}: the frame's src must be assigned once, from the value a blob: check that throws just passed (nothing else may set src, srcdoc, allow, an attribute or markup)`);
+  for (let i = 0; i < Math.max(lines.length, PDF_FRAME_LINES.length); i++) {
+    const want = PDF_FRAME_LINES[i];
+    const ok = lines[i] !== undefined && want !== undefined && (typeof want === "string" ? lines[i] === want : want.test(lines[i]));
+    if (!ok) {
+      problems.push(
+        `${PDF_FRAME_MAKER}: line ${i + 1} of its code is ${lines[i] === undefined ? "missing" : JSON.stringify(lines[i])}; the module may hold only the audited statements (see PDF_FRAME_LINES in scripts/audit-frames.mjs)`,
+      );
+      break;
+    }
   }
   return problems;
 }
