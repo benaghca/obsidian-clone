@@ -173,3 +173,19 @@ test("undo and redo across a merge act on the typing only, and the save has the 
   await vi.advanceTimersByTimeAsync(300);
   expect(disk.get("A.md")).toBe("aX\nb\nC");
 });
+
+test("an outside version that contains the reply words is still merged, and the typing still saved", async () => {
+  // S1208 RA review r2: the refusal carries the other writer's text. A note that mentions
+  // "note-changed-on-disk" made the save read as a restore conflict, which dropped the pending
+  // save and left the typing only on screen.
+  const { notes, state, type } = await opened("a\nb\nc");
+  type(1, " typed");
+  const theirs = "a\nb\nc note-changed-on-disk\nnote-changed-since-read\nnote-changed-on-disk: couldn't preserve";
+  disk.set("A.md", theirs);
+  await vi.advanceTimersByTimeAsync(300);
+  const both = "a typed\nb\nc note-changed-on-disk\nnote-changed-since-read\nnote-changed-on-disk: couldn't preserve";
+  expect(disk.get("A.md")).toBe(both);
+  expect(state().doc.toString()).toBe(both);
+  expect(notes.hasUnsaved()).toBe(false);
+  expect(copies()).toEqual([]);
+});

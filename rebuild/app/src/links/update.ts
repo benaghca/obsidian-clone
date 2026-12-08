@@ -124,7 +124,7 @@ export async function updateLinks(
       const r = text === n.read && n.generation === generation ? n.result! : rewrite(n, text);
       if (!r.count) return 0;
       try {
-        await updateNoteText(ws, n.path, r.text);
+        await updateNoteText(ws, n.path, r.text, text);
         return r.count;
       } catch (err) {
         console.warn(`Could not update links in ${n.path}`, err);

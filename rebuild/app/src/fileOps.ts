@@ -9,7 +9,7 @@ import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, sourceVault } from "./vaultRoot";
-import { discardHandoff, flushHandoff, queueVaultCopy, queueVaultCreate, retargetHandoff, writeVaultNote } from "./vaultWrite";
+import { changedSinceRead, discardHandoff, flushHandoff, queueVaultCopy, queueVaultCreate, retargetHandoff, writeOverBase, writeVaultNote } from "./vaultWrite";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
@@ -67,7 +67,19 @@ export async function createNote(ws: Workspace, path: string, content = "", sour
 export async function keepConflictCopy(ws: Workspace, path: string, text: string): Promise<string> {
   const slash = path.lastIndexOf("/"), dot = path.lastIndexOf(".");
   const ext = dot > slash ? path.slice(dot) : "";
-  return (await createNote(ws, freeName(ws, conflictCopyStem(path, new Date()), ext), text)).path;
+  const stem = conflictCopyStem(path, new Date());
+  // The file list can lag behind the disk (a copy another device made this minute): a name the
+  // backend refuses is skipped, and the next free one is tried.
+  const taken = new Set<string>();
+  for (;;) {
+    const name = freeName(ws, stem, ext, false, taken);
+    try {
+      return (await createNote(ws, name, text)).path;
+    } catch (err) {
+      if (taken.size >= 50 || !/already exists/i.test(String(err))) throw err;
+      taken.add(name.toLowerCase());
+    }
+  }
 }
 
 async function makeFolder(path: string, source = sourceVault()): Promise<FileEntry> {
@@ -138,10 +150,10 @@ export async function newFolder(ws: Workspace, parent = ""): Promise<string> {
 }
 
 /** A path no file has: `stem` and `ext`, else with " 1", " 2", ... after the stem (only those, if `numbered`). */
-function freeName(ws: Workspace, stem: string, ext: string, numbered = false) {
+function freeName(ws: Workspace, stem: string, ext: string, numbered = false, refused?: ReadonlySet<string>) {
   for (let i = Number(numbered); ; i++) {
     const path = `${stem}${i ? ` ${i}` : ""}${ext}`;
-    if (!pathTaken(ws.vault, path)) return path;
+    if (!pathTaken(ws.vault, path) && !refused?.has(path.toLowerCase())) return path;
   }
 }
 
@@ -411,12 +423,22 @@ async function deleteHeld(ws: Workspace, path: string, under: (p: string) => boo
  * Change a note's text from outside its editors (link updates after a
  * rename): only the lines that differ are replaced, through the editor if
  * the note is loaded (so it is undoable and saved as usual), else on disk.
+ * `base` is the text `next` was computed from. On disk the write then replaces
+ * only that text: a newer version from another writer is merged in (or kept as
+ * a conflicted copy), as an editor save does (S1208 RA review r2).
  */
-export async function updateNoteText(ws: Workspace, path: string, next: string) {
+export async function updateNoteText(ws: Workspace, path: string, next: string, base?: string) {
   const source = sourceVault();
   const doc = ws.editors.doc(path);
   if (!doc) {
-    await track(writing, writeVaultNote(path, next, () => ws.vault.written(path), undefined, source));
+    try {
+      await track(writing, writeVaultNote(path, next, () => ws.vault.written(path), undefined, source, undefined, undefined, undefined, base));
+    } catch (err) {
+      if (base === undefined || changedSinceRead(err) === null) throw err;
+      // Another writer's version reached the note after `next` was computed from `base`.
+      await track(writing, writeOverBase(path, next, base));
+      ws.vault.written(path);
+    }
     return;
   }
   const lines = next.split("\n");

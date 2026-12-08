@@ -5,7 +5,10 @@
 // reads every page's record. The switch keeps the page when that write does
 // not acknowledge.
 
+import { Text } from "@codemirror/state";
 import { api, type DiskVersion, type FileEntry } from "./api";
+import { conflictCopyStem, merge3 } from "./editor/merge3";
+import { normalizeLineBreaks } from "./editor/minimalChange";
 import { retryDelay } from "./fileSave";
 import {
   ackKey,
@@ -37,6 +40,11 @@ interface NoteHandoff {
   /** Set only for a restore save. Replay keeps the write conditional. */
   expected?: DiskVersion;
   approved?: string[];
+  /**
+   * An editor save's or link update's base: the text it last read or wrote. Replay writes only
+   * over that text, and merges another writer's newer version in (S1208 RA review r2).
+   */
+  base?: string;
   notify?: () => void;
 }
 
@@ -96,6 +104,7 @@ interface DirtySnap {
   gen: number;
   expected?: DiskVersion;
   approved?: string[];
+  base?: string;
 }
 
 interface ConfigSnap {
@@ -116,9 +125,10 @@ interface RawHandoff {
   b64?: string;
   edit?: unknown;
   ord?: number;
-  notes?: { vault: string; path: string; text: string; gen?: number; expected?: DiskVersion; approved?: string[] }[];
+  notes?: { vault: string; path: string; text: string; gen?: number; expected?: DiskVersion; approved?: string[]; base?: string }[];
   expected?: DiskVersion;
   approved?: string[];
+  base?: string;
   configs?: { vault: string; name: string; text: string }[];
   structural?: { vault: string; kind: string; path: string; content?: string }[];
   bytes?: { vault: string; path: string; op: string; b64: string }[];
@@ -386,8 +396,8 @@ function sendNote(path: string, text: string, expected?: DiskVersion, vault?: st
   return api.writeNote(path, text, expected);
 }
 
-function noteRecord(note: NoteHandoff): { vault: string; path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] } {
-  const body: { vault: string; path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] } = {
+function noteRecord(note: NoteHandoff): { vault: string; path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[]; base?: string } {
+  const body: { vault: string; path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[]; base?: string } = {
     vault: note.vault,
     path: note.path,
     text: note.text,
@@ -395,6 +405,7 @@ function noteRecord(note: NoteHandoff): { vault: string; path: string; text: str
   };
   if (note.expected) body.expected = note.expected;
   if (note.approved) body.approved = note.approved;
+  if (note.base !== undefined && !note.expected) body.base = note.base;
   return body;
 }
 
@@ -431,13 +442,13 @@ function rememberConfig(saved: ConfigHandoff, write = true): void {
 export function preserveAccepted(vault: string): boolean {
   if (!vault) return false;
   for (const snap of captureDirty()) {
-    rememberNote({ vault, path: snap.path, text: snap.text, gen: snap.gen, key: STORE, expected: snap.expected, approved: snap.approved }, false);
+    rememberNote({ vault, path: snap.path, text: snap.text, gen: snap.gen, key: STORE, expected: snap.expected, approved: snap.approved, base: snap.base }, false);
   }
   for (const cfg of captureConfig()) rememberConfig({ vault, name: cfg.name, text: cfg.text, key: STORE }, false);
   return persistOwn();
 }
 
-function takeNote(key: string, note: { vault?: string; path?: string; text?: string; gen?: number; expected?: unknown; approved?: unknown } | undefined): void {
+function takeNote(key: string, note: { vault?: string; path?: string; text?: string; gen?: number; expected?: unknown; approved?: unknown; base?: unknown } | undefined): void {
   if (!note || typeof note.vault !== "string" || typeof note.path !== "string" || typeof note.text !== "string") return;
   const id = noteKey(note.vault, note.path);
   const expected = diskVersionOf(note.expected);
@@ -450,6 +461,7 @@ function takeNote(key: string, note: { vault?: string; path?: string; text?: str
     key,
     ...(expected ? { expected } : {}),
     ...(approved ? { approved } : {}),
+    ...(!expected && typeof note.base === "string" ? { base: note.base } : {}),
   };
   const prev = notes.get(id);
   if (prev && prev.gen > next.gen) return;
@@ -558,23 +570,81 @@ const CHANGED_SINCE_READ = "note-changed-since-read\n";
  */
 export function changedSinceRead(err: unknown): string | null {
   const message = err instanceof Error ? err.message : String(err);
-  const at = message.indexOf(CHANGED_SINCE_READ);
-  return at < 0 ? null : message.slice(at + CHANGED_SINCE_READ.length);
+  // Only the reply's own first line says what it is. The note text after it is the other
+  // writer's and may contain any words, these included (S1208 RA review r2).
+  return message.startsWith(CHANGED_SINCE_READ) ? message.slice(CHANGED_SINCE_READ.length) : null;
 }
 
+const editorForm = (text: string) => normalizeLineBreaks(text.startsWith("\uFEFF") ? text.slice(1) : text);
+
+/** Keeps another writer's version as a new note next to `path`; returns the copy's path. */
+type ConflictCopier = (path: string, text: string) => Promise<string>;
+
+/** Without a page to show it (tests, early start): a numbered name, retried on a real collision. */
+const plainCopier: ConflictCopier = async (path, text) => {
+  const slash = path.lastIndexOf("/"), dot = path.lastIndexOf(".");
+  const stem = conflictCopyStem(path, new Date()), ext = dot > slash ? path.slice(dot) : "";
+  for (let n = 1; ; n++) {
+    const copy = `${stem}${n > 1 ? ` ${n}` : ""}${ext}`;
+    try {
+      await api.createNote(copy, text);
+      return copy;
+    } catch (err) {
+      if (n >= 50 || !/already exists/i.test(String(err))) throw err;
+    }
+  }
+};
+
+let conflictCopier: ConflictCopier = plainCopier;
+
+/** The workspace's copier: it shows the copy in the explorer and tells the user. */
+export function setConflictCopier(fn: ConflictCopier | null): void {
+  conflictCopier = fn ?? plainCopier;
+}
+
+export function keepConflictCopy(path: string, text: string): Promise<string> {
+  return conflictCopier(path, text);
+}
+
+/**
+ * Write `text` over `base` only, for a writer with no editor open on the note (a replayed queued
+ * save, a link update): the same rule as an editor save. A newer version from another writer is
+ * merged by lines; where both changed the same lines this writer's lines are kept and the other
+ * version is kept first as a conflicted copy. Nothing is replaced unseen.
+ */
+export async function writeOverBase(path: string, text: string, base: string): Promise<void> {
+  for (let tries = 0; ; tries++) {
+    try {
+      await api.writeNote(path, text, undefined, undefined, undefined, base);
+      return;
+    } catch (err) {
+      const found = changedSinceRead(err);
+      if (found === null || tries >= 4) throw err;
+      // Compared and merged in editor form (no BOM, "\n" breaks), as the backend compares; it
+      // writes the note's own line breaks and BOM back.
+      const local = editorForm(text);
+      const { changes, conflicts } = merge3(editorForm(base), local, found);
+      if (conflicts) await keepConflictCopy(path, found);
+      text = changes.apply(Text.of(local.split("\n"))).toString();
+      base = found;
+    }
+  }
+}
+
+/** A restore save refused because the file changed. Read from the start of the reply only. */
 export function isDiskConflict(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
-  return message.includes("note-changed-on-disk");
+  return message.startsWith("note-changed-on-disk");
 }
 
 /**
  * `base`: the text the editor last read or wrote. The backend then refuses (`changedSinceRead`)
- * to replace any other text. A queued write is replayed later without it, as before.
+ * to replace any other text. A queued write keeps it, so its replay is guarded the same way.
  */
 export async function writeVaultNote(path: string, text: string, notify?: () => void, gen?: number, source = sourceVault(), expected?: DiskVersion, vault?: string, approved?: string[], base?: string): Promise<"queued" | "sent"> {
   const version = gen ?? bumpPathGen(path);
   if (!canSubmit(source, path)) {
-    rememberNote({ vault: source, path, text, gen: version, notify, key: STORE, expected, approved });
+    rememberNote({ vault: source, path, text, gen: version, notify, key: STORE, expected, approved, ...(base !== undefined && !expected ? { base } : {}) });
     return "queued";
   }
   await track(base !== undefined && !expected ? api.writeNote(path, text, undefined, undefined, undefined, base) : sendNote(path, text, expected, vault, approved));
@@ -711,7 +781,9 @@ export async function flushHandoff(): Promise<boolean> {
       }
       sending.set(id, saved.text);
       try {
-        await track(sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved));
+        await track(saved.base !== undefined && !saved.expected
+          ? writeOverBase(saved.path, saved.text, saved.base)
+          : sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved));
         try { saved.notify?.(); } catch { /* the bytes landed */ }
         ack(saved.key, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path && (note.gen ?? 0) <= saved.gen)) }));
       } catch {
@@ -819,6 +891,7 @@ export function resetHandoffForTests(): void {
   sending.clear();
   sendingConfig.clear();
   captureDirty = () => [];
+  conflictCopier = plainCopier;
   captureConfig = () => [];
   clearRetry();
   const disk = storage();

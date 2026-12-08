@@ -1,0 +1,129 @@
+// S1208 RA review r2: writers with no editor open on the note write only over the text they
+// last saw, as an editor save does. A save queued during a vault switch keeps its base through
+// the queue (and a page reload), and a link update keeps the text it was computed from. A newer
+// version from another writer is merged by lines; where both changed the same lines the queued
+// lines are kept and the other version is kept as a conflicted copy.
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { api, type FileEntry } from "./api";
+import { updateNoteText } from "./fileOps";
+import { NoteEditors } from "./noteEditors";
+import { sealWrites, unsealWrites } from "./saveSeal";
+import { resetBackendRootForTests, setBackendRoot, setPageVault } from "./vaultRoot";
+import { flushHandoff, preserveAccepted, resetHandoffForTests, setDirtyCapture, writeVaultNote } from "./vaultWrite";
+import type { Workspace } from "./workspace";
+
+vi.mock("./api", () => ({
+  isTauri: false,
+  api: { readNote: vi.fn(), writeNote: vi.fn(), createNote: vi.fn() },
+}));
+
+type VaultModule = typeof import("./vaultWrite");
+const store = new Map<string, string>();
+let disk: Map<string, string>;
+const entry = (path: string): FileEntry => ({ path, name: path, is_dir: false, mtime_ms: 0, ctime_ms: 0, size: 1 });
+const copies = () => [...disk.keys()].filter((path) => path.includes("(conflicted copy"));
+const editorForm = (text: string) => text.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  store.clear();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => { store.set(key, value); },
+    removeItem: (key: string) => { store.delete(key); },
+    key: (index: number) => [...store.keys()][index] ?? null,
+    get length() { return store.size; },
+    clear: () => { store.clear(); },
+  });
+  vi.stubGlobal("window", {
+    setTimeout: (fn: TimerHandler, ms?: number, ...rest: unknown[]) => globalThis.setTimeout(fn, ms, ...rest),
+    clearTimeout: (id?: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  disk = new Map();
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => {
+    const text = disk.get(path);
+    if (text === undefined) throw new Error(`not found: ${path}`);
+    return text;
+  });
+  // As the backend: with a base, the note is replaced only while it holds that text.
+  vi.mocked(api.writeNote).mockImplementation(async (path, content, _expected, _vault, _approved, base) => {
+    const now = disk.get(path);
+    if (base !== undefined && now !== undefined && editorForm(now) !== editorForm(base)) throw new Error(`note-changed-since-read\n${editorForm(now)}`);
+    disk.set(path, content);
+  });
+  vi.mocked(api.createNote).mockImplementation(async (path, content) => {
+    if (disk.has(path)) throw new Error(`already exists: ${path}`);
+    disk.set(path, content);
+    return entry(path);
+  });
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+});
+
+afterEach(() => {
+  unsealWrites();
+  resetHandoffForTests();
+  resetBackendRootForTests();
+  setDirtyCapture(() => []);
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+test("a save queued during a vault switch keeps its base: an outside edit before the replay is merged", async () => {
+  disk.set("A.md", "a\nb\nc synced");
+  sealWrites();
+  // The editor's snapshot, taken while writes wait for the switch. It was typed over "a\nb\nc".
+  expect(await writeVaultNote("A.md", "a typed\nb\nc", undefined, undefined, "/vault-a", undefined, undefined, undefined, "a\nb\nc")).toBe("queued");
+  unsealWrites();
+  expect(await flushHandoff()).toBe(true);
+  expect(disk.get("A.md")).toBe("a typed\nb\nc synced");
+  expect(copies()).toEqual([]);
+});
+
+test("a replay whose lines the outside edit also changed keeps the queued lines and the other version as a copy", async () => {
+  disk.set("Plan.md", "Meet at 9\n\n## Notes\nfrom phone\n");
+  sealWrites();
+  await writeVaultNote("Plan.md", "Meet at 11\n\n## Notes\n", undefined, undefined, "/vault-a", undefined, undefined, undefined, "Meet at 10\n\n## Notes\n");
+  unsealWrites();
+  expect(await flushHandoff()).toBe(true);
+  expect(disk.get("Plan.md")).toBe("Meet at 11\n\n## Notes\nfrom phone\n");
+  expect(copies()).toEqual([expect.stringMatching(/^Plan \(conflicted copy \d{4}-\d\d-\d\d \d{4}\)\.md$/)]);
+  expect(disk.get(copies()[0])).toBe("Meet at 9\n\n## Notes\nfrom phone\n");
+});
+
+test("the base survives the switch's page reload: the new page's replay merges too", async () => {
+  vi.useFakeTimers(); // the editor's own save timer never runs here: the queue is what is tested
+  // The editor's dirty snapshot, captured when the switch hands the page off.
+  const notes = new NoteEditors({} as never, { shown() {}, loaded() {}, changed() {}, saved: vi.fn() });
+  disk.set("A.md", "a\nb\nc");
+  await notes.load("A.md");
+  sealWrites();
+  notes.change("A.md", { changes: { from: 1, insert: " typed" }, userEvent: "input.type" });
+  expect(notes.snapshot()).toEqual([expect.objectContaining({ path: "A.md", text: "a typed\nb\nc", base: "a\nb\nc" })]);
+  setDirtyCapture(() => notes.snapshot());
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  // A sync client writes while Grove is away from the vault.
+  disk.set("A.md", "a\nb\nc synced");
+  unsealWrites();
+  // @ts-expect-error Vite query instance: a new page reading the stored queue
+  const next = (await import("./vaultWrite.ts?window=replay-base")) as VaultModule;
+  expect(next.queuedNote("/vault-a", "A.md")).toBe("a typed\nb\nc");
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disk.get("A.md")).toBe("a typed\nb\nc synced");
+});
+
+test("a link update on a note that is not open merges an outside edit made after it read the note", async () => {
+  const ws = { editors: { doc: () => undefined }, vault: { written: vi.fn() } } as unknown as Workspace;
+  const read = "See [[Old]]\n\nnotes";
+  disk.set("Ref.md", "See [[Old]]\n\nnotes\nfrom phone");
+  await updateNoteText(ws, "Ref.md", "See [[New]]\n\nnotes", read);
+  expect(disk.get("Ref.md")).toBe("See [[New]]\n\nnotes\nfrom phone");
+  expect(copies()).toEqual([]);
+  // The same line changed outside too: the rewritten line is kept, the other version is a copy.
+  disk.set("Ref.md", "See [[Old]] today\n\nnotes\nfrom phone");
+  await updateNoteText(ws, "Ref.md", "See [[Newer]]\n\nnotes\nfrom phone", "See [[New]]\n\nnotes\nfrom phone");
+  expect(disk.get("Ref.md")).toBe("See [[Newer]]\n\nnotes\nfrom phone");
+  expect(disk.get(copies()[0])).toBe("See [[Old]] today\n\nnotes\nfrom phone");
+});

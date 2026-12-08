@@ -31,14 +31,14 @@ import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { refreshPropertyTypes } from "./editor/properties";
-import { fileSettings, newNote } from "./fileOps";
+import { fileSettings, keepConflictCopy, newNote } from "./fileOps";
 import { bindCloseFlush, flushOpenSaves, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
 import { installVaultSwitch, savesPending } from "./vaultSwitch";
 import { setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
-import { discardHandoff, replayHandoff, retargetHandoff, setConfigCapture, setDirtyCapture } from "./vaultWrite";
+import { discardHandoff, replayHandoff, retargetHandoff, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
 import { updateLinks } from "./links/update";
 import { noteBacklinks } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
@@ -67,6 +67,7 @@ import { pathQuery } from "./shell/searchQuery";
 import { createRightSidebar } from "./shell/rightSidebar";
 import { rememberVault } from "./shell/recentVaults";
 import { createSidebar } from "./shell/sidebar";
+import { notice } from "./shell/notice";
 import { createSidedocks } from "./shell/sidedock";
 import { fileName, noteName, parentDir, trimSlashes } from "./paths";
 import { tabTitle } from "./tabs";
@@ -76,6 +77,16 @@ import { Workspace } from "./workspace";
 const ws = new Workspace();
 setDirtyCapture(() => [...ws.editors.snapshot(), ...snapshotCanvases(), ...snapshotDrawings()]);
 setConfigCapture(() => settings.pendingText());
+// A queued save or a link update that met a newer version on disk with the same lines changed:
+// the other version is kept as a copy the explorer shows, and the user is told where.
+setConflictCopier(async (path, text) => {
+  const copy = await keepConflictCopy(ws, path, text);
+  notice([
+    `${fileName(path)} changed on disk before Grove's save reached it, and both changed the same lines.`,
+    `Grove's lines were kept. The version from disk is in ${fileName(copy)}.`,
+  ], 12000);
+  return copy;
+});
 installHoverPreviews(ws);
 const bookmarks = new Bookmarks(ws);
 ws.propertyHost = propertyIndex(ws).host;

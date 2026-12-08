@@ -23,10 +23,10 @@ import { createSaveNotices, saveFailureReason } from "./saveNotices";
 import { writesSealed } from "./saveSeal";
 import { notice } from "./shell/notice";
 import { bumpPathGen, pageOwnsDisk, pageVault, pathGen, sourceVault } from "./vaultRoot";
-import { authoritativeNote, changedSinceRead, isDiskConflict, queuedNote, writeVaultNote } from "./vaultWrite";
+import { authoritativeNote, changedSinceRead, isDiskConflict, keepConflictCopy, queuedNote, writeVaultNote } from "./vaultWrite";
 import { countsField } from "./editor/counts";
 import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
-import { conflictCopyStem, merge3 } from "./editor/merge3";
+import { merge3 } from "./editor/merge3";
 import { fileName } from "./paths";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
 import { historyAfter } from "./editor/reloadHistory";
@@ -654,19 +654,8 @@ export class NoteEditors {
     if (this.doc(path)!.toString() !== text && !this.unsaved(path)) this.scheduleSave(path);
   }
 
-  private async keepCopy(path: string, text: string): Promise<string> {
-    if (this.events.keepCopy) return this.events.keepCopy(path, text);
-    const slash = path.lastIndexOf("/"), dot = path.lastIndexOf(".");
-    const stem = conflictCopyStem(path, new Date()), ext = dot > slash ? path.slice(dot) : "";
-    for (let n = 1; ; n++) {
-      const copy = `${stem}${n > 1 ? ` ${n}` : ""}${ext}`;
-      try {
-        await api.createNote(copy, text);
-        return copy;
-      } catch (err) {
-        if (n >= 20 || !/already exists/i.test(String(err))) throw err;
-      }
-    }
+  private keepCopy(path: string, text: string): Promise<string> {
+    return this.events.keepCopy ? this.events.keepCopy(path, text) : keepConflictCopy(path, text);
   }
 
   /** Whether the editor holds text for `path` that is not on disk yet (or a write of it is pending). */
@@ -912,7 +901,8 @@ export class NoteEditors {
         return false;
       }
     } catch (err) {
-      if (isDiskConflict(err)) {
+      const found = changedSinceRead(err);
+      if (found === null && isDiskConflict(err)) {
         slot.expected = undefined;
         slot.vault = undefined;
         slot.approved = undefined;
@@ -926,7 +916,6 @@ export class NoteEditors {
         }
         throw err;
       }
-      const found = changedSinceRead(err);
       if (found !== null && merges < 4) {
         try {
           await this.absorb(path, normalizeLineBreaks(found));
@@ -986,19 +975,22 @@ export class NoteEditors {
   }
 
   /** Dirty note text, for a vault handoff that has to survive reload. */
-  snapshot(): { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] }[] {
-    const out: { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] }[] = [];
+  snapshot(): { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[]; base?: string }[] {
+    const out: { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[]; base?: string }[] = [];
     for (const path of this.dirty) {
       const text = this.states.get(path)?.doc.toString();
       if (text === undefined) continue;
       const slot = this.slots.get(path);
-      const snap: { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] } = {
+      const snap: { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[]; base?: string } = {
         path,
         text,
         gen: slot?.gen ?? pathGen(path),
       };
       if (slot?.expected) snap.expected = slot.expected;
       if (slot?.approved) snap.approved = slot.approved;
+      // The text it may replace, so a replay after a vault switch is guarded like a save.
+      const base = this.disk.get(path);
+      if (!slot?.expected && base !== undefined) snap.base = base;
       out.push(snap);
     }
     return out;
