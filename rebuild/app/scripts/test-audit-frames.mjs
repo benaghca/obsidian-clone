@@ -84,6 +84,32 @@ for (const [name, line] of [
   });
 }
 
+// Comment markers inside string literals are not comments, so nothing may be dropped from the middle of a line.
+test('comment markers inside literals do not hide code in the PDF module', () => {
+  const guard = 'startsWith("blob:")';
+  assert.ok(pdf.includes(guard));
+  assert.ok(pdfFrameProblems(pdf.replace(guard, 'startsWith("blob:/**/")')).length > 0, 'a blob: prefix check with /**/ inside the literal');
+  assert.ok(pdfFrameProblems(pdf.replace(guard, 'startsWith("blob:/*")')).length > 0);
+  assert.ok(pdfFrameProblems(pdf.replace(guard, 'startsWith("blob://")')).length > 0);
+  const between = '  frame.src = url;\n  const open = "/*";\n  frame.srcdoc = "<p>x</p>";\n  const close = "*/";';
+  assert.ok(pdfFrameProblems(pdf.replace('  frame.src = url;', between)).length > 0, 'code between two literals holding /* and */');
+  assert.ok(pdfFrameProblems(pdf.replace('  frame.src = url;', '  frame.src = url; const open = "/*"; frame.srcdoc = "x"; const close = "*/";')).length > 0, 'the same on one line');
+  assert.ok(pdfFrameProblems(pdf.replace('  frame.src = url;', '  frame.src = "/*" + url; frame.srcdoc = "x"; "*/";')).length > 0, 'a /* literal in the assignment');
+  assert.ok(pdfFrameProblems(pdf.replace('  frame.src = url;', '  frame.src = url;\n  const t = `/*`;\n  frame.srcdoc = "x";\n  const u = `*/`;')).length > 0, 'template literals');
+  assert.ok(pdfFrameProblems(pdf.replace('  frame.src = url;', '  frame.src = url;\n  const r = /\\/*/; frame.srcdoc = "x"; const q = /*\\//;')).length > 0, 'regex literals');
+});
+
+test('only whole-line comments are skipped in the PDF module', () => {
+  assert.ok(pdfFrameProblems(inBody('/* a */ frame.srcdoc = "x";')).length > 0, 'code after a block comment');
+  assert.ok(pdfFrameProblems(inBody('frame.srcdoc = "x"; // note')).length > 0, 'a trailing comment after code');
+  assert.ok(pdfFrameProblems(inBody('/* opens here\n   and closes later */ frame.srcdoc = "x";')).length > 0, 'a block comment over several lines');
+  assert.ok(pdfFrameProblems(inBody('// harmless\u2028frame.srcdoc = "x";')).length > 0, 'U+2028 ends a // comment in JavaScript');
+  assert.ok(pdfFrameProblems(inBody('// harmless\u2029frame.srcdoc = "x";')).length > 0, 'U+2029 too');
+  assert.ok(pdfFrameProblems(inBody('/* a */')).length === 0, 'whole-line comments are fine');
+  assert.ok(pdfFrameProblems(inBody('/** c */')).length === 0);
+  assert.ok(pdfFrameProblems(inBody('// note')).length === 0);
+});
+
 test('an extra frame in a comment of the PDF module is not code', () => {
   assert.deepEqual(pdfFrameProblems(withExtra('// h("iframe") and <iframe> are not allowed here')), []);
 });

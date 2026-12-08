@@ -7,9 +7,6 @@ export const PDF_FRAME_MAKER = "src/pdfFrame.ts";
 // Every way the source makes a frame: createElement, markup, or the h() helper.
 const MAKES_FRAME = /createElement\(\s*["'`]iframe|<iframe\b|\bh\(\s*["'`]iframe/gi;
 
-/** The code of a file without its comments. */
-export const stripComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-
 /** One message for each file other than the two makers that creates an iframe. `files` is [{ file, text }]. */
 export function strayFrames(files) {
   return files
@@ -33,9 +30,20 @@ const PDF_FRAME_LINES = [
   "}",
 ];
 
-/** Problems in the source of the PDF frame module: any line that is not the next expected statement. */
+// A line that is nothing but a comment. Nothing is stripped out of the middle of a line, so a comment
+// marker inside a string literal can't hide code. A block comment must open and close on its own line.
+const COMMENT_LINE = /^(?:\/\/.*|\/\*(?:(?!\*\/).)*\*\/)$/;
+
+/**
+ * Problems in the source of the PDF frame module: any line that is not a comment line or the next
+ * expected statement. Lines split at every JavaScript line terminator, so a `//` comment can't be
+ * ended by U+2028 with code after it.
+ */
 export function pdfFrameProblems(source) {
-  const lines = stripComments(source).split("\n").map((line) => line.trim()).filter(Boolean);
+  const lines = source
+    .split(/\r\n|[\n\r\u2028\u2029]/)
+    .map((line) => line.trim())
+    .filter((line) => line && !COMMENT_LINE.test(line));
   const problems = [];
   for (let i = 0; i < Math.max(lines.length, PDF_FRAME_LINES.length); i++) {
     const want = PDF_FRAME_LINES[i];
