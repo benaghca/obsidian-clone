@@ -426,6 +426,23 @@ test("a file whose data a rewrite would alter (a big integer, integer-like keys)
   expect(after).toContain("9007199254740992");
 });
 
+test("a number JavaScript would round, in any form (a decimal, an exponent), is refused rather than rewritten", async () => {
+  for (const raw of ["9007199254740993.0", "90071992547409930e-1", "1.00000000000000001", "123456789012345678"]) {
+    const text = `{\n  "spellcheck": true,\n  "pluginValue": ${raw}\n}`;
+    disk.writes.length = 0;
+    await openVault({ ...OBSIDIAN, "app.json": text });
+    settings.set("app.json", "spellcheck", false);
+    await settle();
+    expect(disk.obsidian!.get("app.json"), raw).toBe(text);
+    expect(disk.writes, raw).toEqual([]);
+  }
+  // Forms JavaScript writes back to the same value go through: 1.0 is 1, 2.50 is 2.5.
+  await openVault({ ...OBSIDIAN, "app.json": '{"spellcheck":true,"a":1.0,"b":2.50,"c":1e2}' });
+  settings.set("app.json", "spellcheck", false);
+  await settle();
+  expect(JSON.parse(disk.obsidian!.get("app.json")!)).toEqual({ spellcheck: false, a: 1, b: 2.5, c: 100 });
+});
+
 test("a file that becomes unreadable between open and save is not written, and the change waits until it reads again", async () => {
   await openVault();
   disk.unreadable.add("app.json");
