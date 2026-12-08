@@ -738,7 +738,8 @@ impl Vault {
         Ok(())
     }
 
-    /// A settings file from the vault's `.grove/` folder; `None` if there is none yet.
+    /// A settings file from the vault's `.grove/` folder (or, as `obsidian/<name>`, from
+    /// `.obsidian/`); `None` if there is none yet.
     pub fn read_config(&self, name: &str) -> Result<Option<String>, String> {
         let full = fsutil::config_file(&self.root, name)?;
         read_settings_text(&full, name)
@@ -752,7 +753,8 @@ impl Vault {
     }
 
     /// Write a settings file into `.grove/` (created if missing), atomically. The content must
-    /// be JSON, so the folder only ever holds readable settings.
+    /// be JSON, so the folder only ever holds readable settings. An `obsidian/<name>` goes into
+    /// the vault's existing `.obsidian/` folder (never created here).
     pub fn write_config(&self, name: &str, content: &str) -> Result<(), String> {
         let full = fsutil::config_file(&self.root, name)?;
         if content.len() > fsutil::CONFIG_MAX_BYTES {
@@ -2260,6 +2262,39 @@ mod tests {
     }
 
     #[test]
+    fn obsidian_settings_write_back_in_place_and_nothing_else_changes() {
+        let dir = tmp_dir("obsidian-write");
+        let obsidian = dir.path.join(".obsidian");
+        fs::create_dir_all(obsidian.join("plugins/x")).unwrap();
+        let app = "{\n  \"newFileLocation\": \"folder\",\n  \"futureKey\": [1, 2]\n}";
+        let workspace = "{\"main\":{\"id\":\"a\"}}";
+        fs::write(obsidian.join("app.json"), app).unwrap();
+        fs::write(obsidian.join("workspace.json"), workspace).unwrap();
+        fs::write(obsidian.join("plugins/x/data.json"), "{}").unwrap();
+        fs::write(dir.path.join("Note.md"), "hi\n").unwrap();
+        let vault = Vault::open(dir.path.clone()).unwrap();
+        assert_eq!(vault.read_config("obsidian/app.json").unwrap().as_deref(), Some(app));
+        let next = "{\n  \"newFileLocation\": \"folder\",\n  \"futureKey\": [1, 2],\n  \"spellcheck\": false\n}";
+        vault.write_config("obsidian/app.json", next).unwrap();
+        assert_eq!(fs::read_to_string(obsidian.join("app.json")).unwrap(), next);
+        // A new Obsidian file goes into the existing folder; refused names write nothing.
+        vault.write_config("obsidian/bookmarks.json", "{\"items\":[]}").unwrap();
+        assert!(vault.write_config("obsidian/workspace.json", "{}").is_err());
+        assert!(vault.write_config("obsidian/app.json", "{not json").is_err());
+        assert_eq!(fs::read_to_string(obsidian.join("app.json")).unwrap(), next);
+        assert_eq!(fs::read_to_string(obsidian.join("workspace.json")).unwrap(), workspace);
+        let mut names: Vec<_> = fs::read_dir(&obsidian)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["app.json", "bookmarks.json", "plugins", "workspace.json"]);
+        assert!(!dir.path.join(".grove").exists(), "an Obsidian write makes no .grove folder");
+        assert!(vault.list_files().iter().all(|e| !e.path.starts_with(".obsidian")));
+    }
+
+    #[test]
     fn cinder_stays_hidden_and_foreign_config_reads_the_allowlist() {
         let dir = tmp_dir("foreign");
         fs::create_dir_all(dir.path.join(".cinder")).unwrap();
@@ -2308,17 +2343,15 @@ mod tests {
             Some(cinder)
         );
         assert_eq!(
-            vault.read_foreign_config("obsidian", "daily-notes.json").unwrap().as_deref(),
+            vault.read_config("obsidian/daily-notes.json").unwrap().as_deref(),
             Some(daily)
         );
         assert_eq!(
-            vault.read_foreign_config("obsidian", "templates.json").unwrap().as_deref(),
+            vault.read_config("obsidian/templates.json").unwrap().as_deref(),
             Some(templates)
         );
-        assert_eq!(
-            vault.read_foreign_config("obsidian", "app.json").unwrap().as_deref(),
-            Some(app)
-        );
+        assert_eq!(vault.read_config("obsidian/app.json").unwrap().as_deref(), Some(app));
+        assert_eq!(vault.read_config("obsidian/hotkeys.json").unwrap(), None);
         // Missing is none, and a read does not create the folder or the file.
         assert_eq!(
             vault.read_foreign_config("cinder", "settings.json").unwrap().as_deref(),
@@ -2327,7 +2360,11 @@ mod tests {
         let empty = tmp_dir("foreign-missing");
         let empty_vault = Vault::open(empty.path.clone()).unwrap();
         assert_eq!(empty_vault.read_foreign_config("cinder", "settings.json").unwrap(), None);
-        assert_eq!(empty_vault.read_foreign_config("obsidian", "app.json").unwrap(), None);
+        assert_eq!(
+            empty_vault.read_config("obsidian/app.json").unwrap_err(),
+            crate::fsutil::NO_OBSIDIAN
+        );
+        assert!(empty_vault.write_config("obsidian/app.json", "{}").is_err());
         assert!(!empty.path.join(".cinder").exists());
         assert!(!empty.path.join(".obsidian").exists());
 
@@ -2337,6 +2374,7 @@ mod tests {
             ("cinder", "app.json"),
             ("obsidian", "settings.json"),
             ("obsidian", "appearance.json"),
+            ("obsidian", "app.json"),
             ("obsidian", "community-plugins.json"),
             ("notion", "settings.json"),
             ("cinder", "../Visible.md"),
@@ -2362,7 +2400,7 @@ mod tests {
             .unwrap()
             .set_len(crate::fsutil::CONFIG_MAX_BYTES as u64 + 1)
             .unwrap();
-        assert!(vault.read_foreign_config("obsidian", "templates.json").is_err());
+        assert!(vault.read_config("obsidian/templates.json").is_err());
         assert_eq!(
             fs::metadata(&huge).unwrap().len(),
             crate::fsutil::CONFIG_MAX_BYTES as u64 + 1
@@ -2387,9 +2425,10 @@ mod tests {
         fs::write(dir.path.join(".obsidian/daily-notes.json"), "{\"folder\":\"In\"}\n").unwrap();
         let vault = Vault::open(dir.path.clone()).unwrap();
         assert!(vault.read_foreign_config("cinder", "settings.json").is_err());
-        assert!(vault.read_foreign_config("obsidian", "app.json").is_err());
+        assert!(vault.read_config("obsidian/app.json").is_err());
+        assert!(vault.write_config("obsidian/app.json", "{}").is_err());
         assert_eq!(
-            vault.read_foreign_config("obsidian", "daily-notes.json").unwrap().as_deref(),
+            vault.read_config("obsidian/daily-notes.json").unwrap().as_deref(),
             Some("{\"folder\":\"In\"}\n")
         );
         assert_eq!(fs::read_to_string(outside.path.join("settings.json")).unwrap(), secret);

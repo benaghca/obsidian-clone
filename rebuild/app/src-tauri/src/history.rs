@@ -183,17 +183,31 @@ pub fn eligible(rel: &str) -> bool {
         .all(|part| !part.is_empty() && part != "." && part != ".." && !part.starts_with('.'))
 }
 
-/// Settings from `.grove/`, or the defaults when a file is missing. A symlinked
-/// `.grove` is not followed. Invalid numbers are ignored.
+/// Settings from `.grove/`, or the defaults when a file is missing. In a vault with an
+/// `.obsidian/` folder the on/off switch is Obsidian's core-plugins.json, in either of its
+/// forms (a map of ids to booleans, or the older list of enabled ids). A symlinked
+/// `.grove` or `.obsidian` is not followed. Invalid numbers are ignored.
 pub fn policy_from_vault(vault_root: &Path) -> Policy {
     let mut policy = Policy::default();
     // Each settings file is read once. The old helpers re-read it per field.
-    if let Some(plugins) = json_value(vault_root, "core-plugins.json") {
-        if plugins.get("file-recovery").and_then(|value| value.as_bool()) == Some(false) {
-            policy.enabled = false;
+    let obsidian = fs::symlink_metadata(vault_root.join(".obsidian")).is_ok_and(|md| md.is_dir());
+    let plugins = if obsidian {
+        json_value(vault_root, ".obsidian", "core-plugins.json")
+    } else {
+        json_value(vault_root, ".grove", "core-plugins.json")
+    };
+    match plugins {
+        Some(serde_json::Value::Array(ids)) => {
+            policy.enabled = ids.iter().any(|id| id.as_str() == Some("file-recovery"));
         }
+        Some(map) => {
+            if map.get("file-recovery").and_then(|value| value.as_bool()) == Some(false) {
+                policy.enabled = false;
+            }
+        }
+        None => {}
     }
-    if let Some(file) = json_value(vault_root, "file-recovery.json") {
+    if let Some(file) = json_value(vault_root, ".grove", "file-recovery.json") {
         if let Some(mins) = file.get("interval").and_then(|value| value.as_i64()) {
             if (MIN_INTERVAL_MIN..=MAX_INTERVAL_MIN).contains(&mins) {
                 policy.interval_ms = (mins as u64) * 60 * 1000;
@@ -1639,8 +1653,8 @@ fn is_absent_msg(err: &str) -> bool {
     err.ends_with("(os error 2)") || err.contains("No such file")
 }
 
-fn json_value(vault_root: &Path, name: &str) -> Option<serde_json::Value> {
-    let dir = vault_root.join(".grove");
+fn json_value(vault_root: &Path, folder: &str, name: &str) -> Option<serde_json::Value> {
+    let dir = vault_root.join(folder);
     let dir_meta = fs::symlink_metadata(&dir).ok()?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return None;
@@ -2434,6 +2448,29 @@ mod tests {
         let off = Policy { enabled: false, ..fast() };
         record(&store, "B.md", Some("nope"), "y", 2, &off).unwrap();
         assert!(texts(&store, "B.md", 10, &fast()).is_empty());
+    }
+
+    #[test]
+    fn policy_follows_obsidian_core_plugins_in_either_form() {
+        let vault = tmp_dir("fr-policy-obsidian");
+        let obsidian = vault.path.join(".obsidian");
+        let grove = vault.path.join(".grove");
+        fs::create_dir(&obsidian).unwrap();
+        fs::create_dir(&grove).unwrap();
+        // .grove's switch no longer counts once the vault is Obsidian's.
+        fs::write(grove.join("core-plugins.json"), r#"{"file-recovery": false}"#).unwrap();
+        assert!(policy_from_vault(&vault.path).enabled, "no core-plugins.json: on, as in Obsidian");
+        fs::write(obsidian.join("core-plugins.json"), r#"{"file-explorer": true, "file-recovery": false}"#).unwrap();
+        assert!(!policy_from_vault(&vault.path).enabled);
+        fs::write(obsidian.join("core-plugins.json"), r#"{"file-recovery": true}"#).unwrap();
+        assert!(policy_from_vault(&vault.path).enabled);
+        fs::write(obsidian.join("core-plugins.json"), r#"["file-explorer", "global-search"]"#).unwrap();
+        assert!(!policy_from_vault(&vault.path).enabled, "the list form names what is on");
+        fs::write(obsidian.join("core-plugins.json"), r#"["file-explorer", "file-recovery"]"#).unwrap();
+        assert!(policy_from_vault(&vault.path).enabled);
+        // The interval and retention stay Grove's own.
+        fs::write(grove.join("file-recovery.json"), r#"{"interval": 12}"#).unwrap();
+        assert_eq!(policy_from_vault(&vault.path).interval_ms, 12 * 60 * 1000);
     }
 
     #[test]

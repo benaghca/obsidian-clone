@@ -29,7 +29,7 @@ pub const CONFIG_DIR: &str = ".grove";
 /// the one allowlisted file inside it.
 pub const CINDER_DIR: &str = ".cinder";
 
-const SKIP_DIRS: &[&str] = &[".obsidian", ".git", ".trash", CONFIG_DIR, CINDER_DIR];
+const SKIP_DIRS: &[&str] = &[OBSIDIAN_DIR, ".git", ".trash", CONFIG_DIR, CINDER_DIR];
 
 pub fn mtime_ms(md: &fs::Metadata) -> u64 {
     epoch_ms(md.modified())
@@ -112,11 +112,53 @@ fn ensure_inside(root: &Path, full: &Path) -> Result<(), String> {
 /// Largest settings file the config commands read or write.
 pub const CONFIG_MAX_BYTES: usize = 1 << 20;
 
+/// Obsidian's settings folder. Hidden like the others; the config commands reach only the
+/// files in [`OBSIDIAN_FILES`], as `obsidian/<name>`.
+pub const OBSIDIAN_DIR: &str = ".obsidian";
+
+/// The `.obsidian/` files Grove reads, and writes back when a setting in one changes in
+/// Grove. Obsidian's other files (workspace, plugins, themes, snippets) are never touched.
+pub const OBSIDIAN_FILES: &[&str] = &[
+    "app.json",
+    "appearance.json",
+    "backlink.json",
+    "bookmarks.json",
+    "canvas.json",
+    "core-plugins.json",
+    "daily-notes.json",
+    "graph.json",
+    "hotkeys.json",
+    "note-composer.json",
+    "templates.json",
+    "types.json",
+];
+
+/// The error for an `obsidian/` name in a vault without a `.obsidian` folder. The front end
+/// reads it as "not an Obsidian vault"; the folder is never created.
+pub const NO_OBSIDIAN: &str = "no-obsidian-folder";
+
 /// Absolute path of a settings file in the vault's config folder. `name` must be a plain
 /// lower-case file name ending in `.json` (`app.json`, `core-plugins.json`): no folders, no
 /// dots before the extension, so nothing outside `.grove/` can be named. The folder itself
 /// must not lead outside the vault (a symlinked `.grove` is refused).
+///
+/// `obsidian/<name>` names one of [`OBSIDIAN_FILES`] in `.obsidian/` instead. That folder must
+/// already exist as a real folder in the vault ([`NO_OBSIDIAN`] otherwise).
 pub fn config_file(root: &Path, name: &str) -> Result<PathBuf, String> {
+    if let Some(file) = name.strip_prefix("obsidian/") {
+        if !OBSIDIAN_FILES.contains(&file) {
+            return Err(format!("invalid config name: {name}"));
+        }
+        let dir = root.join(OBSIDIAN_DIR);
+        match fs::symlink_metadata(&dir) {
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => return Err(format!("invalid config name: {name}")),
+            Err(_) => return Err(NO_OBSIDIAN.into()),
+        }
+        let full = dir.join(file);
+        ensure_inside(root, &full)?;
+        return Ok(full);
+    }
     let stem = name
         .strip_suffix(".json")
         .ok_or_else(|| format!("invalid config name: {name}"))?;
@@ -133,15 +175,13 @@ pub fn config_file(root: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(full)
 }
 
-/// Absolute path of one allowlisted foreign settings file. The only pairs are
-/// `cinder`/`settings.json` (`.cinder/settings.json`) and `obsidian` with
-/// `daily-notes.json`, `templates.json` or `app.json` (under `.obsidian/`).
-/// Every other pair is refused. The folder must not lead outside the vault
-/// (a symlinked `.cinder` or `.obsidian` is refused), same as [`config_file`].
+/// Absolute path of the one allowlisted foreign settings file, `cinder`/`settings.json`
+/// (`.cinder/settings.json`). Every other pair is refused (Obsidian's files are read live
+/// through [`config_file`]). The folder must not lead outside the vault (a symlinked
+/// `.cinder` is refused), same as [`config_file`].
 pub fn foreign_config_file(root: &Path, source: &str, name: &str) -> Result<PathBuf, String> {
     let dir = match (source, name) {
         ("cinder", "settings.json") => CINDER_DIR,
-        ("obsidian", "daily-notes.json" | "templates.json" | "app.json") => ".obsidian",
         _ => return Err(format!("invalid foreign config: {source}/{name}")),
     };
     let full = root.join(dir).join(name);
@@ -809,14 +849,10 @@ mod tests {
             foreign_config_file(&root, "cinder", "settings.json").unwrap(),
             root.join(".cinder").join("settings.json")
         );
-        for name in ["daily-notes.json", "templates.json", "app.json"] {
-            assert_eq!(
-                foreign_config_file(&root, "obsidian", name).unwrap(),
-                root.join(".obsidian").join(name),
-                "{name}"
-            );
-        }
         for (source, name) in [
+            ("obsidian", "daily-notes.json"),
+            ("obsidian", "templates.json"),
+            ("obsidian", "app.json"),
             ("cinder", "settings.md"),
             ("cinder", "README.md"),
             ("cinder", "app.json"),
@@ -858,7 +894,50 @@ mod tests {
             root.join(".obsidian").join("app.json"),
         )
         .unwrap();
-        assert!(foreign_config_file(&root, "obsidian", "app.json").is_err());
+        assert!(config_file(&root, "obsidian/app.json").is_err());
+    }
+
+    #[test]
+    fn obsidian_names_reach_only_the_allowlist_and_never_make_the_folder() {
+        let dir = tmp_dir("obsidian-name");
+        let root = dir.path.canonicalize().unwrap();
+        assert_eq!(config_file(&root, "obsidian/app.json").unwrap_err(), NO_OBSIDIAN);
+        assert!(!root.join(".obsidian").exists());
+        fs::create_dir(root.join(".obsidian")).unwrap();
+        for name in OBSIDIAN_FILES {
+            assert_eq!(
+                config_file(&root, &format!("obsidian/{name}")).unwrap(),
+                root.join(".obsidian").join(name)
+            );
+        }
+        for bad in [
+            "obsidian/workspace.json",
+            "obsidian/community-plugins.json",
+            "obsidian/plugins/x/data.json",
+            "obsidian/../app.json",
+            "obsidian/App.json",
+            "obsidian/",
+            "obsidian",
+            "Obsidian/app.json",
+            "obsidian/themes/x.json",
+        ] {
+            assert!(config_file(&root, bad).is_err(), "{bad} should be refused");
+        }
+        // A file where the folder should be is not an Obsidian vault either, and is left alone.
+        let other = tmp_dir("obsidian-file");
+        let other_root = other.path.canonicalize().unwrap();
+        fs::write(other_root.join(".obsidian"), "x").unwrap();
+        assert!(config_file(&other_root, "obsidian/app.json").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn obsidian_folder_symlinked_away_is_refused() {
+        let dir = tmp_dir("obsidian-link");
+        let outside = tmp_dir("obsidian-outside");
+        let root = dir.path.canonicalize().unwrap();
+        std::os::unix::fs::symlink(&outside.path, root.join(OBSIDIAN_DIR)).unwrap();
+        assert!(config_file(&root, "obsidian/app.json").is_err());
     }
 
     #[test]

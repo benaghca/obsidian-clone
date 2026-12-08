@@ -699,18 +699,20 @@ fn delete_path(ticket: WriteTicket, state: State<'_, AppState>, path: String, pe
     write_vault(&state, ticket, move |v| v.delete_path(&path, permanent.unwrap_or(false)))
 }
 
-/// A settings file from the vault's `.grove/` folder (`None` if missing).
+/// A settings file from the vault's `.grove/` folder, or `obsidian/<name>` from `.obsidian/`
+/// (`None` if missing).
 #[tauri::command(async)]
 fn read_config(state: State<'_, AppState>, name: String) -> Result<Option<String>, String> {
     read_vault(&state, |v| v.read_config(&name))
 }
 
-/// Write a settings file (JSON) into the vault's `.grove/` folder, atomically.
+/// Write a settings file (JSON) into the vault's `.grove/` folder, or `obsidian/<name>` into
+/// its existing `.obsidian/` folder, atomically.
 #[tauri::command(async)]
 fn write_config(ticket: WriteTicket, state: State<'_, AppState>, name: String, content: String) -> Reply<Result<(), String>> {
     write_vault(&state, ticket, move |v| {
         v.write_config(&name, &content)?;
-        if name == "core-plugins.json" || name == "file-recovery.json" {
+        if matches!(name.as_str(), "core-plugins.json" | "file-recovery.json" | "obsidian/core-plugins.json") {
             history::refresh_policy_cache(&v.root);
         }
         Ok(())
