@@ -18,7 +18,7 @@ const onePagePdf = () => {
   return out;
 };
 
-await withBrowser(async ({ run, move, click, open, check }) => {
+await withBrowser(async ({ send, run, move, click, open, check }) => {
   const until = async (fn, label, tries = 60) => {
     for (let i = 0; i < tries; i++) { const v = await fn(); if (v) return v; await sleep(50); }
     throw new Error(`timed out: ${label}`);
@@ -58,7 +58,8 @@ await withBrowser(async ({ run, move, click, open, check }) => {
   }, url);
 
   // ----- an embed in a note: no frame while the bytes are read -----
-  await open('Note.md', 'Intro\n\n![[Doc.pdf]]\n\n![[Bad.pdf]]\n\nAfter\n');
+  const text = 'Intro\n\n![[Doc.pdf]]\n\n![[Bad.pdf]]\n\nAfter\n';
+  await open('Note.md', text);
   await run(() => { ws.setMode('live'); ws.view.focus(); ws.view.dispatch({ selection: { anchor: 0 } }); });
   await until(() => run(() => document.querySelector('.cm-content .pdf-embed') && window.gates['Doc.pdf'] !== null), 'the embed asks for the bytes');
   await sleep(300);
@@ -82,6 +83,13 @@ await withBrowser(async ({ run, move, click, open, check }) => {
   check(true, 'hovering the embed shows the edit button');
   await click(await corner());
   check(await until(() => run(() => { const s = ws.view.state.selection.main; return ws.view.state.sliceDoc(s.from, s.to) === 'Doc.pdf'; }), 'edit selects the source'), 'clicking the edit button selects the embed source');
+  // Real typing replaces the selected source: "Doc.pdf" becomes "Other.pdf" (a name that never matches a file
+  // part-way, so the embed stays in source mode while typing).
+  for (const ch of 'Other.pdf') {
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
+  }
+  check(await until(() => run(() => ws.view.state.doc.toString()).then(doc => doc === text.replace('![[Doc.pdf]]', '![[Other.pdf]]')), 'typing changes only the embed source'), 'typing over the selected source writes ![[Other.pdf]] and touches nothing else');
 
   // ----- the PDF view: no frame while the bytes are read, then a blob frame -----
   await run(() => ws.open('View.pdf'));
