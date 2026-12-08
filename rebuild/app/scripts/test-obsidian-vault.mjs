@@ -173,7 +173,7 @@ await withBrowser(async ({ run, send, click, key, press, chord, move, check }) =
   // Type a line with real keys, then paste an image.
   await press('Enter');
   await sleep(100);
-  for (const ch of 'Photo:') await press(ch);
+  for (const ch of 'Photo:') for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: ch, text: type === 'keyDown' ? ch : undefined });
   await press('Enter');
   await run(() => navigator.clipboard.writeText(''));
   await run(async () => {
@@ -207,7 +207,10 @@ await withBrowser(async ({ run, send, click, key, press, chord, move, check }) =
   check(true, 'Readable line length is saved to .obsidian/app.json in Obsidian\'s layout, vimMode and pdfExportSettings kept');
 
   // Bookmark the new note from its file menu (right-click): Obsidian's group and search survive.
-  await click(`.nav-files .tree-item-self[data-path="${newNote}"]`, 'right');
+  const noteRow = `.nav-files .tree-item-self[data-path="${newNote}"]`;
+  if (!(await run(sel => !!document.querySelector(sel), noteRow))) await click('.nav-files .tree-item-self[data-path="Inbox"]');
+  await until(() => run(sel => !!document.querySelector(sel), noteRow), 'the new note shows in the explorer', 40);
+  await click(noteRow, 'right');
   await until(() => run(() => [...document.querySelectorAll('.menu .menu-item')].some(e => e.textContent.trim() === 'Bookmark')), 'the file menu opened', 40);
   const bookmarkItem = await run(() => { const el = [...document.querySelectorAll('.menu .menu-item')].find(e => e.textContent.trim() === 'Bookmark'); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
   await click(bookmarkItem);
