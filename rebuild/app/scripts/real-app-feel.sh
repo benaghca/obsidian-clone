@@ -31,7 +31,7 @@ for i in $(seq 50); do [ -S "$RUN/wayland-1" ] || [ -S "$RUN/wayland-0" ] && bre
 SOCK=$(cd "$RUN" && ls wayland-? 2>/dev/null | head -1)
 export WAYLAND_DISPLAY=$SOCK GDK_BACKEND=wayland
 echo "sway pid $SWAY socket $RUN/$SOCK"
-(cd "$APP" && VITE_GROVE_HITCH_MS=${GAP:-34} node node_modules/vite/bin/vite.js --port 1420 --strictPort > "$OUT/vite.log" 2>&1) &
+(cd "$APP" && VITE_GROVE_HITCH_MS=${GAP:-34} exec node node_modules/vite/bin/vite.js --port 1420 --strictPort > "$OUT/vite.log" 2>&1) &
 VITE=$!
 for i in $(seq 100); do curl -s -o /dev/null http://localhost:1420/ && break; sleep 0.2; done
 XDG_CONFIG_HOME=$XDG/config XDG_DATA_HOME=$XDG/data XDG_CACHE_HOME=$XDG/cache "$BIN" > "$OUT/app.log" 2>&1 &
