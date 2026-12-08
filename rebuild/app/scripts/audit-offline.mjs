@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { FRAME_MAKER, PDF_FRAME_MAKER, strayFrames } from "./audit-frames.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const problems = [];
@@ -342,20 +343,18 @@ if (tree) {
   }
 }
 
-// ----- 6. embedded web pages (W2 notes, W3 canvas cards): one place makes frames -----
+// ----- 6. frames: two places make them -----
 
-// A frame is the only way the app reaches the web. Note embeds and canvas
-// link cards both use webEmbed.ts, so an "iframe" element created anywhere
-// else in the source fails.
-// Its sandbox must stay scripts, same origin and forms: no top navigation
+// A frame is the only way the app reaches the web, or shows a vault PDF. Note embeds and canvas
+// link cards both use webEmbed.ts; the PDF view and PDF embeds both use pdfFrame.ts. An "iframe"
+// element created anywhere else in the source fails.
+// The web frame's sandbox must stay scripts, same origin and forms: no top navigation
 // (Grove can't be moved away), no popups, and no allow= features.
-const FRAME_MAKER = "src/editor/webEmbed.ts";
 const FRAME_SANDBOX = "allow-scripts allow-same-origin allow-forms";
-for (const path of sources.filter((p) => /\.(?:ts|js|mjs|html)$/.test(p))) {
-  const file = rel(path);
-  if (file === FRAME_MAKER) continue;
-  const text = readFileSync(path, "utf8");
-  if (/createElement\(\s*["'`]iframe|<iframe\b|\bh\(\s*["'`]iframe/i.test(text)) fail(file, `makes an iframe; only ${FRAME_MAKER} may`);
+for (const message of strayFrames(
+  sources.filter((p) => /\.(?:ts|js|mjs|html)$/.test(p)).map((p) => ({ file: rel(p), text: readFileSync(p, "utf8") })),
+)) {
+  problems.push(message);
 }
 {
   // Code only: the file's comments name what the frame doesn't get.
@@ -366,6 +365,15 @@ for (const path of sources.filter((p) => /\.(?:ts|js|mjs|html)$/.test(p))) {
   if (!/setAttribute\("sandbox", FRAME_SANDBOX\)/.test(maker)) fail(FRAME_MAKER, "the frame must get FRAME_SANDBOX");
   if (!/referrerPolicy = "no-referrer"/.test(maker)) fail(FRAME_MAKER, 'the frame must send no referrer');
   if (/\.allow\s*=|setAttribute\(\s*["'`]allow["'`]|allow-top-navigation|allow-popups/.test(maker)) fail(FRAME_MAKER, "the frame may not get allow= features, top navigation or popups");
+}
+{
+  // The PDF frame takes a blob URL and nothing else. Callers attach it only after the bytes load.
+  const pdf = readFileSync(join(root, PDF_FRAME_MAKER), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  if ((pdf.match(/createElement\(\s*["'`]iframe/g) ?? []).length !== 1) fail(PDF_FRAME_MAKER, "must create its frame in exactly one place");
+  if ((pdf.match(/\.src\s*=/g) ?? []).length !== 1 || !/startsWith\(\s*["']blob:["']\s*\)[\s\S]*?throw[\s\S]*?\.src\s*=/.test(pdf)) {
+    fail(PDF_FRAME_MAKER, "the frame's src must be set in one place, after a blob: check that throws");
+  }
+  if (/\.allow\s*=|setAttribute\(\s*["'`]allow["'`]|\.srcdoc\s*=|setAttribute\(\s*["'`]src(?:doc)?["'`]/.test(pdf)) fail(PDF_FRAME_MAKER, "the frame may only get its src from the blob check");
 }
 
 for (const rule of CLOSED_RULES) {
