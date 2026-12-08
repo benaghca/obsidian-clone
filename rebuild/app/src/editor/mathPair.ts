@@ -5,6 +5,7 @@
 //   `$` at a `$`   →  steps over a closing `$` instead of adding another
 //   Backspace      →  in an empty `$|$` or `$$|$$`, removes the pair
 //   Enter          →  in an empty `$$|$$` alone on a line, opens a block: `$$`, the caret, `$$`
+//   `$` on the empty line above that block's closing `$$`  →  steps onto it (no second closer)
 //   selected text  →  wrapped in `$…$` (Markdown pairing, config.ts)
 //
 // Money stays money. A `$` is only paired where a formula could start (after a space,
@@ -61,6 +62,28 @@ function onClosingMark(state: EditorState, pos: number): boolean {
   return false;
 }
 
+/**
+ * When the caret is on an empty line directly above a lone `$$` line that closes a `$$` block
+ * opened further up (only text lines between, no blank line), where that closing line starts;
+ * else null. Enter in `$$|$$` leaves the closer on its own line, so a `$$` typed there out of
+ * habit is that closer, not a second one (which would open a block that never ends). Read from
+ * the lines, not the syntax tree: the blank caret line splits the block there.
+ */
+function closerBelow(state: EditorState, pos: number): number | null {
+  const { doc } = state;
+  const line = doc.lineAt(pos);
+  if (line.text.trim() !== "" || line.number === doc.lines) return null;
+  const below = doc.line(line.number + 1);
+  if (below.text.trim() !== "$$") return null;
+  for (let n = line.number - 1; n >= 1; n--) {
+    const text = doc.line(n).text.trim();
+    if (text === "") return null;
+    if (text === "$$") return below.from;
+    if (text.endsWith("$$")) return null;
+  }
+  return null;
+}
+
 const AFTER_OK = /[\s(\[{"'*_~=|>]/;
 const BEFORE_OK = /[\s)\]}.,;:!?"'*_~=|<-]/;
 
@@ -71,6 +94,18 @@ export function typedDollar(state: EditorState, pos: number): TransactionSpec | 
   const at = (from: number, to: number) => state.sliceDoc(from, to);
   const prev = at(pos - 1, pos);
   const next = at(pos, pos + 1);
+
+  // On the empty line above a block's own closing `$$`: join that line and step over its first `$`.
+  const closer = closerBelow(state, pos);
+  if (closer !== null) {
+    const close = state.doc.lineAt(closer);
+    const markAt = line.from + close.text.indexOf("$");
+    return {
+      changes: { from: line.from, to: closer },
+      selection: EditorSelection.cursor(markAt + 1),
+      userEvent: "input.type",
+    };
+  }
 
   // `$|$` just written: widen it to `$$|$$`.
   if (prev === "$" && next === "$" && ownCloser(state, pos) && !ownCloser(state, pos - 1) && at(pos - 2, pos - 1) !== "$" && at(pos + 1, pos + 2) !== "$") {

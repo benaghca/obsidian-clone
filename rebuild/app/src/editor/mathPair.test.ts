@@ -73,6 +73,23 @@ test("Enter in $$|$$ on its own line opens a block", () => {
   expect(enterInDisplayPair(mid, 4)).toBeNull();
 });
 
+test("closing an opened block by hand steps onto its closer instead of adding a second", () => {
+  // S1208 RA: `$$`, Enter, the formula, Enter, `$$` left "$$\nx\n$$\n$$", and the stray `$$`
+  // opened a block that never ended.
+  const s = type(start("|"), "$$");
+  const block = s.update(enterInDisplayPair(s, 2)!).state;
+  expect(show(type(block, "x^2\n$$"))).toBe("$$\nx^2\n$$|");
+  expect(show(type(block, "a\nb\n$$"))).toBe("$$\na\nb\n$$|");
+  // A closer that was typed earlier on its own: the same.
+  expect(show(type(start("text\n\n$$\nx\n|\n$$\n\nmore"), "$$"))).toBe("text\n\n$$\nx\n$$|\n\nmore");
+  // Not when the line below is not the block's closer, or the caret's line has text: the lines stay.
+  const lines = (text: string) => type(start(text), "$").doc.lines;
+  expect(lines("$$\nx\n|\n\ny\n$$")).toBe(6);
+  expect(lines("$$\nx |\n$$")).toBe(3);
+  // Outside a block, an empty line above a `$$` that opens one is left alone.
+  expect(show(type(start("a\n|\n$$\nx\n$$"), "$"))).toBe("a\n$|$\n$$\nx\n$$");
+});
+
 test("money stays money", () => {
   expect(show(type(start("costs |"), "$5"))).toBe("costs $5|");
   expect(show(type(start("|"), "it costs $5 and $10"))).toBe("it costs $5 and $10|");
