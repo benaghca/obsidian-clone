@@ -22,8 +22,8 @@ await withBrowser(async({run,send,click,press,check})=>{
   await api.createNote('Lazy.canvas',cz3source);await ws.vault.refreshFiles();
   window.cz3long=[];window.cz3observer=new PerformanceObserver(list=>cz3long.push(...list.getEntries().map(e=>e.duration)));cz3observer.observe({type:'longtask'});
   // S1208: which frames put title batches on the page (WebKitGTK repaints every batch per such frame).
-  window.cz3frame=0;(function tick(){cz3frame++;requestAnimationFrame(tick);})();window.cz3batchFrames=new Set();
-  window.cz3edgeWatch=new MutationObserver(list=>{for(const m of list)for(const n of m.addedNodes)if(n.classList?.contains('canvas-edge-batch'))cz3batchFrames.add(cz3frame);});cz3edgeWatch.observe(document.body,{childList:true,subtree:true});
+  window.cz3frame=0;(function tick(){cz3frame++;requestAnimationFrame(tick);})();window.cz3batchFrames=new Set();window.cz3goneFrames=new Set();
+  window.cz3edgeWatch=new MutationObserver(list=>{for(const m of list){for(const n of m.addedNodes)if(n.classList?.contains('canvas-edge-batch'))cz3batchFrames.add(cz3frame);for(const n of m.removedNodes)if(n.classList?.contains('canvas-edge-batch'))cz3goneFrames.add(cz3frame);}});cz3edgeWatch.observe(document.body,{childList:true,subtree:true});
   window.cz3start=performance.now();await ws.open('Lazy.canvas');
  });
  await wait(()=>run(()=>document.querySelectorAll('.canvas-node').length===3000),'3000 shells');await settle();
@@ -35,7 +35,19 @@ await withBrowser(async({run,send,click,press,check})=>{
  check(content.contexts<=2&&content.bodies>0&&content.retained<100&&content.culled>2900,'Only on-screen bodies render, sharing one context per origin');
  check(await run(()=>document.querySelectorAll('iframe').length===0),'The 3000-card board loads no frames');
  await run(()=>cz3batchFrames.clear());await zoom(.4);const titles=await snapshot();check(titles.hit===0&&titles.ends===0&&titles.batch>0,'Settling into title mode removes every individual edge hit path and end');
- check(await run(()=>cz3batchFrames.size===1),'A title-mode settle swaps its edge batches in one frame');await run(()=>cz3edgeWatch.disconnect());
+ check(await run(()=>cz3batchFrames.size===1),'A title-mode settle swaps its edge batches in one frame');
+ // Title to title, interrupted: the first settle's batches never show, and the second removes
+ // the old batches and publishes its own in the same single frame, with the paths a clean settle draws.
+ const cx=await run(async()=>(await import('/src/canvas/navigation.ts')).canvasViewports.get(ws.active).cx);
+ const jumpTo=x=>run(async x=>{const{canvasViewports}=await import('/src/canvas/navigation.ts');canvasViewports.get(ws.active).cx=x;document.querySelector('.canvas-view').dispatchEvent(new WheelEvent('wheel',{ctrlKey:true,cancelable:true}));},x);
+ const edgePieces=()=>run(()=>[...document.querySelectorAll('.canvas-edge-batch')].map(el=>el.getAttribute('d')).join(' ').split(' ').sort().join(' '));
+ await run(()=>{cz3batchFrames.clear();cz3goneFrames.clear();});
+ await jumpTo(cx+400);await wait(()=>run(()=>window.__canvasProbe().pending>0),'first title settle starts');await jumpTo(cx+800);await settle();
+ const swap=await run(()=>({added:[...cz3batchFrames],removed:[...cz3goneFrames]}));
+ check(swap.added.length===1&&swap.removed.length===1&&swap.added[0]===swap.removed[0],`An interrupted title-to-title settle swaps old for new batches in one frame (${JSON.stringify(swap)})`);
+ const interrupted=await edgePieces();await jumpTo(cx+400);await settle();await jumpTo(cx+800);await settle();
+ check(interrupted.length>0&&interrupted===await edgePieces(),'After the interruption the board shows the paths an uninterrupted settle draws');
+ await run(()=>cz3edgeWatch.disconnect());
  await zoom(.6);await settle();
  const tails=await run(()=>[...cz3long]);console.log('CZ3_TASKS',JSON.stringify(tails));const settlesWithinBudget=tails.every(n=>n<=50);
  // Native wheel pan culls old bodies and renders a new part of the board.
