@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { FRAME_MAKER, PDF_FRAME_MAKER, strayFrames } from './audit-frames.mjs';
+import { FRAME_MAKER, PDF_FRAME_MAKER, pdfFrameProblems, strayFrames } from './audit-frames.mjs';
 
 const frame = 'const f = document.createElement("iframe");';
 const src = path => ({ file: path, text: readFileSync(new URL(`../${path}`, import.meta.url), 'utf8') });
@@ -27,3 +27,39 @@ for (const [name, text] of [
     assert.match(found[0], /^src\/editor\/embeds\.ts: makes an iframe/);
   });
 }
+
+// The PDF module is exempt from the stray scan, so its own check must hold the line.
+const pdf = readFileSync(new URL(`../${PDF_FRAME_MAKER}`, import.meta.url), 'utf8');
+const withExtra = extra => pdf.replace(/\n$/, '') + `\n${extra}\n`;
+
+test('the real PDF frame module passes its own check', () => {
+  assert.deepEqual(pdfFrameProblems(pdf), []);
+});
+
+for (const [name, extra] of [
+  ['a second createElement', 'export const second = () => document.createElement("iframe");'],
+  ['iframe markup', 'export const markup = (el: HTMLElement) => { el.innerHTML = "<iframe></iframe>"; };'],
+  ['h()', 'export const viaH = () => h("iframe", { src: "https://example.com" });'],
+  ['a second src assignment', 'export const again = (frame: HTMLIFrameElement, url: string) => { frame.src = url; };'],
+  ['setAttribute src', 'export const attr = (frame: HTMLIFrameElement, url: string) => frame.setAttribute("src", url);'],
+  ['srcdoc', 'export const doc = (frame: HTMLIFrameElement) => { frame.srcdoc = "<p>x</p>"; };'],
+]) {
+  test(`an extra frame in the PDF module via ${name} fails`, () => {
+    assert.ok(pdfFrameProblems(withExtra(extra)).length > 0);
+  });
+}
+
+test('an extra frame in a comment of the PDF module is not code', () => {
+  assert.deepEqual(pdfFrameProblems(withExtra('// h("iframe") and <iframe> are not allowed here')), []);
+});
+
+test('the PDF module must assign the URL that passed the blob: check', () => {
+  const other = pdf.replace('frame.src = url;', 'frame.src = "https://example.com/";');
+  assert.ok(pdfFrameProblems(other).length > 0);
+  const unchecked = pdf.replace(/if \(!url\.startsWith\("blob:"\)\) throw [^;]*;\n\s*/, '');
+  assert.ok(pdfFrameProblems(unchecked).length > 0);
+  const wrongVar = pdf.replace('showPdf(frame: HTMLIFrameElement, url: string) {', 'showPdf(frame: HTMLIFrameElement, url: string, raw = url) {').replace('frame.src = url;', 'frame.src = raw;');
+  assert.ok(pdfFrameProblems(wrongVar).length > 0);
+  const noThrow = pdf.replace(/throw new Error\([^)]*\);/, 'console.warn("x");');
+  assert.ok(pdfFrameProblems(noThrow).length > 0);
+});

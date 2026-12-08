@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { FRAME_MAKER, PDF_FRAME_MAKER, strayFrames } from "./audit-frames.mjs";
+import { FRAME_MAKER, PDF_FRAME_MAKER, pdfFrameProblems, strayFrames } from "./audit-frames.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const problems = [];
@@ -366,15 +366,7 @@ for (const message of strayFrames(
   if (!/referrerPolicy = "no-referrer"/.test(maker)) fail(FRAME_MAKER, 'the frame must send no referrer');
   if (/\.allow\s*=|setAttribute\(\s*["'`]allow["'`]|allow-top-navigation|allow-popups/.test(maker)) fail(FRAME_MAKER, "the frame may not get allow= features, top navigation or popups");
 }
-{
-  // The PDF frame takes a blob URL and nothing else. Callers attach it only after the bytes load.
-  const pdf = readFileSync(join(root, PDF_FRAME_MAKER), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-  if ((pdf.match(/createElement\(\s*["'`]iframe/g) ?? []).length !== 1) fail(PDF_FRAME_MAKER, "must create its frame in exactly one place");
-  if ((pdf.match(/\.src\s*=/g) ?? []).length !== 1 || !/startsWith\(\s*["']blob:["']\s*\)[\s\S]*?throw[\s\S]*?\.src\s*=/.test(pdf)) {
-    fail(PDF_FRAME_MAKER, "the frame's src must be set in one place, after a blob: check that throws");
-  }
-  if (/\.allow\s*=|setAttribute\(\s*["'`]allow["'`]|\.srcdoc\s*=|setAttribute\(\s*["'`]src(?:doc)?["'`]/.test(pdf)) fail(PDF_FRAME_MAKER, "the frame may only get its src from the blob check");
-}
+for (const message of pdfFrameProblems(readFileSync(join(root, PDF_FRAME_MAKER), "utf8"))) problems.push(message);
 
 for (const rule of CLOSED_RULES) {
   if (ALLOW.some((entry) => entry.rule === rule)) fail("allowlist", `rule ${rule} must stay closed`);
