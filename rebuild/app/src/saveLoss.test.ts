@@ -181,7 +181,9 @@ test("a reload does not replace text whose save failed", async () => {
   await notes.flush();
   vi.mocked(api.readNote).mockResolvedValue("from-disk");
   await notes.reload("A.md");
-  expect(notes.doc("A.md")!.toString()).toBe("kept");
+  // The unsaved text stays; the outside change is merged in, not dropped (S1208 RA).
+  expect(notes.doc("A.md")!.toString()).toContain("kept");
+  expect(notes.doc("A.md")!.toString()).toContain("from-disk");
   spy.mockRestore();
 });
 

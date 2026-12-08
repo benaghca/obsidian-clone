@@ -48,7 +48,8 @@ it("keeps newer file and link refreshes when older replies arrive last", async (
 function reloadHost() {
   let doc = Text.of(["original"]);
   const host = {
-    states: new Map([["a.md", EditorState.create({ doc: "original" })]]), owners: new Map(), saveTimers: new Map(), retryTimers: new Map(), dirty: new Set(), slots: new Map(), reloads: new Map(), loadEpoch: new Map(),
+    states: new Map([["a.md", EditorState.create({ doc: "original" })]]), owners: new Map(), saveTimers: new Map(), retryTimers: new Map(), dirty: new Set(), slots: new Map(), reloads: new Map(), loadEpoch: new Map(), disk: new Map(),
+    unsaved: (NoteEditors.prototype as unknown as { unsaved: unknown }).unsaved,
     doc: () => doc,
     change: vi.fn((_path: string, spec: { changes: ChangeSpec }) => { doc = ChangeSet.of(spec.changes, doc.length).apply(doc); }),
     places: () => [],
@@ -74,8 +75,9 @@ it("preserves typing done while a reload was in flight", async () => {
   vi.mocked(api.readNote).mockReturnValueOnce(pending.promise);
   const { host, reload, type } = reloadHost();
   const reading = reload(); type(); pending.resolve("disk"); await reading;
-  expect(host.doc().toString()).toBe("unsaved typing");
-  expect(host.change).not.toHaveBeenCalled();
+  // S1208 RA: the typing stays, and the outside change is merged in rather than dropped.
+  expect(host.doc().toString()).toContain("unsaved typing");
+  expect(host.doc().toString()).toContain("disk");
 });
 
 function workspace() {

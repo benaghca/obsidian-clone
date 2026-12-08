@@ -909,14 +909,55 @@ test("a CRLF file with the same text is not a change", async () => {
   expect(events.saved).not.toHaveBeenCalled();
 });
 
-test("a reload still waits while an edit is pending its save", async () => {
+// S1208 RA: a sync that lands while typing waits for its save used to be dropped, and that save
+// then wrote over it. Now the outside change is merged into the unsaved text and saved with it.
+test("an outside change while an edit is pending its save is merged, and the save keeps both", async () => {
   vi.useFakeTimers();
   const { notes, state, sync } = await opened("disk", 0);
   notes.change("A.md", { changes: { from: 4, insert: " typed" }, userEvent: "input.type" });
   await sync("outside");
-  expect(state().doc.toString()).toBe("disk typed");
+  expect(state().doc.toString()).toBe("outside typed");
   await vi.advanceTimersByTimeAsync(300);
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "disk typed");
+  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "outside typed");
+});
+
+test("a sync to another line while typing keeps both lines and the caret", async () => {
+  vi.useFakeTimers();
+  const { notes, state, sync } = await opened("# Day\n\n## Plan\n- one\n\n## Notes\n", 0);
+  const end = state().doc.length;
+  notes.change("A.md", { changes: { from: end, insert: "Typing here" }, selection: { anchor: end + 11 }, userEvent: "input.type" });
+  await sync("# Day\n\n## Plan\n- one\n- from phone\n\n## Notes\n");
+  expect(state().doc.toString()).toBe("# Day\n\n## Plan\n- one\n- from phone\n\n## Notes\nTyping here");
+  expect(state().selection.main.head).toBe(state().doc.length);
+  // Typing goes on after the sync; the save has everything.
+  notes.change("A.md", { changes: { from: state().doc.length, insert: "!" }, userEvent: "input.type" });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "# Day\n\n## Plan\n- one\n- from phone\n\n## Notes\nTyping here!");
+  // Nothing on disk is newer than what was just written: a watcher echo changes nothing.
+  await sync("# Day\n\n## Plan\n- one\n- from phone\n\n## Notes\nTyping here!");
+  expect(state().doc.toString()).toBe("# Day\n\n## Plan\n- one\n- from phone\n\n## Notes\nTyping here!");
+});
+
+test("after a save, the next outside change merges against what was written", async () => {
+  vi.useFakeTimers();
+  const { notes, state, sync } = await opened("a\nb\nc", 0);
+  notes.change("A.md", { changes: { from: 1, insert: "1" }, userEvent: "input.type" });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "a1\nb\nc");
+  notes.change("A.md", { changes: { from: 6, insert: "2" }, userEvent: "input.type" }); // a1\nb\nc2, unsaved
+  await sync("a1\nB\nc"); // the sync started from our save and changed b
+  expect(state().doc.toString()).toBe("a1\nB\nc2");
+  await vi.advanceTimersByTimeAsync(300);
+  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "a1\nB\nc2");
+});
+
+test("the same line changed on both sides loses neither text", async () => {
+  vi.useFakeTimers();
+  const { notes, state, sync } = await opened("Meet at 10", 0);
+  notes.change("A.md", { changes: { from: 8, to: 10, insert: "11" }, userEvent: "input.type" });
+  await sync("Meet at 9");
+  // Both sides replaced the same "10": each one's new characters are kept ("1" typed here, "9" synced).
+  expect(state().doc.toString()).toMatch(/^Meet at (91|19)$/);
 });
 
 test("the reload marks the note's previews stale and schedules no save", async () => {

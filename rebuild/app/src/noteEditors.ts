@@ -109,6 +109,12 @@ export class NoteEditors {
   /** Renames and deletes hold these paths so a new save cannot use the old name. */
   private holds: Array<(path: string) => boolean> = [];
   private reloads = new Map<string, symbol>();
+  /**
+   * The text each loaded note last had on disk, as far as this page knows: what it read, wrote or
+   * took from an outside change. It is the base an outside change is merged against while the
+   * editor holds typing that is not saved yet.
+   */
+  private disk = new Map<string, string>();
   /** Bumped when a note changes on disk, so an in-flight `load` does not publish the old text. */
   private loadEpoch = new Map<string, number>();
   /** One disk read per path. Callers that arrive while it runs share the result. */
@@ -433,6 +439,7 @@ export class NoteEditors {
       if (raced) return raced;
       if ((this.loadEpoch.get(path) ?? 0) !== generation) continue;
       this.states.set(path, created);
+      this.disk.set(path, created.doc.toString());
       return created;
     }
   }
@@ -496,6 +503,7 @@ export class NoteEditors {
    */
   acceptDisk(path: string, text: string, revision?: number) {
     if (revision !== undefined && pathGen(path) !== revision) return;
+    if (this.states.has(path)) this.disk.set(path, normalizeLineBreaks(text));
     const doc = this.doc(path);
     if (doc && doc.toString() !== text) {
       this.change(path, { changes: { from: 0, to: doc.length, insert: text }, userEvent: "external" });
@@ -523,39 +531,67 @@ export class NoteEditors {
     this.scheduleSave(path);
   }
 
-  /** A loaded note changed on disk (not by us, nothing unsaved): take the new text. */
+  /**
+   * A loaded note changed on disk (not by us): take the new text. With typing that is not on disk
+   * yet, the outside change is merged into it (only what changed on disk since this page last read
+   * or wrote the note is applied, mapped past the local edits), and the next save writes both.
+   * Before, the outside change was dropped and that save wrote over it (S1208 RA).
+   */
   async reload(path: string) {
     // A batch queued against the old vault must not replace this page once the backend has moved.
     if (!pageOwnsDisk()) return;
     // Even when this note is not loaded yet: the open that is in flight must not keep the old text.
     this.loadEpoch.set(path, (this.loadEpoch.get(path) ?? 0) + 1);
-    if (!this.states.has(path) || this.dirty.has(path) || this.saveTimers.has(path) || this.retryTimers.has(path) || this.slots.get(path)?.job) return;
-    const before = this.doc(path);
+    if (!this.states.has(path)) return;
     const mine = Symbol();
     this.reloads.set(path, mine);
+    // Typing during the reads below makes the editor's text the newer side of a merge too.
+    const before = this.doc(path);
+    const cleanBefore = before !== undefined && !this.unsaved(path);
+    // A write in flight first, so the read below sees whether it landed after the outside change.
+    const job = this.slots.get(path)?.job;
+    if (job) await job.catch(() => false);
+    if (this.reloads.get(path) !== mine) return;
     const read = await api.readNote(path).catch(() => null);
     if (this.reloads.get(path) !== mine) return;
     this.reloads.delete(path);
     const current = this.doc(path);
-    // A newer reload or local typing while the read ran takes precedence.
-    if (read === null || !current || current !== before || this.dirty.has(path) || this.saveTimers.has(path) || this.retryTimers.has(path) || this.slots.get(path)?.job) return;
+    if (read === null || !current) return;
     // The editor holds "\n" line breaks; a CRLF file with the same text is not a change.
     // Checked before anything else, so a watcher event for an unchanged note reads no layout.
     const text = normalizeLineBreaks(read), was = current.toString();
-    if (text === was) return;
-    // The cursor and scroll positions are read only when an edit inserts text, which could land on one.
-    const changes = minimalChanges(was, text, () => this.places(path));
-    if (!changes.length) return;
+    if (text === was) {
+      if (!this.unsaved(path)) this.disk.set(path, text);
+      return;
+    }
+    let sync: ChangeSet;
+    if (this.unsaved(path) || current !== before) {
+      const base = this.disk.get(path) ?? (cleanBefore ? before!.toString() : undefined);
+      // Nothing new on disk since this page's own read or write (or no base to merge against).
+      if (base === undefined || base === text) return;
+      const local = ChangeSet.of(minimalChanges(base, was), base.length);
+      sync = ChangeSet.of(minimalChanges(base, text), base.length).map(local);
+    } else {
+      // The cursor and scroll positions are read only when an edit inserts text, which could land on one.
+      sync = ChangeSet.of(minimalChanges(was, text, () => this.places(path)), was.length);
+    }
+    this.disk.set(path, text);
+    if (sync.empty) return;
     // Only what changed is replaced, so every pane's cursor, selection and scroll map across it.
     // It stays out of undo (history maps across it), so Ctrl+Z cannot put the old text back and save it.
     this.change(path, {
-      changes,
+      changes: sync,
       userEvent: "external",
       annotations: [Transaction.addToHistory.of(false), isolateHistory.of("full")],
     });
     // Undo and redo steps that overlap or touch the outside edit cannot be mapped across it safely.
-    this.keepHistory(path, ChangeSet.of(changes, was.length));
+    this.keepHistory(path, sync);
     this.events.saved(path); // Refresh cached previews after canonical text has reloaded.
+  }
+
+  /** Whether the editor holds text for `path` that is not on disk yet (or a write of it is pending). */
+  private unsaved(path: string): boolean {
+    return this.dirty.has(path) || this.saveTimers.has(path) || this.retryTimers.has(path) || !!this.slots.get(path)?.job;
   }
 
   /**
@@ -609,6 +645,7 @@ export class NoteEditors {
   move(under: (path: string) => boolean, swap: (path: string) => string) {
     this.rekey(this.states, under, swap);
     this.rekey(this.scrollTops, under, swap);
+    this.rekey(this.disk, under, swap);
     this.rekey(this.owners, under, swap);
     this.rekey(this.saveTimers, under, swap);
     this.rekey(this.retryTimers, under, swap);
@@ -639,6 +676,7 @@ export class NoteEditors {
     for (const pane of this.panes.values()) if (pane.path && under(pane.path)) this.releasePane(pane);
     for (const p of [...this.states.keys()].filter(under)) this.states.delete(p);
     for (const p of [...this.scrollTops.keys()].filter(under)) this.scrollTops.delete(p);
+    for (const p of [...this.disk.keys()].filter(under)) this.disk.delete(p);
     this.dropSaves(under);
   }
 
@@ -820,6 +858,7 @@ export class NoteEditors {
     }
     const latest = this.states.get(landed);
     const moved = !!latest && latest.doc.toString() !== text;
+    if (!failed) this.disk.set(landed, text);
     if (failed) {
       this.dirty.add(landed);
       // Arm the next write before reading the rejection. A notice problem must not cancel the retry.
