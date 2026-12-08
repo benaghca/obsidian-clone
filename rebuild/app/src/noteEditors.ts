@@ -13,7 +13,7 @@
 // original change only, so a note is still saved once.
 
 import { history, historyField, isolateHistory, redo, undo } from "@codemirror/commands";
-import { Annotation, ChangeSet, EditorSelection, type EditorState, Prec, type Text, Transaction, type TransactionSpec } from "@codemirror/state";
+import { Annotation, ChangeSet, EditorSelection, type EditorState, Prec, type StateEffect, type Text, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { api, type DiskVersion } from "./api";
 import { configEffects } from "./editor/config";
@@ -311,13 +311,45 @@ export class NoteEditors {
   }
 
   /** Configure a view's state for its tab's mode (a no-op when it already is). */
-  private applyMode(view: EditorView, mode: ViewMode) {
-    if (viewModeOf(view.state) !== mode) view.dispatch({ effects: viewModeCompartment.reconfigure(VIEW_MODES[mode]) });
+  private applyMode(view: EditorView, mode: ViewMode, hold?: StateEffect<unknown> | null) {
+    if (viewModeOf(view.state) !== mode) view.dispatch({ effects: hold ? [viewModeCompartment.reconfigure(VIEW_MODES[mode]), hold] : viewModeCompartment.reconfigure(VIEW_MODES[mode]) });
   }
 
-  /** A tab switched modes: the editor showing it follows. */
+  /**
+   * A tab switched modes: the editor showing it follows, and the text you were
+   * reading stays where it was on screen (Ctrl+E must not jump). Headings, embeds
+   * and blank lines are not the same height in both modes.
+   */
   showMode(tab: Tab) {
-    for (const pane of this.panes.values()) if (pane.tab === tab && tab.path) this.applyMode(pane.view, tab.mode);
+    for (const pane of this.panes.values()) if (pane.tab === tab && tab.path) this.applyMode(pane.view, tab.mode, this.holdTop(pane));
+  }
+
+  /**
+   * A scroll target that puts the first block of text starting in the pane (or
+   * the one covering its top, when that fills the upper half) back at the same height,
+   * text for text. CodeMirror scrolls to it after it measures the new mode's
+   * lines and before the frame is drawn, in place of its own anchoring (which
+   * only holds a focused editor, and Reading view is not editable).
+   */
+  private holdTop({ view, scroller }: Pane): StateEffect<unknown> | null {
+    if (!scroller || scroller.scrollTop <= 0) return null;
+    const top = scroller.getBoundingClientRect().top;
+    const height = top - view.documentTop;
+    let block = view.lineBlockAtHeight(Math.max(0, height));
+    const doc = view.state.doc;
+    if (block.top < height - 1 && block.bottom < height + scroller.clientHeight / 2 && block.to < doc.length) {
+      block = view.lineBlockAt(block.to + 1);
+    }
+    // Not a blank line: blank lines are what changes height (Reading view's rhythm).
+    while (!doc.sliceString(block.from, block.to).trim() && block.to < doc.length && block.bottom < height + scroller.clientHeight / 2) {
+      block = view.lineBlockAt(block.to + 1);
+    }
+    const at = view.coordsAtPos(block.from, 1);
+    if (!at) return null;
+    // CodeMirror keeps its scroll margins (an open search panel) clear of the target; so must the offset.
+    let margin = 0;
+    for (const source of view.state.facet(EditorView.scrollMargins)) margin = Math.max(margin, source(view)?.top ?? 0);
+    return EditorView.scrollIntoView(block.from, { y: "start", yMargin: at.top - top - margin });
   }
 
   /** Bring a view's state up to the current editor settings (a no-op when it already is). */

@@ -56,13 +56,18 @@
 .markdown-embed .embed-actions,
 :is(.cm-callout, .cm-table-widget) .image-embed > .embed-actions,
 .callout.is-collapsed .callout-content,
-.callout-content > .cm-blank,
 .is-reading-mode .image-resize-corner,
 :is(.cm-callout, .cm-table-widget, .markdown-embed) .image-resize-corner,
-.cm-line > .cm-widgetBuffer:has(+ :is(.markdown-embed, .file-embed)),
-.cm-line > :is(.markdown-embed, .file-embed) + .cm-widgetBuffer,
+:is(.cm-line, .cm-reading-text) > .cm-widgetBuffer:has(+ :is(.markdown-embed, .file-embed)),
+:is(.cm-line, .cm-reading-text) > :is(.markdown-embed, .file-embed) + .cm-widgetBuffer,
 .markdown-embed-title:empty {
   display: none;
+}
+
+/* Reading view's text span (for the I-beam) has no box of its own around an
+   embed: an inline box split around a block adds an empty line above and below. */
+.cm-reading-text:has(> :is(.markdown-embed, .file-embed)) {
+  display: contents;
 }
 
 /* callouts */
@@ -103,12 +108,23 @@
   padding: 16px 0 4px;
 }
 
-.callout-content > .cm-block-start,
-.callout-content > .cm-blank + :is(.cm-callout, .cm-table-widget) {
-  margin-top: 16px;
+/* Rendered text (a callout's body, an embedded note, a hover preview) has
+   Reading view's rhythm (editor/render.ts rhythm) as margins: it is measured whole. */
+:is(.callout-content, .markdown-embed-content) > :is(.cm-blank:first-child, .cm-blank-more) {
+  display: none;
 }
-.callout-content > .cm-block-start.cm-h {
-  margin-top: 40px;
+:is(.callout-content, .markdown-embed-content) > .cm-blank {
+  height: var(--p-spacing);
+  overflow: hidden;
+}
+:is(.callout-content, .markdown-embed-content) > .cm-block-start {
+  margin-top: var(--p-spacing);
+}
+:is(.callout-content, .markdown-embed-content) > .cm-block-start.cm-h {
+  margin-top: var(--heading-spacing);
+}
+:is(.callout-content, .markdown-embed-content) > .cm-h.cm-after-blank {
+  margin-top: calc(var(--heading-spacing) - var(--p-spacing));
 }
 
 /* tables: a padded strip as wide as the column (whatever the table's width),
@@ -428,10 +444,6 @@
   font-size: var(--h1-size);
   line-height: 1.2;
   font-weight: 700;
-}
-
-.hover-popover .cm-blank {
-  min-height: 16px;
 }
 
 /* a web page embedded alone on a line (editor/webEmbed.ts) */

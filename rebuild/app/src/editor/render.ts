@@ -7,9 +7,9 @@
 // widgets (callouts, tables, embeds) share: letting go of what they drew,
 // "Edit this block", and a click that puts the caret in their source.
 
-import { ensureSyntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { EditorState, type Extension, Facet, type Range, RangeSet } from "@codemirror/state";
-import { type Decoration, type DecorationSet, type EditorView, WidgetType } from "@codemirror/view";
+import { Decoration, type DecorationSet, type EditorView, WidgetType } from "@codemirror/view";
 import { h, iconButton } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
 import { markdownSyntax } from "./syntax";
@@ -28,6 +28,51 @@ let extensions: Extension[] = [];
 export function paintWith(decorate: Decorator, ext: Extension = []) {
   decorators.push(decorate);
   extensions = [...extensions, ext];
+}
+
+// Reading view's rhythm, as in Obsidian's: blocks 16px apart however many
+// blank lines are between them, 40px above a heading. Lines are marked:
+// cm-blank, a blank line between blocks (the first of a run is the gap; the
+// rest, cm-blank-more, take no room); cm-block-start, a block right under
+// another with no blank line between; cm-after-blank, a heading under a gap.
+// styles/editor.css spaces Reading view's own lines with heights and padding
+// (CodeMirror measures a line's border box), styles/blocks.css rendered text
+// (callout bodies, embedded notes) with margins.
+const rhythmLine = (cls: string) => Decoration.line({ class: cls });
+const RHYTHM = { blank: rhythmLine("cm-blank"), more: rhythmLine("cm-blank cm-blank-more"), tight: rhythmLine("cm-block-start"), spaced: rhythmLine("cm-after-blank") };
+
+/** The rhythm marks of the lines from `from` to `to` (`bodyFrom`: where the markdown starts, after the frontmatter). */
+export function rhythm(state: EditorState, from: number, to: number, bodyFrom = 0): Range<Decoration>[] {
+  const doc = state.doc;
+  const tree = syntaxTree(state);
+  // The top-level block a line's start is in (null: between blocks).
+  const blockAt = (pos: number) => {
+    let node = tree.resolve(pos, 1);
+    while (node.parent?.parent) node = node.parent;
+    return node.parent ? node : null;
+  };
+  const between = (n: number) => !doc.line(n).text.trim() && !blockAt(doc.line(n).from);
+  const first = doc.lineAt(bodyFrom).number;
+  const out: Range<Decoration>[] = [];
+  let blockBefore: boolean | null = null; // is there a block above the line (found lazily, once)
+  for (let n = doc.lineAt(Math.max(from, bodyFrom)).number, last = doc.lineAt(to).number; n <= last; n++) {
+    const line = doc.line(n);
+    if (between(n)) {
+      out.push((n > first && between(n - 1) ? RHYTHM.more : RHYTHM.blank).range(line.from));
+      continue;
+    }
+    const block = blockAt(line.from);
+    if (!block || block.from > line.to || doc.lineAt(block.from).number !== n || n === first) continue;
+    if (!between(n - 1)) out.push(RHYTHM.tight.range(line.from));
+    else if (/Heading/.test(block.name)) {
+      if (blockBefore === null) {
+        blockBefore = false;
+        for (let k = first; k < n; k++) if (!between(k)) { blockBefore = true; break; }
+      }
+      if (blockBefore) out.push(RHYTHM.spaced.range(line.from));
+    }
+  }
+  return out;
 }
 
 const cleanups = new WeakMap<Element, () => void>();

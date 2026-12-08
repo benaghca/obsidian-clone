@@ -36,7 +36,7 @@ import { footnoteDecorations, footnotesField } from "./footnoteView";
 import { tableSource } from "./tables";
 import { MathWidget } from "./math";
 import { mathTex } from "./mathSyntax";
-import { DrawnWidget, embedChain, paintWith, readingMode, tickLine } from "./render";
+import { DrawnWidget, embedChain, paintWith, readingMode, rhythm, tickLine } from "./render";
 import { isWebPage, webEmbedMode, WebEmbedWidget } from "./webEmbed";
 
 /** The vault's files changed: links are drawn again (one to a missing note looks unresolved). */
@@ -206,7 +206,10 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   for (const { from, to } of ranges) {
     if (to < bodyFrom) continue;
     const visible = { from: Math.max(from, bodyFrom), to };
-    if (reading) mark("cm-reading-text", visible.from, visible.to);
+    if (reading) {
+      mark("cm-reading-text", visible.from, visible.to);
+      decos.push(...rhythm(state, visible.from, visible.to, bodyFrom));
+    }
     const lineClass = (cls: string, from: number, to: number) => {
       const start = Math.max(from, visible.from);
       const end = Math.min(to, visible.to);

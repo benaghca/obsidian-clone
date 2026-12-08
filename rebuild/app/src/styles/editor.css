@@ -560,23 +560,28 @@ sup.cm-footnote-ref a.cm-footnote {
   transform: rotate(90deg);
 }
 
-/* Reading headings use spacing outside the line; paragraphs still use source lines. */
-.is-reading-mode .cm-line.cm-h {
-  padding-top: 0;
-  margin-top: 16px;
+/* Reading view's rhythm (editor/render.ts rhythm): blocks 16px apart however
+   many blank lines are between them, 40px above a heading. Headings keep Live
+   Preview's sizes, so lines wrap the same in both views. CodeMirror measures a
+   line's border box, so the space is a blank line's own height or a line's
+   padding, never a margin; a code block or quote right under text keeps its
+   box closed (padding would draw inside it). */
+.is-reading-mode .cm-content > .cm-line.cm-blank {
+  height: var(--p-spacing);
+  padding-block: 0;
+  overflow: hidden;
 }
-.is-reading-mode .cm-line.cm-h:first-child {
-  margin-top: 0;
+.is-reading-mode .cm-content > .cm-line.cm-blank-more {
+  height: 0;
 }
-.is-reading-mode .cm-line.cm-h1 {
-  font-size: 31px;
+.is-reading-mode .cm-content > .cm-line.cm-h.cm-after-blank {
+  padding-top: calc(var(--heading-spacing) - var(--p-spacing));
 }
-/* The note's own lines keep the 16px as padding: CodeMirror measures a line's
-   border box, not its margins, so a margin here shifts every click, selection
-   and fold chevron below the heading. Embeds and previews are measured whole. */
-.is-reading-mode .cm-content > .cm-line.cm-h {
-  margin-top: 0;
-  padding-top: 16px;
+.is-reading-mode .cm-content > .cm-line.cm-block-start:not(.cm-codeblock, .cm-blockquote) {
+  padding-top: var(--p-spacing);
+}
+.is-reading-mode .cm-content > .cm-line.cm-block-start.cm-h {
+  padding-top: var(--heading-spacing);
 }
 /* Override CodeMirror's absolutely positioned close control inside our flex row. */
 .cm-editor .cm-panel.cm-search button[name=close] {
