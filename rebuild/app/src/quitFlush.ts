@@ -36,13 +36,20 @@ export interface CloseWindow {
  * handler flushes and destroys it. That is the compositor and Alt+F4 path,
  * and Grove's own close button, which asks the window to close.
  * preventDefault runs before the first await so the page is not torn down
- * while the writes are still in flight.
+ * while the writes are still in flight. `remember` runs first, once.
  */
-export async function bindCloseFlush(win: CloseWindow, flush: () => Promise<unknown>, timeoutMs = QUIT_FLUSH_MS): Promise<void> {
+export async function bindCloseFlush(win: CloseWindow, flush: () => Promise<unknown>, timeoutMs = QUIT_FLUSH_MS, remember?: () => void): Promise<void> {
   let closing: Promise<void> | null = null;
   await win.onCloseRequested((event) => {
     event.preventDefault();
     closing ??= (async () => {
+      // What is kept only in memory until a tab or pane changes (the carets, the scroll, the
+      // layout): the page gets no beforeunload when the window is destroyed (S1208 RA).
+      try {
+        remember?.();
+      } catch (err) {
+        console.error("Could not remember the workspace", err);
+      }
       await flushUntilClean(flush, timeoutMs);
       await win.destroy();
     })();

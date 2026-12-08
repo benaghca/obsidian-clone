@@ -616,6 +616,23 @@ test("closing the window retries a canvas whose tab already closed", async () =>
   spy.mockRestore();
 });
 
+test("a close remembers the workspace (carets, scroll, panes) before the window goes", async () => {
+  // S1208 RA: the window is destroyed without a beforeunload, so a caret moved since the last
+  // tab or pane change came back where it was before.
+  const order: string[] = [];
+  const destroy = vi.fn(async () => { order.push("destroy"); });
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush({
+    onCloseRequested: async (next) => { handler = next; },
+    destroy,
+  }, async () => { order.push("flush"); return true; }, QUIT_FLUSH_MS, () => order.push("remember"));
+  await handler({ preventDefault() {} });
+  await handler({ preventDefault() {} });
+  expect(order).toEqual(["remember", "flush", "destroy"]);
+  // The app passes its workspace save to the close handler.
+  expect(mainSource).toMatch(/bindCloseFlush\([^;]*rememberWorkspace\)/);
+});
+
 test("a close waits for a save that fails once and then succeeds", async () => {
   vi.useFakeTimers();
   const spy = vi.spyOn(console, "error").mockImplementation(() => {});

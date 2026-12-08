@@ -34,6 +34,7 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail src/noteEditors.ts npx vitest run src/reloadPlace.test.ts
   expect_fail src/editor/mathPair.ts npx vitest run src/editor/mathPair.test.ts
   expect_fail src/commands.ts npx vitest run src/commands.test.ts
+  expect_fail src/quitFlush.ts npx vitest run src/saveLoss.test.ts
   git diff --stat
 fi
 exit $status
