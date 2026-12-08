@@ -193,7 +193,7 @@ test("merged search commands treat nameless .md files as attachments and keep na
   } finally { vi.unstubAllGlobals(); }
 });
 
-test("read_foreign_config reads only the allowlisted Cinder and Obsidian files and never writes them", async () => {
+test("read_foreign_config reads only Cinder's settings file and never writes it", async () => {
   const saved = new Map<string, string>([["grove.mock.foreign:cinder/settings.json", '{"dailyFolder":"Daily"}']]);
   const local = { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v) };
   vi.stubGlobal("location", { search: "" });
@@ -202,17 +202,51 @@ test("read_foreign_config reads only the allowlisted Cinder and Obsidian files a
   try {
     const { invoke } = createMockBackend();
     expect(await invoke("read_foreign_config", { source: "cinder", name: "settings.json" })).toBe('{"dailyFolder":"Daily"}');
-    expect(await invoke("read_foreign_config", { source: "obsidian", name: "app.json" })).toBeNull();
-    for (const [source, name] of [["cinder", "settings.md"], ["obsidian", "hotkeys.json"], ["grove", "app.json"], ["obsidian", "../app.json"]]) {
+    for (const [source, name] of [["cinder", "settings.md"], ["obsidian", "app.json"], ["obsidian", "hotkeys.json"], ["grove", "app.json"], ["obsidian", "../app.json"]]) {
       await expect(invoke("read_foreign_config", { source, name })).rejects.toThrow("invalid foreign config");
     }
-    saved.set("grove.mock.foreign:obsidian/app.json", "x".repeat((1 << 20) + 1));
-    await expect(invoke("read_foreign_config", { source: "obsidian", name: "app.json" })).rejects.toThrow("not a settings file");
+    saved.set("grove.mock.foreign:cinder/settings.json", "x".repeat((1 << 20) + 1));
+    await expect(invoke("read_foreign_config", { source: "cinder", name: "settings.json" })).rejects.toThrow("not a settings file");
     // .cinder is hidden like .obsidian: the mock's path check refuses it.
     await expect(invoke("write_file_bytes", { path: ".cinder/x.png", bytes: [1] })).rejects.toThrow("invalid path");
     expect((await invoke<{ status: string }>("set_property", { path: ".cinder/settings.md", edit: {} })).status).toBe("refused");
-    expect([...saved.keys()].filter((k) => k.startsWith("grove.mock.foreign:"))).toEqual(["grove.mock.foreign:cinder/settings.json", "grove.mock.foreign:obsidian/app.json"]);
-    expect(saved.get("grove.mock.foreign:cinder/settings.json")).toBe('{"dailyFolder":"Daily"}');
+    expect([...saved.keys()]).toEqual(["grove.mock.foreign:cinder/settings.json"]);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+/** A localStorage stand-in whose stored keys are its own keys, as Object.keys sees a real Storage's. */
+function storageOf(saved: Map<string, string>) {
+  const store: Record<string, unknown> = Object.create({
+    getItem: (k: string) => saved.get(k) ?? null,
+    setItem: (k: string, v: string) => { saved.set(k, v); store[k] = v; },
+    removeItem: (k: string) => { saved.delete(k); delete store[k]; },
+  });
+  for (const [k, v] of saved) store[k] = v;
+  return store;
+}
+
+test("obsidian/<name> reads and writes the allowlisted .obsidian files, and only when the folder is there", async () => {
+  const saved = new Map<string, string>();
+  vi.stubGlobal("location", { search: "" });
+  vi.stubGlobal("sessionStorage", { getItem: () => null, setItem: () => {} });
+  vi.stubGlobal("localStorage", storageOf(saved));
+  try {
+    const { invoke } = createMockBackend();
+    // No .obsidian folder: reads and writes fail the way the backend's do, and nothing appears.
+    await expect(invoke("read_config", { name: "obsidian/app.json" })).rejects.toThrow("no-obsidian-folder");
+    await expect(invoke("write_config", { name: "obsidian/app.json", content: "{}" })).rejects.toThrow("no-obsidian-folder");
+    expect(saved.size).toBe(0);
+    vi.stubGlobal("localStorage", storageOf(new Map([["grove.mock.obsidian:workspace.json", "{}"]])));
+    const obsidian = createMockBackend();
+    expect(await obsidian.invoke("read_config", { name: "obsidian/app.json" })).toBeNull();
+    await obsidian.invoke("write_config", { name: "obsidian/app.json", content: '{\n  "spellcheck": false\n}' });
+    expect(await obsidian.invoke("read_config", { name: "obsidian/app.json" })).toBe('{\n  "spellcheck": false\n}');
+    for (const name of ["obsidian/workspace.json", "obsidian/community-plugins.json", "obsidian/../app.json", "obsidian/plugins/x/data.json"]) {
+      await expect(obsidian.invoke("read_config", { name })).rejects.toThrow("invalid config name");
+      await expect(obsidian.invoke("write_config", { name, content: "{}" })).rejects.toThrow("invalid config name");
+    }
+    await expect(obsidian.invoke("write_config", { name: "obsidian/app.json", content: "{nope" })).rejects.toThrow();
+    expect(await obsidian.invoke("read_config", { name: "obsidian/app.json" })).toBe('{\n  "spellcheck": false\n}');
   } finally { vi.unstubAllGlobals(); }
 });
 

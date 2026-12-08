@@ -290,15 +290,15 @@ export const api = {
   setProperty: (path: string, edit: PropertyEdit, dryRun = false) => call<EditResult>("set_property", { path, edit, dryRun }),
   /** Each note's saved tags (`tagsInText`), for `paths` or every note; notes without tags are left out. */
   tags: (paths?: string[]) => call<Record<string, string[]>>("tags", { paths: paths ?? null }),
-  /** A settings file from the vault's .grove folder (null if there is none yet). */
-  readConfig: (name: string) => call<string | null>("read_config", { name }),
-  /** Write a settings file (JSON) into the vault's .grove folder. */
-  writeConfig: (name: string, content: string) => call<void>("write_config", { name, content }),
   /**
-   * One of Cinder's or Obsidian's settings files, read only: `cinder`/`settings.json`, or
-   * `obsidian` with `daily-notes.json`, `templates.json` or `app.json` (null if missing).
+   * A settings file from the vault's .grove folder (null if there is none yet). `obsidian/<name>`
+   * reads one of Obsidian's from .obsidian, and fails with "no-obsidian-folder" in a vault without one.
    */
-  readForeignConfig: (source: "cinder" | "obsidian", name: string) => call<string | null>("read_foreign_config", { source, name }),
+  readConfig: (name: string) => call<string | null>("read_config", { name }),
+  /** Write a settings file (JSON) into the vault's .grove folder, or `obsidian/<name>` into its .obsidian folder. */
+  writeConfig: (name: string, content: string) => call<void>("write_config", { name, content }),
+  /** Cinder's settings file, read only: `cinder`/`settings.json` (null if missing). */
+  readForeignConfig: (source: "cinder", name: string) => call<string | null>("read_foreign_config", { source, name }),
   openExternal,
   /**
    * Let an embedded frame load `origin` (`http(s)://host[:port]`, W1's

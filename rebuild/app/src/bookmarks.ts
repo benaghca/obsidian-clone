@@ -1,12 +1,33 @@
-// Bookmarked notes and folders, per vault. Kept in the webview's
-// localStorage next to the layout prefs (nothing leaves the machine); a
+// Bookmarked notes and folders, in the vault's bookmarks.json as Obsidian
+// writes it: .obsidian/bookmarks.json in an Obsidian vault, so both apps show
+// the same bookmarks, and .grove's otherwise (settings/store.ts picks).
+// Grove lists the files and folders, those in groups included; groups,
+// searches and heading bookmarks made in Obsidian are kept as they are. A
 // rename or move carries its bookmark along.
 
 import { listeners } from "./listeners";
-import { readStored, store } from "./storage";
+import type { BookmarkOp } from "./settings/obsidian";
+import { settings } from "./settings/store";
+import { readStored } from "./storage";
 import type { Workspace } from "./workspace";
 
-const key = (vaultPath: string) => `grove.bookmarks:${vaultPath}`;
+/** Where Grove kept a vault's bookmarks before they went into the vault (the webview's storage). */
+const legacyKey = (vaultPath: string) => `grove.bookmarks:${vaultPath}`;
+
+/** The plain file and folder paths in Obsidian's bookmarks list, groups included, in order. */
+export function bookmarkedPaths(items: readonly unknown[]): string[] {
+  const out: string[] = [];
+  const walk = (list: readonly unknown[]) => {
+    for (const raw of list) {
+      if (!raw || typeof raw !== "object") continue;
+      const item = raw as { type?: unknown; path?: unknown; subpath?: unknown; items?: unknown };
+      if ((item.type === "file" || item.type === "folder") && typeof item.path === "string" && !item.subpath && !out.includes(item.path)) out.push(item.path);
+      if (item.type === "group" && Array.isArray(item.items)) walk(item.items);
+    }
+  };
+  walk(items);
+  return out;
+}
 
 export class Bookmarks {
   private paths: string[] = [];
@@ -16,19 +37,45 @@ export class Bookmarks {
 
   constructor(private ws: Workspace) {
     ws.onMove((swap) => {
-      const next = this.paths.map(swap);
-      if (next.some((p, i) => p !== this.paths[i])) this.set(next);
+      const ops: BookmarkOp[] = [];
+      for (const from of this.paths) {
+        const to = swap(from);
+        if (to !== from) ops.push({ op: "move", from, to });
+      }
+      settings.editBookmarks(ops);
+    });
+    settings.on((file) => {
+      if (file === null || file === "bookmarks.json") this.refresh();
     });
   }
 
-  /** Read the open vault's bookmarks (after the vault is open). */
+  /** After the vault's settings are loaded: carry over bookmarks Grove kept in the webview's storage. */
   load() {
-    const saved = readStored(key(this.ws.vault.path), []);
-    this.paths = Array.isArray(saved) ? saved.filter((p) => typeof p === "string") : [];
+    const key = legacyKey(this.ws.vault.path);
+    const saved = readStored(key, []);
+    if (Array.isArray(saved) && saved.length) {
+      const now = Date.now();
+      const known = new Set(bookmarkedPaths(settings.bookmarks));
+      settings.editBookmarks(
+        saved
+          .filter((p): p is string => typeof p === "string" && !known.has(p))
+          .map((path) => ({ op: "add", item: { type: this.ws.vault.entry(path)?.is_dir ? "folder" : "file", ctime: now, path } })),
+      );
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        // storage disabled: nothing was there to carry over
+      }
+    }
+    this.refresh();
+  }
+
+  private refresh() {
+    this.paths = bookmarkedPaths(settings.bookmarks);
     this.changes.emit();
   }
 
-  /** Bookmarked paths that still exist, in the order they were added. */
+  /** Bookmarked paths that still exist, in the file's order. */
   list(): string[] {
     const existing = new Set(this.ws.vault.files.map((f) => f.path));
     return this.paths.filter((p) => existing.has(p));
@@ -39,12 +86,10 @@ export class Bookmarks {
   }
 
   toggle(path: string) {
-    this.set(this.has(path) ? this.paths.filter((p) => p !== path) : [...this.paths, path]);
-  }
-
-  private set(paths: string[]) {
-    this.paths = paths;
-    store(key(this.ws.vault.path), paths); // without storage, bookmarks last for this session only
-    this.changes.emit();
+    settings.editBookmarks([
+      this.has(path)
+        ? { op: "remove", path }
+        : { op: "add", item: { type: this.ws.vault.entry(path)?.is_dir ? "folder" : "file", ctime: Date.now(), path } },
+    ]);
   }
 }

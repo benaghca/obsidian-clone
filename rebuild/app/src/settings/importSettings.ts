@@ -1,7 +1,8 @@
-// The first open of a vault with no Grove settings yet: take its daily-note,
-// template, attachment and new-note settings from Cinder's or Obsidian's
-// files (src/settings/foreign.ts), save them in .grove, and say what was
-// imported in one notice. The foreign files are only read.
+// The first open of a vault with no Grove settings yet (and no .obsidian
+// folder, whose settings are read live): take its daily-note, template,
+// attachment and new-note settings from Cinder's file (src/settings/foreign.ts),
+// save them in .grove, and say what was imported in one notice. Cinder's file
+// is only read.
 
 import { api } from "../api";
 import { notice } from "../shell/notice";
@@ -21,8 +22,7 @@ export async function importForeignSettings(): Promise<void> {
       return { error: String(err instanceof Error ? err.message : err) };
     }
   };
-  const [cinder, daily, templates, app] = await Promise.all([read("cinder"), read("daily"), read("templates"), read("app")]);
-  const plan = planImport({ cinder, daily, templates, app });
+  const plan = planImport({ cinder: await read("cinder") });
   const lines = importMessage(plan);
   if (!lines) return;
   if (plan.problems.length) {

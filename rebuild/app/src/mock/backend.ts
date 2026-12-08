@@ -11,6 +11,7 @@ import { mediaBytesMatch, mediaKind } from "../media";
 import { fileName, isNoteFile, noteName } from "../paths";
 import { highlightsOf, parseQuery, spansOf } from "../shell/searchQuery";
 import { createSearchVault } from "../shell/searchVault";
+import { NO_OBSIDIAN, OBSIDIAN_FILES } from "../settings/obsidian";
 import { sampleVault, syntheticVault } from "./sampleVault";
 
 const WIKILINK = /\[\[([^\]|#\n]+)(?:#[^\]|\n]*)?(?:\|[^\]\n]*)?\]\]/g;
@@ -189,15 +190,26 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
   // Tauri (where they are files in the vault).
   const CONFIG_KEY = "grove.mock.config:";
   const CONFIG_NAME = /^[a-z0-9-]{1,64}\.json$/;
+  // The vault's .obsidian files, as "obsidian/<name>" (fsutil::config_file): under this key
+  // plus the file name. The folder exists when any key starts with it ("grove.mock.obsidian:"
+  // alone is an empty folder). Only the allowlisted files are reachable, and a write never
+  // makes the folder.
+  const OBSIDIAN_KEY = "grove.mock.obsidian:";
   const configName = (name: string) => {
+    if (name.startsWith("obsidian/")) {
+      const file = name.slice("obsidian/".length);
+      if (!(OBSIDIAN_FILES as readonly string[]).includes(file)) throw new Error(`invalid config name: ${name}`);
+      if (!Object.keys(localStorage).some((key) => key.startsWith(OBSIDIAN_KEY))) throw new Error(NO_OBSIDIAN);
+      return OBSIDIAN_KEY + file;
+    }
     if (!CONFIG_NAME.test(name)) throw new Error(`invalid config name: ${name}`);
     return CONFIG_KEY + name;
   };
-  // Cinder's and Obsidian's settings files, read only (read_foreign_config).
-  // A test puts one in localStorage under this key plus "cinder/settings.json"
-  // or "obsidian/app.json" before loading the page; the mock never writes them.
+  // Cinder's settings file, read only (read_foreign_config). A test puts it in
+  // localStorage under this key plus "cinder/settings.json" before loading the
+  // page; the mock never writes it.
   const FOREIGN_KEY = "grove.mock.foreign:";
-  const FOREIGN = new Set(["cinder/settings.json", "obsidian/daily-notes.json", "obsidian/templates.json", "obsidian/app.json"]);
+  const FOREIGN = new Set(["cinder/settings.json"]);
   const CONFIG_MAX = 1 << 20;
   // In-memory File recovery, so `npm run dev` can browse snapshots. Same rules
   // as the Rust store. Nothing is written into the vault. Delete keeps them.
@@ -205,8 +217,11 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
   const mockPolicy = (): RecoveryPolicy => {
     const policy = { ...DEFAULT_POLICY };
     try {
-      const plugins = JSON.parse(localStorage.getItem(configName("core-plugins.json")) ?? "null") as { "file-recovery"?: unknown } | null;
-      if (plugins && plugins["file-recovery"] === false) policy.enabled = false;
+      // As history::policy_from_vault: Obsidian's core-plugins.json (either form) in an Obsidian vault.
+      const obsidian = Object.keys(localStorage).some((key) => key.startsWith(OBSIDIAN_KEY));
+      const plugins = JSON.parse(localStorage.getItem(obsidian ? OBSIDIAN_KEY + "core-plugins.json" : configName("core-plugins.json")) ?? "null") as unknown;
+      if (Array.isArray(plugins)) policy.enabled = plugins.includes("file-recovery");
+      else if (plugins && (plugins as { "file-recovery"?: unknown })["file-recovery"] === false) policy.enabled = false;
       const raw = JSON.parse(localStorage.getItem(configName("file-recovery.json")) ?? "null") as { interval?: unknown; retention?: unknown } | null;
       if (raw && Number.isInteger(raw.interval) && (raw.interval as number) >= 1 && (raw.interval as number) <= 60) policy.intervalMs = (raw.interval as number) * 60 * 1000;
       if (raw && Number.isInteger(raw.retention) && (raw.retention as number) >= 1 && (raw.retention as number) <= 365) {
@@ -727,8 +742,11 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     read_config: ({ name }) => {
       const key = configName(name);
       try {
-        return localStorage.getItem(key);
-      } catch {
+        const text = localStorage.getItem(key);
+        if (text !== null && new TextEncoder().encode(text).length > CONFIG_MAX) throw new Error(`not a settings file: ${name}`);
+        return text;
+      } catch (err) {
+        if (String(name).startsWith("obsidian/")) throw err;
         return null;
       }
     },
