@@ -32,6 +32,19 @@ test("bracket hotkeys match the physical key when Alt changes the character", ()
   expect(ran).toBe(1);
 });
 
+test("a layout's own letter wins over the physical key (AZERTY Ctrl+Z is not Ctrl+W)", () => {
+  const reg = new CommandRegistry();
+  let closed = 0, palette = 0;
+  reg.register({ id: "close", name: "Close", hotkeys: [{ mod: true, key: "w" }], run: () => closed++ });
+  reg.register({ id: "pal", name: "Palette", hotkeys: [{ mod: true, key: "p" }], run: () => palette++ });
+  // AZERTY: the Z key sits where a US keyboard has W. Ctrl+Z is left for the editor's undo.
+  expect(reg.handleKeydown(key({ key: "z", code: "KeyW", ctrlKey: true }))).toBe(false);
+  expect(closed).toBe(0);
+  // A non-Latin layout still reaches the command through the physical key (Russian: "з" on KeyP).
+  expect(reg.handleKeydown(key({ key: "з", code: "KeyP", ctrlKey: true }))).toBe(true);
+  expect(palette).toBe(1);
+});
+
 test("hotkeys wait while a modal or menu has the keyboard, and ids are unique", () => {
   const reg = new CommandRegistry();
   reg.register({ id: "p", name: "P", hotkeys: [{ mod: true, key: "p" }], run: () => {} });

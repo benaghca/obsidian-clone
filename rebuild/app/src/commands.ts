@@ -268,8 +268,11 @@ export class CommandRegistry {
     if (e.isComposing || this.suspended()) return false;
     const key = e.key.toLowerCase();
     const candidates = [...(this.byCombo.get(comboOf(mod, e.altKey, e.shiftKey, key)) ?? [])];
+    // The physical key stands in when the layout gives no Latin letter or digit (Cyrillic, or a
+    // character Shift or Alt made). A layout's own letter wins: on AZERTY, Ctrl+Z is the editor's
+    // undo, never Ctrl+W (close tab) at its place on a US keyboard (S1208 RA).
     const physical = codeKey(e.code);
-    if (physical && physical !== key) candidates.push(...(this.byCombo.get(comboOf(mod, e.altKey, e.shiftKey, physical)) ?? []));
+    if (physical && physical !== key && !/^[a-z0-9]$/.test(key)) candidates.push(...(this.byCombo.get(comboOf(mod, e.altKey, e.shiftKey, physical)) ?? []));
     const cmd = candidates.find((c) => this.isAvailable(c));
     if (!cmd) return false;
     e.preventDefault();
