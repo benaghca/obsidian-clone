@@ -279,11 +279,13 @@ export class CommandRegistry {
     const mod = e.ctrlKey || e.metaKey;
     if (!mod && !e.altKey && !/^F\d/.test(e.key)) return false;
     if (e.isComposing || this.suspended()) return false;
-    // The recorder's name first, then the key as typed (a binding stored as "?"), then the physical
-    // key for a layout with no Latin letter there. A layout's own letter has no fallback (S1208 RA).
+    // The key as typed first, as on main, so a binding stored as Ctrl+Shift+? still wins over one
+    // stored as Ctrl+Shift+/ (S1208 RA review r2). Then the recorder's name for the press, then the
+    // physical key for a layout with no Latin letter there. A layout's own letter has no physical
+    // fallback, so AZERTY's Ctrl+Z never runs a Ctrl+W binding (S1208 RA).
     const { key, fallback } = pressKey(e);
     const candidates: Command[] = [];
-    for (const name of new Set([key, e.key.toLowerCase(), fallback])) {
+    for (const name of new Set([e.key.toLowerCase(), key, fallback])) {
       if (name) candidates.push(...(this.byCombo.get(comboOf(mod, e.altKey, e.shiftKey, name)) ?? []));
     }
     const cmd = candidates.find((c) => this.isAvailable(c));

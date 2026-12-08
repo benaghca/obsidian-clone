@@ -77,6 +77,24 @@ test("a hotkey recorded from a press runs when the same press comes again, on an
   expect(closedAll).toBe(0);
 });
 
+test("with both Ctrl+Shift+? and Ctrl+Shift+/ bound, the press that types ? runs the ? binding, as on main", () => {
+  // S1208 RA review r2: the shared naming put the physical "/" ahead of the typed "?".
+  const reg = new CommandRegistry();
+  const ran: string[] = [];
+  reg.register(
+    { id: "slash", name: "Slash", hotkeys: [{ mod: true, shift: true, key: "/" }], run: () => ran.push("slash") },
+    { id: "question", name: "Question", hotkeys: [{ mod: true, shift: true, key: "?" }], run: () => ran.push("question") },
+  );
+  expect(reg.handleKeydown(key({ key: "?", code: "Slash", ctrlKey: true, shiftKey: true }))).toBe(true);
+  expect(ran).toEqual(["question"]);
+  // With only the physical binding, the same press still runs it.
+  const only = new CommandRegistry();
+  let slash = 0;
+  only.register({ id: "slash", name: "Slash", hotkeys: [{ mod: true, shift: true, key: "/" }], run: () => slash++ });
+  expect(only.handleKeydown(key({ key: "?", code: "Slash", ctrlKey: true, shiftKey: true }))).toBe(true);
+  expect(slash).toBe(1);
+});
+
 test("hotkeys wait while a modal or menu has the keyboard, and ids are unique", () => {
   const reg = new CommandRegistry();
   reg.register({ id: "p", name: "P", hotkeys: [{ mod: true, key: "p" }], run: () => {} });
