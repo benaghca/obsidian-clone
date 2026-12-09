@@ -13,6 +13,7 @@ import { clipboard } from "./clipboard";
 import { codeHighlight } from "./codeHighlight";
 import { configExtensions } from "./config";
 import { type Counts, countsField } from "./counts";
+import { pdfStartGate } from "./embeds";
 import { indentList, markdownHome } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { type EditorHost, editorHost } from "./host";
@@ -242,6 +243,7 @@ export function createNoteState({ doc, host, extensions = [], history: withHisto
       markdownSyntax,
       codeHighlight,
       frontmatterField,
+      pdfStartGate,
       // Settings → Editor: line numbers, folding, spellcheck, pairing, lists, indentation.
       configExtensions(),
       viewModeCompartment.of(VIEW_MODES.live),

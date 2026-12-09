@@ -254,27 +254,43 @@
   max-width: 100%;
   margin: 0.5em 0;
 }
-.internal-embed.pdf-embed iframe {
+/* The frame and the box that stands for it until "Show PDF" (editor/embeds.ts) take the same
+   room: the note's width, at most an inline |width (set as max-width, so a wide one cannot widen
+   the note), never too small for the box. */
+.internal-embed.pdf-embed iframe,
+.pdf-embed-hold {
   display: block;
+  box-sizing: border-box;
   width: 100%;
+  max-width: 100%;
   height: 480px;
+  min-width: 160px;
+  min-height: 96px;
+}
+.internal-embed.pdf-embed iframe {
   border: 0;
   background: var(--background-primary);
 }
-/* A PDF embed written while the user is typing waits for a click, in the frame's own box (editor/embeds.ts). */
 .pdf-embed-hold {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  box-sizing: border-box;
-  width: 100%;
-  max-width: 100%;
-  height: 480px;
+  padding: 8px;
+  overflow: hidden;
   border: 1px solid var(--background-modifier-border);
   background: var(--background-secondary);
   color: var(--text-muted);
+}
+.pdf-embed-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pdf-embed-hold > .pdf-embed-show {
+  flex: none;
 }
 .media-fail {
   margin: 0;

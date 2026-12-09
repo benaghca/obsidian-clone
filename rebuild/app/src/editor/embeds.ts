@@ -13,7 +13,7 @@
 // or ![[X.base]] / ![[X.base#View]]) is drawn by the app (bases/embed.ts),
 // with `this` as the note it is in.
 
-import { EditorSelection, StateEffect, StateField, type Text, Transaction } from "@codemirror/state";
+import { EditorSelection, StateEffect, StateField, type Text } from "@codemirror/state";
 import { type EditorView, type ViewUpdate, ViewPlugin, type WidgetType } from "@codemirror/view";
 import { MEDIA_PLAY_FAIL, mediaFailText } from "../media";
 import { dragPointer, h } from "../shell/dom";
@@ -332,34 +332,106 @@ export class MediaWidget extends DrawnWidget {
   }
 }
 
+type Edited = { from: number; to: number };
+/** Mark a PDF embed's source (or the block a painted one is in) as written by the user. */
+const holdPdf = StateEffect.define<Edited>();
+/** The user asked to see the PDFs written in this range: they no longer wait. */
+const releasePdf = StateEffect.define<Edited>();
+
+const touches = (marks: readonly Edited[], from: number, to: number) =>
+  // A deletion leaves an empty mark; it counts on either edge of what it touches.
+  marks.some((m) => (m.from === m.to ? from <= m.from && m.from <= to : m.from < to && m.to > from));
+
+function tidy(marks: Edited[]): Edited[] {
+  const spans = marks.filter((m) => m.from < m.to).sort((a, b) => a.from - b.from);
+  const out: Edited[] = [];
+  for (const m of spans) {
+    const last = out[out.length - 1];
+    if (last && m.from <= last.to) last.to = Math.max(last.to, m.to);
+    else out.push({ ...m });
+  }
+  const points = [...new Set(marks.filter((m) => m.from === m.to).map((m) => m.from))].filter((p) => !out.some((m) => m.from < p && p < m.to));
+  return [...out, ...points.map((p) => ({ from: p, to: p }))];
+}
+
 /**
- * What the user has typed, pasted or deleted in this editor since it last gained focus, mapped
- * through later changes. A PDF embed written there is in the middle of the user's typing.
+ * Where the user has changed the note's text this session: every change but one from outside the
+ * app (`external`, a file changed on disk), in any pane (a change copied into another pane of the
+ * same note counts there too) and in any mode, mapped through later changes. Kept until the user
+ * asks to see the PDFs there. A PDF embed whose source (or block) touches it waits for that click.
  */
-export const typedRanges = ViewPlugin.fromClass(
-  class {
-    ranges: { from: number; to: number }[] = [];
-    update(u: ViewUpdate) {
-      if (u.focusChanged && !u.view.hasFocus) this.ranges = [];
-      for (const tr of u.transactions) {
-        if (!tr.docChanged) continue;
-        // Ends map inward, so text that replaces a typed range is not counted as typed.
-        this.ranges = this.ranges.map((r) => ({ from: tr.changes.mapPos(r.from, 1), to: tr.changes.mapPos(r.to, -1) })).filter((r) => r.from < r.to);
-        if (tr.annotation(Transaction.userEvent)) tr.changes.iterChangedRanges((_fa, _ta, from, to) => void this.ranges.push({ from, to }));
-      }
-      if (this.ranges.length > 256) this.ranges = this.ranges.slice(-256);
+export const editedText = StateField.define<readonly Edited[]>({
+  create: () => [],
+  update(marks, tr) {
+    let next = marks as Edited[];
+    if (tr.docChanged) {
+      const outside = tr.isUserEvent("external");
+      next = marks.flatMap((m) => {
+        if (outside && tr.changes.touchesRange(m.from, m.to)) return [];
+        if (m.from === m.to) {
+          const at = tr.changes.mapPos(m.from, 1);
+          return [{ from: at, to: at }];
+        }
+        // Ends map inward, so text written over a marked span is marked by its own change only.
+        const from = tr.changes.mapPos(m.from, 1), to = tr.changes.mapPos(m.to, -1);
+        return from < to ? [{ from, to }] : [];
+      });
+      if (!outside) tr.changes.iterChangedRanges((_fa, _ta, from, to) => void next.push({ from, to }));
     }
-    touched(from: number, to: number) {
-      return this.ranges.some((r) => r.from < to && r.to > from);
+    for (const e of tr.effects) {
+      if (e.is(holdPdf)) next = [...next, e.value];
+      else if (e.is(releasePdf)) next = next.filter((m) => !(m.from <= e.value.to && m.to >= e.value.from));
+    }
+    return next === marks ? marks : tidy(next);
+  },
+});
+
+/** Whether the update a view is drawing changed its text from inside the app (see `editedText`). */
+const drawingEdit = new WeakMap<EditorView, boolean>();
+const editWatch = ViewPlugin.fromClass(
+  class {
+    constructor(view: EditorView) {
+      drawingEdit.set(view, false);
+    }
+    update(u: ViewUpdate) {
+      drawingEdit.set(u.view, u.transactions.some((tr) => tr.docChanged && !tr.isUserEvent("external")));
     }
   },
 );
 
+/** For every note editor, whatever its mode: see `PdfWidget`. */
+export const pdfStartGate = [editedText, editWatch];
+
+/**
+ * Where a PDF embed's DOM stands for in `view`'s note: its own source when the editor drew it, or
+ * the whole block it is painted in (a table cell, a callout). Null when it is not in `view`'s
+ * text (a page preview).
+ */
+function sourceOf(view: EditorView, dom: HTMLElement, length: number): Edited | null {
+  if (!dom.isConnected || !view.contentDOM.contains(dom)) return null;
+  // The editor marks each widget it draws as not editable; a painted one sits inside one of those.
+  const owner = dom.closest<HTMLElement>('[contenteditable="false"]');
+  try {
+    if (!owner || owner === dom) {
+      const at = view.posAtDOM(dom);
+      return { from: at, to: at + length };
+    }
+    const block = view.lineBlockAt(view.posAtDOM(owner));
+    return { from: block.from, to: block.to };
+  } catch {
+    return { from: 0, to: view.state.doc.length };
+  }
+}
+
 /**
  * A PDF embed: the same unsandboxed blob iframe as the PDF view. No iframe until the bytes succeed.
  * Chromium's viewer (WebView2's too) opens a modal dialog for a file it cannot read or that asks for
- * a password, and the dialog takes the keyboard focus, so one written while the user is typing in
- * this editor waits, at its size, for a click: nothing from the file can tell in advance.
+ * a password, and the dialog takes the keyboard focus. Nothing short of reading the file as the
+ * viewer does tells which files those are, so the viewer starts on its own only for an embed the
+ * user has not written: one in the note as it was opened (or as it changed on disk). An embed drawn
+ * by an update that changed the text, or whose source (or the block it is painted in) the user has
+ * changed, waits at its size for a click on "Show PDF". The choice is made from the note's text, so
+ * it is the same in every pane of the note, however long the file takes to read, and on a redraw.
  */
 export class PdfWidget extends DrawnWidget {
   constructor(
@@ -374,19 +446,6 @@ export class PdfWidget extends DrawnWidget {
   ignoreEvent() {
     return true;
   }
-  /** Whether the user has just written or edited this embed in `view`, which has the focus. */
-  private typedHere(view: EditorView, dom: HTMLElement) {
-    const typed = view.plugin(typedRanges);
-    if (!typed || !view.hasFocus || !typed.ranges.length) return false;
-    // Where the embed is cannot be told (it is not in the document yet): the user is typing, so wait.
-    if (!dom.isConnected) return true;
-    try {
-      const at = view.posAtDOM(dom);
-      return typed.touched(at, at + this.length);
-    } catch {
-      return true;
-    }
-  }
   toDOM(view: EditorView) {
     const editor = view.state.facet(editorHost);
     const host = editor?.embeds;
@@ -394,7 +453,8 @@ export class PdfWidget extends DrawnWidget {
     if (!path || !host) return missingBox(`“${this.src}” could not be found.`);
     const frame = document.createElement("iframe");
     frame.title = fileName(path);
-    if (size.width) frame.style.width = `${size.width}px`;
+    // A |width is the most it takes: never wider than the note (see blocks.css).
+    if (size.width) frame.style.maxWidth = `${size.width}px`;
     if (size.height) frame.style.height = `${size.height}px`;
     const actions = editButton();
     const dom = h("span", { class: "internal-embed pdf-embed" }, actions);
@@ -409,8 +469,9 @@ export class PdfWidget extends DrawnWidget {
     const fail = (text: string) => {
       if (held) dom.replaceChildren(text);
     };
-    let shown = false;
+    let shown = false, gone = false;
     const load = () => {
+      shown = true;
       frame.removeAttribute("src");
       frame.remove();
       held?.release();
@@ -418,26 +479,40 @@ export class PdfWidget extends DrawnWidget {
       mine.url.then(
         (url) => {
           if (held !== mine) return;
-          const show = () => {
-            shown = true;
-            dom.replaceChildren(frame, actions);
-            frame.src = url;
-            dom.classList.add("is-loaded");
-          };
-          if (shown || !this.typedHere(view, dom)) return show();
-          const ask = h("button", { class: "pdf-embed-show", type: "button" }, "Show PDF");
-          ask.addEventListener("click", show);
-          const hold = h("span", { class: "pdf-embed-hold" }, h("span", { class: "pdf-embed-name" }, fileName(path)), ask);
-          hold.style.width = frame.style.width;
-          hold.style.height = frame.style.height;
-          dom.replaceChildren(hold, actions);
+          dom.replaceChildren(frame, actions);
+          frame.src = url;
+          dom.classList.add("is-loaded");
         },
         (err) => held === mine && fail(mediaFailText(err, "pdf")),
       );
     };
-    load();
-    const unwatch = host.watch(path, load);
+    const wait = () => {
+      const ask = h("button", { class: "pdf-embed-show", type: "button" }, "Show PDF");
+      ask.addEventListener("click", () => {
+        const source = sourceOf(view, dom, this.length);
+        if (source) view.dispatch({ effects: releasePdf.of(source) });
+        load();
+      });
+      const box = h("span", { class: "pdf-embed-hold" }, h("span", { class: "pdf-embed-name" }, fileName(path)), ask);
+      box.style.maxWidth = frame.style.maxWidth;
+      box.style.height = frame.style.height;
+      dom.replaceChildren(box, actions);
+    };
+    // Drawn by an update that changed the text: it waits. Decided now, for this update.
+    const edit = drawingEdit.get(view) === true;
+    // Where it is in the note is known once the editor has put it in place, before it is painted.
+    queueMicrotask(() => {
+      if (gone) return;
+      const source = sourceOf(view, dom, this.length);
+      const marks = view.state.field(editedText, false);
+      if (!edit && !(source && marks && touches(marks, source.from, source.to))) return load();
+      // Kept with the text, so a redraw of this embed waits too.
+      if (source && marks && !touches(marks, source.from, source.to)) view.dispatch({ effects: holdPdf.of(source) });
+      wait();
+    });
+    const unwatch = host.watch(path, () => shown && load());
     onDestroy(dom, () => {
+      gone = true;
       unwatch();
       frame.removeAttribute("src");
       held?.release();
