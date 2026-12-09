@@ -54,6 +54,31 @@ await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   await chord('e');
   await sleep(200);
 
+  // Undo, redo and Escape in a cell: the cell's own key handler runs first (Prec.highest), and
+  // hands Ctrl+Z and Ctrl+Y to the note's history. Real click, typing and keys.
+  const cellB = await run(() => { const td = [...document.querySelectorAll('.cm-content .cm-table-widget td')].find(td => td.textContent.trim() === 'b'); const r = td.getBoundingClientRect(); return { x: r.x + 8, y: r.y + r.height / 2 }; });
+  await click(cellB);
+  await sleep(150);
+  await press('End');
+  const row6 = await run(() => ws.view.state.doc.line(6).text);
+  await type('yz');
+  const typed = await run(() => ws.view.state.doc.line(6).text);
+  check(typed.includes('byz') && await run(() => !!document.activeElement.closest('.cm-table-cell')), `typing in a clicked cell edits it (${typed})`);
+  const cellState = () => run(() => ({ row6: ws.view.state.doc.line(6).text, inCell: !!document.activeElement.closest('.cm-table-cell'), line: ws.view.state.doc.lineAt(ws.view.state.selection.main.head).number, editors: document.querySelectorAll('.cm-content .cm-table-widget .cm-editor').length, drawn: [...document.querySelectorAll('.cm-content .cm-table-widget td')].map(td => td.textContent.trim()).join(',') }));
+  await chord('z');
+  await sleep(200);
+  const undone = await cellState();
+  check(undone.row6 === row6 && undone.inCell && undone.line === 6 && undone.editors === 1, `Ctrl+Z in the cell undoes the typing in the note and keeps the caret in that cell (${JSON.stringify(undone)})`);
+  await chord('y');
+  await sleep(200);
+  const redone = await cellState();
+  check(redone.row6 === typed && redone.inCell && redone.line === 6 && redone.editors === 1, `Ctrl+Y in the cell redoes it, the caret still in the cell (${JSON.stringify(redone)})`);
+  await press('Escape');
+  await sleep(200);
+  const left = await cellState();
+  const focusMain = await run(() => document.activeElement === ws.view.contentDOM);
+  check(!left.inCell && focusMain && left.line === 7 && left.editors === 0 && left.row6 === typed && left.drawn.includes('byz'), `Escape leaves the cell for the line under the table, the note focused and the table drawn with the edit (${JSON.stringify(left)})`);
+
   // ---- B. the caret walks the whole note
   await open('Walk.md', SPECIMEN, 400);
   await run(() => ws.setMode('live'));

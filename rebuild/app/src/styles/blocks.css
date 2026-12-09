@@ -58,16 +58,22 @@
 .callout.is-collapsed .callout-content,
 .is-reading-mode .image-resize-corner,
 :is(.cm-callout, .cm-table-widget, .markdown-embed) .image-resize-corner,
-:is(.cm-line, .cm-reading-text) > .cm-widgetBuffer:has(+ :is(.markdown-embed, .file-embed)),
-:is(.cm-line, .cm-reading-text) > :is(.markdown-embed, .file-embed) + .cm-widgetBuffer,
+:is(.cm-line, .cm-reading-text) > .cm-widgetBuffer:has(+ :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed, .bases-embed, .drawing-embed)),
+:is(.cm-line, .cm-reading-text) > :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed, .bases-embed, .drawing-embed) + .cm-widgetBuffer,
 .markdown-embed-title:empty {
   display: none;
 }
 
-/* The text span (Reading view's I-beam target) has no box of its own around a
-   block-level embed: an inline box split around a block adds an empty line above and below. */
-.cm-reading-text:has(> :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed)) {
+/* Around a block-level embed (a note, PDF, audio, video, web page, base or drawing
+   drawn in a line) neither the text span (Reading view's I-beam target) nor the widget
+   buffers above have a box: an inline box beside a block adds an empty line above and below. */
+.cm-reading-text:has(> :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed, .bases-embed, .drawing-embed)) {
   display: contents;
+}
+/* The line then holds the embed's margins (they would collapse through it, outside the box
+   CodeMirror measures). */
+.cm-line:has(> :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed, .bases-embed, .drawing-embed), > .cm-reading-text > :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed, .bases-embed, .drawing-embed)) {
+  display: flow-root;
 }
 
 /* callouts */
@@ -500,6 +506,7 @@
 .web-embed.is-asked .web-embed-load,
 .web-embed:not(.is-asked) .web-embed-reload,
 .is-reading-mode .web-embed-corner,
+.is-reading-mode .web-embed-edit,
 :is(.cm-callout, .cm-table-widget, .markdown-embed) :is(.web-embed-corner, .web-embed-edit) {
   display: none;
 }

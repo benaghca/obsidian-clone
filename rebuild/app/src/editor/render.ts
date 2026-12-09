@@ -35,17 +35,32 @@ export function paintWith(decorate: Decorator, ext: Extension = []) {
 // cm-blank, a blank line between blocks (the first of a run is the gap; the
 // rest, cm-blank-more, take no room); cm-block-start, a block right under
 // another with no blank line between; cm-after-blank, a heading under a gap.
+// In the editor a block right under another gets a spacer widget above it
+// instead, so the gap is outside the block (a fence's background, a quote's
+// bar) and is there above a block drawn as a widget (a callout, a formula).
 // styles/editor.css spaces Reading view's own lines with heights and padding
-// (CodeMirror measures a line's border box), styles/blocks.css rendered text
-// (callout bodies, embedded notes) with margins.
+// (CodeMirror measures a line's border box, so never margins), styles/blocks.css
+// rendered text (callout bodies, embedded notes, widgets in them) with margins.
 const rhythmLine = (cls: string) => Decoration.line({ class: cls });
 const RHYTHM = { blank: rhythmLine("cm-blank"), more: rhythmLine("cm-blank cm-blank-more"), tight: rhythmLine("cm-block-start"), spaced: rhythmLine("cm-after-blank") };
 
-/** The rhythm marks of the lines from `from` to `to` (`bodyFrom`: where the markdown starts, after the frontmatter). */
-export function rhythm(state: EditorState, from: number, to: number, bodyFrom = 0): Range<Decoration>[] {
+class GapWidget extends WidgetType {
+  constructor(readonly heading: boolean) { super(); }
+  eq(other: GapWidget) { return other.heading === this.heading; }
+  toDOM() { return h("div", { class: this.heading ? "cm-rhythm-gap is-heading" : "cm-rhythm-gap", "aria-hidden": "true" }); }
+  get estimatedHeight() { return this.heading ? 24 : 16; }
+  ignoreEvent() { return false; }
+}
+const GAP = [false, true].map((heading) => Decoration.widget({ widget: new GapWidget(heading), block: true, side: -1 }));
+
+/** The rhythm marks of the lines from `from` to `to` (`bodyFrom`: where the markdown starts, after the
+ *  frontmatter). `marks`: "classes", every mark as a line class (rendered text); "lines", the line classes
+ *  but for blocks right under another (an editor's view plugin); "gaps", only their spacer widgets (block
+ *  widgets, which CodeMirror takes only from a state field: livePreview.ts readingGaps). */
+export function rhythm(state: EditorState, from: number, to: number, bodyFrom = 0, marks: "classes" | "lines" | "gaps" = "classes"): Range<Decoration>[] {
   const doc = state.doc;
   const tree = syntaxTree(state);
-  // The top-level block a line's start is in (null: between blocks).
+  // The top-level block at `pos` (null: between blocks).
   const blockAt = (pos: number) => {
     let node = tree.resolve(pos, 1);
     while (node.parent?.parent) node = node.parent;
@@ -58,13 +73,17 @@ export function rhythm(state: EditorState, from: number, to: number, bodyFrom = 
   for (let n = doc.lineAt(Math.max(from, bodyFrom)).number, last = doc.lineAt(to).number; n <= last; n++) {
     const line = doc.line(n);
     if (between(n)) {
-      out.push((n > first && between(n - 1) ? RHYTHM.more : RHYTHM.blank).range(line.from));
+      if (marks !== "gaps") out.push((n > first && between(n - 1) ? RHYTHM.more : RHYTHM.blank).range(line.from));
       continue;
     }
-    const block = blockAt(line.from);
+    // Where the line's text starts: a block indented one to three spaces (a heading) starts there.
+    const block = blockAt(line.from + /^[ \t]*/.exec(line.text)![0].length);
     if (!block || block.from > line.to || doc.lineAt(block.from).number !== n || n === first) continue;
-    if (!between(n - 1)) out.push(RHYTHM.tight.range(line.from));
-    else if (/Heading/.test(block.name)) {
+    const heading = /Heading/.test(block.name);
+    if (!between(n - 1)) {
+      if (marks === "gaps") out.push(GAP[+heading].range(line.from));
+      else if (marks === "classes") out.push(RHYTHM.tight.range(line.from));
+    } else if (heading && marks !== "gaps") {
       if (blockBefore === null) {
         blockBefore = false;
         for (let k = first; k < n; k++) if (!between(k)) { blockBefore = true; break; }
@@ -291,20 +310,25 @@ export function paintLines(p: Painted, parent: HTMLElement) {
     }
     const el = h("div", { class: "cm-line", "data-line": String(n) });
     let blockEnd = -1;
+    let block: HTMLElement | null = null;
     p.decos.between(line.from, line.from, (f, t, deco) => {
       if (f !== line.from) return;
       if (deco.spec.block) {
+        if (blockEnd >= 0) return;
         blockEnd = t;
         if (deco.spec.widget) {
-          const dom = widgetDom(p, deco.spec.widget, f);
-          dom.dataset.line = String(n);
-          parent.append(dom);
+          block = widgetDom(p, deco.spec.widget, f);
+          block.dataset.line = String(n);
+          parent.append(block);
         }
-        return false;
+        return;
       }
       if (f === t && !deco.spec.widget && deco.spec.class) el.classList.add(...deco.spec.class.split(" "));
     });
     if (blockEnd >= 0) {
+      // A widget drawn in place of the line keeps its place in the rhythm (rhythm(): the gap above it).
+      const gap = el.className.split(" ").filter((c) => c === "cm-block-start" || c === "cm-after-blank");
+      if (block && gap.length) (block as HTMLElement).classList.add(...gap);
       let resume = doc.lines + 1;
       if (blockEnd < doc.length) {
         const at = doc.lineAt(blockEnd);

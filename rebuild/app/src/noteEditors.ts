@@ -15,6 +15,7 @@
 import { history, historyField, isolateHistory, redo, undo } from "@codemirror/commands";
 import { Annotation, ChangeSet, EditorSelection, type EditorState, Prec, type StateEffect, type Text, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
+import { syntaxTree } from "@codemirror/language";
 import { api, type DiskVersion } from "./api";
 import { configEffects } from "./editor/config";
 import { retryDelay } from "./fileSave";
@@ -337,19 +338,35 @@ export class NoteEditors {
     const height = top - view.documentTop;
     let block = view.lineBlockAtHeight(Math.max(0, height));
     const doc = view.state.doc;
-    if (block.top < height - 1 && block.bottom < height + scroller.clientHeight / 2 && block.to < doc.length) {
+    // Cut off by the pane's top and mostly above it: the next block, unless the caret is in this one
+    // (being edited, it is what the reader is on, and may grow into its source on the way back).
+    const head = view.state.selection.main.head;
+    if (block.top < height - 1 && block.bottom < height + scroller.clientHeight / 2 && block.to < doc.length && !(head >= block.from && head <= block.to)) {
       block = view.lineBlockAt(block.to + 1);
     }
     // Not a blank line: blank lines are what changes height (Reading view's rhythm).
     while (!doc.sliceString(block.from, block.to).trim() && block.to < doc.length && block.bottom < height + scroller.clientHeight / 2) {
       block = view.lineBlockAt(block.to + 1);
     }
-    const at = view.coordsAtPos(block.from, 1);
+    // Inside a block that one view draws as a widget (a formula, callout, table, base or query
+    // block, being edited in Live Preview): its first line, which the widget's top takes the place of.
+    const line = doc.lineAt(block.from);
+    let node = syntaxTree(view.state).resolve(line.from + /^\s*/.exec(line.text)![0].length, 1);
+    while (node.parent?.parent) node = node.parent;
+    const fence = node.name === "FencedCode" && /^\s*(`{3,}|~{3,})\s*(base|query)\b/.test(doc.lineAt(node.from).text);
+    if (node.parent && node.from < line.from && (fence || /^(MathBlock|Table|Blockquote|CommentBlock)$/.test(node.name))) block = view.lineBlockAt(node.from);
+    // Where the block's text (or drawing) starts. A line that is only a block-level embed gives no
+    // box at its start (its text span has none: blocks.css), only at its end: then the end, side -1.
+    const inside = (r: { top: number } | null) => !!r && r.top >= view.documentTop + block.top - 1 && r.top <= view.documentTop + block.bottom;
+    let pos = block.from, side: -1 | 1 = 1;
+    let at = view.coordsAtPos(pos, side);
+    if (!inside(at) && inside(view.coordsAtPos(block.to, -1))) [pos, side, at] = [block.to, -1, view.coordsAtPos(block.to, -1)];
     if (!at) return null;
     // CodeMirror keeps its scroll margins (an open search panel) clear of the target; so must the offset.
     let margin = 0;
     for (const source of view.state.facet(EditorView.scrollMargins)) margin = Math.max(margin, source(view)?.top ?? 0);
-    return EditorView.scrollIntoView(block.from, { y: "start", yMargin: at.top - top - margin });
+    // The target is measured as `at` was (the same position and side).
+    return EditorView.scrollIntoView(EditorSelection.cursor(pos, side), { y: "start", yMargin: at.top - top - margin });
   }
 
   /** Bring a view's state up to the current editor settings (a no-op when it already is). */

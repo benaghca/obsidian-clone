@@ -258,7 +258,6 @@ export class WebEmbedWidget extends DrawnWidget {
     readonly urlAt: number,
     readonly urlLength: number,
     readonly mode: Exclude<WebEmbedMode, "off">,
-    readonly reading: boolean,
   ) {
     super();
   }
@@ -305,8 +304,9 @@ export class WebEmbedWidget extends DrawnWidget {
       reload,
       open,
     );
+    // Hidden in Reading view (blocks.css), so the same frame serves both views: Ctrl+E reloads no page.
     edit.classList.add("web-embed-edit");
-    if (!this.reading) bar.append(edit);
+    bar.append(edit);
 
     let gone = false;
     let generation = 0;
@@ -420,7 +420,7 @@ export class WebEmbedWidget extends DrawnWidget {
   /** The same page in the same mode keeps its frame: only the size (and where its text is) changes. */
   updateDOM(dom: HTMLElement, _view: EditorView, from: WebEmbedWidget) {
     const live = drawn.get(dom);
-    if (!live || from.url !== this.url || from.mode !== this.mode || from.reading !== this.reading) return false;
+    if (!live || from.url !== this.url || from.mode !== this.mode) return false;
     live.widget = this;
     live.size();
     return true;

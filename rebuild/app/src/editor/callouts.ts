@@ -116,4 +116,3 @@ export class CalloutWidget extends BlockWidget {
     return dom;
   }
 }
-
