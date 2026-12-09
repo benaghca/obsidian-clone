@@ -15,7 +15,9 @@ const NOTE = 'PqNote.md';
 const SOURCE = [
   '---',
   'related: See [[PqTarget]] today',
+  'pick: Pick [[PqTarget]] today',
   'plain: no links here',
+  'quoted: "first\\n  second"',
   'items:',
   '  - one',
   '---',
@@ -70,6 +72,19 @@ await withBrowser(async ({ send, run, click, press, check }) => {
       return { x: Math.min(c.right + 4, r.right - 2), y: c.top + c.height / 2 };
     }, value(key)));
   };
+  /** Make insertText return false, throw, or report success without inserting ('noop'); undo with `unstub`. */
+  const stub = (how) => run((how) => {
+    const original = Document.prototype.execCommand;
+    window.__pqRestore = () => { document.execCommand = original; };
+    document.execCommand = function (command, ...rest) {
+      if (command !== 'insertText') return original.call(this, command, ...rest);
+      if (how === 'throws') throw new DOMException('refused', 'NotSupportedError');
+      return how === 'noop';
+    };
+  }, how);
+  const unstub = () => run(() => window.__pqRestore());
+  /** Real Shift+ArrowLeft presses: select `n` characters before the caret. */
+  const selectBack = async (n) => { for (let i = 0; i < n; i++) await press('ArrowLeft', 8); };
   const settled = async () => { await sleep(700); return { doc: await docText(), disk: await disk() }; };
   const line = (text, key) => text.split('\n').find((l) => l.startsWith(`${key}:`));
 
@@ -124,15 +139,7 @@ await withBrowser(async ({ send, run, click, press, check }) => {
   // 3. A host that refuses the editing command (false, a throw, or success with nothing
   // inserted): the paste still lands, and Enter saves it.
   for (const how of ['false', 'throws', 'noop']) {
-    await run((how) => {
-      const original = Document.prototype.execCommand;
-      window.__pqRestore = () => { document.execCommand = original; };
-      document.execCommand = function (command, ...rest) {
-        if (command !== 'insertText') return original.call(this, command, ...rest);
-        if (how === 'throws') throw new DOMException('refused', 'NotSupportedError');
-        return how === 'noop'; // 'noop': reports success, inserts nothing
-      };
-    }, how);
+    await stub(how);
     const base = await disk();
     const was = line(base, 'plain').slice('plain: '.length);
     await copy(`${how} one\n  ${how} two`);
@@ -147,15 +154,11 @@ await withBrowser(async ({ send, run, click, press, check }) => {
     await wait(async () => line(await disk(), 'plain') === `plain: ${was}${how} one ${how} two!`, `the refused-command paste was not saved (${how}): ${line(await disk(), 'plain')}`);
     const after = await settled();
     check(after.doc === after.disk && after.disk.replace(/^plain: .*$/m, '') === base.replace(/^plain: .*$/m, ''), `only that value changed, written as before (${how})`);
-    await run(() => window.__pqRestore());
+    await unstub();
   }
 
   // 4. The same field type adds a list item: a refused command still gets the pasted item in.
-  await run(() => {
-    const original = Document.prototype.execCommand;
-    window.__pqRestore = () => { document.execCommand = original; };
-    document.execCommand = function (command, ...rest) { return command === 'insertText' ? false : original.call(this, command, ...rest); };
-  });
+  await stub('false');
   const listBase = await disk();
   await copy('two\nthree');
   await click(await run(() => {
@@ -167,5 +170,75 @@ await withBrowser(async ({ send, run, click, press, check }) => {
   await press('Enter');
   await wait(async () => (await disk()).includes('items:\n  - one\n  - two three\n'), `the pasted list item was not saved: ${(await disk()).split('---')[1]}`);
   check((await settled()).disk === listBase.replace('items:\n  - one\n', 'items:\n  - one\n  - two three\n'), 'the item is added as an Obsidian list line, nothing else changed');
-  await run(() => window.__pqRestore());
+  await unstub();
+
+  // 5. Paste over a selection with a command that reports success and inserts nothing:
+  // the selection is still replaced, and Enter saves exactly that.
+  await stub('noop');
+  let base = await disk();
+  await copy('one\ntwo');
+  await clickEnd('pick');
+  await selectBack('today'.length);
+  check(await run(() => getSelection().toString()) === 'today', 'Shift+Left selects "today" in the value');
+  await ctrlKey('v', 'paste');
+  check((await field('pick')).text === 'Pick [[PqTarget]] one two', `a no-op command still replaces the selection (${JSON.stringify((await field('pick')).text)})`);
+  await press('Enter');
+  await wait(async () => line(await disk(), 'pick') === 'pick: Pick [[PqTarget]] one two', `the replaced selection was not saved: ${line(await disk(), 'pick')}`);
+  check((await settled()).disk === base.replace('pick: Pick [[PqTarget]] today', 'pick: Pick [[PqTarget]] one two'), 'only the selected words changed in the file');
+  await unstub();
+
+  // 6. The command replaces a selection with the same text: nothing is inserted twice and nothing is written.
+  base = await disk();
+  await copy('one\ntwo');
+  await clickEnd('pick');
+  await selectBack('one two'.length);
+  await run(() => { window.__pqInputs = 0; document.addEventListener('input', () => window.__pqInputs++, { capture: true }); });
+  await ctrlKey('v', 'paste');
+  check((await field('pick')).text === 'Pick [[PqTarget]] one two', `a replacement with the same text leaves the value as it was (${JSON.stringify((await field('pick')).text)})`);
+  check(await run(() => window.__pqInputs) === 1, `the paste is one input, not a second insert (${await run(() => window.__pqInputs)})`);
+  await press('Enter');
+  const same = await settled();
+  check(same.doc === base && same.disk === base, 'leaving the unchanged value writes nothing');
+
+  // 7. A selection that runs out of the field: only the field's part is replaced, nothing outside it.
+  base = await disk();
+  const plainWas = line(base, 'plain').slice('plain: '.length);
+  await copy('x\ny');
+  await clickEnd('plain');
+  await run((sel) => {
+    const text = document.querySelector(sel).firstChild;
+    const outside = document.querySelector('.property[data-key="items"] .property-key input, .property[data-key="items"] .property-key');
+    getSelection().setBaseAndExtent(text, 3, outside, 0);
+  }, value('plain'));
+  check(await run((sel) => document.activeElement === document.querySelector(sel), value('plain')), 'the field keeps focus with the selection running out of it');
+  await ctrlKey('v', 'paste');
+  check((await field('plain')).text === `${plainWas.slice(0, 3)}x y`, `the paste replaces the field's part of the selection only (${JSON.stringify((await field('plain')).text)})`);
+  check(await run(() => !!document.querySelector('.property[data-key="items"]') && document.querySelector('.property[data-key="items"] .property-pill')?.textContent.includes('one')), 'the next row is untouched');
+  await press('Enter');
+  await wait(async () => line(await disk(), 'plain') === `plain: ${plainWas.slice(0, 3)}x y`, `the clamped paste was not saved: ${line(await disk(), 'plain')}`);
+  check((await settled()).disk === base.replace(`plain: ${plainWas}`, `plain: ${plainWas.slice(0, 3)}x y`), 'only that value changed in the file');
+
+  // 8. A quoted value with an escaped line break and indentation, through the fallback:
+  // the paste is saved with the value's own break and spaces kept, and Escape writes nothing.
+  await stub('false');
+  base = await disk();
+  check(line(base, 'quoted') === 'quoted: "first\\n  second"', 'the fixture holds an escaped line break and indentation');
+  await copy('x\ny');
+  await clickEnd('quoted');
+  await ctrlKey('v', 'paste');
+  check((await field('quoted')).text === 'first\n  secondx y', `the fallback lands after the value's own break and spaces (${JSON.stringify((await field('quoted')).text)})`);
+  await press('Enter');
+  await wait(async () => line(await disk(), 'quoted') === 'quoted: "first\\n  secondx y"', `the quoted paste was not saved exactly: ${line(await disk(), 'quoted')}`);
+  check((await settled()).disk === base.replace('quoted: "first\\n  second"', 'quoted: "first\\n  secondx y"'), 'saved as a quoted string with its \\n and indentation, nothing else changed');
+  base = await disk();
+  await copy('p\nq');
+  await clickEnd('quoted');
+  await ctrlKey('v', 'paste');
+  check((await field('quoted')).text === 'first\n  secondx yp q', 'a second fallback paste lands');
+  await press('Escape');
+  if ((await field('quoted')).active) await press('Escape'); // the first may only close the suggestions
+  check((await field('quoted')).text === 'first\n  secondx y', `Escape puts the value back (${JSON.stringify((await field('quoted')).text)})`);
+  const escaped = await settled();
+  check(escaped.doc === base && escaped.disk === base, 'after Escape the source is exactly as before');
+  await unstub();
 }, { height: 800 });

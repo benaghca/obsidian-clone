@@ -254,42 +254,66 @@ export function editable(
     if (!skip) commit(raw);
   });
   // New text comes in on one line, as typed text does (Enter leaves the field): a pasted
-  // line break becomes a space. Through insertText, so the paste stays on the undo stack;
-  // where the host refuses it (false, a throw, or nothing inserted) the text goes in directly.
+  // line break becomes a space. Through insertText, so the paste stays on the undo stack.
+  // What the field should read afterwards is worked out first, from the selection clamped
+  // to the field; unless the command leaves exactly that (it may refuse, throw, report
+  // success without inserting, or change something else), the field is given that text.
   el.addEventListener("paste", (e) => {
     const pasted = e.clipboardData?.getData("text/plain");
     if (!editing || pasted === undefined || !/[\r\n]/.test(pasted)) return;
     e.preventDefault();
     const line = pasted.replace(/\s*[\r\n]+\s*/g, " ");
-    const before = el.textContent;
-    const collapsed = getSelection()?.isCollapsed ?? true;
-    let done = false;
-    try {
-      done = document.execCommand("insertText", false, line);
-    } catch {
-      done = false;
+    const before = el.textContent ?? "";
+    const [from, to] = selectedOffsets(el, before.length);
+    const expected = before.slice(0, from) + line + before.slice(to);
+    if (document.activeElement === el) {
+      select(el, from, to);
+      try {
+        document.execCommand("insertText", false, line);
+      } catch {
+        // Refused: the field is checked below either way.
+      }
     }
-    if (!done || (collapsed && line && el.textContent === before)) insertAtCaret(el, line);
+    // A no-break space is how a browser keeps a typed space in a no-wrap cell.
+    if ((el.textContent ?? "").replace(/\u00a0/g, " ") === expected) return;
+    el.textContent = expected;
+    select(el, from + line.length, from + line.length);
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: line }));
   });
   return el;
 }
 
-/** Put `text` in place of the selection in `el` (its end without one), caret after it, as an input. */
-function insertAtCaret(el: HTMLElement, text: string) {
+/** The selection as text offsets in `el`, clamped to it (its end without a selection). */
+function selectedOffsets(el: HTMLElement, length: number): [number, number] {
   const sel = getSelection();
-  let range = sel?.rangeCount ? sel.getRangeAt(0) : null;
-  if (!range || !el.contains(range.startContainer) || !el.contains(range.endContainer)) {
-    range = document.createRange();
-    range.selectNodeContents(el);
-    range.collapse(false);
-  }
-  range.deleteContents();
-  const node = document.createTextNode(text);
-  range.insertNode(node);
-  range.setStartAfter(node);
-  range.collapse(true);
+  if (!sel?.rangeCount) return [length, length];
+  const r = sel.getRangeAt(0);
+  const at = (node: Node, offset: number) => {
+    const field = document.createRange();
+    field.selectNodeContents(el);
+    const side = field.comparePoint(node, offset);
+    if (side !== 0) return side < 0 ? 0 : length;
+    field.setEnd(node, offset);
+    return field.toString().length;
+  };
+  return [at(r.startContainer, r.startOffset), at(r.endContainer, r.endOffset)];
+}
+
+/** Select the text from `from` to `to` in `el`. */
+function select(el: HTMLElement, from: number, to: number) {
+  const point = (offset: number): [Node, number] => {
+    const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      const size = n.textContent!.length;
+      if (offset <= size) return [n, offset];
+      offset -= size;
+    }
+    return [el, el.childNodes.length];
+  };
+  const range = document.createRange();
+  range.setStart(...point(from));
+  range.setEnd(...point(to));
+  const sel = getSelection();
   sel?.removeAllRanges();
   sel?.addRange(range);
-  el.normalize();
-  el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: text }));
 }

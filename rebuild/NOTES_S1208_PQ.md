@@ -19,8 +19,8 @@ The `editable()` field in `rebuild/app/src/editor/propertyFields.ts` is shared b
   - XDG config, data and cache dirs and a scratch vault are in the same dir;
   - input is `wtype`, the clipboard is `wl-copy`/`wl-paste`, screenshots are `grim`.
   - sway, Vite, the app and `wl-copy` were stopped after every run. The user's session was never used.
-- **What could not be done: a real clipboard paste into a Properties field.**
-  - The headless seat has no pointer, and `wtype` keys do not trigger WebKitGTK's clipboard and undo commands (Ctrl+V, Ctrl+C, Ctrl+Z) in any contenteditable. That includes the note body (CodeMirror), not only Properties.
+- **First pass: no real clipboard paste into a Properties field.** The review r1 retry below did get a native Ctrl+V and Shift+Insert into a value; native Ctrl+Z still could not be driven.
+  - The headless seat has no pointer. In the first pass, `wtype` keys did not trigger WebKitGTK's clipboard and undo commands (Ctrl+V, Ctrl+C, Ctrl+Z) in any contenteditable, including the note body (CodeMirror), not only Properties.
   - The keydown reaches the field and is not prevented, but no `paste`/`copy`/`historyUndo` follows. In-app Ctrl+C put nothing on the clipboard (`wl-paste`: "Nothing is copied"), and Ctrl+Z after typing two letters left them in place.
   - In a plain `<input>` (the command palette) the same `wl-copy` text did paste. `wl-paste` in the same session returned it, so the clipboard itself works.
   - This is the harness, not Properties. I did not use the real display instead.
@@ -64,18 +64,46 @@ The probe scripts and hook are kept in `/tmp/grove-s1208-pq-scripts/`, and their
 
 ## What changed
 
-- `propertyFields.ts` paste handler. When `insertText` returns false, throws, or reports success with a collapsed caret and the field text unchanged, the handler inserts the line itself through the new `insertAtCaret`. That function:
-  - replaces the selection, or appends at the end if the selection is outside the field;
-  - puts the caret after the inserted text;
-  - dispatches an `input` (`insertFromPaste`), so suggestions and the cancel flag see it as typed text.
-
-  The normal path is unchanged, and so is the stored front matter format. The blur handler saves `commit(raw)` exactly as before.
+- **`propertyFields.ts` paste handler.** As of review r1, the handler first works out what the field should read after the paste:
+  - it takes the selection as text offsets, clamped to the field (`selectedOffsets`);
+  - the expected text is the field text with that range replaced by the one-line paste.
+- **Native command.** It runs `insertText` only when this field is the focused element, and only after setting the selection to that range inside the field (`select`). That way the document-wide command cannot act on another field or outside the field.
+- **Check after the command.**
+  - If the field now reads the expected text, it is left alone. A no-break space counts as a space, since a browser can use one to keep a typed space in a no-wrap Bases cell.
+  - In every other case the field is given the expected text: the command returned false or threw, reported success without inserting, changed something else, or the field was not focused. The caret goes after the pasted text, and an `input` (`insertFromPaste`) is dispatched, so suggestions and the cancel flag see it as typed text.
+- **Unchanged:** the normal path (`insertText`, so the paste stays on the undo stack) and the stored front matter format. The blur handler saves `commit(raw)` exactly as before.
+- **Removed:** the round's first fallback `insertAtCaret`.
 - `scripts/test-property-paste.mjs` (new) is added to `npm test` after `test-property-links`.
 - No shared helper changed. No FW or RV files were touched (embeds.ts, livePreview.ts, editor.ts, noteEditors.ts, render.ts).
 
+## Review r1 fixes
+
+- **Blocker: a selected-text paste with a no-op command.**
+  - **Problem:** the first fallback only ran for a collapsed caret. With "today" selected and `insertText` returning true without inserting, the paste was lost.
+  - **Fix:** the check is now "does the field read the expected text", worked out before the command. It covers a selection, a caret, a partial or different change, and a whitespace-only paste the same way.
+  - **Tests:** cases 5 and 6. Case 5 fails on 0a4856e: `a no-op command still replaces the selection ("Pick [[PqTarget]] today")`.
+- **Should-fix: a false result or throw after the command changed the field, and whitespace.**
+  - **Problem:** the first fallback could insert a second time, or at the wrong offset, if the command had already changed the field.
+  - **Fix:** when the field matches the expected text, nothing more is done. When it reads anything else, the expected text replaces the field text, so nothing is inserted twice.
+  - **Whitespace:** a whitespace-only paste is held to the same rule. A pasted bare line break becomes one space, the same as inside a longer paste.
+- **Should-fix: focus and the selection's edges.**
+  - **Fix:** the selection is validated and clamped to the field before either path runs. A start before the field counts as 0, and an end after it counts as the field's end.
+  - **Native command:** it runs only when the field is the focused element, with the selection reset inside the field. A missing selection means the end of the field.
+  - **Test:** case 7. It fails on 0a4856e, where the paste was lost: `the paste replaces the field's part of the selection only ("no links herefalse one…noop two!")`.
+- **Should-fix: native paste and undo in the Linux app.** One more bounded try in the private headless sway (never the user's display), with `wtype` keys placed so their physical codes match no Grove hotkey, and with focus, paste and Enter in one virtual keyboard:
+  - **Native Ctrl+V: verified.** `wl-copy` held "one\ntwo", the `plain` value was focused via "Add file property" plus `plain`, and a real Ctrl+V was pressed. The field read "one two", and Enter saved `plain: one twono links here`; the caret was at the start, because a value without links is focused with the caret at its start. Shift+Insert did the same. Ctrl+Shift+V did nothing.
+  - **Native Ctrl+Z: not verified.** A `wtype` Ctrl+Z after the native paste did not undo it, and the second paste was saved too. But a `wtype` Ctrl+Z after typing "abc" in the command palette's plain `<input>` did not undo either. So in this harness the keyboard undo shortcut does not reach WebKitGTK's undo at all, in any field. This could not be resolved without spending the round on the harness.
+  - **What is verified about undo** in this WebKitGTK is the earlier measurement above. After a paste through the handler, the browser's undo command (`execCommand("undo")`) fires `historyUndo`, restores the text from before the paste, and Enter writes nothing.
+  - **Verified natively:** Ctrl+V and Shift+Insert paste, one-line joining, and the save.
+  - **Not verified natively:** the Ctrl+Z shortcut.
+- **Nit: a quoted value through the fallback.** Case 8 uses `quoted: "first\n  second"` with `insertText` refused:
+  - after the paste and Enter, the source line is exactly `quoted: "first\n  secondx y"`;
+  - a second forced paste followed by Escape puts the field back to `first\n  secondx y`, and the document and file are byte-identical to before.
+  - It passes on 0a4856e too; it guards PP's preservation through the fallback.
+
 ## Tests
 
-`test-property-paste.mjs` runs in headless Chromium. The clipboard is filled by a real Ctrl+C in a scratch textarea, and Ctrl+V and Ctrl+Z are real key presses that run the browser's own paste and undo (CDP `commands`). The paste event is trusted.
+`test-property-paste.mjs` runs in headless Chromium. The clipboard is filled by a real Ctrl+C in a scratch textarea, and Ctrl+V and Ctrl+Z are real key presses that run the browser's own paste and undo (CDP `commands`). The paste event is trusted. Selections are made with real Shift+ArrowLeft presses, except in case 7, where the selection is set to run out of the field.
 
 - **Probe:** a Ctrl+C/Ctrl+V round trip in a textarea returns "one\ntwo".
 - **Case 1:** paste into the linked value `related`. The field reads `See [[PqTarget]] todayone two`, and the file is exactly the old file with that one line changed.
@@ -85,37 +113,36 @@ The probe scripts and hook are kept in `/tmp/grove-s1208-pq-scripts/`, and their
   - a typed `!` follows the pasted text;
   - Enter saves exactly that line, and nothing else in the file changes.
 - **Case 4:** with `insertText` refused, a paste into the `items` list's add field reads `two three`, and Enter adds `  - two three`.
+- **Case 5:** "today" is selected in `pick: Pick [[PqTarget]] today`, and the command reports success without inserting. The paste of "one\ntwo" replaces the selection, and the file changes only to `pick: Pick [[PqTarget]] one two`.
+- **Case 6:** "one two" is selected, and a real paste of "one\ntwo" replaces it with identical text. The field is unchanged, there is exactly one `input`, and Enter writes nothing.
+- **Case 7:** the selection runs from inside `plain` to the next row. Only the field's part is replaced, the `items` row is untouched, and only the `plain` line changes on disk.
+- **Case 8:** the quoted-value fallback described above, with the exact source after save and after Escape.
 - **Results:**
-  - On 0163ba8 it fails at the first case 3 check (output above).
-  - With the change, all 18 checks pass.
+  - On 0163ba8 it fails at the first case 3 check.
+  - On 0a4856e it fails at case 5. With cases 5–6 removed, it fails at case 7.
+  - Now all 34 checks pass.
 
 ## Checks
 
 - `tsc --noEmit`: clean.
-- `test-property-paste.mjs`: 18 PASS.
-- `test-property-links.mjs`: 55 PASS.
-- vitest `src/editor/propertyFields.test.ts`: 4 passed.
-- **Full `npm test`, once at the end.**
-  - The `&&` chain stopped at step 38, `test-r27a` ("status bar is a right-hand cluster"), which already fails on main and is not related to this change.
-  - Everything before it passed, including vitest: 135 files, 2061 tests.
-  - The remaining 57 steps were then run one at a time, carrying on past failures: 53 passed, including `test-property-links` and `test-property-paste`.
-  - Three failures are the same ones as on main: `test-r27g` (pill padding), `test-canvas-notes` (module specifier) and `test-math` (KaTeX fonts).
-  - `test-bases` failed on a frame-time limit ("grouped card scroll frame 50.0ms") and passed when rerun alone (22 PASS).
-  - The 53 screenshots and fixtures the suite rewrote were restored with `git checkout`.
+- `test-property-paste.mjs`: 34 PASS.
+- `test-property-links.mjs` and vitest `src/editor/propertyFields.test.ts`: see below.
+- Full `npm test`: see below.
 
-## Net line change
+## Net line change (against 0163ba8)
 
 | File | Lines |
 |---|---|
-| `src/editor/propertyFields.ts` | +32 −2 |
+| `src/editor/propertyFields.ts` | +55 −1 |
 | `package.json` | +1 −1 |
-| `scripts/test-property-paste.mjs` | +171 (new) |
+| `scripts/test-property-paste.mjs` | +244 (new) |
 
-Product code is +30 net.
+Product code is +54 net.
 
 ## Known gaps
 
-- **Fallback undo.** A paste that takes the fallback is not on the browser's undo stack, so Ctrl+Z won't take it out (measured, case 4). Escape still restores the value as it was before the edit. The fallback only runs where `insertText` fails, which neither Chromium nor this WebKitGTK does.
-- **No real clipboard paste in WebKitGTK.** A real clipboard Ctrl+V and Ctrl+Z in WebKitGTK could not be driven from the headless harness (see above). In the real app, the paste, the save and the undo were measured through the handler and the browser's undo command, not through the keyboard shortcuts.
+- **Fallback undo.** A paste that takes the fallback is not on the browser's undo stack, so Ctrl+Z won't take it out (measured, case 4 of the "after" table). Escape still restores the value as it was before the edit. The fallback only runs where `insertText` does not give the expected text, which neither Chromium nor this WebKitGTK does for an ordinary paste.
+- **Native Ctrl+Z in WebKitGTK.** The Ctrl+Z shortcut could not be verified natively, because `wtype` Ctrl+Z reaches no undo in this harness, not even in a plain `<input>`. Native Ctrl+V and Shift+Insert paste were verified. Undo of the paste was verified through the browser's undo command.
 - **"Add property" row in WebKitGTK.** A new row is dropped when the window loses keyboard focus before the name is typed. This was seen only between `wtype` calls. It is not in this round's scope and is not changed.
 - **`wtype` keycodes and Grove's physical-key hotkeys.** Grove's hotkeys match by physical key, which `wtype` does not set to the letter's own key. This affects any `wtype`-driven check of Ctrl chords and is not a product change.
+- **Bases text cells.** They share the handler but have no fixture of their own in this test.
