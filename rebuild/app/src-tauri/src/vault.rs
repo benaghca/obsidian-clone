@@ -185,9 +185,21 @@ fn read_for_save(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// File bytes in editor form, for comparing with an editor's base.
-fn editor_text(bytes: &[u8]) -> String {
-    crate::history::normalize_editor(&String::from_utf8_lossy(bytes))
+/// File bytes in editor form, for comparing with an editor's base. `None` for bytes that are
+/// not UTF-8: such a file is never the base, and is kept as it is, not decoded.
+fn editor_form(bytes: &[u8]) -> Option<String> {
+    std::str::from_utf8(bytes).ok().map(crate::history::normalize_editor)
+}
+
+/// What an editor save did (S1208 RA).
+#[derive(Debug, PartialEq)]
+pub enum BasedWrite {
+    Saved,
+    /// Nothing was written: the note holds this text (editor form), for the editor to merge.
+    Changed(String),
+    /// Saved. Another writer's version had replaced the base just before; it is kept, bytes as
+    /// they were, as this conflicted copy (vault-relative).
+    Kept(String),
 }
 
 /// Open a regular file without following a symlink or blocking on a fifo.
@@ -350,6 +362,12 @@ impl Vault {
         if let Err(error) = fsutil::sweep_temps(&root) {
             eprintln!("Could not clean abandoned Grove temp files: {error}");
         }
+        // A save that stopped half way (S1208 RA review r3): a note it moved aside goes back to a
+        // path that is still free; other set-aside bytes are kept as conflicted copies.
+        match fsutil::recover_asides(&root) {
+            Ok(done) => done.iter().for_each(|item| eprintln!("Recovered after an interrupted save: {item:?}")),
+            Err(error) => eprintln!("Could not recover set-aside notes: {error}"),
+        }
         let index = Index::scan(&root)?;
         Ok(Self {
             root,
@@ -510,23 +528,17 @@ impl Vault {
 
     /// An ordinary editor save (S1208 RA): replace the note only while it still holds `base`, the
     /// text the editor last read or wrote, compared in editor form (no BOM, "\n" breaks).
-    /// Otherwise nothing of the other writer's is lost and its text is returned (in editor form)
-    /// for the editor to merge. No path here replaces a file it has not compared:
-    /// - The new bytes are exchanged in and the displaced file is checked. A different file is
-    ///   put back by [`Self::roll_back`], which keeps every outside version it meets.
-    /// - A missing note is created only while it is still missing; one that appears meanwhile
-    ///   is returned for merging.
-    /// - Without `RENAME_EXCHANGE` the note is moved aside, the moved file is checked, and the
-    ///   new bytes go in only while the path is still free ([`Self::replace_moving_aside`]).
-    ///
-    /// `preserve` keeps an outside version that cannot stay on the path in file recovery.
-    pub fn write_note_based(
-        &mut self,
-        path: &str,
-        content: &str,
-        base: &str,
-        preserve: &mut dyn FnMut(&str, &str) -> Result<(), String>,
-    ) -> Result<Option<String>, String> {
+    /// Otherwise nothing is written and the note's text comes back for the editor to merge.
+    /// No step here replaces, deletes or decodes a version it has not compared (S1208 RA r2, r3):
+    /// - The new bytes are exchanged in. The displaced file lands at an aside name, which the
+    ///   temp sweep never removes. If it is not the base (another writer replaced the note in the
+    ///   instant after the check), it is moved as it is to a conflicted copy; nothing is swapped
+    ///   back, so no later outside save can be caught in a rollback.
+    /// - A missing note is created only while it is still missing.
+    /// - Without `RENAME_EXCHANGE` the note is moved aside, checked, and the new bytes go in
+    ///   only while the path is free. A crash in between leaves the aside, which
+    ///   [`fsutil::recover_asides`] puts back when the vault is next opened.
+    pub fn write_note_based(&mut self, path: &str, content: &str, base: &str) -> Result<BasedWrite, String> {
         let (rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
         if full.is_dir() {
             return Err(format!("not a file: {path}"));
@@ -537,22 +549,29 @@ impl Vault {
             None => return self.create_for_save(&rel, &full, content),
         };
         if crate::history::normalize_editor(&existing) != base {
-            return Ok(Some(crate::history::normalize_editor(&existing)));
+            return Ok(BasedWrite::Changed(crate::history::normalize_editor(&existing)));
         }
         let written = self.observe_format(&rel, Some(&existing)).apply(content);
-        let (receipt, displaced) = match fsutil::publish_exchange(&full, written.as_bytes()) {
+        let (receipt, aside) = match fsutil::publish_exchange_aside(&full, written.as_bytes()) {
             Ok(pair) => pair,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return self.create_for_save(&rel, &full, content),
-            Err(err) if fsutil::exchange_refused(&err) => return self.replace_moving_aside(&rel, &full, &base, &existing, content, preserve),
+            Err(err) if fsutil::exchange_refused(&err) => return self.replace_moving_aside(&rel, &full, &base, &existing, content),
             Err(err) => return Err(err.to_string()),
         };
-        let displaced_bytes = fs::read(&displaced).ok();
-        if displaced_bytes.as_deref().map(editor_text).as_deref() != Some(base.as_str()) {
-            return self.roll_back(&rel, &full, &displaced, written.as_bytes(), displaced_bytes, preserve).map(Some);
+        #[cfg(test)]
+        if fsutil::crash_point(fsutil::CrashPoint::AfterExchange) {
+            return Err("injected crash after the exchange".into());
         }
-        let _ = fs::remove_file(&displaced);
         self.saved_over(&rel, &written, receipt.metadata(), Some(existing));
-        Ok(None)
+        let displaced = fs::read(&aside).map_err(|err| format!("{err}; the note's previous bytes are kept at {}", aside.display()))?;
+        if editor_form(&displaced).as_deref() == Some(base.as_str()) {
+            let _ = fs::remove_file(&aside);
+            return Ok(BasedWrite::Saved);
+        }
+        // Another writer replaced the base in the instant between the check and the exchange.
+        let copy = fsutil::keep_as_copy(&aside, &full)
+            .map_err(|err| format!("the note was saved, and the version another writer saved just before is kept at {} ({err})", aside.display()))?;
+        Ok(BasedWrite::Kept(self.note_copy(&copy)))
     }
 
     fn saved_over(&mut self, rel: &str, written: &str, md: &fs::Metadata, previous: Option<String>) {
@@ -561,130 +580,82 @@ impl Vault {
         self.recovery_previous = Some((rel.to_string(), previous));
     }
 
+    /// A conflicted copy the backend made: indexed now, so it is listed straight away.
+    fn note_copy(&mut self, copy: &Path) -> String {
+        let rel = fsutil::rel_of(&self.root, copy).unwrap_or_else(|| copy.display().to_string());
+        self.index.refresh_path(&self.root, &rel);
+        rel
+    }
+
     /// The note is missing: create it, but only while it is still missing. A file another writer
     /// put there meanwhile stays, and its text is returned for the editor to merge.
-    fn create_for_save(&mut self, rel: &str, full: &Path, content: &str) -> Result<Option<String>, String> {
+    fn create_for_save(&mut self, rel: &str, full: &Path, content: &str) -> Result<BasedWrite, String> {
         let written = self.observe_format(rel, None).apply(content);
         match fsutil::publish_noreplace(full, written.as_bytes()) {
             Ok(receipt) => {
                 self.saved_over(rel, &written, receipt.metadata(), None);
-                Ok(None)
+                Ok(BasedWrite::Saved)
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => match read_for_save(full)? {
-                Some(text) => Ok(Some(crate::history::normalize_editor(&text))),
-                None => Err("the note was created and removed again while saving".into()),
-            },
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => self.found_instead(full),
             Err(err) => Err(err.to_string()),
         }
     }
 
-    /// After an exchange found another writer's file in place of the base: put the outside
-    /// version back. The exchange back returns whatever was on the path. Our own bytes are
-    /// dropped. Anything else is a newer outside save that replaced ours after the publish: it
-    /// goes back on the path in turn, and the older version it pushed off is kept in file
-    /// recovery. A file at the temp name is removed only when it is our bytes or has been kept.
-    /// Returns the text left on the path, in editor form.
-    fn roll_back(
-        &mut self,
-        rel: &str,
-        full: &Path,
-        staging: &Path,
-        ours: &[u8],
-        displaced: Option<Vec<u8>>,
-        preserve: &mut dyn FnMut(&str, &str) -> Result<(), String>,
-    ) -> Result<String, String> {
-        let kept_at = |why: &str| format!("the note changed on disk while saving ({why}); the other version is kept at {}", staging.display());
-        // Whatever is at the temp name when the rollback cannot finish: another writer's version
-        // goes to file recovery too, since a leftover temp is swept on the next vault open.
-        let keep_staging = |why: &str, preserve: &mut dyn FnMut(&str, &str) -> Result<(), String>| {
-            if let Ok(back) = fs::read(staging) {
-                if back == ours || preserve(rel, &editor_text(&back)).is_ok() {
-                    let _ = fs::remove_file(staging);
-                    return format!("the note changed on disk while saving ({why}); the other version is in file recovery");
-                }
-            }
-            kept_at(why)
-        };
-        let Some(mut held) = displaced else {
-            // Unreadable: put it back unread all the same.
-            return Err(match fsutil::exchange_paths(staging, full) {
-                Ok(()) => keep_staging("it could not be read", preserve),
-                Err(err) => kept_at(&err.to_string()),
-            });
-        };
-        let mut older: Vec<Vec<u8>> = Vec::new();
-        for _ in 0..6 {
-            if let Err(err) = fsutil::exchange_paths(staging, full) {
-                return Err(keep_staging(&err.to_string(), preserve));
-            }
-            let back = match fs::read(staging) {
-                Ok(back) => back,
-                Err(err) => return Err(kept_at(&err.to_string())),
-            };
-            if back == ours || back == held || older.contains(&back) {
-                if back != ours && back != held {
-                    // An older outside version that a newer one replaced: keep it before its name goes.
-                    preserve(rel, &editor_text(&back)).map_err(|err| kept_at(&err))?;
-                }
-                let _ = fs::remove_file(staging);
-                return Ok(editor_text(&held));
-            }
-            // A newer outside save: it belongs on the path, so swap again.
-            older.push(std::mem::replace(&mut held, back));
+    /// Another writer's note is at the path: its text, for the editor to merge.
+    fn found_instead(&self, full: &Path) -> Result<BasedWrite, String> {
+        match read_for_save(full)? {
+            Some(text) => Ok(BasedWrite::Changed(crate::history::normalize_editor(&text))),
+            None => Err("the note was created and removed again while saving".into()),
         }
-        Err(keep_staging("it kept changing", preserve))
     }
 
     /// For a file system without `RENAME_EXCHANGE`. The note is moved aside, which takes exactly
-    /// the file that was there, and that file is checked. Another writer's file is moved back
-    /// (only while the path is free; otherwise it is kept in file recovery). The base is replaced
-    /// by publishing the new bytes only while the path is still free: a file created there
-    /// meanwhile stays, and its text is returned. The note is absent only between the two moves.
-    fn replace_moving_aside(
-        &mut self,
-        rel: &str,
-        full: &Path,
-        base: &str,
-        existing: &str,
-        content: &str,
-        preserve: &mut dyn FnMut(&str, &str) -> Result<(), String>,
-    ) -> Result<Option<String>, String> {
-        let written = self.observe_format(rel, Some(existing)).apply(content);
-        let written: &str = &written;
-        let aside = fsutil::aside_path(full);
-        match fs::rename(full, &aside) {
-            Ok(()) => {}
+    /// the file that was there, and that file is checked:
+    /// - The base: the new bytes are published only while the path is free. A file created there
+    ///   meanwhile stays and its text is returned; the base set aside is what the editor holds.
+    /// - Anything else: moved back while the path is free, else kept as a conflicted copy.
+    ///
+    /// The path is empty between the two steps. If Grove stops there, the aside name keeps the
+    /// note and the next vault open puts it back ([`fsutil::recover_asides`]).
+    fn replace_moving_aside(&mut self, rel: &str, full: &Path, base: &str, existing: &str, content: &str) -> Result<BasedWrite, String> {
+        let aside = match fsutil::move_aside(full) {
+            Ok(aside) => aside,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return self.create_for_save(rel, full, content),
             Err(err) => return Err(err.to_string()),
+        };
+        #[cfg(test)]
+        if fsutil::crash_point(fsutil::CrashPoint::AfterAside) {
+            return Err("injected crash after moving the note aside".into());
         }
-        let moved = fs::read(&aside).map_err(|err| format!("{err}; the note is kept at {}", aside.display()))?;
-        if editor_text(&moved) != base {
-            return match fsutil::move_noreplace(&aside, full) {
-                Ok(()) => Ok(Some(editor_text(&moved))),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => {
-                    // A third version was created on the path meanwhile: it stays, this one is kept.
-                    preserve(rel, &editor_text(&moved)).map_err(|e| format!("{e}; the other version is kept at {}", aside.display()))?;
+        let kept_at = |err: &dyn std::fmt::Display| format!("{err}; the note is kept at {}", aside.display());
+        let moved = fs::read(&aside).map_err(|err| kept_at(&err))?;
+        let taken = |err: &std::io::Error| err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17);
+        if editor_form(&moved).as_deref() == Some(base) {
+            let written = self.observe_format(rel, Some(existing)).apply(content);
+            return match fsutil::publish_noreplace(full, written.as_bytes()) {
+                Ok(receipt) => {
                     let _ = fs::remove_file(&aside);
-                    Ok(Some(read_for_save(full)?.map(|text| crate::history::normalize_editor(&text)).unwrap_or_default()))
+                    self.saved_over(rel, &written, receipt.metadata(), Some(existing.to_string()));
+                    Ok(BasedWrite::Saved)
                 }
-                Err(err) => Err(format!("{err}; the other version is kept at {}", aside.display())),
+                Err(err) if taken(&err) => {
+                    let _ = fs::remove_file(&aside);
+                    self.found_instead(full)
+                }
+                Err(err) => {
+                    // Put the note back; if even that fails, the aside keeps it for the next open.
+                    let _ = fsutil::move_noreplace(&aside, full);
+                    Err(err.to_string())
+                }
             };
         }
-        match fsutil::publish_noreplace(full, written.as_bytes()) {
-            Ok(receipt) => {
-                let _ = fs::remove_file(&aside);
-                self.saved_over(rel, written, receipt.metadata(), Some(existing.to_string()));
-                Ok(None)
+        match fsutil::move_noreplace(&aside, full) {
+            Ok(()) => editor_form(&moved).map(BasedWrite::Changed).ok_or_else(|| "the note on disk is not UTF-8".to_string()),
+            Err(err) if taken(&err) => {
+                fsutil::keep_as_copy(&aside, full).map_err(|err| kept_at(&err))?;
+                self.found_instead(full)
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => {
-                // Created meanwhile by another writer. What was moved aside is only the base.
-                let _ = fs::remove_file(&aside);
-                Ok(Some(read_for_save(full)?.map(|text| crate::history::normalize_editor(&text)).unwrap_or_default()))
-            }
-            Err(err) => {
-                let _ = fsutil::move_noreplace(&aside, full);
-                Err(err.to_string())
-            }
+            Err(err) => Err(kept_at(&err)),
         }
     }
 
@@ -1569,7 +1540,7 @@ mod tests {
             assert_eq!(fs::read_to_string(dir.path.join(&name)).unwrap(), "made through a hard link\n");
             assert_eq!(vault.read_note(&name).unwrap(), "made through a hard link\n");
         }
-        // Hard links refused too: the last resort is main's rename of the synced temp.
+        // Hard links refused too: the last resort is an exclusive create (never a rename onto the path).
         fsutil::refuse_noreplace(Some(22));
         fsutil::refuse_hard_link(Some(1));
         vault.create_note("Renamed.md", "made by rename\n").unwrap();
@@ -1708,49 +1679,30 @@ mod tests {
         fs::write(dir.path.join("A.md"), "\u{feff}seen\r\n").unwrap();
         let mut vault = Vault::open(dir.path.clone()).unwrap();
         // The same text in editor form: written, keeping the file's BOM and CRLF.
-        assert_eq!(based(&mut vault, "A.md", "mine\n", "seen\n").0.unwrap(), None);
+        assert_eq!(based(&mut vault, "A.md", "mine\n", "seen\n"), Ok(BasedWrite::Saved));
         assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "\u{feff}mine\r\n");
         // Another writer replaced it: nothing is written, and its text comes back in editor form.
         fs::write(dir.path.join("A.md"), "theirs\r\n").unwrap();
-        assert_eq!(based(&mut vault, "A.md", "mine again\n", "mine\n").0.unwrap(), Some("theirs\n".to_string()));
+        assert_eq!(based(&mut vault, "A.md", "mine again\n", "mine\n"), Ok(BasedWrite::Changed("theirs\n".into())));
         assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "theirs\r\n");
         // Once the editor has merged that text, it is the base and the save goes through.
-        assert_eq!(based(&mut vault, "A.md", "theirs\nmine again\n", "theirs\n").0.unwrap(), None);
+        assert_eq!(based(&mut vault, "A.md", "theirs\nmine again\n", "theirs\n"), Ok(BasedWrite::Saved));
         assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "theirs\r\nmine again\r\n");
         // A note deleted outside is created again, as an ordinary save does.
-        assert_eq!(based(&mut vault, "Gone.md", "fresh", "old").0.unwrap(), None);
+        assert_eq!(based(&mut vault, "Gone.md", "fresh", "old"), Ok(BasedWrite::Saved));
         assert_eq!(fs::read_to_string(dir.path.join("Gone.md")).unwrap(), "fresh");
         assert!(temps_in(&dir.path).is_empty(), "{:?}", temps_in(&dir.path));
+        assert!(asides_in(&dir.path).is_empty(), "{:?}", asides_in(&dir.path));
     }
 
-    #[test]
-    fn an_editor_save_puts_back_a_replace_that_lands_after_its_check() {
-        let dir = tmp_dir("based-race");
-        fs::write(dir.path.join("A.md"), "seen").unwrap();
-        let mut vault = Vault::open(dir.path.clone()).unwrap();
-        // The other writer lands after the text was compared and before the exchange.
-        crate::fsutil::before_rename(Some(Box::new(|path| {
-            fs::write(path, "unseen").unwrap();
-        })));
-        assert_eq!(based(&mut vault, "A.md", "mine", "seen").0.unwrap(), Some("unseen".to_string()));
-        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "unseen");
-        assert!(temps_in(&dir.path).is_empty(), "{:?}", temps_in(&dir.path));
+    fn based(vault: &mut Vault, path: &str, content: &str, base: &str) -> Result<BasedWrite, String> {
+        vault.write_note_based(path, content, base)
     }
 
-    /// An editor save, with the versions it kept in file recovery.
-    fn based(vault: &mut Vault, path: &str, content: &str, base: &str) -> (Result<Option<String>, String>, Vec<String>) {
-        let mut kept = Vec::new();
-        let out = vault.write_note_based(path, content, base, &mut |_, text| {
-            kept.push(text.to_string());
-            Ok(())
-        });
-        (out, kept)
-    }
-
-    /// Put `text` at `path` the way a sync client does: a new file renamed over it.
-    fn replace_outside(path: &Path, text: &str) {
-        let tmp = path.with_file_name("outside-writer.part");
-        fs::write(&tmp, text).unwrap();
+    /// Put `bytes` at `path` the way a sync client does: a new file renamed over it.
+    fn replace_outside(path: &Path, bytes: impl AsRef<[u8]>) {
+        let tmp = path.with_file_name(format!("outside-writer.{}.part", std::process::id()));
+        fs::write(&tmp, bytes).unwrap();
         fs::rename(&tmp, path).unwrap();
     }
 
@@ -1763,43 +1715,148 @@ mod tests {
             .collect()
     }
 
+    /// The vault's files a user sees (no hidden, temp or aside names), with their bytes.
+    fn visible(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<(String, Vec<u8>)> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .filter(|(name, _)| !name.starts_with('.'))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn copies(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        visible(dir).into_iter().filter(|(name, _)| name.contains("(conflicted copy")).collect()
+    }
+
+    /// Grove stops and is started again: every temp and aside it left belongs to a process that
+    /// is gone, and the vault is opened afresh (sweep, then recovery).
+    fn restart(dir: &Path) -> Vault {
+        for entry in fs::read_dir(dir).unwrap().filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            for mark in [fsutil::TEMP_MARK, fsutil::ASIDE_MARK] {
+                let Some(stem) = name.strip_suffix(mark) else { continue };
+                let (rest, nanos) = stem.rsplit_once('.').unwrap();
+                let (rest, _pid) = rest.rsplit_once('.').unwrap();
+                fs::rename(entry.path(), dir.join(format!("{rest}.4000000000.{nanos}{mark}"))).unwrap();
+            }
+        }
+        Vault::open(dir.to_path_buf()).unwrap()
+    }
+
+    struct SaveHooks;
+    impl Drop for SaveHooks {
+        fn drop(&mut self) {
+            fsutil::refuse_noreplace(None);
+            fsutil::refuse_hard_link(None);
+            fsutil::refuse_exchange(None);
+            fsutil::before_rename(None);
+            fsutil::after_publish(None);
+            fsutil::on_step("rollback", None);
+            fsutil::on_step("last-resort", None);
+            fsutil::crash_at(None);
+        }
+    }
+
     #[test]
-    fn an_editor_save_rollback_keeps_a_newer_outside_save_that_replaced_its_bytes() {
-        // S1208 RA review r2: disk A, editor G. B lands after the check, so the exchange puts G on
-        // the path and B aside. C replaces G before the rollback. The rollback used to put B back
-        // and unlink C.
-        let dir = tmp_dir("based-rollback");
+    fn an_editor_save_keeps_a_replace_that_lands_after_its_check_as_a_copy() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("based-race");
+        fs::write(dir.path.join("A.md"), "seen").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        // The other writer lands after the text was compared and before the exchange.
+        crate::fsutil::before_rename(Some(Box::new(|path| replace_outside(path, "unseen"))));
+        let out = based(&mut vault, "A.md", "mine", "seen").unwrap();
+        // Saved, and the other version is a conflicted copy next to the note, as it was.
+        let BasedWrite::Kept(copy) = out else { panic!("{out:?}") };
+        assert!(copy.starts_with("A (conflicted copy ") && copy.ends_with(").md"), "{copy}");
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(dir.path.join(&copy)).unwrap(), "unseen");
+        assert!(vault.list_files().iter().any(|f| f.path == copy));
+        assert!(temps_in(&dir.path).is_empty() && asides_in(&dir.path).is_empty());
+    }
+
+    #[test]
+    fn an_editor_save_keeps_every_version_it_displaces_while_more_saves_race_it() {
+        // S1208 RA review r3: disk A, editor G. B lands after the check; C replaces G after the
+        // exchange; D lands while r2's rollback was swapping back. That rollback kept only the
+        // last displaced version and dropped B. Now nothing is swapped back: B, the only version
+        // Grove takes off the path, is kept as a copy, byte for byte, and survives a restart.
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("based-bcd");
         let note = dir.path.join("A.md");
         fs::write(&note, "A").unwrap();
         let mut vault = Vault::open(dir.path.clone()).unwrap();
         crate::fsutil::before_rename(Some(Box::new(|path| replace_outside(path, "B"))));
         crate::fsutil::after_publish(Some(Box::new(|path| replace_outside(path, "C"))));
-        let (out, kept) = based(&mut vault, "A.md", "G", "A");
-        crate::fsutil::before_rename(None);
-        crate::fsutil::after_publish(None);
-        // The newest outside save stays on the path and goes to the editor to merge.
-        assert_eq!(out.unwrap(), Some("C".to_string()));
+        crate::fsutil::on_step("rollback", Some(Box::new(|path| replace_outside(path, "D"))));
+        let out = based(&mut vault, "A.md", "G", "A");
+        crate::fsutil::on_step("rollback", None);
+        assert!(matches!(out, Ok(BasedWrite::Kept(_))), "{out:?}");
         assert_eq!(fs::read_to_string(&note).unwrap(), "C");
-        // The one it replaced is kept in file recovery, not unlinked.
-        assert_eq!(kept, vec!["B".to_string()]);
-        assert!(temps_in(&dir.path).is_empty(), "{:?}", temps_in(&dir.path));
+        assert_eq!(copies(&dir.path).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), vec![b"B".to_vec()]);
+        drop(vault);
+        restart(&dir.path);
+        assert_eq!(copies(&dir.path).len(), 1);
+        assert!(temps_in(&dir.path).is_empty() && asides_in(&dir.path).is_empty());
+    }
+
+    #[test]
+    fn a_displaced_version_is_kept_byte_for_byte_whatever_its_size_or_encoding() {
+        // S1208 RA review r3: a version file recovery refused (too large) stayed only in a temp
+        // the next open swept, and one that was not UTF-8 was kept decoded with U+FFFD.
+        let _hooks = SaveHooks;
+        for (label, outside) in [("large", vec![b'x'; 3 << 20]), ("latin1", b"caf\xe9 \xff\xfe".to_vec())] {
+            let dir = tmp_dir(&format!("based-keep-{label}"));
+            let note = dir.path.join("A.md");
+            fs::write(&note, "A").unwrap();
+            let mut vault = Vault::open(dir.path.clone()).unwrap();
+            let landed = outside.clone();
+            crate::fsutil::before_rename(Some(Box::new(move |path| replace_outside(path, &landed))));
+            crate::fsutil::after_publish(Some(Box::new(|path| replace_outside(path, "C"))));
+            let out = based(&mut vault, "A.md", "G", "A");
+            drop(vault);
+            restart(&dir.path);
+            assert!(visible(&dir.path).iter().any(|(_, bytes)| *bytes == outside), "{label}: {out:?}, {:?}", visible(&dir.path).iter().map(|(n, b)| (n, b.len())).collect::<Vec<_>>());
+            assert!(temps_in(&dir.path).is_empty() && asides_in(&dir.path).is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_crash_right_after_the_exchange_loses_no_version() {
+        // S1208 RA review r3: the displaced file sat at a temp name until it was checked, and the
+        // next open swept temps.
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("based-crash-exchange");
+        let note = dir.path.join("A.md");
+        fs::write(&note, "A").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        crate::fsutil::before_rename(Some(Box::new(|path| replace_outside(path, "B from phone"))));
+        crate::fsutil::crash_at(Some(crate::fsutil::CrashPoint::AfterExchange));
+        assert!(based(&mut vault, "A.md", "G", "A").is_err());
+        drop(vault);
+        restart(&dir.path);
+        assert_eq!(fs::read_to_string(&note).unwrap(), "G");
+        assert_eq!(copies(&dir.path).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), vec![b"B from phone".to_vec()]);
+        assert!(temps_in(&dir.path).is_empty() && asides_in(&dir.path).is_empty());
     }
 
     #[test]
     fn an_editor_save_creates_a_missing_note_only_while_it_is_still_missing() {
         // S1208 RA review r2: missing when read, then a sync client creates it. The save used to
         // fall back to a plain replace that overwrote it unseen.
+        let _hooks = SaveHooks;
         let dir = tmp_dir("based-create");
         let note = dir.path.join("New.md");
         let mut vault = Vault::open(dir.path.clone()).unwrap();
         crate::fsutil::before_rename(Some(Box::new(|path| replace_outside(path, "synced\r\n"))));
-        let (out, kept) = based(&mut vault, "New.md", "mine", "");
-        crate::fsutil::before_rename(None);
-        assert_eq!(out.unwrap(), Some("synced\n".to_string()));
+        assert_eq!(based(&mut vault, "New.md", "mine", ""), Ok(BasedWrite::Changed("synced\n".into())));
         assert_eq!(fs::read_to_string(&note).unwrap(), "synced\r\n");
-        assert!(kept.is_empty());
         // Missing and still missing: created.
-        assert_eq!(based(&mut vault, "Fresh.md", "fresh", "old").0.unwrap(), None);
+        assert_eq!(based(&mut vault, "Fresh.md", "fresh", "old"), Ok(BasedWrite::Saved));
         assert_eq!(fs::read_to_string(dir.path.join("Fresh.md")).unwrap(), "fresh");
         assert!(temps_in(&dir.path).is_empty(), "{:?}", temps_in(&dir.path));
     }
@@ -1807,26 +1864,55 @@ mod tests {
     #[test]
     fn without_rename_exchange_an_editor_save_still_replaces_only_its_base() {
         // S1208 RA review r2: NFS, SMB and most FUSE file systems have no RENAME_EXCHANGE. The
-        // save used to fall back to a plain replace after its check, so a version that landed
-        // after the check was overwritten.
+        // save used to fall back to a plain replace after its check.
+        let _hooks = SaveHooks;
         let dir = tmp_dir("based-noexchange");
         let note = dir.path.join("A.md");
         fs::write(&note, "\u{feff}seen\r\n").unwrap();
         let mut vault = Vault::open(dir.path.clone()).unwrap();
         crate::fsutil::refuse_exchange(Some(22));
         // Nothing else wrote: saved, with the note's BOM and line breaks.
-        assert_eq!(based(&mut vault, "A.md", "mine\n", "seen\n").0.unwrap(), None);
+        assert_eq!(based(&mut vault, "A.md", "mine\n", "seen\n"), Ok(BasedWrite::Saved));
         assert_eq!(fs::read_to_string(&note).unwrap(), "\u{feff}mine\r\n");
         // Another writer lands after the check: its version stays and comes back to merge.
         crate::fsutil::before_rename(Some(Box::new(|path| replace_outside(path, "theirs"))));
-        let (out, kept) = based(&mut vault, "A.md", "mine again\n", "mine\n");
-        crate::fsutil::before_rename(None);
-        crate::fsutil::refuse_exchange(None);
-        assert_eq!(out.unwrap(), Some("theirs".to_string()));
+        assert_eq!(based(&mut vault, "A.md", "mine again\n", "mine\n"), Ok(BasedWrite::Changed("theirs".into())));
         assert_eq!(fs::read_to_string(&note).unwrap(), "theirs");
-        assert!(kept.is_empty());
         assert!(temps_in(&dir.path).is_empty(), "{:?}", temps_in(&dir.path));
         assert!(asides_in(&dir.path).is_empty(), "{:?}", asides_in(&dir.path));
+    }
+
+    #[test]
+    fn a_crash_after_moving_a_note_aside_is_undone_on_the_next_open() {
+        // S1208 RA review r3: without RENAME_EXCHANGE the note is moved aside to be checked. If
+        // Grove stopped there, the note was gone from its path for good.
+        let _hooks = SaveHooks;
+        for phone_meanwhile in [false, true] {
+            let dir = tmp_dir(&format!("based-crash-aside-{phone_meanwhile}"));
+            let note = dir.path.join("A.md");
+            fs::write(&note, "the note\n").unwrap();
+            let mut vault = Vault::open(dir.path.clone()).unwrap();
+            crate::fsutil::refuse_exchange(Some(22));
+            crate::fsutil::crash_at(Some(crate::fsutil::CrashPoint::AfterAside));
+            let out = based(&mut vault, "A.md", "mine\n", "the note\n");
+            crate::fsutil::refuse_exchange(None);
+            drop(vault);
+            if phone_meanwhile {
+                // A sync client recreates the note before Grove opens again: it is not replaced.
+                fs::write(&note, "from phone\n").unwrap();
+            }
+            let vault = restart(&dir.path);
+            if phone_meanwhile {
+                assert_eq!(fs::read_to_string(&note).unwrap(), "from phone\n");
+                assert_eq!(copies(&dir.path).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), vec![b"the note\n".to_vec()]);
+            } else {
+                // The note is back on its path (it was missing for good before).
+                assert_eq!(fs::read_to_string(&note).ok().as_deref(), Some("the note\n"), "{out:?}");
+                assert!(copies(&dir.path).is_empty());
+                assert!(vault.list_files().iter().any(|f| f.path == "A.md"));
+            }
+            assert!(asides_in(&dir.path).is_empty(), "{:?}", asides_in(&dir.path));
+        }
     }
 
     #[test]

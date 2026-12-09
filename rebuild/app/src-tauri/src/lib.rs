@@ -384,6 +384,9 @@ enum WriteOutcome {
     Conflict { version: Option<vault::DiskVersion>, text: Option<String> },
     /// An ordinary save found other text than its `base` (S1208 RA): nothing was written.
     Changed(String),
+    /// An ordinary save was written, and another writer's version that replaced the base just
+    /// before it is kept as the conflicted copy `copy` (S1208 RA review r3).
+    Kept { rel: String, copy: String },
 }
 
 fn disk_conflict_message(version: Option<vault::DiskVersion>, text: Option<&str>) -> String {
@@ -413,23 +416,21 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
                 return Err("file recovery is for a different vault".into());
             }
         }
+        let mut kept = None;
         let outcome = match expected {
             None => match base {
                 None => {
                     v.write_note(&path, &content)?;
                     vault::NoteWrite::Saved
                 }
-                Some(base) => {
-                    let root = v.root.clone();
-                    let config = config_dir.clone();
-                    let mut keep = |rel: &str, text: &str| {
-                        history::preserve(&history::Store::new(&config, &root), rel, text, history::now_ms(), &history::policy_from_vault(&root))
-                    };
-                    match v.write_note_based(&path, &content, &base, &mut keep)? {
-                        None => vault::NoteWrite::Saved,
-                        Some(text) => return Ok(WriteOutcome::Changed(text)),
+                Some(base) => match v.write_note_based(&path, &content, &base)? {
+                    vault::BasedWrite::Saved => vault::NoteWrite::Saved,
+                    vault::BasedWrite::Changed(text) => return Ok(WriteOutcome::Changed(text)),
+                    vault::BasedWrite::Kept(copy) => {
+                        kept = Some(copy);
+                        vault::NoteWrite::Saved
                     }
-                }
+                },
             },
             Some(version) => {
                 let root = v.root.clone();
@@ -446,7 +447,10 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
                     None => (path.clone(), None),
                 };
                 history::submit_save(config_dir, v.root.clone(), rel.clone(), content, previous);
-                Ok(WriteOutcome::Saved(rel))
+                Ok(match kept {
+                    Some(copy) => WriteOutcome::Kept { rel, copy },
+                    None => WriteOutcome::Saved(rel),
+                })
             }
             vault::NoteWrite::Conflict { preserved: Some(text), version } => {
                 history::submit_preserve(config_dir, v.root.clone(), path, text.clone(), tx);
@@ -472,6 +476,12 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
             }
             WriteOutcome::Conflict { text: None, .. } => Err("note-changed-on-disk: couldn't preserve the file on disk".into()),
             WriteOutcome::Changed(text) => Err(format!("note-changed-since-read\n{text}")),
+            // Saved; the reply names the copy so the page can say where the other version is.
+            WriteOutcome::Kept { rel, copy } => {
+                emit_other_windows(&window, model::ChangeKind::Modify, rel);
+                emit_other_windows(&window, model::ChangeKind::Create, copy.clone());
+                Err(format!("note-saved-other-kept\n{copy}"))
+            }
         }
     }
 }

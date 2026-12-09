@@ -16,10 +16,32 @@ const AT_FDCWD: i32 = -100;
 
 extern "C" {
     fn renameat2(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8, flags: u32) -> i32;
+    fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+}
+
+/// C `struct tm` (glibc and musl on 64-bit Linux), for the local date in a copy's name.
+#[repr(C)]
+struct Tm {
+    sec: i32,
+    min: i32,
+    hour: i32,
+    mday: i32,
+    mon: i32,
+    year: i32,
+    wday: i32,
+    yday: i32,
+    isdst: i32,
+    gmtoff: std::ffi::c_long,
+    zone: *const std::ffi::c_char,
 }
 
 /// Marker on temp files created by [`atomic_write`]. The watcher ignores these.
 pub const TEMP_MARK: &str = ".grove-tmp";
+
+/// Marker on a file an editor save set aside: the bytes it exchanged off a note, or the note it
+/// moved aside to check. Ignored like a temp, but never swept: [`recover_asides`] puts it back or
+/// keeps it as a conflicted copy when the vault is next opened (S1208 RA review r3).
+pub const ASIDE_MARK: &str = ".grove-aside";
 
 /// The vault's own settings folder (Grove's `.obsidian/`). Hidden like the others: never
 /// listed, searched, indexed or reported by the watcher; only the config commands touch it.
@@ -52,7 +74,7 @@ pub fn is_ignored_rel(rel: &str) -> bool {
 }
 
 fn ignored_component(name: &str) -> bool {
-    SKIP_DIRS.contains(&name) || name.contains(TEMP_MARK)
+    SKIP_DIRS.contains(&name) || name.contains(TEMP_MARK) || name.ends_with(ASIDE_MARK)
 }
 
 /// Vault-relative path using `/`, rejecting escapes and hidden vault folders.
@@ -276,12 +298,16 @@ fn noreplace_rename(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Write `bytes` to a temp file next to `path` and sync it. The caller publishes it.
 fn stage_temp(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File, fs::Metadata)> {
+    stage_at(path, temp_path_for(path), bytes)
+}
+
+/// [`stage_temp`] at a given new name (created exclusively).
+fn stage_at(path: &Path, tmp: PathBuf, bytes: &[u8]) -> io::Result<(PathBuf, fs::File, fs::Metadata)> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp = temp_path_for(path);
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let staged = (|| -> io::Result<fs::Metadata> {
         let permissions = match fs::metadata(path) {
@@ -313,21 +339,40 @@ fn flag_refused(err: &io::Error) -> bool {
 }
 
 /// [`publish_noreplace`] where `RENAME_NOREPLACE` is refused. A hard link does not replace
-/// either, and NFS supports it. Without hard links, the last resort is main's create: the
-/// path is checked again, then the synced temp is renamed onto it. An existing file is
-/// always an `AlreadyExists` error and stays as it is.
+/// either, and NFS supports it. Without hard links (FAT, some FUSE), the bytes are written into
+/// a file created with `O_EXCL`, which no file system lets replace an existing one; nothing is
+/// renamed onto the path (S1208 RA review r3: a check followed by a rename could replace a file
+/// created in between). An existing file is always an `AlreadyExists` error and stays as it is.
 fn publish_without_noreplace(tmp: &Path, path: &Path) -> io::Result<()> {
     match hard_link(tmp, path) {
         Ok(()) => return Ok(()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
         Err(_) => {}
     }
-    match fs::symlink_metadata(path) {
-        Ok(_) => return Err(io::Error::from_raw_os_error(17)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+    let bytes = fs::read(tmp)?;
+    #[cfg(test)]
+    fire_step("last-resort", path);
+    create_exclusive(path, &bytes)
+}
+
+/// Write `bytes` into a new file at `path`, created only if nothing is there, and synced. If
+/// another writer renames its file onto the path before the sync is done, that is reported as
+/// `AlreadyExists`: the path holds their file, not these bytes.
+fn create_exclusive(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Ok(md) = fs::metadata(path) {
+        let _ = file.set_permissions(md.permissions());
     }
-    fs::rename(tmp, path)
+    file.write_all(bytes)?;
+    sync_file(&file)?;
+    sync_parent(path)?;
+    use std::os::unix::fs::MetadataExt;
+    let mine = file.metadata()?;
+    match fs::symlink_metadata(path) {
+        Ok(now) if now.ino() == mine.ino() && now.dev() == mine.dev() => Ok(()),
+        Ok(_) => Err(io::Error::from_raw_os_error(17)),
+        Err(err) => Err(err),
+    }
 }
 
 fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
@@ -375,7 +420,18 @@ pub fn publish_noreplace(path: &Path, bytes: &[u8]) -> io::Result<WriteReceipt> 
 /// Exchange `bytes` onto `path`. The inode that was at `path` stays at the
 /// returned temp path until the caller preserves it or puts it back.
 pub fn publish_exchange(path: &Path, bytes: &[u8]) -> io::Result<(WriteReceipt, PathBuf)> {
-    let (tmp, file, metadata) = stage_temp(path, bytes)?;
+    exchange_from(path, stage_temp(path, bytes)?)
+}
+
+/// [`publish_exchange`], staged at an aside name ([`ASIDE_MARK`]): after the exchange that name
+/// holds the note's previous bytes, and a crash before the caller releases them leaves them for
+/// [`recover_asides`] instead of the temp sweep (S1208 RA review r3).
+pub fn publish_exchange_aside(path: &Path, bytes: &[u8]) -> io::Result<(WriteReceipt, PathBuf)> {
+    exchange_from(path, stage_at(path, aside_path(path), bytes)?)
+}
+
+fn exchange_from(path: &Path, staged: (PathBuf, fs::File, fs::Metadata)) -> io::Result<(WriteReceipt, PathBuf)> {
+    let (tmp, file, metadata) = staged;
     drop(file);
     #[cfg(test)]
     if take_crash(CrashPoint::BeforeRename) {
@@ -403,7 +459,7 @@ pub fn publish_exchange(path: &Path, bytes: &[u8]) -> io::Result<(WriteReceipt, 
 
 /// Move `from` to `to` only when nothing is at `to`; an existing file is an `AlreadyExists`
 /// error and both stay as they are. Without `RENAME_NOREPLACE` it falls back as
-/// [`publish_noreplace`] does (a hard link, then a checked rename).
+/// [`publish_noreplace`] does (a hard link, then an exclusive create and copy).
 pub fn move_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     match noreplace_rename(from, to) {
         Err(err) if flag_refused(&err) => {
@@ -416,12 +472,133 @@ pub fn move_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// A hidden name next to `path` for moving a note aside while it is checked. Unlike a temp it is
-/// never swept: if Grove stops between the two moves, the note's bytes are still there.
+/// A new hidden name next to `path` for setting a note's bytes aside: `.{name}.{pid}.{nanos}`
+/// and [`ASIDE_MARK`]. Unlike a temp it is never swept: [`recover_asides`] handles leftovers.
 pub fn aside_path(path: &Path) -> PathBuf {
     let temp = temp_path_for(path);
     let name = temp.file_name().unwrap_or_default().to_string_lossy();
-    temp.with_file_name(format!("{}.grove-aside", name.strip_suffix(TEMP_MARK).unwrap_or(&name)))
+    temp.with_file_name(format!("{}{ASIDE_MARK}", name.strip_suffix(TEMP_MARK).unwrap_or(&name)))
+}
+
+/// Move the note at `path` to a new aside name and return it. The name is created exclusively
+/// first, so the rename only ever replaces that empty placeholder of ours. The rename takes
+/// exactly the file that was at `path`.
+pub fn move_aside(path: &Path) -> io::Result<PathBuf> {
+    let aside = loop {
+        let candidate = aside_path(path);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => break candidate,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    match fs::rename(path, &aside) {
+        Ok(()) => {
+            sync_parent(path)?;
+            Ok(aside)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&aside);
+            Err(err)
+        }
+    }
+}
+
+/// Keep the file at `from` as a conflicted copy of `original`: "<stem> (conflicted copy
+/// YYYY-MM-DD HHmm)<ext>" next to it, numbered " 2", " 3"... if taken, as the editor names its
+/// copies. The bytes are moved as they are, never decoded. Returns the copy's path.
+pub fn keep_as_copy(from: &Path, original: &Path) -> io::Result<PathBuf> {
+    let stem = original.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = original.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let date = local_stamp();
+    for n in 1..=50 {
+        let number = if n > 1 { format!(" {n}") } else { String::new() };
+        let copy = original.with_file_name(format!("{stem} (conflicted copy {date}){number}{ext}"));
+        match move_noreplace(from, &copy) {
+            Ok(()) => return Ok(copy),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::from_raw_os_error(17))
+}
+
+/// The local date and time as "YYYY-MM-DD HHmm".
+fn local_stamp() -> String {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let mut tm = Tm { sec: 0, min: 0, hour: 0, mday: 1, mon: 0, year: 70, wday: 0, yday: 0, isdst: 0, gmtoff: 0, zone: std::ptr::null() };
+    if unsafe { localtime_r(&now, &mut tm) }.is_null() {
+        return "1970-01-01 0000".into();
+    }
+    format!("{:04}-{:02}-{:02} {:02}{:02}", tm.year + 1900, tm.mon + 1, tm.mday, tm.hour, tm.min)
+}
+
+/// The note an aside file belongs to, and the process that made it, when `name` is exactly
+/// [`aside_path`]'s `.{name}.{pid}.{nanos}.grove-aside`.
+fn aside_owner(name: &str) -> Option<(String, u32)> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (rest, nanos) = name.strip_suffix(ASIDE_MARK)?.rsplit_once('.')?;
+    let (rest, pid) = rest.rsplit_once('.')?;
+    let note = rest.strip_prefix('.')?;
+    (!note.is_empty() && digits(nanos) && digits(pid)).then(|| Some((note.to_string(), pid.parse().ok()?))).flatten()
+}
+
+/// What [`recover_asides`] did with one leftover aside file.
+#[derive(Debug, PartialEq)]
+pub enum Recovered {
+    /// The note was missing: the aside went back to its path.
+    Restored(PathBuf),
+    /// The note was there with other bytes: the aside is kept as this conflicted copy.
+    Copied(PathBuf),
+    /// The note holds the same bytes (or the aside was an empty placeholder): removed.
+    Removed(PathBuf),
+}
+
+/// After a crash: every aside file left by a process that is gone. A note missing from its
+/// path gets its bytes back (only while the path is still free); otherwise bytes the note does
+/// not hold are kept as a conflicted copy. Nothing on a note's path is replaced.
+pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
+    let mut done = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if kind.is_dir() {
+            if !SKIP_DIRS.contains(&name.as_ref()) {
+                done.extend(recover_asides(&entry.path())?);
+            }
+            continue;
+        }
+        let Some((note, pid)) = kind.is_file().then(|| aside_owner(&name)).flatten() else { continue };
+        let live = pid == std::process::id() || cfg!(target_os = "linux") && Path::new("/proc").join(pid.to_string()).exists();
+        if live {
+            continue;
+        }
+        let aside = entry.path();
+        let original = root.join(&note);
+        let bytes = fs::read(&aside)?;
+        let present = match fs::symlink_metadata(&original) {
+            Ok(_) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => match move_noreplace(&aside, &original) {
+                Ok(()) => {
+                    done.push(Recovered::Restored(original));
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => true,
+                Err(err) => return Err(err),
+            },
+            Err(err) => return Err(err),
+        };
+        debug_assert!(present);
+        if bytes.is_empty() || fs::read(&original).map(|now| now == bytes).unwrap_or(false) {
+            fs::remove_file(&aside)?;
+            done.push(Recovered::Removed(aside));
+        } else {
+            done.push(Recovered::Copied(keep_as_copy(&aside, &original)?));
+        }
+    }
+    Ok(done)
 }
 
 /// Whether an exchange failed because the file system has no `RENAME_EXCHANGE`
@@ -444,6 +621,45 @@ pub enum CrashPoint {
     BeforeRename,
     /// The note is already the new bytes. The folder has not been synced.
     BeforeDirSync,
+    /// An editor save exchanged its bytes in; the note's previous bytes are at the aside name.
+    AfterExchange,
+    /// An editor save without `RENAME_EXCHANGE` moved the note aside; nothing is at its path.
+    AfterAside,
+}
+
+/// Tests only: whether `point` is the injected crash (consumed). An editor save stops there.
+#[cfg(test)]
+pub fn crash_point(point: CrashPoint) -> bool {
+    take_crash(point)
+}
+
+/// Tests only: run `hook` once when the step `name` is reached ("last-resort": before the
+/// exclusive create that ends [`publish_noreplace`]'s fallbacks).
+#[cfg(test)]
+pub fn on_step(name: &'static str, hook: Option<Box<dyn FnMut(&Path)>>) {
+    STEPS.with(|steps| {
+        let mut steps = steps.borrow_mut();
+        steps.retain(|(step, _)| *step != name);
+        if let Some(hook) = hook {
+            steps.push((name, hook));
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static STEPS: std::cell::RefCell<Vec<(&'static str, Box<dyn FnMut(&Path)>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub fn fire_step(name: &'static str, path: &Path) {
+    let hook = STEPS.with(|steps| {
+        let mut steps = steps.borrow_mut();
+        steps.iter().position(|(step, _)| *step == name).map(|at| steps.remove(at).1)
+    });
+    if let Some(mut hook) = hook {
+        hook(path);
+    }
 }
 
 #[cfg(test)]
@@ -698,6 +914,42 @@ pub fn tmp_dir(label: &str) -> Tmp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_no_replace_fallback_never_replaces_a_file_that_appears_meanwhile() {
+        // S1208 RA review r3: with neither RENAME_NOREPLACE nor hard links (FAT, some FUSE), the
+        // last resort checked that the path was free and then renamed onto it. A file a sync
+        // client created between the two was replaced.
+        let dir = tmp_dir("last-resort");
+        refuse_noreplace(Some(22));
+        refuse_hard_link(Some(1));
+        for (label, target) in [("publish", "Created.md"), ("move", "Moved.md")] {
+            let path = dir.path.join(target);
+            on_step("last-resort", Some(Box::new(|path| fs::write(path, "from phone").unwrap())));
+            let out = if label == "publish" {
+                publish_noreplace(&path, b"mine").map(|_| ())
+            } else {
+                let from = dir.path.join("from.md");
+                fs::write(&from, "mine").unwrap();
+                let out = move_noreplace(&from, &path);
+                // Not moved: the source keeps its bytes.
+                assert_eq!(fs::read_to_string(&from).unwrap(), "mine");
+                fs::remove_file(&from).unwrap();
+                out
+            };
+            on_step("last-resort", None);
+            let err = out.expect_err(label);
+            assert!(err.kind() == io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17), "{label}: {err}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "from phone", "{label}");
+        }
+        // And with nothing in the way, the fallback still creates the file.
+        publish_noreplace(&dir.path.join("Free.md"), b"mine").unwrap();
+        assert_eq!(fs::read_to_string(dir.path.join("Free.md")).unwrap(), "mine");
+        refuse_noreplace(None);
+        refuse_hard_link(None);
+        let left: Vec<_> = fs::read_dir(&dir.path).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).filter(|n| n.to_string_lossy().contains(TEMP_MARK)).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
 
     #[test]
     fn create_vault_dir_makes_a_new_folder_and_refuses_to_clobber() {
