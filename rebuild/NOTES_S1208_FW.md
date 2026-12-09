@@ -332,3 +332,114 @@ Both open Chromium's modal dialog, which takes the focus. A catalog whose page t
 ### Net line change (this round, c25179a..HEAD)
 - Production: +104/−77, net +27. The byte check (−19 in `media.ts`, −17 in `editorHost.ts`) is replaced by `typedRanges` and the box in `embeds.ts` (+44 net).
 - Tests: about +50 net across `test-embed-typing.mjs` and `test-relative-links.mjs`, and +4/−16 in unit tests.
+
+# Review round 4 fixes (FIX_r4, review FAIL at 94bb800)
+
+Every fix has a check with real CDP keys and clicks in `test-embed-typing.mjs`, plus a unit test (`editor/pdfGate.test.ts`). They were proved against 94bb800 by putting back its gate files (`embeds.ts`, `editor.ts`, `livePreview.ts`, `blocks.css`) and running a soft copy of the test that reports every check (`/tmp/grove-s1208-fw-scratch/on-old4.sh`, log `old4-soft.log`). The soft copy used 94bb800's own setup: a reset with no user event, because its tracker counted any user event as typing. On 94bb800, 30 checks fail, covering every finding below. The unit test fails there too (3 of 3: the field does not exist).
+
+### BLOCKERS: the start decision depended on the focus, and was forgotten
+**What changed (`editor/embeds.ts`, `editor/editor.ts`, `editor/livePreview.ts`).** Round 3's tracker is gone. It was a Live Preview view plugin that was cleared on blur, kept only the last 256 ranges, and was asked when the bytes arrived whether this view had the focus. Two things replace it, and both are installed in every note editor, whatever its mode (`pdfStartGate` in `createNoteState`).
+- **`editedText`, a state field.** It records where the note's text has changed from inside the app this session.
+  - Every doc change counts except one annotated `external`, which is the app's own line between an edit and a file changed on disk (`noteEditors.ts` only skips `noteEdited` for those). That covers typing, paste, completion, undo and redo, commands with or without a user event, and a table cell's edits copied into the note.
+  - A change copied into another pane of the same note goes through that pane's field too.
+  - Marks are mapped through later changes and merged, never cleared on blur and never evicted.
+  - A deletion leaves an empty mark that counts on either edge of what it touches.
+  - A change from disk adds nothing, and drops the marks it touches.
+- **The update's own flag.** `editWatch` records, for each view, whether the update it is drawing changed the text from inside the app. It is reset when a view gets a new state, as when it switches notes.
+
+`PdfWidget` decides once, when the editor has put its DOM in place (a microtask after `toDOM`, before paint). It waits, as a box with **Show PDF**, if either:
+- the update drawing it changed the text, so it appeared because of an edit, wherever the edit was. A fence deleted lines above it counts. So does the same change arriving in a second pane, which has no focus.
+- or `editedText` touches its source. A painted one (in a table cell or a callout) is checked against the whole block it is painted in, found from the editor's widget that holds it (`sourceOf`). A page preview's DOM is not in the editor's text, so a preview starts its viewer as before.
+
+When the update flag is what made it wait, the widget also marks its source (or block) in `editedText`. So a redraw waits too. Source mode and back is tested. Scrolling out of view and back, and a pane switching notes and back, are not tested; they depend on the note's state being kept, which the field is part of.
+- No bytes are read until **Show PDF**, so how long a read takes cannot matter.
+- A file change on disk reloads only an embed already shown.
+- **Show PDF** clears the marks over that source (or block) and starts the viewer.
+
+**Checks (`test-embed-typing.mjs`).** Each one types with real keys, checks every key landed in order, checks nothing took the focus (`window.onblur` with an iframe active) and no viewer started, and checks the box is there.
+- The same note in two panes: `![[Broken.p`, Enter, typing on in the left pane. It waits in both panes.
+  - On 94bb800 the right pane started the viewer and took the focus (got `![[Broken.pdf]] and `).
+- Reads slowed to 1.5 s. `![[Locked.p` and Enter, a click into another note in the right pane, a click back, then typing on. It still waits after the read time has passed.
+  - On 94bb800 the read finished after the blur had cleared the ranges, and the viewer took the focus.
+
+### SHOULD-FIX: user actions that make an embed, Source mode, and changes from disk
+- Covered by the field and the update flag above.
+- Checks:
+  - deleting the opening `` ` `` of `` `![[Broken.pdf]]` ``, where the deletion is empty and sits on the embed's edge;
+  - deleting a code fence two lines above `![[Broken.pdf]]`;
+  - after that, Source mode and back: the embed is drawn again and still waits;
+  - typing `![[Broken.pdf` in Source mode, then Live Preview.
+
+  Each fails on 94bb800, losing keys and the focus.
+- The test's setup now annotates its resets `external`, like a file changed on disk. Existing embeds after a reset are still drawn at once ("a PDF embed is drawn with its frame", `Remark.pdf`).
+- Unit tests (`pdfGate.test.ts`):
+  - edits are mapped and merged, and a change with no user event counts;
+  - a change from disk does not count, and drops what it touches;
+  - a deletion's empty mark follows the text after it;
+  - a pasted embed's mark survives 400 later edits.
+
+### SHOULD-FIX: table cells and callouts
+- Through `sourceOf`, a PDF painted inside a block is judged by the block's range in the note, and it shares the update flag with the editor that paints it. Its **Show PDF** releases the block's marks.
+- Checks:
+  - A click into a table cell, ` ![[Broken.pdf` typed there, Escape, a click on the last line, and typing on: it waits inside the table.
+  - The caret moved into a callout's body with arrow keys, ` ![[Broken.pdf` typed there, arrows out, and typing on: it waits inside the callout.
+
+  Both fail on 94bb800, which started the viewer and lost keys.
+
+### SHOULD-FIX: the box and the frame take the same room, and keyboard activation
+- `blocks.css` gives the frame and the box the same rules: `width: 100%`, `max-width: 100%`, `height: 480px`, `min-width: 160px`, `min-height: 96px`, `box-sizing: border-box`.
+- An inline `|width` is now set as the element's `max-width`, not its `width`. A fixed width had widened the note itself: CodeMirror's content grows to fit a fixed-width child, so `max-width: 100%` could not hold it.
+- The box's name is one line with an ellipsis, and the box clips what is left.
+- Checks, for `|5000` (wider than the note) and `|40x30` (too small for the box):
+  - the box is no wider than the note and holds its name and button;
+  - after Tab and Enter, the frame has the box's size;
+  - the note is unchanged by the keys.
+
+  Both size checks fail on 94bb800: a 5000px box, and a 40 × 30 box with its button spilling out.
+- Keyboard: in Live Preview, Tab indents. That is the editor's binding, so Tab cannot leave the note there. In Reading view the box still waits; Tab reaches **Show PDF**, and Enter starts the viewer. The test sends Enter as a keyboard does (`code`, key code 13, text `\r`).
+
+### SHOULD-FIX: a newly written readable PDF also needs a click. Kept, and why
+Telling a readable PDF from one Chromium's viewer opens with a dialog means reading the file the way the viewer does:
+- the round-3 byte check could not, and was fooled by a broken page tree and by `/Encr#79pt`;
+- the app has no PDF parser, and the brief allows no new packages;
+- the viewer itself offers no way to ask.
+
+Starting the viewer when typing pauses would still let the dialog land on the next keys. So an embed the user has just written waits for one click, and an embed already in a note starts as before. In WebKitGTK (the Linux app), PDF.js keeps its errors inside the frame, so there the click is only an extra step (see round 2).
+
+### NIT: `]]` typed, not paired
+The test now separates three cases:
+- `![[Doc.pdf` with pairing supplying `]]` (the earlier case, now said in its label);
+- `![[Broken.pdf]]` typed in full, where the typed `]]` steps over the paired one (one `]]`, caret after it);
+- the paired `]]` deleted with Delete, then `]]` typed by hand, which is a real insertion that makes the embed.
+
+Both new cases wait.
+
+### Limits (recorded, not fixed)
+- A damaged or locked PDF already in a note still starts the viewer when the note opens, and Chromium's dialog can take the first keys. This existed before FW.
+- The same goes for an embed the user wrote earlier in a pane that has since been closed. A newly opened editor starts with no marks, so it loads that embed like any other.
+- A PDF inside an embedded note (`![[Other note]]`) is painted when that note changes. It is not judged by the other note's edits.
+- One **Show PDF** in a table or callout releases the whole block. The other PDFs there start when they are next drawn, not at once.
+
+### Integration with main 0163ba8 (read-only `git merge-tree`, no merge)
+- `rebuild/app/package.json`: keep main's audit, PDF and vault tests alongside this branch's `test-embed-typing.mjs` in `test`. Keep this branch's `posttest` line, which ends with `test-bases-links.mjs && test-relative-links.mjs`.
+- `rebuild/app/src/editor/embeds.ts` has one hunk left. Take main's `const frame = createPdfFrame(fileName(path));` with this branch's `if (size.width) frame.style.maxWidth = ...`.
+  - The rest merges cleanly. `load()` already calls main's `showPdf(frame, url)`, and both ways into the viewer go through `load()`: the immediate start, and **Show PDF** by click or Enter.
+- `editorHost.ts` merges cleanly and keeps main's blob authorization (`allowPdfBlob`).
+- Main's `test-pdf.mjs` opens its note fresh, so its embeds have no marks and start at once, as it expects.
+
+### Tests run (all through gheavy)
+- `tsc --noEmit` is clean, after one type fix in the new unit test, rerun alone.
+- vitest passes for `pdfGate` and `livePreview`.
+- The soft copy of `test-embed-typing.mjs` reported 0 failures here.
+- Full suite (`full.sh`, 107 commands, at load average 12–20 from other agents' builds): 102 passed, including:
+  - vitest on all files;
+  - the strict `test-embed-typing.mjs`;
+  - `test-canvas-hover.mjs`, `test-bases-links.mjs` and `test-relative-links.mjs`.
+- Of the five failures:
+  - `test-r27a.mjs` and `test-r27g.mjs` fail on main too.
+  - `test-feel.mjs` and `test-friction.mjs` (frame-time budgets) and `test-r27f.mjs` (a folder-tree reload check, nothing to do with PDFs) passed when rerun alone.
+- Tracked screenshots were restored.
+
+### Net line change (this round, 94bb800..HEAD)
+- Production: +150/−57, net +93. Most of it is `embeds.ts`: the field, the update flag, `sourceOf`, and the widget's decision. CSS accounts for about +20.
+- Tests: +168/−4 in `test-embed-typing.mjs`, and a new 35-line unit test.
