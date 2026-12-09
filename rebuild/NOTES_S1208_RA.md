@@ -592,6 +592,54 @@ This is a change to a test, so there is no old-code check for it. It passes on t
   - That note's name was put back on disk before the second try.
 - **Clean-up:** the app, the input daemon and sway were stopped.
 
+## Review r10 (REVIEW_RA_r10.md, verdict FAIL at 2145a37): what changed
+
+Every code fix has a regression test that fails on 2145a37's code (`scripts/ra-day/verify.sh old`, the "Review r10" checks). The close-deadline test is added coverage of r9's code and passes on both.
+
+### Blocker: a vault switch during a rename's accepted link updates
+
+- **The gap:** between two of the update's writes (one note written, the next being read again because it changed on disk) nothing was unsaved and nothing was being written. The switch barrier checked only pending saves, so it opened the new vault and reloaded, and the rest of the update was lost: some notes had the new link, others the old.
+- **Production code:**
+  - `vaultSwitch.ts`: the barrier reuses r9's work tracker. Before it flushes, a window waits for its own tracked work, up to 10 seconds (`settleWork`), so the update's last writes are flushed with everything else. `stillDirty` counts `workPending()`, so a window with tracked work still running refuses at every check: the first one, after the peers agree, after the seal, and after the new vault opens. A peer window runs the same `flushLocal` and `stillDirty` for its barrier and confirm answers, so it does not agree while its own update runs. The refusal names the work ("Could not open vault while Grove is still updating the links to “…”").
+  - `shell/vaultSwitcher.ts`: a refused switch is now shown as a notice as well as logged; before, it only went to the console.
+- **Tests (`saveBarrier.test.ts`):**
+  - "a vault switch waits for an accepted link update that is between its writes": the update has written `A.md` and is re-reading `B.md` (held). The switch does not open until the read is released; then the order is write A, write B, open, reload, and `B.md` has the new link. On 2145a37 the vault opened while B was held.
+  - "a window with an accepted link update still running does not agree to a vault switch": a peer window with tracked work does not answer at once, answers no after 10 seconds, answers no to the confirm, and yes once the work ends. On 2145a37 it answered yes at once.
+  - "a vault switch that waited out a stuck link update says so and stays": after 10 seconds, no open, no reload, and the warning names the update. On 2145a37 the vault opened.
+
+### Should-fix: link-update failures are shown
+
+- `links/update.ts`: once the update is accepted, every linking note it could not read (at first or when re-reading) or write (the backend refused, or the close's gate refused) is passed to a new `failed` callback. `linkFailureLines` words the notice: "Grove could not update the links to “New” in 2 notes: B.md, C.md." and "Their links still point at “Old”." (up to five names, then "and N more").
+- `main.ts`: the rename handler shows that notice for 12 seconds. A job that throws also shows a notice now.
+- Tests (`links/update.test.ts`): "an accepted update names the notes it could not change" (one backend refusal, one unreadable note; on 2145a37 the callback was never called) and "the failure notice names the notes and the old target" (the wording and `main.ts`'s wiring; on 2145a37 there was no `linkFailureLines`).
+
+### Should-fix: a tracked job that outlasts the close deadline
+
+`saveLoss.test.ts` "a link update that outlasts the close's deadline reaches the dialog, and a later close saves it": the update's write is held past a 100 ms close budget. The dialog is asked within the budget, the user keeps the window, the gate is open again and the update still runs. Released, the update rewrites the loaded note; a second close asks nothing, saves that note, and then destroys the window.
+
+To make that check meaningful, `editGate.ts` has `resetEditGateForTests`, called after each `saveLoss.test.ts` test: a test whose window was destroyed left the gate shut, as the app does, and later tests inherited it.
+
+### Nit
+
+`quitFlush.ts`: the comment after the freeze says the user cannot edit from there, that disk reloads and tracked work still apply edits, and that each pass checks again with tracked work counted.
+
+### Checked in the real app (debug build of this branch, private headless sway, real keys and clicks)
+
+- **The switch during an update.** 500 extra notes linking to "Dana Holt-Reyes" were added to the test vault (548 linking notes in all) so the update would run for a long time.
+  - Renamed the note to "Dana Holt" through its title, clicked "Update", then opened the vault menu at the bottom left and clicked the other test vault, `grove-s1208-ra-5k`, while 107 notes still had the old link.
+  - The menu closed at once. About 10 seconds later the notice "Could not open vault while Grove is still updating the links to “Dana Holt”." appeared (captured once a second). The window stayed on the vault and did not reload.
+  - The update went on: all 548 notes ended with `[[Dana Holt]]`, none with the old link, and no `.grove-tmp` or `.grove-aside` file was left.
+  - **Not shown:** the other outcome, where the update ends within the 10 seconds and the switch then goes ahead, was not caught in the app. Two quicker tries never reached the menu (below). The unit test covers it.
+- **A smaller update, then a switch.** With 48 linking notes, the update finished 0.32 s after "Update", before the switch click arrived. The switch opened the other vault, and all 48 notes in the old vault had the new link. This does not show the wait.
+- **A note the update cannot write.** A linking note was put in a folder without write permission.
+  - The rename's update rewrote the other 47 notes. That note's write was not refused outright: it went to the save queue, and the existing notice said "Couldn't save “Old meeting”: Permission denied. Grove will keep trying."
+  - Once the folder was writable again, the retry wrote the new link within about 10 seconds.
+  - The new link-update notice is for notes the update could not read, or whose write was refused (the unit tests). This case did not need it.
+- **Observed, not fixed this round:**
+  - **Input during a large link update.** During the 548-note update, the vault menu did not open within 0.5 s of a click, in two tries; the clicks went to the explorer. With the app idle, it opened at once. The update itself took about a minute; the renamed note's own linked-mentions panel was open and redrawing as notes changed. I did not measure main for comparison. The brief asks for instant menus, so this is worth its own look.
+  - **One note missing from the index.** On the first try, the note in the read-only folder had been created while the app was closed and was not offered to the update (46 notes, not 47). After a restart it was indexed (48 with another new note) and the update reached it. I did not find the cause.
+- **Clean-up:** the extra folders and the second vault were removed. The test vault is back to "People/Dana Holt.md" with 46 linking notes. The app, the input daemon and sway were stopped.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.
@@ -619,6 +667,24 @@ A debug Tauri build of this branch went into `/mnt/build/cargo/grove-s1208-ra`, 
 ## Tests run
 
 All through the gate, one at a time. After each browser run, the tracked screenshots it rewrote were restored (`git checkout -- rebuild/round*-shots`).
+
+After review r10's fixes (this branch at 999a7d5):
+
+- **`scripts/ra-day/verify.sh all`:** exit 0.
+  - **New:** tsc is clean. Vitest on the 17 touched files: 298 pass. `test-ra-day.mjs`, `test-close-freeze.mjs` and `test-swap-lib.sh` pass.
+  - **Old:** all 56 old-code checks fail on their named test with an assertion or panic, and the tree was restored after each. That is the 51 from earlier rounds and 5 against 2145a37:
+    - the switch opened the new vault while the update was re-reading `B.md`;
+    - the peer window agreed at once (`[true]`, not `[]`);
+    - the stuck update did not keep the vault;
+    - the failure callback was never called;
+    - there was no `linkFailureLines`.
+- **`cargo test --offline`:** 327 passed, 7 ignored.
+- **Debug Tauri build** (`--offline`): built. It was used for the real-app check.
+- **Full Vitest:** 2066 of 2066 pass.
+- **`npm test`**, with the gate busy:
+  - `test-r27a` and `test-r27g` fail, as on main.
+  - `test-drawing-editor` (a task over 50 ms), `test-bases-kanban` (warm open), `test-bases-kanban-move` ("list new note") and `test:geometry` (a context-menu frame of 20 ms) failed. Run alone, each passed.
+- Screenshots were restored, and the tree was clean apart from these notes and the findings.
 
 After review r9's fixes (this branch at 6172b92):
 
@@ -815,16 +881,16 @@ After review r1's fixes (4907269):
 
 | Area | Change | Files |
 |---|---|---|
-| **Production code, TypeScript** | +896 / −94 | `noteEditors.ts` +207/−39, `editGate.ts` +141 (new: the close's edit gate, input guard, drag registry and tracked work), `quitFlush.ts` +133/−13, `vaultWrite.ts` +114/−11, `editor/merge3.ts` +82, `editor/mathPair.ts` +51, `fileOps.ts` +48/−7, `main.ts` +34/−4, `commands.ts` +32/−12, `links/update.ts` +11/−1, `drawing/view.ts` +9, `shell/dom.ts` +6, `inputGuard.ts` +5 (new), `settings/store.ts` +5, `canvas/view.ts` +4, `shell/pane.ts` +4/−2, `api.ts` +3/−1, `fileRecovery/restore.ts` +3/−2, `workspace.ts` +3/−1, `shell/backlinksView.ts` +1/−1 |
+| **Production code, TypeScript** | +977 / −107 | `noteEditors.ts` +207/−39, `editGate.ts` +146 (new: the close's edit gate, input guard, drag registry and tracked work), `quitFlush.ts` +135/−13, `vaultWrite.ts` +114/−11, `editor/merge3.ts` +82, `editor/mathPair.ts` +51, `fileOps.ts` +48/−7, `main.ts` +41/−6, `links/update.ts` +41/−4, `commands.ts` +32/−12, `vaultSwitch.ts` +31/−7, `drawing/view.ts` +9, `shell/dom.ts` +6, `shell/vaultSwitcher.ts` +6/−1, `inputGuard.ts` +5 (new), `settings/store.ts` +5, `canvas/view.ts` +4, `shell/pane.ts` +4/−2, `api.ts` +3/−1, `fileRecovery/restore.ts` +3/−2, `workspace.ts` +3/−1, `shell/backlinksView.ts` +1/−1 |
 | **Production code, Rust** | +684 / −25 | `fsutil.rs` +443/−16 (aside staging, `move_aside`, `keep_as_copy`, `recover_asides` with machine tags, seals and one-rename claiming (`claim_move`), `stage_noreplace`/`publish_staged`, and test-only hooks), `vault.rs` +205/−1 (`write_note_based` and its create and move-aside paths), `lib.rs` +34/−7, `write_dispatch.rs` +2/−1 |
 | Mock vault (browser tests only) | +6 / −1 | `mock/backend.ts` |
-| Unit tests, TypeScript | +1058 / −68 | `saveLoss.test.ts` +449/−24, `saveMerge.test.ts` +210 (new), `replayBase.test.ts` +144 (new), `commands.test.ts` +63, `merge3.test.ts` +61 (new), `reloadPlace.test.ts` +59/−13, `mathPair.test.ts` +37/−3, `readOrdering.test.ts` +11/−5, `links/update.test.ts` +10/−9, `saveFailureNotice.test.ts` +8/−8, `saveBoundary.test.ts` +5/−5, `restoreGuard.test.ts` +1/−1 |
+| Unit tests, TypeScript | +1266 / −68 | `saveLoss.test.ts` +505/−24, `saveMerge.test.ts` +210 (new), `saveBarrier.test.ts` +111, `replayBase.test.ts` +144 (new), `commands.test.ts` +63, `merge3.test.ts` +61 (new), `reloadPlace.test.ts` +59/−13, `mathPair.test.ts` +37/−3, `readOrdering.test.ts` +11/−5, `links/update.test.ts` +51/−9, `saveFailureNotice.test.ts` +8/−8, `saveBoundary.test.ts` +5/−5, `restoreGuard.test.ts` +1/−1 |
 | Unit tests, Rust | +507 / −4 | `vault.rs` +421/−4 (fifteen save and recovery tests and their helpers; main's two create-fallback tests now expect the refusal), `fsutil.rs` +86 (three fallback tests) |
 | Browser tests in `npm test` | +343 / −4 | `scripts/test-ra-day.mjs` +200 (new), `scripts/test-close-freeze.mjs` +131 (new), `scripts/test-links-embeds-edge-browser.mjs` +12/−4 (reads the visible, placed tooltip) |
 | `package.json` | +1 / −1 | `test-ra-day.mjs` and `test-close-freeze.mjs` added to `npm test` |
-| **Persistent harness** (not run by `npm test`) | +960 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +191, `scripts/ra-day/old-rust.py` +139 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41, `scripts/ra-day/swap-lib.sh` +36 and `test-swap-lib.sh` +34 |
-| Documents | +1089 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +183, this file +853 |
-| **Total** | +5544 / −197 | 51 files (code and harness +4455 / −197 in 48 of them) |
+| **Persistent harness** (not run by `npm test`) | +966 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +197, `scripts/ra-day/old-rust.py` +139 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41, `scripts/ra-day/swap-lib.sh` +36 and `test-swap-lib.sh` +34 |
+| Documents | +1156 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +184, this file +919 |
+| **Total** | +5906 / −210 | 54 files (code and harness +4750 / −210 in 51 of them) |
 
 The earlier rounds' tables used `main..HEAD`; main has moved on since, so this one counts from the merge base.
 
@@ -839,7 +905,7 @@ The earlier rounds' tables used `main..HEAD`; main has moved on since, so this o
   - **Aside recovery.** It runs when a vault is opened, only for asides this machine made, once the process that made them is gone. On a shared vault, an aside from a machine that crashed stays hidden until that machine opens the vault again. Cloned machine ids and separate pid namespaces are not supported for automatic recovery (see the findings). Asides from builds before r4 are left and logged.
   - **Not a power-loss guarantee.** The publish steps do not all sync the folder afterwards.
   - **In-place writers.** A program that rewrites the note's file in place, holding it open across a save, can lose what it writes after Grove read the aside. Rename-based savers are not affected.
-  - **Closing.** From the last pending check until the native window is gone, one edit gate is shut. Note editors, canvases, drawings, settings and commands refuse edits, and the input guard installed first on window stops every input event (r7, r8). The guard stops only the listed input events, and only the guarded APIs refuse edits; work that was already running resumes without an input event. A rename's accepted link updates are tracked: the close waits for them and saves what they wrote (r9). Work already handed to the backend (an attachment copy, the rename itself) is not a pending save and is not gated. A vault switch does not yet wait for tracked link updates. A close that is forced (the process killed, a crash) gets no dialog and loses typing not yet saved.
+  - **Closing.** From the last pending check until the native window is gone, one edit gate is shut. Note editors, canvases, drawings, settings and commands refuse edits, and the input guard installed first on window stops every input event (r7, r8). The guard stops only the listed input events, and only the guarded APIs refuse edits; work that was already running resumes without an input event. A rename's accepted link updates are tracked: the close waits for them and saves what they wrote (r9), and a vault switch waits for them or is refused (r10). During a very large link update (548 notes in the real app) the page answers clicks slowly: the vault menu did not open within 0.5 s. That is not fixed yet. Work already handed to the backend (an attachment copy, the rename itself) is not a pending save and is not gated. A close that is forced (the process killed, a crash) gets no dialog and loses typing not yet saved.
   - **Unsupported file systems.** With neither `RENAME_NOREPLACE` nor hard links (some FUSE file systems), based saves and new notes are refused, and closing asks before discarding the unsaved text (r5). Recovery claims an aside in one rename even without `RENAME_NOREPLACE`, never with a link and an unlink (r6). The rest of Grove's writes (ordinary replace, restore) still use a plain rename as on main.
   - **Long note names.** Aside names add about 63 bytes to the note's name. A save of a note whose name is over about 190 bytes (about 63 CJK characters) fails with "file name too long" instead of saving; closing then asks before discarding the typing (r5). Temps already add about 40 bytes.
 - **Conflicts are line-sized:** two edits on the same line, or on lines that touch, are a conflict even when they would merge by character. Nothing is lost (the outside version is in the copy), but a busy shared line gives more copies than a character merge would. Grove has no merge view; the user compares the note and its copy by hand.

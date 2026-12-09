@@ -79,6 +79,7 @@ Walked a working day in the real Tauri app (main's release build `grove-180a5b8`
          - their edits to loaded notes pass the gate, and the close saves what they wrote;
          - still running at the 2-second deadline, they are named in the "Close without saving?" dialog.
          A change the gate does refuse is reported to its caller as not made.
+         A vault switch treats the same work as pending (r10): each window waits up to 10 seconds for its own link update, flushes what it wrote, and does not agree to the switch while one still runs. A refused switch is shown in a notice that names the update. Notes an accepted update could not read or write are named in a notice: their links still point at the old name.
 
          What the gate does not cover:
          - the guard stops only the listed input events, and only the guarded APIs refuse edits. Work that was already running resumes without an input event;
