@@ -401,6 +401,14 @@ class Block {
       this.value(key, shown.type, shown.value),
       warning || null,
     );
+    // Right-click on the row (its name, icon, or a value shown with its links) opens the
+    // same menu as the icon, as in Obsidian. A field being typed in is left alone.
+    row.addEventListener("contextmenu", (e) => {
+      const t = e.target as HTMLElement;
+      if (t.closest("input") || t.isContentEditable) return;
+      e.preventDefault();
+      showMenu(this.menu(p), { x: e.clientX, y: e.clientY });
+    });
     row.addEventListener("keydown", (e) => {
       if (e.target !== row) return;
       if (e.key === "Delete" || e.key === "Backspace") this.remove(key);

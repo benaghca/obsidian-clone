@@ -26,4 +26,13 @@ describe("textLinks: the [[links]] a text property shows as links", () => {
     expect(textLinks("[[open")).toEqual([]);
     expect(textLinks("[[a]][[b]]").map((l) => l.target)).toEqual(["a", "b"]);
   });
+
+  it("takes no \"[\" inside a link, as the editor does, and recovers at the next [[", () => {
+    const text = "See [[unfinished and [[Target]]";
+    expect(textLinks(text)).toEqual([{ from: 21, to: 31, target: "Target", label: "Target" }]);
+    expect(text.slice(21, 31)).toBe("[[Target]]");
+    expect(textLinks("[[a]b]]")).toEqual([]);
+    expect(textLinks("[[a|b[c]]")).toEqual([]);
+    expect(textLinks("[[a\nb]] [[c]]").map((l) => l.target)).toEqual(["c"]);
+  });
 });

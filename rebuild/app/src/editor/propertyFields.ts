@@ -88,7 +88,9 @@ export interface TextLink {
 }
 
 // Not an ![[embed]]. The target may carry #heading or #^block, then an optional |alias.
-const WIKILINK = /(?<!!)\[\[([^\]|\n]*)(?:\|([^\]\n]*))?\]\]/g;
+// As in the editor (syntax.ts), a "[" or a newline before the closing "]]" means no link
+// there, so "[[unfinished and [[Target]]" links only Target.
+const WIKILINK = /(?<!!)\[\[([^[\]|\n]*)(?:\|([^[\]\n]*))?\]\]/g;
 
 /** The [[links]] in a text value, in order. Empty and unclosed ones stay text. */
 export function textLinks(text: string): TextLink[] {
@@ -115,6 +117,8 @@ export function textLinks(text: string): TextLink[] {
  * Ctrl+hover previews it (shell/hoverPreview.ts reads `data-href`). A click
  * beside them, Enter on the row, or any other focus edits the text as
  * written, caret where it was clicked; leaving it shows the links again.
+ * Leaving without a change, or with Escape, writes nothing: the value as
+ * written (a quoted YAML string may hold a newline) is never rewritten.
  */
 export function editable(
   text: string,
@@ -127,20 +131,21 @@ export function editable(
   const el = h("div", { class: "property-text", contenteditable: "plaintext-only", "data-part": "value" }, text);
   const links = open ? textLinks(text) : [];
   let editing = true;
-  /** Where each shown node starts in the text as written. */
-  const starts = new Map<Node, number>();
+  let cancelled = false;
+  /** Where each shown node is in the text as written (a link: the whole [[...]]). */
+  const places = new Map<Node, { from: number; to: number; link: boolean }>();
   let caretAt: number | null = null;
   const show = () => {
     editing = false;
     el.removeAttribute("contenteditable");
     // Focusable by a click or the row's Enter (which start editing), not by Tab, so Tab lands on the links.
     el.tabIndex = -1;
-    starts.clear();
+    places.clear();
     let at = 0;
-    const part = (node: Node, from: number) => (starts.set(node, from), node);
+    const part = (node: Node, from: number, to: number, link = false) => (places.set(node, { from, to, link }), node);
     const nodes: Node[] = [];
     for (const l of links) {
-      if (l.from > at) nodes.push(part(document.createTextNode(text.slice(at, l.from)), at));
+      if (l.from > at) nodes.push(part(document.createTextNode(text.slice(at, l.from)), at, l.from));
       const a = h("span", { class: "property-link", tabindex: "0", role: "link", "data-href": l.target }, l.label);
       a.addEventListener("click", (e) => (e.preventDefault(), open!(l.target, e.ctrlKey || e.metaKey)));
       a.addEventListener("auxclick", (e) => e.button === 1 && (e.preventDefault(), open!(l.target, true)));
@@ -150,29 +155,54 @@ export function editable(
         e.stopPropagation();
         open!(l.target, e.ctrlKey || e.metaKey);
       });
-      nodes.push(part(a, l.to));
+      nodes.push(part(a, l.from, l.to, true));
       at = l.to;
     }
-    if (at < text.length) nodes.push(part(document.createTextNode(text.slice(at)), at));
+    if (at < text.length) nodes.push(part(document.createTextNode(text.slice(at)), at, text.length));
     el.replaceChildren(...nodes);
   };
-  /** The place in the text as written under a point of the shown value. */
+  /**
+   * The place in the text as written under a point of the shown value. The
+   * browser names a link's label text (or the link itself) for a press on or
+   * beside a link, or a boundary between parts; inside a link the nearer end
+   * of its [[...]] is the place, so the caret never lands inside the brackets.
+   */
   const offsetAt = (x: number, y: number): number => {
+    // A press in the field's padding above or below the text hit-tests on the nearest line,
+    // as it would in the text itself (the browser alone answers "start of the field").
+    const all = document.createRange();
+    all.selectNodeContents(el);
+    const lines = [...all.getClientRects()];
+    if (lines.length) {
+      const top = Math.min(...lines.map((l) => l.top));
+      const bottom = Math.max(...lines.map((l) => l.bottom));
+      y = Math.min(Math.max(y, top + 1), bottom - 1);
+    }
     const r = document.caretRangeFromPoint?.(x, y);
-    const node = r?.startContainer;
+    let node: Node | null = r?.startContainer ?? null;
     if (!r || !node) return text.length;
     if (node === el) {
       const child = el.childNodes[r.startOffset];
-      return child ? (starts.get(child) ?? text.length) : text.length;
+      return child ? (places.get(child)?.from ?? text.length) : text.length;
     }
-    const start = starts.get(node);
-    return start === undefined ? text.length : node.nodeType === Node.TEXT_NODE ? start + r.startOffset : start;
+    let place = places.get(node);
+    const hit = node;
+    while (!place && node.parentNode && node.parentNode !== el) {
+      node = node.parentNode;
+      place = places.get(node);
+    }
+    if (!place) return text.length;
+    if (!place.link) return place.from + r.startOffset;
+    const length = hit.nodeType === Node.TEXT_NODE ? (hit.textContent ?? "").length : hit.childNodes.length;
+    return r.startOffset * 2 < length || (r.startOffset === 0 && length === 0) ? place.from : place.to;
   };
   if (links.length) {
     show();
     el.addEventListener("mousedown", (e) => {
-      if (editing || e.button !== 0 || (e.target as Element).closest?.(".property-link")) return;
+      if (editing || (e.target as Element).closest?.(".property-link")) return;
+      // Only a primary press edits; a right press leaves the value shown for the property menu.
       e.preventDefault();
+      if (e.button !== 0) return;
       caretAt = offsetAt(e.clientX, e.clientY);
       el.focus();
     });
@@ -203,14 +233,23 @@ export function editable(
     if (!editing) return;
     if (e.key === "Enter" || e.key === "Escape") {
       e.preventDefault();
-      if (e.key === "Escape") el.textContent = text;
+      if (e.key === "Escape") {
+        cancelled = true;
+        el.textContent = text;
+      }
       leave(el);
     }
   });
+  // A cancel only covers the leave it started (a field Escape does not leave can be typed in again).
+  el.addEventListener("input", () => (cancelled = false));
   el.addEventListener("blur", () => {
     if (!editing) return;
-    const next = el.textContent!.replace(/\s*\n\s*/g, " ");
+    const raw = el.textContent!;
+    const skip = cancelled || raw === text;
+    cancelled = false;
     if (links.length) show();
+    if (skip) return;
+    const next = raw.replace(/\s*\n\s*/g, " ");
     if (next !== text) commit(next);
   });
   return el;

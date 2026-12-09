@@ -13,6 +13,9 @@ const SOURCE = [
   'related: See [[PpTarget]] and [[PpTarget#Part|the part]] today',
   'up: "[[../PpTop]]"',
   'plain: no links here',
+  'caret: See [[PpTarget]] and [[PpTop]] today',
+  'multi: "See [[PpTarget]]\\nSecond line"',
+  'nested: "See [[unfinished and [[PpTarget]]"',
   '---',
   'Body.',
   '',
@@ -30,6 +33,33 @@ await withBrowser(async ({ send, run, move, click, press, key, check }) => {
     const r = document.querySelectorAll(sel)[i].getBoundingClientRect();
     return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
   }, sel, i);
+  const field = (key) => run((sel) => {
+    const el = document.querySelector(sel);
+    const s = getSelection();
+    return { active: document.activeElement === el, editing: el.isContentEditable, text: el.textContent, links: el.querySelectorAll('.property-link').length, at: s.anchorNode && el.contains(s.anchorNode) ? s.anchorOffset : -1, collapsed: s.isCollapsed };
+  }, value(key));
+  /** The point at the left edge of character `i` of the shown text node that reads `piece`. */
+  const charAt = (key, piece, i) => run((sel, piece, i) => {
+    const node = [...document.querySelector(sel).childNodes].find((n) => n.nodeType === 3 && n.textContent === piece);
+    const g = document.createRange();
+    g.setStart(node, i);
+    g.setEnd(node, i + 1);
+    const r = g.getBoundingClientRect();
+    return { x: r.left + 1, y: r.top + r.height / 2 };
+  }, value(key), piece, i);
+  const rightClick = async (p) => {
+    await move(p);
+    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...p, button: 'right', clickCount: 1 });
+  };
+  // The editor's copy changes at once; the file follows after the 300 ms save delay.
+  const docText = () => run((path) => ws.editors.doc(path)?.toString(), NOTE);
+  const same = async (base) => (await docText()) === base && (await disk()) === base;
+  const settled = async () => { await sleep(700); return { doc: await docText(), disk: await disk() }; };
+  const away = async () => click(await run(() => {
+    const line = [...document.querySelectorAll('.cm-line')].find((l) => l.textContent === 'Body.');
+    const r = line.getBoundingClientRect();
+    return { x: r.x + 20, y: r.y + r.height / 2 };
+  }));
   const reopen = async () => {
     await run((path) => ws.open(path), NOTE);
     await wait(async () => (await links('related')).length >= 2, 'the note did not come back with its links');
@@ -54,6 +84,35 @@ await withBrowser(async ({ send, run, move, click, press, key, check }) => {
   check(JSON.stringify(await links('up')) === JSON.stringify([['../PpTop', '../PpTop']]), 'a quoted relative link is a link');
   check(await run((sel) => document.querySelector(sel).textContent === 'no links here' && !document.querySelector(`${sel} .property-link`), value('plain')), 'a value without links is plain text');
   check(await disk() === SOURCE, 'drawing the links writes nothing');
+  check(JSON.stringify(await links('nested')) === JSON.stringify([['PpTarget', 'PpTarget']]) && await run((sel) => document.querySelector(sel).textContent, value('nested')) === 'See [[unfinished and PpTarget',
+    'an unclosed [[ stays text and the link after it is the link');
+
+  // Right-click: the property menu, up in the same frame on its first open. No link followed, nothing edited.
+  check(await run(() => !document.querySelector('.menu')), 'no menu has been opened yet');
+  await run(() => {
+    window.__pp = { ctx: 0, menu: 0 };
+    addEventListener('contextmenu', () => { window.__pp.ctx = performance.now(); }, { capture: true, once: true });
+    const seen = new MutationObserver(() => { if (document.querySelector('.menu')) { window.__pp.menu = performance.now(); seen.disconnect(); } });
+    seen.observe(document.body, { childList: true, subtree: true });
+  });
+  await rightClick(await center(`${value('related')} .property-link`));
+  const menu = await run(() => ({
+    titles: [...document.querySelectorAll('.menu .menu-item-title')].map((e) => e.textContent),
+    lag: window.__pp.menu - window.__pp.ctx,
+    path: ws.active.path,
+    editing: document.querySelector('.property[data-key="related"] .property-text').isContentEditable,
+  }));
+  check(['Property type', 'Cut', 'Copy', 'Paste', 'Remove'].every((t) => menu.titles.includes(t)), `right-click on a link opens the property menu (${menu.titles.join(', ')})`);
+  check(menu.lag >= 0 && menu.lag < 16, `the menu is up within a frame of the right-click, first open (${menu.lag.toFixed(1)} ms)`);
+  check(menu.path === NOTE && !menu.editing, 'right-click on a link neither follows it nor edits the value');
+  await press('Escape');
+  await wait(async () => run(() => !document.querySelector('.menu')), 'Escape did not close the menu');
+  await rightClick(await charAt('related', 'See ', 1));
+  const beside = await field('related');
+  check(await run(() => !!document.querySelector('.menu')) && !beside.editing && beside.links === 2, 'right-click beside the links opens the menu and keeps them shown');
+  await press('Escape');
+  await wait(async () => run(() => !document.querySelector('.menu')), 'Escape did not close the second menu');
+  check(await same(SOURCE), 'right-clicks write nothing');
 
   // Hover without Ctrl: no preview, the pointer cursor. Ctrl+hover: the preview.
   const first = await center(`${value('related')} .property-link`);
@@ -96,7 +155,8 @@ await withBrowser(async ({ send, run, move, click, press, key, check }) => {
     range.setStart(last, last.length - 1);
     range.setEnd(last, last.length);
     const c = range.getBoundingClientRect();
-    return { x: c.right - 1, y: r.y + r.height / 2 };
+    // Just past the last character, still inside the field.
+    return { x: Math.min(c.right + 4, r.right - 2), y: c.top + c.height / 2 };
   }, value('related'));
   await click(end);
   const editing = await run((sel) => {
@@ -106,8 +166,7 @@ await withBrowser(async ({ send, run, move, click, press, key, check }) => {
   }, value('related'));
   check(editing.active && editing.editable && editing.links === 0 && editing.text === 'See [[PpTarget]] and [[PpTarget#Part|the part]] today',
     `a click beside the links edits the raw text (${JSON.stringify(editing)})`);
-  check(editing.at >= editing.text.length - 1, `the caret is where the click was (${editing.at})`);
-  await press('End');
+  check(editing.at === editing.text.length, `the caret is where the click was, at the end (${editing.at})`);
   await send('Input.insertText', { text: ' and [[PpTop]]' });
   await press('Enter');
   const typed = 'related: See [[PpTarget]] and [[PpTarget#Part|the part]] today and [[PpTop]]';
@@ -127,7 +186,85 @@ await withBrowser(async ({ send, run, move, click, press, key, check }) => {
   await send('Input.insertText', { text: 'x' });
   await press('Escape');
   await sleep(60);
-  check(await disk() === before && (await links('related')).length === 3, 'Escape drops the edit and shows the links again');
+  check(await same(before) && (await links('related')).length === 3, 'Escape drops the edit and shows the links again');
+
+  // A click beside a link puts the caret exactly there: typing needs no caret move first.
+  await click(await charAt('caret', ' and ', 3));
+  check((await field('caret')).at === 19, `a click before the "d" of "and" puts the caret there in the raw text (${(await field('caret')).at})`);
+  await send('Input.insertText', { text: 'X' });
+  await press('Enter');
+  await wait(async () => (await disk()).includes('caret: See [[PpTarget]] anXd [[PpTop]] today'), `typing at the click went elsewhere: ${(await disk()).split('\n').find((l) => l.startsWith('caret:'))}`);
+  check(true, 'text typed at the click lands there');
+  await wait(async () => (await links('caret')).length === 2, 'the caret value did not show its links again');
+  // In the field's padding above a link's label the browser names the label's text: the caret goes to that end of the link.
+  const pad = await run((sel) => {
+    const el = document.querySelector(sel);
+    const a = el.querySelector('.property-link');
+    const er = el.getBoundingClientRect(), ar = a.getBoundingClientRect();
+    const p = { x: ar.right - 3, y: er.top + 1 };
+    return { ...p, field: document.elementFromPoint(p.x, p.y) === el, padding: getComputedStyle(el).paddingTop };
+  }, value('caret'));
+  check(pad.field, `the point is in the field's padding (${pad.padding}) above the link, not on it`);
+  await click(pad);
+  check((await field('caret')).at === 16, `a click above the end of a link puts the caret after its ]] (${(await field('caret')).at})`);
+  await send('Input.insertText', { text: 'Y' });
+  await press('Enter');
+  await wait(async () => (await disk()).includes('caret: See [[PpTarget]]Y anXd [[PpTop]] today'), `typing beside the link went elsewhere: ${(await disk()).split('\n').find((l) => l.startsWith('caret:'))}`);
+  check(true, 'text typed there lands right after the link, not at the end');
+  await wait(async () => (await links('caret')).length === 2, 'the caret value did not show its links again');
+
+  // A quoted value holding a YAML escape is never rewritten by entering and leaving it.
+  const quoted = await disk();
+  check(quoted.includes('multi: "See [[PpTarget]]\\nSecond line"'), 'the quoted value is on disk with its \\n escape');
+  await click(await charAt('multi', '\nSecond line', 3));
+  const multi = await field('multi');
+  check(multi.editing && multi.text === 'See [[PpTarget]]\nSecond line', `a click beside the link edits the decoded value (${JSON.stringify(multi.text)})`);
+  await away();
+  check(await docText() === quoted, 'leaving it unchanged leaves the note unchanged in the editor');
+  const left = await settled();
+  check(left.doc === quoted && left.disk === quoted, 'and the whole file byte for byte after the save delay');
+  await wait(async () => (await links('multi')).length === 1, 'leaving the field did not show its link again');
+  await click(await charAt('multi', '\nSecond line', 3));
+  await send('Input.insertText', { text: 'zz' });
+  await press('Escape');
+  check(await docText() === quoted, 'Escape after typing leaves the note unchanged in the editor');
+  await wait(async () => (await links('multi')).length === 1, 'Escape did not show the link again');
+  await away();
+  const escaped = await settled();
+  check(escaped.doc === quoted && escaped.disk === quoted, 'and the whole file byte for byte after the save delay');
+
+  // The link after an unclosed [[ opens its own note; no note named after the broken text is made.
+  await click(await center(`${value('nested')} .property-link`));
+  await wait(async () => run(() => ws.active.path === 'PpTarget.md'), 'the link after an unclosed [[ did not open PpTarget');
+  check(await run(() => !ws.vault.files.some((f) => f.path.includes('unfinished'))), 'the link after an unclosed [[ opens PpTarget and creates nothing');
+  await reopen();
+
+  // Drag: a press beside the links starts editing at the press point, a drag selects nothing and writes nothing.
+  const dragBase = await disk();
+  const dragFrom = await charAt('related', 'See ', 1);
+  const dragTo = await run((sel) => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 6, y: r.y + r.height / 2 }; }, value('related'));
+  await move(dragFrom);
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...dragFrom, button: 'left', buttons: 1, clickCount: 1 });
+  for (let i = 1; i <= 6; i++) await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: dragFrom.x + (dragTo.x - dragFrom.x) * i / 6, y: dragFrom.y, button: 'left', buttons: 1 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...dragTo, button: 'left', buttons: 0, clickCount: 1 });
+  await sleep(50);
+  const dragged = await field('related');
+  check(dragged.active && dragged.editing && dragged.at === 1 && dragged.collapsed, `a drag across the value edits it with the caret at the press (${JSON.stringify(dragged)})`);
+  check(await run(() => ws.active.path) === NOTE && await same(dragBase), 'the drag follows no link and writes nothing');
+  // The unchanged value is its own suggestion, so the first Escape may only close that list (as in any value field).
+  const listed = await run(() => !!document.querySelector('.mod-property-value'));
+  await press('Escape');
+  if (listed) await press('Escape');
+  await wait(async () => (await links('related')).length === 3, 'Escape after the drag did not show the links');
+  check(await same(dragBase), `Escape after the drag writes nothing (suggestions were ${listed ? '' : 'not '}open)`);
+  // A drag that starts on a link and ends beside it follows nothing and edits nothing.
+  const onLink = await center(`${value('related')} .property-link`);
+  await move(onLink);
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...onLink, button: 'left', buttons: 1, clickCount: 1 });
+  for (let i = 1; i <= 6; i++) await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: onLink.x + (dragTo.x - onLink.x) * i / 6, y: onLink.y, button: 'left', buttons: 1 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...dragTo, button: 'left', buttons: 0, clickCount: 1 });
+  await sleep(80);
+  check(await run(() => ws.active.path) === NOTE && !(await field('related')).editing && await same(dragBase), 'a drag off a link follows nothing and edits nothing');
 
   // Keyboard: Tab from the name field reaches the links, Enter follows one.
   await click(await center('.property[data-key="related"] .property-key input'));
