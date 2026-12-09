@@ -152,6 +152,36 @@ await withBrowser(async ({ send, run, press, click, move, point, check }) => {
   check(await run(sel => !document.querySelector(sel + ' .property-value').classList.contains('is-editing') && document.activeElement !== document.querySelector(sel + ' .property-text'), cell('Alpha')), 'right-clicking beside a link does not start editing');
   check(await run(sel => getComputedStyle(document.querySelector(sel + ' .bases-link-text')).display !== 'none', cell('Alpha')), 'and the links stay drawn');
 
+  // ---- the cell's own background, outside its value: only a primary press edits. The value fills
+  // the cell in this layout; narrowed here, the cell shows beside it, as it does when a value is
+  // narrower than its cell. Each check is made right after the press, before anything else.
+  await openBase();
+  const background = () => run(sel => {
+    const td = document.querySelector(sel), r = td.getBoundingClientRect();
+    td.querySelector('.property-value').style.width = '60%';
+    for (let dx = 1; dx < 12; dx++) for (const [x, y] of [[r.right - dx, r.top + r.height / 2], [r.left + dx, r.top + r.height / 2]])
+      if (document.elementFromPoint(x, y) === td) return { x, y };
+    return null;
+  }, cell('Alpha'));
+  const notEditing = () => run(sel => !document.querySelector(sel + ' .property-value').classList.contains('is-editing') && document.activeElement !== document.querySelector(sel + ' .property-text'), cell('Alpha'));
+  for (const button of ['right', 'middle']) {
+    const spot = await background();
+    check(!!spot, `the Alpha cell shows its own background (${JSON.stringify(spot)})`);
+    await move(spot);
+    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...spot, button, clickCount: 1 });
+    await sleep(150);
+    check(await notEditing(), `${button}-clicking the cell background does not start editing`);
+    check(await run(() => ws.active.type === 'base'), 'and opens nothing');
+    await press('Escape');
+    await sleep(100);
+  }
+  const spot = await background();
+  await click(spot);
+  await sleep(80);
+  check(await run(sel => document.activeElement === document.querySelector(sel + ' .property-text'), cell('Alpha')), 'a primary click on the cell background edits the text');
+  await press('Escape');
+  await run(sel => document.querySelector(sel + ' .property-value')?.style.removeProperty('width'), cell('Alpha'));
+
   // ---- keyboard: from the Base view's own focus stop, Tab walks into the rows and reaches the
   // link, which is drawn while it has focus; Enter follows it
   await openBase();

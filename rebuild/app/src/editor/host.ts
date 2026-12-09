@@ -16,8 +16,11 @@ type LinkTarget = false | "tab" | "right";
 export interface LinkDocument { path: string | null; state: EditorState; current: boolean }
 
 export interface EditorHost {
-  /** Follow a [[wikilink]] target (note name, optionally with #heading), from the pane of `view`. */
-  openLink(target: string, where: LinkTarget, view?: EditorView): void;
+  /**
+   * Follow a [[wikilink]] target (note name, optionally with #heading), in the pane of `view`.
+   * `from` is the note the link is written in, when that is not the pane's note (a page preview's).
+   */
+  openLink(target: string, where: LinkTarget, view?: EditorView, from?: string): void;
   /** Open a vault path that already exists, at a 1-based line. Missing paths are left alone (a query block must not create a note). */
   openFile?(path: string, line?: number): void;
   openUrl(url: string): void;
@@ -72,7 +75,8 @@ export interface EmbedHost {
   /** An image file as a blob: URL, held until `release` (revoked once nothing holds it). */
   image(path: string): { url: Promise<string>; release(): void };
   /** An audio, video, or PDF file as a blob: URL, held the same way as `image`. */
-  media(path: string): { url: Promise<string>; release(): void };
+  /** `quiet`, for a PDF: whether the viewer opens it without a dialog (see `pdfOpensQuietly`). */
+  media(path: string): { url: Promise<string>; quiet?: Promise<boolean>; release(): void };
   /** Tick or untick the task on line `line` (from 0) of a note, through its editor (so it is saved as usual). */
   toggleTask(path: string, line: number): void;
   /** Call `fn` when the file changes (on disk, or saved from an editor); returns a function that stops. */

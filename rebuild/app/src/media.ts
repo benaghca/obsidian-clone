@@ -40,6 +40,25 @@ export function mediaMime(path: string): string {
   return MIME[ext] ?? "application/octet-stream";
 }
 
+const latin1 = (bytes: Uint8Array) => new TextDecoder("latin1").decode(bytes);
+
+/**
+ * Whether the browser's PDF viewer opens these bytes without a dialog. Chromium's viewer (WebView2's
+ * too) opens a modal dialog for a file it cannot read or that asks for a password, and the dialog
+ * takes the keyboard focus from wherever the user is typing. A readable file names its catalog in a
+ * trailer near either end (`/Root`) or, damaged, as an object (`/Type /Catalog`); an encrypted one
+ * has `/Encrypt` in its trailer and may ask for a password.
+ */
+export function pdfOpensQuietly(bytes: Uint8Array): boolean {
+  const span = 1 << 16;
+  const whole = bytes.length <= 2 * span;
+  const ends = whole ? latin1(bytes) : latin1(bytes.subarray(0, span)) + latin1(bytes.subarray(bytes.length - span));
+  if (!ends.slice(0, 1024).includes("%PDF-") || /\/Encrypt\b/.test(ends)) return false;
+  if (/\/Root\b/.test(ends)) return true;
+  const all = whole ? ends : latin1(bytes);
+  return !/\/Encrypt\b/.test(all) && /\/Type\s*\/Catalog\b/.test(all);
+}
+
 export const MEDIA_PLAY_FAIL = "This file can't be played here.";
 
 /** What a failed byte read shows. A file over the cap says so; anything else is not shown. */

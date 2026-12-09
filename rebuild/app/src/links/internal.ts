@@ -80,6 +80,22 @@ function bareTarget(target: string): string {
   }
 }
 
+/**
+ * The note to create for a link target that resolves to nothing, decoded as lookup decodes it, so
+ * the new note then resolves: its vault path without ".md", and whether it was a bare name (which
+ * goes where new notes go). "./" and "../" targets are placed beside the note at `from`. Null when
+ * the target names no note (empty, a folder, ".md") or climbs above the vault folder.
+ */
+export function newNoteTarget(target: string, from: string | null): { path: string; bare: boolean } | null {
+  const t = bareTarget(target);
+  const last = t.slice(t.lastIndexOf("/") + 1);
+  if (!last || last === "." || last === ".." || last.toLowerCase() === ".md") return null;
+  const name = isNoteFile(t) ? t.slice(0, -3) : t;
+  const relative = t.startsWith("./") || t.startsWith("../");
+  const path = normalise(relative ? `${parentDir(from ?? "")}/${name}` : name);
+  return path ? { path, bare: !relative && !name.includes("/") } : null;
+}
+
 /** Normalise "a/./b/../c" style paths; null if it climbs out of the vault. */
 export function normalise(path: string): string | null {
   const out: string[] = [];

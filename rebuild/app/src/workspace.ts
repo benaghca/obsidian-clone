@@ -17,11 +17,10 @@ import { mediaKind } from "./media";
 import { kindReady, notesReady, preloadKinds } from "./viewLoad";
 import { createEditorHost } from "./editorHost";
 import { type Edge, Layout } from "./layout";
-import { formatLink, type LinkStyle, normalise, resolveLink } from "./links/internal";
+import { formatLink, type LinkStyle, newNoteTarget, resolveLink } from "./links/internal";
 import { listeners } from "./listeners";
 import { createNote, fileSettings } from "./fileOps";
 import { NoteEditors } from "./noteEditors";
-import { fileName, isNoteFile, parentDir } from "./paths";
 import { loadTab, type SavedTab, type SavedWorkspace, saveTab } from "./savedLayout";
 import { type CaretPlace, type Group, linkTabs, type OpenWhere, parseViewEntry, pushBack, stepHistory, type Tab, tabFollowsMove, tabForgets, unlinkTab, type ViewType } from "./tabs";
 import { Vault } from "./vault";
@@ -685,16 +684,12 @@ export class Workspace {
     let path = name ? this.resolve(name, from) : from;
     if (!path) {
       if (!name) return;
-      // A link to a note that doesn't exist yet: create it (a bare name goes where new notes go,
-      // "./Note" and "../Note" in the linking note's folder).
-      let file = name.replace(/%20/g, " ");
-      if (isNoteFile(file)) file = file.slice(0, -3);
-      else if (fileName(file).toLowerCase() === ".md") return;
-      if (/^\.\.?\//.test(file)) {
-        const placed = normalise(`${parentDir(from ?? "")}/${file}`);
-        if (!placed) return;
-        file = placed;
-      } else if (!file.includes("/")) {
+      // A link to a note that doesn't exist yet: create it where lookup will find it (a bare name
+      // goes where new notes go, "./Note" and "../Note" in the linking note's folder).
+      const made = newNoteTarget(name, from);
+      if (!made) return;
+      let file = made.path;
+      if (made.bare) {
         const folder = fileSettings.newNoteFolder();
         file = folder ? `${folder}/${file}` : file;
       }

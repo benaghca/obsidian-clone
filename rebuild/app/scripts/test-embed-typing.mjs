@@ -1,14 +1,28 @@
 // Typing inside a rendered embed's source: the caret is in `![[...]]` while the embed is drawn as a
 // widget (a missing PDF, a PDF, an image). Keys land where the caret is, in order, including
-// `|300`. Native key input into the real editor against the in-memory mock vault.
+// `|300`. Keys typed on straight after a PDF embed is completed stay in the note. Native key input
+// into the real editor against the in-memory mock vault.
 import assert from 'node:assert/strict';
 import { withBrowser, sleep } from './browser.mjs';
 
+// A one-page PDF the viewer can read (a catalog, a page, a line of text).
+const PDF = `%PDF-1.4
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj
+4 0 obj<</Length 47>>stream
+BT /F1 36 Tf 20 100 Td (HELLO PDF) Tj ET
+endstream endobj
+5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj
+trailer<</Root 1 0 R>>
+%%EOF
+`;
+
 await withBrowser(async ({ send, run, press, click, check, open }) => {
-  await run(async () => {
+  await run(async pdf => {
     const { api } = await import('/src/api.ts');
-    await api.createNote('Doc.pdf', '%PDF-1.4\n%%EOF\n'); await api.createNote('Pic.png', 'png 40x30 #3a7'); await ws.vault.refreshFiles();
-  });
+    await api.createNote('Doc.pdf', pdf); await api.createNote('Bad.pdf', '%PDF-1.4\n%%EOF\n'); await api.createNote('Pic.png', 'png 40x30 #3a7'); await ws.vault.refreshFiles();
+  }, PDF);
   await open('Typing.md', 'intro\n', 250);
   await run(() => { ws.setMode('live'); });
   await click('.cm-line:first-child');
@@ -99,34 +113,46 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   check(await run(() => document.querySelector('.cm-content .pdf-embed iframe').style.width === '300px'), 'at the typed width, 300px');
 
   // ---- accepting the name from the completion list: the caret goes after ]] and the PDF loads.
-  // Its viewer takes focus as it loads; keys typed straight on, during that, stay in the note.
-  await reset('intro\n');
-  await press('ArrowDown');
-  await type('![[Doc.p');
-  check(await wait('.cm-tooltip-autocomplete'), 'link completion opens');
-  await run(() => { window.frameTook = false; window.addEventListener('blur', () => { if (document.activeElement?.tagName === 'IFRAME') window.frameTook = true; }); });
-  await press('Enter');
-  check(await wait('.cm-content .pdf-embed iframe'), 'the completed PDF embed is drawn');
-  // Keys typed in the instant the viewer holds focus go to it (Chromium routes them to the frame
-  // until it gives up focus): wait for the frame's load and the note getting focus back, then type.
-  let back = false;
-  for (let t = 0; t < 4000 && !back; t += 40) { await sleep(40); back = await run(() => window.frameTook && ws.view.hasFocus && document.hasFocus()); }
-  check(back, 'the note gets focus back from the loading PDF');
-  console.log(`(the PDF frame took focus while it loaded: ${await run(() => window.frameTook)})`);
-  const steady = ' and the notes go on';
-  await type(steady);
-  await is(`intro\n![[Doc.pdf]]${steady}|`, 'keys typed after the PDF loads land in the note, in order');
-  check(await run(() => ws.view.hasFocus), 'the note keeps focus');
+  // Keys typed straight on, without waiting for anything, all land in the note: the viewer never
+  // takes the focus. A readable PDF is drawn at once; one the viewer would open with a dialog
+  // (its dialog would take the focus) waits for a click.
+  const watchFocus = () => run(() => { window.frameTook = false; window.onblur = () => { if (document.activeElement?.tagName === 'IFRAME') window.frameTook = true; }; });
+  const completeAndType = async (stem, name, words) => {
+    await reset('intro\n');
+    await press('ArrowDown');
+    await type(`![[${stem}`);
+    check(await wait('.cm-tooltip-autocomplete'), `link completion opens for ${stem}`);
+    await watchFocus();
+    await press('Enter');
+    await type(words);
+    await sleep(1200);
+    await is(`intro\n![[${name}]]${words}|`, `keys typed straight after completing ![[${name}]] all land in the note, in order`);
+    check(!(await run(() => window.frameTook)) && await run(() => ws.view.hasFocus), `the PDF viewer never took the focus (${name})`);
+  };
+  const steady = ' and the notes go on while it loads';
+  await completeAndType('Doc.p', 'Doc.pdf', steady);
+  check(await count('.cm-content .pdf-embed iframe') === 1, 'the readable Doc.pdf is drawn in its frame');
+  await completeAndType('Bad.p', 'Bad.pdf', ' still typing');
+  check(await count('.cm-content .pdf-embed iframe') === 0 && await run(() => document.querySelector('.cm-content .pdf-embed .pdf-embed-hold')?.textContent.includes('“Bad.pdf” may not be a readable PDF')), 'the unreadable Bad.pdf waits: a note, no viewer');
+  await click('.cm-content .pdf-embed .pdf-embed-show');
+  check(await wait('.cm-content .pdf-embed iframe'), 'clicking "Show it" loads Bad.pdf in the viewer');
+  check(await doc() === 'intro\n![[Bad.pdf]] still typing', 'and leaves the note as typed');
 
-  // ---- a deliberate click into the just-loaded PDF (well under 2 s after it loaded) keeps its focus
-  // there; keys go to the PDF, not the note
-  await sleep(300);
-  const inside = await run(() => { const r = document.querySelector('.cm-content .pdf-embed iframe').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  // ---- a click into a PDF just after its frame loads (a fraction of a second: while da0ae36's
+  // guard still took focus back) keeps the focus there; keys then go to the PDF, not the note
+  await run(() => { window.loadedFrames = new WeakSet(); document.addEventListener('load', e => { if (e.target.tagName === 'IFRAME') window.loadedFrames.add(e.target); }, true); });
+  await reset('intro\n![[Doc.pdf]]\n');
+  let inside = null;
+  for (let t = 0; t < 3000 && !inside; t += 5) {
+    inside = await run(() => { const f = document.querySelector('.cm-content .pdf-embed iframe'); if (!f || !window.loadedFrames.has(f)) return null; const r = f.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+    if (!inside) await sleep(5);
+  }
+  check(!!inside, 'the PDF frame loads');
   await click(inside);
-  await sleep(600);
-  check(await run(() => document.activeElement?.tagName === 'IFRAME' && !ws.view.hasFocus), 'clicking into the loaded PDF focuses it, and focus stays there');
+  await sleep(800);
+  check(await run(() => document.activeElement?.tagName === 'IFRAME' && !ws.view.hasFocus), 'clicking into the PDF just after it loads focuses it, and focus stays there');
   await type('zz');
-  check(await doc() === `intro\n![[Doc.pdf]]${steady}`, 'keys typed then do not land in the note');
+  check(await doc() === 'intro\n![[Doc.pdf]]\n', 'keys typed then do not land in the note');
 
   // ---- an image: End, ArrowLeft x2, then the width
   await reset('intro\n![[Pic.png]]\nafter');

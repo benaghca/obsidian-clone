@@ -75,7 +75,8 @@ export function installHoverPreviews(ws: Workspace) {
         openLink: (href, where) => {
           const [note, anchor] = splitSubpath(href);
           // `source` is the chain's root editor, so every depth opens where the first preview would.
-          host.openLink(`${note ? resolve(note) ?? note : origin ?? ""}${anchor ? `#${anchor}` : ""}`, where, source);
+          // A missing note is created from the note this preview shows, in the root editor's pane.
+          host.openLink(`${note ? resolve(note) ?? note : origin ?? ""}${anchor ? `#${anchor}` : ""}`, where, source, origin ?? undefined);
           close();
         },
         linkExists: (href) => !!resolve(href),

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { formatLink, linkResolver, linkTargets, relativePath, resolveLink, rewriteLinks } from "./internal";
+import { formatLink, linkResolver, linkTargets, newNoteTarget, relativePath, resolveLink, rewriteLinks } from "./internal";
 
 const notes = [
   { name: "Ideas", path: "Ideas.md" },
@@ -296,4 +296,31 @@ test("renaming keeps a CRLF fence closed and preserves the carriage return", () 
   ].join("\r\n") + "\r\n");
   expect(rewrite(once.text)).toEqual({ text: once.text, count: 0 });
   expect(rewrite("```\r\n[[Old]]")).toEqual({ text: "```\r\n[[Old]]", count: 0 });
+});
+
+test("a missing link's new note is the path lookup then finds", () => {
+  const from = "Jobs/Alpha.md";
+  // Create where newNoteTarget says, then the same target must resolve to it.
+  const made = (target: string) => {
+    const t = newNoteTarget(target, from);
+    if (!t) return null;
+    const path = `${t.path}.md`;
+    expect(resolveLink(target, from, [{ name: path.split("/").pop()!.slice(0, -3), path }])).toBe(path);
+    return t;
+  };
+  expect(made("./Caf%C3%A9.md")).toEqual({ path: "Jobs/Café", bare: false });
+  expect(made("./Caf%C3%A9")).toEqual({ path: "Jobs/Café", bare: false });
+  expect(made("../Crew/New%20one.md")).toEqual({ path: "Crew/New one", bare: false });
+  expect(made("./Owner")).toEqual({ path: "Jobs/Owner", bare: false });
+  expect(made("../Top")).toEqual({ path: "Top", bare: false });
+  expect(made("Plain name")).toEqual({ path: "Plain name", bare: true });
+  expect(made("Crew/Sub/Deep")).toEqual({ path: "Crew/Sub/Deep", bare: false });
+  expect(newNoteTarget("./Owner", "Root.md")).toEqual({ path: "Owner", bare: false });
+  // Above the vault folder, encoded or not: nothing.
+  expect(newNoteTarget("../../Out", from)).toBeNull();
+  expect(newNoteTarget("%2E%2E/%2E%2E/Out", from)).toBeNull();
+  expect(newNoteTarget("..%2F..%2FOut", from)).toBeNull();
+  expect(newNoteTarget("Crew/../../Out", from)).toBeNull();
+  // No note name: a folder, the note's own folder, ".md".
+  for (const t of ["./", ".", "..", "../", "%2E%2F", "Crew/", "./.md", ".md", ""]) expect(newNoteTarget(t, from), t).toBeNull();
 });

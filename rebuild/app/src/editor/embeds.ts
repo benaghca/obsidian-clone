@@ -368,36 +368,25 @@ export class PdfWidget extends DrawnWidget {
     const fail = (text: string) => {
       if (held) dom.replaceChildren(text);
     };
-    let guard: AbortController | null = null;
     const load = () => {
-      guard?.abort();
       frame.removeAttribute("src");
       frame.remove();
       held?.release();
       const mine = (held = host.media(path));
-      mine.url.then(
-        (url) => {
+      Promise.all([mine.url, mine.quiet ?? true]).then(
+        ([url, quiet]) => {
           if (held !== mine) return;
-          dom.replaceChildren(frame, actions);
-          frame.src = url;
-          dom.classList.add("is-loaded");
-          // The browser's PDF viewer focuses itself as it loads, and keys being typed into the note
-          // would go into it. While this frame loads (until shortly after its load event), the
-          // note's focus moving into it goes straight back; a click into it later works as usual.
-          if (view.hasFocus) {
-            const g = (guard = new AbortController());
-            const back = () => {
-              if (g.signal.aborted || !frame.isConnected || document.activeElement !== frame) return;
-              view.focus();
-            };
-            // Deferred: focus moved back from inside that blur event leaves the keys going to the frame.
-            const blurred = () => setTimeout(back);
-            view.contentDOM.addEventListener("blur", blurred, { signal: g.signal });
-            window.addEventListener("blur", blurred, { signal: g.signal });
-            // The viewer takes focus about 80 ms after the load event; past that, focus is the user's.
-            frame.addEventListener("load", () => setTimeout(() => g.abort(), 400), { once: true, signal: g.signal });
-            setTimeout(() => g.abort(), 5000);
-          }
+          const show = () => {
+            dom.replaceChildren(frame, actions);
+            frame.src = url;
+            dom.classList.add("is-loaded");
+          };
+          if (quiet) return show();
+          // The viewer would open a dialog for this file (unreadable, or it may ask for a
+          // password), and the dialog takes the keyboard focus from the note: it waits for a click.
+          const ask = h("button", { class: "pdf-embed-show", type: "button" }, "Show it");
+          ask.addEventListener("click", show);
+          dom.replaceChildren(h("span", { class: "pdf-embed-hold" }, `“${fileName(path)}” may not be a readable PDF, or may ask for a password.`, ask), actions);
         },
         (err) => held === mine && fail(mediaFailText(err, "pdf")),
       );
@@ -406,7 +395,6 @@ export class PdfWidget extends DrawnWidget {
     const unwatch = host.watch(path, load);
     onDestroy(dom, () => {
       unwatch();
-      guard?.abort();
       frame.removeAttribute("src");
       held?.release();
     });
