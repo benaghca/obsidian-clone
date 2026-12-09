@@ -73,8 +73,12 @@ test("a drag while a title stage is pending redraws on-screen tiles at once and 
   // Panning right brings the edge's third tile on screen; the stage has it, the screen does not yet.
   drawing.mode(true,-4,{...view,x:0});untilPublish();
   a.y+=50;drawing.changed(new Set(["a"]));
-  const c=edgeCurve(a,b,edges[0]),far=edgeTiles(c,{x:-500,y:-1500,width:3000,height:3000},1024).find(t=>t.x===2048)!;
-  expect(live().some(el=>el.getAttribute("d")!.includes(clippedEdge(c,far)))).toBe(true);
+  const c=edgeCurve(a,b,edges[0]),now=edgeTiles(c,{x:-500,y:-1500,width:3000,height:3000},1024);
+  // A new tile (x 2048), and one whose origin (x 1024) the screen had, cut at 476 px wide, now 1024.
+  const far=now.find(t=>t.x===2048)!,wider=now.find(t=>t.x===1024)!;expect(wider.width).toBe(1024);
+  for(const tile of [far,wider])expect(live().some(el=>el.getAttribute("d")!.includes(clippedEdge(c,tile)))).toBe(true);
+  // The old, narrower box no longer draws the moved edge.
+  const narrow=clippedEdge(c,{...wider,width:476});expect(narrow).toBeTruthy();expect(live().some(el=>el.getAttribute("d")!.includes(narrow))).toBe(false);
   flush();const landed=pieces();
   drawing.settle();flush();expect(landed).toEqual(pieces());drawing.dispose();
 });

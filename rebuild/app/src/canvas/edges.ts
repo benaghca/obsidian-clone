@@ -124,13 +124,19 @@ export function canvasEdges(world: HTMLElement, drawing: SVGSVGElement, edges: C
     if (staged) { staged.group.append(line); staged.batches.push(batch); } else { drawing.append(line); show(batch); }
     refreshBatch(batch); return batch;
   }
-  /** Redraw moved title-mode edges in the batches on screen, adding any tile they now cross. */
+  const sameBox = (a?: Box, b?: Box) => a?.x === b?.x && a?.y === b?.y && a?.width === b?.width && a?.height === b?.height;
+  /** Redraw moved title-mode edges in the batches on screen, adding any tile they now cross.
+   * A batch from an older viewport can share a tile's origin but not its size (tiles are cut
+   * to the viewport): the moved edge is hidden there and drawn in a batch for the current tile. */
   function moveTitles(affected: CanvasEdge[]) {
     const touched = new Set<Batch>();
     for (const edge of affected) {
-      const old = membership.get(edge.id);
-      if (old) for (const batch of old) { batch.paths.delete(edge.id); touched.add(batch); }
-      for (const box of tiles(edge)) if (![...old ?? []].some(batch => batch.box?.x === box?.x && batch.box?.y === box?.y)) {
+      const old = membership.get(edge.id), now = tiles(edge);
+      if (old) for (const batch of old) {
+        if (now.some(box => sameBox(box, batch.box))) batch.paths.delete(edge.id); else batch.paths.set(edge.id, "");
+        touched.add(batch);
+      }
+      for (const box of now) if (![...old ?? []].some(batch => sameBox(batch.box, box))) {
         const path = box ? clippedEdge(curve(edge), box) : pathOf(edge);
         if (path) addBatch([edge], box, new Map([[edge.id,path]]));
       }
