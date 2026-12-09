@@ -120,17 +120,18 @@ export function createList(host: ListHost) {
     });
   }
 
-  function propertyText(entry: Entry, key: string): string {
+  /** A value's display text; `failed` when it can't be shown (a formula error, or over the display limits). */
+  function propertyText(entry: Entry, key: string): { text: string; failed: boolean } {
     const value = entry.context.get(key);
-    if (isFormulaError(value)) return "#ERROR!";
-    if (value === null || value === "" || (Array.isArray(value) && !value.length)) return "";
-    try { return displayValue(value); } catch { return "#ERROR!"; }
+    if (isFormulaError(value)) return { text: "#ERROR!", failed: true };
+    if (value === null || value === "" || (Array.isArray(value) && !value.length)) return { text: "", failed: false };
+    try { return { text: displayValue(value), failed: false }; } catch { return { text: "#ERROR!", failed: true }; }
   }
 
   /** The value as nodes: a list's items one by one at every nesting level, so a link can't be made across two items. */
   function propertyNodes(entry: Entry, key: string, path: string, text: string) {
     const value = entry.context.get(key);
-    if (!Array.isArray(value) || isFormulaError(value)) return linkNodes(host.ws, host.group, path, text);
+    if (!Array.isArray(value)) return linkNodes(host.ws, host.group, path, text);
     const nodes = (item: Value, depth: number): (string | HTMLElement)[] => {
       if (!Array.isArray(item)) return linkNodes(host.ws, host.group, path, displayValue(item));
       if (depth > 50) throw Error("Value nesting is too deep");
@@ -152,10 +153,10 @@ export function createList(host: ListHost) {
     let any = false;
     for (const key of model!.columns) {
       if (key === "file.name") continue;
-      const text = propertyText(entry, key);
+      const { text, failed } = propertyText(entry, key);
       if (!text) continue;
       any = true;
-      props.append(h("span", { class: "bases-list-sep" }, separator), h("span", { class: "bases-list-prop", "data-property": key, "data-value": text, title: model!.label(key) }, ...propertyNodes(entry, key, path, text)));
+      props.append(h("span", { class: "bases-list-sep" }, separator), h("span", { class: "bases-list-prop", "data-property": key, "data-value": text, title: model!.label(key) }, ...(failed ? [text] : propertyNodes(entry, key, path, text))));
     }
     if (any) item.append(props);
     item.addEventListener("click", e => { if ((e.target as Element).closest("a,button")) return; open(e); });

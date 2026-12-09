@@ -44,8 +44,10 @@ const files = {
   'Projects/Contact.md': 'Projects contact page.\n',
   'Ctx/A%20B.md': 'Literal percent file.\n',
   'Ctx/A B.md': 'Decoy with a space.\n',
-  'Ctx/Epsilon.md': '---\nowner: "[[./Contact]] and [[Ctx/A%2520B]] and [[./Z%2520Q]] and [[./Y%2520W]]"\nsplit:\n  - "[[North"\n  - "South]]"\nstatus: todo\n---\nEpsilon\n',
-  'Projects/Dashboard.md': '# Dashboard\n\n' + [['cards', 'Cards'], ['list', 'List'], ['kanban', 'Board']].map(([type, name]) => `\`\`\`base\nfilters: 'file.name == "Epsilon"'\nformulas:\n  nest: 'list(list("[[North", "South]]"), "x")'\nviews:\n  - type: ${type}\n    name: ${name}\n    order:\n      - file.name\n      - owner\n      - split\n      - formula.nest\n${type === 'kanban' ? '    groupBy:\n      property: status\n' : ''}\`\`\`\n`).join('\n') + '\nEnd.\n',
+  'Ctx/Epsilon.md': '---\nowner: "[[./Contact]] and [[Ctx/A%2520B]] and [[./Z%2520Q]] and [[./Y%2520W]]"\nsplit:\n  - "[[North"\n  - "South]]"\nfar: "[[Sub%2F..%2FQuux]]"\nout: "[[../../../Nope]]"\nhidden: "[[.obsidian/Nope]]"\ngone: "[[./Gone]]"\nstatus: todo\n---\nEpsilon\n',
+  // Two values that each display, whose joined text is over the 100,000-character display limit.
+  'Ctx/Eta.md': `---\nbig:\n  - ${'x'.repeat(60000)}\n  - ${'y'.repeat(60000)}\nstatus: todo\n---\nEta\n`,
+  'Projects/Dashboard.md': '# Dashboard\n\n' + [['cards', 'Cards'], ['list', 'List'], ['kanban', 'Board']].map(([type, name]) => `\`\`\`base\nfilters: 'file.name == "Epsilon"'\nformulas:\n  nest: 'list(list("[[North", "South]]"), "x")'\nviews:\n  - type: ${type}\n    name: ${name}\n    order:\n      - file.name\n      - owner\n      - split\n      - formula.nest\n      - far\n      - out\n      - hidden\n      - gone\n${type === 'kanban' ? '    groupBy:\n      property: status\n' : ''}\`\`\`\n`).join('\n') + '\n```base\nfilters: \'file.name == "Eta"\'\nviews:\n  - type: list\n    name: Big\n    order:\n      - file.name\n      - big\n```\n\nEnd.\n',
 };
 
 // Where each view draws a property's value, and what stands for a row there.
@@ -186,7 +188,7 @@ await withBrowser(async ({ send, run, press, click, move, point, check }) => {
     await sleep(400);
   };
   const scrollTo = async sel => { await run(sel => document.querySelector(sel).scrollIntoView({ block: 'center' }), sel); await sleep(400); };
-  const dropContact = () => run(async () => { const { api } = await import('/src/api.ts'); for (const p of ['Ctx/Contact.md', 'Ctx/Z%20Q.md', 'Ctx/Y%20W.md', 'Ctx/Z%2520Q.md', 'Ctx/Y%2520W.md']) await api.deletePath(p, true).catch(() => {}); await ws.vault.refreshFiles(); await ws.vault.refreshLinks(); });
+  const dropContact = () => run(async () => { const { api } = await import('/src/api.ts'); for (const p of ['Ctx/Quux.md', 'Ctx/Contact.md', 'Ctx/Z%20Q.md', 'Ctx/Y%20W.md', 'Ctx/Z%2520Q.md', 'Ctx/Y%2520W.md']) await api.deletePath(p, true).catch(() => {}); await ws.vault.refreshFiles(); await ws.vault.refreshLinks(); });
   for (const view of Object.keys(VIEWS)) {
     const v = VIEWS[view];
     const tag = s => `${view} embedded: ${s}`;
@@ -254,7 +256,44 @@ await withBrowser(async ({ send, run, press, click, move, point, check }) => {
     await dashboard();
     assert.deepEqual((await shown(view, 'Epsilon', 'owner', 'Ctx')).links[3], ['./Y%2520W', 'Ctx/Y%2520W.md', false], tag('the clicked note resolves'));
     check(true, tag('afterwards [[./Y%2520W]] resolves too'));
+
+    // Row-relative targets with dot segments: the note is made where the resolver looks for it, a path
+    // that can't be made (out of the vault, a hidden folder, a refused create) says so
+    const only = prop => `${v.value('Epsilon', prop, 'Ctx')} a.internal-link`;
+    const notice = () => run(() => document.querySelector('.bases-notices')?.textContent ?? '');
+    const noticeGone = () => wait(async () => !await notice(), 'notices fade', 4000);
+    await dropContact();
+    await dashboard();
+    await scrollTo(only('far'));
+    await run(sel => document.querySelector(sel).focus(), only('far'));
+    await press('Enter');
+    await wait(async () => await active() === 'Ctx/Quux.md', tag(`Enter on [[Sub%2F..%2FQuux]] creates Ctx/Quux.md (got ${await active()})`));
+    check(await hasFile('Ctx/Quux.md') && !await run(() => ws.vault.files.some(f => f.path.includes('..'))), tag('a path with dot segments is made under the row\'s folder, with no ".." in any path'));
+    await dashboard();
+    assert.deepEqual((await shown(view, 'Epsilon', 'far', 'Ctx')).links, [['Sub%2F..%2FQuux', 'Ctx/Quux.md', false]], tag('far link resolves'));
+    check(true, tag('afterwards [[Sub%2F..%2FQuux]] resolves to the note that was made'));
+    for (const [prop, said] of [['out', 'out of the vault'], ['hidden', 'a hidden folder']]) {
+      await scrollTo(only(prop));
+      await click(only(prop));
+      await wait(async () => (await notice()).includes("Can't make a note"), tag(`a notice for a link ${said}`), 3000);
+      check(await active() === 'Projects/Dashboard.md' && !await hasFile('Nope.md') && !await hasFile('.obsidian/Nope.md'), tag(`a link ${said} makes no note and opens none`));
+      await noticeGone();
+    }
+    await run(async () => { const { api } = await import('/src/api.ts'); window.createNote = api.createNote; api.createNote = () => Promise.reject(new Error('refused')); });
+    await scrollTo(only('gone'));
+    await click(only('gone'));
+    await wait(async () => (await notice()).includes("Couldn't create"), tag('a notice when the vault refuses the new note'), 3000);
+    check(await active() === 'Projects/Dashboard.md', tag('a refused create is reported and opens nothing'));
+    await run(async () => { const { api } = await import('/src/api.ts'); api.createNote = window.createNote; });
+    await noticeGone();
   }
+
+  // ---- a list over the display limit is an error in the List view, not two long strings
+  await dashboard();
+  await wait(() => run(() => !!document.querySelector('.bases-list-item[data-path="Ctx/Eta.md"]')), 'the Eta row drawn', 15000);
+  const big = await run(() => { const el = document.querySelector('.bases-list-item[data-path="Ctx/Eta.md"] .bases-list-prop[data-property="big"]'); return el && { text: el.textContent, value: el.dataset.value }; });
+  assert.deepEqual(big, { text: '#ERROR!', value: '#ERROR!' }, `big ${JSON.stringify(big)?.slice(0, 120)}`);
+  check(true, 'two 60,000-character list items (over the combined display limit) show #ERROR! in the List view, as data-value says');
 
   // ---- the files keep Obsidian's formats
   assert.equal(await readFile('Jobs.base'), BASE);

@@ -1,22 +1,12 @@
 import { createNote, fileSettings } from "../fileOps";
-import { markdownURL } from "../links/internal";
-import { fileName, isNoteFile, parentDir } from "../paths";
 import { h } from "../shell/dom";
 import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
 import type { Value } from "./expression";
+import { newNotePath } from "./linkPath";
+import { baseNotice } from "./notice";
 
 const LINK = /!?\[\[([^\]|#\n]*)(#[^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
-
-/** A link target as the vault resolver reads it: Markdown escapes removed, percent escapes decoded once. */
-function decoded(name: string): string {
-  const text = markdownURL(name.trim());
-  try {
-    return /%[0-9a-f]{2}/i.test(text) ? decodeURIComponent(text) : text;
-  } catch {
-    return text;
-  }
-}
 
 /** The non-empty items of a list at every nesting level, as strings: a link is never drawn across two items. */
 export function leaves(value: Value, depth = 0): string[] {
@@ -25,39 +15,22 @@ export function leaves(value: Value, depth = 0): string[] {
   return value.flatMap((item) => leaves(item, depth + 1));
 }
 
-/** "a/b" + "../c/./d" as "a/c/d"; null when it climbs out of the vault. */
-function joinRelative(dir: string, rel: string): string | null {
-  const out = dir ? dir.split("/") : [];
-  for (const part of rel.split("/")) {
-    if (!part || part === ".") continue;
-    if (part !== "..") out.push(part);
-    else if (!out.pop()) return null;
-  }
-  return out.join("/");
-}
-
 /**
  * Open a row's link. The note is looked up from the row's note, at the click, and opened by the path
  * found, so the target does not go through the link resolver a second time (which decodes percent
- * escapes and resolves from the active pane's note). A link to no note creates one beside the row's note
- * when the link is relative, and where `openLink` would put it otherwise. The new note is named from the
- * target decoded the way the resolver decodes it, so the link finds it afterwards.
+ * escapes and resolves from the active pane's note). A link to no note creates one at `newNotePath`;
+ * when there is no valid path, or the vault refuses the new note, a notice says so.
  */
 async function follow(ws: Workspace, group: Group, from: string, name: string, sub: string, where: Parameters<Workspace["openLink"]>[1]) {
   let path = name ? ws.resolve(name, from) : from;
   if (!path) {
-    let file = decoded(name);
-    if (isNoteFile(file)) file = file.slice(0, -3);
-    else if (fileName(file).toLowerCase() === ".md") return;
-    if (/^\.\.?\//.test(file)) {
-      const joined = joinRelative(parentDir(from), file);
-      if (!joined) return;
-      file = joined;
-    } else if (!file.includes("/")) {
-      const folder = fileSettings.newNoteFolder();
-      file = folder ? `${folder}/${file}` : file;
+    const file = newNotePath(name, from, fileSettings.newNoteFolder());
+    if (!file) return baseNotice(`Can't make a note for “${name}”.`);
+    try {
+      path = (await createNote(ws, file)).path;
+    } catch {
+      return baseNotice(`Couldn't create “${file}”.`);
     }
-    path = (await createNote(ws, `${file}.md`)).path;
   }
   await ws.open(path, { where, heading: sub ? sub.slice(1) : undefined, group });
 }
