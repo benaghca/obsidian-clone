@@ -16,7 +16,7 @@ So a list property's `[[links]]` were raw in these three views too (the FW note 
 ## After
 | View | After |
 |---|---|
-| Cards | `Ivo Brandt` is a link (`a.internal-link`, `data-href="Crew/Ivo Brandt.md"`); the alias shows as the link text; text around links stays; a missing note's link is faded (`is-unresolved`); a list item `[[Ada Park]]` is a link inside its pill beside the plain `plain` pill |
+| Cards | `Ivo Brandt` is a link (`a.internal-link`, `data-preview-path="Crew/Ivo Brandt.md"`); the alias shows as the link text; text around links stays; a missing note's link is faded (`is-unresolved`); a list item `[[Ada Park]]` is a link inside its pill beside the plain `plain` pill |
 | List | same, inline after the note name, in the `bases-list-prop` span |
 | Kanban | same as Cards, inside the card |
 
@@ -50,7 +50,7 @@ Production: `linkText.ts` +32, `cards.ts` +4/-2, `kanban.ts` +5/-4, `list.ts` +2
 - `package.json`: FW also adds scripts to the single-line `test`/`posttest` entries, so merging both will conflict on those lines (keep both script names).
 - Markdown links `[text](Note.md)` in a text property are not drawn as links (as in FW's table).
 - Only `[[...]]` in the value is parsed; a link inside a formula's string result is drawn too (same text path), a link in a number or date is not applicable.
-- Links with a `#heading` open through `ws.openLink` (the same call the table uses); the relative-link behaviour of `links/internal.ts` is not touched, and `ws.resolve` is what decides the target. No relative-link change was needed.
+- Links with a `#heading` open through `ws.open(path, { heading })` after `ws.resolve` has found the note from the row's note (see review round 1); `links/internal.ts` is not touched. No relative-link change was needed.
 - The real Tauri app was not run (no private sway session); everything is headless Chromium against Vite and the mock vault.
 
 ## Review round 1 (FAIL) fixes
@@ -88,3 +88,23 @@ The old test focused a card directly, which turns on its links through the focus
 
 ### Still open
 - The FW table-cell link follows the same two problems (resolves again from the active pane, `data-href` loses the click in an embedded table). The change needed in `cells.ts`: use the resolved path with `ws.open` and `data-preview-path`, as `linkText.ts` now does; or let the table cell use `linkNodes`.
+
+## Review round 2 (FAIL) fixes
+
+Branch tip for the fixes: `dfd2d9b` (the notes commit after it changes only this file). Every build and test ran through `gheavy`, one at a time.
+
+### Blocker: a missing percent-encoded link was created under the wrong name
+`follow()` looked a link up with the vault resolver, which decodes percent escapes once, but created the missing note after replacing only `%20`. `[[./A%2520B]]` with no such file made `Ctx/A%2520B.md`, while every later lookup wanted `Ctx/A%20B.md`, so the link stayed unresolved and the next activation tried to create the file again. Fix (`linkText.ts`, `links/internal.ts` untouched): `decoded()` applies the resolver's rule (`markdownURL`, then `decodeURIComponent` when there is a `%xx`) to the name before it is made into a file name, so lookup and creation agree. `[[A%20B]]` still creates `A B.md`.
+
+Test (every view, embedded Base in `Projects/Dashboard.md`, row `Ctx/Epsilon.md`): Enter on `[[./Z%2520Q]]` creates `Ctx/Z%20Q.md` (and not `Ctx/Z%2520Q.md`), then the link resolves to it (preview path `Ctx/Z%2520Q.md`, no longer faded), a click on it opens it without creating again; a real click on `[[./Y%2520W]]` creates `Ctx/Y%20W.md` and the link resolves afterwards. Run on the previous `src/`: `Enter on [[./Z%2520Q]] creates Ctx/Z%20Q.md (got Ctx/Z%2520Q.md)`.
+
+### Should-fix: nested lists could still make a link across items
+`displayValue` joined a nested list before the links were parsed (List), and Cards/Kanban turned each item into a string (`String(["[[North","South]]"])` is `[[North,South]]`). Now `leaves()` (new, `linkText.ts`) flattens a list at every nesting level into its non-empty items, one pill per item in Cards and Kanban, and List walks the nesting with `, ` between items. The test uses a formula, `list(list("[[North", "South]]"), "x")` (the Bases expression language has no list literal, and front matter cannot nest lists), shown as a column in the embedded Cards, List and Kanban views: no link, the raw text stays. Run on the previous `src/`: `Cards embedded: nested list {"text":"North,Southx","links":[["North,South",null,true]]}`. A nested list's items in Cards and Kanban are now separate pills (before they were one pill joined with commas).
+
+### Nit
+The two stale mentions of `data-href` and `ws.openLink` in "After" and "Known gaps" now say `data-preview-path` and `ws.open`.
+
+### Checks on `dfd2d9b`
+- `tsc --noEmit` clean; `vitest run src/bases` 501 pass; `npm run audit:offline` passes.
+- Full chain run command by command through the gate: 103 pass; the only failures are `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`, the same four that fail on main (checked earlier with main's `src/` swapped in).
+- Diff since the last review (`50a09f3`): `linkText.ts` +22/-2, `list.ts` +8/-3, `cards.ts` +2/-5, `kanban.ts` +2/-2, test +34/-4.
