@@ -143,6 +143,8 @@ export class TableWidget extends BlockWidget {
         // The note on screen matches the widget text at its live position.
         const matched = !paint && view.state.sliceDoc(origin, origin + text.length) === text;
         painted = paint ? withFootnotePaint(paint, draw) : matched ? withFootnoteSlice(origin, text.length, view.state, draw) : draw();
+        // Painted from its own text, offset for offset.
+        painted.home = { dom, at: (pos) => pos };
         const lines = widget.text.split("\n");
         const align = alignments(lines[1] ?? "");
         const columns = splitRow(lines[0]).length;

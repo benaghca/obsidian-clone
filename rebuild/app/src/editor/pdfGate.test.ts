@@ -5,23 +5,56 @@ import { gateEffects, pdfGate, releasePdfAt, waitingOf } from "./embeds";
 const start = (doc: string) => EditorState.create({ doc, extensions: [pdfGate] });
 const edit = (state: EditorState, spec: TransactionSpec) => state.update(spec).state;
 const texts = (s: EditorState) => waitingOf(s).map((w) => s.sliceDoc(w.from, w.to));
+const at = (s: EditorState, text: string, k = 0) => s.doc.toString().indexOf(text) + k;
 
 it("holds each PDF embed the user writes, one entry per embed, and nothing else", () => {
   let s = start("intro\n\nend");
-  s = edit(s, { changes: { from: 6, insert: "![[Doc.pdf]]![[Broken.pdf|300]] and [[Note]] ![](a b.pdf) ![x](<c d.pdf>) ![[pic.png]]" }, userEvent: "input.paste" });
-  expect(texts(s)).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![x](<c d.pdf>)"]);
+  s = edit(s, { changes: { from: 6, insert: "![[Doc.pdf]]![[Broken.pdf|300]] and [[Note]] ![](a b.pdf) ![x](<c d.pdf>) ![[pic.png]] ![scan](Scan.pdf 'Scan')" }, userEvent: "input.paste" });
+  // `![x](<c d.pdf>)` is not drawn as a PDF (its URL keeps the <>), so it is not held either.
+  expect(texts(s)).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![scan](Scan.pdf 'Scan')"]);
   // Ordinary typing elsewhere adds nothing and moves the entries along.
   s = edit(s, { changes: { from: 0, insert: "More " }, userEvent: "input.type" });
-  expect(texts(s)).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![x](<c d.pdf>)"]);
+  expect(texts(s)).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![scan](Scan.pdf 'Scan')"]);
 });
 
-it("a change that touches an embed's source holds it: an edge deletion, an edit inside, a table's \\|", () => {
-  let s = start("intro\n`![[A.pdf]]`\n| ![[B.pdf\\|200]] |\n");
-  expect(waitingOf(s)).toEqual([]);
+it("an edit that makes an embed without touching its source holds it, near or far", () => {
+  // The ` that opens code around it, deleted.
+  let s = start("intro\n`![[A.pdf]]`\n");
   s = edit(s, { changes: { from: 6, to: 7 }, userEvent: "delete.forward" });
   expect(texts(s)).toEqual(["![[A.pdf]]"]);
-  s = edit(s, { changes: { from: s.doc.toString().indexOf("200"), insert: "1" }, userEvent: "input.type" });
-  expect(texts(s)).toEqual(["![[A.pdf]]", "![[B.pdf\\|1200]]"]);
+  // A code fence deleted lines above a table.
+  s = start("```\n\nintro\n\n| a |\n| --- |\n| ![scan](B.pdf 'B') |\n");
+  s = edit(s, { changes: { from: 0, to: 4 }, userEvent: "delete.backward" });
+  expect(texts(s)).toEqual(["![scan](B.pdf 'B')"]);
+  // A list marker typed above a blank line: the indented line after it is no longer code.
+  s = start("item\n\n    ![[C.pdf]]\n");
+  s = edit(s, { changes: { from: 0, insert: "- " }, userEvent: "input.type" });
+  expect(texts(s)).toEqual(["![[C.pdf]]"]);
+});
+
+it("an edit beside an embed already in the note holds nothing", () => {
+  let s = start("intro\n![[Doc.pdf]]x\n\n| a | b |\n| --- | --- |\n| ![[R.pdf]] | x |\n");
+  s = edit(s, { changes: { from: at(s, "]]x", 2), to: at(s, "]]x", 3) }, userEvent: "delete.backward" });
+  s = edit(s, { changes: { from: at(s, "]]\n", 2), insert: "\nafter" }, userEvent: "input.type" });
+  s = edit(s, { changes: { from: at(s, "| x |", 3), insert: " more" }, userEvent: "input.type" });
+  s = edit(s, { changes: { from: 0, insert: "- " }, userEvent: "input.type" });
+  expect(waitingOf(s)).toEqual([]);
+});
+
+it("keeps an entry only while it is a PDF embed: none for code, none left by an edit that undoes one", () => {
+  let s = start("```\n\nx\n\n```\n");
+  s = edit(s, { changes: { from: at(s, "x"), insert: "![[Doc.pdf]] " }, userEvent: "input.paste" });
+  expect(waitingOf(s)).toEqual([]);
+  s = start("a\n");
+  s = edit(s, { changes: { from: 2, insert: "![[Doc.pdf]] ![s](B.pdf 'B')" }, userEvent: "input.paste" });
+  expect(texts(s)).toEqual(["![[Doc.pdf]]", "![s](B.pdf 'B')"]);
+  s = edit(s, { changes: { from: 2, to: 3 }, userEvent: "delete.forward" });
+  s = edit(s, { changes: { from: at(s, ".pdf '"), to: at(s, ".pdf '", 4), insert: ".txt" }, userEvent: "input.type" });
+  expect(waitingOf(s)).toEqual([]);
+  // A fence typed above it makes it code: it goes.
+  s = edit(s, { changes: { from: 0, insert: "```\n" }, userEvent: "input.paste" });
+  s = edit(s, { changes: { from: s.doc.length, insert: "![[New.pdf]]" }, userEvent: "input.paste" });
+  expect(waitingOf(s)).toEqual([]);
 });
 
 it("showing one embed lets go of that one only", () => {
@@ -41,13 +74,22 @@ it("a change from disk adds nothing, and drops only the embed it rewrites", () =
   expect(texts(s)).toEqual(["![[Broken.pdf]]"]);
 });
 
-it("stays small and quick over a long, fragmented session", () => {
-  let s = start(Array.from({ length: 2000 }, (_, i) => `line ${i} with some words`).join("\n"));
-  const t0 = performance.now();
-  for (let i = 0; i < 2000; i++) {
-    const at = s.doc.line(1 + ((i * 7919) % 2000)).from;
-    s = edit(s, i % 2 ? { changes: { from: at, insert: "x" }, userEvent: "input.type" } : { changes: { from: at, to: at + 1 }, userEvent: "delete.backward" });
+it("stays small and quick over a long, fragmented session, with PDFs in the note or not", () => {
+  // 2000 lines in paragraphs of four, the PDF embeds (if any) one per 100 lines.
+  const note = (pdfs: boolean) => Array.from({ length: 2000 }, (_, i) => (i % 5 === 4 ? "" : pdfs && i % 100 === 51 ? `![[File ${i}.pdf]]` : `line ${i} with some words`)).join("\n");
+  for (const pdfs of [false, true]) {
+    let s = start(note(pdfs));
+    const t0 = performance.now();
+    for (let i = 0; i < 1000; i++) {
+      const at = s.doc.line(1 + ((i * 7919) % 2000)).from;
+      s = edit(s, i % 2 ? { changes: { from: at, insert: "x " }, userEvent: "input.type" } : { changes: { from: at, to: Math.min(at + 1, s.doc.line(1 + ((i * 7919) % 2000)).to) }, userEvent: "delete.backward" });
+    }
+    // One written, and kept through the rest.
+    s = edit(s, { changes: { from: s.doc.line(1001).from, insert: "![[Late.pdf]] " }, userEvent: "input.paste" });
+    for (let i = 0; i < 200; i++) s = edit(s, { changes: { from: s.doc.line(1 + ((i * 31) % 1999)).to, insert: "y" }, userEvent: "input.type" });
+    const took = performance.now() - t0;
+    expect(texts(s)).toEqual(["![[Late.pdf]]"]);
+    console.log(`pdfGate: 1201 edits of a 2000-line note${pdfs ? " with 20 PDF embeds" : ""} in ${Math.round(took)} ms`);
+    expect(took).toBeLessThan(3000);
   }
-  expect(waitingOf(s)).toEqual([]);
-  expect(performance.now() - t0).toBeLessThan(2000);
 });

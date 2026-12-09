@@ -28,7 +28,7 @@ import { h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { DrawingEmbedWidget } from "../drawing/embed";
 import { mediaKind } from "../media";
-import { BaseWidget, editingEmbed, embedSize, IMAGE_EXT, ImageWidget, MediaWidget, NoteEmbedWidget, PdfWidget } from "./embeds";
+import { BaseWidget, editingEmbed, embedSize, IMAGE_EXT, ImageWidget, MediaWidget, NoteEmbedWidget, PdfWidget, pdfEmbedFile } from "./embeds";
 import { type HighlightColor, highlightColor } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
@@ -193,6 +193,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   // caret is; a widget over the caret would take them elsewhere.
   const drawn = (from: number, to: number) => editing !== from && !sel.some((r) => (r.from > from && r.from < to) || (r.to > from && r.to < to));
 
+  const slice = (from: number, to: number) => doc.sliceString(from, to);
   const hide = (from: number, to: number) => {
     if (to > from) decos.push(hidden.range(from, to));
   };
@@ -407,11 +408,13 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     } else if (drawn(node.from, node.to)) {
       const file = href.split("#")[0];
       const kind = mediaKind(file);
+      // A PDF: what the note's PDF gate holds, by the same test.
+      const pdf = pdfEmbedFile(node, slice);
       if (kind === "audio" || kind === "video") {
         const widget = new MediaWidget(kind, resolve(file), raw, url.from - node.from, embedSize(alt), node.to - node.from);
         decos.push(Decoration.replace({ widget }).range(node.from, node.to));
-      } else if (kind === "pdf") {
-        const widget = new PdfWidget(resolve(file), raw, url.from - node.from, embedSize(alt), node.to - node.from, doc.sliceString(node.from, node.to));
+      } else if (pdf !== null) {
+        const widget = new PdfWidget(resolve(pdf), raw, url.from - node.from, embedSize(alt), node.to - node.from);
         decos.push(Decoration.replace({ widget }).range(node.from, node.to));
       }
     }
@@ -434,13 +437,15 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     }
     const file = src.split("#")[0];
     const kind = mediaKind(file);
-    if (kind === "audio" || kind === "video" || kind === "pdf") {
+    // A PDF: what the note's PDF gate holds, by the same test.
+    const pdf = pdfEmbedFile(node, slice);
+    if (kind === "audio" || kind === "video" || pdf !== null) {
       if (!drawn(from, node.to)) return false;
       const aliasText = alias ? doc.sliceString(alias.from, alias.to) : null;
       const size = embedSize(aliasText ?? "");
-      const widget = kind === "pdf"
-        ? new PdfWidget(resolve(file), src, target.from - from, size, node.to - from, doc.sliceString(from, node.to))
-        : new MediaWidget(kind, resolve(file), src, target.from - from, size, node.to - from);
+      const widget = pdf !== null
+        ? new PdfWidget(resolve(pdf), src, target.from - from, size, node.to - from)
+        : new MediaWidget(kind as "audio" | "video", resolve(file), src, target.from - from, size, node.to - from);
       decos.push(Decoration.replace({ widget }).range(from, node.to));
       return true;
     }

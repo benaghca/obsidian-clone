@@ -134,6 +134,39 @@ export interface Painted {
   widgets: [WidgetType, HTMLElement][];
   /** Ticking a task's box (by its line, from 0); without it the boxes are disabled. */
   onTask?: (line: number) => void;
+  /**
+   * Set by a block painted from the note's own text (a table, a callout): the widget `dom` it
+   * draws (what its `toDOM` returned), and where an offset into this text is in that widget's
+   * text, or null where it has none. Unset for text from elsewhere (another note, a preview).
+   */
+  home?: { dom: HTMLElement; at: (pos: number) => number | null };
+}
+
+/** For each widget painted from text, the painting and its offset there. */
+const paintedAt = new WeakMap<HTMLElement, { p: Painted; at: number }>();
+
+/**
+ * Where the `length` characters of source that a widget's `dom` was drawn from are in `view`'s
+ * note: by the editor's own position when the editor drew it, or through each painter it sits in
+ * (a PDF in a table in a callout). Null when it is not drawn from the note's text in this editor.
+ */
+export function sourceSpan(view: EditorView, dom: HTMLElement, length: number): { from: number; to: number } | null {
+  if (!dom.isConnected || !view.contentDOM.contains(dom)) return null;
+  let from = 0, to = length, el = dom;
+  for (let depth = 0; depth < 16; depth++) {
+    const painted = paintedAt.get(el);
+    if (!painted) {
+      const base = view.posAtDOM(el);
+      return { from: base + from, to: base + to };
+    }
+    const home = painted.p.home;
+    const f = home?.at(painted.at + from), t = home?.at(painted.at + to);
+    if (f == null || t == null || !home) return null;
+    from = f;
+    to = t;
+    el = home.dom;
+  }
+  return null;
 }
 
 /** Decorate `doc` as Reading view would, for the editor `view` (its links and files), inside the embeds in `chain`. */
@@ -169,6 +202,7 @@ function widgetDom(p: Painted, widget: WidgetType, pos: number): HTMLElement {
     );
   }
   p.widgets.push([widget, dom]);
+  paintedAt.set(dom, { p, at: pos });
   return dom;
 }
 

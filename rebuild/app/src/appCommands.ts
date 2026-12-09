@@ -450,8 +450,9 @@ export function registerAppCommands(parts: AppParts) {
       () => ws.setMode(ws.active.mode === "reading" ? "live" : "reading"), hasNote, mod("e")),
     conditionalAction("editor:toggle-source", "Toggle Live Preview/Source mode", "code-xml",
       () => ws.setMode(ws.active.mode === "source" ? "live" : "source"), () => hasNote() && ws.active.mode !== "reading"),
-    // Tab indents in a note, so this is the keyboard's way to the PDF embeds waiting for "Show PDF".
-    conditionalAction("editor:show-waiting-pdfs", "Show the PDFs waiting in this note", "file-text",
+    // Tab indents in a note, so this is the keyboard's way to the PDF embeds waiting for "Show PDF":
+    // those on screen, at once, as a click on each would. Ones out of view keep waiting.
+    conditionalAction("editor:show-waiting-pdfs", "Show the waiting PDFs on screen", "file-text",
       () => showWaitingPdfs(ws.view), () => hasNote() && hasWaitingPdf(ws.view)),
     action(
       "editor:toggle-readable-line-length",

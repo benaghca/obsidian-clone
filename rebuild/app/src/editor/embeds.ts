@@ -14,8 +14,11 @@
 // with `this` as the note it is in.
 
 import { EditorSelection, type EditorState, StateEffect, StateField, type Text, type Transaction } from "@codemirror/state";
-import { type EditorView, type ViewUpdate, ViewPlugin, type WidgetType } from "@codemirror/view";
-import { MEDIA_PLAY_FAIL, mediaFailText } from "../media";
+import { type EditorView, type WidgetType } from "@codemirror/view";
+import { type ChangedRange, type SyntaxNodeRef, type Tree, TreeFragment } from "@lezer/common";
+import { isRemoteUrl } from "../links/external";
+import { markdownURL } from "../links/internal";
+import { MEDIA_PLAY_FAIL, mediaFailText, mediaKind } from "../media";
 import { dragPointer, h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { fileName, noteName } from "../paths";
@@ -23,7 +26,8 @@ import { splitFrontmatter } from "./frontmatter";
 import { type BaseEmbed, editorHost } from "./host";
 import { codeFenceMask, headingLabel, headingTarget } from "./headings";
 import { zoomImage } from "./imageZoom";
-import { DrawnWidget, editAt, editButton, isLinkEvent, onDestroy, readingMode, release, render, widgetAction } from "./render";
+import { DrawnWidget, editAt, editButton, isLinkEvent, onDestroy, readingMode, release, render, sourceSpan, widgetAction } from "./render";
+import { markdownSyntax } from "./syntax";
 
 export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i;
 const MAX_DEPTH = 5;
@@ -268,8 +272,6 @@ export class MediaWidget extends DrawnWidget {
     readonly srcAt: number,
     readonly size: EmbedSize,
     readonly length: number,
-    /** The embed's whole source text, `![[...]]` or `![...](...)`. */
-    readonly source = "",
   ) {
     super();
   }
@@ -335,45 +337,83 @@ export class MediaWidget extends DrawnWidget {
 }
 
 type Span = { from: number; to: number };
-/** A PDF embed (its source's span) the user wrote, which waits for "Show PDF". */
-const holdPdf = StateEffect.define<Span>();
 /** The user asked to see the PDF embed at this span: it no longer waits. */
 const releasePdf = StateEffect.define<Span>();
 
 const overlaps = (a: Span, b: Span) => a.from < b.to && a.to > b.from;
+const key = (s: Span) => `${s.from}:${s.to}`;
 
-// A PDF embed's source on one line: ![[x.pdf]], ![[x.pdf#page=2|300]] (with \| in a table),
-// ![alt](x.pdf), ![alt](x.pdf "title") and ![alt](<x y.pdf>).
-const PDF_EMBED =
-  /!\[\[[^[\]\n]*?\.pdf(?:#[^[\]|\n]*)?(?:\\?\|[^[\]\n]*)?\]\]|!\[[^\]\n]*\]\((?:<[^<>\n]*?\.pdf(?:#[^<>\n]*)?>|[^()\s<>]*?\.pdf(?:#[^()\s<>]*)?)(?:\s+"[^"\n]*")?\)/gi;
-/** How far from a change a PDF embed's source is looked for (one is never this long). */
-const REACH = 1024;
+/**
+ * The file a syntax node embeds as a PDF, or null: an Image whose URL is a vault file ending .pdf,
+ * or a WikiLink after "!" whose target is. Live Preview draws a `PdfWidget` for exactly these, in
+ * the note and in every block it paints (a table, a callout), and the gate below holds exactly these.
+ */
+export function pdfEmbedFile(node: SyntaxNodeRef, slice: (from: number, to: number) => string): string | null {
+  let target: string;
+  if (node.name === "Image") {
+    const n = node.node, url = n.getChild("URL");
+    if (!url || n.getChildren("LinkMark").length < 2) return null;
+    target = markdownURL(slice(url.from, url.to));
+    if (isRemoteUrl(target)) return null;
+  } else if (node.name === "WikiLink" && node.from > 0 && slice(node.from - 1, node.from) === "!") {
+    const t = node.node.getChild("WikiLinkTarget");
+    if (!t) return null;
+    target = slice(t.from, t.to).trim();
+  } else return null;
+  if (IMAGE_EXT.test(target)) return null;
+  const file = target.split("#")[0];
+  return mediaKind(file) === "pdf" ? file : null;
+}
 
-/** The PDF embeds in `doc` that a change ending up as `from`–`to` wrote or touched. */
-function writtenPdfs(doc: Text, from: number, to: number): Span[] {
-  const a = Math.max(doc.lineAt(from).from, from - REACH), b = Math.min(doc.lineAt(to).to, to + REACH);
-  const text = doc.sliceString(a, b);
-  if (!/\.pdf/i.test(text)) return [];
-  const out: Span[] = [];
-  for (const m of text.matchAll(PDF_EMBED)) {
-    const span = { from: a + m.index, to: a + m.index + m[0].length };
-    // A deletion (nothing left behind) counts on either edge of the source it touches.
-    if (from === to ? span.from <= from && from <= span.to : overlaps(span, { from, to })) out.push(span);
+/** Where a node `pdfEmbedFile` names starts: a WikiLink's "!" is before it. */
+const embedFrom = (node: SyntaxNodeRef) => (node.name === "WikiLink" ? node.from - 1 : node.from);
+
+/** Blocks with no embeds in them: not looked into. */
+const NO_EMBEDS = new Set(["FencedCode", "CodeBlock", "HTMLBlock", "InlineCode", "CommentBlock", "Comment", "MathBlock", "InlineMath", "URL"]);
+
+/** A note's text parsed as the editor parses it (`markdownSyntax`), and its PDF embeds. Null: no ".pdf" in it. */
+type Parsed = { tree: Tree; embeds: Span[] } | null;
+const parsed = new WeakMap<Text, Parsed>();
+
+/**
+ * The PDF embeds in `doc`, from its parse: the last one's tree reused where the text did not
+ * change (`changed`, from `prev`), as the editor reparses. Each text is parsed once.
+ */
+function parseNote(doc: Text, prev?: { parse: Parsed; changed: ChangedRange[] }): Parsed {
+  const known = parsed.get(doc);
+  if (known !== undefined) return known;
+  const text = doc.toString();
+  let out: Parsed = null;
+  if (/\.pdf/i.test(text)) {
+    const fragments = prev?.parse ? TreeFragment.applyChanges(TreeFragment.addTree(prev.parse.tree), prev.changed) : undefined;
+    const tree = markdownSyntax.language.parser.parse(text, fragments);
+    const embeds: Span[] = [];
+    const slice = (from: number, to: number) => text.slice(from, to);
+    tree.iterate({
+      enter: (node) => {
+        if (NO_EMBEDS.has(node.name)) return false;
+        if (node.name !== "Image" && node.name !== "WikiLink") return;
+        if (pdfEmbedFile(node, slice) !== null) embeds.push({ from: embedFrom(node), to: node.to });
+        return false;
+      },
+    });
+    out = { tree, embeds };
   }
+  parsed.set(doc, out);
   return out;
 }
 
-const tidy = (spans: Span[]) =>
-  spans.sort((x, y) => x.from - y.from || x.to - y.to).filter((s, i, all) => i === 0 || s.from !== all[i - 1].from || s.to !== all[i - 1].to);
-
 /**
  * The PDF embeds the user has written in this note that wait for "Show PDF": one entry per embed,
- * its source's span, mapped through later changes. Any change made in the app (not one annotated
- * `external`, a file changed on disk) that writes or touches a PDF embed's source adds it: typing,
- * paste, completion, a deletion on its edge, undo, a command, a table cell's edit, in any mode, in
- * any pane (a change copied into another pane of the note adds it there too). An entry goes when
- * the user shows that embed, when its text is deleted, or when the disk rewrites it. A pane opened
- * on the note later starts with the same entries (`waitingOf`).
+ * its source's span. After every change the note is parsed as the editor parses it, and an entry
+ * is kept only while its span is still a PDF embed there. A change made in the app (not one
+ * annotated `external`, a file changed on disk) adds each PDF embed that it touched, or that it
+ * made one without touching it (a code fence or a ` taken away, a list marker typed above):
+ * typing, paste, completion, undo, a command, a table cell's edit, in any mode, in any pane (a
+ * change copied into another pane of the note adds it there too). An entry goes when the user
+ * shows that embed, when it is no longer an embed, or when the disk rewrites it. So the entries
+ * are never more than the PDF embeds in the note. A pane opened on the note later starts with the
+ * same entries (`waitingOf`).
  */
 export const pdfGate = StateField.define<readonly Span[]>({
   create: () => [],
@@ -381,98 +421,85 @@ export const pdfGate = StateField.define<readonly Span[]>({
     let next = waiting as Span[];
     if (tr.docChanged) {
       const outside = tr.isUserEvent("external");
+      const changed: ChangedRange[] = [];
+      tr.changes.iterChangedRanges((fromA, toA, fromB, toB) => void changed.push({ fromA, toA, fromB, toB }));
+      const before = outside ? null : parseNote(tr.startState.doc);
+      const now = parseNote(tr.newDoc, before ? { parse: before, changed } : undefined)?.embeds ?? [];
+      const current = new Set(now.map(key));
       next = [];
       for (const w of waiting) {
         if (outside && tr.changes.touchesRange(w.from, w.to)) continue;
-        const from = tr.changes.mapPos(w.from, 1), to = tr.changes.mapPos(w.to, -1);
-        if (from < to) next.push({ from, to });
+        const span = { from: tr.changes.mapPos(w.from, 1), to: tr.changes.mapPos(w.to, -1) };
+        if (current.has(key(span))) next.push(span);
       }
-      if (!outside) tr.changes.iterChangedRanges((_fa, _ta, from, to) => void next.push(...writtenPdfs(tr.newDoc, from, to)));
+      if (!outside) {
+        // The embeds that were there before, where they are now (one the change rewrote is touched).
+        const was = new Set((before?.embeds ?? []).map((e) => key({ from: tr.changes.mapPos(e.from, 1), to: tr.changes.mapPos(e.to, -1) })));
+        const touched = (e: Span) => changed.some((c) => (c.fromB < c.toB ? overlaps(e, { from: c.fromB, to: c.toB }) : e.from < c.fromB && c.fromB < e.to));
+        for (const e of now) if (touched(e) || !was.has(key(e))) next.push(e);
+      }
     }
-    for (const e of tr.effects) {
-      if (e.is(holdPdf)) next = [...next, e.value];
-      else if (e.is(releasePdf)) next = next.filter((w) => !overlaps(w, e.value));
-    }
+    for (const e of tr.effects) if (e.is(releasePdf)) next = next.filter((w) => !overlaps(w, e.value));
     return next === waiting ? waiting : tidy(next);
   },
 });
 
-/** A state's waiting PDF embeds, to start another editor of the note with (`withWaiting`). */
+const tidy = (spans: Span[]) =>
+  spans.sort((x, y) => x.from - y.from || x.to - y.to).filter((s, i, all) => i === 0 || s.from !== all[i - 1].from || s.to !== all[i - 1].to);
+
+/** A state's waiting PDF embeds, to start another editor of the note with (`pdfStartGate`). */
 export const waitingOf = (state: EditorState): readonly Span[] => state.field(pdfGate, false) ?? [];
 /** Show the PDF embed at `span`: what its "Show PDF" dispatches. */
 export const releasePdfAt = (span: Span) => releasePdf.of(span);
 /** The gate's effects in a transaction, to copy into the other panes of its note. */
-export const gateEffects = (tr: Transaction) => tr.effects.filter((e) => e.is(holdPdf) || e.is(releasePdf));
-/** Whether `view` has a PDF embed waiting for "Show PDF". */
-export const hasWaitingPdf = (view: EditorView) => waitingOf(view.state).length > 0;
-/** Show every PDF embed waiting in `view` (a command: the keyboard's way to them in Live Preview). */
-export function showWaitingPdfs(view: EditorView) {
-  view.dispatch({ effects: releasePdf.of({ from: 0, to: view.state.doc.length + 1 }) });
-  for (const button of view.contentDOM.querySelectorAll<HTMLButtonElement>(".pdf-embed-show")) button.click();
-}
+export const gateEffects = (tr: Transaction) => tr.effects.filter((e) => e.is(releasePdf));
 
 /**
- * For each view: whether the update it is drawing changed the text from inside the app, and the
- * PDF embeds it has drawn, mapped through changes (those were in the note before, wherever the
- * caret or the viewport went since).
+ * The "Show PDF" buttons of the PDF embeds waiting on screen in `view`: drawn, not hidden (in a
+ * folded callout), and at least partly inside the editor's visible area. Embeds out of view, or not
+ * drawn at all (Source mode), keep waiting.
  */
-const drawing = new WeakMap<EditorView, { edit: boolean; drawn: Span[] }>();
-const editWatch = ViewPlugin.fromClass(
-  class {
-    constructor(view: EditorView) {
-      drawing.set(view, { edit: false, drawn: [] });
-    }
-    update(u: ViewUpdate) {
-      const mine = drawing.get(u.view)!;
-      mine.edit = u.transactions.some((tr) => tr.docChanged && !tr.isUserEvent("external"));
-      if (u.docChanged)
-        mine.drawn = mine.drawn.flatMap((d) => {
-          const from = u.changes.mapPos(d.from, 1), to = u.changes.mapPos(d.to, -1);
-          return from < to ? [{ from, to }] : [];
-        });
-    }
-  },
-);
+function waitingOnScreen(view: EditorView): HTMLButtonElement[] {
+  // What of the note is on screen: the window, cut down by every box around the editor that clips.
+  const area = { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
+  for (let el: HTMLElement | null = view.scrollDOM; el; el = el.parentElement) {
+    const style = getComputedStyle(el);
+    if (el !== view.scrollDOM && style.overflowX === "visible" && style.overflowY === "visible") continue;
+    const r = el.getBoundingClientRect();
+    area.top = Math.max(area.top, r.top);
+    area.bottom = Math.min(area.bottom, r.bottom);
+    area.left = Math.max(area.left, r.left);
+    area.right = Math.min(area.right, r.right);
+  }
+  return [...view.contentDOM.querySelectorAll<HTMLButtonElement>(".pdf-embed-hold > .pdf-embed-show")].filter((button) => {
+    const r = (button.parentElement as HTMLElement).getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > area.top && r.top < area.bottom && r.right > area.left && r.left < area.right;
+  });
+}
+/** Whether `view` shows a PDF embed waiting for "Show PDF". */
+export const hasWaitingPdf = (view: EditorView) => waitingOnScreen(view).length > 0;
+/**
+ * Show the PDF embeds waiting on screen in `view`, now, as a click on each "Show PDF" does (the
+ * keyboard's way to them in Live Preview, where Tab indents). Their viewers start at once; one that
+ * cannot read its file opens its dialog, which takes the focus as it does after a click.
+ */
+export function showWaitingPdfs(view: EditorView) {
+  for (const button of waitingOnScreen(view)) button.click();
+}
 
 /** For every note editor, whatever its mode: see `PdfWidget`. `waiting`: the note's, from another pane. */
-export const pdfStartGate = (waiting?: readonly Span[]) => [waiting?.length ? pdfGate.init(() => [...waiting]) : pdfGate, editWatch];
-
-/**
- * Where a PDF embed's DOM is in `view`'s note: `top` when the editor drew it, otherwise painted
- * inside the editor's widget `owner` (a table, a callout). Null when it is not in the note's text
- * (a page preview).
- */
-function placeOf(view: EditorView, dom: HTMLElement): { top: boolean; owner: HTMLElement } | null {
-  if (!dom.isConnected || !view.contentDOM.contains(dom)) return null;
-  // The editor marks each widget it draws as not editable; a painted one sits inside one of those.
-  const owner = dom.closest<HTMLElement>('[contenteditable="false"]');
-  return { top: !owner || owner === dom, owner: owner ?? dom };
-}
-
-/**
- * The span of a PDF embed painted inside a block (a table, a callout): the k-th time its source's
- * text occurs in the block, for the k-th embed of that source drawn there. Null when the two
- * counts differ (one of them is in code, say), and then nothing can be pinned to it.
- */
-function paintedSpan(view: EditorView, owner: HTMLElement, dom: HTMLElement, source: string): Span | null {
-  const block = view.lineBlockAt(view.posAtDOM(owner));
-  const text = view.state.sliceDoc(block.from, block.to);
-  const found: number[] = [];
-  for (let at = text.indexOf(source); at >= 0 && source; at = text.indexOf(source, at + source.length)) found.push(block.from + at);
-  const drawn = [...owner.querySelectorAll<HTMLElement>(".pdf-embed")].filter((el) => el.dataset.pdfSource === source);
-  const k = drawn.indexOf(dom);
-  return k >= 0 && found.length === drawn.length ? { from: found[k], to: found[k] + source.length } : null;
-}
+export const pdfStartGate = (waiting?: readonly Span[]) => (waiting?.length ? pdfGate.init(() => [...waiting]) : pdfGate);
 
 /**
  * A PDF embed: the same unsandboxed blob iframe as the PDF view. No iframe until the bytes succeed.
  * Chromium's viewer (WebView2's too) opens a modal dialog for a file it cannot read or that asks for
  * a password, and the dialog takes the keyboard focus. Nothing short of reading the file as the
  * viewer does tells which files those are, so the viewer starts on its own only for an embed the
- * user has not written. One in the note's `pdfGate`, or one the editor draws for the first time in
- * an update that changed the text (a code fence above it deleted, say), waits at its size for a
- * click on "Show PDF", reading nothing until then. The choice comes from the note's state, so it is
- * the same in every pane of the note, however long the file takes to read, and on a redraw.
+ * user has not written. One in the note's `pdfGate` waits at its size for a click on "Show PDF",
+ * reading nothing until then. It is found there by its source's span in the note: from the editor
+ * when the editor draws it, from the painter's own offsets when a table or callout paints it
+ * (`sourceSpan`). The choice comes from the note's state, so it is the same in every pane of the
+ * note, however long the file takes to read, and on a redraw.
  */
 export class PdfWidget extends DrawnWidget {
   constructor(
@@ -481,8 +508,6 @@ export class PdfWidget extends DrawnWidget {
     readonly srcAt: number,
     readonly size: EmbedSize,
     readonly length: number,
-    /** The embed's whole source text, `![[...]]` or `![...](...)`. */
-    readonly source = "",
   ) {
     super();
   }
@@ -501,7 +526,6 @@ export class PdfWidget extends DrawnWidget {
     if (size.height) frame.style.height = `${size.height}px`;
     const actions = editButton();
     const dom = h("span", { class: "internal-embed pdf-embed" }, actions);
-    dom.dataset.pdfSource = this.source;
     actions.addEventListener("mousedown", (e) => {
       e.preventDefault();
       const at = view.posAtDOM(dom);
@@ -530,18 +554,14 @@ export class PdfWidget extends DrawnWidget {
         (err) => held === mine && fail(mediaFailText(err, "pdf")),
       );
     };
-    // `span`: this embed's entry in the note's gate, which "Show PDF" removes (only this one).
-    const wait = (span: Span | null) => {
+    const wait = () => {
       const ask = h("button", { class: "pdf-embed-show", type: "button" }, "Show PDF");
       // The press is the button's: a table or callout it is painted in must not start editing.
       ask.addEventListener("mousedown", (e) => e.stopPropagation());
       ask.addEventListener("click", () => {
-        if (span && dom.isConnected) {
-          // Where it is now: the note may have changed since it was drawn.
-          const place = placeOf(view, dom);
-          const now = place?.top ? { from: view.posAtDOM(dom), to: view.posAtDOM(dom) + this.length } : place && paintedSpan(view, place.owner, dom, this.source);
-          if (now) view.dispatch({ effects: releasePdf.of(now) });
-        }
+        // Where it is now (the note may have changed since it was drawn): that entry, and no other, goes.
+        const span = sourceSpan(view, dom, this.length);
+        if (span) view.dispatch({ effects: releasePdf.of(span) });
         load();
       });
       const box = h("span", { class: "pdf-embed-hold" }, h("span", { class: "pdf-embed-name" }, fileName(path)), ask);
@@ -549,33 +569,12 @@ export class PdfWidget extends DrawnWidget {
       box.style.height = frame.style.height;
       dom.replaceChildren(box, actions);
     };
-    // Whether the update drawing it changed the text: decided now, for this update.
-    const edit = drawing.get(view)?.edit === true;
-    // Where it is in the note is known once the editor has put it in place, before it is painted.
+    // Where it is in the note is known once the editor (or its painter) has put it in place, before it is painted.
     queueMicrotask(() => {
       if (gone) return;
-      const place = placeOf(view, dom);
-      const waiting = view.state.field(pdfGate, false);
-      if (!place || !waiting) return load();
-      if (place.top) {
-        const span = { from: view.posAtDOM(dom), to: view.posAtDOM(dom) + this.length };
-        const seen = drawing.get(view);
-        const before = !!seen?.drawn.some((d) => d.from === span.from && d.to === span.to);
-        if (seen && !before) seen.drawn.push(span);
-        if (waiting.some((w) => overlaps(w, span))) return wait(span);
-        // Drawn for the first time by an edit elsewhere: kept with the note, so a redraw waits too.
-        if (edit && !before) {
-          view.dispatch({ effects: holdPdf.of(span) });
-          return wait(span);
-        }
-        return load();
-      }
-      const span = paintedSpan(view, place.owner, dom, this.source);
-      if (span) return waiting.some((w) => overlaps(w, span)) ? wait(span) : load();
-      // Not pinned to one occurrence: it waits if any embed with its text in the block does.
-      const block = view.lineBlockAt(view.posAtDOM(place.owner));
-      const same = waiting.some((w) => w.from >= block.from && w.to <= block.to && view.state.sliceDoc(w.from, w.to) === this.source);
-      return same ? wait(null) : load();
+      const span = sourceSpan(view, dom, this.length);
+      if (span && waitingOf(view.state).some((w) => overlaps(w, span))) wait();
+      else load();
     });
     const unwatch = host.watch(path, () => shown && load());
     onDestroy(dom, () => {

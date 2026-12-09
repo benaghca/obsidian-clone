@@ -426,23 +426,144 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await sleep(1000);
   check((await doc()).startsWith('intro\n![[Doc.pdf]]\nafter') && await run(() => !!document.querySelector('.cm-content iframe[title="Doc.pdf"]')) && await boxes() === 0, `Enter typed just after Doc.pdf: it is drawn in its viewer again, not held (${await state()}; boxes ${await boxes()})`);
 
-  // ---- the keyboard in Live Preview, where Tab indents: the command palette's "Show the PDFs
-  // waiting in this note"
+  // ---- a Markdown PDF embed with a single-quoted title, ![scan](Broken.pdf 'Scan'): drawn as a PDF,
+  // so it waits like any other. Typed into a table cell, and pasted into a callout, with the keys
+  // typed straight after it
+  await reset('intro\n\n| a | b |\n| --- | --- |\n| x | y |\n\nend');
+  check(await wait('.cm-content table'), 'the table is drawn');
+  await click('.cm-content table tbody td:last-child');
+  check(await wait('.cm-content table .cm-table-cell.cm-focused'), 'a click edits the cell');
+  await watchFocus();
+  await press('End');
+  await type(" ![scan](Broken.pdf 'Scan'");
+  await press('Escape');
+  await press('End');
+  await click('.cm-content > .cm-line:last-child');
+  await press('End');
+  await stillTyping(`intro\n\n| a | b |\n| --- | --- |\n| x | y ![scan](Broken.pdf 'Scan') |\n\nend${steady}|`, "![scan](Broken.pdf 'Scan') typed in a table cell");
+  check(await count('.cm-content table .pdf-embed .pdf-embed-hold') === 1, "![scan](Broken.pdf 'Scan') typed in a table cell: it waits in its box inside the table");
+  // Pasted into a cell, then the cell left: the table paints it straight away.
+  await reset('intro\n\n| a | b |\n| --- | --- |\n| x | y |\n\nend');
+  check(await wait('.cm-content table'), 'the table is drawn');
+  await click('.cm-content table tbody td:last-child');
+  check(await wait('.cm-content table .cm-table-cell.cm-focused'), 'a click edits the cell');
+  await watchFocus();
+  await press('End');
+  await send('Input.insertText', { text: " ![scan](Broken.pdf 'Scan')" });
+  await press('Escape');
+  await click('.cm-content > .cm-line:last-child');
+  await press('End');
+  await stillTyping(`intro\n\n| a | b |\n| --- | --- |\n| x | y ![scan](Broken.pdf 'Scan') |\n\nend${steady}|`, "![scan](Broken.pdf 'Scan') pasted into a table cell");
+  check(await count('.cm-content table .pdf-embed .pdf-embed-hold') === 1, "![scan](Broken.pdf 'Scan') pasted into a table cell: it waits in its box inside the table");
+  // Pasted at the end of a callout's body with a paragraph after it, the caret ending outside the
+  // callout: the callout paints it straight away.
+  await reset('intro\n\n> [!note] Box\n> body\n\nend');
+  check(await wait('.cm-content .callout'), 'the callout is drawn');
+  await press('ArrowDown'); await press('ArrowDown'); await press('ArrowDown'); await press('End');
+  await watchFocus();
+  await send('Input.insertText', { text: " ![scan](Broken.pdf 'Scan')\n\nafter" });
+  await stillTyping(`intro\n\n> [!note] Box\n> body ![scan](Broken.pdf 'Scan')\n\nafter${steady}|\n\nend`, "![scan](Broken.pdf 'Scan') pasted into a callout, with a paragraph after it");
+  check(await count('.cm-content .callout .pdf-embed .pdf-embed-hold') === 1, "![scan](Broken.pdf 'Scan') pasted into a callout: it waits in its box inside the callout");
+
+  // ---- a code fence deleted above a table: the PDF it exposes in the table waits
+  await reset('intro\n```\n\n| a |\n| --- |\n| ![[Broken.pdf]] |\n\nend');
+  check(await count('.cm-content .pdf-embed') === 0 && await count('.cm-content table') === 0, 'a table after an open code fence is code');
+  await press('ArrowDown'); await press('End');
+  await watchFocus();
+  await press('Backspace'); await press('Backspace'); await press('Backspace');
+  await stillTyping(`intro\n${steady}|\n\n| a |\n| --- |\n| ![[Broken.pdf]] |\n\nend`, 'deleting a code fence above a table');
+  check(await count('.cm-content table .pdf-embed .pdf-embed-hold') === 1, 'deleting a code fence above a table: Broken.pdf waits in its box inside the table');
+
+  // ---- the same source twice in a callout, and once more in code there: the one in the note
+  // already is in its viewer, the one written waits; shown, it stays shown when drawn again
+  await reset('intro\n\n> [!note] Box\n> `![[Doc.pdf]]` in code\n> ![[Doc.pdf]] saved\n\nend');
+  check(await wait('.cm-content .callout iframe[title="Doc.pdf"]'), 'Doc.pdf, in the callout already, is in its viewer');
+  for (let i = 0; i < 3; i++) await press('ArrowDown');
+  await press('End');
+  await send('Input.insertText', { text: '\n> ![[Doc.pdf]]' });
+  await press('End', 2);
+  await sleep(1000);
+  check(await doc() === 'intro\n\n> [!note] Box\n> `![[Doc.pdf]]` in code\n> ![[Doc.pdf]]\n> ![[Doc.pdf]] saved\n\nend', `a second ![[Doc.pdf]] pasted into the callout (${JSON.stringify(await state())})`);
+  check(await count('.cm-content .callout iframe[title="Doc.pdf"]') === 1 && await count('.cm-content .callout .pdf-embed-hold') === 1, 'of the two, the one in the note already is in its viewer and the pasted one waits');
+  await clickOn(await showOf('Doc.pdf', '.cm-content .callout'));
+  check(await wait('.cm-content .callout iframe[title="Doc.pdf"]:nth-of-type(1)') && await count('.cm-content .callout .pdf-embed-hold') === 0, '"Show PDF" starts the pasted one');
+  await clickOn('.cm-content > .cm-line:last-child');
+  await run(() => { ws.setMode('source'); ws.setMode('live'); ws.view.focus(); });
+  await sleep(1500);
+  check(await count('.cm-content .callout iframe[title="Doc.pdf"]') === 2 && await count('.cm-content .callout .pdf-embed-hold') === 0, 'drawn again, both are in their viewers: the one shown does not ask again');
+
+  // ---- a PDF in the note already, out of view in a pane until an edit brings it in: drawn there
+  // for the first time in that edit, it is in its viewer, not held. A split starts at the top of
+  // the note, far above Doc.pdf; text deleted above Doc.pdf in the first pane brings it into the
+  // split's view.
+  await reset(`intro\n${Array.from({ length: 300 }, (_, i) => `filler ${i}`).join('\n')}\n![[Doc.pdf]]\nend`);
+  await press('Home', 2);
+  await sleep(300);
+  await run(() => ws.split());
+  await sleep(1500);
+  // Each pane's PDF embeds drawn, left to right.
+  const drawnIn = () => run(() => [...document.querySelectorAll('.cm-editor')].filter(e => e.closest('.workspace-split.mod-root') && e.getBoundingClientRect().width > 0).sort((a, b) => a.getBoundingClientRect().x - b.getBoundingClientRect().x).map(e => [...e.querySelectorAll('.pdf-embed')].map(p => (p.querySelector('iframe') ? 'frame' : p.querySelector('.pdf-embed-hold') ? 'box' : 'none'))));
+  check(JSON.stringify((await drawnIn())[1]) === '[]', `a split opened at the top of the note: Doc.pdf, far down, is not drawn there (${JSON.stringify(await drawnIn())})`);
+  [left] = await panes();
+  await click(left);
+  await press('End', 2);
+  check(await wait('.cm-content iframe[title="Doc.pdf"]'), 'Ctrl+End in the first pane: Doc.pdf, in the note already, is in its viewer there');
+  await press('Home'); await press('ArrowUp');
+  await press('Home', 10);
+  await press('Backspace');
+  await sleep(1500);
+  check(await doc() === '![[Doc.pdf]]\nend', `Shift+Ctrl+Home and Backspace delete everything above Doc.pdf (${JSON.stringify(await state()).slice(0, 80)})`);
+  check(JSON.stringify(await drawnIn()) === '[["frame"],["frame"]]', `Doc.pdf, brought into the split's view by that edit, is in its viewer there, not held (${JSON.stringify(await drawnIn())})`);
+  await closeSplit();
+
+  // ---- the keyboard in Live Preview, where Tab indents: the command palette's "Show the waiting
+  // PDFs on screen" shows the waiting ones in view at once, as a click on each would; one out of
+  // view keeps waiting, and so does one in a folded callout. Not offered in Source mode.
+  const palette = async query => {
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Control', modifiers: 2, windowsVirtualKeyCode: 17 });
+    await press('p', 2);
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Control', modifiers: 0, windowsVirtualKeyCode: 17 });
+    check(await wait('.mod-command-palette input'), 'Ctrl+P opens the command palette');
+    await type(query);
+    await sleep(200);
+    return run(() => document.querySelector('.mod-command-palette .suggestion-item.is-selected')?.textContent ?? '');
+  };
+  const COMMAND = 'Show the waiting PDFs on screen';
+  // Searched for as "show pdfs" (f4e6181's "Show the PDFs waiting in this note" answers to it too).
   await reset('intro\n');
   await press('ArrowDown');
-  await type('![[Doc.pdf');
-  await press('Escape'); await press('End'); await press('Enter');
-  check(await wait('.cm-content .pdf-embed .pdf-embed-hold'), 'a typed Doc.pdf waits');
-  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Control', modifiers: 2, windowsVirtualKeyCode: 17 });
-  await press('p', 2);
-  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Control', modifiers: 0, windowsVirtualKeyCode: 17 });
-  check(await wait('.mod-command-palette input'), 'Ctrl+P opens the command palette');
-  await type('Show the PDFs waiting');
-  await sleep(200);
-  check(await run(() => document.querySelector('.mod-command-palette .suggestion-item.is-selected')?.textContent.includes('Show the PDFs waiting in this note')), 'it offers "Show the PDFs waiting in this note"');
+  await send('Input.insertText', { text: `![[Broken.pdf]]\n${Array.from({ length: 60 }, (_, i) => `filler ${i}`).join('\n')}\n![[Locked.pdf]]` });
+  await press('Home', 2);
+  await sleep(1000);
+  check(await waitsAsBox('Broken.pdf') && await noFrame(), 'pasted Broken.pdf waits at the top, in view');
+  await watchFocus();
+  check((await palette('show pdfs')).includes(COMMAND), `it offers "${COMMAND}"`);
   await press('Enter');
-  check(await wait('.cm-content iframe[title="Doc.pdf"]') && await boxes() === 0, 'Enter runs it: the viewer starts');
-
+  check(await wait('.cm-content iframe[title="Broken.pdf"]', 1000), 'Enter runs it: Broken.pdf\'s viewer starts at once');
+  await sleep(1500);
+  check(await run(() => window.frameTook), 'and Broken.pdf\'s dialog takes the focus, as after a click on "Show PDF" (the user asked for it)');
+  await clickOn('.cm-content > .cm-line:first-child');
+  await press('End', 2);
+  await watchFocus();
+  await type(' typed');
+  await sleep(1500);
+  check(await waitsAsBox('Locked.pdf') && await run(() => !document.querySelector('iframe[title="Locked.pdf"]')) && !(await run(() => window.frameTook)), `Locked.pdf, out of view then, still waits when scrolled to, and nothing took the focus (${JSON.stringify(await run(() => ({ box: [...document.querySelectorAll('.cm-content .pdf-embed-name')].map(n => n.textContent), frames: [...document.querySelectorAll('.cm-content iframe')].map(f => f.title), took: window.frameTook, active: document.activeElement?.tagName })))})`);
+  check((await doc()).endsWith('![[Locked.pdf]] typed'), 'keys typed there land in the note');
+  await run(() => ws.setMode('source'));
+  await sleep(300);
+  check(!(await palette('show pdfs')).includes(COMMAND), 'in Source mode it is not offered');
+  await press('Escape');
+  await run(() => { ws.setMode('live'); ws.view.focus(); });
+  await reset('intro\n');
+  await press('ArrowDown');
+  await send('Input.insertText', { text: '> [!note]- Folded\n> ![[Broken.pdf]]\n\nend' });
+  await sleep(1000);
+  check(await count('.cm-content .callout.is-collapsed') === 1 && await count('.cm-content .callout .pdf-embed-hold') === 1, 'Broken.pdf pasted into a folded callout waits there, out of sight');
+  check(!(await palette('show pdfs')).includes(COMMAND), 'with it folded away, it is not offered');
+  await press('Escape');
+  await click('.cm-content .callout-title');
+  await sleep(500);
+  check(await count('.cm-content .callout.is-collapsed') === 0 && await waitsAsBox('Broken.pdf') && await noFrame(), 'unfolded, Broken.pdf still waits in its box');
 
   // ---- a click into a PDF just after its frame loads (a fraction of a second: while da0ae36's
   // guard still took focus back) keeps the focus there; keys then go to the PDF, not the note

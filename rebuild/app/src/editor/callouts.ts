@@ -74,6 +74,20 @@ export class CalloutWidget extends BlockWidget {
     const titled: Painted = header.title
       ? withCalloutFootnotes(this.text, "title", owner, () => decorate(titleText, view, this.chain), at)
       : decorate(titleText, view, this.chain);
+    // Where its title and body are in its text: the title after "[!type] ", each body line after its "> ".
+    const lines = this.text.split("\n");
+    const titleAt = header.title ? lines[0].indexOf(header.title, lines[0].indexOf("]") + 1) : -1;
+    const lineAt: number[] = [];
+    for (let i = 0, at = 0; i < lines.length; at += lines[i].length + 1, i++) lineAt.push(at);
+    const bodyAt = (pos: number) => {
+      for (let k = 1; k < lines.length; k++) {
+        const prefix = /^\s*> ?/.exec(lines[k])?.[0].length ?? 0;
+        const len = lines[k].length - prefix;
+        if (pos <= len) return lineAt[k] + prefix + pos;
+        pos -= len + 1;
+      }
+      return null;
+    };
     const inner = h("div", { class: "callout-title-inner" });
     paintRange(titled, inner, 0, titleText.length);
     const title = h("div", { class: "callout-title" }, h("div", { class: "callout-icon" }, icon(kind.icon)), inner);
@@ -110,6 +124,8 @@ export class CalloutWidget extends BlockWidget {
       if (!set.delete(this.text)) set.add(this.text);
       return true;
     });
+    if (titleAt >= 0) titled.home = { dom, at: (pos) => titleAt + pos };
+    if (painted) painted.home = { dom, at: bodyAt };
     onDestroy(dom, () => {
       release(titled);
       if (painted) release(painted);
