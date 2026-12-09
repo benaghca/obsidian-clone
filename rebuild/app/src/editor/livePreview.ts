@@ -7,11 +7,12 @@
 // rendered callouts, tables and embeds show (render.ts).
 
 import { syntaxTree } from "@codemirror/language";
-import { EditorSelection, type EditorState, type Range, type SelectionRange, StateEffect, type Text } from "@codemirror/state";
+import { EditorSelection, type EditorState, Prec, type Range, type SelectionRange, StateEffect, type Text } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
   EditorView,
+  keymap,
   type MouseSelectionStyle,
   ViewPlugin,
   type ViewUpdate,
@@ -703,4 +704,15 @@ const linkClicks = EditorView.domEventHandlers({
   },
 });
 
-export const livePreview = [editingEmbed, footnotesField, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks];
+// Esc after an embed's "Edit this block": done editing; the caret goes just past the embed, so
+// it is drawn again (with the caret left inside its source, the source would stay).
+const leaveEmbed = Prec.high(keymap.of([{ key: "Escape", run: (view) => {
+  const at = view.state.field(editingEmbed, false);
+  if (at == null) return false;
+  let node: SyntaxNode | null = syntaxTree(view.state).resolveInner(at + 1, 1);
+  while (node && node.name !== "Image" && node.name !== "WikiLink") node = node.parent;
+  view.dispatch({ selection: { anchor: node ? node.to : at } });
+  return true;
+} }]));
+
+export const livePreview = [editingEmbed, footnotesField, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];

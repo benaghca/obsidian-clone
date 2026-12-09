@@ -73,8 +73,15 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await click(editAt);
   await sleep(120);
   check((await run(() => { const s = ws.view.state.selection.main; return ws.view.state.sliceDoc(s.from, s.to); })) === 'Doc.pdf', 'the edit button selects the embed name');
+  await press('Escape');
+  await is('intro\n![[Doc.pdf]]|\nafter', 'Esc after the edit button puts the caret just past the embed');
+  check(await wait('.cm-content .pdf-embed iframe'), 'and the PDF is drawn again');
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...editAt });
+  await sleep(250);
+  await click(editAt);
+  await sleep(120);
   await press('ArrowRight');
-  await is('intro\n![[Doc.pdf|]]\nafter', 'ArrowRight puts the caret at the end of the name');
+  await is('intro\n![[Doc.pdf|]]\nafter', 'edit button, then ArrowRight puts the caret at the end of the name');
   await type('|300');
   await is('intro\n![[Doc.pdf|300|]]\nafter', 'typing |300 after the edit button lands before ]], in order');
 
