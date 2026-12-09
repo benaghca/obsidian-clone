@@ -32,7 +32,13 @@ async function follow(ws: Workspace, group: Group, from: string, name: string, s
       return baseNotice(`Couldn't create “${file}”.`);
     }
   }
-  await ws.open(path, { where, heading: sub ? sub.slice(1) : undefined, group });
+  try {
+    await ws.open(path, { where, heading: sub ? sub.slice(1) : undefined, group });
+  } catch {
+    return baseNotice(`Couldn't open “${path}”.`);
+  }
+  // `open` returns quietly when the note can't be loaded (it was removed after the lookup).
+  if (!ws.tabs.some((tab) => tab.path === path || tab.viewFile === path)) baseNotice(`Couldn't open “${path}”.`);
 }
 
 /**

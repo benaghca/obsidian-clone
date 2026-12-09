@@ -40,10 +40,14 @@ export function validNewPath(path: string): boolean {
  * the way the resolver reads it (decoded once), and a path with "." or ".." parts is joined onto the row
  * note's folder and normalised, as the resolver does when it looks for it, so the link finds the note
  * afterwards. A bare name goes to `newNoteFolder`, anything else as written from the vault folder. A
- * path out of the vault, or one the backend would refuse, is null.
+ * path out of the vault, one with an empty part (a leading, doubled or trailing slash) or no file name,
+ * or one the backend would refuse, is null.
  */
 export function newNotePath(name: string, from: string, newNoteFolder = ""): string | null {
   let file = decoded(name);
+  // Before any joining drops them: a leading, doubled or trailing slash, and a last part that names no file.
+  const parts = file.split("/");
+  if (parts.some((part) => !part) || [".", ".."].includes(parts[parts.length - 1])) return null;
   if (isNoteFile(file)) file = file.slice(0, -3);
   else if (fileName(file).toLowerCase() === ".md") return null;
   if (file.split("/").some((part) => part === "." || part === "..")) {

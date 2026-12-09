@@ -44,10 +44,11 @@ const files = {
   'Projects/Contact.md': 'Projects contact page.\n',
   'Ctx/A%20B.md': 'Literal percent file.\n',
   'Ctx/A B.md': 'Decoy with a space.\n',
-  'Ctx/Epsilon.md': '---\nowner: "[[./Contact]] and [[Ctx/A%2520B]] and [[./Z%2520Q]] and [[./Y%2520W]]"\nsplit:\n  - "[[North"\n  - "South]]"\nfar: "[[Sub%2F..%2FQuux]]"\nout: "[[../../../Nope]]"\nhidden: "[[.obsidian/Nope]]"\ngone: "[[./Gone]]"\nstatus: todo\n---\nEpsilon\n',
+  'Ctx/Vanish.md': 'A note that is found but can not be opened.\n',
+  'Ctx/Epsilon.md': '---\nowner: "[[./Contact]] and [[Ctx/A%2520B]] and [[./Z%2520Q]] and [[./Y%2520W]]"\nsplit:\n  - "[[North"\n  - "South]]"\nfar: "[[Sub%2F..%2FQuux]]"\nout: "[[../../../Nope]]"\nhidden: "[[.obsidian/Nope]]"\ngone: "[[./Gone]]"\nvanish: "[[./Vanish]]"\nstatus: todo\n---\nEpsilon\n',
   // Two values that each display, whose joined text is over the 100,000-character display limit.
   'Ctx/Eta.md': `---\nbig:\n  - ${'x'.repeat(60000)}\n  - ${'y'.repeat(60000)}\nstatus: todo\n---\nEta\n`,
-  'Projects/Dashboard.md': '# Dashboard\n\n' + [['cards', 'Cards'], ['list', 'List'], ['kanban', 'Board']].map(([type, name]) => `\`\`\`base\nfilters: 'file.name == "Epsilon"'\nformulas:\n  nest: 'list(list("[[North", "South]]"), "x")'\nviews:\n  - type: ${type}\n    name: ${name}\n    order:\n      - file.name\n      - owner\n      - split\n      - formula.nest\n      - far\n      - out\n      - hidden\n      - gone\n${type === 'kanban' ? '    groupBy:\n      property: status\n' : ''}\`\`\`\n`).join('\n') + '\n```base\nfilters: \'file.name == "Eta"\'\nviews:\n  - type: list\n    name: Big\n    order:\n      - file.name\n      - big\n```\n\nEnd.\n',
+  'Projects/Dashboard.md': '# Dashboard\n\n' + [['cards', 'Cards'], ['list', 'List'], ['kanban', 'Board']].map(([type, name]) => `\`\`\`base\nfilters: 'file.name == "Epsilon"'\nformulas:\n  nest: 'list(list("[[North", "South]]"), "x")'\nviews:\n  - type: ${type}\n    name: ${name}\n    order:\n      - file.name\n      - owner\n      - split\n      - formula.nest\n      - far\n      - out\n      - hidden\n      - gone\n      - vanish\n${type === 'kanban' ? '    groupBy:\n      property: status\n' : ''}\`\`\`\n`).join('\n') + '\n```base\nfilters: \'file.name == "Eta"\'\nviews:\n  - type: list\n    name: Big\n    order:\n      - file.name\n      - big\n```\n\nEnd.\n',
 };
 
 // Where each view draws a property's value, and what stands for a row there.
@@ -285,6 +286,20 @@ await withBrowser(async ({ send, run, press, click, move, point, check }) => {
     await wait(async () => (await notice()).includes("Couldn't create"), tag('a notice when the vault refuses the new note'), 3000);
     check(await active() === 'Projects/Dashboard.md', tag('a refused create is reported and opens nothing'));
     await run(async () => { const { api } = await import('/src/api.ts'); api.createNote = window.createNote; });
+    await noticeGone();
+    // The note is found, then can't be opened (removed after the lookup; or the open throws): a notice, no silent click
+    await run(() => { window.loadNote = ws.editors.load; ws.editors.load = async (path, ...rest) => path === 'Ctx/Vanish.md' ? null : window.loadNote.call(ws.editors, path, ...rest); });
+    await scrollTo(only('vanish'));
+    await click(only('vanish'));
+    await wait(async () => (await notice()).includes("Couldn't open"), tag('a notice when the found note cannot be loaded'), 3000);
+    check(await active() === 'Projects/Dashboard.md', tag('a note that will not load is reported and the pane stays'));
+    await run(() => { ws.editors.load = window.loadNote; });
+    await noticeGone();
+    await run(() => { window.openNote = ws.open; ws.open = async () => { throw new Error('refused'); }; });
+    await click(only('vanish'));
+    await wait(async () => (await notice()).includes("Couldn't open"), tag('a notice when opening throws'), 3000);
+    await run(() => { ws.open = window.openNote; });
+    check(true, tag('an open that throws is reported too'));
     await noticeGone();
   }
 

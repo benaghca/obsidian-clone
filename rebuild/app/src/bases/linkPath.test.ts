@@ -50,5 +50,14 @@ test("a target with no valid path makes no note", () => {
   expect(created("Folder/")).toBeNull();
   expect(created("a//b")).toBeNull();
   expect(created("")).toBeNull();
+  // Empty parts are rejected before a dot-segment join can drop them (each made a note on the old code).
+  expect(created("%2F./Contact")).toBeNull();
+  expect(created("/./Contact")).toBeNull();
+  expect(created("/Contact")).toBeNull();
+  expect(created("./Folder/")).toBeNull();
+  expect(created("./Folder/.")).toBeNull();
+  expect(created("Sub/..")).toBeNull();
+  expect(created("./a//b")).toBeNull();
+  expect(created("../Folder/")).toBeNull();
   for (const name of ["../../Out", ".obsidian/app", "a:b", "Folder/", "a//b"]) expect(validNewPath(`${name}.md`) && nativeAccepts(`${name}.md`) === false).toBe(false);
 });
