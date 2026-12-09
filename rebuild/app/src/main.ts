@@ -526,13 +526,27 @@ ws.on((change) => {
   clearTimeout(workspaceTimer);
   workspaceTimer = window.setTimeout(rememberWorkspace, 500);
 });
+// A close that ends with saves still failing (a file system Grove cannot write safely, a name
+// too long for its safe save) asks before discarding them; the window stays open otherwise.
+async function confirmCloseUnsaved(): Promise<boolean> {
+  const notes = ws.editors.unsavedPaths().map(fileName);
+  const what = notes.length ? notes.join(", ") : "some changes";
+  const { ok } = await confirmDialog({
+    title: "Close without saving?",
+    message: `Grove could not save ${what}. If you close now, those changes are lost. Keep Grove open to copy the text somewhere safe, or to try again.`,
+    confirm: "Close without saving",
+    cancel: "Keep open",
+    warning: true,
+  });
+  return ok;
+}
 // Compositor close, Alt+F4, and Grove's own close button all emit close-requested.
 // The handler prevents the immediate destroy, writes everything still waiting, then destroys.
 if (isTauri) {
   void (async () => {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace);
+      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved);
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }

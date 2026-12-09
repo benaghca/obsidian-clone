@@ -797,6 +797,11 @@ export class NoteEditors {
     popPathHold(under);
   }
 
+  /** The notes whose text has not reached disk yet. */
+  unsavedPaths(): string[] {
+    return [...this.pending(() => true)].sort();
+  }
+
   /** True when a note still has text that has not reached disk. */
   hasUnsaved(which: (path: string) => boolean = () => true): boolean {
     return this.pending(which).size > 0;

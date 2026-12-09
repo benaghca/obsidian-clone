@@ -1,7 +1,9 @@
 // Quit and every window-close path wait for pending note, canvas, drawing
 // and settings writes, then destroy the window. A failed save is retried
 // with backoff until it lands or the deadline passes. A hung write must not
-// pin the window open, so the wait gives up after a short timeout.
+// pin the window open, so the wait gives up after a short timeout. If saves
+// are still failing or unfinished then, the user is asked before anything is
+// discarded (S1208 RA review r5).
 
 import { saveCanvases } from "./canvas/pending";
 import { saveDrawings } from "./drawing/pending";
@@ -37,8 +39,20 @@ export interface CloseWindow {
  * and Grove's own close button, which asks the window to close.
  * preventDefault runs before the first await so the page is not torn down
  * while the writes are still in flight. `remember` runs first, once.
+ *
+ * When the deadline passes with a save still failing or unfinished, `confirmUnsaved` is asked
+ * (S1208 RA review r5). A save the backend refuses every time (a file system Grove cannot write
+ * safely, a note name too long for its safe save) would otherwise lose the typing on close.
+ * Unless it answers true, the window stays open, the saves keep retrying, and a later close
+ * asks again. Without `confirmUnsaved` the window is destroyed as before.
  */
-export async function bindCloseFlush(win: CloseWindow, flush: () => Promise<unknown>, timeoutMs = QUIT_FLUSH_MS, remember?: () => void): Promise<void> {
+export async function bindCloseFlush(
+  win: CloseWindow,
+  flush: () => Promise<unknown>,
+  timeoutMs = QUIT_FLUSH_MS,
+  remember?: () => void,
+  confirmUnsaved?: () => Promise<boolean>,
+): Promise<void> {
   let closing: Promise<void> | null = null;
   await win.onCloseRequested((event) => {
     event.preventDefault();
@@ -50,7 +64,19 @@ export async function bindCloseFlush(win: CloseWindow, flush: () => Promise<unkn
       } catch (err) {
         console.error("Could not remember the workspace", err);
       }
-      await flushUntilClean(flush, timeoutMs);
+      const clean = await flushUntilClean(flush, timeoutMs);
+      if (!clean && confirmUnsaved) {
+        let discard = false;
+        try {
+          discard = await confirmUnsaved();
+        } catch (err) {
+          console.error("Could not ask about unsaved changes", err);
+        }
+        if (!discard) {
+          closing = null;
+          return;
+        }
+      }
       await win.destroy();
     })();
     return closing;
@@ -66,19 +92,20 @@ export function requestClose(win: { close(): Promise<void> | void }): void {
  * Try the flush, and when something is still dirty wait out the backoff and
  * try again, until every save is clean or `timeoutMs` from now. The deadline
  * is not reset when a retry starts. A flush that never settles still loses
- * to the deadline.
+ * to the deadline. True only when a flush finished clean.
  */
-async function flushUntilClean(flush: () => Promise<unknown>, timeoutMs: number): Promise<void> {
+async function flushUntilClean(flush: () => Promise<unknown>, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   let attempt = 0;
   while (true) {
     const remain = deadline - Date.now();
-    if (remain <= 0) return;
+    if (remain <= 0) return false;
     const ok = await raceTimeout(flush(), remain);
-    if (ok === null || ok) return;
+    if (ok) return true;
+    if (ok === null) return false;
     const gap = Math.min(retryDelay(attempt), deadline - Date.now());
     attempt += 1;
-    if (gap <= 0) return;
+    if (gap <= 0) return false;
     await sleep(gap);
   }
 }

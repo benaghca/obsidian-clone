@@ -634,7 +634,7 @@ test("a close remembers the workspace (carets, scroll, panes) before the window 
   await handler({ preventDefault() {} });
   expect(order).toEqual(["remember", "flush", "destroy"]);
   // The app passes its workspace save to the close handler.
-  expect(mainSource).toMatch(/bindCloseFlush\([^;]*rememberWorkspace\)/);
+  expect(mainSource).toMatch(/bindCloseFlush\([^;]*rememberWorkspace[,)]/);
 });
 
 test("a close waits for a save that fails once and then succeeds", async () => {
@@ -735,4 +735,57 @@ test("a keystroke during a save keeps the rest of its debounce", async () => {
   expect(api.writeNote).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(1);
   await vi.waitFor(() => expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["B.md", "two"]));
+});
+
+test("a save the backend refuses every time is not discarded by a normal close", async () => {
+  // S1208 RA review r5: on a file system with neither RENAME_NOREPLACE nor hard links (or for a
+  // note name too long for the safe save) the backend refuses the save, every time. The close
+  // waited out its deadline and destroyed the window anyway, and the typing was gone on reopening.
+  vi.useFakeTimers();
+  const notes = editors();
+  await notes.load("Note.md");
+  notes.change("Note.md", { changes: { from: 3, insert: " typed before closing" } });
+  const refused = "this file system can neither rename without replacing nor hard-link (Operation not permitted (os error 1)), so Grove cannot add a file there without risking another program's file";
+  vi.mocked(api.writeNote).mockRejectedValue(new Error(refused));
+  const destroy = vi.fn().mockResolvedValue(undefined);
+  const confirm = vi.fn().mockResolvedValue(false);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushOpenSaves(() => notes.flush()), QUIT_FLUSH_MS, undefined, confirm);
+
+  // The window X: the save is tried until the deadline, then the user is asked.
+  const closing = handler({ preventDefault() {} });
+  await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS + 100);
+  await closing;
+  expect(vi.mocked(api.writeNote).mock.calls.length).toBeGreaterThan(0);
+  expect(confirm).toHaveBeenCalledOnce();
+  // "Keep open": the window stays, and the typing is still there, unsaved.
+  expect(destroy).not.toHaveBeenCalled();
+  expect(notes.doc("Note.md")?.toString()).toBe("old typed before closing");
+  expect(notes.unsavedPaths()).toEqual(["Note.md"]);
+
+  // A later close asks again; only "Close without saving" destroys the window.
+  confirm.mockResolvedValue(true);
+  const again = handler({ preventDefault() {} });
+  await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS + 100);
+  await again;
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(destroy).toHaveBeenCalledOnce();
+  // The app asks with its own dialog, and "Keep open" is the way out.
+  expect(mainSource).toMatch(/bindCloseFlush\([^;]*rememberWorkspace, confirmCloseUnsaved\)/);
+  expect(mainSource).toMatch(/async function confirmCloseUnsaved\(\)[\s\S]{0,600}confirmDialog\(\{[\s\S]{0,400}cancel: "Keep open"/);
+});
+
+test("a close whose saves finish clean does not ask", async () => {
+  vi.useFakeTimers();
+  const notes = editors();
+  await notes.load("Note.md");
+  notes.change("Note.md", { changes: { from: 3, insert: " typed" } });
+  const destroy = vi.fn().mockResolvedValue(undefined);
+  const confirm = vi.fn().mockResolvedValue(false);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushOpenSaves(() => notes.flush()), QUIT_FLUSH_MS, undefined, confirm);
+  await handler({ preventDefault() {} });
+  expect(confirm).not.toHaveBeenCalled();
+  expect(destroy).toHaveBeenCalledOnce();
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Note.md", "old typed"]);
 });
