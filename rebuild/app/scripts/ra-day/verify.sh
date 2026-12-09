@@ -3,11 +3,14 @@
 #   gheavy bash scripts/ra-day/verify.sh [new|old|all]
 # new: typecheck, the unit tests this round touched, and the browser test.
 # old: each regression test against the version of the file(s) it covers before its fix (main for
-#      the round's fixes, 9a9099a for review r1's, 4907269 for review r2's). Each must fail, and
-#      fail on the named test with an assertion, not on a load or startup error.
+#      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's). Each must
+#      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
+#      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
+#      today's test hooks.
 #
 # The old-code checks rewrite source files in place. Every swapped file is put back on any exit,
-# Ctrl+C included (trap), and the run stops if a file cannot be swapped or was not changed by it.
+# Ctrl+C included (trap). A file that cannot be saved first, swapped, or put back stops the check
+# and fails the run (exit 3 when a file could not be put back; its copy stays in the temp dir).
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 mode=${1:-all}
@@ -17,14 +20,26 @@ out=$(mktemp -d /tmp/grove-s1208-ra-verify.XXXX)
 
 # Files swapped for an old-code check, with their saved copies; restored by `restore`.
 swapped=()
+restored_ok=1
 restore() {
-  local file
-  for file in "${swapped[@]}"; do cp "$out/keep/$(echo "$file" | tr / _)" "$file"; done
-  swapped=()
+  local file left=()
+  for file in "${swapped[@]}"; do
+    if ! cp "$out/keep/$(echo "$file" | tr / _)" "$file"; then
+      echo "RESTORE FAILED: $file (its saved copy is $out/keep/$(echo "$file" | tr / _))"
+      left+=("$file")
+    fi
+  done
+  swapped=("${left[@]}")
+  if [ ${#left[@]} -gt 0 ]; then status=1; restored_ok=0; return 1; fi
 }
-trap 'restore' EXIT
+# backup FILE: save FILE before it is changed. Nothing is changed if this fails.
+backup() {
+  cp "$1" "$out/keep/$(echo "$1" | tr / _)" || { echo "BACKUP FAILED: $1"; return 1; }
+  swapped+=("$1")
+}
+trap 'restore || exit 3; [ $restored_ok = 1 ] || exit 3' EXIT
 trap 'restore; exit 130' INT TERM
-mkdir -p "$out/keep"
+mkdir -p "$out/keep" || exit 1
 
 if [ "$mode" = new ] || [ "$mode" = all ]; then
   say "tsc"; npx tsc --noEmit -p . || status=1
@@ -42,8 +57,7 @@ fi
 swap() {
   local rev=$1 file; shift
   for file in "$@"; do
-    cp "$file" "$out/keep/$(echo "$file" | tr / _)" || return 1
-    swapped+=("$file")
+    backup "$file" || return 1
     git show "$rev:rebuild/app/$file" > "$file" || { echo "cannot read $file at $rev"; return 1; }
     if cmp -s "$file" "$out/keep/$(echo "$file" | tr / _)"; then echo "SWAP DID NOTHING: $file is the same at $rev"; return 1; fi
   done
@@ -91,35 +105,18 @@ expect_fail() {
   restore
 }
 
-# The Rust save: the old `write_note_based` (REV) put into today's vault.rs in place of the new
-# one and its helpers, so today's tests and test hooks run against the old function.
+# expect_fail_rust REV PATCH TEST: with one fix's old code put back (old-rust.py PATCH REV),
+# the Rust test TEST (module::tests::name) is the one failure, on a panic.
 expect_fail_rust() {
-  local rev=$1 name=$2 file=src-tauri/src/vault.rs
-  say "old write_note_based ($rev): $name"
-  cp "$file" "$out/keep/$(echo "$file" | tr / _)" && swapped+=("$file")
-  if ! git show "$rev:rebuild/app/$file" > "$out/old-vault.rs" || ! python3 - "$out/old-vault.rs" "$file" <<'PY'
-import sys
-old = open(sys.argv[1]).read()
-path = sys.argv[2]
-new = open(path).read()
-start = old.index("    pub fn write_note_based(")
-body = old[start:old.index("\n    fn replace_note(", start)]
-sig = "base: &str) -> Result<Option<String>, String> {"
-if sig not in body:
-    sys.exit("the old signature is not where it was expected")
-body = body.replace(sig, "base: &str, _preserve: &mut dyn FnMut(&str, &str) -> Result<(), String>) -> Result<Option<String>, String> {", 1)
-a = new.index("    pub fn write_note_based(")
-b = new.index("\n    fn replace_note(", a)
-hybrid = new[:a] + body + new[b:]
-if hybrid == new:
-    sys.exit("the hybrid is the same as today's file")
-open(path, "w").write(hybrid)
-PY
-  then echo "cannot build the hybrid"; status=1; restore; return; fi
-  # The new function's helpers are unused in this build: warnings only.
-  if (cd src-tauri && CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-ra cargo test --offline --lib -- --exact "vault::tests::$name") > "$out/old" 2>&1; then
+  local rev=$1 patch=$2 test=$3 file
+  say "old $patch ($rev): $test"
+  case $patch in based) file=src-tauri/src/vault.rs ;; last-resort) file=src-tauri/src/fsutil.rs ;; *) echo "unknown patch"; status=1; return ;; esac
+  backup "$file" || { status=1; return; }
+  if ! python3 scripts/ra-day/old-rust.py "$patch" "$rev" > /dev/null; then echo "cannot build the hybrid"; status=1; restore; return; fi
+  # The new code's helpers are unused in this build: warnings only.
+  if (cd src-tauri && CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-ra cargo test --offline --lib -- --exact "$test") > "$out/old" 2>&1; then
     echo "UNEXPECTED PASS"; tail -5 "$out/old"; status=1
-  elif grep -q "^test vault::tests::$name \.\.\. FAILED" "$out/old" && grep -q "panicked" "$out/old" && grep -q " 1 failed" "$out/old"; then
+  elif grep -q "^test $test \.\.\. FAILED" "$out/old" && grep -q "panicked" "$out/old" && grep -q " 1 failed" "$out/old"; then
     echo "fails on old code, as it should:"; grep -A4 "panicked" "$out/old" | head -5
   else
     echo "FAILED FOR ANOTHER REASON"; grep -E "^error|FAILED|panicked" "$out/old" | head -8; status=1
@@ -147,10 +144,18 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail 4907269 "src/noteEditors.ts src/vaultWrite.ts" "the base survives the switch's page reload" npx vitest run src/replayBase.test.ts
   expect_fail 4907269 src/fileOps.ts "a link update on a note that is not open merges an outside edit" npx vitest run src/replayBase.test.ts
   expect_fail 4907269 src/commands.ts "with both Ctrl+Shift+? and Ctrl+Shift+/ bound" npx vitest run src/commands.test.ts
-  expect_fail_rust 4907269 an_editor_save_rollback_keeps_a_newer_outside_save_that_replaced_its_bytes
-  expect_fail_rust 4907269 an_editor_save_creates_a_missing_note_only_while_it_is_still_missing
-  expect_fail_rust 4907269 without_rename_exchange_an_editor_save_still_replaces_only_its_base
-  restore
+  expect_fail_rust 4907269 based vault::tests::an_editor_save_creates_a_missing_note_only_while_it_is_still_missing
+  expect_fail_rust 4907269 based vault::tests::without_rename_exchange_an_editor_save_still_replaces_only_its_base
+  # Review r3's fixes, against the branch as it was reviewed.
+  expect_fail_rust aced35b based vault::tests::an_editor_save_keeps_every_version_it_displaces_while_more_saves_race_it
+  expect_fail_rust aced35b based vault::tests::a_displaced_version_is_kept_byte_for_byte_whatever_its_size_or_encoding
+  expect_fail_rust aced35b based vault::tests::a_crash_right_after_the_exchange_loses_no_version
+  expect_fail_rust aced35b based vault::tests::a_crash_after_moving_a_note_aside_is_undone_on_the_next_open
+  expect_fail_rust aced35b based vault::tests::an_editor_save_keeps_a_replace_that_lands_after_its_check_as_a_copy
+  expect_fail_rust aced35b last-resort fsutil::tests::the_last_no_replace_fallback_never_replaces_a_file_that_appears_meanwhile
+  expect_fail aced35b "src/noteEditors.ts src/vaultWrite.ts" "a save the backend wrote beside another writer's copy is done" npx vitest run src/saveMerge.test.ts
+  expect_fail aced35b src/vaultWrite.ts "a replay the backend wrote beside another writer's copy is acknowledged" npx vitest run src/replayBase.test.ts
+  restore || status=1
   git diff --stat
 fi
 exit $status
