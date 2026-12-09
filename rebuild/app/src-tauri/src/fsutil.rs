@@ -21,15 +21,16 @@ extern "C" {
 /// Marker on temp files created by [`atomic_write`]. The watcher ignores these.
 pub const TEMP_MARK: &str = ".grove-tmp";
 
-/// The vault's own settings folder (Grove's `.obsidian/`). Hidden like the others: never
-/// listed, searched, indexed or reported by the watcher; only the config commands touch it.
+/// Grove's own settings folder in the vault (settings Obsidian doesn't have, and all of them in
+/// a vault without `.obsidian/`). Hidden like the others: never listed, searched, indexed or
+/// reported by the watcher; only the config commands (`config_io`) touch it.
 pub const CONFIG_DIR: &str = ".grove";
 
 /// Cinder's settings folder. Hidden like the others. Only `read_foreign_config` reads
 /// the one allowlisted file inside it.
 pub const CINDER_DIR: &str = ".cinder";
 
-const SKIP_DIRS: &[&str] = &[".obsidian", ".git", ".trash", CONFIG_DIR, CINDER_DIR];
+const SKIP_DIRS: &[&str] = &[OBSIDIAN_DIR, ".git", ".trash", CONFIG_DIR, CINDER_DIR];
 
 pub fn mtime_ms(md: &fs::Metadata) -> u64 {
     epoch_ms(md.modified())
@@ -112,36 +113,38 @@ fn ensure_inside(root: &Path, full: &Path) -> Result<(), String> {
 /// Largest settings file the config commands read or write.
 pub const CONFIG_MAX_BYTES: usize = 1 << 20;
 
-/// Absolute path of a settings file in the vault's config folder. `name` must be a plain
-/// lower-case file name ending in `.json` (`app.json`, `core-plugins.json`): no folders, no
-/// dots before the extension, so nothing outside `.grove/` can be named. The folder itself
-/// must not lead outside the vault (a symlinked `.grove` is refused).
-pub fn config_file(root: &Path, name: &str) -> Result<PathBuf, String> {
-    let stem = name
-        .strip_suffix(".json")
-        .ok_or_else(|| format!("invalid config name: {name}"))?;
-    let valid = !stem.is_empty()
-        && stem.len() <= 64
-        && stem
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if !valid {
-        return Err(format!("invalid config name: {name}"));
-    }
-    let full = root.join(CONFIG_DIR).join(name);
-    ensure_inside(root, &full)?;
-    Ok(full)
-}
+/// Obsidian's settings folder. Hidden like the others; the config commands (`config_io`)
+/// reach only the files in [`OBSIDIAN_FILES`], as `obsidian/<name>`.
+pub const OBSIDIAN_DIR: &str = ".obsidian";
 
-/// Absolute path of one allowlisted foreign settings file. The only pairs are
-/// `cinder`/`settings.json` (`.cinder/settings.json`) and `obsidian` with
-/// `daily-notes.json`, `templates.json` or `app.json` (under `.obsidian/`).
-/// Every other pair is refused. The folder must not lead outside the vault
-/// (a symlinked `.cinder` or `.obsidian` is refused), same as [`config_file`].
+/// The `.obsidian/` files Grove reads, and writes back when a setting in one changes in
+/// Grove. Obsidian's other files (workspace, plugins, themes, snippets) are never touched.
+pub const OBSIDIAN_FILES: &[&str] = &[
+    "app.json",
+    "appearance.json",
+    "backlink.json",
+    "bookmarks.json",
+    "canvas.json",
+    "core-plugins.json",
+    "daily-notes.json",
+    "graph.json",
+    "hotkeys.json",
+    "note-composer.json",
+    "templates.json",
+    "types.json",
+];
+
+/// The error for an `obsidian/` name in a vault without a `.obsidian` folder. The front end
+/// reads it as "not an Obsidian vault"; the folder is never created.
+pub const NO_OBSIDIAN: &str = "no-obsidian-folder";
+
+/// Absolute path of the one allowlisted foreign settings file, `cinder`/`settings.json`
+/// (`.cinder/settings.json`). Every other pair is refused (Obsidian's files are read live
+/// through `config_io`). The folder must not lead outside the vault (a symlinked
+/// `.cinder` is refused).
 pub fn foreign_config_file(root: &Path, source: &str, name: &str) -> Result<PathBuf, String> {
     let dir = match (source, name) {
         ("cinder", "settings.json") => CINDER_DIR,
-        ("obsidian", "daily-notes.json" | "templates.json" | "app.json") => ".obsidian",
         _ => return Err(format!("invalid foreign config: {source}/{name}")),
     };
     let full = root.join(dir).join(name);
@@ -467,7 +470,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn fire_before_rename(path: &Path) {
+pub(crate) fn fire_before_rename(path: &Path) {
     BEFORE_RENAME.with(|slot| {
         if let Some(mut hook) = slot.borrow_mut().take() {
             hook(path);
@@ -549,7 +552,9 @@ pub fn sweep_temps(root: &Path) -> io::Result<usize> {
         let name = name.to_string_lossy();
         if kind.is_dir() {
             // Hidden folders Grove does not write into. `.grove` is the exception:
-            // settings saves leave temps there, and those are swept.
+            // settings saves leave temps there, and those are swept. `.obsidian` is never
+            // swept by path: `config_io` removes its own dead temps there, through the folder
+            // handle, for the allowlisted files only.
             let skipped = SKIP_DIRS.contains(&name.as_ref()) && name.as_ref() != CONFIG_DIR;
             if !skipped {
                 removed += sweep_temps(&entry.path())?;
@@ -571,7 +576,7 @@ pub fn sweep_temps(root: &Path) -> io::Result<usize> {
 
 /// The process that made a temp, when `name` is exactly [`temp_path_for`]'s
 /// `.{name}.{pid}.{nanos}.grove-tmp`. Any other file is not Grove's and is never swept.
-fn temp_owner(name: &str) -> Option<u32> {
+pub(crate) fn temp_owner(name: &str) -> Option<u32> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let (rest, nanos) = name.strip_suffix(TEMP_MARK)?.rsplit_once('.')?;
     let (rest, pid) = rest.rsplit_once('.')?;
@@ -765,43 +770,6 @@ mod tests {
     }
 
     #[test]
-    fn config_file_names_stay_in_the_config_folder() {
-        let dir = tmp_dir("config-name");
-        let root = dir.path.canonicalize().unwrap();
-        assert_eq!(
-            config_file(&root, "app.json").unwrap(),
-            root.join(".grove").join("app.json")
-        );
-        assert!(config_file(&root, "core-plugins.json").is_ok());
-        for bad in [
-            "",
-            ".json",
-            "app",
-            "app.txt",
-            "App.json",
-            "a.b.json",
-            "../app.json",
-            "x/app.json",
-            "/etc/passwd.json",
-            "app.json/",
-            r"a\b.json",
-            "app .json",
-        ] {
-            assert!(config_file(&root, bad).is_err(), "{bad} should be rejected");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn config_folder_symlinked_outside_is_refused() {
-        let dir = tmp_dir("config-link");
-        let outside = tmp_dir("config-outside");
-        let root = dir.path.canonicalize().unwrap();
-        std::os::unix::fs::symlink(&outside.path, root.join(CONFIG_DIR)).unwrap();
-        assert!(config_file(&root, "app.json").is_err());
-    }
-
-    #[test]
     fn foreign_config_file_is_a_fixed_allowlist() {
         let dir = tmp_dir("foreign-name");
         let root = dir.path.canonicalize().unwrap();
@@ -809,14 +777,10 @@ mod tests {
             foreign_config_file(&root, "cinder", "settings.json").unwrap(),
             root.join(".cinder").join("settings.json")
         );
-        for name in ["daily-notes.json", "templates.json", "app.json"] {
-            assert_eq!(
-                foreign_config_file(&root, "obsidian", name).unwrap(),
-                root.join(".obsidian").join(name),
-                "{name}"
-            );
-        }
         for (source, name) in [
+            ("obsidian", "daily-notes.json"),
+            ("obsidian", "templates.json"),
+            ("obsidian", "app.json"),
             ("cinder", "settings.md"),
             ("cinder", "README.md"),
             ("cinder", "app.json"),
@@ -852,13 +816,6 @@ mod tests {
         fs::write(outside.path.join("secret.json"), "{\"from\":\"outside\"}").unwrap();
         std::os::unix::fs::symlink(&outside.path, root.join(CINDER_DIR)).unwrap();
         assert!(foreign_config_file(&root, "cinder", "settings.json").is_err());
-        fs::create_dir(root.join(".obsidian")).unwrap();
-        std::os::unix::fs::symlink(
-            outside.path.join("secret.json"),
-            root.join(".obsidian").join("app.json"),
-        )
-        .unwrap();
-        assert!(foreign_config_file(&root, "obsidian", "app.json").is_err());
     }
 
     #[test]
@@ -866,14 +823,23 @@ mod tests {
         let dir = tmp_dir("sweep-cinder");
         let dead = format!(".note.md.{}.1{TEMP_MARK}", u32::MAX);
         fs::create_dir_all(dir.path.join(".cinder")).unwrap();
-        fs::create_dir_all(dir.path.join(".obsidian")).unwrap();
+        fs::create_dir_all(dir.path.join(".obsidian/plugins/x")).unwrap();
         fs::create_dir_all(dir.path.join(CONFIG_DIR)).unwrap();
+        let workspace = format!(".workspace.json.{}.1{TEMP_MARK}", u32::MAX);
+        let app = format!(".app.json.{}.1{TEMP_MARK}", u32::MAX);
         fs::write(dir.path.join(".cinder").join(&dead), "keep").unwrap();
         fs::write(dir.path.join(".obsidian").join(&dead), "keep").unwrap();
+        fs::write(dir.path.join(".obsidian").join(&workspace), "keep").unwrap();
+        fs::write(dir.path.join(".obsidian").join(&app), "keep").unwrap();
+        fs::write(dir.path.join(".obsidian/plugins/x").join(&dead), "keep").unwrap();
         fs::write(dir.path.join(CONFIG_DIR).join(&dead), "drop").unwrap();
         assert_eq!(sweep_temps(&dir.path).unwrap(), 1);
         assert!(dir.path.join(".cinder").join(&dead).is_file());
-        assert!(dir.path.join(".obsidian").join(&dead).is_file());
+        // The path-based sweep never enters .obsidian (config_io cleans its own temps there).
+        for name in [&dead, &workspace, &app] {
+            assert!(dir.path.join(".obsidian").join(name).is_file(), "{name}");
+        }
+        assert!(dir.path.join(".obsidian/plugins/x").join(&dead).is_file());
         assert!(!dir.path.join(CONFIG_DIR).join(&dead).exists());
     }
 

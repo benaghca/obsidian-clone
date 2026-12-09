@@ -110,7 +110,19 @@ function general(ctx: SettingsContext): HTMLElement[] {
         desc: "Grove makes no network connections. It has no updater, no account, no sync and no telemetry; a new version is a new build you install yourself.",
       }),
       row(
-        { name: "Settings folder", desc: [h("div", null, "This vault's settings are plain JSON files in its .grove folder, so they travel with the vault."), h("div", { class: "setting-item-path" }, config)] },
+        {
+          name: "Settings folder",
+          desc: [
+            h(
+              "div",
+              null,
+              settings.obsidian
+                ? "Settings Obsidian has too are read from and saved to this vault's .obsidian folder, so Obsidian and Grove always match. Grove's own are plain JSON files in its .grove folder."
+                : "This vault's settings are plain JSON files in its .grove folder, so they travel with the vault.",
+            ),
+            h("div", { class: "setting-item-path" }, config),
+          ],
+        },
         button("Copy path", () => writeClipboard(config)),
       ),
     ),

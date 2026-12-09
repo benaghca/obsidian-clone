@@ -1,9 +1,9 @@
-// A vault's first Grove settings from Cinder's or Obsidian's. Read once, on
-// the first open of a vault whose .grove folder has no settings yet, through
-// the read-only read_foreign_config command; nothing here writes to .cinder
-// or .obsidian. Only the switch-day settings are mapped: the daily notes
-// folder, date format and template, the templates folder (and Obsidian's
-// template date and time formats), the attachment folder and the new-note
+// A vault's first Grove settings from Cinder's. Read once, on the first open
+// of a vault whose .grove folder has no settings yet and that has no .obsidian
+// folder (Obsidian's settings are read live, settings/obsidian.ts), through
+// the read-only read_foreign_config command; nothing here writes to .cinder.
+// Only the switch-day settings are mapped: the daily notes folder, date format
+// and template, the templates folder, the attachment folder and the new-note
 // folder. Cinder-only features Grove doesn't have (weekly and monthly notes,
 // folder templates, Templater) are listed as not imported. Free of the DOM so
 // it can be tested on its own.
@@ -17,28 +17,19 @@ export type ForeignRead = string | null | { error: string };
 export interface ForeignFiles {
   /** .cinder/settings.json */
   cinder: ForeignRead;
-  /** .obsidian/daily-notes.json */
-  daily: ForeignRead;
-  /** .obsidian/templates.json */
-  templates: ForeignRead;
-  /** .obsidian/app.json */
-  app: ForeignRead;
 }
 
 /** The read_foreign_config pair behind each file. */
-export const FOREIGN_FILES: Record<keyof ForeignFiles, { source: "cinder" | "obsidian"; name: string; path: string }> = {
+export const FOREIGN_FILES: Record<keyof ForeignFiles, { source: "cinder"; name: string; path: string }> = {
   cinder: { source: "cinder", name: "settings.json", path: ".cinder/settings.json" },
-  daily: { source: "obsidian", name: "daily-notes.json", path: ".obsidian/daily-notes.json" },
-  templates: { source: "obsidian", name: "templates.json", path: ".obsidian/templates.json" },
-  app: { source: "obsidian", name: "app.json", path: ".obsidian/app.json" },
 };
 
 export type ImportFile = "daily-notes.json" | "templates.json" | "app.json";
 export const IMPORT_FILES: readonly ImportFile[] = ["daily-notes.json", "templates.json", "app.json"];
 
 export interface ImportPlan {
-  /** Where the settings came from; null when the vault has neither Cinder's nor Obsidian's. */
-  source: "Cinder" | "Obsidian" | null;
+  /** Where the settings came from; null when the vault has no Cinder settings. */
+  source: "Cinder" | null;
   /** Values to set, by Grove settings file. Only values that differ from Grove's defaults. */
   values: Record<ImportFile, Record<string, unknown>>;
   /** What was imported, for the notice: "Daily notes folder" → "Journal". */
@@ -88,16 +79,13 @@ const folder = (v: string) => trimSlashes(trimSlashes(v).replace(/^(\.\/)+/, "")
 
 const LABELS: Record<ImportFile, Record<string, string>> = {
   "daily-notes.json": { folder: "Daily notes folder", format: "Daily note date format", template: "Daily note template" },
-  "templates.json": { folder: "Template folder", dateFormat: "Template date format", timeFormat: "Template time format" },
+  "templates.json": { folder: "Template folder" },
   "app.json": { attachmentFolderPath: "Attachment folder", newFileFolderPath: "New note folder", newFileLocation: "New notes go in", webEmbeds: "Embedded web pages", mathShortcuts: "Math shortcuts" },
 };
 
 /** How a value reads in the notice. */
 function shown(key: string, value: unknown): string {
-  if (key === "attachmentFolderPath") {
-    if (value === "/") return "the vault folder";
-    if (value === "./") return "the note's folder";
-  }
+  if (key === "attachmentFolderPath" && value === "/") return "the vault folder";
   if (key === "newFileLocation") return value === "current" ? "the current note's folder" : value === "folder" ? "a set folder" : "the vault folder";
   if (key === "mathShortcuts") return value ? "on" : "off";
   if (key === "webEmbeds") return value === "click" ? "click to load" : value === "off" ? "off (links only)" : "always load";
@@ -128,23 +116,15 @@ function parse(read: ForeignRead, path: string, problems: string[]): Record<stri
 const emptyValues = (): ImportPlan["values"] => ({ "daily-notes.json": {}, "templates.json": {}, "app.json": {} });
 
 /**
- * What to import. Cinder's file wins when it is there: Cinder seeded it from
- * Obsidian's settings on its first open of the vault and kept it since, so
- * Obsidian's files are only read for a vault Cinder never opened. A file that
- * can't be read or isn't a JSON object stops the import (the next open tries
- * again), rather than importing half of what the vault meant.
+ * What to import. A file that can't be read or isn't a JSON object stops the
+ * import (the next open tries again), rather than importing half of what the
+ * vault meant.
  */
 export function planImport(files: ForeignFiles): ImportPlan {
   const problems: string[] = [];
   const cinder = parse(files.cinder, FOREIGN_FILES.cinder.path, problems);
-  if (problems.length) return { source: null, values: emptyValues(), imported: [], notImported: [], problems };
-  if (cinder) return finish("Cinder", fromCinder(cinder));
-  const daily = parse(files.daily, FOREIGN_FILES.daily.path, problems);
-  const templates = parse(files.templates, FOREIGN_FILES.templates.path, problems);
-  const app = parse(files.app, FOREIGN_FILES.app.path, problems);
-  if (problems.length) return { source: null, values: emptyValues(), imported: [], notImported: [], problems };
-  if (!daily && !templates && !app) return { source: null, values: emptyValues(), imported: [], notImported: [], problems };
-  return finish("Obsidian", fromObsidian(daily ?? {}, templates ?? {}, app ?? {}));
+  if (problems.length || !cinder) return { source: null, values: emptyValues(), imported: [], notImported: [], problems };
+  return finish("Cinder", fromCinder(cinder));
 }
 
 interface Mapped {
@@ -211,43 +191,6 @@ function fromCinder(o: Record<string, unknown>): Mapped {
   return { values, notImported };
 }
 
-function fromObsidian(daily: Record<string, unknown>, templates: Record<string, unknown>, app: Record<string, unknown>): Mapped {
-  const values = emptyValues();
-  const notImported: string[] = [];
-  const others: string[] = [];
-  const take = (file: ImportFile, from: Record<string, unknown>, keys: Record<string, (v: string) => string | null>, ignore: string[] = []) => {
-    const to = values[file];
-    for (const [key, v] of Object.entries(from)) {
-      const map = keys[key];
-      if (!map) {
-        if (!ignore.includes(key)) others.push(key);
-        continue;
-      }
-      // A stale new-note folder (location isn't "folder") is ignored, whatever its type.
-      if (typeof v !== "string") {
-        if (key === "newFileFolderPath" && app.newFileLocation !== "folder") continue;
-        notImported.push(`${LABELS[file][key] ?? key} (${JSON.stringify(v)} isn't a value Grove takes)`);
-        continue;
-      }
-      const mapped = map(v);
-      if (mapped !== null) to[key] = mapped;
-    }
-  };
-  const text = (v: string) => v.trim() || null;
-  take("daily-notes.json", daily, { folder, format: text, template: folder }, ["autorun"]);
-  if (daily.autorun === true) notImported.push("opening today's daily note on startup");
-  take("templates.json", templates, { folder, dateFormat: text, timeFormat: text });
-  take("app.json", app, {
-    // Grove reads Obsidian's attachmentFolderPath as is, "./" folders included.
-    attachmentFolderPath: (v) => v.trim() || "/",
-    newFileLocation: (v) => v,
-    // Obsidian keeps the folder after "New notes go in" moves off it; it only counts with "folder".
-    newFileFolderPath: (v) => (app.newFileLocation === "folder" ? folder(v) : null),
-  });
-  if (others.length) notImported.push(otherSettings(others, "Obsidian"));
-  return { values, notImported };
-}
-
 /** "8 other Cinder settings (theme, vim, hotkeys, …)". */
 function otherSettings(keys: string[], source: string): string {
   const names = keys.slice(0, 5).join(", ") + (keys.length > 5 ? ", …" : "");
@@ -255,7 +198,7 @@ function otherSettings(keys: string[], source: string): string {
 }
 
 /** Check each candidate against Grove's schema; keep what is valid and differs from Grove's default. */
-function finish(source: "Cinder" | "Obsidian", mapped: Mapped): ImportPlan {
+function finish(source: "Cinder", mapped: Mapped): ImportPlan {
   const values = emptyValues();
   const imported: ImportPlan["imported"] = [];
   const notImported: string[] = [];
