@@ -1,8 +1,12 @@
 // Adds the S1208 survey's big files to a gen-vault.mjs scratch vault: a 5,000-line note
 // with math and footnotes, a 3,000-card/4,000-edge canvas and a table base.
-// Only into a real directory of this round's scratch (/tmp/grove-s1208-sm-*), and only
-// as new files: O_EXCL refuses any existing name (a symlink, or a hard link to a file
-// elsewhere), so no existing inode is ever written.
+// Only into a private scratch layout: <dir> (and the config's directory) must be canonical
+// directories you own inside a /tmp/grove-s1208-sm-* directory of mode 700 that you own,
+// with no directory on the way writable by anyone else. /tmp is sticky, so no other user
+// can rename that top directory, and none can reach below it, so the directories checked
+// here are the ones the files are created in. Files are created only as new: O_EXCL
+// refuses any existing name (a symlink, or a hard link to a file elsewhere), so no
+// existing inode is ever written.
 //
 //   node scripts/real-app-vault.mjs <vault> [config.json]
 //
@@ -10,9 +14,16 @@
 import { constants, lstatSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 const [dir = "", config] = process.argv.slice(2);
-const scratch = (path) => /^\/tmp\/grove-s1208-sm-[^/]/.test(path) && realpathSync(path) === path && lstatSync(path).isDirectory() && lstatSync(path).uid === process.getuid();
-if (!scratch(dir)) throw new Error("scratch vault only: an absolute, symlink-free /tmp/grove-s1208-sm-* directory you own");
-if (config !== undefined && !scratch(dirname(config))) throw new Error("config must go in a /tmp/grove-s1208-sm-* directory you own");
+function scratch(path) {
+  const top = /^\/tmp\/grove-s1208-sm-[^/]+/.exec(path)?.[0];
+  if (!top || realpathSync(path) !== path) return false;
+  const own = (p) => { const s = lstatSync(p); return s.isDirectory() && s.uid === process.getuid() && (s.mode & 0o022) === 0; };
+  if (!own(top) || (lstatSync(top).mode & 0o077) !== 0) return false;
+  for (let p = path; p.length > top.length; p = dirname(p)) if (!own(p)) return false;
+  return true;
+}
+if (!scratch(dir)) throw new Error("scratch vault only: a canonical directory you own inside a private (mode 700) /tmp/grove-s1208-sm-* directory");
+if (config !== undefined && !scratch(dirname(config))) throw new Error("config must go in a directory you own inside a private (mode 700) /tmp/grove-s1208-sm-* directory");
 const create = (path, text) => writeFileSync(path, text, { flag: constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW });
 const write = (name, text) => create(`${dir}/${name}`, text);
 const lines = [];
