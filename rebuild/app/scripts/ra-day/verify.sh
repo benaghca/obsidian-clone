@@ -5,7 +5,7 @@
 # old: each regression test against the version of the file(s) it covers before its fix (main for
 #      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
 #      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's, dee154f for r8's, 933e08d for r9's, 2145a37 for r10's, 3e88c43 for r11's, c404987 for r12's, the
-#      merge 2550d01 for r14's, 9fa7be6 for r15's). Each must
+#      merge 2550d01 for r14's, 9fa7be6 for r15's, 50d7b0f for r16's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
@@ -211,6 +211,18 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail 9fa7be6 src/vaultWrite.ts "a restored create whose name now holds other text keeps its own as a conflicted copy, and overwrites nothing" npx vitest run src/saveBoundary.test.ts
   expect_fail 9fa7be6 src/pathBarrier.ts "a window holding a path for another window's rename counts it until DONE moves its tabs and bookmarks" npx vitest run src/saveBoundary.test.ts
   expect_fail 9fa7be6 src/fileOps.ts "a rename whose follow-up save throws still moves tabs and bookmarks, and ends its tracked work" npx vitest run src/saveBoundary.test.ts
+  # Review r16's fixes, against 50d7b0f: an older write's acknowledgement dropped a newer payload's
+  # record, creates of one path shared a record, a landed rename told peers it was aborted, the
+  # collision check ran outside quiet and the source vault, and type and decode slips.
+  r16="src/vaultWrite.ts src/handoffStore.ts"
+  expect_fail 50d7b0f "$r16" "an older replacement's acknowledgement leaves the newer replacement's record of the same file" npx vitest run src/saveBoundary.test.ts
+  expect_fail 50d7b0f "$r16" "a note's older snapshot landing leaves the newer snapshot's record" npx vitest run src/saveBoundary.test.ts
+  expect_fail 50d7b0f src/vaultWrite.ts "two creates accepted for one path are two records" npx vitest run src/saveBoundary.test.ts
+  expect_fail 50d7b0f src/fileOps.ts "a rename that lands tells the other windows it moved even when its follow-up save throws" npx vitest run src/saveBoundary.test.ts
+  expect_fail 50d7b0f src/vaultWrite.ts "a replay's collision check is part of vault quiet, and reads and writes only its own vault" npx vitest run src/saveBoundary.test.ts
+  expect_fail 50d7b0f src/vaultSwitch.ts "a window with a replay still waiting for the backend does not agree to a vault switch" npx vitest run src/saveBoundary.test.ts
+  expect_fail 50d7b0f src/vaultWrite.ts "a folder create that meets a file of that name stays queued, not reported as a folder" npx vitest run src/saveBoundary.test.ts
+  expect_fail 50d7b0f src/vaultWrite.ts "a restored attachment record whose bytes cannot be decoded stays queued and stored" npx vitest run src/saveBoundary.test.ts
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then

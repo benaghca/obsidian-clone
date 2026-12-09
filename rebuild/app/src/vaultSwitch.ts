@@ -19,7 +19,7 @@ import { drawingsPending, saveDrawings } from "./drawing/pending";
 import { sealWrites, unsealWrites, writesSealed } from "./saveSeal";
 import { settings } from "./settings/store";
 import { backendRoot, setBackendRoot, setPageVault } from "./vaultRoot";
-import { flushHandoff, handoffPending, preserveAccepted, vaultQuiet } from "./vaultWrite";
+import { flushHandoff, handoffInFlight, handoffPending, preserveAccepted, vaultQuiet } from "./vaultWrite";
 
 const BARRIER = "grove-save-barrier";
 const ACK = "grove-save-ack";
@@ -132,6 +132,8 @@ function stillDirty(deps: SaveBarrier, also?: string): boolean {
   // A queue for the vault we are leaving still counts, even after open has moved the root.
   return deps.dirty()
     || workPending()
+    // A replay still waiting for the backend (or its collision check) is not in the queues.
+    || handoffInFlight()
     || handoffPending(backendRoot())
     || (!!also && also !== backendRoot() && handoffPending(also));
 }

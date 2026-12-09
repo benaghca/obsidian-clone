@@ -11,7 +11,7 @@ import { conflictCopyStem, merge3 } from "./editor/merge3";
 import { normalizeLineBreaks } from "./editor/minimalChange";
 import { retryDelay } from "./fileSave";
 import {
-  ackKey,
+  ackRecord,
   dropKey,
   HANDOFF_PREFIX,
   itemKey,
@@ -108,6 +108,8 @@ interface StructHandoff {
   path: string;
   content: string;
   key: string;
+  /** This page's number for the create: two accepted creates of one path are two records (review r16). */
+  seq?: number;
   resolve?: (entry: FileEntry) => void;
 }
 
@@ -202,6 +204,18 @@ const sendingConfig = new Map<string, string>();
  * is acknowledged (which drops the key) or put back in its queue.
  */
 const flying = new Map<string, number>();
+/**
+ * The exact record text each queued job stored under its key, or was loaded from (S1208 RA review
+ * r16). Its acknowledgement drops the key only while the key still holds that text.
+ */
+const owned = new WeakMap<object, string>();
+let createSeq = 0;
+
+/** Store `value` as `job`'s record under `key`, and remember it as the text that job owns. */
+function ownItem(job: object, key: string, value: unknown): boolean {
+  owned.set(job, JSON.stringify(value));
+  return writeItem(key, value);
+}
 const knownKeys = new Set<string>([STORE]);
 let captureDirty: () => DirtySnap[] = () => [];
 let captureConfig: () => ConfigSnap[] = () => [];
@@ -444,28 +458,28 @@ export function retargetHandoff(vault: string, under: (path: string) => boolean,
     }));
     if (!prev || prev.gen <= saved.gen) {
       notes.set(id, saved);
-      if (itemKind(saved.key)) writeItem(saved.key, noteRecord(saved));
+      if (itemKind(saved.key)) ownItem(saved, saved.key, noteRecord(saved));
     }
   }
   for (const job of structural) if (job.vault === vault && under(job.path)) {
     job.path = swap(job.path);
     if (itemKind(job.key)) {
-      job.key = moveItemKey(job.key, "s", `${job.vault}\0${job.path}\0${job.kind}`);
-      writeItem(job.key, { vault: job.vault, kind: job.kind, path: job.path, content: job.content });
+      job.key = moveItemKey(job.key, "s", `${job.vault}\0${job.path}\0${job.kind}${job.seq !== undefined ? `\0${job.seq}` : ""}`);
+      ownItem(job, job.key, { vault: job.vault, kind: job.kind, path: job.path, content: job.content });
     }
   }
   for (const job of bytesJobs) if (job.vault === vault && under(job.path)) {
     job.path = swap(job.path);
     if (itemKind(job.key)) {
       job.key = moveItemKey(job.key, "b", `${job.vault}\0${job.path}\0${job.op}`);
-      writeItem(job.key, { vault: job.vault, path: job.path, op: job.op, b64: job.b64 });
+      ownItem(job, job.key, { vault: job.vault, path: job.path, op: job.op, b64: job.b64 });
     }
   }
   for (const job of propJobs) if (job.vault === vault && under(job.path)) {
     job.path = swap(job.path);
     if (itemKind(job.key)) {
       job.key = moveItemKey(job.key, "p", `${job.vault}\0${job.path}\0${job.ord}`);
-      writeItem(job.key, { vault: job.vault, path: job.path, edit: job.edit, ord: job.ord });
+      ownItem(job, job.key, { vault: job.vault, path: job.path, edit: job.edit, ord: job.ord });
     }
   }
 }
@@ -538,18 +552,18 @@ function persistOwn(): boolean {
   if (!disk) return false;
   let ok = true;
   const live = new Set<string>();
-  const put = (key: string, value: unknown) => {
+  const put = (key: string, value: unknown, job: object) => {
     live.add(key);
     knownKeys.add(key);
-    if (!writeItem(key, value)) ok = false;
+    if (!ownItem(job, key, value)) ok = false;
   };
   for (const note of notes.values()) {
     if (!note.key.startsWith(STORE + ".")) continue;
-    put(note.key, noteRecord(note));
+    put(note.key, noteRecord(note), note);
   }
   for (const config of configs.values()) {
     if (!config.key.startsWith(STORE + ".")) continue;
-    put(config.key, { vault: config.vault, name: config.name, text: config.text });
+    put(config.key, { vault: config.vault, name: config.name, text: config.text }, config);
   }
   // .obsidian edits: records are written once, when accepted; ones storage refused are tried again.
   for (const lane of lanes.values()) {
@@ -558,19 +572,19 @@ function persistOwn(): boolean {
   }
   for (const job of structural) {
     if (!job.key.startsWith(STORE + ".")) continue;
-    put(job.key, { vault: job.vault, kind: job.kind, path: job.path, content: job.content });
+    put(job.key, { vault: job.vault, kind: job.kind, path: job.path, content: job.content }, job);
   }
   for (const job of bytesJobs) {
     if (!job.key.startsWith(STORE + ".")) continue;
-    put(job.key, { vault: job.vault, path: job.path, op: job.op, b64: job.b64 });
+    put(job.key, { vault: job.vault, path: job.path, op: job.op, b64: job.b64 }, job);
   }
   for (const job of propJobs) {
     if (!job.key.startsWith(STORE + ".")) continue;
-    put(job.key, { vault: job.vault, path: job.path, edit: job.edit, ord: job.ord });
+    put(job.key, { vault: job.vault, path: job.path, edit: job.edit, ord: job.ord }, job);
   }
   for (const job of copies) {
     if (!job.key.startsWith(STORE + ".")) continue;
-    put(job.key, { vault: job.vault, from: job.from, path: job.path });
+    put(job.key, { vault: job.vault, from: job.from, path: job.path }, job);
   }
   for (const key of storedKeys(disk)) {
     if (!key.startsWith(STORE + ".")) continue;
@@ -676,7 +690,7 @@ export function preserveAccepted(vault: string): boolean {
   return persistOwn();
 }
 
-function takeNote(key: string, note: { vault?: string; path?: string; text?: string; gen?: number; expected?: unknown; approved?: unknown; base?: unknown } | undefined): void {
+function takeNote(key: string, note: { vault?: string; path?: string; text?: string; gen?: number; expected?: unknown; approved?: unknown; base?: unknown } | undefined, raw?: string): void {
   if (!note || typeof note.vault !== "string" || typeof note.path !== "string" || typeof note.text !== "string") return;
   const id = noteKey(note.vault, note.path);
   const expected = diskVersionOf(note.expected);
@@ -693,6 +707,7 @@ function takeNote(key: string, note: { vault?: string; path?: string; text?: str
   };
   const prev = notes.get(id);
   if (prev && prev.gen > next.gen) return;
+  if (raw !== undefined) owned.set(next, raw);
   notes.set(id, next);
 }
 
@@ -702,32 +717,35 @@ function loadStored(): void {
   for (const key of storedKeys(disk)) {
     knownKeys.add(key);
     let saved: RawHandoff | null = null;
-    try { saved = JSON.parse(disk.getItem(key) ?? "null") as RawHandoff; } catch { saved = null; }
-    if (!saved || typeof saved !== "object") continue;
+    let raw: string | null = null;
+    try { raw = disk.getItem(key); saved = JSON.parse(raw ?? "null") as RawHandoff; } catch { saved = null; }
+    if (!saved || typeof saved !== "object" || raw === null) continue;
     const kind = itemKind(key);
-    if (kind === "n") { takeNote(key, saved); continue; }
+    // Each job owns the text it was loaded from (review r16).
+    const load = <T extends object>(job: T): T => { owned.set(job, raw!); return job; };
+    if (kind === "n") { takeNote(key, saved, raw); continue; }
     if (kind === "c") {
       if (typeof saved.vault !== "string" || typeof saved.name !== "string" || typeof saved.text !== "string") continue;
       // .obsidian records stay in storage: every write reads them there (obsidianRecords).
       if (isObsidian(saved.name)) continue;
       const id = configKey(saved.vault, saved.name);
-      if (!configs.has(id)) configs.set(id, { vault: saved.vault, name: saved.name, text: saved.text, key });
+      if (!configs.has(id)) configs.set(id, load({ vault: saved.vault, name: saved.name, text: saved.text, key }));
       continue;
     }
     if (kind === "s") {
       if ((saved.kind !== "note" && saved.kind !== "folder") || typeof saved.path !== "string" || typeof saved.vault !== "string") continue;
-      structural.push({ vault: saved.vault, kind: saved.kind, path: saved.path, content: saved.content ?? "", key });
+      structural.push(load({ vault: saved.vault, kind: saved.kind, path: saved.path, content: saved.content ?? "", key }));
       continue;
     }
     if (kind === "b") {
       if ((saved.op !== "write" && saved.op !== "replace") || typeof saved.path !== "string" || typeof saved.b64 !== "string" || typeof saved.vault !== "string") continue;
-      bytesJobs.push({ vault: saved.vault, path: saved.path, op: saved.op, b64: saved.b64, key });
+      bytesJobs.push(load({ vault: saved.vault, path: saved.path, op: saved.op, b64: saved.b64, key }));
       continue;
     }
-    if (kind === "p") { takeProp(key, saved); continue; }
+    if (kind === "p") { takeProp(key, saved, raw); continue; }
     if (kind === "y") {
       if (typeof saved.vault !== "string" || typeof saved.from !== "string" || typeof saved.path !== "string") continue;
-      copies.push({ vault: saved.vault, from: saved.from, path: saved.path, key });
+      copies.push(load({ vault: saved.vault, from: saved.from, path: saved.path, key }));
       continue;
     }
     for (const note of saved.notes ?? []) takeNote(key, note);
@@ -751,11 +769,13 @@ function loadStored(): void {
   propJobs.sort((a, b) => a.ord - b.ord);
 }
 
-function takeProp(key: string, saved: { vault?: string; path?: string; edit?: unknown; ord?: number } | undefined): void {
+function takeProp(key: string, saved: { vault?: string; path?: string; edit?: unknown; ord?: number } | undefined, raw?: string): void {
   if (!saved || typeof saved.path !== "string" || typeof saved.vault !== "string") return;
   const ord = typeof saved.ord === "number" ? saved.ord : ++propSeq;
   if (ord > propSeq) propSeq = ord;
-  propJobs.push({ vault: saved.vault, path: saved.path, edit: saved.edit, ord, key });
+  const job: PropHandoff = { vault: saved.vault, path: saved.path, edit: saved.edit, ord, key };
+  if (raw !== undefined) owned.set(job, raw);
+  propJobs.push(job);
 }
 
 loadStored();
@@ -909,7 +929,8 @@ export async function writeVaultConfig(name: string, text: string, source = sour
 
 export function queueVaultCreate(kind: "note" | "folder", path: string, content = "", source = sourceVault()): Promise<FileEntry> {
   return new Promise((resolve) => {
-    structural.push({ vault: source, kind, path, content, key: ownKey("s", `${source}\0${path}\0${kind}`), resolve });
+    const seq = ++createSeq;
+    structural.push({ vault: source, kind, path, content, key: ownKey("s", `${source}\0${path}\0${kind}\0${seq}`), seq, resolve });
     persistOwn();
   });
 }
@@ -983,7 +1004,8 @@ export async function flushHandoff(): Promise<boolean> {
   for (const job of files) pull(bytesJobs, job);
   for (const job of copyJobs) pull(copies, job);
   for (const job of deferred) pull(later, job);
-  const ack = (key: string, edit: (body: StoredHandoff) => StoredHandoff) => ackKey(key, edit);
+  // Acknowledge the record this job owns, not whatever its key holds now (S1208 RA review r16).
+  const ack = (job: { key: string }, edit: (body: StoredHandoff) => StoredHandoff) => ackRecord(job.key, owned.get(job), edit);
   let failed = false;
   let retryLanes = false;
   // The tail stays in propJobs until each edit is sent, so handoffPending still
@@ -991,9 +1013,11 @@ export async function flushHandoff(): Promise<boolean> {
   // rechecks the source vault, the seal, and a path hold in that same turn.
   let propDone: Promise<void> | null = null;
   // Each replay taken out of the queues above counts until it settles (S1208 RA review r14).
+  // The whole replay, collision check included, is in the quiet chain a vault switch waits on
+  // (S1208 RA review r16), not only its first backend call.
   const fly = <T>(key: string, work: () => Promise<T>): Promise<T> => {
     flying.set(key, (flying.get(key) ?? 0) + 1);
-    return work().finally(() => {
+    return track(work()).finally(() => {
       const left = (flying.get(key) ?? 1) - 1;
       if (left > 0) flying.set(key, left);
       else flying.delete(key);
@@ -1014,7 +1038,7 @@ export async function flushHandoff(): Promise<boolean> {
         }
         try {
           const result = await api.setProperty(job.path, job.edit as never, false);
-          ack(job.key, (body) => ({ ...body, props: (body.props ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path)) }));
+          ack(job, (body) => ({ ...body, props: (body.props ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path)) }));
           pull(propJobs, job);
           job.resolve?.(result);
         } catch {
@@ -1032,7 +1056,7 @@ export async function flushHandoff(): Promise<boolean> {
     ...noteEntries.map((saved) => fly(saved.key, async () => {
       const id = noteKey(saved.vault, saved.path);
       if (pathGen(saved.path) > saved.gen) {
-        ack(saved.key, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path)) }));
+        ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path)) }));
         return;
       }
       sending.set(id, saved.text);
@@ -1041,7 +1065,7 @@ export async function flushHandoff(): Promise<boolean> {
           ? writeOverBase(saved.path, saved.text, saved.base)
           : sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved));
         try { saved.notify?.(); } catch { /* the bytes landed */ }
-        ack(saved.key, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path && (note.gen ?? 0) <= saved.gen)) }));
+        ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path && (note.gen ?? 0) <= saved.gen)) }));
       } catch {
         failed = true;
         if (!notes.has(id)) notes.set(id, saved);
@@ -1056,7 +1080,7 @@ export async function flushHandoff(): Promise<boolean> {
       };
       try {
         await track(api.writeConfig(saved.name, saved.text));
-        ack(saved.key, (body) => ({ ...body, configs: (body.configs ?? []).filter((config) => !(config.vault === saved.vault && config.name === saved.name)) }));
+        ack(saved, (body) => ({ ...body, configs: (body.configs ?? []).filter((config) => !(config.vault === saved.vault && config.name === saved.name)) }));
       } catch {
         requeue();
       } finally { sendingConfig.delete(id); }
@@ -1073,7 +1097,7 @@ export async function flushHandoff(): Promise<boolean> {
     }),
     ...jobs.map((job) => fly(job.key, async () => {
       const done = (entry: FileEntry) => {
-        ack(job.key, (body) => ({ ...body, structural: (body.structural ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.kind === job.kind)) }));
+        ack(job, (body) => ({ ...body, structural: (body.structural ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.kind === job.kind)) }));
         job.resolve?.(entry);
       };
       try {
@@ -1083,7 +1107,7 @@ export async function flushHandoff(): Promise<boolean> {
         done(entry);
       } catch (err) {
         // The create may have landed with its acknowledgement lost (the page stopped first).
-        const landed = await createdBefore(job.kind, job.path, job.content, err).catch(() => null);
+        const landed = await createdBefore(job.kind, job.path, job.content, job.vault, err).catch(() => null);
         if (landed) {
           done(landed);
           return;
@@ -1093,18 +1117,20 @@ export async function flushHandoff(): Promise<boolean> {
       }
     })),
     ...files.map((job) => fly(job.key, async () => {
-      const raw = decodeBytes(job.b64);
       const done = () => {
-        ack(job.key, (body) => ({ ...body, bytes: (body.bytes ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.op === job.op)) }));
+        ack(job, (body) => ({ ...body, bytes: (body.bytes ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.op === job.op)) }));
         job.resolve?.();
       };
+      // Decoded inside the failure path: a malformed restored record stays queued (review r16).
+      let raw: Uint8Array | null = null;
       try {
+        raw = decodeBytes(job.b64);
         if (job.op === "replace") await track(api.replaceFileBytes(job.path, raw));
         else await track(api.writeFileBytes(job.path, raw));
         done();
       } catch (err) {
         // A new file's bytes already there, the same ones: an earlier write landed unacknowledged.
-        if (job.op === "write" && isExisting(err) && (await sameBytes(job.path, raw).catch(() => false))) {
+        if (raw && job.op === "write" && isExisting(err) && (await sameBytes(job.path, raw, job.vault).catch(() => false))) {
           done();
           return;
         }
@@ -1130,11 +1156,11 @@ export async function flushHandoff(): Promise<boolean> {
         try {
           entry = await api.createNote(job.path, content, job.vault);
         } catch (err) {
-          const landed = await createdBefore("note", job.path, content, err).catch(() => null);
+          const landed = await createdBefore("note", job.path, content, job.vault, err).catch(() => null);
           if (!landed) throw err;
           entry = landed;
         }
-        ack(job.key, (body) => body);
+        ack(job, (body) => body);
         job.resolve?.(entry);
       } catch {
         failed = true;
@@ -1159,31 +1185,61 @@ function isExisting(err: unknown): boolean {
   return /^already exists/i.test(err instanceof Error ? err.message : String(err));
 }
 
-function entryAt(path: string, isDir: boolean): FileEntry {
-  const slash = path.lastIndexOf("/");
-  return { path, name: path.slice(slash + 1), is_dir: isDir, mtime_ms: 0, ctime_ms: 0, size: 0 };
+/**
+ * A read for `vault`'s collision check (S1208 RA review r16): only while this page still writes
+ * to it, checked before and after the call. A vault switch seals every window before the
+ * backend moves, so a read that ends with no seal and the same root was answered by `vault`.
+ */
+async function readOn<T>(vault: string, read: () => Promise<T>): Promise<T> {
+  if (writesSealed() || backendRoot() !== vault) throw new Error("the vault changed");
+  const value = await read();
+  if (writesSealed() || backendRoot() !== vault) throw new Error("the vault changed");
+  return value;
 }
 
-async function sameBytes(path: string, raw: Uint8Array): Promise<boolean> {
-  const there = new Uint8Array(await api.readFileBytes(path));
+async function sameBytes(path: string, raw: Uint8Array, vault: string): Promise<boolean> {
+  const there = new Uint8Array(await readOn(vault, () => api.readFileBytes(path)));
   return there.length === raw.length && there.every((byte, i) => byte === raw[i]);
 }
 
+/** A numbered conflicted copy beside `path`, created only in `vault`, never over a file. */
+async function collisionCopy(path: string, text: string, vault: string): Promise<FileEntry> {
+  const slash = path.lastIndexOf("/"), dot = path.lastIndexOf(".");
+  const stem = conflictCopyStem(path, new Date()), ext = dot > slash ? path.slice(dot) : "";
+  for (let n = 1; ; n++) {
+    const copy = `${stem}${n > 1 ? ` ${n}` : ""}${ext}`;
+    try {
+      return await api.createNote(copy, text, vault);
+    } catch (err) {
+      if (n >= 50 || !isExisting(err)) throw err;
+    }
+  }
+}
+
 /**
- * A replayed create refused because `path` already exists (S1208 RA review r15): the earlier
+ * A replayed create refused because `path` already exists (S1208 RA review r15, r16): the earlier
  * create can have landed after the page that sent it stopped, so its record was never
  * acknowledged. The existing file is never overwritten and the payload is never dropped only
- * because the name is taken. A note with the same text (or an empty payload, nothing to keep)
- * is that create; any other text is kept as a conflicted copy beside it. A folder has no
- * payload. Null for any other refusal: the job stays queued.
+ * because the name is taken. Everything is read from and written to `vault` only.
+ * - The entry is the one the vault lists at `path`, with its real type; none there: queued.
+ * - A folder create is done only by a folder there; a file there keeps the job queued.
+ * - A note create is done by a regular file holding its text, or by any regular file when the
+ *   payload is empty (nothing to keep). Other text there (or a folder): the payload goes into a
+ *   numbered conflicted copy, created in `vault` only.
+ * Null for any other refusal, or when the vault changed meanwhile: the job stays queued.
  */
-async function createdBefore(kind: string, path: string, content: string, err: unknown): Promise<FileEntry | null> {
+async function createdBefore(kind: string, path: string, content: string, vault: string, err: unknown): Promise<FileEntry | null> {
   if (!isExisting(err)) return null;
-  if (kind === "folder") return entryAt(path, true);
-  if (content === "") return entryAt(path, false);
-  const there = await api.readNote(path);
-  if (there === content || editorForm(there) === editorForm(content)) return entryAt(path, false);
-  return entryAt(await keepConflictCopy(path, content), false);
+  const there = (await readOn(vault, () => api.listFiles())).find((entry) => entry.path === path);
+  if (!there) return null;
+  if (kind === "folder") return there.is_dir ? there : null;
+  if (!there.is_dir) {
+    if (content === "") return there;
+    const disk = await readOn(vault, () => api.noteVersion(vault, path));
+    if (disk?.text != null && editorForm(disk.text) === editorForm(content)) return there;
+  }
+  if (writesSealed() || backendRoot() !== vault) return null;
+  return collisionCopy(path, content, vault);
 }
 
 export function replayHandoff(): Promise<boolean> {

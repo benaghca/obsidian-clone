@@ -872,6 +872,51 @@ The r13 follow-ups (findings item 14, the cancellation-notice wording) are still
   - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
 - **Line count.** Against 0163ba8 with these fixes, the branch is +7028/−282 in 59 files.
 
+## Review r16 (REVIEW_RA_r16.md, verdict FAIL at 50d7b0f): what changed
+
+The r13 follow-ups (findings item 14, the cancellation-notice wording) are still not started.
+
+- **Blocker: an older write's acknowledgement dropped a newer payload's record.** Fixed.
+  - **Cause:** a record key names the file operation, not the payload: a note's snapshots, a file's replacements and a config's texts each reuse one key. When an older write landed, its acknowledgement deleted the key unconditionally, even though a newer payload had been stored under it since.
+  - **Acknowledgement (`handoffStore.ts` `ackRecord`, `vaultWrite.ts`):** each queued job now remembers the exact record text it owns (`owned`, a WeakMap from job to text). That is the text it stored (`ownItem`, used by `persistOwn` and `retargetHandoff`) or was loaded from (`loadStored`, `takeNote`, `takeProp`). An acknowledgement drops the key only while storage still holds exactly that text. Anything else there is a newer payload's only record and stays. A job with no stored text drops nothing; a legacy single-record key is still edited as before. Exact text, not field comparison: the loader fills in defaults (a missing `content`, `gen`, `ord`), and a field comparison would then never match, leaving another page's record to replay at every open.
+  - **Creates:** each accepted create (`queueVaultCreate`) has its own key, with a per-page number (`seq`, kept through `retargetHandoff`). Two creates accepted for one path are two records. The second meets the first's file when replayed and goes through the collision check below.
+  - **Tests** ("an older replacement's acknowledgement leaves the newer replacement's record of the same file", "a note's older snapshot landing leaves the newer snapshot's record", "two creates accepted for one path are two records"). Each uses two successive payloads for one path, and each fails on 50d7b0f. The first also has the next page write the newer bytes.
+- **Blocker: a landed rename told the other windows it was aborted.** Fixed.
+  - **Cause:** after the backend rename, a follow-up save that threw made `relocateHeld` throw. The coordinator then sent DONE `ok: false`, and the other windows released their holds without moving anything.
+  - **Fix (`fileOps.ts`):** once the backend rename has landed, `relocateHeld` always returns true. The follow-up saves, `followMove` and the "Update links?" offer each run whatever the others do. Any error is handed to `relocateNow`, which throws it only after `coordinatePaths` has sent DONE `ok: true`. Since r15 skipped the links offer after such an error, it now comes regardless: the file did move.
+  - **Test** ("a rename that lands tells the other windows it moved even when its follow-up save throws"): a receiving window on the bus is retargeted (Old.md → New.md) and gets its `moved` call, with no discard. The initiator still reports the error. It fails on 50d7b0f (no retarget).
+- **Blocker: the collision check could use the new vault during a switch.** Fixed.
+  - **Bound to the source vault:** the check is now made against the vault the create was accepted on.
+    - It finds the file with `listFiles` and reads it with `noteVersion(vault, path)`, which the backend refuses for another vault.
+    - Every read goes through `readOn(vault, …)`, which requires, before and after the call, that this page is not sealed and the backend still serves that vault. A switch seals every window before the backend moves, so a read that passes both checks was answered by the source vault. The same applies to the attachment-bytes comparison (`readFileBytes`).
+    - The conflicted copy is created with `createNote(copy, text, vault)`, which the backend refuses for another vault, by a small numbered-name loop here (`collisionCopy`). It is never sent through the workspace's create, which would queue it.
+  - **Counted by the switch:** the whole replay, collision check included, is now in the quiet chain (`fly` wraps it in `track`), so the starting window's `vaultQuiet()` waits for it. This also covers the copy job's create, which was not tracked. The switch's `stillDirty` counts a replay in flight (`handoffInFlight()`), so a peer with one does not agree at BARRIER or CONFIRM, and the starting window rechecks it after its quiet wait.
+  - **Tests:**
+    - "a replay's collision check is part of vault quiet, and reads and writes only its own vault": quiet waits for the check; a switch during the check leaves the job and its record queued, with no read of the new vault and no copy.
+    - "a window with a replay still waiting for the backend does not agree to a vault switch".
+    - Both fail on 50d7b0f.
+- **Should-fix: a collision could complete with the wrong file type.** Fixed. The collision check takes the real entry from the vault's file list.
+  - **Folder create:** completes only with a folder there. A file there keeps the job queued, as before r15.
+  - **Note create:** completes only with a regular file there that holds its text, or any regular file when the payload is empty. A folder at that name, or other text, means the payload goes into a conflicted copy.
+  - **The entry returned is the real one, not a made-up one.** Test: "a folder create that meets a file of that name stays queued, not reported as a folder", which fails on 50d7b0f.
+- **Should-fix: malformed restored bytes fell out of the queue.** Fixed. The base64 decode now runs inside the job's failure path, so an undecodable record stays queued and stored. It is retried and reported as not saved, never swept. Test: "a restored attachment record whose bytes cannot be decoded stays queued and stored", which fails on 50d7b0f (the flush rejected).
+- **Should-fix: other stranded peer holds.** *Recorded, not changed.* A receiving window also keeps its hold when:
+  - DONE keeps reaching it but its follow-up (`ops.moved`/`ops.removed`) keeps failing; it stays held for the initiator's retries;
+  - the initiating window closes after its foreground DONE budget (`PEER_WAIT_MS`) while background retries are still running. Its tracked work ends with `coordinatePaths`, so its close does not wait for them.
+
+  As with an initiator crash (r15), that window's close asks and its vault switches are refused, naming the path, until it is restarted. Tracking the initiator's background retries too would make every close in the initiating window wait on a peer that cannot answer; I left it.
+- **Nit:** the durability comment in `quitFlush.ts` now says a replay's record stays until its own payload's write is acknowledged. A key that a newer payload for the same file has since taken over is that payload's record, and the older acknowledgement leaves it.
+- **Changed tests.** The two r15 collision tests now answer through `listFiles` and `noteVersion` instead of `readNote`. The conflicted-copy test also checks that the copy is created in `/vault-a`. `saveBoundary.test.ts`'s API mock gains the bytes calls, `listFiles` and `noteVersion`.
+- **Harness.** `scripts/ra-day/verify.sh` old mode adds the eight r16 regression tests against 50d7b0f. I ran the same swaps by hand; I did not run `verify.sh`.
+- **Checks run (narrow, through gheavy):**
+  - `tsc --noEmit` clean.
+  - Vitest:
+    - `saveBoundary`: 29 of 29;
+    - every test file that renames, moves, or uses the path barrier, the handoff queue or store, the vault switch, tracked work, bookmarks or the close, plus `links/*` and `commands`: 22 files, 336 of 336.
+  - Old code, by hand: each of the eight regression tests fails on 50d7b0f at its assertion, with only its file(s) swapped back.
+  - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
+- **Line count.** Against 0163ba8 with these fixes, the branch is +7383/−315 in 60 files.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.

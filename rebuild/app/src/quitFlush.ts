@@ -154,8 +154,10 @@ export async function bindCloseFlush(
         // the record holds text, not the steps left), and the default keep refuses while a
         // replay is in flight (keepForNextOpen, review r14). Then the close asks. A close is
         // clean, and neither keeps nor asks, only when the last check found no unsaved change,
-        // no tracked work and no replay in flight (review r15); a replay's stored record stays
-        // until its write is acknowledged, however the window goes.
+        // no tracked work and no replay in flight (review r15). A replay's stored record stays
+        // until its own payload's write is acknowledged, however the window goes; a key that a
+        // newer payload for the same file has taken over since is that payload's record, and
+        // the older acknowledgement leaves it (review r16).
         if (!clean && frozen.ok && !workPending() && tryPreserve(preserve)) clean = true;
         if (!clean && !confirmUnsaved) {
           // Not kept and no one to ask: the window stays, with the edits, and can be closed again.

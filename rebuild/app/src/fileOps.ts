@@ -256,14 +256,18 @@ async function relocateNow(ws: Workspace, from: string, to: string) {
   // waits for it and counts it, so its bookmark move is in the close's flush and durable keep,
   // and the other windows are not left holding the path (S1208 RA review r14, r15).
   const untrack = trackWork(`the tabs and bookmarks for “${fileName(to)}”`);
+  // An error after the backend rename landed does not make the move an abort: the other windows
+  // are told it moved (DONE ok), and the error is reported once they have been (review r16).
+  let afterMove: { err: unknown } | null = null;
   try {
-    await coordinatePaths(from, to, () => relocateHeld(ws, from, to, vault));
+    await coordinatePaths(from, to, () => relocateHeld(ws, from, to, vault, (err) => { afterMove ??= { err }; }));
   } finally {
     untrack();
   }
+  if (afterMove) throw (afterMove as { err: unknown }).err;
 }
 
-async function relocateHeld(ws: Workspace, from: string, to: string, vault: string): Promise<boolean> {
+async function relocateHeld(ws: Workspace, from: string, to: string, vault: string, failedAfter: (err: unknown) => void): Promise<boolean> {
   const under = (p: string) => isUnder(p, from);
   // Hold before the gap, after draining writes that already left. A keystroke
   // or a retry during linkSources/renamePath stays dirty and does not recreate
@@ -292,17 +296,27 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     retargetHandoff(vault, under, swap);
     moved = true;
     releaseSaves(ws, under);
-    // The hold blocked a retry of the old path. The queue now names the new one. The file has
-    // moved whatever these saves do, so tabs and bookmarks follow it even when one throws
-    // (S1208 RA review r15); the failure is still reported.
+    // The file has moved: from here nothing undoes that. Tabs and bookmarks follow it, the
+    // other windows are told it moved, and links are offered, whatever a save here does; an
+    // error is handed to the caller, reported after the others were told (S1208 RA review r15,
+    // r16). The hold blocked a retry of the old path. The queue now names the new one.
     try {
       await flushHandoff();
       await flushSaves(ws, (p) => isUnder(p, to));
-    } finally {
+    } catch (err) {
+      failedAfter(err);
+    }
+    try {
       await ws.followMove(swap, epoch);
+    } catch (err) {
+      failedAfter(err);
     }
     // Asks first; the link updates the user accepts are tracked on their own (links/update.ts).
-    fileSettings.renamed(from, to, before, sources);
+    try {
+      fileSettings.renamed(from, to, before, sources);
+    } catch (err) {
+      failedAfter(err);
+    }
     return true;
   } catch (err) {
     if (!moved) releaseSaves(ws, under);
