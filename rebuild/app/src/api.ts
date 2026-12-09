@@ -300,7 +300,19 @@ export const api = {
    * .obsidian folder. An `obsidian/` write names the text it was merged onto (`base`, null text:
    * the file was missing) and fails with "config-changed-on-disk" when the file no longer holds it.
    */
-  writeConfig: (name: string, content: string, base?: { text: string | null }) => call<void>("write_config", { name, content, base: base ?? null }),
+  writeConfig: (name: string, content: string, base?: { text: string | null; version?: number }) => call<void>("write_config", { name, content, base: base ?? null }),
+  /**
+   * One of Obsidian's files (`obsidian/<name>`) with its version: a count the backend takes up
+   * on every Grove write or confirmation of the file, so a write merged onto an older read is
+   * refused (config_io.rs). `kept`: other writers' versions a stopped Grove kept in .obsidian.
+   */
+  readConfigVersioned: (name: string) => call<{ text: string | null; version: number; kept: string[] }>("read_config", { name, versioned: true }),
+  /**
+   * The file still holds `base` at its version, and Grove's edits are already in it: count that
+   * as written (the version goes up, the file is untouched). "config-changed-on-disk" otherwise.
+   */
+  confirmConfig: (name: string, base: { text: string | null; version: number }) =>
+    call<void>("write_config", { name, content: "null", base: { ...base, confirm: true } }),
   /** Cinder's settings file, read only: `cinder`/`settings.json` (null if missing). */
   readForeignConfig: (source: "cinder", name: string) => call<string | null>("read_foreign_config", { source, name }),
   openExternal,

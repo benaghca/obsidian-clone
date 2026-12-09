@@ -195,6 +195,8 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
   // alone is an empty folder). Only the allowlisted files are reachable, and a write never
   // makes the folder.
   const OBSIDIAN_KEY = "grove.mock.obsidian:";
+  // Each .obsidian file's version (config_io.rs keeps it in memory; here, beside the file).
+  const MOCK_VERSION = "grove.mock.obsidianVersion:";
   const configName = (name: string) => {
     if (name.startsWith("obsidian/")) {
       const file = name.slice("obsidian/".length);
@@ -739,8 +741,13 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       }
       return out;
     },
-    read_config: ({ name }) => {
+    read_config: ({ name, versioned }) => {
       const key = configName(name);
+      if (versioned) {
+        if (!String(name).startsWith("obsidian/")) throw new Error(`not an Obsidian settings file: ${name}`);
+        const text = localStorage.getItem(key);
+        return { text, version: Number(localStorage.getItem(MOCK_VERSION + name) ?? 0), kept: [] };
+      }
       try {
         const text = localStorage.getItem(key);
         if (text !== null && new TextEncoder().encode(text).length > CONFIG_MAX) throw new Error(`not a settings file: ${name}`);
@@ -819,10 +826,15 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       const key = configName(name);
       JSON.parse(content); // must be JSON, as in the backend
       if (String(name).startsWith("obsidian/")) {
-        // As config_io::write: only onto the text it was merged onto.
-        const was = (base as { text?: string | null } | null | undefined)?.text;
+        // As config_io::write_at and confirm: only onto the text it was merged onto, at that version.
+        const given = base as { text?: string | null; version?: number; confirm?: boolean } | null | undefined;
+        const was = given?.text;
         if (was === undefined) throw new Error(`refused: a write to ${name} must name the text it replaces`);
+        const version = Number(localStorage.getItem(MOCK_VERSION + name) ?? 0);
+        if (given?.version !== undefined && given.version !== version) throw new Error("config-changed-on-disk");
         if (localStorage.getItem(key) !== was) throw new Error("config-changed-on-disk");
+        localStorage.setItem(MOCK_VERSION + name, String(version + 1));
+        if (given?.confirm) return;
       }
       try {
         localStorage.setItem(key, content);

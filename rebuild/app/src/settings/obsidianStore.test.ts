@@ -20,23 +20,57 @@ const disk = vi.hoisted(() => ({
   refused: [] as string[],
   unreadable: new Set<string>(),
   afterRead: null as ((name: string) => void) | null,
+  /** Each .obsidian file's version, as config_io.rs keeps it: up on every write or confirmation. */
+  versions: new Map<string, number>(),
+  confirms: [] as string[],
+  /** Kept copies a stopped Grove left (config_io::versioned's `kept`). */
+  kept: [] as string[],
+  /** Hold the next read or write of one .obsidian file: as a reply, or a request, still on its way. */
+  pause: null as null | { kind: "read" | "write"; file: string; gate: Promise<void>; reached: () => void },
 }));
+/** Wait at the pause point if it is armed for this read or write of `file`. */
+async function held(kind: "read" | "write", file: string) {
+  const pause = disk.pause;
+  if (!pause || pause.kind !== kind || pause.file !== file) return;
+  disk.pause = null;
+  pause.reached();
+  await pause.gate;
+}
+async function readObsidianFile(name: string) {
+  for (let i = 0; i < (disk.lag.get(name) ?? 0); i++) await Promise.resolve();
+  if (!disk.obsidian) throw new Error("no-obsidian-folder");
+  const file = name.slice("obsidian/".length);
+  if (disk.unreadable.has(file)) throw new Error(`not a settings file: ${name} isn't UTF-8`);
+  const text = disk.obsidian.get(file) ?? null;
+  const version = disk.versions.get(file) ?? 0;
+  const after = disk.afterRead;
+  disk.afterRead = null;
+  after?.(file);
+  await held("read", file);
+  return { text, version, kept: disk.kept.slice() };
+}
 vi.mock("../api", () => ({
   api: {
     readConfig: async (name: string) => {
+      if (name.startsWith("obsidian/")) return (await readObsidianFile(name)).text;
       for (let i = 0; i < (disk.lag.get(name) ?? 0); i++) await Promise.resolve();
-      if (!name.startsWith("obsidian/")) return disk.grove.get(name) ?? null;
+      return disk.grove.get(name) ?? null;
+    },
+    readConfigVersioned: (name: string) => readObsidianFile(name),
+    // As config_io::confirm: the file still holds `base` at that version; the version goes up.
+    confirmConfig: async (name: string, base: { text: string | null; version: number }) => {
       if (!disk.obsidian) throw new Error("no-obsidian-folder");
       const file = name.slice("obsidian/".length);
-      if (disk.unreadable.has(file)) throw new Error(`not a settings file: ${name} isn't UTF-8`);
-      const text = disk.obsidian.get(file) ?? null;
-      const after = disk.afterRead;
-      disk.afterRead = null;
-      after?.(file);
-      return text;
+      const version = disk.versions.get(file) ?? 0;
+      if (version !== base.version || disk.unreadable.has(file) || (disk.obsidian.get(file) ?? null) !== base.text) {
+        disk.refused.push(name);
+        throw new Error("config-changed-on-disk");
+      }
+      disk.versions.set(file, version + 1);
+      disk.confirms.push(name);
     },
-    // As config_io::write: an .obsidian write lands only on the text it was merged onto.
-    writeConfig: async (name: string, content: string, base?: { text: string | null }) => {
+    // As config_io::write_at: an .obsidian write lands only on the text it was merged onto, at its version.
+    writeConfig: async (name: string, content: string, base?: { text: string | null; version?: number }) => {
       JSON.parse(content);
       if (!name.startsWith("obsidian/")) {
         disk.writes.push(name);
@@ -46,7 +80,14 @@ vi.mock("../api", () => ({
       if (!disk.obsidian) throw new Error("no-obsidian-folder");
       const file = name.slice("obsidian/".length);
       if (!base) throw new Error("refused: no base");
+      await held("write", file);
       if (disk.writeError) throw new Error(disk.writeError);
+      const version = disk.versions.get(file) ?? 0;
+      if (base.version !== undefined && base.version !== version) {
+        disk.refused.push(name);
+        throw new Error("config-changed-on-disk");
+      }
+      disk.versions.set(file, version + 1);
       if (disk.unreadable.has(file) || (disk.obsidian.get(file) ?? null) !== base.text) {
         disk.refused.push(name);
         throw new Error("config-changed-on-disk");
@@ -64,7 +105,7 @@ vi.mock("../shell/notice", () => ({ notice: (lines: unknown) => notices.push(lin
 const { settings } = await import("./store");
 const { FILES } = await import("./schema");
 const { isSharedKey } = await import("./obsidian");
-const { flushHandoff, pendingObsidianEdits, resetHandoffForTests, restoreDurableHandoff, setConfigCapture } = await import("../vaultWrite");
+const { commitObsidianLane, flushHandoff, pendingObsidianEdits, resetHandoffForTests, restoreDurableHandoff, setConfigCapture } = await import("../vaultWrite");
 const { resetBackendRootForTests, setBackendRoot, setPageVault } = await import("../vaultRoot");
 const { unsealWrites } = await import("../saveSeal");
 const { itemKey, HANDOFF_PREFIX } = await import("../handoffStore");
@@ -107,6 +148,18 @@ async function otherWindow() {
 }
 
 const values = (entries: [string, unknown][]) => ({ values: new Map(entries), bookmarks: [] });
+
+/** Arm a pause on the next read or write of one .obsidian file. */
+function pauseNext(kind: "read" | "write", file: string) {
+  let release!: () => void;
+  let reached!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const hit = new Promise<void>((resolve) => { reached = resolve; });
+  disk.pause = { kind, file, gate, reached };
+  return { release, hit };
+}
+
+const shown = (text: string) => notices.map(String).filter((n) => n.includes(text));
 
 const handoffKeys = (storage: ReturnType<typeof fakeStorage>) => [...storage.map.keys()].filter((k) => k.startsWith(HANDOFF_PREFIX));
 
@@ -183,6 +236,10 @@ beforeEach(() => {
   disk.afterRead = null;
   disk.lag.clear();
   disk.writeError = null;
+  disk.versions.clear();
+  disk.confirms.length = 0;
+  disk.kept = [];
+  disk.pause = null;
   notices.length = 0;
 });
 
@@ -651,6 +708,76 @@ test("a failure Grove can't get past is shown once: an unreadable file, a drive 
   settings.set("app.json", "spellcheck", false);
   settings.set("app.json", "spellcheck", true);
   expect(notices.map(String).filter((n) => n.includes("couldn't keep this change to .obsidian/app.json"))).toHaveLength(1);
+});
+
+test("a read that comes back after another window wrote never counts a newer edit as already on disk", async () => {
+  const storage = fakeStorage();
+  setBackendRoot("/vault-a");
+  await openVault({ ...OBSIDIAN, "app.json": '{"spellcheck":true}' });
+  const other = await otherWindow();
+  other.stageObsidianEdits("/vault-a", "app.json", values([["spellcheck", false]]));
+  // This window starts writing that edit; its read of the file (spellcheck: true) comes back late.
+  const paused = pauseNext("read", "app.json");
+  const mine = commitObsidianLane("/vault-a", "app.json");
+  await paused.hit;
+  // Meanwhile the other window writes false, then accepts an edit back to true.
+  expect(await other.commitObsidianLane("/vault-a", "app.json")).toMatchObject({ ok: true, wrote: true });
+  other.stageObsidianEdits("/vault-a", "app.json", values([["spellcheck", true]]));
+  // The late read says true, so the newer edit looks done. It isn't: the file says false.
+  paused.release();
+  expect(await mine).toMatchObject({ ok: true });
+  await flushHandoff();
+  expect(JSON.parse(disk.obsidian!.get("app.json")!).spellcheck).toBe(true);
+  expect(handoffKeys(storage)).toEqual([]);
+});
+
+test("a write merged onto a read another window has since confirmed is refused: a newer edit back is never undone", async () => {
+  const storage = fakeStorage();
+  setBackendRoot("/vault-a");
+  await openVault({ ...OBSIDIAN, "app.json": '{"spellcheck":true}' });
+  const other = await otherWindow();
+  // This window sets spellcheck to false; its write (merged onto spellcheck: true) is on its way...
+  const paused = pauseNext("write", "app.json");
+  settings.set("app.json", "spellcheck", false);
+  await vi.advanceTimersByTimeAsync(600);
+  await paused.hit;
+  // ...when the other window accepts an edit back to true. The file already says true.
+  other.stageObsidianEdits("/vault-a", "app.json", values([["spellcheck", true]]));
+  expect(await other.commitObsidianLane("/vault-a", "app.json")).toMatchObject({ ok: true, wrote: false });
+  // The first write arrives after that, merged onto the same text. It must not land.
+  paused.release();
+  await settle();
+  await flushHandoff();
+  expect(JSON.parse(disk.obsidian!.get("app.json")!).spellcheck).toBe(true);
+  expect(handoffKeys(storage)).toEqual([]);
+});
+
+test("an edit only a replay writes still says why it can't be saved: a drive that can't swap, a kept copy", async () => {
+  const storage = fakeStorage();
+  setBackendRoot("/vault-a");
+  record(storage, "old-page", "/vault-a", "app.json", 1, [["spellcheck", true]]);
+  restoreDurableHandoff();
+  await openVault();
+  disk.writeError = "config-no-safe-replace";
+  await flushHandoff();
+  expect(shown("can't swap files in one step")).toHaveLength(1);
+  // The background retry meets another writer; Grove keeps their version and says where.
+  disk.writeError = "config-kept-copy: obsidian/app.json changed while Grove wrote it; the other version is kept as .obsidian/.app.json.1.2.grove-kept";
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(shown(".app.json.1.2.grove-kept")).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(shown(".app.json.1.2.grove-kept")).toHaveLength(1);
+});
+
+test("a kept copy a stopped Grove left is named once when the vault opens, and left alone", async () => {
+  disk.kept = [".obsidian/.app.json.4294967295.7.grove-kept"];
+  await openVault();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(shown(".obsidian/.app.json.4294967295.7.grove-kept")).toHaveLength(1);
+  await openVault();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(shown(".obsidian/.app.json.4294967295.7.grove-kept")).toHaveLength(1);
+  expect(disk.writes).toEqual([]);
 });
 
 test("closing the window keeps an edit Obsidian's file refused, through the real close path, and writes it at the next open", async () => {

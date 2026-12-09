@@ -13,6 +13,12 @@
 //! a staging file (`….grove-tmp`), which only ever holds Grove's own new text and is removed
 //! when its process is gone, and a kept copy (`….grove-kept`), which may hold another writer's
 //! version and is never removed by a sweep.
+//!
+//! Every Grove window talks to this one process, so it keeps a version number for each
+//! `.obsidian` file (in memory, [`versioned`]). Each Grove write of the file, and each
+//! confirmation that a file already holds a window's edits ([`confirm`]), takes it one up, and
+//! a write or confirmation that names an older one is refused. So an edit one window has
+//! merged onto an older read can't be written after, or counted as done by, a newer one.
 
 use crate::fsutil::{CONFIG_DIR, CONFIG_MAX_BYTES, NO_OBSIDIAN, OBSIDIAN_DIR, OBSIDIAN_FILES, TEMP_MARK};
 use crate::history::{is_missing, is_not_dir, Dir, Kind};
@@ -38,6 +44,92 @@ pub const KEPT_COPY: &str = "config-kept-copy";
 
 /// A kept copy's suffix. Never [`TEMP_MARK`]: a sweep must never take one for a staging file.
 const KEPT_MARK: &str = ".grove-kept";
+
+/// Each `.obsidian` file's version: (vault folder, file name) → count. Held for the whole of a
+/// write or a confirmation of that kind, so nothing else of Grove's changes the file meanwhile.
+static VERSIONS: std::sync::Mutex<std::collections::BTreeMap<(std::path::PathBuf, String), u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn versions() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<(std::path::PathBuf, String), u64>> {
+    VERSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What a versioned read gives: the text, its version, and kept copies a stopped write left.
+#[derive(Debug, serde::Serialize, PartialEq)]
+pub struct Versioned {
+    pub text: Option<String>,
+    pub version: u64,
+    /// `.obsidian/<name>` of every kept copy (of any allowlisted file) left by a Grove that has stopped.
+    pub kept: Vec<String>,
+}
+
+/// An `obsidian/` file's text and version (read while no Grove write of it is running), and the
+/// kept copies in `.obsidian` whose writer is gone. Not for `.grove` names.
+pub fn versioned(root: &Path, name: &str) -> Result<Versioned, String> {
+    let (folder_name, file) = locate(name)?;
+    if folder_name != OBSIDIAN_DIR {
+        return Err(format!("not an Obsidian settings file: {name}"));
+    }
+    let table = versions();
+    let dir = folder(root, folder_name, false)?.ok_or_else(|| NO_OBSIDIAN.to_string())?;
+    let text = match read_in(&dir, file, name)? {
+        None => None,
+        Some((bytes, _)) => Some(String::from_utf8(bytes).map_err(|_| format!("not a settings file: {name} isn't UTF-8"))?),
+    };
+    let version = table.get(&(root.to_path_buf(), file.to_string())).copied().unwrap_or(0);
+    Ok(Versioned { text, version, kept: stopped_kept_copies(&dir) })
+}
+
+/// Kept copies of the allowlisted files whose process is gone: what a Grove that stopped
+/// mid-write left. Listed, never removed or restored.
+fn stopped_kept_copies(dir: &Dir) -> Vec<String> {
+    let Ok(names) = dir.entries() else { return Vec::new() };
+    let mut out: Vec<String> = names
+        .iter()
+        .filter_map(|name| name.to_str())
+        .filter(|text| {
+            let Some(rest) = OBSIDIAN_FILES
+                .iter()
+                .find_map(|file| text.strip_prefix('.').and_then(|r| r.strip_prefix(*file)).and_then(|r| r.strip_suffix(KEPT_MARK)))
+            else {
+                return false;
+            };
+            let mut parts = rest.strip_prefix('.').unwrap_or("").split('.');
+            let (Some(pid), Some(n), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            if !digits(pid) || !digits(n) {
+                return false;
+            }
+            let live = pid == std::process::id().to_string() || Path::new("/proc").join(pid).exists();
+            !live && matches!(dir.classify(OsStr::new(text)), Ok(Kind::File))
+        })
+        .map(|text| format!(".obsidian/{text}"))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Confirm that an `obsidian/` file still holds `base` at `version`, and take the version up,
+/// without touching the file: a window's edits are already in it, and any write merged onto
+/// that same read by another window is refused from now on. [`CHANGED_ON_DISK`] otherwise.
+pub fn confirm(root: &Path, name: &str, base: Option<&str>, version: u64) -> Result<(), String> {
+    let (folder_name, file) = locate(name)?;
+    if folder_name != OBSIDIAN_DIR {
+        return Err(format!("not an Obsidian settings file: {name}"));
+    }
+    let mut table = versions();
+    let key = (root.to_path_buf(), file.to_string());
+    if table.get(&key).copied().unwrap_or(0) != version {
+        return Err(CHANGED_ON_DISK.into());
+    }
+    let dir = folder(root, folder_name, false)?.ok_or_else(|| NO_OBSIDIAN.to_string())?;
+    let now = read_in(&dir, file, name).map_err(|_| CHANGED_ON_DISK.to_string())?;
+    if now.as_ref().map(|(bytes, _)| bytes.as_slice()) != base.map(str::as_bytes) {
+        return Err(CHANGED_ON_DISK.into());
+    }
+    *table.entry(key).or_insert(0) += 1;
+    Ok(())
+}
 
 #[cfg(test)]
 #[derive(Default)]
@@ -181,6 +273,27 @@ pub fn read(root: &Path, name: &str) -> Result<Option<String>, String> {
 ///
 /// A refusal is [`CHANGED_ON_DISK`]: the front end reads, merges and tries again.
 pub fn write(root: &Path, name: &str, content: &str, base: Option<Option<&str>>) -> Result<(), String> {
+    write_at(root, name, content, base, None)
+}
+
+/// [`write`], and for an `obsidian/` file, refused unless its version is still `version` (when
+/// given). Every write of an `.obsidian` file takes its version up, whatever the outcome.
+pub fn write_at(root: &Path, name: &str, content: &str, base: Option<Option<&str>>, version: Option<u64>) -> Result<(), String> {
+    let Ok((OBSIDIAN_DIR, file)) = locate(name) else {
+        return write_unversioned(root, name, content, base);
+    };
+    let mut table = versions();
+    let key = (root.to_path_buf(), file.to_string());
+    let now = table.get(&key).copied().unwrap_or(0);
+    if version.is_some_and(|v| v != now) {
+        return Err(CHANGED_ON_DISK.into());
+    }
+    let result = write_unversioned(root, name, content, base);
+    table.insert(key, now + 1);
+    result
+}
+
+fn write_unversioned(root: &Path, name: &str, content: &str, base: Option<Option<&str>>) -> Result<(), String> {
     if content.len() > CONFIG_MAX_BYTES {
         return Err(format!("settings file too large: {name}"));
     }
@@ -345,6 +458,7 @@ mod tests {
     use crate::fsutil::tmp_dir;
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::os::unix::fs::MetadataExt;
 
     #[test]
     fn names_reach_grove_or_the_obsidian_allowlist_only() {
@@ -501,6 +615,10 @@ mod tests {
         assert_eq!(holding(&obsidian, "{\"obsidian\":1}").len(), 1, "Obsidian's version is in the folder");
         // The next Grove (another process) writes app.json as it finds it.
         as_if_dead(&obsidian);
+        // The next open is told where it is.
+        let told = versioned(&dir.path, "obsidian/app.json").unwrap().kept;
+        assert_eq!(told.len(), 1);
+        assert_eq!(fs::read_to_string(dir.path.join(&told[0])).unwrap(), "{\"obsidian\":1}");
         write(&dir.path, "obsidian/app.json", "{\"a\":3}", Some(Some("{\"a\":2}"))).unwrap();
         assert_eq!(fs::read_to_string(&app).unwrap(), "{\"a\":3}");
         let kept = holding(&obsidian, "{\"obsidian\":1}");
@@ -566,6 +684,57 @@ mod tests {
         assert_eq!(quiet.unwrap_err(), NO_SAFE_REPLACE);
         created.unwrap();
         assert_eq!(names_in(&obsidian), ["app.json", "graph.json"]);
+    }
+
+    #[test]
+    fn a_write_or_confirmation_at_an_older_version_is_refused_and_a_confirmation_writes_nothing() {
+        let dir = tmp_dir("cfgio-version");
+        let obsidian = dir.path.join(".obsidian");
+        fs::create_dir(&obsidian).unwrap();
+        let app = obsidian.join("app.json");
+        fs::write(&app, "{\"spellcheck\":true}").unwrap();
+        let read = versioned(&dir.path, "obsidian/app.json").unwrap();
+        assert_eq!(read.text.as_deref(), Some("{\"spellcheck\":true}"));
+        let t = read.text.as_deref();
+        // Window A merged {spellcheck:false} onto this read; its write is on its way. Window B,
+        // with a newer edit back to true, finds the file already right and confirms it.
+        confirm(&dir.path, "obsidian/app.json", t, read.version).unwrap();
+        let ino = fs::metadata(&app).unwrap().ino();
+        // A's write, merged onto the same text at the older version, is refused.
+        assert_eq!(write_at(&dir.path, "obsidian/app.json", "{\"spellcheck\":false}", Some(t), Some(read.version)).unwrap_err(), CHANGED_ON_DISK);
+        assert_eq!(fs::read_to_string(&app).unwrap(), "{\"spellcheck\":true}");
+        assert_eq!(fs::metadata(&app).unwrap().ino(), ino, "a confirmation never touches the file");
+        // So is a second confirmation of that old read, and one of text the file doesn't hold.
+        assert_eq!(confirm(&dir.path, "obsidian/app.json", t, read.version).unwrap_err(), CHANGED_ON_DISK);
+        let now = versioned(&dir.path, "obsidian/app.json").unwrap();
+        assert_eq!(now.version, read.version + 1);
+        assert_eq!(confirm(&dir.path, "obsidian/app.json", Some("{}"), now.version).unwrap_err(), CHANGED_ON_DISK);
+        // At the current version a write lands, and takes the version up.
+        write_at(&dir.path, "obsidian/app.json", "{\"spellcheck\":false}", Some(t), Some(now.version)).unwrap();
+        assert_eq!(versioned(&dir.path, "obsidian/app.json").unwrap().version, now.version + 1);
+        // A read that came back before that write: its confirmation is refused.
+        assert_eq!(confirm(&dir.path, "obsidian/app.json", t, now.version).unwrap_err(), CHANGED_ON_DISK);
+        // .grove files have no version.
+        assert!(versioned(&dir.path, "app.json").is_err());
+    }
+
+    #[test]
+    fn kept_copies_a_stopped_grove_left_are_listed_on_the_next_read_and_left_alone() {
+        let dir = tmp_dir("cfgio-kept");
+        let obsidian = dir.path.join(".obsidian");
+        fs::create_dir(&obsidian).unwrap();
+        fs::write(obsidian.join("app.json"), "{}").unwrap();
+        let stopped = format!(".types.json.{}.7{KEPT_MARK}", u32::MAX);
+        let running = format!(".app.json.{}.8{KEPT_MARK}", std::process::id());
+        let other = format!(".workspace.json.{}.9{KEPT_MARK}", u32::MAX);
+        for name in [&stopped, &running, &other] {
+            fs::write(obsidian.join(name), "{\"theirs\":1}").unwrap();
+        }
+        let read = versioned(&dir.path, "obsidian/app.json").unwrap();
+        assert_eq!(read.kept, [format!(".obsidian/{stopped}")]);
+        for name in [&stopped, &running, &other] {
+            assert!(obsidian.join(name).is_file());
+        }
     }
 
     #[test]

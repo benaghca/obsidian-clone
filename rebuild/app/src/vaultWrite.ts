@@ -73,6 +73,13 @@ interface ObsRecord {
   edits: Changes;
 }
 
+/** Told every outcome of a write of an .obsidian file: replays and retries too, not only the store's own. */
+let reportObsidian: (vault: string, file: SharedFile, result: Committed) => void = () => {};
+
+export function setObsidianReport(fn: (vault: string, file: SharedFile, result: Committed) => void): void {
+  reportObsidian = fn;
+}
+
 /** This page's writes of one file, one at a time, and its edits storage refused (kept here). */
 interface ObsLane {
   vault: string;
@@ -245,6 +252,12 @@ export function authoritativeConfig(vault: string, name: string): string | undef
 
 const laneId = (vault: string, file: SharedFile) => configKey(vault, OBSIDIAN + file);
 
+/**
+ * Records apply by the time each was accepted. Two windows' edits accepted in the same
+ * millisecond tie, and are then put in the order of their page ids, which need not be the order
+ * they were accepted in; within one page the count keeps its order. Only two edits to the same
+ * key, made in two windows within one millisecond, can come out the other way round.
+ */
 const byAge = (x: ObsRecord, y: ObsRecord) => x.at - y.at || (x.page < y.page ? -1 : x.page > y.page ? 1 : x.ord - y.ord);
 const fold = (records: readonly ObsRecord[]): Changes => records.reduce((all, record) => combineChanges(all, record.edits), noChanges());
 
@@ -364,6 +377,7 @@ export function commitObsidianLane(vault: string, file: SharedFile): Promise<"qu
       return fold(applied);
     }));
     if (result.ok) acknowledge(lane, applied);
+    try { reportObsidian(vault, file, result); } catch { /* reporting never stops a write */ }
     return result;
   };
   const job = lane.chain.then(run, run);

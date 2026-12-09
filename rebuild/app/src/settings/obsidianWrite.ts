@@ -1,9 +1,13 @@
 // Write Grove's changes into one of Obsidian's settings files, which Obsidian
-// and Obsidian Sync change too. Each attempt reads the file now, merges the
-// changes onto it (settings/obsidian.ts) and writes only if the file still
-// holds what was read: the backend refuses a write whose base no longer
-// matches (config-changed-on-disk), and then it is read and merged again. A
-// file that can't be read, or that the merge refuses, is never written.
+// and Obsidian Sync change too. Each attempt reads the file now, with its
+// version, merges the changes onto it (settings/obsidian.ts) and writes only if
+// the file still holds what was read at that version: the backend refuses a
+// write whose base or version no longer matches (config-changed-on-disk), and
+// then it is read and merged again. When the file already holds the changes,
+// the backend is asked to confirm that, at that version, instead of nothing
+// being checked: another window's write merged onto the same read is then
+// refused, and a read that came back stale is caught. A file that can't be
+// read, or that the merge refuses, is never written.
 
 import { api } from "../api";
 import { type Changes, mergeObsidian, type SharedFile } from "./obsidian";
@@ -32,17 +36,18 @@ export async function commitObsidian(file: SharedFile, changes: Changes | (() =>
   const name = `obsidian/${file}`;
   for (let attempt = 0; attempt < 4; attempt++) {
     let base: string | null;
+    let version: number;
     try {
-      base = await api.readConfig(name);
+      ({ text: base, version } = await api.readConfigVersioned(name));
     } catch (err) {
       return { ok: false, reason: "read", error: message(err) };
     }
     const merged = mergeObsidian(file, base, typeof changes === "function" ? changes() : changes);
     if ("error" in merged) return { ok: false, reason: "broken", error: merged.error };
-    if (!merged.changed) return { ok: true, wrote: false };
     try {
-      await api.writeConfig(name, merged.text, { text: base });
-      return { ok: true, wrote: true };
+      if (merged.changed) await api.writeConfig(name, merged.text, { text: base, version });
+      else await api.confirmConfig(name, { text: base, version });
+      return { ok: true, wrote: merged.changed };
     } catch (err) {
       if (!message(err).includes(CHANGED_ON_DISK)) return { ok: false, reason: "write", error: message(err) };
     }

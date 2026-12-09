@@ -759,6 +759,21 @@ impl Vault {
         config_io::write(&self.root, name, content, base)
     }
 
+    /// [`Self::write_config`], refused if the `.obsidian` file's version isn't `version`.
+    pub fn write_config_at(&self, name: &str, content: &str, base: Option<Option<&str>>, version: Option<u64>) -> Result<(), String> {
+        config_io::write_at(&self.root, name, content, base, version)
+    }
+
+    /// An `.obsidian` file's text, version and stopped kept copies ([`config_io::versioned`]).
+    pub fn read_config_versioned(&self, name: &str) -> Result<config_io::Versioned, String> {
+        config_io::versioned(&self.root, name)
+    }
+
+    /// The `.obsidian` file still holds `base` at `version`: count that as written ([`config_io::confirm`]).
+    pub fn confirm_config(&self, name: &str, base: Option<&str>, version: u64) -> Result<(), String> {
+        config_io::confirm(&self.root, name, base, version)
+    }
+
     /// True when `rel` is still the file Grove wrote. A missing file, or any
     /// other mtime, size, or identity, is someone else's change.
     pub fn is_own_write(&self, rel: &str) -> bool {

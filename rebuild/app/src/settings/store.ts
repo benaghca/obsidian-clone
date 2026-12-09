@@ -20,7 +20,8 @@ import { retryDelay } from "../fileSave";
 import { listeners } from "../listeners";
 import { writesSealed } from "../saveSeal";
 import { backendRoot, pageVault } from "../vaultRoot";
-import { authoritativeConfig, commitObsidianLane, obsidianDurable, obsidianPending, pendingObsidianEdits, stageObsidianEdits, writeVaultConfig } from "../vaultWrite";
+import { authoritativeConfig, commitObsidianLane, obsidianDurable, obsidianPending, pendingObsidianEdits, setObsidianReport, stageObsidianEdits, writeVaultConfig } from "../vaultWrite";
+import type { Committed } from "./obsidianWrite";
 import {
   defaults,
   FILES,
@@ -73,9 +74,10 @@ class SettingsStore {
   private failed = new Set<Target>();
   /** Writes for one file run one after another, so a newer snapshot waits its turn. */
   private chains = new Map<Target, Promise<void>>();
-  /** The last refusal shown for an .obsidian file, so a retry doesn't repeat the notice. */
   /** Failures already shown, per file, until it saves again. */
   private refused = new Map<SharedFile, Set<string>>();
+  /** Kept copies already named in a notice, by this page. */
+  private keptShown = new Set<string>();
   /** Waiting for a file's changes to reach disk (whenSaved). */
   private saveWaiters = new Map<Target, (() => void)[]>();
   /** The bookmarks list as read from disk, before edits still being handed off. */
@@ -210,6 +212,7 @@ class SettingsStore {
     this.typeMap = sanitizeTypes(shared("types.json", types));
     const marks = shared("bookmarks.json", bookmarks) as { items?: unknown } | null;
     this.bookmarkList = Array.isArray(marks?.items) ? marks.items : [];
+    if (obsidian) void this.showKeptCopies();
     const onDisk = (obsidian ? obsidianBookmarks : groveBookmarks) as { items?: unknown } | null;
     this.diskBookmarks = Array.isArray(onDisk?.items) ? onDisk.items : [];
     // An Obsidian vault is set up already: nothing is imported into it.
@@ -393,9 +396,38 @@ class SettingsStore {
       return;
     }
     if (result.ok) {
-      this.refused.delete(shared);
       if (!obsidianPending(source, shared)) this.landed(file);
       else this.retryLater(file);
+      return;
+    }
+    // Shown by reportObsidian, which every write of the file reaches (a replay's too).
+    this.retryLater(file);
+  }
+
+  /**
+   * Kept copies a Grove that stopped mid-write left in .obsidian (another writer's version of a
+   * file, config_io.rs): named once, never deleted or restored.
+   */
+  private async showKeptCopies() {
+    let kept: string[];
+    try {
+      kept = (await api.readConfigVersioned(`${OBSIDIAN}app.json`)).kept ?? [];
+    } catch {
+      return;
+    }
+    const fresh = kept.filter((name) => !this.keptShown.has(name));
+    if (!fresh.length) return;
+    for (const name of fresh) this.keptShown.add(name);
+    notice([
+      `Grove was stopped while saving a setting, and kept another program's version of the file as ${fresh.join(", ")}.`,
+      "Compare it with the file beside it and delete it when you are done. Grove never deletes or restores it.",
+    ]);
+  }
+
+  /** Every outcome of a write of an .obsidian file, from this store or a replay: a failure shown once. */
+  reportObsidian(shared: SharedFile, result: Committed) {
+    if (result.ok) {
+      this.refused.delete(shared);
       return;
     }
     console.warn(`Settings: .obsidian/${shared} not saved yet (${result.reason}): ${result.error}`);
@@ -416,7 +448,6 @@ class SettingsStore {
     } else if (result.reason === "write") {
       this.tell(shared, "write", [`Grove couldn't write .obsidian/${shared}: ${result.error}.`, kept]);
     }
-    this.retryLater(file);
   }
 
   /** Nothing left for this page to do: the lane's durable record holds the edits. Not "saved". */
@@ -513,3 +544,7 @@ function withEntry<T>(map: Record<string, T>, key: string, value: T | null): Rec
 }
 
 export const settings = new SettingsStore();
+// Startup replays and background retries write .obsidian files without the store: their failures are shown too.
+setObsidianReport((vault, file, result) => {
+  if (vault === (pageVault() || backendRoot())) settings.reportObsidian(file, result);
+});
