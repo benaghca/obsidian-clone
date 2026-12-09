@@ -270,6 +270,15 @@
   text-decoration: underline;
   cursor: pointer;
 }
+.property-link:hover {
+  color: var(--text-accent-hover);
+}
+/* A link in a text value reached with Tab. */
+.property-link:focus-visible {
+  outline: 2px solid var(--background-modifier-border-focus);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
 .property-unknown {
   padding: 4px 8px;
   white-space: pre-wrap;
