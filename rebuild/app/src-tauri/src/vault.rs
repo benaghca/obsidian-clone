@@ -537,7 +537,10 @@ impl Vault {
     /// - A missing note is created only while it is still missing.
     /// - Without `RENAME_EXCHANGE` the note is moved aside, checked, and the new bytes go in
     ///   only while the path is free. A crash in between leaves the aside, which
-    ///   [`fsutil::recover_asides`] puts back when the vault is next opened.
+    ///   [`fsutil::recover_asides`] puts back when the vault is next opened by this machine.
+    /// - Every publish that must not replace uses `RENAME_NOREPLACE` or a hard link, which put a
+    ///   finished file on the path in one step. A file system with neither refuses the save
+    ///   before anything is moved (S1208 RA review r4).
     pub fn write_note_based(&mut self, path: &str, content: &str, base: &str) -> Result<BasedWrite, String> {
         let (rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
         if full.is_dir() {
@@ -617,22 +620,47 @@ impl Vault {
     ///
     /// The path is empty between the two steps. If Grove stops there, the aside name keeps the
     /// note and the next vault open puts it back ([`fsutil::recover_asides`]).
+    ///
+    /// The new bytes are staged first, and the folder shown to publish without replacing
+    /// ([`fsutil::stage_noreplace`]). Where it cannot, the save is refused with the note untouched
+    /// (S1208 RA review r4), rather than moving the note away with no safe way back.
     fn replace_moving_aside(&mut self, rel: &str, full: &Path, base: &str, existing: &str, content: &str) -> Result<BasedWrite, String> {
+        let written = self.observe_format(rel, Some(existing)).apply(content);
+        let staged = fsutil::stage_noreplace(full, written.as_bytes()).map_err(|err| err.to_string())?;
         let aside = match fsutil::move_aside(full) {
             Ok(aside) => aside,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return self.create_for_save(rel, full, content),
-            Err(err) => return Err(err.to_string()),
+            // Removed meanwhile: create it, only while it is still missing.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return match fsutil::publish_staged(staged, full) {
+                    Ok(receipt) => {
+                        self.saved_over(rel, &written, receipt.metadata(), None);
+                        Ok(BasedWrite::Saved)
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => self.found_instead(full),
+                    Err(err) => Err(err.to_string()),
+                };
+            }
+            Err(err) => {
+                fsutil::discard(staged);
+                return Err(err.to_string());
+            }
         };
         #[cfg(test)]
         if fsutil::crash_point(fsutil::CrashPoint::AfterAside) {
+            fsutil::discard(staged);
             return Err("injected crash after moving the note aside".into());
         }
         let kept_at = |err: &dyn std::fmt::Display| format!("{err}; the note is kept at {}", aside.display());
-        let moved = fs::read(&aside).map_err(|err| kept_at(&err))?;
+        let moved = match fs::read(&aside) {
+            Ok(moved) => moved,
+            Err(err) => {
+                fsutil::discard(staged);
+                return Err(kept_at(&err));
+            }
+        };
         let taken = |err: &std::io::Error| err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17);
         if editor_form(&moved).as_deref() == Some(base) {
-            let written = self.observe_format(rel, Some(existing)).apply(content);
-            return match fsutil::publish_noreplace(full, written.as_bytes()) {
+            return match fsutil::publish_staged(staged, full) {
                 Ok(receipt) => {
                     let _ = fs::remove_file(&aside);
                     self.saved_over(rel, &written, receipt.metadata(), Some(existing.to_string()));
@@ -649,6 +677,7 @@ impl Vault {
                 }
             };
         }
+        fsutil::discard(staged);
         match fsutil::move_noreplace(&aside, full) {
             Ok(()) => editor_form(&moved).map(BasedWrite::Changed).ok_or_else(|| "the note on disk is not UTF-8".to_string()),
             Err(err) if taken(&err) => {
@@ -1540,12 +1569,15 @@ mod tests {
             assert_eq!(fs::read_to_string(dir.path.join(&name)).unwrap(), "made through a hard link\n");
             assert_eq!(vault.read_note(&name).unwrap(), "made through a hard link\n");
         }
-        // Hard links refused too: the last resort is an exclusive create (never a rename onto the path).
+        // Hard links refused too. Main renamed the temp onto the path after a check, which could
+        // replace a file created in between; r3's exclusive create showed the path before its bytes
+        // were written. Now the create is refused and nothing appears (S1208 RA review r4).
         fsutil::refuse_noreplace(Some(22));
         fsutil::refuse_hard_link(Some(1));
-        vault.create_note("Renamed.md", "made by rename\n").unwrap();
-        assert_eq!(fs::read_to_string(dir.path.join("Renamed.md")).unwrap(), "made by rename\n");
-        assert!(vault.list_files().iter().any(|f| f.path == "Renamed.md"));
+        let err = vault.create_note("Refused.md", "not made\n").unwrap_err();
+        assert!(err.contains("cannot add a file there"), "{err}");
+        assert!(!dir.path.join("Refused.md").exists());
+        assert!(!vault.list_files().iter().any(|f| f.path == "Refused.md"));
         assert!(temps_in(&dir.path).is_empty(), "temps left: {:?}", temps_in(&dir.path));
     }
 
@@ -1567,7 +1599,8 @@ mod tests {
             let at = dir.path.join(&name);
             fsutil::before_rename(Some(Box::new(move |_| fs::write(&at, "written meanwhile\n").unwrap())));
             let err = vault.create_note(&name, "replacement\n").unwrap_err();
-            assert!(err.starts_with("already exists"), "{err}");
+            // Without hard links the create is refused whatever is there (r4).
+            assert!(err.starts_with("already exists") || hard_link.is_some() && err.contains("cannot add a file there"), "{err}");
             assert_eq!(fs::read_to_string(dir.path.join(&name)).unwrap(), "written meanwhile\n");
         }
         assert!(temps_in(&dir.path).is_empty(), "temps left: {:?}", temps_in(&dir.path));
@@ -1757,6 +1790,7 @@ mod tests {
             fsutil::after_publish(None);
             fsutil::on_step("rollback", None);
             fsutil::on_step("last-resort", None);
+            fsutil::on_step("part-written", None);
             fsutil::crash_at(None);
         }
     }
@@ -1913,6 +1947,80 @@ mod tests {
             }
             assert!(asides_in(&dir.path).is_empty(), "{:?}", asides_in(&dir.path));
         }
+    }
+
+    #[test]
+    fn without_an_atomic_no_replace_publish_a_save_is_refused_and_the_note_left_whole() {
+        // S1208 RA review r4: with no RENAME_EXCHANGE, no RENAME_NOREPLACE and no hard links, the
+        // new bytes went in through an exclusive create. The note's path showed that file before
+        // its bytes were written; if Grove stopped there, the note was left empty or cut short on
+        // its path, and the next open took that for a newer note. Now the save is refused before
+        // the note is moved, and nothing is created.
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("based-no-atomic");
+        let note = dir.path.join("A.md");
+        fs::write(&note, "the note\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        fsutil::refuse_exchange(Some(22));
+        fsutil::refuse_noreplace(Some(22));
+        fsutil::refuse_hard_link(Some(1));
+        // Where a file appears on the note's path before its bytes are in, Grove stops.
+        fsutil::on_step("part-written", Some(Box::new(|_| panic!("Grove stops with the file partly written"))));
+        let save = |vault: &mut Vault, path: &str, content: &str, base: &str| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| based(vault, path, content, base)))
+                .unwrap_or_else(|_| Err("stopped".into()))
+        };
+        let out = save(&mut vault, "A.md", "mine\n", "the note\n");
+        assert!(out.is_err(), "{out:?}");
+        drop(vault);
+        // Grove starts again: the note is whole on its path, and nothing else was made.
+        let mut vault = restart(&dir.path);
+        assert_eq!(fs::read_to_string(&note).ok().as_deref(), Some("the note\n"));
+        assert!(copies(&dir.path).is_empty(), "{:?}", copies(&dir.path));
+        assert!(asides_in(&dir.path).is_empty() && temps_in(&dir.path).is_empty());
+        // A missing note is not created either.
+        let fresh = save(&mut vault, "Fresh.md", "fresh\n", "");
+        fsutil::on_step("part-written", None);
+        assert!(fresh.is_err(), "{fresh:?}");
+        assert!(!dir.path.join("Fresh.md").exists());
+        assert!(temps_in(&dir.path).is_empty());
+    }
+
+    #[test]
+    fn recovery_takes_only_asides_it_can_prove_abandoned_and_tells_its_own_bytes_from_a_version() {
+        // S1208 RA review r4: recovery judged an aside abandoned when no local process had its
+        // pid, and removed an empty one when the note was present. On a vault shared between
+        // machines that removed another Grove's placeholder just before it moved a note into it.
+        // An empty note set aside, and a draft never exchanged in, were not told apart either.
+        let dir = tmp_dir("recover-owner");
+        let me = fsutil::machine_tag().expect("this machine has an id");
+        let aside = |note: &str, machine: &str, sealed: &[u8], n: u32| {
+            dir.path.join(format!(".{note}.{machine}.{}.4000000000.{n}{}", fsutil::seal(sealed), fsutil::ASIDE_MARK))
+        };
+        // Another machine's Grove, mid-save: its placeholder, and a newer note from a sync client.
+        fs::write(dir.path.join("Shared.md"), "newer from sync\n").unwrap();
+        let theirs = aside("Shared.md", "0badc0de", b"their placeholder\n", 1);
+        fs::write(&theirs, "").unwrap();
+        // This machine, a crash after an empty note was moved aside; a new note is at its path.
+        fs::write(dir.path.join("Empty.md"), "typed later\n").unwrap();
+        let empty = aside("Empty.md", me, b"grove placeholder 1 2\n", 2);
+        fs::write(&empty, "").unwrap();
+        // This machine, a crash before the exchange: Grove's draft is still at its aside name.
+        fs::write(dir.path.join("Draft.md"), "the note\n").unwrap();
+        let draft = aside("Draft.md", me, b"my draft\n", 3);
+        fs::write(&draft, "my draft\n").unwrap();
+        // This machine, a crash before the move: the placeholder alone; the note was deleted since.
+        let held = aside("Gone.md", me, b"grove placeholder 9 9\n", 4);
+        fs::write(&held, "grove placeholder 9 9\n").unwrap();
+        let vault = Vault::open(dir.path.clone()).unwrap();
+        assert_eq!(fs::read(&theirs).ok(), Some(Vec::new()), "another machine's aside is left for it");
+        assert_eq!(fs::read_to_string(dir.path.join("Empty.md")).unwrap(), "typed later\n");
+        let kept: Vec<_> = copies(&dir.path);
+        assert_eq!(kept.iter().map(|(name, bytes)| (name.split(" (").next().unwrap().to_string(), bytes.clone())).collect::<Vec<_>>(), vec![("Empty".to_string(), Vec::new())]);
+        assert_eq!(fs::read_to_string(dir.path.join("Draft.md")).unwrap(), "the note\n");
+        assert!(!draft.exists() && !held.exists() && !empty.exists());
+        assert!(!dir.path.join("Gone.md").exists());
+        assert!(!vault.list_files().iter().any(|f| f.path == "Gone.md"));
     }
 
     #[test]
