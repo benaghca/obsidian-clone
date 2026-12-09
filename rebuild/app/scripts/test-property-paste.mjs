@@ -18,6 +18,7 @@ const SOURCE = [
   'pick: Pick [[PqTarget]] today',
   'plain: no links here',
   'quoted: "first\\n  second"',
+  'spaced: "A\u00a0B"',
   'items:',
   '  - one',
   '---',
@@ -72,17 +73,26 @@ await withBrowser(async ({ send, run, click, press, check }) => {
       return { x: Math.min(c.right + 4, r.right - 2), y: c.top + c.height / 2 };
     }, value(key)));
   };
-  /** Make insertText return false, throw, or report success without inserting ('noop'); undo with `unstub`. */
+  /** Make insertText return false, throw, report success without inserting ('noop'), or insert and then fail; undo with `unstub`. */
   const stub = (how) => run((how) => {
     const original = Document.prototype.execCommand;
     window.__pqRestore = () => { document.execCommand = original; };
     document.execCommand = function (command, ...rest) {
       if (command !== 'insertText') return original.call(this, command, ...rest);
-      if (how === 'throws') throw new DOMException('refused', 'NotSupportedError');
+      // 'insert-false' / 'insert-throws': the text goes in, then the command still reports failure.
+      if (how.startsWith('insert-')) original.call(this, command, ...rest);
+      if (how.endsWith('throws')) throw new DOMException('refused', 'NotSupportedError');
       return how === 'noop';
     };
   }, how);
   const unstub = () => run(() => window.__pqRestore());
+  /** The selection in the field with key `key`: collapsed, and its offset from the field's start. */
+  const caret = (key) => run((sel) => {
+    const el = document.querySelector(sel), s = getSelection(), r = document.createRange();
+    r.selectNodeContents(el);
+    r.setEnd(s.focusNode, s.focusOffset);
+    return { collapsed: s.isCollapsed, at: r.toString().length, length: el.textContent.length };
+  }, value(key));
   /** Real Shift+ArrowLeft presses: select `n` characters before the caret. */
   const selectBack = async (n) => { for (let i = 0; i < n; i++) await press('ArrowLeft', 8); };
   const settled = async () => { await sleep(700); return { doc: await docText(), disk: await disk() }; };
@@ -138,7 +148,7 @@ await withBrowser(async ({ send, run, click, press, check }) => {
 
   // 3. A host that refuses the editing command (false, a throw, or success with nothing
   // inserted): the paste still lands, and Enter saves it.
-  for (const how of ['false', 'throws', 'noop']) {
+  for (const how of ['false', 'throws', 'noop', 'insert-false', 'insert-throws']) {
     await stub(how);
     const base = await disk();
     const was = line(base, 'plain').slice('plain: '.length);
@@ -196,9 +206,25 @@ await withBrowser(async ({ send, run, click, press, check }) => {
   await ctrlKey('v', 'paste');
   check((await field('pick')).text === 'Pick [[PqTarget]] one two', `a replacement with the same text leaves the value as it was (${JSON.stringify((await field('pick')).text)})`);
   check(await run(() => window.__pqInputs) === 1, `the paste is one input, not a second insert (${await run(() => window.__pqInputs)})`);
+  let at = await caret('pick');
+  check(at.collapsed && at.at === at.length, `the caret is after the paste, nothing left selected (${JSON.stringify(at)})`);
   await press('Enter');
-  const same = await settled();
+  let same = await settled();
   check(same.doc === base && same.disk === base, 'leaving the unchanged value writes nothing');
+
+  // 6b. The same with a command that reports success and does nothing: the selection is not left behind.
+  await stub('noop');
+  await copy('one\ntwo');
+  await clickEnd('pick');
+  await selectBack('one two'.length);
+  await ctrlKey('v', 'paste');
+  check((await field('pick')).text === 'Pick [[PqTarget]] one two', 'a no-op command over the same text leaves the value as it was');
+  at = await caret('pick');
+  check(at.collapsed && at.at === at.length, `the caret is after the paste with a no-op command too (${JSON.stringify(at)})`);
+  await press('Enter');
+  same = await settled();
+  check(same.doc === base && same.disk === base, 'and leaving it writes nothing');
+  await unstub();
 
   // 7. A selection that runs out of the field: only the field's part is replaced, nothing outside it.
   base = await disk();
@@ -240,5 +266,41 @@ await withBrowser(async ({ send, run, click, press, check }) => {
   check((await field('quoted')).text === 'first\n  secondx y', `Escape puts the value back (${JSON.stringify((await field('quoted')).text)})`);
   const escaped = await settled();
   check(escaped.doc === base && escaped.disk === base, 'after Escape the source is exactly as before');
+  await unstub();
+
+  // 9. A value that holds a no-break space: an exact paste keeps the browser's own result,
+  // so Ctrl+Z still takes it out, and leaving writes nothing.
+  base = await disk();
+  check(line(base, 'spaced') === 'spaced: "A\u00a0B"', 'the fixture holds a no-break space');
+  await copy('c\nd');
+  await clickEnd('spaced');
+  await ctrlKey('v', 'paste');
+  check((await field('spaced')).text === 'A\u00a0Bc d', `the paste lands next to the no-break space (${JSON.stringify((await field('spaced')).text)})`);
+  await ctrlKey('z', 'undo');
+  check((await field('spaced')).text === 'A\u00a0B', `Ctrl+Z takes that paste back out (${JSON.stringify((await field('spaced')).text)})`);
+  await press('Enter');
+  same = await settled();
+  check(same.doc === base && same.disk === base, 'after the undo, leaving writes nothing');
+
+  // 10. Select the no-break space and paste a bare line break with a command that does nothing:
+  // the space still replaces it, and Enter saves A B (an ASCII space; the writer needs no quotes now).
+  await stub('noop');
+  await copy('\n');
+  await clickEnd('spaced');
+  await press('ArrowLeft');
+  await press('ArrowLeft', 8);
+  check(await run(() => getSelection().toString()) === '\u00a0', 'Shift+Left selects the no-break space');
+  await ctrlKey('v', 'paste');
+  const spaced = (await field('spaced')).text;
+  check(spaced === 'A B', `the pasted line break replaces the no-break space with a space (${JSON.stringify(spaced)})`);
+  at = await caret('spaced');
+  check(at.collapsed && at.at === 2, `the caret is after the pasted space (${JSON.stringify(at)})`);
+  // The value suggestions open on the input; the old "A\u00a0B" ranks first, so close them before Enter.
+  const offered = await run(() => [...document.querySelectorAll('.suggestion-container.mod-property-value .suggestion-title')].map((e) => e.textContent));
+  if (offered.length) await press('Escape');
+  check((await field('spaced')).text === 'A B' && (await field('spaced')).active, `closing the suggestions keeps the edit (offered ${JSON.stringify(offered)})`);
+  await press('Enter');
+  await wait(async () => line(await disk(), 'spaced') === 'spaced: A B', `the replaced space was not saved: ${JSON.stringify(line(await disk(), 'spaced'))}`);
+  check((await settled()).disk === base.replace('spaced: "A\u00a0B"', 'spaced: A B'), 'only that value changed in the file, its space now ASCII');
   await unstub();
 }, { height: 800 });

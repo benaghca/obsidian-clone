@@ -274,11 +274,23 @@ export function editable(
         // Refused: the field is checked below either way.
       }
     }
-    // A no-break space is how a browser keeps a typed space in a no-wrap cell.
-    if ((el.textContent ?? "").replace(/\u00a0/g, " ") === expected) return;
-    el.textContent = expected;
-    select(el, from + line.length, from + line.length);
-    el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: line }));
+    const end = from + line.length;
+    const after = el.textContent ?? "";
+    // The command's own result stands when it is exactly the expected text, or when it changed
+    // the field and differs only by no-break spaces inside the pasted span (how a browser keeps
+    // a typed space in a no-wrap cell). Anything else, a no-op included, gets the expected text.
+    const kept =
+      after === expected ||
+      (after !== before &&
+        after.length === expected.length &&
+        after.slice(0, from) === before.slice(0, from) &&
+        after.slice(end) === before.slice(to) &&
+        after.slice(from, end).replace(/\u00a0/g, " ") === line);
+    if (!kept) el.textContent = expected;
+    // The caret goes after the paste, also when the text was already there (a selection
+    // replaced by the same text stays unselected, so the next key types after it).
+    select(el, end, end);
+    if (!kept) el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: line }));
   });
   return el;
 }

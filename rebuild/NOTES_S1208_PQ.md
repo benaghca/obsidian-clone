@@ -69,8 +69,9 @@ The probe scripts and hook are kept in `/tmp/grove-s1208-pq-scripts/`, and their
   - the expected text is the field text with that range replaced by the one-line paste.
 - **Native command.** It runs `insertText` only when this field is the focused element, and only after setting the selection to that range inside the field (`select`). That way the document-wide command cannot act on another field or outside the field.
 - **Check after the command.**
-  - If the field now reads the expected text, it is left alone. A no-break space counts as a space, since a browser can use one to keep a typed space in a no-wrap Bases cell.
-  - In every other case the field is given the expected text: the command returned false or threw, reported success without inserting, changed something else, or the field was not focused. The caret goes after the pasted text, and an `input` (`insertFromPaste`) is dispatched, so suggestions and the cancel flag see it as typed text.
+  - If the field now reads exactly the expected text, it is left alone. Since review r2, it is also left alone when it changed and differs only by no-break spaces inside the pasted span (see review round 2).
+  - In every other case the field is given the expected text: the command returned false or threw, reported success without inserting, changed something else, or the field was not focused. An `input` (`insertFromPaste`) is then dispatched, so suggestions and the cancel flag see it as typed text.
+  - In every case the caret ends collapsed after the pasted text.
 - **Unchanged:** the normal path (`insertText`, so the paste stays on the undo stack) and the stored front matter format. The blur handler saves `commit(raw)` exactly as before.
 - **Removed:** the round's first fallback `insertAtCaret`.
 - `scripts/test-property-paste.mjs` (new) is added to `npm test` after `test-property-links`.
@@ -101,6 +102,27 @@ The probe scripts and hook are kept in `/tmp/grove-s1208-pq-scripts/`, and their
   - a second forced paste followed by Escape puts the field back to `first\n  secondx y`, and the document and file are byte-identical to before.
   - It passes on 0a4856e too; it guards PP's preservation through the fallback.
 
+## Review round 2
+
+- **Blocker: a no-break space selected, a bare line break pasted, a no-op command.**
+  - **Problem:** the r1 check turned every U+00A0 in the field into a space before comparing. With `"A\u00a0B"`, the no-break space selected, and a pasted "\n" (one ASCII space), the unchanged field compared equal to the expected `A B`, and the paste was lost.
+  - **Fix:** the comparison is exact first. The allowance for browser-made no-break spaces now applies only when the field changed (`after !== before`), the text before the paste and after it is byte-identical to the original, and the difference is inside the pasted span only. An unchanged field therefore always gets the expected text.
+  - **Test:** case 10 uses the existing no-op stub. The field reads `A B` with an ASCII space, the caret is at 2, and Enter saves `spaced: A B` with only that line changed. The writer drops the quotes because `A B` reads back the same as a plain scalar.
+  - On 3c54723 it fails: `the pasted line break replaces the no-break space with a space ("A\u00a0B")`.
+- **Should-fix: exact native insertion into a field that already holds U+00A0.**
+  - **Problem:** this used to fail the comparison, so the r1 code replaced the field's text, which took a good paste off the native undo path.
+  - **Fix:** exact equality is now checked first, and the allowance is limited to the inserted span.
+  - **Test:** case 9 pastes "c\nd" after `A\u00a0B` with the real command. The field reads `A\u00a0Bc d`, real Ctrl+Z restores `A\u00a0B`, and Enter writes nothing.
+  - On 3c54723 it fails: `Ctrl+Z takes that paste back out ("A\u00a0Bc d")`.
+- **Should-fix: identical-text replacement leaves the selection highlighted.**
+  - **Fix:** after every paste the caret is collapsed after the pasted text, whether the command's result was kept or the field was given the text. Moving the selection is not an edit, so the native undo entry stays.
+  - **Tests:** case 6 (real command) now checks the caret. New case 6b does the same with the no-op stub: text unchanged, caret collapsed at the end, Enter writes nothing.
+  - On 3c54723, 6b fails: `the caret is after the paste with a no-op command too ({"collapsed":false,...})`.
+- **Nit: stubs that insert and then fail.** Case 3 adds `insert-false` and `insert-throws`, where the command inserts the text and then reports failure. In both, the paste appears once, the caret follows it, and the saved line is exact. This pins the no-double-insert guarantee. It passes on 3c54723 too, as expected: that code already compared the result.
+- **Test note:** in case 10 the value suggestions open on the paste's `input`, and the old `A\u00a0B` is offered first. Pressing Enter with the list open picks it, as Enter picks a suggestion anywhere. The test closes the list with Escape first and checks that the edit stays. This is the existing suggestion behavior, unchanged.
+- **How the failures were shown:** each new check was run against the 3c54723 `propertyFields.ts`. Each later case ran in a copy of the test without the earlier failing cases, so every new case got its own failing run. The current handler was put back and checked with `cmp`.
+- Native keyboard Ctrl+Z in WebKitGTK stays the recorded limitation. The harness was not touched this round.
+
 ## Tests
 
 `test-property-paste.mjs` runs in headless Chromium. The clipboard is filled by a real Ctrl+C in a scratch textarea, and Ctrl+V and Ctrl+Z are real key presses that run the browser's own paste and undo (CDP `commands`). The paste event is trusted. Selections are made with real Shift+ArrowLeft presses, except in case 7, where the selection is set to run out of the field.
@@ -117,15 +139,18 @@ The probe scripts and hook are kept in `/tmp/grove-s1208-pq-scripts/`, and their
 - **Case 6:** "one two" is selected, and a real paste of "one\ntwo" replaces it with identical text. The field is unchanged, there is exactly one `input`, and Enter writes nothing.
 - **Case 7:** the selection runs from inside `plain` to the next row. Only the field's part is replaced, the `items` row is untouched, and only the `plain` line changes on disk.
 - **Case 8:** the quoted-value fallback described above, with the exact source after save and after Escape.
+- **Cases 6b, 9 and 10 and the `insert-*` stubs:** see review round 2.
 - **Results:**
   - On 0163ba8 it fails at the first case 3 check.
   - On 0a4856e it fails at case 5. With cases 5–6 removed, it fails at case 7.
-  - Now all 34 checks pass.
+  - On 3c54723 it fails at case 6b, then at case 9, then at case 10 (review round 2).
+  - Now all 53 checks pass.
 
 ## Checks
 
 - `tsc --noEmit`: clean.
-- `test-property-paste.mjs`: 34 PASS.
+- `test-property-paste.mjs`: 53 PASS (34 at review r1).
+- **Review round 2 checks.** Load was high, so only narrow checks ran: `tsc --noEmit` clean, `test-property-paste.mjs` 53 PASS, `test-property-links.mjs` 55 PASS, vitest `propertyFields.test.ts` 4 passed. The full suite below is from review r1. Only `propertyFields.ts`'s paste handler and its own test changed since then.
 - `test-property-links.mjs`: 55 PASS.
 - vitest `src/editor/propertyFields.test.ts`: 4 passed.
 - **Full `npm test` after the review fixes.** Every one of the 96 steps was run one at a time, carrying on past failures, so the whole chain is covered: 91 OK, including `test-property-links` and `test-property-paste`.
@@ -137,11 +162,11 @@ The probe scripts and hook are kept in `/tmp/grove-s1208-pq-scripts/`, and their
 
 | File | Lines |
 |---|---|
-| `src/editor/propertyFields.ts` | +55 −1 |
+| `src/editor/propertyFields.ts` | +67 −1 |
 | `package.json` | +1 −1 |
-| `scripts/test-property-paste.mjs` | +244 (new) |
+| `scripts/test-property-paste.mjs` | +306 (new) |
 
-Product code is +54 net.
+Product code is +66 net.
 
 ## Known gaps
 
