@@ -618,6 +618,8 @@ export async function writeOverBase(path: string, text: string, base: string): P
       await api.writeNote(path, text, undefined, undefined, undefined, base);
       return;
     } catch (err) {
+      // Written; another writer's version is kept as a copy beside it.
+      if (keptOtherVersion(err) !== null) return;
       const found = changedSinceRead(err);
       if (found === null || tries >= 4) throw err;
       // Compared and merged in editor form (no BOM, "\n" breaks), as the backend compares; it
@@ -629,6 +631,18 @@ export async function writeOverBase(path: string, text: string, base: string): P
       base = found;
     }
   }
+}
+
+const KEPT_OTHER = "note-saved-other-kept\n";
+
+/**
+ * The conflicted copy's path when an ordinary save was written but the backend found that
+ * another writer had replaced the base just before, and kept that version as a copy (S1208 RA
+ * review r3). The save itself succeeded. Null for any other reply.
+ */
+export function keptOtherVersion(err: unknown): string | null {
+  const message = err instanceof Error ? err.message : String(err);
+  return message.startsWith(KEPT_OTHER) ? message.slice(KEPT_OTHER.length) : null;
 }
 
 /** A restore save refused because the file changed. Read from the start of the reply only. */

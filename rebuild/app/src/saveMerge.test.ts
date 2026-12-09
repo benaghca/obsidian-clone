@@ -16,7 +16,7 @@ vi.mock("./api", () => ({
   api: { readNote: vi.fn(), writeNote: vi.fn(), createNote: vi.fn() },
 }));
 
-const events = { shown() {}, loaded() {}, changed() {}, saved: vi.fn() };
+const events = { shown() {}, loaded() {}, changed() {}, saved: vi.fn(), copied: vi.fn() };
 let disk: Map<string, string>;
 /** Holds the next write between the call and its check, as a write in flight does. */
 let gate: Promise<void> | null = null;
@@ -188,4 +188,23 @@ test("an outside version that contains the reply words is still merged, and the 
   expect(state().doc.toString()).toBe(both);
   expect(notes.hasUnsaved()).toBe(false);
   expect(copies()).toEqual([]);
+});
+
+test("a save the backend wrote beside another writer's copy is done: no retry, and the copy is listed", async () => {
+  // S1208 RA review r3: another app replaced the note in the instant between the backend's check
+  // and its write. The backend saves, keeps that version as a conflicted copy and says so; that
+  // reply is a success, not a failure to retry.
+  const { notes, type } = await opened("a\nb");
+  type(1, " typed");
+  vi.mocked(api.writeNote).mockImplementationOnce(async (path, content) => {
+    disk.set(path, content);
+    disk.set("A (conflicted copy 2026-12-08 1500).md", "a\nb from phone");
+    throw new Error("note-saved-other-kept\nA (conflicted copy 2026-12-08 1500).md");
+  });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(disk.get("A.md")).toBe("a typed\nb");
+  expect(events.copied).toHaveBeenCalledWith("A (conflicted copy 2026-12-08 1500).md");
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(vi.mocked(api.writeNote)).toHaveBeenCalledTimes(1);
+  expect(notes.hasUnsaved()).toBe(false);
 });

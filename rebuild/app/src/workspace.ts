@@ -89,6 +89,7 @@ export class Workspace {
       changed: () => this.emit("doc"),
       saved: (path) => this.vault.written(path),
       keepCopy: (path, text) => keepConflictCopy(this, path, text),
+      copied: () => void this.vault.refreshFiles(),
     });
     this.layout = new Layout(this.blankTab());
     this.editors.viewOf(this.layout.activeGroup);

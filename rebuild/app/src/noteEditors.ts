@@ -23,7 +23,7 @@ import { createSaveNotices, saveFailureReason } from "./saveNotices";
 import { writesSealed } from "./saveSeal";
 import { notice } from "./shell/notice";
 import { bumpPathGen, pageOwnsDisk, pageVault, pathGen, sourceVault } from "./vaultRoot";
-import { authoritativeNote, changedSinceRead, isDiskConflict, keepConflictCopy, queuedNote, writeVaultNote } from "./vaultWrite";
+import { authoritativeNote, changedSinceRead, isDiskConflict, keepConflictCopy, keptOtherVersion, queuedNote, writeVaultNote } from "./vaultWrite";
 import { countsField } from "./editor/counts";
 import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
 import { merge3 } from "./editor/merge3";
@@ -82,6 +82,8 @@ interface EditorEvents {
    * Resolves to the new file's path. Without it the copy is created through the API directly.
    */
   keepCopy?(path: string, text: string): Promise<string>;
+  /** A conflicted copy the backend made: the file list should show it. */
+  copied?(path: string): void;
 }
 
 /** A saved selection, kept inside a (possibly shorter) document. */
@@ -654,6 +656,14 @@ export class NoteEditors {
     if (this.doc(path)!.toString() !== text && !this.unsaved(path)) this.scheduleSave(path);
   }
 
+  private tellKept(path: string, copy: string) {
+    this.events.copied?.(copy);
+    this.tellSaveNotice(() => notice([
+      `Another app saved ${fileName(path)} at the same moment as Grove.`,
+      `Your text was saved. The other version is in ${fileName(copy)}.`,
+    ], 12000));
+  }
+
   private keepCopy(path: string, text: string): Promise<string> {
     return this.events.keepCopy ? this.events.keepCopy(path, text) : keepConflictCopy(path, text);
   }
@@ -901,32 +911,38 @@ export class NoteEditors {
         return false;
       }
     } catch (err) {
-      const found = changedSinceRead(err);
-      if (found === null && isDiskConflict(err)) {
-        slot.expected = undefined;
-        slot.vault = undefined;
-        slot.approved = undefined;
-        slot.expectedGen = undefined;
-        slot.expectPending = false;
-        if (pathGen(path) === genAtWrite) {
-          this.dirty.delete(path);
-          this.retryAttempt.delete(path);
-          this.clearTimer(this.saveTimers, path);
-          this.clearTimer(this.retryTimers, path);
+      const kept = keptOtherVersion(err);
+      // Saved. Another writer's version had replaced the note in the instant before the write;
+      // the backend kept it, as it was, in a conflicted copy (S1208 RA review r3).
+      if (kept !== null) this.tellKept(path, kept);
+      else {
+        const found = changedSinceRead(err);
+        if (found === null && isDiskConflict(err)) {
+          slot.expected = undefined;
+          slot.vault = undefined;
+          slot.approved = undefined;
+          slot.expectedGen = undefined;
+          slot.expectPending = false;
+          if (pathGen(path) === genAtWrite) {
+            this.dirty.delete(path);
+            this.retryAttempt.delete(path);
+            this.clearTimer(this.saveTimers, path);
+            this.clearTimer(this.retryTimers, path);
+          }
+          throw err;
         }
-        throw err;
-      }
-      if (found !== null && merges < 4) {
-        try {
-          await this.absorb(path, normalizeLineBreaks(found));
-          return await this.write(slot, merges + 1);
-        } catch (mergeErr) {
-          err = mergeErr;
+        if (found !== null && merges < 4) {
+          try {
+            await this.absorb(path, normalizeLineBreaks(found));
+            return await this.write(slot, merges + 1);
+          } catch (mergeErr) {
+            err = mergeErr;
+          }
         }
+        console.error(`Could not save ${path}`, err);
+        failed = true;
+        rejection = err;
       }
-      console.error(`Could not save ${path}`, err);
-      failed = true;
-      rejection = err;
     }
     const landed = slot.path;
     if (!this.states.has(landed)) {

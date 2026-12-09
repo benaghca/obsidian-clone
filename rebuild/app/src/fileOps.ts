@@ -9,7 +9,7 @@ import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, sourceVault } from "./vaultRoot";
-import { changedSinceRead, discardHandoff, flushHandoff, queueVaultCopy, queueVaultCreate, retargetHandoff, writeOverBase, writeVaultNote } from "./vaultWrite";
+import { changedSinceRead, discardHandoff, keptOtherVersion, flushHandoff, queueVaultCopy, queueVaultCreate, retargetHandoff, writeOverBase, writeVaultNote } from "./vaultWrite";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
@@ -434,6 +434,10 @@ export async function updateNoteText(ws: Workspace, path: string, next: string, 
     try {
       await track(writing, writeVaultNote(path, next, () => ws.vault.written(path), undefined, source, undefined, undefined, undefined, base));
     } catch (err) {
+      if (keptOtherVersion(err) !== null) {
+        ws.vault.written(path);
+        return;
+      }
       if (base === undefined || changedSinceRead(err) === null) throw err;
       // Another writer's version reached the note after `next` was computed from `base`.
       await track(writing, writeOverBase(path, next, base));

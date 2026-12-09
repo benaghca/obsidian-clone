@@ -127,3 +127,18 @@ test("a link update on a note that is not open merges an outside edit made after
   expect(disk.get("Ref.md")).toBe("See [[Newer]]\n\nnotes\nfrom phone");
   expect(disk.get(copies()[0])).toBe("See [[Old]] today\n\nnotes\nfrom phone");
 });
+
+test("a replay the backend wrote beside another writer's copy is acknowledged, not retried", async () => {
+  // S1208 RA review r3: the save is written and the other version kept as a copy.
+  disk.set("A.md", "a\nb\nc");
+  sealWrites();
+  await writeVaultNote("A.md", "a typed\nb\nc", undefined, undefined, "/vault-a", undefined, undefined, undefined, "a\nb\nc");
+  unsealWrites();
+  vi.mocked(api.writeNote).mockImplementationOnce(async (path, content) => {
+    disk.set(path, content);
+    throw new Error("note-saved-other-kept\nA (conflicted copy 2026-12-08 1500).md");
+  });
+  expect(await flushHandoff()).toBe(true);
+  expect(disk.get("A.md")).toBe("a typed\nb\nc");
+  expect(vi.mocked(api.writeNote)).toHaveBeenCalledTimes(1);
+});
