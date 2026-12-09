@@ -22,7 +22,7 @@ import {
   type StoredHandoff,
 } from "./handoffStore";
 import { drainAllows, pathHeld } from "./holdDrain";
-import { type Changes, combineChanges, decodeChanges, encodeChanges, isEmpty, noChanges, type SharedFile, withoutDone } from "./settings/obsidian";
+import { type Changes, combineChanges, decodeChanges, encodeChanges, isEmpty, noChanges, type SharedFile } from "./settings/obsidian";
 import { commitObsidian, type Committed } from "./settings/obsidianWrite";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, bumpPathGen, pathGen, sourceVault } from "./vaultRoot";
@@ -51,33 +51,41 @@ interface ConfigHandoff {
 }
 
 /**
- * Edits to one .obsidian file of one vault, from whoever made them: this page (its own
- * batch, written to the durable record as each edit is accepted) and records left by
- * earlier pages or windows (loaded at startup, oldest first). Every write of that file
- * goes through the lane one at a time, and always takes every batch, oldest first, so an
- * older edit can never land after a newer one.
+ * Edits to Obsidian's settings files. Each accepted edit is one record in the webview's
+ * storage, which every window of Grove shares, and a record is never changed once written:
+ * a later edit is a new record. Every write of a file reads all of that file's records at
+ * that moment (any window's), applies them oldest first onto the file as it is then, and on
+ * success removes exactly the records it applied, each only while its key still holds the
+ * text that was read. An edit accepted meanwhile, in this window or another, is a record the
+ * write never saw and stays for the next one. So no window can write an older edit after a
+ * newer one has reached the file: the newer one's write took every older record with it.
  */
-interface ObsBatch {
-  /** The durable record holding it. */
+interface ObsRecord {
   key: string;
-  /** When its first edit was accepted: batches apply in this order. */
+  /** The stored text, as read: acknowledged only while the key still holds exactly this. */
+  raw: string;
+  vault: string;
+  file: SharedFile;
+  /** When it was accepted, the page that accepted it and that page's count: the order. */
   at: number;
+  page: string;
+  ord: number;
   edits: Changes;
-  own: boolean;
-  /** For this page's batch: the record matches `edits`. */
-  stored: boolean;
 }
 
+/** This page's writes of one file, one at a time, and its edits storage refused (kept here). */
 interface ObsLane {
   vault: string;
   file: SharedFile;
-  batches: ObsBatch[];
+  unstored: ObsRecord[];
   chain: Promise<unknown>;
 }
 
 const OBSIDIAN = "obsidian/";
 const isObsidian = (name: string) => name.startsWith(OBSIDIAN);
 const lanes = new Map<string, ObsLane>();
+let obsOrd = 0;
+let obsLastAt = 0;
 
 interface StructHandoff {
   vault: string;
@@ -237,92 +245,135 @@ export function authoritativeConfig(vault: string, name: string): string | undef
 
 const laneId = (vault: string, file: SharedFile) => configKey(vault, OBSIDIAN + file);
 
-const foldBatches = (batches: readonly ObsBatch[]): Changes => batches.reduce((all, batch) => combineChanges(all, batch.edits), noChanges());
+const byAge = (x: ObsRecord, y: ObsRecord) => x.at - y.at || (x.page < y.page ? -1 : x.page > y.page ? 1 : x.ord - y.ord);
+const fold = (records: readonly ObsRecord[]): Changes => records.reduce((all, record) => combineChanges(all, record.edits), noChanges());
 
-/** Every edit to one .obsidian file not yet on disk (any page's, oldest first), or null. */
-export function pendingObsidianEdits(vault: string, file: SharedFile): Changes | null {
-  const lane = lanes.get(laneId(vault, file));
-  return lane?.batches.length ? foldBatches(lane.batches) : null;
+function parseObsRecord(key: string, raw: string): ObsRecord | null {
+  let saved: { vault?: unknown; name?: unknown; text?: unknown; at?: unknown; ord?: unknown; page?: unknown };
+  try { saved = JSON.parse(raw) as typeof saved; } catch { return null; }
+  if (!saved || typeof saved.vault !== "string" || typeof saved.name !== "string" || typeof saved.text !== "string" || !isObsidian(saved.name)) return null;
+  const edits = decodeChanges(saved.text);
+  if (!edits) return null;
+  return {
+    key,
+    raw,
+    vault: saved.vault,
+    file: saved.name.slice(OBSIDIAN.length) as SharedFile,
+    at: typeof saved.at === "number" ? saved.at : 0,
+    page: typeof saved.page === "string" ? saved.page : pageStoreOf(key),
+    ord: typeof saved.ord === "number" ? saved.ord : 0,
+    edits,
+  };
 }
 
-/** True when every pending edit to `vault`'s .obsidian files is in the durable record. */
+/** Every edit to `vault`'s .obsidian files (or one of them) not yet acknowledged, read now, oldest first. */
+function obsidianRecords(vault: string, file?: SharedFile): ObsRecord[] {
+  const out: ObsRecord[] = [];
+  const disk = storage();
+  if (disk) {
+    for (const key of storedKeys(disk)) {
+      if (itemKind(key) !== "c") continue;
+      let raw: string | null = null;
+      try { raw = disk.getItem(key); } catch { raw = null; }
+      const record = raw === null ? null : parseObsRecord(key, raw);
+      if (record && record.vault === vault && (!file || record.file === file)) out.push(record);
+    }
+  }
+  for (const lane of lanes.values()) if (lane.vault === vault && (!file || lane.file === file)) out.push(...lane.unstored);
+  return out.sort(byAge);
+}
+
+/** Every edit to one .obsidian file not yet on disk (any window's, oldest first), or null. */
+export function pendingObsidianEdits(vault: string, file: SharedFile): Changes | null {
+  const records = obsidianRecords(vault, file);
+  return records.length ? fold(records) : null;
+}
+
+/** True when every pending edit this page made to `vault`'s .obsidian files is in the durable record. */
 export function obsidianDurable(vault: string, file?: SharedFile): boolean {
   for (const lane of lanes.values()) {
-    if (lane.vault !== vault || (file && lane.file !== file)) continue;
-    if (lane.batches.some((batch) => !batch.stored)) return false;
+    if (lane.vault === vault && (!file || lane.file === file) && lane.unstored.length) return false;
   }
   return true;
 }
 
-/** True when `vault` has .obsidian edits not yet on disk. */
+/** True when `vault` has .obsidian edits (any window's) not yet on disk. */
 export function obsidianPending(vault: string, file?: SharedFile): boolean {
-  for (const lane of lanes.values()) if (lane.vault === vault && (!file || lane.file === file) && lane.batches.length) return true;
-  return false;
+  return obsidianRecords(vault, file).length > 0;
 }
 
 function laneOf(vault: string, file: SharedFile): ObsLane {
   const id = laneId(vault, file);
   let lane = lanes.get(id);
-  if (!lane) lanes.set(id, (lane = { vault, file, batches: [], chain: Promise.resolve() }));
+  if (!lane) lanes.set(id, (lane = { vault, file, unstored: [], chain: Promise.resolve() }));
   return lane;
 }
 
-function storeBatch(lane: ObsLane, batch: ObsBatch): boolean {
-  knownKeys.add(batch.key);
-  batch.stored = writeItem(batch.key, { vault: lane.vault, name: OBSIDIAN + lane.file, text: encodeChanges(batch.edits), at: batch.at });
-  return batch.stored;
+function storeRecord(record: ObsRecord): boolean {
+  knownKeys.add(record.key);
+  const value = { vault: record.vault, name: OBSIDIAN + record.file, text: encodeChanges(record.edits), at: record.at, page: record.page, ord: record.ord };
+  if (!writeItem(record.key, value)) return false;
+  record.raw = JSON.stringify(value);
+  return true;
 }
 
 /**
- * Accept edits to one .obsidian file: added after every edit already waiting for it, and
- * written to the durable record at once, so a close, a crash or a vault switch keeps them.
- * False when the record couldn't be written (the edits are still kept in this page).
+ * Accept edits to one .obsidian file: a new record, after every edit accepted before it, in
+ * the durable record at once, so a close, a crash or a vault switch keeps it. False when
+ * storage refused it (it is then kept in this page and stored again when possible).
  */
 export function stageObsidianEdits(vault: string, file: SharedFile, edits: Changes): boolean {
   if (isEmpty(edits)) return true;
-  const lane = laneOf(vault, file);
-  let own = lane.batches.find((batch) => batch.own);
-  if (!own) {
-    const at = Math.max(Date.now(), ...lane.batches.map((batch) => batch.at + 1));
-    own = { key: ownKey("c", laneId(vault, file)), at, edits: noChanges(), own: true, stored: false };
-    lane.batches.push(own);
+  obsLastAt = Math.max(Date.now(), obsLastAt);
+  const ord = ++obsOrd;
+  const record: ObsRecord = { key: ownKey("c", `${laneId(vault, file)}\0${ord}`), raw: "", vault, file, at: obsLastAt, page: STORE, ord, edits };
+  if (storeRecord(record)) return true;
+  laneOf(vault, file).unstored.push(record);
+  return false;
+}
+
+/** Remove the records a write applied: each stored one only while it still holds what was read. */
+function acknowledge(lane: ObsLane, applied: readonly ObsRecord[]): void {
+  const disk = storage();
+  for (const record of applied) {
+    const at = lane.unstored.indexOf(record);
+    if (at >= 0) {
+      lane.unstored.splice(at, 1);
+      continue;
+    }
+    try {
+      if (disk && disk.getItem(record.key) === record.raw) dropKey(record.key);
+    } catch { /* left for the next write, which applies it again harmlessly */ }
   }
-  own.edits = combineChanges(own.edits, edits);
-  return storeBatch(lane, own);
 }
 
 /**
- * Write every pending edit to one .obsidian file, oldest first, merged onto the file as it is
- * now (settings/obsidianWrite.ts), after any write of that file already running. "queued" when
- * this page can't write to `vault` now. On success the edits written leave the lane and their
- * records; edits accepted meanwhile stay. On a refusal nothing leaves the lane.
+ * Write every pending edit to one .obsidian file (all windows', oldest first), merged onto the
+ * file as it is now (settings/obsidianWrite.ts), after any write of that file this page already
+ * has running. The records are read again on every attempt. "queued" when this page can't write
+ * to `vault` now. On success the records applied are removed; on a refusal nothing is.
  */
 export function commitObsidianLane(vault: string, file: SharedFile): Promise<"queued" | Committed> {
   const lane = laneOf(vault, file);
   const run = async (): Promise<"queued" | Committed> => {
     if (!canSubmit(vault)) return "queued";
-    // A record another window has already written (and removed) is not written again.
-    const disk = storage();
-    lane.batches = lane.batches.filter((batch) => batch.own || !disk || disk.getItem(batch.key) !== null);
-    if (!lane.batches.length) return { ok: true, wrote: false };
-    const taken = lane.batches.map((batch) => ({ batch, edits: { values: new Map(batch.edits.values), bookmarks: batch.edits.bookmarks.slice() } }));
-    const all = taken.reduce((sum, { edits }) => combineChanges(sum, edits), noChanges());
-    const result = await track(commitObsidian(file, all));
-    if (!result.ok) return result;
-    for (const { batch, edits } of taken) {
-      batch.edits = withoutDone(batch.edits, edits);
-      if (!isEmpty(batch.edits)) storeBatch(lane, batch);
-      else {
-        lane.batches = lane.batches.filter((other) => other !== batch);
-        dropKey(batch.key);
-      }
-    }
-    if (!lane.batches.length) lanes.delete(laneId(vault, file));
+    if (!obsidianRecords(vault, file).length) return { ok: true, wrote: false };
+    let applied: ObsRecord[] = [];
+    const result = await track(commitObsidian(file, () => {
+      applied = obsidianRecords(vault, file);
+      return fold(applied);
+    }));
+    if (result.ok) acknowledge(lane, applied);
     return result;
   };
   const job = lane.chain.then(run, run);
   lane.chain = job.then(() => {}, () => {});
   return job;
+}
+
+/** The .obsidian files of `vault` with edits waiting, any window's. */
+function obsidianFiles(vault: string): SharedFile[] {
+  return [...new Set(obsidianRecords(vault).map((record) => record.file))];
 }
 
 function heldBack(path: string): boolean {
@@ -437,6 +488,15 @@ function ownKey(kind: ItemKind, id: string): string {
   return itemKey(STORE, kind, id);
 }
 
+function obsidianRecordKey(disk: Storage, key: string): boolean {
+  try {
+    const raw = disk.getItem(key);
+    return raw !== null && parseObsRecord(key, raw) !== null;
+  } catch {
+    return false;
+  }
+}
+
 function persistOwn(): boolean {
   const disk = storage();
   if (!disk) return false;
@@ -455,12 +515,10 @@ function persistOwn(): boolean {
     if (!config.key.startsWith(STORE + ".")) continue;
     put(config.key, { vault: config.vault, name: config.name, text: config.text });
   }
+  // .obsidian edits: records are written once, when accepted; ones storage refused are tried again.
   for (const lane of lanes.values()) {
-    for (const batch of lane.batches) {
-      if (!batch.own) continue;
-      live.add(batch.key);
-      if (!batch.stored && !storeBatch(lane, batch)) ok = false;
-    }
+    lane.unstored = lane.unstored.filter((record) => !storeRecord(record));
+    if (lane.unstored.length) ok = false;
   }
   for (const job of structural) {
     if (!job.key.startsWith(STORE + ".")) continue;
@@ -480,6 +538,8 @@ function persistOwn(): boolean {
   }
   for (const key of storedKeys(disk)) {
     if (!key.startsWith(STORE + ".")) continue;
+    // A .obsidian record lives until a write acknowledges it, whoever's write it is.
+    if (itemKind(key) === "c" && obsidianRecordKey(disk, key)) continue;
     if (!live.has(key) && !dropKey(key)) ok = false;
   }
   if (ok) releaseLosers();
@@ -609,17 +669,8 @@ function loadStored(): void {
     if (kind === "n") { takeNote(key, saved); continue; }
     if (kind === "c") {
       if (typeof saved.vault !== "string" || typeof saved.name !== "string" || typeof saved.text !== "string") continue;
-      if (isObsidian(saved.name)) {
-        // Every window's record for the file joins its lane; they are put in order below.
-        const edits = decodeChanges(saved.text);
-        const file = saved.name.slice(OBSIDIAN.length) as SharedFile;
-        const at = typeof (saved as { at?: unknown }).at === "number" ? (saved as { at: number }).at : 0;
-        if (edits) {
-          const lane = laneOf(saved.vault, file);
-          if (!lane.batches.some((batch) => batch.key === key)) lane.batches.push({ key, at, edits, own: key.startsWith(STORE + "."), stored: true });
-        }
-        continue;
-      }
+      // .obsidian records stay in storage: every write reads them there (obsidianRecords).
+      if (isObsidian(saved.name)) continue;
       const id = configKey(saved.vault, saved.name);
       if (!configs.has(id)) configs.set(id, { vault: saved.vault, name: saved.name, text: saved.text, key });
       continue;
@@ -659,7 +710,6 @@ function loadStored(): void {
     for (const job of saved.props ?? []) takeProp(key, job);
   }
   propJobs.sort((a, b) => a.ord - b.ord);
-  for (const lane of lanes.values()) lane.batches.sort((a, b) => a.at - b.at || (a.key < b.key ? -1 : 1));
 }
 
 function takeProp(key: string, saved: { vault?: string; path?: string; edit?: unknown; ord?: number } | undefined): void {
@@ -876,11 +926,11 @@ export async function flushHandoff(): Promise<boolean> {
     // Each .obsidian file's lane: every window's edits, oldest first, merged onto the file as it
     // is now. A refusal keeps them all in the lane (and its durable records) for the next try;
     // it holds a close or a switch up only if some edit isn't in the durable record.
-    ...[...lanes.values()].filter((lane) => lane.vault === vault).map(async (lane) => {
-      const result = await commitObsidianLane(lane.vault, lane.file);
+    ...obsidianFiles(vault).map(async (file) => {
+      const result = await commitObsidianLane(vault, file);
       if (result === "queued" || !result.ok) {
         retryLanes = true;
-        if (!obsidianDurable(lane.vault, lane.file)) failed = true;
+        if (!obsidianDurable(vault, file)) failed = true;
       }
     }),
     ...jobs.map(async (job) => {
@@ -970,6 +1020,7 @@ export function resetHandoffForTests(): void {
   copies.splice(0);
   later.splice(0);
   lanes.clear();
+  obsLastAt = 0;
   propReplay = null;
   sending.clear();
   sendingConfig.clear();

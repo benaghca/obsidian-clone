@@ -77,8 +77,10 @@ export function requestClose(win: { close(): Promise<void> | void }): void {
 /**
  * Try the flush, and when something is still dirty wait out the backoff and
  * try again, until every save is clean or `timeoutMs` from now. The deadline
- * is not reset when a retry starts. A flush that never settles still loses
- * to the deadline.
+ * is not reset when a retry starts, and a flush that never settles is given
+ * up at the deadline: true only when everything saved. After that the close
+ * handler (bindCloseFlush) puts what is still unsaved in the durable record,
+ * or asks before discarding it if that fails too.
  */
 async function flushUntilClean(flush: () => Promise<unknown>, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;

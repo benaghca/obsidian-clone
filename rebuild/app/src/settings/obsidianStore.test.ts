@@ -12,6 +12,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 const disk = vi.hoisted(() => ({
   /** Extra microtask turns before a read returns, by config name: puts reads in a chosen order. */
   lag: new Map<string, number>(),
+  /** The next .obsidian write fails with this (the backend's error text). */
+  writeError: null as string | null,
   grove: new Map<string, string>(),
   obsidian: null as Map<string, string> | null,
   writes: [] as string[],
@@ -44,6 +46,7 @@ vi.mock("../api", () => ({
       if (!disk.obsidian) throw new Error("no-obsidian-folder");
       const file = name.slice("obsidian/".length);
       if (!base) throw new Error("refused: no base");
+      if (disk.writeError) throw new Error(disk.writeError);
       if (disk.unreadable.has(file) || (disk.obsidian.get(file) ?? null) !== base.text) {
         disk.refused.push(name);
         throw new Error("config-changed-on-disk");
@@ -91,6 +94,19 @@ function record(storage: ReturnType<typeof fakeStorage>, page: string, vault: st
   storage.map.set(key, JSON.stringify({ vault, name: `obsidian/${file}`, text: JSON.stringify({ edits: 1, values, bookmarks: [] }), at }));
   return key;
 }
+
+/**
+ * Another Grove window on the same vault: its own copy of the handoff module (its own page),
+ * sharing this webview's storage and the backend.
+ */
+async function otherWindow() {
+  vi.resetModules();
+  const root = await import("../vaultRoot");
+  root.setBackendRoot("/vault-a");
+  return import("../vaultWrite");
+}
+
+const values = (entries: [string, unknown][]) => ({ values: new Map(entries), bookmarks: [] });
 
 const handoffKeys = (storage: ReturnType<typeof fakeStorage>) => [...storage.map.keys()].filter((k) => k.startsWith(HANDOFF_PREFIX));
 
@@ -166,6 +182,7 @@ beforeEach(() => {
   disk.unreadable.clear();
   disk.afterRead = null;
   disk.lag.clear();
+  disk.writeError = null;
   notices.length = 0;
 });
 
@@ -366,8 +383,8 @@ test("a broken .obsidian file is never overwritten: the change applies and stays
   expect(disk.writes).toEqual([]);
   expect(disk.obsidian!.get("templates.json")).toBe('{ "folder": "Tem');
   expect(settings.get("templates.json").folder).toBe("Templates");
-  expect(notices).toHaveLength(1);
-  expect(String(notices[0])).toContain(".obsidian/templates.json isn't valid JSON");
+  // One notice for the file (this test has no webview storage, which is said once too).
+  expect(notices.map(String).filter((n) => n.includes(".obsidian/templates.json isn't valid JSON"))).toHaveLength(1);
   expect(settings.hasUnsaved()).toBe(true);
   // Sync brings a good copy: the pending change is merged onto it.
   disk.obsidian!.set("templates.json", '{\n  "folder": "T",\n  "dateFormat": "YYYY"\n}');
@@ -538,6 +555,102 @@ test("several windows' records for one file are combined, oldest first, and each
   expect(JSON.parse(disk.obsidian!.get("app.json")!)).toEqual({ ...JSON.parse(OBSIDIAN["app.json"]), spellcheck: true, showLineNumber: false, tabSize: 2 });
   expect(JSON.parse(disk.obsidian!.get("canvas.json")!)).toEqual({ ...JSON.parse(OBSIDIAN["canvas.json"]), snapToGrid: false });
   expect(handoffKeys(storage)).toEqual([]);
+});
+
+test("a window that adds an edit while another window is writing its earlier one keeps it: only what was written is removed", async () => {
+  const storage = fakeStorage();
+  setBackendRoot("/vault-a");
+  await openVault();
+  const other = await otherWindow();
+  other.stageObsidianEdits("/vault-a", "app.json", values([["spellcheck", true]]));
+  // This window picks up the other's record (as at startup) and writes it. While its write
+  // reads the file, the other window accepts a newer edit to the same file...
+  restoreDurableHandoff();
+  disk.afterRead = (file) => {
+    if (file !== "app.json") return;
+    disk.afterRead = null;
+    other.stageObsidianEdits("/vault-a", "app.json", values([["tabSize", 2]]));
+  };
+  expect(await flushHandoff()).toBe(true);
+  // ...and then closes before writing it. The newer edit must still be there to write.
+  restoreDurableHandoff();
+  await flushHandoff();
+  expect(JSON.parse(disk.obsidian!.get("app.json")!)).toMatchObject({ spellcheck: true, tabSize: 2 });
+  expect(handoffKeys(storage)).toEqual([]);
+});
+
+test("two open windows: an older edit refused in one never lands over a newer edit the other saved", async () => {
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  await openVault();
+  const other = await otherWindow();
+  // This window's edit is refused: the file can't be read just then.
+  disk.unreadable.add("app.json");
+  settings.set("app.json", "spellcheck", true);
+  await settle();
+  expect(JSON.parse(disk.obsidian!.get("app.json")!).spellcheck).toBe(false);
+  // The file reads again; the other window (open all along) sets the same key, later, and saves.
+  disk.unreadable.delete("app.json");
+  vi.setSystemTime(Date.now() + 1_000);
+  other.stageObsidianEdits("/vault-a", "app.json", values([["spellcheck", false], ["tabSize", 8]]));
+  expect(await other.commitObsidianLane("/vault-a", "app.json")).toMatchObject({ ok: true });
+  // This window's retries come later. The newer value stays.
+  await vi.advanceTimersByTimeAsync(60_000);
+  await settings.flush();
+  await flushHandoff();
+  expect(JSON.parse(disk.obsidian!.get("app.json")!)).toMatchObject({ spellcheck: false, tabSize: 8 });
+});
+
+test("edits apply in the order they were accepted, across windows, not by when a window's first edit was", async () => {
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  await openVault({ ...OBSIDIAN, "app.json": "{broken" });
+  const other = await otherWindow();
+  const start = Date.now();
+  vi.setSystemTime(start + 1_000);
+  settings.set("app.json", "tabSize", 1);
+  vi.setSystemTime(start + 2_000);
+  other.stageObsidianEdits("/vault-a", "app.json", values([["tabSize", 2]]));
+  vi.setSystemTime(start + 3_000);
+  settings.set("app.json", "tabSize", 3);
+  await settle();
+  // Both windows close; the file is fixed; the next start writes what was accepted last.
+  disk.obsidian!.set("app.json", "{}");
+  restoreDurableHandoff();
+  expect(await flushHandoff()).toBe(true);
+  expect(JSON.parse(disk.obsidian!.get("app.json")!)).toEqual({ tabSize: 3 });
+});
+
+test("a failure Grove can't get past is shown once: an unreadable file, a drive that can't swap, a kept copy, full storage", async () => {
+  const storage = fakeStorage();
+  setBackendRoot("/vault-a");
+  await openVault();
+  disk.unreadable.add("app.json");
+  settings.set("app.json", "spellcheck", true);
+  await settle();
+  await vi.advanceTimersByTimeAsync(30_000);
+  await settings.flush();
+  expect(notices.map(String).filter((n) => n.includes("couldn't read .obsidian/app.json"))).toHaveLength(1);
+  disk.unreadable.delete("app.json");
+  disk.writeError = "config-no-safe-replace";
+  settings.set("app.json", "tabSize", 2);
+  await settle();
+  await vi.advanceTimersByTimeAsync(30_000);
+  await settings.flush();
+  expect(notices.map(String).filter((n) => n.includes("can't swap files in one step"))).toHaveLength(1);
+  disk.writeError = "config-kept-copy: obsidian/types.json changed while Grove wrote it; the other version is kept as .obsidian/.types.json.1.2.grove-kept";
+  settings.setPropertyType("due", "date");
+  await settle();
+  expect(notices.map(String).find((n) => n.includes("Another program changed .obsidian/types.json"))).toContain(".types.json.1.2.grove-kept");
+  disk.writeError = null;
+  await vi.advanceTimersByTimeAsync(60_000);
+  await settings.flush();
+  expect(JSON.parse(disk.obsidian!.get("app.json")!)).toMatchObject({ spellcheck: true, tabSize: 2 });
+  // Storage refuses to keep an edit: said once, not per change.
+  vi.spyOn(storage, "setItem").mockImplementation(() => { throw new Error("QuotaExceededError"); });
+  settings.set("app.json", "spellcheck", false);
+  settings.set("app.json", "spellcheck", true);
+  expect(notices.map(String).filter((n) => n.includes("couldn't keep this change to .obsidian/app.json"))).toHaveLength(1);
 });
 
 test("closing the window keeps an edit Obsidian's file refused, through the real close path, and writes it at the next open", async () => {

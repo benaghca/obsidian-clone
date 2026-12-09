@@ -15,6 +15,7 @@
 
 import { api } from "../api";
 import { notice } from "../shell/notice";
+import { KEPT_COPY, NO_SAFE_REPLACE } from "./obsidianWrite";
 import { retryDelay } from "../fileSave";
 import { listeners } from "../listeners";
 import { writesSealed } from "../saveSeal";
@@ -73,7 +74,8 @@ class SettingsStore {
   /** Writes for one file run one after another, so a newer snapshot waits its turn. */
   private chains = new Map<Target, Promise<void>>();
   /** The last refusal shown for an .obsidian file, so a retry doesn't repeat the notice. */
-  private refused = new Map<SharedFile, string>();
+  /** Failures already shown, per file, until it saves again. */
+  private refused = new Map<SharedFile, Set<string>>();
   /** Waiting for a file's changes to reach disk (whenSaved). */
   private saveWaiters = new Map<Target, (() => void)[]>();
   /** The bookmarks list as read from disk, before edits still being handed off. */
@@ -321,7 +323,21 @@ class SettingsStore {
 
   /** Put edits to one .obsidian file in its durable lane, behind any older ones. */
   private stage(file: SharedFile, edits: Changes) {
-    if (!stageObsidianEdits(pageVault() || backendRoot(), file, edits)) console.warn(`Settings: could not record the change to .obsidian/${file}; it is kept in this window until written`);
+    if (stageObsidianEdits(pageVault() || backendRoot(), file, edits)) return;
+    console.warn(`Settings: could not record the change to .obsidian/${file}; it is kept in this window until written`);
+    this.tell(file, "storage", [
+      `Grove couldn't keep this change to .obsidian/${file} in its storage (it may be full).`,
+      "It applies here and Grove keeps trying to save it; if you close Grove before it is saved, Grove asks first.",
+    ]);
+  }
+
+  /** Show a failure once per file and kind, until that file saves again. */
+  private tell(file: SharedFile, kind: string, lines: string[]) {
+    const told = this.refused.get(file) ?? new Set<string>();
+    if (told.has(kind)) return;
+    told.add(kind);
+    this.refused.set(file, told);
+    notice(lines);
   }
 
   /** Where a shared file's Obsidian settings are written: Obsidian's file in an Obsidian vault. */
@@ -383,10 +399,22 @@ class SettingsStore {
       return;
     }
     console.warn(`Settings: .obsidian/${shared} not saved yet (${result.reason}): ${result.error}`);
-    if (result.reason === "broken" && this.refused.get(shared) !== result.error) {
+    const kept = "It applies here, is kept for when the file can take it, and Grove tries again.";
+    if (result.reason === "broken") {
       // Never overwrite a file Grove can't merge into safely: Obsidian would lose whatever it holds.
-      this.refused.set(shared, result.error);
-      notice([`Grove didn't save this setting to Obsidian: ${result.error}.`, "It applies here, is kept for when the file can take it, and Grove tries again."]);
+      this.tell(shared, `broken:${result.error}`, [`Grove didn't save this setting to Obsidian: ${result.error}.`, kept]);
+    } else if (result.reason === "read") {
+      this.tell(shared, "read", [`Grove couldn't read .obsidian/${shared} to save this setting into it: ${result.error}.`, kept]);
+    } else if (result.reason === "write" && result.error.includes(NO_SAFE_REPLACE)) {
+      this.tell(shared, "replace", [
+        `Grove didn't save this setting to .obsidian/${shared}: this drive can't swap files in one step, so replacing the file could lose a change Obsidian makes at the same moment.`,
+        "It applies here and stays kept in Grove, not written to Obsidian's file.",
+      ]);
+    } else if (result.reason === "write" && result.error.includes(KEPT_COPY)) {
+      const named = result.error.split(": ").slice(1).join(": ");
+      this.tell(shared, "kept", [`Another program changed .obsidian/${shared} while Grove saved it. ${named}.`, kept]);
+    } else if (result.reason === "write") {
+      this.tell(shared, "write", [`Grove couldn't write .obsidian/${shared}: ${result.error}.`, kept]);
     }
     this.retryLater(file);
   }

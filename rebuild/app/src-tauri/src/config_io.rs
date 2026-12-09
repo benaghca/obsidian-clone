@@ -8,10 +8,16 @@
 //! name the text it was merged onto (`base`). The file is read again just before the
 //! replacement and the write is refused with [`CHANGED_ON_DISK`] when it differs, or when it
 //! can't be read; the front end then reads it again and merges its changes again.
+//!
+//! Two kinds of file of Grove's sit beside an `.obsidian` file, and they never share a name:
+//! a staging file (`….grove-tmp`), which only ever holds Grove's own new text and is removed
+//! when its process is gone, and a kept copy (`….grove-kept`), which may hold another writer's
+//! version and is never removed by a sweep.
 
 use crate::fsutil::{CONFIG_DIR, CONFIG_MAX_BYTES, NO_OBSIDIAN, OBSIDIAN_DIR, OBSIDIAN_FILES, TEMP_MARK};
 use crate::history::{is_missing, is_not_dir, Dir, Kind};
 use std::ffi::OsStr;
+use std::io;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -20,6 +26,53 @@ use std::time::SystemTime;
 /// The write's base no longer matches the file (someone else changed it), or the file
 /// couldn't be read to check.
 pub const CHANGED_ON_DISK: &str = "config-changed-on-disk";
+
+/// The filesystem can't swap two names in one step (no RENAME_EXCHANGE), so an existing
+/// `.obsidian` file can't be replaced without a moment in which another writer's version
+/// would be lost. The write is refused; nothing is changed.
+pub const NO_SAFE_REPLACE: &str = "config-no-safe-replace";
+
+/// Another writer's version was taken out of place while Grove wrote, and couldn't be put
+/// back: it is kept beside the file (the message names it), never deleted.
+pub const KEPT_COPY: &str = "config-kept-copy";
+
+/// A kept copy's suffix. Never [`TEMP_MARK`]: a sweep must never take one for a staging file.
+const KEPT_MARK: &str = ".grove-kept";
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Faults {
+    /// The filesystem has no RENAME_EXCHANGE.
+    pub no_exchange: bool,
+    /// The swap that puts another writer's file back fails.
+    pub fail_swap_back: bool,
+    /// Runs right after the first swap; a panic here is Grove stopping at that point.
+    pub after_exchange: Option<Box<dyn FnMut(&Path)>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAULTS: std::cell::RefCell<Faults> = std::cell::RefCell::new(Faults::default());
+}
+
+/// `dir.exchange`, with this thread's test faults.
+fn swap(dir: &Dir, a: &OsStr, b: &OsStr, back: bool) -> io::Result<bool> {
+    #[cfg(test)]
+    {
+        let (no, fail) = FAULTS.with(|f| {
+            let f = f.borrow();
+            (f.no_exchange, back && f.fail_swap_back)
+        });
+        if no {
+            return Ok(false);
+        }
+        if fail {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+    }
+    let _ = back;
+    dir.exchange(a, b)
+}
 
 /// The folder and file a settings name means, without touching the disk. A plain lower-case
 /// `name.json` is `.grove/name.json`; `obsidian/<name>` must be one of [`OBSIDIAN_FILES`].
@@ -114,10 +167,17 @@ pub fn read(root: &Path, name: &str) -> Result<Option<String>, String> {
 /// 1. the new text is written to a temp file in the same folder and synced (the slow part);
 /// 2. the file is read and compared with `base`;
 /// 3. a missing file is published with a rename that never replaces (a file Obsidian or
-///    Sync created meanwhile wins, and the write is refused); an existing one is swapped with
-///    the temp in one step, and what the swap took out is compared with `base` again. If it
-///    isn't `base` (a write landed between 2 and 3), it is swapped back, so the other
-///    writer's file stays, and the write is refused.
+///    Sync created meanwhile wins, and the write is refused);
+/// 4. for an existing one the staged text is first renamed to a kept-copy name, then swapped
+///    with the file in one step (RENAME_EXCHANGE), and what the swap took out, now under the
+///    kept-copy name, is compared with `base` again. If it is `base` it is removed. If it
+///    isn't (a write landed between 2 and 4), it is swapped back, so the other writer's file
+///    stays, and the write is refused. Whatever can't be put back stays under the kept-copy
+///    name, which no sweep removes; nothing is ever renamed over the file in this step.
+///
+/// If Grove stops after the swap, the other writer's version (if any) is under a kept-copy
+/// name, never under a staging name a later write would sweep. A filesystem without
+/// RENAME_EXCHANGE gets [`NO_SAFE_REPLACE`] for an existing file: no unconditional rename.
 ///
 /// A refusal is [`CHANGED_ON_DISK`]: the front end reads, merges and tries again.
 pub fn write(root: &Path, name: &str, content: &str, base: Option<Option<&str>>) -> Result<(), String> {
@@ -197,49 +257,67 @@ pub fn write(root: &Path, name: &str, content: &str, base: Option<Option<&str>>)
             }
         };
     };
-    match dir.exchange(temp, target) {
+    // 4. The staged text leaves the staging name first: from here on, the name that may
+    // hold another writer's version is one no sweep touches.
+    let kept_name = format!(".{file}.{}.{nanos}{KEPT_MARK}", std::process::id());
+    let kept = OsStr::new(&kept_name);
+    if let Err(err) = dir.rename_noreplace(temp, kept) {
+        let _ = dir.unlink(temp, false);
+        return Err(err.to_string());
+    }
+    let drop_kept = |dir: &Dir| {
+        let _ = dir.unlink(kept, false);
+    };
+    match swap(&dir, kept, target, false) {
         Ok(true) => {}
-        // No RENAME_EXCHANGE on this filesystem: replace, after the compare just made.
+        // No RENAME_EXCHANGE here: a plain rename could replace a version written since the
+        // compare, so nothing is replaced.
         Ok(false) => {
-            return match dir.rename_child(temp, &dir, target).and_then(|()| dir.sync()) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    let _ = dir.unlink(temp, false);
-                    Err(err.to_string())
-                }
-            };
+            drop_kept(&dir);
+            return Err(NO_SAFE_REPLACE.into());
         }
         // The file went away since the compare (ENOENT): the write is refused.
-        Err(err) if is_missing(&err) => return refuse(&dir),
+        Err(err) if is_missing(&err) => {
+            drop_kept(&dir);
+            return Err(CHANGED_ON_DISK.into());
+        }
         Err(err) => {
-            let _ = dir.unlink(temp, false);
+            drop_kept(&dir);
             return Err(err.to_string());
         }
     }
-    // The temp's name now holds what was the file. It must be exactly `base`.
-    let displaced = read_in(&dir, &temp_name, name).ok().flatten();
-    if displaced.as_ref().map(|(bytes, _)| bytes.as_slice()) == Some(base.as_bytes()) {
-        let _ = dir.unlink(temp, false);
+    #[cfg(test)]
+    FAULTS.with(|f| {
+        let hook = f.borrow_mut().after_exchange.take();
+        if let Some(mut hook) = hook {
+            hook(&root.join(folder_name).join(file));
+        }
+    });
+    // The kept name now holds what was the file. Grove's write stands only if it was `base`.
+    let holds = |name: &str, text: &str| read_in(&dir, name, name).ok().flatten().is_some_and(|(bytes, _)| bytes == text.as_bytes());
+    if holds(&kept_name, base) {
+        drop_kept(&dir);
         return dir.sync().map_err(|e| e.to_string());
     }
-    // Another writer's file was taken out: put it back. If yet another write replaced Grove's
-    // text in between, that newest file goes back in place instead.
-    let restored = if dir.exchange(temp, target).unwrap_or(false) {
-        let back = read_in(&dir, &temp_name, name).ok().flatten();
-        if back.as_ref().map(|(bytes, _)| bytes.as_slice()) != Some(content.as_bytes()) {
-            let _ = dir.exchange(temp, target);
-        }
-        true
-    } else {
-        // Over Grove's text, which loses nothing of anyone else's.
-        dir.rename_child(temp, &dir, target).is_ok()
+    // Another writer's version was taken out: put it back. The swap takes out whatever is in
+    // place now; that is removed only if it is Grove's own text.
+    let kept_error = || {
+        let _ = dir.sync();
+        Err(format!("{KEPT_COPY}: {name} changed while Grove wrote it; the other version is kept as .obsidian/{kept_name}"))
     };
-    let _ = dir.sync();
-    if !restored {
-        // Never delete the other writer's text: it stays under the temp's name.
-        return Err(format!("{name} changed while Grove wrote it; the other copy is kept as {temp_name}"));
+    match swap(&dir, kept, target, true) {
+        Ok(true) => {}
+        _ => return kept_error(),
     }
-    refuse(&dir)
+    if holds(&kept_name, content) {
+        drop_kept(&dir);
+        let _ = dir.sync();
+        return Err(CHANGED_ON_DISK.into());
+    }
+    // A third version replaced Grove's text in between: it is the newest, so it goes back in
+    // place, and the one Grove took out first stays kept.
+    let _ = swap(&dir, kept, target, true);
+    kept_error()
 }
 
 /// Grove's own dead temps for one allowlisted `.obsidian` file, `.{file}.{pid}.{nanos}.grove-tmp`
@@ -386,6 +464,108 @@ mod tests {
         write(&dir.path, "obsidian/graph.json", "{}", Some(None)).unwrap();
         assert_eq!(fs::read_to_string(&app).unwrap(), "{\"a\":4}");
         assert_eq!(names_in(&obsidian), ["app.json", "graph.json", "types.json"]);
+    }
+
+    /// Every file in `.obsidian` whose text is `text`.
+    fn holding(obsidian: &Path, text: &str) -> Vec<String> {
+        names_in(obsidian)
+            .into_iter()
+            .filter(|name| fs::read_to_string(obsidian.join(name)).is_ok_and(|t| t == text))
+            .collect()
+    }
+
+    /// Rename every file of this process's write to the name a dead process's write would
+    /// have left: what a later Grove sees after this one stopped.
+    fn as_if_dead(obsidian: &Path) {
+        let ours = format!(".{}.", std::process::id());
+        for name in names_in(obsidian) {
+            if name.contains(&ours) {
+                fs::rename(obsidian.join(&name), obsidian.join(name.replace(&ours, &format!(".{}.", u32::MAX)))).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn grove_stopping_right_after_the_swap_leaves_the_other_version_where_no_later_write_removes_it() {
+        let dir = tmp_dir("cfgio-crash");
+        let obsidian = dir.path.join(".obsidian");
+        fs::create_dir(&obsidian).unwrap();
+        let app = obsidian.join("app.json");
+        fs::write(&app, "{\"a\":1}").unwrap();
+        // Obsidian writes right after Grove's compare; Grove stops right after its swap.
+        let theirs = app.clone();
+        crate::fsutil::before_rename(Some(Box::new(move |_| fs::write(&theirs, "{\"obsidian\":1}").unwrap())));
+        FAULTS.with(|f| f.borrow_mut().after_exchange = Some(Box::new(|_| panic!("Grove stops here"))));
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&dir.path, "obsidian/app.json", "{\"a\":2}", Some(Some("{\"a\":1}")))));
+        assert!(stopped.is_err());
+        assert_eq!(holding(&obsidian, "{\"obsidian\":1}").len(), 1, "Obsidian's version is in the folder");
+        // The next Grove (another process) writes app.json as it finds it.
+        as_if_dead(&obsidian);
+        write(&dir.path, "obsidian/app.json", "{\"a\":3}", Some(Some("{\"a\":2}"))).unwrap();
+        assert_eq!(fs::read_to_string(&app).unwrap(), "{\"a\":3}");
+        let kept = holding(&obsidian, "{\"obsidian\":1}");
+        assert_eq!(kept.len(), 1, "Obsidian's version must survive the next write: {:?}", names_in(&obsidian));
+        assert!(kept[0].ends_with(KEPT_MARK));
+    }
+
+    #[test]
+    fn a_failed_swap_back_keeps_both_other_versions_and_never_renames_over_the_file() {
+        let dir = tmp_dir("cfgio-rollback");
+        let obsidian = dir.path.join(".obsidian");
+        fs::create_dir(&obsidian).unwrap();
+        let app = obsidian.join("app.json");
+        fs::write(&app, "{\"a\":1}").unwrap();
+        // Obsidian writes after Grove's compare, and again (replacing Grove's text) after the
+        // swap; then the swap back fails.
+        let first = app.clone();
+        crate::fsutil::before_rename(Some(Box::new(move |_| fs::write(&first, "{\"obsidian\":1}").unwrap())));
+        FAULTS.with(|f| {
+            let mut f = f.borrow_mut();
+            f.fail_swap_back = true;
+            let second = app.clone();
+            f.after_exchange = Some(Box::new(move |_| {
+                let tmp = second.with_file_name("o.tmp");
+                fs::write(&tmp, "{\"obsidian\":2}").unwrap();
+                fs::rename(&tmp, &second).unwrap();
+            }));
+        });
+        let err = write(&dir.path, "obsidian/app.json", "{\"a\":2}", Some(Some("{\"a\":1}")));
+        FAULTS.with(|f| *f.borrow_mut() = Faults::default());
+        let err = err.unwrap_err();
+        assert!(err.starts_with(KEPT_COPY), "{err}");
+        // The newest stays in place; the first is kept, named in the error.
+        assert_eq!(fs::read_to_string(&app).unwrap(), "{\"obsidian\":2}");
+        let kept = holding(&obsidian, "{\"obsidian\":1}");
+        assert_eq!(kept.len(), 1);
+        assert!(err.contains(&kept[0]));
+        // A later write, from another process, leaves the kept copy alone.
+        as_if_dead(&obsidian);
+        write(&dir.path, "obsidian/app.json", "{\"a\":3}", Some(Some("{\"obsidian\":2}"))).unwrap();
+        assert_eq!(holding(&obsidian, "{\"obsidian\":1}").len(), 1);
+    }
+
+    #[test]
+    fn without_rename_exchange_an_existing_file_is_never_replaced() {
+        let dir = tmp_dir("cfgio-noexchange");
+        let obsidian = dir.path.join(".obsidian");
+        fs::create_dir(&obsidian).unwrap();
+        let app = obsidian.join("app.json");
+        fs::write(&app, "{\"a\":1}").unwrap();
+        FAULTS.with(|f| f.borrow_mut().no_exchange = true);
+        // Obsidian replaces the file right after Grove's compare.
+        let theirs = app.clone();
+        crate::fsutil::before_rename(Some(Box::new(move |_| fs::write(&theirs, "{\"obsidian\":1}").unwrap())));
+        let raced = write(&dir.path, "obsidian/app.json", "{\"a\":2}", Some(Some("{\"a\":1}")));
+        // And with nothing in the way: still refused, nothing changed.
+        let quiet = write(&dir.path, "obsidian/app.json", "{\"a\":3}", Some(Some("{\"obsidian\":1}")));
+        // A missing file is still created (that never replaces anything).
+        let created = write(&dir.path, "obsidian/graph.json", "{}", Some(None));
+        FAULTS.with(|f| *f.borrow_mut() = Faults::default());
+        assert_eq!(fs::read_to_string(&app).unwrap(), "{\"obsidian\":1}");
+        assert_eq!(raced.unwrap_err(), NO_SAFE_REPLACE);
+        assert_eq!(quiet.unwrap_err(), NO_SAFE_REPLACE);
+        created.unwrap();
+        assert_eq!(names_in(&obsidian), ["app.json", "graph.json"]);
     }
 
     #[test]

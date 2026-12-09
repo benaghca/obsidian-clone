@@ -10,6 +10,10 @@ import { type Changes, mergeObsidian, type SharedFile } from "./obsidian";
 
 /** The backend's refusal of a write whose base is no longer on disk (config_io::CHANGED_ON_DISK). */
 export const CHANGED_ON_DISK = "config-changed-on-disk";
+/** config_io::NO_SAFE_REPLACE: the drive can't swap two files in one step, so an existing file isn't replaced. */
+export const NO_SAFE_REPLACE = "config-no-safe-replace";
+/** config_io::KEPT_COPY: another writer's version couldn't be put back and is kept beside the file. */
+export const KEPT_COPY = "config-kept-copy";
 
 export type Committed =
   /** On disk now (`wrote` false: the file already said so). */
@@ -19,7 +23,12 @@ export type Committed =
 
 const message = (err: unknown) => String(err instanceof Error ? err.message : err);
 
-export async function commitObsidian(file: SharedFile, changes: Changes): Promise<Committed> {
+/**
+ * `changes` may be a function, called again on every attempt: the edits to apply are read
+ * afresh each time (vaultWrite.ts), so an edit another window wrote between attempts is not
+ * applied a second time over a newer one.
+ */
+export async function commitObsidian(file: SharedFile, changes: Changes | (() => Changes)): Promise<Committed> {
   const name = `obsidian/${file}`;
   for (let attempt = 0; attempt < 4; attempt++) {
     let base: string | null;
@@ -28,7 +37,7 @@ export async function commitObsidian(file: SharedFile, changes: Changes): Promis
     } catch (err) {
       return { ok: false, reason: "read", error: message(err) };
     }
-    const merged = mergeObsidian(file, base, changes);
+    const merged = mergeObsidian(file, base, typeof changes === "function" ? changes() : changes);
     if ("error" in merged) return { ok: false, reason: "broken", error: merged.error };
     if (!merged.changed) return { ok: true, wrote: false };
     try {
