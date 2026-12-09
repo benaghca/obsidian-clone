@@ -134,3 +134,21 @@ Fix, in a new `src/bases/linkPath.ts` (`links/internal.ts` untouched, the decodi
 - `tsc --noEmit` clean; `vitest run src/bases` passes; `npm run audit:offline` passes.
 - Full chain command by command: 102 pass. Failures: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` (the same four that fail on main), and `src/shell/unlinked.test.ts` "is quick on a long note" (303 ms against a 300 ms limit under load; passes alone).
 - Diff since `5bcba88` (`git diff --numstat`): `linkPath.ts` +56 (new), `linkText.ts` +10/-37 (code moved to `linkPath.ts`), `list.ts` +8/-7, `mock/backend.ts` +2, `linkPath.test.ts` +54 (new), the browser test +42/-3.
+
+## Review round 4 (FAIL) fixes
+
+Branch tip for the fixes: `07faf6f` (the notes commit after it changes only this file). Every build and test ran through `gheavy`, one at a time.
+
+### Blocker: invalid absolute and directory-only targets still made notes
+`newNotePath` checked the finished name after the dot-segment join had already dropped empty and `.` parts. So a missing `[[%2F./Contact]]` (decoded `/./Contact`) made and opened `Ctx/Contact.md`, while `[[/Contact]]` was refused, and `[[./Folder/]]` made `Ctx/Folder.md` although `[[Folder/]]` was refused. Fix (`linkPath.ts`): before anything is joined, a decoded target with an empty part (a leading, doubled or trailing slash) or a last part of `.` or `..` is null. Unit cases in `linkPath.test.ts`: `%2F./Contact`, `/./Contact`, `/Contact`, `./Folder/`, `./Folder/.`, `Sub/..`, `./a//b`, `../Folder/`, all null. On the previous `linkPath.ts` the test fails (`expected 'Ctx/Contact.md' to be null`).
+
+### Should-fix: opening could fail silently
+`follow()` guarded only the create. Now `ws.open` is in a `try`, and when it returns without a tab showing the note (`open` returns quietly when the note can't be loaded, for example removed after the lookup) a notice `Couldn't open “path”.` shows. Test, in every embedded view: with `ws.editors.load` returning nothing for a found note, a real click shows the notice and the pane stays on the dashboard; with `ws.open` throwing, the same notice. On the previous `linkText.ts` the first check fails (`a notice when the found note cannot be loaded`).
+
+### Should-fix for integration: `package.json` conflict with local main 0163ba8
+Not changed on the branch, as asked. At integration, the conflict is on the single-line `posttest` (and `test`) entries: keep every script main added, and keep BV's `node scripts/test-bases-card-links.mjs`, which sits right after `node scripts/test-bases-list.mjs` in `posttest`. BV adds no other script line, and `src/bases/linkPath.test.ts` is picked up by `vitest run` without registration.
+
+### Checks on `07faf6f`
+- `tsc --noEmit` clean; `vitest run src/bases` 505 pass; `npm run audit:offline` passes.
+- Full chain command by command: 98 passed on the first pass under heavy load; the nine failures were `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` (the same four that fail on main) and `test-geometry`, `test-canvas-cards`, `test-drawing-editor`, `test-bases-group-order`, `test-bases-kanban`, which all passed when rerun alone.
+- Diff since `9648ef3` (`git diff --numstat`): `linkPath.ts` +5/-1, `linkText.ts` +7/-1, `linkPath.test.ts` +9, the browser test +17/-2.
