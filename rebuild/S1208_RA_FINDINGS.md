@@ -79,7 +79,11 @@ Walked a working day in the real Tauri app (main's release build `grove-180a5b8`
          - their edits to loaded notes pass the gate, and the close saves what they wrote;
          - still running at the 2-second deadline, they are named in the "Close without saving?" dialog.
          A change the gate does refuse is reported to its caller as not made.
-         A vault switch treats the same work as pending (r10): each window waits up to 10 seconds for its own link update, flushes what it wrote, and does not agree to the switch while one still runs. A refused switch is shown in a notice that names the update. Notes an accepted update could not read or write are named in a notice: their links still point at the old name.
+         A vault switch treats the same work as pending (r10, r11):
+         - the window that starts the switch waits up to 10 seconds for its own link update, then flushes what it wrote;
+         - another window asked to switch refuses at once while its own update runs, and the starting window's notice names that update;
+         - an update accepted once a switch has sealed the window does not start until the seal lifts. If the switch backs out, it runs in full; if the page reloads first, none of it ran, and no note is left half rewritten.
+         Notes an accepted update could not read or write are named in a notice: their links may still point at the old name.
 
          What the gate does not cover:
          - the guard stops only the listed input events, and only the guarded APIs refuse edits. Work that was already running resumes without an input event;
@@ -157,6 +161,12 @@ Walked a working day in the real Tauri app (main's release build `grove-180a5b8`
 6. **Renaming a note asks "Update links?" although the vault's `.obsidian/app.json` has `alwaysUpdateLinks: true`.** The import notice lists it under "Not imported: alwaysUpdateLinks, promptDelete, showLineNumber, readableLineLength". *Logged for round OB* (reading `.obsidian` settings). Otherwise the rename was right: all 45 links in 45 files were updated, including the quoted YAML list items, and the backlinks pane followed.
 7. **Base table shows link properties as raw text** (`[[Ivo Brandt]]` in the owner column) instead of as links. *Logged* (Bases rendering; not a crash or a data risk).
 8. **Lists after an empty item:** pressing Enter twice to leave a task list and then typing puts the paragraph directly under the last item. In Markdown it is a lazy continuation of that item; it renders as a separate line only because Live Preview draws it so. This is the same as CodeMirror's markdown keymap; Obsidian does the same. *No change.*
+
+14. **The vault menu slows during a large link update while the renamed note's linked-mentions pane is open.** *Measured in review r11, not fixed.*
+    - With 546 linking notes, the update took about 50 s, and a click on the vault name showed the menu 240–465 ms later in its second half. That compares with 94–114 ms when idle.
+    - With the right sidebar closed, the same update finished in under half a second, and the menu took 79–97 ms.
+    - The pane redraws its whole, growing list of mentions each time a note changes. One redraw per update would remove the cost.
+15. **A note created while Grove was closed was not offered to a rename's link update until Grove restarted.** *Seen once in review r10, not reproduced in r11 (500 notes made while closed were all indexed), cause not found.* Such a note is not among the link sources, so the update never tries it and the failure notice cannot name it.
 
 ### Polish
 
