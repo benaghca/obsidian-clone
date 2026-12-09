@@ -74,8 +74,15 @@ Walked a working day in the real Tauri app (main's release build `grove-180a5b8`
 
          The gate opens again only if the window stays: for the "Close without saving?" dialog, or when the destroy request fails. Text from disk is still taken while it is shut. If the freeze itself fails, Grove asks before closing. The whole automatic drain, all passes together, has one 2-second deadline.
 
+         **Accepted multi-step work** (r9). A rename's link updates are accepted when the user says "Update", or at once when links are always updated. From then on they are tracked work:
+         - the close waits for them before its last check, and counts them as unsaved until they end;
+         - their edits to loaded notes pass the gate, and the close saves what they wrote;
+         - still running at the 2-second deadline, they are named in the "Close without saving?" dialog.
+         A change the gate does refuse is reported to its caller as not made.
+
          What the gate does not cover:
-         - work already running that writes straight to disk (a pasted attachment being copied, a rename). That work is not a pending save: it lands or it does not, as on any close;
+         - the guard stops only the listed input events, and only the guarded APIs refuse edits. Work that was already running resumes without an input event;
+         - work already handed to the backend (a pasted attachment being copied, the rename itself) finishes there or not, as on any close. It is not a pending save;
          - text fields that keep their own value outside these stores, such as a dialog's input. Their input is stopped, but nothing refuses a programmatic change to them.
        - A close that is forced (the process killed, a crash) gets no dialog and loses typing not yet saved.
      - **After a crash.** Every `.grove-aside` name says which machine made it, and carries a seal (48 bits of FNV-1a) of the bytes Grove first put there: a placeholder, or the draft it was about to exchange in. When the vault is next opened on that machine, and the Grove process that made it is gone:

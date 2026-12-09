@@ -532,6 +532,66 @@ r8 replaces that freeze with one edit gate:
 - **Not reproduced by hand:** the gap between the destroy request and the window going is milliseconds wide. `test-close-freeze.mjs` covers it by freezing first and sending the input afterwards.
 - **Clean-up:** the long-named note was removed, and no `.grove-tmp` or `.grove-aside` file was left. The app, the input daemon and sway were stopped.
 
+## Review r9 (REVIEW_RA_r9.md, verdict FAIL at 933e08d): what changed
+
+Every code fix has a regression test that fails on 933e08d's code (`scripts/ra-day/verify.sh old`, the "Review r9" checks).
+
+### Blocker: a rename's accepted link updates during a close
+
+- **The gap:** after a rename, `updateLinks` reads and rewrites the linking notes in the background, one at a time.
+  - A close did not wait for it: the window could go with some notes rewritten and others not.
+  - When it reached a loaded note after the close had shut its gate, the edit was refused. `updateNoteText` returned normally and the job counted the link as rewritten.
+- **Production code:**
+  - `editGate.ts`: tracked work. `trackWork(label)` returns the call that ends it, alongside `workPending`, `pendingWork` and `workSettled`. Edits with the user event `TRACKED_EDIT` ("tracked") pass the gate.
+  - `links/update.ts`: the update is tracked from the moment it is accepted. That is at once when links are always updated, or when `ask` says yes. It ends in `finally`, however the job ends, and the job writes loaded notes with the user event "tracked.links".
+  - `quitFlush.ts` `flushForClose`: waits for tracked work, then flushes every save, including what that work wrote. It is false while tracked work still runs.
+  - `main.ts`:
+    - The close uses `flushForClose`, and its pending check is `savesPending(ws.editors) || workPending()`. So the work is drained before the freeze, and counted at the last check.
+    - "Close without saving?" names the update still running ("Grove is still updating the links to “…”"), for when the deadline passes first.
+  - `noteEditors.ts`: `change` returns false when the gate refused the edit, and `updateNoteText` (`fileOps.ts`) then throws. Its caller logs it and does not count it: the link job's `write` returns 0 for that note.
+- **Tests (`saveLoss.test.ts`):** each holds an accepted rename's write to an unloaded source, `Disk.md`, with a loaded source, `Loaded.md`, next in line.
+  - "a rename's accepted link updates finish, and are saved, before the window closes" uses the close as `main.ts` wires it.
+    - Now: the window waits while the write is held. Once released, both notes are rewritten, and `Loaded.md` is saved before `destroy()`, with no dialog.
+    - On 933e08d: the window was destroyed while the write was held.
+  - "an accepted link update held while the close shuts its gate still rewrites a loaded note" covers the review's order: the gate shuts while the write is held, then the job reaches `Loaded.md`.
+    - Now: the note is rewritten and left unsaved for the close's next pass.
+    - On 933e08d: it stayed "see [[Old]]" and the job still reported 2.
+  - "a change a closing window refuses is reported, not taken for done": with the gate shut, `updateNoteText` on a loaded note rejects and the note is unchanged. On 933e08d it resolved.
+- **The existing link-update tests** expect the new user event as `updateNoteText`'s last argument.
+
+### Should-fix: the alias check reads the visible tooltip
+
+`test-links-embeds-edge-browser.mjs` now finds the link-suggest tooltip that holds the "Zzledge secret" row. It counts the suggestion only once that tooltip exists and is placed, and reads the row's detail and the footer from that same tooltip. Before, an optional chain let the wait pass with no tooltip at all.
+
+This is a change to a test, so there is no old-code check for it. It passes on this branch.
+
+### Should-fix: the asynchronous boundary, in words
+
+- **`editGate.ts`'s header:**
+  - The guard stops the listed input events, and the guarded APIs refuse edits.
+  - Work that was already running resumes without an input event.
+  - Accepted multi-step work the page must finish is tracked.
+  - Work handed to the backend finishes there on its own.
+- **The findings and Known gaps** say the same. Known gaps also says a vault switch does not yet wait for tracked link updates.
+
+### Nit
+
+`shell/dom.ts`: the drag helper's comment now gives the close's order: the gate shuts, then drags are cancelled.
+
+### Checked in the real app (debug build of this branch, private headless sway, real keys and clicks)
+
+- **Setup:** "Inbox/Idea 4 - Compost.md" was open in one tab, a loaded linking note. "People/Dana Holt.md", linked from 46 notes, was in another.
+- **The rename:** clicked the title and typed "Dana Holt-Reyes", then Enter. "Update links?" asked to "Update 46 links in 46 files".
+- **Accepted, then closed:** clicked "Update" and closed through the compositor 150 ms later.
+  - The window was gone 53 ms after the close request.
+  - On disk, 0 notes kept `[[Dana Holt]]` and all 46 had `[[Dana Holt-Reyes]]`, Compost included.
+  - No `.grove-tmp` or `.grove-aside` file was left.
+  - **Not proven:** these 46 small writes may already have finished before the close request. The held-write unit tests are what prove the wait.
+- **A first try showed the other side.** The close request was sent right behind the click on "Update", and the input daemon delivered the close first.
+  - The close's gate then stopped the click, so the update was never accepted and no link changed. The rename itself was done, as on any close with the question open.
+  - That note's name was put back on disk before the second try.
+- **Clean-up:** the app, the input daemon and sway were stopped.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.
@@ -559,6 +619,23 @@ A debug Tauri build of this branch went into `/mnt/build/cargo/grove-s1208-ra`, 
 ## Tests run
 
 All through the gate, one at a time. After each browser run, the tracked screenshots it rewrote were restored (`git checkout -- rebuild/round*-shots`).
+
+After review r9's fixes (this branch at 6172b92):
+
+- **`scripts/ra-day/verify.sh all`:** exit 0.
+  - **New:** tsc is clean. Vitest on the 17 touched files: 292 pass. `test-ra-day.mjs`, `test-close-freeze.mjs` and `test-swap-lib.sh` pass.
+  - **Old:** all 51 old-code checks fail on their named test with an assertion or panic, and the tree was restored after each. That is the 48 from earlier rounds and 3 against 933e08d:
+    - the window was destroyed while the link update's write was held;
+    - `Loaded.md` stayed "see [[Old]]";
+    - the refused change resolved as "changed".
+- **`cargo test --offline`:** 327 passed, 7 ignored.
+- **Debug Tauri build** (`--offline`): built. It was used for the real-app check.
+- **Full Vitest:** 2060 of 2060 pass.
+- **`npm test`**, with the gate busy:
+  - `test-r27a` and `test-r27g` fail, as on main.
+  - `test-bases-kanban-move` ("list new note") failed. Run alone twice, it passed both times.
+  - `test-links-embeds-edge-browser`, with the tightened alias check, passes.
+- Screenshots were restored, and the tree was clean apart from these notes and the findings.
 
 After review r8's fixes (this branch at 41cea65, then 93e0082 for one browser check):
 
@@ -738,16 +815,16 @@ After review r1's fixes (4907269):
 
 | Area | Change | Files |
 |---|---|---|
-| **Production code, TypeScript** | +811 / −88 | `noteEditors.ts` +198/−35, `quitFlush.ts` +122/−13, `vaultWrite.ts` +114/−11, `editGate.ts` +95 (new: the close's edit gate, input guard and drag registry), `editor/merge3.ts` +82, `editor/mathPair.ts` +51, `fileOps.ts` +42/−5, `commands.ts` +32/−12, `main.ts` +31/−4, `drawing/view.ts` +9, `shell/dom.ts` +6, `inputGuard.ts` +5 (new), `settings/store.ts` +5, `canvas/view.ts` +4, `shell/pane.ts` +4/−2, `api.ts` +3/−1, `fileRecovery/restore.ts` +3/−2, `workspace.ts` +3/−1, `links/update.ts` +1/−1, `shell/backlinksView.ts` +1/−1 |
+| **Production code, TypeScript** | +896 / −94 | `noteEditors.ts` +207/−39, `editGate.ts` +141 (new: the close's edit gate, input guard, drag registry and tracked work), `quitFlush.ts` +133/−13, `vaultWrite.ts` +114/−11, `editor/merge3.ts` +82, `editor/mathPair.ts` +51, `fileOps.ts` +48/−7, `main.ts` +34/−4, `commands.ts` +32/−12, `links/update.ts` +11/−1, `drawing/view.ts` +9, `shell/dom.ts` +6, `inputGuard.ts` +5 (new), `settings/store.ts` +5, `canvas/view.ts` +4, `shell/pane.ts` +4/−2, `api.ts` +3/−1, `fileRecovery/restore.ts` +3/−2, `workspace.ts` +3/−1, `shell/backlinksView.ts` +1/−1 |
 | **Production code, Rust** | +684 / −25 | `fsutil.rs` +443/−16 (aside staging, `move_aside`, `keep_as_copy`, `recover_asides` with machine tags, seals and one-rename claiming (`claim_move`), `stage_noreplace`/`publish_staged`, and test-only hooks), `vault.rs` +205/−1 (`write_note_based` and its create and move-aside paths), `lib.rs` +34/−7, `write_dispatch.rs` +2/−1 |
 | Mock vault (browser tests only) | +6 / −1 | `mock/backend.ts` |
-| Unit tests, TypeScript | +949 / −67 | `saveLoss.test.ts` +340/−23, `saveMerge.test.ts` +210 (new), `replayBase.test.ts` +144 (new), `commands.test.ts` +63, `merge3.test.ts` +61 (new), `reloadPlace.test.ts` +59/−13, `mathPair.test.ts` +37/−3, `readOrdering.test.ts` +11/−5, `links/update.test.ts` +10/−9, `saveFailureNotice.test.ts` +8/−8, `saveBoundary.test.ts` +5/−5, `restoreGuard.test.ts` +1/−1 |
+| Unit tests, TypeScript | +1058 / −68 | `saveLoss.test.ts` +449/−24, `saveMerge.test.ts` +210 (new), `replayBase.test.ts` +144 (new), `commands.test.ts` +63, `merge3.test.ts` +61 (new), `reloadPlace.test.ts` +59/−13, `mathPair.test.ts` +37/−3, `readOrdering.test.ts` +11/−5, `links/update.test.ts` +10/−9, `saveFailureNotice.test.ts` +8/−8, `saveBoundary.test.ts` +5/−5, `restoreGuard.test.ts` +1/−1 |
 | Unit tests, Rust | +507 / −4 | `vault.rs` +421/−4 (fifteen save and recovery tests and their helpers; main's two create-fallback tests now expect the refusal), `fsutil.rs` +86 (three fallback tests) |
-| Browser tests in `npm test` | +336 / −1 | `scripts/test-ra-day.mjs` +200 (new), `scripts/test-close-freeze.mjs` +131 (new), `scripts/test-links-embeds-edge-browser.mjs` +5/−1 (waits for the tooltip's placement) |
+| Browser tests in `npm test` | +343 / −4 | `scripts/test-ra-day.mjs` +200 (new), `scripts/test-close-freeze.mjs` +131 (new), `scripts/test-links-embeds-edge-browser.mjs` +12/−4 (reads the visible, placed tooltip) |
 | `package.json` | +1 / −1 | `test-ra-day.mjs` and `test-close-freeze.mjs` added to `npm test` |
-| **Persistent harness** (not run by `npm test`) | +954 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +185, `scripts/ra-day/old-rust.py` +139 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41, `scripts/ra-day/swap-lib.sh` +36 and `test-swap-lib.sh` +34 |
-| Documents | +1005 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +176, this file +776 |
-| **Total** | +5253 / −187 | 51 files (code and harness +4248 / −187 in 48 of them) |
+| **Persistent harness** (not run by `npm test`) | +960 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +191, `scripts/ra-day/old-rust.py` +139 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41, `scripts/ra-day/swap-lib.sh` +36 and `test-swap-lib.sh` +34 |
+| Documents | +1089 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +183, this file +853 |
+| **Total** | +5544 / −197 | 51 files (code and harness +4455 / −197 in 48 of them) |
 
 The earlier rounds' tables used `main..HEAD`; main has moved on since, so this one counts from the merge base.
 
@@ -762,7 +839,7 @@ The earlier rounds' tables used `main..HEAD`; main has moved on since, so this o
   - **Aside recovery.** It runs when a vault is opened, only for asides this machine made, once the process that made them is gone. On a shared vault, an aside from a machine that crashed stays hidden until that machine opens the vault again. Cloned machine ids and separate pid namespaces are not supported for automatic recovery (see the findings). Asides from builds before r4 are left and logged.
   - **Not a power-loss guarantee.** The publish steps do not all sync the folder afterwards.
   - **In-place writers.** A program that rewrites the note's file in place, holding it open across a save, can lose what it writes after Grove read the aside. Rename-based savers are not affected.
-  - **Closing.** From the last pending check until the native window is gone, one edit gate is shut. Note editors, canvases, drawings, settings and commands refuse edits, and the input guard installed first on window stops every input event (r7, r8). Work already running that writes straight to disk (an attachment copy, a rename) is not a pending save and is not gated. A close that is forced (the process killed, a crash) gets no dialog and loses typing not yet saved.
+  - **Closing.** From the last pending check until the native window is gone, one edit gate is shut. Note editors, canvases, drawings, settings and commands refuse edits, and the input guard installed first on window stops every input event (r7, r8). The guard stops only the listed input events, and only the guarded APIs refuse edits; work that was already running resumes without an input event. A rename's accepted link updates are tracked: the close waits for them and saves what they wrote (r9). Work already handed to the backend (an attachment copy, the rename itself) is not a pending save and is not gated. A vault switch does not yet wait for tracked link updates. A close that is forced (the process killed, a crash) gets no dialog and loses typing not yet saved.
   - **Unsupported file systems.** With neither `RENAME_NOREPLACE` nor hard links (some FUSE file systems), based saves and new notes are refused, and closing asks before discarding the unsaved text (r5). Recovery claims an aside in one rename even without `RENAME_NOREPLACE`, never with a link and an unlink (r6). The rest of Grove's writes (ordinary replace, restore) still use a plain rename as on main.
   - **Long note names.** Aside names add about 63 bytes to the note's name. A save of a note whose name is over about 190 bytes (about 63 CJK characters) fails with "file name too long" instead of saving; closing then asks before discarding the typing (r5). Temps already add about 40 bytes.
 - **Conflicts are line-sized:** two edits on the same line, or on lines that touch, are a conflict even when they would merge by character. Nothing is lost (the outside version is in the copy), but a busy shared line gives more copies than a character merge would. Grove has no merge view; the user compares the note and its copy by hand.
