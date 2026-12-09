@@ -46,12 +46,27 @@ The independent review of c84a4f9 (VERDICT: FAIL) found one blocker, three shoul
   - A press in the field's padding above or below the text is hit-tested on the nearest line. Chromium alone answers "start of the field" there.
 - **Should-fix, scanner.** `textLinks` now takes no `[` (or newline) inside a link, as the editor's parser does (`syntax.ts`). In `See [[unfinished and [[Target]]`, only `[[Target]]` is a link, and clicking it opens Target. Before, the click created a note named after the broken text.
 - **Should-fix, right-click and drag.**
-  - Right-click on a property row now opens the property menu that the row icon opens (Property type, Cut, Copy, Paste, Remove). That covers the name, the icon, a link, and a value shown with its links.
+  - Right-click on a property row now opens the property menu that the row icon opens (Property type, Cut, Copy, Paste, Remove). That covers the row's name area (the icon and the space around the name field), a link, and a value shown with its links. The name input itself keeps its native text menu, and so does a value being typed in.
   - Before, right-click on the block did nothing: the editor ignores events in the widget, and the app suppresses the browser menu. A field being typed in, or the name input, is left alone.
   - A right press on a shown value no longer starts editing it. The browser check now also covers a real drag across a shown value, and a drag off a link.
 - **Nit:** the new hover colour and focus ring are scoped to `.property-text .property-link`. List pills and Bases are unchanged.
 
 FW's files are not edited: `bases/cells.ts`, `editor/embeds.ts`, `links/internal.ts`, `shell/hoverPreview.ts`, `workspace.ts` and `styles/bases.css`.
+
+## Review r2 fixes
+
+The review of 1602e4e (VERDICT: FAIL) found one blocker, one should-fix item and one nit.
+
+- **Blocker, an edit flattened the rest of the value.**
+  - `editable` normalized every saved edit with `replace(/\s*\n\s*/g, " ")`, which predates PP. So in `multi: "See [[Target]]\n  Second line"`, typing one character into "Second" also turned the decoded newline and both spaces into one space.
+  - An edit is now saved as typed. The value's own line breaks and spaces stay, and the existing writer (`frontmatter.ts` `yamlString`) writes the newline back as a `\n` escape in a double-quoted scalar, as Obsidian's YAML reads it. No new format.
+  - Values already showed line breaks (`.property-text` is `pre-wrap`), and Enter still leaves the field, so typing can't add a line break.
+  - A paste with line breaks is still put on one line, now when it is pasted instead of when the field is left. Pasted line breaks become a space, through `insertText`, so the paste stays on the undo stack. That keeps the field's one-line input as before without touching the value's existing line breaks.
+- **Should-fix, Escape with the suggestion list open.**
+  - This behaviour is kept, and now clarified and tested. With the list open over a pending edit, the first Escape closes only the list, which is what `suggest.ts` does for every value field. The edit stays in the field, still focused and being typed, and nothing is written.
+  - A second Escape drops the edit, and leaving afterwards writes nothing.
+  - A click away after only the first Escape saves the pending edit, as leaving the field always does. The edit is still on screen at that point, so the cancel is never lost silently.
+- **Nit:** the right-click note now says the name input keeps its native text menu. Only the row's name area and icon, links, and a shown value open the property menu.
 
 ## Tests
 
@@ -82,6 +97,12 @@ FW's files are not edited: `bases/cells.ts`, `editor/embeds.ts`, `links/internal
   - the unchanged leave, in the editor and on disk;
   - Escape after typing, in the editor and on disk.
   - The drag checks pass on c84a4f9 too. They add the right-click and drag coverage the shared rules ask for and pin existing behaviour; they guard no changed behaviour.
+- **Review r2 additions to the browser check, now 55 checks.** The quoted fixture is now `multi: "See [[PpTarget]]\n  Second line"`, the review's example.
+  - An `X` typed before the "c" of "Second" (caret at raw offset 21) and saved with Enter gives exactly `multi: "See [[PpTarget]]\n  SeXcond line"`. The editor's document and the whole file are compared byte for byte.
+  - An `s` typed at the end and saved by clicking away gives exactly `...SeXcond lines"`.
+  - A paste of `one\ntwo ` saves as `one two ` on that line, and the value's own `\n` stays.
+  - The two-step Escape: typing "Seen" lists "Seen elsewhere", a value from another note. The first Escape closes the list and keeps "Seen" in the focused field, with no write. The second Escape shows the links again, and a click away writes nothing.
+  - On the reviewed head 1602e4e (scratch worktree, failing checks logged instead of stopping the run), both edit checks fail. Enter and click-away saved `multi: See [[PpTarget]] SeXcond line`, which lost the `\n` and both spaces. The paste and two-step Escape checks guard behaviour that was already there.
 - **Unit test:** `src/editor/propertyFields.test.ts` has 3 tests for `textLinks`: places, targets, labels, relative paths, and embeds, empty and unclosed links left as text. Review r1 added a 4th: no `[` inside a link, and recovery at the next `[[`. It fails on c84a4f9.
 - **Type check:** `tsc --noEmit` passed.
 - **Full suite:** `npm test` ran once at the end through the gate. The failures it hit were already on main; see Checks.
@@ -89,6 +110,13 @@ FW's files are not edited: `bases/cells.ts`, `editor/embeds.ts`, `links/internal
 ## Checks
 
 All commands ran through gheavy, one at a time.
+
+**Review r2 round:**
+- `tsc --noEmit`: clean.
+- `test-property-links`: 55/55.
+- Full `vitest run`: 2060 of 2061 passed. The one failure was the timing test `unlinked.test.ts` "is quick on a long note" (321 ms against a 300 ms limit) under shared load. Rerun alone, its file passed 4/4.
+- Passing: `test-template-merge`, `test-template-create`, `test-bases-edit`, `test-bases-cards`, `test-bases-fit`, `test-bases`, `test-settings-import` and `test-obsidian-vault`.
+- Rewritten screenshots were restored. The scratch worktree `/tmp/grove-s1208-pp-old`, at 1602e4e, was removed.
 
 **Review r1 round:**
 - `tsc --noEmit`: clean.
@@ -116,11 +144,13 @@ All commands ran through gheavy, one at a time.
 
 ## Net line change
 
-Against main 1a9b644, 6 app files, +488 / −5:
+Against main 1a9b644, 6 app files, +557 / −6:
 
-- code: `propertyFields.ts` +142 net, `properties.ts` +13 net, `properties.css` +9;
-- tests: the browser script +287 and the unit test +38;
+- code: `propertyFields.ts` +152 net, `properties.ts` +13 net, `properties.css` +9;
+- tests: the browser script +346 and the unit test +38;
 - `package.json`: 1 line.
+
+Review r2 alone, app files: +78 / −10 (`propertyFields.ts` +17/−5, the browser script +71/−5).
 
 Review r1 alone: +237 / −23, notes included.
 
@@ -130,5 +160,5 @@ Review r1 alone: +237 / −23, notes included.
 - List pills still don't preview on Ctrl+hover and can't be reached with Tab. That was left alone to keep this round to text values. The same `data-href` attribute would add the preview, but list pills also draw Bases table cells.
 - A Markdown link `[text](note.md)` or a bare URL in a text value is still shown as text. The brief asked only for `[[links]]`.
 - While a value shows links, a mouse drag over it starts editing at the press point instead of selecting text to copy. The browser check pins this behaviour. Enter on the row, or a click, gives the raw text to select.
-- An edited value with a newline is still saved on one line, with the newline as a space, as before PP. Only an unchanged value or Escape is guaranteed to leave the source as written.
-- On focus, the value's suggestion list can show the value itself, so the first Escape may only close that list. This is existing suggest behaviour for every value field.
+- An edited value is re-spelled by the existing writer, like any edited property. A single-quoted or plain scalar comes back plain or double-quoted, but its text, line breaks included, is the same. An unchanged value or Escape leaves the source byte for byte.
+- On focus, the value's suggestion list can show the value itself, so the first Escape may only close that list (see Review r2). This is existing suggest behaviour for every value field.
