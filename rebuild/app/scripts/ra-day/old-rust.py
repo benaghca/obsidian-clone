@@ -5,6 +5,8 @@
                                  defined with it) in place of today's, and no aside recovery at
                                  vault open. Today's tests and test hooks run against it.
     old-rust.py last-resort REV  fsutil.rs: REV's no-replace fallback in place of today's.
+    old-rust.py exclusive REV    fsutil.rs: REV's fallback and its exclusive create (5d3f0e2).
+    old-rust.py recovery REV     fsutil.rs: REV's recover_asides in place of today's.
 
 The test hooks today's code fires (a crash after the exchange or after the move aside, the
 "rollback" and "last-resort" steps) are added at the same points of the old code, so a test
@@ -64,6 +66,8 @@ if patch == "based":
         "    }\n\n"
     )
     c, d = cut(now, "    /// An ordinary editor save (S1208 RA)", "\n    fn replace_note(")
+    # Today's aside names take the bytes first put there; the old code put a placeholder.
+    body = body.replace("fsutil::aside_path(full)", "fsutil::aside_path(full, b\"\")")
     hybrid = now[:c] + wrapper + body + now[d:]
     # The old code's own helper, if today's file no longer has it.
     if "editor_text(" in body and "\nfn editor_text(" not in hybrid:
@@ -79,6 +83,27 @@ elif patch == "last-resort":
     body = insert_before(then[a:b], "    fs::rename(tmp, path)", '    #[cfg(test)]\n    fire_step("last-resort", path);\n')
     c, d = cut(now, "fn publish_without_noreplace(", "\n}\n")
     hybrid = now[:c] + body + now[d:]
+elif patch == "exclusive":
+    # REV's no-replace fallback with its exclusive create. Steps where today's tests stop it:
+    # "part-written" once the file is on the note's path and before its bytes are in (not for a
+    # temp name), "written" after its bytes are in and before its inode check.
+    path = "src-tauri/src/fsutil.rs"
+    then, now = old(path), open(path).read()
+    a, b = cut(then, "fn publish_without_noreplace(", "\n}\n")
+    fallback = then[a:b]
+    a, b = cut(then, "/// Write `bytes` into a new file at `path`, created only if nothing", "\n}\n")
+    create = then[a:b]
+    create = insert_after(create, ".create_new(true).open(path)?;\n", '    #[cfg(test)]\n    if !path.to_string_lossy().ends_with(TEMP_MARK) {\n        fire_step("part-written", path);\n    }\n')
+    create = insert_before(create, "    use std::os::unix::fs::MetadataExt;", '    #[cfg(test)]\n    fire_step("written", path);\n')
+    c, d = cut(now, "fn publish_without_noreplace(", "\n}\n")
+    hybrid = now[:c] + fallback + "\n}\n\n" + create + now[d:]
+elif patch == "recovery":
+    # REV's recovery of leftover asides, over today's aside names.
+    path = "src-tauri/src/fsutil.rs"
+    then, now = old(path), open(path).read()
+    a, b = cut(then, "pub fn recover_asides(", "\n}\n")
+    c, d = cut(now, "pub fn recover_asides(", "\n}\n")
+    hybrid = now[:c] + then[a:b] + now[d:]
 else:
     sys.exit(f"unknown patch {patch}")
 

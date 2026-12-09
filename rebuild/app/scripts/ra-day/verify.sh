@@ -3,14 +3,16 @@
 #   gheavy bash scripts/ra-day/verify.sh [new|old|all]
 # new: typecheck, the unit tests this round touched, and the browser test.
 # old: each regression test against the version of the file(s) it covers before its fix (main for
-#      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's). Each must
+#      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
+#      r4's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
 #
 # The old-code checks rewrite source files in place. Every swapped file is put back on any exit,
 # Ctrl+C included (trap). A file that cannot be saved first, swapped, or put back stops the check
-# and fails the run (exit 3 when a file could not be put back; its copy stays in the temp dir).
+# and fails the run. A file that cannot be put back stops the whole run at once (exit 3), and its
+# original stays in its copy under the temp dir; a later backup never overwrites that copy.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 mode=${1:-all}
@@ -18,26 +20,9 @@ status=0
 say() { printf '\n=== %s\n' "$*"; }
 out=$(mktemp -d /tmp/grove-s1208-ra-verify.XXXX)
 
-# Files swapped for an old-code check, with their saved copies; restored by `restore`.
-swapped=()
-restored_ok=1
-restore() {
-  local file left=()
-  for file in "${swapped[@]}"; do
-    if ! cp "$out/keep/$(echo "$file" | tr / _)" "$file"; then
-      echo "RESTORE FAILED: $file (its saved copy is $out/keep/$(echo "$file" | tr / _))"
-      left+=("$file")
-    fi
-  done
-  swapped=("${left[@]}")
-  if [ ${#left[@]} -gt 0 ]; then status=1; restored_ok=0; return 1; fi
-}
-# backup FILE: save FILE before it is changed. Nothing is changed if this fails.
-backup() {
-  cp "$1" "$out/keep/$(echo "$1" | tr / _)" || { echo "BACKUP FAILED: $1"; return 1; }
-  swapped+=("$1")
-}
-trap 'restore || exit 3; [ $restored_ok = 1 ] || exit 3' EXIT
+# The file swaps: backup, restore (scripts/ra-day/swap-lib.sh).
+source scripts/ra-day/swap-lib.sh
+trap 'restore' EXIT
 trap 'restore; exit 130' INT TERM
 mkdir -p "$out/keep" || exit 1
 
@@ -50,6 +35,7 @@ if [ "$mode" = new ] || [ "$mode" = all ]; then
     src/mock/backend.test.ts src/fileRecovery/restore.test.ts src/fileRecovery/restoreGuard.test.ts src/links/update.test.ts > "$out/vitest" 2>&1; then status=1; fi
   tail -25 "$out/vitest"
   say "test-ra-day.mjs"; node scripts/test-ra-day.mjs || status=1
+  say "test-swap-lib.sh"; bash scripts/ra-day/test-swap-lib.sh || status=1
 fi
 
 # swap REV FILE...: put FILE as it was at REV in place. Fails (and changes nothing more) when a
@@ -110,7 +96,7 @@ expect_fail() {
 expect_fail_rust() {
   local rev=$1 patch=$2 test=$3 file
   say "old $patch ($rev): $test"
-  case $patch in based) file=src-tauri/src/vault.rs ;; last-resort) file=src-tauri/src/fsutil.rs ;; *) echo "unknown patch"; status=1; return ;; esac
+  case $patch in based) file=src-tauri/src/vault.rs ;; last-resort|exclusive|recovery) file=src-tauri/src/fsutil.rs ;; *) echo "unknown patch"; status=1; return ;; esac
   backup "$file" || { status=1; return; }
   if ! python3 scripts/ra-day/old-rust.py "$patch" "$rev" > /dev/null; then echo "cannot build the hybrid"; status=1; restore; return; fi
   # The new code's helpers are unused in this build: warnings only.
@@ -155,7 +141,21 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail_rust aced35b last-resort fsutil::tests::the_last_no_replace_fallback_never_replaces_a_file_that_appears_meanwhile
   expect_fail aced35b "src/noteEditors.ts src/vaultWrite.ts" "a save the backend wrote beside another writer's copy is done" npx vitest run src/saveMerge.test.ts
   expect_fail aced35b src/vaultWrite.ts "a replay the backend wrote beside another writer's copy is acknowledged" npx vitest run src/replayBase.test.ts
-  restore || status=1
+  # Review r4's fixes, against the branch as it was reviewed.
+  expect_fail_rust 5d3f0e2 exclusive vault::tests::without_an_atomic_no_replace_publish_a_save_is_refused_and_the_note_left_whole
+  expect_fail_rust 5d3f0e2 exclusive fsutil::tests::a_move_that_cannot_be_published_atomically_keeps_its_source
+  expect_fail_rust 5d3f0e2 exclusive fsutil::tests::a_no_replace_publish_receipt_describes_the_file_at_the_path
+  expect_fail_rust 5d3f0e2 recovery vault::tests::recovery_takes_only_asides_it_can_prove_abandoned_and_tells_its_own_bytes_from_a_version
+  say "old swap helpers (5d3f0e2): a failed restore stops the run"
+  git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
+  if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then
+    echo "UNEXPECTED PASS"; status=1
+  elif grep -q "^FAIL " "$out/old" && grep -q "^ok   the failure names the file" "$out/old"; then
+    echo "fails on old code, as it should:"; grep "^FAIL" "$out/old"
+  else
+    echo "FAILED FOR ANOTHER REASON"; cat "$out/old"; status=1
+  fi
+  restore
   git diff --stat
 fi
 exit $status
