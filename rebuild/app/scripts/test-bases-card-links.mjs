@@ -288,6 +288,9 @@ await withBrowser(async ({ send, run, press, click, move, point, check }) => {
     await run(async () => { const { api } = await import('/src/api.ts'); api.createNote = window.createNote; });
     await noticeGone();
     // The note is found, then can't be opened (removed after the lookup; or the open throws): a notice, no silent click
+    // ... also when the same note is already open in a background tab (which must not hide the failure)
+    await run(async () => { window.hostTab = ws.active; await ws.open('Ctx/Vanish.md', { where: 'tab' }); ws.activate(window.hostTab); });
+    check(await run(() => ws.active === window.hostTab && ws.tabs.some(t => t.path === 'Ctx/Vanish.md')), tag('Ctx/Vanish.md is open in a background tab and the host tab is active'));
     await run(() => { window.loadNote = ws.editors.load; ws.editors.load = async (path, ...rest) => path === 'Ctx/Vanish.md' ? null : window.loadNote.call(ws.editors, path, ...rest); });
     await scrollTo(only('vanish'));
     await click(only('vanish'));
@@ -300,6 +303,7 @@ await withBrowser(async ({ send, run, press, click, move, point, check }) => {
     await wait(async () => (await notice()).includes("Couldn't open"), tag('a notice when opening throws'), 3000);
     await run(() => { ws.open = window.openNote; });
     check(true, tag('an open that throws is reported too'));
+    await run(() => { const bg = ws.tabs.find(t => t.path === 'Ctx/Vanish.md'); if (bg) ws.closeTab(bg); });
     await noticeGone();
   }
 

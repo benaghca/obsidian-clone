@@ -1,6 +1,6 @@
 import { createNote, fileSettings } from "../fileOps";
 import { h } from "../shell/dom";
-import { whereFromEvent, type Group } from "../tabs";
+import { whereFromEvent, type Group, type Tab } from "../tabs";
 import type { Workspace } from "../workspace";
 import type { Value } from "./expression";
 import { newNotePath } from "./linkPath";
@@ -32,13 +32,18 @@ async function follow(ws: Workspace, group: Group, from: string, name: string, s
       return baseNotice(`Couldn't create “${file}”.`);
     }
   }
+  const shows = (tab: Tab) => tab.path === path || tab.viewFile === path;
+  const before = ws.active, shown = before.path ?? before.viewFile;
   try {
     await ws.open(path, { where, heading: sub ? sub.slice(1) : undefined, group });
   } catch {
     return baseNotice(`Couldn't open “${path}”.`);
   }
-  // `open` returns quietly when the note can't be loaded (it was removed after the lookup).
-  if (!ws.tabs.some((tab) => tab.path === path || tab.viewFile === path)) baseNotice(`Couldn't open “${path}”.`);
+  // `open` returns quietly when the note can't be loaded (it was removed after the lookup), and leaves
+  // the tab as it was. The note being open in some background tab does not make this open work. A later
+  // navigation that changed the tab means this one was replaced on purpose: no notice for that.
+  const now = ws.active;
+  if (!shows(now) && now === before && (now.path ?? now.viewFile) === shown) baseNotice(`Couldn't open “${path}”.`);
 }
 
 /**

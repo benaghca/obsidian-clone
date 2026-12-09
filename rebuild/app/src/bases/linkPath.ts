@@ -45,11 +45,12 @@ export function validNewPath(path: string): boolean {
  */
 export function newNotePath(name: string, from: string, newNoteFolder = ""): string | null {
   let file = decoded(name);
-  // Before any joining drops them: a leading, doubled or trailing slash, and a last part that names no file.
-  const parts = file.split("/");
-  if (parts.some((part) => !part) || [".", ".."].includes(parts[parts.length - 1])) return null;
   if (isNoteFile(file)) file = file.slice(0, -3);
   else if (fileName(file).toLowerCase() === ".md") return null;
+  // Before any joining drops them: a leading, doubled or trailing slash, and a last part that names no
+  // file. Checked after the ".md" is off, so "..md" (the stem ".") is refused too.
+  const parts = file.split("/");
+  if (parts.some((part) => !part) || [".", ".."].includes(parts[parts.length - 1])) return null;
   if (file.split("/").some((part) => part === "." || part === "..")) {
     const joined = joinRelative(parentDir(from), file);
     if (!joined) return null;

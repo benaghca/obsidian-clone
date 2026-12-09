@@ -59,5 +59,11 @@ test("a target with no valid path makes no note", () => {
   expect(created("Sub/..")).toBeNull();
   expect(created("./a//b")).toBeNull();
   expect(created("../Folder/")).toBeNull();
+  // A stem that is only dots once ".md" is off would join onto the folder (made "Ctx.md" for "..md").
+  expect(created("..md")).toBeNull();
+  expect(created("...md")).toBeNull();
+  expect(created("./..md")).toBeNull();
+  expect(created("Sub/..md")).toBeNull();
+  expect(created("%2E%2Emd")).toBeNull();
   for (const name of ["../../Out", ".obsidian/app", "a:b", "Folder/", "a//b"]) expect(validNewPath(`${name}.md`) && nativeAccepts(`${name}.md`) === false).toBe(false);
 });
