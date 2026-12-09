@@ -4,7 +4,7 @@
 # new: typecheck, the unit tests this round touched, and the browser test.
 # old: each regression test against the version of the file(s) it covers before its fix (main for
 #      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
-#      r4's, 25c1a0c for r5's, f04e450 for r6's). Each must
+#      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
@@ -96,7 +96,7 @@ expect_fail() {
 expect_fail_rust() {
   local rev=$1 patch=$2 test=$3 file
   say "old $patch ($rev): $test"
-  case $patch in based) file=src-tauri/src/vault.rs ;; last-resort|exclusive|recovery|claim) file=src-tauri/src/fsutil.rs ;; *) echo "unknown patch"; status=1; return ;; esac
+  case $patch in based) file=src-tauri/src/vault.rs ;; last-resort|exclusive|recovery|claim|claim-lookup) file=src-tauri/src/fsutil.rs ;; *) echo "unknown patch"; status=1; return ;; esac
   backup "$file" || { status=1; return; }
   if ! python3 scripts/ra-day/old-rust.py "$patch" "$rev" > /dev/null; then echo "cannot build the hybrid"; status=1; restore; return; fi
   # The new code's helpers are unused in this build: warnings only.
@@ -154,6 +154,11 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail f04e450 "src/quitFlush.ts src/main.ts" "a key typed while another save holds the close is saved before the window closes" npx vitest run src/saveLoss.test.ts
   expect_fail f04e450 src/quitFlush.ts "a close whose window could not be destroyed can be tried again" npx vitest run src/saveLoss.test.ts
   expect_fail_rust f04e450 claim vault::tests::recovery_without_rename_noreplace_claims_an_aside_in_one_step
+  # Review r7's fixes, against the branch as it was reviewed.
+  expect_fail e5f61aa "src/quitFlush.ts src/main.ts" "editing stays frozen while the window waits for its native destruction" npx vitest run src/saveLoss.test.ts
+  expect_fail e5f61aa src/quitFlush.ts "every pass of the close drain shares one deadline" npx vitest run src/saveLoss.test.ts
+  expect_fail e5f61aa src/quitFlush.ts "a close blocks the page's own input until it is thawed" npx vitest run src/saveLoss.test.ts
+  expect_fail_rust e5f61aa claim-lookup vault::tests::a_claim_whose_target_cannot_be_looked_up_leaves_the_aside
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then

@@ -8,6 +8,9 @@
     old-rust.py exclusive REV    fsutil.rs: REV's fallback and its exclusive create (5d3f0e2).
     old-rust.py recovery REV     fsutil.rs: REV's recover_asides in place of today's.
     old-rust.py claim REV        fsutil.rs: REV's recover_asides, which claimed with move_noreplace.
+    old-rust.py claim-lookup REV fsutil.rs: REV's claim_move, which took any failed lookup of the
+                                 claim name for "nothing there" (its lookup goes through today's
+                                 test hook).
 
 The test hooks today's code fires (a crash after the exchange or after the move aside, the
 "rollback" and "last-resort" steps) are added at the same points of the old code, so a test
@@ -118,6 +121,15 @@ elif patch == "claim":
     c, d = cut(now, "pub fn recover_asides(", "\n}\n")
     hybrid = now[:c] + then[a:b] + now[d:]
     hybrid = insert_after(hybrid, "            publish_without_noreplace(from, to)?;\n", '            #[cfg(test)]\n            fire_step("linked", from);\n')
+elif patch == "claim-lookup":
+    path = "src-tauri/src/fsutil.rs"
+    then, now = old(path), open(path).read()
+    a, b = cut(then, "fn claim_move(", "\n}\n")
+    c, d = cut(now, "fn claim_move(", "\n}\n")
+    body = then[a:b]
+    if body.count("fs::symlink_metadata(to)") != 1:
+        sys.exit("REV's claim_move has no lookup of the claim name")
+    hybrid = now[:c] + body.replace("fs::symlink_metadata(to)", "claim_lookup(to)") + now[d:]
 else:
     sys.exit(f"unknown patch {patch}")
 
