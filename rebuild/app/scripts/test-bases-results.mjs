@@ -111,7 +111,8 @@ await withBrowser(async({run,send,click,point,move,press,fill,shot,check})=>{
    for(const type of ['mousePressed','mouseReleased'])await send('Input.dispatchMouseEvent',{type,...p,button:'left',clickCount:1});
    assert.ok(await run(name=>ws.view.state.doc.lineAt(ws.view.state.selection.main.head).text.endsWith(name),name));
   }
-  assert.ok(await run(()=>[...ws.view.contentDOM.children].every(e=>{const s=getComputedStyle(e),pos=ws.view.posAtDOM(e,0);return parseFloat(s.marginTop)===0&&parseFloat(s.marginBottom)===0&&(!e.classList.contains('cm-line')||Math.abs(ws.view.documentTop+ws.view.lineBlockAt(pos).top-e.getBoundingClientRect().top)<=1);})),`${mode} geometry`);
+  // The line's own text part of its block (Reading view's spacer before a touching heading is a block widget in it).
+  assert.ok(await run(()=>[...ws.view.contentDOM.children].every(e=>{const s=getComputedStyle(e),pos=ws.view.posAtDOM(e,0),b=ws.view.lineBlockAt(pos),t=(Array.isArray(b.type)&&b.type.find(p=>p.from===pos&&p.type===0))||b;return parseFloat(s.marginTop)===0&&parseFloat(s.marginBottom)===0&&(!e.classList.contains('cm-line')||Math.abs(ws.view.documentTop+t.top-e.getBoundingClientRect().top)<=1);})),`${mode} geometry`);
  }
  check(true,'Results limits/TSV/notice, New row/title/folder, anchored Filter picker and stationary editor clicks');
 },{height:800,screenshots:shots.pathname});
