@@ -25,7 +25,7 @@ import { notice } from "./shell/notice";
 import { bumpPathGen, pageOwnsDisk, pageVault, pathGen, sourceVault } from "./vaultRoot";
 import { authoritativeNote, isDiskConflict, queuedNote, writeVaultNote } from "./vaultWrite";
 import { countsField } from "./editor/counts";
-import { gateEffects, waitingOf } from "./editor/embeds";
+import { gateEffects, gateOf } from "./editor/embeds";
 import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
 import { historyAfter } from "./editor/reloadHistory";
@@ -222,7 +222,7 @@ export class NoteEditors {
             extensions: this.mirrorKeys,
             selection: clampSelection(memory?.selection ?? owner.state.selection, doc.length),
             counts: owner.state.field(countsField, false),
-            waiting: waitingOf(owner.state),
+            gate: gateOf(owner.state),
           }),
         );
       }

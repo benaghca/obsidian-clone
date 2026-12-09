@@ -148,16 +148,17 @@ const paintedAt = new WeakMap<HTMLElement, { p: Painted; at: number }>();
 /**
  * Where the `length` characters of source that a widget's `dom` was drawn from are in `view`'s
  * note: by the editor's own position when the editor drew it, or through each painter it sits in
- * (a PDF in a table in a callout). Null when it is not drawn from the note's text in this editor.
+ * (a PDF in a table in a callout); `painted` when it went through a painter. Null when it is not
+ * drawn from the note's text in this editor.
  */
-export function sourceSpan(view: EditorView, dom: HTMLElement, length: number): { from: number; to: number } | null {
+export function sourceSpan(view: EditorView, dom: HTMLElement, length: number): { from: number; to: number; painted: boolean } | null {
   if (!dom.isConnected || !view.contentDOM.contains(dom)) return null;
   let from = 0, to = length, el = dom;
   for (let depth = 0; depth < 16; depth++) {
     const painted = paintedAt.get(el);
     if (!painted) {
       const base = view.posAtDOM(el);
-      return { from: base + from, to: base + to };
+      return { from: base + from, to: base + to, painted: depth > 0 };
     }
     const home = painted.p.home;
     const f = home?.at(painted.at + from), t = home?.at(painted.at + to);

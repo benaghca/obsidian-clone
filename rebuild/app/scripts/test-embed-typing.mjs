@@ -516,6 +516,42 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   check(JSON.stringify(await drawnIn()) === '[["frame"],["frame"]]', `Doc.pdf, brought into the split's view by that edit, is in its viewer there, not held (${JSON.stringify(await drawnIn())})`);
   await closeSplit();
 
+  // ---- a callout whose title opens inline code that its next line closes: the note's parse makes
+  // that one code span, while the callout paints its body on its own, where ![[Broken.pdf]] is a PDF.
+  // Pasted, with the caret ending after the callout (so the callout paints it straight away), and
+  // the keys typed straight after
+  await reset('intro\n\n\nend');
+  await press('ArrowDown'); await press('ArrowDown');
+  await watchFocus();
+  await send('Input.insertText', { text: '> [!note] `label\n> ![[Broken.pdf]]`\n\nafter' });
+  await stillTyping(`intro\n\n> [!note] \`label\n> ![[Broken.pdf]]\`\n\nafter${steady}|\nend`, 'a callout whose title opens code its next line closes, pasted');
+  check(await count('.cm-content .callout .pdf-embed .pdf-embed-hold') === 1, 'Broken.pdf, painted by the callout, waits in its box there');
+  await clickOn(await showOf('Broken.pdf', '.cm-content .callout'));
+  check(await wait('.cm-content .callout iframe[title="Broken.pdf"]'), '"Show PDF" starts it');
+  await sleep(1500);
+  await clickOn('.cm-content > .cm-line:last-child');
+  await watchFocus();
+  await run(() => { ws.setMode('source'); ws.setMode('live'); ws.view.focus(); });
+  await sleep(1500);
+  check(await count('.cm-content .callout iframe[title="Broken.pdf"]') === 1 && await count('.cm-content .callout .pdf-embed-hold') === 0, 'drawn again, it is in its viewer: once shown it does not ask again');
+
+  // ---- a PDF waiting in a wide table, scrolled out of sight inside the table (which scrolls
+  // sideways), is not on screen: the palette command leaves it until the table is scrolled to it
+  // A wide window, so the note (at its readable line length) is narrower than its pane.
+  const harnessSize = await run(() => ({ width: innerWidth, height: innerHeight }));
+  await send('Emulation.setDeviceMetricsOverride', { width: 2200, height: harnessSize.height, deviceScaleFactor: 1, mobile: false });
+  await sleep(500);
+  const longWord = 'Pneumonoultramicroscopicsilicovolcanoconiosis'.repeat(2);
+  await reset('intro\n\n\nend');
+  await press('ArrowDown'); await press('ArrowDown');
+  await send('Input.insertText', { text: `| a | b |\n| --- | --- |\n| ${longWord} | ![[Broken.pdf]] |\n\nafter` });
+  await sleep(1000);
+  const tableBox = () => run(() => {
+    const box = document.querySelector('.cm-content table .pdf-embed-hold')?.getBoundingClientRect(), table = document.querySelector('.cm-content .cm-table-widget')?.getBoundingClientRect(), note = document.querySelector('.cm-scroller').getBoundingClientRect();
+    return box && { box: Math.round(box.left), tableRight: Math.round(table.right), noteRight: Math.round(note.right), win: innerWidth };
+  });
+  const placed = await tableBox();
+  check(!!placed && placed.box > placed.tableRight && placed.box < placed.win, `Broken.pdf waits in the table, scrolled out of the table's sight, inside the window (${JSON.stringify(placed)})`);
   // ---- the keyboard in Live Preview, where Tab indents: the command palette's "Show the waiting
   // PDFs on screen" shows the waiting ones in view at once, as a click on each would; one out of
   // view keeps waiting, and so does one in a folded callout. Not offered in Source mode.
@@ -530,6 +566,17 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   };
   const COMMAND = 'Show the waiting PDFs on screen';
   // Searched for as "show pdfs" (f4e6181's "Show the PDFs waiting in this note" answers to it too).
+  check(!(await palette('show pdfs')).includes(COMMAND), 'with Broken.pdf scrolled away inside the table, the command is not offered');
+  await press('Escape');
+  const cellAt = await run(() => { const r = document.querySelector('.cm-content .cm-table-widget').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  await send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...cellAt, deltaX: 2000, deltaY: 0 });
+  await sleep(500);
+  check(await run(() => document.querySelector('.cm-content .cm-table-widget').scrollLeft > 0), 'the mouse wheel scrolls the table sideways');
+  check((await palette('show pdfs')).includes(COMMAND), 'scrolled into sight, the command is offered for it');
+  await press('Escape');
+  // Back to the harness's window.
+  await send('Emulation.setDeviceMetricsOverride', { ...harnessSize, deviceScaleFactor: 1, mobile: false });
+  await sleep(500);
   await reset('intro\n');
   await press('ArrowDown');
   await send('Input.insertText', { text: `![[Broken.pdf]]\n${Array.from({ length: 60 }, (_, i) => `filler ${i}`).join('\n')}\n![[Locked.pdf]]` });
@@ -575,9 +622,10 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
     if (!inside) await sleep(5);
   }
   check(!!inside, 'the PDF frame loads');
+  const hit = inside && await run(p => { const e = document.elementFromPoint(p.x, p.y); return `${e?.tagName}.${String(e?.className).slice(0, 40)} under ${e?.parentElement?.className?.slice?.(0, 40)}; modals ${document.querySelectorAll('.modal-container, .prompt').length}; vw ${innerWidth}x${innerHeight}`; }, inside);
   await click(inside);
   await sleep(800);
-  check(await run(() => document.activeElement?.tagName === 'IFRAME' && !ws.view.hasFocus), 'clicking into the PDF just after it loads focuses it, and focus stays there');
+  check(await run(() => document.activeElement?.tagName === 'IFRAME' && !ws.view.hasFocus), `clicking into the PDF just after it loads focuses it, and focus stays there (${JSON.stringify(await run(() => ({ active: document.activeElement?.tagName, cls: document.activeElement?.className?.slice?.(0, 40), editor: ws.view.hasFocus, frames: document.querySelectorAll('.cm-content iframe').length })))}; clicked at ${JSON.stringify(inside)} on ${hit})`);
   await type('zz');
   check(await doc() === 'intro\n![[Doc.pdf]]\n', 'keys typed then do not land in the note');
 
@@ -623,5 +671,28 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   }
   await send('Emulation.clearDeviceMetricsOverride');
   await sleep(400);
+
+  // ---- typing in a long note: the time each typed key's update takes in the editor (state, the
+  // PDF gate, the view), with 20 PDF embeds in the note and with none (".pdx", which the gate does
+  // not parse). Reported; the note in paragraphs is checked against a frame.
+  const timeTyping = async (text, label) => {
+    await reset(text);
+    for (let i = 0; i < 40; i++) await press('ArrowDown');
+    await press('End');
+    await run(() => { window.updateTimes = []; const v = ws.view, u = v.update.bind(v); v.update = (trs) => { const t = performance.now(); u(trs); if (trs.some((tr) => tr.docChanged)) window.updateTimes.push(performance.now() - t); }; });
+    await type(' typed into a long note, a key at a time, to time each update');
+    const times = await run(() => { const t = window.updateTimes.slice().sort((a, b) => a - b); delete ws.view.update; return t; });
+    const at = q => times[Math.min(times.length - 1, Math.floor(q * times.length))].toFixed(2);
+    console.log(`INFO ${label}: ${times.length} keys, median ${at(0.5)} ms, 95th percentile ${at(0.95)} ms, slowest ${at(1)} ms`);
+    return Number(at(0.5));
+  };
+  const longNote = (ext, para) => Array.from({ length: 2000 }, (_, i) => (para && i % 5 === 4 ? '' : i % 100 === 51 ? `![[Doc${i}${ext}]]` : `line ${i} with some words`)).join('\n');
+  for (const para of [true, false]) {
+    const shape = para ? '2000 lines in paragraphs' : 'one 2000-line paragraph';
+    const without = await timeTyping(longNote('.pdx', para), `${shape}, no PDF`);
+    const withPdf = await timeTyping(longNote('.pdf', para), `${shape}, 20 PDF embeds`);
+    // The one-paragraph note is reported only: the editor's own parse of it takes most of a frame already.
+    if (para) check(withPdf < 16, `${shape}: a typed key's update with 20 PDF embeds in the note takes under a frame (median ${withPdf} ms, ${without} ms without)`);
+  }
 });
 console.log('test-embed-typing: all passed');

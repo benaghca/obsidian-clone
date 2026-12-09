@@ -92,4 +92,11 @@ it("stays small and quick over a long, fragmented session, with PDFs in the note
     console.log(`pdfGate: 1201 edits of a 2000-line note${pdfs ? " with 20 PDF embeds" : ""} in ${Math.round(took)} ms`);
     expect(took).toBeLessThan(3000);
   }
+  // The worst case: one paragraph of 2000 lines, parsed again whole by every edit (as the editor's own parser does).
+  let s = start(Array.from({ length: 2000 }, (_, i) => (i % 100 === 51 ? `![[File ${i}.pdf]]` : `line ${i} with some words`)).join("\n"));
+  s = edit(s, { changes: { from: 0, insert: "x" }, userEvent: "input.type" });
+  const t0 = performance.now();
+  for (let i = 0; i < 100; i++) s = edit(s, { changes: { from: s.doc.line(1 + ((i * 7919) % 2000)).from, insert: "x" }, userEvent: "input.type" });
+  console.log(`pdfGate: one 2000-line paragraph with 20 PDF embeds, ${((performance.now() - t0) / 100).toFixed(2)} ms an edit`);
+  expect(waitingOf(s)).toEqual([]);
 });
