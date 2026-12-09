@@ -76,6 +76,50 @@ Para under the tight one.
 > w
 > $$
 > Body para after the formula.
+
+# Heading above a comment
+%%
+Hidden between two headings.
+%%
+## Heading below a comment
+
+## Heading above a spaced comment
+
+%%
+Hidden between two headings, blank lines around it.
+%%
+
+### Heading below a spaced comment
+
+Para above a blank-wrapped comment.
+
+%%
+Hidden, blank lines around it.
+%%
+
+Para below the blank-wrapped comment.
+
+#### Heading over a comment
+%%
+Hidden right under the heading.
+%%
+Para right under the hidden comment.
+
+Para above a footnote definition, which it cites[^hid].
+
+[^hid]: A definition Reading view hides (it goes to the list at the end).
+
+Para below the footnote definition.
+
+Para above two hidden blocks[^two].
+
+%%
+One.
+%%
+
+[^two]: Two.
+
+Para below two hidden blocks.
 `;
 
 const DRAWING = {
@@ -129,7 +173,17 @@ try {
       [lineOf('Para between headings.'), lineOf('  ## Indented heading'), 40, 'a heading indented two spaces, under a blank line'],
       [lineOf('Para under the indented heading.'), lineOf('  ### Tight indented heading'), 40, 'an indented heading right under a paragraph'],
       [lineOf('  ### Tight indented heading'), lineOf('Para under the tight one.'), 16, 'a paragraph right under an indented heading'],
+      // Blocks Reading view hides (a %% comment, a footnote definition) count as not there: the gap
+      // is the one between the blocks shown, their blank lines included (review r2).
+      [lineOf('# Heading above a comment'), lineOf('## Heading below a comment'), 40, 'two headings with a hidden comment between them'],
+      [lineOf('## Heading above a spaced comment'), lineOf('### Heading below a spaced comment'), 40, 'two headings with blank lines and a hidden comment between them'],
+      [lineOf('Para above a blank-wrapped comment.'), lineOf('Para below the blank-wrapped comment.'), 16, 'two paragraphs with blank lines and a hidden comment between them'],
+      [lineOf('#### Heading over a comment'), lineOf('Para right under the hidden comment.'), 16, 'a heading, a hidden comment and a paragraph right under it'],
+      [lineOf('Para above a footnote definition, which it cites[^hid].'), lineOf('Para below the footnote definition.'), 16, 'two paragraphs with a hidden footnote definition between them'],
+      [lineOf('Para above two hidden blocks[^two].'), lineOf('Para below two hidden blocks.'), 16, 'two paragraphs with a hidden comment and footnote definition between them'],
     ];
+    const hiddenShown = await run(() => [...ws.view.contentDOM.querySelectorAll(':scope > .cm-line')].filter(el => /Hidden|^One\.$|A definition Reading view hides/.test(el.textContent)).length);
+    check(hiddenShown === 0, `Reading view hides the comments and footnote definitions (${hiddenShown} shown)`);
     // Gaps are to where the lower block's text or box starts (a heading's own padding is in the gap).
     const textTop = n => { const e = els.find(e => e.line >= n); return e.top + e.pad; };
     for (const [la, lb, want, label] of pairs) {
@@ -203,6 +257,10 @@ try {
       }
     }
     for (const [sel, name] of Object.entries(kinds)) check(fits.live[sel].line === fits.reading[sel].line, `a ${name} embed's line is the same height in both views (${fits.live[sel].line} / ${fits.reading[sel].line})`);
+    // One class on every block-level embed, which blocks.css's rules for them use (so a new kind
+    // of embed cannot miss one of them).
+    const unmarked = await run(kinds => Object.keys(kinds).filter(sel => [...document.querySelectorAll(`.cm-content ${sel}`)].some(el => !el.classList.contains('block-embed'))), kinds);
+    check(!unmarked.length, `every block-level embed has the block-embed class (${unmarked.join(', ') || 'all do'})`);
 
     // ---- Ctrl+E keeps every embed's node, on every frame: none detached, none added, none redrawn.
     await run(() => { ws.setMode('live'); ws.view.contentDOM.blur(); });
@@ -239,6 +297,131 @@ try {
       check(seen.mode === to, `Ctrl+E switched ${from} to ${to}`);
       check(!seen.removed.length && !seen.added.length && !seen.badFrames.length && seen.same && seen.frames >= 30,
         `Ctrl+E ${from} → ${to}: note, base, drawing, PDF, audio, video and web embeds keep their nodes on all ${seen.frames} frames (${seen.want}; removed ${seen.removed.join(',') || 'none'}, added ${seen.added.join(',') || 'none'}, frames off ${seen.badFrames.slice(0, 3).join(' | ') || 'none'})`);
+    }
+
+    // ---- Ctrl+E inside a quote longer than CodeMirror's drawn viewport (review r2). An ordinary
+    // quote keeps its lines in both views, so its visible line is the anchor, even with the quote's
+    // first line far above, not drawn. Each quote line carries a long inline comment, which Live
+    // Preview shows (wrapped onto more rows) and Reading view hides: the quote lines drawn above the
+    // visible one change height, so without a hold the text in the pane moves by hundreds of pixels.
+    await tall(800);
+    const COMMENT = '%%A comment that Live Preview shows and Reading view hides, long enough to wrap onto more rows at this width, so this quote line is taller in Live Preview than in Reading view.%%';
+    const QUOTE = Array.from({ length: 60 }, (_, i) => `Para ${i + 1} above the quote.\n`).join('\n') + '\n'
+      + Array.from({ length: 300 }, (_, i) => `> Quote line ${i + 1}, one of a long quote. ${COMMENT}`).join('\n') + '\n\n'
+      + Array.from({ length: 40 }, (_, i) => `Para ${i + 1} after the quote.\n`).join('\n');
+    const qlines = QUOTE.split('\n');
+    await open('Long quote.md', QUOTE, 300);
+    const scroller = `ws.view.dom.closest('.view-content')`;
+    // Line n's text top relative to the pane ('-': CodeMirror has a measure pending, a state never drawn).
+    await run(src => { window.lineTop = eval(src); }, `n => { const v = ws.view, at = v.coordsAtPos(v.state.doc.line(n).from, 1); return at ? Math.round(at.top - ${scroller}.getBoundingClientRect().top) : null; }`);
+    const placeLine = (n, offset) => run((n, offset) => { const s = ws.view.dom.closest('.view-content'), b = ws.view.lineBlockAt(ws.view.state.doc.line(n).from); s.scrollTop = b.top + (ws.view.documentTop - s.getBoundingClientRect().top + s.scrollTop) - offset; }, n, offset);
+    // Ctrl+E with line n's top sampled every frame, with the view's mode: held means a number before,
+    // after and on every drawn frame, within 2px, and at least one drawn frame in the new mode.
+    const holds = async (label, n, to) => {
+      const before = await run(n => window.lineTop(n), n);
+      const frames = run(n => new Promise(done => { const out = []; const tick = () => setTimeout(() => { const reading = ws.view.dom.classList.contains('is-reading-mode'); out.push({ m: reading ? 'reading' : 'live', t: ws.view.measureScheduled > -1 ? '-' : window.lineTop(n) }); if (out.length < 8) requestAnimationFrame(tick); else done(out); }); requestAnimationFrame(tick); }), n);
+      await chord('e');
+      const tops = await frames;
+      await sleep(250);
+      const after = await run(n => window.lineTop(n), n);
+      const mode = await run(() => ws.active.mode);
+      const num = t => typeof t === 'number';
+      const ok = mode === to && num(before) && num(after) && tops.some(f => f.m === to && num(f.t)) && tops.every(f => f.t === '-' || (num(f.t) && Math.abs(f.t - before) <= 2)) && Math.abs(after - before) <= 2;
+      check(ok, `${label}: ${before}px (frames ${tops.map(f => `${f.m[0]}${f.t}`).join(',')}, settled ${after}, mode ${mode})`);
+    };
+    const inQuote = qlines.findIndex(l => l.startsWith('> Quote line 200,')) + 1;
+    const opener = qlines.findIndex(l => l.startsWith('> Quote line 1,')) + 1;
+    for (const [from, to] of [['live', 'reading'], ['reading', 'live']]) {
+      await run(m => { ws.setMode(m); ws.view.dispatch({ selection: { anchor: 0 } }); ws.view.contentDOM.blur(); }, from);
+      await sleep(200);
+      for (let i = 0; i < 2; i++) { await placeLine(inQuote, 2); await sleep(150); }
+      const drawnFrom = await run(() => ws.view.viewport.from);
+      const openerAt = await run(n => ws.view.state.doc.line(n).from, opener);
+      check(drawnFrom > openerAt, `${from}: the quote's first line is out of CodeMirror's drawn viewport (it starts at ${drawnFrom}, the quote at ${openerAt})`);
+      await holds(`${from} → ${to} (not focused), line 200 of a 300-line quote at the top: it stays`, inQuote, to);
+    }
+
+    // ---- A scroll right after Ctrl+E wins (review r2): the hold is applied in the key's own task, not
+    // queued for the next frame, where it would undo a wheel, a scrollbar drag or a script's scroll.
+    // The scroll here is made in the same key event, right after the app's own handler (a listener
+    // added after it on the same target and phase), so it always comes before the next frame. On a
+    // note of headings and paragraphs, which do not keep their heights across the switch.
+    const PLAIN = Array.from({ length: 200 }, (_, i) => `## Heading ${i + 1}\n\nParagraph ${i + 1} under it, one line.\n`).join('\n');
+    await open('Plain.md', PLAIN, 300);
+    const plainAt = PLAIN.split('\n').indexOf('## Heading 120') + 1;
+    for (const [from, to] of [['live', 'reading'], ['reading', 'live']]) {
+      const setUp = async () => {
+        await run(m => { ws.setMode(m); ws.view.dispatch({ selection: { anchor: 0 } }); ws.view.contentDOM.blur(); }, from);
+        await sleep(200);
+        for (let i = 0; i < 2; i++) { await placeLine(plainAt, 2); await sleep(150); }
+      };
+      const scrollTop = async () => Math.round(await run(() => ws.view.dom.closest('.view-content').scrollTop));
+      // Where Ctrl+E alone puts the pane (the held place), from the same start.
+      await setUp();
+      const start = await scrollTop();
+      await chord('e'); await sleep(400);
+      const held = await scrollTop();
+      await setUp();
+      const want = await run(() => {
+        const s = ws.view.dom.closest('.view-content'), want = Math.round(s.scrollTop / 3);
+        const on = e => { if (e.ctrlKey && e.key === 'e') { window.removeEventListener('keydown', on, true); s.scrollTop = want; } };
+        window.addEventListener('keydown', on, true);
+        return want;
+      });
+      await chord('e');
+      await sleep(400);
+      const got = await run(() => ({ top: Math.round(ws.view.dom.closest('.view-content').scrollTop), mode: ws.active.mode }));
+      // Where the script scrolled to, give or take CodeMirror correcting its estimates of the lines
+      // it then draws (the browser keeps their content in place), and not the held place.
+      check(got.mode === to && Math.abs(got.top - want) < Math.abs(got.top - held) / 4,
+        `${from} → ${to}, a scroll in the same frame as Ctrl+E: the scroll wins (scrollTop ${got.top}, scrolled to ${want}; Ctrl+E alone holds at ${held} from ${start}; mode ${got.mode})`);
+    }
+    // A real wheel right after Ctrl+E: it scrolls on from where the toggle held the text.
+    {
+      await run(() => { ws.setMode('reading'); ws.view.contentDOM.blur(); });
+      await sleep(200);
+      await placeLine(plainAt, 2); await sleep(150);
+      const mid = await run(() => { const r = ws.view.dom.closest('.view-content').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+      const t0 = await run(() => ws.view.dom.closest('.view-content').scrollTop);
+      await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: mid.x, y: mid.y, deltaX: 0, deltaY: 240 });
+      await sleep(700);
+      const wheel = Math.round(await run(() => ws.view.dom.closest('.view-content').scrollTop) - t0);
+      const settle = async () => { await run(() => { ws.setMode('live'); ws.view.contentDOM.blur(); }); await sleep(200); for (let i = 0; i < 2; i++) { await placeLine(plainAt, 2); await sleep(150); } };
+      await settle();
+      await chord('e'); await sleep(400);
+      const held = Math.round(await run(() => ws.view.dom.closest('.view-content').scrollTop));
+      await settle();
+      await chord('e');
+      await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: mid.x, y: mid.y, deltaX: 0, deltaY: 240 });
+      await sleep(700);
+      const got = Math.round(await run(() => ws.view.dom.closest('.view-content').scrollTop));
+      check(wheel > 100 && Math.abs(got - (held + wheel)) <= 4, `live → reading with a wheel right after Ctrl+E: the wheel's ${wheel}px count from the held place (${got}, held at ${held})`);
+    }
+
+    // ---- A large note (review r2): Reading view's gaps follow the parser block by block, not by
+    // rescanning the note on each of its steps. Ctrl+E (real key) to the first drawn frame, and the
+    // longest time between two frames in the 3 s after it (any long main-thread task shows there),
+    // while the parser works through the rest of a note opened just before.
+    const BIG = Array.from({ length: 4000 }, (_, i) => `## Section ${i + 1}\nA paragraph right under the heading, section ${i + 1}.\n- an item\n- another item\n> A quote right under the list.\n\nA closing paragraph.\n`).join('\n');
+    for (const [k, [from, to]] of [['live', 'reading'], ['reading', 'live'], ['live', 'reading']].entries()) {
+      await open(`Large ${k + 1}.md`, BIG, 30);
+      await run(m => { ws.setMode(m); ws.view.contentDOM.blur(); }, from);
+      await run(() => {
+        const t = window.bigTiming = { key: 0, frame: 0, gaps: [] };
+        const on = e => {
+          if (!(e.ctrlKey && e.key === 'e')) return;
+          window.removeEventListener('keydown', on, true);
+          t.key = performance.now();
+          let last = t.key;
+          const tick = () => { const now = performance.now(); if (!t.frame) t.frame = now - t.key; t.gaps.push(now - last); last = now; if (now - t.key < 3000) requestAnimationFrame(tick); };
+          requestAnimationFrame(tick);
+        };
+        window.addEventListener('keydown', on, true);
+      });
+      await chord('e');
+      await sleep(3300);
+      const t = await run(() => { const t = window.bigTiming; return { frame: Math.round(t.frame), longest: Math.round(Math.max(...t.gaps.slice(1))), frames: t.gaps.length, mode: ws.active.mode, lines: ws.view.state.doc.lines }; });
+      check(t.mode === to && t.frames > 1 && t.frame < 100 && t.longest < 100, `a ${t.lines}-line note just opened, ${from} → ${to}: first frame ${t.frame}ms after Ctrl+E, longest time between frames in the next 3 s ${t.longest}ms (${t.frames} frames), under 100 each`);
     }
   }, { height: 1000 });
 } finally {

@@ -123,18 +123,23 @@ await withBrowser(async ({ send, run, chord, click, open, check }) => {
   };
   await run(src => { window.textTop = eval(src); }, textTop.toString());
   // A sample taken while CodeMirror has a measure pending is skipped ('-'): its measure runs in
-  // the next frame before anything is drawn, so that state never reaches the screen.
+  // the next frame before anything is drawn, so that state never reaches the screen. Each sample
+  // carries the mode the view was drawn in (m), so a hold must show a drawn frame in the new mode,
+  // not only frames from before the key.
   const watch = (n, frames) => run((n, frames) => new Promise(resolve => {
-    const sample = () => ws.view.measureScheduled > -1 ? '-' : window.textTop(n);
+    const sample = () => ({ m: ws.view.dom.classList.contains('is-reading-mode') ? 'reading' : 'live', t: ws.view.measureScheduled > -1 ? '-' : window.textTop(n) });
     const tops = [sample()];
     const tick = () => setTimeout(() => { tops.push(sample()); if (tops.length < frames) requestAnimationFrame(tick); else resolve(tops); });
     requestAnimationFrame(tick);
   }), n, frames);
   const topOf = n => run(n => window.textTop(n), n);
   const failures = [];
-  // Held: a number before, on every drawn frame ('-': a state never drawn) and after, all within 2px.
+  // Held: a number before, on every drawn frame ('-': a state never drawn) and after, all within 2px,
+  // with at least one drawn frame in the mode switched to.
   const num = t => typeof t === 'number' && Number.isFinite(t);
-  const steady = (before, tops, after) => num(before) && num(after) && tops.some(num) && tops.every(t => t === '-' || num(t)) && [...tops.filter(num), after].every(t => Math.abs(t - before) <= 2);
+  const drawnIn = (tops, to) => tops.some(f => f.m === to && num(f.t));
+  const steady = (before, tops, after, to) => num(before) && num(after) && drawnIn(tops, to) && tops.every(f => f.t === '-' || num(f.t)) && [...tops.filter(f => num(f.t)).map(f => f.t), after].every(t => Math.abs(t - before) <= 2);
+  const shown = tops => tops.map(f => `${f.m[0]}${f.t}`).join(',');
   const anchors = ['## Heading two', '- Nested bullet', '#### Heading four', '##### Heading five', '###### Heading six'];
   for (const focused of [true, false]) {
     for (const text of anchors) {
@@ -156,8 +161,8 @@ await withBrowser(async ({ send, run, chord, click, open, check }) => {
         await sleep(200);
         const after = await topOf(n);
         const mode = await run(() => ws.active.mode);
-        const line = `${from} → ${to}${focused ? '' : ' (editor not focused)'}: "${text}" stays at ${before}px (frames ${tops.join(',')}, settled ${after}, mode ${mode})`;
-        if (mode === to && steady(before, tops, after)) console.log('PASS', line); else { console.log('FAIL', line); failures.push(line); }
+        const line = `${from} → ${to}${focused ? '' : ' (editor not focused)'}: "${text}" stays at ${before}px (frames ${shown(tops)}, settled ${after}, mode ${mode})`;
+        if (mode === to && steady(before, tops, after, to)) console.log('PASS', line); else { console.log('FAIL', line); failures.push(line); }
       }
     }
   }
@@ -186,22 +191,22 @@ await withBrowser(async ({ send, run, chord, click, open, check }) => {
       const after = await topOf(n);
       const mode = await run(() => ws.active.mode);
       const lo = Math.min(before, after) - 2, hi = Math.max(before, after) + 2;
-      const flash = !num(before) || !num(after) || !tops.some(num) || tops.some(t => t !== '-' && (!num(t) || t < lo || t > hi));
+      const flash = !num(before) || !num(after) || !drawnIn(tops, to) || tops.some(f => f.t !== '-' && (!num(f.t) || f.t < lo || f.t > hi));
       // Held, or scrolled as far as the note goes (less may follow the block in the other view).
       const held = Math.abs(after - before) <= 2 || await run(() => { const s = ws.view.dom.closest('.view-content'); return s.scrollTop >= s.scrollHeight - s.clientHeight - 1; });
-      const line = `at the end, ${from} → ${to}${focused ? '' : ' (editor not focused)'}: line ${n} at ${before}px (frames ${tops.join(',')}, settled ${after}, mode ${mode})`;
+      const line = `at the end, ${from} → ${to}${focused ? '' : ' (editor not focused)'}: line ${n} at ${before}px (frames ${shown(tops)}, settled ${after}, mode ${mode})`;
       if (mode === to && !flash && held) console.log('PASS', line); else { console.log('FAIL', line); failures.push(line); }
     }
   }
 
-  // Held on screen: `measure` (run in the page) gives a number relative to the pane, every frame.
-  // `clamp`: the pane may end at the note's end instead (less may follow in the other view), with no flash.
-  const toggleHolds = async (label, measure, to, clamp = false) => {
+  // Held on screen: `measure` (run in the page) gives a number relative to the pane, every frame,
+  // with the mode each frame was drawn in (a hold needs a drawn frame in the new mode).
+  const toggleHolds = async (label, measure, to) => {
     await run(src => { window.holdMeasure = eval(src); }, measure.toString());
     const before = await run(() => window.holdMeasure());
     const frames = run(frames => new Promise(resolve => {
       const out = [];
-      const tick = () => setTimeout(() => { out.push(ws.view.measureScheduled > -1 ? '-' : window.holdMeasure()); if (out.length < frames) requestAnimationFrame(tick); else resolve(out); });
+      const tick = () => setTimeout(() => { out.push({ m: ws.view.dom.classList.contains('is-reading-mode') ? 'reading' : 'live', t: ws.view.measureScheduled > -1 ? '-' : window.holdMeasure() }); if (out.length < frames) requestAnimationFrame(tick); else resolve(out); });
       requestAnimationFrame(tick);
     }), 8);
     await chord('e');
@@ -209,10 +214,8 @@ await withBrowser(async ({ send, run, chord, click, open, check }) => {
     await sleep(250);
     const after = await run(() => window.holdMeasure());
     const mode = await run(() => ws.active.mode);
-    const atEnd = await run(() => { const s = ws.view.dom.closest('.view-content'); return s.scrollTop >= s.scrollHeight - s.clientHeight - 1; });
-    const clamped = clamp && atEnd && num(before) && num(after) && tops.every(t => t === '-' || (num(t) && t >= Math.min(before, after) - 2 && t <= Math.max(before, after) + 2));
-    const line = `${label}: ${before}px (frames ${tops.join(',')}, settled ${after}, mode ${mode}${clamped && !steady(before, tops, after) ? ', the pane at the note\'s end' : ''})`;
-    if (mode === to && (steady(before, tops, after) || clamped)) console.log('PASS', line); else { console.log('FAIL', line); failures.push(line); }
+    const line = `${label}: ${before}px (frames ${shown(tops)}, settled ${after}, mode ${mode})`;
+    if (mode === to && steady(before, tops, after, to)) console.log('PASS', line); else { console.log('FAIL', line); failures.push(line); }
   };
   // The first block of text that starts inside the pane (what the reader's eye is on), and its top.
   const firstInPane = () => {
@@ -249,7 +252,7 @@ await withBrowser(async ({ send, run, chord, click, open, check }) => {
       if (cut.most) await toggleHolds(`${from} → ${to}, ${selector} cut off at the top (${cut.top}px), filling most of the pane: it stays`,
         `() => { const el = document.querySelector('.cm-content ${selector}'); return el ? Math.round(el.getBoundingClientRect().top - ws.view.dom.closest('.view-content').getBoundingClientRect().top) : null; }`, to);
       else await toggleHolds(`${from} → ${to}, ${selector} cut off at the top (${cut.top}px): line ${first.line}, the first block in the pane, stays`,
-        `() => { const v = ws.view, at = v.coordsAtPos(v.state.doc.line(${first.line}).from, 1); return at ? Math.round(at.top - v.dom.closest('.view-content').getBoundingClientRect().top) : null; }`, to, true);
+        `() => { const v = ws.view, at = v.coordsAtPos(v.state.doc.line(${first.line}).from, 1); return at ? Math.round(at.top - v.dom.closest('.view-content').getBoundingClientRect().top) : null; }`, to);
     }
   }
 
