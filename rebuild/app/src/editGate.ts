@@ -19,7 +19,7 @@ let shut = 0;
 export const TRACKED_EDIT = "tracked";
 
 /** Work the user accepted that is still running, with a label for the close's dialog. */
-const work = new Map<symbol, { label: string; done: Promise<void> }>();
+const work = new Map<symbol, { label: string; done: Promise<void>; finish: () => void }>();
 
 /**
  * Track work the user has accepted and the page still has to finish, such as the link updates
@@ -31,7 +31,7 @@ export function trackWork(label: string): () => void {
   let finish!: () => void;
   const done = new Promise<void>((resolve) => { finish = resolve; });
   const key = Symbol(label);
-  work.set(key, { label, done });
+  work.set(key, { label, done, finish });
   return () => {
     if (work.delete(key)) finish();
   };
@@ -70,6 +70,9 @@ export function freezeEdits(): () => void {
 /** Tests: a test whose window was destroyed leaves its gate shut, as the app does. Open it. */
 export function resetEditGateForTests(): void {
   shut = 0;
+  // Work a test left running (a peer that never sends DONE) ends with it (S1208 RA review r15).
+  for (const entry of work.values()) entry.finish();
+  work.clear();
 }
 
 /** The cancel of every pointer drag in progress. */

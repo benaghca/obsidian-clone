@@ -5,7 +5,7 @@
 # old: each regression test against the version of the file(s) it covers before its fix (main for
 #      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
 #      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's, dee154f for r8's, 933e08d for r9's, 2145a37 for r10's, 3e88c43 for r11's, c404987 for r12's, the
-#      merge 2550d01 for r14's). Each must
+#      merge 2550d01 for r14's, 9fa7be6 for r15's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
@@ -203,6 +203,14 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   # stored record of a replay still in flight, and a rename was not tracked work.
   expect_fail 2550d01 "src/vaultWrite.ts src/quitFlush.ts" "a close does not sweep the stored record of a replay still waiting for the backend, and it replays at the next open" npx vitest run src/saveBoundary.test.ts
   expect_fail 2550d01 "src/fileOps.ts src/main.ts" "a rename is tracked work until tabs and bookmarks follow it, so a close cannot finish between them" npx vitest run src/saveBoundary.test.ts
+  # Review r15's fixes, against 9fa7be6: a commit swept a replay in flight and a later close did not
+  # count it; a restored create met its own file forever; a receiving window's hold and a failed
+  # follow-up save were outside the close's tracked work.
+  expect_fail 9fa7be6 "src/vaultWrite.ts src/quitFlush.ts" "a replay still in flight keeps its stored record through another job's commit and a second close" npx vitest run src/saveBoundary.test.ts
+  expect_fail 9fa7be6 src/vaultWrite.ts "a restored create whose note already holds its text is done, not retried forever" npx vitest run src/saveBoundary.test.ts
+  expect_fail 9fa7be6 src/vaultWrite.ts "a restored create whose name now holds other text keeps its own as a conflicted copy, and overwrites nothing" npx vitest run src/saveBoundary.test.ts
+  expect_fail 9fa7be6 src/pathBarrier.ts "a window holding a path for another window's rename counts it until DONE moves its tabs and bookmarks" npx vitest run src/saveBoundary.test.ts
+  expect_fail 9fa7be6 src/fileOps.ts "a rename whose follow-up save throws still moves tabs and bookmarks, and ends its tracked work" npx vitest run src/saveBoundary.test.ts
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then

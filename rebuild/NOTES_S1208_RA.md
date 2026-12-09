@@ -828,6 +828,50 @@ The r13 follow-ups (findings item 14, the cancellation-notice wording) are still
   - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
 - **Line count.** Against 0163ba8 with these fixes, the branch is +6724/−273 in 56 files.
 
+## Review r15 (REVIEW_RA_r15.md, verdict FAIL at 9fa7be6): what changed
+
+The r13 follow-ups (findings item 14, the cancellation-notice wording) are still not started.
+
+- **Blocker: a replay in flight could still lose its record.** Fixed in both places the review named: the general sweep and the close's final decision.
+  - **Sweep (`vaultWrite.ts`):** replays a flush has taken out of the queues are now counted by durable key (`flying`, a key → count map; "" for a deferred job, which has no key). `persistOwn` keeps those keys live, so no commit sweeps them: not another job's, not `preserveAccepted` (close or vault switch). The record goes only when the write is acknowledged (`ackKey` drops it), or comes back with the job when it is put back in its queue.
+  - **Close (`quitFlush.ts`):** `bindCloseFlush` counts a replay in flight as pending on its own (`handoffInFlight()`), whatever `stillPending` the caller passes, and `flushForClose` is not clean while one is out. A later close that drains other work clean therefore no longer reports clean: it does not keep (keepForNextOpen refuses while one is in flight, r14), and it asks.
+  - **Forced close:** "Close without saving" still destroys the window, but the record is not swept first, so a write that fails afterwards is replayed at the next open.
+  - **Test** (`saveBoundary.test.ts`, "a replay still in flight keeps its stored record through another job's commit and a second close"):
+    1. A create is stored and its write held. The first close asks and the window is kept open.
+    2. Another create is queued and committed, and the first record is still stored.
+    3. The second close drains the other job, asks anyway, and the user closes without saving. The first record is still stored.
+    4. The held write fails, and the next page replays it.
+    - On 9fa7be6 it fails at step 2: no record after the other job's commit.
+- **Should-fix: a create that landed unacknowledged was retried forever.** Fixed.
+  - **Create replay:** when a replayed create (a structural create, or a copy's create) is refused with "already exists", `createdBefore` reads the note there:
+    - the same text (exactly, or after normalizing line breaks and BOM) means that create landed: it is acknowledged;
+    - an empty payload has nothing to keep, and is acknowledged too;
+    - any other text: the payload is kept as a conflicted copy beside it (`keepConflictCopy`) and the job is acknowledged.
+    - The existing file is never written.
+    - A folder has no payload: an existing folder name completes the job.
+  - **Bytes:** a new file's bytes (`writeFileBytes`) that meet the same bytes already there are acknowledged. Different bytes stay queued, as before. *Follow-up:* they could be kept under a numbered name, as notes are.
+  - **Tests:** "a restored create whose note already holds its text is done, not retried forever" and "a restored create whose name now holds other text keeps its own as a conflicted copy, and overwrites nothing". Both fail on 9fa7be6 (the flush reports failure and the job stays).
+- **Should-fix: rename races outside the close's tracked work.** Fixed in all three places.
+  - **Initiating window (`fileOps.ts`):** it tracks the whole coordinated rename: asking the other windows to hold, the backend rename, this window's tabs and bookmarks, and telling the others it is done (`finishPeers`, bounded by its peer budget). A close there no longer leaves the other windows holding the path. Before, tracking started at the backend call and ended at `followMove`.
+  - **Receiving window (`pathBarrier.ts`):** each path it holds for another window's rename or delete is tracked work ("“Old.md”, which another window is moving or deleting") from HOLD until DONE is handled. That includes `ops.moved`/`ops.removed` (its `Workspace.followMove` with the bookmark listeners) and the release. A close there waits for DONE and flushes what it brought, or asks if the deadline passes first. A vault switch started while a window holds such a path waits for it, or is refused with it named.
+  - **Failed follow-up save:** after the backend rename succeeds, `followMove` now runs in a `finally` around the follow-up flushes. A save that throws there still moves tabs and bookmarks, then the error is reported as before.
+  - **Tests:**
+    - "a window holding a path for another window's rename counts it until DONE moves its tabs and bookmarks": a receiver holds and a close starts. The close does not finish before DONE; DONE's move runs while the work is still counted and before the window is destroyed. It fails on 9fa7be6 (no tracked work).
+    - "a rename whose follow-up save throws still moves tabs and bookmarks, and ends its tracked work": fails on 9fa7be6 (`followMove` not called).
+  - *Recorded, not changed:* if the window that started the rename dies before DONE reaches a receiving window, that window keeps the path held, as before. That is now also tracked work, so its close asks and its vault switches are refused, naming the path, until it is restarted. Before, the hold only kept that path's saves waiting.
+- **Nit: the comment overstated the guarantee.** The comment at the keep step in `quitFlush.ts` now says a close is clean, and neither keeps nor asks, only when the last check found no unsaved change, no tracked work and no replay in flight. It also says a replay's record stays until its write is acknowledged, however the window goes.
+- **Tests' isolation.** `resetEditGateForTests` now also ends tracked work left running, resolving its waiters. It is called after each test in `saveEpoch`, `saveBoundary`, `saveBarrier` and `fileListPatch`.
+  - Why: "a peer that leaves does not keep the rename waiting or lose its hold" leaves a receiving window's hold with no DONE, as a window that has gone would. In one process, that hold's tracked work outlived the test and held up a later test's vault switch for 10 s.
+- **Harness.** `scripts/ra-day/verify.sh` old mode adds the five r15 regression tests against 9fa7be6. I ran the same swaps by hand (below); I did not run `verify.sh`.
+- **Checks run (narrow, through gheavy; load was high, so no full suite):**
+  - `tsc --noEmit` clean.
+  - Vitest:
+    - `saveBoundary`: 21 of 21;
+    - every test file that renames, moves, uses the path barrier, the handoff queue, tracked work, bookmarks or the close, plus `links/*` and `commands`: 22 files, 328 of 328.
+  - Old code, by hand: each of the five regression tests fails on 9fa7be6 at its assertion, with only its file(s) swapped back.
+  - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
+- **Line count.** Against 0163ba8 with these fixes, the branch is +7028/−282 in 59 files.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.

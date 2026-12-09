@@ -12,7 +12,7 @@ import { copyNote, deleteFile, renameFile, updateNoteText } from "./fileOps";
 import { listeners } from "./listeners";
 import { NoteEditors } from "./noteEditors";
 import { installPathBarrier, usePathPeers } from "./pathBarrier";
-import { bindCloseFlush, flushOpenSaves, freezeForClose, QUIT_FLUSH_MS } from "./quitFlush";
+import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, QUIT_FLUSH_MS } from "./quitFlush";
 import { pendingWork, resetEditGateForTests, workPending } from "./editGate";
 import { sealWrites, unsealWrites, writesSealed } from "./saveSeal";
 import type { Tab } from "./tabs";
@@ -129,6 +129,9 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  // A path hold is tracked work until DONE (S1208 RA review r15); a test whose peer never
+  // sends it must not leave that work to the next test.
+  resetEditGateForTests();
   resetVaultSwitchForTests();
   unsealWrites();
   resetHandoffForTests();
@@ -675,5 +678,144 @@ test("a rename the backend refuses ends its tracked work", async () => {
   const ws = renameWs(notes, "Old.md");
   vi.mocked(api.renamePath).mockRejectedValueOnce(new Error("refused"));
   await expect(renameFile(ws, "Old.md", "New")).rejects.toThrow("refused");
+  expect(workPending()).toBe(false);
+});
+
+test("a replay still in flight keeps its stored record through another job's commit and a second close", async () => {
+  // S1208 RA review r15: only queued entries were live to persistOwn. A create the first close
+  // took out of the queue was still waiting when the user chose Keep open; queuing another job
+  // then swept its record. The second close drained that job clean and closed without asking,
+  // and when the first write failed nothing was left to replay.
+  vi.useFakeTimers();
+  const stored = (path: string) => [...store.keys()].filter((key) => key.startsWith("grove.saveHandoff.") && (store.get(key) ?? "").includes(path));
+  sealWrites();
+  void queueVaultCreate("note", "Kept.md", "# kept", "/vault-a");
+  unsealWrites();
+  let refuse!: (err: Error) => void;
+  vi.mocked(api.createNote).mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject; }));
+  const destroy = vi.fn(async () => {});
+  const confirm = vi.fn(async () => false);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushOpenSaves(async () => true), QUIT_FLUSH_MS, undefined, confirm);
+  let closing = handler({ preventDefault() {} });
+  await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS + 100);
+  await closing;
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(destroy).not.toHaveBeenCalled();
+  // "Keep open". Another job is accepted and committed while the first write still waits.
+  void queueVaultCreate("note", "Other.md", "other", "/vault-a");
+  expect(stored("Other.md")).toHaveLength(1);
+  expect(stored("Kept.md")).toHaveLength(1);
+  // The second close drains the other job clean, but the first write is still out: it asks,
+  // and the user closes without saving.
+  confirm.mockResolvedValueOnce(true);
+  closing = handler({ preventDefault() {} });
+  await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS + 100);
+  await closing;
+  expect(api.createNote).toHaveBeenCalledWith("Other.md", "other", "/vault-a");
+  expect(stored("Other.md")).toEqual([]);
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(destroy).toHaveBeenCalledOnce();
+  expect(stored("Kept.md")).toHaveLength(1);
+  // The held write fails after all. The record is still there, and the next open replays it.
+  refuse(new Error("disk full"));
+  await vi.advanceTimersByTimeAsync(0);
+  restoreDurableHandoff();
+  expect(queuedStructural().map((job) => job.path)).toEqual(["Kept.md"]);
+  vi.mocked(api.createNote).mockClear();
+  await expect(flushHandoff()).resolves.toBe(true);
+  expect(api.createNote).toHaveBeenCalledWith("Kept.md", "# kept", "/vault-a");
+  expect(stored("Kept.md")).toEqual([]);
+});
+
+test("a restored create whose note already holds its text is done, not retried forever", async () => {
+  // S1208 RA review r15: the create landed after its page stopped, so its record was never
+  // acknowledged. Replayed, it met its own note and was put back in the queue on every failure.
+  const stored = () => [...store.keys()].filter((key) => key.startsWith("grove.saveHandoff.") && (store.get(key) ?? "").includes("Kept.md"));
+  sealWrites();
+  void queueVaultCreate("note", "Kept.md", "# kept", "/vault-a");
+  unsealWrites();
+  restoreDurableHandoff();
+  vi.mocked(api.createNote).mockRejectedValueOnce(new Error("already exists: Kept.md"));
+  vi.mocked(api.readNote).mockResolvedValueOnce("# kept");
+  await expect(flushHandoff()).resolves.toBe(true);
+  expect(api.createNote).toHaveBeenCalledOnce();
+  expect(api.writeNote).not.toHaveBeenCalled();
+  expect(stored()).toEqual([]);
+  expect(handoffPending("/vault-a")).toBe(false);
+});
+
+test("a restored create whose name now holds other text keeps its own as a conflicted copy, and overwrites nothing", async () => {
+  // S1208 RA review r15: an existing destination is neither overwritten nor a reason to drop the
+  // payload.
+  const stored = () => [...store.keys()].filter((key) => key.startsWith("grove.saveHandoff.") && (store.get(key) ?? "").includes("Kept.md"));
+  sealWrites();
+  void queueVaultCreate("note", "Kept.md", "# kept", "/vault-a");
+  unsealWrites();
+  restoreDurableHandoff();
+  vi.mocked(api.createNote).mockRejectedValueOnce(new Error("already exists: Kept.md"));
+  vi.mocked(api.readNote).mockResolvedValueOnce("someone else's note");
+  await expect(flushHandoff()).resolves.toBe(true);
+  expect(api.writeNote).not.toHaveBeenCalled();
+  const copy = vi.mocked(api.createNote).mock.calls[1];
+  expect(copy?.[0]).not.toBe("Kept.md");
+  expect(copy?.[0]).toMatch(/^Kept.*\.md$/);
+  expect(copy?.[1]).toBe("# kept");
+  expect(stored()).toEqual([]);
+});
+
+test("a window holding a path for another window's rename counts it until DONE moves its tabs and bookmarks", async () => {
+  // S1208 RA review r15: the receiving window had no tracked work while it waited for DONE, so
+  // its close could finish first. DONE then moved its tabs and bookmarks (Workspace.followMove,
+  // through ops.moved) after the close's last flush.
+  vi.useFakeTimers();
+  const bus = localSaveBus();
+  const atMoved: boolean[] = [];
+  const order: string[] = [];
+  await installPathBarrier({
+    hold() {},
+    release() {},
+    flush: async () => true,
+    retarget() {},
+    discard() {},
+    moved: async () => { atMoved.push(workPending()); order.push("moved"); },
+  }, { bus, self: "note-1" });
+  const acks: unknown[] = [];
+  await bus.listen("grove-path-ack", (payload) => { acks.push(payload); });
+  await bus.emit("grove-path-hold", { id: "t1", from: "main", path: "Old.md" });
+  await vi.waitFor(() => expect(acks).toHaveLength(1));
+  expect(pendingWork()).toEqual(["“Old.md”, which another window is moving or deleting"]);
+  const destroy = vi.fn(async () => { order.push("destroy"); });
+  const confirm = vi.fn(async () => false);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  try {
+    await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushForClose(async () => true), QUIT_FLUSH_MS, undefined, confirm, () => workPending(), freezeForClose);
+    const closing = handler({ preventDefault() {} });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(destroy).not.toHaveBeenCalled();
+    await bus.emit("grove-path-done", { id: "t1", from: "main", ok: true, to: "New.md" });
+    await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS);
+    await closing;
+    expect(atMoved).toEqual([true]);
+    expect(order).toEqual(["moved", "destroy"]);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(workPending()).toBe(false);
+  } finally {
+    resetEditGateForTests();
+  }
+});
+
+test("a rename whose follow-up save throws still moves tabs and bookmarks, and ends its tracked work", async () => {
+  // S1208 RA review r15: after the backend rename, a rejected follow-up save skipped followMove,
+  // so tabs and bookmarks kept the old name.
+  const notes = editors();
+  const ws = renameWs(notes, "Old.md");
+  vi.spyOn(notes, "flush").mockImplementation(async (which?: (path: string) => boolean) => {
+    if (which?.("New.md")) throw new Error("save refused");
+    return true;
+  });
+  await expect(renameFile(ws, "Old.md", "New")).rejects.toThrow("save refused");
+  expect(api.renamePath).toHaveBeenCalledWith("Old.md", "New.md");
+  expect(ws.followMove).toHaveBeenCalledOnce();
   expect(workPending()).toBe(false);
 });

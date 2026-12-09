@@ -18,6 +18,7 @@ import { flushHandoff, handoffInFlight, preserveAccepted } from "./vaultWrite";
 import { cancelGestures, freezeEdits, freezeInSteps, workPending, workSettled } from "./editGate";
 
 export { editsFrozen, freezeEdits, freezeInSteps, installInputGuard, pendingWork, trackWork, workPending } from "./editGate";
+export { handoffInFlight } from "./vaultWrite";
 
 /**
  * Editing stops while a closing window waits for its native destruction (S1208 RA review r7, r8).
@@ -59,12 +60,14 @@ export async function flushOpenSaves(notes: () => Promise<unknown>): Promise<boo
 /**
  * The close's flush: first the tracked work the user accepted (a rename's link updates), then
  * every save, including what that work wrote. False while tracked work is still running
- * (S1208 RA review r9). The close's deadline bounds the wait.
+ * (S1208 RA review r9), or while a replay an earlier flush sent is still waiting for the backend
+ * (review r15): this flush did not see it, so its clean result does not cover it. The close's
+ * deadline bounds the wait.
  */
 export async function flushForClose(notes: () => Promise<unknown>): Promise<boolean> {
   await workSettled();
   const ok = await flushOpenSaves(notes);
-  return ok && !workPending();
+  return ok && !workPending() && !handoffInFlight();
 }
 
 export interface CloseWindow {
@@ -138,15 +141,21 @@ export async function bindCloseFlush(
         const frozen = tryFreeze(freeze);
         thaw = frozen.thaw;
         if (!frozen.ok) clean = false;
-        for (let round = 0; clean && stillPending?.() && round < 3; round++) clean = await flushUntilClean(flush, deadline);
-        if (clean && stillPending?.()) clean = false;
+        // A replay still waiting for the backend is pending too, whatever the caller counts: a
+        // later flush can finish clean without it (S1208 RA review r15).
+        const pending = () => (stillPending?.() ?? false) || handoffInFlight();
+        for (let round = 0; clean && pending() && round < 3; round++) clean = await flushUntilClean(flush, deadline);
+        if (clean && pending()) clean = false;
         // Local main (0163ba8): what is still unsaved goes in the durable handoff record and is
         // written when the vault next opens, so the window can go without asking. The gate stops
         // the user's ordinary edits only. Accepted work (a rename, its link updates) and replays
         // still waiting for the backend can change things after the last check, so the record
         // has to account for them separately: not while tracked work runs (S1208 RA review r9;
         // the record holds text, not the steps left), and the default keep refuses while a
-        // replay is in flight (keepForNextOpen, review r14). Either way the close asks.
+        // replay is in flight (keepForNextOpen, review r14). Then the close asks. A close is
+        // clean, and neither keeps nor asks, only when the last check found no unsaved change,
+        // no tracked work and no replay in flight (review r15); a replay's stored record stays
+        // until its write is acknowledged, however the window goes.
         if (!clean && frozen.ok && !workPending() && tryPreserve(preserve)) clean = true;
         if (!clean && !confirmUnsaved) {
           // Not kept and no one to ask: the window stays, with the edits, and can be closed again.

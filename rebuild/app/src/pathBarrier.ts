@@ -4,7 +4,8 @@
 
 import { retryDelay } from "./fileSave";
 import { beginHoldDrain } from "./holdDrain";
-import { isUnder, movedPath } from "./paths";
+import { trackWork } from "./editGate";
+import { fileName, isUnder, movedPath } from "./paths";
 import { type SwitchIo, switchIo } from "./vaultSwitch";
 import { flushHandoff } from "./vaultWrite";
 
@@ -197,13 +198,21 @@ export async function installPathBarrier(ops: PathOps, io?: Pick<SwitchIo, "bus"
   if (!resolved) return;
   const bus = resolved.bus;
   const self = resolved.self;
-  const held = new Map<string, { under: (path: string) => boolean; from: string; epoch?: number }>();
+  const held = new Map<string, { under: (path: string) => boolean; from: string; epoch?: number; untrack: () => void }>();
+  // A held path is work this window accepted until DONE is handled: a close waits for it and
+  // counts it, so the retarget and Workspace.followMove (tabs, bookmarks) that DONE brings are
+  // not left out of the close's flush and durable keep (S1208 RA review r15).
+  const settled = (id: string) => {
+    held.get(id)?.untrack();
+    held.delete(id);
+  };
   await bus.listen(HOLD, (payload) => {
     const body = bodyOf(payload);
     if (!body.id || !body.path || body.from === self) return;
     const from = body.path;
     const under = (path: string) => isUnder(path, from);
-    held.set(body.id, { under, from, epoch: ops.epoch?.() });
+    held.get(body.id)?.untrack();
+    held.set(body.id, { under, from, epoch: ops.epoch?.(), untrack: trackWork(`“${fileName(from)}”, which another window is moving or deleting`) });
     ops.hold(under);
     void (async () => {
       let ok = false;
@@ -229,15 +238,16 @@ export async function installPathBarrier(ops: PathOps, io?: Pick<SwitchIo, "bus"
       if (follow && typeof follow.then === "function") {
         void follow.then(() => {
           if (!held.has(body.id!)) return;
-          held.delete(body.id!);
+          // Released after the follow-up, so the close counts this until both are done.
           ack();
           after();
+          settled(body.id!);
         }, () => { /* stay held; the initiator retries DONE */ });
         return;
       }
-      held.delete(body.id!);
       ack();
       after();
+      settled(body.id!);
     };
     if (body.ok && body.to) {
       const next = body.to;
@@ -254,8 +264,8 @@ export async function installPathBarrier(ops: PathOps, io?: Pick<SwitchIo, "bus"
       settle(ops.removed?.(mine.under, mine.epoch), () => { ops.release(mine.under); });
       return;
     }
-    held.delete(body.id);
     ack();
     ops.release(mine.under);
+    settled(body.id);
   });
 }

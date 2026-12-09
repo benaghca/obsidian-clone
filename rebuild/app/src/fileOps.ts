@@ -251,7 +251,16 @@ async function relocateNow(ws: Workspace, from: string, to: string) {
   // Other windows flush and hold this path before the rename. A failed peer
   // save aborts quietly: there is no dialog, and the file stays where it is.
   // The vault captured here is checked again in the same turn as renamePath.
-  await coordinatePaths(from, to, () => relocateHeld(ws, from, to, vault));
+  // The whole rename is work the user accepted, from asking the other windows to hold until they
+  // are told it is done and this window's tabs and bookmarks follow (Workspace.onMove): a close
+  // waits for it and counts it, so its bookmark move is in the close's flush and durable keep,
+  // and the other windows are not left holding the path (S1208 RA review r14, r15).
+  const untrack = trackWork(`the tabs and bookmarks for “${fileName(to)}”`);
+  try {
+    await coordinatePaths(from, to, () => relocateHeld(ws, from, to, vault));
+  } finally {
+    untrack();
+  }
 }
 
 async function relocateHeld(ws: Workspace, from: string, to: string, vault: string): Promise<boolean> {
@@ -275,25 +284,22 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
       return false;
     }
     const epoch = ws.vault?.fileEpoch?.() ?? 0;
-    // From the backend's rename until tabs and bookmarks follow it (Workspace.onMove), this is
-    // work the user accepted: a close waits for it and counts it, so its bookmark move is in the
-    // close's flush and durable keep instead of landing after them (S1208 RA review r14).
-    const untrack = trackWork(`the tabs and bookmarks for “${fileName(to)}”`);
+    await api.renamePath(from, to);
+    const swap = (p: string) => movedPath(p, from, to);
+    ws.editors.move(under, swap);
+    retargetCanvases(under, swap);
+    retargetDrawings(under, swap);
+    retargetHandoff(vault, under, swap);
+    moved = true;
+    releaseSaves(ws, under);
+    // The hold blocked a retry of the old path. The queue now names the new one. The file has
+    // moved whatever these saves do, so tabs and bookmarks follow it even when one throws
+    // (S1208 RA review r15); the failure is still reported.
     try {
-      await api.renamePath(from, to);
-      const swap = (p: string) => movedPath(p, from, to);
-      ws.editors.move(under, swap);
-      retargetCanvases(under, swap);
-      retargetDrawings(under, swap);
-      retargetHandoff(vault, under, swap);
-      moved = true;
-      releaseSaves(ws, under);
-      // The hold blocked a retry of the old path. The queue now names the new one.
       await flushHandoff();
       await flushSaves(ws, (p) => isUnder(p, to));
-      await ws.followMove(swap, epoch);
     } finally {
-      untrack();
+      await ws.followMove(swap, epoch);
     }
     // Asks first; the link updates the user accepts are tracked on their own (links/update.ts).
     fileSettings.renamed(from, to, before, sources);

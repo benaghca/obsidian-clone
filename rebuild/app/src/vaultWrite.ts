@@ -196,11 +196,12 @@ const later: LaterJob[] = [];
 const sending = new Map<string, string>();
 const sendingConfig = new Map<string, string>();
 /**
- * Replays a flush took out of the queues and has not seen settle (S1208 RA review r14). Their
- * durable records are still in storage, but nothing in memory names them, so a commit now
- * (persistOwn) would sweep them as stale.
+ * Replays a flush took out of the queues and has not seen settle, by durable key ("" for a
+ * deferred job, which has none), with how many are in flight under it (S1208 RA review r14,
+ * r15). Nothing in the queues names them, so persistOwn keeps these keys live until the write
+ * is acknowledged (which drops the key) or put back in its queue.
  */
-let flying = 0;
+const flying = new Map<string, number>();
 const knownKeys = new Set<string>([STORE]);
 let captureDirty: () => DirtySnap[] = () => [];
 let captureConfig: () => ConfigSnap[] = () => [];
@@ -233,7 +234,7 @@ export function handoffPending(vault = backendRoot()): boolean {
 
 /** A flush's replay is still waiting for the backend: the queues do not account for it. */
 export function handoffInFlight(): boolean {
-  return flying > 0;
+  return flying.size > 0;
 }
 
 export function queuedNote(vault: string, path: string): string | undefined {
@@ -575,7 +576,8 @@ function persistOwn(): boolean {
     if (!key.startsWith(STORE + ".")) continue;
     // A .obsidian record lives until a write acknowledges it, whoever's write it is.
     if (itemKind(key) === "c" && obsidianRecordKey(disk, key)) continue;
-    if (!live.has(key) && !dropKey(key)) ok = false;
+    // A replay still waiting for the backend is the record's only owner (S1208 RA review r15).
+    if (!live.has(key) && !flying.has(key) && !dropKey(key)) ok = false;
   }
   if (ok) releaseLosers();
   return ok;
@@ -989,9 +991,13 @@ export async function flushHandoff(): Promise<boolean> {
   // rechecks the source vault, the seal, and a path hold in that same turn.
   let propDone: Promise<void> | null = null;
   // Each replay taken out of the queues above counts until it settles (S1208 RA review r14).
-  const fly = <T>(work: Promise<T>): Promise<T> => {
-    flying += 1;
-    return work.finally(() => { flying -= 1; });
+  const fly = <T>(key: string, work: () => Promise<T>): Promise<T> => {
+    flying.set(key, (flying.get(key) ?? 0) + 1);
+    return work().finally(() => {
+      const left = (flying.get(key) ?? 1) - 1;
+      if (left > 0) flying.set(key, left);
+      else flying.delete(key);
+    });
   };
   if (props.length) {
     const stopProps = (from: number) => {
@@ -1023,7 +1029,7 @@ export async function flushHandoff(): Promise<boolean> {
     propReplay = propDone;
   }
   await Promise.all([
-    ...noteEntries.map((saved) => fly((async () => {
+    ...noteEntries.map((saved) => fly(saved.key, async () => {
       const id = noteKey(saved.vault, saved.path);
       if (pathGen(saved.path) > saved.gen) {
         ack(saved.key, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path)) }));
@@ -1040,8 +1046,8 @@ export async function flushHandoff(): Promise<boolean> {
         failed = true;
         if (!notes.has(id)) notes.set(id, saved);
       } finally { sending.delete(id); }
-    })())),
-    ...configEntries.map((saved) => fly((async () => {
+    })),
+    ...configEntries.map((saved) => fly(saved.key, async () => {
       const id = configKey(saved.vault, saved.name);
       sendingConfig.set(id, saved.text);
       const requeue = () => {
@@ -1054,7 +1060,7 @@ export async function flushHandoff(): Promise<boolean> {
       } catch {
         requeue();
       } finally { sendingConfig.delete(id); }
-    })())),
+    })),
     // Each .obsidian file's lane: every window's edits, oldest first, merged onto the file as it
     // is now. A refusal keeps them all in the lane (and its durable records) for the next try;
     // it holds a close or a switch up only if some edit isn't in the durable record.
@@ -1065,32 +1071,49 @@ export async function flushHandoff(): Promise<boolean> {
         if (!obsidianDurable(vault, file)) failed = true;
       }
     }),
-    ...jobs.map((job) => fly((async () => {
+    ...jobs.map((job) => fly(job.key, async () => {
+      const done = (entry: FileEntry) => {
+        ack(job.key, (body) => ({ ...body, structural: (body.structural ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.kind === job.kind)) }));
+        job.resolve?.(entry);
+      };
       try {
         const entry = job.kind === "folder"
           ? await track(api.createFolder(job.path))
           : await track(api.createNote(job.path, job.content, job.vault));
-        ack(job.key, (body) => ({ ...body, structural: (body.structural ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.kind === job.kind)) }));
-        job.resolve?.(entry);
-      } catch {
+        done(entry);
+      } catch (err) {
+        // The create may have landed with its acknowledgement lost (the page stopped first).
+        const landed = await createdBefore(job.kind, job.path, job.content, err).catch(() => null);
+        if (landed) {
+          done(landed);
+          return;
+        }
         failed = true;
         if (!structural.includes(job)) structural.push(job);
       }
-    })())),
-    ...files.map((job) => fly((async () => {
-      try {
-        const raw = decodeBytes(job.b64);
-        if (job.op === "replace") await track(api.replaceFileBytes(job.path, raw));
-        else await track(api.writeFileBytes(job.path, raw));
+    })),
+    ...files.map((job) => fly(job.key, async () => {
+      const raw = decodeBytes(job.b64);
+      const done = () => {
         ack(job.key, (body) => ({ ...body, bytes: (body.bytes ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.op === job.op)) }));
         job.resolve?.();
-      } catch {
+      };
+      try {
+        if (job.op === "replace") await track(api.replaceFileBytes(job.path, raw));
+        else await track(api.writeFileBytes(job.path, raw));
+        done();
+      } catch (err) {
+        // A new file's bytes already there, the same ones: an earlier write landed unacknowledged.
+        if (job.op === "write" && isExisting(err) && (await sameBytes(job.path, raw).catch(() => false))) {
+          done();
+          return;
+        }
         failed = true;
         if (!bytesJobs.includes(job)) bytesJobs.push(job);
       }
-    })())),
+    })),
     ...(propDone ? [track(propDone)] : []),
-    ...copyJobs.map((job) => fly((async () => {
+    ...copyJobs.map((job) => fly(job.key, async () => {
       try {
         if (backendRoot() !== job.vault || writesSealed()) {
           failed = true;
@@ -1103,26 +1126,64 @@ export async function flushHandoff(): Promise<boolean> {
           if (!copies.includes(job)) copies.push(job);
           return;
         }
-        const entry = await api.createNote(job.path, content, job.vault);
+        let entry: FileEntry;
+        try {
+          entry = await api.createNote(job.path, content, job.vault);
+        } catch (err) {
+          const landed = await createdBefore("note", job.path, content, err).catch(() => null);
+          if (!landed) throw err;
+          entry = landed;
+        }
         ack(job.key, (body) => body);
         job.resolve?.(entry);
       } catch {
         failed = true;
         if (!copies.includes(job)) copies.push(job);
       }
-    })())),
-    ...deferred.map((job) => fly((async () => {
+    })),
+    ...deferred.map((job) => fly("", async () => {
       try {
         await job.run();
       } catch {
         failed = true;
         if (!later.includes(job)) later.push(job);
       }
-    })())),
+    })),
   ]);
   if (failed || retryLanes) scheduleRetry();
   else if (!handoffPending(vault)) clearRetry();
   return !failed;
+}
+
+function isExisting(err: unknown): boolean {
+  return /^already exists/i.test(err instanceof Error ? err.message : String(err));
+}
+
+function entryAt(path: string, isDir: boolean): FileEntry {
+  const slash = path.lastIndexOf("/");
+  return { path, name: path.slice(slash + 1), is_dir: isDir, mtime_ms: 0, ctime_ms: 0, size: 0 };
+}
+
+async function sameBytes(path: string, raw: Uint8Array): Promise<boolean> {
+  const there = new Uint8Array(await api.readFileBytes(path));
+  return there.length === raw.length && there.every((byte, i) => byte === raw[i]);
+}
+
+/**
+ * A replayed create refused because `path` already exists (S1208 RA review r15): the earlier
+ * create can have landed after the page that sent it stopped, so its record was never
+ * acknowledged. The existing file is never overwritten and the payload is never dropped only
+ * because the name is taken. A note with the same text (or an empty payload, nothing to keep)
+ * is that create; any other text is kept as a conflicted copy beside it. A folder has no
+ * payload. Null for any other refusal: the job stays queued.
+ */
+async function createdBefore(kind: string, path: string, content: string, err: unknown): Promise<FileEntry | null> {
+  if (!isExisting(err)) return null;
+  if (kind === "folder") return entryAt(path, true);
+  if (content === "") return entryAt(path, false);
+  const there = await api.readNote(path);
+  if (there === content || editorForm(there) === editorForm(content)) return entryAt(path, false);
+  return entryAt(await keepConflictCopy(path, content), false);
 }
 
 export function replayHandoff(): Promise<boolean> {
@@ -1154,7 +1215,7 @@ export function resetHandoffForTests(): void {
   lanes.clear();
   obsLastAt = 0;
   propReplay = null;
-  flying = 0;
+  flying.clear();
   sending.clear();
   sendingConfig.clear();
   captureDirty = () => [];

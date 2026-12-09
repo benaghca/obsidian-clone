@@ -1,6 +1,7 @@
 // Edits that arrive after a vault seal, a peer thaw, a delete, or a second
 // drawing view. Each one used to land in the wrong vault, get dropped, or
 // overwrite a newer scene. No window is opened.
+import { resetEditGateForTests } from "./editGate";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "./api";
 import { discardCanvases } from "./canvas/pending";
@@ -79,6 +80,9 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  // A path hold is tracked work until DONE (S1208 RA review r15); a test whose peer never
+  // sends it must not leave that work to the next test.
+  resetEditGateForTests();
   resetVaultSwitchForTests();
   unsealWrites();
   resetHandoffForTests();
