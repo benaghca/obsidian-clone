@@ -28,7 +28,7 @@ On main, Esc after an embed's edit button collapsed the selection inside its sou
 `src/editor/webEmbed.test.ts` asserted a web page embed stays drawn with the caret at offset 8, which is inside its source (`![|…`). It now checks the caret at the end of its line (still drawn) and inside the source (source shows).
 
 ### PDF frame focus (`src/editor/embeds.ts`)
-_Changed in review round 1 (see the end of these notes): the guard now ends 400 ms after the frame's load event and when the widget goes._
+_Changed in review round 1, then replaced in review round 2 (see the end of these notes): there is no focus guard now; a PDF the viewer would open with a dialog waits for a click._
 Found while testing: Chromium's PDF viewer focuses itself as its frame loads, so keys typed into the note right after a PDF embed appears (for example after accepting `Doc.pdf` from the completion list) go into the frame and are lost. It also made the test's own setup flaky. A PDF embed drawn while the note has focus now hands focus back to the note if its frame takes it within two seconds (a `window` blur listener, removed after 2 s). 7 lines. Gap: a user who clicks into a brand-new PDF within those two seconds gets the note focused once; the next click works. Not checked in WebKitGTK (the real app), where the viewer is PDF.js; the guard does nothing if the frame never takes focus.
 
 ## 2. Base table: link properties as links
@@ -94,7 +94,7 @@ Repro (test fixture): `Jobs/Echo.md` has `owner: "[[./Owner]]"`, `Jobs/Owner.md`
 - Focus is handed back after the blur event, not inside it. Doing it inside moves `document.activeElement` back, but Chromium keeps sending keys to the frame.
 - Check: about 300 ms after the PDF has loaded, which is inside round 1's 2 s window, a real click into the frame keeps focus in the frame, and typed `zz` does not reach the note. Round 1's `embeds.ts` fails with "clicking into the loaded PDF focuses it, and focus stays there".
 - Check: after the load, the note gets focus back and typed keys land in it, in order.
-- **Not fixed: keys typed while the viewer holds focus.** These are the keys in the roughly 80 ms between the viewer taking focus and the note getting it back. I tried:
+- _Superseded in review round 2 (below): the cause is the viewer's error/password dialog, and such a PDF now waits for a click._ **Not fixed in round 1: keys typed while the viewer holds focus.** These are the keys in the roughly 80 ms between the viewer taking focus and the note getting it back. I tried:
   - giving focus back synchronously
   - `window.focus()` first
   - `inert` on the frame
@@ -147,4 +147,113 @@ Repro (test fixture): `Jobs/Echo.md` has `owner: "[[./Owner]]"`, `Jobs/Owner.md`
 
 ### Still not done
 - The real Tauri app was not run. Per FIX_r1 this is not a blocker.
+
+# Review round 2 fixes (FIX_r2, review FAIL at da0ae36)
+
+Every fix has a check with real CDP input. Each was proved against da0ae36 by putting back that file's da0ae36 version on its own, running the check, and restoring the file (`/tmp/grove-s1208-fw-scratch/on-old2.sh`, logs `old2-*.log`). For the PDF checks I used a soft copy of `test-embed-typing.mjs` that reports every check instead of stopping at the first, so one run shows all of them.
+
+### BLOCKER: typing on after completing a PDF embed
+**What I tried in headless Chromium.** I used a temporary switch in `PdfWidget`. Each mode accepted `![[Doc.p` from the completion list and typed 27 keys straight on, with no waiting. Screenshots and logs are in `/tmp/grove-s1208-fw-scratch/pdfx*.png` and `pdfx*.log`.
+
+| Mode | Readable one-page PDF | Unreadable stub (`%PDF-1.4 %%EOF`) |
+|---|---|---|
+| no guard | kept: frame never took focus | **lost**: focus taken ~110–350 ms after Enter |
+| round-1 guard | kept | kept this run, but focus was taken (lost keys in earlier runs) |
+| `visibility:hidden` until load + 300 ms | kept | **lost** |
+| `inert` until load + 300 ms | kept | **lost** |
+| `display:none` for 800 ms | kept | **lost** |
+| `#toolbar=0` | kept | **lost** |
+| `sandbox="allow-scripts allow-same-origin"` | kept, but **the viewer is blocked** (sad-page icon) | kept, same |
+
+**The cause.** Chromium's viewer does not focus itself as a readable PDF loads. It takes focus only by opening its modal dialog, "Error: Failed to load PDF document." with a Reload button. A password prompt is a modal dialog of the same kind. Every PDF check in round 1 used the test's unreadable stub, so the "viewer focuses itself as it loads" finding was really this dialog.
+
+**The fix (`media.ts`, `editorHost.ts`, `editor/embeds.ts`, `editor/host.ts`, `blocks.css`).**
+- `pdfOpensQuietly(bytes)` checks the bytes the embed reads anyway. It passes a file that:
+  - has `%PDF-` in its first KB,
+  - names its catalog (`/Root` in a trailer within 64 KB of either end, or, for a damaged file, `/Type /Catalog` anywhere),
+  - and has no `/Encrypt`.
+- A file that passes is drawn in the viewer at once, as before.
+- Any other file shows "“Bad.pdf” may not be a readable PDF, or may ask for a password." with a **Show it** button, which loads it in the viewer on a click.
+- The round-1 time-window focus guard is gone, so a click into a loading PDF is never taken back.
+- `media()` exposes the check as `quiet`, computed once from the bytes `holdBlob` already reads. That avoids a second read and a `fetch` of the blob URL, which the app's CSP (`connect-src`) does not allow.
+
+**Checks (`test-embed-typing.mjs`).**
+- Complete `![[Doc.p` (a readable PDF) and type 35 keys straight on. All land, in order, and the frame never takes focus. Then the same for `![[Bad.p` (the unreadable stub): all keys land, and the embed shows the note with no viewer. Clicking **Show it** loads the viewer, and the note keeps its text.
+- A click into `Doc.pdf` right after its frame's load event keeps focus in the PDF. `zz` typed then does not reach the note. This is the deliberate-interaction SHOULD-FIX below.
+- The test's `Doc.pdf` is now a real one-page PDF. `Bad.pdf` is the old stub.
+- On da0ae36 (`embeds.ts`), four checks fail:
+  - "the PDF viewer never took the focus (Bad.pdf)"
+  - "the unreadable Bad.pdf waits: a note, no viewer"
+  - "clicking into the PDF just after it loads focuses it, and focus stays there"
+  - "keys typed then do not land in the note"
+
+  In earlier runs it also lost keys: `![[Bad.pdf]] stilltyping`.
+- This branch passed the soft copy three runs out of three, and the strict test each time.
+
+**The production viewer (WebKitGTK).** The app on Linux is WebKitGTK 2.54.3 here (`pacman -Q webkit2gtk-4.1`).
+- It shows PDFs with its bundled PDF.js 6.1.200. I extracted it from the library's `.gresource.PdfJSGResourceBundle` section.
+- PDF.js sets `isViewerEmbedded = window.parent !== window`. It calls `pdfViewer.focus()` only from its own key handling and presentation mode, and its `viewer.html` has no `autofocus`.
+- So in WebKitGTK the viewer should not take focus as a PDF loads, and the problem is Chromium's. That includes WebView2, which the Windows build would use.
+- I read this from the source and did not run it: the real app was not started.
+- Gap: in WebKitGTK, PDF.js shows its errors and password prompt inside the frame, so the click-to-show box there is a small extra step, not a fix for anything.
+
+**Limits.**
+- An encrypted PDF that needs no password (restrictions only) also waits for a click.
+- A PDF the heuristic passes but the viewer still cannot open would still bring up the dialog. An example is a file with a catalog but broken page data.
+- The full-tab PDF view is unchanged. Opening a file in a tab is a deliberate act.
+
+### SHOULD-FIX: missing-note creation used a different target from lookup
+- `links/internal.ts` `newNoteTarget(target, from)` decodes the target exactly as lookup does (`bareTarget`: Markdown escapes, then percent-decoding). From that it:
+  - places `./` and `../` beside the note at `from`,
+  - normalises any other path,
+  - returns null for a target with no note name (`./`, `.`, `..`, `Crew/`, `.md`, empty) or one that climbs above the vault folder, encoded or not.
+- `workspace.ts` `openLink` creates the note through it. A bare name still goes to the new-note folder.
+- Unit test (`internal.test.ts`): every created path then resolves by the same target. This covers encoded, missing and existing parent-relative links, an encoded `../` climbing out, and folder-only targets.
+- Browser check (`test-relative-links.mjs`, new), all with real clicks in Live Preview in `Jobs/Alpha.md`:
+  - `[café](./Caf%C3%A9.md)` creates and opens `Jobs/Café.md`, not `Jobs/Caf%C3%A9.md`. The same link then finds it, and a second click creates nothing.
+  - `[up](../../Out.md)`, `[up2](%2E%2E/%2E%2E/Out2.md)` and `[[./]]` open nothing and create no file.
+  - `[ada](../Crew/Ada.md)` opens the existing note.
+- On da0ae36 (`workspace.ts`), the check fails with "[café](./Caf%C3%A9.md) creates and opens Jobs/Café.md ("Jobs/Caf%C3%A9.md")".
+
+### SHOULD-FIX: links in a page preview created missing notes from the wrong note
+- `EditorHost.openLink` takes an optional `from`, the note the link is written in. `editorHost.ts` passes it to `ws.openLink` along with the root editor's pane.
+- The preview's own host passes the previewed note (`origin`).
+- The canvas card host passes `from`, falling back to the card's note. Before, a missing relative link in a file card was created beside the canvas.
+- Check (`test-relative-links.mjs`): Ctrl+hover `[[Crew/Ivo]]` in `Jobs/Alpha.md`, then click the missing `[[./New]]` inside the preview. That creates and opens `Crew/New.md` in the same single pane, the preview closes, and no `Jobs/New.md` is created.
+- On da0ae36 (`hoverPreview.ts`), the check fails with "(opened Jobs/New.md)".
+
+### SHOULD-FIX: deliberate PDF interaction during the guard window
+Fixed by removing the guard, as described under the BLOCKER. The check clicks right after the frame's own load event, which is inside da0ae36's 400 ms window. It fails on da0ae36 and passes here.
+
+### SHOULD-FIX: a Base cell's background focused its field on any button
+- `bases/view.ts`: the `td` mousedown handler now acts on the primary button only, like the link wrapper's.
+- In this layout a cell's value fills the `td`, so the test narrows Alpha's value to 60% to expose the cell's own background (checked with `elementFromPoint`).
+- Check: a right press and a middle press there leave the field unfocused and open nothing, each checked right after the press. A primary click there still edits.
+- On da0ae36 (`view.ts`), the check fails with "right-clicking the cell background does not start editing".
+
+### NITs
+- The comment above the completion test now says what the test does: keys typed straight on, without waiting, stay in the note.
+- The End-key workaround is left as is, as FIX_r2 says.
+
+### Integration with main 1a9b644 (read-only `git merge-tree`, no merge)
+- `rebuild/app/package.json` conflicts:
+  - In `test`, keep main's additions (`test-audit-frames.mjs` in `node --test`, `test-pdf.mjs`, `test-obsidian-vault.mjs`) alongside this branch's `test-embed-typing.mjs`, which goes after `test-math-typing`.
+  - In `posttest`, take this branch's line, which ends `test-bases-links.mjs && test-relative-links.mjs`.
+- `rebuild/app/src/editor/embeds.ts` now also conflicts, in one hunk inside `PdfWidget.load`. Keep this branch's block (`show`, the quiet check, the **Show it** box) with main's `showPdf(frame, url)` in place of `frame.src = url`. Keep main's `createPdfFrame(fileName(path))` and its import.
+- `editorHost.ts` merges cleanly. PDFs keep main's `allowPdfBlob` step, and `quiet` sits beside it.
+- Main's offline audit allows only `pdfFrame.ts` and `webEmbed.ts` to create frames. This branch creates no new frame.
+
+### Tests run (all through gheavy)
+- `tsc --noEmit` is clean.
+- vitest passes for `links/internal`, `media` and `shell/hoverPreview`.
+- `test-relative-links.mjs`, `test-bases-links.mjs` and `test-embed-typing.mjs` pass.
+- Full suite, run command by command (`full.sh`, now 107 commands with `test-relative-links.mjs`): 103 passed.
+  - vitest (all files), `test-embed-typing.mjs`, `test-bases-links.mjs` and `test-relative-links.mjs` passed in the suite.
+  - `test-r27a.mjs` and `test-r27g.mjs` fail on main too, as before.
+  - `test-feel.mjs` (quick switcher hitch budget) and `test-bases-edge.mjs` ("10k scroll p95 16.8 max 33.3") are frame-time budgets. Both passed when rerun alone. The suite ran with other agents' builds on the machine.
+  - Tracked screenshots were restored.
+
+### Net line change (this round, da0ae36..HEAD)
+- Production: +106/−64, net +42. Of that, `embeds.ts` is −12 and `editorHost.ts` is +5; the rest is the two helpers, the openLink `from` plumbing, CSS and the button guard.
+- Tests: a new 81-line script, about +85 in the two existing scripts, and +44 in unit tests.
 
