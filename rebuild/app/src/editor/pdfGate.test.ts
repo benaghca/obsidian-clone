@@ -1,6 +1,7 @@
 import { EditorState, type TransactionSpec } from "@codemirror/state";
-import { expect, it } from "vitest";
-import { gateEffects, pdfGate, releasePdfAt, waitingOf } from "./embeds";
+import { expect, it, vi } from "vitest";
+import { gateEffects, notePdfs, pdfGate, releasePdfAt, waitingOf } from "./embeds";
+import { markdownSyntax } from "./syntax";
 
 const start = (doc: string) => EditorState.create({ doc, extensions: [pdfGate] });
 const edit = (state: EditorState, spec: TransactionSpec) => state.update(spec).state;
@@ -30,6 +31,56 @@ it("an edit that makes an embed without touching its source holds it, near or fa
   s = start("item\n\n    ![[C.pdf]]\n");
   s = edit(s, { changes: { from: 0, insert: "- " }, userEvent: "input.type" });
   expect(texts(s)).toEqual(["![[C.pdf]]"]);
+});
+
+it("reads a callout as its painter does: an edit that makes it paint a PDF holds that PDF, in either direction", () => {
+  // ">     ![[A.pdf]]" under the header: the note's parse sees a paragraph with a PDF in it; the
+  // body painter, without "> ", sees four spaces of indented code. Deleting the four spaces (right up
+  // to the embed) makes the painter paint it, while the note's parse is unchanged there.
+  let s = start("> [!note]\n>     ![[A.pdf]]\n\nend");
+  const span = (st: EditorState) => [{ from: at(st, "![["), to: at(st, "]]", 2) }];
+  expect(notePdfs(s.doc)).toEqual({ top: span(s), paint: [] });
+  s = edit(s, { changes: { from: at(s, "![[") - 4, to: at(s, "![[") }, userEvent: "delete.backward" });
+  expect(notePdfs(s.doc)).toEqual({ top: span(s), paint: span(s) });
+  expect(texts(s)).toEqual(["![[A.pdf]]"]);
+  // A ` in the title closed on the next line: one code span to the note, a PDF to the body painter.
+  // Saved, it is in both readings' place as drawn and is not held by an edit elsewhere.
+  s = start("> [!note] `label\n> ![[B.pdf]]`\n\nend");
+  expect(notePdfs(s.doc)).toEqual({ top: [], paint: [{ from: at(s, "![["), to: at(s, "]]", 2) }] });
+  s = edit(s, { changes: { from: s.doc.length, insert: " more" }, userEvent: "input.type" });
+  expect(waitingOf(s)).toEqual([]);
+  // Pasted, it is held.
+  s = start("intro\n\n");
+  s = edit(s, { changes: { from: 7, insert: "> [!note] `label\n> ![[B.pdf]]`\n\nend" }, userEvent: "input.paste" });
+  expect(texts(s)).toEqual(["![[B.pdf]]"]);
+  // A table in a callout's body is painted from its own text, mapped back through the "> ".
+  s = start("> [!note] T\n> | a |\n> | --- |\n> | ![[C.pdf]] |\n");
+  expect(notePdfs(s.doc).paint).toEqual([{ from: at(s, "![["), to: at(s, "]]", 2) }]);
+});
+
+it("stops parsing once the last .pdf is gone from the note", () => {
+  const parse = vi.spyOn(markdownSyntax.language.parser, "parse");
+  try {
+    let s = start("intro\n\n![[A.pdf]] and ![[B.pdf]]\n\nend");
+    s = edit(s, { changes: { from: 0, insert: "x" }, userEvent: "input.type" });
+    expect(parse).toHaveBeenCalled();
+    // The first PDF deleted: the other is still there, so the gate still reads the note.
+    s = edit(s, { changes: { from: at(s, "![[A"), to: at(s, "![[B") }, userEvent: "delete.backward" });
+    parse.mockClear();
+    s = edit(s, { changes: { from: 0, insert: "y" }, userEvent: "input.type" });
+    expect(parse).toHaveBeenCalled();
+    // The last one's ".pdf" deleted a letter at a time: from then on, typing parses nothing.
+    for (const ch of ["f", "d", "p"]) s = edit(s, { changes: { from: at(s, ch + "]]"), to: at(s, ch + "]]", 1) }, userEvent: "delete.backward" });
+    expect(s.sliceDoc(at(s, "![["), at(s, "]]", 2))).toBe("![[B.]]");
+    parse.mockClear();
+    for (let i = 0; i < 20; i++) s = edit(s, { changes: { from: s.doc.length, insert: "z" }, userEvent: "input.type" });
+    expect(parse).not.toHaveBeenCalled();
+    // Typed back, it is read (and held) again.
+    s = edit(s, { changes: { from: at(s, ".]]", 1), insert: "pdf" }, userEvent: "input.type" });
+    expect(texts(s)).toEqual(["![[B.pdf]]"]);
+  } finally {
+    parse.mockRestore();
+  }
 });
 
 it("an edit beside an embed already in the note holds nothing", () => {

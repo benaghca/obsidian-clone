@@ -535,6 +535,27 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await sleep(1500);
   check(await count('.cm-content .callout iframe[title="Broken.pdf"]') === 1 && await count('.cm-content .callout .pdf-embed-hold') === 0, 'drawn again, it is in its viewer: once shown it does not ask again');
 
+  // ---- the other way round: a callout line ">     ![[Broken.pdf]]" right under the header. The
+  // note's parse sees the paragraph go on, with a PDF in it; the callout paints its body without
+  // "> ", where four spaces make code, so it paints no PDF. Delete those spaces, up to the embed
+  // (the embed's text is not touched, and to the note's parse nothing changed there), then Live
+  // Preview and type on: the callout now paints a PDF, which waits. (Done in Source mode: in Live
+  // Preview a saved embed on the caret's line is drawn while the caret is beside it, as in Obsidian,
+  // so the caret cannot reach its start without starting it.)
+  await reset('intro\n\n> [!note]\n>     ![[Broken.pdf]]\n\nend');
+  check(await count('.cm-content .callout') === 1 && await count('.cm-content .callout .pdf-embed') === 0 && await noFrame(), 'saved, the callout paints its indented line as code, with no PDF');
+  // Setup: Source mode, the caret just before the embed (as a click there puts it).
+  await run(() => { ws.setMode('source'); const d = ws.view.state.doc.toString(); ws.view.dispatch({ selection: { anchor: d.indexOf('![[') } }); ws.view.focus(); });
+  await sleep(300);
+  for (let i = 0; i < 4; i++) await press('ArrowLeft', 8);
+  await press('Backspace');
+  await press('ArrowDown'); await press('ArrowDown'); await press('End');
+  await is('intro\n\n> [!note]\n> ![[Broken.pdf]]\n\nend|', 'Shift+ArrowLeft four times and Backspace delete the spaces up to the embed');
+  await watchFocus();
+  await run(() => { ws.setMode('live'); ws.view.focus(); });
+  await stillTyping(`intro\n\n> [!note]\n> ![[Broken.pdf]]\n\nend${steady}|`, 'four spaces deleted before an embed in a callout, then Live Preview');
+  check(await count('.cm-content .callout .pdf-embed .pdf-embed-hold') === 1, 'Broken.pdf, which the callout now paints, waits in its box there');
+
   // ---- a PDF waiting in a wide table, scrolled out of sight inside the table (which scrolls
   // sideways), is not on screen: the palette command leaves it until the table is scrolled to it
   // A wide window, so the note (at its readable line length) is narrower than its pane.
@@ -611,6 +632,32 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await click('.cm-content .callout-title');
   await sleep(500);
   check(await count('.cm-content .callout.is-collapsed') === 0 && await waitsAsBox('Broken.pdf') && await noFrame(), 'unfolded, Broken.pdf still waits in its box');
+  // Inside the note's scroller but out of sight in a box that scrolls (a callout made to scroll, as a
+  // CSS snippet might), or hidden: not on screen, so not offered.
+  await run(() => document.head.append(Object.assign(document.createElement('style'), { id: 'zz-clip', textContent: '.cm-content .callout-content { max-height: 4em; overflow: auto; }' })));
+  await reset('intro\n');
+  await press('ArrowDown');
+  await send('Input.insertText', { text: `> [!note] Long\n${Array.from({ length: 12 }, (_, i) => `> line ${i + 1}\n`).join('')}> ![[Broken.pdf]]\n\nend` });
+  await sleep(1000);
+  const clipped = await run(() => {
+    const box = document.querySelector('.cm-content .callout .pdf-embed-hold')?.getBoundingClientRect(), content = document.querySelector('.cm-content .callout-content').getBoundingClientRect(), note = document.querySelector('.cm-scroller').getBoundingClientRect();
+    return box && { top: Math.round(box.top), contentBottom: Math.round(content.bottom), noteBottom: Math.round(note.bottom) };
+  });
+  check(!!clipped && clipped.top > clipped.contentBottom && clipped.top < clipped.noteBottom, `Broken.pdf waits in a callout that scrolls, below its sight but inside the note's (${JSON.stringify(clipped)})`);
+  check(!(await palette('show pdfs')).includes(COMMAND), 'scrolled away inside the callout, it is not offered');
+  await press('Escape');
+  const calloutAt = await run(() => { const b = document.querySelector('.cm-content .callout-content').getBoundingClientRect(); return { x: Math.round(b.x + 40), y: Math.round(b.y + 10) }; });
+  await send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...calloutAt, deltaX: 0, deltaY: 2000 });
+  await sleep(500);
+  check((await palette('show pdfs')).includes(COMMAND), 'scrolled into sight inside the callout, it is offered');
+  await press('Escape');
+  await run(() => { document.getElementById('zz-clip').textContent = '.cm-content .callout .pdf-embed { visibility: hidden; }'; ws.view.focus(); });
+  await sleep(300);
+  check(!(await palette('show pdfs')).includes(COMMAND), 'hidden (visibility: hidden), it is not offered');
+  await press('Escape');
+  await run(() => { document.getElementById('zz-clip').remove(); ws.view.focus(); });
+  await sleep(300);
+  check(await waitsAsBox('Broken.pdf') && await noFrame(), 'all the while, Broken.pdf still waits in its box');
 
   // ---- a click into a PDF just after its frame loads (a fraction of a second: while da0ae36's
   // guard still took focus back) keeps the focus there; keys then go to the PDF, not the note

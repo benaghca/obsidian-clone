@@ -14,20 +14,10 @@ import { kept } from "../memo";
 import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
 import { fragmentOf, withCalloutFootnotes } from "./footnoteView";
+import { calloutParts } from "./calloutText";
 import { BlockWidget, decorate, onDestroy, type Painted, paintLines, paintRange, paintWith, release } from "./render";
 
-export interface CalloutHeader {
-  /** As written, lower-cased ("tldr"). */
-  type: string;
-  title: string;
-  fold: "" | "+" | "-";
-}
-
-/** The first line of a blockquote, read as a callout's header (null: a plain quote). */
-export function calloutHeader(line: string): CalloutHeader | null {
-  const m = /^\s*>\s?\[!([^\]\s]+)\]([+-]?)[ \t]*(.*)$/.exec(line);
-  return m ? { type: m[1].toLowerCase(), title: m[3].trim(), fold: m[2] as CalloutHeader["fold"] } : null;
-}
+export { type CalloutHeader, calloutBody, calloutHeader } from "./calloutText";
 
 // Each type's icon and colour token, and its aliases.
 const KINDS: [IconName, string, string[]][] = [
@@ -52,20 +42,14 @@ export function calloutKind(type: string): { icon: IconName; color: string } {
   return { icon: kindIcon, color };
 }
 
-/** The callout's body: its lines after the header, without their "> ". */
-export const calloutBody = (text: string) =>
-  text
-    .split("\n")
-    .slice(1)
-    .map((l) => l.replace(/^\s*> ?/, ""))
-    .join("\n");
-
 /** The callouts folded or unfolded by a click, by their text: drawn again (scrolled away and back), they stay so. */
 const toggled = new WeakMap<EditorView, Set<string>>();
 
 export class CalloutWidget extends BlockWidget {
   toDOM(view: EditorView) {
-    const header = calloutHeader(this.text.split("\n", 1)[0])!;
+    // Its title and body, and where they are in its text (the PDF gate reads them the same way).
+    const { header: found, titleAt, body, bodyAt } = calloutParts(this.text);
+    const header = found!;
     const kind = calloutKind(header.type);
     // The title is markdown too: painted from the header line, after "[!type] ".
     const titleText = header.title || header.type[0].toUpperCase() + header.type.slice(1);
@@ -74,27 +58,12 @@ export class CalloutWidget extends BlockWidget {
     const titled: Painted = header.title
       ? withCalloutFootnotes(this.text, "title", owner, () => decorate(titleText, view, this.chain), at)
       : decorate(titleText, view, this.chain);
-    // Where its title and body are in its text: the title after "[!type] ", each body line after its "> ".
-    const lines = this.text.split("\n");
-    const titleAt = header.title ? lines[0].indexOf(header.title, lines[0].indexOf("]") + 1) : -1;
-    const lineAt: number[] = [];
-    for (let i = 0, at = 0; i < lines.length; at += lines[i].length + 1, i++) lineAt.push(at);
-    const bodyAt = (pos: number) => {
-      for (let k = 1; k < lines.length; k++) {
-        const prefix = /^\s*> ?/.exec(lines[k])?.[0].length ?? 0;
-        const len = lines[k].length - prefix;
-        if (pos <= len) return lineAt[k] + prefix + pos;
-        pos -= len + 1;
-      }
-      return null;
-    };
     const inner = h("div", { class: "callout-title-inner" });
     paintRange(titled, inner, 0, titleText.length);
     const title = h("div", { class: "callout-title" }, h("div", { class: "callout-icon" }, icon(kind.icon)), inner);
     const content = h("div", { class: "callout-content" });
     const box = h("div", { class: "callout", "data-callout": header.type, "data-callout-fold": header.fold }, title, content);
     box.style.setProperty("--callout-color", `var(--color-${kind.color})`);
-    const body = calloutBody(this.text);
     let painted: Painted | null = null;
     if (body.trim()) {
       // Its tasks can be ticked: line k of the body is line k + 1 of the callout.
