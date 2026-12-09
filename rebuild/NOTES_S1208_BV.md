@@ -152,3 +152,21 @@ Not changed on the branch, as asked. At integration, the conflict is on the sing
 - `tsc --noEmit` clean; `vitest run src/bases` 505 pass; `npm run audit:offline` passes.
 - Full chain command by command: 98 passed on the first pass under heavy load; the nine failures were `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` (the same four that fail on main) and `test-geometry`, `test-canvas-cards`, `test-drawing-editor`, `test-bases-group-order`, `test-bases-kanban`, which all passed when rerun alone.
 - Diff since `9648ef3` (`git diff --numstat`): `linkPath.ts` +5/-1, `linkText.ts` +7/-1, `linkPath.test.ts` +9, the browser test +17/-2.
+
+## Review round 5 (FAIL) fixes
+
+Branch tip for the fixes: `d761808` (the notes commit after it changes only this file). Every build and test ran through `gheavy`, one at a time.
+
+### Blocker: `[[..md]]` made `Ctx.md`
+The empty-part and dot-stem check ran before the `.md` was taken off. `..md` passed it, became the stem `.`, and the dot-segment join turned that into the row's folder, so a missing `[[..md]]` made and opened `Ctx.md`. The resolver never maps that spelling to `Ctx.md` (it looks for the file `..md` or a note named `.`), so every activation made the wrong note again. Fix (`linkPath.ts`): the check now runs after the `.md` is stripped, so a stem of `.` or `..` is refused with the "Can't make a note" notice. A literal file named `..md` is not made (the same refusal as a stem of `.` from a path). Unit cases: `..md`, `...md`, `./..md`, `Sub/..md`, `%2E%2Emd` are all null; on the previous `linkPath.ts` the test fails (`expected 'Ctx.md' to be null`).
+
+### Should-fix: a background tab hid a failed open
+The check was "does any tab in this pane show the note". A background tab with the note made a failed open look like a success. Now the outcome of this navigation is judged by the tab that was active: if after `ws.open` the active tab does not show the note, and it is the same tab still showing what it showed before, the open failed and a notice shows. If the tab's content changed to something else, a later navigation replaced this one on purpose and there is no notice. The browser test now opens `Ctx/Vanish.md` in a background tab first, then makes the load fail: the notice must show (every embedded view); the throwing-open case is unchanged. On the previous `linkText.ts` it fails (`a notice when the found note cannot be loaded`).
+
+### For integration (package.json)
+Unchanged since round 4: keep main's script additions and BV's `node scripts/test-bases-card-links.mjs` after `node scripts/test-bases-list.mjs` in `posttest`.
+
+### Checks on `d761808`
+- `tsc --noEmit` clean; `vitest run src/bases` 505 pass; `npm run audit:offline` passes.
+- Full chain command by command, under heavy shared load: 95 passed on the first pass. Failures: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` (the same four that fail on main) and eight timing-sensitive scripts, which passed when rerun alone: `vitest run`, `test-canvas-lazy`, `test-canvas-cards`, `test-bases-embed`, `test-bases-kanban-edge-scale`, `test-bases-edge`; `test-friction` and `test-geometry` failed again once in the rerun batch (frame budget 21.5 ms; friction budgets) and then passed alone both with this branch and with main's `src/`.
+- Diff since `31fddf0` (`git diff --numstat`): `linkPath.ts` +4/-3, `linkText.ts` +8/-3, `linkPath.test.ts` +6, the browser test +4.
