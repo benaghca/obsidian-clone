@@ -377,7 +377,7 @@ export class WebEmbedWidget extends DrawnWidget {
       if (e.button !== 0 || view.state.readOnly || view.state.facet(readingMode)) return;
       e.preventDefault();
       e.stopPropagation();
-      const line = dom.parentElement;
+      const line = dom.closest<HTMLElement>(".cm-line");
       const style = line ? getComputedStyle(line) : null;
       const full = line ? line.clientWidth - parseFloat(style!.paddingLeft) - parseFloat(style!.paddingRight) : Infinity;
       const w0 = dom.getBoundingClientRect().width;

@@ -64,9 +64,9 @@
   display: none;
 }
 
-/* Reading view's text span (for the I-beam) has no box of its own around an
-   embed: an inline box split around a block adds an empty line above and below. */
-.cm-reading-text:has(> :is(.markdown-embed, .file-embed)) {
+/* The text span (Reading view's I-beam target) has no box of its own around a
+   block-level embed: an inline box split around a block adds an empty line above and below. */
+.cm-reading-text:has(> :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed)) {
   display: contents;
 }
 
