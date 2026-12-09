@@ -1,6 +1,7 @@
 // Invisible save-loss holes: a rename that drops a pending edit, a failed
 // write that forgets the note is dirty, and a merge that deletes the source
 // anyway. These assert the behaviour the app must keep; they do not open a window.
+import { EditorState, type Transaction } from "@codemirror/state";
 import { beforeEach, afterEach, expect, test, vi } from "vitest";
 import mainSource from "./main.ts?raw";
 import { api } from "./api";
@@ -9,7 +10,7 @@ import { attachDrawing, discardDrawings, trackDrawing } from "./drawing/pending"
 import { deleteFile, mergeNote, renameFile } from "./fileOps";
 import { fileSave } from "./fileSave";
 import { NoteEditors } from "./noteEditors";
-import { bindCloseFlush, flushOpenSaves, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
+import { bindCloseFlush, blockInput, flushOpenSaves, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
 import { unsealWrites, writesSealed } from "./saveSeal";
 import { resetBackendRootForTests } from "./vaultRoot";
 import { resetHoldsForTests } from "./holdDrain";
@@ -829,7 +830,7 @@ test("a key typed while another save holds the close is saved before the window 
   expect(vi.mocked(api.writeNote).mock.invocationCallOrder[0]).toBeLessThan(destroy.mock.invocationCallOrder[0]);
   expect(confirm).not.toHaveBeenCalled();
   // The app passes what is still waiting.
-  expect(mainSource).toMatch(/bindCloseFlush\([^;]*confirmCloseUnsaved, \(\) => savesPending\(ws\.editors\)\)/);
+  expect(mainSource).toMatch(/bindCloseFlush\([^;]*confirmCloseUnsaved, \(\) => savesPending\(ws\.editors\)[,)]/);
   untrack();
 });
 
@@ -844,4 +845,94 @@ test("a close whose window could not be destroyed can be tried again", async () 
   const second = await Promise.resolve(handler({ preventDefault() {} })).then(() => "closed", (err: Error) => err.message);
   expect(destroy).toHaveBeenCalledTimes(2);
   expect(second).toBe("closed");
+});
+
+test("editing stays frozen while the window waits for its native destruction", async () => {
+  // S1208 RA review r7: destroy() only sends a request; the window goes away later, natively,
+  // and the page took input until then. An edit made after the last check for unsaved text was
+  // never saved. Now editing is frozen before that check, through the destruction, and thaws
+  // only if the window stays (here: the destruction fails).
+  const notes = editors();
+  await notes.load("Note.md");
+  let failDestroy!: (err: Error) => void;
+  const destroy = vi.fn(() => new Promise<void>((_, reject) => { failDestroy = reject; }));
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush(
+    { onCloseRequested: async (next) => { handler = next; }, destroy },
+    () => flushOpenSaves(() => notes.flush()),
+    QUIT_FLUSH_MS,
+    undefined,
+    vi.fn().mockResolvedValue(false),
+    () => savesPending(notes),
+    () => notes.freeze(),
+  );
+  const closing = Promise.resolve(handler({ preventDefault() {} })).catch((err: Error) => err.message);
+  await drain();
+  expect(destroy).toHaveBeenCalledOnce();
+  // The destruction is still on its way: a key now must not be taken.
+  notes.change("Note.md", { changes: { from: 3, insert: " typed while the window was going" } });
+  expect(notes.doc("Note.md")?.toString()).toBe("old");
+  expect(notes.hasUnsaved()).toBe(false);
+  // Nor a key in an editor on screen: its transaction is not applied.
+  const view = { update: vi.fn() };
+  const typed = EditorState.create({ doc: "old" }).update({ changes: { from: 3, insert: "!" }, userEvent: "input.type" });
+  (notes as unknown as { dispatch(trs: readonly Transaction[], view: unknown): void }).dispatch([typed], view);
+  expect(view.update).not.toHaveBeenCalled();
+  // Text from disk is still taken.
+  notes.acceptDisk("Note.md", "from disk");
+  expect(notes.doc("Note.md")?.toString()).toBe("from disk");
+  // The window stays after all: editing comes back.
+  failDestroy(new Error("could not destroy"));
+  expect(await closing).toBe("could not destroy");
+  notes.change("Note.md", { changes: { from: 9, insert: " typed after" } });
+  expect(notes.doc("Note.md")?.toString()).toBe("from disk typed after");
+  expect(notes.hasUnsaved()).toBe(true);
+  // The app freezes its editors and the page's input.
+  expect(mainSource).toMatch(/bindCloseFlush\([^;]*savesPending\(ws\.editors\), freezeForClose\)/);
+  expect(mainSource).toMatch(/function freezeForClose\(\)[\s\S]{0,200}ws\.editors\.freeze\(\)[\s\S]{0,100}blockInput\(window\)/);
+});
+
+test("every pass of the close drain shares one deadline", async () => {
+  // S1208 RA review r7: each extra pass started a deadline of its own, so the automatic drain
+  // could run for nearly four times QUIT_FLUSH_MS.
+  vi.useFakeTimers();
+  const slow = () => new Promise<boolean>((resolve) => { window.setTimeout(() => resolve(true), QUIT_FLUSH_MS * 0.75); });
+  let passes = 0;
+  const destroy = vi.fn().mockResolvedValue(undefined);
+  const confirm = vi.fn().mockResolvedValue(false);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush(
+    { onCloseRequested: async (next) => { handler = next; }, destroy },
+    () => { passes += 1; return slow(); },
+    QUIT_FLUSH_MS,
+    undefined,
+    confirm,
+    () => passes < 2, // something new is waiting after the first pass only
+  );
+  void handler({ preventDefault() {} });
+  await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS + 10);
+  // The second pass had a quarter of the budget left and did not finish in it.
+  expect(confirm).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS);
+  expect(destroy).not.toHaveBeenCalled();
+});
+
+test("a close blocks the page's own input until it is thawed", () => {
+  // S1208 RA review r7: canvases, drawings and settings fields take input outside the note
+  // editors. While the window waits for its destruction, the page's input is cancelled first.
+  expect(typeof blockInput).toBe("function");
+  // Node's EventTarget has no tree, so the page's handlers come after the block on the same
+  // target; in the page, a capture listener on window runs before every handler below it.
+  const page = new EventTarget();
+  const seen: string[] = [];
+  const unblock = blockInput(page);
+  for (const type of ["keydown", "beforeinput", "paste", "drop", "pointerdown"]) page.addEventListener(type, () => seen.push(type));
+  const key = new Event("keydown", { cancelable: true });
+  page.dispatchEvent(key);
+  for (const type of ["beforeinput", "paste", "drop", "pointerdown"]) page.dispatchEvent(new Event(type, { cancelable: true }));
+  expect(seen).toEqual([]);
+  expect(key.defaultPrevented).toBe(true);
+  unblock();
+  page.dispatchEvent(new Event("keydown", { cancelable: true }));
+  expect(seen).toEqual(["keydown"]);
 });

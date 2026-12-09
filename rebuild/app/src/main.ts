@@ -32,7 +32,7 @@ import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { refreshPropertyTypes } from "./editor/properties";
 import { fileSettings, keepConflictCopy, newNote } from "./fileOps";
-import { bindCloseFlush, flushOpenSaves, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
+import { bindCloseFlush, blockInput, flushOpenSaves, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
@@ -540,13 +540,22 @@ async function confirmCloseUnsaved(): Promise<boolean> {
   });
   return ok;
 }
+/** Editing stops while a closing window waits for its native destruction (S1208 RA review r7). */
+function freezeForClose(): () => void {
+  const thawNotes = ws.editors.freeze();
+  const unblock = blockInput(window);
+  return () => {
+    unblock();
+    thawNotes();
+  };
+}
 // Compositor close, Alt+F4, and Grove's own close button all emit close-requested.
 // The handler prevents the immediate destroy, writes everything still waiting, then destroys.
 if (isTauri) {
   void (async () => {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors));
+      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors), freezeForClose);
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }

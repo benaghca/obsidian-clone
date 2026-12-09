@@ -113,6 +113,8 @@ export class NoteEditors {
   });
   /** Latest text is not on disk. Kept apart from the timers: a failed save has no timer until its retry is armed. */
   private dirty = new Set<string>();
+  /** Open freezes: while any is open, no edit is taken, only text from disk (S1208 RA review r7). */
+  private frozen = 0;
   /** Path identity for an in-flight save, so a rename can retarget it. */
   private slots = new Map<string, SaveSlot>();
   /** Renames and deletes hold these paths so a new save cannot use the old name. */
@@ -368,6 +370,8 @@ export class NoteEditors {
 
   /** Every transaction of every pane's editor comes through here. */
   private dispatch(trs: readonly Transaction[], view: EditorView) {
+    // Frozen: an edit is not applied. CodeMirror puts back any DOM the browser changed.
+    if (this.frozen && trs.some((tr) => tr.docChanged && !tr.isUserEvent("external"))) return;
     view.update(trs);
     if (!trs.some((tr) => tr.docChanged)) return;
     const path = this.paneOfView.get(view)?.path;
@@ -484,6 +488,10 @@ export class NoteEditors {
   /** Apply a change to a note from outside its editors (wherever it is shown, or just its state). */
   change(path: string, spec: TransactionSpec) {
     const owner = this.owners.get(path);
+    if (this.frozen && !owner) {
+      const tr = this.states.get(path)?.update(spec);
+      if (tr?.docChanged && !tr.isUserEvent("external")) return;
+    }
     if (owner) {
       owner.dispatch(spec);
       return;
@@ -798,6 +806,20 @@ export class NoteEditors {
   }
 
   /** The notes whose text has not reached disk yet. */
+  /**
+   * Take no edit, in any editor or through `change`, until the returned function is called.
+   * Text from disk is still taken. A closing window freezes before its last check for unsaved
+   * text and stays frozen through its destruction, which completes after the page asked for it.
+   */
+  freeze(): () => void {
+    this.frozen += 1;
+    let open = true;
+    return () => {
+      if (open) this.frozen -= 1;
+      open = false;
+    };
+  }
+
   unsavedPaths(): string[] {
     return [...this.pending(() => true)].sort();
   }

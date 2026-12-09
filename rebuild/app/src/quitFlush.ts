@@ -12,8 +12,9 @@ import { settings } from "./settings/store";
 import { flushHandoff } from "./vaultWrite";
 
 /**
- * How long a close drains pending saves on its own. After that the window is destroyed only if
- * everything is saved, or the user chose to discard what is not; otherwise it stays open.
+ * How long a close drains pending saves on its own, all passes together (one deadline). After
+ * that the window is destroyed only if everything is saved, or the user chose to discard what is
+ * not; otherwise it stays open.
  */
 export const QUIT_FLUSH_MS = 2_000;
 
@@ -53,6 +54,11 @@ export interface CloseWindow {
  * (while a canvas, drawing, settings or handoff write still held the close) is not in that
  * flush's result. `stillPending` is asked right before the window is destroyed: anything still
  * waiting is flushed again, and asked about if that does not finish clean (S1208 RA review r6).
+ *
+ * `destroy()` only sends a request; the window goes away later, natively, and the page takes
+ * input until then. So editing is frozen (`freeze`) before that last check and stays frozen
+ * through the destruction. It thaws for the dialog and when `destroy()` fails (review r7). All
+ * passes of the drain share one deadline of `timeoutMs` from the close request.
  */
 export async function bindCloseFlush(
   win: CloseWindow,
@@ -61,6 +67,7 @@ export async function bindCloseFlush(
   remember?: () => void,
   confirmUnsaved?: () => Promise<boolean>,
   stillPending?: () => boolean,
+  freeze?: () => () => void,
 ): Promise<void> {
   let closing: Promise<void> | null = null;
   await win.onCloseRequested((event) => {
@@ -73,10 +80,14 @@ export async function bindCloseFlush(
       } catch (err) {
         console.error("Could not remember the workspace", err);
       }
-      let clean = await flushUntilClean(flush, timeoutMs);
-      for (let round = 0; clean && stillPending?.() && round < 3; round++) clean = await flushUntilClean(flush, timeoutMs);
+      const deadline = Date.now() + timeoutMs;
+      let clean = await flushUntilClean(flush, deadline);
+      // Nothing can be edited from here until the window is gone, so the passes converge.
+      let thaw = freezeSafely(freeze);
+      for (let round = 0; clean && stillPending?.() && round < 3; round++) clean = await flushUntilClean(flush, deadline);
       if (clean && stillPending?.()) clean = false;
       if (!clean && confirmUnsaved) {
+        thaw();
         let discard = false;
         try {
           discard = await confirmUnsaved();
@@ -87,11 +98,13 @@ export async function bindCloseFlush(
           closing = null;
           return;
         }
+        thaw = freezeSafely(freeze);
       }
       try {
         await win.destroy();
       } catch (err) {
         // The window is still open: a later close starts over instead of reusing this failure.
+        thaw();
         closing = null;
         throw err;
       }
@@ -105,14 +118,41 @@ export function requestClose(win: { close(): Promise<void> | void }): void {
   void win.close();
 }
 
+function freezeSafely(freeze?: () => () => void): () => void {
+  try {
+    return freeze?.() ?? (() => {});
+  } catch (err) {
+    console.error("Could not freeze editing for the close", err);
+    return () => {};
+  }
+}
+
+/**
+ * Stop the page's own input until the returned function is called: keys, text input, paste,
+ * drop and pointer presses are cancelled before any handler sees them, so a canvas, drawing or
+ * settings field takes no edit while a closing window waits to be destroyed (S1208 RA review r7).
+ */
+export function blockInput(target: Pick<EventTarget, "addEventListener" | "removeEventListener">): () => void {
+  const types = ["keydown", "keypress", "beforeinput", "paste", "cut", "drop", "pointerdown", "mousedown", "contextmenu"];
+  const block = (event: Event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  for (const type of types) target.addEventListener(type, block, true);
+  let open = true;
+  return () => {
+    if (open) for (const type of types) target.removeEventListener(type, block, true);
+    open = false;
+  };
+}
+
 /**
  * Try the flush, and when something is still dirty wait out the backoff and
- * try again, until every save is clean or `timeoutMs` from now. The deadline
+ * try again, until every save is clean or the `deadline` (a `Date.now()` time). The deadline
  * is not reset when a retry starts. A flush that never settles still loses
  * to the deadline. True only when a flush finished clean.
  */
-async function flushUntilClean(flush: () => Promise<unknown>, timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
+async function flushUntilClean(flush: () => Promise<unknown>, deadline: number): Promise<boolean> {
   let attempt = 0;
   while (true) {
     const remain = deadline - Date.now();
