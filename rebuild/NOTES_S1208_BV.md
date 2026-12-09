@@ -133,4 +133,4 @@ Fix, in a new `src/bases/linkPath.ts` (`links/internal.ts` untouched, the decodi
 ### Checks on `0b02b65`
 - `tsc --noEmit` clean; `vitest run src/bases` passes; `npm run audit:offline` passes.
 - Full chain command by command: 102 pass. Failures: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` (the same four that fail on main), and `src/shell/unlinked.test.ts` "is quick on a long note" (303 ms against a 300 ms limit under load; passes alone).
-- Diff since `5bcba88`: `linkPath.ts` +60 (new), `linkText.ts` -37 net (moved), `list.ts` +9/-8, `mock/backend.ts` +2, `linkPath.test.ts` +50 (new), the browser test +40/-1.
+- Diff since `5bcba88` (`git diff --numstat`): `linkPath.ts` +56 (new), `linkText.ts` +10/-37 (code moved to `linkPath.ts`), `list.ts` +8/-7, `mock/backend.ts` +2, `linkPath.test.ts` +54 (new), the browser test +42/-3.
