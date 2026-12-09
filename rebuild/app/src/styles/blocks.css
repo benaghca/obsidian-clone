@@ -58,21 +58,21 @@
 .callout.is-collapsed .callout-content,
 .is-reading-mode .image-resize-corner,
 :is(.cm-callout, .cm-table-widget, .markdown-embed) .image-resize-corner,
-:is(.cm-line, .cm-reading-text) > .cm-widgetBuffer:has(+ :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed, .bases-embed, .drawing-embed)),
-:is(.cm-line, .cm-reading-text) > :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed, .bases-embed, .drawing-embed) + .cm-widgetBuffer,
+:is(.cm-line, .cm-reading-text) > .cm-widgetBuffer:has(+ .block-embed),
+:is(.cm-line, .cm-reading-text) > .block-embed + .cm-widgetBuffer,
 .markdown-embed-title:empty {
   display: none;
 }
 
-/* Around a block-level embed (a note, PDF, audio, video, web page, base or drawing
-   drawn in a line) neither the text span (Reading view's I-beam target) nor the widget
+/* Around a block-level embed (.block-embed: a note, file, PDF, audio, video, web page, base or
+   drawing drawn in a line; every such embed's widget gives its box that class) neither the text span (Reading view's I-beam target) nor the widget
    buffers above have a box: an inline box beside a block adds an empty line above and below. */
-.cm-reading-text:has(> :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed, .bases-embed, .drawing-embed)) {
+.cm-reading-text:has(> .block-embed) {
   display: contents;
 }
 /* The line then holds the embed's margins (they would collapse through it, outside the box
    CodeMirror measures). */
-.cm-line:has(> :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed, .bases-embed, .drawing-embed), > .cm-reading-text > :is(.markdown-embed, .file-embed, .pdf-embed, .media-embed.is-audio, .media-embed.is-video, .web-embed, .bases-embed, .drawing-embed)) {
+.cm-line:has(> .block-embed, > .cm-reading-text > .block-embed) {
   display: flow-root;
 }
 

@@ -165,7 +165,7 @@ export function resetSize(embed: string, sizeAt: number, sizeText: string | null
 }
 
 const missingBox = (text: string, onclick?: () => void) =>
-  h("span", { class: `internal-embed file-embed mod-empty${onclick ? " is-clickable" : ""}`, onclick }, text);
+  h("span", { class: `internal-embed block-embed file-embed mod-empty${onclick ? " is-clickable" : ""}`, onclick }, text);
 
 export class ImageWidget extends DrawnWidget {
   constructor(
@@ -286,7 +286,7 @@ export class MediaWidget extends DrawnWidget {
     if (size.width) el.style.width = `${size.width}px`;
     if (kind === "video" && size.height && el instanceof HTMLVideoElement) el.height = size.height;
     const actions = editButton();
-    const dom = h("span", { class: `internal-embed media-embed is-${kind}` }, el, actions);
+    const dom = h("span", { class: `internal-embed block-embed media-embed is-${kind}` }, el, actions);
     actions.addEventListener("mousedown", (e) => {
       e.preventDefault();
       const at = view.posAtDOM(dom);
@@ -356,7 +356,7 @@ export class PdfWidget extends DrawnWidget {
     if (size.width) frame.style.width = `${size.width}px`;
     if (size.height) frame.style.height = `${size.height}px`;
     const actions = editButton();
-    const dom = h("span", { class: "internal-embed pdf-embed" }, actions);
+    const dom = h("span", { class: "internal-embed block-embed pdf-embed" }, actions);
     actions.addEventListener("mousedown", (e) => {
       e.preventDefault();
       const at = view.posAtDOM(dom);
@@ -415,11 +415,11 @@ export class NoteEmbedWidget extends DrawnWidget {
     const tag = (el: HTMLElement) => { if (!this.preview) el.dataset.embedHref = this.target; return el; };
     if ((!path || !embeds) && !this.preview) return tag(missingBox(`“${name}” is not created yet. Click to create.`, open));
     if (!this.preview && path && embeds && embedStopped(path, embeds.pathOf(view), chain)) {
-      return tag(h("span", { class: "internal-embed file-embed is-clickable", onclick: open }, icon("file"), fileName(path)));
+      return tag(h("span", { class: "internal-embed block-embed file-embed is-clickable", onclick: open }, icon("file"), fileName(path)));
     }
     const content = h("div", { class: "markdown-embed-content" });
     const link = h("div", { class: "markdown-embed-link clickable-icon", "aria-label": "Open link", onclick: open }, icon("maximize-2"));
-    const dom = tag(h("span", { class: "internal-embed markdown-embed" }, h("div", { class: "markdown-embed-title" }, sub && !this.preview ? "" : noteName(path ?? name)), content, link));
+    const dom = tag(h("span", { class: "internal-embed block-embed markdown-embed" }, h("div", { class: "markdown-embed-title" }, sub && !this.preview ? "" : noteName(path ?? name)), content, link));
     if (!path || !embeds) {
       content.append(missingBox(`“${name}” is not created yet. Click to create.`, open));
       return dom;
@@ -556,7 +556,7 @@ export class BaseWidget extends DrawnWidget {
     const host = view.state.facet(editorHost)?.embeds;
     if (this.yaml === null && !this.path) return missingBox(`“${splitSubpath(this.target)[0]}” could not be found.`);
     if (!host?.base) return missingBox("This base can't be shown here.");
-    const dom = h("div", { class: "internal-embed bases-embed" });
+    const dom = h("div", { class: "internal-embed block-embed bases-embed" });
     const drawn = host.base(dom, this.embed(view, dom), view);
     if (this.yaml !== null) {
       // "Edit this block": the caret goes to its YAML, and the source shows (blocks.ts).

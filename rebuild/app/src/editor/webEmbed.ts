@@ -270,7 +270,7 @@ export class WebEmbedWidget extends DrawnWidget {
     const frame = h("div", { class: "web-embed-frame" });
     const bar = h("div", { class: "web-embed-bar" });
     const corner = h("div", { class: "web-embed-corner", "aria-label": "Drag to resize (double-click: default size)" });
-    const dom = h("div", { class: "web-embed", "data-url": url }, bar, frame, corner);
+    const dom = h("div", { class: "block-embed web-embed", "data-url": url }, bar, frame, corner);
     const widget = () => drawn.get(dom)?.widget ?? this;
 
     const button = (name: "rotate-cw" | "external-link" | "code-xml", label: string, run: (e: MouseEvent) => void) => {
