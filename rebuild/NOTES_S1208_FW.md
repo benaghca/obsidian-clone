@@ -443,3 +443,113 @@ Both new cases wait.
 ### Net line change (this round, 94bb800..HEAD)
 - Production: +150/−57, net +93. Most of it is `embeds.ts`: the field, the update flag, `sourceOf`, and the widget's decision. CSS accounts for about +20.
 - Tests: +168/−4 in `test-embed-typing.mjs`, and a new 35-line unit test.
+
+# Review round 5 fixes (FIX_r5, review FAIL at dbf918f)
+
+Every fix has a check with real CDP keys and clicks in `test-embed-typing.mjs`, and the gate has unit tests (`editor/pdfGate.test.ts`). They were proved against dbf918f by putting back its gate files and running a soft copy of the test that reports every check (`/tmp/grove-s1208-fw-scratch/on-old5.sh`, logs `old5-soft.log` and `new5-soft.log`). The files put back were `embeds.ts`, `editor.ts`, `livePreview.ts`, `noteEditors.ts`, `appCommands.ts` and `blocks.css`.
+- On dbf918f, 16 checks fail, covering every finding below, and the unit test fails 5 of 5.
+- On this branch the soft copy has 0 failures, and the strict test passes.
+- The test now finds a waiting embed by the file name its box shows, so the same checks run on both.
+
+### What changed: one waiting entry per PDF embed the user wrote
+Round 4 recorded every changed range in a note and held any PDF whose source (or block) a range touched. It was replaced, because:
+- a pane opened later started without the record;
+- one **Show PDF** dropped a whole range;
+- marks grew with every edit;
+- a block's PDFs were held for any edit in it.
+
+**`pdfGate` (`editor/embeds.ts`) is a state field holding one entry per PDF embed that waits: its source's span.**
+- **Adding entries.** A change made in the app (not `external`) is scanned around where it lands. The scan covers the changed lines, at most 1 KB either side, and only if `.pdf` appears there. It adds every PDF embed source the change wrote or touched:
+  - `![[x.pdf…]]`, including `\|` in a table, `![alt](x.pdf)`, `![alt](x.pdf "title")` and `![alt](<x y.pdf>)`;
+  - a deletion (empty) counts on either edge;
+  - an insertion only if it overlaps, so Enter or text typed just after an embed adds nothing.
+- **Mapping.** Entries are mapped through later changes.
+- **Removing entries.** An entry goes:
+  - when that embed is shown (`releasePdfAt`, its own span only);
+  - when its text is deleted;
+  - when a change from disk rewrites that embed (only that one).
+- **Cost.** Notes without PDF embeds keep an empty field. A test runs 2000 scattered edits over a 2000-line note: the field stays empty and the run takes well under its 2 s ceiling.
+
+**A pane opened on a note another pane shows starts with the note's entries.** `noteEditors.present` passes `waitingOf(owner.state)` to `createNoteState`, which sets the field's initial value.
+- A hold or a show dispatched in one pane is copied to the note's other panes (`gateEffects`, in `noteEditors.dispatch`), as changes already were.
+- The owner's cached state is updated for those as well.
+
+**`PdfWidget`** decides once it is in place, reading nothing until it starts.
+- **An embed the editor draws itself** waits if an entry overlaps its span. It also waits if it is drawn for the first time in an update that changed the text: for example, a code fence above it was deleted, so it became an embed. That case adds an entry, so redraws wait too.
+  - Each view keeps the spans it has drawn, mapped through changes. So an embed that was in the note before is not held when an edit redraws it, for example after the caret left its source and Enter was typed.
+- **An embed painted in a table or callout** is pinned to its own source: the k-th occurrence of its source text in the block, for the k-th embed of that source drawn there (`paintedSpan`).
+  - It waits only if that span has an entry. So editing other text in the block holds nothing, and showing it releases only it.
+  - When the counts differ (one occurrence is in code), it waits if any entry in the block has its exact text, and **Show PDF** releases none.
+
+### BLOCKER: a split opened after the edit
+- Check: complete `![[Broken.p` with Enter, type on, and see it wait. Then open a split of the note. Broken.pdf waits in both panes and nothing takes the focus. Then click back into the first pane, press Ctrl+End and type: every key lands. The round-4 check, splitting before typing, is kept.
+- On dbf918f the new pane started the viewer, which took the focus ("a split opened afterwards…", "typing on after the split: nothing took the focus", "no viewer started").
+
+### BLOCKER: one **Show PDF** released other embeds
+- Check: paste `![[Doc.pdf]]![[Broken.pdf]]` (`Input.insertText`), then **Show PDF** on Doc.pdf. Broken.pdf still waits, with nothing taking the focus, after each of these:
+  - its source is entered (ArrowLeft into it shows the source) and left;
+  - Source mode and back, when Doc.pdf is drawn in its viewer again.
+- The same with `![[Doc.pdf` and `![[Broken.pdf` typed into two cells of one table, the table drawn again.
+- On dbf918f all three fail. Its table check also failed at the click: a press on the box's button inside a table started editing the cell. The button now stops its own mousedown, so a table or callout it is painted in leaves it alone.
+
+### SHOULD-FIX: holding untouched PDFs, and the cost
+- Covered by the per-embed entries and the drawn-spans list above.
+- Checks: `Doc.pdf` and a `Remark.pdf` in a table cell are already in the note.
+  - Text typed in the next cell (the table draws its other cells again with each key) leaves Remark.pdf in its viewer.
+  - The table drawn again afterwards (Source mode and back) leaves Remark.pdf in its viewer.
+  - Enter typed just after Doc.pdf, then text, leaves Doc.pdf in its viewer.
+
+  On dbf918f the last two fail.
+- The 2000-edit unit test covers the bound.
+
+### SHOULD-FIX: narrow containers, and the keyboard in Live Preview
+**Sizing.**
+- The shared minimum width is now `min(160px, 100%)`.
+- The box has `contain: inline-size`, so its name and button never widen the line it is on. The frame is a replaced element, so it never did.
+- The button can wrap its words and is at most the box's width.
+
+Check, with the window at 420 px (CDP `Emulation.setDeviceMetricsOverride`) and the note 48 px wide:
+- the box is inside the note;
+- the button is inside the box;
+- the frame after **Show PDF** has the box's size.
+
+On dbf918f the 160 px minimum held the note at 160 px.
+
+**The keyboard.**
+- In Live Preview Tab indents, and that stays.
+- A new command, **Show the PDFs waiting in this note** (`editor:show-waiting-pdfs`), is offered only while one waits. It releases the note's entries and starts the waiting embeds. Ctrl+P, its name, then Enter, all as keys.
+- Check: a typed Doc.pdf waits; Ctrl+P opens the palette, which offers the command; Enter starts the viewer. Fails on dbf918f (no such command).
+- Tab and Enter in Reading view are still checked.
+
+### NIT: nothing is read while an embed waits
+The slow-read check now counts reads:
+- Locked.pdf is read 0 times while it waits, through the focus round trip;
+- after **Show PDF**, exactly once, and the viewer starts.
+
+### Limits (recorded, not fixed)
+- A damaged or locked PDF already in a note still starts the viewer when the note opens. This existed before FW.
+- An embed written in a pane, with every pane of that note then closed, loads like any other when the note opens again. The entries live in the open editors' state.
+- An embed that becomes one through an edit far from it is held when it is in view at that moment (the fence case). In a table or callout, or out of view, it is not held: those are judged by entries only.
+- In a table or callout whose occurrences cannot be pinned (the same source also in code), **Show PDF** shows that one but leaves the entry, so it waits again when drawn again.
+
+### Integration with main 0163ba8 (read-only `git merge-tree`, no merge)
+- `rebuild/app/package.json`: keep main's audit, PDF and vault tests alongside this branch's `test-embed-typing.mjs`. Keep this branch's `posttest` line.
+- `rebuild/app/src/editor/embeds.ts` has one hunk. Take main's `const frame = createPdfFrame(fileName(path));` with this branch's `if (size.width) frame.style.maxWidth = ...`.
+  - The merged `load()` calls main's `showPdf(frame, url)`. Every start goes through `load()`: the immediate one, **Show PDF** by click or Enter, and the new command (which clicks the buttons).
+- `noteEditors.ts`, `appCommands.ts`, `editor.ts` and `editorHost.ts` merge cleanly. `editorHost.ts` keeps main's blob authorization.
+
+### Tests run (all through gheavy)
+- `tsc --noEmit` is clean.
+- vitest passes for `pdfGate` (5 tests) and `livePreview`.
+- Full suite (`full.sh`, 107 commands): 105 passed, including:
+  - vitest on all files;
+  - the strict `test-embed-typing.mjs`;
+  - `test-canvas-hover.mjs`, `test-bases-links.mjs` and `test-relative-links.mjs`.
+- `test-r27a.mjs` and `test-r27g.mjs` fail on main too.
+- Tracked screenshots were restored.
+
+### Net line change (this round, dbf918f..HEAD)
+- Production: +168/−80, net +88.
+  - `embeds.ts` holds most of it: the per-embed field and scan, the drawn spans, `paintedSpan`, and the command's helpers.
+  - The rest: `noteEditors.ts` +9/−1 (copying entries and effects), `appCommands.ts` +4, and CSS +9/−2.
+- Tests: +143 in `test-embed-typing.mjs`, and the unit test rewritten (68 lines changed).
