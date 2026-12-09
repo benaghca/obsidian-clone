@@ -840,6 +840,8 @@ test("a close whose window could not be destroyed can be tried again", async () 
   let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
   await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, async () => true, QUIT_FLUSH_MS);
   await expect(handler({ preventDefault() {} })).rejects.toThrow("could not destroy");
-  await handler({ preventDefault() {} });
+  // The second request must try again, not hand back the first one's failure.
+  const second = await Promise.resolve(handler({ preventDefault() {} })).then(() => "closed", (err: Error) => err.message);
   expect(destroy).toHaveBeenCalledTimes(2);
+  expect(second).toBe("closed");
 });
