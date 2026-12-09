@@ -4,7 +4,7 @@ Branch `rebuild/s1208-pl` from local main 1a9b644. Brief: `briefs/PL.md`. Source
 
 ## What changed
 - **Note switch settles on its first frame** (`src/shell/pane.ts`, `src/styles/noteView.css`, `motion.css`, `theme.css`). Every switch to a note (quick switcher, back/forward, clicking a file) eased the note's column in from 0.6 opacity to 1 over 100 ms (`--anim-duration-fast`, ease-out; it was added in a1f9845 as "calm"). The note was readable on its first frame but only settled about 100 ms later. The fade is gone: the new note is drawn at full opacity on the frame it first appears, the same as a cut between two pages. Nothing else in the switch changed, so no flash or pop was added; in the test the new note is on screen, at full opacity, in the first frame after the key. Removed with it: the two `grove-note-in-*` keyframes, the `mod-note-in-*` rules, the `--anim-note-opacity-from` token (and its reduced-motion override), and the pane's `fade()` hook on the `"pane"` change.
-- **Canvas edge labels sit above cards** (`src/styles/canvas.css`). A label was `z-index: 1`, under cards (`z-index: 2`). On a short edge the label is wider than the gap between its cards, so the cards covered both ends of it: RA's "follow up" between cards 40 px apart showed only "low". Labels are now `z-index: 3`, so the whole label is drawn and takes its own hover, click and double-click wherever it overlaps a card. To keep what was above labels above them:
+- **Canvas edge labels sit above cards** (`src/styles/canvas.css`). A label was `z-index: 1`, under cards (`z-index: 2`). On a short edge the label is wider than the gap between its cards, so the cards covered both ends of it: RA's "follow up" between cards 40 px apart showed only "low". Labels are now `z-index: 3` (while no card is selected; see Review r1), so the whole label is drawn and takes its own hover, click and double-click wherever it overlaps a card. To keep what was above labels above them:
   - reconnect handles of a selected edge go from 3 to 4, so on a very short edge they still sit over the label (the r26 rule that a press on a handle over a label still edits the label on double-click is unchanged);
   - a card being edited is `z-index: 4`, so a label never covers text being typed;
   - the edge/card selection toolbar goes from 4 to 5, so it stays above the handles.
@@ -41,10 +41,64 @@ The headless first frame is the next frame after the key. RA measured 49–84 ms
 | "later", long edge, before → after | 9 → 9 | |
 
 ## Known gaps
-- A label is now drawn over any card under it, not only the cards it connects. Where a label overlaps a card's connection point, the label takes the pointer, so a new edge from that point has to start from an uncovered part of the dot, another side, or after moving the cards apart. A card being edited is above labels.
+- A label is drawn over any card under it, not only the cards it connects, but only while no card is selected (see Review r1). While a card is selected, labels are under the cards again, as on 1a9b644. A card being edited is above labels.
+- A connection point under a label does not show on hover alone: select the card first (one click on any uncovered part of it), then drag from the dot.
 - Below 45% zoom (title mode) labels are still hidden, as before.
 - No real-app (Tauri) rerun this round (see Measurements). The brief allows headless for these visual checks.
 - Obsidian's own drawing order for labels over cards was not observed here; the order follows the brief (labels readable over the cards they label).
 
+## Review r1 (FAIL at 0f5eaa3) and fixes
+Review: `grove-s1208-pl-review/REVIEW_PL_r1.md`, `FIX_r1.md`. The instant first-frame note switch is unchanged.
+
+- **Blocker 1: a short-edge label covered the connection points** (and resize handles) of the cards under it, so drag-to-connect from that side was impossible even with the card selected. Fix (`editing.ts` `selection()`, `canvas.css`): the canvas world gets `has-selected-cards` while any card is selected, and labels (except one being edited) drop to `z-index: 1`, under the cards, as before this round. So a selected card's dots and resizers are always on top, and with nothing selected the label is whole and on top. Reconnect handles (z 4) were already above labels. But a press on a handle looked up the label "beneath" the press with `elementsFromPoint` for every press (old `editing.ts:127`), found it, and `:135` then dropped the reconnect. Now the label beneath is looked up only to remember it for double-click editing, and a press on a handle always reconnects.
+- **Blocker 2: right-click kept an unrelated selection.** The menu built from `selected`/`selectedEdges` as they were. With Far selected, a right-click on the label's spot over Ada Park offered Delete for Far. Fix (`editing.ts` contextmenu): an unselected card, or an unselected edge (its line, label or handle), becomes the selection before the menu opens. This also fixes the older case of right-clicking an unselected edge line.
+- **Should-fix:** the toolbar check now asserts the toolbar is visible on the first frame after the click (it was a 150 ms wait). Reconnection is now exercised along with edge creation.
+- **Nit:** the comment that said cards cover labels is rewritten (`editing.ts` pointerdown, `canvas.css` label rule).
+
+New checks in `scripts/test-s1208-pl.mjs` (real CDP mouse events):
+- Edge toolbar and card menu on screen on frame 1.
+- After a card is edited and released, with nothing selected, the label is on top again.
+- Far selected, a real right-click on the label's spot over Ada Park, then Delete: Ada Park and its edges go, Far stays. Undo restores the exact file.
+- Edge "later" selected, a real right-click on the "follow up" label, then Delete: only `e2` goes. Undo restores it.
+- Tight layout: Alpha and Beta 20 px apart, label "follow up later" covering both facing dots.
+  - With nothing selected the label is whole.
+  - Select Alpha: its right dot is the topmost element.
+  - A real pointer drag (press, 12 moves, release) from it to Gamma saves `{fromNode: a, fromSide: right, toNode: c}`.
+  - Select the edge by its label: the `to` handle is topmost over the label.
+  - Drag it to Delta: the saved edge goes to `d`.
+  - Undo, then double-click the handle: the label editor opens and no card is added.
+
+On 0f5eaa3's `editing.ts` and `canvas.css` (same script, `PL_SURVEY=1`), 7 checks fail:
+- both right-click deletes and their undos (the menu acted on Far and on "later");
+- "right connection point is on top of the label";
+- the drag-to-connect (no edge saved);
+- the reconnect (edge still to `b`).
+
+The frame-1 toolbar and menu checks pass there too: the toolbar was already immediate, and only the test's wait changed. On b9c69ff all pass.
+
+Run through the gate after the fix:
+- `tsc --noEmit` clean.
+- Alone, each passing: `test-r26-fixes`, `test-canvas-edge-controls`, `test-canvas-edge-menu`, `test-canvas-board-menu`, `test-canvas-edges`, `test-canvas-edge-hover`, `test-canvas-hit-area`, `test-canvas-editing`, `test-r26-bugs`, `test-r24-bugs`.
+- Full `npm test`: vitest 134 files, 2,057 tests pass. The chain stopped at `test-r22-bugs` ("Document is not focused" from a clipboard write; load average about 20). Alone, it passed 26 of 26.
+- I then ran the remaining 88 scripts of `test` and `posttest` in order, under one gate hold, and 81 passed.
+  - `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math` fail as before, as environment failures (see Tests above).
+  - `test-bases-kanban` ("P1 warm open" long tasks 127/151 ms), `test-bases-kanban-move` (paint/reconcile timing) and `test-bases-list` ("10k warm open" long task 117 ms) failed on timing at load average about 18. Rerun alone, all three pass. This round does not touch Bases.
+- Tracked screenshots the runs rewrote were restored.
+
 ## Net line change (1a9b644..HEAD, not counting this notes file)
-App code: `pane.ts` +1/−17, `canvas.css` +8/−4, `motion.css` −14, `noteView.css` −7, `theme.css` −2 (net −35). Tests: `test-s1208-pl.mjs` +156, `test-r26-fixes.mjs` +5/−2, `package.json` +1/−1. Total 171 insertions, 47 deletions.
+App code:
+- `pane.ts` +1/−17
+- `editing.ts` +15/−3
+- `canvas.css` +11/−4
+- `motion.css` −14
+- `noteView.css` −7
+- `theme.css` −2
+
+That is net −20 lines of app code.
+
+Tests:
+- `test-s1208-pl.mjs` +270
+- `test-r26-fixes.mjs` +5/−2
+- `package.json` +1/−1
+
+Total 303 insertions, 50 deletions.
