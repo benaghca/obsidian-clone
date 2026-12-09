@@ -10,7 +10,7 @@ import { h, pressable } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
-import { displayValue, isFormulaError } from "./functions";
+import { displayValue, isFormulaError, type Value } from "./functions";
 import { arrangeGroups, groupRowsAsync, parseManual, type Entry, type RowGroup } from "./groups";
 import { linkNodes } from "./linkText";
 import { baseModel } from "./model";
@@ -127,11 +127,16 @@ export function createList(host: ListHost) {
     try { return displayValue(value); } catch { return "#ERROR!"; }
   }
 
-  /** The value as nodes: a list's items one by one, so a link can't be made across two items. */
+  /** The value as nodes: a list's items one by one at every nesting level, so a link can't be made across two items. */
   function propertyNodes(entry: Entry, key: string, path: string, text: string) {
     const value = entry.context.get(key);
     if (!Array.isArray(value) || isFormulaError(value)) return linkNodes(host.ws, host.group, path, text);
-    try { return value.flatMap((item, i) => [...(i ? [", "] : []), ...linkNodes(host.ws, host.group, path, displayValue(item))]); } catch { return [text]; }
+    const nodes = (item: Value, depth: number): (string | HTMLElement)[] => {
+      if (!Array.isArray(item)) return linkNodes(host.ws, host.group, path, displayValue(item));
+      if (depth > 50) throw Error("Value nesting is too deep");
+      return item.flatMap((inner, i) => [...(i ? [", "] : []), ...nodes(inner, depth + 1)]);
+    };
+    try { return nodes(value, 0); } catch { return [text]; }
   }
 
   function row(entry: Entry, index: number, size: number, markers: Model["listMarkers"], separator: string): HTMLElement {

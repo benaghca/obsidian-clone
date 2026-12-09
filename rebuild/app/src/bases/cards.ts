@@ -9,7 +9,7 @@ import { propertyIndex } from "../shell/propertyIndex";
 import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
 import type { Value } from "./expression";
-import { linkNodes } from "./linkText";
+import { leaves, linkNodes } from "./linkText";
 import { baseModel, noteKey } from "./model";
 
 export type BaseModel = ReturnType<typeof baseModel>;
@@ -187,10 +187,7 @@ export function createCardGrid(ws: Workspace, group: Group, scroller: HTMLElemen
       checkbox.disabled = true;
       box.append(checkbox);
     } else if (Array.isArray(value)) {
-      for (const item of value) {
-        if (item === null || item === "") continue;
-        box.append(h("span", { class: "property-pill is-tag" }, ...linkNodes(ws, group, entry.row.file.path, String(item))));
-      }
+      for (const item of leaves(value)) box.append(h("span", { class: "property-pill is-tag" }, ...linkNodes(ws, group, entry.row.file.path, item)));
     } else {
       box.append(...linkNodes(ws, group, entry.row.file.path, String(value)));
     }

@@ -1,10 +1,29 @@
 import { createNote, fileSettings } from "../fileOps";
+import { markdownURL } from "../links/internal";
 import { fileName, isNoteFile, parentDir } from "../paths";
 import { h } from "../shell/dom";
 import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
+import type { Value } from "./expression";
 
 const LINK = /!?\[\[([^\]|#\n]*)(#[^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
+
+/** A link target as the vault resolver reads it: Markdown escapes removed, percent escapes decoded once. */
+function decoded(name: string): string {
+  const text = markdownURL(name.trim());
+  try {
+    return /%[0-9a-f]{2}/i.test(text) ? decodeURIComponent(text) : text;
+  } catch {
+    return text;
+  }
+}
+
+/** The non-empty items of a list at every nesting level, as strings: a link is never drawn across two items. */
+export function leaves(value: Value, depth = 0): string[] {
+  if (value === null || value === "") return [];
+  if (!Array.isArray(value) || depth > 50) return [String(value)];
+  return value.flatMap((item) => leaves(item, depth + 1));
+}
 
 /** "a/b" + "../c/./d" as "a/c/d"; null when it climbs out of the vault. */
 function joinRelative(dir: string, rel: string): string | null {
@@ -21,12 +40,13 @@ function joinRelative(dir: string, rel: string): string | null {
  * Open a row's link. The note is looked up from the row's note, at the click, and opened by the path
  * found, so the target does not go through the link resolver a second time (which decodes percent
  * escapes and resolves from the active pane's note). A link to no note creates one beside the row's note
- * when the link is relative, and where `openLink` would put it otherwise.
+ * when the link is relative, and where `openLink` would put it otherwise. The new note is named from the
+ * target decoded the way the resolver decodes it, so the link finds it afterwards.
  */
 async function follow(ws: Workspace, group: Group, from: string, name: string, sub: string, where: Parameters<Workspace["openLink"]>[1]) {
   let path = name ? ws.resolve(name, from) : from;
   if (!path) {
-    let file = name.replace(/%20/g, " ");
+    let file = decoded(name);
     if (isNoteFile(file)) file = file.slice(0, -3);
     else if (fileName(file).toLowerCase() === ".md") return;
     if (/^\.\.?\//.test(file)) {

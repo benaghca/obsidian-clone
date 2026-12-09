@@ -44,8 +44,8 @@ const files = {
   'Projects/Contact.md': 'Projects contact page.\n',
   'Ctx/A%20B.md': 'Literal percent file.\n',
   'Ctx/A B.md': 'Decoy with a space.\n',
-  'Ctx/Epsilon.md': '---\nowner: "[[./Contact]] and [[Ctx/A%2520B]]"\nsplit:\n  - "[[North"\n  - "South]]"\nstatus: todo\n---\nEpsilon\n',
-  'Projects/Dashboard.md': '# Dashboard\n\n' + [['cards', 'Cards'], ['list', 'List'], ['kanban', 'Board']].map(([type, name]) => `\`\`\`base\nfilters: 'file.name == "Epsilon"'\nviews:\n  - type: ${type}\n    name: ${name}\n    order:\n      - file.name\n      - owner\n      - split\n${type === 'kanban' ? '    groupBy:\n      property: status\n' : ''}\`\`\`\n`).join('\n') + '\nEnd.\n',
+  'Ctx/Epsilon.md': '---\nowner: "[[./Contact]] and [[Ctx/A%2520B]] and [[./Z%2520Q]] and [[./Y%2520W]]"\nsplit:\n  - "[[North"\n  - "South]]"\nstatus: todo\n---\nEpsilon\n',
+  'Projects/Dashboard.md': '# Dashboard\n\n' + [['cards', 'Cards'], ['list', 'List'], ['kanban', 'Board']].map(([type, name]) => `\`\`\`base\nfilters: 'file.name == "Epsilon"'\nformulas:\n  nest: '[["[[North", "South]]"], "x"]'\nviews:\n  - type: ${type}\n    name: ${name}\n    order:\n      - file.name\n      - owner\n      - split\n      - formula.nest\n${type === 'kanban' ? '    groupBy:\n      property: status\n' : ''}\`\`\`\n`).join('\n') + '\nEnd.\n',
 };
 
 // Where each view draws a property's value, and what stands for a row there.
@@ -186,18 +186,22 @@ await withBrowser(async ({ send, run, press, click, move, point, check }) => {
     await sleep(400);
   };
   const scrollTo = async sel => { await run(sel => document.querySelector(sel).scrollIntoView({ block: 'center' }), sel); await sleep(400); };
-  const dropContact = () => run(async () => { const { api } = await import('/src/api.ts'); await api.deletePath('Ctx/Contact.md', true).catch(() => {}); await ws.vault.refreshFiles(); await ws.vault.refreshLinks(); });
+  const dropContact = () => run(async () => { const { api } = await import('/src/api.ts'); for (const p of ['Ctx/Contact.md', 'Ctx/Z%20Q.md', 'Ctx/Y%20W.md', 'Ctx/Z%2520Q.md', 'Ctx/Y%2520W.md']) await api.deletePath(p, true).catch(() => {}); await ws.vault.refreshFiles(); await ws.vault.refreshLinks(); });
   for (const view of Object.keys(VIEWS)) {
     const v = VIEWS[view];
     const tag = s => `${view} embedded: ${s}`;
     await dropContact();
     await dashboard();
-    assert.deepEqual(await shown(view, 'Epsilon', 'owner', 'Ctx'), { text: './Contact and Ctx/A%2520B', links: [['./Contact', null, true], ['Ctx/A%2520B', 'Ctx/A%2520B.md', false]] }, tag('owner'));
+    assert.deepEqual(await shown(view, 'Epsilon', 'owner', 'Ctx'), { text: './Contact and Ctx/A%2520B and ./Z%2520Q and ./Y%2520W', links: [['./Contact', null, true], ['Ctx/A%2520B', 'Ctx/A%2520B.md', false], ['./Z%2520Q', null, true], ['./Y%2520W', null, true]] }, tag('owner'));
     check(true, tag('[[./Contact]] is unresolved from the row (Ctx/Contact.md is absent), the percent link resolves to the literal file'));
     const raw = await shown(view, 'Epsilon', 'split', 'Ctx');
     assert.deepEqual(raw.links, [], tag(`split ${JSON.stringify(raw)}`));
     assert.ok(raw.text.includes('[[North') && raw.text.includes('South]]'), tag(`split text ${raw.text}`));
     check(true, tag('two list items "[[North" and "South]]" do not make a link across the items'));
+    const nested = await shown(view, 'Epsilon', 'formula.nest', 'Ctx');
+    assert.deepEqual(nested.links, [], tag(`nested list ${JSON.stringify(nested)}`));
+    assert.ok(nested.text.includes('[[North') && nested.text.includes('South]]') && nested.text.includes('x'), tag(`nested list text ${nested.text}`));
+    check(true, tag('items inside a nested list ("[[North", "South]]") do not make a link across the items either'));
 
     // Ctrl+hover on the percent link previews the literal file, not the decoy
     const percent = `${v.value('Epsilon', 'owner', 'Ctx')} a[data-preview-path="Ctx/A%2520B.md"]`;
@@ -224,6 +228,32 @@ await withBrowser(async ({ send, run, press, click, move, point, check }) => {
     await click(percent);
     await wait(async () => await active() === 'Ctx/A%20B.md', tag(`click opens the literal file (got ${await active()})`));
     check(true, tag('a click on [[Ctx/A%2520B]] opens Ctx/A%20B.md, not Ctx/A B.md'));
+
+    // A missing percent-encoded relative target is created under the name the resolver looks for later
+    const nth = n => `${v.value('Epsilon', 'owner', 'Ctx')} a.internal-link:nth-of-type(${n})`;
+    const hasFile = path => run(path => ws.vault.files.some(f => f.path === path), path);
+    await dropContact();
+    await dashboard();
+    await scrollTo(nth(3));
+    await run(sel => document.querySelector(sel).focus(), nth(3));
+    await press('Enter');
+    await wait(async () => await active() === 'Ctx/Z%20Q.md', tag(`Enter on [[./Z%2520Q]] creates Ctx/Z%20Q.md (got ${await active()})`));
+    check(await hasFile('Ctx/Z%20Q.md') && !await hasFile('Ctx/Z%2520Q.md'), tag('the note is named from the decoded target (Ctx/Z%20Q.md), not Ctx/Z%2520Q.md'));
+    await dashboard();
+    assert.deepEqual((await shown(view, 'Epsilon', 'owner', 'Ctx')).links[2], ['./Z%2520Q', 'Ctx/Z%2520Q.md', false], tag('the created note resolves'));
+    check(true, tag('afterwards [[./Z%2520Q]] resolves to the note that was created'));
+    await scrollTo(nth(3));
+    await click(nth(3));
+    await wait(async () => await active() === 'Ctx/Z%20Q.md', tag(`click opens the created note again (got ${await active()})`));
+    check(true, tag('a click on the resolved link opens it, with no second create'));
+    await dashboard();
+    await scrollTo(nth(4));
+    await click(nth(4));
+    await wait(async () => await active() === 'Ctx/Y%20W.md', tag(`click on [[./Y%2520W]] creates Ctx/Y%20W.md (got ${await active()})`));
+    check(await hasFile('Ctx/Y%20W.md') && !await hasFile('Ctx/Y%2520W.md'), tag('a click creates the decoded name too'));
+    await dashboard();
+    assert.deepEqual((await shown(view, 'Epsilon', 'owner', 'Ctx')).links[3], ['./Y%2520W', 'Ctx/Y%2520W.md', false], tag('the clicked note resolves'));
+    check(true, tag('afterwards [[./Y%2520W]] resolves too'));
   }
 
   // ---- the files keep Obsidian's formats

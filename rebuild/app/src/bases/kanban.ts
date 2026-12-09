@@ -27,7 +27,7 @@ import { moveHistory, reverseEdit, type MoveOp } from "./history";
 import type { EditResult } from "../editor/propertyEdit";
 import { inspectDocument, installMoves, propertyMove, readOnlyReason, writeProperty } from "./move";
 import { mapping } from "./yaml";
-import { linkNodes } from "./linkText";
+import { leaves, linkNodes } from "./linkText";
 import { baseModel, noteKey } from "./model";
 import { newRow, rowSeed, seedColumn } from "./newRow";
 import { cardSpan, columnSpan, KANBAN, kanbanCardHeight, nearestIndex, trackWidth } from "./kanbanLayout";
@@ -305,7 +305,7 @@ export function createKanban(host: KanbanHost) {
     const box = h("span", { class: "bases-kanban-value", "data-property": key });
     if (v === null || v === "" || isEmpty(v)) return box;
     if (typeof v === "boolean") { const check = h("input", { type: "checkbox", "aria-label": model!.label(key) }); check.checked = v; check.disabled = true; box.append(check); }
-    else if (Array.isArray(v)) for (const item of v) { if (item !== null && item !== "") box.append(h("span", { class: "property-pill is-tag" }, ...linkNodes(ws, group, entry.row.file.path, String(item), -1))); }
+    else if (Array.isArray(v)) for (const item of leaves(v)) box.append(h("span", { class: "property-pill is-tag" }, ...linkNodes(ws, group, entry.row.file.path, item, -1)));
     else box.append(...linkNodes(ws, group, entry.row.file.path, (kind === "date" || kind === "datetime") && /Z$/.test(String(v)) ? formatDate(new Date(String(v)), "YYYY-MM-DDTHH:mm:ss") : String(v), -1));
     return box;
   }
