@@ -166,5 +166,84 @@ Shots: `s1208-rv-shots/realapp-top-live-reading.png` and `s1208-rv-shots/realapp
 ### Known gaps after round 1
 
 - The real-app check is screenshots read row by row, keyboard only: no mouse in the private sway, and no frame-by-frame check. The frame-by-frame checks are in headless Chromium.
-- A scroll in the same frame as Ctrl+E is undone by the toggle's hold (CodeMirror applies it at its next frame). Only a script can do that.
+- A scroll in the same frame as Ctrl+E is undone by the toggle's hold (CodeMirror applies it at its next frame). Only a script can do that. *Review r2: wrong on both counts (a wheel, trackpad momentum or a scrollbar drag can do it too), and fixed in round 2.*
+- The earlier known gaps (list indentation, horizontal rule, tall inline math, the bottom of the note) are unchanged.
+
+## Review round 2 (VERDICT: FAIL at ec9fe5b): fixes
+
+Commits:
+- `8620622`: Reading rhythm: gaps between the blocks shown; gaps follow the parser;
+- `c9e1875`: Ctrl+E holds the text at once, and anchors inside a block only where a view redraws it;
+- `88d5762`: block-level embeds share a `block-embed` class;
+- `0652002`: the tests;
+- then this notes commit.
+
+### Blocker: the anchor inside a long ordinary quote
+
+`holdTop` sent any line inside a quote back to the quote's first line. Only a callout is redrawn as a widget, not an ordinary quote. So in a long quote whose first line is far above (outside CodeMirror's drawn viewport), the anchor had no coordinates, `holdTop` gave up, and the text jumped.
+
+Now a line goes back to its block's first line only for blocks one view draws differently:
+- a callout, formula, table, or base or query block, while being edited (a widget in the other view);
+- a comment or footnote definition (hidden in Reading view).
+
+An ordinary quote, list or code block keeps the visible line as its anchor. The visible line is also the fallback whenever the first line can't be measured.
+
+Test (`test-reading-blocks`, real Ctrl+E, editor not focused, both directions): line 200 of a 300-line quote at the top of the pane, with the quote's first line checked to be outside the drawn viewport. Each quote line carries a long inline comment, wrapped in Live Preview and hidden in Reading view, so the drawn lines above the anchor change height. On ec9fe5b, Live Preview → Reading view jumps 336px (3px → −333px).
+
+A fixture with plain paragraphs or headings above the quote did not show the bug. CodeMirror keeps the measured heights of lines it doesn't draw, and the view plugin only decorates drawn lines. So a lost anchor shows only when drawn lines between the quote's top and the anchor change height.
+
+### Should-fix
+
+- **Hidden blocks made extra gaps** (`render.ts`). The rhythm now walks the parsed tree's top-level blocks. A `CommentBlock` or `FootnoteDef` counts as not there in Reading view, and so do the blank lines around it: the gap depends only on the blocks shown either side. Tests, all failing on ec9fe5b:
+  - two headings with a comment between them: 40px (was 56), and the same with blank lines around the comment;
+  - two paragraphs with blank lines and a comment between them: 16px (was 32);
+  - a heading, a comment and a paragraph right under it: 16px (was 32);
+  - a comment and a footnote definition between two paragraphs: 16px (was 32).
+  - Not failing on ec9fe5b: two paragraphs with only a footnote definition between them, 16px.
+  - A check that Reading view shows none of the hidden lines.
+  - A `%%` line right after a paragraph line continues that paragraph (the comment syntax can't interrupt one), so that case isn't a hidden block.
+- **A pending toggle could override a newer scroll** (`noteEditors.ts`). The hold was a CodeMirror scroll target, applied at the next frame. Forcing CodeMirror to measure right away was not enough: with many line heights changing, its measure loop can give up before the viewport settles, and the target then stayed pending.
+  - The hold no longer uses a scroll target. After the switch, `restore` reads the held position's coordinates, which makes CodeMirror measure the new view first. It sets `scrollTop` by the difference and repeats, up to 4 rounds, until it's within 1px. If the line isn't drawn, it uses CodeMirror's estimate and measures again next round.
+  - It all runs in the key's own task, so whatever scrolls next wins. Nothing is left for a later frame.
+  - The `test-links-embeds-edge-browser` wait from round 1 stays; it's harmless.
+  - Tests (`test-reading-blocks`), both directions: a script scrolls in the same key event, right after the app's handler. It must end up where the script put it, not where Ctrl+E alone holds. Both fail on ec9fe5b: the pane stayed at the held place, 11744 and 11768, against 3914 and 3912.
+  - A real wheel event right after Ctrl+E must add its 240px to the held place. This one passes on ec9fe5b too: it depends on whether Chromium applies the wheel before or after the next frame.
+- **Reading gaps were rescanned across the whole note** (`livePreview.ts`, `render.ts`).
+  - `rhythm` walks top-level blocks, finding its starting context with `childBefore`. It no longer resolves every line, and lines past the parsed part get blank-line marks only.
+  - `readingGaps` computes the gaps once on a mode switch or an edit. As the parser goes on, it recomputes only from the last block the old tree had.
+  - Test: a 32,000-line note opened just before Ctrl+E, three switches with real keys. It records the first frame after the key and the longest gap between frames in the next 3 s, against a 100ms limit. New: first frame 4–8ms, longest gap 28–40ms. ec9fe5b also passes (2–9ms, 20–64ms), so this is the latency check the review offered as an alternative, not a regression test.
+- **Toggle samples could miss the transition** (`test-reading.mjs`). Each frame sample now records the mode it was drawn in (the view's `is-reading-mode` class), and a hold needs at least one drawn frame in the new mode. The long note's cut-off block cases no longer accept the pane ending at the note's end, and the clamp option is gone. These are stricter assertions, so they pass on ec9fe5b too.
+
+### Nit
+
+Every block-level embed's box has the `block-embed` class: note, file, PDF, audio, video, web page, base, drawing, and the "could not be found" box. `blocks.css` uses that one class in place of five copies of the list. Test: every block embed in the embeds note has the class (fails on ec9fe5b).
+
+### Whole suite at `0652002` (gated, one at a time)
+
+- `tsc --noEmit`: clean.
+- vitest: see the last line of this section.
+- Every command of `npm test` and `posttest`, run one by one: all pass except
+  - `test-r27a` and `test-r27g`, which fail on main;
+  - `test-bases-edge` ("10k scroll p95"), which passes alone.
+- vitest, a clean run after the suite: 2015/2015.
+- In the vitest runs under other jobs' load, two timing tests failed once each: "sorts 10,000 rows inside the 50ms ceiling" (51ms) and unlinked mentions "is quick on a long note". Neither touches the changed code, and both pass alone on this code and on ec9fe5b.
+- Tracked screenshots restored after the runs.
+
+### Real app (WebKitGTK), again
+
+The hold now sets `scrollTop` itself, so I reran `scripts/real-app-reading.sh` with the release binary, in a private headless sway, keyboard only. The release binary loads the page from Vite, so it ran this round's frontend without a rebuild.
+- Ctrl+E holds the first whole line in the pane at +0px, going to Reading view and coming back.
+- Reading view moves the text up only in 8px steps, as before (4 such steps).
+
+### Line counts, review round 2
+
+- App code and CSS against ec9fe5b: 7 files, +136 −75.
+- Tests: 2 files, +203 −17. `test-reading-blocks.mjs` is now 429 lines.
+- The whole branch against 180a5b8: app +315 −94, tests and scripts +1207 −13.
+
+### Known gaps after round 2
+
+- The large-note check doesn't fail on ec9fe5b: at 32,000 lines the old full rescan still stayed under a frame-gap limit of 100ms. It is a latency check; the incremental walk is what removes the full rescan.
+- The real-wheel check after Ctrl+E depends on when Chromium applies the wheel, so it passes on ec9fe5b too. The script-scroll check is the one that fails there.
+- The rhythm's hidden blocks come from the syntax tree (`CommentBlock`, `FootnoteDef` at the top level). The footnote index that hides definitions is a separate scan. A definition one of them finds and the other doesn't would be spaced as shown or hidden accordingly; none of the tested notes have one.
 - The earlier known gaps (list indentation, horizontal rule, tall inline math, the bottom of the note) are unchanged.
