@@ -1,28 +1,39 @@
 // Typing inside a rendered embed's source: the caret is in `![[...]]` while the embed is drawn as a
 // widget (a missing PDF, a PDF, an image). Keys land where the caret is, in order, including
-// `|300`. Keys typed on straight after a PDF embed is completed stay in the note. Native key input
-// into the real editor against the in-memory mock vault.
+// `|300`. Keys typed on straight after a PDF embed is completed stay in the note, whatever the PDF:
+// one written while typing waits, in its box, for a click, as its viewer may open a dialog that takes
+// the focus. Native key input into the real editor against the in-memory mock vault.
 import assert from 'node:assert/strict';
 import { withBrowser, sleep } from './browser.mjs';
 
-// A one-page PDF the viewer can read (a catalog, a page, a line of text).
-const PDF = `%PDF-1.4
-1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+// A one-page PDF the viewer can read (a catalog, a page, a line of text), and its objects.
+const OBJECTS = `1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj
 4 0 obj<</Length 47>>stream
 BT /F1 36 Tf 20 100 Td (HELLO PDF) Tj ET
 endstream endobj
 5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj
-trailer<</Root 1 0 R>>
-%%EOF
 `;
+const hex = '0123456789abcdef'.repeat(4);
+const PDFS = {
+  'Doc.pdf': `%PDF-1.4\n${OBJECTS}trailer<</Root 1 0 R>>\n%%EOF\n`,
+  // Readable and not encrypted, but a comment says /Encrypt.
+  'Remark.pdf': `%PDF-1.4\n% this file is not /Encrypt -ed\n${OBJECTS}trailer<</Root 1 0 R>>\n%%EOF\n`,
+  // A header and nothing else.
+  'Bad.pdf': '%PDF-1.4\n%%EOF\n',
+  // A normal header and trailer, and a catalog whose page tree is missing.
+  'Broken.pdf': `%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n`,
+  // Encrypted, its key spelled with a name escape (/Encr#79pt is /Encrypt); the viewer cannot open it.
+  'Locked.pdf': `%PDF-1.4\n${OBJECTS}6 0 obj<</Filter/Standard/V 1/R 2/Length 40/O<${hex}>/U<${hex}>/P -4>>endobj\ntrailer<</Root 1 0 R/Encr#79pt 6 0 R/ID[<${hex.slice(0, 32)}><${hex.slice(0, 32)}>]>>\n%%EOF\n`,
+};
 
 await withBrowser(async ({ send, run, press, click, check, open }) => {
-  await run(async pdf => {
+  await run(async pdfs => {
     const { api } = await import('/src/api.ts');
-    await api.createNote('Doc.pdf', pdf); await api.createNote('Bad.pdf', '%PDF-1.4\n%%EOF\n'); await api.createNote('Pic.png', 'png 40x30 #3a7'); await ws.vault.refreshFiles();
-  }, PDF);
+    for (const [path, text] of Object.entries(pdfs)) await api.createNote(path, text);
+    await api.createNote('Pic.png', 'png 40x30 #3a7'); await ws.vault.refreshFiles();
+  }, PDFS);
   await open('Typing.md', 'intro\n', 250);
   await run(() => { ws.setMode('live'); });
   await click('.cm-line:first-child');
@@ -100,7 +111,7 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await is('intro\n![[Doc.pdf|300|]]\nafter', 'typing |300 after the edit button lands before ]], in order');
 
   // ---- typing a new embed: `[[` closes itself, and once the typed name is an existing PDF the
-  // embed is drawn; the caret is still inside its source
+  // embed is drawn; the caret is still inside its source. Written while typing, it waits in its box
   await reset('intro\n');
   await press('ArrowDown');
   await type('![[Doc.pdf');
@@ -109,34 +120,45 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await is('intro\n![[Doc.pdf|300|]]', 'typing |300 once the name is an existing PDF lands before ]], in order');
   await press('Escape');
   await press('ArrowRight'); await press('ArrowRight');
-  check(await wait('.cm-content .pdf-embed iframe'), 'the PDF is drawn once the caret leaves its source');
-  check(await run(() => document.querySelector('.cm-content .pdf-embed iframe').style.width === '300px'), 'at the typed width, 300px');
+  const box = sel => run(sel => { const r = document.querySelector(sel)?.getBoundingClientRect(); return r ? [Math.round(r.width), Math.round(r.height)] : null; }, sel);
+  check(await wait('.cm-content .pdf-embed .pdf-embed-hold') && await count('.cm-content .pdf-embed iframe') === 0, 'the typed PDF is drawn once the caret leaves its source, as a box: no viewer yet');
+  const held = await box('.cm-content .pdf-embed .pdf-embed-hold');
+  check(held?.[0] === 300 && held?.[1] === 480, `the box is the frame's size: the typed 300px wide, 480px high (${held})`);
+  await click('.cm-content .pdf-embed .pdf-embed-show');
+  check(await wait('.cm-content .pdf-embed iframe'), 'clicking "Show PDF" loads it in the viewer');
+  const framed = await box('.cm-content .pdf-embed iframe');
+  check(framed?.[0] === 300 && framed?.[1] === 480, `in a frame of the same size (${framed})`);
 
-  // ---- accepting the name from the completion list: the caret goes after ]] and the PDF loads.
-  // Keys typed straight on, without waiting for anything, all land in the note: the viewer never
-  // takes the focus. A readable PDF is drawn at once; one the viewer would open with a dialog
-  // (its dialog would take the focus) waits for a click.
+  // ---- accepting the name from the completion list: the caret goes after ]]. Keys typed straight
+  // on, without waiting for anything, all land in the note, and nothing takes the focus, whatever
+  // the PDF: a readable one, a header only, a catalog whose page tree is missing, an encrypted one
+  // whose /Encrypt key is spelled with a name escape. Each waits in its box; "Show PDF" loads it,
+  // and for the last three the viewer then opens its dialog, which takes the focus (the check that
+  // these files are ones the box has to keep out of the typing).
   const watchFocus = () => run(() => { window.frameTook = false; window.onblur = () => { if (document.activeElement?.tagName === 'IFRAME') window.frameTook = true; }; });
-  const completeAndType = async (stem, name, words) => {
+  const steady = ' and the notes go on while it loads';
+  for (const [stem, name, dialog] of [['Doc.p', 'Doc.pdf', false], ['Bad.p', 'Bad.pdf', true], ['Broken.p', 'Broken.pdf', true], ['Locked.p', 'Locked.pdf', true]]) {
     await reset('intro\n');
     await press('ArrowDown');
     await type(`![[${stem}`);
     check(await wait('.cm-tooltip-autocomplete'), `link completion opens for ${stem}`);
     await watchFocus();
     await press('Enter');
-    await type(words);
-    await sleep(1200);
-    await is(`intro\n![[${name}]]${words}|`, `keys typed straight after completing ![[${name}]] all land in the note, in order`);
-    check(!(await run(() => window.frameTook)) && await run(() => ws.view.hasFocus), `the PDF viewer never took the focus (${name})`);
-  };
-  const steady = ' and the notes go on while it loads';
-  await completeAndType('Doc.p', 'Doc.pdf', steady);
-  check(await count('.cm-content .pdf-embed iframe') === 1, 'the readable Doc.pdf is drawn in its frame');
-  await completeAndType('Bad.p', 'Bad.pdf', ' still typing');
-  check(await count('.cm-content .pdf-embed iframe') === 0 && await run(() => document.querySelector('.cm-content .pdf-embed .pdf-embed-hold')?.textContent.includes('“Bad.pdf” may not be a readable PDF')), 'the unreadable Bad.pdf waits: a note, no viewer');
-  await click('.cm-content .pdf-embed .pdf-embed-show');
-  check(await wait('.cm-content .pdf-embed iframe'), 'clicking "Show it" loads Bad.pdf in the viewer');
-  check(await doc() === 'intro\n![[Bad.pdf]] still typing', 'and leaves the note as typed');
+    await type(steady);
+    await sleep(1500);
+    await is(`intro\n![[${name}]]${steady}|`, `keys typed straight after completing ![[${name}]] all land in the note, in order`);
+    check(!(await run(() => window.frameTook)) && await run(() => ws.view.hasFocus), `nothing took the focus (${name})`);
+    check(await count('.cm-content .pdf-embed iframe') === 0 && await run(n => document.querySelector('.cm-content .pdf-embed .pdf-embed-hold')?.textContent.includes(n), name), `${name}, written while typing, waits in its box: no viewer yet`);
+    await click('.cm-content .pdf-embed .pdf-embed-show');
+    check(await wait('.cm-content .pdf-embed iframe'), `"Show PDF" loads ${name} in the viewer`);
+    await sleep(1500);
+    check(await run(() => window.frameTook) === dialog, dialog ? `(fixture check) ${name} in the viewer opens its dialog, which takes the focus` : `${name} in the viewer leaves the focus alone`);
+    check(await doc() === `intro\n![[${name}]]${steady}`, 'the note is as typed');
+  }
+
+  // ---- a PDF already in a note (not written while typing) is drawn at once, whatever its bytes say
+  await reset('intro\n![[Remark.pdf]]\n');
+  check(await wait('.cm-content .pdf-embed iframe'), 'Remark.pdf (readable, a comment says /Encrypt) is drawn in its frame at once');
 
   // ---- a click into a PDF just after its frame loads (a fraction of a second: while da0ae36's
   // guard still took focus back) keeps the focus there; keys then go to the PDF, not the note

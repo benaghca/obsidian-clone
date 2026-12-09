@@ -7,12 +7,19 @@ import assert from 'node:assert/strict';
 import { withBrowser, sleep } from './browser.mjs';
 
 const files = {
-  'Jobs/Alpha.md': 'Top line.\n\n[café](./Caf%C3%A9.md) [up](../../Out.md) [up2](%2E%2E/%2E%2E/Out2.md) [[./]] [ada](../Crew/Ada.md) [[Crew/Ivo]]\n\nLast line.\n',
-  'Crew/Ivo.md': 'Ivo runs the team, see [[./New]] soon.\n',
+  'Jobs/Alpha.md': 'Top line.\n\n[café](./Caf%C3%A9.md) [up](../../Out.md) [up2](%2E%2E/%2E%2E/Out2.md) [[./]] [ada](../Crew/Ada.md) [[Crew/Ivo]] [dots](./..md)\n\nLast line.\n',
+  'Crew/Ivo.md': 'Ivo runs the team, see [[./New]] soon, [[./Later]] after and [[./Soon]] next.\n',
+  'Jobs/Later.md': 'Later, in Jobs.\n',
+  'Jobs/Soon.md': 'Soon, in Jobs.\n',
+  'Jobs/Card.md': 'A card in Jobs: [[Crew/Ivo]]\n',
+  'Jobs/Board.canvas': JSON.stringify({ nodes: [
+    { id: 'card', type: 'file', file: 'Jobs/Card.md', x: 40, y: 40, width: 420, height: 200 },
+    { id: 'text', type: 'text', text: 'Ivo: [[Crew/Ivo]]\n\nend', x: 40, y: 300, width: 420, height: 200 },
+  ], edges: [] }),
   'Crew/Ada.md': 'Ada keeps the books.\n',
 };
 
-await withBrowser(async ({ send, run, click, move, point, check }) => {
+await withBrowser(async ({ send, run, click, double, press, move, point, check }) => {
   const wait = async (test, label, ms = 3000) => { for (let t = 0; t < ms; t += 20) { if (await test()) return; await sleep(20); } assert.fail(label); };
   await run(async files => {
     const { api } = await import('/src/api.ts');
@@ -58,6 +65,13 @@ await withBrowser(async ({ send, run, click, move, point, check }) => {
   await stays('%2E%2E/%2E%2E/Out2.md', '[up2](%2E%2E/%2E%2E/Out2.md), encoded, above the vault folder');
   await stays('./', '[[./]], a folder');
 
+  // ---- a file name of dots and ".md" is a file beside this note, not this note's folder
+  await openAlpha();
+  await click(link('./..md'));
+  await wait(() => run(() => ws.active.path === 'Jobs/..md'), `[dots](./..md) creates and opens Jobs/..md (${JSON.stringify(await run(() => ws.active.path))})`);
+  check(await run(() => !ws.vault.entry('Jobs.md') && ws.resolve('./..md', 'Jobs/Alpha.md') === 'Jobs/..md'), '[dots](./..md) creates Jobs/..md, not Jobs.md, and the link then finds it');
+  before.push('Jobs/..md'); before.sort();
+
   // ---- an existing note up and across
   await openAlpha();
   await click(link('../Crew/Ada.md'));
@@ -77,5 +91,37 @@ await withBrowser(async ({ send, run, click, move, point, check }) => {
   await wait(() => run(() => ws.active.path?.endsWith('New.md')), 'clicking [[./New]] in the preview opens a note');
   check(await run(() => ws.active.path === 'Crew/New.md' && !ws.vault.entry('Jobs/New.md')), `clicking [[./New]] in the preview of Crew/Ivo.md creates Crew/New.md, beside it (opened ${await run(() => ws.active.path)})`);
   check(await run(() => ws.groups().length === 1 && !document.querySelector('.hover-popover')), 'in the pane the preview came from; the preview closes');
+
+  // ---- the same from canvas cards, in Jobs/Board.canvas, where Jobs/Later.md and Jobs/Soon.md
+  // exist beside the canvas and the card's note. A link in a preview of Crew/Ivo.md is still
+  // resolved and created from Crew/Ivo.md: [[./Later]] and [[./Soon]] are Crew/Later.md, Crew/Soon.md
+  const ctrlHover = async (sel, label) => {
+    await wait(() => run(sel => !!document.querySelector(sel), sel), `${label}: the link is drawn`, 5000);
+    const at = await point(sel);
+    await move({ x: 5, y: 900 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at, modifiers: 2 });
+    await wait(() => run(() => document.querySelector('.hover-popover')?.textContent.includes('Ivo runs the team')), `${label}: Ctrl+hover previews Crew/Ivo.md`, 2000);
+    check(true, `${label}: Ctrl+hover on [[Crew/Ivo]] previews Crew/Ivo.md`);
+  };
+  const unchanged = async path => assert.equal(await run(async p => { const { api } = await import('/src/api.ts'); return api.readNote(p); }, path), `${path.slice(5, -3)}, in Jobs.\n`);
+  // A note card, drawn.
+  await run(() => ws.open('Jobs/Board.canvas'));
+  await ctrlHover('[data-node-id="card"] [data-href="Crew/Ivo"]', 'note card');
+  await click('.hover-popover [data-href="./Later"]');
+  await wait(() => run(() => ws.active.path?.endsWith('Later.md')), 'clicking [[./Later]] in the preview opens a note');
+  check(await run(() => ws.active.path === 'Crew/Later.md'), `note card: [[./Later]] in its preview creates and opens Crew/Later.md, not Jobs/Later.md (opened ${await run(() => ws.active.path)})`);
+  await unchanged('Jobs/Later.md');
+  // A text card being edited: the preview opens through the card's own editor.
+  await run(() => ws.open('Jobs/Board.canvas'));
+  await wait(() => run(() => !!document.querySelector('[data-node-id="text"] [data-href="Crew/Ivo"]')), 'the text card draws its link', 5000);
+  await double('[data-node-id="text"] .canvas-node-content');
+  await wait(() => run(() => !!document.querySelector('[data-node-id="text"] .cm-editor.cm-focused')), 'double-click edits the text card');
+  await press('End', 2);
+  await ctrlHover('[data-node-id="text"] .cm-content [data-href="Crew/Ivo"]', 'text card being edited');
+  await click('.hover-popover [data-href="./Soon"]');
+  await wait(() => run(() => ws.active.path?.endsWith('Soon.md')), 'clicking [[./Soon]] in the preview opens a note');
+  check(await run(() => ws.active.path === 'Crew/Soon.md'), `text card being edited: [[./Soon]] in its preview creates and opens Crew/Soon.md, not Jobs/Soon.md (opened ${await run(() => ws.active.path)})`);
+  await unchanged('Jobs/Soon.md');
+  check(true, 'Jobs/Later.md and Jobs/Soon.md are unchanged');
 });
 console.log('test-relative-links: all passed');

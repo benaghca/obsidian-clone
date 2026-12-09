@@ -316,6 +316,10 @@ test("a missing link's new note is the path lookup then finds", () => {
   expect(made("Plain name")).toEqual({ path: "Plain name", bare: true });
   expect(made("Crew/Sub/Deep")).toEqual({ path: "Crew/Sub/Deep", bare: false });
   expect(newNoteTarget("./Owner", "Root.md")).toEqual({ path: "Owner", bare: false });
+  // A file name that is dots plus ".md" stays a file name: "./..md" is Jobs/..md, not the folder Jobs.
+  expect(made("./..md")).toEqual({ path: "Jobs/.", bare: false });
+  expect(made("./...md")).toEqual({ path: "Jobs/..", bare: false });
+  expect(resolveLink("./..md", from, [{ name: "Jobs", path: "Jobs.md" }])).toBeNull();
   // Above the vault folder, encoded or not: nothing.
   expect(newNoteTarget("../../Out", from)).toBeNull();
   expect(newNoteTarget("%2E%2E/%2E%2E/Out", from)).toBeNull();

@@ -454,11 +454,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
         ...host, contextMenu: undefined, properties: undefined,
         formatLink: (target: string, _view: EditorView, display?: string, subpath?: string) => ws.linkTo(target, origin, display, subpath),
         linkExists: (href: string) => !!resolve(href),
-        openLink: (href: string, where: false | "tab" | "right", _view?: EditorView, from?: string) => {
-          const hash = href.indexOf("#"), name = hash < 0 ? href : href.slice(0, hash);
-          // A missing note is created beside the card's note (or the preview's, when `from` says).
-          void ws.openLink(`${name ? resolve(name) ?? name : origin}${hash < 0 ? "" : href.slice(hash)}`, where, group, from ?? origin);
-        },
+        // Resolved once, from the note the link is written in: the card's, or a page preview's (`from`).
+        openLink: (href: string, where: false | "tab" | "right", _view?: EditorView, from?: string) => void ws.openLink(href, where, group, from ?? origin),
         embeds: { ...ws.embeds, pathOf: () => origin, resolve: (href: string) => resolve(href), toggleTask: () => {} },
       };
       hosts.set(origin, cardHost);

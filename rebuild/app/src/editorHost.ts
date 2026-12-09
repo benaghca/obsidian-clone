@@ -11,7 +11,7 @@
 // show the viewer; otherwise the read fails and no iframe is attached.
 
 import { api, type FileEntry } from "./api";
-import { mediaKind, pdfOpensQuietly } from "./media";
+import { mediaKind } from "./media";
 import type { MediaStructureBatch } from "./vault";
 import { isolateHistory } from "@codemirror/commands";
 import type { EditorView } from "@codemirror/view";
@@ -201,7 +201,7 @@ function mediaCovered(watched: string, events: ReadonlySet<string>): boolean {
 
 function createEmbedHost(ws: Workspace): EmbedHost {
   const notes = new Map<string, Promise<string>>();
-  const images = new Map<string, { url: Promise<string>; quiet?: Promise<boolean>; holders: number; pdf: boolean }>();
+  const images = new Map<string, { url: Promise<string>; holders: number; pdf: boolean }>();
   const watchers = new Map<string, ReturnType<typeof listeners>>();
 
   const modified = (path: string) => {
@@ -311,31 +311,26 @@ function createEmbedHost(ws: Workspace): EmbedHost {
 
   const holdBlob = (path: string, type: string) => {
     const pdf = type === "application/pdf";
-    const held = kept(images, path, () => {
-      const read = api.readFileBytes(path);
-      return {
-        pdf,
-        holders: 0,
-        quiet: pdf ? read.then((bytes) => pdfOpensQuietly(new Uint8Array(bytes)), () => false) : undefined,
-        url: read.then(async (bytes) => {
-          const url = URL.createObjectURL(new Blob([bytes], { type }));
-          if (!pdf) return url;
-          // The iframe navigates only after this returns, so the guard already lists the blob.
-          try {
-            await api.allowPdfBlob(url);
-          } catch (err) {
-            URL.revokeObjectURL(url);
-            throw err;
-          }
-          return url;
-        }),
-      };
-    });
+    const held = kept(images, path, () => ({
+      pdf,
+      holders: 0,
+      url: api.readFileBytes(path).then(async (bytes) => {
+        const url = URL.createObjectURL(new Blob([bytes], { type }));
+        if (!pdf) return url;
+        // The iframe navigates only after this returns, so the guard already lists the blob.
+        try {
+          await api.allowPdfBlob(url);
+        } catch (err) {
+          URL.revokeObjectURL(url);
+          throw err;
+        }
+        return url;
+      }),
+    }));
     held.holders++;
     let released = false;
     return {
       url: held.url,
-      quiet: held.quiet,
       release() {
         if (released) return;
         released = true;

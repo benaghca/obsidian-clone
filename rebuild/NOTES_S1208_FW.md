@@ -257,3 +257,78 @@ Fixed by removing the guard, as described under the BLOCKER. The check clicks ri
 - Production: +106/−64, net +42. Of that, `embeds.ts` is −12 and `editorHost.ts` is +5; the rest is the two helpers, the openLink `from` plumbing, CSS and the button guard.
 - Tests: a new 81-line script, about +85 in the two existing scripts, and +44 in unit tests.
 
+
+# Review round 3 fixes (FIX_r3, review FAIL at c25179a)
+
+Every fix has a check with real CDP input. Each was proved against c25179a by putting back that file's c25179a version on its own, running the check, and restoring the file (`/tmp/grove-s1208-fw-scratch/on-old3.sh`, `r6.sh`, logs `old3-*.log`). The PDF checks use the soft copy again, so one run shows all of them.
+
+### BLOCKER: a PDF the byte check passed could still open the viewer's dialog
+**What the files do.** I made two files the round-2 check passed, and ran them in headless Chromium:
+- `Broken.pdf`: a normal header and trailer, and a `/Root` catalog whose page tree is missing.
+- `Locked.pdf`: an encrypted file whose trailer spells the key `/Encr#79pt`.
+
+Both open Chromium's modal dialog, which takes the focus. A catalog whose page tree is present but whose page is missing opens without a dialog. Nothing short of parsing the file tells these cases apart, and the app has no PDF parser (no new packages).
+
+**The fix (`editor/embeds.ts`, `editor/livePreview.ts`, `blocks.css`).**
+- The byte check is gone, along with its `quiet` plumbing (`media.ts`, `editorHost.ts`, `editor/host.ts`) and its unit test. That also removes the false positives (`/Encrypt` in a comment or a stream) and the whole-file scan on the UI thread.
+- `typedRanges`, a view plugin in Live Preview, records the ranges the user has typed, pasted or deleted (transactions with a user event) since the editor last gained focus. It maps them through later changes, ends inward, so a script replacing the document does not count as typing.
+- When a PDF embed's bytes arrive, it checks the editor. If the editor has focus and the user has written or edited inside this embed's source, the embed waits as a box with the file name and a **Show PDF** button. Otherwise it is drawn in the viewer at once, as before. That covers a note being opened, reading view, a preview, and embeds the user did not just type.
+- So the dialog-capable viewer never starts in the middle of the user's typing, whatever the file. Starting it is a click.
+- The box has the frame's size: the same inline width and height from `|300` or `|300x200`, and otherwise the frame's `100%` × `480px`. So the note does not jump when it is shown.
+
+**Checks (`test-embed-typing.mjs`).**
+- Complete `![[Doc.p`, `![[Bad.p`, `![[Broken.p` and `![[Locked.p` from the list and type 35 keys straight on. For each:
+  - all keys land, in order;
+  - nothing takes the focus;
+  - the embed waits in its box, with no viewer.
+- Then **Show PDF** loads each one. For the three unreadable ones the test checks that the viewer then does open its dialog and take the focus, which proves the fixtures are real cases. For `Doc.pdf` it checks the focus is left alone.
+- `![[Doc.pdf|300]]` typed by hand waits in a 300 × 480 box, and is shown in a 300 × 480 frame.
+- `Remark.pdf`, readable with `/Encrypt` in a comment, is drawn in its frame at once when it is already in the note.
+- On c25179a (`embeds.ts` and the files the byte check lived in), 13 checks fail, including:
+  - "keys typed straight after completing ![[Broken.pdf]] all land in the note" (got `![[Broken.pdf]] and t`);
+  - the same for `Locked.pdf`, and "nothing took the focus" for both;
+  - "Remark.pdf … is drawn in its frame at once";
+  - "the box is the frame's size" (there was no box).
+
+**Limits.**
+- A PDF that is already in a note, drawn when the note opens, is not typing, so it loads at once. If it is damaged or locked, Chromium's dialog then takes the focus a moment after the note opens. A user who opens such a note and starts typing within about 300 ms can lose those keys to the dialog. Round 1's repro was about completing an embed, and that path never starts the viewer now.
+- An embed typed while the user is typing stays a box until it is clicked or the note is drawn again.
+- As noted in round 2, WebKitGTK (the Linux app) shows PDFs with PDF.js, which keeps its errors and password prompt inside the frame. There the box is only an extra click.
+
+### SHOULD-FIX: the canvas card host resolved a preview's link from the card
+- `canvas/view.ts`: the card host's `openLink` now passes the target as given to `ws.openLink`, with `from ?? origin`. `ws.openLink` resolves it once, from that note, and creates a missing note there.
+- Check (`test-relative-links.mjs`), in `Jobs/Board.canvas`, where `Jobs/Later.md` and `Jobs/Soon.md` exist beside the canvas and the card's note:
+  - A drawn note card of `Jobs/Card.md`: Ctrl+hover `[[Crew/Ivo]]`, then click the missing `[[./Later]]` in the preview. This creates and opens `Crew/Later.md` and leaves `Jobs/Later.md` alone. A drawn card's preview opens through the pane's host, so this case passed before too.
+  - A text card being edited, which is where the preview opens through the card host: double-click the card, Ctrl+End, Ctrl+hover `[[Crew/Ivo]]`, click the missing `[[./Soon]]`. This creates and opens `Crew/Soon.md`, and `Jobs/Soon.md` is unchanged.
+- On c25179a (`view.ts`), the check fails with "text card being edited: … (opened Jobs/Soon.md)".
+
+### SHOULD-FIX: the `.md` extension was stripped before normalisation
+- `links/internal.ts` `placePath(target, base)` joins and normalises the path with its extension, then strips `.md`. `newNoteTarget` uses it. So does lookup, for relative and partial-path targets. Creation and lookup now treat a path the same way.
+- `[[./..md]]` from `Jobs/Alpha.md` is the file `Jobs/..md`, not `Jobs.md`.
+- Unit test (`internal.test.ts`):
+  - `./..md` makes `Jobs/.` and `./...md` makes `Jobs/..`, each found again by the same link;
+  - `./..md` does not find a root `Jobs.md`.
+- Browser check (`test-relative-links.mjs`): a click on `[dots](./..md)` creates and opens `Jobs/..md`, creates no `Jobs.md`, and the link then resolves to it.
+- On c25179a (`internal.ts`), the check fails with `[dots](./..md) creates and opens Jobs/..md ("Jobs.md")`.
+
+### Integration with main 1a9b644 (for a later merge; no merge done)
+- `rebuild/app/package.json`: keep main's audit, PDF and vault tests (`test-audit-frames.mjs` in `node --test`, `test-pdf.mjs`, `test-obsidian-vault.mjs`) alongside this branch's `test-embed-typing.mjs` in `test`. In `posttest`, keep this branch's line ending `test-bases-links.mjs && test-relative-links.mjs`.
+- `rebuild/app/src/editor/embeds.ts`, in `PdfWidget`:
+  - Keep main's `createPdfFrame(fileName(path))` and its import.
+  - Route both ways into the viewer through main's `showPdf(frame, url)`: the immediate `show()` and the **Show PDF** click both call `show`, so `show` calls `showPdf(frame, url)` in place of `frame.src = url`.
+  - Keep this branch's `typedRanges` plugin and the `typedHere` check.
+- `editorHost.ts` is back to its da0ae36 form apart from passing `from`, so it merges cleanly and keeps main's `allowPdfBlob` step.
+- No new frame is created, so main's frame audit still holds.
+
+### Tests run (all through gheavy)
+- `tsc --noEmit` is clean. vitest passes for `src/links`, `src/editor` and `media`.
+- `test-relative-links.mjs` and `test-embed-typing.mjs` pass.
+- Full suite (`full.sh`, 107 commands): 104 passed, including vitest on all files, `test-canvas-hover.mjs`, `test-embed-typing.mjs`, `test-bases-links.mjs` and `test-relative-links.mjs`.
+  - `test-r27a.mjs` and `test-r27g.mjs` fail on main too, as before.
+  - `test-friction.mjs` missed its F1 frame-time budget in the suite and passed when rerun alone. Other agents' builds were running on the machine.
+  - An earlier vitest run under load missed three timing ceilings (`bases/edge`, `editor/config`, `shell/unlinked`), none of them in code this round touches. The suite's vitest run passed.
+  - Tracked screenshots were restored.
+
+### Net line change (this round, c25179a..HEAD)
+- Production: +104/−77, net +27. The byte check (−19 in `media.ts`, −17 in `editorHost.ts`) is replaced by `typedRanges` and the box in `embeds.ts` (+44 net).
+- Tests: about +50 net across `test-embed-typing.mjs` and `test-relative-links.mjs`, and +4/−16 in unit tests.

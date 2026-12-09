@@ -13,8 +13,8 @@
 // or ![[X.base]] / ![[X.base#View]]) is drawn by the app (bases/embed.ts),
 // with `this` as the note it is in.
 
-import { EditorSelection, StateEffect, StateField, type Text } from "@codemirror/state";
-import type { EditorView, WidgetType } from "@codemirror/view";
+import { EditorSelection, StateEffect, StateField, type Text, Transaction } from "@codemirror/state";
+import { type EditorView, type ViewUpdate, ViewPlugin, type WidgetType } from "@codemirror/view";
 import { MEDIA_PLAY_FAIL, mediaFailText } from "../media";
 import { dragPointer, h } from "../shell/dom";
 import { icon } from "../shell/icons";
@@ -332,7 +332,35 @@ export class MediaWidget extends DrawnWidget {
   }
 }
 
-/** A PDF embed: the same unsandboxed blob iframe as the PDF view. No iframe until the bytes succeed. */
+/**
+ * What the user has typed, pasted or deleted in this editor since it last gained focus, mapped
+ * through later changes. A PDF embed written there is in the middle of the user's typing.
+ */
+export const typedRanges = ViewPlugin.fromClass(
+  class {
+    ranges: { from: number; to: number }[] = [];
+    update(u: ViewUpdate) {
+      if (u.focusChanged && !u.view.hasFocus) this.ranges = [];
+      for (const tr of u.transactions) {
+        if (!tr.docChanged) continue;
+        // Ends map inward, so text that replaces a typed range is not counted as typed.
+        this.ranges = this.ranges.map((r) => ({ from: tr.changes.mapPos(r.from, 1), to: tr.changes.mapPos(r.to, -1) })).filter((r) => r.from < r.to);
+        if (tr.annotation(Transaction.userEvent)) tr.changes.iterChangedRanges((_fa, _ta, from, to) => void this.ranges.push({ from, to }));
+      }
+      if (this.ranges.length > 256) this.ranges = this.ranges.slice(-256);
+    }
+    touched(from: number, to: number) {
+      return this.ranges.some((r) => r.from < to && r.to > from);
+    }
+  },
+);
+
+/**
+ * A PDF embed: the same unsandboxed blob iframe as the PDF view. No iframe until the bytes succeed.
+ * Chromium's viewer (WebView2's too) opens a modal dialog for a file it cannot read or that asks for
+ * a password, and the dialog takes the keyboard focus, so one written while the user is typing in
+ * this editor waits, at its size, for a click: nothing from the file can tell in advance.
+ */
 export class PdfWidget extends DrawnWidget {
   constructor(
     readonly path: string | null,
@@ -345,6 +373,19 @@ export class PdfWidget extends DrawnWidget {
   }
   ignoreEvent() {
     return true;
+  }
+  /** Whether the user has just written or edited this embed in `view`, which has the focus. */
+  private typedHere(view: EditorView, dom: HTMLElement) {
+    const typed = view.plugin(typedRanges);
+    if (!typed || !view.hasFocus || !typed.ranges.length) return false;
+    // Where the embed is cannot be told (it is not in the document yet): the user is typing, so wait.
+    if (!dom.isConnected) return true;
+    try {
+      const at = view.posAtDOM(dom);
+      return typed.touched(at, at + this.length);
+    } catch {
+      return true;
+    }
   }
   toDOM(view: EditorView) {
     const editor = view.state.facet(editorHost);
@@ -368,25 +409,28 @@ export class PdfWidget extends DrawnWidget {
     const fail = (text: string) => {
       if (held) dom.replaceChildren(text);
     };
+    let shown = false;
     const load = () => {
       frame.removeAttribute("src");
       frame.remove();
       held?.release();
       const mine = (held = host.media(path));
-      Promise.all([mine.url, mine.quiet ?? true]).then(
-        ([url, quiet]) => {
+      mine.url.then(
+        (url) => {
           if (held !== mine) return;
           const show = () => {
+            shown = true;
             dom.replaceChildren(frame, actions);
             frame.src = url;
             dom.classList.add("is-loaded");
           };
-          if (quiet) return show();
-          // The viewer would open a dialog for this file (unreadable, or it may ask for a
-          // password), and the dialog takes the keyboard focus from the note: it waits for a click.
-          const ask = h("button", { class: "pdf-embed-show", type: "button" }, "Show it");
+          if (shown || !this.typedHere(view, dom)) return show();
+          const ask = h("button", { class: "pdf-embed-show", type: "button" }, "Show PDF");
           ask.addEventListener("click", show);
-          dom.replaceChildren(h("span", { class: "pdf-embed-hold" }, `“${fileName(path)}” may not be a readable PDF, or may ask for a password.`, ask), actions);
+          const hold = h("span", { class: "pdf-embed-hold" }, h("span", { class: "pdf-embed-name" }, fileName(path)), ask);
+          hold.style.width = frame.style.width;
+          hold.style.height = frame.style.height;
+          dom.replaceChildren(hold, actions);
         },
         (err) => held === mine && fail(mediaFailText(err, "pdf")),
       );

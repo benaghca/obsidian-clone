@@ -28,7 +28,7 @@ import { h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { DrawingEmbedWidget } from "../drawing/embed";
 import { mediaKind } from "../media";
-import { BaseWidget, editingEmbed, embedSize, IMAGE_EXT, ImageWidget, MediaWidget, NoteEmbedWidget, PdfWidget } from "./embeds";
+import { BaseWidget, editingEmbed, embedSize, IMAGE_EXT, ImageWidget, MediaWidget, NoteEmbedWidget, PdfWidget, typedRanges } from "./embeds";
 import { type HighlightColor, highlightColor } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
@@ -715,4 +715,4 @@ const leaveEmbed = Prec.high(keymap.of([{ key: "Escape", run: (view) => {
   return true;
 } }]));
 
-export const livePreview = [editingEmbed, footnotesField, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];
+export const livePreview = [editingEmbed, footnotesField, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed, typedRanges];

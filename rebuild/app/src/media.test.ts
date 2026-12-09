@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MEDIA_PLAY_FAIL, mediaBytesMatch, mediaFailText, mediaKind, mediaMime, pdfOpensQuietly } from "./media";
+import { MEDIA_PLAY_FAIL, mediaBytesMatch, mediaFailText, mediaKind, mediaMime } from "./media";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 
@@ -59,19 +59,4 @@ describe("media files", () => {
     expect(mediaFailText("not a media file: clip.mp3", "audio")).toBe("This file can't be shown.");
     expect(MEDIA_PLAY_FAIL).toBe("This file can't be played here.");
   });
-});
-
-it("a PDF opens without a viewer dialog only when it is readable and not encrypted", () => {
-  const body = "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n";
-  expect(pdfOpensQuietly(bytes(`%PDF-1.4\n${body}trailer<</Root 1 0 R>>\n%%EOF\n`))).toBe(true);
-  // No trailer, but a catalog a repairing reader finds.
-  expect(pdfOpensQuietly(bytes(`%PDF-1.7\n${body}%%EOF\n`))).toBe(true);
-  // A trailer in the middle of a large file: the whole file is read for the catalog.
-  const pad = "%" + "x".repeat(70000) + "\n";
-  expect(pdfOpensQuietly(bytes(`%PDF-1.4\n${pad}${body}${pad}%%EOF\n`))).toBe(true);
-  // A header and nothing else, a non-PDF, an encrypted file (it may ask for a password).
-  expect(pdfOpensQuietly(bytes("%PDF-1.4\n%%EOF\n"))).toBe(false);
-  expect(pdfOpensQuietly(bytes("just text"))).toBe(false);
-  expect(pdfOpensQuietly(bytes(`%PDF-1.4\n${body}trailer<</Root 1 0 R/Encrypt 9 0 R>>\n%%EOF\n`))).toBe(false);
-  expect(pdfOpensQuietly(bytes(`%PDF-1.4\n${pad}${body}trailer<</Encrypt 9 0 R>>${pad}%%EOF\n`))).toBe(false);
 });
