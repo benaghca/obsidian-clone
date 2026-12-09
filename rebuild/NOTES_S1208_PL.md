@@ -4,7 +4,7 @@ Branch `rebuild/s1208-pl` from local main 1a9b644. Brief: `briefs/PL.md`. Source
 
 ## What changed
 - **Note switch settles on its first frame** (`src/shell/pane.ts`, `src/styles/noteView.css`, `motion.css`, `theme.css`). Every switch to a note (quick switcher, back/forward, clicking a file) eased the note's column in from 0.6 opacity to 1 over 100 ms (`--anim-duration-fast`, ease-out; it was added in a1f9845 as "calm"). The note was readable on its first frame but only settled about 100 ms later. The fade is gone: the new note is drawn at full opacity on the frame it first appears, the same as a cut between two pages. Nothing else in the switch changed, so no flash or pop was added; in the test the new note is on screen, at full opacity, in the first frame after the key. Removed with it: the two `grove-note-in-*` keyframes, the `mod-note-in-*` rules, the `--anim-note-opacity-from` token (and its reduced-motion override), and the pane's `fade()` hook on the `"pane"` change.
-- **Canvas edge labels sit above cards** (`src/styles/canvas.css`). A label was `z-index: 1`, under cards (`z-index: 2`). On a short edge the label is wider than the gap between its cards, so the cards covered both ends of it: RA's "follow up" between cards 40 px apart showed only "low". Labels are now `z-index: 3`, whatever is selected (see Review r2), so the whole label is drawn and takes its own hover, click and double-click wherever it overlaps a card. To keep what was above labels above them:
+- **Canvas edge labels sit above cards** (`src/styles/canvas.css`). A label was `z-index: 1`, under cards (`z-index: 2`). On a short edge the label is wider than the gap between its cards, so the cards covered both ends of it: RA's "follow up" between cards 40 px apart showed only "low". Labels are now `z-index: 3`, whatever is selected (see Review r2), so the whole label is drawn and takes its own hover, click, double-click and right-click wherever it overlaps a card. Where it covers the topmost card's connection point or resize handle, a drag that starts on the label works that control (see Review r3). To keep what was above labels above them:
   - reconnect handles of a selected edge go from 3 to 4, so on a very short edge they still sit over the label (the r26 rule that a press on a handle over a label still edits the label on double-click is unchanged);
   - a card being edited is `z-index: 4`, so a label never covers text being typed;
   - the edge/card selection toolbar goes from 4 to 5, so it stays above the handles.
@@ -42,9 +42,10 @@ The headless first frame is the next frame after the key. RA measured 49–84 ms
 
 ## Known gaps
 - A label is drawn over any card under it, not only the cards it connects, whatever is selected. A card being edited is above labels.
-- Where a label covers a card's control, the control wins inside the card: the dot's 10 px half inside the card, and a selected card's resize strip inside the card. A click or double-click there goes to the card's control, not the label. Everywhere else the label takes it, including the gap of a short edge.
-- A dot's outer half, in the gap beside the card, stays the label's. On 1a9b644 it was reachable once the card was hovered. Here it is reached from the half inside the card.
-- While the pointer is on a covered dot, a 20 px hole in the label shows the dot. The rest of the label stays drawn.
+- Where a label covers a card's control, a drag that starts there works the control, and a click, double-click or right-click is the label's. The control is the topmost card's connection point (as drawn), or its resize handle when the card is selected.
+- A dot's outer half, in the gap beside the card, stays the label's: the topmost element there without the label is the board, not the card. On 1a9b644 that half was reachable once the card was hovered. Here a drag starts from the half inside the card.
+- While the pointer is on a covered dot, a hole the dot's size in the label shows the dot. The rest of the label stays drawn. Any press, wheel, key or leaving the canvas clears the hole, and the next move over the label shows it again.
+- A press on a label over a dot selects the label's edge at once, as any label press does. A drag from there then makes the new edge, which becomes the selection.
 - Below 45% zoom (title mode) labels are still hidden, as before.
 - No real-app (Tauri) rerun this round (see Measurements). The brief allows headless for these visual checks.
 - Obsidian's own drawing order for labels over cards was not observed here; the order follows the brief (labels readable over the cards they label).
@@ -148,20 +149,100 @@ Run through the gate after the fix:
   - The four that fail are the known environment failures (see Tests): `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
 - Tracked screenshots the runs rewrote were restored.
 
+## Review r3 (FAIL at f1879b0) and fixes
+Review: `grove-s1208-pl-review/REVIEW_PL_r3.md`, `FIX_r3.md`. The instant first-frame note switch is unchanged.
+
+Round 2 let a label stop hit-testing (`is-passing`, `pointer-events: none`) where it covered a control. The review found that this ignored paint order, outlived gestures, and used assumed dot geometry. Round 3 drops it. A label now always takes the pointer, and only a drag that starts on it is routed to the control beneath (`editing.ts`, `controlAt` and `pointerdown`).
+
+- **Blocker 1: a covered control could turn the label into another card's target.**
+  - `controlAt(x, y)` takes `document.elementsFromPoint` at the press, skips the label's own elements, and takes the first element left. That is what the pointer would hit without the labels, in paint order. The control must belong to that element's card: a resize handle (present only on a selected card) or one of its connection points measured as drawn.
+  - A card drawn over another card's dot is that element, so the lower dot is never used. Since the label never stops taking the pointer, a click, double-click or right-click there is always the label's:
+    - a click selects its edge;
+    - a double-click edits it;
+    - a right-click opens the edge menu.
+  - Over a resize handle, a press with no drag ends as a click on the label: it selects the edge, and the card is not resized. A drag of 3 px or more resizes.
+  - Over a dot, the press selects the label's edge, as a label press does. A drag then makes a new edge from the dot (the label's own edge is not reconnected).
+- **Blocker 2: pass-through could outlive its control.**
+  - With no `pointer-events` change, the only state left is the hover display: `has-hole` and the cursor on the label, `is-pointed` on the card and dot. It lives in the editor (`hovered`).
+  - It is cleared on any `pointerdown`, `wheel` and `keydown` on the canvas (capture phase), and on `pointerleave` and teardown. A drag, an Escape-cancelled drag, a release on the empty board, a wheel pan and a zoom shortcut all clear it before the label could be left masked.
+  - The next move over the label recomputes it.
+- **Should-fix: drawn bounds and paint order.**
+  - The dot is measured from its element: the card's dots are shown (`is-pointed`) for the measurement and hidden again if the pointer is not on one. This includes the zoom band's scale and the card's scaled border.
+  - At zoom 1.83 the right dot is 21.8 px with its centre 1.8 px inside the card's edge; at 0.65 it is 18.4 px and 0.7 px. Round 2's fixed 10 px square around the outer edge missed the dot's inner rim at 1.83.
+  - The hole uses the dot's measured centre and radius.
+- **Should-fix: handle double-click edits the wrong label.** A press on a reconnect handle takes the label from `elementsFromPoint` (first element inside a label or a card, so a card drawn above stops it), not the first label in the page.
+- **Should-fix: hover cost on a dense board.**
+  - The hover path runs only when the pointer is over a label. It does one `elementsFromPoint` and reads one card's rectangle. It measures that card's four dots only within 12 px of a side's middle; a dot is at most about 21.8 px wide.
+  - No list of cards or labels is walked. Leaving a label costs one comparison.
+  - Measured on 1,252 cards, 40 moves over a label covering a dot, each dispatched at the element under the point and timed around the dispatch (all pointermove listeners):
+
+    | Code | Mean | Median | Max |
+    |---|---|---|---|
+    | f1879b0 | 1.02 ms | 1.00 ms | 2.10 ms |
+    | acf6ba7 | 0.41 ms | 0.20 ms | 3.70 ms |
+  - The test requires a median under 4 ms.
+- **Nit:** "What changed" now says where a drag on the label works a control instead.
+
+New and changed checks in `scripts/test-s1208-pl.mjs` (real CDP mouse and key events):
+- **Covered dot, nothing selected:** hovering it keeps the label as the element under the pointer. The dot is shown, its ring is drawn, the label has the hole and the crosshair cursor.
+- **Drag from that dot:** a real drag to Gamma saves `a/right → c`. Right after the release, before the pointer moves, the label has no hole and nothing is pointed.
+- **Cancelled and empty drags:** the same holds right after a drag cancelled by Escape mid-drag and after one released on the empty board (the connect menu is open then). The nine points of the label belong to the label, apart from its own edge's reconnect handles. Neither drag adds an edge.
+- **Wheel pan:** hovering the dot, then a real wheel pan with the pointer still, leaves the label whole.
+- **Alpha selected, over its covered right resize handle:**
+  - the label is the element there, with the `ew-resize` cursor;
+  - a drag resizes Alpha to 160, and Undo restores it;
+  - a right-click opens the edge menu, whose Delete removes the edge and not Alpha, and Undo restores it;
+  - a plain click selects the edge and resizes nothing.
+- **Zoom 1.83 and 0.65 (off-band, set by one Ctrl+wheel each):**
+  - just inside the drawn dot the label shows it, and just outside it does not;
+  - a drag from just inside connects from Alpha's right side.
+- **Stacked cards:** Lower's right dot sits under Upper, with the label "over the stack" over both.
+  - The hit stack is checked to be label, then Upper, then Lower.
+  - Hover shows no dot.
+  - A click selects the edge and no card.
+  - A right-click's Delete removes only the edge, and Undo restores it.
+- **Two labels on one spot** (two edges between the same sides): the handle has both labels beneath it, with "second" on top and "first" first in the page. A double-click on the handle edits "second".
+- **Dense board:** the timing above.
+
+On f1879b0's `editing.ts` and `canvas.css` (same script, `PL_SURVEY=1`), 16 checks fail:
+- hover display and resize cursor (round 2 passed the pointer through, so these new expectations fail);
+- not whole after the drag, after Escape, after an empty release, and after the wheel;
+- the resize-strip right-click (menu: Zoom to selection, Edit, Remove), its Undo, and the click;
+- inside versus outside the drawn dot at both zooms, and the drag at 1.83;
+- stacked cards: hole shown, Upper selected, Remove offered;
+- the double-click edits "first".
+
+On acf6ba7 all 88 pass.
+
+Run through the gate after the fix:
+- `tsc --noEmit` clean.
+- Alone, each passing: `test-s1208-pl` (88), `test-r26-fixes`, `test-r26-bugs`, `test-canvas-edge-controls`, `test-canvas-edge-menu`, `test-canvas-board-menu`, `test-canvas-edges`, `test-canvas-edge-hover`, `test-canvas-hit-area`, `test-canvas-editing`, `test-r24-bugs`, `test-canvas-edge-titles`, `test-canvas-hover`, `test-canvas-groups`.
+- One run of `test-s1208-pl` under load average about 25 saw the edge toolbar on frame 2. The next run passed, as did the final one.
+- Full `npm test` (through the gate, at load average about 12):
+  - The chain stopped at `test-tabs.mjs`, "tab strip (T1)" (drag reorder 787 ms under load). Rerun alone, it passed.
+  - I then ran the 102 commands after it (`test` and `posttest`) in order, under one gate hold. 96 pass, including `test-s1208-pl`.
+  - Of the six that failed:
+    - `vitest run` failed only because the loop ran it outside npm's PATH ("vitest: command not found"). Run as `npx vitest run`: 134 files, 2,057 tests pass.
+    - `test-canvas-cards` ("Six on-screen link cards load a frame", a 1 s wait) passed 48 of 48 when rerun alone. It also passed in round 2's chain.
+    - The other four are the known environment failures (see Tests): `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
+- Tracked screenshots the runs rewrote were restored.
+
+Merge note (from FIX_r3): `rebuild/app/package.json` conflicts with local main 0163ba8 in the `test` chain. Main adds `test-property-links.mjs`, this branch adds `test-s1208-pl.mjs`, and both should stay. Not merged here.
+
 ## Net line change (1a9b644..HEAD, not counting this notes file)
 App code:
 - `pane.ts` +1/−17
-- `editing.ts` +53/−4
-- `canvas.css` +13/−5
+- `editing.ts` +79/−12
+- `canvas.css` +14/−6
 - `motion.css` −14
 - `noteView.css` −7
 - `theme.css` −2
 
-That is net +18 lines of app code.
+That is net +36 lines of app code.
 
 Tests:
-- `test-s1208-pl.mjs` +330
+- `test-s1208-pl.mjs` +499
 - `test-r26-fixes.mjs` +5/−2
 - `package.json` +1/−1
 
-Total 403 insertions, 52 deletions.
+Total 599 insertions, 61 deletions.
