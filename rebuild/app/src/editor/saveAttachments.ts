@@ -3,7 +3,7 @@
 // 20 MB cap stay one path.
 
 import { sourceVault } from "../vaultRoot";
-import { queuedBytes, submitBytes } from "../vaultWrite";
+import { queuedBytes, reservedPaths, submitBytes } from "../vaultWrite";
 import { settings } from "../settings/store";
 import type { Workspace } from "../workspace";
 import { attachmentPaths } from "./attachments";
@@ -28,18 +28,29 @@ export async function writeAttachments(ws: Workspace, from: string | null, files
     incoming.push({ name: file.name, type: file.type, bytes });
   }
   if (!incoming.length) return [];
-  const paths = attachmentPaths(from, settings.get("app.json").attachmentFolderPath, incoming, ws.vault.files.map((f) => f.path), new Date(), pasted);
+  // Paths a queued or unfinished write has taken count as taken (S1208 RA review r18), and every
+  // file is submitted before any is awaited, so another drop meanwhile sees these too.
+  const taken = [...ws.vault.files.map((f) => f.path), ...reservedPaths(source)];
+  const paths = attachmentPaths(from, settings.get("app.json").attachmentFolderPath, incoming, taken, new Date(), pasted);
   const saved: string[] = [];
   let deferred = false;
+  const pending = incoming.map((file, i) => {
+    try {
+      const work = submitBytes(source, paths[i], file.bytes, "write");
+      // Queued: accepted, saved under its path and replayed later; not awaited.
+      const queued = queuedBytes(source, paths[i]) !== undefined;
+      if (queued) {
+        deferred = true;
+        work.catch(() => {});
+      }
+      return { work, queued };
+    } catch (err) {
+      return { work: Promise.reject(err), queued: false };
+    }
+  });
   for (let i = 0; i < incoming.length; i++) {
     try {
-      const pending = submitBytes(source, paths[i], incoming[i].bytes, "write");
-      if (queuedBytes(source, paths[i]) !== undefined) {
-        deferred = true;
-        saved.push(paths[i]);
-        continue;
-      }
-      await pending;
+      if (!pending[i].queued) await pending[i].work;
       saved.push(paths[i]);
     } catch (err) {
       console.warn("Grove could not save an attachment", paths[i], err);

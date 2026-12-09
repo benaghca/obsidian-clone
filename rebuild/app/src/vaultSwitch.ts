@@ -115,14 +115,22 @@ async function settleWork(): Promise<void> {
  */
 const QUIET_WAIT_MS = 10_000;
 async function quietWithin(): Promise<boolean> {
+  return (await inTime(vaultQuiet())).done;
+}
+
+/**
+ * `work` the switch waits for, at most QUIET_WAIT_MS (review r18): a flush or a replay it starts
+ * itself is bounded like the quiet waits. Not done in time: it goes on, and the switch refuses.
+ */
+async function inTime<T>(work: Promise<T>): Promise<{ done: boolean; value?: T }> {
   let timer = 0;
-  let quiet = false;
+  let out: { done: boolean; value?: T } = { done: false };
   await Promise.race([
-    vaultQuiet().then(() => { quiet = true; }),
+    work.then((value) => { out = { done: true, value }; }),
     new Promise<void>((resolve) => { timer = window.setTimeout(resolve, QUIET_WAIT_MS); }),
   ]);
   window.clearTimeout(timer);
-  return quiet;
+  return out;
 }
 
 /** The switch's refusal, naming tracked work that still runs. */
@@ -348,15 +356,15 @@ export function createVaultCoordinator(hooks: SealHooks) {
       }
       // A previous attempt can leave a queue. Drain it before treating it as a reason to abort.
       if (handoffPending(backendRoot())) {
-        const drained = await flushHandoff();
-        if (!drained) {
+        const drained = await inTime(flushHandoff());
+        if (!drained.done || !drained.value) {
           warn(pendingMessage(create));
           return false;
         }
       }
-      const clean = await flushLocal(deps);
+      const local = await inTime(flushLocal(deps));
       if (lost) return false;
-      if (!clean || stillDirty(deps, oldRoot)) {
+      if (!local.done || !local.value || stillDirty(deps, oldRoot)) {
         warn(pendingMessage(create));
         return false;
       }
@@ -381,8 +389,7 @@ export function createVaultCoordinator(hooks: SealHooks) {
       if (lost || !quiet || stillDirty(deps, oldRoot)) {
         unseal(id);
         await thawPeers(peers, id);
-        await flushLocal(deps);
-        await flushHandoff();
+        await inTime(flushLocal(deps).then(() => flushHandoff()));
         warn(pendingMessage(create));
         return false;
       }

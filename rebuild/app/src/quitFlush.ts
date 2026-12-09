@@ -155,11 +155,16 @@ export async function bindCloseFlush(
         // replay is in flight (keepForNextOpen, review r14). Then the close asks. A close is
         // clean, and neither keeps nor asks, only when the last check found no unsaved change,
         // no tracked work and no replay in flight (review r15). A stored record goes when its own
-        // payload's write is acknowledged, or when a newer payload for the same file and
-        // operation takes over its key: then the record is the newer payload's, and a failed
-        // older one is not put back over it (review r16, r17). A move writes the record's new
-        // key and reads it back before the old key goes. What storage refuses to hold is kept in
-        // memory only; the keep then reports that it could not keep it, and the close asks.
+        // payload's write is acknowledged, or when a newer replacement of the same file
+        // supersedes it; a new file's write is never superseded (review r16, r17, r18). A move
+        // writes the new record, on a key no other payload holds, and reads it back before the
+        // old record goes, and only while the old one is still the job's own. Until the old one
+        // is gone, whatever is written at the new key next (a commit, a tombstone once the
+        // payload landed, another move) names it, and the next load skips it (review r18). A
+        // load does not see a marker storage refused to write: then the move's record kept its
+        // old key, rewritten with the new path where storage allowed. What storage refuses to
+        // hold is kept in memory only; the keep then reports that it could not keep it, and the
+        // close asks.
         if (!clean && frozen.ok && !workPending() && tryPreserve(preserve)) clean = true;
         if (!clean && !confirmUnsaved) {
           // Not kept and no one to ask: the window stays, with the edits, and can be closed again.

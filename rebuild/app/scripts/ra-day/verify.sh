@@ -6,7 +6,7 @@
 #      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
 #      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's, dee154f for r8's, 933e08d for r9's, 2145a37 for r10's, 3e88c43 for r11's, c404987 for r12's, the
 #      merge 2550d01 for r14's, 9fa7be6 for r15's, 50d7b0f for r16's,
-#      74908f9 for r17's). Each must
+#      74908f9 for r17's, 4c24cd6 for r18's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
@@ -235,6 +235,16 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail 74908f9 src/vaultWrite.ts "a legacy note record moves to its own record before the legacy entry goes, and an interrupted move settles" npx vitest run src/saveBoundary.test.ts
   expect_fail 74908f9 src/vaultSwitch.ts "a vault switch gives up waiting for a replay whose backend call never answers, and keeps its record" npx vitest run src/saveBoundary.test.ts
   expect_fail 74908f9 src/fileOps.ts "a rename tells the other windows it moved even when a step right after the backend reply throws" npx vitest run src/saveBoundary.test.ts
+  # Review r18's fixes, against 4c24cd6: two attachment drops shared a path and one superseded the
+  # other, a direct replacement overtook an older queued one, a move's marker was lost, a move
+  # wrote over another payload's record, r17's numbered creates collapsed, and the switch's own
+  # drain had no deadline.
+  expect_fail 4c24cd6 "src/vaultWrite.ts src/editor/saveAttachments.ts" "two drops of one file name while writes are held keep both attachments" npx vitest run src/saveBoundary.test.ts
+  expect_fail 4c24cd6 src/vaultWrite.ts "a newer replacement does not go straight to the backend past an older one still queued" npx vitest run src/saveBoundary.test.ts
+  expect_fail 4c24cd6 src/vaultWrite.ts "a move's cleanup marker survives a later commit, its acknowledgement and another move" npx vitest run src/saveBoundary.test.ts
+  expect_fail 4c24cd6 src/vaultWrite.ts "a move never writes over another payload's record at its destination, nor takes a source changed since" npx vitest run src/saveBoundary.test.ts
+  expect_fail 4c24cd6 src/vaultWrite.ts "numbered creates stored by review r17 stay two records when their folder moves" npx vitest run src/saveBoundary.test.ts
+  expect_fail 4c24cd6 src/vaultSwitch.ts "a vault switch gives up waiting for a replay it starts itself, and keeps its record" npx vitest run src/saveBoundary.test.ts
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then

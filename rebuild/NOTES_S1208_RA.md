@@ -963,6 +963,54 @@ The r13 follow-ups (findings item 14, the cancellation-notice wording) are still
   - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
 - **Line count.** Against 0163ba8 with these fixes, the branch is +7767/−343 in 60 files.
 
+## Review r18 (REVIEW_RA_r18.md, verdict FAIL at 4c24cd6): what changed
+
+The r13 follow-ups (the large-rewrite vault-menu delay, the cancellation-notice wording) are still not started.
+
+- **Blocker: two attachment drops could share a path, and one was dropped.** Fixed in two places.
+  - **Names (`writeAttachments`):** a new attachment's name now skips the paths that queued or unfinished bytes writes have taken (`reservedPaths`), not only the file list. Every file of a drop is submitted before any is awaited, so a second drop meanwhile sees them.
+  - **Supersession (`submitBytes`, the replay's failure branch):** only a replacement (`replace`) supersedes an older replacement of the same file. A new file's write (`write`) is never superseded or dropped on failure. Each accepted one gets its own number (`seq`) in its key and body, so it is its own record and its own payload.
+  - **A replayed new-file write that finds other bytes at its path** stays queued, as before. Both payloads are kept.
+  - **Test:** "two drops of one file name while writes are held keep both attachments". It fails on 4c24cd6, where both drops got `pic.png`.
+- **Blocker: a direct replacement could overtake an older queued one.** Fixed: one ordering for the direct and queued paths.
+  - **Accept:** a replacement goes straight to the backend only when no older replacement of that file is queued or out. Otherwise it is queued, superseding the queued one, and a flush is started.
+  - **Replay:** the flush sends one bytes write per file at a time, and none while a direct or replayed write of that file is still out (`bytesOut`).
+  - **Test:** "a newer replacement does not go straight to the backend past an older one still queued". The older one's replay fails once, then the newer is submitted with submissions open. It fails on 4c24cd6, where the older bytes were sent again after the newer.
+- **Blocker: a move's cleanup marker could be lost.** Fixed. Unfinished moves now belong to the record key, not to one write (`keyMoves`).
+  - **Later commits:** every write at that key names them, a later commit included.
+  - **Acknowledgement:** an acknowledgement while a moved-from record is still in storage leaves a tombstone naming it, instead of removing the key (`retireKey`). The commit's sweep does the same.
+  - **Further moves:** another move carries the markers to the next key.
+  - **At load:** `settleMoves` tries each removal again, and skips any source it still cannot remove. It removes a tombstone once all its sources are gone.
+  - **Test:** "a move's cleanup marker survives a later commit, its acknowledgement and another move", with the sources' removal refused throughout. It fails on 4c24cd6, where both copies replayed.
+- **Blocker: a move could write over another payload's record, or remove a source changed since.** Fixed in `moveRecord`.
+  - **Ownership:** the old record is retired only while it still holds exactly what this job owns (`owned`), not what storage holds now.
+  - **Occupied destination:** a destination key holding another payload is left alone, and the move takes the next free key (a `~n` suffix on the id).
+  - **The same move made by another window:** if a window that loaded the same record already made the move, this window adopts the record at the destination instead of writing a copy.
+  - **Test:** "a move never writes over another payload's record at its destination, nor takes a source changed since". It fails on 4c24cd6, where one of the two replacements was left.
+- **Blocker: creates stored by r17 collapsed when moved.** Fixed. A record's number comes from its body, or else from its key (`seqOf`), so r17's numbered keys keep it. New-file bytes writes use the same rule.
+  - **Test:** "numbered creates stored by review r17 stay two records when their folder moves". It loads two such records, moves them, and loads them again. It fails on 4c24cd6 (one record left).
+- **Should-fix: the switch could wait forever on work it started itself.** Fixed. `inTime` bounds each switch-owned wait by the same 10 s as the quiet waits: the queue drain, the local flush, and the flush on the post-seal refusal path. Not done in time, the switch refuses, and the record stays.
+  - **Test:** "a vault switch gives up waiting for a replay it starts itself, and keeps its record". It fails on 4c24cd6, where the switch never returned.
+- **Should-fix: the refused-destination test did not check where the replay goes.** Two tests now cover it:
+  - "a move whose new record alone storage refuses is kept under the old key with the new path": the restart replays `Moved/Pic.png`.
+  - "a move storage refuses entirely is stored where the file went once storage takes writes again": while every write is refused, the record keeps its old path and the keep (`preserveAccepted`) reports failure, so the close asks. The next commit stores the new path, and the restart replays there.
+
+  Both pass on 4c24cd6 as well. They add coverage; the behaviour was already right, and nothing durable is possible while storage refuses every write.
+- **Nit: the durability comment.** The comment in `quitFlush.ts` now covers the r18 rules:
+  - which payloads supersede others;
+  - that a move never writes onto another payload's key and retires only its own record;
+  - that the marker is kept through commits, acknowledgements and moves, and the next load skips a source still there;
+  - what happens when storage refuses the marker itself.
+- **Harness.** `scripts/ra-day/verify.sh` old mode adds the six r18 regression tests against 4c24cd6. I ran the same swaps by hand; I did not run `verify.sh`.
+- **Checks run (narrow, through gheavy; both heavy slots were busy):**
+  - `tsc --noEmit` clean.
+  - Vitest:
+    - `saveBoundary`: 45 of 45;
+    - the r17 wide set plus `editor/attachments`: 23 files, 356 of 356.
+  - Old code, by hand: each of the six regression tests fails on 4c24cd6 at its assertion, with only its files swapped back.
+  - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
+- **Line count.** Against 0163ba8 with these fixes, the branch is +8268/−372 in 61 files.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.
