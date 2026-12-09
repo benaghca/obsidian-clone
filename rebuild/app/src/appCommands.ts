@@ -20,6 +20,7 @@ import { baseNotice } from "./bases/notice";
 import { copyNote, createDrawing, deleteFile, newCanvas, newDrawing, newNote } from "./fileOps";
 import { openFileRecovery } from "./fileRecovery/modal";
 import { copyDrawingPng, exportDrawing } from "./drawing/export";
+import { hasWaitingPdf, showWaitingPdfs } from "./editor/embeds";
 import { linkAt } from "./editor/linkAt";
 import { insertMathBlock } from "./editor/mathHelp";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
@@ -449,6 +450,9 @@ export function registerAppCommands(parts: AppParts) {
       () => ws.setMode(ws.active.mode === "reading" ? "live" : "reading"), hasNote, mod("e")),
     conditionalAction("editor:toggle-source", "Toggle Live Preview/Source mode", "code-xml",
       () => ws.setMode(ws.active.mode === "source" ? "live" : "source"), () => hasNote() && ws.active.mode !== "reading"),
+    // Tab indents in a note, so this is the keyboard's way to the PDF embeds waiting for "Show PDF".
+    conditionalAction("editor:show-waiting-pdfs", "Show the PDFs waiting in this note", "file-text",
+      () => showWaitingPdfs(ws.view), () => hasNote() && hasWaitingPdf(ws.view)),
     action(
       "editor:toggle-readable-line-length",
       "Toggle readable line length",

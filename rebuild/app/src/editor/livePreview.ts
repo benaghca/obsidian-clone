@@ -411,7 +411,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
         const widget = new MediaWidget(kind, resolve(file), raw, url.from - node.from, embedSize(alt), node.to - node.from);
         decos.push(Decoration.replace({ widget }).range(node.from, node.to));
       } else if (kind === "pdf") {
-        const widget = new PdfWidget(resolve(file), raw, url.from - node.from, embedSize(alt), node.to - node.from);
+        const widget = new PdfWidget(resolve(file), raw, url.from - node.from, embedSize(alt), node.to - node.from, doc.sliceString(node.from, node.to));
         decos.push(Decoration.replace({ widget }).range(node.from, node.to));
       }
     }
@@ -439,7 +439,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
       const aliasText = alias ? doc.sliceString(alias.from, alias.to) : null;
       const size = embedSize(aliasText ?? "");
       const widget = kind === "pdf"
-        ? new PdfWidget(resolve(file), src, target.from - from, size, node.to - from)
+        ? new PdfWidget(resolve(file), src, target.from - from, size, node.to - from, doc.sliceString(from, node.to))
         : new MediaWidget(kind, resolve(file), src, target.from - from, size, node.to - from);
       decos.push(Decoration.replace({ widget }).range(from, node.to));
       return true;

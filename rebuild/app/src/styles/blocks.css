@@ -256,7 +256,7 @@
 }
 /* The frame and the box that stands for it until "Show PDF" (editor/embeds.ts) take the same
    room: the note's width, at most an inline |width (set as max-width, so a wide one cannot widen
-   the note), never too small for the box. */
+   the note), at least room for the box's name and button where there is that much. */
 .internal-embed.pdf-embed iframe,
 .pdf-embed-hold {
   display: block;
@@ -264,7 +264,8 @@
   width: 100%;
   max-width: 100%;
   height: 480px;
-  min-width: 160px;
+  /* Never more than the room there is: a narrow table cell or split keeps them inside it. */
+  min-width: min(160px, 100%);
   min-height: 96px;
 }
 .internal-embed.pdf-embed iframe {
@@ -272,6 +273,8 @@
   background: var(--background-primary);
 }
 .pdf-embed-hold {
+  /* Its name and button never widen the line it is on (the frame, a replaced element, cannot either). */
+  contain: inline-size;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -289,8 +292,12 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* The button stays whole and inside the box, wrapping its words when the box is narrower than it. */
 .pdf-embed-hold > .pdf-embed-show {
   flex: none;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .media-fail {
   margin: 0;

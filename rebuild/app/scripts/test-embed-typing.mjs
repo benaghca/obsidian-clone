@@ -306,7 +306,7 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   [left, right] = await panes();
   await click(left);
   await reset('intro\n');
-  await run(async () => { const { api } = await import('/src/api.ts'); window.fastRead ??= api.readFileBytes; api.readFileBytes = p => new Promise(r => setTimeout(r, 1500)).then(() => window.fastRead(p)); });
+  await run(async () => { const { api } = await import('/src/api.ts'); window.fastRead ??= api.readFileBytes; window.reads = {}; api.readFileBytes = p => { window.reads[p] = (window.reads[p] ?? 0) + 1; return new Promise(r => setTimeout(r, 1500)).then(() => window.fastRead(p)); }; });
   await press('ArrowDown');
   await type('![[Locked.p');
   check(await wait('.cm-tooltip-autocomplete'), 'link completion opens for Locked.p');
@@ -319,10 +319,130 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await stillTyping(`intro\n![[Locked.pdf]]${steady}|`, 'a slow read with the focus away and back', steady);
   await sleep(1000);
   check(await boxes() === 1 && await noFrame() && !(await run(() => window.frameTook)), 'a slow read with the focus away and back: Locked.pdf waits in its box, and still nothing took the focus');
+  check(await run(() => !window.reads['Locked.pdf']), `while it waits, Locked.pdf is not read at all (${JSON.stringify(await run(() => window.reads))})`);
+  await click('.cm-content .pdf-embed .pdf-embed-show');
+  check(await wait('.cm-content .pdf-embed iframe', 4000) && await run(() => window.reads['Locked.pdf'] === 1), '"Show PDF" reads it once and starts the viewer');
   await run(async () => { const { api } = await import('/src/api.ts'); api.readFileBytes = window.fastRead; });
   await run(() => { const other = ws.groups().find(g => g.tabs.some(t => t.path === 'Other.md')); if (other) ws.closeTabs(other.tabs); });
   await sleep(300);
   check(await run(() => ws.groups().length === 1 && ws.active.path === 'Typing.md'), 'back to one pane');
+
+  // ---- a split opened after the embed was written: the new pane starts with the note's waiting
+  // embeds, so it waits there too (the order the split above did not cover)
+  // A real click on an element, scrolled into view first (two 480px boxes can push one off screen).
+  const clickOn = async sel => { await run(sel => document.querySelector(sel).scrollIntoView({ block: 'center' }), sel); await sleep(100); await click(sel); };
+  // The "Show PDF" of the waiting embed of `name` (inside `within`), by the name its box shows.
+  const showOf = async (name, within = '.cm-content') => {
+    await run((name, within) => {
+      document.querySelectorAll('[data-test-show]').forEach(el => el.removeAttribute('data-test-show'));
+      const box = [...document.querySelectorAll(`${within} .pdf-embed-hold`)].find(b => b.querySelector('.pdf-embed-name')?.textContent === name);
+      box?.querySelector('.pdf-embed-show')?.setAttribute('data-test-show', '');
+    }, name, within);
+    return '[data-test-show]';
+  };
+  const waitsAsBox = name => run(name => [...document.querySelectorAll('.cm-content .pdf-embed-name')].some(n => n.textContent === name), name);
+  const closeSplit = async () => {
+    await run(() => { const extra = ws.groups().slice(1); for (const g of extra) ws.closeTabs(g.tabs); });
+    await sleep(300);
+  };
+  await reset('intro\n');
+  await press('ArrowDown');
+  await type('![[Broken.p');
+  check(await wait('.cm-tooltip-autocomplete'), 'link completion opens for Broken.p');
+  await watchFocus();
+  await press('Enter');
+  await type(steady);
+  check(await wait('.cm-content .pdf-embed .pdf-embed-hold') && await noFrame(), 'Broken.pdf waits in its box in the one pane');
+  await run(() => ws.split());
+  await sleep(1500);
+  check(await boxes() === 2 && await noFrame() && !(await run(() => window.frameTook)), 'a split opened afterwards: Broken.pdf waits in the new pane too, and nothing took the focus');
+  [left] = await panes();
+  await click(left);
+  await press('End', 2);
+  await stillTyping(`intro\n![[Broken.pdf]]${steady} more|`, 'typing on after the split', ' more');
+  await closeSplit();
+
+  // ---- two embeds pasted together, a readable one and a broken one: showing the first leaves the
+  // second waiting, after its source is entered and left, and after Source mode and back
+  await reset('intro\n\nend');
+  await press('ArrowDown');
+  await watchFocus();
+  await send('Input.insertText', { text: '![[Doc.pdf]]![[Broken.pdf]]' });
+  await press('Escape');
+  await press('End', 2);
+  check(await wait('.cm-content .pdf-embed .pdf-embed-hold') && await boxes() === 2, 'both pasted embeds wait');
+  await clickOn(await showOf('Doc.pdf'));
+  check(await wait('.cm-content iframe[title="Doc.pdf"]'), '"Show PDF" on Doc.pdf starts its viewer');
+  const brokenWaits = async label => {
+    await sleep(1500);
+    check(await waitsAsBox('Broken.pdf') && await run(() => !document.querySelector('iframe[title="Broken.pdf"]')) && !(await run(() => window.frameTook)), `${label}: Broken.pdf still waits, and nothing took the focus`);
+  };
+  await clickOn('.cm-content > .cm-line:last-child');
+  await press('ArrowUp'); await press('End'); await press('ArrowLeft');
+  check(!(await waitsAsBox('Broken.pdf')) && await run(() => !document.querySelector('iframe[title="Broken.pdf"]')), `the caret in Broken.pdf's source shows the source (${await state()})`);
+  await press('ArrowDown');
+  await brokenWaits('its source entered and left');
+  await run(() => { ws.setMode('source'); ws.setMode('live'); ws.view.focus(); });
+  await brokenWaits('Source mode and back');
+  check(await wait('.cm-content iframe[title="Doc.pdf"]'), 'Doc.pdf, shown, is drawn in its viewer again');
+
+  // ---- the same for two PDFs typed into one table
+  await reset('intro\n\n| a | b |\n| --- | --- |\n| x | y |\n\nend');
+  check(await wait('.cm-content table'), 'the table is drawn');
+  await click('.cm-content table tbody td:first-child');
+  await press('End');
+  await type(' ![[Doc.pdf');
+  await press('Tab');
+  await press('End');
+  await type(' ![[Broken.pdf');
+  await press('Escape');
+  await click('.cm-content > .cm-line:last-child');
+  check(await wait('.cm-content table .pdf-embed .pdf-embed-hold') && await count('.cm-content table .pdf-embed .pdf-embed-hold') === 2, 'both PDFs typed into the table wait');
+  await clickOn(await showOf('Doc.pdf', '.cm-content table'));
+  check(await wait('.cm-content table iframe[title="Doc.pdf"]'), '"Show PDF" on Doc.pdf in the table starts its viewer');
+  await click('.cm-content > .cm-line:last-child');
+  await run(() => { ws.setMode('source'); ws.setMode('live'); ws.view.focus(); });
+  await brokenWaits('the table drawn again');
+
+  // ---- PDFs the user did not write are left alone. Text typed in a table cell beside one (the
+  // table draws its other cells again with each key), the table drawn again afterwards, and Enter
+  // typed just after one: each is drawn in its viewer, never held
+  await reset('intro\n![[Doc.pdf]]\n\n| a | b |\n| --- | --- |\n| ![[Remark.pdf]] | x |\n\nend');
+  check(await wait('.cm-content table iframe[title="Remark.pdf"]') && await wait('.cm-content iframe[title="Doc.pdf"]'), 'Doc.pdf and Remark.pdf, in the note already, are in their viewers');
+  await clickOn('.cm-content table tbody td:last-child');
+  await press('End');
+  await type(' more');
+  await sleep(1000);
+  check(await run(() => !!document.querySelector('.cm-content table iframe[title="Remark.pdf"]')) && await boxes() === 0, 'text typed in the cell beside Remark.pdf: it is drawn in its viewer again with each key, not held');
+  await press('Escape');
+  await clickOn('.cm-content > .cm-line:last-child');
+  await run(() => { ws.setMode('source'); ws.setMode('live'); ws.view.focus(); });
+  await sleep(1000);
+  check(await wait('.cm-content table iframe[title="Remark.pdf"]') && await boxes() === 0, 'the table drawn again: Remark.pdf is in its viewer, not held');
+  await clickOn('.cm-content > .cm-line:first-child');
+  await press('End'); await press('ArrowDown'); await press('End');
+  await press('Enter');
+  await type('after');
+  await sleep(1000);
+  check((await doc()).startsWith('intro\n![[Doc.pdf]]\nafter') && await run(() => !!document.querySelector('.cm-content iframe[title="Doc.pdf"]')) && await boxes() === 0, `Enter typed just after Doc.pdf: it is drawn in its viewer again, not held (${await state()}; boxes ${await boxes()})`);
+
+  // ---- the keyboard in Live Preview, where Tab indents: the command palette's "Show the PDFs
+  // waiting in this note"
+  await reset('intro\n');
+  await press('ArrowDown');
+  await type('![[Doc.pdf');
+  await press('Escape'); await press('End'); await press('Enter');
+  check(await wait('.cm-content .pdf-embed .pdf-embed-hold'), 'a typed Doc.pdf waits');
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Control', modifiers: 2, windowsVirtualKeyCode: 17 });
+  await press('p', 2);
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Control', modifiers: 0, windowsVirtualKeyCode: 17 });
+  check(await wait('.mod-command-palette input'), 'Ctrl+P opens the command palette');
+  await type('Show the PDFs waiting');
+  await sleep(200);
+  check(await run(() => document.querySelector('.mod-command-palette .suggestion-item.is-selected')?.textContent.includes('Show the PDFs waiting in this note')), 'it offers "Show the PDFs waiting in this note"');
+  await press('Enter');
+  check(await wait('.cm-content iframe[title="Doc.pdf"]') && await boxes() === 0, 'Enter runs it: the viewer starts');
+
 
   // ---- a click into a PDF just after its frame loads (a fraction of a second: while da0ae36's
   // guard still took focus back) keeps the focus there; keys then go to the PDF, not the note
@@ -361,5 +481,26 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await type('|x');
   await is('intro\n[[Some note|x|]]\nafter', 'a plain [[link]] still types in place');
   assert.ok((await doc()).includes('[[Some note|x]]'));
+
+  // ---- a narrow window: the box and the frame stay inside the note, the button inside the box
+  await send('Emulation.setDeviceMetricsOverride', { width: 420, height: 900, deviceScaleFactor: 1, mobile: false });
+  await sleep(400);
+  await reset('intro\n');
+  await press('ArrowDown');
+  await type('![[Doc.pdf');
+  await press('Escape'); await press('End'); await press('Enter');
+  check(await wait('.cm-content .pdf-embed .pdf-embed-hold'), 'narrow: Doc.pdf waits');
+  {
+    const note = await rect('.cm-content > .cm-line'), box = await rect('.cm-content .pdf-embed-hold'), button = await rect('.cm-content .pdf-embed-show');
+    const within = (r, o) => r.x >= o.x - 1 && r.r <= o.r + 1;
+    check(note.w < 160, `narrow: the note is narrower than 160px (${note.w})`);
+    check(within(box, note) && within(button, box) && button.y >= box.y && button.b <= box.b, `narrow: the box is inside the note and the button inside the box (${JSON.stringify({ note, box, button })})`);
+    await click('.cm-content .pdf-embed-show');
+    check(await wait('.cm-content iframe[title="Doc.pdf"]'), 'narrow: "Show PDF" starts the viewer');
+    const frame = await rect('.cm-content iframe[title="Doc.pdf"]'), after = await rect('.cm-content > .cm-line'), embed = await rect('.cm-content .pdf-embed');
+    check(frame.w === box.w && frame.h === box.h, `narrow: in a frame of the box's size (${JSON.stringify({ box, frame, after, embed })})`);
+  }
+  await send('Emulation.clearDeviceMetricsOverride');
+  await sleep(400);
 });
 console.log('test-embed-typing: all passed');

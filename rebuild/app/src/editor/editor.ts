@@ -219,6 +219,8 @@ interface NoteStateOptions {
   selection?: EditorSelection;
   /** The word and character counts, when already known (a mirror copies its main state's). */
   counts?: Counts;
+  /** The PDF embeds that wait for "Show PDF" (a mirror copies its main state's, see `pdfGate`). */
+  waiting?: readonly { from: number; to: number }[];
 }
 
 /** CodeMirror's defaults, minus the chords Obsidian leaves alone: Alt+Up/Down does not move a line, and Ctrl+Enter does nothing off a link. */
@@ -230,7 +232,7 @@ export const noteKeymap: readonly KeyBinding[] = [
   ...defaultKeymap.filter((binding) => !quiet.has(binding.key ?? "")),
 ];
 
-export function createNoteState({ doc, host, extensions = [], history: withHistory = true, selection, counts }: NoteStateOptions): EditorState {
+export function createNoteState({ doc, host, extensions = [], history: withHistory = true, selection, counts, waiting }: NoteStateOptions): EditorState {
   return EditorState.create({
     doc,
     selection,
@@ -243,7 +245,7 @@ export function createNoteState({ doc, host, extensions = [], history: withHisto
       markdownSyntax,
       codeHighlight,
       frontmatterField,
-      pdfStartGate,
+      pdfStartGate(waiting),
       // Settings → Editor: line numbers, folding, spellcheck, pairing, lists, indentation.
       configExtensions(),
       viewModeCompartment.of(VIEW_MODES.live),
