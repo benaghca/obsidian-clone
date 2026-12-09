@@ -45,7 +45,7 @@ const files = {
   'Ctx/A%20B.md': 'Literal percent file.\n',
   'Ctx/A B.md': 'Decoy with a space.\n',
   'Ctx/Epsilon.md': '---\nowner: "[[./Contact]] and [[Ctx/A%2520B]] and [[./Z%2520Q]] and [[./Y%2520W]]"\nsplit:\n  - "[[North"\n  - "South]]"\nstatus: todo\n---\nEpsilon\n',
-  'Projects/Dashboard.md': '# Dashboard\n\n' + [['cards', 'Cards'], ['list', 'List'], ['kanban', 'Board']].map(([type, name]) => `\`\`\`base\nfilters: 'file.name == "Epsilon"'\nformulas:\n  nest: '[["[[North", "South]]"], "x"]'\nviews:\n  - type: ${type}\n    name: ${name}\n    order:\n      - file.name\n      - owner\n      - split\n      - formula.nest\n${type === 'kanban' ? '    groupBy:\n      property: status\n' : ''}\`\`\`\n`).join('\n') + '\nEnd.\n',
+  'Projects/Dashboard.md': '# Dashboard\n\n' + [['cards', 'Cards'], ['list', 'List'], ['kanban', 'Board']].map(([type, name]) => `\`\`\`base\nfilters: 'file.name == "Epsilon"'\nformulas:\n  nest: 'list(list("[[North", "South]]"), "x")'\nviews:\n  - type: ${type}\n    name: ${name}\n    order:\n      - file.name\n      - owner\n      - split\n      - formula.nest\n${type === 'kanban' ? '    groupBy:\n      property: status\n' : ''}\`\`\`\n`).join('\n') + '\nEnd.\n',
 };
 
 // Where each view draws a property's value, and what stands for a row there.
