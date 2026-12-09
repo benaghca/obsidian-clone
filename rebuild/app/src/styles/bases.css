@@ -30,6 +30,11 @@
 .bases-table .property-input { width: 100%; }
 .bases-table .property-text:empty::before { content: none; }
 .bases-table .property-text { min-width: 8px; }
+/* A text value with [[links]] shows them as links until its field is edited (bases/cells.ts). */
+.bases-table .bases-link-text { flex: 1; min-width: 8px; padding: 4px 8px; line-height: 21px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: text; }
+.bases-table .property-value:not(.has-links) > .bases-link-text, .bases-table .property-value:focus-within > .bases-link-text { display: none; }
+.bases-table .property-value.has-links:not(:focus-within) > .property-text { position: absolute; width: 0; min-width: 0; padding: 0; opacity: 0; overflow: hidden; }
+.bases-table .internal-link.is-unresolved { opacity: 0.7; text-decoration-color: color-mix(in srgb, var(--text-accent) 30%, transparent); }
 .bases-table .property-pill { flex: none; line-height: 20.6px; }
 .bases-table .property-pill:not(.is-tag) { padding: 0 4px 0 9px; color: var(--tag-color); background: var(--tag-background); }
 .bases-table .property-pill-remove svg { width: 14px; height: 14px; }
