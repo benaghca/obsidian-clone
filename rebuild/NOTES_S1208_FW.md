@@ -723,3 +723,74 @@ The round 6 "Tests run" now gives the first full-suite result (104 of 107, 3 fai
 
 ### Integration with main 0163ba8
 Not integrated this round, as asked. It still conflicts in `package.json` and in the same `embeds.ts` frame hunk. Resolve the hunk with main's `createPdfFrame` plus this branch's `maxWidth`, after a PASS.
+
+# Review round 8 fixes (FIX_r8, review FAIL at 3710640)
+
+Proved by putting back older production files, then running the soft copy of the browser test and the editor's gate, Live Preview, block and footnote unit tests (scripts `/tmp/grove-s1208-fw-scratch/on-old8.sh` and `on-old8b.sh`):
+- On this branch, all 223 browser checks and 58 unit tests pass.
+- On 3710640 (its `embeds.ts` and `callouts.ts`), 4 browser checks fail, all for the blocker. 2 unit tests fail: the two-way callout reading and the parse that stops.
+- On 8bb9a58 (also its `render.ts`, `editor.ts` and `noteEditors.ts`), 11 browser checks fail:
+  - the round 7 backtick callout (5, one of them "nothing to click");
+  - this round's blocker (4);
+  - the two new on-screen checks (2).
+
+  1 unit test fails. The parse-stopping test passes there, because 8bb9a58 searched the whole text for ".pdf" on every edit; it fails on 3710640, which this round fixes.
+
+### BLOCKER: an edit that makes a callout paint a PDF the note's parse already had
+In `> [!note]` followed by `>     ![[Broken.pdf]]`, the note's parse continues the paragraph and sees a PDF. The callout paints its body without `> `, where four spaces make indented code, so it paints none. Deleting the spaces up to the embed leaves the note's parse unchanged there: same span, not touched. Round 7's fallback then found it in the note's parse and loaded it.
+
+**The fix: the gate reads the note both ways.**
+- For each parse, it keeps two lists:
+  - the PDF embeds in the note's own parse (`top`);
+  - the embeds as Live Preview paints them (`paint`): a table from the parse of its text, a callout's title and body each from their own parse, and tables and callouts in a body or title again as they paint themselves. Offsets are mapped back through the `> ` exactly as the painter's `home` maps them.
+- An edit holds an embed that is new, or touched, in either list. So when a change makes a block paint a PDF, the gate holds it whether or not the note's parse changed there, and in both directions (round 7's backtick case is the other one).
+- **Shared code.** The callout's header, title and body, and the body-to-text offset map, now live in `calloutText.ts`. `callouts.ts` paints from it and the gate reads with it, so the two cannot drift. `blocks.ts` and the tests still import them from `callouts.ts`, which re-exports them.
+- **Cost.** It is per tree piece as before: a block's two lists are cached with the piece, and a table or callout is parsed again only when its block is reparsed.
+- **Safety net.** The draw-time fallback stays: a painted PDF that is not in the gate's `paint` list waits until shown. With the gate reading the painters, a saved callout like round 7's backtick case is now in `paint` and loads like any saved embed. Round 7's documented limit (it asked once per open note) is gone.
+
+**Check.** The note `intro`, a blank line, `> [!note]`, `>     ![[Broken.pdf]]`, a blank line, `end`.
+- Saved, the callout paints no PDF.
+- With the caret just before the embed, in Source mode: Shift+ArrowLeft four times and Backspace delete the four spaces. ArrowDown twice and End go to `end`. Then Live Preview, and keys typed straight on.
+- Every key lands, nothing takes the focus, no viewer starts, and Broken.pdf waits in its box in the callout.
+- On 3710640 its viewer started, took the focus and lost the keys.
+- **Why Source mode.** In Live Preview a saved PDF embed is drawn whenever the caret is beside it rather than inside it, as in Obsidian (`drawn` in `livePreview.ts`). The caret cannot reach the embed's start there without starting that saved PDF, on any version. So the deletion is made in Source mode and the result shown in Live Preview, which is the same gate path. The unit test makes the review's literal deletion.
+
+### SHOULD-FIX: the parse after the last ".pdf" is gone
+- Round 7 kept parsing once a text had a parse. Now a text gets a parse only when it has ".pdf" in it:
+  - after a text without one, the gate looks only at what each change wrote;
+  - after a text with one, it searches the whole text again (a piece at a time) only when a change took text from near a ".pdf".
+- So once the last ".pdf" is deleted, typing parses nothing. A unit test watches the parser and checks this. Typed back, the embed is read and held again.
+- **The long paragraph:** the gate's own parse of an edited 2000-line paragraph is still a follow-up. Medians from three strict runs under load:
+  - 6.0–6.7 ms with no ".pdf" in the note;
+  - 12.2–12.8 ms with 20 PDF embeds.
+- **A slowdown caught and fixed.** One intermediate run measured 23 ms. The new walk had asked each node for its parent to find top-level blocks, which builds a node object per node. It now finds them by position, and the time is back to round 7's.
+- **Paragraph notes** stay under 1 ms a key.
+- **Not done:** removing the second parse means reusing the editor's tree after it parses, which widens the change, as recorded in round 7.
+
+### SHOULD-FIX: on-screen check that tells the clipping apart
+A pasted callout made to scroll (`.callout-content { max-height: 4em; overflow: auto }`, as a CSS snippet might) holds 12 lines and then `![[Broken.pdf]]`. The box is below the callout's sight but well inside the note's scroller (checked).
+- **Scrolled away:** the command is not offered.
+- **After a mouse wheel over the callout:** it is offered.
+- **With the box `visibility: hidden`:** it is not offered.
+
+8bb9a58 offered it in both the scrolled-away and the hidden case: both checks fail there and pass here.
+
+The reviewer's remark stands: ancestors are clipped by their border boxes, so a few pixels of a scrollbar or border could count as on screen. Recorded, not changed.
+
+### Tests run (all through gheavy, kept narrow)
+- `tsc --noEmit` is clean.
+- vitest `src/editor`: 263 of 263 pass.
+- The strict `test-embed-typing.mjs` passed (223 checks).
+- The soft copy and the unit tests ran on this branch, on 3710640 and on 8bb9a58, as above.
+- The full browser suite was not run: the change is confined to the PDF gate and the callout painter's text reading.
+- Tracked screenshots were restored.
+
+### Net line change (this round, 3710640..HEAD)
+- Production: +164/−58, net +106.
+  - `embeds.ts`: +109/−22 (the painters' reading and the two lists).
+  - `calloutText.ts`: +50, new (moved out of `callouts.ts`).
+  - `callouts.ts`: +5/−36.
+- Tests: `test-embed-typing.mjs` +47, `pdfGate.test.ts` +53/−2.
+
+### Integration with main 0163ba8
+Not integrated this round, as asked. The conflicts are unchanged: `package.json`, and the PDF frame construction in `embeds.ts`. Resolve with main's `createPdfFrame` plus this branch's width limit, keeping the shared `showPdf` path, after a PASS.
