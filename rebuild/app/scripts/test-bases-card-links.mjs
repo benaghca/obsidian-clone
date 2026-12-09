@@ -66,6 +66,7 @@ await withBrowser(async ({ send, run, press, click, move, point, check }) => {
     await click(await item(name));
     const kind = { Cards: '.bases-card', List: '.bases-list-item', Board: '.bases-kanban-card' }[name];
     await wait(() => run(kind => document.querySelector('.bases-view')?.getAttribute('aria-busy') !== 'true' && document.querySelectorAll(kind).length === 4, kind), `${name} drawn`, 15000);
+    await sleep(400);
   };
   const shown = (view, name, prop = 'owner') => run(sel => { const el = document.querySelector(sel); return { text: el.textContent.trim(), links: [...el.querySelectorAll('a.internal-link')].map(a => [a.textContent, a.dataset.href, a.classList.contains('is-unresolved')]) }; }, VIEWS[view].value(name, prop));
   const active = () => run(() => ws.active.path ?? ws.active.viewFile);
@@ -111,11 +112,12 @@ await withBrowser(async ({ send, run, press, click, move, point, check }) => {
     await wait(async () => await active() === 'Crew/Ivo Brandt.md', tag('click opens the linked note'));
     check(true, tag('clicking the link opens Crew/Ivo Brandt.md, not the row\'s note'));
     await show(view);
-    await click(`${v.row('Beta')} a.internal-link`);
+    await click(`${v.value('Beta', 'owner')} a.internal-link`);
     await wait(async () => await active() === 'Nobody Yet.md', tag('click on a missing link creates the note'));
     check(true, tag('clicking a link to a missing note creates and opens it, as wikilinks do'));
     await show(view);
     check(await run(() => !document.querySelector('a.internal-link.is-unresolved')), tag('the created note resolves the link'));
+    await run(async () => { const { api } = await import('/src/api.ts'); await api.deletePath('Nobody Yet.md', true); await ws.vault.refreshFiles(); await ws.vault.refreshLinks(); });
     const rowBox = await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 8, y: r.y + r.height / 2 }; }, v.row('Gamma'));
     await click(rowBox);
     await wait(async () => await active() === 'Jobs/Gamma.md', tag('a click elsewhere opens the row\'s note'));
