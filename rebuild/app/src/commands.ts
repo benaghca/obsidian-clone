@@ -10,6 +10,7 @@
 // A command can belong to a core plugin; while that plugin is off the command
 // is gone: not listed, not run, its hotkeys free.
 
+import { editsFrozen } from "./editGate";
 import { listeners } from "./listeners";
 import type { IconName } from "./shell/icons";
 import { isMac } from "./shell/keys";
@@ -236,7 +237,7 @@ export class CommandRegistry {
   /** Run a command if it is available; returns whether it ran. */
   run(id: string): boolean {
     const cmd = this.get(id);
-    if (!this.isAvailable(cmd)) return false;
+    if (editsFrozen() || !this.isAvailable(cmd)) return false;
     void cmd.run();
     return true;
   }
@@ -278,7 +279,8 @@ export class CommandRegistry {
   handleKeydown(e: KeyboardEvent): boolean {
     const mod = e.ctrlKey || e.metaKey;
     if (!mod && !e.altKey && !/^F\d/.test(e.key)) return false;
-    if (e.isComposing || this.suspended()) return false;
+    // A closing window takes no command (S1208 RA review r8).
+    if (e.isComposing || this.suspended() || editsFrozen()) return false;
     // The key as typed first, as on main, so a binding stored as Ctrl+Shift+? still wins over one
     // stored as Ctrl+Shift+/ (S1208 RA review r2). Then the recorder's name for the press, then the
     // physical key for a layout with no Latin letter there. A layout's own letter has no physical

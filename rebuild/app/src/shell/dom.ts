@@ -1,4 +1,6 @@
 // Tiny DOM helpers for the app chrome.
+import { trackGesture } from "../editGate";
+
 
 type Child = Node | string | null | undefined | false;
 // Fields are attributes; value is the starting value, before callers read it.
@@ -56,8 +58,12 @@ export function dragPointer(down: PointerEvent, el: HTMLElement, apply: (e: Poin
     });
   };
   const listening = new AbortController();
+  // A closing window cancels it before it stops taking edits, so no drag finishes after the
+  // close's last check (S1208 RA review r8).
+  const untrack = trackGesture(() => finish(true));
   const finish = (cancelled: boolean) => {
     if (listening.signal.aborted) return;
+    untrack();
     cancelAnimationFrame(frame);
     listening.abort();
     if (!cancelled) apply(last);

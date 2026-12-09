@@ -11,6 +11,26 @@ import { retryDelay } from "./fileSave";
 import { settings } from "./settings/store";
 import { flushHandoff } from "./vaultWrite";
 
+import { cancelGestures, freezeEdits, freezeInSteps } from "./editGate";
+
+export { editsFrozen, freezeEdits, freezeInSteps, installInputGuard } from "./editGate";
+
+/**
+ * Editing stops while a closing window waits for its native destruction (S1208 RA review r7, r8).
+ * First the focused field is blurred, which ends an IME composition there and commits its text
+ * while edits are still taken, so the close's last check sees it. Then the edit gate shuts: note
+ * editors, canvases, drawings, settings and commands refuse edits, and the input guard that
+ * main.ts installs first on window stops every input event. Last, drags in progress are
+ * cancelled, not dropped. A step that throws undoes the ones before it.
+ */
+export function freezeForClose(): () => void {
+  return freezeInSteps([
+    () => { (globalThis.document?.activeElement as HTMLElement | null | undefined)?.blur?.(); },
+    freezeEdits,
+    () => { cancelGestures(); },
+  ]);
+}
+
 /**
  * How long a close drains pending saves on its own, all passes together (one deadline). After
  * that the window is destroyed only if everything is saved, or the user chose to discard what is
@@ -59,6 +79,10 @@ export interface CloseWindow {
  * input until then. So editing is frozen (`freeze`) before that last check and stays frozen
  * through the destruction. It thaws for the dialog and when `destroy()` fails (review r7). All
  * passes of the drain share one deadline of `timeoutMs` from the close request.
+ *
+ * A close attempt fails closed (review r8). A freeze that throws is taken as "not known to be
+ * saved": the user is asked, and without `confirmUnsaved` nothing is destroyed. Anything else
+ * that throws after the freeze thaws it and clears the latch, so a later close starts over.
  */
 export async function bindCloseFlush(
   win: CloseWindow,
@@ -81,29 +105,40 @@ export async function bindCloseFlush(
         console.error("Could not remember the workspace", err);
       }
       const deadline = Date.now() + timeoutMs;
-      let clean = await flushUntilClean(flush, deadline);
-      // Nothing can be edited from here until the window is gone, so the passes converge.
-      let thaw = freezeSafely(freeze);
-      for (let round = 0; clean && stillPending?.() && round < 3; round++) clean = await flushUntilClean(flush, deadline);
-      if (clean && stillPending?.()) clean = false;
-      if (!clean && confirmUnsaved) {
-        thaw();
-        let discard = false;
-        try {
-          discard = await confirmUnsaved();
-        } catch (err) {
-          console.error("Could not ask about unsaved changes", err);
-        }
-        if (!discard) {
+      let thaw = () => {};
+      try {
+        let clean = await flushUntilClean(flush, deadline);
+        // Nothing can be edited from here until the window is gone, so the passes converge.
+        const frozen = tryFreeze(freeze);
+        thaw = frozen.thaw;
+        if (!frozen.ok) clean = false;
+        for (let round = 0; clean && stillPending?.() && round < 3; round++) clean = await flushUntilClean(flush, deadline);
+        if (clean && stillPending?.()) clean = false;
+        if (!clean && !frozen.ok && !confirmUnsaved) {
+          // Not known to be saved and no one to ask: the window stays.
+          thaw();
           closing = null;
           return;
         }
-        thaw = freezeSafely(freeze);
-      }
-      try {
+        if (!clean && confirmUnsaved) {
+          thaw();
+          thaw = () => {};
+          let discard = false;
+          try {
+            discard = await confirmUnsaved();
+          } catch (err) {
+            console.error("Could not ask about unsaved changes", err);
+          }
+          if (!discard) {
+            closing = null;
+            return;
+          }
+          // Discarding was chosen; a freeze that fails now changes nothing about that.
+          thaw = tryFreeze(freeze).thaw;
+        }
         await win.destroy();
       } catch (err) {
-        // The window is still open: a later close starts over instead of reusing this failure.
+        // The window is still open: thaw, and a later close starts over instead of reusing this failure.
         thaw();
         closing = null;
         throw err;
@@ -118,32 +153,15 @@ export function requestClose(win: { close(): Promise<void> | void }): void {
   void win.close();
 }
 
-function freezeSafely(freeze?: () => () => void): () => void {
+/** Freeze for the close. `ok` is false when the freeze threw (it undid its own steps). */
+function tryFreeze(freeze?: () => () => void): { ok: boolean; thaw: () => void } {
+  if (!freeze) return { ok: true, thaw: () => {} };
   try {
-    return freeze?.() ?? (() => {});
+    return { ok: true, thaw: freeze() };
   } catch (err) {
     console.error("Could not freeze editing for the close", err);
-    return () => {};
+    return { ok: false, thaw: () => {} };
   }
-}
-
-/**
- * Stop the page's own input until the returned function is called: keys, text input, paste,
- * drop and pointer presses are cancelled before any handler sees them, so a canvas, drawing or
- * settings field takes no edit while a closing window waits to be destroyed (S1208 RA review r7).
- */
-export function blockInput(target: Pick<EventTarget, "addEventListener" | "removeEventListener">): () => void {
-  const types = ["keydown", "keypress", "beforeinput", "paste", "cut", "drop", "pointerdown", "mousedown", "contextmenu"];
-  const block = (event: Event) => {
-    event.preventDefault();
-    event.stopImmediatePropagation();
-  };
-  for (const type of types) target.addEventListener(type, block, true);
-  let open = true;
-  return () => {
-    if (open) for (const type of types) target.removeEventListener(type, block, true);
-    open = false;
-  };
 }
 
 /**

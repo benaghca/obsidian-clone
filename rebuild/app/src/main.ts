@@ -1,3 +1,5 @@
+// First: the close's input guard must be the first listener on window (S1208 RA review r8).
+import "./inputGuard";
 import { installHitchMeter } from "./shell/hitchMeter";
 import "./styles/theme.css";
 import "./styles/base.css";
@@ -32,7 +34,7 @@ import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { refreshPropertyTypes } from "./editor/properties";
 import { fileSettings, keepConflictCopy, newNote } from "./fileOps";
-import { bindCloseFlush, blockInput, flushOpenSaves, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
+import { bindCloseFlush, flushOpenSaves, freezeForClose, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
@@ -539,15 +541,6 @@ async function confirmCloseUnsaved(): Promise<boolean> {
     warning: true,
   });
   return ok;
-}
-/** Editing stops while a closing window waits for its native destruction (S1208 RA review r7). */
-function freezeForClose(): () => void {
-  const thawNotes = ws.editors.freeze();
-  const unblock = blockInput(window);
-  return () => {
-    unblock();
-    thawNotes();
-  };
 }
 // Compositor close, Alt+F4, and Grove's own close button all emit close-requested.
 // The handler prevents the immediate destroy, writes everything still waiting, then destroys.

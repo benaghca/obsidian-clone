@@ -8,6 +8,7 @@
 import { api } from "../api";
 import { retryDelay } from "../fileSave";
 import { listeners } from "../listeners";
+import { editsFrozen } from "../editGate";
 import { writesSealed } from "../saveSeal";
 import { backendRoot, pageVault } from "../vaultRoot";
 import { authoritativeConfig, writeVaultConfig } from "../vaultWrite";
@@ -144,6 +145,8 @@ class SettingsStore {
   set<F extends FileName, K extends keyof SettingsOf<F> & string>(file: F, key: K, value: SettingsOf<F>[K]): boolean {
     const spec = FILES[file] as Record<string, { valid(v: unknown): boolean }>;
     if (!spec[key]?.valid(value)) return false;
+    // A closing window takes no change; the page's own input is stopped then (S1208 RA review r8).
+    if (editsFrozen()) return false;
     const values = this.values.get(file)!;
     if (JSON.stringify(values[key]) === JSON.stringify(value)) return true;
     values[key] = value;
@@ -153,12 +156,14 @@ class SettingsStore {
 
   /** Set a command's hotkeys; null puts back its defaults. */
   setHotkeys(id: string, hotkeys: StoredHotkey[] | null) {
+    if (editsFrozen()) return;
     this.hotkeyMap = withEntry(this.hotkeyMap, id, hotkeys);
     this.changed("hotkeys.json", id);
   }
 
   /** Choose a property name's type for the vault; null makes it automatic again. */
   setPropertyType(key: string, type: string | null) {
+    if (editsFrozen()) return;
     if ((this.typeMap[key] ?? null) === type) return;
     this.typeMap = withEntry(this.typeMap, key, type);
     this.changed("types.json", key);

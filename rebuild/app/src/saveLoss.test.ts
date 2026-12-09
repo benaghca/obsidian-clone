@@ -10,7 +10,7 @@ import { attachDrawing, discardDrawings, trackDrawing } from "./drawing/pending"
 import { deleteFile, mergeNote, renameFile } from "./fileOps";
 import { fileSave } from "./fileSave";
 import { NoteEditors } from "./noteEditors";
-import { bindCloseFlush, blockInput, flushOpenSaves, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
+import { bindCloseFlush, editsFrozen, flushOpenSaves, freezeEdits, freezeForClose, freezeInSteps, installInputGuard, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
 import { unsealWrites, writesSealed } from "./saveSeal";
 import { resetBackendRootForTests } from "./vaultRoot";
 import { resetHoldsForTests } from "./holdDrain";
@@ -889,7 +889,8 @@ test("editing stays frozen while the window waits for its native destruction", a
   expect(notes.hasUnsaved()).toBe(true);
   // The app freezes its editors and the page's input.
   expect(mainSource).toMatch(/bindCloseFlush\([^;]*savesPending\(ws\.editors\), freezeForClose\)/);
-  expect(mainSource).toMatch(/function freezeForClose\(\)[\s\S]{0,200}ws\.editors\.freeze\(\)[\s\S]{0,100}blockInput\(window\)/);
+  // Since review r8 the freeze is quitFlush's freezeForClose, and the input guard is main.ts's first import.
+  expect(mainSource).toMatch(/^(\/\/[^\n]*\n)*import "\.\/inputGuard";/);
 });
 
 test("every pass of the close drain shares one deadline", async () => {
@@ -920,19 +921,112 @@ test("every pass of the close drain shares one deadline", async () => {
 test("a close blocks the page's own input until it is thawed", () => {
   // S1208 RA review r7: canvases, drawings and settings fields take input outside the note
   // editors. While the window waits for its destruction, the page's input is cancelled first.
-  expect(typeof blockInput).toBe("function");
-  // Node's EventTarget has no tree, so the page's handlers come after the block on the same
-  // target; in the page, a capture listener on window runs before every handler below it.
+  // Since review r8 the guard is on window from startup, ahead of every other listener there
+  // (the command registry's too), and acts only while the close's gate is shut.
+  expect(typeof installInputGuard).toBe("function");
   const page = new EventTarget();
   const seen: string[] = [];
-  const unblock = blockInput(page);
-  for (const type of ["keydown", "beforeinput", "paste", "drop", "pointerdown"]) page.addEventListener(type, () => seen.push(type));
-  const key = new Event("keydown", { cancelable: true });
-  page.dispatchEvent(key);
-  for (const type of ["beforeinput", "paste", "drop", "pointerdown"]) page.dispatchEvent(new Event(type, { cancelable: true }));
-  expect(seen).toEqual([]);
-  expect(key.defaultPrevented).toBe(true);
-  unblock();
+  const remove = installInputGuard(page);
+  // Listeners added later on the same target, as the command registry's capture listener is.
+  for (const type of ["keydown", "keyup", "beforeinput", "input", "compositionend", "paste", "drop", "pointerdown", "pointerup", "pointermove", "click"]) {
+    page.addEventListener(type, () => seen.push(type), true);
+  }
   page.dispatchEvent(new Event("keydown", { cancelable: true }));
   expect(seen).toEqual(["keydown"]);
+  seen.length = 0;
+  const thaw = freezeEdits();
+  const key = new Event("keydown", { cancelable: true });
+  page.dispatchEvent(key);
+  for (const type of ["keyup", "beforeinput", "input", "compositionend", "paste", "drop", "pointerdown", "pointerup", "pointermove", "click"]) {
+    page.dispatchEvent(new Event(type, { cancelable: true }));
+  }
+  expect(seen).toEqual([]);
+  expect(key.defaultPrevented).toBe(true);
+  thaw();
+  page.dispatchEvent(new Event("pointerup", { cancelable: true }));
+  expect(seen).toEqual(["pointerup"]);
+  remove();
+});
+
+test("a close whose freeze fails asks before closing, and keeps the window when told to", async () => {
+  // S1208 RA review r8: a freeze that threw was logged and the close went on to destroy the
+  // window with nothing frozen. Now the close asks, as for unsaved work.
+  const destroy = vi.fn().mockResolvedValue(undefined);
+  const confirm = vi.fn().mockResolvedValue(false);
+  const flush = vi.fn().mockResolvedValue(true);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush(
+    { onCloseRequested: async (next) => { handler = next; }, destroy },
+    flush,
+    QUIT_FLUSH_MS,
+    undefined,
+    confirm,
+    () => false,
+    () => { throw new Error("could not freeze"); },
+  );
+  await handler({ preventDefault() {} });
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(destroy).not.toHaveBeenCalled();
+  // The latch is clear: a later close starts over.
+  await handler({ preventDefault() {} });
+  expect(flush).toHaveBeenCalledTimes(2);
+  expect(editsFrozen()).toBe(false);
+});
+
+test("a close that fails after freezing thaws and can be tried again", async () => {
+  // S1208 RA review r8: a throw between the freeze and destroy() (here the last pending check)
+  // skipped the thaw, and the close stayed latched on the rejected attempt.
+  const thaw = vi.fn();
+  const destroy = vi.fn().mockResolvedValue(undefined);
+  const flush = vi.fn().mockResolvedValue(true);
+  let checks = 0;
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush(
+    { onCloseRequested: async (next) => { handler = next; }, destroy },
+    flush,
+    QUIT_FLUSH_MS,
+    undefined,
+    vi.fn().mockResolvedValue(false),
+    () => { if (checks++ === 0) throw new Error("could not check"); return false; },
+    () => thaw,
+  );
+  const first = await Promise.resolve(handler({ preventDefault() {} })).then(() => "closed", (err: Error) => err.message);
+  expect(first).toBe("could not check");
+  expect(thaw).toHaveBeenCalledOnce();
+  expect(destroy).not.toHaveBeenCalled();
+  await handler({ preventDefault() {} });
+  expect(flush).toHaveBeenCalledTimes(2);
+  expect(destroy).toHaveBeenCalledOnce();
+});
+
+test("a freeze that fails part-way undoes the steps it took", () => {
+  // S1208 RA review r8: the close's freeze had two steps; when the second threw, the first (the
+  // note editors' freeze) stayed in place with nothing to undo it.
+  expect(typeof freezeInSteps).toBe("function");
+  const undone: string[] = [];
+  expect(() => freezeInSteps([
+    () => { const thaw = freezeEdits(); return () => { undone.push("edits"); thaw(); }; },
+    () => () => undone.push("second"),
+    () => { throw new Error("third failed"); },
+  ])).toThrow("third failed");
+  expect(undone).toEqual(["second", "edits"]);
+  expect(editsFrozen()).toBe(false);
+  // The close's own freeze shuts the gate and opens it again.
+  const thaw = freezeForClose();
+  expect(editsFrozen()).toBe(true);
+  thaw();
+  expect(editsFrozen()).toBe(false);
+});
+
+test("settings and commands take no change while the window closes", () => {
+  // S1208 RA review r8: a settings write queued after the close's last check was lost.
+  const level = settings.get("appearance.json").zoomLevel;
+  const thaw = freezeEdits();
+  try {
+    expect(settings.set("appearance.json", "zoomLevel", level + 0.5)).toBe(false);
+    expect(settings.get("appearance.json").zoomLevel).toBe(level);
+    expect(settings.hasUnsaved()).toBe(false);
+  } finally {
+    thaw();
+  }
 });
