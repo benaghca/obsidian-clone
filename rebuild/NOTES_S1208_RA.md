@@ -176,6 +176,8 @@ The review asked for simpler, fail-safe save paths rather than another rollback 
 
 ### Blocker 1: the last no-replace fallback could replace a file that appeared meanwhile
 
+*Superseded in r4: the exclusive create below was removed; with neither primitive the publish is refused.*
+
 - **Production code:** `fsutil.rs` `publish_without_noreplace` and the new `create_exclusive`.
 - **What it does now:** with neither `RENAME_NOREPLACE` nor hard links, the bytes are written into a file created with `O_EXCL`, synced, and checked to still be the file at the path. Nothing is renamed onto the path any more. This one function is behind every no-replace publish: creating a missing note in an editor save, `create_note` (which conflict copies use), the move-aside path, and `move_noreplace`.
 - **Test:** `fsutil::tests::the_last_no_replace_fallback_never_replaces_a_file_that_appears_meanwhile`. With both primitives refused, a "last-resort" step hook creates the destination just before the last step, for a publish and for a move. On aced35b's function, with the hook at the same point (just before its rename), the file was replaced.
@@ -200,6 +202,8 @@ The review asked for simpler, fail-safe save paths rather than another rollback 
   - `replayBase.test.ts` "a replay the backend wrote beside another writer's copy is acknowledged".
 
 ### Blocker 3: a crash after the move aside left the note missing
+
+*Changed in r4: recovery only takes asides this machine made, and tells Grove's placeholder or draft from a version by a seal in the name (see r4, blocker 2).*
 
 - **Production code:**
   - `fsutil.rs` `move_aside`. The aside name is first created with `O_EXCL`, so the rename onto it only ever replaces Grove's own empty placeholder.
@@ -231,6 +235,57 @@ The review asked for simpler, fail-safe save paths rather than another rollback 
 - the moment the note is away on file systems without exchange;
 - the shared-folder case for recovery.
 
+## Review r4 (REVIEW_RA_r4.md, verdict FAIL at 5d3f0e2): what changed
+
+As the review suggested, the risky fallback was removed and an unsupported file system is refused, rather than adding recovery for half-written files. Every item has a regression test that fails on 5d3f0e2's code (`scripts/ra-day/verify.sh old`, the "Review r4" checks).
+
+### Blockers 1 and 3, and the receipt: the exclusive-create fallback is gone
+
+- **Production code:**
+  - `fsutil.rs` `publish_without_noreplace`: a hard link, or else a refusal (`Unsupported`). `create_exclusive` is removed.
+  - In `vault.rs`, `replace_moving_aside` stages the new bytes first through the new `fsutil::stage_noreplace`, which moves the staged temp no-replace to a second temp name. That proves the folder can publish without replacing before the note is moved. `publish_staged` then publishes it.
+- **What it does now:** every publish onto a note's path or a copy's path is an exchange, `RENAME_NOREPLACE` or a hard link. Each puts a finished, synced file there in one step, and each keeps the staged inode.
+  - Blocker 1: no file is visible on a path before its bytes are in.
+  - Blocker 3: no move copies bytes or deletes a source after a check that an in-place rewrite could pass. A move is a rename, or a hard link and then dropping the old name of that same inode.
+  - The receipt: the receipt is the published file's metadata.
+  - On a file system with neither primitive, a based save, the creation of a missing note and `create_note` are refused with an error, and nothing is moved or created. The editor keeps the typing unsaved and shows its save-failure notice.
+- **Tests:**
+  - `vault::tests::without_an_atomic_no_replace_publish_a_save_is_refused_and_the_note_left_whole`. Exchange, `RENAME_NOREPLACE` and hard links are all refused. A step hook stops Grove (a panic) where 5d3f0e2's exclusive create had made the note's path visible before writing to it, then the vault restarts. On 5d3f0e2 the note was empty on its path and its text only in a conflicted copy. Now the save and the missing-note create are refused, and the note is whole.
+  - `fsutil::tests::a_move_that_cannot_be_published_atomically_keeps_its_source`. Another writer truncates the destination in place after Grove's bytes are in. On 5d3f0e2 the move succeeded and deleted the only intact source.
+  - `fsutil::tests::a_no_replace_publish_receipt_describes_the_file_at_the_path`. On 5d3f0e2, the inode in the receipt was the temp's.
+  - Main's `create_falls_back_when_the_filesystem_refuses_noreplace` expected a create with neither primitive to succeed through main's check-then-rename. It now expects the refusal. `create_fallback_never_overwrites_an_existing_file` accepts the refusal as well as "already exists".
+
+### Blocker 2: recovery needs proof that an aside is abandoned
+
+- **Production code:** `fsutil.rs`:
+  - `aside_path` names are now `.{note}.{machine}.{seal}.{pid}.{nanos}.grove-aside`. `machine` is `machine_tag()`: 8 hex digits of a hash of `/etc/machine-id`, else the D-Bus machine id, else the host name. `seal` is `seal()`: 48 bits of FNV-1a of the bytes Grove first puts at that name.
+  - `move_aside` writes a placeholder unique to the aside, so its seal never matches a note.
+  - `recover_asides` leaves any aside whose machine is not this one (`Recovered::Left`). On this machine it still waits until the process is gone. An aside whose bytes match its seal is Grove's own placeholder or unexchanged draft, and is removed. Any other aside is a version set aside: it is put back, removed if equal to the note, or kept as a copy, and a failed move leaves it in place.
+  - The rule that removed an empty aside is gone.
+- **Test:** `vault::tests::recovery_takes_only_asides_it_can_prove_abandoned_and_tells_its_own_bytes_from_a_version`:
+  - another machine's empty placeholder next to a newer synced note: left alone (5d3f0e2 removed it, the reviewer's race);
+  - an empty note set aside with a new note on its path: kept as an empty copy (5d3f0e2 removed it);
+  - a draft that never went in: removed, with no copy;
+  - a placeholder whose note was deleted since: removed, and no note is created.
+
+### Should-fix: `verify.sh` keeps its backups
+
+- The swap helpers moved to `scripts/ra-day/swap-lib.sh`, which `verify.sh` sources.
+- `restore` stops the whole run at the first file it cannot put back (exit 3). It drops a copy only after putting it back.
+- `backup` refuses while an earlier copy of the same file is still waiting, so a saved original is never overwritten.
+- **Test:** `scripts/ra-day/test-swap-lib.sh`. One check's restore cannot write the file (read-only), and a later check swaps the same file again. With 5d3f0e2's helpers the run went on ("WENT ON") and the saved original was replaced by old code.
+
+### Nit
+
+- `S1208_RA_FINDINGS.md` finding 1 now states the guarantees as they hold. It covers:
+  - every publish is one step with a finished file;
+  - the refusal on file systems with neither primitive;
+  - recovery only by the machine that made an aside;
+  - writers that rewrite a note in place across a save;
+  - a crash loses an unsaved draft;
+  - seals are a hash.
+- The helper comments in `fsutil.rs` (`publish_noreplace`, `move_noreplace`, `on_step`) and `write_note_based` no longer describe the removed fallbacks.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.
@@ -258,6 +313,29 @@ A debug Tauri build of this branch went into `/mnt/build/cargo/grove-s1208-ra`, 
 ## Tests run
 
 All through the gate, one at a time. After each browser run, the tracked screenshots it rewrote were restored (`git checkout -- rebuild/round*-shots`).
+
+After review r4's fixes (this branch at its last code commit, 29b959b):
+
+- **`scripts/ra-day/verify.sh all`:** exit 0.
+  - New: tsc is clean; Vitest on the 17 touched files: 278 pass; `scripts/test-ra-day.mjs` passes all its checks; `scripts/ra-day/test-swap-lib.sh` passes its 3 checks.
+  - Old: all 31 old-code checks fail on their named test with an assertion or panic, and the tree was restored after each:
+    - the 26 from earlier rounds, still failing, as before;
+    - 3 Rust checks with 5d3f0e2's exclusive create put back:
+      - the move kept no source: `None` instead of "the only intact version";
+      - the receipt named inode 1460685, and the path held 1460686;
+      - the save stopped part way.
+    - 1 Rust check with 5d3f0e2's recovery: the other machine's aside was removed;
+    - 1 check with 5d3f0e2's swap helpers: the run went on with exit 0 after the failed restore, and the saved original was overwritten.
+  - After this run, the save test was reordered so that the restart check comes before the missing-note check. On 5d3f0e2's fallback the first run had failed on the missing note being created. The reordered test was run on its own through the gate: it passes on today's code, and on 5d3f0e2's fallback it fails with the note `Some("")` on its path after the restart, instead of "the note\n". That is the reviewer's case.
+- **Rust:** `cargo test --offline`: 323 passed, 0 failed, 7 ignored. The 4 dead-code warnings are main's.
+- **Debug Tauri build** of the last code: main's 4 warnings only. It was used for the real-app check below.
+- **Vitest and `npm test`:** not rerun in full. This round changed no frontend file; the touched-file Vitest set and `test-ra-day.mjs` ran in `verify.sh` above. The full runs after r3 are below.
+- **Real app** (debug build of this branch, private headless sway, real keys through `vinput.py`). Three asides in the new name format were left in the test vault, each with a pid that is gone:
+  - "Bird calls.md" moved aside by this machine with nothing at its path: back at its path on open, and listed.
+  - A draft for "Color theory.md" that never went in, with its seal: removed, with no copy, and the note untouched.
+  - An empty placeholder from another machine (tag `0badc0de`) next to "Garden shed.md": left as it was (`Left` in the log). It was removed by hand afterwards.
+
+  Then r2's three typing cases on Compost.md were run again, and all passed: both versions on disk at +250 ms and with the reply words; later typing saved; on the same line, the typed line kept and one copy holding the phone's line. No `.grove-tmp` file and no aside of this machine was left. The app, the input daemon and sway were stopped.
 
 After review r3's fixes (this branch at its last code commit, e84c3b7):
 
@@ -337,15 +415,15 @@ After review r1's fixes (4907269):
 | Area | Change | Files |
 |---|---|---|
 | **Production code, TypeScript** | +531 / −75 | `noteEditors.ts` +175/−35, `vaultWrite.ts` +114/−11, `editor/merge3.ts` +82, `editor/mathPair.ts` +51, `fileOps.ts` +42/−5, `commands.ts` +28/−10, `main.ts` +15/−4, `quitFlush.ts` +9/−2, `shell/pane.ts` +4/−2, `api.ts` +3/−1, `fileRecovery/restore.ts` +3/−2, `workspace.ts` +3/−1, `links/update.ts` +1/−1, `shell/backlinksView.ts` +1/−1 |
-| **Production code, Rust** | +477 / −19 | `fsutil.rs` +271/−10 (exclusive create, aside staging, `move_aside`, `keep_as_copy`, `recover_asides`; about 60 of them test-only hooks), `vault.rs` +170/−1 (`write_note_based` and its create and move-aside paths), `lib.rs` +34/−7, `write_dispatch.rs` +2/−1 |
+| **Production code, Rust** | +614 / −25 | `fsutil.rs` +379/−16 (aside staging, `move_aside`, `keep_as_copy`, `recover_asides` with machine tags and seals, `stage_noreplace`/`publish_staged`, and test-only hooks), `vault.rs` +199/−1 (`write_note_based` and its create and move-aside paths), `lib.rs` +34/−7, `write_dispatch.rs` +2/−1 |
 | Mock vault (browser tests only) | +6 / −1 | `mock/backend.ts` |
 | Unit tests, TypeScript | +653 / −65 | `saveMerge.test.ts` +210 (new), `replayBase.test.ts` +144 (new), `commands.test.ts` +63, `merge3.test.ts` +61 (new), `reloadPlace.test.ts` +59/−13, `saveLoss.test.ts` +44/−21, `mathPair.test.ts` +37/−3, `readOrdering.test.ts` +11/−5, `links/update.test.ts` +10/−9, `saveFailureNotice.test.ts` +8/−8, `saveBoundary.test.ts` +5/−5, `restoreGuard.test.ts` +1/−1 |
-| Unit tests, Rust | +280 | `vault.rs` +244 (nine save tests and their helpers), `fsutil.rs` +36 (the last-resort test) |
+| Unit tests, Rust | +413 / −4 | `vault.rs` +327/−4 (eleven save and recovery tests and their helpers; main's two create-fallback tests now expect the refusal), `fsutil.rs` +86 (three fallback tests) |
 | Browser test in `npm test` | +200 | `scripts/test-ra-day.mjs` (new) |
 | `package.json` | +1 / −1 | `test-ra-day.mjs` added to `npm test` |
-| **Persistent harness** (not run by `npm test`) | +809 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +161, `scripts/ra-day/old-rust.py` +88 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41 |
-| Documents | +566 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +144, this file +369 |
-| **Total** | +3523 / −161 | 41 files (code and harness +2957 / −161 in 38 of them) |
+| **Persistent harness** (not run by `npm test`) | +904 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +161, `scripts/ra-day/old-rust.py` +113 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41, `scripts/ra-day/swap-lib.sh` +36 and `test-swap-lib.sh` +34 |
+| Documents | +658 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +155, this file +450 |
+| **Total** | +3980 / −171 | 43 files (code and harness +3322 / −171 in 40 of them) |
 
 The earlier rounds' tables used `main..HEAD`; main has moved on since, so this one counts from the merge base.
 
@@ -357,7 +435,10 @@ The earlier rounds' tables used `main..HEAD`; main has moved on since, so this o
   - **No atomic compare-and-swap.** The check and the publish are two steps.
     - With `RENAME_EXCHANGE`, a version that lands between them is kept as a conflicted copy, not merged.
     - Without it, the note is away from its path for that moment.
-  - **Aside recovery.** It runs when a vault is opened and judges "the Grove that made it is gone" from this machine's process list. See the shared-folder note in the findings.
+  - **Aside recovery.** It runs when a vault is opened, only for asides this machine made, once the process that made them is gone. On a shared vault, an aside from a machine that crashed stays hidden until that machine opens the vault again.
+  - **In-place writers.** A program that rewrites the note's file in place, holding it open across a save, can lose what it writes after Grove read the aside. Rename-based savers are not affected.
+  - **Unsupported file systems.** With neither `RENAME_NOREPLACE` nor hard links (some FUSE file systems), based saves and new notes are refused. The rest of Grove's writes (ordinary replace, restore) still use a plain rename as on main.
+  - **Long note names.** Aside names add about 63 bytes to the note's name. A save of a note whose name is over about 190 bytes (about 63 CJK characters) fails with "file name too long" instead of saving. Temps already add about 40 bytes.
 - **Conflicts are line-sized:** two edits on the same line, or on lines that touch, are a conflict even when they would merge by character. Nothing is lost (the outside version is in the copy), but a busy shared line gives more copies than a character merge would. Grove has no merge view; the user compares the note and its copy by hand.
 - **A save that reports an error after the exchange:** if moving the displaced version to a copy fails (a full disk, say), the save reports it, and the version stays at its `.grove-aside` name until the next vault open keeps it as a copy. The tests reach the crash case, not this one.
 - **Pre-existing on main:** `test-r27a` and `test-r27g` fail (status-bar and empty-tab pill style checks). Not touched here.
