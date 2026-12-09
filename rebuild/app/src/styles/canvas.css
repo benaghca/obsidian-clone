@@ -91,8 +91,10 @@
 }
 /* Edge labels sit above the cards (z-index 2), so a label on a short edge, which
    overlaps the cards at its ends, is read whole and takes its own hover and clicks.
-   Reconnect handles (4) stay above labels, and a card being edited (4) comes above
-   them too, so no label covers the text being typed. */
+   While a card is selected they go back under the cards, so its connection points
+   and resize handles are never covered (editing.ts). Reconnect handles (4) stay
+   above labels, and a card being edited (4) comes above them too, so no label
+   covers the text being typed. */
 .canvas-edge-label {
   z-index: 3;
   position: absolute;
@@ -200,6 +202,7 @@
 .canvas-edge-end { display: none; cursor: grab; z-index: 4; }
 .canvas-edge-end.is-selected { display: block; transform: scale(var(--canvas-inverse-scale, 1)) translate(-50%, -50%); }
 .canvas-edge-label { cursor: pointer; }
+.canvas-world.has-selected-cards .canvas-edge-label:not(.is-editing) { z-index: 1; }
 .canvas-edge-label.is-selected { box-shadow: 0 0 0 2px var(--interactive-accent); }
 .canvas-node.is-connection-target { outline: 2px solid var(--interactive-accent); }
 .canvas-world.is-connecting .canvas-node-connection-point, .canvas-world.is-connecting .canvas-edge-end { pointer-events: none; }

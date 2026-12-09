@@ -17,6 +17,39 @@ await withBrowser(async ({ run, send, open, read, move, click, double, press, ch
     }
   };
 
+  // The first animation frame (1 = the next one) after the next `type` event in which
+  // `selector` is on screen; -1 if not within ten frames.
+  const watch = (type, selector) => run((type, selector) => {
+    window.__shown = 0;
+    addEventListener(type, () => {
+      let frame = 0;
+      const tick = () => {
+        frame++;
+        const e = document.querySelector(selector);
+        if (e && e.getBoundingClientRect().width && getComputedStyle(e).display !== 'none') { window.__shown = frame; return; }
+        if (frame < 10) requestAnimationFrame(tick); else window.__shown = -1;
+      };
+      requestAnimationFrame(tick);
+    }, { capture: true, once: true });
+  }, type, selector);
+  const shownAt = async () => { for (let i = 0; i < 50 && !(await run(() => window.__shown)); i++) await sleep(20); return run(() => window.__shown); };
+  const mouse = (type, p, extra = {}) => send('Input.dispatchMouseEvent', { type, x: p.x, y: p.y, button: 'left', clickCount: 1, ...extra });
+  // A real pointer drag: press, 12 moves, release.
+  const drag = async (a, b) => {
+    await move(a); await mouse('mousePressed', a, { buttons: 1 });
+    for (let i = 1; i <= 12; i++) { await mouse('mouseMoved', { x: a.x + (b.x - a.x) * i / 12, y: a.y + (b.y - a.y) * i / 12 }, { buttons: 1 }); await sleep(16); }
+    await mouse('mouseReleased', b, { buttons: 0 }); await sleep(400);
+  };
+  const centre = selector => run(selector => { const r = document.querySelector(selector).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, selector);
+  // A point on the empty board (no card, edge or label there), to clear the selection.
+  const empty = () => run(() => {
+    const v = document.querySelector('.canvas-view').getBoundingClientRect();
+    for (let y = v.top + 60; y < v.bottom - 60; y += 20) for (let x = v.left + 60; x < v.right - 120; x += 20) {
+      const e = document.elementFromPoint(x, y);
+      if (e && (e.matches('.canvas-view, .canvas-world'))) return { x, y };
+    }
+  });
+
   // ---- 1. Note switch ----
   const body = name => `${name} body text.\n\n` + Array.from({ length: 30 }, (_, i) => `Paragraph ${i + 1} of ${name}, long enough to wrap across the column once or twice.`).join('\n\n');
   await open('PL Alpha.md', body('Alpha'));
@@ -120,9 +153,11 @@ await withBrowser(async ({ run, send, open, read, move, click, double, press, ch
   check(overCard.inside, '"follow up" overlaps the Ada Park card (the case that hid it)');
   await move(overCard);
   check(await run(() => document.querySelector('.canvas-edge-label[data-edge-id="e2"]').matches(':hover') && !document.querySelector('[data-node-id="n4"]').matches(':hover')), 'Hovering the label over the card hovers the label, not the card');
-  await click(overCard); await sleep(150);
+  await watch('pointerdown', '.canvas-selection-menu:not([hidden]) [aria-label="Edit label"]');
+  await click(overCard);
+  const toolbarFrame = await shownAt();
   check(await run(() => document.querySelector('.canvas-edge-label[data-edge-id="e2"]').classList.contains('is-selected') && !document.querySelector('[data-node-id="n4"]').classList.contains('is-selected')), 'Clicking the label over the card selects the edge');
-  check(await run(() => !!document.querySelector('.canvas-selection-menu:not([hidden]) [aria-label="Edit label"]')), 'The edge toolbar opens for it');
+  check(toolbarFrame === 1, `The edge toolbar is on screen on the next frame (frame ${toolbarFrame})`);
   await press('Escape'); await sleep(100);
 
   // Double-click it there and type: the label editor opens on top and keeps the text.
@@ -147,10 +182,89 @@ await withBrowser(async ({ run, send, open, read, move, click, double, press, ch
     return c.contains(document.elementFromPoint((Math.max(r.left, b.left) + r.right) / 2, r.top + r.height / 2));
   }), 'While the card is edited it is drawn over the label');
   await press('Escape'); await sleep(300);
-  check(await run(() => !document.querySelector('.canvas-node.is-editing')) && (await covered()).every(l => l.hidden === 0), 'After editing the card, the label is on top again');
+  await click(await empty()); await sleep(150);
+  check(await run(() => !document.querySelector('.canvas-node.is-editing, .canvas-node.is-selected')) && (await covered()).every(l => l.hidden === 0), 'With the card done and nothing selected, the label is on top again');
 
   // Cards still take hover and clicks away from the label.
   await click('[data-node-id="far"]'); await sleep(100);
   check(await run(() => document.querySelector('[data-node-id="far"]').classList.contains('is-selected')), 'A card away from labels still selects on click');
+
+  // Right-click with an unrelated card selected: the menu acts on what is under the
+  // pointer. With a card selected, labels are under the cards, so that is Ada Park.
+  const removeVia = async (p, title) => {
+    await watch('contextmenu', '.canvas-context-menu');
+    await click(p, 'right');
+    const frame = await shownAt();
+    const titles = await run(() => [...document.querySelectorAll('.canvas-context-menu .menu-item-title')].map(e => e.textContent));
+    const at = await run(title => { const e = [...document.querySelectorAll('.canvas-context-menu .menu-item')].find(e => e.textContent.trim() === title); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, title);
+    if (at) await click(at); else await press('Escape');
+    await sleep(400);
+    return { frame, titles };
+  };
+  const beforeMenus = await read();
+  const cardMenu = await removeVia(overCard, 'Remove');
+  check(cardMenu.frame === 1, `The card menu is on screen on the next frame (frame ${cardMenu.frame})`);
+  let doc = JSON.parse(await read());
+  check(!doc.nodes.some(n => n.id === 'n4') && doc.nodes.some(n => n.id === 'far'), `Right-clicking the label's spot over Ada Park while Far is selected removes Ada Park, not Far (menu: ${cardMenu.titles.join(', ')})`);
+  await chord('z'); await sleep(400);
+  check(await read() === beforeMenus, 'Undo puts Ada Park and its edges back');
+
+  // With only an edge selected, the label is on top: right-clicking it selects that edge.
+  await click(await empty()); await sleep(100);
+  await click(await centre('.canvas-edge-label[data-edge-id="long"]')); await sleep(150);
+  check(await run(() => document.querySelector('.canvas-edge-label[data-edge-id="long"]').classList.contains('is-selected')), 'The "later" edge is selected');
+  const edgeMenu = await removeVia(overCard, 'Delete');
+  doc = JSON.parse(await read());
+  check(!doc.edges.some(e => e.id === 'e2') && doc.edges.some(e => e.id === 'long') && doc.nodes.length === 6, `Right-clicking "follow up" while another edge is selected deletes "follow up" only (menu: ${edgeMenu.titles.join(', ')})`);
+  await chord('z'); await sleep(400);
+  check(await read() === beforeMenus, 'Undo puts the edge back');
+
+  // ---- 3. A label wider than the gap covers both facing connection points ----
+  // Cards 20px apart, side by side; the label is about 150px wide, so both facing dots
+  // (20px each) lie inside it.
+  const tight = {
+    nodes: [
+      { id: 'a', type: 'text', text: 'Alpha', x: 0, y: 0, width: 200, height: 120 },
+      { id: 'b', type: 'text', text: 'Beta', x: 220, y: 0, width: 200, height: 120 },
+      { id: 'c', type: 'text', text: 'Gamma', x: 0, y: 320, width: 200, height: 100 },
+      { id: 'd', type: 'text', text: 'Delta', x: 300, y: 320, width: 200, height: 100 },
+    ],
+    edges: [{ id: 'ab', fromNode: 'a', fromSide: 'right', toNode: 'b', toSide: 'left', label: 'follow up later' }],
+  };
+  await open('PL Tight.canvas', tight, 600);
+  await click('[aria-label="Reset zoom"]'); await sleep(300);
+  const dotUnder = await run(() => {
+    const l = document.querySelector('.canvas-edge-label[data-edge-id="ab"]').getBoundingClientRect(), a = document.querySelector('[data-node-id="a"]').getBoundingClientRect();
+    return l.left < a.right - 10 && l.right > a.right + 30 && l.top < a.top + a.height / 2 - 10 && l.bottom > a.top + a.height / 2 + 10;
+  });
+  check(dotUnder, 'The label covers the place of both facing connection points');
+  check((await covered()).every(l => l.hidden === 0), 'With nothing selected, the label is fully visible');
+  // Select Alpha: the label goes under the cards and Alpha's right dot is on top.
+  await click(await run(() => { const r = document.querySelector('[data-node-id="a"]').getBoundingClientRect(); return { x: r.left + 40, y: r.top + 30 }; })); await sleep(150);
+  const dot = await centre('[data-node-id="a"] .canvas-node-connection-point[data-side="right"]');
+  check(await run(p => document.elementFromPoint(p.x, p.y)?.matches('[data-node-id="a"] .canvas-node-connection-point[data-side="right"]'), dot), "With Alpha selected, its right connection point is on top of the label");
+  await drag(dot, await centre('[data-node-id="c"]'));
+  doc = JSON.parse(await read());
+  const created = doc.edges.find(e => e.id !== 'ab');
+  check(created && created.fromNode === 'a' && created.fromSide === 'right' && created.toNode === 'c' && doc.edges.length === 2, `Dragging from Alpha's covered side creates an edge from its right side to Gamma (${JSON.stringify(created)})`);
+  check(doc.edges.find(e => e.id === 'ab').label === 'follow up later', 'The labelled edge is unchanged');
+
+  // Reconnect: select the labelled edge (the label is on top again, its handles above
+  // it) and drag its "to" handle, which lies over the label, onto Delta.
+  await click(await empty()); await sleep(100);
+  await click(await centre('.canvas-edge-label[data-edge-id="ab"]')); await sleep(150);
+  const handle = await centre('.canvas-edge-end[data-edge-id="ab"][data-edge-end="to"]');
+  check(await run(p => !!document.elementFromPoint(p.x, p.y)?.matches('.canvas-edge-end[data-edge-id="ab"][data-edge-end="to"]') && document.elementsFromPoint(p.x, p.y).some(e => e.matches('.canvas-edge-label')), handle), 'The selected edge\'s "to" handle is on top, over its label');
+  await drag(handle, await centre('[data-node-id="d"]'));
+  doc = JSON.parse(await read());
+  const moved = doc.edges.find(e => e.id === 'ab');
+  check(moved.fromNode === 'a' && moved.fromSide === 'right' && moved.toNode === 'd' && moved.label === 'follow up later', `Dragging the handle over the label reconnects the edge to Delta (${JSON.stringify(moved)})`);
+  // A double-click on that handle still edits the label beneath it.
+  await chord('z'); await sleep(400);
+  await click(await empty()); await sleep(100);
+  await click(await centre('.canvas-edge-label[data-edge-id="ab"]')); await sleep(150);
+  await double(await centre('.canvas-edge-end[data-edge-id="ab"][data-edge-end="to"]')); await sleep(100);
+  check(await run(() => document.activeElement?.matches('.canvas-edge-label.is-editing[data-edge-id="ab"]')) && JSON.parse(await read()).nodes.length === 4, 'Double-clicking the handle over the label edits the label and adds no card');
+  await press('Escape'); await sleep(300);
   if (failed) { console.log(`${failed} failed`); process.exitCode = 1; }
 });
