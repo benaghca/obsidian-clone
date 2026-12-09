@@ -89,8 +89,12 @@
   transform: scale(max(1, var(--canvas-inverse-scale) * 14 / 22.5));
   transform-origin: 0 100%;
 }
+/* Edge labels sit above the cards (z-index 2), so a label on a short edge, which
+   overlaps the cards at its ends, is read whole and takes its own hover and clicks.
+   Reconnect handles (4) stay above labels, and a card being edited (4) comes above
+   them too, so no label covers the text being typed. */
 .canvas-edge-label {
-  z-index: 1;
+  z-index: 3;
   position: absolute;
   transform: translate(-50%, -50%);
   padding: 4px 6px;
@@ -141,7 +145,7 @@
 
 .canvas-card-menu { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; z-index: 4; padding: 0 4px; border: 1px solid var(--background-modifier-border); border-radius: 6px; background: var(--background-primary); box-shadow: 0 1px 2px rgb(0 0 0 / 10%); }
 .canvas-card-menu .clickable-icon { width: 48px; height: 48px; --icon-size: 24px; }
-.canvas-node.is-editing { user-select: text; }
+.canvas-node.is-editing { user-select: text; z-index: 4; }
 .canvas-node.is-editing > .canvas-node-resizer { display: none; }
 .canvas-node.is-editing > .canvas-node-content { padding: 0; }
 .canvas-node.is-editing > .canvas-node-content > .cm-editor { min-height: 100%; }
@@ -151,7 +155,7 @@
 .canvas-note-editor .cm-content { padding: 0 0 16px; min-height: 100%; }
 
 .canvas-control-group, .canvas-selection-menu { border: 1px solid var(--background-modifier-border); border-radius: 4px; background: var(--background-primary); box-shadow: 0 1px 2px rgb(0 0 0 / 10%); }
-.canvas-selection-menu { position: absolute; z-index: 4; display: flex; padding: 2px; gap: 1px; left: var(--canvas-menu-x); top: var(--canvas-menu-y);
+.canvas-selection-menu { position: absolute; z-index: 5; display: flex; padding: 2px; gap: 1px; left: var(--canvas-menu-x); top: var(--canvas-menu-y);
   transform: scale(var(--canvas-inverse-scale, 1)) translate(
     clamp(calc((var(--canvas-view-left) - var(--canvas-menu-x)) / var(--canvas-inverse-scale, 1)), -50%, calc((var(--canvas-view-right) - var(--canvas-menu-x)) / var(--canvas-inverse-scale, 1) - 100%)),
     clamp(calc((var(--canvas-view-top) - var(--canvas-menu-y)) / var(--canvas-inverse-scale, 1)), calc(-100% - 10px), calc((var(--canvas-view-bottom) - var(--canvas-menu-y)) / var(--canvas-inverse-scale, 1) - 100%)));
@@ -193,7 +197,7 @@
 /* Edges stay about 1.5px on screen when zoomed out. */
 .canvas-edge { stroke-width: calc(max(2, 1.5 * var(--canvas-inverse-scale)) * 1px); }
 .canvas-edge.is-selected { stroke-width: calc(max(5.5, 4 * var(--canvas-inverse-scale)) * 1px); }
-.canvas-edge-end { display: none; cursor: grab; z-index: 3; }
+.canvas-edge-end { display: none; cursor: grab; z-index: 4; }
 .canvas-edge-end.is-selected { display: block; transform: scale(var(--canvas-inverse-scale, 1)) translate(-50%, -50%); }
 .canvas-edge-label { cursor: pointer; }
 .canvas-edge-label.is-selected { box-shadow: 0 0 0 2px var(--interactive-accent); }
