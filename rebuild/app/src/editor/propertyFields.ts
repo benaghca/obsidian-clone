@@ -254,12 +254,42 @@ export function editable(
     if (!skip) commit(raw);
   });
   // New text comes in on one line, as typed text does (Enter leaves the field): a pasted
-  // line break becomes a space. Through insertText, so the paste stays on the undo stack.
+  // line break becomes a space. Through insertText, so the paste stays on the undo stack;
+  // where the host refuses it (false, a throw, or nothing inserted) the text goes in directly.
   el.addEventListener("paste", (e) => {
     const pasted = e.clipboardData?.getData("text/plain");
     if (!editing || pasted === undefined || !/[\r\n]/.test(pasted)) return;
     e.preventDefault();
-    document.execCommand("insertText", false, pasted.replace(/\s*[\r\n]+\s*/g, " "));
+    const line = pasted.replace(/\s*[\r\n]+\s*/g, " ");
+    const before = el.textContent;
+    const collapsed = getSelection()?.isCollapsed ?? true;
+    let done = false;
+    try {
+      done = document.execCommand("insertText", false, line);
+    } catch {
+      done = false;
+    }
+    if (!done || (collapsed && line && el.textContent === before)) insertAtCaret(el, line);
   });
   return el;
+}
+
+/** Put `text` in place of the selection in `el` (its end without one), caret after it, as an input. */
+function insertAtCaret(el: HTMLElement, text: string) {
+  const sel = getSelection();
+  let range = sel?.rangeCount ? sel.getRangeAt(0) : null;
+  if (!range || !el.contains(range.startContainer) || !el.contains(range.endContainer)) {
+    range = document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+  }
+  range.deleteContents();
+  const node = document.createTextNode(text);
+  range.insertNode(node);
+  range.setStartAfter(node);
+  range.collapse(true);
+  sel?.removeAllRanges();
+  sel?.addRange(range);
+  el.normalize();
+  el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: text }));
 }
