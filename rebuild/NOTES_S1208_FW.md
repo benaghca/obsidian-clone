@@ -642,9 +642,10 @@ Round 5's gate found PDF embeds with a regular expression, while Live Preview dr
 ### Tests run (all through gheavy)
 - `tsc --noEmit` is clean.
 - vitest passes for `pdfGate` (7 tests) and `livePreview` (8).
-- Full suite (`full.sh`, 107 commands): 105 passed, including vitest on all files, the strict `test-embed-typing.mjs`, `test-canvas-hover.mjs`, `test-bases-links.mjs` and `test-relative-links.mjs`.
-  - `test-search-commands.mjs` stopped once with an unsettled await (the browser did not answer) and passed when run alone.
+- Full suite (`full.sh`, 107 commands), first run: 104 passed and 3 failed. Passes included vitest on all files, the strict `test-embed-typing.mjs`, `test-canvas-hover.mjs`, `test-bases-links.mjs` and `test-relative-links.mjs`. The 3 failures:
+  - `test-search-commands.mjs` stopped with an unsettled await (the browser did not answer). Run again alone, it passed.
   - `test-r27a.mjs` and `test-r27g.mjs` fail on main too.
+- After that rerun: 105 of 107 pass. The 2 left are the ones that fail on main.
 - Tracked screenshots were restored.
 
 ### Net line change (this round, f4e6181..HEAD)
@@ -653,3 +654,72 @@ Round 5's gate found PDF embeds with a regular expression, while Live Preview dr
   - `render.ts`: +34 (`sourceSpan` and the painted-widget record).
   - The rest: `callouts.ts` +16, `livePreview.ts` +12/−7, `appCommands.ts` +3/−2 and `tables.ts` +2.
 - Tests: `test-embed-typing.mjs` +135/−14, `pdfGate.test.ts` +58/−16, `livePreview.test.ts` +20/−4.
+
+# Review round 7 fixes (FIX_r7, review FAIL at 8bb9a58)
+
+Proved against 8bb9a58 by putting back its `embeds.ts`, `render.ts`, `editor.ts` and `noteEditors.ts`, then running the soft copy of the browser test and the gate's unit tests (`/tmp/grove-s1208-fw-scratch/on-old7.sh`, logs `old7-soft.log`, `new7-soft.log`).
+- On this branch, all 210 browser checks and all 15 unit tests pass.
+- On 8bb9a58, the blocker's 5 checks fail.
+- The visibility check cannot fail on 8bb9a58 (see below).
+
+### BLOCKER: a callout's painter and the note's parse disagree
+A callout paints its title and its body each from its own parse, without their `> `. The note's parse sees the callout whole. So `` > [!note] `label `` followed by `` > ![[Broken.pdf]]` `` is one code span to the note, but the body painter draws a PDF. Round 6 held only what the note's parse calls an embed, so this one loaded.
+
+**The fix uses the painter's own parse.**
+- The painter's parse is what draws a PDF, and the painter gives its exact place in the note (`sourceSpan`, which now also says whether a painter was involved).
+- If the note's parse has a PDF embed at exactly that span, the round 6 rule decides: it waits when an entry overlaps it.
+- If not, the two parses disagree, and nothing can say whether the user wrote it. Such a PDF waits.
+- Its **Show PDF** records the span in the gate's new `shown` list. The list is mapped through changes and drops a span once any change touches it. It is copied to other panes with the release, and into panes opened later (`gateOf`).
+- The cost of this rule: a saved note with such a callout asks once per open note too. Only text where the two parses disagree is affected.
+
+**Check.** On a blank line, paste a two-line callout (`` > [!note] `label `` and `` > ![[Broken.pdf]]` ``) followed by a paragraph, with keys typed straight after.
+- Every key lands in the note, in order. Nothing takes the focus, no viewer starts, and Broken.pdf waits in its box inside the callout.
+- **Show PDF** starts it. Drawn again (Source mode and back), it stays in its viewer.
+- On 8bb9a58 the viewer started, its dialog took the keys, and there was no box to click.
+
+### SHOULD-FIX: work on every edit
+- **No copy of the note.** The gate no longer copies the note into a string on any edit.
+  - A note known to have no ".pdf" is checked only around what each change wrote.
+  - The first look at a note scans it a piece at a time.
+- **Parsing.** The parse reads the editor's text in place (`DocInput`), and reuses the last tree where the text did not change.
+- **Embeds.** They are collected piece by piece through the tree (blocks and balancing groups), with each piece's embeds cached by the piece object (`WeakMap`). A block the parser reused is not walked again.
+- **Unit timing:** 1201 edits of a 2000-line note in paragraphs took 67 ms without PDFs and 193 ms with 20 PDF embeds.
+- **End-to-end timing.** CDP typing of 61 keys into a 2000-line note, timing each key's `EditorView.update` (state, gate, view), over three runs on the loaded build machine:
+
+  | Note | Median, no PDF | Median, 20 PDF embeds |
+  | --- | --- | --- |
+  | Paragraphs | 0.4–0.6 ms | 0.5–1.0 ms |
+  | One 2000-line paragraph | 6.2–12.4 ms | 12.0–12.4 ms |
+
+  The browser test checks the paragraph note against a frame (16 ms) and reports the other.
+- **Follow-up (not done here).** In the one-paragraph case the gate's parse repeats the editor's, about 6 ms an edit by the unit test. Reusing the editor's own tree would need the gate to settle after the editor parses, rather than inside the transaction. That widens the change.
+
+### SHOULD-FIX: what "on screen" means for the command
+- A waiting box counts only if:
+  - its computed `visibility` is `visible`;
+  - something of it is left after cutting it down by every ancestor that clips, starting from its own parent (a table that scrolls sideways, the note's scroller, the panes), and then by the window.
+- **Check.** In a 2200 px wide window, a pasted table holds a long word and then `![[Broken.pdf]]`. The box sits past the table's right edge, scrolled out of the table's sight:
+  - the command is not offered;
+  - a mouse wheel over the table scrolls it sideways;
+  - the command is then offered.
+- **Why this check cannot fail on 8bb9a58.** In this app the table widget reaches 16 px past the note's scroller on each side, so a box scrolled out of a table is also outside the scroller, which 8bb9a58 already clipped by. No layout here separates the two tests. The new test is the one the command's name promises.
+
+### NIT
+The round 6 "Tests run" now gives the first full-suite result (104 of 107, 3 failures) apart from the count after rerunning the one that stopped (105 of 107).
+
+### Tests run (all through gheavy, kept narrow as asked)
+- `tsc --noEmit` is clean.
+- vitest on all files: 2023 of 2024 passed. The failure was `shell/unlinked.test.ts`'s 300 ms timing guard (351 ms on the loaded machine), in code FW does not touch. It passed when run again alone (4 of 4).
+- The strict `test-embed-typing.mjs` passed, twice.
+- The soft copy and the gate's unit tests ran on this branch and on 8bb9a58, as above.
+- The full browser suite was not run this round. The change is confined to the PDF gate, its widget and the editor's gate wiring.
+- Tracked screenshots were restored.
+
+### Net line change (this round, 8bb9a58..HEAD)
+- Production: +133/−61, net +72.
+  - `embeds.ts`: +122/−51. Most of it is the piece-by-piece walk, the `.pdf` checks, the `shown` list and the clipping walk.
+  - The rest: `render.ts` +4/−3, `editor.ts` +5/−5 and `noteEditors.ts` +2/−2.
+- Tests: `test-embed-typing.mjs` +72/−1, `pdfGate.test.ts` +7.
+
+### Integration with main 0163ba8
+Not integrated this round, as asked. It still conflicts in `package.json` and in the same `embeds.ts` frame hunk. Resolve the hunk with main's `createPdfFrame` plus this branch's `maxWidth`, after a PASS.
