@@ -553,3 +553,103 @@ The slow-read check now counts reads:
   - `embeds.ts` holds most of it: the per-embed field and scan, the drawn spans, `paintedSpan`, and the command's helpers.
   - The rest: `noteEditors.ts` +9/−1 (copying entries and effects), `appCommands.ts` +4, and CSS +9/−2.
 - Tests: +143 in `test-embed-typing.mjs`, and the unit test rewritten (68 lines changed).
+
+# Review round 6 fixes (FIX_r6, review FAIL at f4e6181)
+
+Every fix has a check with real CDP keys, clicks and pastes in `test-embed-typing.mjs`, and the gate has unit tests (`editor/pdfGate.test.ts`, and one in `editor/livePreview.test.ts`).
+- They were proved against f4e6181 by putting back its production files and running a soft copy of the browser test that reports every check, plus both unit test files (`/tmp/grove-s1208-fw-scratch/on-old6.sh`, logs `old6-soft.log`, `new6-soft.log`, `old6-unit.log`). The files put back were `embeds.ts`, `livePreview.ts`, `render.ts`, `tables.ts`, `callouts.ts` and `appCommands.ts`.
+- On f4e6181, 18 browser checks fail, covering every finding below, and 5 of the 15 unit tests fail.
+- On this branch, all 196 browser checks and all 15 unit tests pass.
+
+### What changed: one parse for the renderer and the gate, and the painter's own positions
+Round 5's gate found PDF embeds with a regular expression, while Live Preview draws a PDF from the Markdown parse. A painted PDF was matched to the note by counting occurrences of its text. A per-view list of drawn spans held an embed drawn for the first time during an edit. All three are gone.
+
+**One test for "this is a PDF embed".** `pdfEmbedFile(node)` in `embeds.ts` decides this for an Image or a `!`-WikiLink syntax node, and both users call it:
+- Live Preview's `decorateImage` and `decorateEmbed`, so the note and every block it paints draw a `PdfWidget` for exactly these nodes;
+- the gate.
+
+**The gate (`pdfGate`) works from the editor's own parse.** After each change it parses the note with `markdownSyntax`, as the editor and every painter do.
+- **Cost.** The parse is incremental: the previous text's tree is reused through `TreeFragment.applyChanges`, and each text is parsed once (a `WeakMap` keyed by `Text`). A note with no `.pdf` in it is not parsed at all.
+- **What it adds.** A change made in the app (not `external`) adds each PDF embed that it touched (an insertion or replacement overlapping it, or a deletion inside it), and each embed that was not one before the change. The second case covers a code fence or a backtick deleted above or around it, a list marker typed above a blank line, or any other change of context, at any distance.
+- **What it keeps.** An entry is kept only while its exact span is still a PDF embed in the parse. So a remnant left by an edit that undoes an embed goes, and so does text in code.
+- **The bound.** The entries are never more than the note's PDF embeds.
+- **Timing.** 1201 scattered edits of a 2000-line note (paragraphs of four lines) took 107 ms without PDFs and 217 ms with 20 PDF embeds, about 0.2 ms an edit. The test's ceiling is 3 s.
+
+**A painted PDF's place comes from its painter (`sourceSpan` in `render.ts`).**
+- Every widget painted from text is recorded with its painting and its offset there (`widgetDom`).
+- A painting of the note's own text says where its offsets are in its block's text (`Painted.home`):
+  - a table maps offset for offset;
+  - a callout maps its title after `[!type] `, and each body line after its `> `.
+- A PDF in a table in a callout goes through each painter in turn, ending at the editor's position for the outermost block.
+- Text from elsewhere (another note, a preview) has no `home`, so its PDFs are not this note's.
+
+**`PdfWidget`** waits exactly when an entry overlaps its span. **Show PDF** releases that span, and with it only that embed's entry.
+
+### BLOCKER: a valid Markdown PDF embed in a table or callout bypassed the gate
+`![scan](Broken.pdf 'Scan')` is drawn as a PDF, and the regex (double-quoted titles only) missed it.
+- Checks (in each, Broken.pdf waits in its box inside the block, no viewer starts, nothing takes the focus, and every key typed straight after it lands in the note in order):
+  - pasted into a table cell, then the cell left;
+  - pasted at the end of a callout's body with a paragraph after it, so the callout paints it straight away;
+  - also typed into a table cell. That one passes on f4e6181 too, because typing passes through `![scan](Broken.pdf)` with the paired `)`, which the old regex caught.
+- **A code fence deleted above a table** exposes `![[Broken.pdf]]` in the table. It waits in its box, and the keys typed on land in the note.
+- On f4e6181 all three proof checks fail: the viewer starts and its dialog takes the keys.
+- Unit tests:
+  - Live Preview's drawn PDFs equal the gate's entries for a paste of 13 forms. These include single-quoted, double-quoted and parenthesised titles, `#page`, `|size`, a remote URL, code, a comment, and `![](a b.pdf)`.
+  - `![x](<c d.pdf>)` is not drawn as a PDF (its URL keeps the `<>`), so it is not held either. The old regex held it.
+
+### SHOULD-FIX: the keyboard command
+- **"Show the waiting PDFs on screen"** (`editor:show-waiting-pdfs`) now acts only on the waiting boxes that are drawn, not hidden, and inside the visible area. The visible area is the window, cut down by every box around the editor that clips.
+- It clicks each one's **Show PDF**, so each releases only its own entry and starts now.
+- It is offered only while such a box is on screen. So it is not offered in Source mode, or for a PDF in a folded callout, and an embed out of view keeps waiting.
+- Checks:
+  - A pasted Broken.pdf in view and a Locked.pdf 60 lines below. Ctrl+P, "show pdfs", Enter:
+    - Broken.pdf's viewer starts at once, and its dialog takes the focus, as after a click on **Show PDF**. That is its stated effect: the user asked for it.
+    - Clicking back into the note and pressing Ctrl+End, Locked.pdf still waits, nothing takes the focus, and the keys land.
+  - In Source mode the command is not offered.
+  - A pasted folded callout with Broken.pdf: the command is not offered. Unfolded by a click on its title, Broken.pdf still waits.
+- On f4e6181, the old command, found by the same search, released Locked.pdf without showing it. Its viewer then started when Ctrl+End scrolled to it.
+
+### SHOULD-FIX: stale entries, and untouched PDFs held by the drawn-span list
+**Stale entries.** Entries are bounded by the parse, as above. Unit tests:
+- an embed pasted into a fenced code block with blank lines adds nothing;
+- deleting an embed's `!` drops its entry, and so does changing `.pdf` to `.txt`;
+- a fence typed above an entry makes it code and drops it;
+- typing, Backspace and Enter beside saved embeds, text in a table cell beside one, and a list marker at the top hold nothing.
+
+**The drawn-span list is gone.**
+- Check: a note with Doc.pdf 300 lines down. A split opened at the top does not draw it. In the first pane, Ctrl+End, then Shift+Ctrl+Home and Backspace delete everything above Doc.pdf, which brings it into the split's view during that edit.
+- Doc.pdf is in its viewer in both panes. On f4e6181 it was held in both (`[["box"],["box"]]`).
+
+### SHOULD-FIX: repeated source text in a painted block
+- Painted PDFs are found by the painter's offsets, never by matching text, so repeats are unambiguous.
+- Check: a callout with `` `![[Doc.pdf]]` `` in code and a saved `![[Doc.pdf]] saved`, and a second `![[Doc.pdf]]` pasted between them:
+  - the saved one is in its viewer and the pasted one waits;
+  - **Show PDF** starts the pasted one;
+  - drawn again (Source mode and back), both are in their viewers.
+- On f4e6181 both waited, and the shown one asked again after the redraw.
+
+### Limits (recorded, not fixed)
+- A damaged or locked PDF already in a note still starts the viewer when the note opens. This existed before FW.
+- An embed written in a pane, with every pane of that note then closed, loads like any other when the note opens again.
+- A note that is one very long paragraph is reparsed whole on each edit, as the editor's own parser does. A 2000-line single paragraph took about 6 ms an edit.
+- An embed moved by a line move (Alt+Up or Alt+Down) is touched by the change, so it waits again.
+
+### Integration with main 0163ba8 (read-only `git merge-tree`, no merge)
+- `package.json` conflicts as before.
+- `embeds.ts` has the same single hunk: take main's `createPdfFrame(fileName(path))` with this branch's `maxWidth`. The merged `load()` calls main's `showPdf(frame, url)`.
+- `render.ts`, `tables.ts`, `callouts.ts`, `livePreview.ts` and `appCommands.ts` merge cleanly.
+
+### Tests run (all through gheavy)
+- `tsc --noEmit` is clean.
+- vitest passes for `pdfGate` (7 tests) and `livePreview` (8).
+- Full suite (`full.sh`, 107 commands): 105 passed, including vitest on all files, the strict `test-embed-typing.mjs`, `test-canvas-hover.mjs`, `test-bases-links.mjs` and `test-relative-links.mjs`.
+  - `test-search-commands.mjs` stopped once with an unsettled await (the browser did not answer) and passed when run alone.
+  - `test-r27a.mjs` and `test-r27g.mjs` fail on main too.
+- Tracked screenshots were restored.
+
+### Net line change (this round, f4e6181..HEAD)
+- Production: +202/−145, net +57.
+  - `embeds.ts`: +135/−136.
+  - `render.ts`: +34 (`sourceSpan` and the painted-widget record).
+  - The rest: `callouts.ts` +16, `livePreview.ts` +12/−7, `appCommands.ts` +3/−2 and `tables.ts` +2.
+- Tests: `test-embed-typing.mjs` +135/−14, `pdfGate.test.ts` +58/−16, `livePreview.test.ts` +20/−4.
