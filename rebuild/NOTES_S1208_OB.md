@@ -96,6 +96,20 @@ Each fix has a regression test. The 8 new store tests were run against 11ac0b3's
 - **S2, startup cleanup.** The path-based sweep no longer enters `.obsidian` at all (as on main). Instead, each `.obsidian` write removes Grove's own dead temps for that one allowlisted file (`.app.json.<dead pid>.<n>.grove-tmp`), found and removed through the folder handle, regular files only. Tests: `fsutil::sweep_skips_cinder_and_still_cleans_grove` (a dead-PID `.workspace.json…grove-tmp` and `.app.json…grove-tmp` in `.obsidian` are left by the sweep) and `config_io::a_write_removes_only_its_own_dead_temps_through_the_folder_handle` (other files' temps, a live temp, a link named like a temp and plugin folders are left).
 - **Nit.** `test-obsidian-vault.mjs` removes its scratch folder in `finally`.
 
+## Review r4 fixes (after 5ba12d2)
+
+Each fix has a regression test. The 4 new store tests fail on 5ba12d2's code (`/tmp/grove-s1208-ob-r3check`, the old tree with only the new test file). The two two-window ones fail on the file itself (spellcheck stays false: the newer edit is lost), not on a missing function. The 2 new Rust tests exercise `config_io::versioned`, `confirm` and `write_at`, which don't exist in the old code, so there they don't compile; the crash test's new check that the next read names the kept copy is in the same position.
+
+- **B1, a no-op that removed an edit that never landed.** Window A's read could come back stale, or A's write could be on its way, while window B wrote or found the file already right. Contents alone can't tell those apart. The backend, the one process every window uses, now keeps a version for each `.obsidian` file (in memory, `config_io::VERSIONS`), held under one lock for the whole of a write or confirmation:
+  - `read_config { versioned: true }` gives the text and its version;
+  - every Grove write of the file takes the version up, and one naming an older version is refused (`config-changed-on-disk`);
+  - when the edits a window gathered are already in the file, it no longer reports success without checking. It asks the backend to confirm the file still holds that text at that version (`write_config` with `base.confirm`). That takes the version up and leaves the file alone (same inode), and only then are the records removed.
+  So a stale read's confirmation is refused, and the window reads again and writes. A write merged onto the same read as another window's confirmation is refused too, and its window reads again and finds the records already done. Records are still selected after the read on every attempt. Tests, with a second real copy of the handoff module as the other window and the fake backend able to hold one read or write: "a read that comes back after another window wrote never counts a newer edit as already on disk" (A's read held while B writes false, then accepts true) and "a write merged onto a read another window has since confirmed is refused" (A's write of false held while B accepts true and confirms). Rust: `a_write_or_confirmation_at_an_older_version_is_refused_and_a_confirmation_writes_nothing`. The version restarts at 0 with the backend, as do all the windows that read it.
+- **S1, failures of replays and retries.** Every outcome of a write of an `.obsidian` file now goes to the store's reporter (`setObsidianReport`), whoever started it: the store, the startup replay, a vault-switch handoff or a background retry. Failures are shown once per file and kind, as for the store's own writes. Test: "an edit only a replay writes still says why it can't be saved" (a recovered record meets a drive that can't swap, then a kept copy; each shown once).
+- **S2, kept copies after a stop.** The versioned read also lists `.obsidian/.<file>.<pid>.<n>.grove-kept` files of the allowlisted files whose process is gone (live ones are a write in progress). When an Obsidian vault opens, the store names them in one notice per copy per window, and never deletes or restores them. Tests: `kept_copies_a_stopped_grove_left_are_listed_on_the_next_read_and_left_alone`, the crash test now also checking the next read names the copy, and the store test "a kept copy a stopped Grove left is named once when the vault opens".
+- **S3, same-millisecond ties.** Documented in `vaultWrite.ts` (at `byAge`) and below: two windows' edits accepted in the same millisecond are ordered by page id, which need not be the order they were made in. Within a window the count keeps the order. The version fix doesn't change the order records apply in, only which write or confirmation may stand.
+- **Nit.** The stale comment above `refused` in store.ts is gone.
+
 ## Review r3 fixes (after 973a457)
 
 Each fix has a regression test, and all 7 new tests (3 Rust, 4 store) fail on 973a457's code and pass here. For the Rust ones the old tree got only the test scaffolding (the `Faults` hooks around its two exchange calls), no change of behavior.
@@ -126,7 +140,7 @@ The extra load cost is 12 more parallel reads at vault open (each one small JSON
 
 ## Tests
 
-- `src/settings/obsidianStore.test.ts` (new, 35 tests; the 7 added for r2 and the 4 for r3 are listed under their review sections; store end to end with a fake disk whose writes, like the backend's, land only on the text they were merged onto). The 9 added for review r1 are listed in "Review r1 fixes" above (every shared key read and written back; empty and wrong-container files; data a rewrite would alter; unreadable between open and save; a writer between read and write; vault-switch handoff of edits; handed-off edits meeting a broken file; whenSaved). The first 15:
+- `src/settings/obsidianStore.test.ts` (new, 39 tests; the 7 added for r2, the 4 for r3 and the 4 for r4 are listed under their review sections; store end to end with a fake disk whose writes, like the backend's, land only on the text they were merged onto). The 9 added for review r1 are listed in "Review r1 fixes" above (every shared key read and written back; empty and wrong-container files; data a rewrite would alter; unreadable between open and save; a writer between read and write; vault-switch handoff of edits; handed-off edits meeting a broken file; whenSaved). The first 15:
   - every shared setting is read from `.obsidian` (app, appearance, core plugins, daily notes, templates, hotkeys, bookmarks, graph, backlink, note composer, canvas, types);
   - dark and system themes, and the list form of core-plugins.json;
   - an empty `.obsidian` folder gives the defaults and nothing is written;
@@ -177,6 +191,15 @@ The extra load cost is 12 more parallel reads at vault open (each one small JSON
 
 ## Checks (all through gheavy, one at a time)
 
+After the review r4 fixes:
+
+- tsc --noEmit: pass.
+- cargo test --offline: 322 passed, 0 failed, 7 ignored.
+- vitest: 134 files, 2054 tests pass (obsidianStore.test.ts 39).
+- Regression check: the 4 new store tests fail on 5ba12d2's code; the two two-window ones on the lost edit itself (see "Review r4 fixes").
+- test-obsidian-vault.mjs passes (ribbon to today's daily note 110 ms under load); test-settings-import, test-daily-notes, test-paste, test-ribbon, test-explorer-drag, test-template-create, test-calendar, test-r2-s1-reload and test-bases-search pass. They run on the mock backend, which now keeps the same per-file version and confirmation.
+- No tracked screenshots or fixtures were rewritten. The full `npm test` chain and a native Tauri run were not done this round either.
+
 After the review r3 fixes:
 
 - tsc --noEmit: pass.
@@ -208,14 +231,15 @@ After the review r1 fixes:
 
 ## Net line change
 
-From main 180a5b8, not counting the brief and these notes: 27 files, +3206 / −428 (about +2780 net). About 1200 lines are the two new tests (obsidianStore.test.ts 834, test-obsidian-vault.mjs 377); config_io.rs is 617 with its tests (about half tests), obsidian.ts 286 and obsidianWrite.ts 51. The Obsidian import code and its tests are removed (foreign.ts and foreign.test.ts −128 net), and fsutil's path-based `config_file` is gone. Review r1 alone (4832a2e → 11ac0b3): +1126 / −316 across 17 files, the notes included. Review r2 alone (11ac0b3 → 973a457): 11 files, +747 / −240 before its notes update. Review r3 alone (973a457 → now, without the notes): 6 files, +510 / −127.
+From main 180a5b8, not counting the brief and these notes: 27 files, +3616 / −431 (about +3190 net). About 1340 lines are the two new tests (obsidianStore.test.ts 961, test-obsidian-vault.mjs 377); config_io.rs is 786 with its tests (about half tests), obsidian.ts 286 and obsidianWrite.ts 56. The Obsidian import code and its tests are removed (foreign.ts and foreign.test.ts −128 net), and fsutil's path-based `config_file` is gone. Review r1 alone (4832a2e → 11ac0b3): +1126 / −316 across 17 files, the notes included. Review r2 alone (11ac0b3 → 973a457): 11 files, +747 / −240 before its notes update. Review r3 alone (973a457 → 5ba12d2, without the notes): 6 files, +510 / −127. Review r4 alone (5ba12d2 → now, without the notes): 9 files, +438 / −31.
 
 ## Known gaps
 
 - Grove reads `.obsidian` when the vault opens. A change Obsidian Sync makes while Grove is open shows up at the next open; the watcher still ignores `.obsidian`. A write-back from Grove merges onto the file as it is at that moment and is published only by an exchange that is checked afterwards, so a file another writer replaced or created meanwhile stays. What remains: a writer that opened the file before Grove's exchange and writes into it in place after Grove's check of the swapped-out copy (a few system calls later) writes into the copy Grove then removes. No file lock is shared with Obsidian.
-- A kept copy (`.obsidian/.<file>.<pid>.<n>.grove-kept`) is left only when Grove stopped mid-write or couldn't put another writer's version back; Grove names it in a notice when it can, and never removes one. A crash right after the swap in the normal case leaves one holding the old text. Removing those is up to the user.
+- A kept copy (`.obsidian/.<file>.<pid>.<n>.grove-kept`) is left only when Grove stopped mid-write or couldn't put another writer's version back; Grove names it in a notice when the write fails, or at the next open of the vault if Grove stopped, and never removes or restores one. A crash right after the swap in the normal case leaves one holding the old text. Removing those is up to the user.
 - On a drive without RENAME_EXCHANGE (some network and FUSE filesystems), Grove doesn't write changes to existing `.obsidian` files at all; it says so once and keeps the changes in Grove.
-- Edit records are ordered by the clock when each was accepted. All windows share the machine's clock; a clock set back between two edits in different windows can order them wrongly.
+- Edit records are ordered by the clock when each was accepted. All windows share the machine's clock; a clock set back between two edits in different windows can order them wrongly. Two windows' edits in the same millisecond are ordered by page id, which need not be the order they were made in: only two edits to the same key, in two windows, within one millisecond, can come out the wrong way round.
+- The per-file version lives in the backend's memory. A second Grove process on the same vault (not a second window: windows share one process) has its own, so writes from two Grove processes are ordered only by the content check.
 - An edit that can't be written yet is kept in the webview's storage for that vault. Clearing the webview's storage before the vault is opened again loses it.
 - `trashOption: "system"` (Obsidian's default) has no system-trash equivalent in Grove, so deleted files go to `.trash` as before.
 - Obsidian font settings that list several families fall back to Grove's default font. Community themes and CSS snippets are not applied.
