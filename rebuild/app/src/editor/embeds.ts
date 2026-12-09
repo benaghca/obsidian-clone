@@ -379,6 +379,13 @@ export class PdfWidget extends DrawnWidget {
           dom.replaceChildren(frame, actions);
           frame.src = url;
           dom.classList.add("is-loaded");
+          // The browser's PDF viewer focuses itself as it loads, and the keys being typed into the
+          // note would go into it. Focus it takes in its first two seconds goes back to the note.
+          if (view.hasFocus) {
+            const giveBack = () => document.activeElement === frame && setTimeout(() => view.focus());
+            window.addEventListener("blur", giveBack);
+            setTimeout(() => window.removeEventListener("blur", giveBack), 2000);
+          }
         },
         (err) => held === mine && fail(mediaFailText(err, "pdf")),
       );

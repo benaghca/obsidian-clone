@@ -187,6 +187,11 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   // Read from the editor, as links are: a note embedded in it shows pages as the editor does.
   const webMode = view.state.facet(webEmbedMode);
 
+  // An embed drawn in place of its source, unless that source is being edited: after its edit
+  // button, or with the caret (or a selection's end) inside it. Keys typed there go where the
+  // caret is; a widget over the caret would take them elsewhere.
+  const drawn = (from: number, to: number) => editing !== from && !sel.some((r) => (r.from > from && r.from < to) || (r.to > from && r.to < to));
+
   const hide = (from: number, to: number) => {
     if (to > from) decos.push(hidden.range(from, to));
   };
@@ -391,14 +396,14 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
       const line = doc.lineAt(node.from);
       const page = isWebPage(href.trim()) && node.to <= line.to && line.text.trim() === doc.sliceString(node.from, node.to);
       if (page && webMode !== "off") {
-        if (editing === node.from) return;
+        if (!drawn(node.from, node.to)) return;
         const widget = new WebEmbedWidget(href.trim(), alt, marks[0].to - node.from, url.from - node.from, url.to - url.from, webMode, reading);
         decos.push(Decoration.replace({ widget }).range(node.from, node.to));
       } else if (!touches(node.from, node.to)) decos.push(Decoration.replace({ widget: new RemoteImageWidget(alt, href, page) }).range(node.from, node.to));
-    } else if (IMAGE_EXT.test(href) && editing !== node.from) {
+    } else if (IMAGE_EXT.test(href) && drawn(node.from, node.to)) {
       const widget = new ImageWidget(resolve(href), raw, url.from - node.from, embedSize(alt), marks[0].to - node.from, alt, node.to - node.from);
       decos.push(Decoration.replace({ widget }).range(node.from, node.to));
-    } else if (editing !== node.from) {
+    } else if (drawn(node.from, node.to)) {
       const file = href.split("#")[0];
       const kind = mediaKind(file);
       if (kind === "audio" || kind === "video") {
@@ -417,7 +422,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const from = node.from - 1;
     const src = doc.sliceString(target.from, target.to).trim();
     if (IMAGE_EXT.test(src)) {
-      if (editing === from) return false;
+      if (!drawn(from, node.to)) return false;
       const aliasText = alias ? doc.sliceString(alias.from, alias.to) : null;
       // No alias: a resize writes "|width" after the target (an empty "|" alias counts as one).
       const sizeAt = (alias?.from ?? (doc.sliceString(target.to, target.to + 1) === "|" ? target.to + 1 : target.to)) - from;
@@ -429,7 +434,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const file = src.split("#")[0];
     const kind = mediaKind(file);
     if (kind === "audio" || kind === "video" || kind === "pdf") {
-      if (editing === from) return false;
+      if (!drawn(from, node.to)) return false;
       const aliasText = alias ? doc.sliceString(alias.from, alias.to) : null;
       const size = embedSize(aliasText ?? "");
       const widget = kind === "pdf"
@@ -439,7 +444,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
       return true;
     }
     if (/\.excalidraw$/i.test(file)) {
-      if (editing === from) return false;
+      if (!drawn(from, node.to)) return false;
       const aliasText = alias ? doc.sliceString(alias.from, alias.to) : null;
       const size = embedSize(aliasText ?? "");
       decos.push(Decoration.replace({ widget: new DrawingEmbedWidget(resolve(file), src, size.width, size.height) }).range(from, node.to));
