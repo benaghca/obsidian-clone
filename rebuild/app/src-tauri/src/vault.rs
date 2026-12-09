@@ -1799,6 +1799,7 @@ mod tests {
             fsutil::on_step("part-written", None);
             fsutil::on_step("aside-read", None);
             fsutil::on_step("linked", None);
+            fsutil::fail_claim_lookup(None);
             fsutil::crash_at(None);
         }
     }
@@ -2087,6 +2088,26 @@ mod tests {
         fsutil::refuse_noreplace(None);
         let files = all_files(&dir.path);
         assert!(files.iter().any(|(_, bytes)| bytes == b"the note\n"), "the note is gone: {done:?} {files:?}");
+    }
+
+    #[test]
+    fn a_claim_whose_target_cannot_be_looked_up_leaves_the_aside() {
+        // S1208 RA review r7: without RENAME_NOREPLACE the claim renames onto its fresh name once
+        // nothing is there. A lookup that failed for another reason (EIO, EACCES) was taken for
+        // "nothing there", and the plain rename could replace whatever was.
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("recover-claim-lookup");
+        let me = fsutil::machine_tag().expect("this machine has an id");
+        let placeholder = b"grove placeholder 8 8\n";
+        let aside = dir.path.join(format!(".A.md.{me}.{}.4000000000.8{}", fsutil::seal(placeholder), fsutil::ASIDE_MARK));
+        fs::write(&aside, placeholder).unwrap();
+        fsutil::refuse_noreplace(Some(22));
+        fsutil::fail_claim_lookup(Some(5));
+        let done = fsutil::recover_asides(&dir.path);
+        fsutil::fail_claim_lookup(None);
+        fsutil::refuse_noreplace(None);
+        assert_eq!(done.ok(), Some(vec![fsutil::Recovered::Left(aside.clone())]));
+        assert_eq!(fs::read(&aside).ok().as_deref(), Some(&placeholder[..]), "the aside was claimed");
     }
 
     #[test]

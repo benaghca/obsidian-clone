@@ -725,19 +725,30 @@ pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
 
 /// Move `from` to `to`, a fresh name of this process's own, in one rename, which takes exactly
 /// the file at `from`. `RENAME_NOREPLACE` where it works; where it is refused, a plain rename
-/// once nothing is at `to` (no other process makes names with this pid). Never a hard link: a
+/// once nothing is at `to` (no other process makes names with this pid); a lookup of `to`
+/// that fails for any other reason than "not found" stops the claim (review r7). Never a hard link: a
 /// link followed by an unlink of `from` by name would remove a file renamed onto `from` in
 /// between (S1208 RA review r6).
 fn claim_move(from: &Path, to: &Path) -> io::Result<()> {
     match noreplace_rename(from, to) {
         Err(err) if flag_refused(&err) => {
-            if fs::symlink_metadata(to).is_ok() {
-                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            match claim_lookup(to) {
+                Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+                Err(err) => Err(err),
             }
-            fs::rename(from, to)
         }
         other => other,
     }
+}
+
+/// What is at a claim name, without following a link. Tests can make it fail.
+fn claim_lookup(to: &Path) -> io::Result<fs::Metadata> {
+    #[cfg(test)]
+    if let Some(errno) = FAIL_CLAIM_LOOKUP.with(|slot| slot.get()) {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    fs::symlink_metadata(to)
 }
 
 /// An aside name for `original` owned by this process, keeping `machine` and `sealed` from the
@@ -876,6 +887,7 @@ fn fire_before_rename(path: &Path) {
 #[cfg(test)]
 thread_local! {
     static REFUSE_NOREPLACE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static FAIL_CLAIM_LOOKUP: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static REFUSE_HARD_LINK: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
@@ -895,6 +907,12 @@ thread_local! {
 #[cfg(test)]
 pub fn refuse_noreplace(errno: Option<i32>) {
     REFUSE_NOREPLACE.with(|slot| slot.set(errno));
+}
+
+/// Tests only: the lookup of a claim name in the fallback of `claim_move` fails with this errno.
+#[cfg(test)]
+pub fn fail_claim_lookup(errno: Option<i32>) {
+    FAIL_CLAIM_LOOKUP.with(|slot| slot.set(errno));
 }
 
 /// Tests only: the hard-link fallback of [`publish_noreplace`] fails with this errno.
