@@ -41,21 +41,43 @@ Walked a working day in the real Tauri app (main's release build `grove-180a5b8`
      3. Keep typing.
    - Result: the file ends with your typing only. The synced line is gone from disk, and Sync would then push that loss back to the phone.
    - Cause: `NoteEditors.reload` returned straight away when the note had unsaved typing (`dirty` or a save timer or a write in flight), so the outside change was dropped and the next save wrote over it. The save debounce is 300 ms and restarts on every key, so during steady typing the note is "unsaved" all the time.
-   - Fix, as it stands after two review rounds (r1 and r2 replaced the first fix's character merge):
-     - **The rule.** Every write of note text that Grove computed from an earlier read carries that read as its base, and the backend replaces the note only while it still holds that text (compared without BOM, with "\n" breaks). This covers an editor save, a save queued during a vault switch and replayed later (also after a page reload), and a link update on a note that is not open. If the note holds anything else, nothing is written, and the text found comes back to be merged.
-     - **The merge.** It works on whole lines, three ways from the base. Lines only the other writer changed are taken. The same change made on both sides is applied once (a task ticked on both is `[x]`, not `[xx]`). Where both changed the same lines differently (or lines that touch), Grove's lines are kept whole, and the whole outside version is first saved as "<note> (conflicted copy <date time>).md" next to the note, shown in the explorer with a notice. No line is a mix of the two ("Meet at 91").
+   - Fix, as it stands after three review rounds (r1 replaced the first fix's character merge; r2 and r3 closed save paths that could still replace or drop a version):
+     - **The rule.** Every write of note text that Grove computes from an earlier read carries that read as its base, and the backend replaces the note only while it still holds that text (compared without BOM, with "\n" breaks).
+       - This covers an editor save, a save queued during a vault switch and replayed later (also after a page reload), and a link update on a note that is not open.
+       - If the note holds anything else, nothing is written, and the text found comes back to be merged.
+       - What "only while" means depends on the file system (see "The write itself").
+     - **The merge.** It works on whole lines, three ways from the base.
+       - Lines only the other writer changed are taken.
+       - The same change made on both sides is applied once (a task ticked on both is `[x]`, not `[xx]`).
+       - Where both changed the same lines differently (or lines that touch), Grove's lines are kept whole. The whole outside version is first saved as "<note> (conflicted copy <date time>).md" next to the note, shown in the explorer with a notice.
+       - No line is a mix of the two ("Meet at 91").
      - **The write itself.**
-       - Exchange in. The new bytes are exchanged in (`RENAME_EXCHANGE`) and the displaced file is checked. A file that is not the base goes back. If a newer outside save replaced Grove's bytes before that, the rollback keeps the newest version on the path, and the one it superseded goes to file recovery; nothing it displaces is unlinked unseen.
-       - Missing note. A missing note is created only while it is still missing; one created meanwhile is merged.
-       - Without `RENAME_EXCHANGE` (NFS, SMB, most FUSE). The note is moved aside and checked, and the new bytes go in only while the path is free. That leaves a short window with no note at the path. A crash in that window leaves the note under a hidden `.grove-aside` name next to it.
+       - **With `RENAME_EXCHANGE` (ext4, btrfs, xfs, tmpfs).** The check and the publish are two steps. Another writer can replace the note in the instant between them, but its file is not lost:
+         - the exchange moves exactly the file that was there to a hidden `.grove-aside` name, which the temp sweep never removes;
+         - if that file is not the base, it is moved, bytes untouched, to a conflicted copy, and the editor is told where;
+         - nothing is swapped back, so later outside saves are never caught in a rollback.
+       - **A missing note** is created only while it is still missing, with `RENAME_NOREPLACE`, else a hard link, else an `O_EXCL` create. A file created meanwhile stays, and is merged.
+       - **Without `RENAME_EXCHANGE` (NFS, SMB, most FUSE).** The note is moved aside, checked, and the new bytes go in only while the path is free.
+         - The path is empty for that moment; a program that reads it then sees no note.
+         - If Grove stops in between, the next vault open puts the note back while its path is still free. If something new is there, the old note is kept as a conflicted copy instead.
+     - **After a crash.** Any `.grove-aside` file left by a stopped Grove is handled when the vault is next opened: put back, removed when the note holds the same bytes, or kept as a conflicted copy. A crash just after an exchange therefore can leave one extra copy, never a missing version.
      - **Delivery.** An outside change that the watcher reports while there is unsaved typing is merged the same way. A write in flight is awaited first, and typing done during the reload's read counts as local.
    - What is not covered:
-     - Writers that do not start from a read: a restore (it checks the file's identity instead), and a canvas or drawing save.
-     - The line-sized conflict rule makes a copy where a character merge would have worked.
-     - The intermediate version a rollback sends to file recovery is not merged into the note.
+     - **Writers that do not start from a read.** A restore checks the file's identity instead. Canvas and drawing saves, property edits and attachment writes are not guarded.
+     - **No atomic compare-and-swap.** No POSIX call replaces a file only if it still holds given bytes, so the guarantee is "nothing is lost, and what went in the instant before is kept as a copy". It is not "nothing else is ever written in between".
+     - **The moment the note is away.** Without `RENAME_EXCHANGE`, another program can see the note missing for that moment, and can create a note there. Grove then keeps both.
+     - **Coarse conflicts.** The line-sized rule makes a copy where a character merge would have worked.
+     - **Shared folders.** Whether the Grove that left an aside is still running is judged from this machine's process list. If two machines run Grove on one vault (NFS, SMB), one can put back a note the other has moved aside mid-save. That save then finds the note there and merges, but it is an untested path.
    - Tests:
      - `src/reloadPlace.test.ts`, `src/saveMerge.test.ts`, `src/replayBase.test.ts` and `src/editor/merge3.test.ts`.
-     - The `write_note_based` tests in `src-tauri/src/vault.rs`: the check, the race before the exchange, a newer save before the rollback, a note created meanwhile, and no `RENAME_EXCHANGE`.
+     - The `write_note_based` tests in `src-tauri/src/vault.rs`:
+       - the check;
+       - a version that lands between the check and the exchange (kept as a copy), with more outside saves racing it;
+       - a large or non-UTF-8 version, kept byte for byte;
+       - a crash right after the exchange, and after the move aside, each followed by a restart with and without a note recreated meanwhile;
+       - a note created meanwhile;
+       - no `RENAME_EXCHANGE`.
+     - `fsutil.rs`: the last no-replace fallback, with a file appearing just before it.
      - `scripts/test-ra-day.mjs` part 2 types with real keys while an outside save lands between two keys and the watcher is late.
      - Two older tests asserted the lossy behaviour and now assert the merge: `saveLoss.test.ts` ("a reload does not replace text whose save failed") and `readOrdering.test.ts`.
 
