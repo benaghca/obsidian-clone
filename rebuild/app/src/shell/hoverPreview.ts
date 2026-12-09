@@ -248,7 +248,7 @@ export function installHoverPreviews(ws: Workspace) {
     const editorFrom = ws.editors.pathOf(source);
     const cardFrom = el.closest<HTMLElement>(".canvas-node")?.dataset.path || null;
     // A Base cell's links are written in its row's note, not the note or base on screen.
-    const rowFrom = link?.closest<HTMLElement>("[data-link-from]")?.dataset.linkFrom || null;
+    const rowFrom = (link && el.closest<HTMLElement>("[data-link-from]")?.dataset.linkFrom) || null;
     const from = parent ? parent.origin : sidebar ? null : rowFrom || editorFrom || cardFrom;
     const next = `${depth}\n${from}\n${target}\n${rect.x},${rect.y}`;
     // On the link that opened layer `depth`: keep it, and let anything deeper close.
