@@ -1,10 +1,56 @@
-// The close's edit gate (S1208 RA review r8). A closing window asks for its destruction and
+// The close's edit gate (S1208 RA review r8, r9). A closing window asks for its destruction and
 // the page keeps running until the native window is gone. From the close's last check for
 // unsaved work until then, the gate is shut: the places where an edit becomes a pending save
-// (note editors, canvases, drawings, settings, commands) refuse edits, and the page's input is
-// stopped before any other handler sees it. It opens again only if the window stays.
+// (note editors, canvases, drawings, settings, commands) refuse edits, and the listed input
+// events are stopped before any other handler sees them. It opens again only if the window stays.
+//
+// What it does not stop by itself: work that was already running resumes without an input
+// event. Work the user accepted that the page must still finish in steps (a rename's link
+// updates) is tracked here (`trackWork`); the close waits for it and saves what it wrote. Work
+// already handed to the backend (an attachment copy) finishes there on its own, or not, as on
+// any close.
 
 let shut = 0;
+
+/**
+ * The CodeMirror user event of an edit made by tracked work (below). The gate lets it through:
+ * the close waits for that work and saves what it wrote (S1208 RA review r9).
+ */
+export const TRACKED_EDIT = "tracked";
+
+/** Work the user accepted that is still running, with a label for the close's dialog. */
+const work = new Map<symbol, { label: string; done: Promise<void> }>();
+
+/**
+ * Track work the user has accepted and the page still has to finish, such as the link updates
+ * of a rename. A close waits for it before its last check and counts it as unsaved until it
+ * ends, and its editor edits (user event `TRACKED_EDIT`) pass the shut gate. Call the returned
+ * function when the work ends, however it ends.
+ */
+export function trackWork(label: string): () => void {
+  let finish!: () => void;
+  const done = new Promise<void>((resolve) => { finish = resolve; });
+  const key = Symbol(label);
+  work.set(key, { label, done });
+  return () => {
+    if (work.delete(key)) finish();
+  };
+}
+
+/** True while tracked work is running. */
+export function workPending(): boolean {
+  return work.size > 0;
+}
+
+/** The labels of the tracked work still running. */
+export function pendingWork(): string[] {
+  return [...work.values()].map((entry) => entry.label);
+}
+
+/** Resolves once no tracked work is running (work started meanwhile is waited for too). */
+export async function workSettled(): Promise<void> {
+  while (work.size) await Promise.all([...work.values()].map((entry) => entry.done));
+}
 
 /** True while a closing window has shut the gate. */
 export function editsFrozen(): boolean {

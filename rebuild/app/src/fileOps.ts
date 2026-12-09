@@ -427,7 +427,7 @@ async function deleteHeld(ws: Workspace, path: string, under: (p: string) => boo
  * only that text: a newer version from another writer is merged in (or kept as
  * a conflicted copy), as an editor save does (S1208 RA review r2).
  */
-export async function updateNoteText(ws: Workspace, path: string, next: string, base?: string) {
+export async function updateNoteText(ws: Workspace, path: string, next: string, base?: string, userEvent?: string) {
   const source = sourceVault();
   const doc = ws.editors.doc(path);
   if (!doc) {
@@ -445,9 +445,13 @@ export async function updateNoteText(ws: Workspace, path: string, next: string, 
     }
     return;
   }
+  // A closing window refuses edits (S1208 RA review r8); the caller hears of it, not of success.
+  const apply = (changes: { from: number; to: number; insert: string }[]) => {
+    if (!ws.editors.change(path, { changes, userEvent })) throw new Error(`${path} was not changed: Grove is closing`);
+  };
   const lines = next.split("\n");
   if (lines.length !== doc.lines) {
-    ws.editors.change(path, { changes: { from: 0, to: doc.length, insert: next } });
+    apply([{ from: 0, to: doc.length, insert: next }]);
     return;
   }
   const changes: { from: number; to: number; insert: string }[] = [];
@@ -455,5 +459,5 @@ export async function updateNoteText(ws: Workspace, path: string, next: string, 
     const line = doc.line(i + 1);
     if (line.text !== text) changes.push({ from: line.from, to: line.to, insert: text });
   });
-  if (changes.length) ws.editors.change(path, { changes });
+  if (changes.length) apply(changes);
 }

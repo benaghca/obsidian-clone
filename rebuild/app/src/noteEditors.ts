@@ -31,7 +31,7 @@ import { fileName } from "./paths";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
 import { historyAfter } from "./editor/reloadHistory";
 import type { EditorHost } from "./editor/host";
-import { editsFrozen, freezeEdits } from "./editGate";
+import { editsFrozen, freezeEdits, TRACKED_EDIT } from "./editGate";
 import { kept } from "./memo";
 import { type Group, memoryOf, type Tab } from "./tabs";
 
@@ -93,6 +93,11 @@ function clampSelection(sel: EditorSelection, length: number): EditorSelection {
     sel.ranges.map((r) => EditorSelection.range(Math.min(r.anchor, length), Math.min(r.head, length))),
     sel.mainIndex,
   );
+}
+
+/** Edits a shut close gate still takes: text from disk, and edits of tracked work (S1208 RA r8, r9). */
+function admitted(tr: Transaction): boolean {
+  return tr.isUserEvent("external") || tr.isUserEvent(TRACKED_EDIT);
 }
 
 export class NoteEditors {
@@ -370,7 +375,7 @@ export class NoteEditors {
   /** Every transaction of every pane's editor comes through here. */
   private dispatch(trs: readonly Transaction[], view: EditorView) {
     // Frozen: an edit is not applied. CodeMirror puts back any DOM the browser changed.
-    if (editsFrozen() && trs.some((tr) => tr.docChanged && !tr.isUserEvent("external"))) return;
+    if (editsFrozen() && trs.some((tr) => tr.docChanged && !admitted(tr))) return;
     view.update(trs);
     if (!trs.some((tr) => tr.docChanged)) return;
     const path = this.paneOfView.get(view)?.path;
@@ -485,21 +490,21 @@ export class NoteEditors {
   }
 
   /** Apply a change to a note from outside its editors (wherever it is shown, or just its state). */
-  change(path: string, spec: TransactionSpec) {
+  change(path: string, spec: TransactionSpec): boolean {
     const owner = this.owners.get(path);
-    if (editsFrozen() && !owner) {
-      const tr = this.states.get(path)?.update(spec);
-      if (tr?.docChanged && !tr.isUserEvent("external")) return;
-    }
     if (owner) {
-      owner.dispatch(spec);
-      return;
+      const tr = owner.state.update(spec);
+      owner.dispatch(tr);
+      // False when a closing window's gate refused it (S1208 RA review r9).
+      return !tr.docChanged || owner.state.doc === tr.state.doc || owner.state.doc.eq(tr.state.doc);
     }
     const state = this.states.get(path);
-    if (!state) return;
+    if (!state) return true;
     const tr = state.update(spec);
+    if (editsFrozen() && tr.docChanged && !admitted(tr)) return false;
     this.states.set(path, tr.state);
     if (tr.docChanged && !tr.isUserEvent("external")) this.noteEdited(path);
+    return true;
   }
 
   /**

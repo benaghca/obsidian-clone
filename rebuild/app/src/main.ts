@@ -34,7 +34,7 @@ import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { refreshPropertyTypes } from "./editor/properties";
 import { fileSettings, keepConflictCopy, newNote } from "./fileOps";
-import { bindCloseFlush, flushOpenSaves, freezeForClose, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
+import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
@@ -532,10 +532,13 @@ ws.on((change) => {
 // too long for its safe save) asks before discarding them; the window stays open otherwise.
 async function confirmCloseUnsaved(): Promise<boolean> {
   const notes = ws.editors.unsavedPaths().map(fileName);
-  const what = notes.length ? notes.join(", ") : "some changes";
+  const work = pendingWork();
+  const what = notes.length ? notes.join(", ") : work.length ? "" : "some changes";
+  // Accepted work still running, such as a rename's link updates (S1208 RA review r9).
+  const still = work.length ? `Grove is still updating ${work.join(", ")}; closing now leaves some notes with the old links. ` : "";
   const { ok } = await confirmDialog({
     title: "Close without saving?",
-    message: `Grove could not save ${what}. If you close now, those changes are lost. Keep Grove open to copy the text somewhere safe, or to try again.`,
+    message: `${still}${what ? `Grove could not save ${what}. ` : ""}If you close now, those changes are lost. Keep Grove open to copy the text somewhere safe, or to try again.`,
     confirm: "Close without saving",
     cancel: "Keep open",
     warning: true,
@@ -548,7 +551,7 @@ if (isTauri) {
   void (async () => {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors), freezeForClose);
+      await bindCloseFlush(getCurrentWindow(), () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }

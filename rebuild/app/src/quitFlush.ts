@@ -11,9 +11,9 @@ import { retryDelay } from "./fileSave";
 import { settings } from "./settings/store";
 import { flushHandoff } from "./vaultWrite";
 
-import { cancelGestures, freezeEdits, freezeInSteps } from "./editGate";
+import { cancelGestures, freezeEdits, freezeInSteps, workPending, workSettled } from "./editGate";
 
-export { editsFrozen, freezeEdits, freezeInSteps, installInputGuard } from "./editGate";
+export { editsFrozen, freezeEdits, freezeInSteps, installInputGuard, pendingWork, trackWork, workPending } from "./editGate";
 
 /**
  * Editing stops while a closing window waits for its native destruction (S1208 RA review r7, r8).
@@ -50,6 +50,17 @@ export async function flushOpenSaves(notes: () => Promise<unknown>): Promise<boo
   // After the editors, so an older queued snapshot cannot overwrite a newer edit.
   const hand = await flushHandoff().then((ok) => ok !== false, () => false);
   return note && canvas && drawing && pref && hand;
+}
+
+/**
+ * The close's flush: first the tracked work the user accepted (a rename's link updates), then
+ * every save, including what that work wrote. False while tracked work is still running
+ * (S1208 RA review r9). The close's deadline bounds the wait.
+ */
+export async function flushForClose(notes: () => Promise<unknown>): Promise<boolean> {
+  await workSettled();
+  const ok = await flushOpenSaves(notes);
+  return ok && !workPending();
 }
 
 export interface CloseWindow {

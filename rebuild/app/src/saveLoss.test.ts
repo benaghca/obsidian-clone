@@ -7,9 +7,11 @@ import mainSource from "./main.ts?raw";
 import { api } from "./api";
 import { attachCanvas, discardCanvases, trackCanvas } from "./canvas/pending";
 import { attachDrawing, discardDrawings, trackDrawing } from "./drawing/pending";
-import { deleteFile, mergeNote, renameFile } from "./fileOps";
+import { deleteFile, mergeNote, renameFile, updateNoteText } from "./fileOps";
+import { updateLinks } from "./links/update";
 import { fileSave } from "./fileSave";
 import { NoteEditors } from "./noteEditors";
+import * as close from "./quitFlush";
 import { bindCloseFlush, editsFrozen, flushOpenSaves, freezeEdits, freezeForClose, freezeInSteps, installInputGuard, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
 import { unsealWrites, writesSealed } from "./saveSeal";
 import { resetBackendRootForTests } from "./vaultRoot";
@@ -830,7 +832,7 @@ test("a key typed while another save holds the close is saved before the window 
   expect(vi.mocked(api.writeNote).mock.invocationCallOrder[0]).toBeLessThan(destroy.mock.invocationCallOrder[0]);
   expect(confirm).not.toHaveBeenCalled();
   // The app passes what is still waiting.
-  expect(mainSource).toMatch(/bindCloseFlush\([^;]*confirmCloseUnsaved, \(\) => savesPending\(ws\.editors\)[,)]/);
+  expect(mainSource).toMatch(/bindCloseFlush\([^;]*confirmCloseUnsaved, \(\) => savesPending\(ws\.editors\)( \|\| workPending\(\))?[,)]/);
   untrack();
 });
 
@@ -888,7 +890,7 @@ test("editing stays frozen while the window waits for its native destruction", a
   expect(notes.doc("Note.md")?.toString()).toBe("from disk typed after");
   expect(notes.hasUnsaved()).toBe(true);
   // The app freezes its editors and the page's input.
-  expect(mainSource).toMatch(/bindCloseFlush\([^;]*savesPending\(ws\.editors\), freezeForClose\)/);
+  expect(mainSource).toMatch(/bindCloseFlush\([^;]*savesPending\(ws\.editors\)( \|\| workPending\(\))?, freezeForClose\)/);
   // Since review r8 the freeze is quitFlush's freezeForClose, and the input guard is main.ts's first import.
   expect(mainSource).toMatch(/^(\/\/[^\n]*\n)*import "\.\/inputGuard";/);
 });
@@ -1026,6 +1028,112 @@ test("settings and commands take no change while the window closes", () => {
     expect(settings.set("appearance.json", "zoomLevel", level + 0.5)).toBe(false);
     expect(settings.get("appearance.json").zoomLevel).toBe(level);
     expect(settings.hasUnsaved()).toBe(false);
+  } finally {
+    thaw();
+  }
+});
+
+test("a rename's accepted link updates finish, and are saved, before the window closes", async () => {
+  // S1208 RA review r9: a rename's link update runs in the background, note by note. A close
+  // did not wait for it: the window could go with some notes rewritten and others not, and a
+  // loaded note's rewrite was refused by the shut gate while the job counted it as done. Now the
+  // accepted update is tracked work: the close waits for it, and saves what it wrote, first.
+  const notes = editors();
+  const text: Record<string, string> = { "Loaded.md": "see [[Old]]", "Disk.md": "also [[Old]]" };
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => text[path] ?? "old");
+  await notes.load("Loaded.md");
+  let releaseDisk!: () => void;
+  vi.mocked(api.writeNote).mockImplementation(async (path: string) => {
+    if (path === "Disk.md") await new Promise<void>((resolve) => { releaseDisk = resolve; });
+  });
+  const before = [{ path: "Old.md", name: "Old" }, { path: "Disk.md", name: "Disk" }, { path: "Loaded.md", name: "Loaded" }];
+  const ws = {
+    onMove: () => () => {},
+    vault: { notes: [{ path: "New.md", name: "New" }, before[1], before[2]], onModified: () => () => {}, written() {} },
+    editors: notes,
+  } as unknown as Workspace;
+  // Updates links without asking (the setting is on): accepted from the start. Disk.md (not
+  // loaded) is written first, and that write is held.
+  const updating = updateLinks(ws, "Old.md", "New.md", before, ["Disk.md", "Loaded.md"], { format: "shortest", wikilinks: true }, null);
+  await vi.waitFor(() => expect(vi.mocked(api.writeNote).mock.calls.some(([path]) => path === "Disk.md")).toBe(true));
+
+  // The app's close, as main.ts wires it. Before review r9 there was no flushForClose and no
+  // tracked work: the flush was flushOpenSaves and the pending check savesPending alone.
+  const flush = close.flushForClose ?? close.flushOpenSaves;
+  const destroy = vi.fn().mockResolvedValue(undefined);
+  const confirm = vi.fn().mockResolvedValue(false);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush(
+    { onCloseRequested: async (next) => { handler = next; }, destroy },
+    () => flush(() => notes.flush()),
+    QUIT_FLUSH_MS,
+    undefined,
+    confirm,
+    () => savesPending(notes) || (close.workPending?.() ?? false),
+    freezeForClose,
+  );
+  const closing = handler({ preventDefault() {} });
+  await drain();
+  expect(destroy).not.toHaveBeenCalled();
+  releaseDisk();
+  expect(await updating).toBe(2);
+  await closing;
+  // Both notes were rewritten; the loaded one through its editor, and saved before the window went.
+  expect(notes.doc("Loaded.md")?.toString()).toBe("see [[New]]");
+  const loadedSave = vi.mocked(api.writeNote).mock.calls.findIndex(([path, saved]) => path === "Loaded.md" && saved === "see [[New]]");
+  expect(loadedSave).toBeGreaterThanOrEqual(0);
+  expect(vi.mocked(api.writeNote).mock.invocationCallOrder[loadedSave]).toBeLessThan(destroy.mock.invocationCallOrder[0]);
+  expect(vi.mocked(api.writeNote).mock.calls.some(([path, saved]) => path === "Disk.md" && saved === "also [[New]]")).toBe(true);
+  expect(destroy).toHaveBeenCalledOnce();
+  expect(confirm).not.toHaveBeenCalled();
+  expect(mainSource).toMatch(/bindCloseFlush\([^;]*flushForClose\([^;]*savesPending\(ws\.editors\) \|\| workPending\(\)/);
+});
+
+test("a change a closing window refuses is reported, not taken for done", async () => {
+  // S1208 RA review r9: updateNoteText returned normally when the gate refused its edit, so its
+  // caller counted a link as rewritten that was not.
+  const notes = editors();
+  vi.mocked(api.readNote).mockResolvedValue("see [[Old]]");
+  await notes.load("Loaded.md");
+  const ws = { vault: { written() {} }, editors: notes } as unknown as Workspace;
+  const thaw = freezeEdits();
+  try {
+    const outcome = await updateNoteText(ws, "Loaded.md", "see [[New]]").then(() => "changed", () => "refused");
+    expect(outcome).toBe("refused");
+    expect(notes.doc("Loaded.md")?.toString()).toBe("see [[Old]]");
+  } finally {
+    thaw();
+  }
+});
+
+test("an accepted link update held while the close shuts its gate still rewrites a loaded note", async () => {
+  // S1208 RA review r9: the review's order. The close shuts its gate while an accepted rename's
+  // link update is held between notes; then the update reaches a loaded note. Its rewrite was
+  // refused there and counted as done. Now the edit of tracked work passes the gate, and the
+  // note is left unsaved for the close's next pass to write.
+  const notes = editors();
+  const text: Record<string, string> = { "Loaded.md": "see [[Old]]", "Disk.md": "also [[Old]]" };
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => text[path] ?? "old");
+  await notes.load("Loaded.md");
+  let releaseDisk!: () => void;
+  vi.mocked(api.writeNote).mockImplementation(async (path: string) => {
+    if (path === "Disk.md") await new Promise<void>((resolve) => { releaseDisk = resolve; });
+  });
+  const before = [{ path: "Old.md", name: "Old" }, { path: "Disk.md", name: "Disk" }, { path: "Loaded.md", name: "Loaded" }];
+  const ws = {
+    onMove: () => () => {},
+    vault: { notes: [{ path: "New.md", name: "New" }, before[1], before[2]], onModified: () => () => {}, written() {} },
+    editors: notes,
+  } as unknown as Workspace;
+  const updating = updateLinks(ws, "Old.md", "New.md", before, ["Disk.md", "Loaded.md"], { format: "shortest", wikilinks: true }, null);
+  await vi.waitFor(() => expect(vi.mocked(api.writeNote).mock.calls.some(([path]) => path === "Disk.md")).toBe(true));
+  const thaw = freezeForClose();
+  try {
+    releaseDisk();
+    const written = await updating;
+    expect(notes.doc("Loaded.md")?.toString()).toBe("see [[New]]");
+    expect(notes.hasUnsaved()).toBe(true);
+    expect(written).toBe(2);
   } finally {
     thaw();
   }

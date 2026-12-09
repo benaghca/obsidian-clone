@@ -5,6 +5,7 @@
 // Obsidian does.
 
 import type { NoteRef } from "../editor/host";
+import { TRACKED_EDIT, trackWork } from "../editGate";
 import { isMoving, movesSettled, updateNoteText } from "../fileOps";
 import { isNoteFile, isUnder, movedPath, noteName } from "../paths";
 import type { Workspace } from "../workspace";
@@ -25,6 +26,11 @@ import { type LinkMoves, type LinkStyle, rewriteLinks } from "./internal";
  * written: if its text changed since it was read, the links are rewritten in
  * the text as it is now. A later rename or move carries this update's paths,
  * targets and snapshots along with it, and no read or write is sent while one runs.
+ *
+ * Once the update is accepted (at once when nothing asks, else when `ask` says yes) it is
+ * tracked work (S1208 RA review r9): a closing window waits for it to finish and saves what it
+ * wrote before it is destroyed, and its editor edits pass the close's gate. A note it could not
+ * change is not counted.
  */
 export async function updateLinks(
   ws: Workspace,
@@ -78,6 +84,8 @@ export async function updateLinks(
     for (const [path, at] of was) changed.set(later(path), at);
   });
   const stopChanges = ws.vault.onModified((path) => changed.set(path, ++changes));
+  const label = `the links to “${noteName(to)}”`;
+  let untrack = ask ? null : trackWork(label);
   const rewrite = (n: Source, text: string) => {
     n.read = text;
     n.generation = generation;
@@ -124,7 +132,7 @@ export async function updateLinks(
       const r = text === n.read && n.generation === generation ? n.result! : rewrite(n, text);
       if (!r.count) return 0;
       try {
-        await updateNoteText(ws, n.path, r.text, text);
+        await updateNoteText(ws, n.path, r.text, text, `${TRACKED_EDIT}.links`);
         return r.count;
       } catch (err) {
         console.warn(`Could not update links in ${n.path}`, err);
@@ -153,6 +161,7 @@ export async function updateLinks(
       }
     }
     if (!links || (ask && !(await ask(links, edits.length)))) return 0;
+    untrack ??= trackWork(label);
     // One write at a time: write_note runs on the window's main thread, and the
     // window paints between them.
     let written = 0;
@@ -162,6 +171,7 @@ export async function updateLinks(
     }
     return written;
   } finally {
+    untrack?.();
     stopMoves();
     stopChanges();
   }
