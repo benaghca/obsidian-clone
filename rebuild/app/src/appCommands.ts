@@ -156,7 +156,8 @@ export function registerAppCommands(parts: AppParts) {
   }
 
   async function createNewNote(where?: OpenWhere) {
-    await newNote(ws, "", where);
+    // The folder from Settings → Files and links → Default location for new notes (Obsidian's newFileLocation).
+    await newNote(ws, undefined, where);
     parts.panes.focusTitle(true);
   }
 

@@ -76,7 +76,13 @@ extern "C" {
     fn mkdirat(dirfd: i32, pathname: *const i8, mode: u32) -> i32;
     fn unlinkat(dirfd: i32, pathname: *const i8, flags: i32) -> i32;
     fn renameat(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8) -> i32;
+    // glibc 2.28+. Settings files (config_io) publish with RENAME_NOREPLACE or RENAME_EXCHANGE.
+    fn renameat2(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8, flags: u32) -> i32;
+    fn linkat(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8, flags: i32) -> i32;
 }
+
+const RENAME_NOREPLACE: u32 = 1;
+const RENAME_EXCHANGE: u32 = 2;
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -183,17 +189,31 @@ pub fn eligible(rel: &str) -> bool {
         .all(|part| !part.is_empty() && part != "." && part != ".." && !part.starts_with('.'))
 }
 
-/// Settings from `.grove/`, or the defaults when a file is missing. A symlinked
-/// `.grove` is not followed. Invalid numbers are ignored.
+/// Settings from `.grove/`, or the defaults when a file is missing. In a vault with an
+/// `.obsidian/` folder the on/off switch is Obsidian's core-plugins.json, in either of its
+/// forms (a map of ids to booleans, or the older list of enabled ids). A symlinked
+/// `.grove` or `.obsidian` is not followed. Invalid numbers are ignored.
 pub fn policy_from_vault(vault_root: &Path) -> Policy {
     let mut policy = Policy::default();
     // Each settings file is read once. The old helpers re-read it per field.
-    if let Some(plugins) = json_value(vault_root, "core-plugins.json") {
-        if plugins.get("file-recovery").and_then(|value| value.as_bool()) == Some(false) {
-            policy.enabled = false;
+    // Obsidian's switch in an Obsidian vault; .grove's otherwise. A file that can't be read
+    // leaves history on (the default) rather than guessing.
+    let plugins = match json_value(vault_root, "obsidian/core-plugins.json") {
+        Err(err) if err == crate::fsutil::NO_OBSIDIAN => json_value(vault_root, "core-plugins.json").ok().flatten(),
+        other => other.ok().flatten(),
+    };
+    match plugins {
+        Some(serde_json::Value::Array(ids)) => {
+            policy.enabled = ids.iter().any(|id| id.as_str() == Some("file-recovery"));
         }
+        Some(map) => {
+            if map.get("file-recovery").and_then(|value| value.as_bool()) == Some(false) {
+                policy.enabled = false;
+            }
+        }
+        None => {}
     }
-    if let Some(file) = json_value(vault_root, "file-recovery.json") {
+    if let Some(file) = json_value(vault_root, "file-recovery.json").ok().flatten() {
         if let Some(mins) = file.get("interval").and_then(|value| value.as_i64()) {
             if (MIN_INTERVAL_MIN..=MAX_INTERVAL_MIN).contains(&mins) {
                 policy.interval_ms = (mins as u64) * 60 * 1000;
@@ -1456,14 +1476,16 @@ fn clamp_page(limit: u32) -> usize {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Dir,
     File,
     Symlink,
     Other,
 }
 
-struct Dir {
+/// A directory held open by descriptor; children are opened relative to it, never
+/// following a symlink. Settings files (`config_io`) use it too.
+pub(crate) struct Dir {
     file: File,
 }
 
@@ -1478,6 +1500,23 @@ impl Dir {
         })
     }
 
+    /// The vault folder itself, by path (the trusted anchor; it may be reached through a symlink).
+    pub(crate) fn open_path(path: &Path) -> io::Result<Self> {
+        let c = c_name(path.as_os_str())?;
+        let fd = unsafe { openat(AT_FDCWD, c.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            file: unsafe { File::from_raw_fd(fd) },
+        })
+    }
+
+    /// Flush the folder's entries (a rename into it) to disk.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
     fn raw(&self) -> i32 {
         self.file.as_raw_fd()
     }
@@ -1488,14 +1527,14 @@ impl Dir {
         })
     }
 
-    fn open_dir_child(&self, name: &OsStr) -> io::Result<Self> {
+    pub(crate) fn open_dir_child(&self, name: &OsStr) -> io::Result<Self> {
         let fd = self.open_at(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)?;
         Ok(Self {
             file: unsafe { File::from_raw_fd(fd) },
         })
     }
 
-    fn mkdir(&self, name: &OsStr) -> io::Result<()> {
+    pub(crate) fn mkdir(&self, name: &OsStr) -> io::Result<()> {
         let c = c_name(name)?;
         let rc = unsafe { mkdirat(self.raw(), c.as_ptr(), 0o755) };
         if rc < 0 {
@@ -1508,7 +1547,7 @@ impl Dir {
         Ok(())
     }
 
-    fn classify(&self, name: &OsStr) -> io::Result<Kind> {
+    pub(crate) fn classify(&self, name: &OsStr) -> io::Result<Kind> {
         // O_PATH does not open the inode, so a device node or a fifo cannot
         // block or invoke a driver. O_NOFOLLOW plus O_PATH yields the symlink
         // itself on Linux; other kernels return ELOOP. Neither is a file.
@@ -1531,7 +1570,7 @@ impl Dir {
         }
     }
 
-    fn entries(&self) -> io::Result<Vec<std::ffi::OsString>> {
+    pub(crate) fn entries(&self) -> io::Result<Vec<std::ffi::OsString>> {
         let proc = format!("/proc/self/fd/{}", self.raw());
         let mut names = Vec::new();
         for entry in fs::read_dir(proc)? {
@@ -1540,7 +1579,7 @@ impl Dir {
         Ok(names)
     }
 
-    fn unlink(&self, name: &OsStr, directory: bool) -> io::Result<()> {
+    pub(crate) fn unlink(&self, name: &OsStr, directory: bool) -> io::Result<()> {
         let c = c_name(name)?;
         let flags = if directory { AT_REMOVEDIR } else { 0 };
         if unsafe { unlinkat(self.raw(), c.as_ptr(), flags) } < 0 {
@@ -1553,16 +1592,47 @@ impl Dir {
         Ok(())
     }
 
-    fn rename_child(&self, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
+    pub(crate) fn rename_child(&self, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
         rename_at(self, from, to_dir, to)
     }
 
-    fn create_new(&self, name: &OsStr) -> io::Result<File> {
+    /// Rename `from` to `to` in this folder only if `to` doesn't exist (EEXIST otherwise), in one
+    /// step. A filesystem without RENAME_NOREPLACE gets a hard link (which also never replaces)
+    /// and an unlink of `from`.
+    pub(crate) fn rename_noreplace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        let (a, b) = (c_name(from)?, c_name(to)?);
+        if unsafe { renameat2(self.raw(), a.as_ptr(), self.raw(), b.as_ptr(), RENAME_NOREPLACE) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(22) | Some(38) | Some(95)) {
+            return Err(err);
+        }
+        if unsafe { linkat(self.raw(), a.as_ptr(), self.raw(), b.as_ptr(), 0) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.unlink(from, false)
+    }
+
+    /// Swap `a` and `b` in this folder in one step. `Ok(false)` when the filesystem can't.
+    pub(crate) fn exchange(&self, a: &OsStr, b: &OsStr) -> io::Result<bool> {
+        let (x, y) = (c_name(a)?, c_name(b)?);
+        if unsafe { renameat2(self.raw(), x.as_ptr(), self.raw(), y.as_ptr(), RENAME_EXCHANGE) } == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(22) | Some(38) | Some(95)) {
+            return Ok(false);
+        }
+        Err(err)
+    }
+
+    pub(crate) fn create_new(&self, name: &OsStr) -> io::Result<File> {
         let fd = self.open_at(name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)?;
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    fn open_file(&self, name: &OsStr) -> io::Result<File> {
+    pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<File> {
         let fd = self.open_at(name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)?;
         let file = unsafe { File::from_raw_fd(fd) };
         let meta = file.metadata()?;
@@ -1613,7 +1683,7 @@ fn ident(file: &File) -> io::Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
-fn is_missing(err: &io::Error) -> bool {
+pub(crate) fn is_missing(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(2)
 }
 
@@ -1623,7 +1693,7 @@ fn is_eloop(err: &io::Error) -> bool {
 
 /// O_DIRECTORY|O_NOFOLLOW on a symlink is ENOTDIR (20) on this kernel and ELOOP
 /// (40) on others. A regular file is also ENOTDIR. Neither may be treated as missing.
-fn is_not_dir(err: &io::Error) -> bool {
+pub(crate) fn is_not_dir(err: &io::Error) -> bool {
     is_eloop(err) || err.raw_os_error() == Some(20)
 }
 
@@ -1639,19 +1709,10 @@ fn is_absent_msg(err: &str) -> bool {
     err.ends_with("(os error 2)") || err.contains("No such file")
 }
 
-fn json_value(vault_root: &Path, name: &str) -> Option<serde_json::Value> {
-    let dir = vault_root.join(".grove");
-    let dir_meta = fs::symlink_metadata(&dir).ok()?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return None;
-    }
-    let full = dir.join(name);
-    let meta = fs::symlink_metadata(&full).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1_048_576 {
-        return None;
-    }
-    let text = fs::read_to_string(full).ok()?;
-    serde_json::from_str(&text).ok()
+/// A settings file's JSON through the same anchored, no-link reads as the config commands
+/// (`config_io`): `Ok(None)` when missing or not JSON, `Err` when it can't be read.
+fn json_value(vault_root: &Path, name: &str) -> Result<Option<serde_json::Value>, String> {
+    Ok(crate::config_io::read(vault_root, name)?.and_then(|text| serde_json::from_str(&text).ok()))
 }
 
 fn vault_key(vault: &Path) -> String {
@@ -2434,6 +2495,29 @@ mod tests {
         let off = Policy { enabled: false, ..fast() };
         record(&store, "B.md", Some("nope"), "y", 2, &off).unwrap();
         assert!(texts(&store, "B.md", 10, &fast()).is_empty());
+    }
+
+    #[test]
+    fn policy_follows_obsidian_core_plugins_in_either_form() {
+        let vault = tmp_dir("fr-policy-obsidian");
+        let obsidian = vault.path.join(".obsidian");
+        let grove = vault.path.join(".grove");
+        fs::create_dir(&obsidian).unwrap();
+        fs::create_dir(&grove).unwrap();
+        // .grove's switch no longer counts once the vault is Obsidian's.
+        fs::write(grove.join("core-plugins.json"), r#"{"file-recovery": false}"#).unwrap();
+        assert!(policy_from_vault(&vault.path).enabled, "no core-plugins.json: on, as in Obsidian");
+        fs::write(obsidian.join("core-plugins.json"), r#"{"file-explorer": true, "file-recovery": false}"#).unwrap();
+        assert!(!policy_from_vault(&vault.path).enabled);
+        fs::write(obsidian.join("core-plugins.json"), r#"{"file-recovery": true}"#).unwrap();
+        assert!(policy_from_vault(&vault.path).enabled);
+        fs::write(obsidian.join("core-plugins.json"), r#"["file-explorer", "global-search"]"#).unwrap();
+        assert!(!policy_from_vault(&vault.path).enabled, "the list form names what is on");
+        fs::write(obsidian.join("core-plugins.json"), r#"["file-explorer", "file-recovery"]"#).unwrap();
+        assert!(policy_from_vault(&vault.path).enabled);
+        // The interval and retention stay Grove's own.
+        fs::write(grove.join("file-recovery.json"), r#"{"interval": 12}"#).unwrap();
+        assert_eq!(policy_from_vault(&vault.path).interval_ms, 12 * 60 * 1000);
     }
 
     #[test]

@@ -77,7 +77,7 @@ await withBrowser(async ({ run, send, click, move, press, check }) => {
     // Every note or .base write, and every settings write, by path.
     window.b6Writes = []; const note = api.writeNote, config = api.writeConfig;
     api.writeNote = (path, text) => { b6Writes.push(path); return note(path, text); };
-    api.writeConfig = (name, text) => { b6Writes.push(`.grove/${name}`); return config(name, text); };
+    api.writeConfig = (name, text, ...rest) => { b6Writes.push(`.grove/${name}`); return config(name, text, ...rest); };
     await ws.vault.refreshFiles(); await ws.open('Search.base');
   }, NOTES, BASE, HOST);
   const writes = () => run(() => b6Writes.splice(0));

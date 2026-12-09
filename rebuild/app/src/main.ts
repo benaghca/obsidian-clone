@@ -521,7 +521,15 @@ if (isTauri) {
   void (async () => {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()));
+      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()), undefined, {
+        discard: async () =>
+          (await confirmDialog({
+            title: "Close without saving?",
+            message: "Some changes couldn't be saved, or kept to save the next time this vault opens. Close anyway and lose them?",
+            confirm: "Close anyway",
+            cancel: "Keep window open",
+          })).ok,
+      });
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }
@@ -586,7 +594,7 @@ if (ws.vault.path) {
 await replayHandoff();
 // The vault's own settings (its .grove folder) before the first note shows.
 await settings.load();
-// A vault Grove hasn't set up yet takes Cinder's or Obsidian's folders (once, in the main window).
+// A vault Grove hasn't set up yet takes Cinder's folders (once, in the main window); an Obsidian vault is read live.
 if (!popoutNote) await importForeignSettings();
 bookmarks.load();
 if (popoutNote) await ws.open(popoutNote);

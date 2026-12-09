@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { type ForeignFiles, importMessage, planImport } from "./foreign";
 
-const none: ForeignFiles = { cinder: null, daily: null, templates: null, app: null };
+const none: ForeignFiles = { cinder: null };
 const json = (v: unknown) => JSON.stringify(v);
 
 test("Cinder: its keys map onto Grove's daily notes, templates, attachment and new-note settings", () => {
@@ -74,64 +74,10 @@ test("Cinder: weekly and monthly notes, folder templates, Templater and other se
   expect(planImport({ ...none, cinder: json({ plugins: ["templater"] }) }).notImported).toEqual(["1 other Cinder setting (plugins)"]);
 });
 
-test("Obsidian: daily-notes.json, templates.json and app.json, as Grove reads the same keys", () => {
-  const plan = planImport({
-    ...none,
-    daily: json({ folder: "Journal/", format: "DD-MM-YYYY", template: "Templates/Daily", autorun: true }),
-    templates: json({ folder: "Templates", dateFormat: "D MMM YYYY", timeFormat: "" }),
-    app: json({ attachmentFolderPath: "./assets", newFileLocation: "current", newFileFolderPath: "Old", useMarkdownLinks: true, promptDelete: false }),
-  });
-  expect(plan.source).toBe("Obsidian");
-  expect(plan.values).toEqual({
-    "daily-notes.json": { folder: "Journal", format: "DD-MM-YYYY", template: "Templates/Daily" },
-    "templates.json": { folder: "Templates", dateFormat: "D MMM YYYY" },
-    // "./assets" is relative to the note in Grove too; the folder only counts with "folder".
-    "app.json": { attachmentFolderPath: "./assets", newFileLocation: "current" },
-  });
-  expect(plan.imported.map((i) => `${i.label}: ${i.value}`)).toEqual([
-    "Daily notes folder: Journal",
-    "Daily note date format: DD-MM-YYYY",
-    "Daily note template: Templates/Daily",
-    "Template folder: Templates",
-    "Template date format: D MMM YYYY",
-    "Attachment folder: ./assets",
-    "New notes go in: the current note's folder",
-  ]);
-  expect(plan.notImported).toEqual(["opening today's daily note on startup", "2 other Obsidian settings (useMarkdownLinks, promptDelete)"]);
-  // A note path keeps its ".md" and loses slashes, so Grove can resolve it.
-  expect(planImport({ ...none, daily: json({ template: "/Templates/Daily.md/" }) }).values["daily-notes.json"].template).toBe("Templates/Daily.md");
-  // A known key of the wrong type is named, and the other keys still import.
-  const typed = planImport({ ...none, daily: json({ folder: 5, format: "DD-MM-YYYY" }) });
-  expect(typed.values["daily-notes.json"]).toEqual({ format: "DD-MM-YYYY" });
-  expect(typed.notImported).toEqual(["Daily notes folder (5 isn't a value Grove takes)"]);
-  // Only some of the files is fine; "./" reads as the note's folder.
-  const app = planImport({ ...none, app: json({ attachmentFolderPath: "./", newFileLocation: "folder", newFileFolderPath: "/New/" }) });
-  expect(app.values["app.json"]).toEqual({ attachmentFolderPath: "./", newFileLocation: "folder", newFileFolderPath: "New" });
-  expect(app.imported).toEqual([{ label: "Attachment folder", value: "the note's folder" }, { label: "New note folder", value: "New" }]);
-});
-
-test("both: Cinder's file wins, and Obsidian's isn't read into it", () => {
-  const plan = planImport({
-    cinder: json({ dailyFolder: "Cinder Daily" }),
-    daily: json({ folder: "Obsidian Daily", format: "DD.MM.YYYY" }),
-    templates: json({ dateFormat: "D MMM" }),
-    app: "not json", // not even looked at
-  });
-  expect(plan.source).toBe("Cinder");
-  expect(plan.problems).toEqual([]);
-  expect(plan.values["daily-notes.json"]).toEqual({ folder: "Cinder Daily" });
-  expect(plan.values["templates.json"]).toEqual({ folder: "Templates" });
-});
-
 test("neither: nothing to import and nothing to say", () => {
   const plan = planImport(none);
   expect(plan).toEqual({ source: null, values: { "daily-notes.json": {}, "templates.json": {}, "app.json": {} }, imported: [], notImported: [], problems: [] });
   expect(importMessage(plan)).toBeNull();
-  // Obsidian files that hold only defaults: found, but the notice has nothing to list.
-  const defaults = planImport({ ...none, daily: json({ folder: "", format: "YYYY-MM-DD" }), app: json({ attachmentFolderPath: "/", newFileLocation: "root" }) });
-  expect(defaults.source).toBe("Obsidian");
-  expect(defaults.imported).toEqual([]);
-  expect(importMessage(defaults)).toBeNull();
 });
 
 test("bad JSON, a non-object or a failed read stops the import, with the file named", () => {
@@ -139,36 +85,21 @@ test("bad JSON, a non-object or a failed read stops the import, with the file na
   expect(bad.source).toBeNull();
   expect(bad.problems).toEqual([".cinder/settings.json isn't valid JSON"]);
   expect(bad.values).toEqual({ "daily-notes.json": {}, "templates.json": {}, "app.json": {} });
-  // A broken Cinder file doesn't fall back to Obsidian's older settings.
-  expect(planImport({ ...none, cinder: "[1]", daily: json({ folder: "Daily" }) }).problems).toEqual([".cinder/settings.json isn't a settings object"]);
-  // Without Cinder, one bad Obsidian file stops the others too.
-  const obsidian = planImport({ ...none, daily: json({ folder: "Daily" }), app: "{", templates: { error: "not a settings file: obsidian/templates.json" } });
-  expect(obsidian.problems).toEqual([".obsidian/templates.json couldn't be read (not a settings file: obsidian/templates.json)", ".obsidian/app.json isn't valid JSON"]);
-  expect(obsidian.values["daily-notes.json"]).toEqual({});
-  expect(importMessage(obsidian)).toEqual([
-    "Grove didn't import this vault's settings:",
-    "• .obsidian/templates.json couldn't be read (not a settings file: obsidian/templates.json)",
-    "• .obsidian/app.json isn't valid JSON",
-    "Fix the file and open the vault again to import them.",
-  ]);
-  // Obsidian's errors don't matter when Cinder's file is there and good.
-  expect(planImport({ ...none, cinder: "{}", app: { error: "denied" } }).problems).toEqual([]);
+  expect(planImport({ ...none, cinder: "[1]" }).problems).toEqual([".cinder/settings.json isn't a settings object"]);
+  expect(planImport({ cinder: { error: "denied" } }).problems).toEqual([".cinder/settings.json couldn't be read (denied)"]);
 });
 
 test("template paths lose extra slashes, and a folder location needs a folder Grove can use", () => {
   const ok = planImport({ ...none, cinder: json({ dailyTemplate: "/Templates/Daily/" }) });
   expect(ok.values["daily-notes.json"].template).toBe("Templates/Daily");
-  const refused = planImport({ ...none, app: json({ newFileLocation: "folder", newFileFolderPath: "a\nb" }) });
-  expect(refused.values["app.json"]).toEqual({});
+  const refused = planImport({ ...none, cinder: json({ newNoteFolder: "a\nb" }) });
+  expect(refused.values["app.json"].newFileFolderPath).toBeUndefined();
+  expect(refused.values["app.json"].newFileLocation).toBeUndefined();
   expect(refused.notImported).toEqual(['New note folder ("a\\nb" isn\'t a value Grove takes)']);
-  const missing = planImport({ ...none, app: json({ newFileLocation: "folder" }) });
-  expect(missing.values["app.json"]).toEqual({});
-  expect(missing.notImported).toEqual(["New notes go in (no folder was set)"]);
   // An empty folder is the vault folder, the same as Grove's default location.
-  const empty = planImport({ ...none, app: json({ newFileLocation: "folder", newFileFolderPath: "/" }) });
-  expect(empty.values["app.json"]).toEqual({});
+  const empty = planImport({ ...none, cinder: json({ newNoteFolder: "/" }) });
+  expect(empty.values["app.json"].newFileLocation).toBeUndefined();
   expect(empty.notImported).toEqual([]);
-  expect(importMessage(empty)).toBeNull();
 });
 
 test("Cinder: embedded web pages map click and off, and always is already Grove's default", () => {
@@ -191,12 +122,10 @@ test("Cinder: embedded web pages map click and off, and always is already Grove'
 });
 
 test("values Grove's schema refuses are listed, not imported", () => {
-  const plan = planImport({ ...none, daily: json({ folder: "a\nb", format: "x".repeat(101) }), app: json({ newFileLocation: "nowhere" }) });
-  expect(plan.values).toEqual({ "daily-notes.json": {}, "templates.json": {}, "app.json": {} });
+  const plan = planImport({ ...none, cinder: json({ dailyFolder: "a\nb", dailyFormat: "x".repeat(101) }) });
+  expect(plan.values["daily-notes.json"]).toEqual({});
   expect(plan.notImported).toEqual([
     'Daily notes folder ("a\\nb" isn\'t a value Grove takes)',
     `Daily note date format ("${"x".repeat(101)}" isn't a value Grove takes)`,
-    'New notes go in ("nowhere" isn\'t a value Grove takes)',
   ]);
-  expect(importMessage(plan)![0]).toBe("Nothing imported from Obsidian.");
 });
