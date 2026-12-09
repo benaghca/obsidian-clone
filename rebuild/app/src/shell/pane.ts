@@ -19,6 +19,7 @@ import { EditorView } from "@codemirror/view";
 import { editAt, readingMode } from "../editor/render";
 import { MEDIA_PLAY_FAIL, mediaFailText } from "../media";
 import { fileName, noteName, parentDir } from "../paths";
+import { createPdfFrame, showPdf } from "../pdfFrame";
 import { type Group, type Tab, tabTitle, type ViewType } from "../tabs";
 import type { Workspace } from "../workspace";
 import { dragPointer, fieldError, h, iconButton } from "./dom";
@@ -573,7 +574,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     // Closing the pane, and a vault change, clear it and release the blob.
     const pdfView = h("div", { class: "view-content pdf-view" });
     pdfView.hidden = true;
-    const pdfFrame = document.createElement("iframe");
+    const pdfFrame = createPdfFrame();
     let shownPdf: { path: string; held: ReturnType<typeof ws.embeds.media> } | null = null;
     let pdfWatch: (() => void) | null = null;
     function stopPdf() {
@@ -595,7 +596,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
             if (shownPdf?.held !== held) return;
             pdfFrame.title = fileName(path);
             pdfView.replaceChildren(pdfFrame);
-            pdfFrame.src = url;
+            showPdf(pdfFrame, url);
           },
           (err) => {
             if (shownPdf?.held !== held) return;

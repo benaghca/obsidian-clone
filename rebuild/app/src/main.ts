@@ -542,7 +542,9 @@ ws.on((change) => {
   workspaceTimer = window.setTimeout(rememberWorkspace, 500);
 });
 // A close that ends with saves still failing (a file system Grove cannot write safely, a name
-// too long for its safe save) asks before discarding them; the window stays open otherwise.
+// too long for its safe save) first keeps them in the durable handoff record for the next open
+// (local main 0163ba8). It asks before discarding only when that could not keep them, or when
+// accepted work (a rename's link updates) is still running; the window stays open otherwise.
 async function confirmCloseUnsaved(): Promise<boolean> {
   const notes = ws.editors.unsavedPaths().map(fileName);
   const work = pendingWork();
@@ -551,7 +553,7 @@ async function confirmCloseUnsaved(): Promise<boolean> {
   const still = work.length ? `Grove is still updating ${work.join(", ")}; closing now leaves some notes with the old links. ` : "";
   const { ok } = await confirmDialog({
     title: "Close without saving?",
-    message: `${still}${what ? `Grove could not save ${what}. ` : ""}If you close now, those changes are lost. Keep Grove open to copy the text somewhere safe, or to try again.`,
+    message: `${still}${what ? `Grove could not save ${what}, or keep it to save the next time this vault opens. ` : ""}If you close now, those changes are lost. Keep Grove open to copy the text somewhere safe, or to try again.`,
     confirm: "Close without saving",
     cancel: "Keep open",
     warning: true,
@@ -564,6 +566,10 @@ if (isTauri) {
   void (async () => {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      // This branch's close (S1208 RA): one deadline, the workspace remembered, the edit gate shut
+      // after the last check, accepted link updates waited for. Main's durable keep (0163ba8) is
+      // bindCloseFlush's default: what is still unsaved then goes in the handoff record for the
+      // next open, and confirmCloseUnsaved is asked only when that could not keep everything.
       await bindCloseFlush(getCurrentWindow(), () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
     } catch (err) {
       console.error("Could not keep saves on close", err);
@@ -629,7 +635,7 @@ if (ws.vault.path) {
 await replayHandoff();
 // The vault's own settings (its .grove folder) before the first note shows.
 await settings.load();
-// A vault Grove hasn't set up yet takes Cinder's or Obsidian's folders (once, in the main window).
+// A vault Grove hasn't set up yet takes Cinder's folders (once, in the main window); an Obsidian vault is read live.
 if (!popoutNote) await importForeignSettings();
 bookmarks.load();
 if (popoutNote) await ws.open(popoutNote);

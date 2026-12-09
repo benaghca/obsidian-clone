@@ -18,6 +18,7 @@
 
 mod clipboard;
 mod config;
+mod config_io;
 mod edit;
 #[cfg(test)]
 mod edit_fuzz;
@@ -726,18 +727,45 @@ fn delete_path(ticket: WriteTicket, state: State<'_, AppState>, path: String, pe
     write_vault(&state, ticket, move |v| v.delete_path(&path, permanent.unwrap_or(false)))
 }
 
-/// A settings file from the vault's `.grove/` folder (`None` if missing).
+/// A settings file from the vault's `.grove/` folder, or `obsidian/<name>` from `.obsidian/`
+/// (`None` if missing).
 #[tauri::command(async)]
-fn read_config(state: State<'_, AppState>, name: String) -> Result<Option<String>, String> {
-    read_vault(&state, |v| v.read_config(&name))
+fn read_config(state: State<'_, AppState>, name: String, versioned: Option<bool>) -> Result<ConfigRead, String> {
+    if versioned == Some(true) {
+        return read_vault(&state, |v| v.read_config_versioned(&name)).map(ConfigRead::Versioned);
+    }
+    read_vault(&state, |v| v.read_config(&name)).map(ConfigRead::Text)
 }
 
-/// Write a settings file (JSON) into the vault's `.grove/` folder, atomically.
+/// A plain read is the text (or null); `versioned` asks for `{ text, version, kept }`.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ConfigRead {
+    Text(Option<String>),
+    Versioned(config_io::Versioned),
+}
+
+/// The text an `.obsidian` write was merged onto: `{ "text": null }` when the file was missing,
+/// and the version it was read at. `confirm`: write nothing, only count the file as written
+/// if it still holds that text at that version (config_io::confirm).
+#[derive(serde::Deserialize)]
+pub(crate) struct ConfigBase {
+    text: Option<String>,
+    version: Option<u64>,
+    confirm: Option<bool>,
+}
+
+/// Write a settings file (JSON) into the vault's `.grove/` folder, or `obsidian/<name>` into
+/// its existing `.obsidian/` folder, atomically. An `obsidian/` write needs `base` and is
+/// refused with `config-changed-on-disk` when the file no longer holds it.
 #[tauri::command(async)]
-fn write_config(ticket: WriteTicket, state: State<'_, AppState>, name: String, content: String) -> Reply<Result<(), String>> {
+fn write_config(ticket: WriteTicket, state: State<'_, AppState>, name: String, content: String, base: Option<ConfigBase>) -> Reply<Result<(), String>> {
     write_vault(&state, ticket, move |v| {
-        v.write_config(&name, &content)?;
-        if name == "core-plugins.json" || name == "file-recovery.json" {
+        if let Some(ConfigBase { text, version: Some(version), confirm: Some(true) }) = &base {
+            return v.confirm_config(&name, text.as_deref(), *version);
+        }
+        v.write_config_at(&name, &content, base.as_ref().map(|b| b.text.as_deref()), base.as_ref().and_then(|b| b.version))?;
+        if matches!(name.as_str(), "core-plugins.json" | "file-recovery.json" | "obsidian/core-plugins.json") {
             history::refresh_policy_cache(&v.root);
         }
         Ok(())

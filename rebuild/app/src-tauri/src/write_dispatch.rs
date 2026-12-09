@@ -92,7 +92,8 @@ pub(crate) async fn run<R: Runtime>(
             let state = arg::<State<'_, AppState>, R>(&message, &acl, "write_config", "state")?;
             let name = arg::<String, R>(&message, &acl, "write_config", "name")?;
             let content = arg::<String, R>(&message, &acl, "write_config", "content")?;
-            settle(write_config(ticket, state, name, content).await)
+            let base = arg::<Option<crate::ConfigBase>, R>(&message, &acl, "write_config", "base")?;
+            settle(write_config(ticket, state, name, content, base).await)
         }
         _ => Err(InvokeError::from(format!("unknown write command {cmd}"))),
     }

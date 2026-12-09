@@ -757,6 +757,38 @@ The tests and these notes now keep them apart:
 - an update accepted and then cancelled before it starts is reported in a notice;
 - an update accepted with no seal runs in full, and a switch backs out while it runs.
 
+## Integration with local main 0163ba8
+
+Review r13 passed this branch at f3477a6. Local main 0163ba8 (OB, SM and PP merged) was merged into it with `git merge` (no rebase, nothing pushed, main untouched). Merge base 180a5b8. Four files conflicted; everything else merged on its own. The r13 follow-ups (findings item 14, the cancellation-notice wording) are not started.
+
+- **`rebuild/app/package.json`, the `test` script.** Every command from both sides, each once: main's 95 plus this branch's `test-ra-day.mjs`, `test-close-freeze.mjs` and `test-link-switch-guard.mjs`, 98 in all. Both sides changed the first command: this branch's `node --test scripts/test-browser-discovery.mjs scripts/test-canvas-zoom-trace.mjs` is replaced by main's, which runs those two files plus `scripts/test-audit-frames.mjs`. Keeping both would run the first two files twice.
+- **`rebuild/app/src-tauri/src/fsutil.rs`.** Both are kept: this branch's `ASIDE_MARK` and its comment, then main's new comment for Grove's settings folder (`CONFIG_DIR`). This branch's side of that comment was the merge base's old text, which main replaced, so only main's text remains.
+- **`rebuild/app/src/quitFlush.ts`.** The result keeps this branch's close and adds main's durable keep as one step of it.
+  - **Branch behaviour unchanged:** the `remember` call; one deadline for every pass; the edit gate shut (`freeze`) before the last pending check and kept shut through the destruction; tracked work (accepted link updates) waited for by `flushForClose` and counted by `stillPending`; fail closed when the freeze throws; `confirmUnsaved` before anything is discarded.
+  - **Main's keep:** `bindCloseFlush` gains an eighth parameter, `preserve`. It defaults to main's `pageVault() || backendRoot()` → `preserveAccepted(vault)`, now exported as `keepForNextOpen`. After the last pending check, while the close is still not clean, the close first tries `preserve`. If that keeps everything, the window is destroyed without a question and the handoff record writes the changes when the vault next opens, as on main.
+  - **When the keep is not tried:** if the freeze failed, or tracked work is still running (`workPending()`), the close asks instead. The record holds text, not the remaining steps of a link update, so a close with one running is asked about and names it, as since r9. A failed freeze means edits are not known to be stopped, so the record could miss later typing.
+  - **Order:** the keep happens with the gate shut, after the last check, so nothing typed after it is left out of the record.
+  - **When the keep fails or throws:** if `preserve` returns false or throws, `confirmUnsaved` is asked as before. Without `confirmUnsaved` the window stays open with the edits, which is main's "nothing kept, nothing asked" case and this branch's fail-closed rule.
+  - **`flushUntilClean`:** keeps this branch's absolute deadline. Main's equivalent change (it returns whether the flush was clean) was already here.
+  - Main's `CloseKeep` object parameter is not kept. Main's single caller (`main.ts`) and its one test (`obsidianStore.test.ts`, the `discard` case, now passed as `confirmUnsaved`) are adapted to this branch's positional parameters.
+- **`rebuild/app/src/main.ts`.** The call keeps this branch's arguments: `flushForClose`, `QUIT_FLUSH_MS`, `rememberWorkspace`, `confirmCloseUnsaved`, the `savesPending || workPending` check and `freezeForClose`. Main's keep comes in through `bindCloseFlush`'s default `preserve`.
+  - Main's own discard dialog ("Close anyway") is dropped: `confirmCloseUnsaved` asks the same question in that place, and it also names notes that could not be saved and link updates still running.
+  - The dialog's wording now says Grove could not save the notes "or keep it to save the next time this vault opens", because the dialog appears only when the keep failed too.
+- **Tests.** Two of this branch's `saveLoss.test.ts` tests start the close with a backend that refuses every save and expect the question. With main's keep, that close is kept instead, so they now pass a `preserve` that fails (`() => false`) to stay the case they were written for.
+  - Three new tests cover the merged rule:
+    - a close that cannot save keeps the text for the next open, with the gate shut, and destroys without asking;
+    - a close with a link update still running asks even when the keep would succeed, and puts nothing in the record;
+    - a close that can neither save nor keep, with no one to ask, leaves the window open and thawed.
+  - Main's `obsidianStore.test.ts` close tests pass unchanged apart from the `discard` argument.
+- **Checks run (narrow, through gheavy; the full suite is left to the merged-tree verification):**
+  - `tsc --noEmit` clean.
+  - Vitest:
+    - `saveLoss`, `settings/obsidianStore` and `saveBarrier`: 101 of 101.
+    - `saveBoundary`, `links/*`, `replayBase` and `commands`, plus `saveBarrier` again: 89 of 89.
+  - `cargo check --offline --tests` exit 0. Its 5 dead-code warnings are in code the conflicts did not touch.
+  - Not run: `npm test`, `verify.sh` and the real app.
+- **Line table.** "Net line change" below is from before this merge (against 180a5b8). Against 0163ba8 after the merge, the branch is +6506/−246 in 56 files.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.

@@ -1,15 +1,19 @@
 // Quit and every window-close path wait for pending note, canvas, drawing
 // and settings writes, then destroy the window. A failed save is retried
 // with backoff until it lands or the deadline passes. A hung write must not
-// pin the window open, so the wait gives up after a short timeout. If saves
-// are still failing or unfinished then, the user is asked before anything is
-// discarded (S1208 RA review r5).
+// pin the window open, so the wait gives up after a short timeout. Whatever
+// is still unsaved then is put in the durable handoff record (as a vault
+// switch does) and written when the vault next opens (local main 0163ba8). If
+// that cannot keep it, or accepted work such as a rename's link updates is
+// still running, the user is asked before anything is discarded (S1208 RA
+// review r5, r9); otherwise the window stays open.
 
 import { saveCanvases } from "./canvas/pending";
 import { saveDrawings } from "./drawing/pending";
 import { retryDelay } from "./fileSave";
 import { settings } from "./settings/store";
-import { flushHandoff } from "./vaultWrite";
+import { backendRoot, pageVault } from "./vaultRoot";
+import { flushHandoff, preserveAccepted } from "./vaultWrite";
 
 import { cancelGestures, freezeEdits, freezeInSteps, workPending, workSettled } from "./editGate";
 
@@ -33,8 +37,8 @@ export function freezeForClose(): () => void {
 
 /**
  * How long a close drains pending saves on its own, all passes together (one deadline). After
- * that the window is destroyed only if everything is saved, or the user chose to discard what is
- * not; otherwise it stays open.
+ * that the window is destroyed only if everything is saved, kept in the durable handoff record,
+ * or the user chose to discard what is not; otherwise it stays open.
  */
 export const QUIT_FLUSH_MS = 2_000;
 
@@ -75,11 +79,11 @@ export interface CloseWindow {
  * preventDefault runs before the first await so the page is not torn down
  * while the writes are still in flight. `remember` runs first, once.
  *
- * When the deadline passes with a save still failing or unfinished, `confirmUnsaved` is asked
- * (S1208 RA review r5). A save the backend refuses every time (a file system Grove cannot write
- * safely, a note name too long for its safe save) would otherwise lose the typing on close.
- * Unless it answers true, the window stays open, the saves keep retrying, and a later close
- * asks again. Without `confirmUnsaved` the window is destroyed as before.
+ * When the deadline passes with a save still failing or unfinished, and it cannot be kept for
+ * the next open (below), `confirmUnsaved` is asked (S1208 RA review r5). A save the backend
+ * refuses every time (a file system Grove cannot write safely, a note name too long for its
+ * safe save) would otherwise lose the typing on close. Unless it answers true, the window stays
+ * open, the saves keep retrying, and a later close asks again.
  *
  * The editors stay editable while the close drains, so a key typed after the note flush finished
  * (while a canvas, drawing, settings or handoff write still held the close) is not in that
@@ -94,6 +98,11 @@ export interface CloseWindow {
  * A close attempt fails closed (review r8). A freeze that throws is taken as "not known to be
  * saved": the user is asked, and without `confirmUnsaved` nothing is destroyed. Anything else
  * that throws after the freeze thaws it and clears the latch, so a later close starts over.
+ *
+ * Not saved by the deadline is not lost (local main 0163ba8): with the gate shut and no tracked
+ * work running, `preserve` puts what is unsaved in the durable handoff record, written when the
+ * vault next opens, and the window goes without asking. Only when that fails, or tracked work is
+ * still running, is `confirmUnsaved` asked; without it the window stays open.
  */
 export async function bindCloseFlush(
   win: CloseWindow,
@@ -103,6 +112,7 @@ export async function bindCloseFlush(
   confirmUnsaved?: () => Promise<boolean>,
   stillPending?: () => boolean,
   freeze?: () => () => void,
+  preserve: () => boolean = keepForNextOpen,
 ): Promise<void> {
   let closing: Promise<void> | null = null;
   await win.onCloseRequested((event) => {
@@ -127,8 +137,14 @@ export async function bindCloseFlush(
         if (!frozen.ok) clean = false;
         for (let round = 0; clean && stillPending?.() && round < 3; round++) clean = await flushUntilClean(flush, deadline);
         if (clean && stillPending?.()) clean = false;
-        if (!clean && !frozen.ok && !confirmUnsaved) {
-          // Not known to be saved and no one to ask: the window stays.
+        // Local main (0163ba8): what is still unsaved goes in the durable handoff record and is
+        // written when the vault next opens, so the window can go without asking. Only with the
+        // gate shut (nothing changes between the record and the destruction), and not while
+        // accepted work is still running: the record holds text, not the steps a rename's link
+        // update has left, so that is asked about as before (S1208 RA review r9).
+        if (!clean && frozen.ok && !workPending() && tryPreserve(preserve)) clean = true;
+        if (!clean && !confirmUnsaved) {
+          // Not kept and no one to ask: the window stays, with the edits, and can be closed again.
           thaw();
           closing = null;
           return;
@@ -164,6 +180,22 @@ export async function bindCloseFlush(
 /** Grove's X. close() runs the handler above, which owns the deadline. */
 export function requestClose(win: { close(): Promise<void> | void }): void {
   void win.close();
+}
+
+/** Local main's keep: the page's vault's unsaved work into the durable handoff record. No vault open: nothing to keep. */
+export function keepForNextOpen(): boolean {
+  const vault = pageVault() || backendRoot();
+  return !vault || preserveAccepted(vault);
+}
+
+/** `preserve`, where a throw counts as "could not keep". */
+function tryPreserve(preserve: () => boolean): boolean {
+  try {
+    return preserve();
+  } catch (err) {
+    console.error("Could not keep unsaved changes for the next open", err);
+    return false;
+  }
 }
 
 /** Freeze for the close. `ok` is false when the freeze threw (it undid its own steps). */

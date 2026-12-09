@@ -755,7 +755,9 @@ test("a save the backend refuses every time is not discarded by a normal close",
   const destroy = vi.fn().mockResolvedValue(undefined);
   const confirm = vi.fn().mockResolvedValue(false);
   let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
-  await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushOpenSaves(() => notes.flush()), QUIT_FLUSH_MS, undefined, confirm);
+  // Since local main 0163ba8, what a close could not save is first kept in the durable handoff
+  // record for the next open. This is the case where that cannot keep it either.
+  await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushOpenSaves(() => notes.flush()), QUIT_FLUSH_MS, undefined, confirm, undefined, undefined, () => false);
 
   // The window X: the save is tried until the deadline, then the user is asked.
   const closing = handler({ preventDefault() {} });
@@ -913,6 +915,8 @@ test("every pass of the close drain shares one deadline", async () => {
     undefined,
     confirm,
     () => passes < 2, // something new is waiting after the first pass only
+    undefined,
+    () => false, // and nothing can be kept for the next open (local main 0163ba8)
   );
   void handler({ preventDefault() {} });
   await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS + 10);
@@ -1198,4 +1202,75 @@ test("a link update that outlasts the close's deadline reaches the dialog, and a
   const loadedSave = vi.mocked(api.writeNote).mock.calls.findIndex(([path, saved]) => path === "Loaded.md" && saved === "see [[New]]");
   expect(loadedSave).toBeGreaterThanOrEqual(0);
   expect(vi.mocked(api.writeNote).mock.invocationCallOrder[loadedSave]).toBeLessThan(destroy.mock.invocationCallOrder[0]);
+});
+
+test("a close that could not save keeps the changes for the next open, with the gate shut, and does not ask", async () => {
+  // Integration with local main 0163ba8: past the deadline, what is unsaved goes in the durable
+  // handoff record (written when the vault next opens) and the window goes without a question.
+  // The record is taken after the last check, with the edit gate shut, so nothing typed after it
+  // is left out; the gate stays shut through the destruction.
+  vi.useFakeTimers();
+  const notes = editors();
+  await notes.load("Note.md");
+  notes.change("Note.md", { changes: { from: 3, insert: " typed before closing" } });
+  vi.mocked(api.writeNote).mockRejectedValue(new Error("refused"));
+  const destroy = vi.fn().mockResolvedValue(undefined);
+  const confirm = vi.fn().mockResolvedValue(false);
+  const kept: { text: string | undefined; frozen: boolean }[] = [];
+  const preserve = vi.fn(() => { kept.push({ text: notes.doc("Note.md")?.toString(), frozen: editsFrozen() }); return true; });
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushOpenSaves(() => notes.flush()), QUIT_FLUSH_MS, undefined, confirm, () => savesPending(notes), freezeForClose, preserve);
+  const closing = handler({ preventDefault() {} });
+  await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS + 100);
+  await closing;
+  expect(kept).toEqual([{ text: "old typed before closing", frozen: true }]);
+  expect(confirm).not.toHaveBeenCalled();
+  expect(destroy).toHaveBeenCalledOnce();
+  expect(preserve.mock.invocationCallOrder[0]).toBeLessThan(destroy.mock.invocationCallOrder[0]);
+  expect(editsFrozen()).toBe(true);
+  expect(mainSource).toMatch(/bindCloseFlush\(getCurrentWindow\(\), \(\) => flushForClose\([^;]*confirmCloseUnsaved, \(\) => savesPending\(ws\.editors\) \|\| workPending\(\), freezeForClose\);/);
+});
+
+test("a close with a link update still running asks, even when the rest could be kept", async () => {
+  // Integration with local main 0163ba8: the handoff record holds text, not the steps an accepted
+  // link update has left, so a close past its deadline with one running is still asked about,
+  // naming it (S1208 RA review r9). Kept open, nothing is put in the record.
+  vi.useFakeTimers();
+  const notes = editors();
+  const end = close.trackWork("the links to “New”");
+  try {
+    const destroy = vi.fn().mockResolvedValue(undefined);
+    const confirm = vi.fn().mockResolvedValue(false);
+    const preserve = vi.fn(() => true);
+    let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+    await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => close.flushForClose(() => notes.flush()), 100, undefined, confirm, () => savesPending(notes) || close.workPending(), freezeForClose, preserve);
+    const closing = handler({ preventDefault() {} });
+    await vi.advanceTimersByTimeAsync(100);
+    await closing;
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(preserve).not.toHaveBeenCalled();
+    expect(destroy).not.toHaveBeenCalled();
+    expect(editsFrozen()).toBe(false);
+  } finally {
+    end();
+  }
+});
+
+test("a close that can neither save nor keep, with no one to ask, leaves the window open", async () => {
+  // Integration with local main 0163ba8: as on main, nothing kept and nothing asked keeps the
+  // window, with the edits, and it can be closed again.
+  vi.useFakeTimers();
+  const notes = editors();
+  await notes.load("Note.md");
+  notes.change("Note.md", { changes: { from: 3, insert: " typed" } });
+  vi.mocked(api.writeNote).mockRejectedValue(new Error("refused"));
+  const destroy = vi.fn().mockResolvedValue(undefined);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushOpenSaves(() => notes.flush()), QUIT_FLUSH_MS, undefined, undefined, () => savesPending(notes), freezeForClose, () => false);
+  const closing = handler({ preventDefault() {} });
+  await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS + 100);
+  await closing;
+  expect(destroy).not.toHaveBeenCalled();
+  expect(editsFrozen()).toBe(false);
+  expect(notes.unsavedPaths()).toEqual(["Note.md"]);
 });
