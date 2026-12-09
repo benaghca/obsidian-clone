@@ -401,6 +401,14 @@ class Block {
       this.value(key, shown.type, shown.value),
       warning || null,
     );
+    // Right-click on the row (its name, icon, or a value shown with its links) opens the
+    // same menu as the icon, as in Obsidian. A field being typed in is left alone.
+    row.addEventListener("contextmenu", (e) => {
+      const t = e.target as HTMLElement;
+      if (t.closest("input") || t.isContentEditable) return;
+      e.preventDefault();
+      showMenu(this.menu(p), { x: e.clientX, y: e.clientY });
+    });
     row.addEventListener("keydown", (e) => {
       if (e.target !== row) return;
       if (e.key === "Delete" || e.key === "Backspace") this.remove(key);
@@ -527,8 +535,11 @@ class Block {
         box.append(h("span", { class: "property-unknown", "data-part": "value", tabindex: "0" }, value as string));
         break;
       default: {
-        const text = editable(value as string, (next) => set(next, "row"), leave, () => this.values(key));
-        box.append(text);
+        // The note's own block (and File properties) show a text value's [[links]] as links, opened from
+        // this note's pane. A Bases cell passes its own writer and keeps its own display.
+        const host = this.view.state.facet(editorHost);
+        const open = write ? undefined : (target: string, tab: boolean) => host?.openLink(target, tab ? "tab" : false, this.view);
+        box.append(editable(value as string, (next) => set(next, "row"), leave, () => this.values(key), undefined, open));
       }
     }
     return box;
