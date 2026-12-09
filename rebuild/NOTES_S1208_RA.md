@@ -441,6 +441,97 @@ The r6 section and the findings now say the r6 check ran just before the destroy
 - **Not reproduced by hand:** the gap between the destroy request and the native destruction lasts only milliseconds, so typing in it could not be done by hand. The new Vitest test covers it by holding the request open.
 - **Clean-up:** the long-named note was removed, and no `.grove-tmp` or `.grove-aside` file was left. The app, the input daemon and sway were stopped.
 
+## Review r8 (REVIEW_RA_r8.md, verdict FAIL at dee154f): what changed
+
+Every item has a regression test that fails on dee154f's code (`scripts/ra-day/verify.sh old`, the "Review r8" checks).
+
+### The edit gate (both blockers, and the IME should-fix)
+
+r7's freeze covered the note editors and a late-added input blocker. It missed three things:
+- A drag already in progress finished on its own window `pointerup` listener.
+- The command registry's capture listener ran before the blocker.
+- An IME commit reached a canvas card or a settings field.
+
+r8 replaces that freeze with one edit gate:
+
+- **Production code:**
+  - `editGate.ts` (new). It holds:
+    - the gate (`freezeEdits`, `editsFrozen`);
+    - the drag registry (`trackGesture`, `cancelGestures`);
+    - `installInputGuard`. This is a permanent capture listener that does nothing while the gate is open. While it is shut, it stops `keydown`, `keyup`, `keypress`, `beforeinput`, `input`, the composition events, clipboard, drag-and-drop, pointer down, move and up, mouse and click events, wheel and touch, before any other handler. Wheel and touch stay passive, so scrolling never waits for script.
+    - `freezeInSteps`, which undoes the steps already taken when a later one throws.
+  - `inputGuard.ts` (new) installs the guard on `window`. It is `main.ts`'s first import, so the guard is the first listener there, ahead of the command registry and every view.
+  - `quitFlush.ts` `freezeForClose()`, in order:
+    1. Blurs the focused field. This ends an IME composition there and commits it while edits are still taken, so the last check sees it and the drain saves it.
+    2. Shuts the gate.
+    3. Cancels every drag in progress, as a pointercancel would.
+    - `main.ts` passes it to `bindCloseFlush`. r7's `blockInput` is gone.
+  - Where edits become pending saves, edits are refused while the gate is shut:
+    - **Note editors:** `NoteEditors.freeze` is now the gate.
+    - **Canvases:** `changed` redraws what was accepted instead of taking the edit.
+    - **Drawings:** `changed` remounts the last accepted text.
+    - **Settings:** `set`, `setHotkeys` and `setPropertyType` refuse.
+    - **Commands:** `run` and `handleKeydown` do nothing.
+    - These catch an edit from work already running (an async completion) as well as from input.
+  - `shell/dom.ts` `dragPointer` registers each drag's cancel in the gate's drag registry.
+- **Tests:**
+  - **Browser:** `scripts/test-close-freeze.mjs` (new, in `npm test`). It uses headless Chromium with real CDP pointer, key and IME events. Each section can run alone.
+    - `drag`, the review's case: the canvas toolbar's "Drag to add card" button is pressed and dragged halfway, the close freezes, then the drag goes on and is released over the board.
+      - Now: no card, nothing pending, nothing on disk.
+      - On dee154f: the card was added.
+      - After a thaw, the same drag adds its card.
+    - `hotkey`: Ctrl+= (zoom in, which writes `appearance.json`) is pressed while frozen.
+      - Now: no setting changes and nothing is unsaved.
+      - On dee154f: the command registry's listener ran before the blocker and the zoom changed.
+      - After a thaw, the chord works again.
+    - `ime`: a composition ("あい") is open in a canvas card's editor when the close freezes, and is then committed as "う".
+      - Now: "あい" is committed and saved by the freeze's blur, and "う" reaches no card.
+      - On dee154f: the card got "Cardう" after the freeze.
+    - For the old-code runs the test rebuilds dee154f's freeze from its parts (`ws.editors.freeze()` and `blockInput(window)`). `verify.sh` takes every file the freeze touched back to dee154f.
+  - **`saveLoss.test.ts`:**
+    - "settings and commands take no change while the window closes": on dee154f `settings.set` took the change.
+    - r7's "a close blocks the page's own input until it is thawed" now tests the guard. It is added before a later capture listener on the same target, and it must stop `keyup`, `input`, `compositionend`, `pointerup`, `pointermove` and `click` too.
+
+### Should-fix: failures fail closed
+
+- **Production code:** `quitFlush.ts` `bindCloseFlush`:
+  - **The freeze throws:** it has already undone its own steps (`freezeInSteps`). The close treats the work as not known to be saved: it asks "Close without saving?". Without a dialog it keeps the window.
+  - **Anything else throws after the freeze** (a pending check, a flush, the dialog setup, `destroy()`): one catch around the whole attempt thaws and clears the latch, and the error goes on.
+- **Tests (`saveLoss.test.ts`):**
+  - "a close whose freeze fails asks before closing, and keeps the window when told to": on dee154f the window was destroyed with nothing frozen.
+  - "a close that fails after freezing thaws and can be tried again": the last pending check throws. On dee154f the thaw never ran and the close stayed latched.
+  - "a freeze that fails part-way undoes the steps it took": the third step throws, and the first two are undone in reverse with the gate open again. On dee154f there is no `freezeInSteps`.
+
+### Nit
+
+`NoteEditors`: the "notes whose text has not reached disk yet" comment is back on `unsavedPaths`.
+
+### An existing browser check, made to wait for the tooltip
+
+`test-links-embeds-edge-browser.mjs` "alias completion names the note" failed on this branch twice in a row, and passed twice on dee154f.
+
+- **Bisect:** the cause is the guard's `input` listener, a no-op while the gate is open. With it on `window`, the link-suggest list is in the DOM a frame earlier, still parked at `top: -10000px`, before CodeMirror's measure places it and adds the footer.
+- **Frame by frame:** the footer is there from the next frame on, with or without the listener, so nothing changes for the user.
+- **The fault:** the check read the footer as soon as the label appeared.
+- **The fix:** it now waits until the tooltip is placed, then asserts the footer as before. It passed twice in a row.
+
+### Checked in the real app (debug build of this branch, private headless sway, real keys, clicks and a drag)
+
+- **Gate open, everything as before:**
+  - A right-click in "Inbox/Idea 4 - Compost.md" had the menu up 80 ms later.
+  - Typing " R8 typed." landed and was saved.
+  - Hovering the Sourdough link showed its hover state.
+  - Ctrl+= zoomed in and wrote `zoomLevel: 0.5` to `.grove/appearance.json`, and Ctrl+0 put it back. So the guard ahead of the command registry passes hotkeys through.
+- **The review's drag case:** on the "Week board" canvas, pressed the toolbar's "Drag to add card" button and dragged 250 px. Closed through the compositor mid-drag, then dragged on and released.
+  - The window was gone 28 ms after the release, without a dialog.
+  - The canvas file was byte-for-byte unchanged, with no card added.
+- **The dialog thaws the gate:** a note with a 200-byte name, whose every save is refused, as in r5 and r7.
+  - Typed and closed: "Close without saving?" came up and took the click on "Keep open".
+  - After that, typing in the note worked and Ctrl+= zoomed again (then Ctrl+0).
+  - Closed again: the dialog came back, and "Close without saving" closed the window with the file's old text.
+- **Not reproduced by hand:** the gap between the destroy request and the window going is milliseconds wide. `test-close-freeze.mjs` covers it by freezing first and sending the input afterwards.
+- **Clean-up:** the long-named note was removed, and no `.grove-tmp` or `.grove-aside` file was left. The app, the input daemon and sway were stopped.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.
@@ -468,6 +559,28 @@ A debug Tauri build of this branch went into `/mnt/build/cargo/grove-s1208-ra`, 
 ## Tests run
 
 All through the gate, one at a time. After each browser run, the tracked screenshots it rewrote were restored (`git checkout -- rebuild/round*-shots`).
+
+After review r8's fixes (this branch at 41cea65, then 93e0082 for one browser check):
+
+- **`scripts/ra-day/verify.sh all`:** exit 0.
+  - **New:** tsc is clean. Vitest on the 17 touched files: 289 pass. `test-ra-day.mjs` passes, and so do `test-close-freeze.mjs` (6 checks) and `test-swap-lib.sh`.
+  - **Old:** all 48 old-code checks fail on their named test with an assertion or panic, and the tree was restored after each. That is the 41 from earlier rounds and 7 against dee154f:
+    - **The drag:** a card was added.
+    - **The zoom chord:** the setting changed.
+    - **The IME commit:** the card got "Cardう".
+    - **A freeze that throws:** the window was destroyed without asking.
+    - **A throw after the freeze:** no thaw.
+    - **A part-way freeze:** there is no `freezeInSteps`.
+    - **Settings while frozen:** `settings.set` took the change.
+- **`cargo test --offline`:** 327 passed, 7 ignored.
+- **Debug Tauri build** (`--offline`): built, with main's 4 warnings only. It was used for the real-app check.
+- **Full Vitest:** 2057 of 2057 pass.
+- **`npm test`**, with both gate slots busy:
+  - `test-r27a` and `test-r27g` fail, as on main.
+  - `test-links-embeds-edge-browser` failed on this branch. That is the race above: fixed, and it passes alone twice.
+  - The others that failed under load all pass alone: `test:geometry` (a 20.5 ms menu frame), `test-bases-embed`, `test-bases-kanban`, `test-bases-kanban-move`, `test-bases-list`, `test-bases-edge` (all perf budgets), and `test-drawing-tools` (a 50 ms task budget, twice).
+  - `test-close-freeze`, `test-ra-day`, `test-drawing-editor` and `test-canvas-cards`, run alone, pass.
+- Screenshots were restored, and the tree was clean apart from these notes and the findings.
 
 After review r7's fixes (this branch at its last code commit, 20c99e1):
 
@@ -625,16 +738,16 @@ After review r1's fixes (4907269):
 
 | Area | Change | Files |
 |---|---|---|
-| **Production code, TypeScript** | +676 / −86 | `noteEditors.ts` +202/−35, `vaultWrite.ts` +114/−11, `editor/merge3.ts` +82, `editor/mathPair.ts` +51, `quitFlush.ts` +104/−13, `fileOps.ts` +42/−5, `main.ts` +38/−4, `commands.ts` +28/−10, `shell/pane.ts` +4/−2, `api.ts` +3/−1, `fileRecovery/restore.ts` +3/−2, `workspace.ts` +3/−1, `links/update.ts` +1/−1, `shell/backlinksView.ts` +1/−1 |
+| **Production code, TypeScript** | +811 / −88 | `noteEditors.ts` +198/−35, `quitFlush.ts` +122/−13, `vaultWrite.ts` +114/−11, `editGate.ts` +95 (new: the close's edit gate, input guard and drag registry), `editor/merge3.ts` +82, `editor/mathPair.ts` +51, `fileOps.ts` +42/−5, `commands.ts` +32/−12, `main.ts` +31/−4, `drawing/view.ts` +9, `shell/dom.ts` +6, `inputGuard.ts` +5 (new), `settings/store.ts` +5, `canvas/view.ts` +4, `shell/pane.ts` +4/−2, `api.ts` +3/−1, `fileRecovery/restore.ts` +3/−2, `workspace.ts` +3/−1, `links/update.ts` +1/−1, `shell/backlinksView.ts` +1/−1 |
 | **Production code, Rust** | +684 / −25 | `fsutil.rs` +443/−16 (aside staging, `move_aside`, `keep_as_copy`, `recover_asides` with machine tags, seals and one-rename claiming (`claim_move`), `stage_noreplace`/`publish_staged`, and test-only hooks), `vault.rs` +205/−1 (`write_note_based` and its create and move-aside paths), `lib.rs` +34/−7, `write_dispatch.rs` +2/−1 |
 | Mock vault (browser tests only) | +6 / −1 | `mock/backend.ts` |
-| Unit tests, TypeScript | +855 / −67 | `saveMerge.test.ts` +210 (new), `replayBase.test.ts` +144 (new), `saveLoss.test.ts` +246/−23, `commands.test.ts` +63, `merge3.test.ts` +61 (new), `reloadPlace.test.ts` +59/−13, `mathPair.test.ts` +37/−3, `readOrdering.test.ts` +11/−5, `links/update.test.ts` +10/−9, `saveFailureNotice.test.ts` +8/−8, `saveBoundary.test.ts` +5/−5, `restoreGuard.test.ts` +1/−1 |
+| Unit tests, TypeScript | +949 / −67 | `saveLoss.test.ts` +340/−23, `saveMerge.test.ts` +210 (new), `replayBase.test.ts` +144 (new), `commands.test.ts` +63, `merge3.test.ts` +61 (new), `reloadPlace.test.ts` +59/−13, `mathPair.test.ts` +37/−3, `readOrdering.test.ts` +11/−5, `links/update.test.ts` +10/−9, `saveFailureNotice.test.ts` +8/−8, `saveBoundary.test.ts` +5/−5, `restoreGuard.test.ts` +1/−1 |
 | Unit tests, Rust | +507 / −4 | `vault.rs` +421/−4 (fifteen save and recovery tests and their helpers; main's two create-fallback tests now expect the refusal), `fsutil.rs` +86 (three fallback tests) |
-| Browser test in `npm test` | +200 | `scripts/test-ra-day.mjs` (new) |
-| `package.json` | +1 / −1 | `test-ra-day.mjs` added to `npm test` |
-| **Persistent harness** (not run by `npm test`) | +943 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +174, `scripts/ra-day/old-rust.py` +139 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41, `scripts/ra-day/swap-lib.sh` +36 and `test-swap-lib.sh` +34 |
-| Documents | +879 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +163, this file +663 |
-| **Total** | +4751 / −184 | 43 files (code and harness +3872 / −184 in 40 of them) |
+| Browser tests in `npm test` | +336 / −1 | `scripts/test-ra-day.mjs` +200 (new), `scripts/test-close-freeze.mjs` +131 (new), `scripts/test-links-embeds-edge-browser.mjs` +5/−1 (waits for the tooltip's placement) |
+| `package.json` | +1 / −1 | `test-ra-day.mjs` and `test-close-freeze.mjs` added to `npm test` |
+| **Persistent harness** (not run by `npm test`) | +954 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +185, `scripts/ra-day/old-rust.py` +139 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41, `scripts/ra-day/swap-lib.sh` +36 and `test-swap-lib.sh` +34 |
+| Documents | +1005 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +176, this file +776 |
+| **Total** | +5253 / −187 | 51 files (code and harness +4248 / −187 in 48 of them) |
 
 The earlier rounds' tables used `main..HEAD`; main has moved on since, so this one counts from the merge base.
 
@@ -649,7 +762,7 @@ The earlier rounds' tables used `main..HEAD`; main has moved on since, so this o
   - **Aside recovery.** It runs when a vault is opened, only for asides this machine made, once the process that made them is gone. On a shared vault, an aside from a machine that crashed stays hidden until that machine opens the vault again. Cloned machine ids and separate pid namespaces are not supported for automatic recovery (see the findings). Asides from builds before r4 are left and logged.
   - **Not a power-loss guarantee.** The publish steps do not all sync the folder afterwards.
   - **In-place writers.** A program that rewrites the note's file in place, holding it open across a save, can lose what it writes after Grove read the aside. Rename-based savers are not affected.
-  - **Closing.** From the last pending check until the native window is gone, editing is frozen and the page's input is cancelled (r7). A close that is forced (the process killed, a crash) gets no dialog and loses typing not yet saved.
+  - **Closing.** From the last pending check until the native window is gone, one edit gate is shut. Note editors, canvases, drawings, settings and commands refuse edits, and the input guard installed first on window stops every input event (r7, r8). Work already running that writes straight to disk (an attachment copy, a rename) is not a pending save and is not gated. A close that is forced (the process killed, a crash) gets no dialog and loses typing not yet saved.
   - **Unsupported file systems.** With neither `RENAME_NOREPLACE` nor hard links (some FUSE file systems), based saves and new notes are refused, and closing asks before discarding the unsaved text (r5). Recovery claims an aside in one rename even without `RENAME_NOREPLACE`, never with a link and an unlink (r6). The rest of Grove's writes (ordinary replace, restore) still use a plain rename as on main.
   - **Long note names.** Aside names add about 63 bytes to the note's name. A save of a note whose name is over about 190 bytes (about 63 CJK characters) fails with "file name too long" instead of saving; closing then asks before discarding the typing (r5). Temps already add about 40 bytes.
 - **Conflicts are line-sized:** two edits on the same line, or on lines that touch, are a conflict even when they would merge by character. Nothing is lost (the outside version is in the copy), but a busy shared line gives more copies than a character merge would. Grove has no merge view; the user compares the note and its copy by hand.

@@ -63,7 +63,20 @@ Walked a working day in the real Tauri app (main's release build `grove-180a5b8`
        - **With neither `RENAME_NOREPLACE` nor hard links** (some FUSE file systems), Grove cannot put a finished file on a path without risking another program's file there. Saves that need it, and new notes, are refused with an error naming the file system's limits. The note is left as it is and the editor keeps the typing unsaved (r4; before, an exclusive create made the path visible before its bytes were in). The same refusal comes for a note whose name is too long for an aside name (over about 190 bytes).
        - **Closing with a refused save** (r5). If saves are still failing when the window closes, Grove does not destroy it after the close deadline as before. It asks "Close without saving?", naming the notes, with "Keep open" and "Close without saving". Kept open, the saves go on retrying and the next close asks again.
        - **Typing during the close** (r6). The editors stay editable while the close drains. Right before the window is destroyed Grove checks again for anything still waiting (a key typed after the note flush, while a canvas or settings write held the close), flushes it, and asks if that does not finish clean.
-       - **Typing while the window goes** (r7). That check is made just before Grove *asks* for the window to be destroyed; the native window goes away later, and the page takes input until then. So before the check Grove freezes the note editors and cancels the page's own key, text, paste, drop and pointer input, and keeps both until the window is gone. They come back only if the window stays: for the "Close without saving?" dialog, or when the destroy request fails. Text from disk is still taken while frozen. The whole automatic drain, all passes together, has one 2-second deadline.
+       - **Typing while the window goes** (r7, r8). That check is made just before Grove *asks* for the window to be destroyed. The native window goes away later, and the page takes input until then. So before the check, Grove:
+         - blurs the focused field, which commits an IME composition while edits are still taken;
+         - shuts one edit gate;
+         - cancels drags in progress, so nothing is dropped.
+
+         While the gate is shut:
+         - note editors, canvases, drawings, settings and commands refuse edits. A canvas or drawing goes back to what it last accepted;
+         - an input guard stops every key, text, composition, clipboard, drag and drop, pointer, click and wheel event. It is the first listener on window from startup, ahead of the command registry's hotkeys.
+
+         The gate opens again only if the window stays: for the "Close without saving?" dialog, or when the destroy request fails. Text from disk is still taken while it is shut. If the freeze itself fails, Grove asks before closing. The whole automatic drain, all passes together, has one 2-second deadline.
+
+         What the gate does not cover:
+         - work already running that writes straight to disk (a pasted attachment being copied, a rename). That work is not a pending save: it lands or it does not, as on any close;
+         - text fields that keep their own value outside these stores, such as a dialog's input. Their input is stopped, but nothing refuses a programmatic change to them.
        - A close that is forced (the process killed, a crash) gets no dialog and loses typing not yet saved.
      - **After a crash.** Every `.grove-aside` name says which machine made it, and carries a seal (48 bits of FNV-1a) of the bytes Grove first put there: a placeholder, or the draft it was about to exchange in. When the vault is next opened on that machine, and the Grove process that made it is gone:
        - the aside is first moved, in one rename, to a name of the recovering process's own, and only the file that move took is judged (r5, r6). That rename is `RENAME_NOREPLACE`, or where that is refused a plain rename onto a fresh name of this process's, never a hard link and an unlink. A writer wrongly taken for dead that moves its note into its aside meanwhile puts it at the old name, which this pass never removes;
