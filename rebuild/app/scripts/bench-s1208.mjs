@@ -119,23 +119,31 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move }) => 
   }
 
   if (want("switcher")) {
-    // Per key: keydown to the first frame whose list was rebuilt for the new query.
+    // Per key: keydown to the first frame whose list was rebuilt for the new query with an
+    // existing note on top (not the "Enter to create" row). The query names a note both
+    // the 5k and 20k synthetic vaults have (index 4), which must end up first.
+    const query = "river signal 4";
     const trial = async () => {
       await reset();
       await chord("o");
       await sleep(150);
       const results = [];
       let typed = "";
-      for (const ch of "river st") {
+      for (const ch of query) {
         typed += ch;
         await run(() => { window.__top = document.querySelector(".prompt-results .suggestion-item"); });
-        await arm((q) => { const top = document.querySelector(".prompt-results .suggestion-item"); return document.querySelector(".prompt-input")?.value === q && !!top && top !== window.__top; }, typed);
+        await arm((q) => {
+          const top = document.querySelector(".prompt-results .suggestion-item");
+          return document.querySelector(".prompt-input")?.value === q && !!top && top !== window.__top && !top.querySelector(".suggestion-action") && !!top.querySelector(".suggestion-title")?.textContent;
+        }, typed);
         await key1(ch);
         results.push(await evaluate("window.__ready"));
         await sleep(110);
       }
       await sleep(300);
-      const r = { results_ms: results, results_max: Math.max(...results), results_median: median(results), top: await evaluate("document.querySelector('.prompt-results .suggestion-item')?.textContent"), ...(await take()) };
+      const top = await evaluate("document.querySelector('.prompt-results .suggestion-item .suggestion-title')?.textContent");
+      if (top !== query || results.includes(-1)) throw new Error(`switcher: expected "${query}" on top with every key ready, got ${JSON.stringify({ top, results })}`);
+      const r = { query, top, results_ms: results, results_max: Math.max(...results), results_median: median(results), ...(await take()) };
       await press("Escape");
       await sleep(200);
       return r;
