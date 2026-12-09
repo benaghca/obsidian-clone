@@ -49,3 +49,6 @@
 }
 .bases-list-sep { color: var(--text-faint); }
 .bases-list-prop { color: var(--text-muted); }
+/* [[links]] in a value (bases/linkText.ts). */
+.bases-list-prop .internal-link { color: var(--text-accent); text-decoration: underline; cursor: pointer; }
+.bases-list-prop .internal-link.is-unresolved { opacity: 0.7; text-decoration-color: color-mix(in srgb, var(--text-accent) 30%, transparent); }

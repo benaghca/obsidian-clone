@@ -12,6 +12,7 @@ import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
 import { displayValue, isFormulaError } from "./functions";
 import { arrangeGroups, groupRowsAsync, parseManual, type Entry, type RowGroup } from "./groups";
+import { linkNodes } from "./linkText";
 import { baseModel } from "./model";
 
 type Model = ReturnType<typeof baseModel>;
@@ -142,7 +143,7 @@ export function createList(host: ListHost) {
       const text = propertyText(entry, key);
       if (!text) continue;
       any = true;
-      props.append(h("span", { class: "bases-list-sep" }, separator), h("span", { class: "bases-list-prop", "data-property": key, "data-value": text, title: model!.label(key) }, text));
+      props.append(h("span", { class: "bases-list-sep" }, separator), h("span", { class: "bases-list-prop", "data-property": key, "data-value": text, title: model!.label(key) }, ...linkNodes(host.ws, host.group, path, text)));
     }
     if (any) item.append(props);
     item.addEventListener("click", e => { if ((e.target as Element).closest("a,button")) return; open(e); });
