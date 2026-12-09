@@ -7,6 +7,7 @@
 import type { NoteRef } from "../editor/host";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { isMoving, movesSettled, updateNoteText } from "../fileOps";
+import { sealLifted } from "../saveSeal";
 import { isNoteFile, isUnder, movedPath, noteName } from "../paths";
 import type { Workspace } from "../workspace";
 import { type LinkMoves, type LinkStyle, rewriteLinks } from "./internal";
@@ -176,6 +177,12 @@ export async function updateLinks(
     if (!links && !unread.length) return 0;
     if (links && ask && !(await ask(links, edits.length))) return 0;
     untrack ??= trackWork(label);
+    // A vault switch that has sealed this window (its last check passed, here or in the window
+    // that started it) can reload the page at any moment. No rewrite starts until the seal lifts:
+    // if the switch backs out, the update runs; if the page reloads first, none of it ran and
+    // every link is as it was, not half rewritten (S1208 RA review r11). Tracked meanwhile, so a
+    // switch that has not yet made its last check sees it and backs out.
+    await sealLifted();
     missed.push(...unread);
     // One write at a time: write_note runs on the window's main thread, and the
     // window paints between them.
@@ -200,7 +207,7 @@ export function linkFailureLines(from: string, to: string, failed: readonly stri
   const notes = failed.length === 1 ? "1 note" : `${failed.length} notes`;
   return [
     `Grove could not update the links to “${noteName(to)}” in ${notes}: ${shown}${more}.`,
-    `Their links still point at “${noteName(from)}”.`,
+    `Their links may still point at “${noteName(from)}”.`,
   ];
 }
 

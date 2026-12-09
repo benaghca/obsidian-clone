@@ -10,7 +10,8 @@ import { trackWork } from "./editGate";
 import { updateLinks } from "./links/update";
 import { NoteEditors } from "./noteEditors";
 import { installPathBarrier, usePathPeers } from "./pathBarrier";
-import { unsealWrites, writesSealed } from "./saveSeal";
+import { sealWrites, unsealWrites, writesSealed } from "./saveSeal";
+import { type EventBus } from "./vaultSwitch";
 import { resetBackendRootForTests } from "./vaultRoot";
 import { resetHoldsForTests } from "./holdDrain";
 import { resetHandoffForTests } from "./vaultWrite";
@@ -433,10 +434,9 @@ test("a window with an accepted link update still running does not agree to a va
   await bus.listen("grove-save-confirm-ack", (body) => { confirms.push((body as { ok?: boolean }).ok); });
   const end = trackWork("the links to “New”");
   try {
+    // It answers at once (S1208 RA review r11): the window that asked waits only 2 seconds.
     await bus.emit("grove-save-barrier", { id: "1-a", from: "main" });
     await vi.advanceTimersByTimeAsync(0);
-    expect(acks).toEqual([]);
-    await vi.advanceTimersByTimeAsync(10_000);
     expect(acks).toEqual([false]);
     await bus.emit("grove-save-confirm", { id: "1-a", from: "main" });
     expect(confirms).toEqual([false]);
@@ -475,4 +475,142 @@ test("a vault switch that waited out a stuck link update says so and stays", asy
   } finally {
     end();
   }
+});
+
+/**
+ * A rename's link update with its "Update links?" question still open. Sources: A.md, loaded
+ * in an editor, then B.md, not loaded. Answering yes also marks B.md changed on disk, so the
+ * update reads it again before writing it, and that read is held: the update is then between
+ * its sources, A.md rewritten in its editor and B.md not yet.
+ */
+async function openLinkQuestion(notes: NoteEditors) {
+  const disk: Record<string, string> = { "A.md": "see [[Old]]", "B.md": "also [[Old]]" };
+  let readsOfB = 0;
+  let releaseB = () => {};
+  let modified = (_path: string) => {};
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => {
+    if (path === "B.md" && ++readsOfB === 2) await new Promise<void>((resolve) => { releaseB = resolve; });
+    return disk[path] ?? "old";
+  });
+  vi.mocked(api.writeNote).mockImplementation(async (path: string, text: string) => { disk[path] = text; });
+  await notes.load("A.md");
+  const before = [{ path: "Old.md", name: "Old" }, { path: "A.md", name: "A" }, { path: "B.md", name: "B" }];
+  const ws = {
+    onMove: () => () => {},
+    vault: {
+      notes: [{ path: "New.md", name: "New" }, before[1], before[2]],
+      onModified: (fn: (path: string) => void) => { modified = fn; return () => {}; },
+      written() {},
+    },
+    editors: notes,
+  } as unknown as Workspace;
+  let answer!: (yes: boolean) => void;
+  const asked = vi.fn(() => new Promise<boolean>((resolve) => { answer = resolve; }));
+  const updating = updateLinks(ws, "Old.md", "New.md", before, ["A.md", "B.md"], { format: "shortest", wikilinks: true }, asked);
+  await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+  return {
+    disk,
+    updating,
+    accept() {
+      answer(true);
+      modified("B.md");
+    },
+    release: () => releaseB(),
+    /** The notes whose links were rewritten, wherever: in an editor or on disk. */
+    rewritten: () => ["A.md", "B.md"].filter((path) => (notes.doc(path)?.toString() ?? disk[path]).includes("[[New]]")),
+  };
+}
+
+const settle = async () => { for (let i = 0; i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+
+test("a window that agreed to a vault switch does not start a link update accepted afterwards", async () => {
+  // S1208 RA review r11: the question was open when the window acknowledged the switch's
+  // confirm, so nothing was pending. Answered yes before the reload arrived, the update rewrote
+  // A.md and was reading B.md when the page reloaded: A.md new, B.md old, and the rest of the
+  // plan gone. Now nothing starts while the switch has the window sealed.
+  const notes = editors();
+  const peer = createVaultCoordinator({ seal: sealWrites, unseal: unsealWrites, sealed: writesSealed });
+  const bus = localSaveBus();
+  const reload = vi.fn();
+  await peer.install({ flushNotes: () => notes.flush(), dirty: () => notes.hasUnsaved(), reload }, { bus, self: "note-1" });
+  const replies: unknown[] = [];
+  await bus.listen("grove-save-ack", (body) => { replies.push(["ack", (body as { ok?: boolean }).ok]); });
+  await bus.listen("grove-save-confirm-ack", (body) => { replies.push(["confirm", (body as { ok?: boolean }).ok]); });
+  const job = await openLinkQuestion(notes);
+
+  await bus.emit("grove-save-barrier", { id: "1-a", from: "main" });
+  await vi.waitFor(() => expect(replies).toEqual([["ack", true]]));
+  await bus.emit("grove-save-confirm", { id: "1-a", from: "main" });
+  expect(replies).toEqual([["ack", true], ["confirm", true]]);
+  job.accept();
+  await settle();
+  // The reload: whatever the update has done by now is all of it.
+  await bus.emit("grove-save-reload", { id: "1-a", from: "main" });
+  expect(reload).toHaveBeenCalledOnce();
+  expect(job.rewritten()).toEqual([]);
+
+  // Had the switch backed out instead, the seal lifts and the update runs in full.
+  unsealWrites();
+  await settle();
+  job.release();
+  expect(await job.updating).toBe(2);
+  expect(job.rewritten()).toEqual(["A.md", "B.md"]);
+});
+
+test("the window that starts a vault switch does not start a link update accepted while it tells the others to reload", async () => {
+  // S1208 RA review r11: the same question, answered yes in the starting window after its last
+  // check, while it sends the reload to the other windows.
+  const notes = editors();
+  const handlers = new Map<string, ((payload: unknown) => unknown)[]>();
+  // A bus whose emit waits for its listeners, so a listener can let the page run on meanwhile.
+  const bus: EventBus = {
+    listen: async (event, handler) => {
+      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+      return () => {};
+    },
+    emit: async (event, payload) => { for (const handler of handlers.get(event) ?? []) await handler(payload); },
+  };
+  const job = await openLinkQuestion(notes);
+  await bus.listen("grove-save-barrier", (body) => bus.emit("grove-save-ack", { id: (body as { id: string }).id, label: "note-1", ok: true }));
+  await bus.listen("grove-save-confirm", (body) => bus.emit("grove-save-confirm-ack", { id: (body as { id: string }).id, label: "note-1", ok: true }));
+  await bus.listen("grove-save-reload", async () => {
+    job.accept();
+    await settle();
+  });
+  let atReload: string[] | null = null;
+  const switched = await commitVaultSwitch("/vault-b", false, {
+    flushNotes: () => notes.flush(),
+    dirty: () => notes.hasUnsaved(),
+    vault: () => "/vault-a",
+    open: async (path: string) => ({ path, name: "B" }),
+    reload: () => { atReload = job.rewritten(); },
+  }, { bus, others: ["note-1"], self: "main" });
+  expect(switched).toBe(true);
+  expect(atReload).toEqual([]);
+  unsealWrites();
+  await settle();
+  job.release();
+  expect(await job.updating).toBe(2);
+});
+
+test("a window running a link update refuses a vault switch at once, and the refusal names the update", async () => {
+  // S1208 RA review r11: a window that was asked waited up to 10 seconds for its update, but the
+  // window that started the switch gave up after 2 and said only that a window was still saving.
+  const bus = localSaveBus();
+  await bus.listen("grove-save-barrier", (body) => {
+    void bus.emit("grove-save-ack", { id: (body as { id: string }).id, label: "note-1", ok: false, work: ["the links to “New”"] });
+  });
+  const warn = vi.fn();
+  const open = vi.fn(async (path: string) => ({ path, name: "B" }));
+  const switched = await commitVaultSwitch("/vault-b", false, {
+    flushNotes: async () => true,
+    dirty: () => false,
+    vault: () => "/vault-a",
+    open,
+    reload() {},
+    warn,
+  }, { bus, others: ["note-1"], self: "main" });
+  expect(switched).toBe(false);
+  expect(open).not.toHaveBeenCalled();
+  expect(warn.mock.calls[0]?.[0]).toBe("Could not switch vaults while another window is still updating the links to “New”");
 });

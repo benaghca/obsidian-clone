@@ -1162,6 +1162,8 @@ test("a link update that outlasts the close's deadline reaches the dialog, and a
   const updating = updateLinks(ws, "Old.md", "New.md", before, ["Disk.md", "Loaded.md"], { format: "shortest", wikilinks: true }, null);
   await vi.waitFor(() => expect(vi.mocked(api.writeNote).mock.calls.some(([path]) => path === "Disk.md")).toBe(true));
 
+  // The clock is the test's from here (S1208 RA review r11), so the deadline is checked exactly.
+  vi.useFakeTimers();
   const destroy = vi.fn().mockResolvedValue(undefined);
   const confirm = vi.fn().mockResolvedValue(false);
   let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
@@ -1175,10 +1177,13 @@ test("a link update that outlasts the close's deadline reaches the dialog, and a
     () => savesPending(notes) || close.workPending(),
     freezeForClose,
   );
-  const started = Date.now();
-  await handler({ preventDefault() {} });
+  const closing = handler({ preventDefault() {} });
+  await vi.advanceTimersByTimeAsync(budget - 1);
+  expect(confirm).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
   expect(confirm).toHaveBeenCalledOnce();
-  expect(Date.now() - started).toBeLessThan(budget + 1_000);
+  await closing;
+  vi.useRealTimers();
   expect(destroy).not.toHaveBeenCalled();
   expect(close.pendingWork()).toEqual(["the links to “New”"]);
   // Kept: the gate is open again and the update is still running.

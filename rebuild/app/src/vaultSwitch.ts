@@ -4,9 +4,12 @@
 // on the vault they belong to. Pop-out windows share the root, so they flush
 // and seal for the same attempt before the switch too.
 //
-// Accepted multi-step work (a rename's link updates, S1208 RA review r10) is pending too: each
-// window waits a while for its own tracked work before it flushes, and a window with tracked
-// work still running does not agree to the switch. The reload would drop the rest of that work.
+// Accepted multi-step work (a rename's link updates, S1208 RA review r10, r11) is pending too.
+// The window that starts the switch waits up to WORK_WAIT_MS for its own tracked work before it
+// flushes. Another window does not wait (the starter gives it PEER_WAIT_MS to answer): with
+// tracked work running it refuses at once and names the work, which the starter's refusal
+// repeats. Work accepted once a window is sealed does not start until the seal lifts, so a
+// reload never stops it half done (`sealLifted` in saveSeal.ts).
 
 import { isTauri } from "./api";
 import { pendingWork, workPending, workSettled } from "./editGate";
@@ -67,6 +70,8 @@ interface BarrierBody {
   ok?: boolean;
   /** Vault the bytes belong to. Peers preserve into this id before they reload. */
   vault?: string;
+  /** A refusing peer's tracked work still running, named for the starter's notice. */
+  work?: string[];
 }
 
 /** In-memory bus for tests. Listeners are registered before the returned promise resolves. */
@@ -103,14 +108,16 @@ async function settleWork(): Promise<void> {
 }
 
 /** The switch's refusal, naming tracked work that still runs. */
-function pendingMessage(create: boolean): string {
+function pendingMessage(create: boolean, peerWork: readonly string[] = []): string {
   const work = pendingWork();
   const verb = create ? "create" : "open";
-  return work.length ? `Could not ${verb} vault while Grove is still updating ${work.join(", ")}` : `Could not ${verb} vault while a save is still pending`;
+  if (work.length) return `Could not ${verb} vault while Grove is still updating ${work.join(", ")}`;
+  if (peerWork.length) return `Could not ${verb} vault while another window is still updating ${peerWork.join(", ")}`;
+  return `Could not ${verb} vault while a save is still pending`;
 }
 
-async function flushLocal(deps: SaveBarrier): Promise<boolean> {
-  await settleWork();
+async function flushLocal(deps: SaveBarrier, waitForWork = true): Promise<boolean> {
+  if (waitForWork) await settleWork();
   const [notes, canvases, drawings, prefs] = await Promise.all([
     deps.flushNotes().then((ok) => ok !== false, () => false),
     saveCanvases().then((ok) => ok !== false, () => false),
@@ -174,7 +181,7 @@ export function createVaultCoordinator(hooks: SealHooks) {
     return io.bus.emit(THAW, { id, from: io.self }).then(() => {}, () => {});
   }
 
-  function waitFor(io: SwitchIo, id: string, reply: string, request: string, cancelOnFail: boolean): Promise<boolean> {
+  function waitFor(io: SwitchIo, id: string, reply: string, request: string, cancelOnFail: boolean, refused?: (body: BarrierBody) => void): Promise<boolean> {
     if (!io.others.length) return Promise.resolve(true);
     const pending = new Set(io.others);
     let settled = false;
@@ -193,7 +200,11 @@ export function createVaultCoordinator(hooks: SealHooks) {
     return io.bus.listen(reply, (payload) => {
       const body = bodyOf(payload);
       if (body.id !== id || !body.label || !pending.has(body.label)) return;
-      if (!body.ok) { finish(false); return; }
+      if (!body.ok) {
+        refused?.(body);
+        finish(false);
+        return;
+      }
       pending.delete(body.label);
       if (!pending.size) finish(true);
     }).then((unlisten) => {
@@ -221,8 +232,13 @@ export function createVaultCoordinator(hooks: SealHooks) {
           return;
         }
       }
+      // Tracked work here: the starter will not wait for it, so refuse now and say why.
+      if (workPending()) {
+        void bus.emit(ACK, { id, label: self, ok: false, work: pendingWork() });
+        return;
+      }
       void (async () => {
-        const clean = await flushLocal(deps);
+        const clean = await flushLocal(deps, false);
         // The thaw may have arrived while this flush was still running.
         if (cancelled.has(id)) {
           await bus.emit(ACK, { id, label: self, ok: false });
@@ -230,7 +246,7 @@ export function createVaultCoordinator(hooks: SealHooks) {
         }
         const ok = clean && !stillDirty(deps);
         if (ok) seal(id);
-        await bus.emit(ACK, { id, label: self, ok });
+        await bus.emit(ACK, { id, label: self, ok, ...(workPending() ? { work: pendingWork() } : {}) });
       })();
     });
     await bus.listen(THAW, (payload) => {
@@ -243,7 +259,7 @@ export function createVaultCoordinator(hooks: SealHooks) {
       const body = bodyOf(payload);
       if (!body.id || body.from === self) return;
       const ok = !cancelled.has(body.id) && !stillDirty(deps);
-      void bus.emit(CONFIRM_ACK, { id: body.id, label: self, ok });
+      void bus.emit(CONFIRM_ACK, { id: body.id, label: self, ok, ...(workPending() ? { work: pendingWork() } : {}) });
     });
     // Preserve first, then reload, with no await between. A keystroke that
     // landed after CONFIRM_ACK is still in the editors at this moment.
@@ -257,21 +273,21 @@ export function createVaultCoordinator(hooks: SealHooks) {
     });
   }
 
-  async function rollback(peers: SwitchIo, id: string, deps: VaultSwitchDeps, oldRoot: string, warn: (message: string, err?: unknown) => void, create: boolean): Promise<boolean> {
+  async function rollback(peers: SwitchIo, id: string, deps: VaultSwitchDeps, oldRoot: string, warn: (message: string, err?: unknown) => void, create: boolean, peerWork: readonly string[] = []): Promise<boolean> {
     const restored = await restoreRoot(deps, oldRoot);
     if (restored) {
       unseal(id);
       await thawPeers(peers, id);
       await flushLocal(deps);
       await flushHandoff();
-      warn(pendingMessage(create));
+      warn(pendingMessage(create, peerWork));
       return false;
     }
     // The new root is already open and the old one did not come back.
     // Stay sealed. Do not reload and do not write: the bytes are in the
     // durable handoff and the editors, and a write now would land on the new vault.
     preserveAccepted(oldRoot);
-    warn(pendingMessage(create));
+    warn(pendingMessage(create, peerWork));
     return false;
   }
 
@@ -328,11 +344,13 @@ export function createVaultCoordinator(hooks: SealHooks) {
       }
       // Peers flush where this seal is not visible yet. Seal only once they
       // agree, and before open, so a timer here cannot write the new root.
-      const agreed = await waitFor(peers, id, ACK, BARRIER, true);
+      const peerWork: string[] = [];
+      const noted = (body: BarrierBody) => { for (const w of body.work ?? []) if (!peerWork.includes(w)) peerWork.push(w); };
+      const agreed = await waitFor(peers, id, ACK, BARRIER, true, noted);
       if (lost || !agreed || stillDirty(deps)) {
         unseal(id);
         await thawPeers(peers, id);
-        if (!lost) warn("Could not switch vaults while a window is still saving");
+        if (!lost) warn(peerWork.length ? `Could not switch vaults while another window is still updating ${peerWork.join(", ")}` : "Could not switch vaults while a window is still saving");
         return false;
       }
       seal(id);
@@ -363,9 +381,9 @@ export function createVaultCoordinator(hooks: SealHooks) {
         warn(create ? "Could not create vault" : "Could not open vault", err);
         return false;
       }
-      const peersClean = await waitFor(peers, id, CONFIRM_ACK, CONFIRM, false);
+      const peersClean = await waitFor(peers, id, CONFIRM_ACK, CONFIRM, false, noted);
       // Peers have not reloaded yet, so a dirty check here can still roll the root back.
-      if (lost || !peersClean || stillDirty(deps, oldRoot)) return rollback(peers, id, deps, oldRoot, warn, create);
+      if (lost || !peersClean || stillDirty(deps, oldRoot)) return rollback(peers, id, deps, oldRoot, warn, create, peerWork);
       // Once RELOAD is sent, peers may already be on the new root. Preserve,
       // then reload. A failed acknowledge keeps this page. Do not open the old root again.
       const reloaded = await reloadPreserved(peers, id, deps, oldRoot);

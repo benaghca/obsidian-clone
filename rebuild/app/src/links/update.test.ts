@@ -285,13 +285,13 @@ test("an accepted update names the notes it could not change", async () => {
   vi.mocked(updateNoteText).mockResolvedValue(undefined);
 });
 
-test("the failure notice names the notes and the old target", async () => {
+test("the failure notice names the notes and says their links may still be old", async () => {
   // S1208 RA review r10: main.ts shows it as a notice.
   const update = await import("./update");
   const lines = (update as { linkFailureLines?: (from: string, to: string, failed: string[]) => string[] }).linkFailureLines;
   expect(lines?.("Old.md", "New.md", ["B.md", "C.md"])).toEqual([
     "Grove could not update the links to “New” in 2 notes: B.md, C.md.",
-    "Their links still point at “Old”.",
+    "Their links may still point at “Old”.",
   ]);
   expect(lines?.("Old.md", "New.md", ["1.md", "2.md", "3.md", "4.md", "5.md", "6.md", "7.md"])?.[0]).toBe(
     "Grove could not update the links to “New” in 7 notes: 1.md, 2.md, 3.md, 4.md, 5.md and 2 more.",
