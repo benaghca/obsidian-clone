@@ -546,7 +546,7 @@ if (isTauri) {
   void (async () => {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved);
+      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors));
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }

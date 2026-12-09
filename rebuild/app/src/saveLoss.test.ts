@@ -15,7 +15,7 @@ import { resetBackendRootForTests } from "./vaultRoot";
 import { resetHoldsForTests } from "./holdDrain";
 import { resetHandoffForTests } from "./vaultWrite";
 import { settings } from "./settings/store";
-import { commitVaultSwitch, installVaultSwitch, localSaveBus, resetVaultSwitchForTests } from "./vaultSwitch";
+import { commitVaultSwitch, installVaultSwitch, localSaveBus, resetVaultSwitchForTests, savesPending } from "./vaultSwitch";
 import type { Workspace } from "./workspace";
 
 vi.mock("./api", () => ({
@@ -771,7 +771,7 @@ test("a save the backend refuses every time is not discarded by a normal close",
   expect(confirm).toHaveBeenCalledTimes(2);
   expect(destroy).toHaveBeenCalledOnce();
   // The app asks with its own dialog, and "Keep open" is the way out.
-  expect(mainSource).toMatch(/bindCloseFlush\([^;]*rememberWorkspace, confirmCloseUnsaved\)/);
+  expect(mainSource).toMatch(/bindCloseFlush\([^;]*rememberWorkspace, confirmCloseUnsaved[,)]/);
   expect(mainSource).toMatch(/async function confirmCloseUnsaved\(\)[\s\S]{0,600}confirmDialog\(\{[\s\S]{0,400}cancel: "Keep open"/);
 });
 
@@ -788,4 +788,58 @@ test("a close whose saves finish clean does not ask", async () => {
   expect(confirm).not.toHaveBeenCalled();
   expect(destroy).toHaveBeenCalledOnce();
   expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Note.md", "old typed"]);
+});
+
+test("a key typed while another save holds the close is saved before the window closes", async () => {
+  // S1208 RA review r6: the note flush finished clean while a canvas save still held the close.
+  // The editor stays editable, so a key typed then was not in that result; when the canvas save
+  // finished, inside the note's 300 ms save delay, the close took the old clean result and
+  // destroyed the window with the key unsaved.
+  vi.useFakeTimers();
+  const notes = editors();
+  await notes.load("Note.md");
+  let releaseCanvas!: () => void;
+  let canvasSaves = 0;
+  // The first canvas save holds the close; later ones (a second drain) finish at once.
+  const untrack = trackCanvas({
+    path: "Board.canvas",
+    save: () => (canvasSaves++ === 0 ? new Promise((resolve) => { releaseCanvas = () => resolve(undefined); }) : Promise.resolve()),
+  });
+  const destroy = vi.fn().mockResolvedValue(undefined);
+  const confirm = vi.fn().mockResolvedValue(false);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush(
+    { onCloseRequested: async (next) => { handler = next; }, destroy },
+    () => flushOpenSaves(() => notes.flush()),
+    QUIT_FLUSH_MS,
+    undefined,
+    confirm,
+    () => savesPending(notes),
+  );
+  const closing = handler({ preventDefault() {} });
+  await drain();
+  // The note flush is done (nothing was waiting); the canvas save still holds the close.
+  expect(api.writeNote).not.toHaveBeenCalled();
+  notes.change("Note.md", { changes: { from: 3, insert: " typed during the close" } });
+  releaseCanvas();
+  await vi.advanceTimersByTimeAsync(50);
+  await closing;
+  expect(vi.mocked(api.writeNote).mock.calls.map((call) => call.slice(0, 2))).toContainEqual(["Note.md", "old typed during the close"]);
+  expect(destroy).toHaveBeenCalledOnce();
+  expect(vi.mocked(api.writeNote).mock.invocationCallOrder[0]).toBeLessThan(destroy.mock.invocationCallOrder[0]);
+  expect(confirm).not.toHaveBeenCalled();
+  // The app passes what is still waiting.
+  expect(mainSource).toMatch(/bindCloseFlush\([^;]*confirmCloseUnsaved, \(\) => savesPending\(ws\.editors\)\)/);
+  untrack();
+});
+
+test("a close whose window could not be destroyed can be tried again", async () => {
+  // S1208 RA review r6: a failed destroy() left the close latched on the rejected promise, so
+  // every later close request was swallowed with the window still open.
+  const destroy = vi.fn().mockRejectedValueOnce(new Error("could not destroy")).mockResolvedValue(undefined);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, async () => true, QUIT_FLUSH_MS);
+  await expect(handler({ preventDefault() {} })).rejects.toThrow("could not destroy");
+  await handler({ preventDefault() {} });
+  expect(destroy).toHaveBeenCalledTimes(2);
 });

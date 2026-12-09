@@ -11,7 +11,10 @@ import { retryDelay } from "./fileSave";
 import { settings } from "./settings/store";
 import { flushHandoff } from "./vaultWrite";
 
-/** How long a close waits for pending saves before the window is destroyed. */
+/**
+ * How long a close drains pending saves on its own. After that the window is destroyed only if
+ * everything is saved, or the user chose to discard what is not; otherwise it stays open.
+ */
 export const QUIT_FLUSH_MS = 2_000;
 
 export async function flushOpenSaves(notes: () => Promise<unknown>): Promise<boolean> {
@@ -45,6 +48,11 @@ export interface CloseWindow {
  * safely, a note name too long for its safe save) would otherwise lose the typing on close.
  * Unless it answers true, the window stays open, the saves keep retrying, and a later close
  * asks again. Without `confirmUnsaved` the window is destroyed as before.
+ *
+ * The editors stay editable while the close drains, so a key typed after the note flush finished
+ * (while a canvas, drawing, settings or handoff write still held the close) is not in that
+ * flush's result. `stillPending` is asked right before the window is destroyed: anything still
+ * waiting is flushed again, and asked about if that does not finish clean (S1208 RA review r6).
  */
 export async function bindCloseFlush(
   win: CloseWindow,
@@ -52,6 +60,7 @@ export async function bindCloseFlush(
   timeoutMs = QUIT_FLUSH_MS,
   remember?: () => void,
   confirmUnsaved?: () => Promise<boolean>,
+  stillPending?: () => boolean,
 ): Promise<void> {
   let closing: Promise<void> | null = null;
   await win.onCloseRequested((event) => {
@@ -64,7 +73,9 @@ export async function bindCloseFlush(
       } catch (err) {
         console.error("Could not remember the workspace", err);
       }
-      const clean = await flushUntilClean(flush, timeoutMs);
+      let clean = await flushUntilClean(flush, timeoutMs);
+      for (let round = 0; clean && stillPending?.() && round < 3; round++) clean = await flushUntilClean(flush, timeoutMs);
+      if (clean && stillPending?.()) clean = false;
       if (!clean && confirmUnsaved) {
         let discard = false;
         try {
@@ -77,7 +88,13 @@ export async function bindCloseFlush(
           return;
         }
       }
-      await win.destroy();
+      try {
+        await win.destroy();
+      } catch (err) {
+        // The window is still open: a later close starts over instead of reusing this failure.
+        closing = null;
+        throw err;
+      }
     })();
     return closing;
   });
