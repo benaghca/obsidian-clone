@@ -108,3 +108,29 @@ The two stale mentions of `data-href` and `ws.openLink` in "After" and "Known ga
 - `tsc --noEmit` clean; `vitest run src/bases` 501 pass; `npm run audit:offline` passes.
 - Full chain run command by command through the gate: 103 pass; the only failures are `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`, the same four that fail on main (checked earlier with main's `src/` swapped in).
 - Diff since the last review (`50a09f3`): `linkText.ts` +22/-2, `list.ts` +8/-3, `cards.ts` +2/-5, `kanban.ts` +2/-2, test +34/-4.
+
+## Review round 3 (FAIL) fixes
+
+Branch tip for the fixes: `0b02b65` (the notes commit after it changes only this file). Every build and test ran through `gheavy`, one at a time.
+
+### Blocker: a row-relative target with dot segments could resolve but not be created
+The resolver joins any path with a `/` onto the row's folder and normalises it, so `[[Sub%2F..%2FContact]]` (decoded `Sub/../Contact`) finds `Ctx/Contact.md` when it exists. Creation only normalised a path that began with `./` or `../`, so for a missing note it sent `Sub/../Contact.md` to the vault, which refuses dot segments (`normalize_rel`, `src-tauri/src/fsutil.rs`). The click handler dropped the rejected promise, so nothing happened and nothing was said.
+
+Fix, in a new `src/bases/linkPath.ts` (`links/internal.ts` untouched, the decoding and joining moved here from `linkText.ts`):
+- `newNotePath(name, from, newNoteFolder)`: any `.`/`..` part joins the target onto the row note's folder and normalises it (the same place the resolver looks), so the link finds the note afterwards; a bare name goes to the new-note folder; other paths stay as written; null when there is no valid path (out of the vault, a nameless `Folder/`).
+- `validNewPath(path)`: the backend's rules from `normalize_rel`, checked before any create call: no leading slash, backslash, NUL or colon; no empty, `.` or `..` part; no `.grove`, `.obsidian`, `.git`, `.trash`, `.cinder` folder, no `.grove-tmp`.
+- `follow()` (`linkText.ts`): a target with no valid path makes no note and shows `Can't make a note for “…”`; a create the vault refuses is caught and shows `Couldn't create “…”` (the existing `baseNotice`); neither opens anything.
+- The mock backend's `create_note` now applies the same `badPath` rules as the native one (it already did for `write_file_bytes`), so the browser test sees what the real vault would do.
+
+### Should-fix: List showed values over its display limits
+`propertyText` turned a display failure into `#ERROR!`, but `propertyNodes` then walked the original array again, leaf by leaf with a fresh limit each, so two 60,000-character items (over the 100,000-character joined limit) both showed while `data-value` said `#ERROR!`. `propertyText` now returns `{ text, failed }` and a failed value is shown as the error text with no second walk.
+
+### Tests (fail on `5bcba88`'s `src/`)
+- `src/bases/linkPath.test.ts` (new, 4 tests): a literal port of the native rule (`nativeAccepts`) as the oracle. Every made path is accepted by it and is the note the resolver finds for the same link from the same row (`resolveLink`), for `./Contact`, `Sub%2F..%2FContact`, `Sub/../Contact`, `../Crew/Ada`, `./A%2520B`, `./Deep/./Note`, bare names, and so on; dot segments join onto the row's folder; plain targets; and no path for `../../Out`, `a:b`, `a\b`, `.obsidian/app`, `./.git/x`, `Folder/`, `a//b`, `.md` and an empty name.
+- `scripts/test-bases-card-links.mjs`, in every embedded view: a real Enter on `[[Sub%2F..%2FQuux]]` creates `Ctx/Quux.md` (no path with `..` exists), and the link resolves afterwards; a real click on `[[../../../Nope]]` and on `[[.obsidian/Nope]]` makes no note, opens nothing and shows the notice; with `api.createNote` made to reject, a click on `[[./Gone]]` shows the "Couldn't create" notice and opens nothing. In the List view, a note with two 60,000-character items shows `#ERROR!` with `data-value` `#ERROR!`.
+- On `5bcba88`'s `src/`: `Enter on [[Sub%2F..%2FQuux]] creates Ctx/Quux.md (got Sub/../Quux.md)` (its mock accepted the raw path; the native vault refuses it), and, with that block skipped, `big {"text":"xxxx…` for the List value.
+
+### Checks on `0b02b65`
+- `tsc --noEmit` clean; `vitest run src/bases` passes; `npm run audit:offline` passes.
+- Full chain command by command: 102 pass. Failures: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` (the same four that fail on main), and `src/shell/unlinked.test.ts` "is quick on a long note" (303 ms against a 300 ms limit under load; passes alone).
+- Diff since `5bcba88`: `linkPath.ts` +60 (new), `linkText.ts` -37 net (moved), `list.ts` +9/-8, `mock/backend.ts` +2, `linkPath.test.ts` +50 (new), the browser test +40/-1.
