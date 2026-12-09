@@ -365,7 +365,13 @@ impl Vault {
         // A save that stopped half way (S1208 RA review r3): a note it moved aside goes back to a
         // path that is still free; other set-aside bytes are kept as conflicted copies.
         match fsutil::recover_asides(&root) {
-            Ok(done) => done.iter().for_each(|item| eprintln!("Recovered after an interrupted save: {item:?}")),
+            Ok(done) => done.iter().for_each(|item| match item {
+                fsutil::Recovered::Unrecognised(path) => eprintln!(
+                    "A note set aside by an earlier Grove build is still at {}. Grove cannot tell whether it is in use, so it is left as it is. If its note is missing, rename this file back to the note's name.",
+                    path.display()
+                ),
+                item => eprintln!("Recovered after an interrupted save: {item:?}"),
+            }),
             Err(error) => eprintln!("Could not recover set-aside notes: {error}"),
         }
         let index = Index::scan(&root)?;
@@ -1791,6 +1797,7 @@ mod tests {
             fsutil::on_step("rollback", None);
             fsutil::on_step("last-resort", None);
             fsutil::on_step("part-written", None);
+            fsutil::on_step("aside-read", None);
             fsutil::crash_at(None);
         }
     }
@@ -2021,6 +2028,53 @@ mod tests {
         assert!(!draft.exists() && !held.exists() && !empty.exists());
         assert!(!dir.path.join("Gone.md").exists());
         assert!(!vault.list_files().iter().any(|f| f.path == "Gone.md"));
+    }
+
+    /// Every file in `dir`, hidden ones included, with its bytes.
+    fn all_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn recovery_never_removes_a_note_that_a_writer_it_takes_for_dead_moves_in_meanwhile() {
+        // S1208 RA review r5: two machines with one cloned machine id, or two pid namespaces,
+        // each take the other's Grove for dead. Recovery read the other's placeholder (its seal
+        // matched), the other Grove then moved its note into that name, and recovery removed the
+        // name: the note was gone. Now recovery first moves the aside to a name of its own and
+        // judges only the file that move took.
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("recover-race");
+        let me = fsutil::machine_tag().expect("this machine has an id");
+        let note = dir.path.join("A.md");
+        fs::write(&note, "the note\n").unwrap();
+        let placeholder = b"grove placeholder 7 7\n";
+        let aside = dir.path.join(format!(".A.md.{me}.{}.4000000000.7{}", fsutil::seal(placeholder), fsutil::ASIDE_MARK));
+        fs::write(&aside, placeholder).unwrap();
+        // The other Grove moves its note aside right after recovery read the placeholder.
+        let (from, to) = (note.clone(), aside.clone());
+        fsutil::on_step("aside-read", Some(Box::new(move |_| fs::rename(&from, &to).unwrap())));
+        let _vault = Vault::open(dir.path.clone()).unwrap();
+        fsutil::on_step("aside-read", None);
+        let files = all_files(&dir.path);
+        assert!(files.iter().any(|(_, bytes)| bytes == b"the note\n"), "the note is gone: {files:?}");
+    }
+
+    #[test]
+    fn an_aside_from_an_earlier_build_is_left_and_reported() {
+        // S1208 RA review r5: names from before r4 have no machine tag or seal. Recovery skipped
+        // them without a word, and a note missing since then gave no clue where it was.
+        let dir = tmp_dir("recover-legacy");
+        let legacy = dir.path.join(".A.md.4000000000.5.grove-aside");
+        fs::write(&legacy, "the note\n").unwrap();
+        let done = fsutil::recover_asides(&dir.path).unwrap();
+        assert_eq!(done, vec![fsutil::Recovered::Unrecognised(legacy.clone())]);
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), "the note\n");
+        assert!(!dir.path.join("A.md").exists());
     }
 
     #[test]

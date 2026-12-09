@@ -636,11 +636,19 @@ pub enum Recovered {
     /// Not provably abandoned (another machine's, or this machine cannot be identified), or it
     /// could not be moved: left as it is.
     Left(PathBuf),
+    /// An aside named by an earlier build of this branch (no machine tag or seal): its owner
+    /// cannot be told, so it is left as it is and reported (S1208 RA review r5).
+    Unrecognised(PathBuf),
 }
 
 /// After a crash: every aside file this machine made from a Grove process that is gone.
-/// - It still holds what Grove put there (its seal matches: a placeholder no note was moved into,
-///   or a draft that was never exchanged in): removed.
+///
+/// The aside is first moved, no-replace, to a name of this process's own, and only the file
+/// that move took is judged (S1208 RA review r5). A writer this check takes for dead (a cloned
+/// machine id, another pid namespace) that moves a note into its aside meanwhile puts it at the
+/// old name, which is never removed here.
+/// - The claimed file still holds what Grove put there (its seal matches: a placeholder no note
+///   was moved into, or a draft that was never exchanged in): removed.
 /// - Otherwise it holds a version that was set aside. A note missing from its path gets it back
 ///   (only while the path is still free); bytes the note does not hold are kept as a copy.
 ///
@@ -659,9 +667,14 @@ pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
             }
             continue;
         }
-        let Some((note, pid)) = kind.is_file().then(|| aside_owner(&name)).flatten() else { continue };
-        let Some((machine, sealed)) = aside_seal(&name) else { continue };
+        if !kind.is_file() || !name.ends_with(ASIDE_MARK) {
+            continue;
+        }
         let aside = entry.path();
+        let (Some((note, pid)), Some((machine, sealed))) = (aside_owner(&name), aside_seal(&name)) else {
+            done.push(Recovered::Unrecognised(aside));
+            continue;
+        };
         if machine_tag() != Some(machine.as_str()) {
             done.push(Recovered::Left(aside));
             continue;
@@ -671,34 +684,51 @@ pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
             continue;
         }
         let original = root.join(&note);
-        let bytes = fs::read(&aside)?;
+        // Claim it: a name of this process's own, with the same seal. A crash from here on
+        // leaves it for the next open, as any aside.
+        let claimed = claim_path(&original, &machine, &sealed);
+        if move_noreplace(&aside, &claimed).is_err() {
+            done.push(Recovered::Left(aside));
+            continue;
+        }
+        let bytes = fs::read(&claimed)?;
+        #[cfg(test)]
+        fire_step("aside-read", &aside);
         if seal(&bytes) == sealed {
-            fs::remove_file(&aside)?;
-            done.push(Recovered::Removed(aside));
+            fs::remove_file(&claimed)?;
+            done.push(Recovered::Removed(claimed));
             continue;
         }
         let taken = |err: &io::Error| err.kind() == io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17);
         if matches!(fs::symlink_metadata(&original), Err(err) if err.kind() == io::ErrorKind::NotFound) {
-            match move_noreplace(&aside, &original) {
+            match move_noreplace(&claimed, &original) {
                 Ok(()) => {
                     done.push(Recovered::Restored(original));
                     continue;
                 }
                 Err(err) if taken(&err) => {}
                 Err(_) => {
-                    done.push(Recovered::Left(aside));
+                    done.push(Recovered::Left(claimed));
                     continue;
                 }
             }
         }
         if fs::read(&original).map(|now| now == bytes).unwrap_or(false) {
-            fs::remove_file(&aside)?;
-            done.push(Recovered::Removed(aside));
+            fs::remove_file(&claimed)?;
+            done.push(Recovered::Removed(claimed));
         } else {
-            done.push(keep_as_copy(&aside, &original).map(Recovered::Copied).unwrap_or(Recovered::Left(aside)));
+            done.push(keep_as_copy(&claimed, &original).map(Recovered::Copied).unwrap_or(Recovered::Left(claimed)));
         }
     }
     Ok(done)
+}
+
+/// An aside name for `original` owned by this process, keeping `machine` and `sealed` from the
+/// name it replaces.
+fn claim_path(original: &Path, machine: &str, sealed: &str) -> PathBuf {
+    let name = original.file_name().unwrap_or_default().to_string_lossy();
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    original.with_file_name(format!(".{name}.{machine}.{sealed}.{}.{nanos}{ASIDE_MARK}", std::process::id()))
 }
 
 /// Whether an exchange failed because the file system has no `RENAME_EXCHANGE`
@@ -733,8 +763,9 @@ pub fn crash_point(point: CrashPoint) -> bool {
     take_crash(point)
 }
 
-/// Tests only: run `hook` once when the step `name` is reached. Today's code has no steps; the
-/// old-code checks (`scripts/ra-day/old-rust.py`) put them into the code they bring back.
+/// Tests only: run `hook` once when the step `name` is reached ("aside-read": [`recover_asides`]
+/// has read an aside it is judging). The old-code checks (`scripts/ra-day/old-rust.py`) put
+/// more steps into the code they bring back.
 #[cfg(test)]
 pub fn on_step(name: &'static str, hook: Option<Box<dyn FnMut(&Path)>>) {
     STEPS.with(|steps| {
@@ -751,9 +782,7 @@ thread_local! {
     static STEPS: std::cell::RefCell<Vec<(&'static str, Box<dyn FnMut(&Path)>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Only the old code that `scripts/ra-day/old-rust.py` puts back for a check calls this.
 #[cfg(test)]
-#[allow(dead_code)]
 pub fn fire_step(name: &'static str, path: &Path) {
     let hook = STEPS.with(|steps| {
         let mut steps = steps.borrow_mut();
