@@ -4,7 +4,7 @@
 # new: typecheck, the unit tests this round touched, and the browser test.
 # old: each regression test against the version of the file(s) it covers before its fix (main for
 #      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
-#      r4's). Each must
+#      r4's, 25c1a0c for r5's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
@@ -146,6 +146,10 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail_rust 5d3f0e2 exclusive fsutil::tests::a_move_that_cannot_be_published_atomically_keeps_its_source
   expect_fail_rust 5d3f0e2 exclusive fsutil::tests::a_no_replace_publish_receipt_describes_the_file_at_the_path
   expect_fail_rust 5d3f0e2 recovery vault::tests::recovery_takes_only_asides_it_can_prove_abandoned_and_tells_its_own_bytes_from_a_version
+  # Review r5's fixes, against the branch as it was reviewed.
+  expect_fail_rust 25c1a0c recovery vault::tests::recovery_never_removes_a_note_that_a_writer_it_takes_for_dead_moves_in_meanwhile
+  expect_fail_rust 25c1a0c recovery vault::tests::an_aside_from_an_earlier_build_is_left_and_reported
+  expect_fail 25c1a0c "src/quitFlush.ts src/main.ts" "a save the backend refuses every time is not discarded by a normal close" npx vitest run src/saveLoss.test.ts
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then

@@ -98,12 +98,16 @@ elif patch == "exclusive":
     c, d = cut(now, "fn publish_without_noreplace(", "\n}\n")
     hybrid = now[:c] + fallback + "\n}\n\n" + create + now[d:]
 elif patch == "recovery":
-    # REV's recovery of leftover asides, over today's aside names.
+    # REV's recovery of leftover asides, over today's aside names, with today's "aside-read"
+    # step right after it reads an aside.
     path = "src-tauri/src/fsutil.rs"
     then, now = old(path), open(path).read()
     a, b = cut(then, "pub fn recover_asides(", "\n}\n")
+    body = then[a:b]
+    if "        let bytes = fs::read(&aside)?;\n" in body:
+        body = insert_after(body, "        let bytes = fs::read(&aside)?;\n", '        #[cfg(test)]\n        fire_step("aside-read", &aside);\n')
     c, d = cut(now, "pub fn recover_asides(", "\n}\n")
-    hybrid = now[:c] + then[a:b] + now[d:]
+    hybrid = now[:c] + body + now[d:]
 else:
     sys.exit(f"unknown patch {patch}")
 
