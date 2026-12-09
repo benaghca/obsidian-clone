@@ -789,6 +789,45 @@ Review r13 passed this branch at f3477a6. Local main 0163ba8 (OB, SM and PP merg
   - Not run: `npm test`, `verify.sh` and the real app.
 - **Line table.** "Net line change" below is from before this merge (against 180a5b8). Against 0163ba8 after the merge, the branch is +6506/−246 in 56 files.
 
+## Review r14 (REVIEW_RA_r14.md, verdict FAIL at the merge 2550d01): what changed
+
+The r13 follow-ups (findings item 14, the cancellation-notice wording) are still not started.
+
+- **Blocker: the close's keep could delete the only record of a write still in flight.**
+  - **Cause:** `flushHandoff` takes each replay (a queued note, setting, create, attachment bytes, copy or deferred job) out of its in-memory queue before it awaits the backend. If one was still waiting at the close deadline, the keep (`preserveAccepted` → `persistOwn`) swept its stored record as stale, since nothing in memory named it. The keep then reported success and the window closed without asking. A later failure of that write left nothing to replay.
+  - **Fix:** `vaultWrite.ts` counts the replays a flush has taken out and not yet seen settle (`handoffInFlight()`). `keepForNextOpen`, the close's default keep, reports "not kept" while any is in flight and does not run the commit at all, so nothing is swept. The close then asks (`confirmCloseUnsaved`). Kept open, the write settles: it is acknowledged, or put back in the queue with its record.
+  - **Not done, and why:** I did not keep in-flight records past the page's end, the review's other option. A write that lands after the window is gone could never be acknowledged, so the next open would replay it again. A create replayed onto the file it already made fails on every retry.
+  - **Not changed:** the vault switch's own `preserveAccepted` call. Its flush waits for its saves first, and the review did not raise that path.
+  - **Test** (`saveBoundary.test.ts`, "a close does not sweep the stored record of a replay still waiting for the backend, and it replays at the next open"):
+    - setup: a create queued and stored while sealed, a held `createNote`, and a normal close with the default keep;
+    - the record survives the close, and the user is asked;
+    - the held write is then refused, and the record is still there;
+    - a fresh page (`restoreDurableHandoff`) replays it and the record goes.
+    - On 2550d01 it fails at "record still stored" (0 records after the close).
+- **Should-fix: a bookmark move after the close's last check.** Fixed by making it accepted work.
+  - **Fix:** `relocateHeld` (every rename and move) is tracked work (`trackWork`, labelled "the tabs and bookmarks for “New.md”") from just before the backend rename until `followMove` has moved tabs and bookmarks (`Workspace.onMove` → `editBookmarks`).
+  - **Effect on a close:** a close in the meantime waits for it (`flushForClose` → `workSettled`) and its following flush writes the bookmark change. Past the deadline, the close counts the rename as unsaved, skips the keep, and asks, naming it.
+  - **Order:** the "Update links?" question comes after the tracked part ends; its accepted updates are tracked on their own, as before.
+  - **Dialog wording:** the close dialog's work sentence now reads "…closing now can leave links, tabs or bookmarks with the old name", since it can name a move as well as link updates.
+  - **Side effect:** a vault switch started during a rename now waits for it (initiating window) or is refused with the move named (peer window), like a running link update.
+  - **Tests:** "a rename is tracked work until tabs and bookmarks follow it, so a close cannot finish between them" fails on 2550d01 (no tracked work). "a rename the backend refuses ends its tracked work" guards the `finally`.
+- **Should-fix: the default keep, end to end, for a Markdown note.**
+  - **Test** (`saveBoundary.test.ts`, "a close with the default keep stores a note it could not save with its base, and the next page writes it over that base"):
+    - real storage, a refused save, and a close with the default keep (no mock), with the edit gate and the pending check as `main.ts` wires them;
+    - the window goes without asking, and the stored record has the text and `base: "old"`;
+    - a fresh page writes it with `writeNote(…, base "old")` and drops the record.
+  - It passes on 2550d01 too: it is coverage the review asked for, not a regression test.
+- **Nit: the comments overstated the gate.** The comments in `quitFlush.ts` (the keep step and the doc comment) and at `main.ts`'s close binding now say that the gate stops the user's ordinary edits only. Accepted work and replays still in flight are accounted for separately: the keep is not tried while tracked work runs, and refuses while a replay is in flight.
+- **Harness.** `scripts/ra-day/verify.sh` old mode adds the two regression tests against 2550d01. `$main` there is now main's tip (0163ba8, the merge base after the merge), so its swaps put back main's own pre-fix files; that is what those checks need. I did not run `verify.sh`.
+- **Checks run (narrow, through gheavy; /mnt/build is under its space floor, so no full suite):**
+  - `tsc --noEmit` clean.
+  - Vitest:
+    - the close, save, barrier, settings, links and commands test files: 187 of 187;
+    - every test file that renames, moves, or reads tracked work or bookmarks: 12 files, 201 of 201.
+  - Old code, by hand: each regression test fails on 2550d01 at its assertion (swapping `vaultWrite.ts`+`quitFlush.ts`, then `fileOps.ts`+`main.ts`).
+  - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
+- **Line count.** Against 0163ba8 with these fixes, the branch is +6724/−273 in 56 files.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.

@@ -13,7 +13,7 @@ import { saveDrawings } from "./drawing/pending";
 import { retryDelay } from "./fileSave";
 import { settings } from "./settings/store";
 import { backendRoot, pageVault } from "./vaultRoot";
-import { flushHandoff, preserveAccepted } from "./vaultWrite";
+import { flushHandoff, handoffInFlight, preserveAccepted } from "./vaultWrite";
 
 import { cancelGestures, freezeEdits, freezeInSteps, workPending, workSettled } from "./editGate";
 
@@ -101,8 +101,11 @@ export interface CloseWindow {
  *
  * Not saved by the deadline is not lost (local main 0163ba8): with the gate shut and no tracked
  * work running, `preserve` puts what is unsaved in the durable handoff record, written when the
- * vault next opens, and the window goes without asking. Only when that fails, or tracked work is
- * still running, is `confirmUnsaved` asked; without it the window stays open.
+ * vault next opens, and the window goes without asking. The gate stops the user's ordinary
+ * edits; it does not make the record complete. Tracked work and replays still waiting for the
+ * backend are accounted for separately (review r14): while either is running, nothing is
+ * claimed kept. Only when that fails, or such work is still running, is `confirmUnsaved` asked;
+ * without it the window stays open.
  */
 export async function bindCloseFlush(
   win: CloseWindow,
@@ -138,10 +141,12 @@ export async function bindCloseFlush(
         for (let round = 0; clean && stillPending?.() && round < 3; round++) clean = await flushUntilClean(flush, deadline);
         if (clean && stillPending?.()) clean = false;
         // Local main (0163ba8): what is still unsaved goes in the durable handoff record and is
-        // written when the vault next opens, so the window can go without asking. Only with the
-        // gate shut (nothing changes between the record and the destruction), and not while
-        // accepted work is still running: the record holds text, not the steps a rename's link
-        // update has left, so that is asked about as before (S1208 RA review r9).
+        // written when the vault next opens, so the window can go without asking. The gate stops
+        // the user's ordinary edits only. Accepted work (a rename, its link updates) and replays
+        // still waiting for the backend can change things after the last check, so the record
+        // has to account for them separately: not while tracked work runs (S1208 RA review r9;
+        // the record holds text, not the steps left), and the default keep refuses while a
+        // replay is in flight (keepForNextOpen, review r14). Either way the close asks.
         if (!clean && frozen.ok && !workPending() && tryPreserve(preserve)) clean = true;
         if (!clean && !confirmUnsaved) {
           // Not kept and no one to ask: the window stays, with the edits, and can be closed again.
@@ -182,10 +187,18 @@ export function requestClose(win: { close(): Promise<void> | void }): void {
   void win.close();
 }
 
-/** Local main's keep: the page's vault's unsaved work into the durable handoff record. No vault open: nothing to keep. */
+/**
+ * Local main's keep: the page's vault's unsaved work into the durable handoff record. No vault
+ * open: nothing to keep. Not while a replay is still waiting for the backend (S1208 RA review
+ * r14): the flush took it out of the queue, so the commit would sweep its stored record as stale
+ * and report the work kept. If that write then failed, nothing would be left to replay. The
+ * close asks instead, and the record stays until the write settles.
+ */
 export function keepForNextOpen(): boolean {
   const vault = pageVault() || backendRoot();
-  return !vault || preserveAccepted(vault);
+  if (!vault) return true;
+  if (handoffInFlight()) return false;
+  return preserveAccepted(vault);
 }
 
 /** `preserve`, where a throw counts as "could not keep". */

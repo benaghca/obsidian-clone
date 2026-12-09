@@ -195,6 +195,12 @@ const copies: CopyHandoff[] = [];
 const later: LaterJob[] = [];
 const sending = new Map<string, string>();
 const sendingConfig = new Map<string, string>();
+/**
+ * Replays a flush took out of the queues and has not seen settle (S1208 RA review r14). Their
+ * durable records are still in storage, but nothing in memory names them, so a commit now
+ * (persistOwn) would sweep them as stale.
+ */
+let flying = 0;
 const knownKeys = new Set<string>([STORE]);
 let captureDirty: () => DirtySnap[] = () => [];
 let captureConfig: () => ConfigSnap[] = () => [];
@@ -223,6 +229,11 @@ export function handoffPending(vault = backendRoot()): boolean {
   if (copies.some((job) => job.vault === vault)) return true;
   if (later.some((job) => job.vault === vault)) return true;
   return false;
+}
+
+/** A flush's replay is still waiting for the backend: the queues do not account for it. */
+export function handoffInFlight(): boolean {
+  return flying > 0;
 }
 
 export function queuedNote(vault: string, path: string): string | undefined {
@@ -977,6 +988,11 @@ export async function flushHandoff(): Promise<boolean> {
   // counts it. One tracked promise covers the whole sequence, and each send
   // rechecks the source vault, the seal, and a path hold in that same turn.
   let propDone: Promise<void> | null = null;
+  // Each replay taken out of the queues above counts until it settles (S1208 RA review r14).
+  const fly = <T>(work: Promise<T>): Promise<T> => {
+    flying += 1;
+    return work.finally(() => { flying -= 1; });
+  };
   if (props.length) {
     const stopProps = (from: number) => {
       failed = true;
@@ -1007,7 +1023,7 @@ export async function flushHandoff(): Promise<boolean> {
     propReplay = propDone;
   }
   await Promise.all([
-    ...noteEntries.map(async (saved) => {
+    ...noteEntries.map((saved) => fly((async () => {
       const id = noteKey(saved.vault, saved.path);
       if (pathGen(saved.path) > saved.gen) {
         ack(saved.key, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path)) }));
@@ -1024,8 +1040,8 @@ export async function flushHandoff(): Promise<boolean> {
         failed = true;
         if (!notes.has(id)) notes.set(id, saved);
       } finally { sending.delete(id); }
-    }),
-    ...configEntries.map(async (saved) => {
+    })())),
+    ...configEntries.map((saved) => fly((async () => {
       const id = configKey(saved.vault, saved.name);
       sendingConfig.set(id, saved.text);
       const requeue = () => {
@@ -1038,7 +1054,7 @@ export async function flushHandoff(): Promise<boolean> {
       } catch {
         requeue();
       } finally { sendingConfig.delete(id); }
-    }),
+    })())),
     // Each .obsidian file's lane: every window's edits, oldest first, merged onto the file as it
     // is now. A refusal keeps them all in the lane (and its durable records) for the next try;
     // it holds a close or a switch up only if some edit isn't in the durable record.
@@ -1049,7 +1065,7 @@ export async function flushHandoff(): Promise<boolean> {
         if (!obsidianDurable(vault, file)) failed = true;
       }
     }),
-    ...jobs.map(async (job) => {
+    ...jobs.map((job) => fly((async () => {
       try {
         const entry = job.kind === "folder"
           ? await track(api.createFolder(job.path))
@@ -1060,8 +1076,8 @@ export async function flushHandoff(): Promise<boolean> {
         failed = true;
         if (!structural.includes(job)) structural.push(job);
       }
-    }),
-    ...files.map(async (job) => {
+    })())),
+    ...files.map((job) => fly((async () => {
       try {
         const raw = decodeBytes(job.b64);
         if (job.op === "replace") await track(api.replaceFileBytes(job.path, raw));
@@ -1072,9 +1088,9 @@ export async function flushHandoff(): Promise<boolean> {
         failed = true;
         if (!bytesJobs.includes(job)) bytesJobs.push(job);
       }
-    }),
+    })())),
     ...(propDone ? [track(propDone)] : []),
-    ...copyJobs.map(async (job) => {
+    ...copyJobs.map((job) => fly((async () => {
       try {
         if (backendRoot() !== job.vault || writesSealed()) {
           failed = true;
@@ -1094,15 +1110,15 @@ export async function flushHandoff(): Promise<boolean> {
         failed = true;
         if (!copies.includes(job)) copies.push(job);
       }
-    }),
-    ...deferred.map(async (job) => {
+    })())),
+    ...deferred.map((job) => fly((async () => {
       try {
         await job.run();
       } catch {
         failed = true;
         if (!later.includes(job)) later.push(job);
       }
-    }),
+    })())),
   ]);
   if (failed || retryLanes) scheduleRetry();
   else if (!handoffPending(vault)) clearRetry();
@@ -1138,6 +1154,7 @@ export function resetHandoffForTests(): void {
   lanes.clear();
   obsLastAt = 0;
   propReplay = null;
+  flying = 0;
   sending.clear();
   sendingConfig.clear();
   captureDirty = () => [];

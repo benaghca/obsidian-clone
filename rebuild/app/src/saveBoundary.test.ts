@@ -2,6 +2,7 @@
 // seal used to allow. No window is opened.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api, type FileEntry } from "./api";
+import mainSource from "./main.ts?raw";
 import { editCanvas } from "./canvas/document";
 import type { CanvasNode } from "./canvas/model";
 import { attachCanvas, discardCanvases } from "./canvas/pending";
@@ -11,7 +12,8 @@ import { copyNote, deleteFile, renameFile, updateNoteText } from "./fileOps";
 import { listeners } from "./listeners";
 import { NoteEditors } from "./noteEditors";
 import { installPathBarrier, usePathPeers } from "./pathBarrier";
-import { flushOpenSaves } from "./quitFlush";
+import { bindCloseFlush, flushOpenSaves, freezeForClose, QUIT_FLUSH_MS } from "./quitFlush";
+import { pendingWork, resetEditGateForTests, workPending } from "./editGate";
 import { sealWrites, unsealWrites, writesSealed } from "./saveSeal";
 import type { Tab } from "./tabs";
 import { resetBackendRootForTests, setBackendRoot } from "./vaultRoot";
@@ -27,6 +29,7 @@ import {
   handoffPending,
   queuedNote,
   queuedStructural,
+  queueVaultCreate,
   restoreDurableHandoff,
   resetHandoffForTests,
   setDirtyCapture,
@@ -571,4 +574,106 @@ test("a peer delete clears the real tab", async () => {
   expect(tab.viewFile).toBeNull();
   expect(host.recent).toEqual(["Keep.md"]);
   expect(host.closed).toEqual([]);
+});
+
+test("a close does not sweep the stored record of a replay still waiting for the backend, and it replays at the next open", async () => {
+  // S1208 RA review r14: a create queued and stored by this window was taken out of the queue by
+  // the close's flush, and was still waiting when the deadline passed. The keep (local main's
+  // preserveAccepted) then swept its record as stale and closed without asking. The write failed
+  // afterwards and nothing was left to replay.
+  vi.useFakeTimers();
+  sealWrites();
+  void queueVaultCreate("note", "Kept.md", "# kept", "/vault-a");
+  const stored = () => [...store.keys()].filter((key) => key.startsWith("grove.saveHandoff.") && (store.get(key) ?? "").includes("Kept.md"));
+  expect(stored()).toHaveLength(1);
+  unsealWrites();
+  let refuse!: (err: Error) => void;
+  vi.mocked(api.createNote).mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject; }));
+  const destroy = vi.fn(async () => {});
+  const confirm = vi.fn(async () => false);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  // The default keep, as main.ts wires it.
+  await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushOpenSaves(async () => true), QUIT_FLUSH_MS, undefined, confirm);
+  const closing = handler({ preventDefault() {} });
+  await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS + 100);
+  await closing;
+  expect(api.createNote).toHaveBeenCalledOnce();
+  expect(stored()).toHaveLength(1);
+  // Nothing could be kept for it, so the user is asked; "Keep open" keeps the window.
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(destroy).not.toHaveBeenCalled();
+  // The backend refuses the held write. The record is all that is left of it.
+  refuse(new Error("disk full"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(stored()).toHaveLength(1);
+  // The next open (memory gone, storage kept) replays it.
+  restoreDurableHandoff();
+  expect(queuedStructural().map((job) => job.path)).toEqual(["Kept.md"]);
+  vi.mocked(api.createNote).mockClear();
+  await flushHandoff();
+  expect(api.createNote).toHaveBeenCalledWith("Kept.md", "# kept", "/vault-a");
+  expect(stored()).toEqual([]);
+});
+
+test("a close with the default keep stores a note it could not save with its base, and the next page writes it over that base", async () => {
+  // Integration with local main 0163ba8 (S1208 RA review r14): the merged close's default keep,
+  // with real storage, end to end for a Markdown note. The replay is guarded by the text the
+  // editor last read, as a save is.
+  vi.useFakeTimers();
+  const notes = editors();
+  await notes.load("Note.md");
+  setDirtyCapture(() => notes.snapshot());
+  notes.change("Note.md", { changes: { from: 3, insert: " typed before closing" } });
+  vi.mocked(api.writeNote).mockRejectedValue(new Error("refused"));
+  const destroy = vi.fn(async () => {});
+  const confirm = vi.fn(async () => false);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  try {
+    await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushOpenSaves(() => notes.flush()), QUIT_FLUSH_MS, undefined, confirm, () => notes.hasUnsaved(), freezeForClose);
+    const closing = handler({ preventDefault() {} });
+    await vi.advanceTimersByTimeAsync(QUIT_FLUSH_MS + 100);
+    await closing;
+    expect(confirm).not.toHaveBeenCalled();
+    expect(destroy).toHaveBeenCalledOnce();
+    const record = JSON.parse(handoffValue("typed before closing") || "null") as { path: string; text: string; base?: string } | null;
+    expect(record).toMatchObject({ path: "Note.md", text: "old typed before closing", base: "old" });
+  } finally {
+    resetEditGateForTests();
+  }
+  // The next page: memory gone, storage kept, and the backend writes again.
+  vi.mocked(api.writeNote).mockReset();
+  vi.mocked(api.writeNote).mockResolvedValue(undefined);
+  restoreDurableHandoff();
+  expect(queuedNote("/vault-a", "Note.md")).toBe("old typed before closing");
+  await expect(flushHandoff()).resolves.toBe(true);
+  expect(api.writeNote).toHaveBeenCalledWith("Note.md", "old typed before closing", undefined, undefined, undefined, "old");
+  expect(handoffValue("typed before closing")).toBe("");
+});
+
+test("a rename is tracked work until tabs and bookmarks follow it, so a close cannot finish between them", async () => {
+  // S1208 RA review r14: the bookmark move (Workspace.onMove) ran when a rename's backend call
+  // returned, which could be after the close's last check. Its settings change then missed the
+  // close's flush and durable keep. Now the close waits for it and counts it as unsaved.
+  const notes = editors();
+  const ws = renameWs(notes, "Old.md");
+  let land!: () => void;
+  vi.mocked(api.renamePath).mockImplementationOnce(() => new Promise<void>((resolve) => { land = resolve; }));
+  const atFollow: boolean[] = [];
+  vi.mocked(ws.followMove).mockImplementation(async () => { atFollow.push(workPending()); });
+  const renaming = renameFile(ws, "Old.md", "New");
+  await vi.waitFor(() => expect(api.renamePath).toHaveBeenCalledWith("Old.md", "New.md"));
+  expect(pendingWork()).toEqual(["the tabs and bookmarks for “New.md”"]);
+  land();
+  await renaming;
+  expect(atFollow).toEqual([true]);
+  expect(workPending()).toBe(false);
+  expect(mainSource).toMatch(/closing now can leave links, tabs or bookmarks with the old name/);
+});
+
+test("a rename the backend refuses ends its tracked work", async () => {
+  const notes = editors();
+  const ws = renameWs(notes, "Old.md");
+  vi.mocked(api.renamePath).mockRejectedValueOnce(new Error("refused"));
+  await expect(renameFile(ws, "Old.md", "New")).rejects.toThrow("refused");
+  expect(workPending()).toBe(false);
 });

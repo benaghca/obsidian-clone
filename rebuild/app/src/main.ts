@@ -550,7 +550,7 @@ async function confirmCloseUnsaved(): Promise<boolean> {
   const work = pendingWork();
   const what = notes.length ? notes.join(", ") : work.length ? "" : "some changes";
   // Accepted work still running, such as a rename's link updates (S1208 RA review r9).
-  const still = work.length ? `Grove is still updating ${work.join(", ")}; closing now leaves some notes with the old links. ` : "";
+  const still = work.length ? `Grove is still updating ${work.join(", ")}; closing now can leave links, tabs or bookmarks with the old name. ` : "";
   const { ok } = await confirmDialog({
     title: "Close without saving?",
     message: `${still}${what ? `Grove could not save ${what}, or keep it to save the next time this vault opens. ` : ""}If you close now, those changes are lost. Keep Grove open to copy the text somewhere safe, or to try again.`,
@@ -567,9 +567,11 @@ if (isTauri) {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       // This branch's close (S1208 RA): one deadline, the workspace remembered, the edit gate shut
-      // after the last check, accepted link updates waited for. Main's durable keep (0163ba8) is
-      // bindCloseFlush's default: what is still unsaved then goes in the handoff record for the
-      // next open, and confirmCloseUnsaved is asked only when that could not keep everything.
+      // before the last check (it stops the user's ordinary edits), accepted work (a rename, its
+      // link updates) waited for. Main's durable keep (0163ba8) is bindCloseFlush's default: what
+      // is still unsaved then goes in the handoff record for the next open. It is not tried while
+      // accepted work runs, and refuses while a replay is still in flight (review r14), since the
+      // record cannot account for those; confirmCloseUnsaved is asked then, or when it fails.
       await bindCloseFlush(getCurrentWindow(), () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
     } catch (err) {
       console.error("Could not keep saves on close", err);

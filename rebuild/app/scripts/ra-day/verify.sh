@@ -4,7 +4,8 @@
 # new: typecheck, the unit tests this round touched, and the browser test.
 # old: each regression test against the version of the file(s) it covers before its fix (main for
 #      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
-#      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's, dee154f for r8's, 933e08d for r9's, 2145a37 for r10's, 3e88c43 for r11's, c404987 for r12's). Each must
+#      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's, dee154f for r8's, 933e08d for r9's, 2145a37 for r10's, 3e88c43 for r11's, c404987 for r12's, the
+#      merge 2550d01 for r14's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
@@ -198,6 +199,10 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail c404987 "$r12" "the window that starts a vault switch cancels a link update answered while it tells the others to reload, and says so" npx vitest run src/saveBarrier.test.ts
   expect_fail c404987 "src/links/update.ts src/main.ts src/saveSeal.ts" "the link question refuses Update while a vault switch has the window sealed, and says why" npx vitest run src/saveBarrier.test.ts
   expect_fail c404987 "src/links/update.ts src/main.ts src/saveSeal.ts" "\"Update\" while a vault switch has the window sealed is refused" node scripts/test-link-switch-guard.mjs
+  # Review r14's fixes, against the integration merge as it was reviewed: the close's keep swept the
+  # stored record of a replay still in flight, and a rename was not tracked work.
+  expect_fail 2550d01 "src/vaultWrite.ts src/quitFlush.ts" "a close does not sweep the stored record of a replay still waiting for the backend, and it replays at the next open" npx vitest run src/saveBoundary.test.ts
+  expect_fail 2550d01 "src/fileOps.ts src/main.ts" "a rename is tracked work until tabs and bookmarks follow it, so a close cannot finish between them" npx vitest run src/saveBoundary.test.ts
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then

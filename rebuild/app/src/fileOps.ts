@@ -5,6 +5,7 @@
 
 import { api, type FileEntry } from "./api";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
+import { trackWork } from "./editGate";
 import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
 import { writesSealed } from "./saveSeal";
@@ -274,18 +275,27 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
       return false;
     }
     const epoch = ws.vault?.fileEpoch?.() ?? 0;
-    await api.renamePath(from, to);
-    const swap = (p: string) => movedPath(p, from, to);
-    ws.editors.move(under, swap);
-    retargetCanvases(under, swap);
-    retargetDrawings(under, swap);
-    retargetHandoff(vault, under, swap);
-    moved = true;
-    releaseSaves(ws, under);
-    // The hold blocked a retry of the old path. The queue now names the new one.
-    await flushHandoff();
-    await flushSaves(ws, (p) => isUnder(p, to));
-    await ws.followMove(swap, epoch);
+    // From the backend's rename until tabs and bookmarks follow it (Workspace.onMove), this is
+    // work the user accepted: a close waits for it and counts it, so its bookmark move is in the
+    // close's flush and durable keep instead of landing after them (S1208 RA review r14).
+    const untrack = trackWork(`the tabs and bookmarks for “${fileName(to)}”`);
+    try {
+      await api.renamePath(from, to);
+      const swap = (p: string) => movedPath(p, from, to);
+      ws.editors.move(under, swap);
+      retargetCanvases(under, swap);
+      retargetDrawings(under, swap);
+      retargetHandoff(vault, under, swap);
+      moved = true;
+      releaseSaves(ws, under);
+      // The hold blocked a retry of the old path. The queue now names the new one.
+      await flushHandoff();
+      await flushSaves(ws, (p) => isUnder(p, to));
+      await ws.followMove(swap, epoch);
+    } finally {
+      untrack();
+    }
+    // Asks first; the link updates the user accepts are tracked on their own (links/update.ts).
     fileSettings.renamed(from, to, before, sources);
     return true;
   } catch (err) {
