@@ -184,7 +184,8 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail 2145a37 src/links/update.ts "an accepted update names the notes it could not change" npx vitest run src/links/update.test.ts
   expect_fail 2145a37 "src/links/update.ts src/main.ts" "the failure notice names the notes and says their links may still be old" npx vitest run src/links/update.test.ts
   # Review r11's fixes, against the branch as it was reviewed.
-  r11="src/links/update.ts src/saveSeal.ts"
+  # saveSeal.ts is as it was at 3e88c43 again (r12 removed its seal wait), so only update.ts swaps.
+  r11="src/links/update.ts"
   expect_fail 3e88c43 "$r11" "a window that agreed to a vault switch cancels a link update answered afterwards, and says so" npx vitest run src/saveBarrier.test.ts
   expect_fail 3e88c43 "$r11" "the window that starts a vault switch cancels a link update answered while it tells the others to reload, and says so" npx vitest run src/saveBarrier.test.ts
   expect_fail 3e88c43 src/vaultSwitch.ts "a window running a link update refuses a vault switch at once, and the refusal names the update" npx vitest run src/saveBarrier.test.ts
@@ -195,8 +196,8 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   r12="src/links/update.ts src/saveSeal.ts"
   expect_fail c404987 "$r12" "a window that agreed to a vault switch cancels a link update answered afterwards, and says so" npx vitest run src/saveBarrier.test.ts
   expect_fail c404987 "$r12" "the window that starts a vault switch cancels a link update answered while it tells the others to reload, and says so" npx vitest run src/saveBarrier.test.ts
-  expect_fail c404987 "src/links/update.ts src/main.ts" "the link question refuses Update while a vault switch has the window sealed, and says why" npx vitest run src/saveBarrier.test.ts
-  expect_fail c404987 "src/links/update.ts src/main.ts" "\"Update\" while a vault switch has the window sealed is refused" node scripts/test-link-switch-guard.mjs
+  expect_fail c404987 "src/links/update.ts src/main.ts src/saveSeal.ts" "the link question refuses Update while a vault switch has the window sealed, and says why" npx vitest run src/saveBarrier.test.ts
+  expect_fail c404987 "src/links/update.ts src/main.ts src/saveSeal.ts" "\"Update\" while a vault switch has the window sealed is refused" node scripts/test-link-switch-guard.mjs
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then
