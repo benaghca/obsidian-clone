@@ -126,8 +126,12 @@ The probe scripts and hook are kept in `/tmp/grove-s1208-pq-scripts/`, and their
 
 - `tsc --noEmit`: clean.
 - `test-property-paste.mjs`: 34 PASS.
-- `test-property-links.mjs` and vitest `src/editor/propertyFields.test.ts`: see below.
-- Full `npm test`: see below.
+- `test-property-links.mjs`: 55 PASS.
+- vitest `src/editor/propertyFields.test.ts`: 4 passed.
+- **Full `npm test` after the review fixes.** Every one of the 96 steps was run one at a time, carrying on past failures, so the whole chain is covered: 91 OK, including `test-property-links` and `test-property-paste`.
+  - Four failures are the same ones as on main, unrelated to this change: `test-r27a` (status bar cluster), `test-r27g` (pill padding), `test-canvas-notes` (module specifier) and `test-math` (KaTeX fonts).
+  - vitest failed one timing test, `unlinked.test.ts` "is quick on a long note" (2060 of 2061 passed). That file passed when rerun alone (4/4).
+  - The 53 screenshots the suite rewrote were restored with `git checkout`.
 
 ## Net line change (against 0163ba8)
 
