@@ -310,7 +310,7 @@ Every item has a regression test that fails on 25c1a0c's code (`scripts/ra-day/v
 
 - **Production code:** `fsutil.rs` `recover_asides`, and the new `claim_path`.
   - Before judging an aside, recovery moves it no-replace to a name of its own process, keeping the machine tag and seal, and reads only the file that move took.
-  - A writer wrongly taken for dead (a cloned machine id, another pid namespace) that moves its note into its aside meanwhile puts it at the old name. Recovery never removes that name.
+  - A writer wrongly taken for dead (a cloned machine id, another pid namespace) that moves its note into its aside meanwhile puts it at the old name. Recovery never removes that name. (Review r6 found one exception: without `RENAME_NOREPLACE`, the claim's hard-link fallback unlinked the old name by name. The r6 section covers the fix.)
   - The only files recovery deletes are ones it holds under its own name: a placeholder or draft whose seal matches, or a version equal to the note.
 - **Documentation:** the findings list the supported shared setups:
   - supported: distinct machine ids, each Grove seeing its own processes;
@@ -344,6 +344,52 @@ The findings now say plainly that writers which rewrite a note in place across a
 
 The findings now tie "one step with a finished file" to what another program, or Grove after a stopped process, finds on the path. That is not a power-loss guarantee: the exchange and the no-replace publish do not all sync the folder afterwards. No code changed for this.
 
+## Review r6 (REVIEW_RA_r6.md, verdict FAIL at f04e450): what changed
+
+Every item has a regression test that fails on f04e450's code (`scripts/ra-day/verify.sh old`, the "Review r6" checks).
+
+### Blocker: a key typed during the close drain was discarded
+
+- **Production code:**
+  - `quitFlush.ts` `bindCloseFlush` takes `stillPending`.
+  - `main.ts` passes `() => savesPending(ws.editors)`, the same check a vault switch uses: notes, canvases, drawings, settings and the handoff.
+- **What it does now:** after the drain finishes clean, and right before the window is destroyed, the close asks whether anything is still waiting.
+  - If so, it flushes again, up to three more drains.
+  - If something is still waiting after that, or a drain fails, the user gets the "Close without saving?" dialog.
+  - The check and `destroy()` run with no await between them, so no key can land in between.
+- **Test (`saveLoss.test.ts`):** "a key typed while another save holds the close is saved before the window closes".
+  - The close starts with a canvas save held, so the note flush finishes clean. Then a key is typed and the canvas save is released 50 ms later, inside the note's 300 ms save delay.
+  - On f04e450 the window was destroyed and the key never written. Now the key is written before `destroy()`, without a dialog.
+  - The test also checks that `main.ts` passes `savesPending(ws.editors)`.
+
+### Should-fix: a failed `destroy()` latched the close
+
+- **Production code:** in `quitFlush.ts`, a rejected `destroy()` clears the close latch, so a later close request starts over.
+- **Test:** "a close whose window could not be destroyed can be tried again". On f04e450 the second request reused the rejected promise and `destroy()` ran once.
+
+### Should-fix: the claim's hard-link fallback
+
+- **Production code:** `fsutil.rs` gains `claim_move`, used by `recover_asides` to claim an aside.
+  - It uses `RENAME_NOREPLACE` where it works.
+  - Where that is refused, it does a plain rename onto the fresh claim name once nothing is there. Only this process makes names with its pid.
+  - It never uses a hard link followed by an unlink of the old name by name.
+- **Test:** `vault::tests::recovery_without_rename_noreplace_claims_an_aside_in_one_step`. `RENAME_NOREPLACE` is refused, and a "linked" step between a link and its unlink moves the other Grove's note into the aside name. On f04e450's recovery, which claimed with `move_noreplace`, the unlink removed the note.
+- **Findings:** the claim is now described as one rename. Restoring a claimed aside or keeping it as a copy may still use a hard link, but only from the claim name, which no other process writes.
+
+### Nit
+
+The `QUIT_FLUSH_MS` comment now says the 2 seconds are for the automatic drain. After that, the window may stay open for the user's decision.
+
+### Checked in the real app (debug build of this branch, private headless sway, real keys and a real drag)
+
+- The test vault had "Inbox/Idea 4 - Compost.md" and the "Week board" canvas side by side.
+  - Dragged a canvas card, clicked into the note and typed " R6 typed then closed." at 40 ms a key. Then closed through the compositor about 200 ms after the last key, inside the note's save delay.
+  - There was no dialog and the window was gone 29 ms later. The typed text and the moved card were both on disk.
+- Reopened the app and typed a long line at 40 ms a key, closing 0.8 s into it, while keys were still arriving.
+  - There was no dialog and the window was gone 28 ms later. The note on disk ended with "Keys still comi", everything typed up to the close.
+- No `.grove-tmp` or `.grove-aside` file was left behind. The app, the input daemon and sway were stopped afterwards, including a leftover input daemon from an earlier round.
+- The exact race, where a key lands after the note flush and before a held canvas write finishes, is milliseconds wide and could not be triggered by hand. The new Vitest test covers it.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.
@@ -371,6 +417,27 @@ A debug Tauri build of this branch went into `/mnt/build/cargo/grove-s1208-ra`, 
 ## Tests run
 
 All through the gate, one at a time. After each browser run, the tracked screenshots it rewrote were restored (`git checkout -- rebuild/round*-shots`).
+
+After review r6's fixes (this branch at its last code commit, a3054dd):
+
+- **`scripts/ra-day/verify.sh all`:** run at 18765df.
+  - **New:** tsc is clean. Vitest on the 17 touched files passed 282 tests. `test-ra-day.mjs` and `test-swap-lib.sh` both pass.
+  - **Old:** all 37 old-code checks failed on old code, and the tree was restored after each. That is the 34 from earlier rounds and 3 against f04e450:
+    - The close typing: `writeNote` was never called with the typed text (`expected [] to deep equally contain [ 'Note.md', … ]`).
+    - The claim: "the note is gone", with recovery reporting `Removed` and no file left.
+    - The destroy retry: at 18765df it failed by rethrowing the first rejection, not on an assertion, so `verify.sh` counted it as "failed for another reason" and exited 1.
+      - a3054dd makes the second request's outcome a value.
+      - Rerun alone on f04e450's `quitFlush.ts`, it failed on the assertion: `destroy` was called 1 time, not 2.
+      - On today's code all 31 `saveLoss.test.ts` tests pass.
+- **`cargo test --offline`:** 326 passed, 7 ignored.
+- **Debug Tauri build** (`--offline`, into `/mnt/build/cargo/grove-s1208-ra`): built, with main's 4 warnings only.
+- **Full Vitest:** 2049 of 2050 passed.
+  - `editor/config.test.ts` ("Enter in a long note just opened…") failed once while both gate slots were busy. Rerun alone, its 6 tests pass.
+- **`npm test`:**
+  - Under the same load, `test-r27a`, `test-r27g` and `test-bases-kanban` failed.
+  - `test-r27a` and `test-r27g` fail on main as well (see Known gaps).
+  - Rerun alone, `test-bases-kanban` passes. So do the other timing-sensitive browser checks: browser discovery, canvas zoom trace, feel, graph worker, friction, tabs and link-refresh guards.
+- Screenshots were restored, and the tree was clean apart from these notes and the findings.
 
 After review r5's fixes (this branch at its last code commit, c6186e4):
 
@@ -490,16 +557,16 @@ After review r1's fixes (4907269):
 
 | Area | Change | Files |
 |---|---|---|
-| **Production code, TypeScript** | +584 / −82 | `noteEditors.ts` +180/−35, `vaultWrite.ts` +114/−11, `editor/merge3.ts` +82, `editor/mathPair.ts` +51, `quitFlush.ts` +43/−9, `fileOps.ts` +42/−5, `main.ts` +29/−4, `commands.ts` +28/−10, `shell/pane.ts` +4/−2, `api.ts` +3/−1, `fileRecovery/restore.ts` +3/−2, `workspace.ts` +3/−1, `links/update.ts` +1/−1, `shell/backlinksView.ts` +1/−1 |
-| **Production code, Rust** | +649 / −25 | `fsutil.rs` +408/−16 (aside staging, `move_aside`, `keep_as_copy`, `recover_asides` with machine tags, seals and claiming, `stage_noreplace`/`publish_staged`, and test-only hooks), `vault.rs` +205/−1 (`write_note_based` and its create and move-aside paths), `lib.rs` +34/−7, `write_dispatch.rs` +2/−1 |
+| **Production code, TypeScript** | +603 / −84 | `noteEditors.ts` +180/−35, `vaultWrite.ts` +114/−11, `editor/merge3.ts` +82, `editor/mathPair.ts` +51, `quitFlush.ts` +62/−11, `fileOps.ts` +42/−5, `main.ts` +29/−4, `commands.ts` +28/−10, `shell/pane.ts` +4/−2, `api.ts` +3/−1, `fileRecovery/restore.ts` +3/−2, `workspace.ts` +3/−1, `links/update.ts` +1/−1, `shell/backlinksView.ts` +1/−1 |
+| **Production code, Rust** | +666 / −25 | `fsutil.rs` +425/−16 (aside staging, `move_aside`, `keep_as_copy`, `recover_asides` with machine tags, seals and one-rename claiming (`claim_move`), `stage_noreplace`/`publish_staged`, and test-only hooks), `vault.rs` +205/−1 (`write_note_based` and its create and move-aside paths), `lib.rs` +34/−7, `write_dispatch.rs` +2/−1 |
 | Mock vault (browser tests only) | +6 / −1 | `mock/backend.ts` |
-| Unit tests, TypeScript | +706 / −65 | `saveMerge.test.ts` +210 (new), `replayBase.test.ts` +144 (new), `saveLoss.test.ts` +97/−21, `commands.test.ts` +63, `merge3.test.ts` +61 (new), `reloadPlace.test.ts` +59/−13, `mathPair.test.ts` +37/−3, `readOrdering.test.ts` +11/−5, `links/update.test.ts` +10/−9, `saveFailureNotice.test.ts` +8/−8, `saveBoundary.test.ts` +5/−5, `restoreGuard.test.ts` +1/−1 |
-| Unit tests, Rust | +461 / −4 | `vault.rs` +375/−4 (thirteen save and recovery tests and their helpers; main's two create-fallback tests now expect the refusal), `fsutil.rs` +86 (three fallback tests) |
+| Unit tests, TypeScript | +763 / −66 | `saveMerge.test.ts` +210 (new), `replayBase.test.ts` +144 (new), `saveLoss.test.ts` +154/−22, `commands.test.ts` +63, `merge3.test.ts` +61 (new), `reloadPlace.test.ts` +59/−13, `mathPair.test.ts` +37/−3, `readOrdering.test.ts` +11/−5, `links/update.test.ts` +10/−9, `saveFailureNotice.test.ts` +8/−8, `saveBoundary.test.ts` +5/−5, `restoreGuard.test.ts` +1/−1 |
+| Unit tests, Rust | +486 / −4 | `vault.rs` +400/−4 (fourteen save and recovery tests and their helpers; main's two create-fallback tests now expect the refusal), `fsutil.rs` +86 (three fallback tests) |
 | Browser test in `npm test` | +200 | `scripts/test-ra-day.mjs` (new) |
 | `package.json` | +1 / −1 | `test-ra-day.mjs` added to `npm test` |
-| **Persistent harness** (not run by `npm test`) | +912 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +165, `scripts/ra-day/old-rust.py` +117 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41, `scripts/ra-day/swap-lib.sh` +36 and `test-swap-lib.sh` +34 |
-| Documents | +740 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +160, this file +527 |
-| **Total** | +4259 / −178 | 43 files (code and harness +3519 / −178 in 40 of them) |
+| **Persistent harness** (not run by `npm test`) | +926 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +169, `scripts/ra-day/old-rust.py` +127 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41, `scripts/ra-day/swap-lib.sh` +36 and `test-swap-lib.sh` +34 |
+| Documents | +809 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +162, this file +594 |
+| **Total** | +4460 / −181 | 43 files (code and harness +3651 / −181 in 40 of them) |
 
 The earlier rounds' tables used `main..HEAD`; main has moved on since, so this one counts from the merge base.
 
@@ -514,7 +581,7 @@ The earlier rounds' tables used `main..HEAD`; main has moved on since, so this o
   - **Aside recovery.** It runs when a vault is opened, only for asides this machine made, once the process that made them is gone. On a shared vault, an aside from a machine that crashed stays hidden until that machine opens the vault again. Cloned machine ids and separate pid namespaces are not supported for automatic recovery (see the findings). Asides from builds before r4 are left and logged.
   - **Not a power-loss guarantee.** The publish steps do not all sync the folder afterwards.
   - **In-place writers.** A program that rewrites the note's file in place, holding it open across a save, can lose what it writes after Grove read the aside. Rename-based savers are not affected.
-  - **Unsupported file systems.** With neither `RENAME_NOREPLACE` nor hard links (some FUSE file systems), based saves and new notes are refused, and closing asks before discarding the unsaved text (r5). The rest of Grove's writes (ordinary replace, restore) still use a plain rename as on main.
+  - **Unsupported file systems.** With neither `RENAME_NOREPLACE` nor hard links (some FUSE file systems), based saves and new notes are refused, and closing asks before discarding the unsaved text (r5). Recovery claims an aside in one rename even without `RENAME_NOREPLACE`, never with a link and an unlink (r6). The rest of Grove's writes (ordinary replace, restore) still use a plain rename as on main.
   - **Long note names.** Aside names add about 63 bytes to the note's name. A save of a note whose name is over about 190 bytes (about 63 CJK characters) fails with "file name too long" instead of saving; closing then asks before discarding the typing (r5). Temps already add about 40 bytes.
 - **Conflicts are line-sized:** two edits on the same line, or on lines that touch, are a conflict even when they would merge by character. Nothing is lost (the outside version is in the copy), but a busy shared line gives more copies than a character merge would. Grove has no merge view; the user compares the note and its copy by hand.
 - **A save that reports an error after the exchange:** if moving the displaced version to a copy fails (a full disk, say), the save reports it, and the version stays at its `.grove-aside` name until the next vault open keeps it as a copy. The tests reach the crash case, not this one.
