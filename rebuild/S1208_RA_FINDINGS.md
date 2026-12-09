@@ -82,7 +82,7 @@ Walked a working day in the real Tauri app (main's release build `grove-180a5b8`
          A vault switch treats the same work as pending (r10, r11):
          - the window that starts the switch waits up to 10 seconds for its own link update, then flushes what it wrote;
          - another window asked to switch refuses at once while its own update runs, and the starting window's notice names that update;
-         - an update accepted once a switch has sealed the window does not start until the seal lifts. If the switch backs out, it runs in full; if the page reloads first, none of it ran, and no note is left half rewritten.
+         - while a switch has the window sealed (it may reload at any moment), the "Update links?" question refuses Update, stays open and says why in a notice (r12). An update that meets a seal anyway, between the click and its start, is cancelled before it writes anything, and a notice says its links still point at the old name. No note is left half rewritten, no accepted update is dropped without a word, and nothing waits on a seal that may never lift.
          Notes an accepted update could not read or write are named in a notice: their links may still point at the old name.
 
          What the gate does not cover:
