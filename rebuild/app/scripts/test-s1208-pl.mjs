@@ -2,7 +2,9 @@
 // 1. A note switch is settled on its first painted frame: the new note is at full
 //    opacity there, with no fade-in tail (it eased from 0.6 over 100ms before).
 // 2. A canvas edge label sits above the cards it labels, so the whole label shows,
-//    takes the hover and the click, and can be edited by typing, even on a short edge.
+//    takes the hover and the click, and can be edited by typing, even on a short edge,
+//    whatever is selected; card connection points and resize handles under a label
+//    are still reached by hover and drag.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ run, send, open, read, move, click, double, press, chord, check: strict }) => {
@@ -18,16 +20,21 @@ await withBrowser(async ({ run, send, open, read, move, click, double, press, ch
   };
 
   // The first animation frame (1 = the next one) after the next `type` event in which
-  // `selector` is on screen; -1 if not within ten frames.
+  // `selector` is on screen and usable: laid out, displayed, `visibility: visible`, and
+  // drawn (its opacity times every ancestor's above 0) at the opacity it settles at
+  // (frame 10), so no fade is still running; -1 if not within ten frames.
   const watch = (type, selector) => run((type, selector) => {
     window.__shown = 0;
     addEventListener(type, () => {
-      let frame = 0;
+      const seen = [];
       const tick = () => {
-        frame++;
         const e = document.querySelector(selector);
-        if (e && e.getBoundingClientRect().width && getComputedStyle(e).display !== 'none') { window.__shown = frame; return; }
-        if (frame < 10) requestAnimationFrame(tick); else window.__shown = -1;
+        let opacity = e ? 1 : 0;
+        for (let a = e; a; a = a.parentElement) opacity *= +getComputedStyle(a).opacity;
+        seen.push(!!e && e.getBoundingClientRect().width > 0 && getComputedStyle(e).display !== 'none' && getComputedStyle(e).visibility === 'visible' && opacity > 0 ? opacity : 0);
+        if (seen.length < 10) { requestAnimationFrame(tick); return; }
+        const frame = seen.findIndex(o => o > 0 && Math.abs(o - seen[9]) < 0.005);
+        window.__shown = frame < 0 ? -1 : frame + 1;
       };
       requestAnimationFrame(tick);
     }, { capture: true, once: true });
@@ -189,8 +196,25 @@ await withBrowser(async ({ run, send, open, read, move, click, double, press, ch
   await click('[data-node-id="far"]'); await sleep(100);
   check(await run(() => document.querySelector('[data-node-id="far"]').classList.contains('is-selected')), 'A card away from labels still selects on click');
 
+  // Selecting a card does not change the drawing order: with Far selected (a card
+  // elsewhere on the board), every label is still whole and takes its own clicks.
+  for (const l of await covered()) check(l.hidden === 0, `With Far selected, label "${l.text}" is fully visible (${l.hidden} of 9 points covered)`);
+  await click(overCard); await sleep(150);
+  check(await run(() => document.querySelector('.canvas-edge-label[data-edge-id="e2"]').classList.contains('is-selected') && !document.querySelector('[data-node-id="far"]').classList.contains('is-selected') && !document.querySelector('[data-node-id="n4"]').classList.contains('is-selected')), 'With Far selected, clicking the label over Ada Park selects the edge');
+  await click('[data-node-id="far"]'); await sleep(100);
+  const beforeDouble = await read();
+  await double(overCard); await sleep(100);
+  check(await run(() => document.activeElement?.matches('.canvas-edge-label.is-editing[data-edge-id="e2"]')), 'With Far selected, double-clicking the label over Ada Park opens its editor');
+  await press('Escape'); await sleep(300);
+  check(await read() === beforeDouble, 'Leaving the label editor without typing changes nothing');
+  // The labelled card itself selected: the label is still whole.
+  await click(await centre('[data-node-id="n4"]')); await sleep(150);
+  check(await run(() => document.querySelector('[data-node-id="n4"]').classList.contains('is-selected')), 'Ada Park is selected');
+  for (const l of await covered()) check(l.hidden === 0, `With Ada Park selected, label "${l.text}" is fully visible (${l.hidden} of 9 points covered)`);
+  await click('[data-node-id="far"]'); await sleep(100);
+
   // Right-click with an unrelated card selected: the menu acts on what is under the
-  // pointer. With a card selected, labels are under the cards, so that is Ada Park.
+  // pointer, the label (its edge) over the card, or the card away from the label.
   const removeVia = async (p, title) => {
     await watch('contextmenu', '.canvas-context-menu');
     await click(p, 'right');
@@ -202,10 +226,17 @@ await withBrowser(async ({ run, send, open, read, move, click, double, press, ch
     return { frame, titles };
   };
   const beforeMenus = await read();
-  const cardMenu = await removeVia(overCard, 'Remove');
-  check(cardMenu.frame === 1, `The card menu is on screen on the next frame (frame ${cardMenu.frame})`);
+  const labelMenu = await removeVia(overCard, 'Delete');
+  check(labelMenu.frame === 1, `The edge menu is on screen on the next frame (frame ${labelMenu.frame})`);
   let doc = JSON.parse(await read());
-  check(!doc.nodes.some(n => n.id === 'n4') && doc.nodes.some(n => n.id === 'far'), `Right-clicking the label's spot over Ada Park while Far is selected removes Ada Park, not Far (menu: ${cardMenu.titles.join(', ')})`);
+  check(!doc.edges.some(e => e.id === 'e2') && doc.nodes.length === 6 && doc.edges.length === 2, `Right-clicking the label over Ada Park while Far is selected deletes that edge only (menu: ${labelMenu.titles.join(', ')})`);
+  await chord('z'); await sleep(400);
+  check(await read() === beforeMenus, 'Undo puts the edge back');
+  await click('[data-node-id="far"]'); await sleep(100);
+  const cardMenu = await removeVia(await run(() => { const r = document.querySelector('[data-node-id="n4"]').getBoundingClientRect(); return { x: r.left + 40, y: r.top + 30 }; }), 'Remove');
+  check(cardMenu.frame === 1, `The card menu is on screen on the next frame (frame ${cardMenu.frame})`);
+  doc = JSON.parse(await read());
+  check(!doc.nodes.some(n => n.id === 'n4') && doc.nodes.some(n => n.id === 'far'), `Right-clicking Ada Park while Far is selected removes Ada Park, not Far (menu: ${cardMenu.titles.join(', ')})`);
   await chord('z'); await sleep(400);
   check(await read() === beforeMenus, 'Undo puts Ada Park and its edges back');
 
@@ -239,20 +270,49 @@ await withBrowser(async ({ run, send, open, read, move, click, double, press, ch
   });
   check(dotUnder, 'The label covers the place of both facing connection points');
   check((await covered()).every(l => l.hidden === 0), 'With nothing selected, the label is fully visible');
-  // Select Alpha: the label goes under the cards and Alpha's right dot is on top.
-  await click(await run(() => { const r = document.querySelector('[data-node-id="a"]').getBoundingClientRect(); return { x: r.left + 40, y: r.top + 30 }; })); await sleep(150);
-  const dot = await centre('[data-node-id="a"] .canvas-node-connection-point[data-side="right"]');
-  check(await run(p => document.elementFromPoint(p.x, p.y)?.matches('[data-node-id="a"] .canvas-node-connection-point[data-side="right"]'), dot), "With Alpha selected, its right connection point is on top of the label");
+  // Hover alone, nothing selected: the pointer on Alpha's right dot (its half inside
+  // the card), under the label, reaches the dot, which shows through a hole in the label.
+  const dot = await run(() => { const r = document.querySelector('[data-node-id="a"]').getBoundingClientRect(); return { x: r.right - 4, y: r.top + r.height / 2 }; });
+  await move({ x: dot.x - 40, y: dot.y }); await move(dot); await sleep(100);
+  check(await run(p => {
+    const d = document.querySelector('[data-node-id="a"] .canvas-node-connection-point[data-side="right"]'), label = document.querySelector('.canvas-edge-label[data-edge-id="ab"]');
+    return !document.querySelector('.canvas-node.is-selected') && document.elementFromPoint(p.x, p.y) === d && d.matches(':hover') && getComputedStyle(d, '::after').opacity === '1' && label.classList.contains('has-hole');
+  }, dot), "Hovering Alpha's covered right dot, with nothing selected, reaches the dot and shows it through the label");
   await drag(dot, await centre('[data-node-id="c"]'));
   doc = JSON.parse(await read());
   const created = doc.edges.find(e => e.id !== 'ab');
   check(created && created.fromNode === 'a' && created.fromSide === 'right' && created.toNode === 'c' && doc.edges.length === 2, `Dragging from Alpha's covered side creates an edge from its right side to Gamma (${JSON.stringify(created)})`);
   check(doc.edges.find(e => e.id === 'ab').label === 'follow up later', 'The labelled edge is unchanged');
+  // Away from the dot (and with the new edge, whose handle sits there, unselected)
+  // the label is whole again and takes clicks.
+  await click(await empty()); await sleep(100);
+  const labelSpot = await run(() => { const r = document.querySelector('.canvas-edge-label[data-edge-id="ab"]').getBoundingClientRect(); return { x: r.left + 8, y: r.top + r.height / 2 }; });
+  await move(labelSpot); await sleep(50);
+  const whole = { passing: await run(() => document.querySelectorAll('.canvas-edge-label.is-passing, .canvas-edge-label.has-hole').length), hidden: (await covered()).map(l => l.hidden) };
+  check(!whole.passing && whole.hidden.every(n => n === 0), `Off the dot, the label is whole again (${JSON.stringify(whole)})`);
+
+  // Alpha selected: the label stays whole, and its right resize handle, where the
+  // label covers it, still resizes.
+  await click(await empty()); await sleep(100);
+  await click(await run(() => { const r = document.querySelector('[data-node-id="a"]').getBoundingClientRect(); return { x: r.left + 40, y: r.top + 30 }; })); await sleep(150);
+  check(await run(() => document.querySelector('[data-node-id="a"]').classList.contains('is-selected')) && (await covered()).every(l => l.hidden === 0), 'With Alpha selected, the label is still fully visible');
+  const grip = await run(() => {
+    const l = document.querySelector('.canvas-edge-label[data-edge-id="ab"]').getBoundingClientRect(), a = document.querySelector('[data-node-id="a"]').getBoundingClientRect();
+    return { x: a.right - 6, y: l.top + 2, clear: a.top + a.height / 2 - (l.top + 2) >= 11 };
+  });
+  check(grip.clear, 'The label covers part of Alpha\'s right resize handle away from the dot');
+  await move({ x: grip.x - 40, y: grip.y }); await move(grip); await sleep(50);
+  check(await run(p => !!document.elementFromPoint(p.x, p.y)?.matches('[data-node-id="a"] > .canvas-node-resizer[data-resize="right"]'), grip), "Alpha's right resize handle is reached under the label");
+  const beforeResize = await read();
+  await drag(grip, { x: grip.x - 40, y: grip.y });
+  check(JSON.parse(await read()).nodes.find(n => n.id === 'a').width === 160, `Dragging that handle resizes Alpha (width ${JSON.parse(await read()).nodes.find(n => n.id === 'a').width})`);
+  await chord('z'); await sleep(400);
+  check(await read() === beforeResize, 'Undo restores the size');
 
   // Reconnect: select the labelled edge (the label is on top again, its handles above
   // it) and drag its "to" handle, which lies over the label, onto Delta.
   await click(await empty()); await sleep(100);
-  await click(await centre('.canvas-edge-label[data-edge-id="ab"]')); await sleep(150);
+  await click(labelSpot); await sleep(150);
   const handle = await centre('.canvas-edge-end[data-edge-id="ab"][data-edge-end="to"]');
   check(await run(p => !!document.elementFromPoint(p.x, p.y)?.matches('.canvas-edge-end[data-edge-id="ab"][data-edge-end="to"]') && document.elementsFromPoint(p.x, p.y).some(e => e.matches('.canvas-edge-label')), handle), 'The selected edge\'s "to" handle is on top, over its label');
   await drag(handle, await centre('[data-node-id="d"]'));
@@ -262,7 +322,7 @@ await withBrowser(async ({ run, send, open, read, move, click, double, press, ch
   // A double-click on that handle still edits the label beneath it.
   await chord('z'); await sleep(400);
   await click(await empty()); await sleep(100);
-  await click(await centre('.canvas-edge-label[data-edge-id="ab"]')); await sleep(150);
+  await click(labelSpot); await sleep(150);
   await double(await centre('.canvas-edge-end[data-edge-id="ab"][data-edge-end="to"]')); await sleep(100);
   check(await run(() => document.activeElement?.matches('.canvas-edge-label.is-editing[data-edge-id="ab"]')) && JSON.parse(await read()).nodes.length === 4, 'Double-clicking the handle over the label edits the label and adds no card');
   await press('Escape'); await sleep(300);

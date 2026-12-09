@@ -34,6 +34,48 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
   const events = new AbortController();
   world.addEventListener("pointerover", e => { const card = (e.target as Element).closest<HTMLElement>(".canvas-node"); if (card && cards.get(card.dataset.nodeId!) === card) dots(card); }, { signal: events.signal });
   let cancel: (() => void) | undefined, suppress = false, pressedLabel: string | undefined;
+  // Labels are drawn over cards. Where one covers a card's connection point, or a
+  // resize handle of a selected card, inside the card, the pointer reaches that
+  // control instead: the label lets it through and, over a dot, opens a hole so the
+  // dot is seen. Outside the card (a short edge's gap) the label keeps the pointer.
+  const inside = (r: DOMRect, x: number, y: number) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+  const labelsAt = (x: number, y: number) => [...world.querySelectorAll<HTMLElement>(".canvas-edge-label:not(.is-editing)")].filter(label => inside(label.getBoundingClientRect(), x, y));
+  // Read from the page, not kept here: a redraw keeps the labels but makes a new editor.
+  const passing = () => [...world.querySelectorAll<HTMLElement>(".canvas-edge-label.is-passing")];
+  const pass = (labels: HTMLElement[], card?: HTMLElement, hole?: { x: number; y: number }) => {
+    for (const label of passing()) if (!labels.includes(label)) label.classList.remove("is-passing", "has-hole");
+    for (const label of labels) {
+      label.classList.add("is-passing");
+      label.classList.toggle("has-hole", !!hole);
+      if (!hole) continue;
+      // The label is scaled (canvas.css): place the hole in its own pixels.
+      const r = label.getBoundingClientRect(), k = label.offsetWidth / r.width;
+      label.style.setProperty("--hole-x", `${(hole.x - r.left) * k}px`);
+      label.style.setProperty("--hole-y", `${(hole.y - r.top) * k}px`);
+      label.style.setProperty("--hole-r", `${10 * k}px`);
+    }
+    for (const other of world.querySelectorAll(".canvas-node.is-pointed")) if (other !== card) other.classList.remove("is-pointed");
+    card?.classList.add("is-pointed");
+  };
+  el.addEventListener("pointermove", e => {
+    if (e.buttons || !(e.target as Element).closest(".canvas-edge-label") && !world.querySelector(".canvas-edge-label.is-passing")) return;
+    const x = e.clientX, y = e.clientY;
+    let found: { card: HTMLElement; hole?: { x: number; y: number } } | undefined;
+    if (!canvasReadOnly.has(el) && !el.classList.contains("is-presenting")) for (const card of cards.values()) {
+      if (card.classList.contains("is-editing")) continue;
+      const r = card.getBoundingClientRect();
+      if (!inside(r, x, y)) continue;
+      // Dots are 20 screen pixels, centred on the middle of each side.
+      const hole = [[r.left + r.width / 2, r.top], [r.right, r.top + r.height / 2], [r.left + r.width / 2, r.bottom], [r.left, r.top + r.height / 2]]
+        .find(([cx, cy]) => Math.abs(x - cx) < 10 && Math.abs(y - cy) < 10);
+      if (hole) found = { card, hole: { x: hole[0], y: hole[1] } };
+      else if (card.classList.contains("is-selected") && [...card.querySelectorAll(".canvas-node-resizer")].some(handle => inside(handle.getBoundingClientRect(), x, y))) found = { card };
+    }
+    const labels = found ? labelsAt(x, y) : [];
+    if (found && labels.length) dots(found.card);
+    pass(labels, labels.length ? found?.card : undefined, found?.hole);
+  }, { signal: events.signal });
+  el.addEventListener("pointerleave", () => pass([]), { signal: events.signal });
   let createBox: HTMLElement | undefined, createWatch: MutationObserver | undefined;
   // The box is placed from the pointerdown transform. Ctrl is held, so a wheel
   // would zoom (a plain wheel would pan) and the new card would miss that box.
@@ -94,17 +136,12 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
     edgeSelection(selectedEdges);
     menu.update(chosen(), edges.filter(edge => selectedEdges.has(edge.id)));
     for (const el of edgeElements()) el.classList.toggle("is-selected", selectedEdges.has(el.dataset.edgeId!));
-    let any = false;
     for (const [id, card] of cards) {
-      any ||= selected.has(id);
       if (card.classList.contains("is-selected") === selected.has(id)) continue;
       card.classList.toggle("is-selected", selected.has(id));
       card.querySelectorAll(".canvas-node-resizer").forEach(handle => handle.remove());
       if (selected.has(id)) { dots(card); for (const side of sides) card.append(h("div", { class: "canvas-node-resizer", "data-resize": side })); }
     }
-    // Labels sit above cards, except while a card is selected: then its connection
-    // points and resize handles are on top, as they were before labels were raised.
-    world.classList.toggle("has-selected-cards", any);
   }
   function moving() {
     const groups = nodes.filter(n => selected.has(n.id) && n.type === "group");
@@ -128,12 +165,11 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
     const target = e.target as Element;
     // A Base cell owns the click that focuses its text, tag, or list field. The label, card background, and resize handles still drag.
     if (target.closest(".canvas-controls, .canvas-card-menu, .canvas-selection-menu, .is-editing, a, [data-href], input, button, .canvas-node.is-base td.property, .canvas-node.is-base [contenteditable]")) return;
-    // Reconnect handles are drawn over labels, and labels over cards (under them while
-    // a card is selected). A press on a handle reconnects; it also remembers a label
-    // beneath it, so a double-click there still edits that label.
+    // Reconnect handles are drawn over labels, and labels over cards. A press on a
+    // handle reconnects; it also remembers a label beneath it, so a double-click
+    // there still edits that label.
     const handle = target.closest(".canvas-edge-end");
-    const beneath = handle ? document.elementsFromPoint(e.clientX, e.clientY).find(el => el.matches(".canvas-edge-label, .canvas-node")) : target;
-    const label = beneath?.closest<HTMLElement>(".canvas-edge-label");
+    const label = handle ? labelsAt(e.clientX, e.clientY)[0] : target.closest<HTMLElement>(".canvas-edge-label");
     pressedLabel = label?.dataset.edgeId;
     const card = target.closest<HTMLElement>(".canvas-node");
     const node = nodes.find(n => n.id === card?.dataset.nodeId);
@@ -368,6 +404,7 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
     const open = document.querySelector(".canvas-create-menu");
     clearCreate();
     events.abort();
+    pass([]);
     if (open?.isConnected) closeMenu();
     if (context?.isConnected) closeMenu();
     menu.dispose();
