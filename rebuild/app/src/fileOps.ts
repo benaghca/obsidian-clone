@@ -289,34 +289,40 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     }
     const epoch = ws.vault?.fileEpoch?.() ?? 0;
     await api.renamePath(from, to);
-    const swap = (p: string) => movedPath(p, from, to);
-    ws.editors.move(under, swap);
-    retargetCanvases(under, swap);
-    retargetDrawings(under, swap);
-    retargetHandoff(vault, under, swap);
+    // The file has moved: from the backend's reply nothing undoes that (S1208 RA review r15, r16,
+    // r17). Each step after it runs whatever the others do: editors, canvases, drawings and the
+    // queue follow it, the hold is released, tabs and bookmarks follow, the other windows are
+    // told it moved, and links are offered. An error is handed to the caller, reported after the
+    // others were told. The hold blocked a retry of the old path. The queue now names the new one.
     moved = true;
-    releaseSaves(ws, under);
-    // The file has moved: from here nothing undoes that. Tabs and bookmarks follow it, the
-    // other windows are told it moved, and links are offered, whatever a save here does; an
-    // error is handed to the caller, reported after the others were told (S1208 RA review r15,
-    // r16). The hold blocked a retry of the old path. The queue now names the new one.
-    try {
+    const swap = (p: string) => movedPath(p, from, to);
+    // These five stay in the backend reply's turn, as before.
+    const now = (run: () => void) => {
+      try {
+        run();
+      } catch (err) {
+        failedAfter(err);
+      }
+    };
+    const step = async (run: () => unknown) => {
+      try {
+        await run();
+      } catch (err) {
+        failedAfter(err);
+      }
+    };
+    now(() => ws.editors.move(under, swap));
+    now(() => retargetCanvases(under, swap));
+    now(() => retargetDrawings(under, swap));
+    now(() => retargetHandoff(vault, under, swap));
+    now(() => releaseSaves(ws, under));
+    await step(async () => {
       await flushHandoff();
       await flushSaves(ws, (p) => isUnder(p, to));
-    } catch (err) {
-      failedAfter(err);
-    }
-    try {
-      await ws.followMove(swap, epoch);
-    } catch (err) {
-      failedAfter(err);
-    }
+    });
+    await step(() => ws.followMove(swap, epoch));
     // Asks first; the link updates the user accepts are tracked on their own (links/update.ts).
-    try {
-      fileSettings.renamed(from, to, before, sources);
-    } catch (err) {
-      failedAfter(err);
-    }
+    await step(() => fileSettings.renamed(from, to, before, sources));
     return true;
   } catch (err) {
     if (!moved) releaseSaves(ws, under);

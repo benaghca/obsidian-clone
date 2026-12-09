@@ -32,6 +32,7 @@ import {
   queuedStructural,
   queueVaultCreate,
   restoreDurableHandoff,
+  retargetHandoff,
   submitBytes,
   vaultQuiet,
   resetHandoffForTests,
@@ -991,4 +992,173 @@ test("a restored attachment record whose bytes cannot be decoded stays queued an
   expect(api.writeFileBytes).not.toHaveBeenCalled();
   expect(store.has("grove.saveHandoff.old-page.b.1")).toBe(true);
   expect(handoffPending("/vault-a")).toBe(true);
+});
+
+function payloadsFor(path: string, field: string): unknown[] {
+  return storedFor(path).map((key) => (JSON.parse(store.get(key)!) as Record<string, unknown>)[field]);
+}
+
+test("a failed older replacement is not put back over the newer one, in storage or in the replay", async () => {
+  // S1208 RA review r17: replacement A was out when B was accepted under the same key. A failed
+  // and was appended behind B, so the next commit stored A over B and the replay sent A last.
+  sealWrites();
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([1, 1, 1]), "replace");
+  unsealWrites();
+  let refuse!: (err: Error) => void;
+  vi.mocked(api.replaceFileBytes).mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject; }));
+  const first = flushHandoff();
+  await vi.waitFor(() => expect(api.replaceFileBytes).toHaveBeenCalledOnce());
+  sealWrites();
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([2, 2, 2]), "replace");
+  refuse(new Error("disk full"));
+  await first;
+  // Any later commit: here, another accepted create.
+  void queueVaultCreate("note", "Other.md", "x", "/vault-a");
+  expect(payloadsFor("Pic.png", "b64")).toEqual(["AgIC"]);
+  unsealWrites();
+  vi.mocked(api.replaceFileBytes).mockReset().mockResolvedValue(entry("Pic.png") as never);
+  await flushHandoff();
+  expect(vi.mocked(api.replaceFileBytes).mock.calls.map((call) => Array.from(call[1] as Uint8Array))).toEqual([[2, 2, 2]]);
+  expect(storedFor("Pic.png")).toEqual([]);
+});
+
+test("a newer replacement waits until the older one still out has settled", async () => {
+  // S1208 RA review r17: both were sent at once, so the older could land last.
+  sealWrites();
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([1, 1, 1]), "replace");
+  unsealWrites();
+  let land!: () => void;
+  vi.mocked(api.replaceFileBytes).mockImplementationOnce(() => new Promise((resolve) => { land = () => resolve(entry("Pic.png") as never); }));
+  const first = flushHandoff();
+  await vi.waitFor(() => expect(api.replaceFileBytes).toHaveBeenCalledOnce());
+  sealWrites();
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([2, 2, 2]), "replace");
+  unsealWrites();
+  vi.mocked(api.replaceFileBytes).mockResolvedValue(entry("Pic.png") as never);
+  await expect(flushHandoff()).resolves.toBe(false);
+  expect(api.replaceFileBytes).toHaveBeenCalledOnce();
+  land();
+  await first;
+  expect(payloadsFor("Pic.png", "b64")).toEqual(["AgIC"]);
+  await expect(flushHandoff()).resolves.toBe(true);
+  expect(vi.mocked(api.replaceFileBytes).mock.calls.map((call) => Array.from(call[1] as Uint8Array))).toEqual([[1, 1, 1], [2, 2, 2]]);
+  expect(storedFor("Pic.png")).toEqual([]);
+});
+
+test("two restored creates of one path stay two records when their folder moves", async () => {
+  // S1208 RA review r17: the create's number was only in its key. Restored, both had none, and
+  // the move wrote both to one destination key.
+  sealWrites();
+  void queueVaultCreate("note", "Folder/Same.md", "one", "/vault-a");
+  void queueVaultCreate("note", "Folder/Same.md", "two", "/vault-a");
+  restoreDurableHandoff();
+  retargetHandoff("/vault-a", (path) => path === "Folder" || path.startsWith("Folder/"), (path) => path.replace(/^Folder/, "Moved"));
+  expect(payloadsFor("Moved/Same.md", "content").sort()).toEqual(["one", "two"]);
+  expect(storedFor("Folder/Same.md")).toEqual([]);
+});
+
+test("a move whose new record storage refuses keeps the old record", async () => {
+  // S1208 RA review r17: the old key was dropped before the new one was written, so a refused
+  // write (a full storage) left the attachment in memory only.
+  sealWrites();
+  void submitBytes("/vault-a", "Folder/Pic.png", new Uint8Array([3, 3, 3]), "write");
+  const disk = localStorage as unknown as { setItem(key: string, value: string): void };
+  const real = disk.setItem;
+  disk.setItem = (key: string, value: string) => {
+    if (key.includes(encodeURIComponent("Moved/Pic.png"))) throw new Error("quota exceeded");
+    real(key, value);
+  };
+  try {
+    retargetHandoff("/vault-a", (path) => path.startsWith("Folder/"), (path) => path.replace(/^Folder/, "Moved"));
+  } finally {
+    disk.setItem = real;
+  }
+  const kept = [...store.entries()].filter(([key, value]) => key.startsWith("grove.saveHandoff.") && value.includes("AwMD"));
+  expect(kept).toHaveLength(1);
+  // The next page writes it where the file is now.
+  restoreDurableHandoff();
+  unsealWrites();
+  vi.mocked(api.writeFileBytes).mockResolvedValue(entry("Moved/Pic.png") as never);
+  await flushHandoff();
+  expect(api.writeFileBytes).toHaveBeenCalledOnce();
+});
+
+test("a move interrupted between its two writes is settled at the next load", async () => {
+  // S1208 RA review r17: with the old key still there, both records replayed.
+  sealWrites();
+  void queueVaultCreate("note", "Folder/New.md", "body", "/vault-a");
+  const disk = localStorage as unknown as { removeItem(key: string): void };
+  const real = disk.removeItem;
+  disk.removeItem = () => { throw new Error("the page stopped"); };
+  try {
+    retargetHandoff("/vault-a", (path) => path.startsWith("Folder/"), (path) => path.replace(/^Folder/, "Moved"));
+  } finally {
+    disk.removeItem = real;
+  }
+  expect(storedFor("Folder/New.md")).toHaveLength(1);
+  expect(storedFor("Moved/New.md")).toHaveLength(1);
+  restoreDurableHandoff();
+  expect(queuedStructural().map((job) => job.path)).toEqual(["Moved/New.md"]);
+  expect(storedFor("Folder/New.md")).toEqual([]);
+});
+
+test("a legacy note record moves to its own record before the legacy entry goes, and an interrupted move settles", async () => {
+  // S1208 RA review r17: the legacy entry was stripped and nothing durable written in its place.
+  store.set("grove.saveHandoff.oldpage", JSON.stringify({ notes: [{ vault: "/vault-a", path: "Folder/N.md", text: "legacy text", gen: 1 }] }));
+  restoreDurableHandoff();
+  retargetHandoff("/vault-a", (path) => path.startsWith("Folder/"), (path) => path.replace(/^Folder/, "Moved"));
+  expect(payloadsFor("Moved/N.md", "text")).toEqual(["legacy text"]);
+  expect(store.get("grove.saveHandoff.oldpage") ?? "").not.toContain("Folder/N.md");
+  // Interrupted after the new record, before the legacy entry went: the next load drops it.
+  store.clear();
+  store.set("grove.saveHandoff.oldpage", JSON.stringify({ notes: [{ vault: "/vault-a", path: "Folder/N.md", text: "legacy text", gen: 1 }] }));
+  store.set(`grove.saveHandoff.oldpage.n.${encodeURIComponent("/vault-a\0Moved/N.md")}`, JSON.stringify({ vault: "/vault-a", path: "Moved/N.md", text: "legacy text", gen: 1, movedFrom: { key: "grove.saveHandoff.oldpage", note: { vault: "/vault-a", path: "Folder/N.md", gen: 1 } } }));
+  restoreDurableHandoff();
+  expect(queuedNote("/vault-a", "Folder/N.md")).toBeUndefined();
+  expect(queuedNote("/vault-a", "Moved/N.md")).toBe("legacy text");
+});
+
+test("a vault switch gives up waiting for a replay whose backend call never answers, and keeps its record", async () => {
+  // S1208 RA review r17: the switch waited for vault quiet without a deadline.
+  vi.useFakeTimers();
+  sealWrites();
+  void queueVaultCreate("note", "Kept.md", "# kept", "/vault-a");
+  unsealWrites();
+  vi.mocked(api.createNote).mockImplementationOnce(() => new Promise(() => {}));
+  void flushHandoff();
+  await vi.advanceTimersByTimeAsync(0);
+  const warn = vi.fn();
+  const open = vi.fn(async (path: string) => ({ path, name: "B" }));
+  let result: boolean | undefined;
+  void commitVaultSwitch("/vault-b", false, {
+    flushNotes: async () => true,
+    dirty: () => false,
+    vault: () => "/vault-a",
+    open,
+    reload: vi.fn(),
+    warn,
+  }, { bus: localSaveBus(), others: [], self: "main" }).then((ok) => { result = ok; });
+  await vi.advanceTimersByTimeAsync(10_100);
+  expect(result).toBe(false);
+  expect(open).not.toHaveBeenCalled();
+  expect(writesSealed()).toBe(false);
+  expect(storedFor("Kept.md")).toHaveLength(1);
+});
+
+test("a rename tells the other windows it moved even when a step right after the backend reply throws", async () => {
+  // S1208 RA review r17: the committed state was set only after the editors and the queue were
+  // retargeted, so a throw there still sent DONE ok: false.
+  const bus = localSaveBus();
+  usePathPeers({ bus, others: ["note-1"], self: "main" });
+  const retarget = vi.fn();
+  const discard = vi.fn();
+  await installPathBarrier({ hold() {}, release() {}, flush: async () => true, retarget, discard, moved: async () => {} }, { bus, self: "note-1" });
+  const notes = editors();
+  const ws = renameWs(notes, "Old.md");
+  vi.spyOn(notes, "move").mockImplementation(() => { throw new Error("editor move failed"); });
+  await expect(renameFile(ws, "Old.md", "New")).rejects.toThrow("editor move failed");
+  expect(retarget).toHaveBeenCalledOnce();
+  expect(discard).not.toHaveBeenCalled();
+  expect(ws.followMove).toHaveBeenCalledOnce();
+  expect(workPending()).toBe(false);
 });

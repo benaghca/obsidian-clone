@@ -917,6 +917,52 @@ The r13 follow-ups (findings item 14, the cancellation-notice wording) are still
   - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
 - **Line count.** Against 0163ba8 with these fixes, the branch is +7383/−315 in 60 files.
 
+## Review r17 (REVIEW_RA_r17.md, verdict FAIL at 74908f9): what changed
+
+The r13 follow-ups (findings item 14, the cancellation-notice wording) are still not started.
+
+- **Blocker: a failed older replacement went back over the newer one.** Fixed with one rule for storage and replay: per record key, the newest accepted payload supersedes the older ones, and the next payload for a key is not sent while an older one is still out.
+  - **Accept (`submitBytes`):** a new payload for the same file and operation removes any older one still queued, and that older caller is resolved. The file gets the newer bytes.
+  - **Failure:** an older payload that fails while a newer one is queued under its key is not put back. It is resolved as superseded, so it can never be stored over the newer record or sent after it. Notes and settings already put a failed one back only when nothing newer was queued.
+  - **Replay order (`flushHandoff`):** a note, setting, create or attachment whose key still has an older payload in flight stays queued until that one settles. The flush then reports not done and retries. So the older can no longer land after the newer.
+  - **Tests:**
+    - "a failed older replacement is not put back over the newer one, in storage or in the replay": after a later commit only B is stored, and the replay sends only B.
+    - "a newer replacement waits until the older one still out has settled": B is not sent while A is out, then both land in order.
+    - Both fail on 74908f9.
+- **Blocker: a restart lost a create's number.** Fixed. A create's number (`seq`) is now stored in its record body (`structRecord`) and restored by the loader. The key id comes from one place (`createId`), and retargeting uses it. Two creates accepted for one path stay two records through a restart and a move. Test: "two restored creates of one path stay two records when their folder moves", which fails on 74908f9 (one record left).
+- **Blocker: a move dropped the old record before writing the new one.** Fixed.
+  - **Move order (`moveRecord`):** `retargetHandoff` moves every item record this way: notes, creates, attachments and property edits. The new record is written first, with `movedFrom: { key, raw }` naming the old key and its exact text, and read back. Only then is the old key removed, and only while it still holds that text.
+  - **Refused new write:** the job keeps its old key, and its record is rewritten there with the new path. If that is refused too, the old record stays as it was. `ownItem` now records a job's text only when storage took it, so the acknowledgement still matches what is stored.
+  - **Interrupted move:** if the page stops between the two writes, the next load runs `settleMoves` before reading anything. A record that names a `movedFrom` key still holding exactly the moved text removes that key, so only the new record replays.
+  - **Legacy notes:** a note from a legacy single-record blob gets its own item record first, naming the legacy entry (`movedFrom: { key, note: { vault, path, gen } }`). The entry is stripped from the blob only after that write is confirmed, and `settleMoves` strips it if the page stopped in between. A legacy note that a newer snapshot at the destination supersedes is just stripped, and an item one is acknowledged.
+  - **Tests:**
+    - "a move whose new record storage refuses keeps the old record", with storage throwing on the destination key;
+    - "a move interrupted between its two writes is settled at the next load", with storage throwing on removal;
+    - "a legacy note record moves to its own record before the legacy entry goes, and an interrupted move settles".
+    - All three fail on 74908f9.
+- **Should-fix: the switch could wait forever on a replay.** Fixed. Both quiet waits in `commitVaultSwitch` (before the barrier, and after sealing) are bounded by `QUIET_WAIT_MS` (10 s, as the work wait). Not quiet by then, the switch is refused as for a pending save: unsealed, peers thawed, the usual message. The replay's record stays queued or in flight. Test: "a vault switch gives up waiting for a replay whose backend call never answers, and keeps its record". It fails on 74908f9, where the switch never returned.
+- **Should-fix: a throw right after the backend rename could still report an abort.** Fixed in `relocateHeld`: `moved` is set at the backend's reply.
+  - **The sync steps:** the editor move, canvas and drawing retargets, the queue retarget and the hold release each run on their own and hand any error to the caller. They still run in that reply's turn.
+  - **The async steps:** the follow-up flushes, `followMove` and the links offer run after them, each on its own.
+  - **Result:** the other windows always get DONE `ok: true` once the file moved, and the error is reported after.
+  - **Test:** "a rename tells the other windows it moved even when a step right after the backend reply throws" (the editor move throws). It fails on 74908f9, where there was no retarget in the other window.
+- **Should-fix: stranded peer holds.** Recorded in r15 and r16 and accepted by the review; unchanged.
+- **Nit: the durability comment was too broad.** The comment in `quitFlush.ts` now says exactly when a stored record goes:
+  - when its own payload's write is acknowledged;
+  - when a newer payload for the same file and operation takes over its key (a failed older one is not put back over it).
+
+  It also says a move writes and reads back the new key before the old one goes, and that what storage refuses to hold is kept in memory only. The keep then reports it could not keep it, and the close asks.
+- **Tests' isolation.** `resetHandoffForTests` also resets the quiet chain, so a test whose replay never answers does not hold up the next test's switch.
+- **Harness.** `scripts/ra-day/verify.sh` old mode adds the eight r17 regression tests against 74908f9. I ran the same swaps by hand; I did not run `verify.sh`.
+- **Checks run (narrow, through gheavy; both heavy slots were busy):**
+  - `tsc --noEmit` clean.
+  - Vitest:
+    - `saveBoundary`: 37 of 37;
+    - every test file that renames, moves, or uses the path barrier, the handoff queue or store, the vault switch, tracked work, bookmarks or the close, plus `links/*` and `commands`: 22 files, 344 of 344.
+  - Old code, by hand: each of the eight regression tests fails on 74908f9 at its assertion, with only its file swapped back.
+  - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
+- **Line count.** Against 0163ba8 with these fixes, the branch is +7767/−343 in 60 files.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.

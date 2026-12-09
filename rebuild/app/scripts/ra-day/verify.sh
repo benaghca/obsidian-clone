@@ -5,7 +5,8 @@
 # old: each regression test against the version of the file(s) it covers before its fix (main for
 #      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
 #      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's, dee154f for r8's, 933e08d for r9's, 2145a37 for r10's, 3e88c43 for r11's, c404987 for r12's, the
-#      merge 2550d01 for r14's, 9fa7be6 for r15's, 50d7b0f for r16's). Each must
+#      merge 2550d01 for r14's, 9fa7be6 for r15's, 50d7b0f for r16's,
+#      74908f9 for r17's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
@@ -223,6 +224,17 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail 50d7b0f src/vaultSwitch.ts "a window with a replay still waiting for the backend does not agree to a vault switch" npx vitest run src/saveBoundary.test.ts
   expect_fail 50d7b0f src/vaultWrite.ts "a folder create that meets a file of that name stays queued, not reported as a folder" npx vitest run src/saveBoundary.test.ts
   expect_fail 50d7b0f src/vaultWrite.ts "a restored attachment record whose bytes cannot be decoded stays queued and stored" npx vitest run src/saveBoundary.test.ts
+  # Review r17's fixes, against 74908f9: a failed older replacement went back over the newer one,
+  # a create's number was lost at a restart, a move dropped the old record first, the switch's
+  # quiet wait had no deadline, and the committed rename state came late.
+  expect_fail 74908f9 src/vaultWrite.ts "a failed older replacement is not put back over the newer one, in storage or in the replay" npx vitest run src/saveBoundary.test.ts
+  expect_fail 74908f9 src/vaultWrite.ts "a newer replacement waits until the older one still out has settled" npx vitest run src/saveBoundary.test.ts
+  expect_fail 74908f9 src/vaultWrite.ts "two restored creates of one path stay two records when their folder moves" npx vitest run src/saveBoundary.test.ts
+  expect_fail 74908f9 src/vaultWrite.ts "a move whose new record storage refuses keeps the old record" npx vitest run src/saveBoundary.test.ts
+  expect_fail 74908f9 src/vaultWrite.ts "a move interrupted between its two writes is settled at the next load" npx vitest run src/saveBoundary.test.ts
+  expect_fail 74908f9 src/vaultWrite.ts "a legacy note record moves to its own record before the legacy entry goes, and an interrupted move settles" npx vitest run src/saveBoundary.test.ts
+  expect_fail 74908f9 src/vaultSwitch.ts "a vault switch gives up waiting for a replay whose backend call never answers, and keeps its record" npx vitest run src/saveBoundary.test.ts
+  expect_fail 74908f9 src/fileOps.ts "a rename tells the other windows it moved even when a step right after the backend reply throws" npx vitest run src/saveBoundary.test.ts
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then

@@ -162,6 +162,7 @@ interface ConfigSnap {
 }
 
 interface RawHandoff {
+  seq?: number;
   vault?: string;
   path?: string;
   from?: string;
@@ -211,10 +212,68 @@ const flying = new Map<string, number>();
 const owned = new WeakMap<object, string>();
 let createSeq = 0;
 
-/** Store `value` as `job`'s record under `key`, and remember it as the text that job owns. */
+/**
+ * Store `value` as `job`'s record under `key`, and remember it as the text that job owns. A
+ * refused write leaves what the job owned before (review r17): that is what storage still holds.
+ */
 function ownItem(job: object, key: string, value: unknown): boolean {
+  if (!writeItem(key, value)) return false;
   owned.set(job, JSON.stringify(value));
-  return writeItem(key, value);
+  return true;
+}
+
+/**
+ * Move `job`'s stored record from `oldKey` to `newKey` (S1208 RA review r17). The new record is
+ * written first, naming the old key and its exact text (`movedFrom`), and read back. Only then is
+ * the old key dropped, and only while it still holds that text. A crash between the two leaves
+ * both; loadStored keeps the new one (settleMoves). A refused new write keeps the old key as the
+ * job's: its record is rewritten in place where storage allows, and stays as it was otherwise.
+ * Returns the key the job owns now.
+ */
+function moveRecord(job: object, oldKey: string, newKey: string, value: Record<string, unknown>): string {
+  if (oldKey === newKey) {
+    ownItem(job, newKey, value);
+    return newKey;
+  }
+  const disk = storage();
+  let oldRaw: string | null = null;
+  try { oldRaw = disk?.getItem(oldKey) ?? null; } catch { oldRaw = null; }
+  const body = oldRaw === null ? value : { ...value, movedFrom: { key: oldKey, raw: oldRaw } };
+  if (!ownItem(job, newKey, body)) {
+    ownItem(job, oldKey, value);
+    return oldKey;
+  }
+  if (disk && oldRaw !== null) {
+    try {
+      if (disk.getItem(oldKey) === oldRaw) disk.removeItem(oldKey);
+    } catch { /* left for loadStored: the new record names it */ }
+  }
+  return newKey;
+}
+
+/**
+ * A move that stopped between its two writes (moveRecord, and a legacy note's move): the new
+ * record names the old one, which goes if it still holds exactly what was moved (review r17).
+ */
+function settleMoves(disk: Storage): void {
+  for (const key of storedKeys(disk)) {
+    let saved: { movedFrom?: { key?: unknown; raw?: unknown; note?: { vault?: unknown; path?: unknown; gen?: unknown } } } | null = null;
+    try { saved = JSON.parse(disk.getItem(key) ?? "null"); } catch { saved = null; }
+    const from = saved && typeof saved === "object" ? saved.movedFrom : undefined;
+    if (!from || typeof from.key !== "string" || from.key === key) continue;
+    try {
+      if (typeof from.raw === "string") {
+        if (disk.getItem(from.key) === from.raw) disk.removeItem(from.key);
+      } else if (from.note && typeof from.note.vault === "string" && typeof from.note.path === "string") {
+        const { vault, path } = from.note as { vault: string; path: string };
+        const gen = typeof from.note.gen === "number" ? from.note.gen : 0;
+        stripLegacy(from.key, (body) => ({
+          ...body,
+          notes: (body.notes ?? []).filter((note) => !(note.vault === vault && note.path === path && (note.gen ?? 0) <= gen)),
+        }));
+      }
+    } catch { /* the next load tries again */ }
+  }
 }
 const knownKeys = new Set<string>([STORE]);
 let captureDirty: () => DirtySnap[] = () => [];
@@ -437,13 +496,21 @@ function canSubmit(vault: string, path?: string): boolean {
   return true;
 }
 
-function moveItemKey(oldKey: string, kind: ItemKind, id: string): string {
-  const next = itemKey(pageStoreOf(oldKey), kind, id);
-  if (oldKey !== next && itemKind(oldKey)) dropKey(oldKey);
-  return next;
+/**
+ * A create's key id. Its number (`seq`) is stored in its record and restored with it, so two
+ * creates accepted for one path stay two records through a restart and a move (review r17).
+ */
+function createId(job: StructHandoff): string {
+  return `${job.vault}\0${job.path}\0${job.kind}${job.seq !== undefined ? `\0${job.seq}` : ""}`;
+}
+
+function structRecord(job: StructHandoff): Record<string, unknown> {
+  return { vault: job.vault, kind: job.kind, path: job.path, content: job.content, ...(job.seq !== undefined ? { seq: job.seq } : {}) };
 }
 
 export function retargetHandoff(vault: string, under: (path: string) => boolean, swap: (path: string) => string): void {
+  // Each record is moved with its new one written and confirmed before the old one goes
+  // (moveRecord, review r17). One a newer snapshot at the destination supersedes just goes.
   for (const saved of [...notes.values()]) {
     if (saved.vault !== vault || !under(saved.path)) continue;
     const from = saved.path;
@@ -451,35 +518,45 @@ export function retargetHandoff(vault: string, under: (path: string) => boolean,
     saved.path = swap(saved.path);
     const id = noteKey(saved.vault, saved.path);
     const prev = notes.get(id);
-    if (itemKind(saved.key)) saved.key = moveItemKey(saved.key, "n", id);
-    else stripLegacy(saved.key, (body) => ({
+    const stripOld = (key: string) => stripLegacy(key, (body) => ({
       ...body,
-      notes: (body.notes ?? []).filter((note) => !(note.vault === vault && note.path === from)),
+      notes: (body.notes ?? []).filter((note) => !(note.vault === vault && note.path === from && (note.gen ?? 0) <= saved.gen)),
     }));
-    if (!prev || prev.gen <= saved.gen) {
-      notes.set(id, saved);
-      if (itemKind(saved.key)) ownItem(saved, saved.key, noteRecord(saved));
+    if (prev && prev.gen > saved.gen) {
+      if (itemKind(saved.key)) ackRecord(saved.key, owned.get(saved), (body) => body);
+      else stripOld(saved.key);
+      continue;
+    }
+    notes.set(id, saved);
+    if (itemKind(saved.key)) {
+      saved.key = moveRecord(saved, saved.key, itemKey(pageStoreOf(saved.key), "n", id), noteRecord(saved));
+    } else {
+      // A legacy (single-record) note gets its own item record, written and confirmed first,
+      // naming the legacy entry it replaces; then that entry is stripped (review r17).
+      const legacy = saved.key;
+      const next = itemKey(pageStoreOf(legacy), "n", id);
+      if (ownItem(saved, next, { ...noteRecord(saved), movedFrom: { key: legacy, note: { vault, path: from, gen: saved.gen } } })) {
+        saved.key = next;
+        stripOld(legacy);
+      }
     }
   }
   for (const job of structural) if (job.vault === vault && under(job.path)) {
     job.path = swap(job.path);
     if (itemKind(job.key)) {
-      job.key = moveItemKey(job.key, "s", `${job.vault}\0${job.path}\0${job.kind}${job.seq !== undefined ? `\0${job.seq}` : ""}`);
-      ownItem(job, job.key, { vault: job.vault, kind: job.kind, path: job.path, content: job.content });
+      job.key = moveRecord(job, job.key, itemKey(pageStoreOf(job.key), "s", createId(job)), structRecord(job));
     }
   }
   for (const job of bytesJobs) if (job.vault === vault && under(job.path)) {
     job.path = swap(job.path);
     if (itemKind(job.key)) {
-      job.key = moveItemKey(job.key, "b", `${job.vault}\0${job.path}\0${job.op}`);
-      ownItem(job, job.key, { vault: job.vault, path: job.path, op: job.op, b64: job.b64 });
+      job.key = moveRecord(job, job.key, itemKey(pageStoreOf(job.key), "b", `${job.vault}\0${job.path}\0${job.op}`), { vault: job.vault, path: job.path, op: job.op, b64: job.b64 });
     }
   }
   for (const job of propJobs) if (job.vault === vault && under(job.path)) {
     job.path = swap(job.path);
     if (itemKind(job.key)) {
-      job.key = moveItemKey(job.key, "p", `${job.vault}\0${job.path}\0${job.ord}`);
-      ownItem(job, job.key, { vault: job.vault, path: job.path, edit: job.edit, ord: job.ord });
+      job.key = moveRecord(job, job.key, itemKey(pageStoreOf(job.key), "p", `${job.vault}\0${job.path}\0${job.ord}`), { vault: job.vault, path: job.path, edit: job.edit, ord: job.ord });
     }
   }
 }
@@ -572,7 +649,7 @@ function persistOwn(): boolean {
   }
   for (const job of structural) {
     if (!job.key.startsWith(STORE + ".")) continue;
-    put(job.key, { vault: job.vault, kind: job.kind, path: job.path, content: job.content }, job);
+    put(job.key, structRecord(job), job);
   }
   for (const job of bytesJobs) {
     if (!job.key.startsWith(STORE + ".")) continue;
@@ -714,6 +791,7 @@ function takeNote(key: string, note: { vault?: string; path?: string; text?: str
 function loadStored(): void {
   const disk = storage();
   if (!disk) return;
+  settleMoves(disk);
   for (const key of storedKeys(disk)) {
     knownKeys.add(key);
     let saved: RawHandoff | null = null;
@@ -734,7 +812,7 @@ function loadStored(): void {
     }
     if (kind === "s") {
       if ((saved.kind !== "note" && saved.kind !== "folder") || typeof saved.path !== "string" || typeof saved.vault !== "string") continue;
-      structural.push(load({ vault: saved.vault, kind: saved.kind, path: saved.path, content: saved.content ?? "", key }));
+      structural.push(load({ vault: saved.vault, kind: saved.kind, path: saved.path, content: saved.content ?? "", key, ...(typeof saved.seq === "number" ? { seq: saved.seq } : {}) }));
       continue;
     }
     if (kind === "b") {
@@ -929,8 +1007,9 @@ export async function writeVaultConfig(name: string, text: string, source = sour
 
 export function queueVaultCreate(kind: "note" | "folder", path: string, content = "", source = sourceVault()): Promise<FileEntry> {
   return new Promise((resolve) => {
-    const seq = ++createSeq;
-    structural.push({ vault: source, kind, path, content, key: ownKey("s", `${source}\0${path}\0${kind}\0${seq}`), seq, resolve });
+    const job: StructHandoff = { vault: source, kind, path, content, key: "", seq: ++createSeq, resolve };
+    job.key = ownKey("s", createId(job));
+    structural.push(job);
     persistOwn();
   });
 }
@@ -942,7 +1021,15 @@ export function submitBytes(source: string, path: string, bytes: Uint8Array, op:
     return track(work).then(() => {});
   }
   return new Promise((resolve) => {
-    bytesJobs.push({ vault: source, path, op, b64: encodeBytes(bytes), key: ownKey("b", `${source}\0${path}\0${op}`), resolve });
+    const key = ownKey("b", `${source}\0${path}\0${op}`);
+    // One rule for storage and replay (S1208 RA review r17): a newer payload for the same file
+    // and operation supersedes an older one still queued. It is the one stored under the key and
+    // the one sent; the older caller is done (the file gets the newer bytes).
+    for (let i = bytesJobs.length - 1; i >= 0; i--) {
+      if (bytesJobs[i].key !== key) continue;
+      bytesJobs.splice(i, 1)[0].resolve?.();
+    }
+    bytesJobs.push({ vault: source, path, op, b64: encodeBytes(bytes), key, resolve });
     persistOwn();
   });
 }
@@ -987,10 +1074,19 @@ export async function flushHandoff(): Promise<boolean> {
   if (propReplay) await propReplay;
   if (writesSealed()) return false;
   const vault = backendRoot();
-  const noteEntries = [...notes.values()].filter((note) => note.vault === vault && !heldBack(note.path));
-  const configEntries = [...configs.values()].filter((config) => config.vault === vault);
-  const jobs = structural.filter((job) => job.vault === vault && !heldBack(job.path));
-  const files = bytesJobs.filter((job) => job.vault === vault && !heldBack(job.path));
+  // A payload whose key still has an older one in flight waits for it to settle, so the older
+  // can never land after the newer (S1208 RA review r17). It stays queued; the flush reports
+  // that and retries.
+  let waiting = false;
+  const free = (key: string) => {
+    if (!flying.has(key)) return true;
+    waiting = true;
+    return false;
+  };
+  const noteEntries = [...notes.values()].filter((note) => note.vault === vault && !heldBack(note.path) && free(note.key));
+  const configEntries = [...configs.values()].filter((config) => config.vault === vault && free(config.key));
+  const jobs = structural.filter((job) => job.vault === vault && !heldBack(job.path) && free(job.key));
+  const files = bytesJobs.filter((job) => job.vault === vault && !heldBack(job.path) && free(job.key));
   const props = propJobs.filter((job) => job.vault === vault && !heldBack(job.path) && !job.replaying);
   const copyJobs = copies.filter((job) => job.vault === vault && !heldBack(job.from) && !heldBack(job.path));
   const deferred = later.filter((job) => job.vault === vault);
@@ -1135,7 +1231,10 @@ export async function flushHandoff(): Promise<boolean> {
           return;
         }
         failed = true;
-        if (!bytesJobs.includes(job)) bytesJobs.push(job);
+        // A newer payload accepted for this key while this one was out supersedes it: the
+        // older one is not put back behind it, in the queue or in storage (review r17).
+        if (bytesJobs.some((other) => other !== job && other.key === job.key)) job.resolve?.();
+        else if (!bytesJobs.includes(job)) bytesJobs.push(job);
       }
     })),
     ...(propDone ? [track(propDone)] : []),
@@ -1176,9 +1275,9 @@ export async function flushHandoff(): Promise<boolean> {
       }
     })),
   ]);
-  if (failed || retryLanes) scheduleRetry();
+  if (failed || retryLanes || waiting) scheduleRetry();
   else if (!handoffPending(vault)) clearRetry();
-  return !failed;
+  return !failed && !waiting;
 }
 
 function isExisting(err: unknown): boolean {
@@ -1272,6 +1371,7 @@ export function resetHandoffForTests(): void {
   obsLastAt = 0;
   propReplay = null;
   flying.clear();
+  quiet = Promise.resolve();
   sending.clear();
   sendingConfig.clear();
   captureDirty = () => [];

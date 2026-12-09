@@ -108,6 +108,23 @@ async function settleWork(): Promise<void> {
   window.clearTimeout(timer);
 }
 
+/**
+ * Vault quiet (every write and replay this page sent has settled), waited for at most
+ * QUIET_WAIT_MS (S1208 RA review r17): a backend call that never answers must not hold the switch
+ * forever. False when it is still not quiet; the replay's record stays queued or in flight.
+ */
+const QUIET_WAIT_MS = 10_000;
+async function quietWithin(): Promise<boolean> {
+  let timer = 0;
+  let quiet = false;
+  await Promise.race([
+    vaultQuiet().then(() => { quiet = true; }),
+    new Promise<void>((resolve) => { timer = window.setTimeout(resolve, QUIET_WAIT_MS); }),
+  ]);
+  window.clearTimeout(timer);
+  return quiet;
+}
+
 /** The switch's refusal, naming tracked work that still runs. */
 function pendingMessage(create: boolean, peerWork: readonly string[] = []): string {
   const work = pendingWork();
@@ -325,7 +342,10 @@ export function createVaultCoordinator(hooks: SealHooks) {
         setPageVault(oldRoot);
         setBackendRoot(oldRoot);
       }
-      await vaultQuiet();
+      if (!(await quietWithin())) {
+        warn(pendingMessage(create));
+        return false;
+      }
       // A previous attempt can leave a queue. Drain it before treating it as a reason to abort.
       if (handoffPending(backendRoot())) {
         const drained = await flushHandoff();
@@ -357,8 +377,8 @@ export function createVaultCoordinator(hooks: SealHooks) {
         return false;
       }
       seal(id);
-      await vaultQuiet();
-      if (lost || stillDirty(deps, oldRoot)) {
+      const quiet = await quietWithin();
+      if (lost || !quiet || stillDirty(deps, oldRoot)) {
         unseal(id);
         await thawPeers(peers, id);
         await flushLocal(deps);
