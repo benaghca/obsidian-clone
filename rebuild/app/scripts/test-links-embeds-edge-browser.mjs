@@ -215,15 +215,19 @@ Code \`[[ZzledgeTarget]]\`.
     ws.view.focus();
   });
   await send('Input.insertText', { text: '\n[[Zzledge sec' });
-  // Until CodeMirror's measure places the tooltip (it is parked at top -10000px first), the
-  // footer is not there yet; it comes in that same measure (S1208 RA review r8: the close's
-  // input guard made the list show a frame before its placement).
-  await wait(() => run(() => [...document.querySelectorAll('.cm-completionLabel')].some((el) => el.textContent === 'Zzledge secret')
-    && document.querySelector('.cm-tooltip.cm-link-suggest')?.style.top !== '-10000px'), 'alias suggestion', 40);
-  const suggestion = await run(() => {
-    const row = [...document.querySelectorAll('.cm-link-suggest li')].find((li) => li.querySelector('.cm-completionLabel')?.textContent === 'Zzledge secret');
-    return { detail: row?.querySelector('.cm-completionDetail')?.textContent ?? '', footer: document.querySelector('.cm-link-suggest-footer')?.textContent ?? '' };
+  // The suggestion counts once it is visible: the link-suggest tooltip that holds the row exists
+  // and CodeMirror's measure has placed it (a new tooltip is parked at top -10000px first, and the
+  // footer is added in the measure that places it). Row, placement and footer are read from that
+  // same tooltip (S1208 RA review r8, r9).
+  const visibleSuggestion = () => run(() => {
+    const tip = [...document.querySelectorAll('.cm-tooltip.cm-link-suggest')]
+      .find((el) => [...el.querySelectorAll('.cm-completionLabel')].some((label) => label.textContent === 'Zzledge secret'));
+    if (!tip || tip.style.top === '-10000px') return null;
+    const row = [...tip.querySelectorAll('li')].find((li) => li.querySelector('.cm-completionLabel')?.textContent === 'Zzledge secret');
+    return { detail: row?.querySelector('.cm-completionDetail')?.textContent ?? '', footer: tip.querySelector('.cm-link-suggest-footer')?.textContent ?? '' };
   });
+  await wait(async () => !!(await visibleSuggestion()), 'alias suggestion', 40);
+  const suggestion = await visibleSuggestion();
   check(suggestion.detail === 'ZzledgeTarget' && suggestion.footer.includes('to link heading'), `alias completion names the note (${suggestion.detail})`);
   await press('Escape');
 
