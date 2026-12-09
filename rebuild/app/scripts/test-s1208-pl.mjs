@@ -270,31 +270,76 @@ await withBrowser(async ({ run, send, open, read, move, click, double, press, ch
   });
   check(dotUnder, 'The label covers the place of both facing connection points');
   check((await covered()).every(l => l.hidden === 0), 'With nothing selected, the label is fully visible');
+  // What a label shows on hover: a hole for a dot under it, the dot drawn, and its cursor.
+  const shows = id => run(id => {
+    const label = document.querySelector(`.canvas-edge-label[data-edge-id="${id}"]`);
+    return { hole: label.classList.contains('has-hole'), pointed: document.querySelectorAll('.canvas-node.is-pointed, .canvas-node-connection-point.is-pointed').length, cursor: getComputedStyle(label).cursor };
+  }, id);
+  // A point on the label away from the dots (measured when used: the board may have moved).
+  const spotOf = () => run(() => { const r = document.querySelector('.canvas-edge-label[data-edge-id="ab"]').getBoundingClientRect(); return { x: r.left + 8, y: r.top + r.height / 2 }; });
+  // The label is whole: nothing shown through it, and it is the element at each of nine
+  // points over it, except where its own edge's reconnect handles are drawn (a press on
+  // the label selects its edge, and those handles are drawn over the label).
+  const whole = async (id = 'ab') => {
+    const s = await shows(id);
+    const hidden = await run(id => {
+      const label = document.querySelector(`.canvas-edge-label[data-edge-id="${id}"]`), r = label.getBoundingClientRect();
+      const xs = [r.left + 2, r.left + r.width / 2, r.right - 2], ys = [r.top + 2, r.top + r.height / 2, r.bottom - 2];
+      return xs.flatMap(x => ys.map(y => document.elementFromPoint(x, y))).filter(e => !label.contains(e) && !e?.matches(`.canvas-edge-end[data-edge-id="${id}"]`)).map(e => e?.className ?? null);
+    }, id);
+    const ok = !s.hole && !s.pointed && s.cursor === 'pointer' && !hidden.length;
+    if (!ok) console.log('  whole:', JSON.stringify({ ...s, hidden }));
+    return ok;
+  };
+
   // Hover alone, nothing selected: the pointer on Alpha's right dot (its half inside
-  // the card), under the label, reaches the dot, which shows through a hole in the label.
+  // the card), under the label. The label keeps the pointer and shows the dot through
+  // a hole, with the crosshair; a drag from there connects from Alpha's right side.
   const dot = await run(() => { const r = document.querySelector('[data-node-id="a"]').getBoundingClientRect(); return { x: r.right - 4, y: r.top + r.height / 2 }; });
   await move({ x: dot.x - 40, y: dot.y }); await move(dot); await sleep(100);
   check(await run(p => {
-    const d = document.querySelector('[data-node-id="a"] .canvas-node-connection-point[data-side="right"]'), label = document.querySelector('.canvas-edge-label[data-edge-id="ab"]');
-    return !document.querySelector('.canvas-node.is-selected') && document.elementFromPoint(p.x, p.y) === d && d.matches(':hover') && getComputedStyle(d, '::after').opacity === '1' && label.classList.contains('has-hole');
-  }, dot), "Hovering Alpha's covered right dot, with nothing selected, reaches the dot and shows it through the label");
+    const d = document.querySelector('[data-node-id="a"] > .canvas-node-connection-point[data-side="right"]'), label = document.querySelector('.canvas-edge-label[data-edge-id="ab"]');
+    return !document.querySelector('.canvas-node.is-selected') && label.contains(document.elementFromPoint(p.x, p.y)) && getComputedStyle(d).display === 'block' && getComputedStyle(d, '::after').opacity === '1' && label.classList.contains('has-hole') && getComputedStyle(label).cursor === 'crosshair';
+  }, dot), "Hovering Alpha's covered right dot, with nothing selected, shows the dot through the label");
   await drag(dot, await centre('[data-node-id="c"]'));
+  // Checked at once, with the pointer still on Gamma (the new edge's handle sits on the
+  // label, so its points are not sampled here).
+  check(await run(p => { const s = document.querySelector('.canvas-edge-label[data-edge-id="ab"]'); return !s.classList.contains('has-hole') && !document.querySelector('.is-pointed') && s.contains(document.elementFromPoint(p.x, p.y)); }, await spotOf()), 'Right after the drag, before the pointer moves, the label is whole');
   doc = JSON.parse(await read());
   const created = doc.edges.find(e => e.id !== 'ab');
   check(created && created.fromNode === 'a' && created.fromSide === 'right' && created.toNode === 'c' && doc.edges.length === 2, `Dragging from Alpha's covered side creates an edge from its right side to Gamma (${JSON.stringify(created)})`);
   check(doc.edges.find(e => e.id === 'ab').label === 'follow up later', 'The labelled edge is unchanged');
-  // Away from the dot (and with the new edge, whose handle sits there, unselected)
-  // the label is whole again and takes clicks.
   await click(await empty()); await sleep(100);
-  const labelSpot = await run(() => { const r = document.querySelector('.canvas-edge-label[data-edge-id="ab"]').getBoundingClientRect(); return { x: r.left + 8, y: r.top + r.height / 2 }; });
-  await move(labelSpot); await sleep(50);
-  const whole = { passing: await run(() => document.querySelectorAll('.canvas-edge-label.is-passing, .canvas-edge-label.has-hole').length), hidden: (await covered()).map(l => l.hidden) };
-  check(!whole.passing && whole.hidden.every(n => n === 0), `Off the dot, the label is whole again (${JSON.stringify(whole)})`);
+  await move(await spotOf()); await sleep(50);
+  check(await whole(), 'Off the dot, the label is whole');
 
-  // Alpha selected: the label stays whole, and its right resize handle, where the
-  // label covers it, still resizes.
+  // A drag from the covered dot that is cancelled, or released on the empty board,
+  // leaves the label whole at once, with the pointer where it stopped.
+  const nowhere = await empty(), edgeCount = JSON.parse(await read()).edges.length;
+  await move({ x: dot.x - 40, y: dot.y }); await move(dot); await sleep(50);
+  check((await shows('ab')).hole, 'Hovering the covered dot again shows it');
+  await mouse('mousePressed', dot, { buttons: 1 });
+  for (let i = 1; i <= 8; i++) { await mouse('mouseMoved', { x: dot.x + (nowhere.x - dot.x) * i / 8, y: dot.y + (nowhere.y - dot.y) * i / 8 }, { buttons: 1 }); await sleep(16); }
+  await press('Escape'); await mouse('mouseReleased', nowhere, { buttons: 0 }); await sleep(150);
+  check(await whole(), 'After Escape cancels a drag from the covered dot, the label is whole at once');
+  await move({ x: dot.x - 40, y: dot.y }); await move(dot); await sleep(50);
+  await drag(dot, nowhere);
+  check(await whole(), 'After a drag from the covered dot is released on the empty board, the label is whole at once');
+  await press('Escape'); await sleep(200);
+  check(JSON.parse(await read()).edges.length === edgeCount, 'Neither drag added an edge');
+  // A wheel pan under a still pointer that was showing the dot.
+  await move({ x: dot.x - 40, y: dot.y }); await move(dot); await sleep(50);
+  check((await shows('ab')).hole, 'Hovering the covered dot once more shows it');
+  await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: dot.x, y: dot.y, deltaX: 0, deltaY: 120 }); await sleep(500);
+  check(await whole(), 'After a wheel pan with the pointer still, the label is whole');
+  await click('[aria-label="Reset zoom"]'); await sleep(300);
+
+  // Alpha selected: the label stays whole. Over its right resize handle, where the
+  // label covers it, the label shows the resize cursor and a drag resizes Alpha; a
+  // click or right-click there stays the label's.
   await click(await empty()); await sleep(100);
-  await click(await run(() => { const r = document.querySelector('[data-node-id="a"]').getBoundingClientRect(); return { x: r.left + 40, y: r.top + 30 }; })); await sleep(150);
+  const selectAlpha = async () => { await click(await run(() => { const r = document.querySelector('[data-node-id="a"]').getBoundingClientRect(); return { x: r.left + 40, y: r.top + 30 }; })); await sleep(150); };
+  await selectAlpha();
   check(await run(() => document.querySelector('[data-node-id="a"]').classList.contains('is-selected')) && (await covered()).every(l => l.hidden === 0), 'With Alpha selected, the label is still fully visible');
   const grip = await run(() => {
     const l = document.querySelector('.canvas-edge-label[data-edge-id="ab"]').getBoundingClientRect(), a = document.querySelector('[data-node-id="a"]').getBoundingClientRect();
@@ -302,17 +347,26 @@ await withBrowser(async ({ run, send, open, read, move, click, double, press, ch
   });
   check(grip.clear, 'The label covers part of Alpha\'s right resize handle away from the dot');
   await move({ x: grip.x - 40, y: grip.y }); await move(grip); await sleep(50);
-  check(await run(p => !!document.elementFromPoint(p.x, p.y)?.matches('[data-node-id="a"] > .canvas-node-resizer[data-resize="right"]'), grip), "Alpha's right resize handle is reached under the label");
+  check(await run(p => document.querySelector('.canvas-edge-label[data-edge-id="ab"]').contains(document.elementFromPoint(p.x, p.y)) && document.elementsFromPoint(p.x, p.y).some(e => e.matches('[data-node-id="a"] > .canvas-node-resizer[data-resize="right"]')), grip) && (await shows('ab')).cursor === 'ew-resize', "Over Alpha's covered resize handle the label shows the resize cursor");
   const beforeResize = await read();
   await drag(grip, { x: grip.x - 40, y: grip.y });
   check(JSON.parse(await read()).nodes.find(n => n.id === 'a').width === 160, `Dragging that handle resizes Alpha (width ${JSON.parse(await read()).nodes.find(n => n.id === 'a').width})`);
   await chord('z'); await sleep(400);
   check(await read() === beforeResize, 'Undo restores the size');
+  await selectAlpha();
+  const gripMenu = await removeVia(grip, 'Delete');
+  doc = JSON.parse(await read());
+  check(!doc.edges.some(e => e.id === 'ab') && doc.nodes.some(n => n.id === 'a'), `Right-clicking the label over Alpha's selected resize handle deletes the edge, not Alpha (menu: ${gripMenu.titles.join(', ')})`);
+  await chord('z'); await sleep(400);
+  check(await read() === beforeResize, 'Undo puts the edge back');
+  await selectAlpha();
+  await click(grip); await sleep(150);
+  check(await run(() => document.querySelector('.canvas-edge-label[data-edge-id="ab"]').classList.contains('is-selected') && !document.querySelector('[data-node-id="a"]').classList.contains('is-selected')) && await read() === beforeResize, 'Clicking the label over that handle selects the edge and resizes nothing');
 
   // Reconnect: select the labelled edge (the label is on top again, its handles above
   // it) and drag its "to" handle, which lies over the label, onto Delta.
   await click(await empty()); await sleep(100);
-  await click(labelSpot); await sleep(150);
+  await click(await spotOf()); await sleep(150);
   const handle = await centre('.canvas-edge-end[data-edge-id="ab"][data-edge-end="to"]');
   check(await run(p => !!document.elementFromPoint(p.x, p.y)?.matches('.canvas-edge-end[data-edge-id="ab"][data-edge-end="to"]') && document.elementsFromPoint(p.x, p.y).some(e => e.matches('.canvas-edge-label')), handle), 'The selected edge\'s "to" handle is on top, over its label');
   await drag(handle, await centre('[data-node-id="d"]'));
@@ -322,9 +376,124 @@ await withBrowser(async ({ run, send, open, read, move, click, double, press, ch
   // A double-click on that handle still edits the label beneath it.
   await chord('z'); await sleep(400);
   await click(await empty()); await sleep(100);
-  await click(labelSpot); await sleep(150);
+  await click(await spotOf()); await sleep(150);
   await double(await centre('.canvas-edge-end[data-edge-id="ab"][data-edge-end="to"]')); await sleep(100);
   check(await run(() => document.activeElement?.matches('.canvas-edge-label.is-editing[data-edge-id="ab"]')) && JSON.parse(await read()).nodes.length === 4, 'Double-clicking the handle over the label edits the label and adds no card');
   await press('Escape'); await sleep(300);
+
+  // ---- 4. The drawn dot at other zoom levels ----
+  // Between zoom bands a dot is not 20px on screen (it is scaled by its band) and it
+  // sits inside the card's scaled border; hover and drag follow the dot as drawn.
+  for (const target of [1.831, 0.65]) {
+    await click(await empty()); await sleep(100);
+    await click('[aria-label="Reset zoom"]'); await sleep(400);
+    const at = await centre('.canvas-edge-label[data-edge-id="ab"]');
+    await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: at.x, y: at.y, deltaX: 0, deltaY: -300 * Math.log2(target), modifiers: 2 }); await sleep(900);
+    const scale = await run(() => new DOMMatrix(getComputedStyle(document.querySelector('.canvas-world')).transform).a);
+    const m = await run(() => { const r = document.querySelector('[data-node-id="a"]').getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; });
+    await move({ x: m.x - 60, y: m.y }); await move(m); await sleep(100);
+    const d = await run(() => {
+      const r = document.querySelector('[data-node-id="a"] > .canvas-node-connection-point[data-side="right"]').getBoundingClientRect(), a = document.querySelector('[data-node-id="a"]').getBoundingClientRect(), l = document.querySelector('.canvas-edge-label[data-edge-id="ab"]').getBoundingClientRect();
+      return { left: r.left, cy: r.top + r.height / 2, w: r.width, right: a.right, onLabel: l.left < r.left - 3 && l.right > r.right && l.top < r.top && l.bottom > r.bottom };
+    });
+    const tag = `at zoom ${scale.toFixed(2)} (dot ${d.w.toFixed(1)}px, centre ${(d.right - d.left - d.w / 2).toFixed(1)}px inside the card's edge)`;
+    check(d.w > 0 && d.onLabel, `The label covers Alpha's right dot ${tag}`);
+    const inDot = { x: d.left + 1.5, y: d.cy }, outDot = { x: d.left - 1.5, y: d.cy };
+    await move(inDot); await sleep(60);
+    const inShow = await shows('ab');
+    await move(outDot); await sleep(60);
+    const outShow = await shows('ab');
+    check(inShow.hole && inShow.cursor === 'crosshair' && !outShow.hole && outShow.cursor === 'pointer', `Just inside the drawn dot the label shows it, just outside it does not, ${tag}`);
+    const beforeZoomDrag = await read();
+    await move(inDot); await sleep(60);
+    await drag(inDot, await centre('[data-node-id="b"]'));
+    doc = JSON.parse(await read());
+    const made = doc.edges.find(e => !JSON.parse(beforeZoomDrag).edges.some(o => o.id === e.id));
+    check(made && made.fromNode === 'a' && made.fromSide === 'right' && made.toNode === 'b', `A drag from just inside the drawn dot connects from Alpha's right side, ${tag} (${JSON.stringify(made)})`);
+    await chord('z'); await sleep(400);
+  }
+  await click('[aria-label="Reset zoom"]'); await sleep(300);
+
+  // ---- 5. A dot covered by another card, and two labels over one handle ----
+  // Lower's right dot lies under Upper (drawn later), with a label over the spot. The
+  // pointer there would reach Upper without the label, not the dot, so the label shows
+  // nothing and keeps the click and the right-click.
+  const stack = {
+    nodes: [
+      { id: 'p', type: 'text', text: 'P', x: -400, y: 0, width: 200, height: 120 },
+      { id: 'q', type: 'text', text: 'Q', x: 600, y: 0, width: 200, height: 120 },
+      { id: 'l', type: 'text', text: 'Lower', x: 0, y: 0, width: 200, height: 120 },
+      { id: 'u', type: 'text', text: 'Upper', x: 100, y: 20, width: 300, height: 120 },
+    ],
+    edges: [{ id: 'pq', fromNode: 'p', fromSide: 'right', toNode: 'q', toSide: 'left', label: 'over the stack' }],
+  };
+  await open('PL Stack.canvas', stack, 600);
+  const spot = await run(() => { const r = document.querySelector('[data-node-id="l"]').getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; });
+  check(await run(p => {
+    const stackAt = document.elementsFromPoint(p.x, p.y), label = stackAt.findIndex(e => e.matches('.canvas-edge-label')), upper = stackAt.findIndex(e => e.matches('[data-node-id="u"]')), lower = stackAt.findIndex(e => e.matches('[data-node-id="l"]'));
+    return label >= 0 && label < upper && upper < lower;
+  }, spot), "The label lies over Upper, which lies over Lower's right dot");
+  await move({ x: spot.x - 40, y: spot.y }); await move(spot); await sleep(100);
+  const stackShow = await shows('pq');
+  check(!stackShow.hole && !stackShow.pointed && stackShow.cursor === 'pointer', `Over Lower's dot covered by Upper, the label shows no dot (${JSON.stringify(stackShow)})`);
+  const stackSource = await read();
+  await click(spot); await sleep(150);
+  check(await run(() => document.querySelector('.canvas-edge-label[data-edge-id="pq"]').classList.contains('is-selected') && !document.querySelector('.canvas-node.is-selected')), 'A click there selects the edge, not Upper or Lower');
+  await click(await empty()); await sleep(100);
+  const stackMenu = await removeVia(spot, 'Delete');
+  doc = JSON.parse(await read());
+  check(!doc.edges.length && doc.nodes.length === 4, `A right-click there deletes the edge, and no card (menu: ${stackMenu.titles.join(', ')})`);
+  await chord('z'); await sleep(400);
+  check(await read() === stackSource, 'Undo puts the edge back');
+
+  // Two labels on one spot (two edges between the same sides): a double-click on a
+  // handle there edits the label drawn on top, not the first one in the page.
+  const overlap = {
+    nodes: [tight.nodes[0], tight.nodes[1]],
+    edges: [
+      { id: 'first', fromNode: 'a', fromSide: 'right', toNode: 'b', toSide: 'left', label: 'first label here' },
+      { id: 'second', fromNode: 'a', fromSide: 'right', toNode: 'b', toSide: 'left', label: 'second label' },
+    ],
+  };
+  await open('PL Overlap.canvas', overlap, 600);
+  await click('[aria-label="Reset zoom"]'); await sleep(300);
+  await click(await centre('.canvas-edge-label[data-edge-id="second"]')); await sleep(150);
+  const end = await centre('.canvas-edge-end.is-selected[data-edge-end="to"]');
+  const labelsAtEnd = await run(p => ({
+    top: document.elementsFromPoint(p.x, p.y).find(e => e.closest('.canvas-edge-label'))?.closest('.canvas-edge-label').dataset.edgeId,
+    first: [...document.querySelectorAll('.canvas-edge-label')].find(l => { const r = l.getBoundingClientRect(); return p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom; })?.dataset.edgeId,
+  }), end);
+  check(labelsAtEnd.top && labelsAtEnd.first && labelsAtEnd.top !== labelsAtEnd.first, `Both labels lie under the handle (top ${labelsAtEnd.top}, first in the page ${labelsAtEnd.first})`);
+  await double(end); await sleep(100);
+  const editing = await run(() => document.activeElement?.closest('.canvas-edge-label.is-editing')?.dataset.edgeId);
+  check(editing === labelsAtEnd.top, `Double-clicking the handle edits the label on top (${editing})`);
+  await press('Escape'); await sleep(300);
+
+  // ---- 6. Hover cost on a dense board ----
+  // About 1,200 cards around Alpha and Beta; 40 pointer moves over a label that covers a
+  // dot, each dispatched at the element under the point and timed around the dispatch
+  // (every listener runs in it).
+  const dense = { nodes: [tight.nodes[0], tight.nodes[1]], edges: [tight.edges[0]] };
+  for (let row = 0; row < 32; row++) for (let col = 0; col < 40; col++) {
+    const x = -2500 + col * 130, y = -1100 + row * 70;
+    if (x + 100 > -150 && x < 570 && y + 60 > -100 && y < 220) continue;
+    dense.nodes.push({ id: `g${row}-${col}`, type: 'text', text: `Card ${row}.${col}`, x, y, width: 100, height: 60 });
+  }
+  await open('PL Dense.canvas', dense, 1500);
+  await click('[aria-label="Reset zoom"]'); await sleep(500);
+  const times = (await run(() => {
+    const r = document.querySelector('[data-node-id="a"]').getBoundingClientRect(), out = [];
+    if (!document.elementFromPoint(r.right - 4, r.top + r.height / 2)?.closest('.canvas-edge-label')) return [];
+    for (let i = 0; i < 40; i++) {
+      const x = r.right - 34 + (i % 20) * 1.5, y = r.top + r.height / 2 + (i % 3) - 1, target = document.elementFromPoint(x, y);
+      const start = performance.now();
+      target.dispatchEvent(new PointerEvent('pointermove', { clientX: x, clientY: y, bubbles: true, composed: true }));
+      out.push(performance.now() - start);
+    }
+    return out;
+  })).sort((x, y) => x - y);
+  const mean = times.reduce((x, y) => x + y, 0) / times.length, median = times[times.length >> 1];
+  console.log(`MEASURE dense hover (${times.length} moves over the label, ${dense.nodes.length} cards): mean ${mean.toFixed(2)}ms, median ${median.toFixed(2)}ms, max ${times[times.length - 1].toFixed(2)}ms`);
+  check(times.length === 40 && median < 4, `Hover over a label on a dense board stays cheap (median ${median.toFixed(2)}ms)`);
   if (failed) { console.log(`${failed} failed`); process.exitCode = 1; }
 });

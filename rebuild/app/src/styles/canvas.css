@@ -92,9 +92,10 @@
 /* Edge labels sit above the cards (z-index 2), so a label on a short edge, which
    overlaps the cards at its ends, is read whole and takes its own hover and clicks,
    whatever is selected. Where it covers a card's connection point or a selected
-   card's resize handle, the pointer goes through to that control (editing.ts,
-   .is-passing). Reconnect handles (4) stay above labels, and a card being edited
-   (4) comes above them too, so no label covers the text being typed. */
+   card's resize handle, a drag from the label works that control, and on hover the
+   label shows it (editing.ts, .has-hole). Reconnect handles (4) stay above labels,
+   and a card being edited (4) comes above them too, so no label covers the text
+   being typed. */
 .canvas-edge-label {
   z-index: 3;
   position: absolute;
@@ -193,7 +194,7 @@
 .canvas-node-connection-point[data-side="bottom"] { left: 50%; top: 100%; }
 .canvas-node-connection-point[data-side="left"] { left: 0; top: 50%; }
 .canvas-node-connection-point::after, .canvas-edge-end::after { content: ""; position: absolute; inset: 0; border: 3px solid var(--background-modifier-border); border-radius: 50%; background: var(--interactive-accent); opacity: 0; }
-.canvas-node-connection-point:hover::after, .canvas-edge-end:hover::after { opacity: 1; }
+.canvas-node-connection-point:hover::after, .canvas-node-connection-point.is-pointed::after, .canvas-edge-end:hover::after { opacity: 1; }
 .canvas-edge-hit { pointer-events: stroke; stroke-width: calc(24px * var(--canvas-inverse-scale, 1)); stroke-opacity: 0; cursor: pointer; }
 .canvas-edge-hit.is-selected { stroke-opacity: .12; }
 /* Edges stay about 1.5px on screen when zoomed out. */
@@ -202,7 +203,6 @@
 .canvas-edge-end { display: none; cursor: grab; z-index: 4; }
 .canvas-edge-end.is-selected { display: block; transform: scale(var(--canvas-inverse-scale, 1)) translate(-50%, -50%); }
 .canvas-edge-label { cursor: pointer; }
-.canvas-edge-label.is-passing { pointer-events: none; }
 .canvas-edge-label.has-hole { -webkit-mask: radial-gradient(circle var(--hole-r) at var(--hole-x) var(--hole-y), transparent 96%, #000 100%); mask: radial-gradient(circle var(--hole-r) at var(--hole-x) var(--hole-y), transparent 96%, #000 100%); }
 .canvas-edge-label.is-selected { box-shadow: 0 0 0 2px var(--interactive-accent); }
 .canvas-node.is-connection-target { outline: 2px solid var(--interactive-accent); }
