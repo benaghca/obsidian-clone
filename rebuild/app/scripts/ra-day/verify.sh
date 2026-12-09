@@ -4,7 +4,7 @@
 # new: typecheck, the unit tests this round touched, and the browser test.
 # old: each regression test against the version of the file(s) it covers before its fix (main for
 #      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
-#      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's). Each must
+#      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's, dee154f for r8's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
@@ -35,6 +35,7 @@ if [ "$mode" = new ] || [ "$mode" = all ]; then
     src/mock/backend.test.ts src/fileRecovery/restore.test.ts src/fileRecovery/restoreGuard.test.ts src/links/update.test.ts > "$out/vitest" 2>&1; then status=1; fi
   tail -25 "$out/vitest"
   say "test-ra-day.mjs"; node scripts/test-ra-day.mjs || status=1
+  say "test-close-freeze.mjs"; node scripts/test-close-freeze.mjs || status=1
   say "test-swap-lib.sh"; bash scripts/ra-day/test-swap-lib.sh || status=1
 fi
 
@@ -159,6 +160,16 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail e5f61aa src/quitFlush.ts "every pass of the close drain shares one deadline" npx vitest run src/saveLoss.test.ts
   expect_fail e5f61aa src/quitFlush.ts "a close blocks the page's own input until it is thawed" npx vitest run src/saveLoss.test.ts
   expect_fail_rust e5f61aa claim-lookup vault::tests::a_claim_whose_target_cannot_be_looked_up_leaves_the_aside
+  # Review r8's fixes, against the branch as it was reviewed. The browser checks take every file
+  # the close's freeze touched back to dee154f; the test rebuilds dee154f's freeze from its parts.
+  r8="src/quitFlush.ts src/main.ts src/shell/dom.ts src/canvas/view.ts src/drawing/view.ts src/commands.ts src/settings/store.ts src/noteEditors.ts"
+  expect_fail dee154f "$r8" "a toolbar drag released while the window closes adds no card" node scripts/test-close-freeze.mjs drag
+  expect_fail dee154f "$r8" "a zoom chord pressed while the window closes changes no setting" node scripts/test-close-freeze.mjs hotkey
+  expect_fail dee154f "$r8" "text committed after the window started closing reaches no card" node scripts/test-close-freeze.mjs ime
+  expect_fail dee154f src/quitFlush.ts "a close whose freeze fails asks before closing, and keeps the window when told to" npx vitest run src/saveLoss.test.ts
+  expect_fail dee154f src/quitFlush.ts "a close that fails after freezing thaws and can be tried again" npx vitest run src/saveLoss.test.ts
+  expect_fail dee154f src/quitFlush.ts "a freeze that fails part-way undoes the steps it took" npx vitest run src/saveLoss.test.ts
+  expect_fail dee154f src/settings/store.ts "settings and commands take no change while the window closes" npx vitest run src/saveLoss.test.ts
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then
