@@ -215,7 +215,11 @@ Code \`[[ZzledgeTarget]]\`.
     ws.view.focus();
   });
   await send('Input.insertText', { text: '\n[[Zzledge sec' });
-  await wait(() => run(() => [...document.querySelectorAll('.cm-completionLabel')].some((el) => el.textContent === 'Zzledge secret')), 'alias suggestion', 40);
+  // Until CodeMirror's measure places the tooltip (it is parked at top -10000px first), the
+  // footer is not there yet; it comes in that same measure (S1208 RA review r8: the close's
+  // input guard made the list show a frame before its placement).
+  await wait(() => run(() => [...document.querySelectorAll('.cm-completionLabel')].some((el) => el.textContent === 'Zzledge secret')
+    && document.querySelector('.cm-tooltip.cm-link-suggest')?.style.top !== '-10000px'), 'alias suggestion', 40);
   const suggestion = await run(() => {
     const row = [...document.querySelectorAll('.cm-link-suggest li')].find((li) => li.querySelector('.cm-completionLabel')?.textContent === 'Zzledge secret');
     return { detail: row?.querySelector('.cm-completionDetail')?.textContent ?? '', footer: document.querySelector('.cm-link-suggest-footer')?.textContent ?? '' };
