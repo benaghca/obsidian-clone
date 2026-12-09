@@ -4,16 +4,16 @@ Branch `rebuild/s1208-sm` from main 180a5b8. Brief: `S1208_SM_TASK.md`.
 
 ## What changed
 - **Canvas edge batches go on the page in one frame** (`src/canvas/edges.ts`). A title-mode rebuild (opening a big board, and every settle after a pan or zoom in title mode) used to append its ~966 batch paths over ~31 frames. In the real app, WebKitGTK repaints every batch already on the board in each of those frames, so the 3,000-card board stuttered for seconds after opening. New batches are now built in a detached SVG `<g>` (the *stage*) and moved onto the page in one frame, together with removing every on-screen batch and the individual (content-mode) edge strokes. The old edges stay on screen until then, so there is no blank gap.
-  - Staged batches are kept apart from the on-screen ones: they join `batches`/`membership` only when they land. A drag while a stage is pending redraws the on-screen batches at once (adding single-edge batches for tiles the screen lacks) and marks the edge; at publication every on-screen batch goes, including those a drag added meanwhile, and marked edges are redrawn from current geometry. Content-mode strokes still on screen follow the drag until then. A superseded stage is dropped; it never reached the page. (Review round 1, blocker 3.)
+  - Staged batches are kept apart from the on-screen ones: they join `batches`/`membership` only when they land. A drag while a stage is pending redraws the on-screen batches at once (adding single-edge batches for tiles the screen lacks) and marks the edge; at publication every on-screen batch goes, including those a drag added meanwhile, and marked edges are redrawn from current geometry. Content-mode strokes still on screen follow the drag until then. A superseded stage is dropped; it never reached the page. (Review round 1, blocker 3.) Tiles are cut to the viewport, so after a pan a tile can keep its origin but grow: the on-screen check compares whole boxes, and a batch for a stale box hides the moved edge while a batch for the current tile draws it. (Review round 2.)
   - On the switch to title mode, edge hit paths, reconnect handles and labels come off at once (a label being edited stays, as before); only the strokes wait for the swap, so a click during a slow settle cannot pick an edge that is about to vanish. Returning to content mode puts hit paths back. (Review round 1.)
 - **Dev hitch meter for the real app** (`src/shell/hitchMeter.ts`, dev builds only). `VITE_GROVE_HITCH_MS=<gap>` at dev-server start turns it on without localStorage and adds per-second frame summaries (frames, frames over 20 ms, max gap, last input) for seconds that had input. Vite prints the page's `console.warn` in its terminal, so a run of the real app can be read there. Production builds return before installing anything.
 - **Survey and real-app scripts** (not in `npm test`):
-  - `scripts/bench-s1208.mjs`: headless survey. Note switch cold/warm (`ws.open` to the second frame), quick switcher (per key: keydown to the first frame with the list rebuilt for the new query), search (last keydown to the last change of the results pane), 5,000-line math+footnote note (open, typing, scroll), graph, canvas (shells on the page, all canvas work settled, zoom/scroll/drag), base (open to first table rows; the 800 ms after the rows only collects frames).
-  - `scripts/real-app-feel.sh` and `scripts/real-app-vault.mjs`: real Grove in a private headless sway, keyboard via `wtype`, frame log from the hitch meter. Vaults must be real, symlink-free directories under `/tmp/grove-s1208-sm-*` owned by the user (checked after `realpath`, with no symlinks inside); fixture files are written with `O_NOFOLLOW`; each run gets a fresh `mktemp` output directory holding its sway runtime and app state, so the script deletes nothing.
+  - `scripts/bench-s1208.mjs`: headless survey. Note switch cold/warm (`ws.open` to the second frame), quick switcher (`river signal 4`, a note in both synthetic vaults; per key: keydown to the first frame with the list rebuilt and an existing note, not the "Enter to create" row, on top; the trial fails unless that note is first at the end), search (last keydown to the last change of the results pane), 5,000-line math+footnote note (open, typing, scroll), graph, canvas (shells on the page, all canvas work settled, zoom/scroll/drag), base (open to first table rows; the 800 ms after the rows only collects frames).
+  - `scripts/real-app-feel.sh` and `scripts/real-app-vault.mjs`: real Grove in a private headless sway, keyboard via `wtype`, frame log from the hitch meter. The driver takes no vault: each run makes a mode-700 `mktemp` directory under `/tmp/grove-s1208-sm-*` and generates the vault there (`gen-vault.mjs`, deterministic, plus the fixtures), next to the sway runtime and app state, so every run types into identical contents and nothing outside that directory is opened for writing or deleted. `real-app-vault.mjs` accepts only a canonical, owned directory under `/tmp/grove-s1208-sm-*`, creates each fixture and Grove's config with `O_EXCL` (an existing name, hard link or symlink, is refused, never written through), and serializes the config with `JSON.stringify` (the earlier `printf` turned a vault named `x\nb` into `x`, newline, `b`). `scripts/check-real-app-harness.sh` checks these refusals. (Review rounds 1 and 2.)
 
 ## Tests
 - `src/canvas/edges.test.ts` (vitest, a manual job queue so a test can act while a title stage is pending):
-  - "a drag while a title stage is pending redraws on-screen tiles at once and leaves no extra batches once it lands": 1,200 tiled edges, a pan that brings a new tile on screen, a node moved before publication. Fails on the round's first fix (808c91a, the tile is missing on screen) and passes now. After landing, the drawn path pieces equal those of a fresh rebuild.
+  - "a drag while a title stage is pending redraws on-screen tiles at once and leaves no extra batches once it lands": 1,200 tiled edges, a pan that brings a new tile on screen, a node moved before publication. The same drag also checks a tile whose origin the screen had but whose clipped width grew from 476 to 1,024 px, and that the old narrow box no longer draws the edge. Fails on 808c91a (new tile missing) and on 30f6313 (grown tile missing), passes now. After landing, the drawn path pieces equal those of a fresh rebuild.
   - "switching to titles takes edge hit paths, handles and labels off at once and keeps the strokes until the batches land": fails on 808c91a, passes now.
   - "a title-to-title settle replaces every on-screen batch in one step, also after an interrupted settle": the screen is untouched until publication, then fully replaced; final pieces equal a fresh rebuild. A guard; it passes on both.
 - `scripts/test-canvas-lazy.mjs` (browser; a MutationObserver records the animation frame in which batch paths enter and leave the page):
@@ -22,17 +22,18 @@ Branch `rebuild/s1208-sm` from main 180a5b8. Brief: `S1208_SM_TASK.md`.
   - "An interrupted title-to-title settle swaps old for new batches in one frame": a second jump while the first settle's work is pending; batches enter and leave in the same single frame (e.g. `{"added":[341],"removed":[341]}`).
   - "After the interruption the board shows the paths an uninterrupted settle draws": same viewport reached without interruption, same sorted path pieces.
   - These count DOM frames, not paint time; paint cost is from the real-app runs below.
+- `scripts/check-real-app-harness.sh` (harness, not in `npm test`): 14 checks, all pass. With 30f6313's `real-app-vault.mjs`, 4 fail: it truncated a hard-linked fixture's other name and had no JSON config writer.
 
 ## Measurements
 
 ### Headless Chromium, paired (`bench-s1208.mjs`, mock vault)
-Before = main's `edges.ts` (unchanged on main since the branch point 180a5b8), after = this branch, everything else identical (the bench swaps only that file; the hitch meter is off headless). Order: before 5k, after 5k, before 20k, after 20k, after 5k, before 5k, all through the gate one at a time; 5k columns give the range of two runs, 20k one run. Logs: `/tmp/grove-s1208-sm-logs/paired/*.json`. "o20" = frames over 20 ms; long = long tasks over 50 ms.
+Before = main's `edges.ts` (unchanged on main since the branch point 180a5b8), after = this branch, everything else identical (the bench swaps only that file; the hitch meter is off headless). Order: before 5k, after 5k, before 20k, after 20k, after 5k, before 5k, all through the gate one at a time; 5k columns give the range of two runs (two trials each for the switcher), 20k one run. Logs: `/tmp/grove-s1208-sm-logs/paired/*.json`; the switcher row is from a rerun of that section alone in the same order (`paired-r2/*.json`), after round 2 found the old query (`river st`) matched no note and timed the "Enter to create" row. "o20" = frames over 20 ms; long = long tasks over 50 ms.
 
 | Measurement | 5k before | 5k after | 20k before | 20k after |
 |---|---|---|---|---|
 | Note switch, cold, 6–8 notes: `ws.open` to second frame | 33–34 ms (run 1: one 211 ms open with a 203 ms long task) | 33–34 ms, 0 long | 33–34 ms, 0 long | 33 ms, 0 long |
 | Note switch, warm | 33–34 ms | 33–34 ms | 33 ms | 33 ms |
-| Quick switcher `river st`, keydown to rebuilt list, median / max per key | 5 / 12–13 ms, 0 o20 | 5 / 12 ms, 0 o20 | 6–7 / 16 ms, 0 o20 | 6–7 / 15–16 ms, 0 o20 |
+| Quick switcher `river signal 4` (14 keys), keydown to a rebuilt list topped by a note, median / max per key; `river signal 4` first at the end in every trial | 5 / 12–13 ms, 0 o20, 0 long | 5 / 12–13 ms, 0 o20, 0 long | 7 / 16–17 ms, 0 o20, 0 long | 7 / 16–17 ms, 0 o20, 0 long |
 | Search `river stone`: last key to last results change | 19–31 ms, 0 long | 27–28 ms, 0 long | 54 ms; 9 o20, long 56–62 ×4 | 55 ms; 10 o20, long 57–66 ×3 |
 | Search `garden 12` | 20–28 ms, 0 long | 19 ms, 0 long | 46 ms; 3 o20, long 51 | 49 ms; 5 o20, long 52, 54 |
 | 5,000-line math note: open to second frame | 41–45 ms | 40–41 ms | 54 ms (one 33 ms frame) | 53 ms (one 33 ms frame) |
@@ -59,34 +60,35 @@ Reading the table:
 
 `test-feel.mjs` (the enforced 5k budgets) passes on the branch: graph 241 frames, p95 16.8, max 16.8, 0 long tasks. The graph check is already enforced (the `GROVE_FEEL_STRICT_GRAPH` escape went with the graph worker, NOTES_LAND_p4); the brief's p95 33.4 ms is from before that landing. At 20k (`GROVE_FEEL_N=20000`, not in `npm test`) feel misses the same two max-≤33 budgets by one frame on main (graph max 33.3) and on the branch (graph max 33.2): graph open and folder expand. Logs: `feel20k-a.log` (main), `feel20k-after.log`, `feel5k-before.log` in `/tmp/grove-s1208-sm-logs/`.
 
-### Real app, paired (WebKitGTK in a private headless sway, 20,000-note `gen-vault.mjs` vault plus `real-app-vault.mjs`, release Rust)
-`real-app-feel.sh` steps, hitch meter at 34 ms, gaps rAF-to-rAF. Before = main's `edges.ts`, after = this branch, same build, same vault, run back to back (15:27 and 15:29) through the gate. Output: `/tmp/grove-s1208-sm-feel.axdO1T` (before) and `/tmp/grove-s1208-sm-feel.P3FFgD` (after). Headless sway has no GPU, so WebKit paints in software; both runs share that.
+### Real app, paired (WebKitGTK in a private headless sway, 20,000-note vault, release Rust)
+`real-app-feel.sh` steps, hitch meter at 34 ms, gaps rAF-to-rAF. Before = main's `edges.ts`, after = this branch, same build, run back to back (16:59 and 17:00) through the gate, each in a fresh directory with a freshly generated, identical vault. Output: `/tmp/grove-s1208-sm-feel.aVLuuI` (before) and `/tmp/grove-s1208-sm-feel.SxL7Az` (after). Headless sway has no GPU, so WebKit paints in software; both runs share that. Windows run from one step's mark to the next; the log stamps whole seconds, so canvas-open frames are told from the fit step by their last input. "Per s o20" = frames over 20 ms in each second with input.
 
 | Step | Before | After |
 |---|---|---|
-| First quick switcher open | 57 ms gap | 45 ms gap |
-| Cold note switches from the switcher | max 57 ms, then ≤ 23 | max 45 ms, then ≤ 20 |
+| Quick switcher and cold note switches (3 notes) | 5 gaps over 34 ms (max 53); per s o20 5, 1, 1, 1, 2, … | 4 gaps over 34 ms (max 54); per s o20 3, 1, 0, 1, 0, 2, … |
 | Warm note switches | no gap over 34 ms | no gap over 34 ms |
-| Open the 5,000-line math note | 51, 38 ms | 57 ms |
-| PageDown ×40 then typing in it | 39–50 ms gaps; 11, 30, 7 frames/s over 20 | 44–51 ms gaps; 7, 26, 13 frames/s over 20 |
-| Search `meeting river` as you type | 35, 63, 35 ms | 35, 50 ms |
-| Graph open | 96, 76 ms | 95, 70, 38, 44 ms |
-| **Canvas open (3,000 cards)** | **33 frames over 34 ms, 3.1 s in total, max 211 ms, spread over ~5 s** | **8 frames over 34 ms, 0.7 s in total: 7 card-shell frames of 39–101 ms, then one 312 ms frame (the swap)** |
-| Fit the canvas (Shift+1) | 96, 43 ms | no gap over 34 ms |
-| Quick switcher opened over the canvas | 263 ms | 247 ms |
-| Base open | 56, 89 ms | 63, 98 ms |
+| Open the 5,000-line math note | 73, 69, 38 ms | 58 ms |
+| PageDown ×40 in it (~33 keys/s) | 39, 51 ms; per s o20 12, 25, 7 (max 51) | 40, 49 ms; per s o20 11, 26, 10 (max 49) |
+| Typing a line and Enter and a line in the middle (40 ms/key) | no gap over 34 ms; per s o20 2, 0, 2, 3 (max 28) | one 38 ms gap; per s o20 1, 5, 0, 2 (max 38) |
+| Search `meeting river` as you type | 39, 36, 53 ms | 35, 52 ms |
+| Graph open | 141, 90 ms | 94, 70, 39, 40 ms |
+| **Canvas open (3,000 cards)** | **32 frames over 34 ms, 2.9 s in total, worst 180 ms, over ~5 s** | **7 frames over 34 ms, 0.66 s in total: six card-shell frames of 39–99 ms, then one 312 ms frame (the swap)** |
+| Fit the canvas (Shift+1) | 63 ms | no gap over 34 ms |
+| Quick switcher opened over the canvas | 265 ms | 261 ms |
+| Base open | 64, 106 ms | 70, 123 ms |
 
-Earlier unpaired runs on the same setup (11:56 on main, 13:09 and 13:57 on the first fix) gave the same picture.
+The canvas open has far fewer and shorter hitches in total, but **a worse single peak**: the swap paints every batch in one 312 ms frame, where the worst of the before run's 32 frames was 180 ms (211 ms in the round 1 pair). With software paint that one frame is a visible hitch; see Known gaps. The other rows differ by noise (no code change there). Interactive title-to-title settles (pan or zoom on the board) need pointer input and could not be timed in the real app. The round 1 pair (15:27/15:29) reused one vault between runs and gave the same canvas picture (33 frames, 3.1 s, max 211, against 8 frames, 0.7 s, max 312).
 
 ### Comparisons not available
 - Real app, pointer input (graph pan/drag, canvas wheel/drag, base scroll, card drag during a settle): a headless seat with no input devices does not deliver `swaymsg seat … cursor` events to clients. Headless Chromium only.
 - Real app at 5,000 notes: not run; the real-app pair is 20k only.
+- Real app, result latency (keydown to results shown) for the switcher and search: the hitch meter logs frame gaps only. Result timing is headless only (table above).
 - Real app with a GPU: unavailable in headless sway, so WebKit paint costs here are software costs.
 - Headless typing latency by Event Timing in the long note: unusable (see above); frames and long tasks are reported instead.
 
 ## Known gaps (not fixed, and why)
 - **Canvas zoom-in from fit (headless Chromium):** each ctrl+wheel zoom-in from the fitted 3,000-card board has one 68–80 ms long task. A trace shows the frame's own work is ~7 ms; the rest is `LayerTreeHost::WaitForCommitCompletion`, the main thread waiting on software raster (526 raster tasks, 343 ms in 320 ms). Raster per zoom-in is ~1,520 ms. Hiding the edge SVG cuts it to 385 ms; drawing edges at 2 px halves it. The cause: during the gesture, edges keep the stroke width of the band they were drawn at (24 board px at band −16) until the zoom settles, so the zoom-in rasters very thick strokes. Fixing it means restyling ~1,000 batch paths every gesture frame, against the canvas zoom design (one band at settle). Alternatively the world could stay a layer while at rest, which blurs a zoomed board in WebKitGTK; the CSS comment covers this. Neither was done. `test-canvas-lazy.mjs` does not hit this, because its zooms are single jumps. Deferring canvas work after the settle (50/100 ms) and the dot-grid variants tested (SVG dot, own layer) did not remove it.
-- **Canvas in WebKitGTK, software paint:** opening still has one ~300 ms frame (312 ms in the paired run; the swap paints every batch once) and seven 39–101 ms card-shell frames. The swap frame is a visible hitch, but it replaces 33 frames totalling 3.1 s. Splitting the swap would bring back the per-frame full-board repaints this round removed; inserting all shells at once would break the Chromium "no task over 50 ms" budget that CZ3 enforces. When the canvas was restored at app start, the shell chunks grew 209 → 623 ms, apparently because each inserted chunk repaints the whole fitted board (3,000 cards with shadows). Opening the quick switcher over the board costs ~250 ms the same way. A real GPU should shrink these costs, but that could not be measured here.
+- **Canvas in WebKitGTK, software paint:** opening still has one ~300 ms frame (312 ms in the paired run; the swap paints every batch once) and seven 39–101 ms card-shell frames. The swap frame is a visible hitch and the worst single frame of the open (before, the worst was 180–211 ms), but it replaces 32–33 frames totalling 2.9–3.1 s. Splitting the swap would bring back the per-frame full-board repaints this round removed; inserting all shells at once would break the Chromium "no task over 50 ms" budget that CZ3 enforces. When the canvas was restored at app start, the shell chunks grew 209 → 623 ms, apparently because each inserted chunk repaints the whole fitted board (3,000 cards with shadows). Opening the quick switcher over the board costs ~250 ms the same way. A real GPU should shrink these costs, but that could not be measured here.
 - **Graph at 20k:** the first build runs to completion on open (so the first frame has nodes): one 33–50 ms frame (and up to a 51 ms long task) in headless Chromium, 70–96 ms gaps in WebKit, before and after alike. Closing the graph tab at 20k once gave a 171 ms gap in WebKit (29–37 ms in the paired runs).
 - **Paging through the long math note (real app):** PageDown ×40 at ~33 keys/s drops 7–30 frames a second (max 30–51 ms; before and after alike) while KaTeX renders newly shown lines. Typing in the same note stays at 1–3 frames over 20 ms a second.
 - **Search at 20k:** 35–63 ms gaps while typing in the real app (every note matches `meeting`); 46–55 ms to results with 50–66 ms long tasks in headless, where the mock searches on the page.
@@ -96,6 +98,11 @@ Earlier unpaired runs on the same setup (11:56 on main, 13:09 and 13:57 on the f
 - **Found, not in scope:** every note switch in the real app logs an unhandled rejection, `plugin:window|set_title not allowed by ACL`: `capabilities/default.json` has no `core:window:allow-set-title`, so the OS window title never changes.
 
 ## Checks
+Review round 2 fixes (from f2b1d5c on):
+- `edges.test.ts` drag test with the grown clipped tile: fails on 30f6313, passes now. `check-real-app-harness.sh`: 14/14 pass; 4 fail on 30f6313's script.
+- Switcher pairs rerun through the gate (6 runs, `paired-r2/`), real-app pair rerun from fresh vaults (2 runs).
+- `tsc --noEmit`: pass. Full `npm test` (`/tmp/grove-s1208-sm-logs/npmtest-r2.log`): every script before vitest passed, including `test-feel.mjs` (graph 241 frames, p95 16.7, max 16.8, 0 long tasks). Vitest stopped the chain on one timing check, `unlinked.test.ts` "is quick on a long note" (302.6 ms against < 300, code this branch does not touch). The chain from vitest on was then rerun command by command (`rest-r2.log`, 92 commands plus posttest). That run had a vitest failure and a `test-bases-edge.mjs` scroll timing miss (max 33.4) as well as the known `test-r27a.mjs` and `test-r27g.mjs` failures. Run alone afterwards, `unlinked.test.ts` passed 4/4, the whole of vitest passed 2,018/2,018, and `test-bases-edge.mjs` passed (max 16.8 ms). `test-canvas-lazy.mjs` passed in the chain, including the interrupted title-to-title checks.
+
 Review round 1 fixes (from 4634663 on):
 - `tsc --noEmit`: pass (after 8a8d528; the first r1 run caught an untyped test array).
 - `vitest`: 133 files, 2,018 tests pass, including the three new `edges.test.ts` cases. With 808c91a's `edges.ts` the drag-during-stage and retire tests fail (2 of 6).
@@ -107,6 +114,6 @@ Review round 1 fixes (from 4634663 on):
 
 ## Net line change
 Against the branch point 180a5b8, excluding the brief and this file:
-- App source: `src/canvas/edges.ts` +54/−20, `src/shell/hitchMeter.ts` +23/−4 (dev only). Net +53.
-- Tests: `src/canvas/edges.test.ts` +56/−3, `scripts/test-canvas-lazy.mjs` +19/−2.
-- Measurement scripts, not in `npm test`: `scripts/bench-s1208.mjs` (310), `scripts/real-app-feel.sh` (95), `scripts/real-app-vault.mjs` (19).
+- App source: `src/canvas/edges.ts` +60/−20, `src/shell/hitchMeter.ts` +23/−4 (dev only). Net +59.
+- Tests: `src/canvas/edges.test.ts` +60/−3, `scripts/test-canvas-lazy.mjs` +19/−2.
+- Measurement and harness scripts, not in `npm test`: `scripts/bench-s1208.mjs` (318), `scripts/real-app-feel.sh` (94), `scripts/real-app-vault.mjs` (29), `scripts/check-real-app-harness.sh` (40).
