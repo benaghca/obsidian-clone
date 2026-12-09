@@ -7,7 +7,7 @@
 import type { NoteRef } from "../editor/host";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { isMoving, movesSettled, updateNoteText } from "../fileOps";
-import { sealLifted } from "../saveSeal";
+import { writesSealed } from "../saveSeal";
 import { isNoteFile, isUnder, movedPath, noteName } from "../paths";
 import type { Workspace } from "../workspace";
 import { type LinkMoves, type LinkStyle, rewriteLinks } from "./internal";
@@ -45,6 +45,7 @@ export async function updateLinks(
   style: LinkStyle,
   ask: ((links: number, notes: number) => Promise<boolean>) | null,
   failed?: (paths: string[]) => void,
+  cancelled?: () => void,
 ): Promise<number> {
   const swap = (p: string) => movedPath(p, from, to);
   const pairs = before.filter((n) => isUnder(n.path, from)).map((n, order) => ({ old: n.path, now: swap(n.path), note: isNoteFile(n.path), order }));
@@ -176,13 +177,17 @@ export async function updateLinks(
     }
     if (!links && !unread.length) return 0;
     if (links && ask && !(await ask(links, edits.length))) return 0;
-    untrack ??= trackWork(label);
     // A vault switch that has sealed this window (its last check passed, here or in the window
-    // that started it) can reload the page at any moment. No rewrite starts until the seal lifts:
-    // if the switch backs out, the update runs; if the page reloads first, none of it ran and
-    // every link is as it was, not half rewritten (S1208 RA review r11). Tracked meanwhile, so a
-    // switch that has not yet made its last check sees it and backs out.
-    await sealLifted();
+    // that started it) can reload the page at any moment, so the update does not start: it is
+    // cancelled, and `cancelled` tells the user (S1208 RA review r11, r12). The app's question
+    // refuses "Update" while sealed (`linkUpdateBlocked`); this covers a seal that came between
+    // the click and here. Otherwise the update is tracked in this same turn, and a switch that
+    // has not made its last check yet sees it and backs out.
+    if (writesSealed()) {
+      cancelled?.();
+      return 0;
+    }
+    untrack ??= trackWork(label);
     missed.push(...unread);
     // One write at a time: write_note runs on the window's main thread, and the
     // window paints between them.
@@ -198,6 +203,22 @@ export async function updateLinks(
     stopMoves();
     stopChanges();
   }
+}
+
+/**
+ * Why "Update" cannot be accepted now, or null when it can: a vault switch has this window sealed
+ * and may reload it at any moment (S1208 RA review r12). The question stays open meanwhile.
+ */
+export function linkUpdateBlocked(): string | null {
+  return writesSealed() ? "Grove is switching vaults and cannot update links until that is done. The question stays open: choose again once the switch has finished or stopped." : null;
+}
+
+/** The notice for an accepted update that a vault switch cancelled before it started (S1208 RA review r12). */
+export function linkCancelLines(from: string, to: string): string[] {
+  return [
+    `Grove did not update the links to “${noteName(to)}”: a vault switch started first.`,
+    `They still point at “${noteName(from)}”.`,
+  ];
 }
 
 /** What the user is told about notes a link update could not change (S1208 RA review r10). */

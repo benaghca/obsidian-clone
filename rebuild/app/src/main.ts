@@ -41,7 +41,7 @@ import { installPathBarrier } from "./pathBarrier";
 import { installVaultSwitch, savesPending } from "./vaultSwitch";
 import { setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
 import { discardHandoff, replayHandoff, retargetHandoff, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
-import { linkFailureLines, updateLinks } from "./links/update";
+import { linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
 import { noteBacklinks } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
 import { existingDailyNote } from "./settings/dateFormat";
@@ -392,13 +392,21 @@ fileSettings.renamed = (from, to, before, sources) => {
           confirm: "Update",
           cancel: "Don't update",
           dontAskAgain: true,
+          // While a vault switch has this window sealed, "Update" is refused and the question
+          // stays open, with the reason in a notice (S1208 RA review r12).
+          accept: () => {
+            const blocked = linkUpdateBlocked();
+            if (blocked) notice([blocked], 8000);
+            return !blocked;
+          },
         });
         if (r.dontAskAgain) settings.set("app.json", "alwaysUpdateLinks", true);
         return r.ok;
       };
   // A note the accepted update could not change is named in a notice, not only in the console.
   const failed = (paths: string[]) => notice(linkFailureLines(from, to, paths), 12000);
-  void updateLinks(ws, from, to, before, sources, ws.linkStyle(), ask, failed).catch((err) => {
+  const cancelled = () => notice(linkCancelLines(from, to), 12000);
+  void updateLinks(ws, from, to, before, sources, ws.linkStyle(), ask, failed, cancelled).catch((err) => {
     console.warn("Could not update links", err);
     notice([`Grove could not update the links to “${noteName(to)}”.`, "Some links may still use the old name."], 12000);
   });

@@ -297,6 +297,6 @@ test("the failure notice names the notes and says their links may still be old",
     "Grove could not update the links to “New” in 7 notes: 1.md, 2.md, 3.md, 4.md, 5.md and 2 more.",
   );
   const { default: main } = await import("../main.ts?raw");
-  expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed\)/);
+  expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed(, cancelled)?\)/);
   expect(main).toMatch(/const failed = \(paths: string\[\]\) => notice\(linkFailureLines\(from, to, paths\)/);
 });

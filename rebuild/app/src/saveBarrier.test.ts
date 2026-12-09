@@ -506,11 +506,15 @@ async function openLinkQuestion(notes: NoteEditors) {
   } as unknown as Workspace;
   let answer!: (yes: boolean) => void;
   const asked = vi.fn(() => new Promise<boolean>((resolve) => { answer = resolve; }));
-  const updating = updateLinks(ws, "Old.md", "New.md", before, ["A.md", "B.md"], { format: "shortest", wikilinks: true }, asked);
+  const cancelled = vi.fn();
+  // Before review r12 updateLinks took no `cancelled`; the extra argument is ignored there.
+  const run = updateLinks as (...args: unknown[]) => Promise<number>;
+  const updating = run(ws, "Old.md", "New.md", before, ["A.md", "B.md"], { format: "shortest", wikilinks: true }, asked, undefined, cancelled);
   await vi.waitFor(() => expect(asked).toHaveBeenCalled());
   return {
     disk,
     updating,
+    cancelled,
     accept() {
       answer(true);
       modified("B.md");
@@ -523,11 +527,13 @@ async function openLinkQuestion(notes: NoteEditors) {
 
 const settle = async () => { for (let i = 0; i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
 
-test("a window that agreed to a vault switch does not start a link update accepted afterwards", async () => {
-  // S1208 RA review r11: the question was open when the window acknowledged the switch's
-  // confirm, so nothing was pending. Answered yes before the reload arrived, the update rewrote
-  // A.md and was reading B.md when the page reloaded: A.md new, B.md old, and the rest of the
-  // plan gone. Now nothing starts while the switch has the window sealed.
+test("a window that agreed to a vault switch cancels a link update answered afterwards, and says so", async () => {
+  // S1208 RA review r11, r12: the question was open when the window acknowledged the switch's
+  // confirm, so nothing was pending, and it was answered yes before the reload arrived. Before
+  // r11 the update rewrote A.md and was reading B.md when the page reloaded: A.md new, B.md old.
+  // In r11 it waited on the seal and the reload dropped it without a word. Now the yes is not
+  // taken: the update is cancelled before it writes anything, the user is told, and it has ended.
+  // (In the app the question itself refuses "Update" while sealed; see the next test.)
   const notes = editors();
   const peer = createVaultCoordinator({ seal: sealWrites, unseal: unsealWrites, sealed: writesSealed });
   const bus = localSaveBus();
@@ -544,22 +550,20 @@ test("a window that agreed to a vault switch does not start a link update accept
   expect(replies).toEqual([["ack", true], ["confirm", true]]);
   job.accept();
   await settle();
-  // The reload: whatever the update has done by now is all of it.
+  expect(job.cancelled).toHaveBeenCalledOnce();
+  await expect(job.updating).resolves.toBe(0);
   await bus.emit("grove-save-reload", { id: "1-a", from: "main" });
   expect(reload).toHaveBeenCalledOnce();
   expect(job.rewritten()).toEqual([]);
-
-  // Had the switch backed out instead, the seal lifts and the update runs in full.
+  // Nothing is left waiting: lifting the seal starts nothing.
   unsealWrites();
   await settle();
-  job.release();
-  expect(await job.updating).toBe(2);
-  expect(job.rewritten()).toEqual(["A.md", "B.md"]);
+  expect(job.rewritten()).toEqual([]);
 });
 
-test("the window that starts a vault switch does not start a link update accepted while it tells the others to reload", async () => {
-  // S1208 RA review r11: the same question, answered yes in the starting window after its last
-  // check, while it sends the reload to the other windows.
+test("the window that starts a vault switch cancels a link update answered while it tells the others to reload, and says so", async () => {
+  // S1208 RA review r11, r12: the same question, answered yes in the starting window after its
+  // last check, while it sends the reload to the other windows.
   const notes = editors();
   const handlers = new Map<string, ((payload: unknown) => unknown)[]>();
   // A bus whose emit waits for its listeners, so a listener can let the page run on meanwhile.
@@ -577,20 +581,36 @@ test("the window that starts a vault switch does not start a link update accepte
     job.accept();
     await settle();
   });
-  let atReload: string[] | null = null;
+  let atReload: { rewritten: string[]; told: number } | null = null;
   const switched = await commitVaultSwitch("/vault-b", false, {
     flushNotes: () => notes.flush(),
     dirty: () => notes.hasUnsaved(),
     vault: () => "/vault-a",
     open: async (path: string) => ({ path, name: "B" }),
-    reload: () => { atReload = job.rewritten(); },
+    reload: () => { atReload = { rewritten: job.rewritten(), told: job.cancelled.mock.calls.length }; },
   }, { bus, others: ["note-1"], self: "main" });
   expect(switched).toBe(true);
-  expect(atReload).toEqual([]);
+  expect(atReload).toEqual({ rewritten: [], told: 1 });
+  await expect(job.updating).resolves.toBe(0);
+});
+
+test("the link question refuses Update while a vault switch has the window sealed, and says why", async () => {
+  // S1208 RA review r12: the question's "Update" is checked when clicked. While sealed it is
+  // refused with a reason and the question stays open; once the seal lifts it is taken.
+  const update = await import("./links/update") as { linkUpdateBlocked?: () => string | null; linkCancelLines?: (from: string, to: string) => string[] };
+  expect(update.linkUpdateBlocked?.()).toBeNull();
+  sealWrites();
+  expect(update.linkUpdateBlocked?.()).toBe("Grove is switching vaults and cannot update links until that is done. The question stays open: choose again once the switch has finished or stopped.");
   unsealWrites();
-  await settle();
-  job.release();
-  expect(await job.updating).toBe(2);
+  expect(update.linkUpdateBlocked?.()).toBeNull();
+  expect(update.linkCancelLines?.("Old.md", "New.md")).toEqual([
+    "Grove did not update the links to “New”: a vault switch started first.",
+    "They still point at “Old”.",
+  ]);
+  const { default: main } = await import("./main.ts?raw");
+  expect(main).toMatch(/accept: \(\) => \{\s*const blocked = linkUpdateBlocked\(\);\s*if \(blocked\) notice\(\[blocked\], \d+\);\s*return !blocked;/);
+  expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed, cancelled\)/);
+  expect(main).toMatch(/const cancelled = \(\) => notice\(linkCancelLines\(from, to\)/);
 });
 
 test("a window running a link update refuses a vault switch at once, and the refusal names the update", async () => {

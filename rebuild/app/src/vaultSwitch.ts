@@ -8,8 +8,9 @@
 // The window that starts the switch waits up to WORK_WAIT_MS for its own tracked work before it
 // flushes. Another window does not wait (the starter gives it PEER_WAIT_MS to answer): with
 // tracked work running it refuses at once and names the work, which the starter's refusal
-// repeats. Work accepted once a window is sealed does not start until the seal lifts, so a
-// reload never stops it half done (`sealLifted` in saveSeal.ts).
+// repeats. A link update is not accepted while a window is sealed: the question refuses
+// "Update" and says why, and an update that meets a seal anyway is cancelled with a notice
+// before it writes anything (links/update.ts), so a reload never stops one half done.
 
 import { isTauri } from "./api";
 import { pendingWork, workPending, workSettled } from "./editGate";
