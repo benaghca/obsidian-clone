@@ -1798,6 +1798,7 @@ mod tests {
             fsutil::on_step("last-resort", None);
             fsutil::on_step("part-written", None);
             fsutil::on_step("aside-read", None);
+            fsutil::on_step("linked", None);
             fsutil::crash_at(None);
         }
     }
@@ -2062,6 +2063,30 @@ mod tests {
         fsutil::on_step("aside-read", None);
         let files = all_files(&dir.path);
         assert!(files.iter().any(|(_, bytes)| bytes == b"the note\n"), "the note is gone: {files:?}");
+    }
+
+    #[test]
+    fn recovery_without_rename_noreplace_claims_an_aside_in_one_step() {
+        // S1208 RA review r6: without RENAME_NOREPLACE (NFS) the claim fell back to a hard link to
+        // the new name and then an unlink of the old name. A writer taken for dead that moved its
+        // note into the old name between the two had it unlinked.
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("recover-claim-link");
+        let me = fsutil::machine_tag().expect("this machine has an id");
+        let note = dir.path.join("A.md");
+        fs::write(&note, "the note\n").unwrap();
+        let placeholder = b"grove placeholder 8 8\n";
+        let aside = dir.path.join(format!(".A.md.{me}.{}.4000000000.8{}", fsutil::seal(placeholder), fsutil::ASIDE_MARK));
+        fs::write(&aside, placeholder).unwrap();
+        fsutil::refuse_noreplace(Some(22));
+        // Between a link and the unlink of the old name, the other Grove moves its note in.
+        let (from, to) = (note.clone(), aside.clone());
+        fsutil::on_step("linked", Some(Box::new(move |_| fs::rename(&from, &to).unwrap())));
+        let done = fsutil::recover_asides(&dir.path);
+        fsutil::on_step("linked", None);
+        fsutil::refuse_noreplace(None);
+        let files = all_files(&dir.path);
+        assert!(files.iter().any(|(_, bytes)| bytes == b"the note\n"), "the note is gone: {done:?} {files:?}");
     }
 
     #[test]

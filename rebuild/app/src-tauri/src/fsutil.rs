@@ -643,8 +643,8 @@ pub enum Recovered {
 
 /// After a crash: every aside file this machine made from a Grove process that is gone.
 ///
-/// The aside is first moved, no-replace, to a name of this process's own, and only the file
-/// that move took is judged (S1208 RA review r5). A writer this check takes for dead (a cloned
+/// The aside is first moved, in one rename ([`claim_move`]), to a name of this process's own,
+/// and only the file that move took is judged (S1208 RA review r5, r6). A writer this check takes for dead (a cloned
 /// machine id, another pid namespace) that moves a note into its aside meanwhile puts it at the
 /// old name, which is never removed here.
 /// - The claimed file still holds what Grove put there (its seal matches: a placeholder no note
@@ -687,7 +687,7 @@ pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
         // Claim it: a name of this process's own, with the same seal. A crash from here on
         // leaves it for the next open, as any aside.
         let claimed = claim_path(&original, &machine, &sealed);
-        if move_noreplace(&aside, &claimed).is_err() {
+        if claim_move(&aside, &claimed).is_err() {
             done.push(Recovered::Left(aside));
             continue;
         }
@@ -721,6 +721,23 @@ pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
         }
     }
     Ok(done)
+}
+
+/// Move `from` to `to`, a fresh name of this process's own, in one rename, which takes exactly
+/// the file at `from`. `RENAME_NOREPLACE` where it works; where it is refused, a plain rename
+/// once nothing is at `to` (no other process makes names with this pid). Never a hard link: a
+/// link followed by an unlink of `from` by name would remove a file renamed onto `from` in
+/// between (S1208 RA review r6).
+fn claim_move(from: &Path, to: &Path) -> io::Result<()> {
+    match noreplace_rename(from, to) {
+        Err(err) if flag_refused(&err) => {
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            fs::rename(from, to)
+        }
+        other => other,
+    }
 }
 
 /// An aside name for `original` owned by this process, keeping `machine` and `sealed` from the
