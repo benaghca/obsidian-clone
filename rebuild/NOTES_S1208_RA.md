@@ -356,7 +356,7 @@ Every item has a regression test that fails on f04e450's code (`scripts/ra-day/v
 - **What it does now:** after the drain finishes clean, and right before the window is destroyed, the close asks whether anything is still waiting.
   - If so, it flushes again, up to three more drains.
   - If something is still waiting after that, or a drain fails, the user gets the "Close without saving?" dialog.
-  - The check and `destroy()` run with no await between them, so no key can land in between.
+  - The check and the `destroy()` call run with no await between them, so no key can land between the check and the *request*. The native window goes away later, and the page took input until then; review r7 found that gap, fixed in the r7 section.
 - **Test (`saveLoss.test.ts`):** "a key typed while another save holds the close is saved before the window closes".
   - The close starts with a canvas save held, so the note flush finishes clean. Then a key is typed and the canvas save is released 50 ms later, inside the note's 300 ms save delay.
   - On f04e450 the window was destroyed and the key never written. Now the key is written before `destroy()`, without a dialog.
@@ -390,6 +390,57 @@ The `QUIT_FLUSH_MS` comment now says the 2 seconds are for the automatic drain. 
 - No `.grove-tmp` or `.grove-aside` file was left behind. The app, the input daemon and sway were stopped afterwards, including a leftover input daemon from an earlier round.
 - The exact race, where a key lands after the note flush and before a held canvas write finishes, is milliseconds wide and could not be triggered by hand. The new Vitest test covers it.
 
+## Review r7 (REVIEW_RA_r7.md, verdict FAIL at e5f61aa): what changed
+
+Every item has a regression test that fails on e5f61aa's code (`scripts/ra-day/verify.sh old`, the "Review r7" checks).
+
+### Blocker: input between the destroy request and the native destruction
+
+- **The gap:** `destroy()` only sends a request. The native window goes away later, and the page took keys until then. An edit made in that gap came after the last check for unsaved text, and its save never ran.
+- **Production code:**
+  - `noteEditors.ts`: `freeze()` returns a thaw function. While any freeze is open:
+    - no edit is applied, through an editor on screen (its transaction is dropped, and CodeMirror puts back what the browser changed) or through `change`;
+    - text from disk (`userEvent: "external"`) is still taken.
+  - `quitFlush.ts`:
+    - `bindCloseFlush` takes `freeze`. It freezes after the first drain and before the last pending check, and stays frozen through `destroy()` and after it.
+    - It thaws before the "Close without saving?" dialog. If the user discards, it freezes again before destroying. It also thaws when `destroy()` fails.
+    - New `blockInput(target)`: capture-phase listeners that cancel `keydown`, `keypress`, `beforeinput`, `paste`, `cut`, `drop`, `pointerdown`, `mousedown` and `contextmenu` before any handler sees them. Canvases, drawings and settings fields take input outside the note editors, so they are covered too.
+  - `main.ts`: `freezeForClose()` freezes `ws.editors` and blocks input on `window`, and is passed to `bindCloseFlush`.
+- **Tests (`saveLoss.test.ts`):**
+  - "editing stays frozen while the window waits for its native destruction":
+    - It holds the `destroy()` request open, then makes an edit through `change` and through an editor's dispatch.
+    - Neither is applied and nothing is unsaved, while text from disk is still taken.
+    - Then the destroy fails: editing comes back and the next edit is unsaved as usual.
+    - It also checks that `main.ts` passes `freezeForClose`, which freezes the editors and blocks `window`'s input.
+    - On e5f61aa the edit made after the request was applied and left unsaved.
+  - "a close blocks the page's own input until it is thawed": blocked events reach no handler and have their default prevented; after the thaw they pass. On e5f61aa there is no `blockInput`.
+
+### Should-fix: the drain's deadline
+
+- **Production code:** `quitFlush.ts`: the deadline is set once, at the close request. Every pass of the drain shares it, so the automatic drain is at most `QUIT_FLUSH_MS` (2 s) in all. The comment says so.
+- **Test:** "every pass of the close drain shares one deadline". Each flush takes 1.5 s and a second pass is needed. At 2 s the dialog is asked and the window is not destroyed. On e5f61aa the second pass got a fresh 2 s and the window was destroyed at 3 s.
+
+### Should-fix: the claim's lookup
+
+- **Production code:** `fsutil.rs` `claim_move`, in the fallback without `RENAME_NOREPLACE`, renames only when the lookup of the claim name says "not found". Any other error (EIO, EACCES) stops the claim, and the aside is left. The lookup is `claim_lookup`, which tests can make fail.
+- **Test:** `vault::tests::a_claim_whose_target_cannot_be_looked_up_leaves_the_aside`. `RENAME_NOREPLACE` is refused and the lookup fails with EIO: the result is `Left` and the aside is untouched. On e5f61aa's `claim_move`, run with the same hook by `old-rust.py claim-lookup`, the failed lookup counted as "nothing there", the aside was claimed and then removed.
+
+### Nit
+
+The r6 section and the findings now say the r6 check ran just before the destroy *request*, not before the window was gone. The findings describe the r7 freeze.
+
+### Checked in the real app (debug build of this branch, private headless sway, real keys and clicks)
+
+- **Ordinary close:** typed " R7 close." in "Inbox/Idea 4 - Compost.md" at 40 ms a key, then closed through the compositor 0.6 s later, inside the save delay.
+  - There was no dialog, and the window was gone 138 ms after the close request.
+  - The text was on disk.
+- **The dialog thaws editing:** a note with a 200-byte name on tmpfs, whose every save is refused, as in r5.
+  - Typed " Before close." and closed. "Close without saving?" came up and took the click on "Keep open", so input was not blocked for the dialog.
+  - Then clicked into the note and typed " Typed after Keep open.". It appeared in the editor, so the freeze had thawed.
+  - Closed again: the dialog came back. "Close without saving" closed the window, and the file kept its old text, as chosen.
+- **Not reproduced by hand:** the gap between the destroy request and the native destruction lasts only milliseconds, so typing in it could not be done by hand. The new Vitest test covers it by holding the request open.
+- **Clean-up:** the long-named note was removed, and no `.grove-tmp` or `.grove-aside` file was left. The app, the input daemon and sway were stopped.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.
@@ -417,6 +468,23 @@ A debug Tauri build of this branch went into `/mnt/build/cargo/grove-s1208-ra`, 
 ## Tests run
 
 All through the gate, one at a time. After each browser run, the tracked screenshots it rewrote were restored (`git checkout -- rebuild/round*-shots`).
+
+After review r7's fixes (this branch at its last code commit, 20c99e1):
+
+- **`scripts/ra-day/verify.sh all`:** exit 0.
+  - **New:** tsc is clean. Vitest on the 17 touched files: 285 pass. `test-ra-day.mjs` and `test-swap-lib.sh` pass.
+  - **Old:** all 41 old-code checks fail on their named test with an assertion or panic, and the tree was restored after each. That is the 37 from earlier rounds and 4 against e5f61aa:
+    - The freeze: the edit made while `destroy()` was held was applied (`'old typed while the window was going'`, not `'old'`).
+    - The deadline: at 2 s the dialog had not been asked, because the second pass had a fresh 2 s.
+    - The input block: there is no `blockInput`.
+    - The claim lookup: `[Removed(…)]` instead of `[Left(aside)]`.
+- **`cargo test --offline`:** 325 passed, 2 failed, 7 ignored, with both gate slots busy.
+  - The 2 failures were `link_page_tests::…_stays_quick` timing tests, which this branch does not touch. The same test also failed once under load in an earlier round's log.
+  - Rerun alone, twice, all 9 `link_page_tests` pass.
+- **Debug Tauri build** (`--offline`, into `/mnt/build/cargo/grove-s1208-ra`): built, with main's 4 warnings only.
+- **Full Vitest:** 2053 of 2053 pass.
+- **`npm test`:** only `test-r27a` and `test-r27g` fail, both as on main.
+- Screenshots were restored, and the tree was clean apart from these notes and the findings.
 
 After review r6's fixes (this branch at its last code commit, a3054dd):
 
@@ -557,16 +625,16 @@ After review r1's fixes (4907269):
 
 | Area | Change | Files |
 |---|---|---|
-| **Production code, TypeScript** | +603 / −84 | `noteEditors.ts` +180/−35, `vaultWrite.ts` +114/−11, `editor/merge3.ts` +82, `editor/mathPair.ts` +51, `quitFlush.ts` +62/−11, `fileOps.ts` +42/−5, `main.ts` +29/−4, `commands.ts` +28/−10, `shell/pane.ts` +4/−2, `api.ts` +3/−1, `fileRecovery/restore.ts` +3/−2, `workspace.ts` +3/−1, `links/update.ts` +1/−1, `shell/backlinksView.ts` +1/−1 |
-| **Production code, Rust** | +666 / −25 | `fsutil.rs` +425/−16 (aside staging, `move_aside`, `keep_as_copy`, `recover_asides` with machine tags, seals and one-rename claiming (`claim_move`), `stage_noreplace`/`publish_staged`, and test-only hooks), `vault.rs` +205/−1 (`write_note_based` and its create and move-aside paths), `lib.rs` +34/−7, `write_dispatch.rs` +2/−1 |
+| **Production code, TypeScript** | +676 / −86 | `noteEditors.ts` +202/−35, `vaultWrite.ts` +114/−11, `editor/merge3.ts` +82, `editor/mathPair.ts` +51, `quitFlush.ts` +104/−13, `fileOps.ts` +42/−5, `main.ts` +38/−4, `commands.ts` +28/−10, `shell/pane.ts` +4/−2, `api.ts` +3/−1, `fileRecovery/restore.ts` +3/−2, `workspace.ts` +3/−1, `links/update.ts` +1/−1, `shell/backlinksView.ts` +1/−1 |
+| **Production code, Rust** | +684 / −25 | `fsutil.rs` +443/−16 (aside staging, `move_aside`, `keep_as_copy`, `recover_asides` with machine tags, seals and one-rename claiming (`claim_move`), `stage_noreplace`/`publish_staged`, and test-only hooks), `vault.rs` +205/−1 (`write_note_based` and its create and move-aside paths), `lib.rs` +34/−7, `write_dispatch.rs` +2/−1 |
 | Mock vault (browser tests only) | +6 / −1 | `mock/backend.ts` |
-| Unit tests, TypeScript | +763 / −66 | `saveMerge.test.ts` +210 (new), `replayBase.test.ts` +144 (new), `saveLoss.test.ts` +154/−22, `commands.test.ts` +63, `merge3.test.ts` +61 (new), `reloadPlace.test.ts` +59/−13, `mathPair.test.ts` +37/−3, `readOrdering.test.ts` +11/−5, `links/update.test.ts` +10/−9, `saveFailureNotice.test.ts` +8/−8, `saveBoundary.test.ts` +5/−5, `restoreGuard.test.ts` +1/−1 |
-| Unit tests, Rust | +486 / −4 | `vault.rs` +400/−4 (fourteen save and recovery tests and their helpers; main's two create-fallback tests now expect the refusal), `fsutil.rs` +86 (three fallback tests) |
+| Unit tests, TypeScript | +855 / −67 | `saveMerge.test.ts` +210 (new), `replayBase.test.ts` +144 (new), `saveLoss.test.ts` +246/−23, `commands.test.ts` +63, `merge3.test.ts` +61 (new), `reloadPlace.test.ts` +59/−13, `mathPair.test.ts` +37/−3, `readOrdering.test.ts` +11/−5, `links/update.test.ts` +10/−9, `saveFailureNotice.test.ts` +8/−8, `saveBoundary.test.ts` +5/−5, `restoreGuard.test.ts` +1/−1 |
+| Unit tests, Rust | +507 / −4 | `vault.rs` +421/−4 (fifteen save and recovery tests and their helpers; main's two create-fallback tests now expect the refusal), `fsutil.rs` +86 (three fallback tests) |
 | Browser test in `npm test` | +200 | `scripts/test-ra-day.mjs` (new) |
 | `package.json` | +1 / −1 | `test-ra-day.mjs` added to `npm test` |
-| **Persistent harness** (not run by `npm test`) | +926 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +169, `scripts/ra-day/old-rust.py` +127 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41, `scripts/ra-day/swap-lib.sh` +36 and `test-swap-lib.sh` +34 |
-| Documents | +809 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +162, this file +594 |
-| **Total** | +4460 / −181 | 43 files (code and harness +3651 / −181 in 40 of them) |
+| **Persistent harness** (not run by `npm test`) | +943 | `scripts/ra-day-vault.mjs` +319 (test vault generator), `scripts/ra-day/vinput.py` +200 (private-sway virtual input), `scripts/ra-day/verify.sh` +174, `scripts/ra-day/old-rust.py` +139 (puts one fix's old Rust back for verify.sh), `scripts/ra-day/measure.py` +41, `scripts/ra-day/swap-lib.sh` +36 and `test-swap-lib.sh` +34 |
+| Documents | +879 | `S1208_RA_TASK.md` +53 (the brief), `S1208_RA_FINDINGS.md` +163, this file +663 |
+| **Total** | +4751 / −184 | 43 files (code and harness +3872 / −184 in 40 of them) |
 
 The earlier rounds' tables used `main..HEAD`; main has moved on since, so this one counts from the merge base.
 
@@ -581,6 +649,7 @@ The earlier rounds' tables used `main..HEAD`; main has moved on since, so this o
   - **Aside recovery.** It runs when a vault is opened, only for asides this machine made, once the process that made them is gone. On a shared vault, an aside from a machine that crashed stays hidden until that machine opens the vault again. Cloned machine ids and separate pid namespaces are not supported for automatic recovery (see the findings). Asides from builds before r4 are left and logged.
   - **Not a power-loss guarantee.** The publish steps do not all sync the folder afterwards.
   - **In-place writers.** A program that rewrites the note's file in place, holding it open across a save, can lose what it writes after Grove read the aside. Rename-based savers are not affected.
+  - **Closing.** From the last pending check until the native window is gone, editing is frozen and the page's input is cancelled (r7). A close that is forced (the process killed, a crash) gets no dialog and loses typing not yet saved.
   - **Unsupported file systems.** With neither `RENAME_NOREPLACE` nor hard links (some FUSE file systems), based saves and new notes are refused, and closing asks before discarding the unsaved text (r5). Recovery claims an aside in one rename even without `RENAME_NOREPLACE`, never with a link and an unlink (r6). The rest of Grove's writes (ordinary replace, restore) still use a plain rename as on main.
   - **Long note names.** Aside names add about 63 bytes to the note's name. A save of a note whose name is over about 190 bytes (about 63 CJK characters) fails with "file name too long" instead of saving; closing then asks before discarding the typing (r5). Temps already add about 40 bytes.
 - **Conflicts are line-sized:** two edits on the same line, or on lines that touch, are a conflict even when they would merge by character. Nothing is lost (the outside version is in the copy), but a busy shared line gives more copies than a character merge would. Grove has no merge view; the user compares the note and its copy by hand.
