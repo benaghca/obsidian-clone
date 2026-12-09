@@ -4,7 +4,7 @@
 # new: typecheck, the unit tests this round touched, and the browser test.
 # old: each regression test against the version of the file(s) it covers before its fix (main for
 #      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
-#      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's, dee154f for r8's, 933e08d for r9's). Each must
+#      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's, dee154f for r8's, 933e08d for r9's, 2145a37 for r10's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
@@ -176,6 +176,12 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail 933e08d "$r9" "a rename's accepted link updates finish, and are saved, before the window closes" npx vitest run src/saveLoss.test.ts
   expect_fail 933e08d "$r9" "an accepted link update held while the close shuts its gate still rewrites a loaded note" npx vitest run src/saveLoss.test.ts
   expect_fail 933e08d "src/fileOps.ts src/noteEditors.ts" "a change a closing window refuses is reported, not taken for done" npx vitest run src/saveLoss.test.ts
+  # Review r10's fixes, against the branch as it was reviewed.
+  expect_fail 2145a37 src/vaultSwitch.ts "a vault switch waits for an accepted link update that is between its writes" npx vitest run src/saveBarrier.test.ts
+  expect_fail 2145a37 src/vaultSwitch.ts "a window with an accepted link update still running does not agree to a vault switch" npx vitest run src/saveBarrier.test.ts
+  expect_fail 2145a37 src/vaultSwitch.ts "a vault switch that waited out a stuck link update says so and stays" npx vitest run src/saveBarrier.test.ts
+  expect_fail 2145a37 src/links/update.ts "an accepted update names the notes it could not change" npx vitest run src/links/update.test.ts
+  expect_fail 2145a37 "src/links/update.ts src/main.ts" "the failure notice names the notes and the old target" npx vitest run src/links/update.test.ts
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then

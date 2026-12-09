@@ -3,8 +3,13 @@
 // An edit that arrives after the seal rolls the root back so the bytes stay
 // on the vault they belong to. Pop-out windows share the root, so they flush
 // and seal for the same attempt before the switch too.
+//
+// Accepted multi-step work (a rename's link updates, S1208 RA review r10) is pending too: each
+// window waits a while for its own tracked work before it flushes, and a window with tracked
+// work still running does not agree to the switch. The reload would drop the rest of that work.
 
 import { isTauri } from "./api";
+import { pendingWork, workPending, workSettled } from "./editGate";
 import { canvasesPending, saveCanvases } from "./canvas/pending";
 import { drawingsPending, saveDrawings } from "./drawing/pending";
 import { sealWrites, unsealWrites, writesSealed } from "./saveSeal";
@@ -19,6 +24,8 @@ const CONFIRM = "grove-save-confirm";
 const CONFIRM_ACK = "grove-save-confirm-ack";
 const RELOAD = "grove-save-reload";
 const PEER_WAIT_MS = 2_000;
+/** How long a window waits for its tracked work before it flushes for a switch. */
+const WORK_WAIT_MS = 10_000;
 
 export interface EventBus {
   listen(event: string, handler: (payload: unknown) => void): Promise<() => void>;
@@ -87,7 +94,23 @@ function bodyOf(payload: unknown): BarrierBody {
   return payload && typeof payload === "object" ? payload as BarrierBody : {};
 }
 
+/** Let tracked work finish first, for a while: what it writes is then flushed with the rest. */
+async function settleWork(): Promise<void> {
+  if (!workPending()) return;
+  let timer = 0;
+  await Promise.race([workSettled(), new Promise<void>((resolve) => { timer = window.setTimeout(resolve, WORK_WAIT_MS); })]);
+  window.clearTimeout(timer);
+}
+
+/** The switch's refusal, naming tracked work that still runs. */
+function pendingMessage(create: boolean): string {
+  const work = pendingWork();
+  const verb = create ? "create" : "open";
+  return work.length ? `Could not ${verb} vault while Grove is still updating ${work.join(", ")}` : `Could not ${verb} vault while a save is still pending`;
+}
+
 async function flushLocal(deps: SaveBarrier): Promise<boolean> {
+  await settleWork();
   const [notes, canvases, drawings, prefs] = await Promise.all([
     deps.flushNotes().then((ok) => ok !== false, () => false),
     saveCanvases().then((ok) => ok !== false, () => false),
@@ -100,6 +123,7 @@ async function flushLocal(deps: SaveBarrier): Promise<boolean> {
 function stillDirty(deps: SaveBarrier, also?: string): boolean {
   // A queue for the vault we are leaving still counts, even after open has moved the root.
   return deps.dirty()
+    || workPending()
     || handoffPending(backendRoot())
     || (!!also && also !== backendRoot() && handoffPending(also));
 }
@@ -240,14 +264,14 @@ export function createVaultCoordinator(hooks: SealHooks) {
       await thawPeers(peers, id);
       await flushLocal(deps);
       await flushHandoff();
-      warn(create ? "Could not create vault while a save is still pending" : "Could not open vault while a save is still pending");
+      warn(pendingMessage(create));
       return false;
     }
     // The new root is already open and the old one did not come back.
     // Stay sealed. Do not reload and do not write: the bytes are in the
     // durable handoff and the editors, and a write now would land on the new vault.
     preserveAccepted(oldRoot);
-    warn(create ? "Could not create vault while a save is still pending" : "Could not open vault while a save is still pending");
+    warn(pendingMessage(create));
     return false;
   }
 
@@ -287,14 +311,14 @@ export function createVaultCoordinator(hooks: SealHooks) {
       if (handoffPending(backendRoot())) {
         const drained = await flushHandoff();
         if (!drained) {
-          warn(create ? "Could not create vault while a save is still pending" : "Could not open vault while a save is still pending");
+          warn(pendingMessage(create));
           return false;
         }
       }
       const clean = await flushLocal(deps);
       if (lost) return false;
       if (!clean || stillDirty(deps, oldRoot)) {
-        warn(create ? "Could not create vault while a save is still pending" : "Could not open vault while a save is still pending");
+        warn(pendingMessage(create));
         return false;
       }
       peers = io ?? (await switchIo());
@@ -318,7 +342,7 @@ export function createVaultCoordinator(hooks: SealHooks) {
         await thawPeers(peers, id);
         await flushLocal(deps);
         await flushHandoff();
-        warn(create ? "Could not create vault while a save is still pending" : "Could not open vault while a save is still pending");
+        warn(pendingMessage(create));
         return false;
       }
       try {
@@ -346,7 +370,7 @@ export function createVaultCoordinator(hooks: SealHooks) {
       // then reload. A failed acknowledge keeps this page. Do not open the old root again.
       const reloaded = await reloadPreserved(peers, id, deps, oldRoot);
       if (!reloaded) {
-        warn(create ? "Could not create vault while a save is still pending" : "Could not open vault while a save is still pending");
+        warn(pendingMessage(create));
         return false;
       }
       return true;
@@ -354,7 +378,7 @@ export function createVaultCoordinator(hooks: SealHooks) {
       if (opened && peers) {
         const reloaded = await reloadPreserved(peers, id, deps, oldRoot);
         if (!reloaded) {
-          warn(create ? "Could not create vault while a save is still pending" : "Could not open vault while a save is still pending", err);
+          warn(pendingMessage(create), err);
           return false;
         }
         return true;

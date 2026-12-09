@@ -67,6 +67,11 @@ export function freezeEdits(): () => void {
   };
 }
 
+/** Tests: a test whose window was destroyed leaves its gate shut, as the app does. Open it. */
+export function resetEditGateForTests(): void {
+  shut = 0;
+}
+
 /** The cancel of every pointer drag in progress. */
 const gestures = new Set<() => void>();
 

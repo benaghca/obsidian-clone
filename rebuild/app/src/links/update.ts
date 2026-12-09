@@ -31,6 +31,9 @@ import { type LinkMoves, type LinkStyle, rewriteLinks } from "./internal";
  * tracked work (S1208 RA review r9): a closing window waits for it to finish and saves what it
  * wrote before it is destroyed, and its editor edits pass the close's gate. A note it could not
  * change is not counted.
+ *
+ * Once accepted, every linking note it could not read or write is passed to `failed`, so the
+ * user is told which notes still have the old links (S1208 RA review r10).
  */
 export async function updateLinks(
   ws: Workspace,
@@ -40,6 +43,7 @@ export async function updateLinks(
   sources: readonly string[],
   style: LinkStyle,
   ask: ((links: number, notes: number) => Promise<boolean>) | null,
+  failed?: (paths: string[]) => void,
 ): Promise<number> {
   const swap = (p: string) => movedPath(p, from, to);
   const pairs = before.filter((n) => isUnder(n.path, from)).map((n, order) => ({ old: n.path, now: swap(n.path), note: isNoteFile(n.path), order }));
@@ -85,6 +89,7 @@ export async function updateLinks(
   });
   const stopChanges = ws.vault.onModified((path) => changed.set(path, ++changes));
   const label = `the links to “${noteName(to)}”`;
+  const missed: string[] = [];
   let untrack = ask ? null : trackWork(label);
   const rewrite = (n: Source, text: string) => {
     n.read = text;
@@ -118,7 +123,10 @@ export async function updateLinks(
       let text = ws.editors.doc(n.path)?.toString();
       if (text === undefined && stale()) {
         const now = await read(n);
-        if (now === null) return 0;
+        if (now === null) {
+          missed.push(n.path);
+          return 0;
+        }
         // A move, or another change while it was being read (that reply may predate it): read again.
         if (at !== generation || isMoving() || stale()) {
           rewrite(n, now);
@@ -136,6 +144,7 @@ export async function updateLinks(
         return r.count;
       } catch (err) {
         console.warn(`Could not update links in ${n.path}`, err);
+        missed.push(n.path);
         return 0;
       }
     }
@@ -143,6 +152,7 @@ export async function updateLinks(
 
   try {
     const edits: Source[] = [];
+    const unread: string[] = [];
     let links = 0;
     let slice = performance.now();
     // Reads run off the main thread, so a few go at once; a note that can't be read is skipped.
@@ -151,7 +161,10 @@ export async function updateLinks(
       const texts = await Promise.all(batch.map(read));
       for (let k = 0; k < batch.length; k++) {
         const text = texts[k];
-        if (text === null) continue;
+        if (text === null) {
+          unread.push(batch[k].path);
+          continue;
+        }
         const r = rewrite(batch[k], text);
         if (r.count) {
           edits.push(batch[k]);
@@ -160,8 +173,10 @@ export async function updateLinks(
         slice = await breathe(slice);
       }
     }
-    if (!links || (ask && !(await ask(links, edits.length)))) return 0;
+    if (!links && !unread.length) return 0;
+    if (links && ask && !(await ask(links, edits.length))) return 0;
     untrack ??= trackWork(label);
+    missed.push(...unread);
     // One write at a time: write_note runs on the window's main thread, and the
     // window paints between them.
     let written = 0;
@@ -169,12 +184,24 @@ export async function updateLinks(
       written += await write(n);
       slice = await breathe(slice);
     }
+    if (missed.length) failed?.([...missed]);
     return written;
   } finally {
     untrack?.();
     stopMoves();
     stopChanges();
   }
+}
+
+/** What the user is told about notes a link update could not change (S1208 RA review r10). */
+export function linkFailureLines(from: string, to: string, failed: readonly string[]): string[] {
+  const shown = failed.slice(0, 5).join(", ");
+  const more = failed.length > 5 ? ` and ${failed.length - 5} more` : "";
+  const notes = failed.length === 1 ? "1 note" : `${failed.length} notes`;
+  return [
+    `Grove could not update the links to “${noteName(to)}” in ${notes}: ${shown}${more}.`,
+    `Their links still point at “${noteName(from)}”.`,
+  ];
 }
 
 interface Source {

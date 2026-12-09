@@ -259,3 +259,44 @@ test("an embed that a note and an image both answer is rewritten as one pass per
     expect(updateNoteText, `${format} ${files[1].path}`).toHaveBeenCalledWith(ws, "New/Img/Source.md", expected, expect.any(String), "tracked.links");
   }
 });
+
+test("an accepted update names the notes it could not change", async () => {
+  // S1208 RA review r10: a note whose write the backend refused, or that could not be read,
+  // counted as zero and was only logged. The caller now gets those notes, to tell the user.
+  const before = [{ path: "Old.md", name: "Old" }, { path: "A.md", name: "A" }, { path: "B.md", name: "B" }, { path: "C.md", name: "C" }];
+  const ws = fake({
+    vault: { notes: [{ path: "New.md", name: "New" }, ...before.slice(1)] },
+    editors: {
+      text: vi.fn(async (path: string) => {
+        if (path === "C.md") throw new Error("unreadable");
+        return "[[Old]]";
+      }),
+    },
+  });
+  vi.mocked(updateNoteText).mockImplementation(async (_ws, path) => {
+    if (path === "B.md") throw new Error("refused by the backend");
+  });
+  const failed = vi.fn();
+  const report = failed as (paths: string[]) => void;
+  const run = updateLinks as (...args: unknown[]) => Promise<number>;
+  expect(await run(ws, "Old.md", "New.md", before, ["A.md", "B.md", "C.md"], style, async () => true, report)).toBe(1);
+  expect(failed).toHaveBeenCalledOnce();
+  expect([...failed.mock.calls[0][0]].sort()).toEqual(["B.md", "C.md"]);
+  vi.mocked(updateNoteText).mockResolvedValue(undefined);
+});
+
+test("the failure notice names the notes and the old target", async () => {
+  // S1208 RA review r10: main.ts shows it as a notice.
+  const update = await import("./update");
+  const lines = (update as { linkFailureLines?: (from: string, to: string, failed: string[]) => string[] }).linkFailureLines;
+  expect(lines?.("Old.md", "New.md", ["B.md", "C.md"])).toEqual([
+    "Grove could not update the links to “New” in 2 notes: B.md, C.md.",
+    "Their links still point at “Old”.",
+  ]);
+  expect(lines?.("Old.md", "New.md", ["1.md", "2.md", "3.md", "4.md", "5.md", "6.md", "7.md"])?.[0]).toBe(
+    "Grove could not update the links to “New” in 7 notes: 1.md, 2.md, 3.md, 4.md, 5.md and 2 more.",
+  );
+  const { default: main } = await import("../main.ts?raw");
+  expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed\)/);
+  expect(main).toMatch(/const failed = \(paths: string\[\]\) => notice\(linkFailureLines\(from, to, paths\)/);
+});

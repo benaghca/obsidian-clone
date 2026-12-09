@@ -11,6 +11,7 @@ import { deleteFile, mergeNote, renameFile, updateNoteText } from "./fileOps";
 import { updateLinks } from "./links/update";
 import { fileSave } from "./fileSave";
 import { NoteEditors } from "./noteEditors";
+import { resetEditGateForTests } from "./editGate";
 import * as close from "./quitFlush";
 import { bindCloseFlush, editsFrozen, flushOpenSaves, freezeEdits, freezeForClose, freezeInSteps, installInputGuard, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
 import { unsealWrites, writesSealed } from "./saveSeal";
@@ -70,6 +71,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  resetEditGateForTests();
   resetVaultSwitchForTests();
   unsealWrites();
   resetHandoffForTests();
@@ -1137,4 +1139,58 @@ test("an accepted link update held while the close shuts its gate still rewrites
   } finally {
     thaw();
   }
+});
+
+test("a link update that outlasts the close's deadline reaches the dialog, and a later close saves it", async () => {
+  // S1208 RA review r10: the tracked update is still held when the close's shared deadline
+  // passes. The close asks within that budget; kept, the window stays and the update goes on.
+  // Released, a second close waits for nothing more and saves what it wrote before it closes.
+  const notes = editors();
+  const text: Record<string, string> = { "Loaded.md": "see [[Old]]", "Disk.md": "also [[Old]]" };
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => text[path] ?? "old");
+  await notes.load("Loaded.md");
+  let releaseDisk!: () => void;
+  vi.mocked(api.writeNote).mockImplementation(async (path: string) => {
+    if (path === "Disk.md") await new Promise<void>((resolve) => { releaseDisk = resolve; });
+  });
+  const before = [{ path: "Old.md", name: "Old" }, { path: "Disk.md", name: "Disk" }, { path: "Loaded.md", name: "Loaded" }];
+  const ws = {
+    onMove: () => () => {},
+    vault: { notes: [{ path: "New.md", name: "New" }, before[1], before[2]], onModified: () => () => {}, written() {} },
+    editors: notes,
+  } as unknown as Workspace;
+  const updating = updateLinks(ws, "Old.md", "New.md", before, ["Disk.md", "Loaded.md"], { format: "shortest", wikilinks: true }, null);
+  await vi.waitFor(() => expect(vi.mocked(api.writeNote).mock.calls.some(([path]) => path === "Disk.md")).toBe(true));
+
+  const destroy = vi.fn().mockResolvedValue(undefined);
+  const confirm = vi.fn().mockResolvedValue(false);
+  let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
+  const budget = 100;
+  await bindCloseFlush(
+    { onCloseRequested: async (next) => { handler = next; }, destroy },
+    () => close.flushForClose(() => notes.flush()),
+    budget,
+    undefined,
+    confirm,
+    () => savesPending(notes) || close.workPending(),
+    freezeForClose,
+  );
+  const started = Date.now();
+  await handler({ preventDefault() {} });
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(Date.now() - started).toBeLessThan(budget + 1_000);
+  expect(destroy).not.toHaveBeenCalled();
+  expect(close.pendingWork()).toEqual(["the links to “New”"]);
+  // Kept: the gate is open again and the update is still running.
+  expect(editsFrozen()).toBe(false);
+
+  releaseDisk();
+  expect(await updating).toBe(2);
+  expect(notes.doc("Loaded.md")?.toString()).toBe("see [[New]]");
+  await handler({ preventDefault() {} });
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(destroy).toHaveBeenCalledOnce();
+  const loadedSave = vi.mocked(api.writeNote).mock.calls.findIndex(([path, saved]) => path === "Loaded.md" && saved === "see [[New]]");
+  expect(loadedSave).toBeGreaterThanOrEqual(0);
+  expect(vi.mocked(api.writeNote).mock.invocationCallOrder[loadedSave]).toBeLessThan(destroy.mock.invocationCallOrder[0]);
 });

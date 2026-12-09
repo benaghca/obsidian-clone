@@ -41,7 +41,7 @@ import { installPathBarrier } from "./pathBarrier";
 import { installVaultSwitch, savesPending } from "./vaultSwitch";
 import { setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
 import { discardHandoff, replayHandoff, retargetHandoff, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
-import { updateLinks } from "./links/update";
+import { linkFailureLines, updateLinks } from "./links/update";
 import { noteBacklinks } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
 import { existingDailyNote } from "./settings/dateFormat";
@@ -396,7 +396,12 @@ fileSettings.renamed = (from, to, before, sources) => {
         if (r.dontAskAgain) settings.set("app.json", "alwaysUpdateLinks", true);
         return r.ok;
       };
-  void updateLinks(ws, from, to, before, sources, ws.linkStyle(), ask).catch((err) => console.warn("Could not update links", err));
+  // A note the accepted update could not change is named in a notice, not only in the console.
+  const failed = (paths: string[]) => notice(linkFailureLines(from, to, paths), 12000);
+  void updateLinks(ws, from, to, before, sources, ws.linkStyle(), ask, failed).catch((err) => {
+    console.warn("Could not update links", err);
+    notice([`Grove could not update the links to “${noteName(to)}”.`, "Some links may still use the old name."], 12000);
+  });
 };
 
 /** A core plugin turned on or off: its views, ribbon buttons, status bar items and hints follow. */

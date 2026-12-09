@@ -6,6 +6,8 @@ import { api } from "./api";
 import { discardCanvases } from "./canvas/pending";
 import { attachDrawing, discardDrawings } from "./drawing/pending";
 import { deleteFile, renameFile, updateNoteText } from "./fileOps";
+import { trackWork } from "./editGate";
+import { updateLinks } from "./links/update";
 import { NoteEditors } from "./noteEditors";
 import { installPathBarrier, usePathPeers } from "./pathBarrier";
 import { unsealWrites, writesSealed } from "./saveSeal";
@@ -364,4 +366,113 @@ test("a pop-out's unsent edit is flushed before this window renames the file", a
   const renamed = order.indexOf("rename");
   expect(wrote).toBeGreaterThanOrEqual(0);
   expect(renamed).toBeGreaterThan(wrote);
+});
+
+test("a vault switch waits for an accepted link update that is between its writes", async () => {
+  // S1208 RA review r10: a rename's accepted link update had written A.md and was reading B.md
+  // again (it changed on disk meanwhile). Nothing was unsaved and nothing was being written, so
+  // the switch opened the new vault and reloaded, and B.md kept its old link. Now the switch
+  // waits for the tracked update and then flushes what it wrote.
+  const notes = editors();
+  const disk: Record<string, string> = { "A.md": "see [[Old]]", "B.md": "also [[Old]]" };
+  const events: string[] = [];
+  let readsOfB = 0;
+  let releaseB!: () => void;
+  let modified!: (path: string) => void;
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => {
+    if (path === "B.md" && ++readsOfB === 2) await new Promise<void>((resolve) => { releaseB = resolve; });
+    return disk[path] ?? "old";
+  });
+  vi.mocked(api.writeNote).mockImplementation(async (path: string, text: string) => {
+    disk[path] = text;
+    events.push(`write ${path}`);
+    if (path === "A.md") modified("B.md");
+  });
+  const before = [{ path: "Old.md", name: "Old" }, { path: "A.md", name: "A" }, { path: "B.md", name: "B" }];
+  const ws = {
+    onMove: () => () => {},
+    vault: {
+      notes: [{ path: "New.md", name: "New" }, before[1], before[2]],
+      onModified: (fn: (path: string) => void) => { modified = fn; return () => {}; },
+      written() {},
+    },
+    editors: notes,
+  } as unknown as Workspace;
+  const updating = updateLinks(ws, "Old.md", "New.md", before, ["A.md", "B.md"], { format: "shortest", wikilinks: true }, null);
+  await vi.waitFor(() => expect(readsOfB).toBe(2));
+  expect(events).toEqual(["write A.md"]);
+
+  const open = vi.fn(async (path: string) => { events.push(`open ${path}`); return { path, name: "B" }; });
+  const reload = vi.fn(() => { events.push("reload"); });
+  const switching = commitVaultSwitch("/vault-b", false, {
+    flushNotes: () => notes.flush(),
+    dirty: () => notes.hasUnsaved(),
+    vault: () => "/vault-a",
+    open,
+    reload,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(open).not.toHaveBeenCalled();
+  releaseB();
+  expect(await updating).toBe(2);
+  await expect(switching).resolves.toBe(true);
+  expect(events).toEqual(["write A.md", "write B.md", "open /vault-b", "reload"]);
+  expect(disk["B.md"]).toBe("also [[New]]");
+});
+
+test("a window with an accepted link update still running does not agree to a vault switch", async () => {
+  // S1208 RA review r10: the same check in a window asked by another window to switch. It
+  // agreed while its link update still had notes to write, and then reloaded.
+  vi.useFakeTimers();
+  const peer = createVaultCoordinator({ seal() {}, unseal() {}, sealed: () => false });
+  const bus = localSaveBus();
+  await peer.install({ flushNotes: async () => true, dirty: () => false, reload() {} }, { bus, self: "note-1" });
+  const acks: unknown[] = [];
+  const confirms: unknown[] = [];
+  await bus.listen("grove-save-ack", (body) => { acks.push((body as { ok?: boolean }).ok); });
+  await bus.listen("grove-save-confirm-ack", (body) => { confirms.push((body as { ok?: boolean }).ok); });
+  const end = trackWork("the links to “New”");
+  try {
+    await bus.emit("grove-save-barrier", { id: "1-a", from: "main" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(acks).toEqual([]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(acks).toEqual([false]);
+    await bus.emit("grove-save-confirm", { id: "1-a", from: "main" });
+    expect(confirms).toEqual([false]);
+    end();
+    await bus.emit("grove-save-barrier", { id: "2-a", from: "main" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(acks).toEqual([false, true]);
+  } finally {
+    end();
+  }
+});
+
+test("a vault switch that waited out a stuck link update says so and stays", async () => {
+  // S1208 RA review r10: tracked work that does not finish within the wait keeps the vault, and
+  // the refusal names it.
+  vi.useFakeTimers();
+  const notes = editors();
+  const open = vi.fn(async (path: string) => ({ path, name: "B" }));
+  const reload = vi.fn();
+  const warn = vi.fn();
+  const end = trackWork("the links to “New”");
+  try {
+    const switching = commitVaultSwitch("/vault-b", false, {
+      flushNotes: () => notes.flush(),
+      dirty: () => notes.hasUnsaved(),
+      vault: () => "/vault-a",
+      open,
+      reload,
+      warn,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(switching).resolves.toBe(false);
+    expect(open).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    expect(warn.mock.calls[0]?.[0]).toBe("Could not open vault while Grove is still updating the links to “New”");
+  } finally {
+    end();
+  }
 });

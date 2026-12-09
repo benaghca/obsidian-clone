@@ -119,7 +119,9 @@ export async function bindCloseFlush(
       let thaw = () => {};
       try {
         let clean = await flushUntilClean(flush, deadline);
-        // Nothing can be edited from here until the window is gone, so the passes converge.
+        // From here until the window is gone the user cannot edit. Edits still apply from a
+        // disk reload and from tracked work (a rename's link updates, which pass the gate), so
+        // each pass checks again, and stillPending counts that work (S1208 RA review r10).
         const frozen = tryFreeze(freeze);
         thaw = frozen.thaw;
         if (!frozen.ok) clean = false;
