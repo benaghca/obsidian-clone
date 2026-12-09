@@ -23,22 +23,30 @@ const LINK = /!?\[\[([^\]|#\n]*)(#[^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
 
 /**
  * A text value's [[links]] drawn as links while its field isn't being edited, as Obsidian shows
- * them: a click on one opens the note (resolved from the row's note), Ctrl+hover previews it,
- * and a click beside it edits the text as written. The file keeps the text as it is.
+ * them. Each is written in the row's note, so it resolves from there for its look, a click or
+ * Enter (a missing note is created as a clicked wikilink's is) and Ctrl+hover. A primary click
+ * beside the links edits the text as written. The file keeps the text as it is.
  */
 function linkedText(ws: Workspace, group: Group, from: string, box: HTMLElement) {
   const field = box.querySelector<HTMLElement>(".property-text");
   if (!field) return;
-  const shown = h("div", { class: "bases-link-text" });
+  const shown = h("div", { class: "bases-link-text", "data-link-from": from });
+  let drawn: string | null = null;
+  // Only when the text changed: a redraw would drop a link that has just taken focus.
   const draw = () => {
     const text = field.textContent ?? "";
+    if (text === drawn) return;
+    drawn = text;
     const parts: (string | HTMLElement)[] = [];
     let at = 0;
     for (const m of text.matchAll(LINK)) {
       const [, raw, sub = "", alias] = m;
-      const name = raw.trim(), path = name ? ws.resolve(name, from) : from, href = `${path ?? name}${sub}`;
-      const link = h("span", { class: path ? "internal-link" : "internal-link is-unresolved", "data-href": href }, alias ?? (sub ? `${name}${name ? " > " : ""}${sub.slice(1)}` : name));
-      const open = (e: MouseEvent) => { e.preventDefault(); void ws.openLink(href, e.button === 1 ? "tab" : whereFromEvent(e), group); };
+      const name = raw.trim(), path = name ? ws.resolve(name, from) : from, target = `${name}${sub}`;
+      const link = h("a", { class: path ? "internal-link" : "internal-link is-unresolved", "data-href": target },
+        alias ?? (sub ? `${name}${name ? " > " : ""}${sub.slice(1)}` : name));
+      link.href = path ?? name; // an anchor with an address: Tab reaches it, Enter follows it
+      link.draggable = false;
+      const open = (e: MouseEvent) => { e.preventDefault(); void ws.openLink(target, e.button === 1 ? "tab" : whereFromEvent(e), group, from); };
       link.addEventListener("click", open);
       link.addEventListener("auxclick", (e) => e.button === 1 && open(e));
       parts.push(text.slice(at, m.index), link);
@@ -47,17 +55,17 @@ function linkedText(ws: Workspace, group: Group, from: string, box: HTMLElement)
     box.classList.toggle("has-links", parts.length > 0);
     shown.replaceChildren(...parts, text.slice(at));
   };
-  // A press on a link only follows it; a press beside one edits the text, caret at its end.
   shown.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || (e.target as HTMLElement).closest("a")) return;
     e.preventDefault();
-    if ((e.target as HTMLElement).closest(".internal-link")) return;
     field.focus();
     getSelection()?.selectAllChildren(field);
     getSelection()?.collapseToEnd();
   });
-  box.addEventListener("focusout", () => queueMicrotask(draw));
+  field.addEventListener("focus", () => box.classList.add("is-editing"));
+  field.addEventListener("blur", () => { box.classList.remove("is-editing"); draw(); });
   draw();
-  box.append(shown);
+  field.before(shown);
 }
 
 export function cellEditor(ws: Workspace, group: Group, path: string, key: string, kind: PropertyType, prop: Property | undefined, changed: () => void, error: (e: unknown) => void) {

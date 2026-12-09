@@ -81,7 +81,7 @@ function bareTarget(target: string): string {
 }
 
 /** Normalise "a/./b/../c" style paths; null if it climbs out of the vault. */
-function normalise(path: string): string | null {
+export function normalise(path: string): string | null {
   const out: string[] = [];
   for (const part of path.split("/")) {
     if (!part || part === ".") continue;

@@ -247,7 +247,9 @@ export function installHoverPreviews(ws: Workspace) {
     // The pane editor is not the card. File cards use the note; text cards use the canvas file.
     const editorFrom = ws.editors.pathOf(source);
     const cardFrom = el.closest<HTMLElement>(".canvas-node")?.dataset.path || null;
-    const from = parent ? parent.origin : sidebar ? null : editorFrom || cardFrom;
+    // A Base cell's links are written in its row's note, not the note or base on screen.
+    const rowFrom = link?.closest<HTMLElement>("[data-link-from]")?.dataset.linkFrom || null;
+    const from = parent ? parent.origin : sidebar ? null : rowFrom || editorFrom || cardFrom;
     const next = `${depth}\n${from}\n${target}\n${rect.x},${rect.y}`;
     // On the link that opened layer `depth`: keep it, and let anything deeper close.
     if (layers[depth]?.key === next) return leave(depth + 1);

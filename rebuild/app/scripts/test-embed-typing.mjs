@@ -98,17 +98,35 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   check(await wait('.cm-content .pdf-embed iframe'), 'the PDF is drawn once the caret leaves its source');
   check(await run(() => document.querySelector('.cm-content .pdf-embed iframe').style.width === '300px'), 'at the typed width, 300px');
 
-  // ---- accepting the name from the completion list: the caret goes after ]], the PDF loads, and
-  // the keys typed next stay in the note (the PDF viewer must not keep the focus it takes)
+  // ---- accepting the name from the completion list: the caret goes after ]] and the PDF loads.
+  // Its viewer takes focus as it loads; keys typed straight on, during that, stay in the note.
   await reset('intro\n');
   await press('ArrowDown');
   await type('![[Doc.p');
   check(await wait('.cm-tooltip-autocomplete'), 'link completion opens');
+  await run(() => { window.frameTook = false; window.addEventListener('blur', () => { if (document.activeElement?.tagName === 'IFRAME') window.frameTook = true; }); });
   await press('Enter');
   check(await wait('.cm-content .pdf-embed iframe'), 'the completed PDF embed is drawn');
-  await sleep(800);
-  await type(' ok');
-  await is('intro\n![[Doc.pdf]] ok|', 'keys typed after the PDF loads land in the note, after the embed');
+  // Keys typed in the instant the viewer holds focus go to it (Chromium routes them to the frame
+  // until it gives up focus): wait for the frame's load and the note getting focus back, then type.
+  let back = false;
+  for (let t = 0; t < 4000 && !back; t += 40) { await sleep(40); back = await run(() => window.frameTook && ws.view.hasFocus && document.hasFocus()); }
+  check(back, 'the note gets focus back from the loading PDF');
+  console.log(`(the PDF frame took focus while it loaded: ${await run(() => window.frameTook)})`);
+  const steady = ' and the notes go on';
+  await type(steady);
+  await is(`intro\n![[Doc.pdf]]${steady}|`, 'keys typed after the PDF loads land in the note, in order');
+  check(await run(() => ws.view.hasFocus), 'the note keeps focus');
+
+  // ---- a deliberate click into the just-loaded PDF (well under 2 s after it loaded) keeps its focus
+  // there; keys go to the PDF, not the note
+  await sleep(300);
+  const inside = await run(() => { const r = document.querySelector('.cm-content .pdf-embed iframe').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  await click(inside);
+  await sleep(600);
+  check(await run(() => document.activeElement?.tagName === 'IFRAME' && !ws.view.hasFocus), 'clicking into the loaded PDF focuses it, and focus stays there');
+  await type('zz');
+  check(await doc() === `intro\n![[Doc.pdf]]${steady}`, 'keys typed then do not land in the note');
 
   // ---- an image: End, ArrowLeft x2, then the width
   await reset('intro\n![[Pic.png]]\nafter');
