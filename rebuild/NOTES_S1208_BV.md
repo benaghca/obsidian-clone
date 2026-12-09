@@ -21,10 +21,10 @@ So a list property's `[[links]]` were raw in these three views too (the FW note 
 | Kanban | same as Cards, inside the card |
 
 Behaviour (the same in all three):
-- Click on the link opens the linked note, resolved from the row's note (`ws.resolve(name, rowPath)`), through `ws.openLink`, so a missing note is created like a clicked wikilink. Ctrl/Cmd, Ctrl+Alt and middle click choose a tab or the right pane (`whereFromEvent`). A click anywhere else on the card or row still opens the row's own note.
+- Click on the link opens the linked note, looked up from the row's note (`ws.resolve(name, rowPath)`) at the click and opened by the path found (see review round 1 below). Ctrl/Cmd, Ctrl+Alt and middle click choose a tab or the right pane (`whereFromEvent`). A click anywhere else on the card or row still opens the row's own note.
 - Links are anchors, so Tab reaches them and Enter follows them. The card/Kanban Enter handlers now ignore a keypress whose target is a link (otherwise Enter on a focused link would open the row's note instead).
 - Kanban keeps one tab stop: its links are out of the tab order unless their card is the focused one (`roving()` sets them), so Tab from the focused card goes into its links. Cards already make every card a tab stop, and links follow in order.
-- Ctrl+hover shows the usual page preview (the link carries `data-href`, which `hoverPreview.ts` already handles, no change there). A plain hover shows the link pointer and no preview, as in the editor.
+- Ctrl+hover shows the usual page preview (the link carries `data-preview-path`, which `hoverPreview.ts` already handles, no change there; see review round 1 for why not `data-href`). A plain hover shows the link pointer and no preview, as in the editor.
 - Row heights do not change (List 28px, fixed Kanban/Cards heights; the test compares rows with and without links).
 - Files unchanged: the `.base` and the notes' YAML are read back byte for byte after all the clicks.
 
@@ -52,3 +52,39 @@ Production: `linkText.ts` +32, `cards.ts` +4/-2, `kanban.ts` +5/-4, `list.ts` +2
 - Only `[[...]]` in the value is parsed; a link inside a formula's string result is drawn too (same text path), a link in a number or date is not applicable.
 - Links with a `#heading` open through `ws.openLink` (the same call the table uses); the relative-link behaviour of `links/internal.ts` is not touched, and `ws.resolve` is what decides the target. No relative-link change was needed.
 - The real Tauri app was not run (no private sway session); everything is headless Chromium against Vite and the mock vault.
+
+## Review round 1 (FAIL) fixes
+
+Branch tip for the fixes: `88eabb3` (the notes commit after it changes only this file). Every build and test ran through `gheavy`, one at a time.
+
+### Blocker: a link could open a different note from the one it showed
+Cause: the link was resolved from the row's note when drawn, but a click went to `ws.openLink`, which resolves again from the active pane's note and decodes percent escapes.
+- Embedded Base in `Projects/Dashboard.md`, row `Ctx/Epsilon.md` with `[[./Contact]]`: drawn unresolved (no `Ctx/Contact.md`), but a click or Enter opened `Projects/Contact.md`.
+- `[[Ctx/A%2520B]]` resolves to the file literally named `Ctx/A%20B.md`; activation then decoded it again and could open `Ctx/A B.md`.
+
+Fix (`src/bases/linkText.ts`, no edit to the files FW is changing): `follow()` looks the note up from the row's note at the click and calls `ws.open(path, { where, heading, group })` with the path it found, so nothing is resolved twice. A link to no note is created beside the row's note when it is relative (`./`, `../`), and where `openLink` would put it otherwise (a bare name goes to the new-note folder; `%20` is read as a space). `[[#Heading]]` now means the row's own note, not the active pane's.
+
+Also: a link to a note carries its path in `data-preview-path` (with `%` and `#` escaped so the preview's resolver reads the same file back); a link to no note has none, so the preview cannot show another note in its place.
+
+### Found while testing: `data-href` loses the click inside an embedded Base
+My first fix still failed one click case: in a Base embedded in a note, the editor's widget treats mouse events whose target is inside `[data-href]` as its own (`isLinkEvent`, `render.ts`), moves the caret into the ```base block and redraws it as source, so the link was gone before the mouse-up and the click did nothing (log: `mousedown A.internal-link`, then `mouseup DIV.cm-line cm-codeblock`). Enter worked because it has no mouse. The links now use `data-preview-path` (the sidebar's preview attribute, which `hoverPreview.ts` already supports) instead of `data-href`, so the widget ignores the event and the click follows the link. Ctrl+hover preview still works (tested, including the percent file).
+Round FW's table cell links use `data-href` and so very likely have the same problem in a table embedded in a note, and hover preview resolves `data-href` from the active note, not the row. Not touched (cells.ts is FW's); the change there would be `data-href` to `data-preview-path` with the same escaping.
+
+### Should-fix: List made one link across two items
+`list.ts` parsed the joined string, so items `"[[North"` and `"South]]"` became `[[North, South]]`, a link that could create a note. `propertyNodes()` now draws each item of a list on its own and puts the `, ` between them (cards and Kanban already drew one pill per item).
+
+### Should-fix: Kanban tab order
+The old test focused a card directly, which turns on its links through the focus-in handler. New checks use only keys: before any focus, links are tab stops only on the one card that is (links follow their card); Tab from the toolbar reaches a card before any link, walks that card and its 2 links and leaves the board without stopping on other cards' links; Shift+Tab comes back to a card; after ArrowRight, ArrowDown and ArrowLeft only the newly focused card (and its links) is a tab stop.
+
+### Tests (all in `scripts/test-bases-card-links.mjs`)
+- New fixtures: `Projects/Dashboard.md` with one embedded Cards, List and Kanban base each over `Ctx/Epsilon.md`; `Projects/Contact.md` (decoy), `Ctx/A%20B.md` (the literal file) and `Ctx/A B.md` (decoy), and the `[[North` / `South]]` list.
+- Per embedded view: `[[./Contact]]` drawn unresolved, the percent link resolved to `Ctx/A%2520B.md` (preview path); the split items make no link; Ctrl+hover on the percent link previews the literal file (not the decoy); Enter on `[[./Contact]]` creates and opens `Ctx/Contact.md` and leaves `Projects/Contact.md` untouched; a click on the percent link opens `Ctx/A%20B.md`, not `Ctx/A B.md`.
+- Fails on the previous code: the activation checks (Enter on `[[./Contact]]` did not reach `Ctx/Contact.md`: it opened nothing there, run on the old `src/`), and by construction the per-item List check (old code made the cross-item link) and the embedded click (the `data-href` case above). The tab-order checks cover behaviour the old code already had right, which the old test could not show.
+- `tsc` clean; `vitest run src/bases` 501 pass; `audit:offline` passes on `88eabb3`.
+- Full chain run command by command through the gate on `88eabb3`: 102 pass. Failures: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` (the same as on main, checked earlier with main's `src/` swapped in); `test-drawing-editor` failed once under load, passed on rerun alone, and passes with main's `src/`.
+
+### Net line change for the fixes
+`linkText.ts` 32 to 74 lines (+49/-7: `follow()`, the escaping and the preview path), `list.ts` +8/-1, the test script +98/-7 (git diff vs 00ca9d8).
+
+### Still open
+- The FW table-cell link follows the same two problems (resolves again from the active pane, `data-href` loses the click in an embedded table). The change needed in `cells.ts`: use the resolved path with `ws.open` and `data-preview-path`, as `linkText.ts` now does; or let the table cell use `linkNodes`.
