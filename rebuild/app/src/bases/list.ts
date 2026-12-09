@@ -127,6 +127,13 @@ export function createList(host: ListHost) {
     try { return displayValue(value); } catch { return "#ERROR!"; }
   }
 
+  /** The value as nodes: a list's items one by one, so a link can't be made across two items. */
+  function propertyNodes(entry: Entry, key: string, path: string, text: string) {
+    const value = entry.context.get(key);
+    if (!Array.isArray(value) || isFormulaError(value)) return linkNodes(host.ws, host.group, path, text);
+    try { return value.flatMap((item, i) => [...(i ? [", "] : []), ...linkNodes(host.ws, host.group, path, displayValue(item))]); } catch { return [text]; }
+  }
+
   function row(entry: Entry, index: number, size: number, markers: Model["listMarkers"], separator: string): HTMLElement {
     const path = entry.row.file.path;
     const open = (e: MouseEvent) => { e.preventDefault(); void host.ws.open(path, { where: e.button === 1 ? "tab" : whereFromEvent(e), group: host.group }); };
@@ -143,7 +150,7 @@ export function createList(host: ListHost) {
       const text = propertyText(entry, key);
       if (!text) continue;
       any = true;
-      props.append(h("span", { class: "bases-list-sep" }, separator), h("span", { class: "bases-list-prop", "data-property": key, "data-value": text, title: model!.label(key) }, ...linkNodes(host.ws, host.group, path, text)));
+      props.append(h("span", { class: "bases-list-sep" }, separator), h("span", { class: "bases-list-prop", "data-property": key, "data-value": text, title: model!.label(key) }, ...propertyNodes(entry, key, path, text)));
     }
     if (any) item.append(props);
     item.addEventListener("click", e => { if ((e.target as Element).closest("a,button")) return; open(e); });
