@@ -118,7 +118,8 @@ export function textLinks(text: string): TextLink[] {
  * beside them, Enter on the row, or any other focus edits the text as
  * written, caret where it was clicked; leaving it shows the links again.
  * Leaving without a change, or with Escape, writes nothing: the value as
- * written (a quoted YAML string may hold a newline) is never rewritten.
+ * written (a quoted YAML string may hold a newline) is never rewritten. An
+ * edit is saved as typed, so the value's own line breaks and spaces stay.
  */
 export function editable(
   text: string,
@@ -248,9 +249,17 @@ export function editable(
     const skip = cancelled || raw === text;
     cancelled = false;
     if (links.length) show();
-    if (skip) return;
-    const next = raw.replace(/\s*\n\s*/g, " ");
-    if (next !== text) commit(next);
+    // Saved as typed: a line break the value already has (a quoted "...\n..." string) and the
+    // spaces beside it stay, and the writer encodes it again (frontmatter.ts yamlString).
+    if (!skip) commit(raw);
+  });
+  // New text comes in on one line, as typed text does (Enter leaves the field): a pasted
+  // line break becomes a space. Through insertText, so the paste stays on the undo stack.
+  el.addEventListener("paste", (e) => {
+    const pasted = e.clipboardData?.getData("text/plain");
+    if (!editing || pasted === undefined || !/[\r\n]/.test(pasted)) return;
+    e.preventDefault();
+    document.execCommand("insertText", false, pasted.replace(/\s*[\r\n]+\s*/g, " "));
   });
   return el;
 }

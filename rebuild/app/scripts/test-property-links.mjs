@@ -14,14 +14,14 @@ const SOURCE = [
   'up: "[[../PpTop]]"',
   'plain: no links here',
   'caret: See [[PpTarget]] and [[PpTop]] today',
-  'multi: "See [[PpTarget]]\\nSecond line"',
+  'multi: "See [[PpTarget]]\\n  Second line"',
   'nested: "See [[unfinished and [[PpTarget]]"',
   '---',
   'Body.',
   '',
 ].join('\n');
 
-await withBrowser(async ({ send, run, move, click, press, key, check }) => {
+await withBrowser(async ({ send, run, move, click, press, key, chord, check }) => {
   const wait = async (test, label) => {
     for (let i = 0; i < 80; i++) { if (await test()) return; await sleep(25); }
     assert.fail(label);
@@ -70,6 +70,8 @@ await withBrowser(async ({ send, run, move, click, press, key, check }) => {
     await api.createFolder('PpDir');
     await api.createNote('PpTarget.md', '# Target\n\n## Part\n\nTarget body.\n');
     await api.createNote('PpTop.md', 'Top body.\n');
+    // Another note's value for "nested", so that field has a suggestion to show.
+    await api.createNote('PpOther.md', '---\nnested: Seen elsewhere\n---\nOther.\n');
     await api.createNote(note, source);
     await ws.vault.refreshFiles();
     await ws.vault.refreshLinks();
@@ -215,16 +217,16 @@ await withBrowser(async ({ send, run, move, click, press, key, check }) => {
 
   // A quoted value holding a YAML escape is never rewritten by entering and leaving it.
   const quoted = await disk();
-  check(quoted.includes('multi: "See [[PpTarget]]\\nSecond line"'), 'the quoted value is on disk with its \\n escape');
-  await click(await charAt('multi', '\nSecond line', 3));
+  check(quoted.includes('multi: "See [[PpTarget]]\\n  Second line"'), 'the quoted value is on disk with its \\n escape and two spaces');
+  await click(await charAt('multi', '\n  Second line', 3));
   const multi = await field('multi');
-  check(multi.editing && multi.text === 'See [[PpTarget]]\nSecond line', `a click beside the link edits the decoded value (${JSON.stringify(multi.text)})`);
+  check(multi.editing && multi.text === 'See [[PpTarget]]\n  Second line', `a click beside the link edits the decoded value (${JSON.stringify(multi.text)})`);
   await away();
   check(await docText() === quoted, 'leaving it unchanged leaves the note unchanged in the editor');
   const left = await settled();
   check(left.doc === quoted && left.disk === quoted, 'and the whole file byte for byte after the save delay');
   await wait(async () => (await links('multi')).length === 1, 'leaving the field did not show its link again');
-  await click(await charAt('multi', '\nSecond line', 3));
+  await click(await charAt('multi', '\n  Second line', 3));
   await send('Input.insertText', { text: 'zz' });
   await press('Escape');
   check(await docText() === quoted, 'Escape after typing leaves the note unchanged in the editor');
@@ -232,6 +234,63 @@ await withBrowser(async ({ send, run, move, click, press, key, check }) => {
   await away();
   const escaped = await settled();
   check(escaped.doc === quoted && escaped.disk === quoted, 'and the whole file byte for byte after the save delay');
+
+  // A real edit elsewhere in that value keeps its line break and the spaces after it (written as \n again).
+  await click(await charAt('multi', '\n  Second line', 5));
+  check((await field('multi')).at === 21, `a click before the "c" of "Second" puts the caret there (${(await field('multi')).at})`);
+  await send('Input.insertText', { text: 'X' });
+  await press('Enter');
+  const edited = quoted.replace('multi: "See [[PpTarget]]\\n  Second line"', 'multi: "See [[PpTarget]]\\n  SeXcond line"');
+  await wait(async () => (await disk()) === edited, `an edit saved with Enter changed more than the typed X: ${(await disk()).split('\n').find((l) => l.startsWith('multi:'))}`);
+  check((await settled()).doc === edited, 'an edit saved with Enter keeps the value\'s line break and spaces; the file is exact');
+  await wait(async () => (await links('multi')).length === 1, 'the edited value did not show its link again');
+  // The same through a click away, with the caret placed at the end of the value.
+  await click(await run((sel) => {
+    const el = document.querySelector(sel);
+    const last = el.lastChild, g = document.createRange();
+    g.setStart(last, last.length - 1);
+    g.setEnd(last, last.length);
+    const c = g.getBoundingClientRect();
+    return { x: c.right + 4, y: c.top + c.height / 2 };
+  }, value('multi')));
+  check((await field('multi')).at === 'See [[PpTarget]]\n  SeXcond line'.length, `a click after the last word puts the caret at the end (${(await field('multi')).at})`);
+  await send('Input.insertText', { text: 's' });
+  await away();
+  const leftEdited = edited.replace('SeXcond line"', 'SeXcond lines"');
+  await wait(async () => (await disk()) === leftEdited, `an edit saved by leaving changed more than the typed s: ${(await disk()).split('\n').find((l) => l.startsWith('multi:'))}`);
+  check((await settled()).doc === leftEdited, 'an edit saved by clicking away keeps them too; the file is exact');
+  await wait(async () => (await links('multi')).length === 1, 'the value did not show its link again after leaving');
+
+  // Pasted text still comes in on one line (a pasted line break becomes a space), as before.
+  await click(await charAt('multi', '\n  SeXcond lines', 3));
+  await run((sel) => {
+    const data = new DataTransfer();
+    data.setData('text/plain', 'one\ntwo ');
+    document.querySelector(sel).dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, value('multi'));
+  await press('Enter');
+  const pasted = leftEdited.replace('\\n  SeXcond lines"', '\\n  one two SeXcond lines"');
+  await wait(async () => (await disk()) === pasted, `the paste was not saved on one line: ${(await disk()).split('\n').find((l) => l.startsWith('multi:'))}`);
+  check(true, 'a pasted line break becomes a space; the value\'s own line break stays');
+  await wait(async () => (await links('multi')).length === 1, 'the value did not show its link again after the paste');
+
+  // With the suggestion list open over a pending edit, Escape closes the list first; the edit stays,
+  // still being typed. A second Escape drops it, and nothing is written.
+  const suggestBase = await disk();
+  await click(await charAt('nested', 'See [[unfinished and ', 1));
+  await chord('a');
+  await send('Input.insertText', { text: 'Seen' });
+  await wait(async () => run(() => !!document.querySelector('.mod-property-value .suggestion-item')), 'typing "Seen" did not list "Seen elsewhere"');
+  check(await run(() => document.querySelector('.mod-property-value').textContent.includes('Seen elsewhere')), 'a pending edit shows the vault\'s values for the name');
+  await press('Escape');
+  const once = await field('nested');
+  check(await run(() => !document.querySelector('.mod-property-value')) && once.active && once.editing && once.text === 'Seen',
+    `the first Escape closes the list and keeps the pending edit in the field (${JSON.stringify(once)})`);
+  check(await same(suggestBase), 'the first Escape writes nothing');
+  await press('Escape');
+  await wait(async () => (await links('nested')).length === 1, 'the second Escape did not drop the edit');
+  await away();
+  check(JSON.stringify(await settled()) === JSON.stringify({ doc: suggestBase, disk: suggestBase }), 'the second Escape drops the edit: leaving afterwards writes nothing');
 
   // The link after an unclosed [[ opens its own note; no note named after the broken text is made.
   await click(await center(`${value('nested')} .property-link`));
