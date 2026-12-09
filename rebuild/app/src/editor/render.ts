@@ -9,6 +9,7 @@
 
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { EditorState, type Extension, Facet, type Range, RangeSet } from "@codemirror/state";
+import type { SyntaxNode } from "@lezer/common";
 import { Decoration, type DecorationSet, type EditorView, WidgetType } from "@codemirror/view";
 import { h, iconButton } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
@@ -53,43 +54,55 @@ class GapWidget extends WidgetType {
 }
 const GAP = [false, true].map((heading) => Decoration.widget({ widget: new GapWidget(heading), block: true, side: -1 }));
 
+/** Top-level blocks Reading view hides (blocks.ts, footnoteView.ts): they take no part in the rhythm,
+ *  as if they were not there, blank lines around them included. */
+const HIDDEN_IN_READING = new Set(["CommentBlock", "FootnoteDef"]);
+
 /** The rhythm marks of the lines from `from` to `to` (`bodyFrom`: where the markdown starts, after the
  *  frontmatter). `marks`: "classes", every mark as a line class (rendered text); "lines", the line classes
  *  but for blocks right under another (an editor's view plugin); "gaps", only their spacer widgets (block
- *  widgets, which CodeMirror takes only from a state field: livePreview.ts readingGaps). */
+ *  widgets, which CodeMirror takes only from a state field: livePreview.ts readingGaps).
+ *  It walks the parsed tree's top-level blocks (the lines past what is parsed get only blank-line marks),
+ *  starting from the last one shown before `from`, so the work is the blocks in the range, not the note. */
 export function rhythm(state: EditorState, from: number, to: number, bodyFrom = 0, marks: "classes" | "lines" | "gaps" = "classes"): Range<Decoration>[] {
   const doc = state.doc;
-  const tree = syntaxTree(state);
-  // The top-level block at `pos` (null: between blocks).
-  const blockAt = (pos: number) => {
-    let node = tree.resolve(pos, 1);
-    while (node.parent?.parent) node = node.parent;
-    return node.parent ? node : null;
-  };
-  const between = (n: number) => !doc.line(n).text.trim() && !blockAt(doc.line(n).from);
-  const first = doc.lineAt(bodyFrom).number;
+  if (bodyFrom > doc.length) return [];
+  const top = syntaxTree(state).topNode;
+  const hidden = state.facet(readingMode) ? (n: SyntaxNode) => HIDDEN_IN_READING.has(n.name) : () => false;
+  const lo = doc.lineAt(Math.max(from, bodyFrom)).number;
+  const hi = doc.lineAt(Math.min(Math.max(to, bodyFrom), doc.length)).number;
   const out: Range<Decoration>[] = [];
-  let blockBefore: boolean | null = null; // is there a block above the line (found lazily, once)
-  for (let n = doc.lineAt(Math.max(from, bodyFrom)).number, last = doc.lineAt(to).number; n <= last; n++) {
-    const line = doc.line(n);
-    if (between(n)) {
-      if (marks !== "gaps") out.push((n > first && between(n - 1) ? RHYTHM.more : RHYTHM.blank).range(line.from));
-      continue;
+  // The last block shown that starts before line `lo` (the context: is there a block above, and blank lines since?).
+  let prev: SyntaxNode | null = top.childBefore(doc.line(lo).from);
+  while (prev && (prev.from < bodyFrom || hidden(prev))) prev = prev.from < bodyFrom ? null : prev.prevSibling;
+  let next: SyntaxNode | null = prev ? prev.nextSibling : top.firstChild;
+  while (next && next.from < bodyFrom) next = next.nextSibling;
+  let line = prev ? doc.lineAt(prev.to).number + 1 : doc.lineAt(bodyFrom).number; // the first line not yet walked
+  let blanks = 0; // blank lines shown since the last block shown
+  const blank = (n: number) => {
+    if (n >= lo && n <= hi && marks !== "gaps") out.push((blanks ? RHYTHM.more : RHYTHM.blank).range(doc.line(n).from));
+    blanks++;
+  };
+  for (; next && line <= hi; next = next.nextSibling) {
+    const start = doc.lineAt(next.from).number;
+    for (; line < start; line++) blank(line);
+    line = Math.max(line, doc.lineAt(next.to).number + 1);
+    if (hidden(next)) continue;
+    if (prev && start >= lo && start <= hi) {
+      const heading = /Heading/.test(next.name);
+      const at = doc.line(start).from;
+      if (!blanks) {
+        if (marks === "gaps") out.push(GAP[+heading].range(at));
+        else if (marks === "classes") out.push(RHYTHM.tight.range(at));
+      } else if (heading && marks !== "gaps") out.push(RHYTHM.spaced.range(at));
     }
-    // Where the line's text starts: a block indented one to three spaces (a heading) starts there.
-    const block = blockAt(line.from + /^[ \t]*/.exec(line.text)![0].length);
-    if (!block || block.from > line.to || doc.lineAt(block.from).number !== n || n === first) continue;
-    const heading = /Heading/.test(block.name);
-    if (!between(n - 1)) {
-      if (marks === "gaps") out.push(GAP[+heading].range(line.from));
-      else if (marks === "classes") out.push(RHYTHM.tight.range(line.from));
-    } else if (heading && marks !== "gaps") {
-      if (blockBefore === null) {
-        blockBefore = false;
-        for (let k = first; k < n; k++) if (!between(k)) { blockBefore = true; break; }
-      }
-      if (blockBefore) out.push(RHYTHM.spaced.range(line.from));
-    }
+    prev = next;
+    blanks = 0;
+  }
+  // After the last parsed block: blank lines get their marks; text not parsed yet gets none.
+  for (; line <= hi; line++) {
+    if (doc.line(line).text.trim()) blanks = 0;
+    else blank(line);
   }
   return out;
 }

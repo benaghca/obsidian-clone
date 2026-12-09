@@ -704,13 +704,23 @@ const linkClicks = EditorView.domEventHandlers({
 });
 
 /** Reading view's gaps above a block right under another (render.ts rhythm): block widgets, so
- *  from a state field (CodeMirror takes no block widgets from a view plugin). Whole note, Reading view only. */
-const gapsOf = (state: EditorState): DecorationSet =>
-  state.facet(readingMode) ? Decoration.set(rhythm(state, 0, state.doc.length, (state.field(frontmatterField, false)?.end ?? -1) + 1, "gaps")) : Decoration.none;
+ *  from a state field (CodeMirror takes no block widgets from a view plugin). Reading view only: the
+ *  note as far as it is parsed, then, as the parser goes on, only what it adds (from the last block
+ *  the old tree had, which may have been cut short). */
+const bodyOf = (state: EditorState) => (state.field(frontmatterField, false)?.end ?? -1) + 1;
+const gapsOf = (state: EditorState, from = 0): Range<Decoration>[] =>
+  bodyOf(state) <= state.doc.length ? rhythm(state, from, state.doc.length, bodyOf(state), "gaps") : [];
 const readingGaps = StateField.define<DecorationSet>({
-  create: gapsOf,
-  update: (gaps, tr) =>
-    tr.docChanged || syntaxTree(tr.state) !== syntaxTree(tr.startState) || tr.state.facet(readingMode) !== tr.startState.facet(readingMode) ? gapsOf(tr.state) : gaps,
+  create: (state) => (state.facet(readingMode) ? Decoration.set(gapsOf(state)) : Decoration.none),
+  update(gaps, tr) {
+    const reading = tr.state.facet(readingMode);
+    if (reading !== tr.startState.facet(readingMode) || (reading && tr.docChanged)) return reading ? Decoration.set(gapsOf(tr.state)) : Decoration.none;
+    const tree = syntaxTree(tr.state), old = syntaxTree(tr.startState);
+    if (!reading || tree === old) return gaps;
+    if (tree.length <= old.length) return Decoration.set(gapsOf(tr.state));
+    const from = tree.topNode.childBefore(old.length)?.from ?? 0;
+    return gaps.update({ filter: (pos) => pos < from, add: gapsOf(tr.state, from) });
+  },
   provide: (f) => EditorView.decorations.from(f),
 });
 
