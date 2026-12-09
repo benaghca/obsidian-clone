@@ -1,10 +1,15 @@
 import { beforeEach, expect, test, vi } from "vitest";
 
 // The backend as a map of files: .grove settings by name, foreign files by "source/name".
-const disk = vi.hoisted(() => ({ grove: new Map<string, string>(), foreign: new Map<string, string>(), reads: [] as string[], fail: new Set<string>() }));
+// `obsidian` is the vault's .obsidian folder (null: none), by file name.
+const disk = vi.hoisted(() => ({ grove: new Map<string, string>(), foreign: new Map<string, string>(), obsidian: null as Map<string, string> | null, reads: [] as string[], fail: new Set<string>() }));
 vi.mock("../api", () => ({
   api: {
-    readConfig: async (name: string) => disk.grove.get(name) ?? null,
+    readConfig: async (name: string) => {
+      if (!name.startsWith("obsidian/")) return disk.grove.get(name) ?? null;
+      if (!disk.obsidian) throw new Error("no-obsidian-folder");
+      return disk.obsidian.get(name.slice("obsidian/".length)) ?? null;
+    },
     writeConfig: async (name: string, content: string) => {
       if (disk.fail.has(name)) throw new Error("disk full");
       disk.grove.set(name, content);
@@ -24,6 +29,7 @@ const { importForeignSettings } = await import("./importSettings");
 beforeEach(() => {
   disk.grove.clear();
   disk.foreign.clear();
+  disk.obsidian = null;
   disk.reads.length = 0;
   disk.fail.clear();
   notices.length = 0;
@@ -90,23 +96,34 @@ test("bad JSON writes nothing, says why, and the next open tries again", async (
   expect(disk.grove.size).toBe(3);
 });
 
-test("neither Cinder's nor Obsidian's settings: no notice and no files", async () => {
+test("no Cinder settings: no notice and no files", async () => {
   await settings.load();
   await importForeignSettings();
-  expect(disk.reads.sort()).toEqual(["cinder/settings.json", "obsidian/app.json", "obsidian/daily-notes.json", "obsidian/templates.json"]);
+  expect(disk.reads).toEqual(["cinder/settings.json"]);
   expect(disk.grove.size).toBe(0);
   expect(notices).toEqual([]);
 });
 
-test("Obsidian's settings import the same way, and a failed save is said in the notice", async () => {
-  disk.foreign.set("obsidian/daily-notes.json", JSON.stringify({ folder: "Journal", format: "DD-MM-YYYY" }));
-  disk.foreign.set("obsidian/app.json", JSON.stringify({ attachmentFolderPath: "./img" }));
+test("a failed save is said in the notice", async () => {
+  disk.foreign.set("cinder/settings.json", JSON.stringify({ dailyFolder: "Journal", attachFolder: "img" }));
   disk.fail.add("app.json");
   await settings.load();
   await importForeignSettings();
-  expect(settings.get("daily-notes.json")).toMatchObject({ folder: "Journal", format: "DD-MM-YYYY" });
-  expect(settings.get("app.json").attachmentFolderPath).toBe("./img");
+  expect(settings.get("daily-notes.json").folder).toBe("Journal");
+  expect(settings.get("app.json").attachmentFolderPath).toBe("img");
   expect([...disk.grove.keys()].sort()).toEqual(["daily-notes.json", "templates.json"]);
-  expect(notices[0][0]).toBe("Imported settings from Obsidian:");
   expect(notices[0].at(-1)).toBe("Couldn't save .grove/app.json; the settings apply until Grove closes.");
+});
+
+test("an Obsidian vault imports nothing, even with Cinder's settings beside it: Obsidian's are read live", async () => {
+  disk.obsidian = new Map([["daily-notes.json", JSON.stringify({ folder: "10 - Timestamps" })]]);
+  disk.foreign.set("cinder/settings.json", JSON.stringify({ dailyFolder: "Cinder Daily" }));
+  await settings.load();
+  expect(settings.obsidian).toBe(true);
+  expect(settings.fresh).toBe(false);
+  await importForeignSettings();
+  expect(disk.reads).toEqual([]);
+  expect(notices).toEqual([]);
+  expect(disk.grove.size).toBe(0);
+  expect(settings.get("daily-notes.json").folder).toBe("10 - Timestamps");
 });

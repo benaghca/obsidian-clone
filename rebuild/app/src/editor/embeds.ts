@@ -19,6 +19,7 @@ import { MEDIA_PLAY_FAIL, mediaFailText } from "../media";
 import { dragPointer, h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { fileName, noteName } from "../paths";
+import { createPdfFrame, showPdf } from "../pdfFrame";
 import { splitFrontmatter } from "./frontmatter";
 import { type BaseEmbed, editorHost } from "./host";
 import { codeFenceMask, headingLabel, headingTarget } from "./headings";
@@ -351,8 +352,7 @@ export class PdfWidget extends DrawnWidget {
     const host = editor?.embeds;
     const { path, size } = this;
     if (!path || !host) return missingBox(`“${this.src}” could not be found.`);
-    const frame = document.createElement("iframe");
-    frame.title = fileName(path);
+    const frame = createPdfFrame(fileName(path));
     if (size.width) frame.style.width = `${size.width}px`;
     if (size.height) frame.style.height = `${size.height}px`;
     const actions = editButton();
@@ -377,7 +377,7 @@ export class PdfWidget extends DrawnWidget {
         (url) => {
           if (held !== mine) return;
           dom.replaceChildren(frame, actions);
-          frame.src = url;
+          showPdf(frame, url);
           dom.classList.add("is-loaded");
         },
         (err) => held === mine && fail(mediaFailText(err, "pdf")),
