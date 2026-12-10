@@ -67,16 +67,21 @@ await withBrowser(async ({ send, run, press, chord, move, click, open, check, ke
   await open('Menu.md', 'Menu note.\n\n', 150);
   await run(() => ws.setMode('live'));
   await caretAtEnd();
-  // Each key's time to the first frame whose menu shows that key's query: the top row's matched
-  // letters are the query (an empty query: the menu is open).
+  // Each key's time to the first frame whose menu is on screen and shows that key's query: the
+  // top row's matched letters are the query (an empty query: the menu is open).
   const timed = async (c, query) => {
     const started = run((query) => new Promise((resolve) => {
       window.addEventListener('keydown', () => {
         const t = performance.now();
         const look = () => {
-          const top = document.querySelector('.cm-link-suggest li');
+          // Drawn on screen: CodeMirror parks a new tooltip at top -10000px until it places it.
+          const tip = document.querySelector('.cm-tooltip.cm-link-suggest');
+          const r = tip?.getBoundingClientRect();
+          const placed = !!tip && tip.style.top !== '-10000px' && getComputedStyle(tip).visibility !== 'hidden'
+            && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth;
+          const top = tip?.querySelector('li');
           const matched = top ? [...top.querySelectorAll('.cm-completionMatchedText')].map((m) => m.textContent).join('') : null;
-          if (top && matched.toLowerCase() === query.toLowerCase()) resolve(Math.round(performance.now() - t));
+          if (placed && top && matched.toLowerCase() === query.toLowerCase()) resolve(Math.round(performance.now() - t));
           else if (performance.now() - t < 1000) requestAnimationFrame(look);
           else resolve(-1);
         };
@@ -89,9 +94,15 @@ await withBrowser(async ({ send, run, press, chord, move, click, open, check, ke
     await type(c);
     return started;
   };
-  await type('[');
-  const times = [];
-  for (const [c, query] of [['[', ''], ['A', 'A'], ['d', 'Ad'], ['a', 'Ada']]) { times.push(await timed(c, query)); await sleep(120); }
+  // Five rounds of [[ A d a; between them Escape, Shift+Home and Backspace clear the line. The
+  // last round leaves the menu open for the checks below.
+  const KEYS = [['[', ''], ['A', 'A'], ['d', 'Ad'], ['a', 'Ada']];
+  const times = KEYS.map(() => []);
+  for (let round = 0; round < 5; round++) {
+    if (round) { await press('Escape'); await press('End'); await press('Home', 8); await press('Backspace'); await sleep(150); }
+    await type('[');
+    for (const [i, [c, query]] of KEYS.entries()) { times[i].push(await timed(c, query)); await sleep(120); }
+  }
   await sleep(150);
   const rows = await run(() => [...document.querySelectorAll('.cm-link-suggest li')].map((li) => {
     const label = li.querySelector('.cm-completionLabel'), detail = li.querySelector('.cm-completionDetail');
@@ -103,7 +114,10 @@ await withBrowser(async ({ send, run, press, chord, move, click, open, check, ke
   check(ada && ada.folder === 'People/' && ada.detailTop >= ada.labelBottom - 1 && Math.abs(ada.detailLeft - ada.labelLeft) < 1,
     `a note in a folder shows the folder on its own line under the name (${JSON.stringify(ada)})`);
   check(root && root.folder === null && root.height < 40, `a note at the root stays one line (${JSON.stringify(root)})`);
-  check(times.every((t) => t >= 0 && t < 50), `the menu opens on [[ and follows each key within 50ms (${times.join(', ')} ms)`);
+  const median = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
+  const timing = KEYS.map(([c], i) => `${c === '[' ? '[[' : c} ${times[i].join('/')}`).join(', ');
+  check(times.every((list) => list.every((t) => t >= 0 && t < 100) && median(list) < 50),
+    `the menu is on screen on [[ and follows each key: median under 50ms, every key under 100ms (${timing} ms)`);
   // A real click on the folder line picks that note.
   const folderPoint = await run(() => {
     const li = [...document.querySelectorAll('.cm-link-suggest li')].find((l) => l.querySelector('.cm-completionLabel').textContent === 'Ada Park');
@@ -125,16 +139,20 @@ await withBrowser(async ({ send, run, press, chord, move, click, open, check, ke
     return [word, line?.querySelector('.cm-rendered-link')?.textContent ?? null];
   }), EXPECTED);
   const cell = () => run(() => document.querySelector('.cm-table-widget .cm-rendered-link, table .cm-rendered-link')?.textContent ?? null);
+  const modeNow = () => run(() => (ws.view.dom.classList.contains('is-reading-mode') ? 'reading' : 'live'));
   for (const mode of ['live', 'reading']) {
     if (mode === 'reading') { await chord('e'); await sleep(400); }
+    check(await modeNow() === mode, `the editor is in ${mode === 'live' ? 'Live Preview' : 'Reading view'} (${await modeNow()})`);
     const got = await shown();
     for (const [i, [word, want]] of EXPECTED.entries()) check(got[i][1] === want, `${mode}: ${word} link reads "${want}" (${JSON.stringify(got[i][1])})`);
     check(await cell() === 'Tax prep > Plan', `${mode}: a link in a table cell reads "Tax prep > Plan" (${JSON.stringify(await cell())})`);
-    check(await run(() => !!document.querySelector('.markdown-embed') && document.querySelector('.markdown-embed').textContent.includes('Plan body text')),
-      `${mode}: the heading embed still shows the section`);
+    const embed = await run(() => document.querySelector('.markdown-embed')?.textContent ?? null);
+    check(!!embed && embed.includes('Plan body text') && !embed.includes('Intro.'),
+      `${mode}: the heading embed shows the section and not the rest of the note (${JSON.stringify(embed)})`);
   }
   await chord('e');
   await sleep(400);
+  check(await modeNow() === 'live', `Ctrl+E goes back to Live Preview (${await modeNow()})`);
   check(await run(async () => (await import('/src/api.ts')).api.readNote('Links.md')) === LINKS && await run((src) => ws.view.state.doc.toString() === src, LINKS), 'the note on disk and in the editor keeps [[Tax prep#Plan]]');
 
   // The caret in the link shows its source.
@@ -164,7 +182,7 @@ await withBrowser(async ({ send, run, press, chord, move, click, open, check, ke
     let popover = false;
     for (let i = 0; i < 30 && !popover; i++) { await sleep(50); popover = await run(() => !!document.querySelector('.hover-popover')); }
     await key('Control', 0, 'keyUp');
-    check(popover && await run(() => document.querySelector('.hover-popover').textContent.includes('Plan body text')), 'Ctrl+hover on the " > " previews the heading');
+    check(popover && await run(() => document.querySelector('.hover-popover').textContent.includes('Plan body text')), 'Ctrl+hover on the " > " previews the linked note (Tax prep, with the Plan section)');
     await move({ x: 5, y: 5 });
     await press('Escape');
     await sleep(300);
