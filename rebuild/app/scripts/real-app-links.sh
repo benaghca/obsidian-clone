@@ -24,7 +24,7 @@ chmod 700 "$OUT"
 RUN=$OUT/run XDG=$OUT/xdg VAULT=$OUT/vault
 echo "output in $OUT"
 command -v sway wtype grim magick wayland-scanner gcc sqlite3 >/dev/null || { echo "needs sway, wtype, grim, magick, wayland-scanner, gcc and sqlite3"; exit 1; }
-VP_XML=${VP_XML:-$(ls "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml /mnt/build/cargo-home/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml 2>/dev/null | head -1)}
+VP_XML=${VP_XML:-$(ls "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml /mnt/build/cargo-home/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml 2>/dev/null | head -1 || true)}
 [ -f "$VP_XML" ] || { echo "wlr-virtual-pointer-unstable-v1.xml not found (set VP_XML)"; exit 1; }
 mkdir -p "$OUT/pointer"
 wayland-scanner client-header "$VP_XML" "$OUT/pointer/wlr-virtual-pointer-unstable-v1-client-protocol.h"
