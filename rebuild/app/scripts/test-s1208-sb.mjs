@@ -1,72 +1,127 @@
 // S1208 SB: fixes from the fourth real-app day, with native pointer and key input against the
 // mock vault.
-// - A click on a heading in the outline, or on a [[Note#Heading]] link, puts that heading at the top
-//   of the view (as Obsidian does), and the outline then marks that heading as the current section
-//   (it marks the section at the top edge, so a centred heading left the one above it marked).
+// - A click on a heading in the outline, or on a [[Note#Heading]] link (from another note or within
+//   the note), puts that heading at the top of the view (as Obsidian does), and the outline then
+//   marks that heading as the current section (it marks the section at the top edge, so a centred
+//   heading left the one above it marked).
+// - A link to a block ([[Note#^id]]) still puts the block in the middle of the view (review r1).
+// - A last heading with little under it cannot reach the top: at the end of the note the outline marks the section
+//   holding the caret when its heading is on screen, so a click on the last heading marks it; a
+//   scroll back up returns to the top-edge rule (review r1).
 // - Ctrl+H with the caret in the find field opens the replace row and moves the caret into it.
 // - The replace row reads like the find row: its field has the same box, and its buttons say
 //   "Replace" and "Replace all" in the normal text colour (they were lowercase in the button's
 //   default colour, dark on the dark theme).
 import { withBrowser, sleep } from './browser.mjs';
 
-const section = (n) => `## Section ${n}\n\n${Array.from({ length: 12 }, (_, i) => `- Point ${n}.${i + 1}: some words about the topic.`).join('\n')}\n`;
-const LONG = `# SB long\n\n${Array.from({ length: 40 }, (_, i) => section(i + 1)).join('\n')}`;
+// Point 20.6 carries the block id ^mid, with 19 sections above it and 20 below.
+const item = (n, i) => `- Point ${n}.${i + 1}: some words about the topic.${n === 20 && i === 5 ? ' ^mid' : ''}`;
+const section = (n) => `## Section ${n}\n\n${Array.from({ length: 12 }, (_, i) => item(n, i)).join('\n')}\n`;
+const LONG = `# SB long\n\nJump to [[#Section 33]] or to [[#^mid]].\n\n${Array.from({ length: 40 }, (_, i) => section(i + 1)).join('\n')}\n## Last words\n\nA short last section.\n`;
 
 await withBrowser(async ({ send, run, press, chord, click, move, point, check, open }) => {
+  const target = (n, i) => `- Point ${n}.${i + 1}:`;
   const wait = async (fn, ms = 4000) => { for (let t = 0; t < ms; t += 50) { if (await fn()) return true; await sleep(50); } return false; };
-  // How far a heading's text sits below the top of the scrolled note, and the outline's marked row.
-  const where = (heading) => run((heading) => {
+  // How far a line's text sits below the top of the scrolled note (`text` starts the line), whether
+  // the caret is on that line, whether the note is scrolled to its end, and the outline's marked row.
+  const where = (text) => run((text) => {
     const view = ws.view;
-    const pos = view.state.doc.toString().indexOf(`## ${heading}\n`);
+    const doc = view.state.doc.toString();
+    const pos = doc.startsWith(text) ? 0 : doc.indexOf(`\n${text}`) + 1;
     const scroller = view.dom.closest('.view-content') ?? view.scrollDOM;
     const top = view.coordsAtPos(pos)?.top ?? NaN;
+    const line = view.state.doc.lineAt(view.state.selection.main.head);
     return {
       offset: Math.round(top - scroller.getBoundingClientRect().top),
       height: Math.round(scroller.clientHeight),
+      atEnd: scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2,
       marked: document.querySelector('.outline-item.is-active .tree-item-inner')?.textContent ?? '',
-      caret: view.state.selection.main.head === pos,
+      caret: line.from === pos,
     };
-  }, heading);
+  }, text);
+  const atTop = (at) => at.offset >= 0 && at.offset < 40;
+  const centred = (at) => Math.abs(at.offset - at.height / 2) < 80;
+  // The middle of the rendered link whose text contains `text`, after scrolling the note to its top
+  // (and waiting for CodeMirror to draw the lines there).
+  const link = async (text, top = true) => {
+    if (top) { await run(() => { (ws.view.dom.closest('.view-content') ?? ws.view.scrollDOM).scrollTop = 0; }); await sleep(150); }
+    const find = () => run((text) => {
+      const el = [...document.querySelectorAll('.cm-content .cm-wikilink')].find((e) => e.textContent.includes(text));
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    }, text);
+    let p = null;
+    await wait(async () => (p = await find()) !== null);
+    if (!p) throw new Error(`no rendered link with "${text}": ${await run(() => [...document.querySelectorAll('.cm-content .cm-wikilink')].map((e) => e.textContent).join(' | '))}`);
+    return p;
+  };
+  const clickAt = async (p) => { await move(p); await click(p); await sleep(400); };
+  const outlineRow = (name) => run((name) => {
+    const el = [...document.querySelectorAll('.outline-item')].find((r) => r.textContent === name);
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  }, name);
 
   // ---- outline click
   await open('SB long.md', LONG, 300);
   await run(() => grove.run('outline:open'));
-  check(await wait(() => run(() => document.querySelectorAll('.outline-item').length === 41)), 'the outline lists the note and its 40 sections');
-  const row = await run(() => {
-    const el = [...document.querySelectorAll('.outline-item')].find((r) => r.textContent === 'Section 20');
-    el.scrollIntoView({ block: 'center' });
-    const r = el.getBoundingClientRect();
-    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-  });
-  await move(row);
-  await click(row);
-  await sleep(400);
-  let at = await where('Section 20');
+  check(await wait(() => run(() => document.querySelectorAll('.outline-item').length === 42)), 'the outline lists the note, its 40 sections and the last one');
+  await clickAt(await outlineRow('Section 20'));
+  let at = await where('## Section 20\n');
   check(at.caret, 'a click on "Section 20" in the outline puts the caret on that heading');
-  check(at.offset >= 0 && at.offset < 40, `the heading lands at the top of the view, not the middle (${at.offset}px below the top of ${at.height}px)`);
+  check(atTop(at), `the heading lands at the top of the view, not the middle (${at.offset}px below the top of ${at.height}px)`);
   check(at.marked === 'Section 20', `the outline marks the clicked heading as the current section (${at.marked})`);
 
   // ---- a [[Note#Heading]] link from another note
-  await open('SB links.md', 'Go to [[SB long#Section 25]] now.\n', 300);
-  const link = await run(() => {
-    const el = [...document.querySelectorAll('.cm-content .cm-hmd-internal-link, .cm-content a, .cm-content [class*="link"]')].find((e) => e.textContent.includes('Section 25'));
-    const r = el.getBoundingClientRect();
-    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-  });
-  await move(link);
-  await click(link);
+  await open('SB links.md', 'Go to [[SB long#Section 25]] now, or to [[SB long#^mid|the block]].\n', 300);
+  await clickAt(await link('Section 25'));
   check(await wait(() => run(() => ws.active.path === 'SB long.md')), 'a click on the link opens the note');
-  await sleep(400);
-  at = await where('Section 25');
+  at = await where('## Section 25\n');
   check(at.caret, 'the caret is on the linked heading');
-  check(at.offset >= 0 && at.offset < 40, `a link to a heading puts it at the top of the view (${at.offset}px below the top of ${at.height}px)`);
+  check(atTop(at), `a link to a heading puts it at the top of the view (${at.offset}px below the top of ${at.height}px)`);
   check(at.marked === 'Section 25', `the outline marks the linked heading (${at.marked})`);
 
-  // ---- a jump to a heading in the note already shown (the glide path)
-  await run(() => ws.openLink('#Section 33'));
-  await sleep(600);
-  at = await where('Section 33');
-  check(at.offset >= 0 && at.offset < 40, `a heading link within the note glides the heading to the top (${at.offset}px)`);
+  // ---- a [[#Heading]] link within the note (the glide path), with a real click
+  await clickAt(await link('Section 33'));
+  at = await where('## Section 33\n');
+  check(at.caret, 'a click on [[#Section 33]] in the note puts the caret on the heading');
+  check(atTop(at), `a heading link within the note glides the heading to the top (${at.offset}px)`);
+  check(at.marked === 'Section 33', `and the outline marks it (${at.marked})`);
+
+  // ---- a block link stays centred, within the note and from another note
+  await clickAt(await link('^mid'));
+  at = await where(target(20, 5));
+  check(at.caret, 'a click on [[#^mid]] puts the caret on the block');
+  check(centred(at), `a block link within the note puts the block in the middle of the view, not the top (${at.offset}px of ${at.height}px)`);
+  await run(() => ws.open('SB links.md'));
+  await sleep(300);
+  await clickAt(await link('the block'));
+  check(await wait(() => run(() => ws.active.path === 'SB long.md')), 'a click on the block link opens the note');
+  await sleep(300);
+  at = await where(target(20, 5));
+  check(at.caret, 'the caret is on the linked block');
+  check(centred(at), `a block link from another note puts the block in the middle of the view (${at.offset}px of ${at.height}px)`);
+
+  // ---- the last heading, with one line under it: it cannot reach the top, and the outline still marks it
+  await clickAt(await outlineRow('Last words'));
+  at = await where('## Last words\n');
+  check(at.caret && at.atEnd && at.offset > 40 && at.offset < at.height, `a click on the last heading scrolls to the end, with the heading on screen (${at.offset}px of ${at.height}px)`);
+  check(at.marked === 'Last words', `at the end of the note the outline marks the clicked last heading (${at.marked})`);
+  const editor = await run(() => { const r = (ws.view.dom.closest('.view-content') ?? ws.view.scrollDOM).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  await move(editor);
+  for (let i = 0; i < 3; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...editor, deltaX: 0, deltaY: -150 }); await sleep(60); }
+  await sleep(200);
+  const up = await run(() => {
+    const view = ws.view;
+    const scroller = view.dom.closest('.view-content') ?? view.scrollDOM;
+    const docTop = view.documentTop - scroller.getBoundingClientRect().top;
+    const line = view.state.doc.sliceString(0, view.state.doc.lineAt(view.lineBlockAtHeight(-docTop).from).to);
+    const above = [...line.matchAll(/^## (.*)$/gm)].pop()?.[1] ?? '';
+    return { above, marked: document.querySelector('.outline-item.is-active .tree-item-inner')?.textContent ?? '' };
+  });
+  check(up.marked !== 'Last words' && up.marked === up.above, `scrolled back up from the end, the outline marks the section at the top edge again (${up.marked}, top edge in ${up.above})`);
 
   // ---- find, then Ctrl+H from the find field
   await open('SB replace.md', '# Replace\n\nalpha beta alpha gamma alpha\n', 300);

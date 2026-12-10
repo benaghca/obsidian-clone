@@ -9,7 +9,7 @@ import { EditorView } from "@codemirror/view";
 import { api } from "./api";
 import { writeVaultNote } from "./vaultWrite";
 import type { ViewMode } from "./editor/editor";
-import { headingPos } from "./editor/headings";
+import { headingPos, headingTarget } from "./editor/headings";
 import type { EditorHost, EmbedHost, PropertyHost } from "./editor/host";
 import { isDrawingPath } from "./drawing/render";
 import { IMAGE_EXT } from "./editor/embeds";
@@ -649,8 +649,9 @@ export class Workspace {
     const selection = line && opts.ch ? { anchor: clamp(opts.ch[0]), head: clamp(opts.ch[1]) } : { anchor: pos };
     // Within the note on screen the jump glides; into a just-switched note
     // it lands at once, so the first frame already shows the target.
-    // A heading lands at the top of the view (Obsidian); a line or a match lands in the middle.
-    const y = line ? "center" : "start";
+    // A heading lands at the top of the view (Obsidian); a line, a match or a block (#^id) lands in the middle.
+    const block = !line && headingTarget(opts.heading!.split("#").pop()!).startsWith("^");
+    const y = line || block ? "center" : "start";
     if (alreadyShown) this.jumpTo(selection, y);
     else {
       view.dispatch({ selection, effects: EditorView.scrollIntoView(selection.anchor, y === "start" ? { y, yMargin: 0 } : { y }) });

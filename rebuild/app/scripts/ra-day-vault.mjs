@@ -7,15 +7,15 @@
 // a .obsidian/ with daily-notes, templates and app settings pointing at those folders, a
 // daily-note template, and ~300 notes with links, tags, properties, tasks, callouts,
 // tables, code, math, footnotes, images, a canvas and a base. <dir> is replaced and must
-// sit under /tmp/grove-s1208-ra-*.
+// sit under /tmp/grove-s1208-<round>-* (scripts/sb-day-vault.mjs builds on it under /tmp/grove-s1208-sb-*).
 
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { deflateSync } from "node:zlib";
 import { dirname, join, resolve } from "node:path";
 
 const dir = resolve(process.argv[2] ?? "");
-if (!/^\/tmp\/grove-s1208-ra-[^/]+$/.test(dir)) {
-  console.error("usage: node scripts/ra-day-vault.mjs /tmp/grove-s1208-ra-<name> [YYYY-MM-DD]");
+if (!/^\/tmp\/grove-s1208-[a-z0-9]+-[^/]+$/.test(dir)) {
+  console.error("usage: node scripts/ra-day-vault.mjs /tmp/grove-s1208-<round>-<name> [YYYY-MM-DD]");
   process.exit(1);
 }
 const today = process.argv[3] ?? "2026-12-08";

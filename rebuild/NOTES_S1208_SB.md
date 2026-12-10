@@ -76,3 +76,72 @@ Results (04:10–04:36, then a rerun alone):
   - test-round18 (not in `npm test`; run as the find-and-replace neighbour): "Reading embedded H1
     follows the Reading heading size and padding". That check comes after all of its find and
     replace checks, which pass.
+
+## Review r1 fixes
+
+Review SB r1 of f220b36 (FAIL). Every item is addressed below.
+
+- **Blocker: block links top-aligned.**
+  - The cause: `headingPos` also resolves `^id` targets, but f220b36 chose the placement only
+    from whether a line was given.
+  - The fix: `workspace.open` now treats a target whose last `#` part starts with `^` as a block
+    (`headingTarget(...).startsWith("^")`, the test `headingPos` uses). A block keeps
+    `y: "center"`, as on b02b993.
+  - This covers the same-note glide, a newly opened note, and canvases and embeds, which forward
+    through `open`.
+  - Only a real heading gets `"start"`.
+- **Should-fix: a last heading can't reach the top.**
+  - The rule, now in `outlineView.follow()`: when the note is scrolled as far as it goes, the
+    outline marks the section that holds the caret, if that heading is on screen and comes after
+    the top-edge section. Otherwise the top-edge rule applies, as before.
+  - A jump leaves the caret on the heading, so a click on the last heading, in the outline or
+    through a link, marks that heading.
+  - Scrolling back up leaves the end of the note, so the top-edge rule returns.
+  - The outline's `jump()` also calls `follow()` on the next frame. Already at the end of the
+    note, a jump may not scroll at all, so no scroll event would come.
+- **Nit: real clicks in the test.** The same-note heading check is now a real click on
+  `[[#Section 33]]`, and it checks the marked outline row. Every heading case now checks the
+  outline row.
+- **Nit: the duplicated vault script.**
+  - `scripts/sb-day-vault.mjs` is now a 55-line wrapper. It runs `ra-day-vault.mjs` into the
+    directory, then adds `Notes/Weekly digest.md`.
+  - RA's guard now accepts `/tmp/grove-s1208-<round>-*`. It was `-ra-` only, and it still refuses
+    anything else.
+  - The digest's heading embed is now labelled "One section of another note:". It was "A key
+    block:".
+  - Apart from that line, the generated vault is identical to f220b36's (`diff -r`).
+
+Tests added to `scripts/test-s1208-sb.mjs`, which now has 27 checks:
+- The long note has the block id `^mid` on Point 20.6, with 19 sections above and 20 below. Its
+  last section is "Last words", one line long.
+- Block link within the note (real click on `[[#^mid]]`): the block stays centred (461 of 922px).
+- Block link from another note (`[[SB long#^mid|the block]]`): also centred (536 of 922px).
+- Outline click on "Last words": the note is scrolled to its end, the heading is on screen at
+  320px, and the outline marks "Last words".
+- Three wheel notches up: the outline marks the top-edge section again (Section 39).
+
+Results by tree:
+
+| Tree | Checks failing | Which |
+|------|----------------|-------|
+| r1 | 0 of 27 | none |
+| f220b36 | 3 | both block checks (0px, top-aligned); last heading marked as Section 40 |
+| b02b993 | 14 | the heading, outline, last-heading and replace-row checks |
+
+Real app, private headless sway, real hover and click, using scratch notes `Notes/SB jumps.md`
+and `Notes/SB jump links.md` in /tmp/grove-s1208-sb-vault:
+- Clicking "the block" opened SB jumps with Point 20.6 in the middle of the view (e-02).
+- Clicking "Last words" in the outline put the note at its end, and the outline marked "Last
+  words" (e-04).
+- Clicking `SB jumps > Last words` from the links note gave the same (e-06, e-07).
+
+r1 checks, all through gheavy:
+- tsc passed, and test-s1208-sb, test-r27o and test-link-subpaths passed (06:30–06:56).
+- 121 of the 124 `test`/`posttest` commands passed.
+- test-r27a and test-r27g fail with the same assertions as on b02b993, so they were already
+  failing (see above).
+- test-bases-card-links failed in the full run ("List embedded: a notice when the found note cannot
+  be loaded"). Alone it failed once more, at a different step (a `scrollIntoView` on a missing row).
+  Then, back to back in one job, it passed all 112 checks on r1 twice, but failed the same "List
+  embedded" check on f220b36's source. Its own merge note (776407b) already records a flaky
+  run, so this is timing, not r1.

@@ -163,19 +163,35 @@ export function createOutlineView(ws: Workspace): SideView {
 
   function jump(i: number) {
     const hd = headings[i];
-    if (hd) ws.jumpTo({ anchor: Math.min(hd.from, ws.view.state.doc.length) }, "start");
+    if (!hd) return;
+    ws.jumpTo({ anchor: Math.min(hd.from, ws.view.state.doc.length) }, "start");
+    // Already at the end of the note, the jump may not scroll at all: mark the heading anyway.
+    requestAnimationFrame(follow);
   }
 
-  /** The last heading at or above the line at the top of the note. Highlight always; scroll only while auto-scroll is on. */
+  /**
+   * The last heading at or above the line at the top of the note. Highlight always; scroll only while auto-scroll is on.
+   * At the end of the note (scrolled as far as it goes) a heading in the last screenful cannot reach the top, so
+   * there the section holding the caret is marked instead, when its heading is on screen below the top edge:
+   * a jump to the last heading, which leaves the caret on it, marks that heading.
+   */
   function follow() {
     if (!active || !headings.length) return;
     const view = ws.view;
     // The note scrolls in .view-content. .cm-scroller is overflow: visible, so its scrollTop stays 0.
     const scroller = view.dom.closest<HTMLElement>(".view-content") ?? view.scrollDOM;
-    const docTop = view.documentTop - scroller.getBoundingClientRect().top;
+    const box = scroller.getBoundingClientRect();
+    const docTop = view.documentTop - box.top;
     const pos = docTop >= 0 ? 0 : view.lineBlockAtHeight(-docTop).from;
     let current = 0;
     for (let n = 0; n < headings.length; n++) if (headings[n].from <= pos) current = n;
+    if (scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2) {
+      const caret = view.state.selection.main.head;
+      let at = -1;
+      for (let n = 0; n < headings.length; n++) if (headings[n].from <= caret) at = n;
+      const top = at > current ? view.lineBlockAt(headings[at].from).top + view.documentTop : NaN;
+      if (top >= box.top - 1 && top < box.bottom) current = at;
+    }
     let marked: HTMLElement | null = null;
     for (const row of list.querySelectorAll<HTMLElement>(".outline-item")) {
       const on = Number(row.dataset.index) === current;
@@ -183,10 +199,10 @@ export function createOutlineView(ws: Workspace): SideView {
       if (on) marked = row;
     }
     if (!followOn || !marked) return;
-    const box = list.getBoundingClientRect();
+    const shown = list.getBoundingClientRect();
     const r = marked.getBoundingClientRect();
-    if (r.top < box.top) list.scrollTop -= box.top - r.top;
-    else if (r.bottom > box.bottom) list.scrollTop += r.bottom - box.bottom;
+    if (r.top < shown.top) list.scrollTop -= shown.top - r.top;
+    else if (r.bottom > shown.bottom) list.scrollTop += r.bottom - shown.bottom;
   }
 
   function watchScroll() {
