@@ -102,8 +102,11 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // Parts the field took digits for that don't fit (13 as a month, which WebKitGTK shows as 12) or a year
   // of fewer than four digits: such a value isn't written. Cleared by leaving, or a calendar choice.
   const bad = new Set<Num>();
-  // A key is down: the field's input and change events now come from typing, not from the calendar.
-  let keying = false;
+  // A key the field takes that changes its value is on its way: the next input event is that typing.
+  // Any other input event (with no such key: the calendar takes the keys while it is open) is a choice.
+  let expect = false;
+  // The seconds were set in this edit (typed, stepped or cleared): typing the minutes keeps them.
+  let secondsSet = false;
 
   const fits = (k: Num, n: number) => n >= range(k, order!.h12)[0] && n <= range(k, order!.h12)[1];
   // Parts typed in the draft: their digits, so a year of two digits is known to be unfinished.
@@ -134,6 +137,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     kind = null;
     before = "";
     for (const k in digitsOf) delete digitsOf[k as Num];
+    secondsSet = false;
     input.classList.remove("is-partial");
   };
   const save = () => {
@@ -144,14 +148,16 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // Leaving (or a click on a whole draft): a whole, real date is written, typed here or by the field
   // itself; anything else goes back to the value saved before the typing began.
   const finish = () => {
-    if (parts ? !done(parts) : bad.size) input.value = saved;
+    // The field's own unfinished date (a part cleared with Backspace and left blank) has no value and is
+    // bad input; every part cleared is an empty value, a cleared property.
+    if (parts ? !done(parts) : bad.size || (!input.value && input.validity.badInput)) input.value = saved;
     else {
       if (parts) held = true;
       save();
     }
     reset();
     bad.clear();
-    keying = false;
+    expect = false;
   };
   // Where the field put the digit typed over `was`: the part that changed, or else the one part showing what was typed.
   const learn = (was: string) => {
@@ -175,18 +181,19 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // Not on focus: WebKitGTK sends focus events to the field when its value is set while focused. A
   // focus from elsewhere follows a blur, which finishes.
   input.addEventListener("blur", finish);
-  // A value the field took with no key down is a calendar choice: it ends the draft and is written.
-  // Typed values, and WebKitGTK's change on leaving, wait for leaving.
+  // A value the field took with no typing on its way is a calendar choice: it ends the draft and is
+  // written. Typed values, and WebKitGTK's change on leaving, wait for leaving. Events sent by script
+  // are neither.
   let picked = false;
-  input.addEventListener("change", () => {
-    if (!picked || keying) return;
+  input.addEventListener("change", (e) => {
+    if (e.isTrusted === false || !picked) return;
     picked = false;
     reset();
     bad.clear();
     save();
   });
   input.addEventListener("mousedown", () => {
-    keying = false;
+    expect = false;
     // A click moves the native part, which this can't see. A draft that isn't whole goes on at its first
     // wrong part; a whole one is written and the field takes the keys again.
     if (!parts) return reset();
@@ -199,13 +206,14 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // A key this took keeps its keyup from the field too: WebKitGTK opens the calendar on Space's keyup.
   let took = "";
   input.addEventListener("keyup", (e) => {
-    keying = false;
     if (e.key !== took) return;
     took = "";
     e.preventDefault();
   });
-  input.addEventListener("input", () => {
-    picked = !keying;
+  input.addEventListener("input", (e) => {
+    if (e.isTrusted === false) return;
+    picked = !expect;
+    expect = false;
     if (picked) return;
     if (parts || !before) return;
     const was = before;
@@ -213,7 +221,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     learn(was);
   });
   input.addEventListener("keydown", (e) => {
-    keying = true;
+    expect = false;
     if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
     order ??= partOrder(time, time && +input.step < 60, input.lang);
     const { kinds, h12 } = order;
@@ -236,9 +244,12 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
         // The part the field took keeps what was typed into it, not what the field cut it to (13 for a month).
         if (!fits(kind, +typed)) parts[kind] = +typed;
         digitsOf[kind] = typed;
+        if (kind === "second") secondsSet = true;
         bad.delete(kind);
         start = input.value;
         at = kinds.indexOf(kind) + 1;
+        // The field's part moved on by itself as Grove's do: a digit where none fits (AM/PM) is still its.
+        moved = typed;
         typed = "";
       } else {
         if (digit) {
@@ -248,6 +259,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
           typed = "";
           kind = null;
         }
+        expect = digit || /^(Backspace|Delete|ArrowUp|ArrowDown)$/.test(e.key);
         return;
       }
     }
@@ -256,12 +268,17 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     if (!digit) moved = "";
     const last = kinds.length - 1;
     if (digit && part !== "dayPeriod") {
-      typed = (full(part, typed, h12) ? "" : typed) + e.key;
+      // A full part takes a new number, except the last part filled early by one digit (a 6 in the
+      // seconds): there the digit adds to it, so seconds typed as 69 are 69, refused, not 09.
+      const early = full(part, typed, h12) && typed.length < String(range(part, h12)[1]).length && at === last;
+      typed = (full(part, typed, h12) && !early ? "" : typed) + e.key;
       // The number typed, kept even when it doesn't fit; blank until a leading zero has its digit.
       p[part] = +typed < range(part, h12)[0] && !full(part, typed, h12) ? null : +typed;
       digitsOf[part] = typed;
-      // Minutes typed again: seconds not typed go to zero, as the minutes alone are written.
-      if (part === "minute" && digitsOf.second === undefined) p.second = 0;
+      if (part === "second") secondsSet = true;
+      // Every part to the minutes typed again, and not the seconds: the time is to the minute, as
+      // written without seconds. Minutes typed alone keep the seconds.
+      if (!secondsSet && (["year", "month", "day", "hour", "minute"] as const).every((k) => digitsOf[k] !== undefined)) p.second = 0;
       moved = "";
       if (full(part, typed, h12) && at < last) {
         at++;
@@ -276,6 +293,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
         moved += e.key;
         p[prev] = +moved;
         digitsOf[prev] = moved;
+        if (prev === "second") secondsSet = true;
       }
     } else if (/^[ap]$/i.test(e.key) && kinds.includes("dayPeriod")) {
       p.pm = e.key.toLowerCase() === "p";
@@ -302,13 +320,14 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
         const cur = p[part] === null ? null : Math.min(Math.max(p[part]!, low), high);
         p[part] = cur === null ? (by > 0 ? low : high) : part === "year" ? Math.min(Math.max(cur + by, low), high) : ((cur - low + by + high - low + 1) % (high - low + 1)) + low;
         delete digitsOf[part];
+        if (part === "second") secondsSet = true;
       }
       typed = "";
     } else if (e.key === "Backspace" || e.key === "Delete") {
       // Cleared seconds are none (zero), not the old ones; any other cleared part is blank until typed.
       if (part === "dayPeriod") p.pm = null;
       else p[part] = part === "second" ? 0 : null;
-      if (part === "second") digitsOf.second = "";
+      if (part === "second") secondsSet = true;
       typed = "";
     } else return;
     if (part !== "dayPeriod" && (digit || /^(ArrowUp|ArrowDown|Backspace|Delete)$/.test(e.key))) bad.delete(part);

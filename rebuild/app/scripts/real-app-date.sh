@@ -57,6 +57,9 @@ note "Seconds" "when: 2026-12-02T08:15:37"
 note "Sixtynine" "when:"
 note "Samepick" "due: 2026-12-02"
 note "Badpick" "due: 2026-12-02"
+note "Bare" "due: 2026-12-02"
+note "Minuteonly" "when: 2026-12-02T08:15:37"
+note "Native69" "when: 2026-12-02T08:15:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -171,8 +174,9 @@ tap $AWAY; sleep 1.2
 shot Chosen-away
 check Chosen 2026-11-10
 # Review r3: a part typed wrong over a date leaves the date saved before; cleared seconds are none;
-# seconds typed as 69 are refused and a click goes back to them; a calendar choice of the date a draft
-# shows, or after a part typed wrong, is written. Keyboards stay connected where a draft must stay live.
+# seconds typed as 69 are refused and a click goes back to them; a calendar choice after a part typed
+# wrong is written, and a click on the day a draft shows sends nothing (GTK). Keyboards stay connected
+# where a draft must stay live.
 case_ Thirteen "$MONTH" "-d 120 13"; check Thirteen 2026-12-02
 case_ Thirtynine "$DAY" "-d 120 39"; check Thirtynine 2026-12-02
 case_ Seconds "$MONTH" "-d 120 110320260945 -k BackSpace -d 120 p" when; check Seconds 2026-11-03T21:45 when
@@ -203,11 +207,17 @@ pick_() {
   tap $AWAY; sleep 1.2
 }
 # The draft shows November 2; the calendar opens on it, and the 2nd is clicked. GTK's calendar sends
-# nothing for the day it already has selected (it stays open, Samepick-chosen.png), so there is no
-# choice to write: the draft is left unfinished and the date saved before stays.
+# nothing for the day it already has selected (it stays open, Samepick-chosen.png): nothing is chosen,
+# the draft is left unfinished, and the date saved before stays.
 pick_ Samepick "-d 120 1103 -k Left -k BackSpace" 595 320; check Samepick 2026-12-02
 # 13 typed in the month (WebKitGTK shows 12), then the 15th of December clicked.
 pick_ Badpick "-d 120 13" 627 339; check Badpick 2026-12-15
+# Review r4: Backspace on a part of a date, left blank, then Enter keeps the date (Cleared above leaves
+# with a click); minutes typed alone keep the seconds; with the field on its seconds (five Rights),
+# 69 typed is refused: the 6 is the field's own, the 9 goes to Grove.
+case_ Bare "$MONTH" "-k BackSpace -k Return"; check Bare 2026-12-02
+case_ Minuteonly "$MONTH" "-d 120 1202 -k Right -k Right -d 120 45" when; check Minuteonly 2026-12-02T08:45:37 when
+case_ Native69 "$MONTH" "-k Right -k Right -k Right -k Right -k Right -d 120 69" when; check Native69 2026-12-02T08:15:37 when
 # Ctrl+V of a date: the native field takes no paste; nothing changes.
 printf '2026-11-03' > "$OUT/clip.txt"
 wl-copy --foreground < "$OUT/clip.txt" & COPY=$!

@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r3 (what each review changed is under "Review r1 fixes", "Review r2 fixes" and "Review r3 fixes").
+As of review r4 (what each review changed is under "Review r1 fixes" to "Review r4 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -51,16 +51,18 @@ As of review r3 (what each review changed is under "Review r1 fixes", "Review r2
   - seconds may be left out;
   - no part was typed past its range.
   - Otherwise the field goes back to the last value saved, and nothing is written.
+  - A part blanked natively (Backspace or Delete with the field typing itself) is a half date the field can't hold. Left that way, the field goes back to the date saved before. Only when every part is cleared is the property cleared.
 - **One writer, on leaving.** Typing writes nothing until the field is left, whether the field took the digits itself or Grove did.
   - The field's own digits get the same checks (13 as a month, which WebKitGTK shows as 12, or a year of two digits).
   - Chromium's `change` after each part it fills writes nothing, so a part typed wrong never leaves another date saved.
   - Leaving an unfinished or wrong entry goes back to the date saved before the typing began.
-- **A calendar choice** (a value the field takes with no key down: `input` with no key between keydown and keyup) is written at once and ends any draft or wrong part.
+- **A calendar choice** is an `input` event the page didn't see a key coming for. A keydown the field takes that changes its value (a digit, Backspace, Delete, Up, Down) marks the next `input` as that typing; any other trusted `input` is a choice. It is written at once (on its `change`) and ends any draft or wrong part. Events sent by script (`isTrusted` false) write nothing.
 - **Seconds:**
   - Untouched seconds are kept when another part is edited.
-  - Typing the minutes again sets seconds not typed to none.
+  - Re-entering the whole date and time to the minute (year, month, day, hour and minute all typed in this edit) sets seconds not typed to none.
+  - Typing the minutes alone, or any part, keeps the seconds, and so does stepping them with an arrow.
   - Backspace on the seconds clears them to none, not to the old ones.
-- **A digit where no digit fits** (AM/PM) right after a part moved on by itself stays with that part: seconds typed 69 are 69, refused. Anywhere else it is dropped, never left to the field underneath.
+- **A digit where no digit fits** (AM/PM) right after a part moved on by itself stays with that part: seconds typed 69 are 69, refused. That holds whether Grove moved on from the seconds or the field typed the 6 itself and Grove took the 9. Anywhere else it is dropped, never left to the field underneath.
 - **A click on the field:**
   - Unfinished: Grove goes on at the first blank part.
   - Finished: the date is written, and the field takes the keys itself again.
@@ -135,9 +137,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r3:
-- **App source:** `dateTyping.ts` +319 (new), `properties.ts` +27/-4, `properties.css` +4.
-- **Tests:** `dateTyping.test.ts` +407 (new), `test-s1208-ry.mjs` +228 (new), `real-app-date.sh` +225 (new).
+Against `c6fd9f4`, after review r4:
+- **App source:** `dateTyping.ts` +338 (new), `properties.ts` +27/-4, `properties.css` +4.
+- **Tests:** `dateTyping.test.ts` +536 (new), `test-s1208-ry.mjs` +255 (new), `real-app-date.sh` +235 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -153,6 +155,9 @@ Against `c6fd9f4`, after review r3:
   - GTK's calendar sends nothing for the day it already has selected; it stays open. A native field behaves the same way.
   - So with an unfinished draft showing November 2, clicking the 2nd chooses nothing. Leaving keeps the date saved before (real app, Samepick).
   - Chromium's picker likewise sends no event for an unchanged value.
+- **The calendar's keyboard routing was only partly observed.** While WebKitGTK's calendar is open, the page got Escape's keyup but no keydown (probe, r2). So keys in the calendar don't mark typing, and its choice arrives as an `input` with nothing expected. A native edit the page saw no keydown for would also count as a choice; none was seen.
+- **Clearing every part clears the property,** as a native empty field does. One part left blank keeps the date.
+- **Digits typed natively in the last part roll within it,** as WebKitGTK's own field does. Grove takes over only once the part is full: after a 6 in the seconds no digit fits, so the 9 is Grove's and makes 69, refused.
 - **The headless Chromium test reads notes through the browser mock backend,** not files on disk: there is no disk there. The WebKitGTK script reads the files. Since r3 it tells a missing line from an empty value.
 - **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked.
 - **Paste into a date field** does nothing, as before. Obsidian's native field doesn't take a paste either.
@@ -332,3 +337,68 @@ The three blockers had one cause: the first version read its own seeded and clam
 - Screenshots the run rewrote were restored.
 
 **Integration (not done now, as asked):** `package.json`'s test line conflicts with main `dbcbdbf`. Keep every test command from both sides.
+
+## Review r4 fixes (Codex, 20d7cff: FAIL)
+
+**Blocker: Backspace on a part of an existing date, then leaving.**
+- **What happened on 20d7cff:** the note kept 2026-12-02 in both engines, because `save()` skips a field that isn't valid, and a half date is `badInput`. But the field was left showing the half date.
+  - In headless Chromium, `value` read "" after leaving.
+  - In WebKitGTK, the month stayed blank (`/tmp/grove-s1208-ry-app.93Q2dg/Bare-away.png`).
+  - The next write from anywhere else would have started from a field showing no date.
+- **Fixed:** leaving a field that is empty but `badInput` (a part blanked natively) puts back the date saved before the edit, as an unfinished draft does.
+  - Backspace then a digit still replaces the part (Refilled, 2026-04-02).
+  - Clearing every part is a real empty value and clears the property (unit test).
+- **Checks:**
+  - Headless Chromium, Backspace on the day of 2026-12-02 then a click away, and the same then Enter. Mid-edit the field reads `{"value":"","bad":true}`. After leaving, the note holds 2026-12-02 and the field shows it.
+  - Real app, Bare: Backspace on the month, then Enter, saves 2026-12-02 and shows 12/02/2026 (`Bare-away.png`). Cleared, the same with a click away, still passes.
+
+**Should-fix: a calendar choice told by key timing.**
+- **Fixed:** a choice is no longer "input while no key is down."
+  - A keydown the field takes that changes its value (a digit, Backspace, Delete, Up, Down) marks the next `input` as typing.
+  - Any other trusted `input` is a choice: a key held down, a selection before keyup, or one after Enter's listener has moved focus.
+  - A mousedown clears the mark.
+  - `input` and `change` sent by script (`isTrusted` false) are ignored, so they write nothing.
+- **What can't be observed:** with WebKitGTK's calendar open, the page got Escape's keyup but no keydown (r2 probe). So keyboard use in the calendar can't be told from the page, only that no typing was expected. A native edit reported with no keydown before it would still count as a choice; none was seen in either engine (Known gaps).
+- Badpick (2026-12-15) and Chosen (2026-11-10) still pass in the real app.
+- Samepick is unchanged: GTK sends nothing for the selected day, and that isn't faked.
+- **Checks:**
+  - Unit test: a choice arriving while Enter is still down (no keyup), during a draft with 13 in the month, is written (2026-12-15). Script events write nothing.
+  - Headless Chromium: script `input`+`change` with 2026-05-05 leaves 2026-12-02 (20d7cff saved 2026-05-05).
+
+**Should-fix: a minute edit cleared the seconds.**
+- **Fixed:** the edit tracks whether the seconds were set: typed, stepped with Up or Down, or cleared with Backspace.
+  - Seconds not set go to none only when year, month, day, hour and minute were all typed in this edit, which is a full re-entry to the minute.
+  - Minutes typed alone, even after re-entering the month and day, keep the seconds.
+  - Backspace on the seconds still clears them.
+- **Checks:**
+  - Unit test: over 2026-12-02T08:15:37, `1202`, Right, Right, `45` gives `T08:45:37`. A full re-entry with the seconds stepped up by an arrow gives `2026-11-03T21:45:38`.
+  - Real app, Minuteonly: the same keys save `2026-12-02T08:45:37` (20d7cff: `T08:45`).
+  - Seconds and Timed (full re-entry to the minute) still give `T21:45`.
+
+**Should-fix: the field's own 6 in the seconds, then a 9 into AM/PM.**
+- **Fixed:** when the field types a part itself and Grove takes over because it is full, the hand-off now keeps that part's digits as the one just filled (`moved`). A 9 where no digit fits joins it: 69, refused, and leaving keeps the date.
+- **Checks:**
+  - Unit test on an existing datetime with the caret on the seconds.
+  - Real app, Native69: five Rights then `69` keeps `2026-12-02T08:15:37` (20d7cff: `T08:15:06`).
+- **On the year:** the rule isn't needed there. The rule is for a last part filled early by one digit, and a year is full only at four digits.
+  - A fifth digit starts the year over. The one-digit year is unfinished, so nothing is saved (`110320267` into an empty date).
+  - For a 24-hour datetime, whose last part is the seconds, 69 is refused and 30 accepted (en-GB unit test).
+
+**Nit:** the picker test names and real-app comments now say what they cover.
+- The unit tests are split into a choice of another day, the same date (the calendar sends nothing, so the date saved before stays), and how a choice is told.
+- `real-app-date.sh`'s Samepick comment says the 2nd is clicked and nothing arrives.
+
+**Tests, before and after (new tests copied onto a 20d7cff tree):**
+- **`dateTyping.test.ts` (39 tests):** 6 fail on 20d7cff (calendar by timing, Backspace in both engines, minutes, native 69, early-filled last part). All 39 pass now.
+  - The simulated field now blanks a part on Backspace and reports `badInput` for a half date.
+- **`test-s1208-ry.mjs` (headless Chromium, 25 checks):** 3 fail on 20d7cff (bare away and bare Enter show "", script events save 2026-05-05). All 25 pass now.
+- **`real-app-date.sh` (WebKitGTK, private headless sway, 31 cases):** Minuteonly and Native69 fail on 20d7cff.
+  - Bare's saved value passed there too, but the field showed a blank month (above).
+  - All 31 pass now. Output: `/tmp/grove-s1208-ry-app.93Q2dg` (20d7cff), `/tmp/grove-s1208-ry-app.idsZAU` (now).
+
+FULLRUN
+
+**Integration (not done now, as asked):** `package.json`'s test line conflicts with main `e9cb453`.
+- Keep every command from both sides.
+- From main: `test-backlinks-burst`, `test-bases-picker-keys`, `test-bases-view-keys`, `test-rw-day`, `test-s1208-ru`, `test-s1208-sa` and `test-s1208-sd`.
+- From this branch: `test-s1208-ry`.

@@ -20,36 +20,58 @@ function field(value: string, engine: "webkitgtk" | "chromium", { quiet = false,
   let buffer = "";
   let focused = value;
   const classes = new Set<string>();
+  // The parts the field holds itself (null: blank, after Backspace). Its value is "" unless all are set,
+  // and a field with some parts set but not all is bad input.
+  const held: Record<string, string | null> = { year: null, month: null, day: null };
   const input = {
     type: "date",
     step: "",
     lang: "en-US",
     value,
-    validity: { valid: true },
+    get validity() {
+      const badInput = !this.value && Object.values(held).some((v) => v !== null);
+      return { valid: !badInput, badInput };
+    },
     classList: { toggle: (c: string, on: boolean) => (on ? classes.add(c) : classes.delete(c)), remove: (c: string) => classes.delete(c) },
     addEventListener: (type: string, fn: Listener) => (listeners[type] ??= []).push(fn),
   };
-  const fire = (type: string, e: object = {}) => listeners[type]?.forEach((fn) => fn(e as never));
+  const sync = () => {
+    // A value set by script (Grove's draft, or going back) sets every part.
+    if (input.value) [held.year, held.month, held.day] = input.value.split("-");
+    else if (Object.values(held).every((v) => v !== null)) held.year = held.month = held.day = null;
+  };
+  const fire = (type: string, e: object = {}) => {
+    sync();
+    listeners[type]?.forEach((fn) => fn(e as never));
+    sync();
+  };
   const written: string[] = [];
   typeDates(input as unknown as HTMLInputElement, () => written.push(input.value), () => today);
+  sync();
   const filled = (kind: (typeof ORDER)[number]) => buffer.length >= WIDTH[kind] || +buffer * 10 > MOST[kind];
+  const set = () => {
+    const was = input.value;
+    input.value = Object.values(held).every((v) => v !== null) ? `${held.year}-${held.month}-${held.day}` : "";
+    return was === input.value;
+  };
   const native = (key: string) => {
     const kind = ORDER[part];
     if (/^\d$/.test(key)) {
-      if (!input.value) return;
-      const [y, m, d] = input.value.split("-");
-      const parts: Record<string, string> = { year: y, month: m, day: d };
+      if (Object.values(held).every((v) => v === null)) return;
       buffer = buffer && filled(kind) ? key : buffer + key;
-      parts[kind] = String(Math.max(1, Math.min(+buffer, MOST[kind]))).padStart(WIDTH[kind], "0");
-      const next = `${parts.year}-${parts.month}-${parts.day}`;
-      const same = next === input.value;
-      input.value = next;
+      held[kind] = String(Math.max(1, Math.min(+buffer, MOST[kind]))).padStart(WIDTH[kind], "0");
+      const same = set();
       if (!(quiet && same)) fire("input");
       if (engine === "chromium" && !same) fire("change");
       if (engine === "chromium" && filled(kind) && part < 2) {
         part++;
         buffer = "";
       }
+    } else if (key === "Backspace" || key === "Delete") {
+      held[kind] = null;
+      buffer = "";
+      if (!set()) fire("input");
+      if (engine === "chromium") fire("change");
     } else if (key === "ArrowRight" || key === "Tab" || (key === "/" && buffer)) {
       part = Math.min(part + 1, 2);
       buffer = "";
@@ -79,6 +101,18 @@ function field(value: string, engine: "webkitgtk" | "chromium", { quiet = false,
       fire("blur");
       focused = input.value;
     },
+    /** A key pressed and not yet let go. */
+    hold: (key: string) => {
+      let prevented = false;
+      fire("keydown", { key, shiftKey: false, preventDefault: () => (prevented = true) });
+      if (!prevented) native(key);
+    },
+    /** Events a script sends, not the field. */
+    synthetic: (date: string) => {
+      input.value = date;
+      fire("input", { isTrusted: false });
+      fire("change", { isTrusted: false });
+    },
     /** A date chosen in the calendar: no key is down. The field sends nothing if the date is the one it shows. */
     pick: (date: string) => {
       if (date === input.value) return;
@@ -93,13 +127,13 @@ function field(value: string, engine: "webkitgtk" | "chromium", { quiet = false,
  * A datetime-local field (en-US, with seconds): the keys this takes, and digits the field takes
  * itself, given with the value the field then shows.
  */
-function clock(value: string, today: Date) {
+function clock(value: string, today: Date, lang = "en-US") {
   const listeners: Record<string, Listener[]> = {};
   const classes = new Set<string>();
   const input = {
     type: "datetime-local",
     step: "1",
-    lang: "en-US",
+    lang,
     value,
     validity: { valid: true },
     classList: { toggle: (c: string, on: boolean) => (on ? classes.add(c) : classes.delete(c)), remove: (c: string) => classes.delete(c) },
@@ -265,12 +299,11 @@ describe("typing a date as digits", () => {
     });
   }
 
-  test("a calendar choice wins over a draft showing the same date, and over a part typed wrong", () => {
+  test("a calendar choice of another day wins over an unfinished draft, and over a part typed wrong", () => {
     const f = field("2026-12-02", "webkitgtk");
     f.type("1103");
     f.keys(["ArrowLeft", "Backspace"]);
     expect(f.input.value).toBe("2026-11-02");
-    // The calendar shows the draft's date; choosing another day of it is a choice, written at once.
     f.pick("2026-11-15");
     expect(f.written).toEqual(["2026-11-15"]);
     f.blur();
@@ -281,6 +314,53 @@ describe("typing a date as digits", () => {
     g.blur();
     expect([g.input.value, g.written]).toEqual(["2026-12-15", ["2026-12-15"]]);
   });
+
+  test("the calendar sends nothing for the date a draft shows: the draft is left and the date saved before stays", () => {
+    const f = field("2026-12-02", "webkitgtk");
+    f.type("1103");
+    f.keys(["ArrowLeft", "Backspace"]);
+    f.pick("2026-11-02");
+    expect(f.written).toEqual([]);
+    f.blur();
+    expect([f.input.value, f.written]).toEqual(["2026-12-02", []]);
+  });
+
+  test("a calendar choice is told by no typing on its way, not by a key being down; events a script sends write nothing", () => {
+    // The calendar takes the keys while it is open: a key still down from before is no typing.
+    const f = field("2026-12-02", "webkitgtk");
+    f.type("13");
+    f.hold("Enter");
+    f.pick("2026-12-15");
+    expect(f.written).toEqual(["2026-12-15"]);
+    const g = field("2026-12-02", "webkitgtk");
+    g.synthetic("2026-05-05");
+    expect(g.written).toEqual([]);
+  });
+
+  for (const engine of ["webkitgtk", "chromium"] as const) {
+    test(`${engine}: Backspace or Delete on a part of a date, left blank, keeps the date saved before; every part cleared clears it`, () => {
+      for (const key of ["Backspace", "Delete"]) {
+        const f = field("2026-12-02", engine);
+        f.click(1);
+        f.press({ key });
+        expect([key, f.input.value, f.input.validity.badInput]).toEqual([key, "", true]);
+        f.blur();
+        expect([key, f.input.value, f.written]).toEqual([key, "2026-12-02", []]);
+      }
+      const g = field("2026-12-02", engine);
+      g.press({ key: "Backspace" });
+      g.type("4");
+      g.blur();
+      expect([g.input.value, g.written]).toEqual(["2026-04-02", ["2026-04-02"]]);
+      const h = field("2026-12-02", engine);
+      for (const at of [0, 1, 2]) {
+        h.click(at);
+        h.press({ key: "Backspace" });
+      }
+      h.blur();
+      expect([h.input.value, h.written]).toEqual(["", [""]]);
+    });
+  }
 
   test("a calendar choice during an unfinished date wins, and leaving doesn't undo it", () => {
     const f = field("2026-12-02", "webkitgtk");
@@ -396,6 +476,55 @@ describe("typing a date as digits", () => {
     d.type("11/03/2026 09:45:69P");
     d.blur();
     expect([d.input.value, d.written]).toEqual(["", []]);
+  });
+
+  test("minutes typed alone keep the seconds, and so do seconds set with an arrow", () => {
+    // Month and day typed again as they were, then over to the minutes.
+    const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    c.key("1", "2026-01-02T08:15:37");
+    c.key("2", "2026-12-02T08:15:37");
+    c.type("02");
+    c.key("ArrowRight");
+    c.key("ArrowRight");
+    c.type("45");
+    c.blur();
+    expect(c.written).toEqual(["2026-12-02T08:45:37"]);
+    // Every part typed again, with the seconds stepped up first.
+    const d = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    d.key("1", "2026-01-02T08:15:37");
+    d.key("1", "2026-11-02T08:15:37");
+    d.type("03202609");
+    d.key("ArrowRight");
+    d.key("ArrowUp");
+    d.key("ArrowLeft");
+    d.type("45p");
+    d.blur();
+    expect(d.written).toEqual(["2026-11-03T21:45:38"]);
+  });
+
+  test("a digit after seconds the field filled itself (a 6) is theirs, so 69 is refused", () => {
+    const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    c.key("6", "2026-12-02T08:15:06");
+    c.key("9");
+    expect(c.partial()).toBe(true);
+    c.blur();
+    expect([c.input.value, c.written]).toEqual(["2026-12-02T08:15:37", []]);
+  });
+
+  test("a digit after a last part filled early by one digit is its (24-hour seconds 69); a year starts over", () => {
+    const c = clock("", new Date(2026, 11, 10, 8, 15), "en-GB");
+    c.type("03/11/2026 21:45:69");
+    c.blur();
+    expect([c.input.value, c.written]).toEqual(["", []]);
+    const d = clock("", new Date(2026, 11, 10, 8, 15), "en-GB");
+    d.type("03/11/2026 21:45:30");
+    d.blur();
+    expect(d.written).toEqual(["2026-11-03T21:45:30"]);
+    // A fifth year digit starts the year over: one digit is a year still unfinished.
+    const f = field("", "webkitgtk");
+    f.type("110320267");
+    f.blur();
+    expect([f.input.value, f.written]).toEqual(["", []]);
   });
 
   test("keys with Ctrl, Enter and Escape are left to the field, even while it fills the parts", () => {

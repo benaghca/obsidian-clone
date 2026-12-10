@@ -215,6 +215,33 @@ await withBrowser(async ({ send, run, press, move, check }) => {
     check(first === '2026-12-02' && left === '2026-12-02' && shown === '2026-12-02', `${keys} typed in the ${part} of 2026-12-02 leaves it saved and shown (after ${keys[0]}: ${first}, left: ${left}, shows ${shown})`);
   }
 
+  // Review r4: Backspace on a part of a date, left blank, then leaving (a click away, or Enter) keeps the
+  // date saved before. The field holds no value then and reports bad input.
+  for (const [name, leave] of [['bare away', 'away'], ['bare enter', 'Enter']]) {
+    await open(`RY ${name}.md`, 'due: 2026-12-02');
+    at = await parts(field('date'));
+    await tap(at.day);
+    await press('Backspace');
+    const mid = await run((selector) => { const i = document.querySelector(selector); return { value: i.value, bad: i.validity.badInput }; }, field('date'));
+    if (leave === 'away') await tap(at.away);
+    else await press('Enter');
+    await sleep(500);
+    const kept = await read(`RY ${name}.md`, 'due');
+    const shows = await run((selector) => document.querySelector(selector).value, field('date'));
+    check(mid.value === '' && mid.bad && kept === '2026-12-02' && shows === '2026-12-02', `Backspace on the day of 2026-12-02, then ${leave === 'away' ? 'a click away' : 'Enter'}, keeps it (blank: ${JSON.stringify(mid)}, saved ${kept}, shows ${shows})`);
+  }
+
+  // Events a script sends to the field (input and change, no key) write nothing.
+  await open('RY script.md', 'due: 2026-12-02');
+  await run((selector) => {
+    const i = document.querySelector(selector);
+    i.value = '2026-05-05';
+    i.dispatchEvent(new Event('input', { bubbles: true }));
+    i.dispatchEvent(new Event('change', { bubbles: true }));
+  }, field('date'));
+  await sleep(500);
+  check((await read('RY script.md', 'due')) === '2026-12-02', `input and change sent by script write nothing (saved ${await read('RY script.md', 'due')})`);
+
   // A value changed outside the field (here, the note's text) still shows in it.
   await open('RY outside.md', 'when: 2026-11-03T21:45');
   const outside = await run(() => {
