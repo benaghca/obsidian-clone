@@ -49,7 +49,6 @@ interface GroupView {
   render(): void;
   renderMode(): void;
   renderBacklinks(): void;
-  fade(): void;
   holdColumn(delta: number, dock?: Animation): void;
   focusTitle(selectAll: boolean): void;
   dispose(): void;
@@ -318,9 +317,8 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     root.classList.toggle("mod-has-splits", views.size > 1);
   }
 
-  ws.on((change, group) => {
+  ws.on((change) => {
     if (change === "layout") renderLayout();
-    if (change === "pane" && group) views.get(group)?.fade();
     if (change === "mode") for (const v of views.values()) v.renderMode();
     if (change === "tabs" || change === "pane") for (const v of views.values()) v.renderBacklinks();
     if (change === "tabs" || change === "files" || change === "layout") {
@@ -740,19 +738,6 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       backlinks.setActive(want);
     }
 
-    // A note switch eases the new text in from slightly transparent. The text
-    // is painted on the first frame either way; swapping between two identical
-    // animations restarts it without forcing a style flush.
-    let fadeFlip: boolean | null = null;
-    function fade() {
-      if (!group.active.path) return;
-      if (fadeFlip !== null) {
-        sizer.classList.toggle("mod-note-in-a", fadeFlip);
-        sizer.classList.toggle("mod-note-in-b", !fadeFlip);
-      }
-      fadeFlip = !fadeFlip;
-    }
-
     // While a side dock opens or closes, the column keeps the narrower of its
     // start and end widths, so the text never re-wraps mid-move, and its left
     // margin eases from where it is to its final centred value in step with
@@ -882,7 +867,6 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       render,
       renderMode,
       renderBacklinks,
-      fade,
       holdColumn,
       focusTitle,
       dispose() {

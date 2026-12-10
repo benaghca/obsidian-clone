@@ -12,20 +12,6 @@
   }
 }
 
-/* note switching: the text is there on the first frame, just not fully opaque.
-   Two identical rules so the pane can restart it by swapping names, with no
-   forced style flush. */
-@keyframes grove-note-in-a {
-  from {
-    opacity: var(--anim-note-opacity-from);
-  }
-}
-@keyframes grove-note-in-b {
-  from {
-    opacity: var(--anim-note-opacity-from);
-  }
-}
-
 /* "Reveal file in navigation": the row lights up and fades back */
 @keyframes grove-reveal {
   from {
