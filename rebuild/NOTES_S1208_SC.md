@@ -143,5 +143,41 @@ Plus the new test `scripts/test-bases-picker-keys.mjs` (154 lines) and these not
 - **"Find or create..." does not create.** Grove has no create path in this popover, by mouse either, so Enter with no match does nothing. Adding a property from here (Obsidian adds a formula or property column) is a feature, not a key, and is left out.
 - **Not fetched:** Obsidian's public pages (no network in this round). The behaviour above is the standard Obsidian suggestion-list behaviour as known, not checked live.
 - **The Group menu's "Filter groups" field and its property picker** (`groupMenu.ts`, also through `showMenuChild`) were not part of this round. The picker now accepts a `selected` index, but the Group menu's lists are unchanged.
-- **The stationary-mousemove guard compares coordinates only.** A real pointer move that lands on exactly the last position is skipped, which can't happen with real hardware: a move event means the position changed.
+- **The stationary-mousemove guard compares coordinates only** (see Review r1 for how it now follows every move in the window). Before the first menu of a session opens, nothing is followed, so the first stationary event after that opening counts as a move once. In practice the pointer moves to reach the opener.
 - **The real-app check used RW's debug binary** (frontend from this worktree's Vite). No Rust changed in this round.
+
+## Review r1 (FIX_SC_r1.md)
+
+The independent review of 543bd08 found one blocker and three should-fixes. All four are fixed, each with checks in `test-bases-picker-keys.mjs` that fail on 543bd08.
+
+| Finding | Fix |
+|---|---|
+| **Blocker:** Enter on the picker's first highlight (the filter's own property) replaced a saved `status == "active"` with `status == ""` and reset its operator. A click on the checked row did the same before this round. | `filterMenu.ts`: accepting the property the filter already has just redraws the Filter menu (closing the picker) and keeps the expression, operator and value. A different property still replaces it as before. |
+| Shared mousemove guard missed a real re-entry: it only stored coordinates from menu rows, so leaving a menu and coming back to the same point was ignored, across menus too. | `menu.ts`: one capture listener on the window, added when the first menu opens, follows every mousemove and marks which events moved. `pointerMoved(e)` asks about that event, so every handler gets the same answer for the same event. |
+| The Properties redraw kept the highlight on a row that had moved out of view (a shown property joins the columns at the top), so the next Enter could toggle it unseen. | `menus.ts`: the redraw scrolls the kept highlight into view. |
+| The Properties list and "Hide all" could both be lit. | `menus.ts`: lighting a property clears the menu's own highlight (new `clearMenuHighlight()` in `menu.ts`). A real move onto the menu's other rows clears the property highlight. The list row's move no longer reaches the enclosing menu row, which would shade the whole popover. |
+
+**Checks added** (all pass now; on a `git archive` of 543bd08, 9 checks fail):
+- **Saved filter, Enter:** opening the picker on the saved `status == "active"` and pressing Enter at once leaves `Keys.base` unchanged and the row reading "status is active". On 543bd08 the file had `status == ""`.
+- **Saved filter, click:** a click on the checked "status" also keeps it.
+- **Moved row:** Up to the last property (prop24), Enter shows it; it moves to row 3, highlighted and in view. On 543bd08 it was out of view. Enter hides it again, and the row goes back to the bottom, in view.
+- **One highlight:** hovering "Hide all", then a property row, then "Hide all" lights one row each time.
+- **Re-entry:** leaving the menu clears it; coming back to the very same point lights "Hide all" again. Down then takes the highlight back into the list.
+
+**Results** (through `gheavy`):
+- `tsc` clean.
+- vitest `src/shell src/bases`: 40 files, 627 tests. On the first try `view.test.ts` failed to load, because it stubs `window` without `addEventListener` and the listener was added when the module loaded. It is now added on the first `showMenu`.
+- `test-bases-picker-keys`: 57 checks pass. `test-bases-view-keys` passes.
+- The full `npm test` result is below.
+
+**Real app**, the same private headless sway and RW debug binary against this worktree's Vite, with `Keys.base` reset to `status == "active"`:
+- **Blocker:** Filter → "status" opens the picker on "status"; Enter leaves `status == "active"` in the file, and the Filter menu stays.
+- **Resting pointer:** with the pointer still on the row's button, Up, Up highlights "file size" (screenshot), and Enter writes `file.size == 0`. The WebKit stationary-mousemove case still holds with the new guard.
+- **Properties pointer walk:** "Hide all", then "folder", then "Hide all": one row lit each time. Out of the menu: nothing lit. Back to the same point: "Hide all" lit.
+- Sway, the app and Vite were stopped afterwards: :1440 is free and no socket remains.
+
+**Not changed:** `package.json` conflicts with main c8158f5 on the test line, as the review says. No main merge this round; when integrating, keep every test command from both sides (main's `test-rw-day.mjs`, `test-s1208-sa.mjs`, and this branch's `test-bases-picker-keys.mjs`).
+
+**Net lines, r1:** product +27 −15 (`menu.ts` +16 −8, `menus.ts` +8 −5, `filterMenu.ts` +3 −2); test +37. Against 2754f91 the product change is now +63 −18.
+
+**Full `npm test` after r1** (125 commands, once, through `gheavy`): 121 passed, 4 failed. vitest has 141 files and 2203 tests. The four failures are the same as last round and fail the same way on 2754f91: `test-r27a` and `test-r27g` (already failing on main), `test-canvas-notes` (`@codemirror/state` specifier) and `test-math` (KaTeX fonts). `test-math-typing` and `test-bases-card-links` passed this time.

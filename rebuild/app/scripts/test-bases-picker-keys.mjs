@@ -96,6 +96,20 @@ await withBrowser(async({run,send,click,move,press,check})=>{
  check(p.query==='st'&&p.rows.includes('status')&&p.selected===p.rows[0],`committed text filters and highlights the first match (${p.query}: ${p.rows.join('|')}; ${p.selected})`);
  await press('Escape');await press('Escape');
  await wait(()=>run(()=>!document.querySelector('.bases-filter-menu')),'filter menu closed');
+ // A saved filter: accepting its own property again (Enter right away, or a click on the checked
+ // row) keeps the filter as it is. It must not reset the operator or clear the value "active".
+ const saved='.bases-filter-editor [data-scope="all"] .bases-filter-row button[aria-label="status"]:not([data-draft])';
+ const savedRow=()=>run(()=>{const row=document.querySelector('.bases-filter-editor [data-scope="all"] .bases-filter-row');return row?[...row.querySelectorAll('button')].map(b=>b.getAttribute('aria-label')).slice(0,2).join(' ')+' '+row.querySelector('input[aria-label="Filter value"]')?.value:null;});
+ await openFilter();await click(saved);await wait(async()=>(await picker()).open,'picker open on the saved filter');
+ p=await picker();check(p.selected==='status',`the saved filter's picker opens on "status" (${p.selected})`);
+ await press('Enter');await wait(async()=>!(await picker()).open,'Enter closes the saved filter\'s picker');await sleep(300);
+ check(await read()===source,`Enter on the saved filter's own property leaves the file as it was (${JSON.stringify((await read()).split('\n')[2])})`);
+ p=await picker();check(p.filterMenu&&(await savedRow())==='status is active',`the filter menu stays and the row still reads ${await savedRow()}`);
+ await click(saved);await wait(async()=>(await picker()).open,'picker reopened on the saved filter');
+ await click(await run(()=>{const el=[...document.querySelectorAll('.bases-filter-picker .menu-item')].find(el=>el.querySelector('.menu-item-title')?.textContent==='status');el.scrollIntoView({block:'nearest'});const r=el.getBoundingClientRect();return{x:r.x+60,y:r.y+r.height/2};}));
+ await wait(async()=>!(await picker()).open,'a click on the checked row closes the picker');await sleep(300);
+ check(await read()===source&&(await savedRow())==='status is active',`a click on the checked "status" keeps the saved filter too (${await savedRow()})`);
+ await press('Escape');await wait(()=>run(()=>!document.querySelector('.bases-filter-menu')),'filter menu closed again');
  check(await read()===source,'the picker wrote nothing (the new filter is still a draft)');
  }
 
@@ -138,6 +152,29 @@ await withBrowser(async({run,send,click,move,press,check})=>{
  await press('ArrowDown');s=await pop();check(s.selected[0]===s.rows[s.rows.indexOf('due')+1],`Down goes on from the clicked row (${s.selected})`);
  await press('ArrowDown');await still(duePoint);s=await pop();
  check(s.selected.length===1&&s.selected[0]===s.rows[s.rows.indexOf('due')+2],`with the pointer resting on "due", Down keeps the keyed highlight (${s.selected})`);
+ // Showing a property moves its row up to the columns at the top of the list: the highlight follows
+ // it and keeps it in view, so the next Enter never toggles a row out of sight. Hiding it again
+ // sends it back to the bottom.
+ for(let i=0;i<40&&(s=await pop()).selected[0]!==s.rows.at(-1);i++)await press('ArrowUp');
+ const last=s.selected[0];check(last==='prop24'&&s.visible,`Up reaches the last property, "${last}", in view`);
+ await press('Enter');await wait(async()=>(await order())==='file.name,status,due,prop24','Enter shows "prop24"');
+ s=await pop();check(s.selected.join()==='prop24'&&s.rows.indexOf('prop24')<5&&s.visible,`shown, "prop24" moves to the top and stays highlighted, in view (${JSON.stringify([s.selected,s.rows.indexOf('prop24'),s.visible])})`);
+ await press('Enter');await wait(async()=>(await order())==='file.name,status,due','Enter hides "prop24" again');
+ s=await pop();check(s.selected.join()==='prop24'&&s.rows.at(-1)==='prop24'&&s.visible,`hidden, it goes back to the bottom, highlighted and in view (${JSON.stringify([s.selected,s.visible])})`);
+ // One highlight between the list and the menu's own rows ("Hide all"), whichever way the pointer goes.
+ const hideAll=await run(()=>{const el=[...document.querySelectorAll('.bases-properties-popover .menu-item')].find(el=>el.textContent.includes('Hide all'));const r=el.getBoundingClientRect();return{x:r.x+60,y:r.y+r.height/2};});
+ const lit=x=>`${JSON.stringify(x.selected)} / ${JSON.stringify(x.menuLit)}`;
+ const onlyHideAll=x=>x.selected.length===0&&x.menuLit.length===1&&x.menuLit[0].includes('Hide all');
+ await move(hideAll);s=await pop();check(onlyHideAll(s),`hovering "Hide all" lights it alone (${lit(s)})`);
+ const rowPoint=await run(()=>{const list=document.querySelector('.bases-property-list'),r=list.getBoundingClientRect();return{x:r.x+80,y:r.y+14};});
+ const under=await run(pt=>document.elementFromPoint(pt.x,pt.y).closest('.bases-property-option')?.dataset.key,rowPoint);
+ await move(rowPoint);s=await pop();check(s.selected.length===1&&s.selected[0]===under&&s.menuLit.length===0,`moving from "Hide all" onto "${under}" lights only "${under}" (${lit(s)})`);
+ await move(hideAll);s=await pop();check(onlyHideAll(s),`moving back to "Hide all" lights it alone again (${lit(s)})`);
+ // Leaving the menu and coming back to the very same point is a real move.
+ const outside=await run(()=>{const r=document.querySelector('.bases-properties-popover').getBoundingClientRect();return{x:r.x-40,y:r.y+r.height-20};});
+ await move(outside);s=await pop();check(s.menuLit.length===0,`leaving the menu clears "Hide all" (${lit(s)})`);
+ await move(hideAll);s=await pop();check(onlyHideAll(s),`coming back to the same point lights "Hide all" again (${lit(s)})`);
+ await press('ArrowDown');s=await pop();check(s.selected.length===1&&s.menuLit.length===0,`Down from the field takes the highlight back into the list (${lit(s)})`);
  // An input method keeps its keys.
  const before=await read();
  await send('Input.imeSetComposition',{text:'st',selectionStart:2,selectionEnd:2});await sleep(50);

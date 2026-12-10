@@ -72,16 +72,21 @@ export function tidy(items: MenuItems): (MenuEntry | typeof SEPARATOR)[] {
 const KEYS_FIELD = "[data-menu-keys]";
 /** A key that belongs to an input method mid-composition (Escape cancels it, Enter commits it). */
 export const composing = (e: KeyboardEvent) => e.isComposing || e.keyCode === 229;
-/** A mousemove where the pointer did move. WebKit also sends one, at the same place, when the
+/** Whether this mousemove moved the pointer. WebKit also sends one, at the same place, when the
  *  page scrolls or changes under a resting pointer (as when the keys scroll a list): that must
- *  not take the highlight the keys just moved. */
-let lastX = NaN, lastY = NaN;
-export const pointerMoved = (e: MouseEvent) => {
-  if (e.clientX === lastX && e.clientY === lastY) return false;
-  lastX = e.clientX;
-  lastY = e.clientY;
-  return true;
+ *  not take the highlight the keys just moved. Every move in the window is followed, so leaving
+ *  a menu and coming back to the same point still counts as a move (followed from the first menu on). */
+let lastX = NaN, lastY = NaN, lastMove: Event | null = null, following = false;
+const followPointer = () => {
+  if (following) return;
+  following = true;
+  window.addEventListener("mousemove", e => {
+    if (e.clientX !== lastX || e.clientY !== lastY) lastMove = e;
+    lastX = e.clientX;
+    lastY = e.clientY;
+  }, true);
 };
+export const pointerMoved = (e: MouseEvent) => e === lastMove;
 const selectable = (item: MenuEntry | typeof SEPARATOR | undefined): item is MenuEntry =>
   !!item && item !== SEPARATOR && !item.disabled && !item.label && !item.content?.matches(KEYS_FIELD) && !item.content?.querySelector(KEYS_FIELD);
 
@@ -298,6 +303,7 @@ export function showMenu(items: MenuItems, at: MenuAnchor, opts: MenuOptions = {
   closeMenu();
   // A second click on the button that opened this dropdown just closes it.
   if (sameAnchor) return;
+  followPointer();
   const menu = new Menu(items, null);
   if (!menu.items.length) return;
   if (opts.className) menu.el.classList.add(opts.className);
@@ -339,6 +345,8 @@ export function showMenu(items: MenuItems, at: MenuAnchor, opts: MenuOptions = {
 
 // A searchable picker beneath a control inside the root's custom content row.
 export const closeMenuChild = () => root?.closeChild();
+/** Clear the open menu's own highlight, for content that keeps a highlight of its own. */
+export const clearMenuHighlight = () => root?.deepest().select(-1);
 /** `selected`: the item highlighted on open (its index in `items`), kept in view. */
 export function showMenuChild(items: MenuItems, at: HTMLElement, className: string, selected?: number) {
   if(!root||root.items[0]===SEPARATOR||!root.items[0])return;root.items[0].submenu=items;root.closeChild();root.openChild(0,false);delete root.items[0].submenu;const r=at.getBoundingClientRect(), child=root.child!;child.el.classList.add(className);const size=child.el.getBoundingClientRect();place(child.el,Math.min(r.left,innerWidth-size.width-EDGE),Math.min(r.bottom+4,innerHeight-size.height-EDGE));
