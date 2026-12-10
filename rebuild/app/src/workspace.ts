@@ -147,7 +147,7 @@ export class Workspace {
     if (layoutChanged) this.emit("layout");
     this.emit("tabs");
     const group = this.layout.activeGroup;
-    const key = `${group.id}:${group.active.id}:${group.active.path}:${group.active.type ?? ""}`;
+    const key = `${group.id}:${group.active.id}:${group.active.path}:${group.active.type ?? ""}:${group.active.viewFile ?? ""}`;
     if (key !== this.shownKey) {
       this.shownKey = key;
       this.emit("show");
