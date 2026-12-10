@@ -158,14 +158,17 @@ export async function bindCloseFlush(
         // payload's write is acknowledged, or once a newer replacement of the same file is
         // stored; a new file's write is never superseded (review r16-r19). A move writes the new
         // record, on a key no other payload holds, and reads it back before the old record goes.
-        // The old record is removed, or rewritten in place when the new write is refused, only
-        // while it still holds what this job owns: one another window changed stays as it is.
-        // A record that replaced another (a move, a superseding replacement) names it until it
-        // is gone, through later commits, its acknowledgement (a tombstone), further moves and
-        // another window releasing it as older (review r18, r19); a load skips what is named.
-        // Nothing durable names it when storage refused that record: then the older record
-        // stays, with its old path or bytes, and the keep reports that it could not keep the
-        // newer one, so the close asks.
+        // The old record is removed, or rewritten in place with the new path when only the new
+        // key is refused, only while it still holds what this job owns: one another window
+        // changed stays as it is. A record that replaced another (a move, a superseding
+        // replacement, a newer note releasing another page's older one, a legacy row) names it
+        // until it is gone, through later commits, its acknowledgement (a tombstone) and further
+        // moves; a load skips what is named, and a record that still names a live source is not
+        // removed before it (review r18-r20). A replacement that landed while storage refused
+        // both its record and the older one's removal is not done: it stays pending and the keep
+        // fails until the older one is retired (review r20). Where storage refused the newer
+        // record and nothing landed, the older record stays, with its old path or bytes, and the
+        // keep reports that it could not keep the newer one; in each case the close asks.
         if (!clean && frozen.ok && !workPending() && tryPreserve(preserve)) clean = true;
         if (!clean && !confirmUnsaved) {
           // Not kept and no one to ask: the window stays, with the edits, and can be closed again.

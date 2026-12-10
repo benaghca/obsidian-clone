@@ -6,7 +6,7 @@
 #      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
 #      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's, dee154f for r8's, 933e08d for r9's, 2145a37 for r10's, 3e88c43 for r11's, c404987 for r12's, the
 #      merge 2550d01 for r14's, 9fa7be6 for r15's, 50d7b0f for r16's,
-#      74908f9 for r17's, 4c24cd6 for r18's, 9f1a476 for r19's). Each must
+#      74908f9 for r17's, 4c24cd6 for r18's, 9f1a476 for r19's, cc96a31 for r20's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
@@ -254,6 +254,12 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail 9f1a476 src/vaultWrite.ts "a superseding replacement storage refuses to store keeps the older record and the older caller waiting" npx vitest run src/saveBoundary.test.ts
   expect_fail 9f1a476 "src/vaultWrite.ts src/editor/saveAttachments.ts" "a second drop does not take the name of a file the first drop landed before the list shows it" npx vitest run src/saveBoundary.test.ts
   expect_fail 9f1a476 src/vaultWrite.ts "a legacy note's move whose destination storage cannot read keeps it, and the other jobs still move" npx vitest run src/saveBoundary.test.ts
+  # Review r20's fixes, against cc96a31: a replacement landed and reported done while nothing
+  # durable kept the older record from replaying, a legacy row had no marker, and releasing an
+  # older note relied on a write in the other page's key.
+  expect_fail cc96a31 src/vaultWrite.ts "a replacement that lands after storage refused its record is done only once the older record cannot replay" npx vitest run src/saveBoundary.test.ts
+  expect_fail cc96a31 src/vaultWrite.ts "a legacy replacement row a newer replacement superseded does not replay after the newer one lands" npx vitest run src/saveBoundary.test.ts
+  expect_fail cc96a31 src/vaultWrite.ts "a released older note whose move is unfinished cannot replay even when storage refuses to change its record" npx vitest run src/saveBoundary.test.ts
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then

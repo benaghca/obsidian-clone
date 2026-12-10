@@ -1479,3 +1479,81 @@ test("a legacy note's move whose destination storage cannot read keeps it, and t
   expect(queuedStructural().map((job) => job.path)).toEqual(["Moved/New.md"]);
   expect(store.get("grove.saveHandoff.oldpage") ?? "").toContain("legacy text");
 });
+
+/** Storage refuses to remove keys `refuse` matches until the returned function is called. */
+function failRemovesOf(refuse: (key: string) => boolean): () => void {
+  const disk = localStorage as unknown as { removeItem(key: string): void };
+  const real = disk.removeItem;
+  disk.removeItem = (key: string) => {
+    if (refuse(key)) throw new Error("storage refused");
+    real(key);
+  };
+  return () => { disk.removeItem = real; };
+}
+
+test("a replacement that lands after storage refused its record is done only once the older record cannot replay", async () => {
+  // S1208 RA review r20: the newer record was refused and so was removing the older one. The
+  // newer one landed and reported success; a restart replayed the older bytes over it.
+  const theirs = other("b", "/vault-a\0Pic.png\0replace");
+  store.set(theirs, JSON.stringify({ vault: "/vault-a", path: "Pic.png", op: "replace", b64: "AQEB" }));
+  restoreDurableHandoff();
+  sealWrites();
+  const writes = failWrites((key) => key.includes(encodeURIComponent("Pic.png")) && key !== theirs);
+  const removes = failRemovesOf((key) => key === theirs);
+  let newerDone = false;
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([2, 2, 2]), "replace").then(() => { newerDone = true; });
+  unsealWrites();
+  vi.mocked(api.replaceFileBytes).mockResolvedValue(entry("Pic.png") as never);
+  await expect(flushHandoff()).resolves.toBe(false);
+  expect(newerDone).toBe(false);
+  expect(handoffPending("/vault-a")).toBe(true);
+  expect(preserveAccepted("/vault-a")).toBe(false);
+  // Storage takes writes again: the next flush retires the older record, without sending again.
+  writes();
+  removes();
+  await expect(flushHandoff()).resolves.toBe(true);
+  await vi.waitFor(() => expect(newerDone).toBe(true));
+  restoreDurableHandoff();
+  expect(queuedBytes("/vault-a", "Pic.png")).toBeUndefined();
+  expect(vi.mocked(api.replaceFileBytes).mock.calls.map((call) => Array.from(call[1] as Uint8Array))).toEqual([[2, 2, 2]]);
+});
+
+test("a legacy replacement row a newer replacement superseded does not replay after the newer one lands", async () => {
+  // S1208 RA review r20: the legacy row had no marker, and stripping it failed unnoticed.
+  store.set("grove.saveHandoff.oldpage", JSON.stringify({ bytes: [{ vault: "/vault-a", path: "Pic.png", op: "replace", b64: "AQEB" }] }));
+  restoreDurableHandoff();
+  const removes = failRemovesOf((key) => key === "grove.saveHandoff.oldpage");
+  sealWrites();
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([2, 2, 2]), "replace");
+  unsealWrites();
+  vi.mocked(api.replaceFileBytes).mockResolvedValue(entry("Pic.png") as never);
+  await flushHandoff();
+  restoreDurableHandoff();
+  expect(queuedBytes("/vault-a", "Pic.png")).toBeUndefined();
+  removes();
+  restoreDurableHandoff();
+  expect(store.has("grove.saveHandoff.oldpage")).toBe(false);
+  expect(queuedBytes("/vault-a", "Pic.png")).toBeUndefined();
+});
+
+test("a released older note whose move is unfinished cannot replay even when storage refuses to change its record", async () => {
+  // S1208 RA review r20: the tombstone write in the other page's key was refused, so that older
+  // record of the moved note stayed loadable, and replayed once the newer one had landed.
+  const source = other("n", "/vault-a\0Folder/N.md");
+  const sourceRaw = JSON.stringify({ vault: "/vault-a", path: "Folder/N.md", text: "old place", gen: 1 });
+  store.set(source, sourceRaw);
+  const moved = other("n", "/vault-a\0Moved/N.md");
+  store.set(moved, JSON.stringify({ vault: "/vault-a", path: "Moved/N.md", text: "old place", gen: 1, movedFrom: [{ key: source, raw: sourceRaw }] }));
+  const removes = failRemoves("Folder/N.md");
+  const writes = failWrites((key) => key === moved);
+  setDirtyCapture(() => [{ path: "Moved/N.md", text: "newer", gen: 2 }]);
+  preserveAccepted("/vault-a");
+  setDirtyCapture(() => []);
+  await flushHandoff();
+  expect(api.writeNote).toHaveBeenCalledWith("Moved/N.md", "newer");
+  restoreDurableHandoff();
+  expect(queuedNote("/vault-a", "Folder/N.md")).toBeUndefined();
+  expect(queuedNote("/vault-a", "Moved/N.md")).toBeUndefined();
+  writes();
+  removes();
+});

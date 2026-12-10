@@ -1049,6 +1049,42 @@ The r13 follow-ups (the large-rewrite vault-menu delay, the cancellation-notice 
   - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
 - **Line count.** Against 0163ba8 with these fixes, the branch is +8535/−372 in 61 files.
 
+## Review r20 (REVIEW_RA_r20.md, verdict FAIL at cc96a31): what changed
+
+The r13 follow-ups (the large-rewrite vault-menu delay, the cancellation-notice wording) are still not started.
+
+- **Blocker: a replacement could land and report done while nothing durable stopped the older record replaying.** Fixed. After a replacement lands and its own record is acknowledged, `retireSuperseded` checks the records it superseded. It is done only when each is gone, or named by what is stored at its key, so no load replays it. It tries once to get there:
+  - it removes an older text left under its own key (`prior`);
+  - it removes the other records its key names;
+  - failing that, it stores a tombstone naming them.
+
+  If storage refuses all of that, the replacement is **owed** (`owed`).
+  - **While owed:** its caller waits, `handoffPending` reports it, the flush returns not done and retries, and `persistOwn` reports failure, so the close asks.
+  - **Retries:** every flush and commit tries again (`settleOwed`). The bytes are not sent again.
+  - **Test:** "a replacement that lands after storage refused its record is done only once the older record cannot replay". Storage refuses both the newer record and the older one's removal, and the newer bytes land. The caller is not done, the queue is pending and the keep fails. Once storage takes writes, the next flush retires the older record, and a restart replays nothing. It fails on cc96a31, where the flush reported success at once.
+- **Blocker: a legacy replacement row could replay.** Fixed. A superseded legacy bytes row now gets a durable marker on the newer record, naming the blob key and the row's content (`Move.bytes`), as legacy notes already did. `settleLegacy` is gone. The row is stripped through the marker once the newer record is stored. If stripping fails, the marker stays through the acknowledgement (a tombstone), and the loader skips the row (`legacyBytesMoved`).
+  - **Test:** "a legacy replacement row a newer replacement superseded does not replay after the newer one lands", with the blob's removal refused. It fails on cc96a31, where the restart loaded the older bytes.
+- **Should-fix: releasing an older note relied on a write in the other page's key.** Fixed differently from r19.
+  - **No write in the other page's key:** when a newer snapshot here releases another page's older record that still names an unfinished move, nothing is written there. The newer note's own record names the older record instead (`keyMoves` on its key).
+  - **The older record stays:** a source record that itself names a move whose source is still there is no longer removed (`moveDone` checks nested moves). So the older record keeps its own marker, and goes once its moves are done.
+  - **When the newer note lands:** its acknowledgement leaves a tombstone naming the older record. If that is refused too, its own record stays (a newer generation, so the older one never wins at a load).
+  - **Test:** "a released older note whose move is unfinished cannot replay even when storage refuses to change its record". It fails on cc96a31, where the restart replayed the older text at the moved path.
+- **Should-fix: a synchronous throw in the attachment batch left an unhandled rejection.** Fixed: that branch's rejected promise gets its handler at once too, and its turn in the loop still warns for that file. No test, for the reason given in r19.
+- **Nit: the durability comment.** The comment in `quitFlush.ts` now covers:
+  - the same-key move fallback (the old key rewritten with the new path when only the new key is refused);
+  - every case where a record names another (a move, a superseding replacement, a released older note, a legacy row);
+  - the owed state;
+  - the cases where only the older record survives and the close asks.
+- **Harness.** `scripts/ra-day/verify.sh` old mode adds the three r20 regression tests against cc96a31. I ran the same swaps by hand; I did not run `verify.sh`.
+- **Checks run (narrow, through `heavy`, one job at a time):**
+  - `tsc --noEmit` clean.
+  - Vitest:
+    - `saveBoundary`: 54 of 54;
+    - the r19 wide set: 23 files, 365 of 365.
+  - Old code, by hand: each of the three regression tests fails on cc96a31 at its assertion, with only `vaultWrite.ts` swapped back.
+  - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
+- **Line count.** Against 0163ba8 with these fixes, the branch is +8759/−373 in 61 files.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.

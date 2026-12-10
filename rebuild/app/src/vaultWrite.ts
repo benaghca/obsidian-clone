@@ -229,6 +229,8 @@ interface Move {
   key: string;
   raw?: string;
   note?: { vault: string; path: string; gen: number };
+  /** A legacy blob's bytes row a newer replacement superseded (review r20). */
+  bytes?: { vault: string; path: string; op: string; b64: string };
 }
 
 /**
@@ -239,30 +241,66 @@ interface Move {
  */
 const keyMoves = new Map<string, Move[]>();
 
-/** True when `move`'s source no longer holds what was moved, after trying to remove it once. */
-function moveDone(move: Move, disk: Storage): boolean {
+/** The rows of a legacy blob `move` names, as a filter. */
+function legacyHit(move: Move): { notes?: (note: { vault?: string; path?: string; gen?: number }) => boolean; bytes?: (row: { vault?: string; path?: string; op?: string; b64?: string }) => boolean } {
+  if (move.note) {
+    const { vault, path, gen } = move.note;
+    return { notes: (note) => note.vault === vault && note.path === path && (note.gen ?? 0) <= gen };
+  }
+  if (move.bytes) {
+    const { vault, path, op, b64 } = move.bytes;
+    return { bytes: (row) => row.vault === vault && row.path === path && row.op === op && row.b64 === b64 };
+  }
+  return {};
+}
+
+/** True while `move`'s source still holds what was moved. */
+function sourceThere(move: Move, disk: Storage): boolean {
+  const raw = disk.getItem(move.key);
+  if (raw === null) return false;
+  if (move.raw !== undefined) return raw === move.raw;
+  const hit = legacyHit(move);
   try {
-    if (move.raw !== undefined) {
-      if (disk.getItem(move.key) !== move.raw) return true;
-      disk.removeItem(move.key);
-      return disk.getItem(move.key) !== move.raw;
-    }
-    if (move.note) {
-      const { vault, path, gen } = move.note;
-      const hit = (note: { vault?: string; path?: string; gen?: number }) => note.vault === vault && note.path === path && (note.gen ?? 0) <= gen;
-      const holds = () => {
-        const raw = disk.getItem(move.key);
-        if (raw === null) return false;
-        try { return ((JSON.parse(raw) as StoredHandoff).notes ?? []).some(hit); } catch { return false; }
-      };
-      if (!holds()) return true;
-      stripLegacy(move.key, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !hit(note)) }));
-      return !holds();
-    }
+    const body = JSON.parse(raw) as StoredHandoff;
+    return (!!hit.notes && (body.notes ?? []).some(hit.notes)) || (!!hit.bytes && (body.bytes ?? []).some(hit.bytes));
   } catch {
     return false;
   }
-  return true;
+}
+
+/**
+ * True when `move`'s source no longer holds what was moved, after trying to remove it once. A
+ * source record that itself names moves still unfinished stays until they are (review r20): it is
+ * the record that keeps their sources from replaying.
+ */
+function moveDone(move: Move, disk: Storage): boolean {
+  try {
+    if (!sourceThere(move, disk)) return true;
+    if (move.raw !== undefined) {
+      let nested: Move[] = [];
+      try { nested = movesOf((JSON.parse(move.raw) as { movedFrom?: unknown }).movedFrom).filter((inner) => inner.key !== move.key); } catch { nested = []; }
+      if (nested.some((inner) => sourceThere(inner, disk))) return false;
+      disk.removeItem(move.key);
+      return !sourceThere(move, disk);
+    }
+    const hit = legacyHit(move);
+    stripLegacy(move.key, (body) => ({
+      ...body,
+      ...(hit.notes ? { notes: (body.notes ?? []).filter((note) => !hit.notes!(note)) } : {}),
+      ...(hit.bytes ? { bytes: (body.bytes ?? []).filter((row) => !hit.bytes!(row)) } : {}),
+    }));
+    return !sourceThere(move, disk);
+  } catch {
+    return false;
+  }
+}
+
+/** True when the record stored at `key` names every one of `moves` (review r20). */
+function namesAll(key: string, moves: Move[]): boolean {
+  let stored: Move[] = [];
+  try { stored = movesOf((JSON.parse(storage()?.getItem(key) ?? "null") as { movedFrom?: unknown } | null)?.movedFrom); } catch { return false; }
+  const ids = new Set(stored.map((move) => JSON.stringify(move)));
+  return moves.every((move) => ids.has(JSON.stringify(move)));
 }
 
 /** True when a record still to be written names `key` as one it replaces (review r19). */
@@ -382,11 +420,13 @@ function moveRecord(job: object, oldKey: string, store: string, kind: ItemKind, 
 function movesOf(value: unknown): Move[] {
   const list = Array.isArray(value) ? value : value ? [value] : [];
   const out: Move[] = [];
-  for (const item of list as { key?: unknown; raw?: unknown; note?: { vault?: unknown; path?: unknown; gen?: unknown } }[]) {
+  for (const item of list as { key?: unknown; raw?: unknown; note?: { vault?: unknown; path?: unknown; gen?: unknown }; bytes?: { vault?: unknown; path?: unknown; op?: unknown; b64?: unknown } }[]) {
     if (!item || typeof item.key !== "string") continue;
     if (typeof item.raw === "string") out.push({ key: item.key, raw: item.raw });
     else if (item.note && typeof item.note.vault === "string" && typeof item.note.path === "string") {
       out.push({ key: item.key, note: { vault: item.note.vault, path: item.note.path, gen: typeof item.note.gen === "number" ? item.note.gen : 0 } });
+    } else if (item.bytes && typeof item.bytes.vault === "string" && typeof item.bytes.path === "string" && typeof item.bytes.op === "string" && typeof item.bytes.b64 === "string") {
+      out.push({ key: item.key, bytes: { vault: item.bytes.vault, path: item.bytes.path, op: item.bytes.op, b64: item.bytes.b64 } });
     }
   }
   return out;
@@ -397,9 +437,9 @@ function movesOf(value: unknown): Move[] {
  * source still there is suppressed for this load even when it cannot be removed (review r18),
  * and its marker stays with the key. A tombstone whose moves are all finished goes.
  */
-function settleMoves(disk: Storage): { keys: Set<string>; notes: Move[] } {
+function settleMoves(disk: Storage): { keys: Set<string>; legacy: Move[] } {
   const keys = new Set<string>();
-  const legacyNotes: Move[] = [];
+  const legacyRows: Move[] = [];
   for (const key of storedKeys(disk)) {
     let saved: { movedFrom?: unknown; vault?: unknown } | null = null;
     try { saved = JSON.parse(disk.getItem(key) ?? "null"); } catch { saved = null; }
@@ -410,11 +450,11 @@ function settleMoves(disk: Storage): { keys: Set<string>; notes: Move[] } {
     const left = settleKey(key);
     for (const move of left) {
       if (move.raw !== undefined) keys.add(move.key);
-      else legacyNotes.push(move);
+      else legacyRows.push(move);
     }
     if (!left.length && typeof saved.vault !== "string") dropKey(key);
   }
-  return { keys, notes: legacyNotes };
+  return { keys, legacy: legacyRows };
 }
 
 const knownKeys = new Set<string>([STORE]);
@@ -444,6 +484,7 @@ export function handoffPending(vault = backendRoot()): boolean {
   if (propJobs.some((job) => job.vault === vault)) return true;
   if (copies.some((job) => job.vault === vault)) return true;
   if (later.some((job) => job.vault === vault)) return true;
+  if (owed.some((job) => job.vault === vault)) return true;
   return false;
 }
 
@@ -797,7 +838,9 @@ function obsidianRecordKey(disk: Storage, key: string): boolean {
 function persistOwn(): boolean {
   const disk = storage();
   if (!disk) return false;
-  let ok = true;
+  settleOwed();
+  // A landed replacement whose superseded record could still replay is not kept (review r20).
+  let ok = !owed.length;
   const live = new Set<string>();
   const put = (key: string, value: object, job: object) => {
     live.add(key);
@@ -867,10 +910,14 @@ function releaseLosers(): void {
       try { other = JSON.parse(raw) as { vault?: string; path?: string; gen?: number }; } catch { continue; }
       const hit = mine.find((note) => note.vault === other.vault && note.path === other.path && note.gen >= (other.gen ?? 0));
       if (!hit || disk.getItem(key) !== raw) continue;
-      // A record a move replaced and still there keeps a tombstone naming it here (review r19).
+      // A record that still names a move's source stays (review r19, r20): the newer note's record
+      // names it instead, so no load replays it or its source, and it goes once they are gone.
+      // Nothing is written in another page's key, so a refused write there cannot lose a marker.
       const left = movesOf((other as { movedFrom?: unknown }).movedFrom).filter((move) => move.key !== key && !moveDone(move, disk));
       if (left.length) {
-        writeItem(key, { movedFrom: left });
+        const mark: Move = { key, raw };
+        keyMoves.set(hit.key, [...(keyMoves.get(hit.key) ?? []).filter((move) => move.key !== key || move.raw !== raw), mark]);
+        ownItem(hit, hit.key, noteRecord(hit));
         continue;
       }
       try { disk.removeItem(key); } catch { /* the other page's newer bytes stay */ }
@@ -977,8 +1024,11 @@ function loadStored(): void {
   if (!disk) return;
   // Records a move replaced and could not remove are not loaded (review r18).
   const moved = settleMoves(disk);
+  // Legacy rows a stored record names (a moved note, a superseded replacement) are skipped too.
   const legacyMoved = (key: string, note: { vault?: string; path?: string; gen?: number }) =>
-    moved.notes.some((move) => move.key === key && move.note!.vault === note.vault && move.note!.path === note.path && (note.gen ?? 0) <= move.note!.gen);
+    moved.legacy.some((move) => move.key === key && !!legacyHit(move).notes?.(note));
+  const legacyBytesMoved = (key: string, row: { vault?: string; path?: string; op?: string; b64?: string }) =>
+    moved.legacy.some((move) => move.key === key && !!legacyHit(move).bytes?.(row));
   for (const key of storedKeys(disk)) {
     knownKeys.add(key);
     if (moved.keys.has(key)) continue;
@@ -1030,6 +1080,7 @@ function loadStored(): void {
     }
     for (const job of saved.bytes ?? []) {
       if (!job || (job.op !== "write" && job.op !== "replace") || typeof job.path !== "string" || typeof job.b64 !== "string" || typeof job.vault !== "string") continue;
+      if (legacyBytesMoved(key, job)) continue;
       bytesJobs.push({ vault: job.vault, path: job.path, op: job.op, b64: job.b64, key });
     }
     for (const job of saved.props ?? []) takeProp(key, job);
@@ -1226,25 +1277,32 @@ export function submitBytes(source: string, path: string, bytes: Uint8Array, op:
     bytesJobs.push(job);
     for (const other of older) supersede(other, job);
     persistOwn();
-    settleLegacy(older, job);
     if (canSubmit(source, path)) void flushHandoff();
   });
 }
 
 /**
- * `older`, a replacement of the same file, is superseded by `newer` (S1208 RA review r19). Its
- * record goes only once the newer one is stored: the newer record names it as a move does
- * (keyMoves), so its write removes it, a refused one leaves it, and a load skips it while the
- * newer record is there. The older caller is done when the newer bytes land.
+ * `older`, a replacement of the same file, is superseded by `newer` (S1208 RA review r19, r20).
+ * Its record goes only once the newer one is stored: the newer record names it as a move does
+ * (keyMoves; a legacy blob's row by its content), so its write removes it, a refused one leaves
+ * it, and a load skips it while the newer record is there. The older caller is done when the
+ * newer bytes land and the older record is retired or durably named (retireSuperseded).
  */
 function supersede(older: BytesHandoff, newer: BytesHandoff): void {
   const raw = owned.get(older);
-  if (older.key !== newer.key && itemKind(older.key) && raw !== undefined) {
-    keyMoves.set(newer.key, [...(keyMoves.get(newer.key) ?? []).filter((move) => move.key !== older.key), { key: older.key, raw }]);
+  const marks: Move[] = [];
+  if (older.key !== newer.key && itemKind(older.key)) {
+    for (const text of [...(older.prior ?? []), ...(raw !== undefined ? [raw] : [])]) marks.push({ key: older.key, raw: text });
+  } else if (!itemKind(older.key)) {
+    marks.push({ key: older.key, bytes: { vault: older.vault, path: older.path, op: older.op, b64: older.b64 } });
+  }
+  if (marks.length) {
+    const ids = new Set(marks.map((move) => JSON.stringify(move)));
+    keyMoves.set(newer.key, [...(keyMoves.get(newer.key) ?? []).filter((move) => !ids.has(JSON.stringify(move))), ...marks]);
   }
   // Under the same key, a refused newer write leaves the older text there: the newer one's
   // landing must still retire it.
-  if (older.key === newer.key && raw !== undefined) newer.prior = [...(newer.prior ?? []), ...(older.prior ?? []), raw];
+  if (older.key === newer.key) newer.prior = [...(newer.prior ?? []), ...(older.prior ?? []), ...(raw !== undefined ? [raw] : [])];
   const done = newer.resolve;
   newer.resolve = () => {
     done?.();
@@ -1252,15 +1310,46 @@ function supersede(older: BytesHandoff, newer: BytesHandoff): void {
   };
 }
 
-/** Superseded replacements in a legacy blob are stripped once the newer record is stored. */
-function settleLegacy(older: BytesHandoff[], newer: BytesHandoff): void {
-  if (owned.get(newer) === undefined) return;
-  for (const other of older) {
-    if (itemKind(other.key)) continue;
-    stripLegacy(other.key, (body) => ({
-      ...body,
-      bytes: (body.bytes ?? []).filter((row) => !(row.vault === other.vault && row.path === other.path && row.op === other.op && row.b64 === other.b64)),
-    }));
+/**
+ * Landed replacements whose superseded records are not yet retired or durably named (S1208 RA
+ * review r20): storage refused both. Each is pending, its caller waits, and every flush and commit
+ * tries again; the keep reports failure meanwhile, so the close asks.
+ */
+const owed: BytesHandoff[] = [];
+
+/**
+ * After `job` landed and its own record was acknowledged: are the records it superseded gone, or
+ * named by what is stored at its key so no load replays them? Tries once to make it so: removes
+ * an older text left under its key, the older records it names, and failing that stores a
+ * tombstone naming them. A tombstone with nothing left to name goes.
+ */
+function retireSuperseded(job: BytesHandoff): boolean {
+  const disk = storage();
+  if (!disk) return false;
+  try {
+    for (const raw of job.prior ?? []) if (disk.getItem(job.key) === raw) disk.removeItem(job.key);
+    if ((job.prior ?? []).some((raw) => disk.getItem(job.key) === raw)) return false;
+  } catch {
+    return false;
+  }
+  const left = settleKey(job.key);
+  let held: string | null = null;
+  try { held = disk.getItem(job.key); } catch { return false; }
+  if (!left.length) {
+    if (held !== null && !holdsPayload(held)) dropKey(job.key);
+    return true;
+  }
+  if (held !== null && namesAll(job.key, left)) return true;
+  if (held !== null && holdsPayload(held)) return false;
+  return writeItem(job.key, { movedFrom: left });
+}
+
+/** Retry the owed retirements; each one done resolves its caller. */
+function settleOwed(): void {
+  for (const job of [...owed]) {
+    if (!retireSuperseded(job)) continue;
+    owed.splice(owed.indexOf(job), 1);
+    job.resolve?.();
   }
 }
 
@@ -1337,6 +1426,7 @@ export async function flushHandoff(): Promise<boolean> {
   if (propReplay) await propReplay;
   if (writesSealed()) return false;
   const vault = backendRoot();
+  settleOwed();
   // A payload whose key still has an older one in flight waits for it to settle, so the older
   // can never land after the newer (S1208 RA review r17). It stays queued; the flush reports
   // that and retries.
@@ -1493,7 +1583,12 @@ export async function flushHandoff(): Promise<boolean> {
       const done = () => {
         if (job.op === "write") landedNew.add(file);
         ack(job, (body) => ({ ...body, bytes: (body.bytes ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.op === job.op)) }));
-        for (const raw of job.prior ?? []) retireKey(job.key, raw);
+        // Done only once what it superseded cannot replay after it (review r20); else owed.
+        if (!retireSuperseded(job)) {
+          failed = true;
+          owed.push(job);
+          return;
+        }
         job.resolve?.();
       };
       // Decoded inside the failure path: a malformed restored record stays queued (review r16).
@@ -1518,7 +1613,6 @@ export async function flushHandoff(): Promise<boolean> {
           // Durably, as at accept (review r19): its record goes once the newer one is stored.
           supersede(job, newer);
           persistOwn();
-          settleLegacy([job], newer);
         } else if (!bytesJobs.includes(job)) bytesJobs.push(job);
       } finally {
         outDone(file);
@@ -1562,6 +1656,7 @@ export async function flushHandoff(): Promise<boolean> {
       }
     })),
   ]);
+  if (owed.some((job) => job.vault === vault)) failed = true;
   if (failed || retryLanes || waiting) scheduleRetry();
   else if (!handoffPending(vault)) clearRetry();
   return !failed && !waiting;
@@ -1644,6 +1739,7 @@ export function restoreDurableHandoff(): void {
   sendingConfig.clear();
   lanes.clear();
   keyMoves.clear();
+  owed.splice(0);
   loadStored();
 }
 
@@ -1662,6 +1758,7 @@ export function resetHandoffForTests(): void {
   keyMoves.clear();
   bytesOut.clear();
   landedNew.clear();
+  owed.splice(0);
   quiet = Promise.resolve();
   sending.clear();
   sendingConfig.clear();

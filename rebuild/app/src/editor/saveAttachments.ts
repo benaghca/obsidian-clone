@@ -47,7 +47,10 @@ export async function writeAttachments(ws: Workspace, from: string | null, files
       if (queued) deferred = true;
       return { work, queued };
     } catch (err) {
-      return { work: Promise.reject(err), queued: false };
+      // Thrown before it started: handled now too (review r20), reported in its turn below.
+      const work = Promise.reject(err);
+      work.catch(() => {});
+      return { work, queued: false };
     }
   });
   for (let i = 0; i < incoming.length; i++) {
