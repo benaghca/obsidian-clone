@@ -778,19 +778,22 @@ const readingGaps = StateField.define<DecorationSet>({
  * `is-caret-before`, and the buffer between it and the caret keeps its box. The class goes on the
  * widget's own element, which CodeMirror leaves alone: a line decoration would draw the embed
  * again (reloading a PDF or web page) each time the caret came to or left its line's edge. It runs
- * where CodeMirror reads the content's attributes (it adds none): each update, once the DOM is drawn
- * and before the caret is put in it, as WebKitGTK moves a caret it is given where nothing has a box
- * at once (Chromium only after a key press).
+ * only where the caret is shown, in the focused Live Preview editor (`revealAround`): a selection
+ * left beside an embed when the focus moves away, or in Reading view, opens no room there. It runs
+ * where CodeMirror reads the content's attributes (it adds none), each update before the caret is
+ * put in the DOM, as WebKitGTK moves a caret it is given where nothing has a box at once (Chromium
+ * only after a key press); and again after each redraw, as a viewport change found by measuring
+ * reads the attributes before it draws (the embed drawn again then gets its class before the caret).
  */
 const besideCaret = new WeakMap<EditorView, HTMLElement[]>();
-const caretEmbeds = EditorView.contentAttributes.of((view) => {
+function markCaretEmbeds(view: EditorView) {
   const marked = besideCaret.get(view) ?? [];
   for (const el of marked) el.classList.remove("is-caret-after", "is-caret-before");
   marked.length = 0;
   besideCaret.set(view, marked);
   const decos = view.plugin(livePreviewPlugin)?.decorations;
-  if (!decos) return null;
-  for (const r of view.state.selection.ranges) {
+  if (!decos) return;
+  for (const r of revealAround(view)) {
     if (!r.empty) continue;
     const sides: [number, string][] = [];
     decos.between(r.head, r.head, (from, to, d) => {
@@ -804,7 +807,10 @@ const caretEmbeds = EditorView.contentAttributes.of((view) => {
       if (side?.[1]) { el.classList.add(side[1]); marked.push(el); }
     }
   }
-  return null;
-});
+}
+const caretEmbeds = [
+  EditorView.contentAttributes.of((view) => (markCaretEmbeds(view), null)),
+  ViewPlugin.define(() => ({ docViewUpdate: markCaretEmbeds })),
+];
 
 export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, caretEmbeds, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];
