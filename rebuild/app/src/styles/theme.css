@@ -132,6 +132,9 @@
   --font-ui-small: 13px;
   --font-ui-smaller: 12px;
   --line-height: 1.5;
+  /* Reading view's rhythm (editor/render.ts rhythm): between blocks, and above a heading. */
+  --p-spacing: 16px;
+  --heading-spacing: 40px;
 
   --h1-size: 1.618em;
   --h2-size: 1.462em;

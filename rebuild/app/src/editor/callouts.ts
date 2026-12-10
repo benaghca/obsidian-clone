@@ -8,13 +8,12 @@
 // or its "Edit this block" button, puts the caret in it, which shows the
 // source (blocks.ts).
 
-import { syntaxTree } from "@codemirror/language";
-import { Decoration, type EditorView } from "@codemirror/view";
+import type { EditorView } from "@codemirror/view";
 import { kept } from "../memo";
 import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
 import { fragmentOf, withCalloutFootnotes } from "./footnoteView";
-import { BlockWidget, decorate, onDestroy, type Painted, paintLines, paintRange, paintWith, release } from "./render";
+import { BlockWidget, decorate, onDestroy, type Painted, paintLines, paintRange, release } from "./render";
 
 export interface CalloutHeader {
   /** As written, lower-cased ("tldr"). */
@@ -117,23 +116,3 @@ export class CalloutWidget extends BlockWidget {
     return dom;
   }
 }
-
-// In a callout's body, as in Obsidian's, blocks sit 16 px apart (headings
-// 40) and blank lines take no room: rendered text marks the first line of
-// each block after the first, and the lines between blocks (styles/blocks.css
-// spaces them inside callouts only).
-const blockStart = Decoration.line({ class: "cm-block-start" });
-const blank = Decoration.line({ class: "cm-blank" });
-paintWith((state) => {
-  const doc = state.doc;
-  const out = [];
-  let next = 1; // the first line not yet in a block
-  for (let n = syntaxTree(state).topNode.firstChild; n; n = n.nextSibling) {
-    const first = doc.lineAt(n.from).number;
-    for (; next < first; next++) out.push(blank.range(doc.line(next).from));
-    if (n.from > 0) out.push(blockStart.range(doc.line(first).from));
-    next = doc.lineAt(n.to).number + 1;
-  }
-  for (; next <= doc.lines; next++) out.push(blank.range(doc.line(next).from));
-  return out;
-});

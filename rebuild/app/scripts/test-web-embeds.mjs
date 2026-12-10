@@ -140,7 +140,7 @@ try {
 
     // ----- Reading view -----
     await run(() => ws.setMode('reading'));
-    await until(() => run(() => !!document.querySelector('.web-embed iframe') && !document.querySelector('.web-embed-action[aria-label="Edit this block"]')), 'reading view shows the page, without Edit this block');
+    await until(() => run(() => !!document.querySelector('.web-embed iframe') && ((el) => !el || getComputedStyle(el).display === 'none')(document.querySelector('.web-embed-action[aria-label="Edit this block"]'))), 'reading view shows the page, without Edit this block');
     check(await run(() => getComputedStyle(document.querySelector('.web-embed-corner')).display === 'none'), 'reading view has no resize corner');
     await run(() => ws.setMode('live'));
 
