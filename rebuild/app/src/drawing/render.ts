@@ -262,9 +262,10 @@ function renderText(el: TextElement, dark: boolean): string | null {
   const top = el.verticalAlign === "middle" ? el.y + (el.height - block) / 2 : el.verticalAlign === "bottom" ? el.y + el.height - block : el.y;
   const anchor = el.textAlign === "center" ? "middle" : el.textAlign === "right" ? "end" : "start";
   const x = el.textAlign === "center" ? el.x + el.width / 2 : el.textAlign === "right" ? el.x + el.width : el.x;
+  // Each line carries the baseline itself: WebKit does not pass dominant-baseline from <text> to its <tspan>s.
   const tspans = lines.map((line, i) => i === 0
-    ? `<tspan x="${n(x)}" y="${n(top)}">${escText(line)}</tspan>`
-    : `<tspan x="${n(x)}" dy="${n(lineH)}">${escText(line)}</tspan>`).join("");
+    ? `<tspan x="${n(x)}" y="${n(top)}" dominant-baseline="text-before-edge">${escText(line)}</tspan>`
+    : `<tspan x="${n(x)}" dy="${n(lineH)}" dominant-baseline="text-before-edge">${escText(line)}</tspan>`).join("");
   const family = fontFamilyCss(el.fontFamily);
   return `<text ${mark(el)} fill="${esc(drawingColor(el.strokeColor, dark))}" stroke="none" font-size="${n(el.fontSize)}" font-family="${family}" text-anchor="${anchor}" dominant-baseline="text-before-edge" xml:space="preserve"${tail(el)}>${tspans}</text>`;
 }

@@ -290,3 +290,81 @@ fn in_flight_write_then_rename_keeps_ipc_submission_order() {
     assert!(!dir.path.join("Note.md").exists(), "rename ran before the queued write");
     assert_eq!(fs::read_to_string(dir.path.join("Queued.md")).unwrap(), body);
 }
+
+/// File recovery's Clear history and the Preserve before a restore go through the write ingress
+/// like a save (S1208 RW: both failed in the app with "vault write queue is closed"). Clear runs
+/// after a save accepted before it, so that save's snapshot is cleared too; Preserve answers once
+/// its snapshot is kept, so the restore that follows it never runs ahead of it.
+#[test]
+fn file_recovery_clear_and_preserve_run_through_ipc() {
+    // File recovery keeps its snapshots outside the vault, so the config dir is beside it.
+    let dir = tmp_dir("s8-smoke-recovery");
+    let config_dir = dir.path.join("cfg");
+    let vault_dir = dir.path.join("vault");
+    fs::create_dir_all(&vault_dir).unwrap();
+    let app = smoke_app(&config_dir);
+    let saver = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("saver window");
+    expect_ok(
+        &dispatch(
+            &saver,
+            "open_vault",
+            serde_json::json!({ "path": vault_dir.display().to_string() }),
+        ),
+        "open_vault",
+    );
+    let root = {
+        let state = app.state::<AppState>();
+        let guard = crate::lock(&state.inner);
+        guard.vault.as_ref().expect("vault open").root.clone()
+    };
+    let vault = crate::model::VaultInfo::from_path(&root).path;
+    let store = crate::history::Store::new(&config_dir, &root);
+    let policy = crate::history::Policy::default();
+    let notes = || crate::history::list_notes(&store, crate::history::now_ms(), &policy, 0, 40).unwrap().total;
+
+    // There is history to clear: the first save of a note is kept as a snapshot.
+    expect_ok(
+        &dispatch(
+            &saver,
+            "write_note",
+            serde_json::json!({ "path": "Note.md", "content": "draft\n" }),
+        ),
+        "write_note",
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while notes() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(notes(), 1, "the first save was kept as a snapshot");
+
+    // A save accepted ahead of Clear: Clear's answer comes after that save's history work.
+    let save = dispatch(
+        &saver,
+        "write_note",
+        serde_json::json!({ "path": "Note.md", "content": "first version\n" }),
+    );
+    let clear = dispatch(&saver, "clear_file_recovery", serde_json::json!({ "vault": vault }));
+    expect_ok(&save, "write_note");
+    expect_ok(&clear, "clear_file_recovery");
+    assert_eq!(notes(), 0, "Clear history left snapshots of the save accepted before it");
+
+    // Preserve: once it answers, the kept text is a snapshot of the note.
+    let kept = "text kept before a restore\n";
+    expect_ok(
+        &dispatch(
+            &saver,
+            "preserve_snapshot",
+            serde_json::json!({ "vault": vault, "path": "Note.md", "text": kept }),
+        ),
+        "preserve_snapshot",
+    );
+    let page = crate::history::list_revisions(&store, crate::history::now_ms(), &policy, "Note.md", 0, 30).unwrap();
+    assert!(
+        page.snapshots.iter().any(|s| crate::history::read(&store, "Note.md", s.id).as_deref() == Ok(kept)),
+        "Preserve answered before its snapshot was kept ({} snapshots)",
+        page.snapshots.len()
+    );
+    assert_eq!(fs::read_to_string(vault_dir.join("Note.md")).unwrap(), "first version\n", "Preserve does not change the note");
+}

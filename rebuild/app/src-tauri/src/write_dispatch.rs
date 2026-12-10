@@ -6,8 +6,9 @@
 
 use crate::queue::IngressLease;
 use crate::{
-    create_folder, create_note, create_vault, delete_path, open_vault, rename_path, set_property,
-    write_config, write_file_bytes, write_note, AppState,
+    clear_file_recovery, create_folder, create_note, create_vault, delete_path, open_vault,
+    preserve_snapshot, rename_path, set_property, write_config, write_file_bytes, write_note,
+    AppState,
 };
 use tauri::ipc::{CommandArg, CommandItem, InvokeError, InvokeResponseBody, IpcResponse};
 use tauri::{Manager, Runtime, State};
@@ -94,6 +95,18 @@ pub(crate) async fn run<R: Runtime>(
             let content = arg::<String, R>(&message, &acl, "write_config", "content")?;
             let base = arg::<Option<crate::ConfigBase>, R>(&message, &acl, "write_config", "base")?;
             settle(write_config(ticket, state, name, content, base).await)
+        }
+        "preserve_snapshot" => {
+            let state = arg::<State<'_, AppState>, R>(&message, &acl, "preserve_snapshot", "state")?;
+            let vault = arg::<String, R>(&message, &acl, "preserve_snapshot", "vault")?;
+            let path = arg::<String, R>(&message, &acl, "preserve_snapshot", "path")?;
+            let text = arg::<String, R>(&message, &acl, "preserve_snapshot", "text")?;
+            settle(preserve_snapshot(ticket, state, vault, path, text).await)
+        }
+        "clear_file_recovery" => {
+            let state = arg::<State<'_, AppState>, R>(&message, &acl, "clear_file_recovery", "state")?;
+            let vault = arg::<String, R>(&message, &acl, "clear_file_recovery", "vault")?;
+            settle(clear_file_recovery(ticket, state, vault).await)
         }
         _ => Err(InvokeError::from(format!("unknown write command {cmd}"))),
     }

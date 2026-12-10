@@ -203,6 +203,8 @@ impl WriteQueue {
                 | "rename_path"
                 | "delete_path"
                 | "write_config"
+                | "preserve_snapshot"
+                | "clear_file_recovery"
         )
     }
 
