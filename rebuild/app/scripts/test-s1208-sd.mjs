@@ -4,21 +4,28 @@
 // as for a note, and a row opens the linking note at the link. Unlinked mentions search the
 // canvas's name as the file explorer shows it ("Week board"), and Link wraps one in a link to the
 // canvas. Switching back to a note shows that note's backlinks again.
+// Review r1: another canvas opened in the same tab (and Navigate back) moves the pane to that
+// canvas; unlinked rows found for one canvas are gone, and do nothing, once another is active.
 import { withBrowser, sleep } from './browser.mjs';
 
 const CANVAS = 'Notes/Week board.canvas';
+// A second canvas with the same name and other backlinks.
+const OTHER = 'Archive/Week board.canvas';
 
 await withBrowser(async ({ run, click, move, point, check, open }) => {
   const wait = async (fn, ms = 4000) => { for (let t = 0; t < ms; t += 50) { if (await fn()) return true; await sleep(50); } return false; };
-  await run(async (canvas) => {
+  await run(async (canvas, other) => {
     const { api } = await import('/src/api.ts');
-    await api.createNote(canvas, JSON.stringify({ nodes: [{ id: 'a', type: 'text', text: 'Monday: plan the week', x: 0, y: 0, width: 260, height: 120 }], edges: [] }, null, '\t'));
-    await api.createNote('SD Plan.md', 'Intro line.\nSee [[Week board.canvas]] for this week.\n');
-    await api.createNote('SD Embedder.md', '# SD Embedder\n\n![[Week board.canvas]]\n');
+    const board = (text) => JSON.stringify({ nodes: [{ id: 'a', type: 'text', text, x: 0, y: 0, width: 260, height: 120 }], edges: [] }, null, '\t');
+    await api.createNote(canvas, board('Monday: plan the week'));
+    await api.createNote(other, board('Last year'));
+    await api.createNote('SD Plan.md', 'Intro line.\nSee [[Notes/Week board.canvas]] for this week.\n');
+    await api.createNote('SD Embedder.md', '# SD Embedder\n\n![[Notes/Week board.canvas]]\n');
+    await api.createNote('SD Archive.md', 'Filed in [[Archive/Week board.canvas]].\n');
     await api.createNote('SD Prose.md', 'The week board is on the wall.\n');
     await ws.vault.refreshFiles();
     await ws.vault.refreshLinks();
-  }, CANVAS);
+  }, CANVAS, OTHER);
   await open('SD Other.md', 'Nothing links here.\n', 300);
 
   // The right sidebar on Backlinks, opened by clicks.
@@ -48,11 +55,48 @@ await withBrowser(async ({ run, click, move, point, check, open }) => {
   let p = await pane();
   check(!p.text.includes('No file is open.'), `and the pane does not say "No file is open." (${JSON.stringify(p.text.slice(0, 120))})`);
   check(p.linked.files.join() === 'SD Embedder,SD Plan', `the linking notes are listed, by name (${p.linked.files})`);
-  check(p.linked.rows.some((r) => r.includes('See Week board.canvas for this week.') || r.includes('See [[Week board.canvas]] for this week.')), `with the line around the link (${JSON.stringify(p.linked.rows)})`);
+  check(p.linked.rows.some((r) => r.includes('See [[Notes/Week board.canvas]] for this week.')), `with the line around the link (${JSON.stringify(p.linked.rows)})`);
 
   // Unlinked mentions: the canvas's name as written in prose.
   await click('.mod-right-split .backlink-section:nth-child(2) .backlink-header');
   check(await wait(async () => (await pane())?.unlinked.files.join() === 'SD Prose', 6000), `Unlinked mentions, opened, finds "week board" in prose (${JSON.stringify((await pane())?.unlinked)})`);
+
+  // Review r1: the other canvas opened in the same tab (a click in the file tree on an unpinned
+  // tab replaces its canvas): the pane moves to that canvas's backlinks.
+  const tabId = await run(() => ws.active.id);
+  if (!await run((p) => !!document.querySelector(`.nav-files-container [data-path="${p}"]`), OTHER)) await click('.nav-files-container [data-path="Archive"]');
+  await click(`.nav-files-container [data-path="${OTHER}"]`);
+  check(await wait(() => run((p, id) => ws.active.viewFile === p && ws.active.id === id, OTHER, tabId)), 'the other canvas opens in the same tab');
+  check(await wait(async () => { const q = await pane(); return q?.linked.count === '1' && q.linked.files.join() === 'SD Archive'; }), `the pane moves to the other canvas's backlinks (${JSON.stringify((await pane())?.linked)})`);
+  await click('[aria-label="Navigate back"]');
+  check(await wait(() => run((p, id) => ws.active.viewFile === p && ws.active.id === id, CANVAS, tabId)), 'Navigate back returns the tab to the first canvas');
+  check(await wait(async () => { const q = await pane(); return q?.linked.count === '2' && q.linked.files.join() === 'SD Embedder,SD Plan'; }), `and the pane to its backlinks (${JSON.stringify((await pane())?.linked)})`);
+  check(await wait(async () => (await pane())?.unlinked.files.join() === 'SD Prose', 6000), 'with its unlinked mention');
+
+  // Review r1: unlinked rows found for the first canvas, once the other is active. The search is
+  // slowed so the other canvas's own results are a while away: the old rows go at once, and Link
+  // on one (if one were still there) writes nothing.
+  const proseBefore = await run(async () => { const { api } = await import('/src/api.ts'); return api.readNote('SD Prose.md'); });
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    window.fastSearch = api.search;
+    api.search = (...args) => new Promise((r) => setTimeout(r, 1500)).then(() => window.fastSearch(...args));
+  });
+  await click(`.nav-files-container [data-path="${OTHER}"]`);
+  check(await wait(() => run((p) => ws.active.viewFile === p, OTHER)), 'the other canvas again');
+  check(await wait(async () => (await pane())?.unlinked.rows.length === 0, 1000), `the first canvas's unlinked rows are gone at once (${JSON.stringify((await pane())?.unlinked)})`);
+  const staleRow = '.mod-right-split .backlink-section:nth-child(2) .search-result-file-match';
+  if (await run((sel) => !!document.querySelector(sel), staleRow)) {
+    await move(await point(staleRow));
+    await click(`${staleRow} .search-result-file-match-replace-button`);
+  }
+  await sleep(2500);
+  const proseAfter = await run(async () => { const { api } = await import('/src/api.ts'); return api.readNote('SD Prose.md'); });
+  check(proseAfter === proseBefore, `no link was written from the first canvas's results (${JSON.stringify(proseAfter)})`);
+  await run(async () => { const { api } = await import('/src/api.ts'); api.search = window.fastSearch; });
+  check(await wait(async () => (await pane())?.unlinked.files.join() === 'SD Prose', 6000), 'the other canvas (same name) finds its own unlinked mention');
+  await click(`.nav-files-container [data-path="${CANVAS}"]`);
+  check(await wait(async () => (await pane())?.linked.count === '2'), 'and the first canvas is back');
 
   // A linked row opens its note at the link.
   const planRow = await run(() => {
@@ -83,9 +127,9 @@ await withBrowser(async ({ run, click, move, point, check, open }) => {
     if (button) await click(button);
   }
   const prose = () => run(async () => { const { api } = await import('/src/api.ts'); return api.readNote('SD Prose.md'); });
-  check(await wait(async () => /^The \[\[[^\]|]*Week board\.canvas\|week board\]\] is on the wall\.\n$/.test(await prose())), `Link wraps it in a link to the canvas (${JSON.stringify(await prose())})`);
-  await run(() => ws.vault.refreshLinks());
-  check(await wait(async () => (await pane())?.linked.count === '3', 6000), `and it moves to Linked mentions (${JSON.stringify((await pane())?.linked)})`);
+  check(await wait(async () => /^The \[\[Notes\/Week board\.canvas\|week board\]\] is on the wall\.\n$/.test(await prose())), `Link wraps it in a link to this canvas (${JSON.stringify(await prose())})`);
+  // No refresh from the test: the save's own link-index refresh moves it.
+  check(await wait(async () => { const q = await pane(); return q?.linked.count === '3' && q.linked.files.includes('SD Prose') && !q.unlinked.files.includes('SD Prose'); }, 8000), `and it moves from Unlinked to Linked mentions on its own (${JSON.stringify(await pane())})`);
 
   // A note again: its own backlinks.
   await click('.nav-files-container [data-path="SD Other.md"]');

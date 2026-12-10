@@ -284,30 +284,32 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
         mentions.push({ from: hit.path, line: hit.line, text: hit.text, count: 1, spans: () => [span] });
       }
     }
-    const n = renderGroups(unlinked.body, mentions, "No unlinked mentions found.", unlinkedRow);
+    const n = renderGroups(unlinked.body, mentions, "No unlinked mentions found.", (m) => unlinkedRow(m, path));
     unlinked.count.textContent = n ? n.toLocaleString() : "";
     queueContext(mentions, () => seq === unlinkedSeq && void renderUnlinked());
   }
 
-  /** The line, with this mention highlighted, and a Link button that wraps it. */
-  function unlinkedRow(m: Mention) {
+  /** The line, with this mention highlighted, and a Link button that wraps it in a link to `target`. */
+  function unlinkedRow(m: Mention, target: string) {
     const button = h("button", {
       class: "search-result-file-match-replace-button",
       type: "button",
       onclick: (e: MouseEvent) => {
         e.preventDefault();
         e.stopPropagation();
-        void linkMention(m);
+        void linkMention(m, target);
       },
     }, "Link");
     return mentionRow(m, button);
   }
 
-  /** Turn this one mention into a link in the other note, if that text is still there. */
-  async function linkMention(m: Mention) {
-    const target = pathOf();
+  /**
+   * Turn this one mention into a link to `target`, the file its row was found for, in the other
+   * note, if that text is still there. A row left from another file (the pane moved on) does nothing.
+   */
+  async function linkMention(m: Mention, target: string) {
     const span = m.spans()[0];
-    if (!target || !span) return;
+    if (!span || pathOf() !== target) return;
     const doc = ws.editors.doc(m.from);
     let note: string;
     try {
@@ -384,6 +386,10 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       linkedEntries = [];
       shownLinked = "";
       renderLinked();
+      // The unlinked rows found for the last file go too, and their search's reply is dropped.
+      ++unlinkedSeq;
+      unlinked.body.replaceChildren();
+      unlinked.count.textContent = "";
     }
     scheduleUnlinked(UNLINKED_DELAY);
     if (!path) return;
