@@ -7,7 +7,10 @@ import assert from 'node:assert/strict';
 import {withBrowser,sleep} from './browser.mjs';
 const extra=Array.from({length:24},(_,i)=>`prop${String(i+1).padStart(2,'0')}`);
 const note=`---\nstatus: active\npriority: 2\ndue: 2026-12-11\n${extra.map(k=>`${k}: x`).join('\n')}\n---\nBody\n`;
-const source=`filters:\n  and:\n    - status == "active"\nviews:\n  - type: table\n    name: Main\n    order: [file.name, status]\n`;
+// The saved filter uses a non-default operator, so a reset of the operator shows as well as a cleared value.
+const source=`filters:\n  and:\n    - status != "archived"\nviews:\n  - type: table\n    name: Main\n    order: [file.name, status]\n`;
+// A long Filter menu (it scrolls): two saved filters per property.
+const longSource=`filters:\n  and:\n    - status != "archived"\n${extra.map(k=>`    - ${k} == "x"`).join('\n')}\n${extra.map(k=>`    - ${k} != "y"`).join('\n')}\nviews:\n  - type: table\n    name: Main\n    order: [file.name, status]\n`;
 await withBrowser(async({run,send,click,move,press,check})=>{
  const wait=async(test,label)=>{for(let i=0;i<150;i++){if(await test())return;await sleep(20);}assert.fail(label);};
  const type=async text=>{for(const ch of text){await send('Input.dispatchKeyEvent',{type:'keyDown',key:ch,text:ch,windowsVirtualKeyCode:ch.toUpperCase().charCodeAt(0)});await send('Input.dispatchKeyEvent',{type:'keyUp',key:ch,windowsVirtualKeyCode:ch.toUpperCase().charCodeAt(0)});}await sleep(60);};
@@ -19,7 +22,7 @@ await withBrowser(async({run,send,click,move,press,check})=>{
  // Chromium does not, so the test sends that event itself, to whatever is under the resting pointer.
  const still=pt=>run(pt=>{const el=document.elementFromPoint(pt.x,pt.y);el?.dispatchEvent(new MouseEvent('mousemove',{clientX:pt.x,clientY:pt.y,bubbles:true}));return !!el;},pt);
  const only=process.env.SC_ONLY;
- await run(async([note,source])=>{const{api}=await import('/src/api.ts');await api.createNote('Keyed note.md',note);await api.createNote('Keys.base',source);await ws.vault.refreshFiles();await ws.open('Keys.base');},[note,source]);
+ await run(async([note,source,longSource])=>{const{api}=await import('/src/api.ts');await api.createNote('Keyed note.md',note);await api.createNote('Keys.base',source);await api.createNote('Long.base',longSource);await ws.vault.refreshFiles();await ws.open('Keys.base');},[note,source,longSource]);
  await wait(()=>run(()=>!!document.querySelector('.bases-toolbar [aria-label="Filter"]')),'base open');
 
  // ---- The Filter menu's property picker ("Add filter" opens it on a new row).
@@ -97,18 +100,20 @@ await withBrowser(async({run,send,click,move,press,check})=>{
  await press('Escape');await press('Escape');
  await wait(()=>run(()=>!document.querySelector('.bases-filter-menu')),'filter menu closed');
  // A saved filter: accepting its own property again (Enter right away, or a click on the checked
- // row) keeps the filter as it is. It must not reset the operator or clear the value "active".
+ // row) keeps the filter as it is. It must not reset the operator "is not" or clear the value.
  const saved='.bases-filter-editor [data-scope="all"] .bases-filter-row button[aria-label="status"]:not([data-draft])';
  const savedRow=()=>run(()=>{const row=document.querySelector('.bases-filter-editor [data-scope="all"] .bases-filter-row');return row?[...row.querySelectorAll('button')].map(b=>b.getAttribute('aria-label')).slice(0,2).join(' ')+' '+row.querySelector('input[aria-label="Filter value"]')?.value:null;});
  await openFilter();await click(saved);await wait(async()=>(await picker()).open,'picker open on the saved filter');
  p=await picker();check(p.selected==='status',`the saved filter's picker opens on "status" (${p.selected})`);
  await press('Enter');await wait(async()=>!(await picker()).open,'Enter closes the saved filter\'s picker');await sleep(300);
  check(await read()===source,`Enter on the saved filter's own property leaves the file as it was (${JSON.stringify((await read()).split('\n')[2])})`);
- p=await picker();check(p.filterMenu&&(await savedRow())==='status is active',`the filter menu stays and the row still reads ${await savedRow()}`);
+ p=await picker();check(p.filterMenu&&(await savedRow())==='status is not archived',`the filter menu stays and the row still reads ${await savedRow()}`);
+ // Each case on its own: put the saved filter back if the Enter case changed it.
+ if(await read()!==source){await press('Escape');await run(async src=>{const{api}=await import('/src/api.ts');await api.writeNote('Keys.base',src);await ws.vault.refreshFiles();},source);await sleep(600);await openFilter();}
  await click(saved);await wait(async()=>(await picker()).open,'picker reopened on the saved filter');
  await click(await run(()=>{const el=[...document.querySelectorAll('.bases-filter-picker .menu-item')].find(el=>el.querySelector('.menu-item-title')?.textContent==='status');el.scrollIntoView({block:'nearest'});const r=el.getBoundingClientRect();return{x:r.x+60,y:r.y+r.height/2};}));
  await wait(async()=>!(await picker()).open,'a click on the checked row closes the picker');await sleep(300);
- check(await read()===source&&(await savedRow())==='status is active',`a click on the checked "status" keeps the saved filter too (${await savedRow()})`);
+ check(await read()===source&&(await savedRow())==='status is not archived',`a click on the checked "status" keeps the saved filter too (${await savedRow()})`);
  await press('Escape');await wait(()=>run(()=>!document.querySelector('.bases-filter-menu')),'filter menu closed again');
  check(await read()===source,'the picker wrote nothing (the new filter is still a draft)');
  }
@@ -175,6 +180,30 @@ await withBrowser(async({run,send,click,move,press,check})=>{
  await move(outside);s=await pop();check(s.menuLit.length===0,`leaving the menu clears "Hide all" (${lit(s)})`);
  await move(hideAll);s=await pop();check(onlyHideAll(s),`coming back to the same point lights "Hide all" again (${lit(s)})`);
  await press('ArrowDown');s=await pop();check(s.selected.length===1&&s.menuLit.length===0,`Down from the field takes the highlight back into the list (${lit(s)})`);
+ // A write ends later than the keys and the pointer. Hold the next ones to see what its redraw does.
+ const hold=()=>run(async()=>{const{api}=await import('/src/api.ts');window.scWrite??=api.writeNote;window.scGate=new Promise(r=>window.scOpen=r);api.writeNote=async(...a)=>{await window.scGate;return window.scWrite.apply(api,a);};});
+ const release=()=>run(async()=>{const{api}=await import('/src/api.ts');window.scOpen();api.writeNote=window.scWrite;});
+ // In the same popover: Enter shows "priority", the pointer goes to "Hide all" before the write ends,
+ // and the redraw keeps "Hide all" as the only highlight.
+ await type('prio');await hold();await press('Enter');await sleep(150);
+ check(await order()==='file.name,status,due','the write is held');
+ const hideAll2=await run(()=>{const el=[...document.querySelectorAll('.bases-properties-popover .menu-item')].find(el=>el.textContent.includes('Hide all'));const r=el.getBoundingClientRect();return{x:r.x+60,y:r.y+r.height/2};});
+ await move(hideAll2);s=await pop();check(onlyHideAll(s),`during the write, "Hide all" is lit alone (${lit(s)})`);
+ await release();await wait(async()=>(await order())==='file.name,status,due,priority','the held write shows "priority"');await sleep(250);
+ s=await pop();check(onlyHideAll(s)&&s.checked.includes('priority'),`after the write's redraw, "Hide all" is still the only highlight (${lit(s)}; ${s.checked})`);
+ await press('ArrowDown');await press('Enter');await wait(async()=>(await order())==='file.name,status,due','Enter hides "priority" again');
+ // Another menu opened before the write ends keeps its own keyed highlight.
+ await hold();await press('Enter');await sleep(150);
+ await press('Escape');await wait(async()=>!(await pop()).open,'Escape closes the popover during the write');
+ await click('.bases-toolbar [aria-label="Sort"]');await wait(()=>run(()=>!!document.querySelector('.bases-sort-menu')),'sort menu open');
+ await press('ArrowDown');await press('ArrowDown');
+ const sortLit=()=>run(()=>[...document.querySelectorAll('.bases-sort-menu .menu-item.selected')].map(el=>el.textContent));
+ const keyedSort=await sortLit();check(keyedSort.length===1,`Down highlights an item in the Sort menu (${keyedSort})`);
+ await release();await wait(async()=>(await order())==='file.name,status,due,priority','the held write ends with the Sort menu open');await sleep(250);
+ check(JSON.stringify(await sortLit())===JSON.stringify(keyedSort),`the closed popover's write leaves the Sort menu's highlight alone (${JSON.stringify(await sortLit())})`);
+ await press('Escape');await wait(()=>run(()=>!document.querySelector('.bases-sort-menu')),'sort menu closed');
+ await openPop();await type('prio');await press('Enter');await wait(async()=>(await order())==='file.name,status,due','"priority" hidden again');
+ for(let i=0;i<4;i++)await press('Backspace');await sleep(60);
  // An input method keeps its keys.
  const before=await read();
  await send('Input.imeSetComposition',{text:'st',selectionStart:2,selectionEnd:2});await sleep(50);
@@ -186,6 +215,30 @@ await withBrowser(async({run,send,click,move,press,check})=>{
  await send('Input.insertText',{text:'st'});await sleep(80);s=await pop();
  check(s.query==='st'&&s.selected[0]===s.rows[0]&&s.rows.includes('status'),`committed text filters and highlights the first match (${s.query}: ${s.rows.join('|')}; ${s.selected})`);
  await press('Escape');s=await pop();check(!s.open,'Escape closes the popover');
+ }
+ // ---- A long, scrolled Filter menu: accepting a filter's own property closes only the picker.
+ // The Filter menu is the same one, at the same scroll, with the focus on that property button.
+ if(!only||only==='long'){
+ await run(()=>ws.open('Long.base'));await wait(()=>run(()=>(ws.active?.path??ws.active?.viewFile)==='Long.base'&&!!document.querySelector('.bases-toolbar [aria-label="Filter"]')),'Long.base open');await sleep(300);
+ await click('.bases-toolbar [aria-label="Filter"]');await wait(()=>run(()=>!!document.querySelector('.bases-filter-menu')),'filter menu');
+ // The rows scroll inside the menu's filter editor.
+ const state=()=>run(()=>{const m=document.querySelector('.bases-filter-menu .bases-filter-editor'),f=document.activeElement;return{dims:m&&[m.scrollHeight,m.clientHeight,m.querySelectorAll('.bases-filter-row').length],last:f===[...document.querySelectorAll('.bases-filter-editor [data-scope="all"] .bases-filter-row button[aria-label="prop24"]')].at(-1),same:m===window.scMenu,scroll:m?.scrollTop,scrolls:!!m&&m.scrollHeight>m.clientHeight,picker:!!document.querySelector('.bases-filter-picker'),focus:f?.getAttribute('aria-label'),inMenu:!!m?.contains(f)};});
+ const lastButton='.bases-filter-editor [data-scope="all"] .bases-filter-row button[aria-label="prop24"]';
+ await run(()=>{const m=document.querySelector('.bases-filter-menu .bases-filter-editor');m.scrollTop=m.scrollHeight;window.scMenu=m;window.scScroll=m.scrollTop;});
+ let st=await state();check(st.scrolls&&st.scroll>0,`the Filter menu scrolls, and is scrolled to its last rows (${st.scroll}; ${JSON.stringify(st.dims)})`);
+ const keepScroll=st.scroll;
+ for(const how of ['Enter at once','typing "prop24", then Enter']){
+  await click(await run(sel=>{const r=[...document.querySelectorAll(sel)].at(-1).getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};},lastButton));await wait(()=>run(()=>!!document.querySelector('.bases-filter-picker')),'picker on prop24');
+  if(how!=='Enter at once')await type('prop24');
+  const sel=await run(()=>document.querySelector('.bases-filter-picker .menu-item.selected .menu-item-title')?.textContent);
+  check(sel==='prop24',`${how}: the picker highlights the filter's own "prop24" (${sel})`);
+  await press('Enter');await wait(()=>run(()=>!document.querySelector('.bases-filter-picker')),'the picker closes');await sleep(300);
+  st=await state();
+  check(st.same&&st.scroll===keepScroll,`${how}: the same Filter menu stays, at its scroll (${JSON.stringify([st.same,st.scroll,keepScroll])})`);
+  check(st.last&&st.inMenu,`${how}: the focus is on that last row's "prop24" button (${st.focus})`);
+  check(await run(async()=>{const{api}=await import('/src/api.ts');return api.readNote('Long.base');})===longSource,`${how}: Long.base is unchanged`);
+ }
+ await press('Escape');
  }
  check(true,'Filter property picker and Properties popover: Down/Up/Enter/Escape from the search field');
 });

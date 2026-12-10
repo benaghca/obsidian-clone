@@ -181,3 +181,52 @@ The independent review of 543bd08 found one blocker and three should-fixes. All 
 **Net lines, r1:** product +27 −15 (`menu.ts` +16 −8, `menus.ts` +8 −5, `filterMenu.ts` +3 −2); test +37. Against 2754f91 the product change is now +63 −18.
 
 **Full `npm test` after r1** (125 commands, once, through `gheavy`): 121 passed, 4 failed. vitest has 141 files and 2203 tests. The four failures are the same as last round and fail the same way on 2754f91: `test-r27a` and `test-r27g` (already failing on main), `test-canvas-notes` (`@codemirror/state` specifier) and `test-math` (KaTeX fonts). `test-math-typing` and `test-bases-card-links` passed this time.
+
+## Review r2 fixes (FIX_SC_r2.md)
+
+Review r2 of ba37900 found no blocker and confirmed the r1 blocker fixed. It raised three should-fixes and one test nit, all addressed below.
+
+| Finding | Fix |
+|---|---|
+| **Accepting the same property rebuilt the Filter menu.** It went through `activate()`, which closes the whole menu stack, so a scrolled Filter menu lost its scroll and the row being edited. The same happened after a search that highlights the current property. | `menu.ts`: a menu entry can be `keepsParent`. Choosing it closes only its own submenu, as Escape does, and keeps the menus above. `filterMenu.ts`: the filter's own property is such an entry. Its action only puts the focus back on the row's property button; the filter is not written. Picking another property still closes the stack and rewrites the filter, as before. |
+| **A pending Properties save could clear another menu's highlight**, or a newer hover of "Hide all" in the same popover. | `menus.ts`: a write's redraw only runs while the popover's list is still in the page. `clearMenuHighlight(inside)` now clears only the open menu that holds that element (`menu.ts`). A redraw after a write keeps the highlight as it is now: on the toggled row, or on no row if the pointer has since gone to "Hide all". It no longer falls back to the first row. |
+| **Every real move over a property row walked the whole list.** | `menus.ts`: the row's handler again lights only when the row changes (`lit !== key`). It still stops a real move from reaching the enclosing menu row. |
+| **Nit:** the saved-filter fixture used `==`, the default operator, and the click case inherited the Enter case's result. | The fixture is now `status != "archived"`, and the UI check reads "status is not archived". The click case starts from the saved file again if the Enter case changed it. |
+
+**Checks added to `test-bases-picker-keys.mjs`** (71 checks pass; on a `git archive` of ba37900, the checks below fail where marked):
+- **Long, scrolled Filter menu** (`SC_ONLY=long`). New fixture `Long.base` has 49 saved filters; its filter editor scrolls (650 of 1520 px) and is scrolled to the end.
+  - Opening the last row's "prop24" picker and pressing Enter keeps the same Filter menu element at the same scroll (870). The focus is on that row's "prop24" button, and the file is unchanged.
+  - The same holds after typing "prop24" and then Enter.
+  - On ba37900 the menu was rebuilt with its scroll at 0 and the focus on the toolbar's Filter button.
+- **Same popover, held write.**
+  - Writes are held by wrapping `api.writeNote` in the page. Enter shows "priority"; then the pointer moves to "Hide all" before the write ends.
+  - After the write and its redraw, "Hide all" is still the only highlight. On ba37900 "priority" took the highlight back.
+- **Another menu, held write.**
+  - Enter starts a held write, Escape closes the popover, and Down highlights an item in the Sort menu.
+  - When the write ends, the Sort menu's highlight is unchanged. On ba37900 it was cleared.
+- The `lit !== key` restore is a cost fix with no visible change, so it has no failing check. The existing hover checks still pass.
+
+**Results** (through `gheavy`):
+- `tsc` clean.
+- vitest `src/shell src/bases`: 40 files, 627 tests.
+- `test-bases-picker-keys`: 71 checks. `test-bases-view-keys` passes.
+- The full `npm test` result is below.
+
+**Real app**, the same private headless sway, RW debug binary and this worktree's Vite:
+- **Setup:** `Long.base` with 41 saved filters (`status != "archived"` and `owner == "a1"`…`"a40"`). The Filter menu was scrolled with the wheel, and a lower row's "owner" button clicked.
+- **Enter at once:** the picker closes, the Filter menu keeps its scroll (a20 at the top before and after), and the focus ring is on that row's "owner" button. `Long.base` is byte-for-byte unchanged (`cmp`).
+- **Typing "own", then Enter:** the picker shows only "owner", highlighted; the result is the same as above.
+- Sway, the app and Vite were stopped afterwards: :1440 is free and no socket remains.
+
+**Not changed:** the `package.json` conflict with main c8158f5, as the brief says. When integrating, keep main's `test-rw-day.mjs` and `test-s1208-sa.mjs` plus `test-bases-picker-keys.mjs`.
+
+**Net lines, r2:** product +17 −11 (`menu.ts` +6 −3, `menus.ts` +8 −6, `filterMenu.ts` +3 −2); test +58 −5. Against 2754f91 the product change is now +70 −18.
+
+**Full `npm test`** (through `gheavy`): 120 of 125 commands passed. Vitest: 141 files, 2203 tests.
+- **Fail on 2754f91 too, as in r1:** `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`.
+- **`test-bases-card-links`, unrelated to this change:**
+  - It failed at "List embedded: a notice when the found note cannot be loaded" in the full run and in 3 solo reruns. It also failed at that check in the SC round's full run (543bd08). The ba37900 export passed 1 of 2 solo runs and failed elsewhere in the other.
+  - A temporary debug copy of the test logged the state just before the click: the link is the element under the point, and the notice "Couldn't open “Ctx/Vanish.md”." appears within 1 ms of the click in Cards, List and Board.
+  - With that one extra page read before the click, the copy passes every check.
+  - So the click races the List view settling after the test's 400 ms scroll wait; the product shows the notice. r2 touches no link, notice or List code.
+  - The test is BV's and outside this brief, so it is not changed here. The debug copy was deleted.

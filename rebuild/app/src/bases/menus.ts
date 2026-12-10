@@ -77,19 +77,21 @@ export function baseMenus(ws: Workspace, file: BaseFile, current: () => Model, t
     // the highlighted row as a click does. The menu keeps Escape, and an input method its keys.
     // It is shared with the menu's rows below ("Hide all"): lighting one clears the other.
     let lit:string|undefined;
-    const light=(row?:HTMLElement,reveal=false)=>{for(const r of list.children)r.classList.toggle("is-selected",r===row);lit=row?.dataset.key;if(row)clearMenuHighlight();if(reveal)row?.scrollIntoView({block:"nearest"});};
+    const light=(row?:HTMLElement,reveal=false)=>{for(const r of list.children)r.classList.toggle("is-selected",r===row);lit=row?.dataset.key;if(row)clearMenuHighlight(list);if(reveal)row?.scrollIntoView({block:"nearest"});};
     const draw=(keep=false)=>{
       list.replaceChildren(...keys().filter(key=>current().label(key).toLowerCase().includes(search.value.toLowerCase())).map(key=>{
         const check=h("input",{type:"checkbox","aria-label":current().label(key)});check.checked=current().columns.some(k=>same(k,key));
-        const toggle=()=>write("order",b=>b.columns.some(k=>same(k,key))?b.columns.filter(k=>!same(k,key)):[...b.columns,key],()=>draw(true));
+        // The write ends later: by then this popover may be closed (nothing to redraw).
+        const toggle=()=>write("order",b=>b.columns.some(k=>same(k,key))?b.columns.filter(k=>!same(k,key)):[...b.columns,key],()=>{if(list.isConnected)draw(true);});
         check.addEventListener("change",toggle);
-        const row=h("label",{class:`bases-property-option${check.checked?"":" is-unchecked"}`,"data-key":key,onmousedown:(e:MouseEvent)=>e.stopPropagation(),onclick:(e:MouseEvent)=>e.stopPropagation(),onmousemove:(e:MouseEvent)=>{if(pointerMoved(e)){e.stopPropagation();light(row);}}},check,icon(kind(key)),h("span",null,current().label(key)),icon("chevron-right"));
+        const row=h("label",{class:`bases-property-option${check.checked?"":" is-unchecked"}`,"data-key":key,onmousedown:(e:MouseEvent)=>e.stopPropagation(),onclick:(e:MouseEvent)=>e.stopPropagation(),onmousemove:(e:MouseEvent)=>{if(pointerMoved(e)){e.stopPropagation();if(lit!==key)light(row);}}},check,icon(kind(key)),h("span",null,current().label(key)),icon("chevron-right"));
         return row;
       }));
-      // Kept on the toggled row, which may have moved (a shown property joins the columns at the
-      // top), so kept in view; while searching, on the first match.
+      // A redraw after a write keeps the highlight where it is now: on the toggled row, which may
+      // have moved (a shown property joins the columns at the top), so kept in view; or on none,
+      // when the pointer has since gone to "Hide all". While searching, on the first match.
       const rows=[...list.children] as HTMLElement[];
-      light((keep&&rows.find(r=>r.dataset.key===lit))||rows[0],true);
+      light(keep?rows.find(r=>r.dataset.key===lit):rows[0],true);
       // A click put the focus on its checkbox, which this redraw removed: the field takes it back.
       if(list.isConnected&&document.activeElement!==search)search.focus({preventScroll:true});
     };

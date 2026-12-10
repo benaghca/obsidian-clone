@@ -33,9 +33,10 @@ export function filterMenu(host: Host, at: HTMLElement) {
         const box=h("div",{class:"bases-search",onclick:(e:MouseEvent)=>e.stopPropagation()},icon("search",14),search);
         const keys=["file",...host.keys().filter(key=>key.startsWith("file.")),...host.keys().filter(key=>!key.startsWith("file."))].filter((key,i,all)=>all.indexOf(key)===i&&/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(key));
         // The keys start on the chosen property; while searching, on the first match. Accepting the
-        // chosen property again (Enter right away) keeps the filter as it is, operator and value.
+        // chosen property again (Enter right away) keeps the filter as it is, operator and value, and
+        // closes only the picker: the Filter menu keeps its scroll, and its property button the focus.
         const show=()=>{const shown=keys.filter(key=>host.label(key).toLowerCase().includes(search.value.toLowerCase()));const start=search.value?0:shown.indexOf(selected);
-          showMenuChild([{title:"Search properties",content:box},...shown.map(key=>({title:host.label(key),icon:kind(key),hotkey:key==="file"?undefined:key,checked:key===selected,action:()=>key===selected?draw(true):choose(key)}))],target,"bases-filter-picker",start<0||!shown.length?undefined:start+1);search.focus();};
+          showMenuChild([{title:"Search properties",content:box},...shown.map(key=>({title:host.label(key),icon:kind(key),hotkey:key==="file"?undefined:key,checked:key===selected,keepsParent:key===selected,action:key===selected?()=>{pickerAt=undefined;target.focus({preventScroll:true});}:()=>choose(key)}))],target,"bases-filter-picker",start<0||!shown.length?undefined:start+1);search.focus();};
         // Redrawing remounts the field, which would break an input method's composition:
         // filter on committed text only (compositionend, or an input outside composition).
         let query="";const filter=()=>{if(search.value!==query){query=search.value;show();}};

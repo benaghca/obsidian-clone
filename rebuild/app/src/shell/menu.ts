@@ -24,6 +24,8 @@ export interface MenuEntry {
   /** Shortcut hint shown on the right, e.g. "Ctrl + B". */
   hotkey?: string;
   submenu?: MenuItems | (() => MenuItems);
+  /** Choosing it closes only this submenu: the menus above it stay as they are. */
+  keepsParent?: boolean;
 }
 
 export const SEPARATOR = "separator" as const;
@@ -221,7 +223,8 @@ class Menu {
     }
     const input = item.content?.querySelector<HTMLInputElement>('input[type="color"]');
     if (input) { input.focus(); input.showPicker(); return; }
-    closeMenu();
+    if (item.keepsParent && this.parent) this.parent.closeChild();
+    else closeMenu();
     item.action?.();
   }
 
@@ -345,8 +348,8 @@ export function showMenu(items: MenuItems, at: MenuAnchor, opts: MenuOptions = {
 
 // A searchable picker beneath a control inside the root's custom content row.
 export const closeMenuChild = () => root?.closeChild();
-/** Clear the open menu's own highlight, for content that keeps a highlight of its own. */
-export const clearMenuHighlight = () => root?.deepest().select(-1);
+/** Clear the highlight of the open menu that holds `inside` (content with a highlight of its own). */
+export const clearMenuHighlight = (inside: Element) => { const menu = root?.deepest(); if (menu?.el.contains(inside)) menu.select(-1); };
 /** `selected`: the item highlighted on open (its index in `items`), kept in view. */
 export function showMenuChild(items: MenuItems, at: HTMLElement, className: string, selected?: number) {
   if(!root||root.items[0]===SEPARATOR||!root.items[0])return;root.items[0].submenu=items;root.closeChild();root.openChild(0,false);delete root.items[0].submenu;const r=at.getBoundingClientRect(), child=root.child!;child.el.classList.add(className);const size=child.el.getBoundingClientRect();place(child.el,Math.min(r.left,innerWidth-size.width-EDGE),Math.min(r.bottom+4,innerHeight-size.height-EDGE));
