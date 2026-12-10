@@ -252,6 +252,11 @@ const linkCompletion = (cell: boolean) => [
 ];
 export const wikilinkCompletion = linkCompletion(false);
 
+/** Whether a table cell's `[[` menu is on screen in `note`, including one CodeMirror keeps (dimmed) while a source is still working. */
+export function cellMenuShown(note: EditorView): boolean {
+  return !!note.dom.querySelector(".cm-tooltip.cm-cell-suggest li");
+}
+
 /**
  * The `[[` menu inside a nested editor (a table cell) whose text is part of `note`'s document: links are
  * made from the note, not from the cell, and nothing else of the note's host is lent to the cell. A `|` in

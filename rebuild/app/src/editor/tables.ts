@@ -12,7 +12,7 @@ import { h } from "../shell/dom";
 import { autoConvertHTML, clipboard } from "./clipboard";
 import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
-import { cellLinkSuggest } from "./wikilinkComplete";
+import { cellLinkSuggest, cellMenuShown } from "./wikilinkComplete";
 import { footnotePaintOf, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
 import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release } from "./render";
 
@@ -202,12 +202,17 @@ export class TableWidget extends BlockWidget {
               // A [[ menu on screen has these keys first: Escape closes it, Enter and Tab pick, the arrows move.
               // (Taken here, not left to the menu's keymap: that one ignores keys for 75 ms after it changes,
               // and the cell's own handling of the same keys would then move the caret or leave the cell.)
-              // Whether it is on screen, not whether another source (the aliases) is still pending; and plain
-              // keys only: Shift+Enter, Shift+Tab, Shift+arrows keep their meaning in the cell.
-              if (currentCompletions(cellView.state).length && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
-                if (e.key === "Escape") { closeCompletion(cellView); return true; }
+              // "On screen" is the tooltip itself: CodeMirror keeps the old list, dimmed, while a source (the
+              // aliases) is still working on a longer query, and then reports no completions. Plain keys only:
+              // Shift+Enter, Shift+Tab, Shift+arrows keep their meaning in the cell.
+              if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && cellMenuShown(view)) {
+                const live = currentCompletions(cellView.state).length > 0;
+                if (e.key === "Escape" && closeCompletion(cellView)) return true;
                 if (e.key === "ArrowDown" || e.key === "ArrowUp") { moveCompletionSelection(e.key === "ArrowDown")(cellView); return true; }
-                if ((e.key === "Enter" || e.key === "Tab") && selectedCompletionIndex(cellView.state) != null) { acceptCompletion(cellView); return true; }
+                if (e.key === "Enter" || e.key === "Tab") {
+                  if (live && selectedCompletionIndex(cellView.state) != null) { acceptCompletion(cellView); return true; }
+                  if (!live) return true;
+                }
               }
               if (e.key === "Escape") return leave(1);
               if ((e.ctrlKey || e.metaKey) && /^(z|y)$/i.test(e.key) && runScopeHandlers(view, e, "editor")) return true;

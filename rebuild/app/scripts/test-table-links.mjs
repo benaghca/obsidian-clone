@@ -111,20 +111,39 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   check(true, `an alias is written [[Budget Plan\\|Bud]] and the row keeps its 3 cells (${aliased})`);
 
   // The menu is on screen while the alias source is still working: its keys are still the menu's.
-  await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); const index = propertyIndex(ws); window.realNotes = index.notes; index.notes = function () { return new Promise(resolve => setTimeout(() => resolve(window.realNotes.call(this)), 2500)); }; });
-  await click(cell(3, 3));
-  await sleep(150);
-  await type('[[');
-  await until(async () => (await menu()).includes('Budget Plan'), 'the note names show while the aliases are pending');
-  await settle();
-  await press('Escape');
-  await until(async () => (await menu()).length === 0, 'Escape closes the menu while another source is pending');
-  const pendingEsc = { inCell: await inCell(), row: await row('Ops') };
-  check(pendingEsc.inCell && pendingEsc.row.includes('[[]]'), `Escape with the aliases pending closed the menu and kept the cell (${JSON.stringify(pendingEsc)})`);
-  await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); propertyIndex(ws).notes = window.realNotes; });
+  const slowAliases = () => run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); const index = propertyIndex(ws); window.realNotes = index.notes; index.notes = function () { return new Promise(resolve => setTimeout(() => resolve(window.realNotes.call(this)), 2500)); }; });
+  const realAliases = () => run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); if (window.realNotes) propertyIndex(ws).notes = window.realNotes; });
+  const tooltips = () => run(() => [...document.querySelectorAll('.cm-tooltip.cm-cell-suggest')].map(t => t.className));
+  await slowAliases();
+  try {
+    await click(cell(3, 3));
+    await sleep(150);
+    await type('[[');
+    await until(async () => (await menu()).includes('Budget Plan'), 'the note names show while the aliases are pending');
+    await settle();
+    await press('Escape');
+    await until(async () => (await menu()).length === 0, 'Escape closes the menu while another source is pending');
+    const pendingEsc = { inCell: await inCell(), row: await row('Ops') };
+    check(pendingEsc.inCell && pendingEsc.row.includes('[[]]'), `Escape with the aliases pending closed the menu and kept the cell (${JSON.stringify(pendingEsc)})`);
+
+    // A longer query before the aliases arrive: CodeMirror keeps the old list on screen, dimmed, and reports
+    // no completions. The keys still belong to what is on screen.
+    await type('B');
+    await until(async () => (await menu()).includes('Budget Plan'), 'the menu is back with the notes');
+    await type('u');
+    await until(async () => (await tooltips()).some(c => c.includes('cm-tooltip-autocomplete-disabled')), 'the list is kept, dimmed, for the longer query');
+    await settle();
+    check((await menu()).length > 0, 'the dimmed list is still on screen');
+    await press('Escape');
+    await until(async () => (await tooltips()).length === 0, 'the first Escape closes the dimmed list');
+    const dimmedEsc = { inCell: await inCell(), row: await row('Ops') };
+    check(dimmedEsc.inCell && dimmedEsc.row.includes('[[Bu]]'), `Escape on the dimmed list closed it, and the cell kept the caret and its text (${JSON.stringify(dimmedEsc)})`);
+  } finally {
+    await realAliases();
+  }
 
   // Modified keys keep their meaning in the cell: Shift+Enter is a line break, not a pick.
-  await type('Bu');
+  await type('d');
   await until(async () => (await menu()).includes('Budget Plan'), 'the menu is back');
   await settle();
   await press('Enter', 8);
@@ -134,9 +153,11 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   await press('Escape');
   await press('Escape');
 
-  // Near the right edge of the window the menu stays on screen.
-  await send('Emulation.setDeviceMetricsOverride', { width: 640, height: 1000, deviceScaleFactor: 1, mobile: false });
-  await sleep(300);
+  // The menu stays on screen near the right edge, and keeps its place when the window changes with it open.
+  const resize = async width => { await send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false }); await sleep(400); };
+  const tipLeftRight = () => run(tip => { const r = document.querySelector(tip).getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), width: innerWidth }; }, TIP);
+  const bracketsEnd = () => run(() => { const line = document.activeElement.closest('.cm-table-cell').querySelector('.cm-line'); const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT); let last = null; for (let n = walker.nextNode(); n; n = walker.nextNode()) { const at = n.data.lastIndexOf('[['); if (at >= 0) { const r = document.createRange(); r.setStart(n, at); r.setEnd(n, at + 2); last = r.getBoundingClientRect().right; } } return last; });
+  await resize(640);
   // The Budget cell holds links now; click beside them, at its right edge.
   await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(1, 3)));
   await sleep(150);
@@ -145,19 +166,34 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   await type(' [[');
   await until(async () => (await menu()).length > 0, 'the menu opens in a narrow window');
   await until(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, TIP), 'the menu is placed');
-  const narrow = await run(tip => { const r = document.querySelector(tip).getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), width: innerWidth }; }, TIP);
+  const narrow = await tipLeftRight();
   check(narrow.left >= 0 && narrow.right <= narrow.width, `in a ${narrow.width}px window the menu stays on screen (${narrow.left} to ${narrow.right})`);
+  // Wider with it open: back at the brackets, now that there is room.
+  await resize(1280);
+  const wide = await tipLeftRight(), wideAt = await bracketsEnd();
+  check(wide.right <= wide.width && Math.abs(wide.left - wideAt) <= 12, `widened with the menu open it is at the brackets (menu ${wide.left}, brackets ${Math.round(wideAt)})`);
+  // Narrower again, still open: on screen, not pushed out by the earlier shift.
+  await resize(640);
+  const again = await tipLeftRight();
+  check(again.left >= 0 && again.right <= again.width, `narrowed again with the menu open it stays on screen (${again.left} to ${again.right})`);
   await press('Escape');
   await press('Escape');
-  await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
-  await sleep(200);
+  await resize(1280);
 
   // The note outside the table still has its own menu.
   await click(await run(() => { const r = ws.view.contentDOM.lastElementChild.getBoundingClientRect(); return { x: r.left + 40, y: r.top + r.height / 2 }; }));
   await sleep(100);
   await type(' [[');
   await until(async () => (await menu('.cm-tooltip.cm-link-suggest:not(.cm-cell-suggest)')).length > 0, 'the menu still opens in the note');
-  check(true, 'the note\'s own [[ menu still opens');
+  const NOTE_TIP = '.cm-tooltip.cm-link-suggest:not(.cm-cell-suggest)';
+  await until(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, NOTE_TIP), 'the note\'s menu is placed');
+  const noteAt = () => run(tip => { const r = document.querySelector(tip).getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), anchor: Math.round(ws.view.coordsAtPos(ws.view.state.selection.main.head).left), width: innerWidth }; }, NOTE_TIP);
+  const placed = await noteAt();
+  check(Math.abs(placed.left - placed.anchor) <= 12 && placed.right <= placed.width, `the note's own menu keeps its place at the brackets ${JSON.stringify(placed)}`);
+  await resize(640);
+  const squeezed = await noteAt();
+  check(squeezed.left >= 0 && squeezed.right <= squeezed.width, `and stays on screen when the window narrows with it open ${JSON.stringify(squeezed)}`);
+  await resize(1280);
   await press('Escape');
 });
 console.log('test-table-links: all passed');
