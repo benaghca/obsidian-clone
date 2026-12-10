@@ -126,16 +126,15 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
     const pendingEsc = { inCell: await inCell(), row: await row('Ops') };
     check(pendingEsc.inCell && pendingEsc.row.includes('[[]]'), `Escape with the aliases pending closed the menu and kept the cell (${JSON.stringify(pendingEsc)})`);
 
-    // A longer query before the aliases arrive: CodeMirror keeps the old list on screen, dimmed, and reports
-    // no completions. The keys still belong to what is on screen.
+    // A longer query before the aliases arrive: for a moment (CodeMirror's updateSyncTime, 100 ms) it keeps
+    // the old list on screen, dimmed, and reports no completions. The keys still belong to what is on screen,
+    // so Escape goes straight after the list is seen dimmed.
     await type('B');
     await until(async () => (await menu()).includes('Budget Plan'), 'the menu is back with the notes');
     await type('u');
-    await until(async () => (await tooltips()).some(c => c.includes('cm-tooltip-autocomplete-disabled')), 'the list is kept, dimmed, for the longer query');
-    await settle();
-    check((await menu()).length > 0, 'the dimmed list is still on screen');
+    await until(async () => (await tooltips()).some(c => c.includes('cm-tooltip-autocomplete-disabled')), 'the list is kept, dimmed, for the longer query', 2000);
     await press('Escape');
-    await until(async () => (await tooltips()).length === 0, 'the first Escape closes the dimmed list');
+    await until(async () => (await tooltips()).length === 0, 'the first Escape closes the list');
     const dimmedEsc = { inCell: await inCell(), row: await row('Ops') };
     check(dimmedEsc.inCell && dimmedEsc.row.includes('[[Bu]]'), `Escape on the dimmed list closed it, and the cell kept the caret and its text (${JSON.stringify(dimmedEsc)})`);
   } finally {
