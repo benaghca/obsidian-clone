@@ -670,8 +670,11 @@ async function restoreLayout() {
   rightSidebar.select(layout.rightView);
   docks.setCollapsed("right", !layout.rightOpen, false);
   sidebar.setSortOrder(layout.fileSort);
+  // Nothing saved: Welcome.md if the vault has one, or else an empty tab, as Obsidian opens a vault
+  // the first time (its first note in sorted order would be an arbitrary pick).
   if (!(await ws.restoreLayout(loadWorkspace(ws.vault.path)))) {
-    await ws.open(ws.resolve("Welcome") ?? ws.vault.notes[0]?.path ?? "");
+    const welcome = ws.resolve("Welcome");
+    if (welcome) await ws.open(welcome);
   }
   restored = true;
 }
