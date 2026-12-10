@@ -12,8 +12,9 @@
 import { api, type Backlink, type SearchHit } from "../api";
 import { updateNoteText } from "../fileOps";
 import { kept } from "../memo";
-import { noteBacklinks } from "../links/backlinks";
+import { noteBacklinks, VaultMoved } from "../links/backlinks";
 import { compareFiles, isNoteFile, noteName, SORT_ORDERS, type SortOrder } from "../paths";
+import { onPageRegainsDisk, pageOwnsDisk, pageRead, pageVault, rootGeneration } from "../vaultRoot";
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
 import { icon } from "./icons";
@@ -32,6 +33,12 @@ interface Mention {
 }
 
 const UNLINKED_DELAY = 300;
+/**
+ * Least time between two refreshes that link-index or file-list changes start. A
+ * rename's link update or a sync refreshes the index once per note it writes, and
+ * every refresh rebuilds the list: a burst is shown a few times a second instead.
+ */
+const INDEX_REFRESH_GAP = 400;
 const SEARCH_LIMIT = 500;
 /** Matches shown per note before a "show more" row; keeps the DOM small for heavily linked notes. */
 const PAGE = 25;
@@ -105,6 +112,17 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   let linkedSeq = 0;
   let linkedPath: string | null = null;
   let linkedEntries: Backlink[] = [];
+  /** A refresh is reading; an index or file change meanwhile sets `again`. */
+  let reading = false;
+  let again = false;
+  let lastRefresh = -Infinity;
+  let indexTimer = 0;
+  /** Set while a read was dropped for a vault switch: a rollback refreshes once. */
+  let stopWaiting: (() => void) | null = null;
+  /** One refresh for every read dropped after the page owned the backend again. */
+  let recoverTimer = 0;
+  /** The generation the last refresh read in: its reads already belong to the current owner. */
+  let refreshedIn = -1;
 
   const rowKey = (m: Mention) => `${m.from}:${m.line}`;
   const wantsContext = (m: Mention) => !closed.has(rowKey(m)) && (moreContext || opened.has(rowKey(m)));
@@ -157,8 +175,13 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     const missing = [...new Set(mentions.filter(wantsContext).map((m) => m.from))].filter((p) => !noteCache.has(p));
     if (!missing.length) return;
     const cache = noteCache;
-    void Promise.all(missing.map(async (p) => cache.set(p, await noteText(ws, p)))).then(() => {
-      if (noteCache === cache) again();
+    // All of the batch is this vault's, or none of it is kept.
+    void pageRead(() => Promise.all(missing.map(async (p) => [p, await noteText(ws, p)] as const))).then((texts) => {
+      if (noteCache !== cache) return;
+      for (const [p, text] of texts) cache.set(p, text);
+      again();
+    }, (err) => {
+      if (err instanceof VaultMoved) refreshWhenOwned();
     });
   }
 
@@ -242,8 +265,13 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     const title = noteName(path);
     let hits: SearchHit[] = [];
     try {
-      hits = await api.search(title, SEARCH_LIMIT);
+      hits = await pageRead(() => api.search(title, SEARCH_LIMIT));
     } catch (err) {
+      // A vault switch held the page or moved the backend: show nothing it answered.
+      if (err instanceof VaultMoved) {
+        if (seq === unlinkedSeq) refreshWhenOwned();
+        return;
+      }
       console.error("Could not search for unlinked mentions", err);
     }
     if (seq !== unlinkedSeq || pathOf() !== path) return; // superseded
@@ -282,9 +310,10 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     const doc = ws.editors.doc(m.from);
     let note: string;
     try {
-      note = doc ? doc.toString() : await api.readNote(m.from);
+      // From this page's vault only: the edit below is written back to it.
+      note = doc ? doc.toString() : await pageRead(() => api.readNote(m.from, pageVault() || undefined));
     } catch (err) {
-      console.error("Could not link mention", err);
+      if (!(err instanceof VaultMoved)) console.error("Could not link mention", err);
       return;
     }
     const lines = note.split("\n");
@@ -297,33 +326,92 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     await updateNoteText(ws, m.from, lines.join("\n"), doc ? undefined : note);
   }
 
-  async function refresh() {
+  /** The link index or file list changed: refresh after the running one, and at most once per gap. */
+  function indexChanged() {
+    if (reading) again = true;
+    else if (!indexTimer) indexTimer = window.setTimeout(refresh, Math.max(0, lastRefresh + INDEX_REFRESH_GAP - performance.now()));
+  }
+
+  /**
+   * A read was dropped for a vault switch. If the page owns the backend again
+   * (the switch rolled back before the reply landed), refresh now; otherwise once
+   * it does. A finished switch reloads the page; one that stays sealed never calls.
+   */
+  function refreshWhenOwned() {
     if (!active) return;
+    if (pageOwnsDisk()) {
+      // A refresh since the page got the backend back covers this drop already.
+      if (refreshedIn === rootGeneration()) return;
+      recoverTimer ||= window.setTimeout(() => {
+        recoverTimer = 0;
+        void refresh();
+      }, 0);
+      return;
+    }
+    stopWaiting ??= onPageRegainsDisk(() => {
+      stopWaiting?.();
+      stopWaiting = null;
+      refreshWhenOwned();
+    });
+  }
+
+  async function refresh() {
+    clearTimeout(indexTimer);
+    indexTimer = 0;
+    // This refresh covers any recovery still queued.
+    clearTimeout(recoverTimer);
+    recoverTimer = 0;
+    if (!active) return;
+    // A vault switch holds the page (sealed, or the backend already moved): read
+    // nothing from either vault and keep the list. A rollback refreshes again.
+    if (!pageOwnsDisk()) {
+      ++linkedSeq;
+      reading = again = false;
+      refreshWhenOwned();
+      return;
+    }
+    // This read supersedes one still running, and covers the changes it was owed.
+    reading = again = false;
+    refreshedIn = rootGeneration();
+    lastRefresh = performance.now();
     const mine = ++linkedSeq;
     const path = pathOf();
     noteCache = new Map();
-    shownLinked = "";
+    // Another note's list starts over at once; the same note's stays until the new read is in.
     if (path !== linkedPath) {
       linkedPath = path;
       linkedEntries = [];
+      shownLinked = "";
+      renderLinked();
     }
-    renderLinked();
     scheduleUnlinked(UNLINKED_DELAY);
     if (!path) return;
+    reading = true;
     try {
       const entries = await noteBacklinks(ws)(path);
       if (!active || mine !== linkedSeq || pathOf() !== path) return;
       linkedEntries = entries;
-      renderLinked();
+      renderLinked(true);
     } catch (err) {
-      console.error("Could not read backlinks", err);
+      // Dropped for a vault switch: refresh once the page owns the backend again.
+      if (err instanceof VaultMoved) {
+        if (mine === linkedSeq) refreshWhenOwned();
+      } else console.error("Could not read backlinks", err);
+    } finally {
+      if (mine === linkedSeq) {
+        reading = false;
+        if (again) {
+          again = false;
+          indexChanged();
+        }
+      }
     }
   }
 
   ws.on((change) => {
     if (!active) return;
     if (change === "show" || change === "pane") afterPaint(refresh);
-    else if (change === "links" || change === "files") refresh();
+    else if (change === "links" || change === "files") indexChanged();
   });
 
   return {
@@ -332,7 +420,18 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       if (next === active) return;
       active = next;
       if (active) afterPaint(refresh);
-      else { clearTimeout(unlinkedTimer); ++linkedSeq; ++unlinkedSeq; }
+      else {
+        clearTimeout(unlinkedTimer);
+        clearTimeout(indexTimer);
+        indexTimer = 0;
+        reading = again = false;
+        stopWaiting?.();
+        stopWaiting = null;
+        clearTimeout(recoverTimer);
+        recoverTimer = 0;
+        ++linkedSeq;
+        ++unlinkedSeq;
+      }
     },
   };
 }
