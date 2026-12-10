@@ -72,6 +72,16 @@ export function tidy(items: MenuItems): (MenuEntry | typeof SEPARATOR)[] {
 const KEYS_FIELD = "[data-menu-keys]";
 /** A key that belongs to an input method mid-composition (Escape cancels it, Enter commits it). */
 export const composing = (e: KeyboardEvent) => e.isComposing || e.keyCode === 229;
+/** A mousemove where the pointer did move. WebKit also sends one, at the same place, when the
+ *  page scrolls or changes under a resting pointer (as when the keys scroll a list): that must
+ *  not take the highlight the keys just moved. */
+let lastX = NaN, lastY = NaN;
+export const pointerMoved = (e: MouseEvent) => {
+  if (e.clientX === lastX && e.clientY === lastY) return false;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  return true;
+};
 const selectable = (item: MenuEntry | typeof SEPARATOR | undefined): item is MenuEntry =>
   !!item && item !== SEPARATOR && !item.disabled && !item.label && !item.content?.matches(KEYS_FIELD) && !item.content?.querySelector(KEYS_FIELD);
 
@@ -121,7 +131,7 @@ class Menu {
       item.submenu ? h("div", { class: "menu-item-icon mod-submenu" }, icon("chevron-right", 16)) : null,
     );
     if (item.content) { row.replaceChildren(item.content); row.setAttribute("aria-label", item.title); }
-    row.addEventListener("mousemove", () => this.hover(i));
+    row.addEventListener("mousemove", e => { if (pointerMoved(e)) this.hover(i); });
     row.addEventListener("click", e => { if (!(e.target as Element).closest("input")) this.activate(i, false); });
     return row;
   }
@@ -329,8 +339,10 @@ export function showMenu(items: MenuItems, at: MenuAnchor, opts: MenuOptions = {
 
 // A searchable picker beneath a control inside the root's custom content row.
 export const closeMenuChild = () => root?.closeChild();
-export function showMenuChild(items: MenuItems, at: HTMLElement, className: string) {
+/** `selected`: the item highlighted on open (its index in `items`), kept in view. */
+export function showMenuChild(items: MenuItems, at: HTMLElement, className: string, selected?: number) {
   if(!root||root.items[0]===SEPARATOR||!root.items[0])return;root.items[0].submenu=items;root.closeChild();root.openChild(0,false);delete root.items[0].submenu;const r=at.getBoundingClientRect(), child=root.child!;child.el.classList.add(className);const size=child.el.getBoundingClientRect();place(child.el,Math.min(r.left,innerWidth-size.width-EDGE),Math.min(r.bottom+4,innerHeight-size.height-EDGE));
+  if(selected!==undefined&&selectable(child.items[selected]))child.select(selected,true);
 }
 
 function onPress(e: MouseEvent) {

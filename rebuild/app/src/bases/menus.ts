@@ -2,7 +2,7 @@ import { TYPE_ICONS, typeItems } from "../editor/propertyFields";
 import type { PropertyType } from "../editor/frontmatter";
 import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
-import { closeMenu, composing, SEPARATOR, showMenu, type MenuItems } from "../shell/menu";
+import { closeMenu, composing, pointerMoved, SEPARATOR, showMenu, type MenuItems } from "../shell/menu";
 import type { Workspace } from "../workspace";
 import { baseModel, noteKey, propertyId, viewGlyph } from "./model";
 import { addView, writeFilters, writeTop, writeView, type Sort } from "./write";
@@ -73,14 +73,31 @@ export function baseMenus(ws: Workspace, file: BaseFile, current: () => Model, t
   function properties(at: HTMLElement, refresh = false) {
     const search=h("input",{type:"search",placeholder:"Find or create...","aria-label":"Find or create..."});
     const list=h("div",{class:"bases-property-list"});
-    const draw=()=>list.replaceChildren(...keys().filter(key=>current().label(key).toLowerCase().includes(search.value.toLowerCase())).map(key=>{
-      const check=h("input",{type:"checkbox","aria-label":current().label(key)});check.checked=current().columns.some(k=>same(k,key));
-      const toggle=()=>write("order",b=>b.columns.some(k=>same(k,key))?b.columns.filter(k=>!same(k,key)):[...b.columns,key],draw);
-      check.addEventListener("change",toggle);
-      const row=h("label",{class:`bases-property-option${check.checked?"":" is-unchecked"}`,onmousedown:(e:MouseEvent)=>e.stopPropagation(),onclick:(e:MouseEvent)=>e.stopPropagation()},check,icon(kind(key)),h("span",null,current().label(key)),icon("chevron-right"));
-      return row;
-    }));
-    search.addEventListener("input",draw);draw();
+    // One highlight, moved by the pointer and by Down/Up in the field (kept in view); Enter toggles
+    // the highlighted row as a click does. The menu keeps Escape, and an input method its keys.
+    let lit:string|undefined;
+    const light=(row?:HTMLElement,reveal=false)=>{for(const r of list.children)r.classList.toggle("is-selected",r===row);lit=row?.dataset.key;if(reveal)row?.scrollIntoView({block:"nearest"});};
+    const draw=(keep=false)=>{
+      list.replaceChildren(...keys().filter(key=>current().label(key).toLowerCase().includes(search.value.toLowerCase())).map(key=>{
+        const check=h("input",{type:"checkbox","aria-label":current().label(key)});check.checked=current().columns.some(k=>same(k,key));
+        const toggle=()=>write("order",b=>b.columns.some(k=>same(k,key))?b.columns.filter(k=>!same(k,key)):[...b.columns,key],()=>draw(true));
+        check.addEventListener("change",toggle);
+        const row=h("label",{class:`bases-property-option${check.checked?"":" is-unchecked"}`,"data-key":key,onmousedown:(e:MouseEvent)=>e.stopPropagation(),onclick:(e:MouseEvent)=>e.stopPropagation(),onmousemove:(e:MouseEvent)=>{if(pointerMoved(e)&&lit!==key)light(row);}},check,icon(kind(key)),h("span",null,current().label(key)),icon("chevron-right"));
+        return row;
+      }));
+      // Kept on the toggled row; while searching, on the first match.
+      const rows=[...list.children] as HTMLElement[];
+      light((keep&&rows.find(r=>r.dataset.key===lit))||rows[0]);
+      // A click put the focus on its checkbox, which this redraw removed: the field takes it back.
+      if(list.isConnected&&document.activeElement!==search)search.focus({preventScroll:true});
+    };
+    search.addEventListener("keydown",e=>{
+      if(composing(e))return;
+      const rows=[...list.children] as HTMLElement[],i=rows.findIndex(r=>r.dataset.key===lit);
+      if((e.key==="ArrowDown"||e.key==="ArrowUp")&&rows.length){e.preventDefault();light(rows[e.key==="ArrowDown"?(i+1)%rows.length:i<=0?rows.length-1:i-1],true);}
+      else if(e.key==="Enter"&&i>=0){e.preventDefault();rows[i].querySelector("input")!.click();}
+    });
+    search.addEventListener("input",()=>draw());draw();
     const content=h("div",{class:"bases-properties-menu",onclick:(e:MouseEvent)=>e.stopPropagation()},h("div",{class:"bases-search"},icon("search",14),search),list);
     if(refresh)closeMenu();showMenu([{title:"Properties",content},{title:"Add formula",icon:"plus",disabled:true},{title:"Hide all",icon:"eye-off",action:()=>write("order",()=>[],()=>properties(at,true))}],at,{className:"bases-properties-popover",align:"right"});
     search.focus();

@@ -59,7 +59,7 @@
 .bases-properties-menu { width: 100%; }
 .bases-property-list { max-height: 380px; overflow: auto; }
 .bases-property-option { display: flex; align-items: center; gap: 8px; padding: 4px; font-size: 13px; cursor: pointer; --icon-size: 14px; }
-.bases-property-option:hover { background: var(--background-modifier-hover); }
+.bases-property-option.is-selected { background: var(--background-modifier-hover); }
 .bases-property-option span { flex: 1; }
 
 .bases-table .property-input::placeholder { color: transparent; }
@@ -117,7 +117,7 @@
 .bases-copy-notice { padding: 8px 12px; border-radius: 8px; background: rgba(0,0,0,.9); color: white; font-size: 13px; line-height: 17px; }
 .bases-filter-picker { width: 247px; max-height: 300px; }
 .bases-filter-picker .menu-item-hotkey { margin-left: 4px; color: var(--text-muted); font-size: 11px; }
-.bases-filter-picker .is-checked { background: var(--background-modifier-hover); }
+.bases-filter-picker:not(:has(.menu-item.selected)) .is-checked { background: var(--background-modifier-hover); }
 
 .bases-table td { height: var(--bases-row-height, 30px); }
 .bases-view-options { opacity: 0; cursor: pointer; }

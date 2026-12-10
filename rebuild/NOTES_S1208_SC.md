@@ -1,0 +1,147 @@
+# S1208 SC: arrow keys in the Filter property picker and the Properties popover
+
+Branch `rebuild/s1208-sc` from 2754f91 (RX, review r3 PASS, with local main b02b993 merged in). This round builds on RX's menu keyboard work (`data-menu-keys`, the `composing` guard) and closes the two gaps RX logged.
+
+## The problem, confirmed
+
+RX left two Bases search fields whose lists ignored the keys while the field had the focus.
+
+- **The Filter menu's property picker** ("Filter property search", opened by `showMenuChild` from a filter row's property button or from "Add filter"). The field had no `data-menu-keys`, so the menu's key handler returned early for every key but Escape.
+- **The Properties popover** ("Find or create..."). Its list is a column of checkbox rows inside one menu row, not menu items, so even `data-menu-keys` alone would not do. Down would have jumped past the list to "Hide all".
+
+Confirmed with real clicks and key events in headless Chromium: `scripts/test-bases-picker-keys.mjs` run on a `git archive` of 2754f91 (see Tests). Confirmed in the real app too (see "In the real app").
+
+| Step (real pointer and keys) | 2754f91 | this branch |
+|---|---|---|
+| **Filter picker:** open it ("Add filter", or a filter's property button) | opens, caret in Search, nothing highlighted | same, and the chosen property is highlighted (scrolled into view) |
+| ↓ / ↑ | nothing moves | the highlight moves, wraps at the ends, kept in view; the field keeps the caret |
+| Type `prio` | the list filters | same, and the first match is highlighted |
+| Enter | nothing; the picker stays | picks the highlighted property, as a click does |
+| Escape | closes the picker, the Filter menu stays | same |
+| Hover, then ↓ | (no keys) | ↓ goes on from the hovered row; one row is shaded (the chosen one gives its shading up) |
+| **Properties popover:** open it | opens, caret in "Find or create...", nothing highlighted | same, and the first property is highlighted |
+| ↓ / ↑ | nothing moves | the highlight moves through the properties, wraps, kept in view in the scrolling list |
+| Type `prio` | the list filters | same, and the match is highlighted |
+| Enter | nothing | shows/hides that property as a column (the same write as a click on it); the popover stays, the field keeps the caret, the row stays highlighted |
+| Click a row | toggles it; the focus is left on its checkbox | toggles it; the field takes the focus back, so the keys go on working |
+| Escape | closes | closes |
+
+"Find or create...": nothing in Grove creates a property from this field by mouse either, so Enter with no match does nothing (see Known gaps).
+
+## A WebKit-only bug found in the real app
+
+In the real app, ↑↑ then Enter in the Filter picker first picked nothing. A temporary on-screen readout in `menu.ts` (removed, restored from a copy) showed what happened:
+- The first ↑ moved the highlight from "owner" to "due", as it should.
+- Before the second ↑, the highlight was gone (`sel=-1`), with no menu closed.
+
+**Cause:** the pointer was still resting on the Filter menu row whose button opened the picker. When the keys scrolled the picker, WebKitGTK sent a `mousemove` to the element under the resting pointer, at the same coordinates. The Filter menu row took it as hover, and a menu's hover clears its submenu's highlight (`this.child?.select(-1)`). Chromium (and so the headless tests) sends no such event. That is why the test passed while the app failed.
+
+The same move would also let a resting pointer take the highlight from the keys in any menu list that scrolls under it, RX's view menu included.
+
+**Fix:** menus (and the Properties list) act on a `mousemove` only when the pointer's position changed (`pointerMoved` in `menu.ts`). A real move still hovers at once.
+
+## What changed
+
+| File | Change |
+|---|---|
+| `src/bases/filterMenu.ts` | The picker's field gets `data-menu-keys`, so Down/Up/Enter reach the picker through the menu's own key handler. The highlight starts on the chosen property, or on the first match while searching. As in RX's view menu, the list is redrawn on committed text only (`compositionend`, or an `input` outside composition), so an input method's composition is not cut off by a redraw that remounts the field. |
+| `src/shell/menu.ts` | `showMenuChild` takes an optional `selected` index (highlighted and kept in view on open). `pointerMoved` skips stationary mousemoves for row hover. |
+| `src/bases/menus.ts` | The Properties popover: one highlight (`is-selected`), moved by a real pointer move or by Down/Up in the field, kept in view (`scrollIntoView({block:"nearest"})`). Enter clicks the highlighted row's checkbox, the same toggle and write as the mouse. A redraw keeps the highlight on the toggled row and gives the field its focus back. A composing key is left to the input method; Escape stays with the menu, which closes. |
+| `src/styles/bases.css` | The picker shades the chosen property only while no row is highlighted. The Properties list shades the highlighted row (`.is-selected`) instead of `:hover`, so the pointer and the keys share one highlight. |
+| `scripts/test-bases-picker-keys.mjs` | New. Added to `npm test` after RX's `test-bases-view-keys.mjs`. |
+
+No file format changes: the Properties toggle writes the view's `order` exactly as a click did, and a picked filter property is the same filter expression as by mouse.
+
+## Obsidian's behaviour
+
+The round's rules allow no network, so I did not fetch Obsidian's docs or forum pages. From Obsidian's documented suggestion lists (the quick switcher, link and property suggestions, the Bases property menus): ↑/↓ move the highlight while the caret stays in the search field, Enter picks the highlighted entry, and Esc closes the list. Typing filters with the first match highlighted. That is what both lists now do. Nothing here invents a key Obsidian does not have; the configure key RX logged stays out, as the brief says.
+
+## In the real app
+
+Private headless sway only:
+- **Display:** `WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1`, with `XDG_RUNTIME_DIR=/tmp/grove-s1208-sc-run` and socket `/tmp/grove-s1208-sc-run/wayland-1`.
+- **Environment:** the app, `grim` and the input driver saw only that socket, with `GDK_BACKEND=wayland` and `DISPLAY` unset.
+- **Vault:** `/tmp/grove-s1208-sc-vault`, with `Keys.base` over two notes holding `status`, `priority`, `due` and `owner`.
+- **Tooling:** RW's session script and virtual keyboard/pointer driver, copied into `/tmp/grove-s1208-sc-tools`, retargeted to SC's paths, not committed.
+- **Binary:** RW's debug build, which loads its frontend from Vite on :1440, run against this worktree's Vite. This change is frontend-only.
+
+| Step | Result |
+|---|---|
+| Properties → ↓↓ | "file name" → "created time" highlighted |
+| Type `pri`, Enter | `priority` added to the view's `order` in `Keys.base` and shown as a column; the popover stays with "priority" highlighted |
+| Escape | the popover closes |
+| Filter → property button "status" | the picker opens with "status" highlighted |
+| Type `own`, Enter | the filter becomes `owner == ""`, the same as picking it by mouse (the value is cleared for a new property) |
+| Reopen on "owner", pointer resting on the Filter row, ↑↑, Enter | **before the WebKit fix:** nothing picked (the file kept `owner == ""`). **After:** "priority" highlighted, and Enter writes `priority == 0` |
+| Reopen, Escape | the picker closes; the Filter menu stays |
+| Reopen, type `stat`, hover and click "status" | the filter becomes `status == ""` |
+
+Open times, from pixels (RW's `measure.py`, with grim's ~15 ms granularity and the driver's delivery included): Filter menu 110–111 ms and Properties popover 111–112 ms, 3 runs each. That is the same as RW's file-menu figure with this harness (111–113 ms). Nothing in this round touches how a menu opens.
+
+Two traps in this harness, worth knowing:
+- In this headless WebKit session the screen can lag one input behind, so a single screenshot right after a key may show the state before it. The arrow results above were confirmed by what Enter wrote to the file, and by the temporary readout.
+- RW's `session.sh` records the wrong pid for Vite. So `down` left RW's Vite (started Dec 9 21:29 from the RW worktree) holding :1440 until I stopped it today. The SC copy's `down` also stops the Vite on its port when it runs from this worktree. The RW script is unchanged: RW is closed for commits.
+
+## Tests
+
+`scripts/test-bases-picker-keys.mjs`: headless Chromium against the Vite dev server, with real CDP pointer and key events. Typed letters are key events with text; IME is driven by `Input.imeSetComposition` and `Input.insertText`. The vault has one note with 27 properties, so both lists scroll. It checks:
+- **Filter picker** (`SC_ONLY=filter`):
+  - it is drawn within two frames of the click, and the field has the focus;
+  - it opens on the chosen property; ↓/↑ move, wrap and stay in view;
+  - typing filters and highlights the first match; ← moves the caret;
+  - Enter picks into the draft row; Escape closes only the picker;
+  - with the pointer resting on the Filter row, a WebKit-style stationary mousemove after each ↑ keeps the keyed highlight, and Enter picks the keyed row;
+  - hover then ↓, with one shaded row; a click picks;
+  - a composing Escape keeps the picker and its focus, and a composing Enter picks nothing; the preedit text does not filter, the committed text does;
+  - nothing is written for a draft.
+- **Properties popover** (`SC_ONLY=properties`):
+  - it opens with the field focused and the first property highlighted, with no menu item below highlighted;
+  - ↓/↑ move, wrap and stay in view in the scrolling list;
+  - typing filters and highlights; Enter shows the property (checked against `order`), the popover stays, the field keeps the focus and the row stays highlighted; Enter again hides it;
+  - hover highlights only that row; a click toggles it and gives the field back the focus, and ↓ goes on from the clicked row;
+  - with the pointer resting on a row, a stationary mousemove after ↓ keeps the keyed highlight;
+  - a composing Enter toggles nothing and a composing Escape keeps the popover; committed text filters; Escape closes.
+
+Results (all through `gheavy`, one at a time):
+
+| Run | Result |
+|---|---|
+| `test-bases-picker-keys.mjs`, this branch | 44 checks pass |
+| same test on a `git archive` of 2754f91, filter part | 5 pass, 5 fail, stops at "Enter closes the picker" |
+| same, properties part | 2 pass, 5 fail, stops at "Enter shows "priority" as a column" |
+| this branch with the stationary-mousemove guard removed (menu.ts and menus.ts) | fails "Up twice with the pointer resting on the Filter menu keeps the keyed highlight (priority -> null)", then stops at Enter |
+| this branch with the guard removed from the Properties list only | fails "with the pointer resting on "due", Down keeps the keyed highlight" |
+| `npx tsc --noEmit` | clean |
+| vitest (in `npm test`) | 141 files, 2203 tests passed |
+| full `npm test` + posttest, 125 commands | 119 passed, 6 failed; see below |
+
+The six failures in the full run:
+- `test-r27a`, `test-r27g`: already failing on main (status bar and pill styling), unrelated.
+- `test-canvas-notes` ("Failed to resolve module specifier @codemirror/state") and `test-math` ("KaTeX fonts are loaded from the app itself"): rerun alone, both fail the same way on 2754f91. Pre-existing.
+- `test-math-typing`: passed when rerun alone (timing).
+- `test-bases-card-links`: the known flake. It failed 4 of 5 runs on this branch and 3 of 4 on 2754f91 (one solo rerun each, then 3 alternating runs), always at the List view's "Vanish" step after a background tab redraws the dashboard ("a notice when the found note cannot be loaded", or the row not there yet for `scrollIntoView`). Not menu code.
+
+`git checkout -- rebuild/round*-shots` restored the tracked screenshots after each run.
+
+## Net line change
+
+Product code (`git diff --numstat` against 2754f91):
+
+| File | + | − |
+|---|---|---|
+| `src/shell/menu.ts` | 14 | 2 |
+| `src/bases/menus.ts` | 26 | 9 |
+| `src/bases/filterMenu.ts` | 8 | 3 |
+| `src/styles/bases.css` | 2 | 2 |
+| `package.json` (test list) | 1 | 1 |
+| **total** | **51** | **17** (net +34) |
+
+Plus the new test `scripts/test-bases-picker-keys.mjs` (154 lines) and these notes.
+
+## Known gaps
+
+- **"Find or create..." does not create.** Grove has no create path in this popover, by mouse either, so Enter with no match does nothing. Adding a property from here (Obsidian adds a formula or property column) is a feature, not a key, and is left out.
+- **Not fetched:** Obsidian's public pages (no network in this round). The behaviour above is the standard Obsidian suggestion-list behaviour as known, not checked live.
+- **The Group menu's "Filter groups" field and its property picker** (`groupMenu.ts`, also through `showMenuChild`) were not part of this round. The picker now accepts a `selected` index, but the Group menu's lists are unchanged.
+- **The stationary-mousemove guard compares coordinates only.** A real pointer move that lands on exactly the last position is skipped, which can't happen with real hardware: a move event means the position changed.
+- **The real-app check used RW's debug binary** (frontend from this worktree's Vite). No Rust changed in this round.
