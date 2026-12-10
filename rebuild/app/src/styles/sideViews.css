@@ -184,6 +184,14 @@
   overflow: hidden;
   overflow-wrap: anywhere;
 }
+/* "Show more context": the whole line shows, every link in it reachable. */
+.backlink-pane .search-result-file-match.is-expanded,
+.backlink-pane .search-result-file-match.is-expanded .search-result-file-match-text {
+  display: block;
+  overflow: visible;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+}
 .search-result-context {
   color: var(--text-faint);
   white-space: pre-wrap;

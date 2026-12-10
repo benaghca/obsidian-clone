@@ -653,3 +653,37 @@ button.web-embed-ask {
 .embedded-query .search-result {
   margin: 0;
 }
+/* Room for the hover chevron that shows the row's whole line ("Show more context"). */
+.embedded-query .search-result-file-match {
+  position: relative;
+  padding-right: 26px;
+}
+.embedded-query .search-result-file-match.is-expanded {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.embedded-query-more {
+  color: var(--text-faint);
+  font-style: italic;
+}
+.embedded-query button.backlink-context-toggle {
+  border: 0;
+  font: inherit;
+}
+.embedded-query button.backlink-context-toggle:not(:hover) {
+  background: transparent;
+}
+/* Laid out but transparent until the row is hovered or the button has keyboard focus, so Tab can reach it. */
+.embedded-query .search-result-file-match .backlink-context-toggle {
+  display: flex;
+  opacity: 0;
+  pointer-events: none;
+}
+.embedded-query .search-result-file-match:hover .backlink-context-toggle,
+.embedded-query .search-result-file-match .backlink-context-toggle:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+.embedded-query .search-result-file-match .backlink-context-toggle:focus-visible {
+  outline: 2px solid var(--background-modifier-border-focus);
+}
