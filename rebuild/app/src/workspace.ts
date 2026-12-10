@@ -9,7 +9,7 @@ import { EditorView } from "@codemirror/view";
 import { api } from "./api";
 import { writeVaultNote } from "./vaultWrite";
 import type { ViewMode } from "./editor/editor";
-import { headingPos, headingTarget } from "./editor/headings";
+import { headingPos, isBlockTarget } from "./editor/headings";
 import type { EditorHost, EmbedHost, PropertyHost } from "./editor/host";
 import { isDrawingPath } from "./drawing/render";
 import { IMAGE_EXT } from "./editor/embeds";
@@ -71,6 +71,7 @@ export class Workspace {
   private opens = new WeakMap<Group, symbol>();
   private changes = listeners<[Change, Group?]>();
   private moves = listeners<[(path: string) => string]>();
+  private headingJumps = listeners<[EditorView, number]>();
   private shownKey = "";
   private closed: ClosedTab[] = [];
   /** A new empty tab's tab it was opened from: closing it while still empty goes back there. */
@@ -650,12 +651,12 @@ export class Workspace {
     // Within the note on screen the jump glides; into a just-switched note
     // it lands at once, so the first frame already shows the target.
     // A heading lands at the top of the view (Obsidian); a line, a match or a block (#^id) lands in the middle.
-    const block = !line && headingTarget(opts.heading!.split("#").pop()!).startsWith("^");
-    const y = line || block ? "center" : "start";
+    const y = line || isBlockTarget(opts.heading!) ? "center" : "start";
     if (alreadyShown) this.jumpTo(selection, y);
     else {
       view.dispatch({ selection, effects: EditorView.scrollIntoView(selection.anchor, y === "start" ? { y, yMargin: 0 } : { y }) });
       view.focus();
+      if (y === "start") this.headingJumps.emit(view, selection.anchor);
     }
   }
 
@@ -676,6 +677,15 @@ export class Workspace {
     this.view.dispatch({ selection });
     void this.editors.glide(this.activeGroup, selection.anchor, y);
     this.view.focus();
+    if (y === "start") this.headingJumps.emit(this.view, selection.anchor);
+  }
+
+  /**
+   * Called after a jump to a heading (an outline click or a heading link) with the editor and the
+   * heading's position, once the caret is on it. The scroll may not change (the outline uses this).
+   */
+  onHeadingJump(fn: (view: EditorView, pos: number) => void): () => void {
+    return this.headingJumps.on(fn);
   }
 
   /**

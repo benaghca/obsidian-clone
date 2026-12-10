@@ -13,6 +13,7 @@
 
 import { ensureSyntaxTree } from "@codemirror/language";
 import type { Text } from "@codemirror/state";
+import type { EditorView } from "@codemirror/view";
 import { frontmatterField } from "../editor/frontmatter";
 import { type Heading, headingsFromTree, outlineDepths } from "../editor/outline";
 import type { Workspace } from "../workspace";
@@ -165,15 +166,19 @@ export function createOutlineView(ws: Workspace): SideView {
     const hd = headings[i];
     if (!hd) return;
     ws.jumpTo({ anchor: Math.min(hd.from, ws.view.state.doc.length) }, "start");
-    // Already at the end of the note, the jump may not scroll at all: mark the heading anyway.
-    requestAnimationFrame(follow);
   }
 
   /**
+   * The last heading jumped to (outline click or heading link), while that jump still stands: its editor, the
+   * heading's position, and the scroll it left (read at the first follow after it). The user moving the caret
+   * or scrolling ends it.
+   */
+  let jumped: { view: EditorView; pos: number; top: number | null } | null = null;
+
+  /**
    * The last heading at or above the line at the top of the note. Highlight always; scroll only while auto-scroll is on.
-   * At the end of the note (scrolled as far as it goes) a heading in the last screenful cannot reach the top, so
-   * there the section holding the caret is marked instead, when its heading is on screen below the top edge:
-   * a jump to the last heading, which leaves the caret on it, marks that heading.
+   * A heading in the last screenful cannot reach the top: after a jump to one, while the view cannot scroll any
+   * further (or the note has no scroll range at all), that heading is marked instead, when it is on screen.
    */
   function follow() {
     if (!active || !headings.length) return;
@@ -185,10 +190,15 @@ export function createOutlineView(ws: Workspace): SideView {
     const pos = docTop >= 0 ? 0 : view.lineBlockAtHeight(-docTop).from;
     let current = 0;
     for (let n = 0; n < headings.length; n++) if (headings[n].from <= pos) current = n;
-    if (scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2) {
-      const caret = view.state.selection.main.head;
-      let at = -1;
-      for (let n = 0; n < headings.length; n++) if (headings[n].from <= caret) at = n;
+    if (jumped) {
+      const left = jumped.view !== view || view.state.selection.main.head !== jumped.pos ||
+        (jumped.top !== null && Math.abs(scroller.scrollTop - jumped.top) > 1);
+      if (left) jumped = null;
+      else jumped.top ??= scroller.scrollTop;
+    }
+    const atEnd = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+    if (jumped && atEnd) {
+      const at = headings.findIndex((hd) => hd.from === jumped!.pos);
       const top = at > current ? view.lineBlockAt(headings[at].from).top + view.documentTop : NaN;
       if (top >= box.top - 1 && top < box.bottom) current = at;
     }
@@ -209,12 +219,27 @@ export function createOutlineView(ws: Workspace): SideView {
     const next = active ? ws.view.dom.closest<HTMLElement>(".view-content") ?? ws.view.scrollDOM : null;
     if (next === scroller) return;
     scroller?.removeEventListener("scroll", follow);
+    scroller?.removeEventListener("pointerup", caretMoved);
+    scroller?.removeEventListener("keyup", caretMoved);
     scroller = next;
     scroller?.addEventListener("scroll", follow, { passive: true });
+    scroller?.addEventListener("pointerup", caretMoved);
+    scroller?.addEventListener("keyup", caretMoved);
+  }
+
+  /** The user may have moved the caret off a heading jumped to: look again (the jump then ends). */
+  function caretMoved() {
+    if (jumped) requestAnimationFrame(follow);
   }
 
   query.addEventListener("input", paint);
+  // After the jump's scroll (CodeMirror measures and scrolls in the frame the dispatch asked for).
+  ws.onHeadingJump((view, pos) => {
+    jumped = { view, pos, top: null };
+    if (active) requestAnimationFrame(follow);
+  });
   ws.on((change) => {
+    if (change === "show" || change === "pane") jumped = null;
     if (!active) return;
     watchScroll();
     if (change === "doc") {

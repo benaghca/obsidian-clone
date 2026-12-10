@@ -5,9 +5,11 @@
 //   marks that heading as the current section (it marks the section at the top edge, so a centred
 //   heading left the one above it marked).
 // - A link to a block ([[Note#^id]]) still puts the block in the middle of the view (review r1).
-// - A last heading with little under it cannot reach the top: at the end of the note the outline marks the section
-//   holding the caret when its heading is on screen, so a click on the last heading marks it; a
-//   scroll back up returns to the top-edge rule (review r1).
+// - A heading in the last screenful cannot reach the top. After a jump to one (outline click or
+//   link), while the view cannot scroll any further, the outline marks that heading (review r1).
+//   That includes a short note with no scroll range, and a second jump that does not scroll at all.
+//   The rule lasts only as long as the jump: moving the caret or scrolling away and back returns
+//   to the top-edge rule (review r2).
 // - Ctrl+H with the caret in the find field opens the replace row and moves the caret into it.
 // - The replace row reads like the find row: its field has the same box, and its buttons say
 //   "Replace" and "Replace all" in the normal text colour (they were lowercase in the button's
@@ -17,7 +19,7 @@ import { withBrowser, sleep } from './browser.mjs';
 // Point 20.6 carries the block id ^mid, with 19 sections above it and 20 below.
 const item = (n, i) => `- Point ${n}.${i + 1}: some words about the topic.${n === 20 && i === 5 ? ' ^mid' : ''}`;
 const section = (n) => `## Section ${n}\n\n${Array.from({ length: 12 }, (_, i) => item(n, i)).join('\n')}\n`;
-const LONG = `# SB long\n\nJump to [[#Section 33]] or to [[#^mid]].\n\n${Array.from({ length: 40 }, (_, i) => section(i + 1)).join('\n')}\n## Last words\n\nA short last section.\n`;
+const LONG = `# SB long\n\nJump to [[#Section 33]] or to [[#^mid]].\n\n${Array.from({ length: 40 }, (_, i) => section(i + 1)).join('\n')}\n## Penultimate\n\nSee [[#Last words]] or back to [[#Penultimate]].\n\n## Last words\n\nA short last section.\n`;
 
 await withBrowser(async ({ send, run, press, chord, click, move, point, check, open }) => {
   const target = (n, i) => `- Point ${n}.${i + 1}:`;
@@ -67,7 +69,7 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   // ---- outline click
   await open('SB long.md', LONG, 300);
   await run(() => grove.run('outline:open'));
-  check(await wait(() => run(() => document.querySelectorAll('.outline-item').length === 42)), 'the outline lists the note, its 40 sections and the last one');
+  check(await wait(() => run(() => document.querySelectorAll('.outline-item').length === 43)), 'the outline lists the note, its 40 sections and the last two');
   await clickAt(await outlineRow('Section 20'));
   let at = await where('## Section 20\n');
   check(at.caret, 'a click on "Section 20" in the outline puts the caret on that heading');
@@ -104,24 +106,79 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   check(at.caret, 'the caret is on the linked block');
   check(centred(at), `a block link from another note puts the block in the middle of the view (${at.offset}px of ${at.height}px)`);
 
-  // ---- the last heading, with one line under it: it cannot reach the top, and the outline still marks it
+  // ---- the last screenful: Penultimate and Last words cannot reach the top
+  const edge = () => run(() => {
+    const view = ws.view;
+    const scroller = view.dom.closest('.view-content') ?? view.scrollDOM;
+    const docTop = view.documentTop - scroller.getBoundingClientRect().top;
+    const upTo = docTop >= 0 ? 0 : view.state.doc.lineAt(view.lineBlockAtHeight(-docTop).from).to;
+    const above = [...view.state.doc.sliceString(0, upTo).matchAll(/^#+ (.*)$/gm)].pop()?.[1] ?? '';
+    return { above, marked: document.querySelector('.outline-item.is-active .tree-item-inner')?.textContent ?? '' };
+  });
+  const editor = await run(() => { const r = (ws.view.dom.closest('.view-content') ?? ws.view.scrollDOM).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  const wheel = async (deltaY, times) => {
+    await move(editor);
+    for (let i = 0; i < times; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...editor, deltaX: 0, deltaY }); await sleep(60); }
+    await sleep(250);
+  };
   await clickAt(await outlineRow('Last words'));
   at = await where('## Last words\n');
   check(at.caret && at.atEnd && at.offset > 40 && at.offset < at.height, `a click on the last heading scrolls to the end, with the heading on screen (${at.offset}px of ${at.height}px)`);
   check(at.marked === 'Last words', `at the end of the note the outline marks the clicked last heading (${at.marked})`);
-  const editor = await run(() => { const r = (ws.view.dom.closest('.view-content') ?? ws.view.scrollDOM).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
-  await move(editor);
-  for (let i = 0; i < 3; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...editor, deltaX: 0, deltaY: -150 }); await sleep(60); }
-  await sleep(200);
-  const up = await run(() => {
-    const view = ws.view;
-    const scroller = view.dom.closest('.view-content') ?? view.scrollDOM;
-    const docTop = view.documentTop - scroller.getBoundingClientRect().top;
-    const line = view.state.doc.sliceString(0, view.state.doc.lineAt(view.lineBlockAtHeight(-docTop).from).to);
-    const above = [...line.matchAll(/^## (.*)$/gm)].pop()?.[1] ?? '';
-    return { above, marked: document.querySelector('.outline-item.is-active .tree-item-inner')?.textContent ?? '' };
-  });
-  check(up.marked !== 'Last words' && up.marked === up.above, `scrolled back up from the end, the outline marks the section at the top edge again (${up.marked}, top edge in ${up.above})`);
+  const scrollTop = () => run(() => (ws.view.dom.closest('.view-content') ?? ws.view.scrollDOM).scrollTop);
+  const endTop = await scrollTop();
+  const atEnd = () => run(() => { const s = ws.view.dom.closest('.view-content') ?? ws.view.scrollDOM; return `${s.scrollTop}+${s.clientHeight}/${s.scrollHeight}:${s.scrollTop + s.clientHeight >= s.scrollHeight - 2}`; });
+  // Two more jumps at the same scroll position, one from the outline and one from links in the note.
+  await clickAt(await outlineRow('Penultimate'));
+  at = await where('## Penultimate\n');
+  check(at.caret && await scrollTop() === endTop, `a click on "Penultimate" in the outline moves the caret, not the scroll (${await scrollTop()} vs ${endTop})`);
+  check(at.marked === 'Penultimate', `and the outline marks "Penultimate", not the heading jumped to before (${at.marked})`);
+  await clickAt(await link('Last words', false));
+  at = await where('## Last words\n');
+  check(at.caret && await scrollTop() === endTop, 'a click on [[#Last words]] in the last screenful moves the caret, not the scroll');
+  check(at.marked === 'Last words', `and the outline marks "Last words" (${at.marked})`);
+  await clickAt(await link('Penultimate', false));
+  at = await where('## Penultimate\n');
+  check(at.caret && at.marked === 'Penultimate', `a click on [[#Penultimate]] at the same scroll marks "Penultimate" (${at.marked})`);
+
+  // The jump ends when the user moves the caret: a click in the text under "Last words" (a section whose
+  // heading is on screen below the top edge) marks the top-edge section, not the caret's.
+  const textOf = await run((text) => {
+    const line = [...document.querySelectorAll('.cm-content .cm-line')].find((l) => l.textContent.includes(text));
+    const r = line.getBoundingClientRect();
+    return { x: r.x + 60, y: r.y + r.height / 2 };
+  }, 'A short last section.');
+  await clickAt(textOf);
+  let e = await edge();
+  check(await run(() => ws.view.state.doc.lineAt(ws.view.state.selection.main.head).text === 'A short last section.'), 'a click in the text under "Last words" puts the caret there');
+  check(e.marked === e.above && e.marked !== 'Last words' && e.marked !== 'Penultimate', `with the caret moved by the user, the outline marks the section at the top edge again (${e.marked}, top edge in ${e.above})`);
+  // Review r2: a caret placed by the user is not a jump. Wheel up, then back to the end: still the top edge.
+  await wheel(-150, 3);
+  await wheel(150, 12);
+  e = await edge();
+  let end = await atEnd();
+  check(end.endsWith(':true'), `the wheel brings the note back to its end (${end})`);
+  check(e.marked === e.above && e.marked !== 'Last words', `back at the end after a scroll, the caret's section is not marked; the top edge is (${e.marked}, top edge in ${e.above})`);
+
+  // A jump, then a scroll away and back: the jump has ended, the top-edge rule holds.
+  await clickAt(await outlineRow('Last words'));
+  check((await edge()).marked === 'Last words', 'a click on "Last words" in the outline marks it again');
+  await wheel(-150, 3);
+  e = await edge();
+  check(e.marked !== 'Last words' && e.marked === e.above, `scrolled back up from the end, the outline marks the section at the top edge (${e.marked}, top edge in ${e.above})`);
+  await wheel(150, 12);
+  e = await edge();
+  end = await atEnd();
+  check(end.endsWith(':true') && e.marked === e.above && e.marked !== 'Last words', `scrolled back to the end, the old jump is over: the top edge is marked (${e.marked}, top edge in ${e.above}; ${end})`);
+
+  // ---- a short note with no scroll range: a jump to its second heading marks it
+  await open('SB short.md', '# Short\n\n## One\n\nA line.\n\n## Two\n\nAnother line.\n', 300);
+  check(await wait(() => run(() => [...document.querySelectorAll('.outline-item')].map((r) => r.textContent).join('|') === 'Short|One|Two')), 'the outline lists the short note');
+  const range = await run(() => { const s = ws.view.dom.closest('.view-content') ?? ws.view.scrollDOM; return s.scrollHeight - s.clientHeight; });
+  check(range <= 0, `the short note has no scroll range (${range}px)`);
+  await clickAt(await outlineRow('Two'));
+  at = await where('## Two\n');
+  check(at.caret && at.marked === 'Two', `in a note with no scroll range, a click on "Two" in the outline marks it (${at.marked})`);
 
   // ---- find, then Ctrl+H from the find field
   await open('SB replace.md', '# Replace\n\nalpha beta alpha gamma alpha\n', 300);

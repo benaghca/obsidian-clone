@@ -145,3 +145,70 @@ r1 checks, all through gheavy:
   Then, back to back in one job, it passed all 112 checks on r1 twice, but failed the same "List
   embedded" check on f220b36's source. Its own merge note (776407b) already records a flaky
   run, so this is timing, not r1.
+
+## Review r2 fixes
+
+Review SB r2 of 55f58f0: FAIL, no blocker. Its three should-fix items are one theme, the outline at
+the end of a note. They are fixed with one change: the end-of-note rule now belongs to a heading
+jump.
+
+- **The workspace announces heading jumps.**
+  - `Workspace.onHeadingJump(fn)` is a dedicated emitter, like `onMove`, so other `ws.on`
+    listeners see nothing new.
+  - It is called with the editor and the heading's position after every top-aligned heading jump:
+    `jumpTo(.., "start")` (outline click and same-note heading links) and the instant path in
+    `open()` (a heading link into another note).
+  - Block and line jumps don't emit it.
+- **The outline keeps that jump** (`jumped`: editor, position, and the scroll it left), and looks
+  again on the next frame, after CodeMirror's scroll.
+  - A second jump that does not scroll, from the outline or a link, therefore marks the new heading
+    (r2 item 2).
+  - While the jump stands and the view cannot scroll any further, the jumped heading is marked when
+    it is on screen.
+  - "Cannot scroll further" is `scrollTop + clientHeight >= scrollHeight - 2`, so a note with no
+    scroll range counts too. The `scrollTop > 0` requirement is gone (r2 item 1).
+- **A jump ends** when the caret is no longer on the heading or the scroll differs from where the
+  jump left it (more than 1px), and when the pane shows another note ("show"/"pane").
+  - The outline also re-checks on `pointerup` and `keyup` in the note, so a caret the user moves
+    ends the jump at once.
+  - A caret the user places is never a jump, so wheeling up and back to the end marks the top-edge
+    section, not the caret's (r2 item 3).
+- **Nit:** `headings.ts` exports `isBlockTarget(heading)`. `headingPos` and `workspace.open` both
+  use it, so the classification lives in one place.
+- Left alone, as the brief says: RA's widened vault guard (main c8158f5 has the same).
+
+Tests added to `scripts/test-s1208-sb.mjs`, which now has 41 checks. The long note now ends with
+"Penultimate" (with `[[#Last words]]` and `[[#Penultimate]]` in its text) and "Last words"; neither
+can reach the top.
+- Outline "Last words", then outline "Penultimate": the scroll is unchanged and "Penultimate" is
+  marked.
+- Then links `[[#Last words]]` and `[[#Penultimate]]` at the same scroll: each is marked in turn.
+- A real click in the text under "Last words": the top-edge section is marked. Three wheel notches
+  up, then back to the end: still the top edge, not "Last words".
+- Outline "Last words" again, wheel up (top edge), wheel back to the end: the top edge, not "Last
+  words".
+- A short note, `SB short.md`, with no scroll range (0px): a click on "Two" in the outline marks
+  "Two".
+
+Results by tree:
+
+| Tree | Checks failing | Which |
+|------|----------------|-------|
+| r2 | 0 of 41 | none |
+| 55f58f0 | 5 | "Last words" after a jump that does not scroll (marked "Penultimate"); caret moved by the user; back at the end after a scroll, twice (marked "Last words"); no scroll range (marked "Short") |
+| b02b993 | 20 | |
+
+Real app, private headless sway, real hover and clicks, using scratch notes in
+/tmp/grove-s1208-sb-vault (`Notes/SB jumps.md` now ends with Penultimate and Last words; there is
+also `Notes/SB short.md`):
+- SB short, outline "Two": "Two" marked (f-02).
+- SB jumps, outline "Last words": the note at its end, "Last words" marked (f-04).
+- The `Penultimate` link in the text: no scroll, "Penultimate" marked (f-05).
+- A click in "A short last section.": Section 40, the top edge, marked (f-06).
+- Wheel up 3 and back to the end: Section 40, not "Last words" (f-07).
+
+r2 checks, all through gheavy (08:31–08:57):
+- tsc passed, and test-s1208-sb, test-r27o and test-link-subpaths passed.
+- 122 of the 124 `test`/`posttest` commands passed, test-bases-card-links included.
+- The two that failed are test-r27a and test-r27g, with the same assertions as on b02b993, so they
+  were already failing.
