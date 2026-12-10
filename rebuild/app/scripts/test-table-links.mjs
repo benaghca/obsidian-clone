@@ -179,6 +179,22 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   await press('Escape');
   await resize(1280);
 
+  // A menu update that arrives after the cell was left (the alias source answering late) is harmless.
+  await slowAliases();
+  try {
+    await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(2, 3)));
+    await sleep(150);
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
+    await type(' [[');
+    await until(async () => (await menu()).length > 0, 'the menu is open with the aliases pending');
+    await click(await run(() => { const r = ws.view.contentDOM.lastElementChild.getBoundingClientRect(); return { x: r.left + 40, y: r.top + r.height / 2 }; }));
+    await sleep(3200);
+    check(!await inCell(), 'the cell was left with the menu open; the late alias answer raised no error (the run fails on any browser exception)');
+  } finally {
+    await realAliases();
+  }
+
   // The note outside the table still has its own menu.
   await click(await run(() => { const r = ws.view.contentDOM.lastElementChild.getBoundingClientRect(); return { x: r.left + 40, y: r.top + r.height / 2 }; }));
   await sleep(100);

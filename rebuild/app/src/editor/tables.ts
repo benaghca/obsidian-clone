@@ -247,6 +247,9 @@ export class TableWidget extends BlockWidget {
             cellView.update(trs);
             if (syncing) return;
             for (const tr of trs) {
+              // The [[ menu's own updates (a late result, closing on blur) change neither text nor caret, and
+              // can arrive after the cell was left and `range` cleared: nothing to carry to the note.
+              if (!tr.docChanged && !tr.selection) continue;
               const at = range!.from;
               const changes: { from: number; to: number; insert: string }[] = [];
               tr.changes.iterChanges((f, t, _f, _t, insert) => changes.push({ from: at + f, to: at + t, insert: insert.toString() }));
