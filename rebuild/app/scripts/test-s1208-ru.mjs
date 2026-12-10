@@ -101,6 +101,8 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, double, mov
   const rest = await line();
   const from = 'intro\n'.length, mid = from + '![[Doc.pdf]]'.length, end = mid + '![[Doc2.pdf]]'.length;
   check(rest.shown.length === 0, `with the caret elsewhere, no buffer on the PDF line takes room (${JSON.stringify(rest)})`);
+  await run(() => { window.pdfFrames = [...document.querySelectorAll('.cm-content .pdf-embed iframe')]; });
+  const sameFrames = () => run(() => { const now = [...document.querySelectorAll('.cm-content .pdf-embed iframe')]; return now.length === 2 && now.every((f, i) => f === window.pdfFrames[i]); });
   await click('.cm-content > .cm-line:first-child');
   await press('End'); await press('ArrowRight'); await sleep(150);
   let at = await line();
@@ -109,15 +111,18 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, double, mov
   await press('End'); await sleep(150);
   at = await line();
   check(at.head === mid && at.shown.join() === '2,3' && at.height - rest.height <= 40, `End from there stops between the two PDFs, and only the buffers between them take room, one line (${JSON.stringify(at)})`);
+  check(await sameFrames(), 'the caret at the line\'s start, then between the PDFs: neither PDF is drawn again (same viewer frames, nothing reloaded)');
   await type('Z');
   check(await doc() === 'intro\n![[Doc.pdf]]Z![[Doc2.pdf]]\nafter', `typed between the two PDFs, Z lands there (${JSON.stringify(await doc())})`);
   await chord('z'); await sleep(150);
   check(await doc() === 'intro\n![[Doc.pdf]]![[Doc2.pdf]]\nafter', 'Ctrl+Z takes it out again');
+  await run(() => { window.pdfFrames = [...document.querySelectorAll('.cm-content .pdf-embed iframe')]; });
   await click('.cm-content > .cm-line:first-child');
   await press('End'); await press('ArrowRight'); await press('End'); await press('End'); await sleep(150);
   at = await line();
   check(at.head === end && at.shown.length === 1 && at.shown[0] === at.count - 1, `End again: the line's end, and only the buffer after the last PDF takes room (${JSON.stringify(at)})`);
   check(at.height - rest.height <= 40, `and the line grows by one line at most (${rest.height} -> ${at.height})`);
+  check(await sameFrames(), 'the caret at the line\'s end: neither PDF is drawn again (same viewer frames, nothing reloaded)');
   await type('W');
   check(await doc() === 'intro\n![[Doc.pdf]]![[Doc2.pdf]]W\nafter', `typed at the line's end, W lands there (${JSON.stringify(await doc())})`);
   await chord('z'); await sleep(150);

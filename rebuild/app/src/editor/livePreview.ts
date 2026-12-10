@@ -554,24 +554,8 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   }
 
   decos.push(...footnoteDecorations(state, view, ranges, sel, reading, state.field(tableSource, false) ?? null));
-  // The caret at the end (or start) of a line, or between two embeds: if a block-level embed is
-  // drawn there, the widget buffer between it and the caret keeps its box on this line (blocks.css
-  // hides it elsewhere, so that no empty line shows beside the embed). Without it the caret has no
-  // place there, and the browser puts the selection at the note's start, where typed keys would go.
-  const widgetAt = (at: number, side: "from" | "to") => decos.some((d) => d[side] === at && d.from < d.to && !!d.value.spec.widget);
-  for (const r of sel) {
-    if (r.from !== r.to) continue;
-    const line = doc.lineAt(r.to);
-    if (line.from === line.to) continue;
-    if (r.to === line.to) decos.push(caretAfter.range(line.from));
-    else if (r.to === line.from) decos.push(caretBefore.range(line.from));
-    else if (/^[\])]!/.test(doc.sliceString(r.to - 1, r.to + 1)) && widgetAt(r.to, "to") && widgetAt(r.to, "from")) decos.push(caretBetween.range(line.from));
-  }
   return decos;
 }
-const caretAfter = Decoration.line({ class: "cm-caret-after" });
-const caretBefore = Decoration.line({ class: "cm-caret-before" });
-const caretBetween = Decoration.line({ class: "cm-caret-between" });
 
 
 // Rendered text (callout bodies, table cells, embedded notes) looks like Reading view.
@@ -762,4 +746,39 @@ const readingGaps = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
-export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];
+/**
+ * The caret beside a block-level embed (a note, PDF, web page, ...). blocks.css hides the widget
+ * buffers next to such an embed, so that no empty line shows beside it; that leaves the caret no
+ * place there, and the browser moves it (Chromium to the note's start), where typed keys would go.
+ * So the embed just before the caret gets `is-caret-after` and the one just after it
+ * `is-caret-before`, and the buffer between it and the caret keeps its box. The class goes on the
+ * widget's own element, which CodeMirror leaves alone: a line decoration would draw the embed
+ * again (reloading a PDF or web page) each time the caret came to or left its line's edge. Run as
+ * each update ends, with the DOM and the caret's DOM position already in place.
+ */
+const besideCaret = new WeakMap<EditorView, HTMLElement[]>();
+const caretEmbeds = EditorView.updateListener.of((u) => {
+  const { view } = u;
+  const marked = besideCaret.get(view) ?? [];
+  for (const el of marked) el.classList.remove("is-caret-after", "is-caret-before");
+  marked.length = 0;
+  besideCaret.set(view, marked);
+  const decos = view.plugin(livePreviewPlugin)?.decorations;
+  if (!decos) return;
+  for (const r of view.state.selection.ranges) {
+    if (!r.empty) continue;
+    const sides: [number, string][] = [];
+    decos.between(r.head, r.head, (from, to, d) => {
+      if (from < to && d.spec.widget) sides.push([from, to === r.head ? "is-caret-after" : from === r.head ? "is-caret-before" : ""]);
+    });
+    if (!sides.some(([, cls]) => cls)) continue;
+    const at = view.domAtPos(r.head).node;
+    const line = (at instanceof Element ? at : at.parentElement)?.closest(".cm-line");
+    for (const el of line?.querySelectorAll<HTMLElement>(":scope > .block-embed, :scope > .cm-reading-text > .block-embed") ?? []) {
+      const side = sides.find(([from]) => from === view.posAtDOM(el));
+      if (side?.[1]) { el.classList.add(side[1]); marked.push(el); }
+    }
+  }
+});
+
+export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, caretEmbeds, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];
