@@ -554,21 +554,24 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   }
 
   decos.push(...footnoteDecorations(state, view, ranges, sel, reading, state.field(tableSource, false) ?? null));
-  // The caret at the end (or start) of a line: if a block-level embed is drawn there, the widget
-  // buffer between it and the caret keeps its box on this line (blocks.css hides it elsewhere, so
-  // that no empty line shows beside the embed). Without it the caret has no place there, and the
-  // browser puts the selection at the note's start, where typed keys would then go.
+  // The caret at the end (or start) of a line, or between two embeds: if a block-level embed is
+  // drawn there, the widget buffer between it and the caret keeps its box on this line (blocks.css
+  // hides it elsewhere, so that no empty line shows beside the embed). Without it the caret has no
+  // place there, and the browser puts the selection at the note's start, where typed keys would go.
+  const widgetAt = (at: number, side: "from" | "to") => decos.some((d) => d[side] === at && d.from < d.to && !!d.value.spec.widget);
   for (const r of sel) {
     if (r.from !== r.to) continue;
     const line = doc.lineAt(r.to);
     if (line.from === line.to) continue;
     if (r.to === line.to) decos.push(caretAfter.range(line.from));
     else if (r.to === line.from) decos.push(caretBefore.range(line.from));
+    else if (/^[\])]!/.test(doc.sliceString(r.to - 1, r.to + 1)) && widgetAt(r.to, "to") && widgetAt(r.to, "from")) decos.push(caretBetween.range(line.from));
   }
   return decos;
 }
 const caretAfter = Decoration.line({ class: "cm-caret-after" });
 const caretBefore = Decoration.line({ class: "cm-caret-before" });
+const caretBetween = Decoration.line({ class: "cm-caret-between" });
 
 
 // Rendered text (callout bodies, table cells, embedded notes) looks like Reading view.

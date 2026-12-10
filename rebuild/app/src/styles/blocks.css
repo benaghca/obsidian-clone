@@ -63,12 +63,15 @@
 .markdown-embed-title:empty {
   display: none;
 }
-/* ...but not on the caret's line, beside the caret: at the line's end (or start) it is the caret's
-   only place (livePreview.ts adds the class). */
-.cm-line.cm-caret-after > .block-embed + .cm-widgetBuffer,
-.cm-line.cm-caret-after > .cm-reading-text > .block-embed + .cm-widgetBuffer,
-.cm-line.cm-caret-before > .cm-widgetBuffer:has(+ .block-embed),
-.cm-line.cm-caret-before > .cm-reading-text > .cm-widgetBuffer:has(+ .block-embed) {
+/* ...but not beside the caret: at the line's end, at its start, or between two embeds (the two
+   buffers there share one line box), it is the caret's only place (livePreview.ts adds the class).
+   Only there: a buffer at another embed on the line would add an empty line there. */
+.cm-line.cm-caret-after > .block-embed + .cm-widgetBuffer:last-child,
+.cm-line.cm-caret-after > .cm-reading-text:last-child > .block-embed + .cm-widgetBuffer:last-child,
+.cm-line.cm-caret-before > .cm-widgetBuffer:first-child:has(+ .block-embed),
+.cm-line.cm-caret-before > .cm-reading-text:first-child > .cm-widgetBuffer:first-child:has(+ .block-embed),
+.cm-line.cm-caret-between :is(.block-embed + .cm-widgetBuffer):has(+ .cm-widgetBuffer + .block-embed),
+.cm-line.cm-caret-between :is(.block-embed + .cm-widgetBuffer + .cm-widgetBuffer):has(+ .block-embed) {
   display: inline;
 }
 
@@ -77,6 +80,11 @@
    buffers above have a box: an inline box beside a block adds an empty line above and below. */
 .cm-reading-text:has(> .block-embed) {
   display: contents;
+}
+/* ...except beside the caret (below): there it is a block, as Chromium moves a caret, or the text
+   typed there, out of a span with no box. */
+.cm-line:is(.cm-caret-after, .cm-caret-before, .cm-caret-between) > .cm-reading-text:has(> .block-embed) {
+  display: block;
 }
 /* The line then holds the embed's margins (they would collapse through it, outside the box
    CodeMirror measures). */

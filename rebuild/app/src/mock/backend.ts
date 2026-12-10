@@ -152,7 +152,9 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     if (typeof asked !== "string" || asked !== vault.path) throw new Error("file recovery is for a different vault");
   };
   if (vault.path === SAMPLE_PATH) {
-    for (const [path, content] of Object.entries(vaultFiles)) put(path, content);
+    // `?nowelcome`: the sample vault without Welcome.md (a vault's first open with nothing to show).
+    const welcome = !new URLSearchParams(location.search).has("nowelcome");
+    for (const [path, content] of Object.entries(vaultFiles)) if (welcome || path !== "Welcome.md") put(path, content);
     // Opt-in files for the startup-chunk restore check. A normal load stays the sample vault.
     if (new URLSearchParams(location.search).has("l2fixtures")) {
       put("L2.canvas", "{\"nodes\":[],\"edges\":[]}\n");
