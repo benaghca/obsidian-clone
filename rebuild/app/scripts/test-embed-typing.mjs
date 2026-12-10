@@ -393,14 +393,19 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   check(await wait('.cm-content table'), 'the table is drawn');
   await click('.cm-content table tbody td:first-child');
   await press('End');
+  const cellOf = () => run(() => { const td = document.activeElement?.closest('.cm-table-cell')?.closest('td, th'); return td ? td.cellIndex : -1; });
   await type(' ![[Doc.pdf');
-  // Escape closes the [[ menu (Tab would pick from it); Tab then goes to the next cell.
+  // Escape closes the [[ menu and keeps the cell (Tab would pick from the menu); Tab then goes to the next cell.
   await press('Escape');
+  check(await cellOf() === 0, 'Escape closed the menu and left the caret in the first cell');
   await press('Tab');
+  check(await cellOf() === 1, 'Tab then moved to the second cell');
   await press('End');
   await type(' ![[Broken.pdf');
   await press('Escape');
+  check(await cellOf() === 1, 'Escape closed the second menu and left the caret in the second cell');
   await press('Escape');
+  check(await cellOf() === -1, 'a second Escape left the cell');
   await click('.cm-content > .cm-line:last-child');
   check(await wait('.cm-content table .pdf-embed .pdf-embed-hold') && await count('.cm-content table .pdf-embed .pdf-embed-hold') === 2, 'both PDFs typed into the table wait');
   await clickOn(await showOf('Doc.pdf', '.cm-content table'));

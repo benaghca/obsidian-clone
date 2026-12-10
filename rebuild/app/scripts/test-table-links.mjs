@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { withBrowser, sleep } from './browser.mjs';
 
-const TABLE = '# Plan\n\n| Area | Owner | Notes |\n| --- | --- | --- |\n| Budget | Ada | |\n| Hiring | Ivo | |\n\nAfter the table.\n';
+const TABLE = '# Plan\n\n| Area | Owner | Notes |\n| --- | --- | --- |\n| Budget | Ada | |\n| Hiring | Ivo | |\n| Ops | Zed | |\n\nAfter the table.\n';
 
 await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   await run(async () => {
@@ -48,6 +48,9 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   await until(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, TIP), 'the menu is placed');
   const where = await run(() => { const tip = document.querySelector('.cm-tooltip.cm-link-suggest.cm-cell-suggest').getBoundingClientRect(), c = document.activeElement.closest('.cm-table-cell').getBoundingClientRect(); return { tip: [tip.left, tip.top, tip.right, tip.bottom].map(Math.round), cell: [c.left, c.top, c.right, c.bottom].map(Math.round), width: innerWidth, height: innerHeight }; });
   check(where.tip[1] >= where.cell[3] - 2 && where.tip[0] >= where.cell[0] - 2 && where.tip[0] < where.cell[2] + 40 && where.tip[2] <= where.width, `the menu sits under the cell, on screen ${JSON.stringify(where)}`);
+  // Anchored at the brackets: the menu's left edge is where `[[` ends, not just somewhere in the cell.
+  const anchor = await run(() => { const line = document.activeElement.closest('.cm-table-cell').querySelector('.cm-line'); const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT); for (let n = walker.nextNode(); n; n = walker.nextNode()) { const at = n.data.indexOf('[['); if (at >= 0) { const r = document.createRange(); r.setStart(n, at); r.setEnd(n, at + 2); return r.getBoundingClientRect().right; } } return null; });
+  check(anchor != null && Math.abs(where.tip[0] - anchor) <= 12, `the menu starts where the brackets end (menu ${where.tip[0]}, brackets ${Math.round(anchor)})`);
   check(await run(tip => !!document.querySelector(`${tip} .cm-link-suggest-footer`), TIP), 'with the same footer hint as in the note');
   check(await run(() => [...document.querySelectorAll('.cm-tooltip.cm-link-suggest')].filter(t => t.getBoundingClientRect().top > -1000).length) === 1, 'one menu is showing, not two');
   check(await inCell(), 'the caret is in the cell');
@@ -58,15 +61,19 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   await until(async () => (await menu()).length === 0, 'Escape closes the menu');
   const afterEsc = { inCell: await inCell(), row: await row('Budget'), active: await run(() => document.activeElement?.className) };
   check(afterEsc.inCell && afterEsc.row.includes('[[]]'), `Escape closed ${JSON.stringify(afterEsc)}: it closed the menu and left the cell as it was ([[]])`);
-  await type('Hir');
-  await until(async () => (await menu()).includes('Hiring Plan'), 'typing in the brackets reopens the menu');
+  await type('Plan');
+  await until(async () => { const m = await menu(); return m.includes('Hiring Plan') && m.includes('Budget Plan') && m; }, 'typing in the brackets reopens the menu with several choices');
   check(await inCell(), 'the cell still has the caret after Escape and more typing');
 
-  // The arrows move, Enter picks; the row keeps its three cells.
+  // The arrows move the highlight (they act on the menu, not on the cell); Enter picks the one reached.
   await settle();
+  const before = await selected();
   await press('ArrowDown');
-  check(await selected() === 'Hiring Plan', 'the arrow keys work on the menu, not on the cell (Hiring Plan is selected)');
   await settle();
+  const after = await selected();
+  check(before && after && before !== after, `ArrowDown moves the highlight (${before} to ${after})`);
+  for (let i = 0; i < 8 && await selected() !== 'Hiring Plan'; i++) { await press('ArrowDown'); await settle(); }
+  assert.equal(await selected(), 'Hiring Plan');
   await press('Enter');
   await until(async () => (await row('Budget'))?.includes('[[Hiring Plan]]'), 'Enter inserts the link');
   const line = await row('Budget');
@@ -102,6 +109,48 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   assert.ok(aliased.includes('[[Budget Plan\\|Bud]]'), aliased);
   assert.equal(cells(aliased).length, 3, aliased);
   check(true, `an alias is written [[Budget Plan\\|Bud]] and the row keeps its 3 cells (${aliased})`);
+
+  // The menu is on screen while the alias source is still working: its keys are still the menu's.
+  await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); const index = propertyIndex(ws); window.realNotes = index.notes; index.notes = function () { return new Promise(resolve => setTimeout(() => resolve(window.realNotes.call(this)), 2500)); }; });
+  await click(cell(3, 3));
+  await sleep(150);
+  await type('[[');
+  await until(async () => (await menu()).includes('Budget Plan'), 'the note names show while the aliases are pending');
+  await settle();
+  await press('Escape');
+  await until(async () => (await menu()).length === 0, 'Escape closes the menu while another source is pending');
+  const pendingEsc = { inCell: await inCell(), row: await row('Ops') };
+  check(pendingEsc.inCell && pendingEsc.row.includes('[[]]'), `Escape with the aliases pending closed the menu and kept the cell (${JSON.stringify(pendingEsc)})`);
+  await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); propertyIndex(ws).notes = window.realNotes; });
+
+  // Modified keys keep their meaning in the cell: Shift+Enter is a line break, not a pick.
+  await type('Bu');
+  await until(async () => (await menu()).includes('Budget Plan'), 'the menu is back');
+  await settle();
+  await press('Enter', 8);
+  await until(async () => (await row('Ops'))?.includes('<br>'), 'Shift+Enter breaks the line');
+  const broken = await row('Ops');
+  check(!broken.includes('[[Budget Plan]]') && cells(broken).length === 3, `Shift+Enter with a menu open made a <br>, not a pick (${broken})`);
+  await press('Escape');
+  await press('Escape');
+
+  // Near the right edge of the window the menu stays on screen.
+  await send('Emulation.setDeviceMetricsOverride', { width: 640, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await sleep(300);
+  // The Budget cell holds links now; click beside them, at its right edge.
+  await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(1, 3)));
+  await sleep(150);
+  await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
+  await type(' [[');
+  await until(async () => (await menu()).length > 0, 'the menu opens in a narrow window');
+  await until(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, TIP), 'the menu is placed');
+  const narrow = await run(tip => { const r = document.querySelector(tip).getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), width: innerWidth }; }, TIP);
+  check(narrow.left >= 0 && narrow.right <= narrow.width, `in a ${narrow.width}px window the menu stays on screen (${narrow.left} to ${narrow.right})`);
+  await press('Escape');
+  await press('Escape');
+  await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await sleep(200);
 
   // The note outside the table still has its own menu.
   await click(await run(() => { const r = ws.view.contentDOM.lastElementChild.getBoundingClientRect(); return { x: r.left + 40, y: r.top + r.height / 2 }; }));

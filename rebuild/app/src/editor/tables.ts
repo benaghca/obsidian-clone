@@ -2,7 +2,7 @@
 // editor; its changes and selection go to the note's existing undo history.
 // Row/column actions still use the same padded table formatter below.
 
-import { acceptCompletion, closeCompletion, completionStatus, moveCompletionSelection, selectedCompletionIndex } from "@codemirror/autocomplete";
+import { acceptCompletion, closeCompletion, completionStatus, currentCompletions, moveCompletionSelection, selectedCompletionIndex } from "@codemirror/autocomplete";
 import { defaultKeymap, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import { ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, Transaction } from "@codemirror/state";
@@ -199,10 +199,12 @@ export class TableWidget extends BlockWidget {
             // ArrowDown, which count as handled even at the cell's edge): the arrows leave the cell.
             Prec.highest(EditorView.domEventHandlers({ blur() { queueMicrotask(sync); }, keydown(e, cellView) {
               e.stopPropagation();
-              // An open [[ menu has these keys first: Escape closes it, Enter and Tab pick, the arrows move.
+              // A [[ menu on screen has these keys first: Escape closes it, Enter and Tab pick, the arrows move.
               // (Taken here, not left to the menu's keymap: that one ignores keys for 75 ms after it changes,
               // and the cell's own handling of the same keys would then move the caret or leave the cell.)
-              if (completionStatus(cellView.state) === "active") {
+              // Whether it is on screen, not whether another source (the aliases) is still pending; and plain
+              // keys only: Shift+Enter, Shift+Tab, Shift+arrows keep their meaning in the cell.
+              if (currentCompletions(cellView.state).length && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
                 if (e.key === "Escape") { closeCompletion(cellView); return true; }
                 if (e.key === "ArrowDown" || e.key === "ArrowUp") { moveCompletionSelection(e.key === "ArrowDown")(cellView); return true; }
                 if ((e.key === "Enter" || e.key === "Tab") && selectedCompletionIndex(cellView.state) != null) { acceptCompletion(cellView); return true; }

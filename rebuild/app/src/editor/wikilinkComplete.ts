@@ -218,7 +218,9 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
       if (!coords) return { tip, subpath, dx: null, retried };
       const rect = tip.getBoundingClientRect();
       const shift = new DOMMatrix(getComputedStyle(tip).transform).m41;
-      return { tip, subpath, dx: coords.left - (rect.left - shift), retried };
+      // At the brackets when there is room; where the viewport ends the menu otherwise (CodeMirror's own clamp).
+      const left = Math.max(0, Math.min(coords.left, document.documentElement.clientWidth - rect.width - 2));
+      return { tip, subpath, dx: left - (rect.left - shift), retried };
     };
     const write = (data: SuggestPlace | null) => {
       if (!data) return;
