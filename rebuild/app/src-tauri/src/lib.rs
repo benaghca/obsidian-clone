@@ -886,6 +886,32 @@ fn smoke_commands(
 
 #[cfg(test)]
 mod tests {
+    /// A command that takes a `WriteTicket` only gets one through the write ingress: it must be
+    /// listed in `is_write_command` and dispatched by `write_dispatch::run`. File recovery's
+    /// restore and clear were neither, so in the app both failed with "vault write queue is closed".
+    #[test]
+    fn every_ticket_command_goes_through_the_write_ingress() {
+        let lib = include_str!("lib.rs");
+        let dispatch = include_str!("write_dispatch.rs");
+        let (_, rest) = lib.split_once("tauri::generate_handler![").unwrap();
+        let (handler, _) = rest.split_once(']').unwrap();
+        let mut checked = 0;
+        for name in handler.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let head = [format!("fn {name}("), format!("fn {name}<")]
+                .iter()
+                .find_map(|p| lib.find(p.as_str()))
+                .unwrap_or_else(|| panic!("missing fn {name}"));
+            let sig = &lib[head..head + lib[head..].find('{').unwrap()];
+            if !sig.contains("WriteTicket") {
+                continue;
+            }
+            checked += 1;
+            assert!(crate::queue::WriteQueue::is_write_command(name), "{name} takes a WriteTicket but is not a write command");
+            assert!(dispatch.contains(&format!("\"{name}\" =>")), "{name} takes a WriteTicket but write_dispatch::run does not handle it");
+        }
+        assert_eq!(checked, 12, "ticket commands in the handler");
+    }
+
     #[test]
     fn every_command_is_in_build_manifest_and_default_capability() {
         let lib = include_str!("lib.rs");

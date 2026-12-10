@@ -55,6 +55,20 @@ describe("drawingColor", () => {
 });
 
 describe("shapes", () => {
+  it("hangs every line of a text from its top edge, in WebKit too", () => {
+    // WebKit (the app's webview) does not pass dominant-baseline from <text> down to its
+    // <tspan>s, so lines sat on their alphabetic baseline at the element's top: every text was
+    // drawn about one ascent above its box, and a click on the words missed it. Chromium inherits
+    // the property, so only the markup shows it here.
+    const markup = renderDrawing(sceneOf([
+      { id: "t", type: "text", x: 10, y: 20, width: 80, height: 50, fontSize: 20, text: "Shed floor\nDoor" },
+    ])).markup;
+    const spans = [...markup.matchAll(/<tspan[^>]*>/g)].map((m) => m[0]);
+    expect(spans).toHaveLength(2);
+    for (const span of spans) expect(span).toContain('dominant-baseline="text-before-edge"');
+    expect(spans[0]).toContain('y="20"');
+  });
+
   it("escapes file-supplied paint attributes", () => {
     const color = '#fff"/><foreignObject data-injected="yes';
     const markup = renderDrawing(sceneOf([

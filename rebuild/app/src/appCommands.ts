@@ -280,18 +280,20 @@ export function registerAppCommands(parts: AppParts) {
     document.body.classList.add("is-printing");
     target?.classList.add("print-target");
     for (const el of path) el.classList.add("print-path");
-    let printing = true;
-    const done = () => {
-      if (!printing) return;
-      printing = false;
-      document.body.classList.remove("is-printing");
-      target?.classList.remove("print-target");
-      for (const el of path) el.classList.remove("print-path");
-      if (dark) root.classList.replace("theme-light", "theme-dark");
-      if (mode !== "reading") ws.setMode(mode, tab);
-    };
-    window.addEventListener("afterprint", done, { once: true });
-    window.print();
+    // window.print() blocks until its dialog is closed, and WebKitGTK sends no afterprint, so the
+    // page is put back when it returns (after Print or Cancel). It runs two frames late: called at
+    // once, it froze the last frame, the palette that ran it and the note not yet in Reading view.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      try {
+        window.print();
+      } finally {
+        document.body.classList.remove("is-printing");
+        target?.classList.remove("print-target");
+        for (const el of path) el.classList.remove("print-path");
+        if (dark) root.classList.replace("theme-light", "theme-dark");
+        if (mode !== "reading") ws.setMode(mode, tab);
+      }
+    }));
   };
 
   const editorCommand = (id: string, name: string, icon: IconName | undefined, run: (view: EditorView) => boolean, hotkeys?: Command["hotkeys"]): Command => ({
