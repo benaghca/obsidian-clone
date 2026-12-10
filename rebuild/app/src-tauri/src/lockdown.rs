@@ -483,6 +483,7 @@ pub fn is_app_url(url: &Url, dev_url: Option<&Url>) -> bool {
 }
 
 /// A main-frame document. Only the app origin. Registered frame origins are refused.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn main_frame_document_allowed(url: &Url, dev_url: Option<&Url>) -> bool {
     is_app_url(url, dev_url)
 }

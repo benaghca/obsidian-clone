@@ -434,8 +434,7 @@ impl crate::vault::Vault {
                 }
                 Err(e) => return Ok(EditResult::refused(e.to_string())),
             };
-            if full
-                .canonicalize()
+            if fsutil::canonical(&full)
                 .ok()
                 .and_then(|p| fsutil::rel_of(&self.root, &p))
                 .is_none()

@@ -25,6 +25,7 @@ use crate::history::{is_missing, is_not_dir, Dir, Kind};
 use std::ffi::OsStr;
 use std::io;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::SystemTime;
@@ -100,7 +101,10 @@ fn stopped_kept_copies(dir: &Dir) -> Vec<String> {
             if !digits(pid) || !digits(n) {
                 return false;
             }
+            #[cfg(unix)]
             let live = pid == std::process::id().to_string() || Path::new("/proc").join(pid).exists();
+            #[cfg(windows)]
+            let live = pid.parse().map_or(true, |pid| pid == std::process::id() || crate::fsutil::process_alive(pid));
             !live && matches!(dir.classify(OsStr::new(text)), Ok(Kind::File))
         })
         .map(|text| format!(".obsidian/{text}"))
@@ -225,7 +229,11 @@ fn read_in(dir: &Dir, file: &str, label: &str) -> Result<Option<(Vec<u8>, u32)>,
         Err(err) if is_missing(&err) => return Ok(None),
         Err(err) => return Err(err.to_string()),
     };
+    // Windows has no mode bits: a new file takes its folder's access rules, so nothing is copied.
+    #[cfg(unix)]
     let mode = file.metadata().map(|md| md.permissions().mode() & 0o7777).unwrap_or(0o644);
+    #[cfg(windows)]
+    let mode = 0o644;
     let mut bytes = Vec::new();
     file.take(CONFIG_MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -336,7 +344,10 @@ fn write_unversioned(root: &Path, name: &str, content: &str, base: Option<Option
     let staged = (|| {
         let mut out = dir.create_new(temp)?;
         out.write_all(content.as_bytes())?;
+        #[cfg(unix)]
         out.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        #[cfg(windows)]
+        let _ = mode;
         out.sync_all()
     })();
     if let Err(err) = staged {
@@ -445,7 +456,10 @@ fn sweep_own_temps(dir: &Dir, file: &str) {
             .strip_prefix('.')
             .and_then(|rest| rest.strip_prefix(file))
             .is_some_and(|rest| rest.starts_with('.') && rest.matches('.').count() == 3);
+        #[cfg(unix)]
         let live = pid == std::process::id() || Path::new("/proc").join(pid.to_string()).exists();
+        #[cfg(windows)]
+        let live = pid == std::process::id() || crate::fsutil::process_alive(pid);
         if ours && !live && matches!(dir.classify(&name), Ok(Kind::File)) {
             let _ = dir.unlink(&name, false);
         }
@@ -457,7 +471,9 @@ mod tests {
     use super::*;
     use crate::fsutil::tmp_dir;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     #[test]
@@ -496,6 +512,7 @@ mod tests {
         assert_eq!(fs::read_to_string(other.path.join(".obsidian")).unwrap(), "x");
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_obsidian_write_lands_only_on_the_text_it_was_merged_onto() {
         let dir = tmp_dir("cfgio-base");
@@ -686,6 +703,7 @@ mod tests {
         assert_eq!(names_in(&obsidian), ["app.json", "graph.json"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_write_or_confirmation_at_an_older_version_is_refused_and_a_confirmation_writes_nothing() {
         let dir = tmp_dir("cfgio-version");
@@ -737,6 +755,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_write_removes_only_its_own_dead_temps_through_the_folder_handle() {
         let dir = tmp_dir("cfgio-sweep");
@@ -758,6 +777,7 @@ mod tests {
         assert!(obsidian.join("plugins/x").join(dead("app.json")).is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn links_are_refused_in_either_folder_wherever_they_point() {
         let dir = tmp_dir("cfgio-link");

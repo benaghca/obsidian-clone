@@ -12,6 +12,7 @@ use crate::model::{push_change, ChangeKind, FileEntry, VaultChanged};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -51,7 +52,9 @@ pub enum NoteWrite {
 }
 
 /// Linux open flags. A fifo opened without `O_NONBLOCK` waits for a writer.
+#[cfg(unix)]
 const O_NONBLOCK: i32 = 2048;
+#[cfg(unix)]
 const O_NOFOLLOW: i32 = 131_072;
 /// Same bound as file recovery's per-note snapshot. A larger displaced file is not copied.
 const RESTORE_PRESERVE_MAX: u64 = 1024 * 1024;
@@ -150,12 +153,20 @@ impl NoteFormat {
     }
 }
 
+/// Windows: std has no stable file identity in `Metadata`, so `dev` and `ino` are 0 and a
+/// restore compares the modified time and size alone.
 fn disk_version(meta: &fs::Metadata) -> DiskVersion {
     DiskVersion {
         mtime_ms: fsutil::mtime_ms(meta),
         size: meta.len(),
+        #[cfg(unix)]
         dev: meta.dev(),
+        #[cfg(unix)]
         ino: meta.ino(),
+        #[cfg(not(unix))]
+        dev: 0,
+        #[cfg(not(unix))]
+        ino: 0,
     }
 }
 
@@ -164,7 +175,11 @@ fn disk_version(meta: &fs::Metadata) -> DiskVersion {
 /// of the vault), so a note that is a link to another note still saves. It still does not
 /// block on a fifo and still requires a regular file.
 fn open_note_for_save(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
     let file = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)?;
+    // Windows has no FIFO for an open to wait on.
+    #[cfg(windows)]
+    let file = fs::File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
@@ -206,7 +221,10 @@ pub enum BasedWrite {
 /// Open a regular file without following a symlink or blocking on a fifo.
 /// Restore and recovery reads use it; an ordinary save uses [`open_note_for_save`].
 fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
     let file = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK | O_NOFOLLOW).open(path)?;
+    #[cfg(windows)]
+    let file = crate::win::open_no_follow(path, false)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
@@ -359,7 +377,7 @@ impl Vault {
         if !root.is_dir() {
             return Err(format!("not a folder: {}", root.display()));
         }
-        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        let root = fsutil::canonical(&root).map_err(|e| e.to_string())?;
         if let Err(error) = fsutil::sweep_temps(&root) {
             eprintln!("Could not clean abandoned Grove temp files: {error}");
         }
@@ -894,7 +912,12 @@ impl Vault {
         if to_rel.starts_with(&format!("{from_rel}/")) {
             return Err("can't move a folder into itself".into());
         }
-        if to_full.exists() {
+        // Windows names ignore case: `Note.md` to `note.md` is the same file under a new name.
+        #[cfg(windows)]
+        let case_only = to_rel.to_lowercase() == from_rel.to_lowercase() && crate::win::same_file(&from_full, &to_full);
+        #[cfg(not(windows))]
+        let case_only = false;
+        if to_full.exists() && !case_only {
             return Err(format!("already exists: {to_rel}"));
         }
         if let Some(parent) = to_full.parent() {
@@ -3249,6 +3272,8 @@ mod tests {
         let outside = tmp_dir("attach-out");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside.path, dir.path.join("out")).unwrap();
+        #[cfg(not(unix))]
+        let _ = outside;
         let mut vault = Vault::open(dir.path.clone()).unwrap();
         let png = vec![137, 80, 78, 71];
         let made = vault

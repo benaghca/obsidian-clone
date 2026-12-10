@@ -43,6 +43,9 @@ mod vault;
 #[doc(hidden)]
 pub mod vblank;
 mod watch;
+/// Windows forms of the Linux file system calls (`renameat2`, `openat`, `/proc`).
+#[cfg(windows)]
+mod win;
 mod write_dispatch;
 
 use crate::index::NoteProperties;

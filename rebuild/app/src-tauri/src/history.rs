@@ -19,11 +19,16 @@
 //! is the latest text still waiting for its interval.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ffi::{CString, OsStr};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
@@ -57,20 +62,32 @@ const QUEUE_CAP: usize = 32;
 const PAGE_MAX: u32 = 100;
 const MAINTAIN_EVERY: Duration = Duration::from_secs(30);
 
+#[cfg(unix)]
 const O_RDONLY: i32 = 0;
+#[cfg(unix)]
 const O_WRONLY: i32 = 1;
+#[cfg(unix)]
 const O_CREAT: i32 = 64;
+#[cfg(unix)]
 const O_EXCL: i32 = 128;
 /// A fifo opened for reading without this flag waits until some writer opens it.
+#[cfg(unix)]
 const O_NONBLOCK: i32 = 2048;
+#[cfg(unix)]
 const O_NOFOLLOW: i32 = 131_072;
+#[cfg(unix)]
 const O_DIRECTORY: i32 = 65_536;
+#[cfg(unix)]
 const O_CLOEXEC: i32 = 524_288;
 /// Metadata only. Classify uses this so a device node is not opened.
+#[cfg(unix)]
 const O_PATH: i32 = 0o10000000;
+#[cfg(unix)]
 const AT_FDCWD: i32 = -100;
+#[cfg(unix)]
 const AT_REMOVEDIR: i32 = 0x200;
 
+#[cfg(unix)]
 extern "C" {
     fn openat(dirfd: i32, pathname: *const i8, flags: i32, mode: u32) -> i32;
     fn mkdirat(dirfd: i32, pathname: *const i8, mode: u32) -> i32;
@@ -81,7 +98,9 @@ extern "C" {
     fn linkat(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8, flags: i32) -> i32;
 }
 
+#[cfg(unix)]
 const RENAME_NOREPLACE: u32 = 1;
+#[cfg(unix)]
 const RENAME_EXCHANGE: u32 = 2;
 
 #[derive(Clone, Debug)]
@@ -1055,10 +1074,16 @@ fn open_chain(path: &Path, create: bool) -> Result<Dir, String> {
     if !path.is_absolute() {
         return Err("file recovery path escapes".into());
     }
+    #[cfg(unix)]
     let mut dir = Dir::root()?;
+    #[cfg(windows)]
+    let mut dir = Dir::anchor(path)?;
     for component in path.components() {
         match component {
             Component::RootDir => {}
+            // Windows: the drive or share, already opened by `Dir::anchor`.
+            #[cfg(windows)]
+            Component::Prefix(_) => {}
             Component::Normal(name) => dir = step(&dir, name, create)?,
             _ => return Err("file recovery path escapes".into()),
         }
@@ -1487,8 +1512,26 @@ pub(crate) enum Kind {
 /// following a symlink. Settings files (`config_io`) use it too.
 pub(crate) struct Dir {
     file: File,
+    /// Windows has no `openat`: children are reached by path from here, one name at a time,
+    /// each opened without following a link or junction ([`crate::win::open_no_follow`]).
+    #[cfg(windows)]
+    path: std::path::PathBuf,
 }
 
+impl Dir {
+    fn same_dir(&self, name: &OsStr, child: &Dir) -> Result<bool, String> {
+        let again = match self.open_dir_child(name) {
+            Ok(dir) => dir,
+            Err(err) if is_missing(&err) || is_not_dir(&err) => return Ok(false),
+            Err(err) => return Err(map_io(err)),
+        };
+        let left = ident(&again.file).map_err(|e| e.to_string())?;
+        let right = ident(&child.file).map_err(|e| e.to_string())?;
+        Ok(left == right)
+    }
+}
+
+#[cfg(unix)]
 impl Dir {
     fn root() -> Result<Self, String> {
         let fd = unsafe { openat(AT_FDCWD, c"/".as_ptr().cast(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) };
@@ -1642,17 +1685,6 @@ impl Dir {
         Ok(file)
     }
 
-    fn same_dir(&self, name: &OsStr, child: &Dir) -> Result<bool, String> {
-        let again = match self.open_dir_child(name) {
-            Ok(dir) => dir,
-            Err(err) if is_missing(&err) || is_not_dir(&err) => return Ok(false),
-            Err(err) => return Err(map_io(err)),
-        };
-        let left = ident(&again.file).map_err(|e| e.to_string())?;
-        let right = ident(&child.file).map_err(|e| e.to_string())?;
-        Ok(left == right)
-    }
-
     fn open_at(&self, name: &OsStr, flags: i32) -> io::Result<i32> {
         let c = c_name(name)?;
         let fd = unsafe { openat(self.raw(), c.as_ptr(), flags, 0o644) };
@@ -1664,6 +1696,127 @@ impl Dir {
     }
 }
 
+#[cfg(windows)]
+impl Dir {
+    /// The drive or share `path` is on (`C:\`, `\\server\share\`), where a chain starts.
+    fn anchor(path: &Path) -> Result<Self, String> {
+        let mut root = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir => root.push(component.as_os_str()),
+                _ => break,
+            }
+        }
+        Self::open_path(&root).map_err(map_io)
+    }
+
+    /// The vault folder itself, by path (the trusted anchor; it may be reached through a link).
+    pub(crate) fn open_path(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            file: crate::win::open_folder(path)?,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Windows cannot flush a folder's entries (`FlushFileBuffers` needs a folder opened for
+    /// writing); NTFS journals a rename itself. The files are flushed before they are renamed.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            path: self.path.clone(),
+        })
+    }
+
+    /// `name` in this folder. One name only: a separator, a drive (`:`), `.` or `..` is refused.
+    fn child(&self, name: &OsStr) -> io::Result<PathBuf> {
+        let text = name.to_string_lossy();
+        if text.is_empty() || text == "." || text == ".." || text.contains(['/', '\\', ':']) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a name in this folder"));
+        }
+        Ok(self.path.join(name))
+    }
+
+    pub(crate) fn open_dir_child(&self, name: &OsStr) -> io::Result<Self> {
+        let path = self.child(name)?;
+        Ok(Self {
+            file: crate::win::open_no_follow(&path, true)?,
+            path,
+        })
+    }
+
+    pub(crate) fn mkdir(&self, name: &OsStr) -> io::Result<()> {
+        match fs::create_dir(self.child(name)?) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            other => other,
+        }
+    }
+
+    /// The entry itself, never what a link or junction leads to.
+    pub(crate) fn classify(&self, name: &OsStr) -> io::Result<Kind> {
+        let kind = fs::symlink_metadata(self.child(name)?)?.file_type();
+        Ok(if kind.is_symlink() {
+            Kind::Symlink
+        } else if kind.is_dir() {
+            Kind::Dir
+        } else if kind.is_file() {
+            Kind::File
+        } else {
+            Kind::Other
+        })
+    }
+
+    pub(crate) fn entries(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        fs::read_dir(&self.path)?.map(|entry| entry.map(|e| e.file_name())).collect()
+    }
+
+    pub(crate) fn unlink(&self, name: &OsStr, directory: bool) -> io::Result<()> {
+        let path = self.child(name)?;
+        match if directory { fs::remove_dir(&path) } else { fs::remove_file(&path) } {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+
+    pub(crate) fn rename_child(&self, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
+        rename_at(self, from, to_dir, to)
+    }
+
+    /// Rename `from` to `to` in this folder only if `to` doesn't exist, in one step.
+    pub(crate) fn rename_noreplace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        crate::win::move_noreplace(&self.child(from)?, &self.child(to)?)
+    }
+
+    /// Windows cannot swap two names in one step: always `Ok(false)`, as on a Linux file system
+    /// without `RENAME_EXCHANGE`.
+    pub(crate) fn exchange(&self, a: &OsStr, b: &OsStr) -> io::Result<bool> {
+        let _ = (a, b);
+        Ok(false)
+    }
+
+    /// A new file; std opens a new name without following a link already put there.
+    pub(crate) fn create_new(&self, name: &OsStr) -> io::Result<File> {
+        fs::OpenOptions::new().write(true).create_new(true).open(self.child(name)?)
+    }
+
+    pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<File> {
+        let file = crate::win::open_no_follow(&self.child(name)?, false)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(windows)]
+fn rename_at(from_dir: &Dir, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
+    fs::rename(from_dir.child(from)?, to_dir.child(to)?)
+}
+
+#[cfg(unix)]
 fn rename_at(from_dir: &Dir, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
     let left = c_name(from)?;
     let right = c_name(to)?;
@@ -1674,27 +1827,48 @@ fn rename_at(from_dir: &Dir, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Resu
     }
 }
 
+#[cfg(unix)]
 fn c_name(name: &OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in name"))
 }
 
+#[cfg(unix)]
 fn ident(file: &File) -> io::Result<(u64, u64)> {
     let meta = file.metadata()?;
     Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn ident(file: &File) -> io::Result<(u64, u64)> {
+    crate::win::file_id(file)
 }
 
 pub(crate) fn is_missing(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(2)
 }
 
+#[cfg(unix)]
 fn is_eloop(err: &io::Error) -> bool {
     err.raw_os_error() == Some(40)
 }
 
+/// Windows: a link or junction [`crate::win::open_no_follow`] refused.
+#[cfg(windows)]
+fn is_eloop(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(crate::win::ERROR_CANT_RESOLVE_FILENAME)
+}
+
 /// O_DIRECTORY|O_NOFOLLOW on a symlink is ENOTDIR (20) on this kernel and ELOOP
 /// (40) on others. A regular file is also ENOTDIR. Neither may be treated as missing.
+#[cfg(unix)]
 pub(crate) fn is_not_dir(err: &io::Error) -> bool {
     is_eloop(err) || err.raw_os_error() == Some(20)
+}
+
+/// Windows: a link or junction, or a file where a folder was opened ([`crate::win::open_no_follow`]).
+#[cfg(windows)]
+pub(crate) fn is_not_dir(err: &io::Error) -> bool {
+    is_eloop(err) || err.raw_os_error() == Some(crate::win::ERROR_DIRECTORY)
 }
 
 fn map_io(err: io::Error) -> String {
@@ -1706,7 +1880,7 @@ fn map_io(err: io::Error) -> String {
 }
 
 fn is_absent_msg(err: &str) -> bool {
-    err.ends_with("(os error 2)") || err.contains("No such file")
+    err.ends_with("(os error 2)") || err.contains("No such file") || cfg!(windows) && err.ends_with("(os error 3)")
 }
 
 /// A settings file's JSON through the same anchored, no-link reads as the config commands
@@ -2040,6 +2214,7 @@ fn take_items(items: &mut VecDeque<Item>) -> Vec<Item> {
 mod tests {
     use super::*;
     use crate::fsutil::tmp_dir;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     fn fast() -> Policy {
@@ -2235,6 +2410,7 @@ mod tests {
         assert!(!hist.path.starts_with(&vault.path));
     }
 
+    #[cfg(unix)]
     #[test]
     fn nothing_is_written_through_a_symlink_or_inside_the_vault() {
         let vault = tmp_dir("fr-link-v");
@@ -2280,6 +2456,7 @@ mod tests {
         assert_eq!(read(&store, "A.md", 7).unwrap(), "ok");
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_ancestors_are_not_followed_and_sentinels_stay() {
         let vault = tmp_dir("fr-anc-v");
@@ -2342,6 +2519,7 @@ mod tests {
         assert_eq!(files_under(&vault.path), vec!["A.md".to_string()]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn clear_removes_history_and_refuses_a_symlink() {
         let vault = tmp_dir("fr-clear-v");
@@ -2467,6 +2645,7 @@ mod tests {
         assert_eq!(normalize_editor("plain\n"), "plain\n");
     }
 
+    #[cfg(unix)]
     #[test]
     fn policy_reads_settings_and_does_not_follow_a_symlinked_grove() {
         let vault = tmp_dir("fr-policy");

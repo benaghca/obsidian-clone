@@ -1,8 +1,10 @@
 //! Path checks and atomic file writes. User paths stay inside the vault.
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -12,14 +14,17 @@ use std::time::SystemTime;
 /// inode it displaces stays linked until that text is preserved.
 const RENAME_NOREPLACE: u32 = 1;
 const RENAME_EXCHANGE: u32 = 2;
+#[cfg(unix)]
 const AT_FDCWD: i32 = -100;
 
+#[cfg(unix)]
 extern "C" {
     fn renameat2(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8, flags: u32) -> i32;
     fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
 }
 
 /// C `struct tm` (glibc and musl on 64-bit Linux), for the local date in a copy's name.
+#[cfg(unix)]
 #[repr(C)]
 struct Tm {
     sec: i32,
@@ -75,7 +80,28 @@ pub fn is_ignored_rel(rel: &str) -> bool {
 }
 
 fn ignored_component(name: &str) -> bool {
+    // Windows names ignore case: `.OBSIDIAN` is the `.obsidian` folder there.
+    #[cfg(windows)]
+    let name = name.to_ascii_lowercase();
+    #[cfg(windows)]
+    let name = name.as_str();
     SKIP_DIRS.contains(&name) || name.contains(TEMP_MARK) || name.ends_with(ASIDE_MARK)
+}
+
+/// A name Windows would not keep as written: a trailing dot or space (dropped, so `.obsidian.`
+/// is `.obsidian`), a character Windows forbids (`* ? " < > |`, control characters; `:` and `\`
+/// are refused on every target), or a device name (`CON`, `NUL`, `COM1`, `LPT1`..., with any
+/// extension; `COM0`-`COM9`, `COM¹²³`). Checked only on Windows ([`normalize_rel`]); a plain function so Linux tests it.
+pub(crate) fn windows_unsafe_component(name: &str) -> bool {
+    if name.ends_with('.') || name.ends_with(' ') || name.chars().any(|c| matches!(c, '*' | '?' | '"' | '<' | '>' | '|' | '\0'..='\u{1f}')) {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"))
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
 }
 
 /// Vault-relative path using `/`, rejecting escapes and hidden vault folders.
@@ -88,6 +114,7 @@ pub fn normalize_rel(rel: &str) -> Result<String, String> {
         || rel
             .split('/')
             .any(|c| c.is_empty() || c == "." || c == ".." || ignored_component(c))
+        || cfg!(windows) && rel.split('/').any(windows_unsafe_component)
     {
         return Err(format!("invalid path: {rel}"));
     }
@@ -120,7 +147,7 @@ fn ensure_inside(root: &Path, full: &Path) -> Result<(), String> {
     let mut probe = full.to_path_buf();
     loop {
         if probe.exists() {
-            let real = probe.canonicalize().map_err(|e| e.to_string())?;
+            let real = canonical(&probe).map_err(|e| e.to_string())?;
             if !real.starts_with(root) {
                 return Err(format!("invalid path: {}", full.display()));
             }
@@ -130,6 +157,31 @@ fn ensure_inside(root: &Path, full: &Path) -> Result<(), String> {
             return Err(format!("invalid path: {}", full.display()));
         }
     }
+}
+
+/// `path` with every link resolved, as [`Path::canonicalize`]. On Windows the `\\?\` form that
+/// gives is turned back into the plain one (`C:\…`, `\\server\share\…`) where that names the
+/// same place, so the vault root, and every path compared with it, has the form the user knows.
+pub fn canonical(path: &Path) -> io::Result<PathBuf> {
+    let real = path.canonicalize()?;
+    #[cfg(windows)]
+    if let Some(plain) = real.to_str().and_then(plain_windows_path) {
+        return Ok(PathBuf::from(plain));
+    }
+    Ok(real)
+}
+
+/// The plain form of a `\\?\` path: `\\?\C:\a` is `C:\a`, `\\?\UNC\srv\share\a` is
+/// `\\srv\share\a`. `None` for anything else (a volume GUID path, a device path), which stays as
+/// it is. Plain strings, so Linux tests it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn plain_windows_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{unc}"));
+    }
+    let bytes = rest.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\').then(|| rest.to_string())
 }
 
 /// Largest settings file the config commands read or write.
@@ -279,6 +331,7 @@ fn replace(path: &Path, bytes: &[u8], sync_dir: bool) -> io::Result<WriteReceipt
     write_res
 }
 
+#[cfg(unix)]
 fn rename_with(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     let from_c = CString::new(from.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))?;
@@ -288,6 +341,17 @@ fn rename_with(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+/// Windows: `RENAME_NOREPLACE` is `MoveFileExW` without replace, in one step. There is no
+/// `RENAME_EXCHANGE`: it is refused ([`flag_refused`]), and callers take the path they take on a
+/// Linux file system without it.
+#[cfg(windows)]
+fn rename_with(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
+    match flags {
+        RENAME_NOREPLACE => crate::win::move_noreplace(from, to),
+        _ => Err(io::Error::from_raw_os_error(crate::win::ERROR_NOT_SUPPORTED)),
     }
 }
 
@@ -337,8 +401,15 @@ fn stage_at(path: &Path, tmp: PathBuf, bytes: &[u8]) -> io::Result<(PathBuf, fs:
 
 /// Errnos from `renameat2` on a filesystem that does not support its flags: EINVAL (NFS,
 /// FUSE without rename2, 9p), ENOSYS, EOPNOTSUPP.
+#[cfg(unix)]
 fn flag_refused(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(22 | 38 | 95))
+}
+
+/// Windows: only [`rename_with`]'s own refusal of an exchange (`ERROR_NOT_SUPPORTED`).
+#[cfg(windows)]
+fn flag_refused(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(crate::win::ERROR_NOT_SUPPORTED)
 }
 
 /// [`publish_noreplace`] where `RENAME_NOREPLACE` is refused. A hard link does not replace
@@ -526,15 +597,19 @@ fn fnv64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// This machine, as 8 hex digits of its systemd machine id (else its host name). None when
-/// neither can be read: then no aside is ever taken for this machine's own.
+/// This machine, as 8 hex digits of its systemd machine id (else its host name; on Windows,
+/// its computer name). None when neither can be read: then no aside is ever taken for this
+/// machine's own.
 pub fn machine_tag() -> Option<&'static str> {
     static TAG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     TAG.get_or_init(|| {
-        ["/etc/machine-id", "/var/lib/dbus/machine-id", "/proc/sys/kernel/hostname"]
+        #[cfg(unix)]
+        let ids = ["/etc/machine-id", "/var/lib/dbus/machine-id", "/proc/sys/kernel/hostname"]
             .iter()
-            .filter_map(|file| fs::read_to_string(file).ok())
-            .map(|id| id.trim().to_string())
+            .filter_map(|file| fs::read_to_string(file).ok());
+        #[cfg(windows)]
+        let ids = std::env::var("COMPUTERNAME").ok().into_iter();
+        ids.map(|id| id.trim().to_string())
             .find(|id| !id.is_empty())
             .map(|id| format!("{:08x}", fnv64(id.as_bytes()) >> 32))
     })
@@ -593,6 +668,7 @@ pub fn keep_as_copy(from: &Path, original: &Path) -> io::Result<PathBuf> {
 }
 
 /// The local date and time as "YYYY-MM-DD HHmm".
+#[cfg(unix)]
 fn local_stamp() -> String {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let mut tm = Tm { sec: 0, min: 0, hour: 0, mday: 1, mon: 0, year: 70, wday: 0, yday: 0, isdst: 0, gmtoff: 0, zone: std::ptr::null() };
@@ -600,6 +676,26 @@ fn local_stamp() -> String {
         return "1970-01-01 0000".into();
     }
     format!("{:04}-{:02}-{:02} {:02}{:02}", tm.year + 1900, tm.mon + 1, tm.mday, tm.hour, tm.min)
+}
+
+#[cfg(windows)]
+fn local_stamp() -> String {
+    let (year, month, day, hour, minute) = crate::win::local_time();
+    format!("{year:04}-{month:02}-{day:02} {hour:02}{minute:02}")
+}
+
+/// Whether another Grove process `pid` may still be running: `/proc/<pid>` on Linux, the
+/// process table on Windows; never elsewhere.
+pub(crate) fn process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    return Path::new("/proc").join(pid.to_string()).exists();
+    #[cfg(windows)]
+    return crate::win::process_alive(pid);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    return {
+        let _ = pid;
+        false
+    };
 }
 
 /// The note an aside file belongs to, and the process that made it, when `name` is exactly
@@ -682,7 +778,7 @@ pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
             done.push(Recovered::Left(aside));
             continue;
         }
-        let live = pid == std::process::id() || cfg!(target_os = "linux") && Path::new("/proc").join(pid.to_string()).exists();
+        let live = pid == std::process::id() || process_alive(pid);
         if live {
             continue;
         }
@@ -987,8 +1083,7 @@ pub fn sweep_temps(root: &Path) -> io::Result<usize> {
                 removed += sweep_temps(&entry.path())?;
             }
         } else if let Some(pid) = kind.is_file().then(|| temp_owner(&name)).flatten() {
-            let live = pid == std::process::id()
-                || cfg!(target_os = "linux") && Path::new("/proc").join(pid.to_string()).exists();
+            let live = pid == std::process::id() || process_alive(pid);
             if !live {
                 fs::remove_file(entry.path())?;
                 removed += 1;
@@ -1150,6 +1245,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&from).ok().as_deref(), Some("the only intact version\n"), "{out:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_no_replace_publish_receipt_describes_the_file_at_the_path() {
         // S1208 RA review r4: the exclusive-create fallback published a second inode but returned
@@ -1254,6 +1350,50 @@ mod tests {
         assert!(walk_names(&dir.path)
             .iter()
             .all(|name| !name.contains(TEMP_MARK)));
+    }
+
+    /// S1208 SF: names Windows would change or read as a device (refused there by
+    /// `normalize_rel`), and names it keeps. Plain strings, so this runs on Linux.
+    #[test]
+    fn windows_unsafe_names_are_the_ones_windows_would_not_keep() {
+        for bad in [
+            ".obsidian.", ".obsidian ", "Note.md.", "Note.md ", "a*b.md", "what?.md", "say \"hi\".md", "<x>.md", "a|b.md",
+            "tab\there.md", "CON", "con.md", "Nul.txt", "AUX", "PRN.md", "COM1", "com9.md", "COM0.md", "LPT3.txt",
+            "COM\u{b9}.md", "CONIN$", "conout$.md", "NUL .md",
+        ] {
+            assert!(windows_unsafe_component(bad), "{bad:?} should be refused");
+        }
+        for good in [
+            "Note.md", ".obsidian", ".hidden.md", "CONSOLE.md", "Contact.md", "COM10.md", "LPT.md", "NULL.md",
+            "a.b.c.md", "über naïve.md", "日本語.md", "Note (conflicted copy 2026-12-10 0930).md", "~$draft.md",
+        ] {
+            assert!(!windows_unsafe_component(good), "{good:?} should be kept");
+        }
+        // Linux keeps every one of these names as it always has.
+        if cfg!(unix) {
+            assert_eq!(normalize_rel("Note.md.").unwrap(), "Note.md.");
+            assert_eq!(normalize_rel("CON.md").unwrap(), "CON.md");
+        }
+    }
+
+    /// S1208 SF: `canonical` hands Windows' `\\?\` form back in the plain one.
+    #[test]
+    fn plain_windows_paths_drop_only_a_drive_or_share_verbatim_prefix() {
+        assert_eq!(plain_windows_path(r"\\?\C:\Users\chris\Vault").as_deref(), Some(r"C:\Users\chris\Vault"));
+        assert_eq!(plain_windows_path(r"\\?\d:\").as_deref(), Some(r"d:\"));
+        assert_eq!(plain_windows_path(r"\\?\UNC\server\share\Vault").as_deref(), Some(r"\\server\share\Vault"));
+        for kept in [r"C:\Users\chris", r"\\server\share", r"\\?\Volume{0b1c}\Vault", r"\\?\GLOBALROOT\Device\X", r"\\?\C:", "/home/chris"] {
+            assert_eq!(plain_windows_path(kept), None, "{kept}");
+        }
+    }
+
+    /// S1208 SF: Linux names keep their case; only Windows folds it for the hidden folders.
+    #[test]
+    fn hidden_folder_names_fold_case_only_on_windows() {
+        assert_eq!(is_ignored_rel(".OBSIDIAN/app.json"), cfg!(windows));
+        assert_eq!(is_ignored_rel("Notes/.Git/config"), cfg!(windows));
+        assert_eq!(is_ignored_rel("a/.NOTE.MD.1.2.GROVE-TMP"), cfg!(windows));
+        assert!(is_ignored_rel(".obsidian/app.json"));
     }
 
     #[test]
