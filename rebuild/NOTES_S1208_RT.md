@@ -18,11 +18,15 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
   - A click anywhere on such a tab now selects it.
 - **This is RD's suggestion,** at a threshold that covers base and canvas tabs. Below 78 px, the 20 px × covers more than half of a view tab's title room (7 px padding, 16 px icon, 2 px gap, then the title).
 - **Closing is kept:**
-  - The active tab still shows its ×, and clicking it closes the tab.
-  - Pinned tabs are unchanged.
-  - Middle-click, Ctrl+W and the tab menu close any tab.
+  - The active tab still shows its × down to 53 px, and clicking it closes the tab.
+  - Below 53 px, T2's rule still hides even the active plain tab's ×, because there the × would be most of the tab. That exception is unchanged and kept on purpose (see Review r1).
+  - Pinned tabs are unchanged: the pin stays visible.
+  - Middle-click and the tab's menu close an inactive tab directly. Ctrl+W closes the active tab only.
+  - A linked tab's unlink icon still takes its own click, at every width.
   - Roomy tabs (200 px) still fade in the × on hover.
-- **Obsidian comparison: not done.** Launching the installed Obsidian, even only to read its version, was denied by the session's permission check, so I did not run it. The choice therefore rests on RD's suggestion. It also matches what tabbed browsers do when crowded: only the active tab keeps its close button.
+- **Obsidian comparison: not done, and I can't make it here.** I tried to run the installed Obsidian, only to read its version. The session's permission check denied it, and I did not try another way.
+  - **Already on disk:** the Obsidian screenshots from earlier rounds (88 files) include no crowded tab strip. `round20-shots/obsidian-900.png` shows a single tab.
+  - **So the choice rests on RD's suggestion.** It also matches what crowded browser tab strips do: only the active tab keeps its close button.
 
 ### 5. Search snippets showed whole long paragraphs
 
@@ -30,14 +34,22 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
   - The match row showed 745 of the paragraph's 1,861 characters, 296 px tall.
   - `snippetParts` cut 60 characters before the first hit and 60 after the *last*, so everything between the first and last hit stayed.
   - RD's `Part 380` filler repeats its words, so nearly the whole paragraph showed.
-- **Fix** (`src/shell/mentions.ts`, `snippetParts`):
-  - The snippet now ends about 60 characters past the *first* hit, cut at a word boundary, with "…" at both ends.
-  - Hits further on in the same line are left out of that row's highlights.
-  - The note's result count is unchanged.
-  - Short lines are shown whole, as before.
-  - Highlights keep their source columns, so clicking one still opens the note at that match.
-- **Where it applies.** `snippetParts` is shared, so the Search view, Backlinks/unlinked-mention rows and embedded query blocks all get the same shorter rows. No backlinks pane code was touched (RD's refresh work is unaffected).
-- **Obsidian comparison: not observed this round,** for the same reason as item 3. An earlier note (`CLEANUP2_TASK.md`) records that Obsidian wraps long result lines rather than cutting them to one line. Grove still wraps (`pre-wrap`); only the length around the match changed.
+- **Fix** (`src/shell/mentions.ts`, `snippetParts`; revised in review r1):
+  - Each excerpt runs from about 60 characters before a hit to 60 after it, cut at a word boundary.
+  - Excerpts start from the first hit that is *displayed*. A hit inside a list, task or quote marker that the row drops no longer anchors the excerpt.
+  - Repeats of a word past its excerpt are left out of the compact row. That is what keeps a long repeating paragraph short.
+  - A *different* matched word further along gets its own excerpt, after "…". Every distinct term on the line stays visible.
+  - **"Show more context"** (the row's chevron, or the pane-wide option) now shows the whole matching line with every hit highlighted, in Search and Backlinks. So every match, including a repeated word or a second link to the same note, is visible and clickable from its row.
+  - A cut with no space nearby moves off the middle of a surrogate pair, so an emoji is never split.
+  - Short lines are shown whole, as before, and the note's result count is unchanged.
+  - Highlights keep their source columns, so clicking one opens the note at that match.
+- **Where it applies.** `snippetParts` is shared, so the Search view, Backlinks/unlinked-mention rows and embedded query blocks all get the shorter rows.
+  - In Backlinks only the row's display changed: one argument in `mentionRow`. The pane's refresh code is untouched.
+- **Obsidian comparison: not observed,** for the same reason as item 3. What is on disk:
+  - `PROPERTIES_SEARCH_NOTES.md:53` and `CLEANUP2_TASK.md:66` record that Obsidian's search wraps long result lines rather than cutting them to one line. Grove wraps too (`pre-wrap`).
+  - `ROUND27N_NOTES.md:37` records Obsidian's hover chevron per row for "Show more context", which Grove has. That chevron is now the way to see a long line whole.
+  - The same notes record that Obsidian counts every match ("N results"), which Grove does.
+  - No observation on disk shows how Obsidian trims around a match, so the 60-character excerpt is Grove's own choice.
 
 ## Before / after (headless Chromium, `scripts/test-s1208-rt.mjs`)
 
@@ -53,14 +65,17 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
 | Long paragraph's snippet keeps to the words around the match | fails (745 of 1,861 chars, 296 px) | passes (122 chars, 62 px) |
 | Ellipsis at both ends, first hit highlighted at its column, short line whole | passes | passes |
 | Clicking the highlight opens the note at that match | passes | passes |
+| "Show more context" shows the whole line, both matches highlighted; the second one opens the note there | (added in r1) | passes |
+| A line matching two words 623 columns apart highlights both, in two excerpts (183 of 1,245 chars) | (added in r1) | passes |
+| Backlinks: compact row shows the first link; "Show more context" shows both; clicking the second opens the source at it | (added in r1) | passes |
 
 - **The 128cd15 column** is a run of the same script in an extracted copy of the round-start tree, with `CHECK_SOFT=1`: four checks fail there.
 - **Unit test** (`src/shell/mentions.test.ts`): a repeated-word paragraph gives a snippet under 140 characters, cut with "…", with only hits near the first. It fails on 128cd15 and passes now. The existing snippet tests pass unchanged.
 
 ## Tests
 
-- `node scripts/test-s1208-rt.mjs`: 18 checks, added to `npm test` after `test-s1208-pl.mjs`.
-- `npx vitest run src/shell/mentions.test.ts`: 11 passed.
+- `node scripts/test-s1208-rt.mjs`: 25 checks after review r1, added to `npm test` after `test-s1208-pl.mjs`.
+- `npx vitest run src/shell/mentions.test.ts`: 14 passed after review r1.
 - `node scripts/test-tabs.mjs` passes. Five T1 checks needed an update, and nothing else in it changed.
   - The checks are: linked note, graph and canvas tabs at their minimum width; inactive graph and canvas tabs at 53 px.
   - They measured the gap between an icon and the hover ×. With the × now hidden on those inactive narrow tabs, its empty box read as a negative gap.
@@ -74,12 +89,79 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
 
 ## Net line change
 
-- App source: +32 / -1. `tabs.css` +14, `mentions.ts` +6/-1, `mentions.test.ts` +12.
-- Tests: `test-s1208-rt.mjs` is new, and `test-tabs.mjs` changed +5/-4.
-- `package.json`: one command added.
+Against `128cd15`, after review r1:
+
+- **App source: +69 / -22.**
+  - `mentions.ts` +47/-16
+  - `tabs.css` +16
+  - `sideView.ts` +3/-3
+  - `backlinksView.ts` +2/-2
+  - `searchView.ts` +1/-1
+- **Tests:**
+  - `mentions.test.ts` +44
+  - `test-s1208-rt.mjs` new, 188 lines
+  - `test-tabs.mjs` +5/-4
+- **`package.json`:** one command added.
 
 ## Known gaps
 
 - Obsidian was not observed for either item (see above).
-- Hits past the first in a long line aren't highlighted in its row. The row count still counts them, and "show more context" is unchanged.
+- In a compact row, repeats of a word past its excerpt aren't highlighted. "Show more context" shows them all.
+- With the pane-wide "Show more context" on, long lines show whole again, as the option asks.
 - An inactive *linked* tab under 78 px keeps its unlink icon, and its 22 px right padding stays reserved for the now-hidden ×.
+- An active plain tab under 53 px still has no × (T2). Close it with Ctrl+W, middle-click or its menu.
+
+## Review r1 (Codex, d41f07c: FAIL)
+
+**Blocker: the snippet could show no highlight.**
+- The excerpt was anchored on the first raw span, even when it lay inside the list, task or quote marker the row drops.
+- **Fixed:** spans inside the marker are clipped or dropped first, and the excerpt anchors on the first displayed hit.
+- **Unit test:** `- ` + filler + `needle`, with a span on the dash. It fails on d41f07c (no highlight) and passes now.
+
+**Blocker: later hits were out of reach.**
+- **Fixed, in two parts:**
+  1. **Distinct words:** each *distinct* matched word gets its own short excerpt, joined by "…". Repeats of a word already shown are left out, so a repeating paragraph stays short.
+  2. **"Show more context":** the row's chevron, or the pane-wide option, now shows the whole matching line in Search and Backlinks, every hit highlighted at its column.
+  - So a second link to the same note, or any repeat, is visible and clickable.
+- **Tests that fail on d41f07c:**
+  - Unit: "a different word far along the line gets its own excerpt".
+  - Browser, Search: "Show more context" shows the whole line with both matches highlighted (0 on d41f07c), and clicking the second opens the note at it.
+  - Browser, Search: a line matching `zircon quasar` 623 columns apart highlights both, in 183 characters (d41f07c: only `zircon`).
+  - Browser, Backlinks: after "Show more context", both links to the note are highlighted (0 on d41f07c), and clicking the second opens the source at that link (column 657, link at 644).
+
+**Should-fix: active close button at the smallest widths.** Kept T2's exception on purpose and documented it, in the CSS comment and above.
+- An active *plain* tab under 53 px has no ×, because there it would be most of the tab and a click meant to select it would close it. That was T2's bug fix, with its own tests.
+- Every tab that can be 53 px or wider keeps its active ×. Base, canvas, graph and linked tabs never go below 53 px.
+
+**Should-fix: a cut could split an emoji.**
+- **Fixed:** a cut with no nearby space now moves off a surrogate pair, at either end of an excerpt.
+- **Unit test:** 59 CJK characters then an emoji, at both ends. It fails on d41f07c (a lone surrogate) and passes now.
+
+**Should-fix: the Obsidian comparison.** Stated plainly above.
+- Obsidian could not be run: the launch was denied by the session's permission check, and I did not work around it.
+- I compared against what is on disk: earlier rounds' observations of Obsidian's search (wrapping, the per-row "Show more context" chevron, match counts).
+- No on-disk screenshot shows a crowded Obsidian tab strip or how Obsidian trims around a match.
+
+**Should-fix: icon clearance coverage.**
+- **Pinned case:** `test-tabs` now requires the pin to be visible *and* clear of the view icon for the pinned graph tab. A hidden pin no longer passes.
+- **Active linked tab:** a new check in `test-s1208-rt.mjs` takes an active linked note tab at its 56 px minimum, hovered, and requires its × to be visible and clear of the unlink icon (gap 2 px).
+  - I put it there rather than in the T1 loop of `test-tabs`. Activating a linked tab there makes its partner follow to the same note, which changes tabs that T1's later steps use.
+
+**Should-fix: integration guard (package.json).** Noted for the tender.
+- This branch adds only `node scripts/test-s1208-rt.mjs` to `test`, right after `test-s1208-pl.mjs`.
+- A merge with main must keep it *and* main's newer commands: `test-embed-typing.mjs`, `test-bases-links.mjs`, `test-relative-links.mjs`.
+
+**Nit: wording.** Corrected in `tabs.css` and above.
+- Middle-click and the tab menu close an inactive tab directly. Ctrl+W closes the active tab.
+- A linked tab's unlink icon still takes its own click.
+
+**Tests after r1:**
+- `tsc --noEmit` passes.
+- `mentions.test.ts`: 14 passed.
+- `test-s1208-rt.mjs`: 25 checks pass.
+- `test-tabs.mjs` passes.
+- Whole chain (test + posttest), run once and continuing past failures:
+  - 108 of 113 commands pass. Besides the four known environment failures, which also fail on 128cd15 (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`), two failed:
+    - `test-tabs`: my first version of the active-linked check broke it (above). That check was moved to `test-s1208-rt.mjs`, and `test-tabs` now passes alone.
+    - `test-r27h`: the harness's "scratch mock vault loaded" startup check, under load. It passed when rerun alone.
+- Screenshots the run rewrote were restored.

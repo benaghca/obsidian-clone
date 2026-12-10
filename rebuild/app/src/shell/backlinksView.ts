@@ -192,11 +192,11 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     const open = (event: MouseEvent) => void ws.open(m.from, { line: m.line, ch: hitColumns(event, spans) });
     const chevron = contextChevron(m);
     if (!ctx && !button) {
-      return h("div", { class: "search-result-file-match", "data-preview-path": m.from, onclick: open }, ...highlighted(m.text, spans), chevron);
+      return h("div", { class: "search-result-file-match", "data-preview-path": m.from, onclick: open }, ...highlighted(m.text, spans, wantsContext(m)), chevron);
     }
     return h("div", { class: "search-result-file-match", "data-preview-path": m.from, onclick: open },
       ctx?.before ? h("div", { class: "search-result-context" }, ctx.before) : null,
-      h("div", { class: "search-result-file-match-text" }, ...highlighted(m.text, spans)),
+      h("div", { class: "search-result-file-match-text" }, ...highlighted(m.text, spans, wantsContext(m))),
       ctx?.after ? h("div", { class: "search-result-context" }, ctx.after) : null,
       button,
       chevron);

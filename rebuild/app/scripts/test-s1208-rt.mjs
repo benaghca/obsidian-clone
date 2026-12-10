@@ -67,6 +67,18 @@ await withBrowser(async ({ send, run, evaluate, chord, move, point, check }) => 
   const wide = `${STRIP} .workspace-tab-header[aria-label^="RT tab 1"]:not(.is-closing)`, roomy = await state(wide);
   await move(roomy.spot); await sleep(250);
   check(roomy.width >= 120 && (await state(wide)).closeShown, `Hovering a roomy inactive tab (${roomy.width} px) still shows its close button`);
+  // An active linked tab at its minimum width shows its × clear of its unlink icon (review r1).
+  await run(sel => document.querySelector(sel).style.setProperty('--tab-width', '0px'), STRIP);
+  await run(() => { const one = ws.tabs.find(t => t.path === 'RT tab 1.md'); ws.setLink(one, ws.tabs.find(t => t.path === 'RT tab 6.md')); ws.activate(one); });
+  await sleep(300);
+  const linkedSel = `${STRIP} .workspace-tab-header.is-active.is-linked:not(.is-closing)`;
+  await move(await point(`${linkedSel} .workspace-tab-header-status-icon`)); await sleep(250);
+  const linked = await run(sel => {
+    const h = document.querySelector(sel), l = h.querySelector('.workspace-tab-header-status-icon').getBoundingClientRect(), c = h.querySelector('.workspace-tab-header-inner-close-button'), cb = c.getBoundingClientRect(), cs = getComputedStyle(c);
+    return { width: Math.round(h.getBoundingClientRect().width), min: parseFloat(getComputedStyle(h).minWidth), gap: Math.round(cb.left - l.right), shown: cs.display !== 'none' && +cs.opacity > 0 && cb.width > 0 };
+  }, linkedSel);
+  check(linked.width === linked.min && linked.shown && linked.gap >= 0, `An active linked tab at its minimum width shows its close button clear of its unlink icon ${JSON.stringify(linked)}`);
+  await run(sel => { ws.setLink(ws.active, null); document.querySelector(sel).style.removeProperty('--tab-width'); }, STRIP);
 
   // ---- 5. Search snippets ----
   const words = 'consectetur eiusmod tempor sit do elit dolor lorem ipsum adipiscing amet sed'.split(' ');
@@ -104,4 +116,73 @@ await withBrowser(async ({ send, run, evaluate, chord, move, point, check }) => 
   await tap(hit); await sleep(300);
   const at = await evaluate('({ path: ws.active.path, line: ws.view.state.doc.lineAt(ws.view.state.selection.main.head).number, col: ws.view.state.selection.main.head - ws.view.state.doc.lineAt(ws.view.state.selection.main.head).from })');
   check(at.path === 'Inbox/RT long idea.md' && at.line === 3 && Math.abs(at.col - line.indexOf('needle')) <= 6, `Clicking the highlight opens the note at that match (line ${at.line}, column ${at.col})`);
+
+  // ---- 5b. No match is out of reach (review r1) ----
+  // Every match row of note `name` in `root`: its text, each highlight (column and centre) and its chevron.
+  const rowsIn = (root, name) => run((root, name) => {
+    const group = [...document.querySelectorAll(`${root} .search-result`)].find(r => r.querySelector('.search-result-file-name')?.textContent === name);
+    const mid = e => { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
+    return group ? [...group.querySelectorAll('.search-result-file-match')].map(row => ({
+      text: row.querySelector('.search-result-file-match-text')?.textContent ?? row.textContent, centre: mid(row),
+      chevron: row.querySelector('.backlink-context-toggle') && mid(row.querySelector('.backlink-context-toggle')),
+      hits: [...row.querySelectorAll('.search-result-file-matched-text')].map(h => ({ text: h.textContent, from: +h.dataset.from, ...mid(h) })),
+    })) : null;
+  }, root, name);
+  const until = async (fn, tries = 100) => { for (let i = 0; i < tries; i++) { const v = await fn(); if (v) return v; await sleep(50); } return fn(); };
+  const caret = () => evaluate('({ path: ws.active.path, line: ws.view.state.doc.lineAt(ws.view.state.selection.main.head).number, col: ws.view.state.selection.main.head - ws.view.state.doc.lineAt(ws.view.state.selection.main.head).from })');
+  const typeQuery = async text => {
+    await tap(await point('.search-view .search-input')); await chord('a');
+    for (const ch of text) { await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }); }
+  };
+  // "Show more context" on the long paragraph's row shows the whole line, every "needle" highlighted, each one a jump target.
+  const SEARCH = '.search-view';
+  let longRow = (await rowsIn(SEARCH, 'RT long idea')).find(r => r.text !== 'A short line with a needle.');
+  await move(longRow.centre); await sleep(200);
+  await tap((await rowsIn(SEARCH, 'RT long idea')).find(r => r.text !== 'A short line with a needle.').chevron);
+  longRow = await until(async () => (await rowsIn(SEARCH, 'RT long idea'))?.find(r => r.hits.length > 1));
+  const lastNeedle = line.lastIndexOf('needle');
+  check(!!longRow && longRow.hits.length === 2 && longRow.hits[1].from === lastNeedle && longRow.text.includes(line),
+    `"Show more context" shows the whole line with both matches highlighted (${longRow?.hits.length ?? 0} highlights)`);
+  if (longRow) {
+    await tap(longRow.hits[1]);
+    const c = await caret();
+    check(c.path === 'Inbox/RT long idea.md' && c.line === 3 && Math.abs(c.col - lastNeedle) <= 6, `Clicking the second match opens the note there (column ${c.col}, match at ${lastNeedle})`);
+  }
+
+  // Two different words far apart on one line: both show, each in its own excerpt.
+  const two = `zircon ${filler} quasar ${filler}`;
+  await run(async (text) => { const { api } = await import('/src/api.ts'); await api.createNote('RT two words.md', `${text}\n`); await ws.vault.refreshFiles(); }, two);
+  await typeQuery('zircon quasar');
+  const pair = await until(async () => (await rowsIn(SEARCH, 'RT two words'))?.[0]);
+  console.log(`  two words ${two.indexOf('quasar')} columns apart: snippet ${pair?.text.length} of ${two.length} characters`);
+  check(!!pair && pair.hits.map(h => h.text).join(',') === 'zircon,quasar' && pair.hits[1].from === two.indexOf('quasar'), `A line matching two words far apart highlights both (${pair?.hits.map(h => h.text).join(', ')})`);
+  check(!!pair && pair.text.length <= 300 && pair.text.split('…').length === 3, `…in two short excerpts joined by "…" (${pair?.text.length} characters)`);
+
+  // Backlinks: a line with two links to the note, far apart. The compact row shows the first;
+  // "Show more context" shows both, and the second jumps to its own link.
+  const src = `See [[RT target]] ${filler} and again [[RT target]] here.`;
+  await run(async (text) => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('RT target.md', '# Target\n'); await api.createNote('RT source.md', `${text}\n`);
+    await ws.vault.refreshFiles(); await ws.open('RT target.md'); grove.run('backlink:open');
+  }, src);
+  const BACK = '.backlink-pane';
+  let back = await until(async () => (await rowsIn(BACK, 'RT source'))?.[0]);
+  check(!!back && back.hits.length === 1 && back.hits[0].from === src.indexOf('[[RT target]]'), `The compact backlink row highlights the first link (${back?.hits.length ?? 0})`);
+  if (back) {
+    await move(back.centre); await sleep(200);
+    await tap((await rowsIn(BACK, 'RT source'))[0].chevron); // laid out once the row is hovered
+    back = await until(async () => (await rowsIn(BACK, 'RT source'))?.find(r => r.hits.length > 1));
+  }
+  const second = src.lastIndexOf('[[RT target]]');
+  check(!!back && back.hits.length === 2 && back.hits[1].from === second, `"Show more context" on the backlink shows both links (${back?.hits.length ?? 0})`);
+  if (back) {
+    // The whole line is tall: bring the second link into view, then click it where it is.
+    await run((root) => [...document.querySelectorAll(`${root} .search-result-file-matched-text`)].find(h => h.closest('.search-result')?.querySelector('.search-result-file-name')?.textContent === 'RT source' && h.dataset.from !== h.closest('.search-result-file-match').querySelector('.search-result-file-matched-text').dataset.from)?.scrollIntoView({ block: 'center' }), BACK);
+    await sleep(150);
+    back = (await rowsIn(BACK, 'RT source')).find(r => r.hits.length > 1);
+    await tap(back.hits[1]);
+    const c = await caret();
+    check(c.path === 'RT source.md' && c.line === 1 && c.col >= second && c.col <= second + 13, `Clicking the second link opens the source at it (${JSON.stringify(c)}, link at ${second})`);
+  }
 });

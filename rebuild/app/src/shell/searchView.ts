@@ -197,7 +197,7 @@ export function createSearchView(ws: Workspace): { el: HTMLElement; search(query
           onclick: (event: MouseEvent) => void ws.open(path, { line: hit.line, ch: hitColumns(event, spans) }),
         },
         around.before ? h("div", { class: "search-result-context" }, around.before) : null,
-        h("div", { class: "search-result-file-match-text" }, ...highlighted(hit.text, spans)),
+        h("div", { class: "search-result-file-match-text" }, ...highlighted(hit.text, spans, wantsContext(path, hit.line))),
         around.after ? h("div", { class: "search-result-context" }, around.after) : null,
         chevron,
       );

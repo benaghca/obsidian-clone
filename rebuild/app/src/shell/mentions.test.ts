@@ -61,6 +61,38 @@ test("a long paragraph that repeats the word shows the words around the first hi
   expect(parts.find((p) => p.hit)?.range).toEqual(spans[0]);
   expect(parts.filter((p) => p.hit).every((p) => p.range!.from < spans[0].to + 60)).toBe(true);
   expect(line.includes(text.slice(0, -1))).toBe(true); // a whole-word cut of the line itself
+  // "Show more context" keeps the whole line, every repeat highlighted at its column.
+  const all = snippetParts(line, spans, Infinity);
+  expect(all.map((p) => p.text).join("")).toBe(line);
+  expect(all.filter((p) => p.hit).map((p) => p.range)).toEqual(spans);
+});
+
+test("a hit inside the dropped list marker doesn't take the snippet's place: the next hit still shows", () => {
+  const line = `- ${"filler ".repeat(12)}needle`;
+  const spans = [{ from: 0, to: 1 }, { from: line.indexOf("needle"), to: line.length }];
+  const parts = snippetParts(line, spans);
+  expect(parts.filter((p) => p.hit).map((p) => p.text)).toEqual(["needle"]);
+  expect(parts.find((p) => p.hit)?.range).toEqual(spans[1]);
+});
+
+test("a different word far along the line gets its own excerpt; a repeat of the first word does not", () => {
+  const line = `alpha ${"filler ".repeat(30)}alpha ${"filler ".repeat(30)}omega ${"filler ".repeat(30)}end`;
+  const spans = [...line.matchAll(/alpha|omega/g)].map((m) => ({ from: m.index, to: m.index + 5 }));
+  const parts = snippetParts(line, spans);
+  expect(parts.filter((p) => p.hit).map((p) => [p.text, p.range!.from])).toEqual([["alpha", 0], ["omega", spans[2].from]]);
+  const text = parts.map((p) => p.text).join("");
+  expect(text.length).toBeLessThan(280);
+  expect(text.split("…").length).toBe(3); // one gap between the excerpts, one at the end
+});
+
+test("a cut with no space nearby never splits an emoji", () => {
+  const line = `needle${"漢".repeat(59)}😀${"字".repeat(80)}`;
+  const parts = snippetParts(line, [{ from: 0, to: 6 }]);
+  const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  expect(parts.some((p) => lone.test(p.text))).toBe(false);
+  expect(parts.at(-1)?.text).toBe("…");
+  const late = `${"字".repeat(80)}😀${"漢".repeat(59)}needle`;
+  expect(snippetParts(late, [{ from: late.length - 6, to: late.length }]).some((p) => lone.test(p.text))).toBe(false);
 });
 
 test("a hit far into a long line keeps some context before it", () => {
