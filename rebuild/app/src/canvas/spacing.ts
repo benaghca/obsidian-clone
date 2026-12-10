@@ -1,5 +1,12 @@
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState } from "@codemirror/state";
+import { headingLabel } from "../editor/headings";
+
+/** Whether a card's note opens with an H1 that is its name (`# Name`): the card's own title would say it twice. */
+export function opensWithName(state: EditorState, name: string) {
+  const first = syntaxTree(state).topNode.firstChild;
+  return first?.name === "ATXHeading1" && headingLabel(state.doc.sliceString(first.from, first.to)) === name;
+}
 
 // Only detached card previews get block margins. Editable CodeMirror DOM is untouched.
 export function spaceCardBody(content: HTMLElement, state: EditorState) {

@@ -12,6 +12,7 @@ import type { EditorView } from "@codemirror/view";
 import { api, type SearchSpan } from "../api";
 import { noteName } from "../paths";
 import { h } from "../shell/dom";
+import { icon } from "../shell/icons";
 import { highlighted } from "../shell/sideView";
 import { parseQuery, regexNotice } from "../shell/searchQuery";
 import { editorHost } from "./host";
@@ -182,9 +183,18 @@ export function refreshEmbeddedQueries() {
   }, REFRESH_DELAY);
 }
 
+/** What `search_embedded` sends of a line at most (EMBED_SCALARS and EMBED_SPANS in index/search.rs). */
+const EMBED_CHARS = 240;
+const EMBED_HITS = 16;
+
+/** The rows a query block shows whole ("Show more context"), by results element, kept across refreshes. */
+const expanded = new WeakMap<HTMLElement, Set<string>>();
+
 /** Draw `view` into `parent`. Clicks open an existing file; they do not go through `openLink`. */
 export function fillEmbeddedQuery(parent: HTMLElement, _query: string, view: QueryView, open: (path: string, line: number) => void) {
   parent.replaceChildren();
+  const whole = expanded.get(parent) ?? new Set<string>();
+  expanded.set(parent, whole);
   if (view.message && !view.rows.length) {
     parent.append(h("div", { class: "embedded-query-empty" }, view.message));
     return;
@@ -194,7 +204,32 @@ export function fillEmbeddedQuery(parent: HTMLElement, _query: string, view: Que
     const matches = h("div", { class: "search-result-file-matches" });
     for (const line of row.lines) {
       const spans = line.spans ?? [];
-      matches.append(h(
+      const key = `${row.path}:${line.line}`;
+      const text = h("div", { class: "search-result-file-match-text" });
+      // The compact excerpt, or the whole line the index sent (its first 240 characters, up to 16 hits).
+      // At the native caps the line was probably cut there (a line of exactly 240 characters reads the same).
+      const clipped = [...line.text].length >= EMBED_CHARS || spans.length >= EMBED_HITS;
+      const draw = () => {
+        const on = whole.has(key);
+        text.replaceChildren(...highlighted(line.text, spans, on),
+          ...(on && clipped ? [h("span", { class: "embedded-query-more" }, " … continues in the note")] : []));
+        item.className = `search-result-file-match${on ? " is-expanded" : ""}`;
+        chevron.className = `clickable-icon backlink-context-toggle${on ? " is-expanded" : ""}`;
+        chevron.setAttribute("aria-label", on ? "Hide context" : "Show more context");
+        chevron.setAttribute("aria-expanded", String(on));
+      };
+      // A real button: Tab reaches it, Enter and Space press it, and it shows while focused.
+      const chevron = h("button", {
+        type: "button",
+        class: "clickable-icon backlink-context-toggle",
+        onclick: (event: MouseEvent) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!whole.delete(key)) whole.add(key);
+          draw();
+        },
+      }, icon("chevrons-up-down", 14));
+      const item = h(
         "div",
         {
           class: "search-result-file-match",
@@ -202,8 +237,11 @@ export function fillEmbeddedQuery(parent: HTMLElement, _query: string, view: Que
           "data-line": String(line.line),
           onclick: () => open(row.path, line.line),
         },
-        h("div", { class: "search-result-file-match-text" }, ...highlighted(line.text, spans)),
-      ));
+        text,
+        chevron,
+      );
+      draw();
+      matches.append(item);
     }
     const title = h(
       "div",

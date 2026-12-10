@@ -162,11 +162,12 @@ await withBrowser(async ({ send, evaluate, run, press, chord, key, move, point }
     await hoverSettled(await point(linkSel));
     const narrow = await run((h, l, c, plain) => {
       const b = (e) => document.querySelector(e).getBoundingClientRect(), lb = b(l), cb = b(c);
-      return { width: b(h).width, plain: b(plain).width, min: parseFloat(getComputedStyle(document.querySelector(plain)).minWidth), gap: Math.round(cb.left - lb.right),
+      // An inactive tab under 78 px shows no close button at all (S1208 RT), which keeps it clear too.
+      return { width: b(h).width, plain: b(plain).width, min: parseFloat(getComputedStyle(document.querySelector(plain)).minWidth), gap: Math.round(cb.left - lb.right), shown: getComputedStyle(document.querySelector(c)).display !== "none",
         hit: !!document.elementFromPoint(lb.x + lb.width / 2, lb.y + lb.height / 2)?.closest(".workspace-tab-header-status-icon") };
     }, header, linkSel, closeSel, tab(notes[1]));
     if (REPORT) console.log("narrow", name, JSON.stringify(narrow));
-    check(narrow.plain === narrow.min && narrow.gap >= 0 && narrow.hit, `a linked ${name} tab at the minimum width keeps its unlink icon clear of the close button ${JSON.stringify(narrow)}`);
+    check(narrow.plain === narrow.min && (narrow.gap >= 0 || !narrow.shown) && narrow.hit, `a linked ${name} tab at the minimum width keeps its unlink icon clear of the close button ${JSON.stringify(narrow)}`);
     await refocus();
     await press1(linkSel);
     await sleep(250);
@@ -184,10 +185,10 @@ await withBrowser(async ({ send, evaluate, run, press, chord, key, move, point }
     await hoverSettled(await point(iconSel));
     const at = await run((h, i, c) => {
       const b = (e) => document.querySelector(e).getBoundingClientRect(), ib = b(i), cb = b(c);
-      return { width: b(h).width, gap: Math.round(cb.left - ib.right), hit: !document.elementFromPoint(ib.x + ib.width / 2, ib.y + ib.height / 2)?.closest(".workspace-tab-header-inner-close-button") };
+      return { width: b(h).width, gap: Math.round(cb.left - ib.right), shown: getComputedStyle(document.querySelector(c)).display !== "none", hit: !document.elementFromPoint(ib.x + ib.width / 2, ib.y + ib.height / 2)?.closest(".workspace-tab-header-inner-close-button") };
     }, header, iconSel, closeSel);
     if (REPORT) console.log("icon", name, JSON.stringify(at));
-    check(at.gap >= 0 && at.hit, `an inactive ${name} tab at the minimum width keeps its view icon clear of the ${pinned ? "pin" : "close button"} ${JSON.stringify(at)}`);
+    check((pinned ? at.shown && at.gap >= 0 : at.gap >= 0 || !at.shown) && at.hit, `an inactive ${name} tab at the minimum width keeps its view icon clear of the ${pinned ? "pin" : "close button"} ${JSON.stringify(at)}`);
     await press1(iconSel);
     await sleep(300);
     const sel = await run((type, strip) => { const t = ws.tabs.find((x) => x.type === type); return { open: !!t, active: ws.active === t, pinned: !!t?.pinned, strip: !!document.activeElement?.closest(strip) }; }, type, STRIP);

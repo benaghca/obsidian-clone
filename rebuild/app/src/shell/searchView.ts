@@ -175,11 +175,12 @@ export function createSearchView(ws: Workspace): { el: HTMLElement; search(query
     const matchRow = (path: string, hit: SearchLine) => {
       const spans = lineHighlights(hit.text, hit.spans, highlightsOf(q), caseSensitive);
       const around = wantsContext(path, hit.line) ? linesAround(texts.get(path) ?? "", hit.line) : { before: "", after: "" };
-      const open = wantsContext(path, hit.line) && !!(around.before || around.after);
+      // The row shows its whole line when expanded, so the label follows that, neighbours or not.
+      const open = wantsContext(path, hit.line);
       const chevron = h(
         "div",
         {
-          class: "clickable-icon backlink-context-toggle",
+          class: `clickable-icon backlink-context-toggle${open ? " is-expanded" : ""}`,
           "aria-label": open ? "Hide context" : "Show more context",
           onclick: (e: MouseEvent) => {
             e.preventDefault();
@@ -197,7 +198,7 @@ export function createSearchView(ws: Workspace): { el: HTMLElement; search(query
           onclick: (event: MouseEvent) => void ws.open(path, { line: hit.line, ch: hitColumns(event, spans) }),
         },
         around.before ? h("div", { class: "search-result-context" }, around.before) : null,
-        h("div", { class: "search-result-file-match-text" }, ...highlighted(hit.text, spans)),
+        h("div", { class: "search-result-file-match-text" }, ...highlighted(hit.text, spans, open)),
         around.after ? h("div", { class: "search-result-context" }, around.after) : null,
         chevron,
       );
