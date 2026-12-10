@@ -56,13 +56,32 @@
 .markdown-embed .embed-actions,
 :is(.cm-callout, .cm-table-widget) .image-embed > .embed-actions,
 .callout.is-collapsed .callout-content,
-.callout-content > .cm-blank,
 .is-reading-mode .image-resize-corner,
 :is(.cm-callout, .cm-table-widget, .markdown-embed) .image-resize-corner,
-.cm-line > .cm-widgetBuffer:has(+ :is(.markdown-embed, .file-embed)),
-.cm-line > :is(.markdown-embed, .file-embed) + .cm-widgetBuffer,
+:is(.cm-line, .cm-reading-text) > .cm-widgetBuffer:has(+ .block-embed),
+:is(.cm-line, .cm-reading-text) > .block-embed + .cm-widgetBuffer,
 .markdown-embed-title:empty {
   display: none;
+}
+/* ...but not on the caret's line, beside the caret: at the line's end (or start) it is the caret's
+   only place (livePreview.ts adds the class). */
+.cm-line.cm-caret-after > .block-embed + .cm-widgetBuffer,
+.cm-line.cm-caret-after > .cm-reading-text > .block-embed + .cm-widgetBuffer,
+.cm-line.cm-caret-before > .cm-widgetBuffer:has(+ .block-embed),
+.cm-line.cm-caret-before > .cm-reading-text > .cm-widgetBuffer:has(+ .block-embed) {
+  display: inline;
+}
+
+/* Around a block-level embed (.block-embed: a note, file, PDF, audio, video, web page, base or
+   drawing drawn in a line; every such embed's widget gives its box that class) neither the text span (Reading view's I-beam target) nor the widget
+   buffers above have a box: an inline box beside a block adds an empty line above and below. */
+.cm-reading-text:has(> .block-embed) {
+  display: contents;
+}
+/* The line then holds the embed's margins (they would collapse through it, outside the box
+   CodeMirror measures). */
+.cm-line:has(> .block-embed, > .cm-reading-text > .block-embed) {
+  display: flow-root;
 }
 
 /* callouts */
@@ -103,12 +122,23 @@
   padding: 16px 0 4px;
 }
 
-.callout-content > .cm-block-start,
-.callout-content > .cm-blank + :is(.cm-callout, .cm-table-widget) {
-  margin-top: 16px;
+/* Rendered text (a callout's body, an embedded note, a hover preview) has
+   Reading view's rhythm (editor/render.ts rhythm) as margins: it is measured whole. */
+:is(.callout-content, .markdown-embed-content) > :is(.cm-blank:first-child, .cm-blank-more) {
+  display: none;
 }
-.callout-content > .cm-block-start.cm-h {
-  margin-top: 40px;
+:is(.callout-content, .markdown-embed-content) > .cm-blank {
+  height: var(--p-spacing);
+  overflow: hidden;
+}
+:is(.callout-content, .markdown-embed-content) > .cm-block-start {
+  margin-top: var(--p-spacing);
+}
+:is(.callout-content, .markdown-embed-content) > .cm-block-start.cm-h {
+  margin-top: var(--heading-spacing);
+}
+:is(.callout-content, .markdown-embed-content) > .cm-h.cm-after-blank {
+  margin-top: calc(var(--heading-spacing) - var(--p-spacing));
 }
 
 /* tables: a padded strip as wide as the column (whatever the table's width),
@@ -468,10 +498,6 @@
   font-weight: 700;
 }
 
-.hover-popover .cm-blank {
-  min-height: 16px;
-}
-
 /* a web page embedded alone on a line (editor/webEmbed.ts) */
 .web-embed {
   position: relative;
@@ -526,6 +552,7 @@
 .web-embed.is-asked .web-embed-load,
 .web-embed:not(.is-asked) .web-embed-reload,
 .is-reading-mode .web-embed-corner,
+.is-reading-mode .web-embed-edit,
 :is(.cm-callout, .cm-table-widget, .markdown-embed) :is(.web-embed-corner, .web-embed-edit) {
   display: none;
 }

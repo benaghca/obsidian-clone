@@ -161,8 +161,10 @@ test("![](page) alone on a line is a web embed; inline, an image, or with the se
   // the caret inside it, so keys typed there land where the caret is.
   expect(pages(draw(note, "always", note.length - 1).widgets())).toHaveLength(1);
   expect(pages(draw(note, "always", 8).widgets())).toHaveLength(0);
-  // Reading view draws it too.
-  expect(pages(draw(note, "always", 0, true).widgets())[0].reading).toBe(true);
+  // Reading view draws it too, as the same widget (Ctrl+E keeps the frame; CSS hides its Edit button).
+  const [read] = pages(draw(note, "always", 0, true).widgets());
+  const [live] = pages(draw(note, "always").widgets());
+  expect(read.eq(live)).toBe(true);
 });
 
 test("the setting changing redraws the embeds", () => {

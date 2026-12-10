@@ -794,3 +794,46 @@ The reviewer's remark stands: ancestors are clipped by their border boxes, so a 
 
 ### Integration with main 0163ba8
 Not integrated this round, as asked. The conflicts are unchanged: `package.json`, and the PDF frame construction in `embeds.ts`. Resolve with main's `createPdfFrame` plus this branch's width limit, keeping the shared `showPdf` path, after a PASS.
+
+# Integrate main 8038b29
+
+Local main 8038b29 (RV: Reading view spacing, the Live Preview/Reading toggle and editing feel) merged into rebuild/s1208-fw (`git merge main`, no rebase). Four files conflicted. Three things that merged without conflicts did not work together; each is fixed below.
+
+### The conflicts
+- **`package.json`, `test` and `posttest`:** every command from both sides, each once, checked against both versions (101 in `test`, 14 in `posttest`).
+  - Main's `test-reading`, `test-reading-blocks` and `test-editing-feel` are kept.
+  - This branch's `test-embed-typing` (after `test-math-typing`), and `test-bases-links` and `test-relative-links` (at the end of `posttest`), are kept.
+- **`callouts.ts` imports:** main's list without `paintWith` (RV moved the callout body's block spacing into `render.ts`'s rhythm, so `callouts.ts` no longer paints it), plus this branch's `calloutParts` from `calloutText.ts`.
+  - The painted text is unchanged by RV: its rhythm adds decorations, not text. So the PDF gate's reading of callouts and tables, done the way their painters do it, is still exact.
+- **`livePreview.ts`:**
+  - **Imports:** the union (this branch's `Prec`, main's `StateField`).
+  - **Web embed:** this branch's rule for when it is drawn (`drawn(from, to)`: not while the caret is inside its source, so typed keys land where the caret is), with main's widget signature (no `reading` argument: RV draws the same widget in both views, so Ctrl+E keeps the frame).
+  - **Extensions:** both kept. RV's `readingGaps` state field and this branch's `leaveEmbed` (Esc after "Edit this block"). `livePreview` lists `editingEmbed, footnotesField, readingGaps, livePreviewPlugin, …, linkClicks, leaveEmbed`.
+- **`webEmbed.test.ts`:** both sides' expectations.
+  - This branch's: drawn with the caret elsewhere on its line, source shown with the caret inside it.
+  - Main's: Reading view draws the same widget as Live Preview (`read.eq(live)`).
+
+### What the merged tree broke, and the fixes
+**1. Typing straight after a PDF embed jumped to the note's start.**
+- **Cause:** main hides the widget buffers around every `block-embed` (`blocks.css`), so that no empty line shows beside the embed. FW's PDF embed now has that class. A line that is only a drawn PDF then has no place for the caret at its end. The browser puts the selection at the note's start, and the editor reads it back: keys typed after completing `![[Doc.pdf]]` went in before "intro". The first strict run stopped there.
+- **Fix:** Live Preview marks the line holding an empty caret at its end (`cm-caret-after`) or start (`cm-caret-before`). On that line only, the buffer beside the caret keeps its box.
+  - Every other line keeps RV's spacing, and so does Reading view, which has no caret.
+  - The cost: while the caret sits there, the line has the caret's own line beside the embed.
+
+**2. A PDF's bytes stayed held after its embed was gone.**
+- **Cause:** with fix 1, a click on "Show PDF" moves the focus to the button. The caret's line loses its class, and the editor draws the line again, so the embed is torn down and drawn anew. The click handler then loaded on the torn-down widget. Nothing released that, and the shared blob was never freed. Found by the check that "Show PDF" reads the file once: the next show read nothing.
+- **Fix:** a PdfWidget already torn down does not load (`embeds.ts`, `load`). The one drawn in its place loads, from the gate that the click already released. Any other redraw during the click is covered too.
+
+**3. ArrowDown passes a line that is only a block-level embed.**
+- This is main's behaviour: RV's `test-editing-feel` walk allows passing such lines. It is kept.
+- This branch's test reached the end of Doc.pdf's line with ArrowDown and End. It now uses ArrowRight from the end of "intro", then End. What it checks (Enter after a saved PDF: drawn in its viewer, not held) is unchanged.
+
+### Checks (through gheavy, one job at a time)
+- `tsc --noEmit` is clean.
+- vitest on `livePreview`, `webEmbed`, `blocks` (the callout tests), `pdfGate` and `footnotes`: 70 of 70 pass.
+- Browser tests:
+  - `test-reading.mjs` passed (61 checks);
+  - `test-embed-typing.mjs` passed (223 checks; typing medians as in round 8: under 1 ms a key in paragraphs, 6.3/12.2 ms in one 2000-line paragraph without and with PDFs);
+  - RV's `test-reading-blocks.mjs` (64) and `test-editing-feel.mjs` (16) passed too, as the caret rule touches block embeds.
+- Before fixes 1 and 2, the merged tree failed `test-embed-typing` (keys at the note's start, then "Show PDF reads it once"). Both were reproduced in isolation: bytes still held after a reset with the caret rule and no guard.
+- No full suite and no release build, as asked. Tracked screenshots were restored.

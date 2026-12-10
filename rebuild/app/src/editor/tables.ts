@@ -118,7 +118,7 @@ export class TableWidget extends BlockWidget {
         syncing = false;
       }
       const sel = state.selection.main;
-      if (!dirty && range && inner?.hasFocus && sel.head !== dismissedAt && sel.anchor === range.from + inner.state.selection.main.anchor && sel.head === range.from + inner.state.selection.main.head && state.sliceDoc(range.from, range.to) === inner.state.doc.toString()) return;
+      if (!dirty && range && inner?.hasFocus && !state.facet(readingMode) && sel.head !== dismissedAt && sel.anchor === range.from + inner.state.selection.main.anchor && sel.head === range.from + inner.state.selection.main.head && state.sliceDoc(range.from, range.to) === inner.state.doc.toString()) return;
       const from = start();
       const found = tableAt(state, sel.head);
       const direct = state.sliceDoc(from, from + widget.text.length) === widget.text;
@@ -194,7 +194,9 @@ export class TableWidget extends BlockWidget {
               if (!tr.docChanged || syncing) return tr;
               return cellTransaction(tr);
             }),
-            EditorView.domEventHandlers({ blur() { queueMicrotask(sync); }, keydown(e, cellView) {
+            // Ahead of the keymaps (clipboard's comes first and brings the default one's ArrowUp and
+            // ArrowDown, which count as handled even at the cell's edge): the arrows leave the cell.
+            Prec.highest(EditorView.domEventHandlers({ blur() { queueMicrotask(sync); }, keydown(e, cellView) {
               e.stopPropagation();
               if (e.key === "Escape") return leave(1);
               if ((e.ctrlKey || e.metaKey) && /^(z|y)$/i.test(e.key) && runScopeHandlers(view, e, "editor")) return true;
@@ -220,7 +222,7 @@ export class TableWidget extends BlockWidget {
               view.dispatch({ selection: { anchor: left || up ? dest.to : dest.from } });
               sync();
               return true;
-            } }),
+            } })),
             pairingExtensions(),
             keymap.of(defaultKeymap.filter((binding) => binding.key !== "Alt-ArrowUp" && binding.key !== "Alt-ArrowDown" && binding.key !== "Mod-Enter")),
           ] }),
@@ -495,10 +497,14 @@ export const cellBelow: TableOp = (t, at) => (at.row + 1 < t.rows.length ? go(t,
 const inTable = (fn: (view: EditorView) => boolean) => (view: EditorView) =>
   completionStatus(view.state) !== "active" && view.state.selection.ranges.length === 1 && !!tableAt(view.state, view.state.selection.main.head) && fn(view);
 
+/** Keeps drawn tables in step with the note, in Live Preview and Reading view: a table is kept
+ *  across Ctrl+E, so switching to Reading view must close the cell being edited. */
+export const tableUpdates = EditorView.updateListener.of((u) => { if (u.docChanged || u.selectionSet || u.focusChanged || u.startState.facet(autoConvertHTML) !== u.state.facet(autoConvertHTML) || u.startState.facet(readingMode) !== u.state.facet(readingMode)) tableSync.get(u.view)?.forEach((sync) => sync(u)); });
+
 /** The keys, ahead of list continuation and indenting, while the caret is in a table. */
 export const tableKeys = [
   tableSource,
-  EditorView.updateListener.of((u) => { if (u.docChanged || u.selectionSet || u.focusChanged || u.startState.facet(autoConvertHTML) !== u.state.facet(autoConvertHTML)) tableSync.get(u.view)?.forEach((sync) => sync(u)); }),
+  tableUpdates,
   Prec.highest(keymap.of([
     { key: "Tab", run: inTable((v) => editTable(v, nextCell, true)) },
     { key: "Shift-Tab", run: inTable((v) => editTable(v, previousCell, true)) },

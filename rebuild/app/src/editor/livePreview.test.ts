@@ -67,7 +67,8 @@ const release = () => window.dispatchEvent(new Event("mouseup"));
 beforeEach(() => vi.stubGlobal("window", new EventTarget()));
 afterEach(() => vi.unstubAllGlobals());
 
-test("Reading view gives plain paragraph text an inline cursor target without covering the line's blank space", () => {
+test("plain paragraph text gets an inline cursor target without covering the line's blank space, in both views", () => {
+  // Styled only in Reading view; Live Preview has the same span so Ctrl+E rebuilds no line.
   const text = "Plain paragraph with **bold** text.";
   for (const reading of [true, false]) {
     const { lp } = editor(text, 0, reading);
@@ -75,7 +76,7 @@ test("Reading view gives plain paragraph text an inline cursor target without co
     lp.decorations.between(0, text.length, (from, to, d) => {
       if (d.spec.class === "cm-reading-text") spans.push([from, to]);
     });
-    expect(spans).toEqual(reading ? [[0, text.length]] : []);
+    expect(spans).toEqual([[0, text.length]]);
   }
 });
 

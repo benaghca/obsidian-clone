@@ -407,7 +407,7 @@
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
-.cm-line > .cm-fold-indicator,
+:is(.cm-line, .cm-reading-text) > .cm-fold-indicator,
 .cm-line .cm-fold-indicator.is-collapsed {
   position: relative;
   display: inline-flex;
@@ -524,11 +524,16 @@ sup.cm-footnote-ref a.cm-footnote {
 .cm-footnote-def {
   color: var(--text-faint);
 }
+/* A block widget: its space above is padding (CodeMirror measures the border box), the rule a line in it. */
 .cm-footnotes {
-  margin-top: 1.5em;
-  padding-top: 0.75em;
-  border-top: 1px solid var(--background-modifier-border);
+  padding-top: 1.5em;
   font-size: 0.9em;
+}
+.cm-footnotes::before {
+  content: "";
+  display: block;
+  margin-bottom: 0.75em;
+  border-top: 1px solid var(--background-modifier-border);
 }
 .cm-footnotes > ol {
   margin: 0;
@@ -560,23 +565,29 @@ sup.cm-footnote-ref a.cm-footnote {
   transform: rotate(90deg);
 }
 
-/* Reading headings use spacing outside the line; paragraphs still use source lines. */
-.is-reading-mode .cm-line.cm-h {
-  padding-top: 0;
-  margin-top: 16px;
+/* Reading view's rhythm (editor/render.ts rhythm): blocks 16px apart however
+   many blank lines are between them, 40px above a heading. Headings keep Live
+   Preview's sizes, so lines wrap the same in both views. CodeMirror measures a
+   line's border box, so the space is a blank line's own height, a line's
+   padding or a spacer widget, never a margin. A block right under another gets
+   the spacer: outside a code block's or quote's box, above a callout or formula. */
+.is-reading-mode .cm-content > .cm-line.cm-blank {
+  height: var(--p-spacing);
+  padding-block: 0;
+  overflow: hidden;
 }
-.is-reading-mode .cm-line.cm-h:first-child {
-  margin-top: 0;
+.is-reading-mode .cm-content > .cm-line.cm-blank-more {
+  height: 0;
 }
-.is-reading-mode .cm-line.cm-h1 {
-  font-size: 31px;
+.is-reading-mode .cm-content > .cm-line.cm-h.cm-after-blank {
+  padding-top: calc(var(--heading-spacing) - var(--p-spacing));
 }
-/* The note's own lines keep the 16px as padding: CodeMirror measures a line's
-   border box, not its margins, so a margin here shifts every click, selection
-   and fold chevron below the heading. Embeds and previews are measured whole. */
-.is-reading-mode .cm-content > .cm-line.cm-h {
-  margin-top: 0;
-  padding-top: 16px;
+.cm-content > .cm-rhythm-gap {
+  height: var(--p-spacing);
+}
+/* A heading keeps its own 16px padding (as in Live Preview); the spacer adds the rest. */
+.cm-content > .cm-rhythm-gap.is-heading {
+  height: calc(var(--heading-spacing) - 16px);
 }
 /* Override CodeMirror's absolutely positioned close control inside our flex row. */
 .cm-editor .cm-panel.cm-search button[name=close] {

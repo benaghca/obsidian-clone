@@ -129,7 +129,13 @@ export async function withBrowser(test, { height = 1000, screenshots } = {}) {
       await sleep(delay);
     };
     const fill = async (selector, text) => { await click(selector); await chord('a'); await send('Input.insertText', { text }); await press('End'); };
-    const check = (value, message) => { assert.ok(value, message); console.log('PASS', message); };
+    // CHECK_SOFT=1: a failed check is logged and counted, and the run goes on (to see every check
+    // that fails on old code); the run still fails at the end.
+    let softFailures = 0;
+    const check = (value, message) => {
+      if (!value && process.env.CHECK_SOFT) { console.log('FAIL', message); softFailures++; return; }
+      assert.ok(value, message); console.log('PASS', message);
+    };
     await send('Runtime.enable');
     await send('Emulation.setDeviceMetricsOverride', { width: 1280, height, deviceScaleFactor: 1, mobile: false });
     await send('Page.navigate', { url });
@@ -155,6 +161,7 @@ export async function withBrowser(test, { height = 1000, screenshots } = {}) {
     });
     await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
     await test({ send, on, evaluate, run, key, press, chord, point, move, click, fill, double, read, open, check, shot });
+    assert.equal(softFailures, 0, `${softFailures} checks failed`);
     assert.deepEqual(errors, [], 'no browser exceptions');
   } finally {
     socket?.close(); browser.kill(); server.kill();

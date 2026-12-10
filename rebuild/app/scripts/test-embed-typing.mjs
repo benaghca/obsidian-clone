@@ -420,7 +420,9 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await sleep(1000);
   check(await wait('.cm-content table iframe[title="Remark.pdf"]') && await boxes() === 0, 'the table drawn again: Remark.pdf is in its viewer, not held');
   await clickOn('.cm-content > .cm-line:first-child');
-  await press('End'); await press('ArrowDown'); await press('End');
+  // ArrowRight from the end of "intro" onto Doc.pdf's line, and End: ArrowDown passes a line that is
+  // only a block-level embed (Reading view's rhythm leaves the caret no place beside it on the way).
+  await press('End'); await press('ArrowRight'); await press('End');
   await press('Enter');
   await type('after');
   await sleep(1000);
