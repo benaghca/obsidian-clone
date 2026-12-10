@@ -40,7 +40,7 @@ import { installVaultSwitch, savesPending } from "./vaultSwitch";
 import { setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
 import { discardHandoff, replayHandoff, retargetHandoff, setConfigCapture, setDirtyCapture } from "./vaultWrite";
 import { updateLinks } from "./links/update";
-import { noteBacklinks } from "./links/backlinks";
+import { noteBacklinks, VaultMoved } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
 import { existingDailyNote } from "./settings/dateFormat";
 import { excluder } from "./settings/exclude";
@@ -271,10 +271,12 @@ async function renderBacklinks() {
   const path = ws.active.path;
   if (!path) return;
   const mentions = await noteBacklinks(ws)(path).catch((err) => {
+    // A vault switch is under way: keep the count until the page reloads or the switch rolls back.
+    if (err instanceof VaultMoved) return null;
     console.warn("Could not read backlink count", err);
     return [];
   });
-  if (mine === backlinkRequest && ws.active.path === path) backlinkCount.textContent = plural(mentions.length, "backlink");
+  if (mentions && mine === backlinkRequest && ws.active.path === path) backlinkCount.textContent = plural(mentions.length, "backlink");
 }
 ws.on((change) => {
   // Links to notes that were just created (or deleted) are drawn again.

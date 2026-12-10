@@ -41,6 +41,30 @@ A rename's link update refreshes the link index once per note it writes. So a re
 
 I reused the existing render-key skip (`renderLinked`) and the shared `noteBacklinks` cache. No new module.
 
+### Review r1 fixes (FIX_RD_r1)
+
+**Blocker: reads across a vault switch.** The 400 ms timer gave a refresh queued before a switch a chance to fire after `vaultSwitch` moved the backend root, but before the page reloaded. That refresh read the destination vault and showed its answer on the old page. Reads now belong to the page's vault, using the same two checks `vault.ts` already uses for its list reads: `pageOwnsDisk()` and the backend root captured before the read.
+
+- **`links/backlinks.ts`** (the cache shared by the pane and the status bar):
+  - No backend read starts while the page does not own the backend. That covers a sealed switch, and a backend already moved before the reload. The call rejects with `VaultMoved` and caches nothing.
+  - A reply that lands after the backend root changed rejects with `VaultMoved`. It is removed from the cache, so a rolled-back switch cannot serve it.
+  - The cache is also keyed to the backend root, so a read from one vault is never served under another.
+- **`shell/backlinksView.ts`:**
+  - A refresh that fires while the page does not own the backend reads nothing, and the pane keeps its list. It looks again every 400 ms. A finished switch reloads the page; a rolled-back one is picked up within 400 ms.
+  - A read dropped with `VaultMoved` schedules the same look-again.
+  - The unlinked-mentions search has the same guard before the search and after it.
+  - On timers: the brief asked to cancel pending timers when a switch starts. There is no switch-start event outside RA's seal code, so a timer that fires inside the window does nothing instead. Its effect is the same: no read and no install. It also recovers after a rollback, which plain cancelling would not.
+- **`main.ts`:** the status bar's backlink count is kept, rather than set to 0, when the read is dropped for a switch.
+
+**Should-fix: the note-switch checks.** They now switch notes while an index refresh is waiting out its gap. The test times in the page, from `ws.open` to the list, and requires the list to change in under 250 ms (the gap is 400 ms). Each check reads the current pane, and stays 600 ms afterwards to see that the waiting refresh does not bring back the old note's list.
+
+**Nit: the fixture recipe.** The findings now give the source of all 1,045 backlinks:
+- 44 come from RA's generator, as I counted by running RA's original into a scratch folder;
+- 1 comes from RD's weekly review;
+- 1,000 come from the 500 mention notes, whose exact text is given.
+
+**Nit: integration.** `package.json`'s `test` script appends `test-backlinks-burst.mjs`. Main at 128cd15 appends `test-s1208-pl.mjs` to the same line, so an integration must keep both. I did not integrate main.
+
 ## Measurements in the real app
 
 The vault was the same in every run: `People/Ben Ortiz` with 1,045 backlinks from 500 notes. The rename went through the inline title. The time is from Enter until every one of the 500 notes on disk has the new link.
@@ -55,7 +79,7 @@ After the fixed rename, the pane settled on 1,045 entries showing the new name, 
 
 ## Tests
 
-### New: `scripts/test-backlinks-burst.mjs` (89 lines, added to `npm test`)
+### New: `scripts/test-backlinks-burst.mjs` (181 lines, added to `npm test`)
 
 The test runs in headless Chromium against the mock vault:
 1. It creates a target note and 300 notes that link it.
@@ -65,20 +89,33 @@ The test runs in headless Chromium against the mock vault:
 It checks that:
 - the pane shows the final count;
 - it rebuilt only a few times a second, not per refresh;
-- switching to a note with no backlinks empties the list at once;
-- switching back shows the full list;
-- a single later change still shows.
+- switching to a note with no backlinks, while a refresh waits out its gap, empties the list in under 250 ms and keeps it empty (r1);
+- switching back the same way shows the full list in under 250 ms, read from the current pane (r1);
+- a single later change still shows;
+- across a vault switch (r1): a reply that lands after the backend moved is not shown; a refresh waiting when the backend moves reads nothing from the destination; the pane keeps this vault's list during the switch; and after a rollback it catches up both times.
 
 | | Result |
 |---|---|
-| d460e82 | **fails**: 240 rebuilds for 120 refreshes in 4,181 ms |
-| RD | passes: 5 rebuilds in 1,876 ms; the longest frame gap was 17 ms |
+| d460e82 | **fails**: 240 rebuilds for 120 refreshes; a reply after the backend moved is shown (423 during the switch) |
+| 451f7c0 (RD r0) | **fails** 3 checks: the late reply is shown (423); the waiting refresh reads `/tmp/grove-s1208-rd-destination-vault`; the pane shows the destination's 425 during the switch |
+| RD r1 | passes: 5 rebuilds in 1,855 ms, longest frame gap 17 ms; note switches in 13 ms and 47 ms; no read during the switch, and a catch-up after the rollback |
+
+On d460e82 the waiting-refresh check passes only because there was no timer: the read went out at once, before the switch.
+
+### New unit tests: `src/links/backlinks.test.ts` (+3 tests, 5 in the file)
+
+- No read starts while the page is sealed, or while the backend has moved off the page's vault. A rollback reads again.
+- A reply that lands after the move rejects and is not cached; a rolled-back switch reads afresh.
+- A cached read from one backend vault is not served once the backend is another.
+
+They use `VaultMoved`, which 451f7c0 does not have, so they cannot pass there; I did not run them against it. The browser test above is the one checked on both revisions.
 
 ### Narrow checks
 
 - The backlinks-pane tests `test-r27l`, `r27m`, `r27n`, `r27o`, `r27p`, `r27q` and `r27r` all pass.
 - `test-round18.mjs` (not in `npm test`) fails at "Reading embedded H1 follows the Reading heading size and padding". It fails the same way with d460e82's `backlinksView.ts`, so it is not caused by this change. It is logged for FW as findings #9.
 - `tsc --noEmit` is clean.
+- r1: `vitest run src/links/backlinks.test.ts` gives 5 of 5.
 
 ### Full `npm test`
 
@@ -88,16 +125,23 @@ It checks that:
 
 **First 38 commands:** all passed (1,463 PASS lines).
 
-**Remaining 61 commands and the 12 posttest commands:** run one by one in a single gheavy job, continuing past failures.
+**r1 rerun:** after the r1 fixes, I ran all 100 `test` commands and the 12 posttest commands one by one in a single gheavy job, continuing past failures.
+- 108 of 112 passed. That includes `vitest run` (all unit tests) and `test-backlinks-burst.mjs`: 5 rebuilds, and every switch-window check.
+- The same 4 failed, each a failure that d460e82 has too: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math` (findings #9b and #9c).
+
+**r0, remaining 61 commands and the 12 posttest commands:** run one by one in a single gheavy job, continuing past failures.
 - 70 of 73 passed, including `test-backlinks-burst.mjs` (5 rebuilds for 120 refreshes).
 - 3 failed: `test-r27g`, `test-canvas-notes` and `test-math`. Each fails identically with d460e82's `backlinksView.ts`. See findings #9c.
 
-## Net line change
+## Net line change (against d460e82, after r1)
 
 | File | Change |
 |---|---|
-| `src/shell/backlinksView.ts` | +44 / −5 |
-| `scripts/test-backlinks-burst.mjs` | +89 (new) |
+| `src/shell/backlinksView.ts` | +62 / −7 |
+| `src/links/backlinks.ts` | +20 / −4 |
+| `src/main.ts` | +4 / −2 |
+| `src/links/backlinks.test.ts` | +55 / −2 |
+| `scripts/test-backlinks-burst.mjs` | +181 (new) |
 | `package.json` | one test command added |
 | Notes and findings | docs only |
 
@@ -107,4 +151,5 @@ It checks that:
 - **Other views:** I did not change the under-note backlinks (`main.ts:291`), the outgoing-links pane or the status bar count. They did not show up in the rename measurement: with the right sidebar closed, the rename took 1.2 s on d460e82.
 - **Not fixed in RD:** findings #2 to #12. #2 is already fixed on RA's branch. The others are logged with steps.
 - **Hot reload:** while the app ran on Vite during the day, a hot reload of `backlinksView.ts` once left the quick switcher open with keys still going to the editor. It did not happen after a clean restart, and I don't count it as a product bug. I re-measured after a clean restart.
+- **Vault switch in the real app (r1):** I checked the switch window with the headless-browser test, which drives `vaultRoot` the way `vaultSwitch` does: the backend moves, then a rollback. I did not run a real two-vault switch in the Tauri app for r1. The production change is only the extra guards; the burst fix measured in the real app is unchanged.
 - **External drops:** dropping a file from outside the app could not be tested, since headless sway has no drag source.

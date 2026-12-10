@@ -12,8 +12,9 @@
 import { api, type Backlink, type SearchHit } from "../api";
 import { updateNoteText } from "../fileOps";
 import { kept } from "../memo";
-import { noteBacklinks } from "../links/backlinks";
+import { noteBacklinks, VaultMoved } from "../links/backlinks";
 import { compareFiles, isNoteFile, noteName, SORT_ORDERS, type SortOrder } from "../paths";
+import { backendRoot, pageOwnsDisk } from "../vaultRoot";
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
 import { icon } from "./icons";
@@ -249,6 +250,9 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       unlinked.count.textContent = "";
       return;
     }
+    // A vault switch holds the page: search nothing, and show nothing the new vault answers.
+    if (!pageOwnsDisk()) return;
+    const vault = backendRoot();
     const title = noteName(path);
     let hits: SearchHit[] = [];
     try {
@@ -257,6 +261,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       console.error("Could not search for unlinked mentions", err);
     }
     if (seq !== unlinkedSeq || pathOf() !== path) return; // superseded
+    if (backendRoot() !== vault || !pageOwnsDisk()) return;
     const mentions: Mention[] = [];
     for (const hit of hits) {
       if (hit.line === 0 || hit.path === path || !isNoteFile(hit.path) || ws.vault.isExcluded(hit.path)) continue;
@@ -317,6 +322,15 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     clearTimeout(indexTimer);
     indexTimer = 0;
     if (!active) return;
+    // A vault switch holds the page (sealed, or the backend already moved): read
+    // nothing from either vault. Look again later, which picks up a rolled-back
+    // switch; a finished one reloads the page.
+    if (!pageOwnsDisk()) {
+      ++linkedSeq;
+      reading = again = false;
+      indexTimer = window.setTimeout(refresh, INDEX_REFRESH_GAP);
+      return;
+    }
     // This read supersedes one still running, and covers the changes it was owed.
     reading = again = false;
     lastRefresh = performance.now();
@@ -339,7 +353,9 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       linkedEntries = entries;
       renderLinked(true);
     } catch (err) {
-      console.error("Could not read backlinks", err);
+      // Dropped because the backend moved: look again, as a refresh during the switch does.
+      if (err instanceof VaultMoved) again = true;
+      else console.error("Could not read backlinks", err);
     } finally {
       if (mine === linkedSeq) {
         reading = false;

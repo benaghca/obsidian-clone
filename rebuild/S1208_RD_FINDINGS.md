@@ -28,9 +28,29 @@ Ranked as the brief asks: crashes, data loss, broken daily flows, then rough spo
 This is RA's #14, which RA had logged but not fixed.
 
 **Steps on d460e82:**
-1. Use a vault with 500 notes in `Notes/Mentions/`, each linking `[[Ben Ortiz]]` twice: 1,045 backlinks in all.
-2. Open `People/Ben Ortiz` with the right sidebar showing Backlinks.
-3. Click the inline title, select all, type `Ben Ortiz-Lee` and press Enter.
+1. Generate the day vault with RA's `scripts/ra-day-vault.mjs` (branch rebuild/s1208-ra, 3df04c3) into a `/tmp/grove-s1208-<round>-*` folder, with the default date 2026-12-08. Its guard accepts only `/tmp/grove-s1208-ra-*`, so change that prefix to your round's first. I generated RA's original this way and counted 44 links to `[[Ben Ortiz]]`, one in each of 44 notes:
+   - 23 in `Notes/Meetings`;
+   - 10 daily notes in `Daily`;
+   - 4 in `Inbox`;
+   - 4 in `Notes`;
+   - 3 in `People`.
+
+   RD's copy also put daily notes in `YYYY/MM/` folders and added review templates and six weekly reviews. One of those reviews is the 45th link. To match, add `Reviews/Weekly/2026-12-02 Weekly Review.md` containing the line `- [ ] Follow up with [[Ben Ortiz]] #followup`.
+2. Add 500 notes `Notes/Mentions/Mention <i>.md` for i = 0 to 499, each with this text:
+
+   ```
+   ---
+   type: log
+   ---
+   Called [[Ben Ortiz]] about item <i>.
+
+   Also see [[Ben Ortiz]] notes.
+   ```
+
+   That is 1,000 more links: 44 + 1 + 1,000 = 1,045 backlinks, as measured.
+3. Open the vault in the app, and wait for the link index.
+4. Open `People/Ben Ortiz` with the right sidebar showing Backlinks.
+5. Click the inline title, select all, type `Ben Ortiz-Lee` and press Enter.
 
 **Result:** the 500 notes on disk were all updated only after **53,132 ms**, and the vault menu kept changing for about 15 s. With the right sidebar closed, the same rename took 1,164 ms.
 

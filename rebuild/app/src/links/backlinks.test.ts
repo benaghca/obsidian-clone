@@ -1,10 +1,16 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { api, type Backlink } from "../api";
+import { sealWrites, unsealWrites } from "../saveSeal";
+import { resetBackendRootForTests, setBackendRoot, setPageVault } from "../vaultRoot";
 import type { Workspace } from "../workspace";
-import { noteBacklinks } from "./backlinks";
+import { noteBacklinks, VaultMoved } from "./backlinks";
 
 vi.mock("../api", () => ({ api: { backlinks: vi.fn() } }));
-beforeEach(() => vi.resetAllMocks());
+beforeEach(() => {
+  vi.resetAllMocks();
+  resetBackendRootForTests();
+  unsealWrites();
+});
 const workspace = () => ({ vault: { files: [], links: { outgoing: {} } } }) as unknown as Workspace;
 
 test("shares one targeted read for the status bar and pane until the file/link snapshot changes", async () => {
@@ -33,5 +39,52 @@ test("an old failed reply cannot evict a newer cached read", async () => {
   await latest;
   reject(new Error("stale")); await first;
   expect(read("A.md")).toBe(latest);
+  expect(api.backlinks).toHaveBeenCalledTimes(2);
+});
+
+test("no read starts while a vault switch holds the page, and none is kept", async () => {
+  setBackendRoot("/old"); setPageVault("/old");
+  vi.mocked(api.backlinks).mockResolvedValue({ "A.md": [{ from: "New.md", line: 1, text: "[[A]]" }] });
+  const read = noteBacklinks(workspace());
+  sealWrites();
+  await expect(read("A.md")).rejects.toBeInstanceOf(VaultMoved);
+  unsealWrites();
+  // The backend moved to the destination; this page still shows the old vault.
+  setBackendRoot("/new");
+  await expect(read("A.md")).rejects.toBeInstanceOf(VaultMoved);
+  expect(api.backlinks).not.toHaveBeenCalled();
+  // Rolled back: reads run again.
+  setBackendRoot("/old");
+  expect(await read("A.md")).toHaveLength(1);
+  expect(api.backlinks).toHaveBeenCalledOnce();
+});
+
+test("a reply that lands after the backend moved is neither shown nor cached", async () => {
+  setBackendRoot("/old"); setPageVault("/old");
+  let answer!: (found: Record<string, Backlink[]>) => void;
+  vi.mocked(api.backlinks)
+    .mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }))
+    .mockResolvedValue({ "A.md": [] });
+  const read = noteBacklinks(workspace());
+  const first = read("A.md");
+  setBackendRoot("/new");
+  answer({ "A.md": [{ from: "Destination only.md", line: 1, text: "[[A]]" }] });
+  await expect(first).rejects.toBeInstanceOf(VaultMoved);
+  // The switch rolls back: the dropped reply is not served from the cache.
+  setBackendRoot("/old");
+  expect(await read("A.md")).toEqual([]);
+  expect(api.backlinks).toHaveBeenCalledTimes(2);
+});
+
+test("a cached read from one backend vault is not served once the backend is another", async () => {
+  setBackendRoot("/old"); setPageVault("/old");
+  vi.mocked(api.backlinks)
+    .mockResolvedValueOnce({ "A.md": [{ from: "Old.md", line: 1, text: "[[A]]" }] })
+    .mockResolvedValue({ "A.md": [] });
+  const read = noteBacklinks(workspace());
+  expect(await read("A.md")).toHaveLength(1);
+  // Same page, same snapshots, but the backend root changed and this page owns it.
+  setBackendRoot("/other"); setPageVault("/other");
+  expect(await read("A.md")).toEqual([]);
   expect(api.backlinks).toHaveBeenCalledTimes(2);
 });

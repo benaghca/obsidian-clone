@@ -68,14 +68,34 @@ await withBrowser(async ({ run, click, check }) => {
   console.log(`burst of ${BURST} refreshes over ${burstMs} ms: ${burst.rebuilds} rebuilds, longest frame gap ${Math.round(burst.longest)} ms`);
   check(burst.rebuilds <= Math.ceil(burstMs / 400) + 3, `the pane rebuilds a few times a second during the burst, not per refresh (${burst.rebuilds} rebuilds for ${BURST} refreshes in ${burstMs} ms)`);
 
-  // A note switch is still followed at once.
-  await run(() => ws.open('Burst other.md'));
-  let other = await linkedCount();
-  for (let i = 0; i < 20 && other !== ''; i++) { await sleep(25); other = await linkedCount(); }
-  check(other === '', `switching to a note nobody links empties the list at once (${JSON.stringify(other)})`);
-  await run(() => ws.open('Burst target.md'));
-  for (let i = 0; i < 20 && shown !== want; i++) { await sleep(25); shown = await linkedCount(); }
-  check(shown === want, `switching back lists the ${want} backlinks again (${shown})`);
+  // A note switch is followed at once, even with an index refresh waiting out its
+  // gap: it must not wait for the throttle. Timed in the page, from the switch to the list.
+  const linkedIn = `() => {
+    const pane = [...document.querySelectorAll('.backlink-pane')].find((p) => p.offsetParent && !p.classList.contains('outgoing-link-pane') && !p.classList.contains('tag-pane'));
+    return pane?.querySelector('.backlink-section .tree-item-flair')?.textContent ?? null;
+  }`;
+  const switchWithRefreshPending = (to, expect) => run(async (to, expect, linkedIn) => {
+    const linked = eval(linkedIn);
+    // Two index refreshes in a row: the second waits for the gap (or for the first read).
+    await ws.vault.refreshLinks();
+    await new Promise((r) => setTimeout(r, 30));
+    await ws.vault.refreshLinks();
+    const t0 = performance.now();
+    void ws.open(to);
+    let ms = null;
+    while (performance.now() - t0 < 1500) {
+      await new Promise((r) => requestAnimationFrame(r));
+      if (linked() === expect) { ms = performance.now() - t0; break; }
+    }
+    // The waiting refresh fires later; the list must stay on the new note.
+    await new Promise((r) => setTimeout(r, 600));
+    return { ms, settled: linked() };
+  }, to, expect, linkedIn);
+  const away = await switchWithRefreshPending('Burst other.md', '');
+  check(away.ms !== null && away.ms < 250 && away.settled === '', `switching away with a refresh waiting clears the list in ${Math.round(away.ms)} ms, under the 400 ms gap, and it stays clear (${JSON.stringify(away.settled)})`);
+  const back = await switchWithRefreshPending('Burst target.md', want);
+  check(back.ms !== null && back.ms < 250 && back.settled === want, `switching back with a refresh waiting lists the ${want} backlinks in ${Math.round(back.ms)} ms (${back.settled})`);
+  shown = await linkedCount();
 
   // A single later change, after the burst, still shows.
   await run(async () => {
@@ -86,4 +106,76 @@ await withBrowser(async ({ run, click, check }) => {
   const after = String(N + 2 + BURST);
   for (let i = 0; i < 40 && shown !== after; i++) { await sleep(50); shown = await linkedCount(); }
   check(shown === after, `one more link after the burst shows within two seconds (${shown})`);
+
+  // A vault switch: the backend moves to the destination before this page reloads.
+  // Two windows. (a) A read in flight when the backend moves must not be shown.
+  // (b) A refresh waiting out its gap must not read the destination vault (the
+  // backend answers for whatever root it has). Either way the pane keeps this
+  // vault's list, and catches up if the switch rolls back. Index changes are
+  // emitted directly (a fresh links object, so no cached read answers), which
+  // keeps the timing in the test's hands.
+  const vaultSwitch = await run(async (linkedIn) => {
+    const linked = eval(linkedIn);
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const { api } = await import('/src/api.ts');
+    const roots = await import('/src/vaultRoot.ts');
+    const home = '/tmp/grove-s1208-rd-home-vault', away = '/tmp/grove-s1208-rd-destination-vault';
+    roots.setBackendRoot(home); roots.setPageVault(home);
+    const indexChanged = () => { ws.vault.links = { ...ws.vault.links }; ws.vault.changed('links'); };
+    const settle = async (want) => { const t0 = performance.now(); while (performance.now() - t0 < 2000 && linked() !== want) await wait(25); return linked(); };
+    const reads = [];
+    let hold = null;
+    const original = api.backlinks;
+    api.backlinks = (...args) => {
+      reads.push(roots.backendRoot());
+      const reply = original(...args);
+      if (!hold) return reply;
+      return new Promise((resolve, reject) => hold.push(() => reply.then(resolve, reject)));
+    };
+    const out = {};
+    try {
+      await wait(500);
+      // (a) The read leaves while this vault is the backend; its reply lands after the move.
+      await api.writeNote('Burst/Mention 299.md', 'Called [[Burst target]] about item 299.\nAgain [[Burst target]].\n');
+      hold = [];
+      indexChanged();
+      const t0 = performance.now();
+      while (performance.now() - t0 < 1000 && !hold.length) await wait(10);
+      const before = linked();
+      roots.setBackendRoot(away);
+      const pending = hold; hold = null;
+      for (const release of pending) release();
+      await wait(300);
+      out.inFlight = { sent: pending.length, before, during: linked() };
+      roots.setBackendRoot(home);
+      out.inFlight.after = await settle(out.inFlight.before === '422' ? '423' : 'never');
+      // (b) One refresh runs; the next change waits out the gap; then the backend moves.
+      await wait(500);
+      await api.writeNote('Burst/Mention 298.md', 'Called [[Burst target]] about item 298.\nAgain [[Burst target]].\n');
+      indexChanged();
+      await wait(60);
+      const shownBefore = linked();
+      await api.writeNote('Burst/Mention 297.md', 'Called [[Burst target]] about item 297.\nAgain [[Burst target]].\n');
+      indexChanged();
+      const readsBefore = reads.length;
+      roots.setBackendRoot(away);
+      // The status bar read this note on the same change, before the move, and the
+      // waiting refresh would share that answer. Take the case where no read for the
+      // path is cached (another note's pane, or a status bar read that failed).
+      ws.vault.links = { ...ws.vault.links };
+      await wait(1000);
+      out.waiting = { before: shownBefore, reads: reads.slice(readsBefore), during: linked() };
+      roots.setBackendRoot(home);
+      out.waiting.after = await settle('425');
+      return out;
+    } finally {
+      api.backlinks = original;
+    }
+  }, linkedIn);
+  const { inFlight, waiting } = vaultSwitch;
+  check(inFlight.sent === 1 && inFlight.before === '422' && inFlight.during === '422', `a reply that lands after the backend moved is not shown (sent ${inFlight.sent}, ${inFlight.before} before, ${inFlight.during} during)`);
+  check(inFlight.after === '423', `after the switch rolls back the pane shows the change it missed (${inFlight.after})`);
+  check(waiting.before === '424' && waiting.reads.length === 0, `a refresh waiting when the backend moves reads nothing from the destination vault (shown ${waiting.before}; reads ${JSON.stringify(waiting.reads)})`);
+  check(waiting.during === '424', `the pane keeps this vault's list while the switch holds the page (${waiting.during})`);
+  check(waiting.after === '425', `after a rolled-back switch the pane catches up with the change it was owed (${waiting.after})`);
 }, { height: 900 });
