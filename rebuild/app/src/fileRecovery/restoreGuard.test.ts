@@ -126,7 +126,7 @@ test("an edit during a conflicting restore stays dirty and drops the guard", asy
   expect(notes.recoveryStatus("A.md").dirty).toBe(true);
   vi.mocked(api.writeNote).mockResolvedValue(undefined);
   await notes.flush((path) => path === "A.md");
-  expect(api.writeNote).toHaveBeenLastCalledWith("A.md", "typed-more");
+  expect(vi.mocked(api.writeNote).mock.lastCall?.slice(0, 2)).toEqual(["A.md", "typed-more"]);
 });
 
 test("acceptDisk ignores a stale revision and applies the current one", async () => {

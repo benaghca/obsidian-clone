@@ -598,9 +598,14 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       for (const dir of [...emptyDirs]) if (path.startsWith(dir + "/")) emptyDirs.delete(dir);
       return entry(path);
     },
-    write_note: ({ path, content, expected, vault }) => {
+    write_note: ({ path, content, expected, vault, base }) => {
       if (vault !== undefined) sameVault(vault);
       const prev = files.has(path) ? files.get(path)! : null;
+      // An editor save replaces only the text it last read or wrote (S1208 RA), compared in editor form.
+      const editorForm = (text: string) => text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+      if (base !== undefined && !expected && prev && editorForm(prev.content) !== editorForm(String(base))) {
+        throw new Error(`note-changed-since-read\n${editorForm(prev.content)}`);
+      }
       if (expected) {
         const version = diskVersion(String(path));
         const asked = expected as { mtime_ms?: number; size?: number; dev?: number; ino?: number };
@@ -624,6 +629,8 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     },
     create_note: ({ path, content, vault }) => {
       if (vault !== undefined) sameVault(vault);
+      const why = badPath(String(path ?? ""));
+      if (why) throw new Error(`${why}: ${path}`);
       if (files.has(path)) throw new Error(`Already exists: ${path}`);
       put(path, content);
       remember(String(path), null, String(content));

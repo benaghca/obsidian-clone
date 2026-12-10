@@ -293,7 +293,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     if (!still) return;
     const word = line.slice(span.from, span.to);
     lines[m.line - 1] = line.slice(0, span.from) + ws.linkTo(target, m.from, word) + line.slice(span.to);
-    await updateNoteText(ws, m.from, lines.join("\n"));
+    await updateNoteText(ws, m.from, lines.join("\n"), doc ? undefined : note);
   }
 
   async function refresh() {

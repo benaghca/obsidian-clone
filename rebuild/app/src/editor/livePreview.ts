@@ -43,6 +43,20 @@ import { isWebPage, webEmbedMode, WebEmbedWidget } from "./webEmbed";
 /** The vault's files changed: links are drawn again (one to a missing note looks unresolved). */
 export const filesChanged = StateEffect.define<null>();
 
+/** The " > " drawn for a link's `#` ("Tax prep > Plan"), inside the link: clicks and hovers on it are the link's. */
+class LinkSeparatorWidget extends WidgetType {
+  eq() {
+    return true;
+  }
+  toDOM() {
+    return h("span", { class: "cm-link-separator" }, " > ");
+  }
+  ignoreEvent() {
+    return false;
+  }
+}
+const linkSeparator = Decoration.replace({ widget: new LinkSeparatorWidget() });
+
 /** An empty span drawn by CSS: a list bullet, a horizontal rule, the external link icon, a highlight's swatch. */
 class SpanWidget extends WidgetType {
   constructor(
@@ -489,6 +503,16 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     hide(node.from, shown.from);
     mark(`${cls} cm-rendered-link`, shown.from, shown.to, href);
     hide(shown.to, node.to);
+    // Without an alias, a heading or block reads "Note > Heading" (the source keeps its `#`).
+    // A link to this note's own heading has no name before it, so its `#` is just hidden.
+    if (!alias) {
+      const text = doc.sliceString(target.from, target.to);
+      for (const m of text.matchAll(/\s*#\s*/g)) {
+        const from = target.from + m.index, to = from + m[0].length;
+        if (!text.slice(0, m.index).replace(/#/g, "").trim() || to === target.to) hide(from, to);
+        else decos.push(linkSeparator.range(from, to));
+      }
+    }
   }
 
   function decorateListMark(node: SyntaxNode) {

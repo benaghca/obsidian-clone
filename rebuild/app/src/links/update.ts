@@ -5,7 +5,9 @@
 // Obsidian does.
 
 import type { NoteRef } from "../editor/host";
+import { TRACKED_EDIT, trackWork } from "../editGate";
 import { isMoving, movesSettled, updateNoteText } from "../fileOps";
+import { writesSealed } from "../saveSeal";
 import { isNoteFile, isUnder, movedPath, noteName } from "../paths";
 import type { Workspace } from "../workspace";
 import { type LinkMoves, type LinkStyle, rewriteLinks } from "./internal";
@@ -25,6 +27,14 @@ import { type LinkMoves, type LinkStyle, rewriteLinks } from "./internal";
  * written: if its text changed since it was read, the links are rewritten in
  * the text as it is now. A later rename or move carries this update's paths,
  * targets and snapshots along with it, and no read or write is sent while one runs.
+ *
+ * Once the update is accepted (at once when nothing asks, else when `ask` says yes) it is
+ * tracked work (S1208 RA review r9): a closing window waits for it to finish and saves what it
+ * wrote before it is destroyed, and its editor edits pass the close's gate. A note it could not
+ * change is not counted.
+ *
+ * Once accepted, every linking note it could not read or write is passed to `failed`, so the
+ * user is told which notes still have the old links (S1208 RA review r10).
  */
 export async function updateLinks(
   ws: Workspace,
@@ -34,6 +44,8 @@ export async function updateLinks(
   sources: readonly string[],
   style: LinkStyle,
   ask: ((links: number, notes: number) => Promise<boolean>) | null,
+  failed?: (paths: string[]) => void,
+  cancelled?: () => void,
 ): Promise<number> {
   const swap = (p: string) => movedPath(p, from, to);
   const pairs = before.filter((n) => isUnder(n.path, from)).map((n, order) => ({ old: n.path, now: swap(n.path), note: isNoteFile(n.path), order }));
@@ -78,6 +90,9 @@ export async function updateLinks(
     for (const [path, at] of was) changed.set(later(path), at);
   });
   const stopChanges = ws.vault.onModified((path) => changed.set(path, ++changes));
+  const label = `the links to “${noteName(to)}”`;
+  const missed: string[] = [];
+  let untrack = ask ? null : trackWork(label);
   const rewrite = (n: Source, text: string) => {
     n.read = text;
     n.generation = generation;
@@ -110,7 +125,10 @@ export async function updateLinks(
       let text = ws.editors.doc(n.path)?.toString();
       if (text === undefined && stale()) {
         const now = await read(n);
-        if (now === null) return 0;
+        if (now === null) {
+          missed.push(n.path);
+          return 0;
+        }
         // A move, or another change while it was being read (that reply may predate it): read again.
         if (at !== generation || isMoving() || stale()) {
           rewrite(n, now);
@@ -124,10 +142,11 @@ export async function updateLinks(
       const r = text === n.read && n.generation === generation ? n.result! : rewrite(n, text);
       if (!r.count) return 0;
       try {
-        await updateNoteText(ws, n.path, r.text);
+        await updateNoteText(ws, n.path, r.text, text, `${TRACKED_EDIT}.links`);
         return r.count;
       } catch (err) {
         console.warn(`Could not update links in ${n.path}`, err);
+        missed.push(n.path);
         return 0;
       }
     }
@@ -135,6 +154,7 @@ export async function updateLinks(
 
   try {
     const edits: Source[] = [];
+    const unread: string[] = [];
     let links = 0;
     let slice = performance.now();
     // Reads run off the main thread, so a few go at once; a note that can't be read is skipped.
@@ -143,7 +163,10 @@ export async function updateLinks(
       const texts = await Promise.all(batch.map(read));
       for (let k = 0; k < batch.length; k++) {
         const text = texts[k];
-        if (text === null) continue;
+        if (text === null) {
+          unread.push(batch[k].path);
+          continue;
+        }
         const r = rewrite(batch[k], text);
         if (r.count) {
           edits.push(batch[k]);
@@ -152,7 +175,20 @@ export async function updateLinks(
         slice = await breathe(slice);
       }
     }
-    if (!links || (ask && !(await ask(links, edits.length)))) return 0;
+    if (!links && !unread.length) return 0;
+    if (links && ask && !(await ask(links, edits.length))) return 0;
+    // A vault switch that has sealed this window (its last check passed, here or in the window
+    // that started it) can reload the page at any moment, so the update does not start: it is
+    // cancelled, and `cancelled` tells the user (S1208 RA review r11, r12). The app's question
+    // refuses "Update" while sealed (`linkUpdateBlocked`); this covers a seal that came between
+    // the click and here. Otherwise the update is tracked in this same turn, and a switch that
+    // has not made its last check yet sees it and backs out.
+    if (writesSealed()) {
+      cancelled?.();
+      return 0;
+    }
+    untrack ??= trackWork(label);
+    missed.push(...unread);
     // One write at a time: write_note runs on the window's main thread, and the
     // window paints between them.
     let written = 0;
@@ -160,11 +196,40 @@ export async function updateLinks(
       written += await write(n);
       slice = await breathe(slice);
     }
+    if (missed.length) failed?.([...missed]);
     return written;
   } finally {
+    untrack?.();
     stopMoves();
     stopChanges();
   }
+}
+
+/**
+ * Why "Update" cannot be accepted now, or null when it can: a vault switch has this window sealed
+ * and may reload it at any moment (S1208 RA review r12). The question stays open meanwhile.
+ */
+export function linkUpdateBlocked(): string | null {
+  return writesSealed() ? "Grove is switching vaults and cannot update links until that is done. The question stays open: choose again once the switch has finished or stopped." : null;
+}
+
+/** The notice for an accepted update that a vault switch cancelled before it started (S1208 RA review r12). */
+export function linkCancelLines(from: string, to: string): string[] {
+  return [
+    `Grove did not update the links to “${noteName(to)}”: a vault switch started first.`,
+    `They still point at “${noteName(from)}”.`,
+  ];
+}
+
+/** What the user is told about notes a link update could not change (S1208 RA review r10). */
+export function linkFailureLines(from: string, to: string, failed: readonly string[]): string[] {
+  const shown = failed.slice(0, 5).join(", ");
+  const more = failed.length > 5 ? ` and ${failed.length - 5} more` : "";
+  const notes = failed.length === 1 ? "1 note" : `${failed.length} notes`;
+  return [
+    `Grove could not update the links to “${noteName(to)}” in ${notes}: ${shown}${more}.`,
+    `Their links may still point at “${noteName(from)}”.`,
+  ];
 }
 
 interface Source {

@@ -1,0 +1,82 @@
+// Three-way merge of an outside change into a note that holds unsaved typing (S1208 RA).
+//
+// Both sides are diffed against the text this page last knew on disk (the base). Each
+// edit covers whole lines of the base. Edits whose lines touch are one hunk:
+//   - only the outside side changed it: the outside edit is applied, mapped past the typing;
+//   - both sides made it the same: it is already in the editor (a checkbox ticked on both
+//     sides stays "[x]", not "[xx]");
+//   - both sides made it differently: a conflict. The editor keeps its own lines and nothing
+//     of the outside hunk is applied, so no line is ever a mix of the two ("Meet at 91").
+//     The caller keeps the whole outside version somewhere the user can see it.
+
+import { ChangeSet, Text } from "@codemirror/state";
+import { minimalChanges, type TextEdit } from "./minimalChange";
+
+export interface Merged {
+  /** The outside edits to apply to the local text, in its coordinates. */
+  changes: ChangeSet;
+  /** Hunks both sides changed differently. The local text was kept for each. */
+  conflicts: number;
+}
+
+interface Edit extends TextEdit {
+  mine: boolean;
+  /** First and last base line (1-based) the edit touches. */
+  first: number;
+  last: number;
+}
+
+function linesOf(doc: Text, edit: TextEdit, mine: boolean): Edit {
+  const first = doc.lineAt(edit.from).number;
+  // A deletion that ends at a line start ("line\n") does not touch the line after it.
+  const end = edit.to > edit.from && doc.sliceString(edit.to - 1, edit.to) === "\n" ? edit.to - 1 : edit.to;
+  return { ...edit, mine, first, last: Math.max(first, doc.lineAt(end).number) };
+}
+
+/** `base.slice(from, to)` with `edits` (inside that range, in order) applied. */
+function applied(base: string, from: number, to: number, edits: readonly TextEdit[]): string {
+  let out = "", at = from;
+  for (const edit of edits) {
+    out += base.slice(at, edit.from) + edit.insert;
+    at = edit.to;
+  }
+  return out + base.slice(at, to);
+}
+
+export function merge3(base: string, local: string, remote: string): Merged {
+  const ours = minimalChanges(base, local), theirs = minimalChanges(base, remote);
+  const doc = Text.of(base.split("\n"));
+  const edits = [...ours.map((e) => linesOf(doc, e, true)), ...theirs.map((e) => linesOf(doc, e, false))]
+    .sort((a, b) => a.from - b.from || a.to - b.to || Number(b.mine) - Number(a.mine));
+  const take: TextEdit[] = [];
+  let conflicts = 0;
+  for (let i = 0; i < edits.length;) {
+    // One hunk: every edit whose lines touch the lines gathered so far.
+    let last = edits[i].last, j = i + 1;
+    while (j < edits.length && edits[j].first <= last) last = Math.max(last, edits[j++].last);
+    const hunk = edits.slice(i, j);
+    i = j;
+    const mine = hunk.filter((e) => e.mine), outside = hunk.filter((e) => !e.mine);
+    if (!outside.length) continue;
+    if (!mine.length) {
+      take.push(...outside);
+      continue;
+    }
+    const from = doc.line(hunk[0].first).from, to = doc.line(last).to;
+    if (applied(base, from, to, mine) !== applied(base, from, to, outside)) conflicts++;
+  }
+  const typed = ChangeSet.of(ours, base.length);
+  return { changes: ChangeSet.of(take, base.length).map(typed), conflicts };
+}
+
+/**
+ * Path without its extension for the copy that keeps an outside version:
+ * "Notes/Compost (conflicted copy 2026-12-08 0915)". No colons: Obsidian and other systems refuse them.
+ */
+export function conflictCopyStem(path: string, at: Date): string {
+  const slash = path.lastIndexOf("/"), dot = path.lastIndexOf(".");
+  const stem = dot > slash ? path.slice(0, dot) : path;
+  const two = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}${two(at.getMinutes())}`;
+  return `${stem} (conflicted copy ${stamp})`;
+}

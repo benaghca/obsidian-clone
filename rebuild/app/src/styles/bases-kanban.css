@@ -30,3 +30,6 @@
 .bases-kanban-empty { margin: 4px 0; height: 64px; display: flex; align-items: center; justify-content: center; border: 1px dashed var(--background-modifier-border); border-radius: 6px; color: var(--text-faint); font-size: 12px; }
 /* In a note the board has a fixed height (the B4 cap), so the editor's line geometry never moves. */
 .bases-embed .bases-kanban { flex: none; height: var(--bases-embed-height); }
+/* [[links]] in a value (bases/linkText.ts). */
+.bases-kanban-value .internal-link { color: var(--text-accent); text-decoration: underline; cursor: pointer; }
+.bases-kanban-value .internal-link.is-unresolved { opacity: 0.7; text-decoration-color: color-mix(in srgb, var(--text-accent) 30%, transparent); }

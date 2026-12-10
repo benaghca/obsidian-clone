@@ -7,6 +7,7 @@
 
 import { api } from "../api";
 import { deliverForeignChange } from "../vaultRoot";
+import { editsFrozen } from "../editGate";
 import { dragPointer, h, keyButton } from "../shell/dom";
 import { icon } from "../shell/icons";
 import type { Tab } from "../tabs";
@@ -238,6 +239,14 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
 
   function changed() {
     if (!scene) return;
+    // A closing window takes no edit: the drawing goes back to the last text it accepted
+    // (S1208 RA review r8).
+    if (editsFrozen()) {
+      const accepted = owned.dirty ? owned.text() : textSeen;
+      editor.reset();
+      mount(accepted, darkSeen);
+      return;
+    }
     owned.setText(serializeScene(scene));
     owned.touch();
   }

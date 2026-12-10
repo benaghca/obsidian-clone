@@ -1,3 +1,5 @@
+// First: the close's input guard must be the first listener on window (S1208 RA review r8).
+import "./inputGuard";
 import { installHitchMeter } from "./shell/hitchMeter";
 import "./styles/theme.css";
 import "./styles/base.css";
@@ -31,15 +33,15 @@ import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { refreshPropertyTypes } from "./editor/properties";
-import { fileSettings, newNote } from "./fileOps";
-import { bindCloseFlush, flushOpenSaves, requestClose } from "./quitFlush";
+import { fileSettings, keepConflictCopy, newNote } from "./fileOps";
+import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
 import { installVaultSwitch, savesPending } from "./vaultSwitch";
 import { setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
-import { discardHandoff, replayHandoff, retargetHandoff, setConfigCapture, setDirtyCapture } from "./vaultWrite";
-import { updateLinks } from "./links/update";
+import { discardHandoff, replayHandoff, retargetHandoff, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
+import { linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
 import { noteBacklinks } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
 import { existingDailyNote } from "./settings/dateFormat";
@@ -67,6 +69,7 @@ import { pathQuery } from "./shell/searchQuery";
 import { createRightSidebar } from "./shell/rightSidebar";
 import { rememberVault } from "./shell/recentVaults";
 import { createSidebar } from "./shell/sidebar";
+import { notice } from "./shell/notice";
 import { createSidedocks } from "./shell/sidedock";
 import { fileName, noteName, parentDir, trimSlashes } from "./paths";
 import { tabTitle } from "./tabs";
@@ -76,6 +79,16 @@ import { Workspace } from "./workspace";
 const ws = new Workspace();
 setDirtyCapture(() => [...ws.editors.snapshot(), ...snapshotCanvases(), ...snapshotDrawings()]);
 setConfigCapture(() => settings.pendingText());
+// A queued save or a link update that met a newer version on disk with the same lines changed:
+// the other version is kept as a copy the explorer shows, and the user is told where.
+setConflictCopier(async (path, text) => {
+  const copy = await keepConflictCopy(ws, path, text);
+  notice([
+    `${fileName(path)} changed on disk before Grove's save reached it, and both changed the same lines.`,
+    `Grove's lines were kept. The version from disk is in ${fileName(copy)}.`,
+  ], 12000);
+  return copy;
+});
 installHoverPreviews(ws);
 const bookmarks = new Bookmarks(ws);
 ws.propertyHost = propertyIndex(ws).host;
@@ -379,11 +392,24 @@ fileSettings.renamed = (from, to, before, sources) => {
           confirm: "Update",
           cancel: "Don't update",
           dontAskAgain: true,
+          // While a vault switch has this window sealed, "Update" is refused and the question
+          // stays open, with the reason in a notice (S1208 RA review r12).
+          accept: () => {
+            const blocked = linkUpdateBlocked();
+            if (blocked) notice([blocked], 8000);
+            return !blocked;
+          },
         });
         if (r.dontAskAgain) settings.set("app.json", "alwaysUpdateLinks", true);
         return r.ok;
       };
-  void updateLinks(ws, from, to, before, sources, ws.linkStyle(), ask).catch((err) => console.warn("Could not update links", err));
+  // A note the accepted update could not change is named in a notice, not only in the console.
+  const failed = (paths: string[]) => notice(linkFailureLines(from, to, paths), 12000);
+  const cancelled = () => notice(linkCancelLines(from, to), 12000);
+  void updateLinks(ws, from, to, before, sources, ws.linkStyle(), ask, failed, cancelled).catch((err) => {
+    console.warn("Could not update links", err);
+    notice([`Grove could not update the links to “${noteName(to)}”.`, "Some links may still use the old name."], 12000);
+  });
 };
 
 /** A core plugin turned on or off: its views, ribbon buttons, status bar items and hints follow. */
@@ -515,21 +541,38 @@ ws.on((change) => {
   clearTimeout(workspaceTimer);
   workspaceTimer = window.setTimeout(rememberWorkspace, 500);
 });
+// A close that ends with saves still failing (a file system Grove cannot write safely, a name
+// too long for its safe save) first keeps them in the durable handoff record for the next open
+// (local main 0163ba8). It asks before discarding only when that could not keep them, or when
+// accepted work (a rename's link updates) is still running; the window stays open otherwise.
+async function confirmCloseUnsaved(): Promise<boolean> {
+  const notes = ws.editors.unsavedPaths().map(fileName);
+  const work = pendingWork();
+  const what = notes.length ? notes.join(", ") : work.length ? "" : "some changes";
+  // Accepted work still running, such as a rename's link updates (S1208 RA review r9).
+  const still = work.length ? `Grove is still updating ${work.join(", ")}; closing now can leave links, tabs or bookmarks with the old name. ` : "";
+  const { ok } = await confirmDialog({
+    title: "Close without saving?",
+    message: `${still}${what ? `Grove could not save ${what}, or keep it to save the next time this vault opens. ` : ""}If you close now, those changes are lost. Keep Grove open to copy the text somewhere safe, or to try again.`,
+    confirm: "Close without saving",
+    cancel: "Keep open",
+    warning: true,
+  });
+  return ok;
+}
 // Compositor close, Alt+F4, and Grove's own close button all emit close-requested.
 // The handler prevents the immediate destroy, writes everything still waiting, then destroys.
 if (isTauri) {
   void (async () => {
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await bindCloseFlush(getCurrentWindow(), () => flushOpenSaves(() => ws.editors.flush()), undefined, {
-        discard: async () =>
-          (await confirmDialog({
-            title: "Close without saving?",
-            message: "Some changes couldn't be saved, or kept to save the next time this vault opens. Close anyway and lose them?",
-            confirm: "Close anyway",
-            cancel: "Keep window open",
-          })).ok,
-      });
+      // This branch's close (S1208 RA): one deadline, the workspace remembered, the edit gate shut
+      // before the last check (it stops the user's ordinary edits), accepted work (a rename, its
+      // link updates) waited for. Main's durable keep (0163ba8) is bindCloseFlush's default: what
+      // is still unsaved then goes in the handoff record for the next open. It is not tried while
+      // accepted work runs, and refuses while a replay is still in flight (review r14), since the
+      // record cannot account for those; confirmCloseUnsaved is asked then, or when it fails.
+      await bindCloseFlush(getCurrentWindow(), () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }
