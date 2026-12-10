@@ -29,11 +29,18 @@ export function filterMenu(host: Host, at: HTMLElement) {
       };
       const propertyPicker=(target:HTMLElement, selected:string, choose:(key:string)=>void)=>{
         if(pickerAt===target&&document.querySelector('.bases-filter-picker')){closeMenuChild();pickerAt=undefined;return;}pickerAt=target;
-        const search=h("input",{type:"search",placeholder:"Search...","aria-label":"Filter property search"});
+        const search=h("input",{type:"search",placeholder:"Search...","aria-label":"Filter property search","data-menu-keys":""});
         const box=h("div",{class:"bases-search",onclick:(e:MouseEvent)=>e.stopPropagation()},icon("search",14),search);
         const keys=["file",...host.keys().filter(key=>key.startsWith("file.")),...host.keys().filter(key=>!key.startsWith("file."))].filter((key,i,all)=>all.indexOf(key)===i&&/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(key));
-        const show=()=>{showMenuChild([{title:"Search properties",content:box},...keys.filter(key=>host.label(key).toLowerCase().includes(search.value.toLowerCase())).map(key=>({title:host.label(key),icon:kind(key),hotkey:key==="file"?undefined:key,checked:key===selected,action:()=>choose(key)}))],target,"bases-filter-picker");search.focus();};
-        search.addEventListener("input",()=>show());show();
+        // The keys start on the chosen property; while searching, on the first match. Accepting the
+        // chosen property again (Enter right away) keeps the filter as it is, operator and value, and
+        // closes only the picker: the Filter menu keeps its scroll, and its property button the focus.
+        const show=()=>{const shown=keys.filter(key=>host.label(key).toLowerCase().includes(search.value.toLowerCase()));const start=search.value?0:shown.indexOf(selected);
+          showMenuChild([{title:"Search properties",content:box},...shown.map(key=>({title:host.label(key),icon:kind(key),hotkey:key==="file"?undefined:key,checked:key===selected,keepsParent:key===selected,action:key===selected?()=>{pickerAt=undefined;target.focus({preventScroll:true});}:()=>choose(key)}))],target,"bases-filter-picker",start<0||!shown.length?undefined:start+1);search.focus();};
+        // Redrawing remounts the field, which would break an input method's composition:
+        // filter on committed text only (compositionend, or an input outside composition).
+        let query="";const filter=()=>{if(search.value!==query){query=search.value;show();}};
+        search.addEventListener("input",e=>{if(!(e as InputEvent).isComposing)filter();});search.addEventListener("compositionend",filter);show();
       };
       function render(value: Yaml | undefined, path: number[], depth = 0): HTMLElement {
         const {op,children}=group(value), box=h("div",{class:"bases-filter-group","data-depth":String(depth)});
