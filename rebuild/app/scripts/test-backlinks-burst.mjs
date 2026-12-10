@@ -195,7 +195,10 @@ await withBrowser(async ({ run, click, check }) => {
     const pane = [...document.querySelectorAll('.backlink-pane')].find((p) => p.offsetParent && !p.classList.contains('outgoing-link-pane') && !p.classList.contains('tag-pane'));
     const status = () => document.querySelector('.status-bar-item[aria-label="Show backlinks"]')?.textContent ?? '';
     const contextButton = pane.parentElement.querySelector('[aria-label="Show more context"]') ?? document.querySelector('.mod-right-split [aria-label="Show more context"]');
-    // Unlinked mentions open, and more context on.
+    // A distinctive unlinked mention in this vault, then Unlinked mentions open and more context on.
+    await api.createNote('Burst plain.md', 'Plain HOMEVAULT words about Burst target.\n');
+    await ws.vault.refreshFiles();
+    await wait(500);
     pane.querySelectorAll('.backlink-section .backlink-header')[1].click();
     contextButton.click();
     await wait(1200);
@@ -253,7 +256,7 @@ await withBrowser(async ({ run, click, check }) => {
       out.linked = linked();
       out.status = status();
       out.context = [...sections[0].querySelectorAll('.search-result-context')].some((el) => el.textContent.includes('Again [[Burst target]]'));
-      out.unlinked = pane.querySelectorAll('.backlink-section')[1].innerText.replace(/\s+/g, ' ').slice(0, 120);
+      out.unlinked = [...sections[1].querySelectorAll('.search-result-file-match')].map((el) => el.innerText.replace(/\s+/g, ' ').trim());
     } finally {
       Object.assign(api, originals);
     }
@@ -265,5 +268,93 @@ await withBrowser(async ({ run, click, check }) => {
   check(roll.context, `this vault's context lines are shown after the rollback (${roll.context})`);
   check(roll.linked === '426', `the pane catches up with this vault after the rollback (${roll.linked})`);
   check(roll.status === '426 backlinks', `the status bar catches up too (${roll.status})`);
-  check(!roll.unlinked.includes('DESTINATION') && roll.unlinked.length > 0, `the unlinked mentions show this vault's search (${roll.unlinked})`);
+  check(roll.unlinked.length === 1 && roll.unlinked[0].includes('Plain HOMEVAULT words about Burst target'), `the unlinked mentions show this vault's row (${JSON.stringify(roll.unlinked)})`);
+
+  // (d) A peer window. The native vault is shared by every window: another window
+  // opens B, then rolls back. This window only seals (BARRIER) and unseals (THAW);
+  // its own root marker never moves. Its reads sent before BARRIER run while the
+  // shared backend serves B (the mock really is at B here, with B's text at the same
+  // paths) and are answered after THAW. None may show; the context reads, bound to
+  // this window's vault, are refused by the backend itself. Then all catch up.
+  const peer = await run(async (linkedIn) => {
+    const linked = eval(linkedIn);
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const { api } = await import('/src/api.ts');
+    const roots = await import('/src/vaultRoot.ts');
+    const seal = await import('/src/saveSeal.ts');
+    const home = roots.pageVault() || roots.backendRoot();
+    const destinationVault = '/tmp/grove-s1208-rd-destination-vault';
+    const pane = [...document.querySelectorAll('.backlink-pane')].find((p) => p.offsetParent && !p.classList.contains('outgoing-link-pane') && !p.classList.contains('tag-pane'));
+    const sections = pane.querySelectorAll('.backlink-section');
+    const status = () => document.querySelector('.status-bar-item[aria-label="Show backlinks"]')?.textContent ?? '';
+    const contextButton = pane.parentElement.querySelector('[aria-label="Show more context"]') ?? document.querySelector('.mod-right-split [aria-label="Show more context"]');
+    const originals = { backlinks: api.backlinks, search: api.search, readNote: api.readNote };
+    const held = [];
+    let holding = true;
+    for (const name of Object.keys(originals)) {
+      api[name] = (...args) => {
+        if (!holding || (name === 'readNote' && !String(args[0]).startsWith('Burst/'))) return originals[name](...args);
+        return new Promise((resolve, reject) => held.push({ name, args, resolve, reject }));
+      };
+    }
+    const out = {};
+    try {
+      await wait(800);
+      // A change whose reads leave before BARRIER (context is still on from (c)).
+      await api.writeNote('Burst/Mention 295.md', 'Called [[Burst target]] about item 295.\nAgain [[Burst target]].\n');
+      ws.vault.links = { ...ws.vault.links };
+      ws.vault.changed('links');
+      await wait(900);
+      contextButton.click();
+      contextButton.click();
+      await wait(100);
+      out.held = held.map((h) => h.name).sort().filter((n, i, all) => all.indexOf(n) === i);
+      // BARRIER: this window seals. Its root marker stays where it is.
+      seal.sealWrites();
+      out.rootKept = roots.backendRoot() === home;
+      // The initiating window opens B in the shared backend; B has its own text at the same paths.
+      const paths = ['Burst/Mention 1.md', 'Burst plain.md'];
+      const homeText = {};
+      for (const path of paths) homeText[path] = await originals.readNote(path);
+      await api.openVault(destinationVault);
+      await api.writeNote('Burst/Mention 1.md', 'DESTINATION [[Burst target]] from B.\nDESTINATION Burst target again.\n');
+      await api.writeNote('Burst plain.md', 'DESTINATION plain words about Burst target.\n');
+      // The held reads execute now, against B.
+      const ran = held.splice(0);
+      const outcomes = await Promise.all(ran.map((h) => originals[h.name](...h.args).then((value) => ({ value }), (error) => ({ error: String(error) }))));
+      out.answeredByB = outcomes.some((o, i) => ran[i].name !== 'readNote' && JSON.stringify(o.value ?? '').includes('DESTINATION'));
+      out.contextRefusedByB = ran.some((h) => h.name === 'readNote') && outcomes.every((o, i) => ran[i].name !== 'readNote' || /different vault/.test(o.error ?? ''));
+      // The initiator restores A, then THAW reaches this window.
+      for (const path of paths) await api.writeNote(path, homeText[path]);
+      await api.openVault(home);
+      holding = false;
+      seal.unsealWrites();
+      await wait(50);
+      // B's answers are delivered now, after THAW.
+      ran.forEach((h, i) => (outcomes[i].error !== undefined ? h.reject(new Error(outcomes[i].error)) : h.resolve(outcomes[i].value)));
+      const seen = new Set();
+      const t0 = performance.now();
+      while (performance.now() - t0 < 2500) {
+        await new Promise((r) => requestAnimationFrame(r));
+        if (sections[0].innerText.includes('DESTINATION')) seen.add('linked list or context');
+        if (sections[1].innerText.includes('DESTINATION')) seen.add('unlinked mentions');
+      }
+      out.shown = [...seen];
+      out.linked = linked();
+      out.status = status();
+      out.context = [...sections[0].querySelectorAll('.search-result-context')].some((el) => el.textContent.includes('Again [[Burst target]]'));
+      out.unlinked = [...sections[1].querySelectorAll('.search-result-file-match')].map((el) => el.innerText.replace(/\s+/g, ' ').trim());
+    } finally {
+      Object.assign(api, originals);
+    }
+    return out;
+  }, linkedIn);
+  console.log('peer window', JSON.stringify(peer));
+  check(['backlinks', 'readNote', 'search'].every((n) => peer.held.includes(n)) && peer.rootKept, `a peer's backlinks, unlinked search and context reads were out at BARRIER, and its root marker never moved (${peer.held.join(', ')})`);
+  check(peer.answeredByB, 'the shared backend answered those reads from B, with B text at the same paths');
+  check(peer.contextRefusedByB, "the backend refused the peer's context reads, bound to its vault, while it served B");
+  check(peer.shown.length === 0, `a peer shows none of B's answers delivered after THAW, at any frame (seen in: ${peer.shown.join(', ') || 'none'})`);
+  check(peer.linked === '427' && peer.status === '427 backlinks', `the peer's pane and status bar catch up with its own vault (${peer.linked}; ${peer.status})`);
+  check(peer.context, `the peer's context lines are its own vault's again (${peer.context})`);
+  check(peer.unlinked.length === 1 && peer.unlinked[0].includes('Plain HOMEVAULT words about Burst target'), `the peer's unlinked mentions show its own row (${JSON.stringify(peer.unlinked)})`);
 }, { height: 900 });

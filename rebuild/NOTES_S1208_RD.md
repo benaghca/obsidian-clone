@@ -110,6 +110,47 @@ The unit tests are 4 in `links/backlinks.test.ts` (new: a reply sent before the 
 
 **Nit (integration).** When merging with local main 2f615c1, keep every test command from both sides: main adds `test-embed-typing`, `test-s1208-pl` and `test-link-display`; RD adds `test-backlinks-burst`. I did not integrate main.
 
+### Review r3 fixes (FIX_RD_r3)
+
+**Blocker: peer windows.**
+- **The hole:** every window shares one native vault, but r2's generation lived in each page and moved only on that page's own root changes. A peer window does not change its root during another window's switch; it only seals on BARRIER and unseals on THAW. So in a peer, a read sent before BARRIER, run while the shared backend served B, and answered after THAW looked current.
+- **The fix:** the generation now also moves on every seal and unseal. `saveSeal` already reports both to `vaultRoot` (r2), and the reported callback now bumps the generation. The seal's own behaviour and timing are unchanged.
+- **Effect on a peer:** its BARRIER and THAW are two changes, so `pageRead` drops such a reply. The shared backlinks cache, which is keyed to the generation, cannot hand the pending entry to the pane or status bar after THAW.
+- **Effect on the initiating window:** nothing new. It seals before the native open anyway.
+- **Not done:** I made no Rust change. Reads sent before BARRIER and answered before the native open are dropped too, which is conservative. The page refreshes after THAW.
+
+**Should-fix: duplicate refreshes after a rollback.**
+- Reads dropped after the page owns its vault again now share one zero-delay recovery timer. The rollback listener goes through the same timer.
+- A drop that a refresh in the current generation already covers schedules nothing.
+- Any refresh cancels a queued recovery, and hiding the view clears it.
+
+**Should-fix: peer-ordering test.** The new case (d) in `test-backlinks-burst.mjs` runs as follows:
+1. The page's backlinks, unlinked-search and context reads are held at BARRIER.
+2. This window seals; its root marker never moves.
+3. The mock backend really opens B, with B's text written at the same paths. The held reads then run against B.
+   - The backlinks and search answers contain B's `DESTINATION` text.
+   - The backend refuses the context reads, which carry this window's vault, so the expected-vault binding is now exercised.
+4. A is restored, the window unseals (THAW), and B's answers are delivered.
+5. Every frame for 2.5 s, the test checks the linked list, context lines and unlinked list. The pane and status bar must come back to this vault's 427.
+6. A distinctive home unlinked mention (`Plain HOMEVAULT words about Burst target.`) is seeded, and both (c) and (d) assert that exact row, not just any section text.
+
+| | Result |
+|---|---|
+| de6fcdb (r2) | **fails**: B's answers shown in the linked list and the unlinked list; pane and status bar left at B's 426 |
+| r3 | passes all 7 peer checks: nothing from B shown; 427 and "427 backlinks"; own context lines; own unlinked row |
+
+On de6fcdb, the peer's context check passes, because r2's expected-vault binding already makes the backend refuse B's text.
+
+**Unit tests:**
+- `vaultRoot.test.ts`: a peer's seal cycle is a new generation and drops the reply.
+- `links/backlinks.test.ts`: a reply sent before BARRIER that lands after THAW is dropped and not cached.
+- Full vitest: 136 files, 2,070 tests.
+
+**Nit (integration with local main fafea20, not done):**
+- `package.json` `test` keeps RD's `test-backlinks-burst` and main's `test-link-display`, `test-embed-typing`, `test-s1208-pl`, `test-ra-day`, `test-close-freeze` and `test-link-switch-guard`.
+- `main.ts` keeps RD's `onPageRegainsDisk` and `VaultMoved` imports, and RA's `setConflictCopier` and link-update imports.
+- The Link action in `backlinksView.ts` keeps RA's base-text argument to `updateNoteText`.
+
 ## Measurements in the real app
 
 The vault was the same in every run: `People/Ben Ortiz` with 1,045 backlinks from 500 notes. The rename went through the inline title. The time is from Enter until every one of the 500 notes on disk has the new link.
@@ -170,6 +211,10 @@ They use `VaultMoved`, which 451f7c0 does not have, so they cannot pass there; I
 
 **First 38 commands:** all passed (1,463 PASS lines).
 
+**r3 rerun:** all 100 `test` commands and the 12 posttest commands, one by one in one gheavy job.
+- 108 of 112 passed, including vitest (2,070 tests) and `test-backlinks-burst.mjs` (24 checks, the peer case included).
+- The only failures were the 4 base ones (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`).
+
 **r2 rerun:** I ran all 100 `test` commands and the 12 posttest commands one by one in one gheavy job, continuing past failures.
 - 107 of 112 passed, including vitest (2,068 tests) and `test-backlinks-burst.mjs`: 5 rebuilds, and nothing from the destination shown in the rollback window.
 - The same 4 base failures failed again (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`).
@@ -183,19 +228,19 @@ They use `VaultMoved`, which 451f7c0 does not have, so they cannot pass there; I
 - 70 of 73 passed, including `test-backlinks-burst.mjs` (5 rebuilds for 120 refreshes).
 - 3 failed: `test-r27g`, `test-canvas-notes` and `test-math`. Each fails identically with d460e82's `backlinksView.ts`. See findings #9c.
 
-## Net line change (against d460e82, after r2)
+## Net line change (against d460e82, after r3)
 
 | File | Change |
 |---|---|
-| `src/shell/backlinksView.ts` | +97 / −13 |
-| `src/vaultRoot.ts` | +58 / −1 |
+| `src/shell/backlinksView.ts` | +112 / −13 |
+| `src/vaultRoot.ts` | +67 / −1 |
 | `src/links/backlinks.ts` | +12 / −4 |
 | `src/main.ts` | +7 / −3 |
 | `src/saveSeal.ts` | +3 / −1 |
 | `src/shell/sideView.ts` | +3 / −1 |
-| `src/links/backlinks.test.ts` | +75 / −2 |
-| `src/vaultRoot.test.ts` | +57 (new) |
-| `scripts/test-backlinks-burst.mjs` | +269 (new) |
+| `src/links/backlinks.test.ts` | +93 / −2 |
+| `src/vaultRoot.test.ts` | +71 (new) |
+| `scripts/test-backlinks-burst.mjs` | +360 (new) |
 | `package.json` | one test command added |
 | Notes and findings | docs only |
 

@@ -7,7 +7,12 @@
 let root = "";
 let page = "";
 let clock = 0;
-/** Bumped on every backend root change: a round trip A to B to A still reads as a change. */
+/**
+ * Bumped on every backend root change and every seal or unseal. A round trip
+ * A to B to A still reads as a change, and so does a peer window's whole switch
+ * cycle (sealed on BARRIER, unsealed on THAW) although its own root never moves:
+ * the native vault is shared, and may have served B in between.
+ */
 let generation = 0;
 const gens = new Map<string, number>();
 const rootWatchers = new Set<() => void>();
@@ -20,7 +25,7 @@ export function setBackendRoot(path: string): void {
   ownershipMayHaveChanged();
 }
 
-/** Which backend root this is: a reply is this vault's only if the generation is the same when it lands. */
+/** Which stretch of ownership this is: a reply is this vault's only if the generation is the same when it lands. */
 export function rootGeneration(): number {
   return generation;
 }
@@ -72,7 +77,10 @@ let sealedNow = () => false;
 /** The seal module calls the returned function whenever it seals or unseals. */
 export function registerSeal(read: () => boolean): () => void {
   sealedNow = read;
-  return ownershipMayHaveChanged;
+  return () => {
+    generation += 1;
+    ownershipMayHaveChanged();
+  };
 }
 
 /** A read the page made from its own vault was dropped: a switch held the page, or the backend moved meanwhile. */
@@ -85,8 +93,9 @@ export class VaultMoved extends Error {
 /**
  * Run a backend read for this page's vault. It does not start while the page does
  * not own the backend, and its reply is dropped (VaultMoved) if the backend root
- * changed at all meanwhile, even to another vault and back: the command runs
- * against whatever vault the backend has open when it executes.
+ * changed or the page was sealed at all meanwhile, even to another vault and
+ * back: the command runs against whatever vault the shared backend has open
+ * when it executes.
  */
 export async function pageRead<T>(read: () => Promise<T>): Promise<T> {
   if (!pageOwnsDisk()) throw new VaultMoved();

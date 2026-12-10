@@ -55,3 +55,17 @@ test("a rollback tells listeners once the page owns the backend again; a finishe
   await tick();
   expect(heard).toBe(1);
 });
+
+test("a peer window's seal cycle is a new generation although its root never moves", async () => {
+  setBackendRoot("/a"); setPageVault("/a");
+  const before = rootGeneration();
+  // The read leaves before BARRIER; the shared backend serves B; THAW comes after the restore.
+  const late = pageRead(async () => {
+    sealWrites();
+    unsealWrites();
+    return "answered by B";
+  });
+  await expect(late).rejects.toBeInstanceOf(VaultMoved);
+  expect(rootGeneration()).toBe(before + 2);
+  expect(await pageRead(async () => "home")).toBe("home");
+});

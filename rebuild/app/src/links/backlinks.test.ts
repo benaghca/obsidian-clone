@@ -108,3 +108,21 @@ test("a reply sent before a switch that lands after a rollback to the same vault
   expect(await read("A.md")).toEqual([{ from: "Old.md", line: 1, text: "[[A]]" }]);
   expect(api.backlinks).toHaveBeenCalledTimes(2);
 });
+
+test("in a peer window, a reply sent before BARRIER that lands after THAW is dropped and not cached", async () => {
+  setBackendRoot("/old"); setPageVault("/old");
+  let answer!: (found: Record<string, Backlink[]>) => void;
+  vi.mocked(api.backlinks)
+    .mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }))
+    .mockResolvedValue({ "A.md": [{ from: "Old.md", line: 1, text: "[[A]]" }] });
+  const read = noteBacklinks(workspace());
+  const first = read("A.md");
+  // The peer's own root marker stays at /old: it only seals and unseals.
+  sealWrites();
+  unsealWrites();
+  answer({ "A.md": [{ from: "Destination only.md", line: 1, text: "[[A]]" }] });
+  await expect(first).rejects.toBeInstanceOf(VaultMoved);
+  // Same root and snapshots: the pending entry is not reused for the next read.
+  expect(await read("A.md")).toEqual([{ from: "Old.md", line: 1, text: "[[A]]" }]);
+  expect(api.backlinks).toHaveBeenCalledTimes(2);
+});

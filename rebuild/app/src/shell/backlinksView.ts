@@ -14,7 +14,7 @@ import { updateNoteText } from "../fileOps";
 import { kept } from "../memo";
 import { noteBacklinks, VaultMoved } from "../links/backlinks";
 import { compareFiles, isNoteFile, noteName, SORT_ORDERS, type SortOrder } from "../paths";
-import { onPageRegainsDisk, pageOwnsDisk, pageRead, pageVault } from "../vaultRoot";
+import { onPageRegainsDisk, pageOwnsDisk, pageRead, pageVault, rootGeneration } from "../vaultRoot";
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
 import { icon } from "./icons";
@@ -119,6 +119,10 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   let indexTimer = 0;
   /** Set while a read was dropped for a vault switch: a rollback refreshes once. */
   let stopWaiting: (() => void) | null = null;
+  /** One refresh for every read dropped after the page owned the backend again. */
+  let recoverTimer = 0;
+  /** The generation the last refresh read in: its reads already belong to the current owner. */
+  let refreshedIn = -1;
 
   const rowKey = (m: Mention) => `${m.from}:${m.line}`;
   const wantsContext = (m: Mention) => !closed.has(rowKey(m)) && (moreContext || opened.has(rowKey(m)));
@@ -335,19 +339,27 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   function refreshWhenOwned() {
     if (!active) return;
     if (pageOwnsDisk()) {
-      window.setTimeout(() => void refresh(), 0);
+      // A refresh since the page got the backend back covers this drop already.
+      if (refreshedIn === rootGeneration()) return;
+      recoverTimer ||= window.setTimeout(() => {
+        recoverTimer = 0;
+        void refresh();
+      }, 0);
       return;
     }
     stopWaiting ??= onPageRegainsDisk(() => {
       stopWaiting?.();
       stopWaiting = null;
-      void refresh();
+      refreshWhenOwned();
     });
   }
 
   async function refresh() {
     clearTimeout(indexTimer);
     indexTimer = 0;
+    // This refresh covers any recovery still queued.
+    clearTimeout(recoverTimer);
+    recoverTimer = 0;
     if (!active) return;
     // A vault switch holds the page (sealed, or the backend already moved): read
     // nothing from either vault and keep the list. A rollback refreshes again.
@@ -359,6 +371,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     }
     // This read supersedes one still running, and covers the changes it was owed.
     reading = again = false;
+    refreshedIn = rootGeneration();
     lastRefresh = performance.now();
     const mine = ++linkedSeq;
     const path = pathOf();
@@ -413,6 +426,8 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
         reading = again = false;
         stopWaiting?.();
         stopWaiting = null;
+        clearTimeout(recoverTimer);
+        recoverTimer = 0;
         ++linkedSeq;
         ++unlinkedSeq;
       }
