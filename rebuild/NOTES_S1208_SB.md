@@ -276,3 +276,84 @@ r3 checks, all through gheavy (10:00–10:27):
   build it without `selected`, which is optional).
 - The two that failed are test-r27a and test-r27g, with the same assertions as on b02b993, so they
   were already failing.
+
+## Review r4 fixes
+
+Review SB r4 of af8dbd3: FAIL, no blocker. Two should-fix items, both in how the outline tells the
+user's own scrolling apart from everything else.
+
+- **Item 1: a keyboard scroll that leaves the caret where it is kept the jump.**
+  - In Reading view, the content is focusable but not editable. PageUp, PageDown, Space, Home,
+    End and the up and down arrows scroll the note there without moving the caret, so the caret
+    rule never saw them.
+  - The outline now listens for `keydown` on the note's scroller. A scroll key (not while
+    composing) ends the jump directly, the same way `wheel` and `touchmove` do.
+  - This also covers a key at the scroll limit, where the offset does not change.
+  - Programmatic scrolls still do not end a jump: the scroll listener only re-marks. So
+    CodeMirror keeping its place as line heights settle leaves the jump standing.
+- **Item 2: the scrollbar test also matched a press on the side padding.**
+  - The note's padding belongs to `.view-content` itself, so `target === scroller` was true
+    there too.
+  - A new `scrollbarHit(el, e)` in `shell/dom.ts` tells the two apart by position. The
+    scrollbars sit outside the element's client box (right of
+    `left + clientLeft + clientWidth`, below `top + clientTop + clientHeight`); the padding is
+    inside it.
+  - The outline ends a jump only for a press that is on the scrollbar.
+- **The scrollbar path on the app's webview.**
+  - An on-screen probe in the real app showed that WebKitGTK gives a scrollbar press to
+    `.view-content` as both `pointerdown` and `mousedown` target.
+  - Before this fix, the pane's margin handler (`pane.ts`, from aa1f3bf: margins put the caret
+    beside the line) took the scrollbar press for a margin click and moved the caret. That was
+    what ended the jump in the app, not the scrollbar test.
+  - The margin handler now skips `scrollbarHit` presses. A scrollbar press or drag no longer
+    moves the caret, and the jump ends through the outline's own scrollbar check.
+  - A click in the padding still places the caret beside the line, as before. Beside the jumped
+    heading, that keeps the caret on the heading, so the jump stays. Beside any other line, the
+    caret moves and the caret rule ends the jump.
+
+Tests added to `scripts/test-s1208-sb.mjs`, which now has 69 checks:
+- **Reading view, keyboard:**
+  - outline "Last words";
+  - Shift+Space scrolls up, then Space brings the note back to the end, and the caret never moves;
+  - the top edge is marked, not "Last words".
+- **Side padding:**
+  - outline "Last words", then a real click 8px inside the pane beside the heading (checked to
+    be the scroller itself);
+  - nothing scrolls, the caret stays on the heading, and "Last words" stays marked.
+- **Programmatic correction:** `scrollTop` nudged up 40px, then set back to the end by script:
+  "Last words" is still marked.
+- **Scrollbar thumb drag:**
+  - a real press, move and release on the thumb;
+  - the note scrolls and the caret stays on "Last words";
+  - back at the end by script, the top edge is marked.
+
+Results by tree:
+
+| Tree | Checks failing | Which |
+|------|----------------|-------|
+| r4 | 0 of 69 | none |
+| af8dbd3 | 4 | keyboard scroll; side padding; the programmatic correction (there the padding click had already ended the jump); a scrollbar press moving the caret |
+| b02b993 | 30 | |
+
+Real app (dev-URL build on WebKitGTK), private headless sway, real clicks, drags and keys:
+- **Live Preview**, outline "Last words":
+  - a click in the left padding beside the heading keeps "Last words" marked (h-10);
+  - a drag of the scrollbar thumb up scrolls to Section 28 and the caret stays on the heading
+    (h-11);
+  - dragging back to the end marks Section 40, the top edge (h-12).
+- **Reading view**, outline "Last words":
+  - PageUp twice scrolls to Section 36 (h-19);
+  - PageDown back to the end marks Section 40, not "Last words" (h-20, h-21);
+  - End, or Space at the end, also ends a fresh jump (h-15, h-17).
+- **Before the pane fix**, the probe showed a scrollbar press ending the jump through a caret
+  move, from `noteEditors.dispatch` (h-09).
+
+r4 checks, all through gheavy (13:14–13:40, then the reruns):
+- tsc passed, and test-s1208-sb, test-r27o and test-link-subpaths passed.
+- 124 of the 128 `test`/`posttest` commands passed. The other four:
+  - **test-r27a and test-r27g:** the same assertions as on b02b993, so they were already failing.
+  - **vitest:** one timing check, the 5,000-element drawing parse at 25.2 ms against a 25 ms
+    limit. Rerun alone, all 37 of `scene.test.ts` passed.
+  - **test-bases-card-links:** the known flake. In the test's own lookup, `scrollIntoView` reads
+    null after 107 checks. Run twice on each tree, it failed once on af8dbd3 src and once on r4
+    src, at the same place both times, and passed with 112 checks on the other run.

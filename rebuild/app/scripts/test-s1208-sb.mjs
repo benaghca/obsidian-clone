@@ -11,7 +11,9 @@
 //   The rule lasts only as long as the jump: moving the caret or scrolling away and back returns
 //   to the top-edge rule (review r2). So does any wheel over the note, also at the scroll limit
 //   where nothing moves, scrolling while the outline is hidden, and a caret moved without the
-//   pointer or a key (review r3).
+//   pointer or a key (review r3). A keyboard scroll that leaves the caret where it is (Reading view)
+//   and a scrollbar drag end it too; a click in the note's side padding, which scrolls nothing, and a
+//   scroll the user did not make do not (review r4).
 // - Ctrl+H with the caret in the find field opens the replace row and moves the caret into it.
 // - The replace row reads like the find row: its field has the same box, and its buttons say
 //   "Replace" and "Replace all" in the normal text colour (they were lowercase in the button's
@@ -220,6 +222,78 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   await sleep(200);
   e = await edge();
   check(e.marked === e.above && e.marked !== 'Last words', `a selection set from elsewhere ends the jump: the top edge is marked (${e.marked}, top edge in ${e.above})`);
+
+  // ---- review r4: a keyboard scroll in Reading view (the caret stays put) ends the jump
+  const space = async (modifiers = 0) => {
+    for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32, modifiers, ...(type === 'keyDown' ? { text: ' ' } : {}) });
+    await sleep(120);
+  };
+  await run(() => grove.run('markdown:toggle-preview'));
+  check(await wait(() => run(() => ws.active.mode === 'reading')), 'the note is in Reading view');
+  await sleep(300);
+  await clickAt(await outlineRow('Last words'));
+  check((await edge()).marked === 'Last words', 'in Reading view, a click on "Last words" in the outline marks it');
+  const readCaret = await run(() => ws.view.state.selection.main.head);
+  const readTop = await scrollTop();
+  await space(8);
+  check(await scrollTop() < readTop, `Shift+Space scrolls Reading view up (${await scrollTop()} from ${readTop})`);
+  for (let i = 0; i < 6 && !(await atEnd()).endsWith(':true'); i++) await space();
+  e = await edge();
+  check((await atEnd()).endsWith(':true') && await run(() => ws.view.state.selection.main.head) === readCaret, 'Space brings it back to the end, and the caret never moved');
+  check(e.marked === e.above && e.marked !== 'Last words', `the keyboard scroll ended the jump: the top edge is marked (${e.marked}, top edge in ${e.above})`);
+  await run(() => grove.run('markdown:toggle-preview'));
+  check(await wait(() => run(() => ws.active.mode !== 'reading')), 'back in Live Preview');
+  await sleep(300);
+
+  // ---- review r4: a click in the side padding beside the heading (the scroller itself) leaves the jump
+  await clickAt(await outlineRow('Last words'));
+  check((await edge()).marked === 'Last words', 'a click on "Last words" in the outline marks it (Live Preview)');
+  const pad = await run(() => {
+    const s = ws.view.dom.closest('.view-content');
+    const r = s.getBoundingClientRect();
+    const pos = ws.view.state.selection.main.head;
+    const line = ws.view.lineBlockAt(pos);
+    const p = { x: r.x + 8, y: line.top + ws.view.documentTop + line.height / 2 };
+    return { ...p, own: document.elementFromPoint(p.x, p.y) === s, caret: pos };
+  });
+  check(pad.own, 'the point 8px inside the note pane, beside the "Last words" heading, is its side padding (the scroller itself)');
+  const padTop = await scrollTop();
+  await clickAt(pad);
+  e = await edge();
+  check(await scrollTop() === padTop && await run(() => ws.view.state.selection.main.head) === pad.caret, 'the click scrolls nothing and leaves the caret on the heading');
+  check(e.marked === 'Last words', `a click in the side padding is not a scrollbar press: "Last words" stays marked (${e.marked})`);
+
+  // ---- review r4: a scroll the user did not make (a correction) keeps the jump
+  await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop -= 40; });
+  await sleep(150);
+  await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; });
+  await sleep(200);
+  e = await edge();
+  check((await atEnd()).endsWith(':true') && e.marked === 'Last words', `a programmatic scroll away and back keeps the jump: "Last words" is still marked (${e.marked})`);
+
+
+  // ---- review r4: a drag on the scrollbar thumb ends the jump
+  const thumb = await run(() => {
+    const s = ws.view.dom.closest('.view-content');
+    const r = s.getBoundingClientRect();
+    const bar = s.offsetWidth - s.clientWidth;
+    const y = r.top + (s.scrollTop / s.scrollHeight) * s.clientHeight + (s.clientHeight / s.scrollHeight) * s.clientHeight / 2;
+    return { x: r.right - bar / 2, y, bar };
+  });
+  check(thumb.bar > 0, `the note pane has a scrollbar ${thumb.bar}px wide`);
+  const barCaret = await run(() => ws.view.state.selection.main.head);
+  await move(thumb);
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...thumb, button: 'left', clickCount: 1 });
+  for (let i = 1; i <= 5; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: thumb.x, y: thumb.y - i * 20, button: 'left', buttons: 1 }); await sleep(40); }
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: thumb.x, y: thumb.y - 100, button: 'left', clickCount: 1 });
+  await sleep(200);
+  check(!(await atEnd()).endsWith(':true'), `dragging the thumb up scrolls the note (${await atEnd()})`);
+  check(await run(() => ws.view.state.selection.main.head) === barCaret, 'a press on the scrollbar is not a margin click: the caret stays on "Last words"');
+  // Back to the end without a gesture: a jump still standing would be marked again.
+  await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; });
+  await sleep(200);
+  e = await edge();
+  check(e.marked === e.above && e.marked !== 'Last words', `the scrollbar drag ended the jump: back at the end the top edge is marked (${e.marked}, top edge in ${e.above})`);
 
   // ---- a short note with no scroll range: a jump to its second heading marks it
   await open('SB short.md', '# Short\n\n## One\n\nA line.\n\n## Two\n\nAnother line.\n', 300);

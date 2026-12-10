@@ -22,7 +22,7 @@ import { fileName, noteName, parentDir } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
 import { type Group, type Tab, tabTitle, type ViewType } from "../tabs";
 import type { Workspace } from "../workspace";
-import { dragPointer, fieldError, h, iconButton } from "./dom";
+import { dragPointer, fieldError, h, iconButton, scrollbarHit } from "./dom";
 import { icon, type IconName } from "./icons";
 import { showMenu } from "./menu";
 import type { Menus } from "./menus";
@@ -842,11 +842,12 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       const path = group.active.path;
       fieldError(title, path ? renameError(ws, path, title.textContent ?? "") : "");
     });
-    // Margins place the caret beside the line; only space below the text goes to the end.
+    // Margins place the caret beside the line; only space below the text goes to the end. A press on the
+    // scrollbar (which WebKitGTK also gives the scroller as target) leaves the caret alone.
     scroller.addEventListener("mousedown", (e) => {
       const view = ws.editors.viewOf(group);
       // (The editor's own box reaches into the left margin, for the fold chevron.)
-      if (e.target === scroller || e.target === sizer || e.target === view.dom) {
+      if ((e.target === scroller && !scrollbarHit(scroller, e)) || e.target === sizer || e.target === view.dom) {
         e.preventDefault();
         editAt(view, { x: e.clientX, y: e.clientY });
       }

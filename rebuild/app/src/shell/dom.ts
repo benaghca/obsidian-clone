@@ -31,6 +31,15 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+/**
+ * Whether a press on `el` itself is on its scrollbar rather than its padding. Both make the element the event's
+ * target; the scrollbars sit outside its client box, on the right and at the bottom.
+ */
+export function scrollbarHit(el: HTMLElement, e: { clientX: number; clientY: number }) {
+  const box = el.getBoundingClientRect();
+  return e.clientX >= box.left + el.clientLeft + el.clientWidth || e.clientY >= box.top + el.clientTop + el.clientHeight;
+}
+
 /** A clickable icon button, Obsidian's "clickable-icon". */
 export function iconButton(icon: SVGElement, label: string, onClick?: (e: MouseEvent) => void, cls = "") {
   return h("div", { class: `clickable-icon ${cls}`.trim(), "aria-label": label, onclick: onClick }, icon);

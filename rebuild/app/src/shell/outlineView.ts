@@ -17,7 +17,7 @@ import type { EditorView } from "@codemirror/view";
 import { frontmatterField } from "../editor/frontmatter";
 import { type Heading, headingsFromTree, outlineDepths } from "../editor/outline";
 import type { Workspace } from "../workspace";
-import { h, iconButton } from "./dom";
+import { h, iconButton, scrollbarHit } from "./dom";
 import { autoScrollGlyph, icon } from "./icons";
 import { afterPaint, type SideView } from "./sideView";
 
@@ -171,9 +171,10 @@ export function createOutlineView(ws: Workspace): SideView {
   /**
    * The last heading jumped to (outline click or heading link) while the outline is shown, as long as that jump
    * stands: its editor and the heading's position. It ends when the caret leaves the heading (any selection
-   * change), when the user scrolls the note themselves (wheel, touch, scrollbar; at the scroll limit too), when
-   * the pane shows another note, and when the outline is hidden. A scroll the user did not make (CodeMirror
-   * keeping its place as line heights settle) does not end it.
+   * change), when the user scrolls the note themselves (wheel, touch, a scroll key, a scrollbar drag or click; the
+   * first three also at the scroll limit), when the pane shows another note, and when the outline is hidden. A
+   * scroll the user did not make (CodeMirror keeping its place as line heights settle) does not end it, and nor
+   * does a press on the note's side padding that scrolls nothing.
    */
   let jumped: { view: EditorView; pos: number } | null = null;
 
@@ -224,18 +225,26 @@ export function createOutlineView(ws: Workspace): SideView {
     scroller?.removeEventListener("scroll", follow);
     scroller?.removeEventListener("wheel", endJump);
     scroller?.removeEventListener("touchmove", endJump);
-    scroller?.removeEventListener("pointerdown", onScrollbar);
+    scroller?.removeEventListener("keydown", onKey);
+    scroller?.removeEventListener("pointerdown", onPress);
     scroller = next;
     scroller?.addEventListener("scroll", follow, { passive: true });
     // The user's own scroll gestures end a jump, even at the scroll limit where the offset does not change.
     scroller?.addEventListener("wheel", endJump, { passive: true });
     scroller?.addEventListener("touchmove", endJump, { passive: true });
-    scroller?.addEventListener("pointerdown", onScrollbar);
+    scroller?.addEventListener("keydown", onKey);
+    scroller?.addEventListener("pointerdown", onPress);
   }
 
-  /** A press on the scroller itself (not its content) is on its scrollbar. */
-  function onScrollbar(e: PointerEvent) {
-    if (e.target === scroller) endJump();
+  /** A press on the scroller's scrollbar (a drag or a click on its track) ends a jump; one on its side padding does not. */
+  function onPress(e: PointerEvent) {
+    if (scroller && e.target === scroller && scrollbarHit(scroller, e)) endJump();
+  }
+
+  /** Keys that scroll the view (also in Reading view, where the caret does not move). */
+  const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "]);
+  function onKey(e: KeyboardEvent) {
+    if (!e.isComposing && SCROLL_KEYS.has(e.key)) endJump();
   }
 
   query.addEventListener("input", paint);
