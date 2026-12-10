@@ -17,11 +17,10 @@ import { mediaKind } from "./media";
 import { kindReady, notesReady, preloadKinds } from "./viewLoad";
 import { createEditorHost } from "./editorHost";
 import { type Edge, Layout } from "./layout";
-import { formatLink, type LinkStyle, resolveLink } from "./links/internal";
+import { formatLink, type LinkStyle, newNoteTarget, resolveLink } from "./links/internal";
 import { listeners } from "./listeners";
 import { createNote, fileSettings, keepConflictCopy } from "./fileOps";
 import { NoteEditors } from "./noteEditors";
-import { fileName, isNoteFile } from "./paths";
 import { loadTab, type SavedTab, type SavedWorkspace, saveTab } from "./savedLayout";
 import { type CaretPlace, type Group, linkTabs, type OpenWhere, parseViewEntry, pushBack, stepHistory, type Tab, tabFollowsMove, tabForgets, unlinkTab, type ViewType } from "./tabs";
 import { Vault } from "./vault";
@@ -676,19 +675,23 @@ export class Workspace {
     this.view.focus();
   }
 
-  /** Follow a link target: "Note", "Note#Heading", or "#Heading" in the open note. */
-  async openLink(target: string, where: OpenWhere = false, group: Group = this.activeGroup) {
+  /**
+   * Follow a link target: "Note", "Note#Heading", or "#Heading", written in the note at `from`
+   * (by default the pane's note; a Base row's links are written in the row's note).
+   */
+  async openLink(target: string, where: OpenWhere = false, group: Group = this.activeGroup, from = group.active.path) {
     const hash = target.indexOf("#");
     const name = (hash < 0 ? target : target.slice(0, hash)).trim();
     const heading = hash < 0 ? undefined : target.slice(hash + 1);
-    let path = name ? this.resolve(name, group.active.path) : group.active.path;
+    let path = name ? this.resolve(name, from) : from;
     if (!path) {
       if (!name) return;
-      // A link to a note that doesn't exist yet: create it (a bare name goes where new notes go).
-      let file = name.replace(/%20/g, " ");
-      if (isNoteFile(file)) file = file.slice(0, -3);
-      else if (fileName(file).toLowerCase() === ".md") return;
-      if (!file.includes("/")) {
+      // A link to a note that doesn't exist yet: create it where lookup will find it (a bare name
+      // goes where new notes go, "./Note" and "../Note" in the linking note's folder).
+      const made = newNoteTarget(name, from);
+      if (!made) return;
+      let file = made.path;
+      if (made.bare) {
         const folder = fileSettings.newNoteFolder();
         file = folder ? `${folder}/${file}` : file;
       }

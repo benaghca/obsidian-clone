@@ -462,9 +462,9 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     if (!/^(file|formula)\./.test(key) && kind !== "unknown") {
       td.classList.add("property"); td.tabIndex = -1;
       td.append(cellEditor(ws, group, entry.row.file.path, key, kind, p, schedule, error));
-      // A click anywhere in an empty/text cell places the caret in its value.
+      // A primary click anywhere in an empty/text cell places the caret in its value.
       td.addEventListener("mousedown", e => {
-        if (e.target !== td) return;
+        if (e.button !== 0 || e.target !== td) return;
         const field = td.querySelector<HTMLElement>('[contenteditable],input');
         if (field) { e.preventDefault(); field.focus(); }
       });

@@ -157,8 +157,10 @@ test("![](page) alone on a line is a web embed; inline, an image, or with the se
   expect(pages(draw("See ![](https://example.com) here", "always").widgets())).toHaveLength(0);
   expect(pages(draw("![a](https://example.com/pic.png)", "always").widgets())).toHaveLength(0);
   expect(pages(draw("![a](https://example.com) ![b](https://example.org)", "always").widgets())).toHaveLength(0);
-  // Like an image, it stays drawn while the caret is on its line.
-  expect(pages(draw(note, "always", 8).widgets())).toHaveLength(1);
+  // Like an image, it stays drawn while the caret is on its line, and shows its source with
+  // the caret inside it, so keys typed there land where the caret is.
+  expect(pages(draw(note, "always", note.length - 1).widgets())).toHaveLength(1);
+  expect(pages(draw(note, "always", 8).widgets())).toHaveLength(0);
   // Reading view draws it too, as the same widget (Ctrl+E keeps the frame; CSS hides its Edit button).
   const [read] = pages(draw(note, "always", 0, true).widgets());
   const [live] = pages(draw(note, "always").widgets());
