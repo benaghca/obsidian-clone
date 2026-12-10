@@ -837,3 +837,15 @@ Local main 8038b29 (RV: Reading view spacing, the Live Preview/Reading toggle an
   - RV's `test-reading-blocks.mjs` (64) and `test-editing-feel.mjs` (16) passed too, as the caret rule touches block embeds.
 - Before fixes 1 and 2, the merged tree failed `test-embed-typing` (keys at the note's start, then "Show PDF reads it once"). Both were reproduced in isolation: bytes still held after a reset with the caret rule and no guard.
 - No full suite and no release build, as asked. Tracked screenshots were restored.
+
+# Integrate main d460e82
+
+Local main d460e82 (PQ: multiline paste in a Properties value) merged into rebuild/s1208-fw after 9500df7 (`git merge main`, no rebase).
+- **Conflict:** only `rebuild/app/package.json`. `test` now has main's `test-property-paste.mjs` and this branch's `test-embed-typing.mjs`; `posttest` keeps this branch's `test-bases-links.mjs` and `test-relative-links.mjs` at the end.
+- **Check:** against `git show` of 9500df7 and of d460e82, no command from either is missing, none is duplicated, and none was added. `test` has 100 commands, `posttest` 14. Every other script and field is as in main.
+- **No source code changed in this step.** PQ's `propertyFields.ts` and its test come in as main has them.
+- **Not built or tested here, as asked.**
+- **Not done, as asked:** review int1's two SHOULD-FIX items and its NIT stay open:
+  - with two PDFs on one line, the caret line's buffer can come back beside the earlier one;
+  - a pending PDF load can finish after teardown;
+  - a test comment mentions Reading view.
