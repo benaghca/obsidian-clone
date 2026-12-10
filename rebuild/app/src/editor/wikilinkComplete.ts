@@ -1,13 +1,13 @@
 // File, heading and block completions share CodeMirror's fuzzy matcher.
-import { autocompletion, currentCompletions, selectedCompletionIndex, setSelectedCompletion, type Completion, type CompletionContext, type CompletionResult } from "@codemirror/autocomplete";
+import { acceptCompletion, autocompletion, currentCompletions, selectedCompletionIndex, setSelectedCompletion, type Completion, type CompletionContext, type CompletionResult } from "@codemirror/autocomplete";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { isolateHistory } from "@codemirror/commands";
-import { ChangeSet, type ChangeSpec, type EditorState, type Text } from "@codemirror/state";
-import { ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
+import { ChangeSet, type ChangeSpec, type EditorState, type Extension, type Text } from "@codemirror/state";
+import { keymap, tooltips, ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode, Tree } from "@lezer/common";
 import { parentDir } from "../paths";
 import { frontmatterField } from "./frontmatter";
-import { editorHost } from "./host";
+import { type EditorHost, editorHost } from "./host";
 import { latexSource, mathSuggestAt } from "./mathHelp";
 import { headingLabel, headingTarget } from "./headings";
 import { headingsFromTree, plainText } from "./outline";
@@ -72,6 +72,8 @@ async function subpathSource(ctx: CompletionContext, from: number, target: strin
   if (section && sectionIndex < 0) return null;
   const begin = headings[sectionIndex], end = begin ? headings.slice(sectionIndex + 1).find(h => h.level <= begin.level)?.from ?? doc.length : doc.length;
   const options: Completion[] = [];
+  // The note's own blocks need its editor to add an id; a nested editor (a table cell) is not it.
+  if (blocks && document.current && !ctx.state.doc.eq(doc)) return null;
   if (blocks) for (const block of linkBlocks(tree, doc, start)) {
     if (begin && (block.from < begin.from || block.from >= end)) continue;
     if (document.current && block.from <= ctx.pos && block.to >= ctx.pos) continue;
@@ -201,7 +203,9 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
       });
     }
     const read = (retried: boolean): SuggestPlace | null => {
-      const tip = view.dom.querySelector(".cm-tooltip.cm-link-suggest") as HTMLElement | null;
+      // A table cell's menu is put in the note's editor (cellLinkSuggest), so each editor looks for its own.
+      const cell = view.dom.classList.contains("cm-table-cell");
+      const tip = (cell ? view.dom.parentElement?.closest(".cm-editor") : view.dom)?.querySelector(cell ? ".cm-tooltip.cm-cell-suggest" : ".cm-tooltip.cm-link-suggest:not(.cm-cell-suggest)") as HTMLElement | null | undefined;
       const open = bracketQuery(view.state);
       if (!tip || open == null) return null;
       const subpath = /[#^]/.test(open);
@@ -233,13 +237,35 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
   }
 });
 
-export const wikilinkCompletion = [
+/** The `[[` menu; `cell` is the one of a table cell's nested editor, which has its own tooltip class. */
+const linkCompletion = (cell: boolean) => [
   autocompletion({
     override: [wikilinkSource, aliasSource, latexSource], icons: false, activateOnTypingDelay: 0, selectOnOpen: false, maxRenderedOptions: 50,
     // A note in a folder takes two lines, the folder under the name, as Obsidian draws it.
     optionClass: completion => `mod-link-${completion.type}${completion.type === "note" && completion.detail ? " mod-in-folder" : ""}`,
-    tooltipClass: (state) => (mathSuggestAt(state) ? "cm-link-suggest cm-math-suggest" : "cm-link-suggest"),
+    tooltipClass: (state) => `${mathSuggestAt(state) ? "cm-link-suggest cm-math-suggest" : "cm-link-suggest"}${cell ? " cm-cell-suggest" : ""}`,
     addToOptions: [{ render: (completion) => completion.type === "alias" ? aliasArrow() : null, position: 90 }],
   }),
   linkSuggestLayout,
 ];
+export const wikilinkCompletion = linkCompletion(false);
+
+/**
+ * The `[[` menu inside a nested editor (a table cell) whose text is part of `note`'s document: links are
+ * made from the note, not from the cell, and nothing else of the note's host is lent to the cell. A `|` in
+ * a chosen link is escaped by the cell itself (tables.ts `cellTransaction`).
+ */
+export function cellLinkSuggest(note: EditorView): Extension {
+  const host = note.state.facet(editorHost);
+  if (!host) return [];
+  const linkHost: EditorHost = {
+    openLink: (...args) => host.openLink(...args),
+    openUrl: (url) => host.openUrl(url),
+    linkCandidates: () => host.linkCandidates(),
+    linkAliases: host.linkAliases && (() => host.linkAliases!()),
+    formatLink: (target, _cell, display, subpath) => host.formatLink(target, note, display, subpath),
+    linkDocument: host.linkDocument && ((target) => host.linkDocument!(target, note)),
+    insertBlockId: host.insertBlockId && ((target, change) => host.insertBlockId!(target, change, note)),
+  };
+  return [editorHost.of(linkHost), linkCompletion(true), tooltips({ parent: note.dom }), keymap.of([{ key: "Tab", run: acceptCompletion }])];
+}

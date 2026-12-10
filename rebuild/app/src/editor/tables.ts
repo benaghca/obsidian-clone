@@ -2,7 +2,7 @@
 // editor; its changes and selection go to the note's existing undo history.
 // Row/column actions still use the same padded table formatter below.
 
-import { completionStatus } from "@codemirror/autocomplete";
+import { completionStatus, selectedCompletionIndex } from "@codemirror/autocomplete";
 import { defaultKeymap, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import { ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, Transaction } from "@codemirror/state";
@@ -12,6 +12,7 @@ import { h } from "../shell/dom";
 import { autoConvertHTML, clipboard } from "./clipboard";
 import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
+import { cellLinkSuggest } from "./wikilinkComplete";
 import { footnotePaintOf, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
 import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release } from "./render";
 
@@ -198,6 +199,9 @@ export class TableWidget extends BlockWidget {
             // ArrowDown, which count as handled even at the cell's edge): the arrows leave the cell.
             Prec.highest(EditorView.domEventHandlers({ blur() { queueMicrotask(sync); }, keydown(e, cellView) {
               e.stopPropagation();
+              // An open [[ menu has these keys first: Escape closes it, Enter and Tab pick, the arrows move.
+              const menu = completionStatus(cellView.state) === "active";
+              if (menu && (e.key === "Escape" || e.key === "ArrowUp" || e.key === "ArrowDown" || ((e.key === "Enter" || e.key === "Tab") && selectedCompletionIndex(cellView.state) != null))) return false;
               if (e.key === "Escape") return leave(1);
               if ((e.ctrlKey || e.metaKey) && /^(z|y)$/i.test(e.key) && runScopeHandlers(view, e, "editor")) return true;
               const go = (op: TableOp) => { editTable(view, op, true); sync(); return true; };
@@ -224,6 +228,7 @@ export class TableWidget extends BlockWidget {
               return true;
             } })),
             pairingExtensions(),
+            cellLinkSuggest(view),
             keymap.of(defaultKeymap.filter((binding) => binding.key !== "Alt-ArrowUp" && binding.key !== "Alt-ArrowDown" && binding.key !== "Mod-Enter")),
           ] }),
           dispatchTransactions(trs, cellView) {
