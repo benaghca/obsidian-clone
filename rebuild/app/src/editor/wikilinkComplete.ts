@@ -236,7 +236,8 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
 export const wikilinkCompletion = [
   autocompletion({
     override: [wikilinkSource, aliasSource, latexSource], icons: false, activateOnTypingDelay: 0, selectOnOpen: false, maxRenderedOptions: 50,
-    optionClass: completion => `mod-link-${completion.type}`,
+    // A note in a folder takes two lines, the folder under the name, as Obsidian draws it.
+    optionClass: completion => `mod-link-${completion.type}${completion.type === "note" && completion.detail ? " mod-in-folder" : ""}`,
     tooltipClass: (state) => (mathSuggestAt(state) ? "cm-link-suggest cm-math-suggest" : "cm-link-suggest"),
     addToOptions: [{ render: (completion) => completion.type === "alias" ? aliasArrow() : null, position: 90 }],
   }),
