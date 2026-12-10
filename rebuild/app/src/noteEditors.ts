@@ -26,6 +26,7 @@ import { notice } from "./shell/notice";
 import { bumpPathGen, pageOwnsDisk, pageVault, pathGen, sourceVault } from "./vaultRoot";
 import { authoritativeNote, isDiskConflict, queuedNote, writeVaultNote } from "./vaultWrite";
 import { countsField } from "./editor/counts";
+import { gateEffects, gateOf } from "./editor/embeds";
 import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
 import { calloutHeader } from "./editor/callouts";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
@@ -231,6 +232,7 @@ export class NoteEditors {
             extensions: this.mirrorKeys,
             selection: clampSelection(memory?.selection ?? owner.state.selection, doc.length),
             counts: owner.state.field(countsField, false),
+            gate: gateOf(owner.state),
           }),
         );
       }
@@ -439,10 +441,16 @@ export class NoteEditors {
   /** Every transaction of every pane's editor comes through here. */
   private dispatch(trs: readonly Transaction[], view: EditorView) {
     view.update(trs);
-    if (!trs.some((tr) => tr.docChanged)) return;
+    // A PDF embed held or shown in one pane is held or shown in every pane of the note.
+    const gate = trs.flatMap((tr) => (tr.annotation(copied) ? [] : gateEffects(tr)));
+    if (!trs.some((tr) => tr.docChanged || gateEffects(tr).length)) return;
     const path = this.paneOfView.get(view)?.path;
     if (!path) return;
     if (this.owners.get(path) === view) this.states.set(path, view.state);
+    if (gate.length) {
+      for (const pane of this.panes.values()) if (pane.path === path && pane.view !== view) pane.view.dispatch({ effects: gate, annotations: copied.of(true) });
+    }
+    if (!trs.some((tr) => tr.docChanged)) return;
     for (const tr of trs) {
       if (!tr.docChanged || tr.annotation(copied)) continue;
       this.forward(path, tr, view);

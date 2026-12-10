@@ -63,6 +63,14 @@
 .markdown-embed-title:empty {
   display: none;
 }
+/* ...but not on the caret's line, beside the caret: at the line's end (or start) it is the caret's
+   only place (livePreview.ts adds the class). */
+.cm-line.cm-caret-after > .block-embed + .cm-widgetBuffer,
+.cm-line.cm-caret-after > .cm-reading-text > .block-embed + .cm-widgetBuffer,
+.cm-line.cm-caret-before > .cm-widgetBuffer:has(+ .block-embed),
+.cm-line.cm-caret-before > .cm-reading-text > .cm-widgetBuffer:has(+ .block-embed) {
+  display: inline;
+}
 
 /* Around a block-level embed (.block-embed: a note, file, PDF, audio, video, web page, base or
    drawing drawn in a line; every such embed's widget gives its box that class) neither the text span (Reading view's I-beam target) nor the widget
@@ -276,12 +284,50 @@
   max-width: 100%;
   margin: 0.5em 0;
 }
-.internal-embed.pdf-embed iframe {
+/* The frame and the box that stands for it until "Show PDF" (editor/embeds.ts) take the same
+   room: the note's width, at most an inline |width (set as max-width, so a wide one cannot widen
+   the note), at least room for the box's name and button where there is that much. */
+.internal-embed.pdf-embed iframe,
+.pdf-embed-hold {
   display: block;
+  box-sizing: border-box;
   width: 100%;
+  max-width: 100%;
   height: 480px;
+  /* Never more than the room there is: a narrow table cell or split keeps them inside it. */
+  min-width: min(160px, 100%);
+  min-height: 96px;
+}
+.internal-embed.pdf-embed iframe {
   border: 0;
   background: var(--background-primary);
+}
+.pdf-embed-hold {
+  /* Its name and button never widen the line it is on (the frame, a replaced element, cannot either). */
+  contain: inline-size;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px;
+  overflow: hidden;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+}
+.pdf-embed-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The button stays whole and inside the box, wrapping its words when the box is narrower than it. */
+.pdf-embed-hold > .pdf-embed-show {
+  flex: none;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .media-fail {
   margin: 0;

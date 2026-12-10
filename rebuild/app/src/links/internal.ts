@@ -80,8 +80,33 @@ function bareTarget(target: string): string {
   }
 }
 
+/**
+ * A decoded target as a vault path: from the folder `base` (empty: the vault folder), normalised
+ * with its file name whole, then without ".md" (so "./..md" stays the file "..md", not a folder).
+ * Null if it climbs out of the vault. Lookup and creation both place a path this way.
+ */
+function placePath(t: string, base: string): string | null {
+  const path = normalise(base ? `${base}/${t}` : t);
+  return path !== null && isNoteFile(path) ? path.slice(0, -3) : path;
+}
+
+/**
+ * The note to create for a link target that resolves to nothing, decoded and placed as lookup
+ * places it, so the new note then resolves: its vault path without ".md", and whether it was a
+ * bare name (which goes where new notes go). "./" and "../" targets are placed beside the note at
+ * `from`. Null when the target names no note (empty, a folder, ".md") or climbs above the vault folder.
+ */
+export function newNoteTarget(target: string, from: string | null): { path: string; bare: boolean } | null {
+  const t = bareTarget(target);
+  const last = t.slice(t.lastIndexOf("/") + 1);
+  if (!last || last === "." || last === ".." || last.toLowerCase() === ".md") return null;
+  const relative = t.startsWith("./") || t.startsWith("../");
+  const path = placePath(t, relative ? parentDir(from ?? "") : "");
+  return path ? { path, bare: !relative && !t.includes("/") } : null;
+}
+
 /** Normalise "a/./b/../c" style paths; null if it climbs out of the vault. */
-function normalise(path: string): string | null {
+export function normalise(path: string): string | null {
   const out: string[] = [];
   for (const part of path.split("/")) {
     if (!part || part === ".") continue;
@@ -161,11 +186,11 @@ function resolveIndexed(index: NoteIndex, target: string, from: string | null): 
   const find = (path: string | null) => (path === null ? undefined : (take(byPath.get(`${path}.md`.toLowerCase())) ?? take(byPath.get(path.toLowerCase()))));
   const bare = isNoteFile(t) ? t.slice(0, -3) : t;
   const fromDir = parentDir(from ?? "");
-  if (t.startsWith("./") || t.startsWith("../")) return find(normalise(`${fromDir}/${bare}`)) ?? null;
+  if (t.startsWith("./") || t.startsWith("../")) return find(placePath(t, fromDir)) ?? null;
   const exact = find(bare);
   if (exact) return exact;
   if (t.includes("/")) {
-    const hit = find(normalise(`${fromDir}/${bare}`));
+    const hit = find(placePath(t, fromDir));
     if (hit) return hit;
     // A partial path: the same ends-with test as before, read from the suffix map.
     // First in the snapshot wins, including when the `.md` tail and the raw tail hit different notes.

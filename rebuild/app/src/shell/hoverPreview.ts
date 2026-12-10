@@ -75,7 +75,8 @@ export function installHoverPreviews(ws: Workspace) {
         openLink: (href, where) => {
           const [note, anchor] = splitSubpath(href);
           // `source` is the chain's root editor, so every depth opens where the first preview would.
-          host.openLink(`${note ? resolve(note) ?? note : origin ?? ""}${anchor ? `#${anchor}` : ""}`, where, source);
+          // A missing note is created from the note this preview shows, in the root editor's pane.
+          host.openLink(`${note ? resolve(note) ?? note : origin ?? ""}${anchor ? `#${anchor}` : ""}`, where, source, origin ?? undefined);
           close();
         },
         linkExists: (href) => !!resolve(href),
@@ -247,7 +248,9 @@ export function installHoverPreviews(ws: Workspace) {
     // The pane editor is not the card. File cards use the note; text cards use the canvas file.
     const editorFrom = ws.editors.pathOf(source);
     const cardFrom = el.closest<HTMLElement>(".canvas-node")?.dataset.path || null;
-    const from = parent ? parent.origin : sidebar ? null : editorFrom || cardFrom;
+    // A Base cell's links are written in its row's note, not the note or base on screen.
+    const rowFrom = (link && el.closest<HTMLElement>("[data-link-from]")?.dataset.linkFrom) || null;
+    const from = parent ? parent.origin : sidebar ? null : rowFrom || editorFrom || cardFrom;
     const next = `${depth}\n${from}\n${target}\n${rect.x},${rect.y}`;
     // On the link that opened layer `depth`: keep it, and let anything deeper close.
     if (layers[depth]?.key === next) return leave(depth + 1);
