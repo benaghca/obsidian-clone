@@ -30,19 +30,21 @@ export async function writeAttachments(ws: Workspace, from: string | null, files
   if (!incoming.length) return [];
   // Paths a queued or unfinished write has taken count as taken (S1208 RA review r18), and every
   // file is submitted before any is awaited, so another drop meanwhile sees these too.
-  const taken = [...ws.vault.files.map((f) => f.path), ...reservedPaths(source)];
+  // A new file that landed counts until the list shows it (review r19).
+  const listed = ws.vault.files.map((f) => f.path);
+  const taken = [...listed, ...reservedPaths(source, listed)];
   const paths = attachmentPaths(from, settings.get("app.json").attachmentFolderPath, incoming, taken, new Date(), pasted);
   const saved: string[] = [];
   let deferred = false;
   const pending = incoming.map((file, i) => {
     try {
       const work = submitBytes(source, paths[i], file.bytes, "write");
+      // Every submission is handled as it starts (review r19): a later one can fail while an
+      // earlier one is still awaited. Awaiting it below still reports its own failure.
+      work.catch(() => {});
       // Queued: accepted, saved under its path and replayed later; not awaited.
       const queued = queuedBytes(source, paths[i]) !== undefined;
-      if (queued) {
-        deferred = true;
-        work.catch(() => {});
-      }
+      if (queued) deferred = true;
       return { work, queued };
     } catch (err) {
       return { work: Promise.reject(err), queued: false };

@@ -155,16 +155,17 @@ export async function bindCloseFlush(
         // replay is in flight (keepForNextOpen, review r14). Then the close asks. A close is
         // clean, and neither keeps nor asks, only when the last check found no unsaved change,
         // no tracked work and no replay in flight (review r15). A stored record goes when its own
-        // payload's write is acknowledged, or when a newer replacement of the same file
-        // supersedes it; a new file's write is never superseded (review r16, r17, r18). A move
-        // writes the new record, on a key no other payload holds, and reads it back before the
-        // old record goes, and only while the old one is still the job's own. Until the old one
-        // is gone, whatever is written at the new key next (a commit, a tombstone once the
-        // payload landed, another move) names it, and the next load skips it (review r18). A
-        // load does not see a marker storage refused to write: then the move's record kept its
-        // old key, rewritten with the new path where storage allowed. What storage refuses to
-        // hold is kept in memory only; the keep then reports that it could not keep it, and the
-        // close asks.
+        // payload's write is acknowledged, or once a newer replacement of the same file is
+        // stored; a new file's write is never superseded (review r16-r19). A move writes the new
+        // record, on a key no other payload holds, and reads it back before the old record goes.
+        // The old record is removed, or rewritten in place when the new write is refused, only
+        // while it still holds what this job owns: one another window changed stays as it is.
+        // A record that replaced another (a move, a superseding replacement) names it until it
+        // is gone, through later commits, its acknowledgement (a tombstone), further moves and
+        // another window releasing it as older (review r18, r19); a load skips what is named.
+        // Nothing durable names it when storage refused that record: then the older record
+        // stays, with its old path or bytes, and the keep reports that it could not keep the
+        // newer one, so the close asks.
         if (!clean && frozen.ok && !workPending() && tryPreserve(preserve)) clean = true;
         if (!clean && !confirmUnsaved) {
           // Not kept and no one to ask: the window stays, with the edits, and can be closed again.

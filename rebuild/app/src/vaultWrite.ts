@@ -121,6 +121,8 @@ interface BytesHandoff {
   key: string;
   /** A new file's write: this page's number for it, so two are two records (review r18). */
   seq?: number;
+  /** Records it superseded under its own key, by exact text: its landing retires them (r19). */
+  prior?: string[];
   resolve?: () => void;
 }
 
@@ -216,6 +218,8 @@ let createSeq = 0;
 /** Bytes writes out (replayed or direct), by vault and path: the file's next write waits (r18). */
 const bytesOut = new Map<string, number>();
 const bytesId = (vault: string, path: string) => `${vault}\0${path}`;
+/** New files' writes that landed, by vault and path, until a file list shows them (review r19). */
+const landedNew = new Set<string>();
 
 /**
  * A record that the record under some key replaced by a move, and that may still be in storage
@@ -259,6 +263,12 @@ function moveDone(move: Move, disk: Storage): boolean {
     return false;
   }
   return true;
+}
+
+/** True when a record still to be written names `key` as one it replaces (review r19). */
+function waitingSource(key: string): boolean {
+  for (const list of keyMoves.values()) if (list.some((move) => move.key === key)) return true;
+  return false;
 }
 
 /** Try to finish `key`'s moves. Returns the ones whose source is still there. */
@@ -327,14 +337,17 @@ function holdsPayload(raw: string | null): boolean {
  */
 function moveRecord(job: object, oldKey: string, store: string, kind: ItemKind, id: string, value: object): string {
   let newKey = itemKey(store, kind, id);
-  if (newKey === oldKey) {
-    ownItem(job, oldKey, value);
-    return oldKey;
-  }
   const disk = storage();
   const mine = owned.get(job);
   let held: string | null = null;
   try { held = disk?.getItem(oldKey) ?? null; } catch { held = null; }
+  // The old key is rewritten only while it still holds what this job owns (review r19): a record
+  // another window changed since is that window's, and stays as it is.
+  const rewrite = () => { if (mine === undefined || held === mine) ownItem(job, oldKey, value); };
+  if (newKey === oldKey) {
+    rewrite();
+    return oldKey;
+  }
   const carried = keyMoves.get(oldKey) ?? [];
   const retire: Move[] = mine !== undefined && held === mine ? [{ key: oldKey, raw: mine }] : [];
   const ours = (key: string, raw: string | null) => [...carried, ...retire].some((move) => move.key === key && move.raw === raw);
@@ -358,7 +371,7 @@ function moveRecord(job: object, oldKey: string, store: string, kind: ItemKind, 
   if (!ownItem(job, newKey, value)) {
     if (before) keyMoves.set(newKey, before);
     else keyMoves.delete(newKey);
-    ownItem(job, oldKey, value);
+    rewrite();
     return oldKey;
   }
   keyMoves.delete(oldKey);
@@ -688,7 +701,11 @@ export function retargetHandoff(vault: string, under: (path: string) => boolean,
       const next = itemKey(pageStoreOf(legacy), "n", id);
       const before = keyMoves.get(next);
       keyMoves.set(next, [...(before ?? []), { key: legacy, note: { vault, path: from, gen: saved.gen } }]);
-      if (!holdsPayload(storage()?.getItem(next) ?? null) && ownItem(saved, next, noteRecord(saved))) saved.key = next;
+      // A refused read counts as taken (review r19): the note keeps its legacy record, and the
+      // other jobs still move.
+      let free = false;
+      try { free = !holdsPayload(storage()?.getItem(next) ?? null); } catch { free = false; }
+      if (free && ownItem(saved, next, noteRecord(saved))) saved.key = next;
       else if (before) keyMoves.set(next, before);
       else keyMoves.delete(next);
     }
@@ -822,6 +839,9 @@ function persistOwn(): boolean {
     if (itemKind(key) === "c" && obsidianRecordKey(disk, key)) continue;
     // A replay still waiting for the backend is the record's only owner (S1208 RA review r15).
     if (live.has(key) || flying.has(key)) continue;
+    // A record a newer one still names (a move's source, a superseded payload) goes when that
+    // newer one's write removes it, not before (review r19).
+    if (waitingSource(key)) continue;
     // A record a move replaced, still there, keeps a tombstone here naming it (review r18).
     const left = settleKey(key);
     if (left.length) {
@@ -847,6 +867,12 @@ function releaseLosers(): void {
       try { other = JSON.parse(raw) as { vault?: string; path?: string; gen?: number }; } catch { continue; }
       const hit = mine.find((note) => note.vault === other.vault && note.path === other.path && note.gen >= (other.gen ?? 0));
       if (!hit || disk.getItem(key) !== raw) continue;
+      // A record a move replaced and still there keeps a tombstone naming it here (review r19).
+      const left = movesOf((other as { movedFrom?: unknown }).movedFrom).filter((move) => move.key !== key && !moveDone(move, disk));
+      if (left.length) {
+        writeItem(key, { movedFrom: left });
+        continue;
+      }
       try { disk.removeItem(key); } catch { /* the other page's newer bytes stay */ }
       continue;
     }
@@ -1187,7 +1213,7 @@ export function submitBytes(source: string, path: string, bytes: Uint8Array, op:
   if (canSubmit(source, path) && !behind) {
     bytesOut.set(file, (bytesOut.get(file) ?? 0) + 1);
     const work = op === "replace" ? api.replaceFileBytes(path, bytes) : api.writeFileBytes(path, bytes);
-    return track(work).then(() => {}).finally(() => { outDone(file); });
+    return track(work).then(() => { if (op === "write") landedNew.add(file); }).finally(() => { outDone(file); });
   }
   return new Promise((resolve) => {
     const job: BytesHandoff = { vault: source, path, op, b64: encodeBytes(bytes), key: "", resolve, ...(op === "write" ? { seq: ++createSeq } : {}) };
@@ -1198,14 +1224,44 @@ export function submitBytes(source: string, path: string, bytes: Uint8Array, op:
     const older = op === "replace" ? bytesJobs.filter((other) => other.vault === source && other.path === path && other.op === "replace") : [];
     for (const other of older) bytesJobs.splice(bytesJobs.indexOf(other), 1);
     bytesJobs.push(job);
+    for (const other of older) supersede(other, job);
     persistOwn();
-    // Their records go once the newer one is stored (another page's has its own key).
-    for (const other of older) {
-      if (other.key !== job.key) retireKey(other.key, owned.get(other));
-      other.resolve?.();
-    }
+    settleLegacy(older, job);
     if (canSubmit(source, path)) void flushHandoff();
   });
+}
+
+/**
+ * `older`, a replacement of the same file, is superseded by `newer` (S1208 RA review r19). Its
+ * record goes only once the newer one is stored: the newer record names it as a move does
+ * (keyMoves), so its write removes it, a refused one leaves it, and a load skips it while the
+ * newer record is there. The older caller is done when the newer bytes land.
+ */
+function supersede(older: BytesHandoff, newer: BytesHandoff): void {
+  const raw = owned.get(older);
+  if (older.key !== newer.key && itemKind(older.key) && raw !== undefined) {
+    keyMoves.set(newer.key, [...(keyMoves.get(newer.key) ?? []).filter((move) => move.key !== older.key), { key: older.key, raw }]);
+  }
+  // Under the same key, a refused newer write leaves the older text there: the newer one's
+  // landing must still retire it.
+  if (older.key === newer.key && raw !== undefined) newer.prior = [...(newer.prior ?? []), ...(older.prior ?? []), raw];
+  const done = newer.resolve;
+  newer.resolve = () => {
+    done?.();
+    older.resolve?.();
+  };
+}
+
+/** Superseded replacements in a legacy blob are stripped once the newer record is stored. */
+function settleLegacy(older: BytesHandoff[], newer: BytesHandoff): void {
+  if (owned.get(newer) === undefined) return;
+  for (const other of older) {
+    if (itemKind(other.key)) continue;
+    stripLegacy(other.key, (body) => ({
+      ...body,
+      bytes: (body.bytes ?? []).filter((row) => !(row.vault === other.vault && row.path === other.path && row.op === other.op && row.b64 === other.b64)),
+    }));
+  }
 }
 
 function outDone(file: string): void {
@@ -1215,15 +1271,28 @@ function outDone(file: string): void {
 }
 
 /**
- * Paths a bytes write has taken that the file list may not show yet: queued, or out (review r18).
- * A new attachment's name skips them, so two drops never pick one path.
+ * Paths a bytes write has taken that the file list may not show yet: queued, out (review r18), or
+ * a new file landed that `listed` (the file list now) does not show yet (review r19). A new
+ * attachment's name skips them, so two drops never pick one path. A landed path the list shows is
+ * the list's from then on.
  */
-export function reservedPaths(vault: string): string[] {
+export function reservedPaths(vault: string, listed: Iterable<string> = []): string[] {
+  const shown = new Set(listed);
   const out = new Set<string>();
   for (const job of bytesJobs) if (job.vault === vault) out.add(job.path);
-  for (const file of bytesOut.keys()) {
+  const pathIn = (file: string) => {
     const at = file.indexOf("\0");
-    if (file.slice(0, at) === vault) out.add(file.slice(at + 1));
+    return file.slice(0, at) === vault ? file.slice(at + 1) : null;
+  };
+  for (const file of bytesOut.keys()) {
+    const path = pathIn(file);
+    if (path !== null) out.add(path);
+  }
+  for (const file of [...landedNew]) {
+    const path = pathIn(file);
+    if (path === null) continue;
+    if (shown.has(path)) landedNew.delete(file);
+    else out.add(path);
   }
   return [...out];
 }
@@ -1422,7 +1491,9 @@ export async function flushHandoff(): Promise<boolean> {
       const file = bytesId(job.vault, job.path);
       bytesOut.set(file, (bytesOut.get(file) ?? 0) + 1);
       const done = () => {
+        if (job.op === "write") landedNew.add(file);
         ack(job, (body) => ({ ...body, bytes: (body.bytes ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.op === job.op)) }));
+        for (const raw of job.prior ?? []) retireKey(job.key, raw);
         job.resolve?.();
       };
       // Decoded inside the failure path: a malformed restored record stays queued (review r16).
@@ -1442,9 +1513,12 @@ export async function flushHandoff(): Promise<boolean> {
         // A newer replacement accepted while this one was out supersedes it: the older one is not
         // put back behind it, in the queue or in storage (review r17, r18). A new file's write
         // always goes back: nothing supersedes it.
-        if (job.op === "replace" && bytesJobs.some((other) => other !== job && other.op === "replace" && other.vault === job.vault && other.path === job.path)) {
-          retireKey(job.key, owned.get(job));
-          job.resolve?.();
+        const newer = job.op === "replace" ? bytesJobs.find((other) => other !== job && other.op === "replace" && other.vault === job.vault && other.path === job.path) : undefined;
+        if (newer) {
+          // Durably, as at accept (review r19): its record goes once the newer one is stored.
+          supersede(job, newer);
+          persistOwn();
+          settleLegacy([job], newer);
         } else if (!bytesJobs.includes(job)) bytesJobs.push(job);
       } finally {
         outDone(file);
@@ -1587,6 +1661,7 @@ export function resetHandoffForTests(): void {
   flying.clear();
   keyMoves.clear();
   bytesOut.clear();
+  landedNew.clear();
   quiet = Promise.resolve();
   sending.clear();
   sendingConfig.clear();

@@ -1011,6 +1011,44 @@ The r13 follow-ups (the large-rewrite vault-menu delay, the cancellation-notice 
   - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
 - **Line count.** Against 0163ba8 with these fixes, the branch is +8268/−372 in 61 files.
 
+## Review r19 (REVIEW_RA_r19.md, verdict FAIL at 9f1a476): what changed
+
+The r13 follow-ups (the large-rewrite vault-menu delay, the cancellation-notice wording) are still not started.
+
+- **Blocker: a refused move could overwrite a source another window changed.** Fixed in `moveRecord`. When storage refuses the new key, the old key is rewritten in place only while it still holds exactly what this job owns. The same applies when the key does not change. A record another window changed since stays as that window wrote it.
+  - **Test:** "a move storage refuses at the new key leaves a source another window changed as that window wrote it". It fails on 9f1a476, where the old key got this window's stale payload.
+- **Blocker: another window's note commit could remove the only move marker.** Fixed in `releaseLosers`. When a newer snapshot here releases another page's older record of the same note, that record's unfinished moves are tried first. If a moved-from record is still in storage, a tombstone naming it replaces the released record instead of removing the key. The next load skips the old record, and drops the tombstone once its sources are gone.
+  - **Test:** "a newer note committed in another window keeps the marker of a move whose source is still stored". It seeds another page's moved record whose source cannot be removed, then commits a newer snapshot here. It fails on 9f1a476, where the pre-rename note replayed.
+- **Blocker: superseding a replacement was not durable.** Fixed. A superseded replacement is now handled like a move's source (`supersede`), both when a newer one is accepted and when an older one fails while a newer one is queued.
+  - **Another key:** the newer record names the older one (`keyMoves`). The older record is removed only by the newer record's successful write. If that removal is refused, the marker stays through the newer one's acknowledgement (a tombstone), and the next load skips the older record. If the newer write is refused, the older record stays.
+  - **The same key:** the newer job keeps the older record's exact text (`prior`) and retires it when it lands. So a refused newer write that left the older text there does not replay after the newer bytes land.
+  - **The older caller:** it is now done when the newer bytes land, not when it is superseded.
+  - **The commit's sweep:** it leaves a record alone while a newer one still names it (`waitingSource`).
+  - **Legacy blobs:** a superseded legacy row is stripped only once the newer record is stored.
+  - **Tests:**
+    - "a superseded replacement whose record storage cannot remove does not replay after the newer one lands" (the restart after landing);
+    - "a superseding replacement storage refuses to store keeps the older record and the older caller waiting" (another page's record stays and replays at a restart; this page's own older caller waits until the newer lands, and nothing stale is left after).
+    - Both fail on 9f1a476.
+- **Should-fix: a landed attachment lost its reservation before the list showed it.** Fixed. A new file's write that landed, directly or by replay, stays reserved (`landedNew`) until a file list passed to `reservedPaths` shows it. `writeAttachments` passes the current list.
+  - **Test:** "a second drop does not take the name of a file the first drop landed before the list shows it". The first file of a two-file drop lands and the second is still out. It fails on 9f1a476, where the second drop took `pic.png` again.
+- **Should-fix: a later attachment rejection could go unhandled.** Fixed. `writeAttachments` gives every submission a handler as it starts. Awaiting it later still reports that file's own failure, with the same warning as before. No test: Vitest reports an unhandled rejection for the whole run, not for one named test.
+- **Should-fix: a refused storage read threw out of a legacy note's move.** Fixed. A refused read counts as an occupied destination, so the note keeps its legacy record and the other jobs still move.
+  - **Test:** "a legacy note's move whose destination storage cannot read keeps it, and the other jobs still move". It fails on 9f1a476, where the retarget threw.
+- **Nit: the durability comment.** The comment in `quitFlush.ts` now matches the behaviour:
+  - a superseded record goes only once the newer one is stored;
+  - a move removes or rewrites the old record only while it is still the job's own;
+  - a marker is kept through commits, acknowledgements, further moves and another window's release;
+  - when storage refused the newer record, the older one stays and the close asks.
+- **Harness.** `scripts/ra-day/verify.sh` old mode adds the six r19 regression tests against 9f1a476. I ran the same swaps by hand; I did not run `verify.sh`.
+- **Checks run (narrow, through `heavy`, one job at a time):**
+  - `tsc --noEmit` clean.
+  - Vitest:
+    - `saveBoundary`: 51 of 51;
+    - the r18 wide set: 23 files, 362 of 362.
+  - Old code, by hand: each of the six regression tests fails on 9f1a476 at its assertion, with only its files swapped back.
+  - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
+- **Line count.** Against 0163ba8 with these fixes, the branch is +8535/−372 in 61 files.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.

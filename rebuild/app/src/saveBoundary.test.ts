@@ -29,6 +29,7 @@ import {
   flushHandoff,
   handoffPending,
   preserveAccepted,
+  queuedBytes,
   queuedNote,
   queuedStructural,
   queueVaultCreate,
@@ -1336,4 +1337,145 @@ test("a move whose new record alone storage refuses is kept under the old key wi
   vi.mocked(api.writeFileBytes).mockResolvedValue(entry("Moved/Pic.png") as never);
   await flushHandoff();
   expect(vi.mocked(api.writeFileBytes).mock.calls.map((call) => call[0])).toEqual(["Moved/Pic.png"]);
+});
+
+const other = (kind: string, id: string) => `grove.saveHandoff.otherpage.${kind}.${encodeURIComponent(id)}`;
+
+/** Storage refuses to write keys `refuse` matches until the returned function is called. */
+function failWrites(refuse: (key: string) => boolean): () => void {
+  const disk = localStorage as unknown as { setItem(key: string, value: string): void };
+  const real = disk.setItem;
+  disk.setItem = (key: string, value: string) => {
+    if (refuse(key)) throw new Error("quota exceeded");
+    real(key, value);
+  };
+  return () => { disk.setItem = real; };
+}
+
+test("a move storage refuses at the new key leaves a source another window changed as that window wrote it", async () => {
+  // S1208 RA review r19: the fallback rewrote the old key with this window's stale payload.
+  const theirs = other("b", "/vault-a\0Folder/Doc.png\0replace");
+  store.set(theirs, JSON.stringify({ vault: "/vault-a", path: "Folder/Doc.png", op: "replace", b64: "AwMD" }));
+  restoreDurableHandoff();
+  const changed = JSON.stringify({ vault: "/vault-a", path: "Folder/Doc.png", op: "replace", b64: "BAQE" });
+  store.set(theirs, changed);
+  const restore = failWrites((key) => key.includes(encodeURIComponent("Moved/Doc.png")));
+  retargetHandoff("/vault-a", moveOut, toMoved);
+  restore();
+  expect(store.get(theirs)).toBe(changed);
+});
+
+test("a newer note committed in another window keeps the marker of a move whose source is still stored", async () => {
+  // S1208 RA review r19: releasing the other page's older record of the moved note removed it,
+  // and with it the only marker naming the pre-rename record, which then replayed at the old path.
+  const source = other("n", "/vault-a\0Folder/N.md");
+  const sourceRaw = JSON.stringify({ vault: "/vault-a", path: "Folder/N.md", text: "old place", gen: 1 });
+  store.set(source, sourceRaw);
+  store.set(other("n", "/vault-a\0Moved/N.md"), JSON.stringify({ vault: "/vault-a", path: "Moved/N.md", text: "old place", gen: 1, movedFrom: [{ key: source, raw: sourceRaw }] }));
+  const restore = failRemoves("Folder/N.md");
+  setDirtyCapture(() => [{ path: "Moved/N.md", text: "newer", gen: 2 }]);
+  preserveAccepted("/vault-a");
+  setDirtyCapture(() => []);
+  restoreDurableHandoff();
+  expect(queuedNote("/vault-a", "Folder/N.md")).toBeUndefined();
+  expect(queuedNote("/vault-a", "Moved/N.md")).toBe("newer");
+  restore();
+});
+
+test("a superseded replacement whose record storage cannot remove does not replay after the newer one lands", async () => {
+  // S1208 RA review r19: the older record (another page's key) stayed when its removal was
+  // refused; the newer one landed and went, and a restart replaced the file with the older bytes.
+  const theirs = other("b", "/vault-a\0Pic.png\0replace");
+  store.set(theirs, JSON.stringify({ vault: "/vault-a", path: "Pic.png", op: "replace", b64: "AQEB" }));
+  restoreDurableHandoff();
+  const disk = localStorage as unknown as { removeItem(key: string): void };
+  const real = disk.removeItem;
+  disk.removeItem = (key: string) => {
+    if (key === theirs) throw new Error("storage refused");
+    real(key);
+  };
+  sealWrites();
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([2, 2, 2]), "replace");
+  unsealWrites();
+  vi.mocked(api.replaceFileBytes).mockResolvedValue(entry("Pic.png") as never);
+  await flushHandoff();
+  restoreDurableHandoff();
+  expect(queuedBytes("/vault-a", "Pic.png")).toBeUndefined();
+  await flushHandoff();
+  expect(vi.mocked(api.replaceFileBytes).mock.calls.map((call) => Array.from(call[1] as Uint8Array))).toEqual([[2, 2, 2]]);
+});
+
+test("a superseding replacement storage refuses to store keeps the older record and the older caller waiting", async () => {
+  // S1208 RA review r19: the older record was removed, and its caller told it was done, before
+  // the newer one was stored anywhere.
+  const theirs = other("b", "/vault-a\0Pic.png\0replace");
+  const theirsRaw = JSON.stringify({ vault: "/vault-a", path: "Pic.png", op: "replace", b64: "AQEB" });
+  store.set(theirs, theirsRaw);
+  restoreDurableHandoff();
+  sealWrites();
+  let restore = failWrites((key) => key.includes(encodeURIComponent("Pic.png")) && key !== theirs);
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([2, 2, 2]), "replace");
+  restore();
+  expect(store.get(theirs)).toBe(theirsRaw);
+  restoreDurableHandoff();
+  expect(queuedBytes("/vault-a", "Pic.png")).toBe("AQEB");
+  // This page's own older caller is done only when the newer bytes land.
+  store.clear();
+  restoreDurableHandoff();
+  let olderDone = false;
+  void submitBytes("/vault-a", "Doc.png", new Uint8Array([1, 1, 1]), "replace").then(() => { olderDone = true; });
+  restore = failWrites((key) => key.includes(encodeURIComponent("Doc.png")));
+  void submitBytes("/vault-a", "Doc.png", new Uint8Array([3, 3, 3]), "replace");
+  restore();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(olderDone).toBe(false);
+  unsealWrites();
+  vi.mocked(api.replaceFileBytes).mockResolvedValue(entry("Doc.png") as never);
+  await flushHandoff();
+  await vi.waitFor(() => expect(olderDone).toBe(true));
+  expect(vi.mocked(api.replaceFileBytes).mock.calls.map((call) => Array.from(call[1] as Uint8Array))).toEqual([[3, 3, 3]]);
+  restoreDurableHandoff();
+  expect(queuedBytes("/vault-a", "Doc.png")).toBeUndefined();
+});
+
+test("a second drop does not take the name of a file the first drop landed before the list shows it", async () => {
+  // S1208 RA review r19: a landed write left the reservation before the batch refreshed the list.
+  const ws = { vault: { files: [], refreshFiles: vi.fn(async () => {}) } } as unknown as Workspace;
+  const drop = (name: string, bytes: number[]) => ({ name, type: "image/png", arrayBuffer: async () => new Uint8Array(bytes).buffer }) as unknown as File;
+  let release!: () => void;
+  vi.mocked(api.writeFileBytes)
+    .mockImplementationOnce(async (path: string) => entry(path) as never)
+    .mockImplementationOnce((path: string) => new Promise((resolve) => { release = () => resolve(entry(path) as never); }))
+    .mockImplementation(async (path: string) => entry(path) as never);
+  const first = writeAttachments(ws, "Note.md", [drop("pic.png", [1]), drop("other.png", [2])], false);
+  await vi.waitFor(() => expect(api.writeFileBytes).toHaveBeenCalledTimes(2));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const second = await writeAttachments(ws, "Note.md", [drop("pic.png", [3])], false);
+  release();
+  const firstPaths = await first;
+  expect(firstPaths).toHaveLength(2);
+  expect(second).toHaveLength(1);
+  expect(firstPaths).not.toContain(second[0]);
+});
+
+test("a legacy note's move whose destination storage cannot read keeps it, and the other jobs still move", async () => {
+  // S1208 RA review r19: the read threw out of the retarget, after the note's path had changed.
+  store.set("grove.saveHandoff.oldpage", JSON.stringify({ notes: [{ vault: "/vault-a", path: "Folder/N.md", text: "legacy text", gen: 1 }] }));
+  restoreDurableHandoff();
+  sealWrites();
+  void queueVaultCreate("note", "Folder/New.md", "body", "/vault-a");
+  const disk = localStorage as unknown as { getItem(key: string): string | null };
+  const real = disk.getItem;
+  disk.getItem = (key: string) => {
+    if (key.includes(encodeURIComponent("Moved/N.md"))) throw new Error("storage refused");
+    return real(key);
+  };
+  try {
+    expect(() => retargetHandoff("/vault-a", moveOut, toMoved)).not.toThrow();
+  } finally {
+    disk.getItem = real;
+  }
+  expect(queuedStructural().map((job) => job.path)).toEqual(["Moved/New.md"]);
+  expect(store.get("grove.saveHandoff.oldpage") ?? "").toContain("legacy text");
 });
