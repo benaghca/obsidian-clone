@@ -91,7 +91,7 @@ function dailyDate(iso: string): Date | null {
 
 export function createEditorHost(ws: Workspace): EditorHost & { embeds: EmbedHost } {
   return {
-    openLink: (target, where, view) => void ws.openLink(target, where, view ? ws.editors.groupOfView(view) : undefined),
+    openLink: (target, where, view, from) => void ws.openLink(target, where, view ? ws.editors.groupOfView(view) : undefined, from),
     openFile: (path, line) => {
       const entry = ws.vault.entry(path);
       if (!entry || entry.is_dir) return;

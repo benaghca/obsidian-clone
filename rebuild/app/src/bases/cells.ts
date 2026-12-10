@@ -3,7 +3,8 @@ import { api } from "../api";
 import { writeVaultNote } from "../vaultWrite";
 import { addProperty, asType, fits, readFrontmatter, setValue, type Property, type PropertyType } from "../editor/frontmatter";
 import { propertyValue } from "../editor/properties";
-import type { Group } from "../tabs";
+import { h } from "../shell/dom";
+import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
 import { noteKey } from "./model";
 
@@ -18,6 +19,55 @@ async function setCell(ws: Workspace, path: string, key: string, type: PropertyT
   if (ws.editors.isLoaded(path)) ws.editors.change(path, { changes, userEvent: "input.property", scrollIntoView: false });
   else { await writeVaultNote(path, doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), () => ws.vault.written(path)); }
 }
+const LINK = /!?\[\[([^\]|#\n]*)(#[^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
+
+/**
+ * A text value's [[links]] drawn as links while its field isn't being edited, as Obsidian shows
+ * them. Each is written in the row's note, so it resolves from there for its look, a click or
+ * Enter (a missing note is created as a clicked wikilink's is) and Ctrl+hover. A primary click
+ * beside the links edits the text as written. The file keeps the text as it is.
+ */
+function linkedText(ws: Workspace, group: Group, from: string, box: HTMLElement) {
+  const field = box.querySelector<HTMLElement>(".property-text");
+  if (!field) return;
+  const shown = h("div", { class: "bases-link-text", "data-link-from": from });
+  let drawn: string | null = null;
+  // Only when the text changed: a redraw would drop a link that has just taken focus.
+  const draw = () => {
+    const text = field.textContent ?? "";
+    if (text === drawn) return;
+    drawn = text;
+    const parts: (string | HTMLElement)[] = [];
+    let at = 0;
+    for (const m of text.matchAll(LINK)) {
+      const [, raw, sub = "", alias] = m;
+      const name = raw.trim(), path = name ? ws.resolve(name, from) : from, target = `${name}${sub}`;
+      const link = h("a", { class: path ? "internal-link" : "internal-link is-unresolved", "data-href": target },
+        alias ?? (sub ? `${name}${name ? " > " : ""}${sub.slice(1)}` : name));
+      link.href = path ?? name; // an anchor with an address: Tab reaches it, Enter follows it
+      link.draggable = false;
+      const open = (e: MouseEvent) => { e.preventDefault(); void ws.openLink(target, e.button === 1 ? "tab" : whereFromEvent(e), group, from); };
+      link.addEventListener("click", open);
+      link.addEventListener("auxclick", (e) => e.button === 1 && open(e));
+      parts.push(text.slice(at, m.index), link);
+      at = m.index + m[0].length;
+    }
+    box.classList.toggle("has-links", parts.length > 0);
+    shown.replaceChildren(...parts, text.slice(at));
+  };
+  shown.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || (e.target as HTMLElement).closest("a")) return;
+    e.preventDefault();
+    field.focus();
+    getSelection()?.selectAllChildren(field);
+    getSelection()?.collapseToEnd();
+  });
+  field.addEventListener("focus", () => box.classList.add("is-editing"));
+  field.addEventListener("blur", () => { box.classList.remove("is-editing"); draw(); });
+  draw();
+  field.before(shown);
+}
+
 export function cellEditor(ws: Workspace, group: Group, path: string, key: string, kind: PropertyType, prop: Property | undefined, changed: () => void, error: (e: unknown) => void) {
   key = noteKey(key);
   const p: Property = prop ?? { key, type: kind, value: ["tags", "list", "aliases"].includes(kind) ? [] : kind === "checkbox" ? false : "", line: 0, count: 0 };
@@ -42,6 +92,7 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
   };
   const el = propertyValue(view, { ...p, type, value }, commit);
   el.classList.toggle("is-empty", value === "" || value === null);
+  if (type === "text") linkedText(ws, group, path, el);
   el.addEventListener("keydown", e => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
       const target = e.target as HTMLElement;
