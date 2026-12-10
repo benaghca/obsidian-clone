@@ -622,6 +622,8 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     },
     create_note: ({ path, content, vault }) => {
       if (vault !== undefined) sameVault(vault);
+      const why = badPath(String(path ?? ""));
+      if (why) throw new Error(`${why}: ${path}`);
       if (files.has(path)) throw new Error(`Already exists: ${path}`);
       put(path, content);
       remember(String(path), null, String(content));
