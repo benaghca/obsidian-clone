@@ -78,9 +78,10 @@ I checked with two web searches limited to obsidian.md and forum.obsidian.md, wi
 
 ## Net line change
 
-Against 7c9994f: +102 / −8 (net +94).
-- `backlinksView.ts` +8 / −7.
-- `test-s1208-sd.mjs` +93 (new).
+Against 7c9994f, after review r1: +161 / −17 (net +144).
+- `backlinksView.ts` +22 / −15.
+- `workspace.ts` 1 / 1 (the `shownKey` line).
+- `test-s1208-sd.mjs` +137 (new).
 - `package.json` (test list): 1 / 1.
 
 ## Known gaps
@@ -89,3 +90,46 @@ Against 7c9994f: +102 / −8 (net +94).
 - **The status bar's backlink count** is not shown while a canvas is active. Unchanged here.
 - **Unlinked mentions for a canvas** follow the name without its extension (see "What Obsidian does"). No documentation confirmed it.
 - **Out of scope:** the canvas's own cards linking to notes ("this canvas links to X"). That is outgoing links, and a separate feature in Obsidian too.
+
+## Review r1 fixes
+
+Codex review SD r1 of 1fe783b (`/mnt/build/grove-s1208-sd-review/REVIEW_SD_r1.md`): FAIL, one blocker.
+
+### Blocker: another canvas in the same tab
+
+- **Problem:** opening canvas B in the tab that showed canvas A changes only the tab's `viewFile`. Group, tab id, null `path` and type stay the same. `Workspace.settle`'s `shownKey` left `viewFile` out, and the editor's `present` saw the same tab and note path. So no "show" or "pane" reached the Backlinks pane, which kept A's rows and count while B was active. Navigate back between canvases in one tab had the same gap.
+- **Fix (`workspace.ts`, the `shownKey` line only):** the key includes the tab's `viewFile`, so B in A's tab is a "show" and the pane reads again.
+  - The change stays on that line, clear of SB's uncommitted `workspace.ts` edits around open/jump placement.
+  - Other "show" listeners now also hear when a canvas, base, drawing or local-graph tab changes file in place. The views that follow the active file should hear that.
+- **Before (1fe783b):**
+  - Chromium: `Archive/Week board.canvas` opened in the tab showing `Notes/Week board.canvas` kept Notes' 2 rows (SD Embedder, SD Plan).
+  - Real app: the Notes canvas active, the pane still showing Archived.
+- **After:**
+  - Chromium: SD Archive (1). Navigate back returns the tab and the pane to SD Embedder and SD Plan (2).
+  - Real app: Embedder and Plan for the Notes canvas, then Archived after Navigate back.
+
+### Should-fix: Link on an unlinked row found for another file
+
+- **Problem:** each row's Link took its destination from the active tab when clicked. So a row from A's search, still on screen through the 300 ms delay and the search, linked to B. With two canvases named "Week board", the old row wrote a valid-looking link to the wrong canvas.
+- **Fix (`backlinksView.ts`):**
+  - Each unlinked row is bound to the file it was found for (`unlinkedRow(m, path)` → `linkMention(m, target)`), and Link does nothing once the pane shows another file.
+  - A change of file also clears the old unlinked rows and count at once, and drops their pending search (`++unlinkedSeq`), as the linked list already starts over on a change of file.
+- **Before (1fe783b):**
+  - Chromium, with the search slowed by 1.5 s: the old row stayed, and its Link wrote `The [[Archive/Week board.canvas|week board]] is on the wall.`
+  - Real app: Notes canvas, Unlinked open with Prose; a click on the Archive canvas, then the old row's Link 180 ms later. It wrote the same Archive link to `Prose.md` on disk.
+- **After:**
+  - Chromium: the rows are gone at once and nothing is written. The other canvas then finds its own row.
+  - Real app, same clicks and timing: `Prose.md` unchanged. The pane showed the Archive canvas's backlinks and its own Prose row, and Link on that row wrote the Archive link correctly.
+
+### Tests
+
+- **Link no longer refreshes in the test:** the explicit `refreshLinks()` after Link is gone. The test waits for the save's own link-index refresh and checks that SD Prose is in Linked (count 3) and no longer in Unlinked. The real app showed the same thing on its own: Linked 2 with Prose, and "No unlinked mentions found."
+- **Column of a linked row's jump (nit, not changed):** the row-click check asserts the line (2), not the column, so a jump that lost its column would still pass. The column comes from `hitColumns` over the row's highlighted spans. The Markdown-link column handling in `mentions.ts:15` is inherited and was left as it is.
+- **Links in the test vault:** they now name the canvas by path (`[[Notes/Week board.canvas]]`, `[[Archive/Week board.canvas]]`), as two canvases share a name.
+- **Results:**
+  - `test-s1208-sd.mjs`: 29 checks pass on the new code. On 1fe783b, 9 fail (the same-tab move, the old rows, the link written from them, and what follows). On 7c9994f, 17 fail.
+  - Also exit 0: `tsc --noEmit`, `test-backlinks-burst`, `test-tabs`, `test-canvas`, `test-canvas-navigation`, `test-s1208-rt`, vitest (141 files, 2204 tests).
+  - Full `npm test` list, command by command: 121 of 126 exit 0. Vitest: 2204 tests passed. The five that didn't:
+    - `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`: as before (see Tests above), failing the same way without SD.
+    - `test-math-typing` ("the first command, \\frac, is picked"): the math list's timing check, as in SA. Rerun alone it passed (64 checks, exit 0).
+- **`package.json`:** it will conflict with main c8158f5 (`test-s1208-sa` and `test-s1208-sd` both added at the end). Keep both when main is integrated; that is not done here.
