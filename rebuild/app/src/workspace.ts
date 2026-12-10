@@ -649,9 +649,11 @@ export class Workspace {
     const selection = line && opts.ch ? { anchor: clamp(opts.ch[0]), head: clamp(opts.ch[1]) } : { anchor: pos };
     // Within the note on screen the jump glides; into a just-switched note
     // it lands at once, so the first frame already shows the target.
-    if (alreadyShown) this.jumpTo(selection);
+    // A heading lands at the top of the view (Obsidian); a line or a match lands in the middle.
+    const y = line ? "center" : "start";
+    if (alreadyShown) this.jumpTo(selection, y);
     else {
-      view.dispatch({ selection, effects: EditorView.scrollIntoView(selection.anchor, { y: "center" }) });
+      view.dispatch({ selection, effects: EditorView.scrollIntoView(selection.anchor, y === "start" ? { y, yMargin: 0 } : { y }) });
       view.focus();
     }
   }
@@ -668,10 +670,10 @@ export class Workspace {
     this.show(group, tab, layoutChanged);
   }
 
-  /** Put the caret (or a selection) in the active pane's note and glide it into view. */
-  jumpTo(selection: { anchor: number; head?: number }) {
+  /** Put the caret (or a selection) in the active pane's note and glide it into view (a heading: to the top). */
+  jumpTo(selection: { anchor: number; head?: number }, y: "center" | "start" = "center") {
     this.view.dispatch({ selection });
-    void this.editors.glide(this.activeGroup, selection.anchor);
+    void this.editors.glide(this.activeGroup, selection.anchor, y);
     this.view.focus();
   }
 

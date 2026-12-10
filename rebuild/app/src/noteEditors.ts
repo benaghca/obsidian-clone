@@ -456,9 +456,12 @@ export class NoteEditors {
     return view.lineBlockAtHeight(-docTop).from;
   }
 
-  /** Scroll a document position to the middle of a group's editor. */
-  glide(group: Group, pos: number) {
-    this.pane(group).view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: "center" }) });
+  /**
+   * Scroll a document position into a group's editor: to the middle, or for a heading
+   * (`y: "start"`) to the top, as Obsidian does, so the section reads from its heading down.
+   */
+  glide(group: Group, pos: number, y: "center" | "start" = "center") {
+    this.pane(group).view.dispatch({ effects: EditorView.scrollIntoView(pos, y === "start" ? { y, yMargin: 0 } : { y }) });
   }
 
   /** Every transaction of every pane's editor comes through here. */

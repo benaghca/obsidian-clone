@@ -163,7 +163,7 @@ export function createOutlineView(ws: Workspace): SideView {
 
   function jump(i: number) {
     const hd = headings[i];
-    if (hd) ws.jumpTo({ anchor: Math.min(hd.from, ws.view.state.doc.length) });
+    if (hd) ws.jumpTo({ anchor: Math.min(hd.from, ws.view.state.doc.length) }, "start");
   }
 
   /** The last heading at or above the line at the top of the note. Highlight always; scroll only while auto-scroll is on. */
