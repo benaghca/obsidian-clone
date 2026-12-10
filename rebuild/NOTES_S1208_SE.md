@@ -68,8 +68,9 @@ complaint. So:
   with the caret on its own line between the two quotes.
 - **Nothing in the quote above** (`> ` typed and nothing else): the marks go and the caret stays, as
   for an empty list item, because there is no paragraph to continue.
-- **Two empty quote lines in a row** (written with Shift+Enter or found in a file): left to CodeMirror,
-  which clears both and gives the same result.
+- **Two empty quote lines in a row** (written with Shift+Enter or found in a file): the line above
+  becomes the separator and the current one is cleared, so no `>` is left over. Since review r1 this is
+  Grove's own rule, wherever the marks sit; before, it was left to CodeMirror (see "Review r1 fixes").
 - **Unchanged:** Enter on an empty list item still ends the list without a blank line, also inside a
   quote, where it leaves `> `. A further Enter there leaves the quote. A `> ` inside a fenced or
   indented code block, or in an HTML block, is text: Enter is a plain newline. More than one cursor, a
@@ -78,10 +79,13 @@ complaint. So:
 
 ## Change
 
-`src/editor/config.ts` (+27/−2): `leaveQuote`, run by the Enter binding in `continueList` ahead of
-`continueMarkup`. It matches a line of only `>` marks, checks the parse tree that the mark is a
-`Blockquote` (not code or HTML), and makes one change: the line becomes `outer` (no paragraph above),
-or `outer` trimmed, a line break, and `outer`. `outer` is the marks before the last `>`. The parse is
+`src/editor/config.ts` (+61/−3 after review r1): `leaveQuote`, run by the Enter binding in
+`continueList` ahead of `continueMarkup`. It matches a line of only `>` marks with spaces and tabs,
+and checks in the parse tree that every `>` is a `QuoteMark` (not code, HTML or text). Then it makes
+one change: the line becomes `outer` (no paragraph above), or `outer` trimmed, a line break, and
+`outer`. `outer` is the marks before the last `>`. After an empty quote line of the same depth, that
+line is trimmed to its outer marks as well. CodeMirror's command now runs through
+`continueMarkupKeepingText` (see "Review r1 fixes"). The parse is
 already forced that far by `continueList` for lines starting with `>` or whitespace. No other file
 changed. SB, SC, RY, RZ and SD files were not touched.
 
@@ -132,7 +136,8 @@ Screenshots: `/tmp/grove-s1208-se-shots/` (before-1, after-1, after-2). They are
 
 ## Net line change
 
-+179/−3 in `rebuild/app` against c8158f5: code +27/−2, tests +151, `package.json` ±1.
++258/−4 in `rebuild/app` against c8158f5: code +61/−3, tests +196, `package.json` ±1 (review r1 added
++96/−18 of it).
 
 ## Known gaps
 
@@ -160,3 +165,61 @@ The five that did not:
   checks.
 
 Tracked screenshots the run rewrote were restored (`git checkout -- rebuild/round*-shots`).
+
+## Review r1 fixes
+
+Codex review SE r1 of 1351f95 (FAIL). Fixed in 6bbdde3, on `rebuild/s1208-se` only; main (e9cb453) not
+integrated.
+
+**Blocker: Enter could delete a nonbreaking space.** The empty-line pattern used JavaScript `\s`,
+which takes U+00A0. Markdown treats U+00A0 as text. On `> a` then `> ` + U+00A0, Enter cleared the line
+and the character was lost. With a `>` after the U+00A0, that `>` was taken as a nested mark.
+
+- An empty quote line now allows only spaces and tabs besides the marks (`QUOTE_ONLY`). Every `>` on it
+  must be a `QuoteMark` in the parse tree (`emptyQuote`), so a `>` that is text, code or HTML never
+  counts. The same check is used for the line above.
+- The character was also lost without the new rule. CodeMirror's own `insertNewlineContinueMarkup`
+  reads blank with `\s` as well: it trims a U+00A0 before the caret, and takes a line of marks plus
+  U+00A0 for empty. c8158f5 also gave `> a\n>\n> ` there. So `continueMarkupKeepingText` asks
+  CodeMirror about a copy of the caret's line and the one above, with each such character replaced by
+  a letter of the same length. CodeMirror's edit then applies to the real text unchanged. Lines
+  without such a character go straight to CodeMirror, as before.
+- Now: `> a` ⏎, U+00A0, ⏎ gives `> a\n>  \n> ` (kept, the quote continues). U+00A0 then `>`, ⏎
+  keeps both. `- ` + U+00A0, ⏎ continues the list.
+
+**Should-fix: two indented empty quote lines.** On `> text\n >\n > `, the two prefixes matched, so the
+rule left it to CodeMirror. CodeMirror compares the mark's column (1) with the quote's (0) and went on
+quoting. Two empty quote lines in a row of the same depth are now Grove's own: the line above is trimmed
+to its outer marks and the current one is cleared, wherever the marks sit. `> text\n >\n > ` ⏎ gives
+`> text\n\n ` (the caret keeps the one-space indent, which Markdown ignores). `> > a\n> >\n> > ` ⏎
+gives `> > a\n>\n> `, the same as one Enter after text. When the empty line above is deeper, the
+paragraph is already closed: the current line is cleared and nothing else changes.
+
+**Nit: test coverage.** `scripts/test-s1208-se.mjs` now checks the file straight after the Enter that
+leaves the callout (`> [!note] Call\n> Bring the plan.\n\n`). One Ctrl+Z then brings back
+`> [!note] Call\n> Bring the plan.\n> |`. The exit is its own undo step, because the change is
+dispatched as `input`, which CodeMirror's history does not merge into the typing before it. Enter
+leaves again. New cases: a U+00A0 typed with key events on a quote line (kept by Enter, saved to the
+file), U+00A0 then `>`, and the indented empty pair, with the next line checked outside the quote in
+the parse tree. Unit cases in `config.test.ts`: U+00A0 (alone, before the caret, after `>` and on an
+empty-looking list item), indented, nested and mixed-depth empty pairs, and a `>` in indented code
+inside a quote.
+
+**Results:**
+- `test-s1208-se.mjs`: 28 checks, all pass. On 1351f95, 5 fail (the three U+00A0 checks, and the
+  indented pair with the line after it). On c8158f5, 20 fail.
+- tsc and `config.test.ts` pass.
+- Real app (private headless sway, same harness and binary as before):
+  - The finding's callout steps saved `> [!note] Call\n> Bring the plan.\n\n` right after the Enter.
+  - Ctrl+Z restored `> ` on disk.
+  - U+00A0 typed with `wtype` on the private socket after `> a` ⏎, then ⏎: the file has
+    `> \302\240` and a new `> ` line.
+  - "SE Indented" (`> text\n >\n > `), Ctrl+End, ⏎, `Out`: the file is `> text\n\n Out`, drawn as a
+    quote and a separate paragraph (screenshot r1-2 in `/tmp/grove-s1208-se-shots/`).
+- Full list again: 123 of 128 commands exit 0, including tsc, vitest (141 files, 2205 tests) and
+  test-s1208-se. The other five are the same as before: r27a, r27g, canvas-notes and math as listed
+  above, and test-bases-card-links. That one failed in the full run on "List embedded: a notice when
+  the found note cannot be loaded" and passed all 112 checks rerun alone.
+
+**Integration note (not done now):** `package.json` conflicts with main e9cb453, whose test line has
+test-bases-picker-keys and test-s1208-sd. Keep every test command from both sides, with test-s1208-se.
