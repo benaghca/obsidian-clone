@@ -8,7 +8,7 @@
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { forceParsing, indentUnit, syntaxTree } from "@codemirror/language";
 import { insertNewlineContinueMarkupCommand } from "@codemirror/lang-markdown";
-import { Compartment, EditorSelection, EditorState, type Extension, Prec, type StateEffect } from "@codemirror/state";
+import { Compartment, EditorSelection, EditorState, type Extension, type Line, Prec, type StateEffect, type Transaction } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { kept } from "../memo";
@@ -43,29 +43,62 @@ const MARKUP_LINE = /^(?:\s|>|[-+*](?:\s|$)|\d+[.)])/;
 // on a second empty quote line in a row. When the quote has text on the line above,
 // the emptied line stays as the separator (blank, or ">" for an outer quote) and the
 // caret goes below it: without it, text typed next would be a lazy continuation of the
-// quote's paragraph and be drawn in the quote. Two empty quote lines in a row are
-// still CodeMirror's: it clears both, which leaves the same blank separator.
-const EMPTY_QUOTE = /^([\s>]*?)>\s*$/;
+// quote's paragraph and be drawn in the quote. After an empty quote line of the same
+// depth, that line becomes the separator, so no stray ">" is left.
+// "Empty" is Markdown's: only spaces and tabs besides the marks (a nonbreaking space is
+// text), and every ">" must be a quote mark in the parse, not text or code.
+const QUOTE_ONLY = /^([ \t>]*?)>[ \t]*$/;
+const emptyQuote = (state: EditorState, line: Line) => {
+  const outer = QUOTE_ONLY.exec(line.text)?.[1];
+  if (outer === undefined) return null;
+  const tree = syntaxTree(state);
+  for (let i = line.text.indexOf(">"); i >= 0; i = line.text.indexOf(">", i + 1)) {
+    if (tree.resolveInner(line.from + i, 1).name !== "QuoteMark") return null;
+  }
+  return outer;
+};
+const depth = (marks: string) => marks.split(">").length - 1;
 const leaveQuote = (view: EditorView) => {
   const { state } = view, range = state.selection.main, line = state.doc.lineAt(range.head);
-  const outer = EMPTY_QUOTE.exec(line.text)?.[1];
-  if (outer === undefined || state.selection.ranges.length > 1 || !range.empty || range.head <= line.from + outer.length) return false;
-  let quote: SyntaxNode | null = syntaxTree(state).resolveInner(line.from + outer.length + 1, -1);
-  while (quote && quote.name !== "Blockquote") {
-    if (/^(?:FencedCode|CodeBlock|HTMLBlock)$/.test(quote.name)) return false;
-    quote = quote.parent;
-  }
+  if (state.selection.ranges.length > 1 || !range.empty) return false;
+  const outer = emptyQuote(state, line);
+  if (outer === null || range.head <= line.from + outer.length) return false;
+  let quote: SyntaxNode | null = syntaxTree(state).resolveInner(line.from + outer.length, 1);
+  while (quote && quote.name !== "Blockquote") quote = quote.parent;
   if (!quote) return false;
-  const above = quote.from < line.from ? state.doc.line(line.number - 1).text : null;
-  if (above !== null && EMPTY_QUOTE.exec(above)?.[1] === outer) return false;
-  const insert = above === null ? outer : outer.trimEnd() + state.lineBreak + outer;
-  view.dispatch({ changes: { from: line.from, to: line.to, insert }, selection: { anchor: line.from + insert.length }, scrollIntoView: true, userEvent: "input" });
+  const changes = [];
+  let insert = outer;
+  if (quote.from < line.from) {
+    const above = state.doc.line(line.number - 1), aboveOuter = emptyQuote(state, above);
+    if (aboveOuter === null) insert = outer.trimEnd() + state.lineBreak + outer;
+    else if (depth(aboveOuter) === depth(outer)) changes.push({ from: above.from, to: above.to, insert: aboveOuter.trimEnd() });
+  }
+  changes.push({ from: line.from, to: line.to, insert });
+  const change = state.changes(changes);
+  view.dispatch({ changes: change, selection: { anchor: change.mapPos(line.to, 1) }, scrollIntoView: true, userEvent: "input" });
+  return true;
+};
+// CodeMirror reads blank with JavaScript's \s, which takes a nonbreaking space and the
+// like, text to Markdown: it would trim one before the caret, or take its line for an
+// empty quote line or list item and clear it. On those lines it is asked about a copy
+// where they are letters (the same length, so its edit applies to the real text).
+const ODD_SPACE = /[^\S \t\r\n]/g;
+const continueMarkupKeepingText = (view: EditorView) => {
+  const { state } = view, line = state.doc.lineAt(state.selection.main.head);
+  const from = line.number > 1 ? state.doc.line(line.number - 1).from : line.from;
+  const odd = [...state.sliceDoc(from, line.to).matchAll(ODD_SPACE)];
+  if (!odd.length) return continueMarkup(view);
+  const copy = state.update({ changes: odd.map((m) => ({ from: from + m.index, to: from + m.index + m[0].length, insert: "x".repeat(m[0].length) })), filter: false }).state;
+  let made: Transaction | null = null;
+  if (!continueMarkup({ state: copy, dispatch: (tr: Transaction) => { made = tr; } }) || !made) return false;
+  const { changes, selection } = made as Transaction;
+  view.dispatch({ changes, selection, scrollIntoView: true, userEvent: "input" });
   return true;
 };
 const continueList = (view: EditorView) => {
   const head = view.state.selection.main.head;
   if (MARKUP_LINE.test(view.state.doc.lineAt(head).text)) forceParsing(view, head, 100);
-  return leaveQuote(view) || continueMarkup(view);
+  return leaveQuote(view) || continueMarkupKeepingText(view);
 };
 const smartLists = Prec.high(
   keymap.of([

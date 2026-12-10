@@ -9,9 +9,15 @@
 // - An empty `> ` line between two quote lines splits the quote with the caret on its own line.
 // - Lists keep their behavior: Enter on an empty item ends the list without a blank line, also in a quote.
 // - Inside a fenced code block `> ` is text: Enter adds a line and removes nothing.
+// Review r1:
+// - The file is checked right after the Enter that leaves the callout, and one Ctrl+Z brings the
+//   empty `> ` line back.
+// - A nonbreaking space typed on a quote line is text: Enter keeps it and continues the quote (the
+//   first fix cleared the line; CodeMirror's command trimmed it on c8158f5).
+// - Two empty quote lines in a row with indented marks (` >`) end the quote; CodeMirror went on.
 import { withBrowser, sleep } from './browser.mjs';
 
-await withBrowser(async ({ send, run, press, click, check, open }) => {
+await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   const wait = async (fn, ms = 4000) => { for (let t = 0; t < ms; t += 50) { if (await fn()) return true; await sleep(50); } return false; };
   const type = async text => {
     for (const ch of text) {
@@ -56,6 +62,11 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   check(await at() === '> [!note] Call\n> Bring the plan.\n> |', `Enter after a callout line continues the callout (${JSON.stringify(await at())})`);
   await enter();
   check(await at() === '> [!note] Call\n> Bring the plan.\n\n|', `Enter on the empty callout line leaves the callout at once, with a blank line after it (${JSON.stringify(await at())})`);
+  check(await saved() === '> [!note] Call\n> Bring the plan.\n\n', `right after that Enter the file holds the callout and a blank line (${JSON.stringify(await read())})`);
+  await chord('z'); await sleep(150);
+  check(await at() === '> [!note] Call\n> Bring the plan.\n> |', `one Ctrl+Z brings the empty callout line back with the caret on it (${JSON.stringify(await at())})`);
+  await enter();
+  check(await at() === '> [!note] Call\n> Bring the plan.\n\n|', `Enter there leaves the callout again (${JSON.stringify(await at())})`);
   await type('Next');
   check(await saved() === '> [!note] Call\n> Bring the plan.\n\nNext', `the file holds the callout, a blank line and the new line, with no stray ">" (${JSON.stringify(await read())})`);
   const next = await blockOf(4);
@@ -116,6 +127,27 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   check(await at() === '> - a\n> |', `Enter on its empty item ends the list and stays in the quote (${JSON.stringify(await at())})`);
   await enter();
   check(await at() === '> - a\n\n|', `Enter on the then empty quote line leaves the quote (${JSON.stringify(await at())})`);
+
+  // A nonbreaking space typed on a quote line is text, kept by Enter.
+  await start('SE Nbsp.md');
+  await type('> a');
+  await enter();
+  await type('\u00a0');
+  check(await at() === '> a\n> \u00a0|', `a nonbreaking space typed on the new quote line (${JSON.stringify(await at())})`);
+  await enter();
+  check(await at() === '> a\n> \u00a0\n> |', `Enter keeps the nonbreaking space and continues the quote (${JSON.stringify(await at())})`);
+  check(await saved() === '> a\n> \u00a0\n> ', `the file keeps the nonbreaking space (${JSON.stringify(await read())})`);
+  await type('\u00a0>');
+  await enter();
+  check(await at() === '> a\n> \u00a0\n> \u00a0>\n> |', `a ">" after a nonbreaking space is text too: kept (${JSON.stringify(await at())})`);
+
+  // Two empty quote lines in a row with indented marks.
+  await start('SE Indented.md', '> text\n >\n > ');
+  await enter();
+  check(await at() === '> text\n\n |', `Enter on the second of two indented empty quote lines ends the quote (${JSON.stringify(await at())})`);
+  await type('Out');
+  const out = await blockOf(3);
+  check(out.block === 'Paragraph' && out.quotes === 0, `the line typed next is outside the quote (${JSON.stringify(out)})`);
 
   // In a fenced code block "> " is text.
   await start('SE Code.md', '```\n> \n```');

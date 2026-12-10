@@ -119,8 +119,21 @@ test("Enter on an empty quote line leaves the quote, or one level of it, at once
   // Nothing in the quote above: the marks go and the caret stays.
   expect(enter("> ")).toBe("|");
   expect(enter("text\n\n> ")).toBe("text\n\n|");
-  // Two empty quote lines in a row are still CodeMirror's, with the same result.
+  // After an empty quote line of the same depth, that line becomes the separator, wherever
+  // the marks are (S1208 SE r1: indented ones were left to CodeMirror, which went on quoting).
   expect(enter("> a\n>\n> ")).toBe("> a\n\n|");
+  expect(enter("> text\n >\n > ")).toBe("> text\n\n |");
+  expect(enter("> > a\n> >\n> > ")).toBe("> > a\n>\n> |");
+  expect(enter("> > a\n> >\n> ")).toBe("> > a\n> >\n|"); // a deeper empty line already ends the paragraph
+  // A nonbreaking space is text in Markdown: the line is not empty and nothing is removed (r1).
+  expect(enter("> a\n> \u00a0")).toBe("> a\n> \u00a0\n> |");
+  expect(enter("> a\n> \u00a0> ")).toBe("> a\n> \u00a0>\n> |");
+  // A ">" that is not a quote mark: indented code inside the quote.
+  expect(enter("> a\n>\n>      >")?.startsWith("> a\n>\n>      >\n")).toBe(true);
+  // CodeMirror's own command keeps it too, before the caret and on an empty-looking list item.
+  expect(enter("> a\n> b\u00a0")).toBe("> a\n> b\u00a0\n> |");
+  expect(enter("- \u00a0")).toBe("- \u00a0\n- |");
+  expect(enter("> a\n>\n> \u00a0")).toBe("> a\n>\n> \u00a0\n> |");
   // Not a quote, or not at its end: CodeMirror's command or a plain newline.
   expect(enter("```\n> \n```", 6)).toBe(null);
   expect(enter("> a\n> ", 4)).toBe(null);
