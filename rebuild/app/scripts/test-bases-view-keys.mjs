@@ -68,7 +68,9 @@ await withBrowser(async({run,send,click,move,press,check})=>{
  await press('Escape');
  assert.equal(await bytes(),source,'nothing written');
 
- // RX_ONLY=exit|ime|scroll runs one of the review r1 sections alone (to list each one's failures on old code).
+ const seen=()=>run(()=>{const menu=document.querySelector('.bases-view-menu'),row=menu.querySelector('.menu-item.selected');if(!row)return{selected:null,scrolls:menu.scrollHeight>menu.clientHeight};const m=menu.getBoundingClientRect(),r=row.getBoundingClientRect();
+  return{selected:row.textContent,visible:r.top>=m.top-1&&r.bottom<=m.bottom+1,scrollTop:menu.scrollTop,scrolls:menu.scrollHeight>menu.clientHeight,search:(()=>{const f=menu.querySelector('input[aria-label="Search views"]').getBoundingClientRect();return f.top>=m.top-1;})()};});
+ // RX_ONLY=exit|ime|scroll|prefix|inputs runs one of the review sections alone (to list each one's failures on old code).
  const only=process.env.RX_ONLY;
  // Review r1: the pointer leaving the menu keeps the highlight Enter will open.
  if(!only||only==='exit'){
@@ -90,7 +92,10 @@ await withBrowser(async({run,send,click,move,press,check})=>{
  s=await state();
  check(s.open&&s.focus==='Search views'&&s.query==='st',`composing "st" keeps the menu and its focused field (${JSON.stringify([s.open,s.focus,s.query])})`);
  check(await run(()=>rxBlur)===0,'the composing field never loses the focus');
+ check(s.rows.filter(r=>r!=='Add view'&&r!=='').join('|')==='All projects|By status|Places',`the preedit text does not filter yet (${s.rows.join('|')})`);
+ await run(()=>addEventListener('keydown',e=>{if(e.key==='Escape')window.rxEscComposing=e.isComposing||e.keyCode===229;},{capture:true,once:true}));
  await press('Escape');s=await state();
+ check(await run(()=>window.rxEscComposing)===true,'the Escape is reported as composing');
  check(s.open,'Escape while composing does not close the menu');
  await send('Input.insertText',{text:'st'});await sleep(80);
  s=await state();
@@ -105,8 +110,6 @@ await withBrowser(async({run,send,click,move,press,check})=>{
  const many=`views:\n${Array.from({length:50},(_,i)=>`  - type: table\n    name: View ${String(i+1).padStart(2,'0')}\n`).join('')}`;
  await run(async many=>{const{api}=await import('/src/api.ts');await api.createNote('Many.base',many);await ws.vault.refreshFiles();await ws.open('Many.base');},many);
  await wait(async()=>(await state()).view==='View 01','many-view base open');
- const seen=()=>run(()=>{const menu=document.querySelector('.bases-view-menu'),row=menu.querySelector('.menu-item.selected');if(!row)return{selected:null};const m=menu.getBoundingClientRect(),r=row.getBoundingClientRect();
-  return{selected:row.textContent,visible:r.top>=m.top-1&&r.bottom<=m.bottom+1,scrollTop:menu.scrollTop,scrolls:menu.scrollHeight>menu.clientHeight,search:(()=>{const f=menu.querySelector('input[aria-label="Search views"]').getBoundingClientRect();return f.top>=m.top-1;})()};});
  await openMenu();let v=await seen();check(v.scrolls,'the view list is taller than the menu');
  await press('ArrowUp');v=await seen();check(v.selected==='Add view'&&v.visible,`Up wraps to "Add view", in view (${JSON.stringify(v)})`);
  await press('ArrowUp');v=await seen();check(v.selected==='View 50'&&v.visible,`Up to "View 50", in view (${JSON.stringify(v)})`);
@@ -115,6 +118,55 @@ await withBrowser(async({run,send,click,move,press,check})=>{
  await press('ArrowDown');v=await seen();check(v.selected==='Add view'&&v.visible,`Down to "Add view", in view (${JSON.stringify(v)})`);
  await press('ArrowDown');v=await seen();check(v.selected==='View 01'&&v.visible&&v.search,`Down wraps to "View 01" with the search field in view (${JSON.stringify(v)})`);
  await press('Escape');
+ }
+ // Review r2: disabled views above the first enabled one; that row is still revealed.
+ if(!only||only==='prefix'){
+ const prefix=`views:\n${Array.from({length:45},(_,i)=>`  - type: map\n    name: Map ${String(i+1).padStart(2,'0')}\n`).join('')}  - type: table\n    name: Target\n  - type: table\n    name: Other\n`;
+ await run(async prefix=>{const{api}=await import('/src/api.ts');await api.createNote('Prefix.base',prefix);await ws.vault.refreshFiles();await ws.open('Prefix.base');},prefix);
+ await wait(async()=>(await state()).view==='Map 01','disabled-prefix base open');
+ await openMenu();let v=await seen();check(v.scrolls&&v.selected===null,`opens with no highlight on the disabled current view (${JSON.stringify(v)})`);
+ await press('ArrowDown');v=await seen();check(v.selected==='Target'&&v.visible,`Down reaches "Target" below the disabled views, in view (${JSON.stringify(v)})`);
+ await press('ArrowUp');v=await seen();check(v.selected==='Add view'&&v.visible,`Up wraps to "Add view", in view (${JSON.stringify(v)})`);
+ await press('ArrowDown');v=await seen();check(v.selected==='Target'&&v.visible,`Down wraps to "Target", in view (${JSON.stringify(v)})`);
+ await press('Enter');await wait(async()=>(await state()).view==='Target','Enter opens "Target"');
+ await openMenu();v=await seen();check(v.selected==='Target'&&v.visible,`reopened on "Target", in view (${JSON.stringify(v)})`);
+ await press('Escape');
+ }
+
+ // Review r2: Bases inputs inside menus leave a composing Escape or Enter to the input method.
+ if(!only||only==='inputs'){
+ const filtered=`filters:\n  and:\n    - status == "active"\nviews:\n  - type: table\n    name: Main\n    order: [file.name, status]\n`;
+ const read=()=>run(async()=>{const{api}=await import('/src/api.ts');return api.readNote('Inputs.base');});
+ await run(async filtered=>{const{api}=await import('/src/api.ts');await api.createNote('Inputs.base',filtered);await ws.vault.refreshFiles();await ws.open('Inputs.base');},filtered);
+ await wait(async()=>(await state()).view==='Main','inputs base open');
+ const value='.bases-filter-editor [data-scope="all"] input[aria-label="Filter value"]';
+ const field=sel=>run(sel=>{const f=document.querySelector(sel);return f?{value:f.value,focused:document.activeElement===f}:null;},sel);
+ await click('.bases-toolbar [aria-label="Filter"]');await wait(()=>run(()=>!!document.querySelector('.bases-filter-menu')),'filter menu');
+ await click(value);await press('End');await type('x');
+ check((await field(value))?.value==='activex',`typed into the filter value (${JSON.stringify(await field(value))})`);
+ await send('Input.imeSetComposition',{text:'ab',selectionStart:2,selectionEnd:2});await sleep(50);
+ await press('Escape');await sleep(50);let f=await field(value);
+ check(!!f&&f.value.startsWith('activex'),`a composing Escape keeps the typed value (${JSON.stringify(f)})`);
+ check(await run(()=>!!document.querySelector('.bases-filter-menu')),'and keeps the filter menu open');
+ await send('Input.imeSetComposition',{text:'ab',selectionStart:2,selectionEnd:2});await sleep(50);
+ await press('Enter');await sleep(150);
+ check(await read()===filtered,'a composing Enter does not commit the filter value');
+ await send('Input.insertText',{text:'ab'});await sleep(50);f=await field(value);
+ await press('Enter');await wait(async()=>(await read())!==filtered,'Enter after the commit saves the filter');
+ check((await read()).includes(`status == "${f.value}"`),`the saved filter holds the committed value (${f.value})`);
+ await press('Escape');await wait(()=>run(()=>!document.querySelector('.bases-filter-menu')),'filter menu closed');
+ const saved=await read();
+ await click('th[data-property="status"]','right');
+ await click(await run(()=>{const el=[...document.querySelectorAll('.menu-item')].find(el=>el.textContent.includes('Edit property'));const r=el.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};}));
+ const name='input[aria-label="Display name"]';
+ await wait(async()=>(await field(name))?.focused,'display name focused');
+ await send('Input.imeSetComposition',{text:'Stage',selectionStart:5,selectionEnd:5});await sleep(50);
+ await press('Enter');await sleep(150);
+ check(!!(await field(name)),'a composing Enter keeps the display-name menu open');
+ check(await read()===saved,'and writes nothing');
+ await send('Input.insertText',{text:'Stage'});await sleep(50);
+ await press('Enter');await wait(async()=>(await read()).includes('displayName: Stage'),'Enter after the commit saves the display name');
+ check(!(await field(name)),'and closes the menu');
  }
  check(true,'Bases view menu: Down/Up/Enter from the search field, typing filters, configure by mouse, pointer exit, composition, scrolling');
 });

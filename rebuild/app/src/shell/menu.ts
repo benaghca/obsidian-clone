@@ -70,6 +70,8 @@ export function tidy(items: MenuItems): (MenuEntry | typeof SEPARATOR)[] {
 // A menu's own search field (`data-menu-keys`) keeps typing, but Down, Up and Enter
 // still move and choose, as in a suggester; its row is never highlighted itself.
 const KEYS_FIELD = "[data-menu-keys]";
+/** A key that belongs to an input method mid-composition (Escape cancels it, Enter commits it). */
+export const composing = (e: KeyboardEvent) => e.isComposing || e.keyCode === 229;
 const selectable = (item: MenuEntry | typeof SEPARATOR | undefined): item is MenuEntry =>
   !!item && item !== SEPARATOR && !item.disabled && !item.label && !item.content?.matches(KEYS_FIELD) && !item.content?.querySelector(KEYS_FIELD);
 
@@ -143,8 +145,9 @@ class Menu {
     }
     const row = this.rows[i];
     if (!reveal || !row) return;
-    // The first choice scrolls to the very top, so a search row above it shows too.
-    if (!this.items.slice(0, i).some(selectable)) this.el.scrollTop = 0;
+    // The first choice scrolls to the very top, so a search row above it shows too,
+    // unless rows above it (disabled ones) would push it out of view again.
+    if (!this.items.slice(0, i).some(selectable) && row.offsetTop + row.offsetHeight <= this.el.clientHeight) this.el.scrollTop = 0;
     else if (row.offsetTop < this.el.scrollTop) this.el.scrollTop = row.offsetTop;
     else if (row.offsetTop + row.offsetHeight > this.el.scrollTop + this.el.clientHeight) this.el.scrollTop = row.offsetTop + row.offsetHeight - this.el.clientHeight;
   }
@@ -342,7 +345,7 @@ function onKey(e: KeyboardEvent) {
   if (!root) return;
   if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) {
     // Keys that belong to an input method (Escape cancels, Enter commits) stay with it.
-    if (e.isComposing || e.keyCode === 229) return;
+    if (composing(e)) return;
     if (e.key !== "Escape" && !(e.target.matches(KEYS_FIELD) && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter"))) return;
   }
   if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;

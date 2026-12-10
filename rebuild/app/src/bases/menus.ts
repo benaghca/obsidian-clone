@@ -2,7 +2,7 @@ import { TYPE_ICONS, typeItems } from "../editor/propertyFields";
 import type { PropertyType } from "../editor/frontmatter";
 import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
-import { closeMenu, SEPARATOR, showMenu, type MenuItems } from "../shell/menu";
+import { closeMenu, composing, SEPARATOR, showMenu, type MenuItems } from "../shell/menu";
 import type { Workspace } from "../workspace";
 import { baseModel, noteKey, propertyId, viewGlyph } from "./model";
 import { addView, writeFilters, writeTop, writeView, type Sort } from "./write";
@@ -122,7 +122,7 @@ export function baseMenus(ws: Workspace, file: BaseFile, current: () => Model, t
       });
     };
     input.addEventListener("blur",commit);
-    input.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commit();closeMenu();}});
+    input.addEventListener("keydown",e=>{if(e.key==="Enter"&&!composing(e)){e.preventDefault();commit();closeMenu();}});
     const content=h("div",{class:"bases-results-limit bases-edit-property",onclick:(e:MouseEvent)=>e.stopPropagation()},h("span",null,"Display name"),input);
     const cleanup=menuInputEscape(content);
     showMenu([{title:"Display name",content}],at,{className:"bases-edit-property-menu"});

@@ -159,3 +159,42 @@ Codex review RX r1 of 190d540: FAIL, with no blockers, four should-fixes and one
   - **scroll:** fails four checks. "Add view" and "View 50" are highlighted but out of view after ↑, after reopening, and after ↓, with `scrollTop` 0 throughout.
 - **Lines:** source +30 / −14, a net of +16 (`menu.ts` +25 / −12, `bases/menus.ts` +5 / −2). The test gains +50 / −1.
 - **Not rerun:** the real app. The r1 changes are in the same frontend code paths that the headless Chromium test drives with real CDP keys, pointer and IME events.
+
+## Review r2 fixes
+Codex review RX r2 of 4843034: FAIL, with no blockers, two should-fixes and one nit.
+
+- **First enabled row below disabled views** (`shell/menu.ts` `select`).
+  - **Before:** revealing the first selectable row always scrolled the menu to the top, so the search row shows. With enough unsupported views above that row, it then sat below the fold.
+  - **Now:** it scrolls to the top only when the row still fits there; otherwise it scrolls by the least amount that shows the row, as for any other row.
+- **Composing keys in the Bases menu inputs.**
+  - **The gap:** the shared guard in `onKey` stops the menu from acting on a composing key. But the same key still reached each input's own handler.
+  - **The fix:** `composing(e)` (`isComposing`, or `keyCode` 229) is exported from `shell/menu.ts`. Every Bases handler inside a menu that resets or commits on Escape or Enter now leaves composing keys to the input method:
+    - `menuInput.ts`: the Escape that restores a pending value;
+    - `filterMenu.ts`: the filter value and the advanced expression, on Enter (commit) and Escape (restore);
+    - `menus.ts`: Edit property's display name (Enter);
+    - `results.ts`: the result limit (Enter);
+    - `groupMenu.ts`: "Add group" (Enter).
+  - **Unchanged:** behaviour outside composition. The Filter property picker and Properties popover arrow gap stays logged; this fix does not cover it.
+- **Nit** (the test's IME section). It now checks that the preedit text does not filter yet: all three views are still listed. It also records that the Escape it sends is a composing key, so the test exercises the guard.
+- **Integration note.** Against main 79c09a1, the `test` chain conflicts. When main is integrated, keep `test-bases-view-keys.mjs` and main's `test-s1208-rt.mjs` and `test-s1208-ru.mjs`, each once. Not integrated now, as asked.
+
+**Tests.** `scripts/test-bases-view-keys.mjs` has two new sections, which can run alone as `RX_ONLY=prefix` and `RX_ONLY=inputs`.
+- **prefix** (a base whose first 45 views are `type: map`, then "Target" and "Other"):
+  - the menu opens with no highlight, since the current view is disabled;
+  - ↓ reaches "Target", in view;
+  - ↑ wraps to "Add view", in view;
+  - ↓ wraps to "Target", in view;
+  - Enter opens it, and reopening highlights "Target", in view.
+- **inputs:**
+  - **Filter value:** typing "x" gives "activex". A composing Escape keeps the typed value and the menu open. A composing Enter writes nothing. After `insertText` commits the text, Enter saves the filter with the committed value.
+  - **Display name:** a composing Enter keeps the Edit property menu open and writes nothing. After the commit, Enter saves `displayName: Stage` and closes the menu.
+
+**Results.** Everything ran through `gheavy`, one job at a time.
+- **This branch:**
+  - `tsc --noEmit` is clean, and vitest passes 140 files and 2,181 tests;
+  - `test-bases-view-keys` passes all 58 checks;
+  - the r1 set of menu-driving suite scripts passes, with `test-bases-results` added (the result limit), 28 scripts in all.
+- **4843034's six changed source files** (`CHECK_SOFT=1`):
+  - **prefix:** fails three checks. "Target" is highlighted but out of view after ↓, after the wrap, and on reopening, with `scrollTop` 0.
+  - **inputs:** fails "a composing Escape keeps the typed value" (the value went back to `active`), "a composing Enter does not commit the filter value", "a composing Enter keeps the display-name menu open" and "and writes nothing".
+- **Lines:** source +19 / −14 in six files, a net of +5.

@@ -1,6 +1,6 @@
 import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
-import { closeMenu, closeMenuChild, showMenu, showMenuChild } from "../shell/menu";
+import { closeMenu, closeMenuChild, composing, showMenu, showMenuChild } from "../shell/menu";
 import { menuInputEscape } from "./menuInput";
 import { expression } from "./expression";
 import { changeFilter, comparison, conjunctions, countFilters, filterExpression, group, isGroup, literal, type Comparison } from "./filters";
@@ -60,7 +60,7 @@ export function filterMenu(host: Host, at: HTMLElement) {
           if(!parsed || advanced.has(id)) {
             input=h("input",{type:"text","aria-label":"Filter expression",value:child});row.append(input);
             const commit=()=>{if(input.value!==child)save(input.value);};
-            input.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commit();}else if(e.key==="Escape")input.value=child;});input.addEventListener("blur",commit);
+            input.addEventListener("keydown",e=>{if(composing(e))return;if(e.key==="Enter"){e.preventDefault();commit();}else if(e.key==="Escape")input.value=child;});input.addEventListener("blur",commit);
           } else {
             const type=host.type(parsed.property), numeric=type==="number", bool=type==="checkbox";
             const replace=(next:Comparison)=>{
@@ -75,7 +75,7 @@ export function filterMenu(host: Host, at: HTMLElement) {
             if(display.startsWith('"'))display=JSON.parse(display);else if(display.startsWith("'"))display=display.slice(1,-1).replace(/\\(['\\])/g,"$1");
             input=h("input",{type:numeric?"number":"text","aria-label":"Filter value",value:display,placeholder:"Empty"});
             const commit=()=>{if(input.value===display || draftId && !input.value)return;try{const text=filterExpression({...parsed,value:literal(input.value,type)});if(text!==child)save(text);}catch(e){inputError(input.value,e);}};
-            input.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commit();}else if(e.key==="Escape")input.value=display;});input.addEventListener("blur",()=>{if(input.value!==display)commit();});
+            input.addEventListener("keydown",e=>{if(composing(e))return;if(e.key==="Enter"){e.preventDefault();commit();}else if(e.key==="Escape")input.value=display;});input.addEventListener("blur",()=>{if(input.value!==display)commit();});
             row.append(property,operator);
             if(!["isEmpty","notEmpty"].includes(parsed.operator))row.append(input);
             if(parsed.property==="file" && parsed.operator==="hasTag" && display){const clear=button("Clear value","x",()=>{input.value="";input.focus();});clear.className="bases-filter-icon";row.append(clear);}
