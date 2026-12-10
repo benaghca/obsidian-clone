@@ -1,9 +1,9 @@
 import { markdownLanguage } from "@codemirror/lang-markdown";
-import { EditorState, type TransactionSpec } from "@codemirror/state";
+import { EditorState, type Extension, type TransactionSpec } from "@codemirror/state";
 import type { EditorView, ViewUpdate } from "@codemirror/view";
 import type { MarkdownParser } from "@lezer/markdown";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { editingEmbed, MediaWidget, NoteEmbedWidget, PdfWidget } from "./embeds";
+import { editingEmbed, MediaWidget, NoteEmbedWidget, PdfWidget, pdfGate, waitingOf } from "./embeds";
 import { checkedTaskText, LivePreview, wordClick } from "./livePreview";
 import { readingMode } from "./render";
 import { markdownSyntax, Tag, WikiLink } from "./syntax";
@@ -37,9 +37,9 @@ test("each task strikes its own line", () => {
 
 // A stand-in for the editor view: just what Live Preview reads, with
 // dispatch running the plugin's update as CodeMirror would.
-function editor(doc: string, caret: number, reading = false) {
+function editor(doc: string, caret: number, reading = false, more: Extension = []) {
   const view = {
-    state: EditorState.create({ doc, selection: { anchor: caret }, extensions: [markdownSyntax, editingEmbed, readingMode.of(reading)] }),
+    state: EditorState.create({ doc, selection: { anchor: caret }, extensions: [markdownSyntax, editingEmbed, readingMode.of(reading), more] }),
     hasFocus: true,
     get visibleRanges() {
       return [{ from: 0, to: this.state.doc.length }];
@@ -94,6 +94,22 @@ test("an audio or video embed is a player, a PDF is the document, and a script s
   expect(pdfs.map((widget) => widget.src)).toEqual(["a.pdf", "a.pdf"]);
   expect(widgets.some((widget) => widget.name === NoteEmbedWidget.name)).toBe(true);
   expect(widgets.some((widget) => widget.src === "run.sh")).toBe(false);
+});
+
+test("the PDF embeds a paste writes are the ones Live Preview draws as PDFs, by its own parse", () => {
+  const forms = [
+    "![[Doc.pdf]]", "![[Broken.pdf|300]]", "![[Doc.pdf#page=2]]", "![scan](Broken.pdf 'Scan')", '![t](T.pdf "T")', "![p](T.pdf (Paren))",
+    "![x](<c d.pdf>)", "![](a b.pdf)", "[[Note.pdf]]", "`![[Code.pdf]]`", "![r](https://x.org/r.pdf)", "![[pic.png]]", "%% ![[Hid.pdf]] %%",
+  ];
+  const { view, lp } = editor("start\n\nend", 0, false, pdfGate);
+  view.dispatch({ changes: { from: 6, insert: forms.join(" ") }, userEvent: "input.paste" });
+  const drawn: string[] = [];
+  lp.decorations.between(0, view.state.doc.length, (from, to, d) => {
+    if (d.spec.widget instanceof PdfWidget) drawn.push(view.state.sliceDoc(from, to));
+  });
+  const held = waitingOf(view.state).map((w) => view.state.sliceDoc(w.from, w.to));
+  expect(held).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![[Doc.pdf#page=2]]", "![scan](Broken.pdf 'Scan')", '![t](T.pdf "T")', "![p](T.pdf (Paren))"]);
+  expect(drawn).toEqual(held);
 });
 
 test("markup stays as it was while the mouse button is down, and catches up when it comes up", () => {

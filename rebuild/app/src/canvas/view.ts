@@ -5,6 +5,7 @@ import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { api } from "../api";
 import { deliverForeignChange } from "../vaultRoot";
+import { editsFrozen } from "../editGate";
 import { commands } from "../commands";
 import { IMAGE_EXT, embedPart } from "../editor/embeds";
 import { editorHost } from "../editor/host";
@@ -85,6 +86,9 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   function save() { return owned.flush(); }
   function changed(next: string, redraw = false) {
     if (next === source) return;
+    // A closing window takes no edit (a card dropped, a card's text committed): the board goes
+    // back to what was accepted, as it would after a refused change (S1208 RA review r8).
+    if (editsFrozen()) { void draw(); return; }
     source = next;
     navigation.updateHistory(undo.some(text => text !== source), redo.some(text => text !== source));
     owned.setText(next);
@@ -454,10 +458,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
         ...host, contextMenu: undefined, properties: undefined,
         formatLink: (target: string, _view: EditorView, display?: string, subpath?: string) => ws.linkTo(target, origin, display, subpath),
         linkExists: (href: string) => !!resolve(href),
-        openLink: (href: string, where: false | "tab" | "right") => {
-          const hash = href.indexOf("#"), name = hash < 0 ? href : href.slice(0, hash);
-          void ws.openLink(`${name ? resolve(name) ?? name : origin}${hash < 0 ? "" : href.slice(hash)}`, where, group);
-        },
+        // Resolved once, from the note the link is written in: the card's, or a page preview's (`from`).
+        openLink: (href: string, where: false | "tab" | "right", _view?: EditorView, from?: string) => void ws.openLink(href, where, group, from ?? origin),
         embeds: { ...ws.embeds, pathOf: () => origin, resolve: (href: string) => resolve(href), toggleTask: () => {} },
       };
       hosts.set(origin, cardHost);

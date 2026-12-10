@@ -27,6 +27,7 @@ type El = {
   setAttribute: (key: string, value: string) => void;
   addEventListener: (type: string, fn: (event: { preventDefault: () => void; target: El }) => void) => void;
   click: () => void;
+  cloneNode: () => El;
 };
 
 function createElement(tag: string): El {
@@ -49,7 +50,13 @@ function createElement(tag: string): El {
       (el.listeners[type] ??= []).push(fn);
     },
     click() {
-      for (const fn of el.listeners.click ?? []) fn({ preventDefault() {}, target: el });
+      for (const fn of el.listeners.click ?? []) fn({ preventDefault() {}, stopPropagation() {}, target: el } as never);
+    },
+    cloneNode() {
+      const copy = createElement(tag);
+      copy.attrs = { ...el.attrs };
+      copy.children = el.children.map((child) => (typeof child === "string" ? child : child.cloneNode()));
+      return copy;
     },
   };
   return el;
@@ -70,7 +77,7 @@ function find(el: El, pred: (node: El) => boolean): El | undefined {
 
 beforeEach(() => {
   io.searchEmbedded.mockReset();
-  vi.stubGlobal("document", { createElement });
+  vi.stubGlobal("document", { createElement, createElementNS: (_ns: string, tag: string) => createElement(tag) });
   vi.stubGlobal("window", new EventTarget());
   vi.useFakeTimers();
 });
@@ -153,6 +160,14 @@ describe("embedded query search", () => {
       expect(open).toHaveBeenCalledTimes(1);
       expect(open).toHaveBeenCalledWith("A note.md", 2);
       expect(find(parent, (node) => node.attrs["data-from"] === "0")?.children).toContain("alpha");
+      // The row's chevron shows its whole line ("Show more context") without opening the note.
+      const row = find(parent, (node) => node.attrs["data-line"] === "2")!;
+      const chevron = find(row, (node) => node.className.includes("backlink-context-toggle"))!;
+      expect(chevron.attrs["aria-label"]).toBe("Show more context");
+      chevron.click();
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(row.className).toContain("is-expanded");
+      expect(chevron.attrs["aria-label"]).toBe("Hide context");
 
       refreshEmbeddedQueries();
       await vi.advanceTimersByTimeAsync(400);
@@ -234,6 +249,25 @@ describe("embedded query search", () => {
       spy.mockRestore();
       stop();
     }
+  });
+
+  test("an expanded row says when the index cut the line, and is a button with its state", () => {
+    const parent = createElement("div");
+    const cut = "word ".repeat(48); // 240 characters: the native cap
+    fillEmbeddedQuery(parent as unknown as HTMLElement, "word", {
+      message: null,
+      rows: [{ path: "N.md", lines: [{ line: 1, text: cut, spans: [{ from: 0, to: 4 }] }, { line: 2, text: "word here", spans: [{ from: 0, to: 4 }] }] }],
+    }, () => {});
+    const more = (line: string) => find(find(parent, (node) => node.attrs["data-line"] === line)!, (node) => node.className === "embedded-query-more");
+    const toggle = (line: string) => find(find(parent, (node) => node.attrs["data-line"] === line)!, (node) => node.className.includes("backlink-context-toggle"))!;
+    expect(toggle("1").tag).toBe("button");
+    expect(toggle("1").attrs["aria-expanded"]).toBe("false");
+    expect(more("1")).toBeUndefined();
+    toggle("1").click();
+    toggle("2").click();
+    expect(toggle("1").attrs["aria-expanded"]).toBe("true");
+    expect(more("1")?.children.join("")).toContain("continues in the note");
+    expect(more("2")).toBeUndefined(); // a short line was sent whole
   });
 
   test("draws server spans and does not compile the pattern", () => {

@@ -16,8 +16,11 @@ type LinkTarget = false | "tab" | "right";
 export interface LinkDocument { path: string | null; state: EditorState; current: boolean }
 
 export interface EditorHost {
-  /** Follow a [[wikilink]] target (note name, optionally with #heading), from the pane of `view`. */
-  openLink(target: string, where: LinkTarget, view?: EditorView): void;
+  /**
+   * Follow a [[wikilink]] target (note name, optionally with #heading), in the pane of `view`.
+   * `from` is the note the link is written in, when that is not the pane's note (a page preview's).
+   */
+  openLink(target: string, where: LinkTarget, view?: EditorView, from?: string): void;
   /** Open a vault path that already exists, at a 1-based line. Missing paths are left alone (a query block must not create a note). */
   openFile?(path: string, line?: number): void;
   openUrl(url: string): void;

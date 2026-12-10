@@ -1,6 +1,6 @@
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { expect, test } from "vitest";
-import { backspaceInPair, closers, enterInDisplayPair, typedDigit, typedDollar } from "./mathPair";
+import { backspaceInPair, enterInDisplayPair, mathPairs, typedDigit, typedDollar } from "./mathPair";
 import { inCodeSpan } from "./mathContext";
 import { frontmatterField } from "./frontmatter";
 import { markdownSyntax } from "./syntax";
@@ -11,7 +11,7 @@ function start(text: string): EditorState {
   return EditorState.create({
     doc: text.replace("|", ""),
     selection: EditorSelection.cursor(at),
-    extensions: [markdownSyntax, frontmatterField, closers],
+    extensions: [markdownSyntax, frontmatterField, mathPairs],
   });
 }
 const show = (s: EditorState) => {
@@ -71,6 +71,40 @@ test("Enter in $$|$$ on its own line opens a block", () => {
   expect(show(s.update(enterInDisplayPair(s, 2)!).state)).toBe("$$\n|\n$$");
   const mid = type(start("a |"), "$$");
   expect(enterInDisplayPair(mid, 4)).toBeNull();
+});
+
+test("closing an opened block by hand steps onto its closer instead of adding a second", () => {
+  // S1208 RA: `$$`, Enter, the formula, Enter, `$$` left "$$\nx\n$$\n$$", and the stray `$$`
+  // opened a block that never ended.
+  const s = type(start("|"), "$$");
+  const block = s.update(enterInDisplayPair(s, 2)!).state;
+  expect(show(type(block, "x^2\n$$"))).toBe("$$\nx^2\n$$|");
+  expect(show(type(block, "a\nb\n$$"))).toBe("$$\na\nb\n$$|");
+  // Inside a note, with text above and below the block.
+  const s2 = type(start("Sum:\n\n|\n\nmore"), "$$");
+  const block2 = s2.update(enterInDisplayPair(s2, 8)!).state;
+  expect(show(type(block2, "x^2\n$$"))).toBe("Sum:\n\n$$\nx^2\n$$|\n\nmore");
+  // Not when the caret's line has text: the lines stay.
+  expect(type(block, "x $").doc.lines).toBe(3);
+});
+
+test("between two finished blocks, $ starts a formula and leaves both blocks alone", () => {
+  // S1208 RA review: the line above (one block's closer) and below (the next block's opener)
+  // look like an open block's body and closer, but no closer was written by Enter here.
+  const two = "$$\na\n$$\n|\n$$\nb\n$$";
+  expect(show(type(start(two), "$"))).toBe("$$\na\n$$\n$|$\n$$\nb\n$$");
+  // Even right after writing the first block with Enter: once the caret has gone past its
+  // closer, that closer is no longer the one to step onto.
+  const s = type(start("|"), "$$");
+  let doc = type(s.update(enterInDisplayPair(s, 2)!).state, "a\n$$");
+  expect(show(doc)).toBe("$$\na\n$$|");
+  doc = doc.update({ changes: { from: doc.doc.length, insert: "\n\n$$\nb\n$$" } }).state;
+  const between = doc.update({ selection: EditorSelection.cursor(8) }).state;
+  expect(show(between)).toBe("$$\na\n$$\n|\n$$\nb\n$$");
+  expect(show(type(between, "$"))).toBe("$$\na\n$$\n$|$\n$$\nb\n$$");
+  // A `$$` typed by hand below an empty line is not a closer Grove wrote either: the `$` is typed
+  // as it is (as before this round), and nothing is joined or skipped.
+  expect(show(type(start("$$\nx\n|\n$$"), "$"))).toBe("$$\nx\n$|\n$$");
 });
 
 test("money stays money", () => {
@@ -141,7 +175,7 @@ test("the end of a code body that is not closed is still code", () => {
 test("with no Markdown tree (a table cell), a code span is read from the backticks", () => {
   const cell = (text: string) => {
     const at = text.indexOf("|");
-    return EditorState.create({ doc: text.replace("|", ""), selection: EditorSelection.cursor(at), extensions: [closers] });
+    return EditorState.create({ doc: text.replace("|", ""), selection: EditorSelection.cursor(at), extensions: [mathPairs] });
   };
   expect(typedDollar(cell("`a |`"), 3)).toBeNull();
   expect(show(type(cell("`a` |"), "$"))).toBe("`a` $|$");

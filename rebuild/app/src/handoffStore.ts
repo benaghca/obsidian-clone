@@ -105,6 +105,24 @@ export function stripLegacy(key: string, edit: (body: StoredHandoff) => StoredHa
   }
 }
 
+/**
+ * Acknowledge the record whose payload just landed (S1208 RA review r16). An item key is reused
+ * by a newer payload for the same file (a later snapshot, another replacement), so the key is
+ * dropped only while it still holds `raw`, the text that job stored or was loaded from. A key
+ * holding anything else is the newer payload's only record and stays. Without `raw` the job
+ * never stored this key: nothing of its own to drop. A single-record (legacy) key is edited.
+ */
+export function ackRecord(key: string, raw: string | undefined, edit: (body: StoredHandoff) => StoredHandoff): boolean {
+  if (!itemKind(key)) return stripLegacy(key, edit);
+  if (raw === undefined) return true;
+  const disk = storage();
+  if (!disk) return false;
+  let now: string | null;
+  try { now = disk.getItem(key); } catch { return false; }
+  if (now !== raw) return true;
+  return dropKey(key);
+}
+
 export function ackKey(key: string, edit: (body: StoredHandoff) => StoredHandoff): boolean {
   if (itemKind(key)) return dropKey(key);
   return stripLegacy(key, edit);

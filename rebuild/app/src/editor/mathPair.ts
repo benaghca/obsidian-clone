@@ -5,6 +5,7 @@
 //   `$` at a `$`   →  steps over a closing `$` instead of adding another
 //   Backspace      →  in an empty `$|$` or `$$|$$`, removes the pair
 //   Enter          →  in an empty `$$|$$` alone on a line, opens a block: `$$`, the caret, `$$`
+//   `$` on the empty line above the closing `$$` that Enter wrote  →  steps onto it (no second closer)
 //   selected text  →  wrapped in `$…$` (Markdown pairing, config.ts)
 //
 // Money stays money. A `$` is only paired where a formula could start (after a space,
@@ -41,6 +42,27 @@ export const closers = StateField.define<readonly number[]>({
   },
 });
 
+const setBlockCloser = StateEffect.define<number>();
+
+/**
+ * Where the closing `$$` line that Enter in `$$|$$` wrote starts, mapped through the typing of the
+ * block's body, until that line changes or the caret goes past it. Only this closer is stepped
+ * onto: a lone `$$` found by reading the lines could as well open the next block (S1208 RA review).
+ */
+export const blockCloser = StateField.define<number | null>({
+  create: () => null,
+  update(value, tr) {
+    let next = value;
+    if (next !== null && tr.docChanged) next = tr.changes.mapPos(next, 1, MapMode.TrackDel);
+    for (const e of tr.effects) if (e.is(setBlockCloser)) next = e.value;
+    if (next === null) return null;
+    const { doc } = tr.state;
+    const line = next <= doc.length ? doc.lineAt(next) : null;
+    if (!line || line.from !== next || line.text !== "$$" || tr.state.selection.main.head > line.to) return null;
+    return next;
+  },
+});
+
 const ownCloser = (state: EditorState, pos: number) => state.field(closers, false)?.includes(pos) ?? false;
 
 /** Whether `pos` is escaped by an odd run of backslashes before it. */
@@ -61,6 +83,21 @@ function onClosingMark(state: EditorState, pos: number): boolean {
   return false;
 }
 
+/**
+ * When the caret is on an empty line directly above the closing `$$` that Enter in `$$|$$` wrote
+ * (`blockCloser`), where that line starts; else null. Enter leaves the closer on its own line, so a
+ * `$$` typed there out of habit is that closer, not a second one (which would open a block that
+ * never ends).
+ */
+function closerBelow(state: EditorState, pos: number): number | null {
+  const tracked = state.field(blockCloser, false);
+  if (tracked === null || tracked === undefined) return null;
+  const { doc } = state;
+  const line = doc.lineAt(pos);
+  if (line.text.trim() !== "" || line.number === doc.lines) return null;
+  return doc.line(line.number + 1).from === tracked ? tracked : null;
+}
+
 const AFTER_OK = /[\s(\[{"'*_~=|>]/;
 const BEFORE_OK = /[\s)\]}.,;:!?"'*_~=|<-]/;
 
@@ -71,6 +108,18 @@ export function typedDollar(state: EditorState, pos: number): TransactionSpec | 
   const at = (from: number, to: number) => state.sliceDoc(from, to);
   const prev = at(pos - 1, pos);
   const next = at(pos, pos + 1);
+
+  // On the empty line above a block's own closing `$$`: join that line and step over its first `$`.
+  const closer = closerBelow(state, pos);
+  if (closer !== null) {
+    const close = state.doc.lineAt(closer);
+    const markAt = line.from + close.text.indexOf("$");
+    return {
+      changes: { from: line.from, to: closer },
+      selection: EditorSelection.cursor(markAt + 1),
+      userEvent: "input.type",
+    };
+  }
 
   // `$|$` just written: widen it to `$$|$$`.
   if (prev === "$" && next === "$" && ownCloser(state, pos) && !ownCloser(state, pos - 1) && at(pos - 2, pos - 1) !== "$" && at(pos + 1, pos + 2) !== "$") {
@@ -131,6 +180,7 @@ export function enterInDisplayPair(state: EditorState, pos: number): Transaction
   return {
     changes: { from: line.from, to: line.to, insert: "$$\n\n$$" },
     selection: EditorSelection.cursor(line.from + 3),
+    effects: setBlockCloser.of(line.from + 4),
     userEvent: "input",
     scrollIntoView: true,
   };
@@ -166,6 +216,7 @@ const rule =
 /** `$` pairing, with the keys that undo it. Shared by the note and its table cells. */
 export const mathPairs = [
   closers,
+  blockCloser,
   dollarInput,
   Prec.high(keymap.of([
     { key: "Backspace", run: rule(backspaceInPair) },

@@ -198,9 +198,11 @@ export const api = {
   readNote: (path: string, vault?: string) => call<string>("read_note", vault !== undefined ? { path, vault } : { path }),
   /** Image, audio, video, or PDF bytes (at most 20 MB), for an embed or a file view. */
   readFileBytes: (path: string) => call<ArrayBuffer>("read_file_bytes", { path }),
-  writeNote: (path: string, content: string, expected?: DiskVersion, vault?: string, approved?: string[]) => {
+  /** `base`: replace only this text (editor form); otherwise fail with "note-changed-since-read\n<text on disk>". */
+  writeNote: (path: string, content: string, expected?: DiskVersion, vault?: string, approved?: string[], base?: string) => {
     const args: Record<string, unknown> = { path, content };
     if (expected) args.expected = expected;
+    if (base !== undefined) args.base = base;
     if (vault !== undefined) args.vault = vault;
     if (approved !== undefined) args.approved = approved;
     return call<void>("write_note", args);

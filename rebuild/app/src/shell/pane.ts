@@ -49,7 +49,6 @@ interface GroupView {
   render(): void;
   renderMode(): void;
   renderBacklinks(): void;
-  fade(): void;
   holdColumn(delta: number, dock?: Animation): void;
   focusTitle(selectAll: boolean): void;
   dispose(): void;
@@ -318,9 +317,8 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     root.classList.toggle("mod-has-splits", views.size > 1);
   }
 
-  ws.on((change, group) => {
+  ws.on((change) => {
     if (change === "layout") renderLayout();
-    if (change === "pane" && group) views.get(group)?.fade();
     if (change === "mode") for (const v of views.values()) v.renderMode();
     if (change === "tabs" || change === "pane") for (const v of views.values()) v.renderBacklinks();
     if (change === "tabs" || change === "files" || change === "layout") {
@@ -653,14 +651,16 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
             ? baseViews.get()!.createBaseView(ws, board, group)
             : canvasViews.get()!.createCanvasView(ws, board, group, tab)
           : null;
-        if (canvas) { leaf.append(canvas.el); canvas.el.focus({ preventScroll: true }); }
+        // Only the active pane's board takes the keyboard. Drawn in another pane (a restored split),
+        // its focus would make that pane the active one and take the keys from the note (S1208 RA).
+        if (canvas) { leaf.append(canvas.el); if (group === ws.activeGroup) canvas.el.focus({ preventScroll: true }); }
       }
       if (drawingFile !== drawingPath || tab !== drawingTab) {
         drawing?.dispose();
         drawingPath = drawingFile;
         drawingTab = tab;
         drawing = drawingFile ? drawingViews.get()!.createDrawingView(ws, drawingFile, tab) : null;
-        if (drawing) { leaf.append(drawing.el); drawing.el.focus({ preventScroll: true }); }
+        if (drawing) { leaf.append(drawing.el); if (group === ws.activeGroup) drawing.el.focus({ preventScroll: true }); }
       }
       const graph = tab.type === "graph" || tab.type === "localgraph" ? graphFor(tab) : null;
       const links = tab.type === "backlinks" ? (tab.viewFile ?? null) : undefined;
@@ -736,19 +736,6 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       if (!backlinks || !backlinksBox) return;
       backlinksBox.hidden = !want;
       backlinks.setActive(want);
-    }
-
-    // A note switch eases the new text in from slightly transparent. The text
-    // is painted on the first frame either way; swapping between two identical
-    // animations restarts it without forcing a style flush.
-    let fadeFlip: boolean | null = null;
-    function fade() {
-      if (!group.active.path) return;
-      if (fadeFlip !== null) {
-        sizer.classList.toggle("mod-note-in-a", fadeFlip);
-        sizer.classList.toggle("mod-note-in-b", !fadeFlip);
-      }
-      fadeFlip = !fadeFlip;
     }
 
     // While a side dock opens or closes, the column keeps the narrower of its
@@ -880,7 +867,6 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       render,
       renderMode,
       renderBacklinks,
-      fade,
       holdColumn,
       focusTitle,
       dispose() {
