@@ -57,6 +57,9 @@ export interface SnippetPart {
 /**
  * A line cut down for display: leading markers dropped, and when the first
  * hit is far in, the start replaced by an ellipsis so the hit stays visible.
+ * It ends about `before` characters past the first hit, so a long paragraph
+ * that repeats the word shows the words around one match, not the whole
+ * paragraph; hits further on are left out of the snippet.
  */
 export function snippetParts(text: string, spans: Span[], before = 60): SnippetPart[] {
   const lead = LEAD.exec(text)![0].length;
@@ -70,14 +73,16 @@ export function snippetParts(text: string, spans: Span[], before = 60): SnippetP
   const parts: SnippetPart[] = [];
   if (start > lead) parts.push({ text: "…", hit: false });
   let at = start;
+  const limit = first ? first.to + before : text.length;
   for (const span of spans) {
+    if (span.from >= limit) break;
     if (span.to <= at) continue;
     const from = Math.max(span.from, at);
     if (from > at) parts.push({ text: text.slice(at, from), hit: false });
     parts.push({ text: text.slice(from, span.to), hit: true, range: { from, to: span.to } });
     at = span.to;
   }
-  let end = spans.length ? Math.min(text.length, at + before) : text.length;
+  let end = Math.min(text.length, Math.max(at, limit));
   if (end < text.length) {
     const space = text.lastIndexOf(" ", end);
     if (space > at) end = space;

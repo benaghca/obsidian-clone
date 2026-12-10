@@ -51,6 +51,18 @@ test("snippets cap the tail after the final hit and retain original columns", ()
   expect(snippetParts("No hit or trailing trim", [])).toEqual([{ text: "No hit or trailing trim", hit: false }]);
 });
 
+test("a long paragraph that repeats the word shows the words around the first hit, not the whole paragraph", () => {
+  const line = `${"lorem ipsum dolor needle sit amet ".repeat(20)}end`;
+  const spans = [...line.matchAll(/needle/g)].map((m) => ({ from: m.index, to: m.index + 6 }));
+  const parts = snippetParts(line, spans);
+  const text = parts.map((p) => p.text).join("");
+  expect(text.length).toBeLessThan(140);
+  expect(parts.at(-1)?.text).toBe("…");
+  expect(parts.find((p) => p.hit)?.range).toEqual(spans[0]);
+  expect(parts.filter((p) => p.hit).every((p) => p.range!.from < spans[0].to + 60)).toBe(true);
+  expect(line.includes(text.slice(0, -1))).toBe(true); // a whole-word cut of the line itself
+});
+
 test("a hit far into a long line keeps some context before it", () => {
   const line = `${"word ".repeat(40)}[[Welcome]] end`;
   const parts = snippetParts(line, linkSpans(line, isWelcome), 20);
