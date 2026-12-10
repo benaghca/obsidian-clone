@@ -13,7 +13,7 @@ import { api, type Backlink, type SearchHit } from "../api";
 import { updateNoteText } from "../fileOps";
 import { kept } from "../memo";
 import { noteBacklinks, VaultMoved } from "../links/backlinks";
-import { compareFiles, isNoteFile, noteName, SORT_ORDERS, type SortOrder } from "../paths";
+import { compareFiles, explorerName, isNoteFile, noteName, SORT_ORDERS, type SortOrder } from "../paths";
 import { onPageRegainsDisk, pageOwnsDisk, pageRead, pageVault, rootGeneration } from "../vaultRoot";
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
@@ -44,11 +44,11 @@ const SEARCH_LIMIT = 500;
 const PAGE = 25;
 
 /**
- * The Backlinks view. `pathOf` is the note it is for: the active pane's in
- * the right sidebar; a pane's own note when shown under it ("Backlinks in
- * document").
+ * The Backlinks view. `pathOf` is the file it is for: in the right sidebar, the
+ * active pane's note, or its canvas (notes link to and embed a canvas as they do
+ * a note); a pane's own note when shown under it ("Backlinks in document").
  */
-export function createBacklinksView(ws: Workspace, pathOf: () => string | null = () => ws.active.path): SideView {
+export function createBacklinksView(ws: Workspace, pathOf: () => string | null = () => ws.active.path ?? (ws.active.type === "canvas" ? ws.active.viewFile ?? null : null)): SideView {
   const collapsedFiles = new Set<string>();
   /** A row opened from its chevron, and a row folded while Show more context is on. */
   const opened = new Set<string>();
@@ -262,7 +262,8 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       unlinked.count.textContent = "";
       return;
     }
-    const title = noteName(path);
+    // The name as the file explorer shows it: a canvas's without ".canvas".
+    const title = explorerName(path);
     let hits: SearchHit[] = [];
     try {
       hits = await pageRead(() => api.search(title, SEARCH_LIMIT));
@@ -319,7 +320,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     const lines = note.split("\n");
     const line = lines[m.line - 1];
     if (line === undefined) return;
-    const still = mentionSpans(line, noteName(target)).some((s) => s.from === span.from && s.to === span.to);
+    const still = mentionSpans(line, explorerName(target)).some((s) => s.from === span.from && s.to === span.to);
     if (!still) return;
     const word = line.slice(span.from, span.to);
     lines[m.line - 1] = line.slice(0, span.from) + ws.linkTo(target, m.from, word) + line.slice(span.to);
