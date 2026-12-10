@@ -742,7 +742,10 @@ export class PdfWidget extends DrawnWidget {
       gone = true;
       unwatch();
       frame.removeAttribute("src");
+      // A read still pending sees it is no longer `held`: it neither attaches the frame to this
+      // detached box nor hands it a URL that is being revoked.
       held?.release();
+      held = null;
     });
     return dom;
   }

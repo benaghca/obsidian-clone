@@ -54,35 +54,106 @@ export interface SnippetPart {
   range?: Span;
 }
 
+/** A cut at `at` moved off the middle of a surrogate pair (an emoji), by `dir`. */
+const whole = (text: string, at: number, dir: 1 | -1) =>
+  at > 0 && at < text.length && /[\uD800-\uDBFF]/.test(text[at - 1]) && /[\uDC00-\uDFFF]/.test(text[at]) ? at + dir : at;
+
 /**
- * A line cut down for display: leading markers dropped, and when the first
- * hit is far in, the start replaced by an ellipsis so the hit stays visible.
+ * A line cut down for display: leading markers dropped, and the words around
+ * the hits kept. Each excerpt runs from about `before` characters ahead of a
+ * hit to `before` characters past it, so a long paragraph that repeats the
+ * word shows one match, not the whole paragraph. A later hit with different
+ * text (case counts) gets its own excerpt after "…"; later repeats are left
+ * out. The row renders at most four times `before` UTF-16 units, "…" marks
+ * included: past that it is cut, inside a long match too (whose part keeps
+ * the match's whole source range), and ends in "…".
+ * A line whose only hits are in its marker shows its start, cut the same way.
+ * Pass Infinity for the whole line with every hit, marker included, as "Show
+ * more context" does. Ranges stay in the line's own columns.
  */
 export function snippetParts(text: string, spans: Span[], before = 60): SnippetPart[] {
-  const lead = LEAD.exec(text)![0].length;
-  let start = lead;
-  const first = spans[0];
-  if (first && first.from - lead > before) {
+  const lead = before === Infinity ? 0 : LEAD.exec(text)![0].length;
+  const budget = before * 4;
+  // A hit inside the dropped marker shows only its part after it, if any.
+  const shown = spans.filter((span) => span.to > lead).map((span) => (span.from < lead ? { from: lead, to: span.to } : span));
+  const cutStart = (from: number, at: number) => {
+    if (from - at <= before) return at;
     // Start at a word boundary at most `before` characters ahead of the hit.
-    const space = text.indexOf(" ", first.from - before);
-    start = space >= 0 && space < first.from ? space + 1 : first.from - before;
-  }
+    const space = text.indexOf(" ", from - before);
+    return space >= 0 && space < from ? space + 1 : whole(text, from - before, 1);
+  };
+  const cutEnd = (limit: number, at: number) => {
+    const end = Math.min(text.length, Math.max(at, limit));
+    if (end === text.length) return end;
+    const space = text.lastIndexOf(" ", end);
+    return space > at ? space : whole(text, end, -1);
+  };
   const parts: SnippetPart[] = [];
-  if (start > lead) parts.push({ text: "…", hit: false });
-  let at = start;
-  for (const span of spans) {
+  const push = (part: SnippetPart) => { parts.push(part); used += part.text.length; };
+  const seen = new Set<string>();
+  let used = 0;
+  let at = lead;
+  let limit = shown.length ? -1 : lead + 2 * before;
+  for (const span of shown) {
     if (span.to <= at) continue;
+    const word = text.slice(span.from, span.to);
+    if (span.from >= limit) {
+      if (seen.has(word)) continue;
+      const start = cutStart(span.from, at);
+      if (limit < 0) {
+        if (start > lead) push({ text: "…", hit: false });
+        at = start;
+      } else {
+        const end = cutEnd(limit, at);
+        const join = start <= end;
+        // Past the row's budget the rest waits for "Show more context".
+        if (used + (join ? span.to - at : end - at + 1 + span.to - start) + before > budget) break;
+        if (!join) {
+          if (at < end) push({ text: text.slice(at, end), hit: false });
+          push({ text: "…", hit: false });
+          at = start;
+        }
+      }
+      limit = span.to + before;
+    }
+    seen.add(word);
     const from = Math.max(span.from, at);
-    if (from > at) parts.push({ text: text.slice(at, from), hit: false });
-    parts.push({ text: text.slice(from, span.to), hit: true, range: { from, to: span.to } });
+    if (from > at) push({ text: text.slice(at, from), hit: false });
+    push({ text: text.slice(from, span.to), hit: true, range: { from, to: span.to } });
     at = span.to;
   }
-  let end = spans.length ? Math.min(text.length, at + before) : text.length;
-  if (end < text.length) {
-    const space = text.lastIndexOf(" ", end);
-    if (space > at) end = space;
-  }
+  const end = cutEnd(limit, at);
   if (at < end) parts.push({ text: text.slice(at, end), hit: false });
   if (end < text.length) parts.push({ text: "…", hit: false });
-  return parts;
+  return fit(parts, budget);
+}
+
+/** A cut at most `n` units into `s`, off the middle of a surrogate pair; plain text ends at a space if one is near. */
+function cutAt(s: string, n: number, plain: boolean) {
+  const space = plain ? s.lastIndexOf(" ", n) : -1;
+  const at = space > n / 2 ? space : n;
+  return at > 0 && /[\uD800-\uDBFF]/.test(s[at - 1]) ? at - 1 : at;
+}
+
+/**
+ * `parts` within `budget` rendered UTF-16 units. Over it, they are cut where
+ * the room runs out (a long match too, its part keeping the match's source
+ * range) and end in "…", counted in the budget.
+ */
+function fit(parts: SnippetPart[], budget: number): SnippetPart[] {
+  if (parts.reduce((n, part) => n + part.text.length, 0) <= budget) return parts;
+  const out: SnippetPart[] = [];
+  let room = budget - 1;
+  for (const part of parts) {
+    if (part.text.length <= room) {
+      out.push(part);
+      room -= part.text.length;
+      continue;
+    }
+    const cut = part.text.slice(0, cutAt(part.text, room, !part.hit));
+    if (cut) out.push({ ...part, text: cut });
+    break;
+  }
+  if (out.at(-1)?.text !== "…") out.push({ text: "…", hit: false });
+  return out;
 }
