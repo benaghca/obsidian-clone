@@ -12,7 +12,7 @@ So Obsidian opens the menu in a cell and writes the pipe as `\|`. Worth matching
 
 ## Before and after in the real app
 The real Tauri debug build (the binary RW built, with its baked-in dev URL patched from port 1440 to 1461 in a private copy under `/tmp/grove-s1208-rz-scratch/bin`, so it loads this worktree's Vite) in a private headless sway (`WLR_BACKENDS=headless`, own `XDG_RUNTIME_DIR` and socket under `/tmp/grove-s1208-rz-run`, `GDK_BACKEND=wayland`, `DISPLAY` unset; never Chris's display). Vault: `/tmp/grove-s1208-rz-vault` (a Monthly Review with a 3-column table, and four notes). Real pointer clicks and key events through a virtual pointer and keyboard (`vinput.py`). Sway, the app and Vite are stopped.
-- **Before** (`c6fd9f4`): click the empty Notes cell, type `[[`: the cell shows `[[]]` and no menu (screenshot `before-typed.png`). The same typing in the line below the table opens the menu with five notes and the footer (`before-control.png`).
+- **Before** (`c6fd9f4`): click the empty Notes cell, type `[[`: the cell shows `[[]]` and no menu (screenshots in `/tmp/grove-s1208-rz-shots`: `before-typed.png`, `before-control.png`, `after-open3.png`, `final-alias-sel.png`; not committed). The same typing in the line below the table opens the menu with five notes and the footer.
 - **After**: the same keys open the menu at the caret, below the cell, with the same list and footer. `Escape` closes the menu and the cell keeps its caret and its `[[]]` (typing `Hir` then reopens it). `Down` moves the highlight; `Enter` or `Tab` picks: `| Budget | Ada | [[Budget Plan]]|`. Picking the alias `Bud` wrote `| Hiring | Ivo | [[Budget Plan\|Bud]]|` in the file, and the table kept its three columns. A second `Escape` leaves the cell as before.
 
 ## What changed
@@ -33,6 +33,6 @@ Production: `tables.ts` +11/-1, `wikilinkComplete.ts` +32/-6: net about +36. Tes
 ## Known gaps
 - The `[[#^` block list for the note's own blocks does not open from a cell; headings, other notes' blocks, notes and aliases do.
 - The menu ignores keys for 75 ms after it changes (CodeMirror's setting, as in the note). In a cell those keys are swallowed rather than acted on by the cell, so a very fast `Enter` right after typing does nothing instead of moving to the cell below.
-- `[[` inside the table's header row and a cell edited as source (the table's "edit as source" mode) use the note's own menu already; not changed.
+- Only the Notes column of a body row was tried in the real app; the same nested editor serves every cell, header cells included, but header cells were not tried by hand.
 - The `|` for a display alias typed by hand is escaped by the cell as before; no change to that.
 - The real app was a copy of RW's debug binary with its dev URL patched, not a fresh build of this branch's Rust (this round changes only the front end, which the binary loads from Vite).
