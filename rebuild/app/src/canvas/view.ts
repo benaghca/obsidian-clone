@@ -25,7 +25,7 @@ import { canvasCards, editTextCard } from "./cards";
 import { canvasNavigation } from "./navigation";
 import { editCanvas } from "./document";
 import { canvasEditing } from "./editing";
-import { spaceCardBody } from "./spacing";
+import { opensWithName, spaceCardBody } from "./spacing";
 import { groupBackground } from "./groups";
 import { editNoteCard } from "./note";
 import { editCanvasLabel } from "./labels";
@@ -498,7 +498,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
         content.replaceChildren(); content.classList.add("is-reading-mode");
         painted = render(content, node.type === "file" ? withoutBlockIds(shown.text) : shown.text, contextView(), [origin], () => {});
         spaceCardBody(content, painted.state);
-        if (node.type === "file") content.prepend(h("div", { class: "canvas-note-title" }, noteName(node.file!)));
+        if (node.type === "file" && !opensWithName(painted.state, noteName(node.file!))) content.prepend(h("div", { class: "canvas-note-title" }, noteName(node.file!)));
         content.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach(input => input.disabled = true);
         prepared = true; bodies.ready(node);
       };
