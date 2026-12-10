@@ -1148,6 +1148,27 @@ The r13 follow-ups are still not started. Local main is not integrated, as befor
   - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
 - **Line count.** Against 0163ba8 with these fixes, the branch is +9047/−378 in 61 files.
 
+## Integrate main d460e82
+
+Review r23 of 6f39f61 passed. `git merge main` (d460e82, with the RV and PQ merges) into `rebuild/s1208-ra`; the merge base is 0163ba8. Two files conflicted; everything else merged on its own.
+
+- **`app/package.json`, the `test` script.** Both sides had added commands to the one chained line.
+  - **Main added:** `test-property-paste` (PQ), and `test-reading`, `test-reading-blocks` and `test-editing-feel` (RV).
+  - **RA added:** `test-ra-day`, `test-close-freeze` and `test-link-switch-guard`.
+
+  The resolution takes main's line in its order and appends RA's three at the end. The script now has 102 commands, each once (checked by splitting on ` && `). `posttest` did not conflict and is unchanged, with 12 commands, each once.
+- **`app/src/noteEditors.ts`, the imports.** Both sides added imports at the same place:
+  - RA: `merge3` (the three-way merge of a save that met another writer) and `fileName` (its notices);
+  - main: `calloutHeader` (RV's reading view folds).
+
+  All three are kept; each is used. Main's other changes in the file merged on their own: the `syntaxTree` import, the scroll hold across a mode switch (`Hold`, `restore`, `holdTop`, `showMode`) and the callout check. They touch the view-mode code only, not RA's save, conflict-copy or close paths.
+- **Checks run (through gheavy, one heavy job):**
+  - `tsc --noEmit`: clean.
+  - Vitest:
+    - every test file that imports `noteEditors`, plus main's changed `editor/livePreview` and `editor/webEmbed` tests: 12 files, 265 of 265;
+    - RA's targeted set (the r22 wide set): 23 files, 370 of 370.
+  - Not run: the full suite, the browser scripts and a release build, as instructed.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.

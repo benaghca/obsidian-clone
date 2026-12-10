@@ -148,7 +148,11 @@ const hoverChevron = ViewPlugin.fromClass(
     place = () => {
       this.frame = 0;
       const { view } = this;
-      const block = view.lineBlockAtHeight(this.y - view.documentTop);
+      const height = this.y - view.documentTop;
+      let block = view.lineBlockAtHeight(height);
+      // A line with a block widget before it (Reading view's gap above a block that touches the one
+      // before) comes as one block of parts: take the part under the pointer.
+      if (Array.isArray(block.type)) block = block.type.find((part) => height >= part.top && height <= part.bottom) ?? block;
       const line = view.state.doc.lineAt(block.from);
       const top = view.documentTop + block.top;
       // A callout or table drawn in place of its lines has no chevron.

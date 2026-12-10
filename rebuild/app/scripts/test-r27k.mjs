@@ -103,7 +103,7 @@ await withBrowser(async ({ send, run, press, move, click, check }) => {
       return lines.every((el) => {
         const style = getComputedStyle(el);
         const pos = ws.view.posAtDOM(el, 0);
-        const delta = ws.view.documentTop + ws.view.lineBlockAt(pos).top - el.getBoundingClientRect().top;
+        const delta = ws.view.documentTop + ((b=>(Array.isArray(b.type)&&b.type.find(p=>p.from===pos&&p.type===0))||b)(ws.view.lineBlockAt(pos))).top - el.getBoundingClientRect().top;
         return Math.abs(delta) <= 1 && style.marginTop === '0px' && style.marginBottom === '0px';
       });
     });

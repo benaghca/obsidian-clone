@@ -192,6 +192,9 @@ Code \`[[ZzledgeTarget]]\`.
   check(await run((before) => document.querySelector('[data-callout="warning"]').classList.contains('is-collapsed') && ws.view.state.doc.toString() === before, beforeFold), 'folding a callout does not change the note');
 
   await run(() => ws.setMode('reading'));
+  // The switch keeps the text in place with a scroll CodeMirror applies at its next frame; scrolling
+  // to the link before that frame would be undone by it.
+  await run(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   await wait(() => run(() => document.querySelector('.cm-content')?.innerText.includes('Intro line')), 'reading embeds painted');
   view = await painted();
   check(view.items.length === 7 && view.items.some((entry) => entry.text.includes('Later body')) && view.items.some((entry) => entry.text.includes('not created yet')), 'reading mode keeps the same embeds');
