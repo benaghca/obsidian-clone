@@ -1646,3 +1646,51 @@ test("a replacement whose own record storage cannot remove after it lands is not
   expect(queuedBytes("/vault-a", "Pic.png")).toBeUndefined();
   expect(api.replaceFileBytes).toHaveBeenCalledOnce();
 });
+
+test("a replacement queued while an earlier replay was out takes over that replay's owed retirement", async () => {
+  // S1208 RA review r22: C queued behind B's flight; B landed and was owed; C landed and was
+  // done with nothing naming B, so a restart wrote B over C.
+  const theirs = other("b", "/vault-a\0Pic.png\0replace");
+  store.set(theirs, JSON.stringify({ vault: "/vault-a", path: "Pic.png", op: "replace", b64: "AQEB" }));
+  restoreDurableHandoff();
+  let land!: () => void;
+  vi.mocked(api.replaceFileBytes).mockImplementationOnce(() => new Promise((resolve) => { land = () => resolve(entry("Pic.png") as never); }));
+  const first = flushHandoff();
+  await vi.waitFor(() => expect(api.replaceFileBytes).toHaveBeenCalledOnce());
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([3, 3, 3]), "replace");
+  const removes = failRemovesOf((key) => key === theirs);
+  vi.mocked(api.replaceFileBytes).mockResolvedValue(entry("Pic.png") as never);
+  land();
+  await first;
+  await flushHandoff();
+  await vaultQuiet();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(vi.mocked(api.replaceFileBytes).mock.calls.map((call) => Array.from(call[1] as Uint8Array))).toEqual([[1, 1, 1], [3, 3, 3]]);
+  // The page stops before the older record could be removed.
+  restoreDurableHandoff();
+  expect(queuedBytes("/vault-a", "Pic.png")).toBeUndefined();
+  removes();
+  restoreDurableHandoff();
+  expect(queuedBytes("/vault-a", "Pic.png")).toBeUndefined();
+  expect(store.has(theirs)).toBe(false);
+});
+
+test("a landed legacy replacement row storage cannot strip is owed, and a later replacement waits for it", async () => {
+  // S1208 RA review r22: a legacy key counted as retired whether or not its row went, so a later
+  // export was done at once and a restart replayed the row.
+  store.set("grove.saveHandoff.oldpage", JSON.stringify({ bytes: [{ vault: "/vault-a", path: "Pic.png", op: "replace", b64: "AQEB" }] }));
+  restoreDurableHandoff();
+  const removes = failRemovesOf((key) => key === "grove.saveHandoff.oldpage");
+  vi.mocked(api.replaceFileBytes).mockResolvedValue(entry("Pic.png") as never);
+  await expect(flushHandoff()).resolves.toBe(false);
+  expect(handoffPending("/vault-a")).toBe(true);
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([3, 3, 3]), "replace");
+  await flushHandoff();
+  await vaultQuiet();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  restoreDurableHandoff();
+  expect(queuedBytes("/vault-a", "Pic.png")).toBeUndefined();
+  removes();
+  restoreDurableHandoff();
+  expect(store.has("grove.saveHandoff.oldpage")).toBe(false);
+});

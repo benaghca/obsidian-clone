@@ -6,7 +6,7 @@
 #      the round's fixes, 9a9099a for review r1's, 4907269 for r2's, aced35b for r3's, 5d3f0e2 for
 #      r4's, 25c1a0c for r5's, f04e450 for r6's, e5f61aa for r7's, dee154f for r8's, 933e08d for r9's, 2145a37 for r10's, 3e88c43 for r11's, c404987 for r12's, the
 #      merge 2550d01 for r14's, 9fa7be6 for r15's, 50d7b0f for r16's,
-#      74908f9 for r17's, 4c24cd6 for r18's, 9f1a476 for r19's, cc96a31 for r20's, 81919f7 for r21's). Each must
+#      74908f9 for r17's, 4c24cd6 for r18's, 9f1a476 for r19's, cc96a31 for r20's, 81919f7 for r21's, 2daf82b for r22's). Each must
 #      fail, and fail on the named test with an assertion, not on a load or startup error. A Rust
 #      check puts back only the fixed function (scripts/ra-day/old-rust.py), as the tests need
 #      today's test hooks.
@@ -266,6 +266,10 @@ if [ "$mode" = old ] || [ "$mode" = all ]; then
   expect_fail 81919f7 src/vaultWrite.ts "a later replacement of the file is not done while the earlier one's retirement is owed" npx vitest run src/saveBoundary.test.ts
   expect_fail 81919f7 src/vaultWrite.ts "a newer note whose marker storage refuses is not kept, and the older record stays out through two restarts" npx vitest run src/saveBoundary.test.ts
   expect_fail 81919f7 src/vaultWrite.ts "a replacement whose own record storage cannot remove after it lands is not done until it is" npx vitest run src/saveBoundary.test.ts
+  # Review r22's fixes, against 2daf82b: a replacement already queued when an earlier replay became
+  # owed did not take the obligation over, and a legacy row counted as retired unstripped.
+  expect_fail 2daf82b src/vaultWrite.ts "a replacement queued while an earlier replay was out takes over that replay's owed retirement" npx vitest run src/saveBoundary.test.ts
+  expect_fail 2daf82b src/vaultWrite.ts "a landed legacy replacement row storage cannot strip is owed, and a later replacement waits for it" npx vitest run src/saveBoundary.test.ts
   say "old swap helpers (5d3f0e2): a failed restore stops the run"
   git show 5d3f0e2:rebuild/app/scripts/ra-day/verify.sh | sed -n '/^swapped=()/,/^trap /p' | grep -v '^trap' > "$out/old-swap-lib.sh"
   if bash scripts/ra-day/test-swap-lib.sh "$out/old-swap-lib.sh" > "$out/old" 2>&1; then

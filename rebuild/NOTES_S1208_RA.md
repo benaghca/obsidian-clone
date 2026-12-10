@@ -1123,6 +1123,31 @@ The r13 follow-ups (the large-rewrite vault-menu delay, the cancellation-notice 
   - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
 - **Line count.** Against 0163ba8 with these fixes, the branch is +8953/−378 in 61 files.
 
+## Review r22 (REVIEW_RA_r22.md, verdict FAIL at 2daf82b): what changed
+
+The r13 follow-ups are still not started. Local main is not integrated, as before.
+
+- **Blocker: a replacement already queued when an earlier replay became owed could finish with that replay still replayable.** Fixed where a landed replacement becomes owed (the bytes replay's landing). If a newer replacement of the same file is already queued, it takes the obligation over right then (`supersede`), as one submitted afterwards already did:
+  - the owed entry goes;
+  - the newer record names what the older one left: its exact text, its older texts, its key's markers, or its legacy row;
+  - the record is stored again;
+  - the older caller is chained to the newer one.
+
+  So the newer one is done only once nothing of the older one can replay: removed, or named by the newer record or its tombstone. Otherwise it is owed in turn.
+  - **Test:** "a replacement queued while an earlier replay was out takes over that replay's owed retirement". C is submitted while B, restored from another page, is out. Removal of B's record is refused, B lands, then C lands. A restart with removal still refused loads nothing. Once removal works, B's record goes. It fails on 2daf82b, where the restart replayed B's bytes.
+- **Should-fix: a legacy row counted as retired unstripped.** Fixed. An owed entry can carry the legacy row its payload came from (`Owed.row`: a bytes row by content, a note by vault, path and generation). For a legacy key, `retireLanded` is done only once that row is gone (`moveDone` strips it and reads it back). So a failed strip is owed: pending, the keep fails, retried, and a later replacement waits behind it and takes it over.
+  - **Test:** "a landed legacy replacement row storage cannot strip is owed, and a later replacement waits for it". It fails on 2daf82b, where the flush reported success at once.
+- **Nit: the takeover sentence.** The comment in `quitFlush.ts` now names both cases, a replacement submitted while the earlier one is owed and one already queued when it became owed. It also says a legacy row must be gone too.
+- **Harness.** `scripts/ra-day/verify.sh` old mode adds the two r22 regression tests against 2daf82b. I ran the same swaps by hand; I did not run `verify.sh`.
+- **Checks run (narrow, through gheavy, one at a time):**
+  - `tsc --noEmit` clean.
+  - Vitest:
+    - `saveBoundary`: 59 of 59;
+    - the r21 wide set: 23 files, 370 of 370.
+  - Old code, by hand: both regression tests fail on 2daf82b at their assertions, with only `vaultWrite.ts` swapped back.
+  - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
+- **Line count.** Against 0163ba8 with these fixes, the branch is +9047/−378 in 61 files.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.

@@ -1351,6 +1351,8 @@ interface Owed {
   key: string;
   raw?: string;
   prior?: string[];
+  /** A legacy blob's row the payload came from: it must go too (review r22). */
+  row?: Move;
   vault: string;
   job?: BytesHandoff;
 }
@@ -1363,9 +1365,10 @@ const owed: Owed[] = [];
  * replays rightly). Tries once to make it so, writing a tombstone over its own text if need be;
  * a tombstone with nothing left to name goes.
  */
-function retireLanded(key: string, raw: string | undefined, prior: string[] = []): boolean {
-  if (!itemKind(key)) return true;
+function retireLanded(key: string, raw: string | undefined, prior: string[] = [], row?: Move): boolean {
   const disk = storage();
+  // A legacy blob: its row must be gone, not just asked to go (review r22).
+  if (!itemKind(key)) return !row || (!!disk && moveDone(row, disk));
   if (!disk) return false;
   try {
     for (const text of prior) if (disk.getItem(key) === text) disk.removeItem(key);
@@ -1389,7 +1392,7 @@ function retireLanded(key: string, raw: string | undefined, prior: string[] = []
 
 /** Record `entry` as owed unless it is settled now. True when settled. */
 function settleOrOwe(entry: Owed): boolean {
-  if (retireLanded(entry.key, entry.raw, entry.prior)) return true;
+  if (retireLanded(entry.key, entry.raw, entry.prior, entry.row)) return true;
   owed.push(entry);
   return false;
 }
@@ -1397,7 +1400,7 @@ function settleOrOwe(entry: Owed): boolean {
 /** Retry the owed retirements; each one done resolves its caller. */
 function settleOwed(): void {
   for (const entry of [...owed]) {
-    if (!retireLanded(entry.key, entry.raw, entry.prior)) continue;
+    if (!retireLanded(entry.key, entry.raw, entry.prior, entry.row)) continue;
     owed.splice(owed.indexOf(entry), 1);
     entry.job?.resolve?.();
   }
@@ -1578,7 +1581,8 @@ export async function flushHandoff(): Promise<boolean> {
         try { saved.notify?.(); } catch { /* the bytes landed */ }
         ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path && (note.gen ?? 0) <= saved.gen)) }));
         // Nothing it leaves at its key may replay: an older record it names included (review r21).
-        if (!settleOrOwe({ key: saved.key, raw: owned.get(saved), vault: saved.vault })) failed = true;
+        const row: Move | undefined = itemKind(saved.key) ? undefined : { key: saved.key, note: { vault: saved.vault, path: saved.path, gen: saved.gen } };
+        if (!settleOrOwe({ key: saved.key, raw: owned.get(saved), vault: saved.vault, row })) failed = true;
       } catch {
         failed = true;
         if (!notes.has(id)) notes.set(id, saved);
@@ -1636,8 +1640,19 @@ export async function flushHandoff(): Promise<boolean> {
         if (job.op === "write") landedNew.add(file);
         ack(job, (body) => ({ ...body, bytes: (body.bytes ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.op === job.op)) }));
         // Done only once neither it nor what it superseded can replay (review r20, r21); else owed.
-        if (!settleOrOwe({ key: job.key, raw: owned.get(job), prior: job.prior, vault: job.vault, job })) {
+        const row: Move | undefined = itemKind(job.key) ? undefined : { key: job.key, bytes: { vault: job.vault, path: job.path, op: job.op, b64: job.b64 } };
+        const entry: Owed = { key: job.key, raw: owned.get(job), prior: job.prior, vault: job.vault, job, row };
+        if (!settleOrOwe(entry)) {
           failed = true;
+          // A replacement of the file queued while this one was out takes its retirement over
+          // (review r22), as one submitted after it became owed does: its record names what
+          // this one left, and neither is done before nothing can replay.
+          const newer = job.op === "replace" ? bytesJobs.find((other) => other !== job && other.op === "replace" && other.vault === job.vault && other.path === job.path) : undefined;
+          if (newer) {
+            owed.splice(owed.indexOf(entry), 1);
+            supersede(job, newer);
+            persistOwn();
+          }
           return;
         }
         job.resolve?.();

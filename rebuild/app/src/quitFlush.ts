@@ -167,8 +167,10 @@ export async function bindCloseFlush(
         // removed before it (review r18-r20). A note or a replacement that landed is done only
         // once nothing it leaves can replay: its own record, an older text under its key, and
         // what its key names (gone, or named by a tombstone or a later payload there). Until
-        // then it is owed: pending, a later replacement of the file waits behind it and takes it
-        // over, and the keep fails (review r20, r21). Settled that way, an older record may still
+        // then it is owed: pending, and the keep fails (review r20, r21). A replacement of the
+        // file submitted while it is owed, or already queued when it became owed, takes the
+        // obligation over and is not done before it (review r21, r22). A legacy row it came
+        // from must be gone too (review r22). Settled that way, an older record may still
         // be in storage, but no load reads it. A commit whose note could not be stored naming
         // an older record it releases is not kept; where two records of a note load, the newer
         // one's key names the older (review r21). Where storage refused the newer record and
