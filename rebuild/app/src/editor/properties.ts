@@ -48,6 +48,7 @@ import {
 import { editorHost, type PropertyHost } from "./host";
 import { readingMode } from "./render";
 import { editable, keyInput, TYPE_ICONS, TYPE_NAMES, typeItems } from "./propertyFields";
+import { typeDates } from "./dateTyping";
 
 export type PropertiesDisplay = "visible" | "hidden" | "source";
 
@@ -296,6 +297,10 @@ class Block {
     const fm = this.fm;
     const props = fm?.props ?? [];
     const active = document.activeElement as HTMLElement | null;
+    // A date field writes as each part fills (Chromium sends change while its focus moves between parts): a row
+    // whose field already shows the value is kept, and not focused again, so the field stays on the part it is on.
+    const unvalued = (sig: string) => sig.split("\u0000").toSpliced(2, 1).join("\u0000");
+    let typed = false;
     const focusAt =
       this.focusNext ?? (active && this.rows.contains(active) ? { key: active.closest<HTMLElement>(".property")!.dataset.key!, part: active.dataset.part ?? "row" } : null);
     const old = new Map<string, HTMLElement>();
@@ -303,8 +308,13 @@ class Block {
     const next = props.map((p) => {
       const shown = this.shownAs(p);
       const sig = [p.key, p.type, JSON.stringify(p.value), shown.type, shown.want, shown.mismatch].join("\u0000");
-      const row = old.get(sig) ?? this.row(p);
-      old.delete(sig);
+      let row = old.get(sig);
+      if (!row) {
+        row = [...old.values()].find((r) => unvalued(r.dataset.sig!) === unvalued(sig) && r.querySelector<HTMLInputElement>('input[type^="date"]')?.value === shown.value);
+        typed ||= !!row;
+      }
+      row ??= this.row(p);
+      old.delete(row.dataset.sig!);
       row.dataset.sig = sig;
       return row;
     });
@@ -314,7 +324,7 @@ class Block {
     });
     if (this.pending) this.rows.append(this.pending);
     this.el.classList.toggle("is-empty", !props.length && !this.pending);
-    if (focusAt && !this.rows.contains(document.activeElement)) this.focus(focusAt);
+    if (focusAt && !typed && !this.rows.contains(document.activeElement)) this.focus(focusAt);
   }
 
   private focus({ key, part }: FocusAt) {
@@ -515,8 +525,10 @@ class Block {
         // The default step is 60s, which rejects a value that has seconds and draws a blank field.
         if (type === "datetime") input.step = "1";
         input.value = typeof value === "string" ? value : "";
-        input.addEventListener("change", () => input.validity.valid && set(input.value, "value"));
+        const commit = () => input.validity.valid && set(input.value, "value");
+        input.addEventListener("change", commit);
         input.addEventListener("keydown", (e) => e.key === "Enter" && leave(input));
+        typeDates(input, commit, () => leave(input));
         // Both values keep a calendar on the left. The native picker glyph is hidden and its click target covers that icon, so a datetime still opens the clock.
         const field = h("label", { class: "property-date" }, input, h("span", { class: "property-date-icon", "aria-hidden": "true" }, dateGlyph()));
         box.append(field);

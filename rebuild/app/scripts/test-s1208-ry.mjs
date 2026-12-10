@@ -1,0 +1,130 @@
+// Round S1208 RY: a date typed into a date property, digit by digit, is the date typed.
+// Each part the field fills fires `change`; Grove wrote it and drew a new row, so the new input
+// started again at its first part and the digits landed in the wrong parts (11032026 saved
+// 2026-02-06 here, 2026-12-02 in WebKitGTK). Headless Chromium, real pointer and key input.
+import assert from 'node:assert/strict';
+import { withBrowser, sleep } from './browser.mjs';
+
+await withBrowser(async ({ send, run, press, move, check }) => {
+  const field = (type) => `.cm-content .property-value[data-type="${type}"] input`;
+  const rect = (selector) => run((selector) => {
+    const r = document.querySelector(selector).getBoundingClientRect();
+    return { x: r.x, y: r.y, w: r.width, h: r.height };
+  }, selector);
+  const tap = async (p) => {
+    await move(p);
+    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...p, button: 'left', clickCount: 1 });
+    await sleep(60);
+  };
+  // Typed keys, with their text, as a keyboard sends them.
+  const type = async (text) => {
+    for (const ch of text) {
+      const code = ch.toUpperCase().charCodeAt(0);
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch, windowsVirtualKeyCode: code });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch, windowsVirtualKeyCode: code });
+      await sleep(40);
+    }
+  };
+  const read = (path, key) => run(async (path, key) => {
+    const { api } = await import('/src/api.ts');
+    return (await api.readNote(path)).match(new RegExp(`^${key}:(.*)$`, 'm'))?.[1].trim() ?? null;
+  }, path, key);
+  // The note as saved (saves wait a moment after the last change): the expected value, or what is there after 3s.
+  const saved = async (path, key, want) => {
+    for (let i = 0; i < 60; i++) { const got = await read(path, key); if (got === want) return got; await sleep(50); }
+    return read(path, key);
+  };
+  const open = async (path, line, types = {}) => {
+    await run(async (path, line, types) => {
+      for (const [key, type] of Object.entries(types)) settings.setPropertyType(key, type);
+      const { api } = await import('/src/api.ts');
+      await api.createNote(path, `---\n${line}\n---\nBody line.\n`);
+      await ws.vault.refreshFiles();
+      await ws.open(path);
+    }, path, line, types);
+    await sleep(400);
+  };
+  // The field's parts, in the order this locale shows them (month, day, year in en-US).
+  const parts = async (selector) => {
+    const r = await rect(selector);
+    const y = r.y + r.h / 2;
+    return { month: { x: r.x + 30, y }, day: { x: r.x + 52, y }, year: { x: r.x + 80, y }, away: { x: 900, y: 600 } };
+  };
+  const order = await run(() => new Intl.DateTimeFormat().formatToParts(new Date(2026, 10, 3)).filter((p) => p.type !== 'literal').map((p) => p.type).join(','));
+  assert.equal(order, 'month,day,year', `this test types in month, day, year order (locale gives ${order})`);
+
+  await open('RY typed.md', 'due: 2026-12-02');
+  let at = await parts(field('date'));
+  await run((selector) => { window.__ryField = document.querySelector(selector); }, field('date'));
+  await tap(at.month);
+  await type('11032026');
+  const kept = await run((selector) => ({ same: document.querySelector(selector) === window.__ryField, focused: document.activeElement === window.__ryField, value: window.__ryField.value }), field('date'));
+  await tap(at.away);
+  await sleep(150);
+  check((await saved('RY typed.md', 'due', '2026-11-03')) === '2026-11-03', `11032026 typed over a date saves 2026-11-03 (saved ${await read('RY typed.md', 'due')})`);
+  check(kept.same && kept.focused && kept.value === '2026-11-03', `the field stays the same element, focused, while the digits go in (${JSON.stringify(kept)})`);
+
+  await open('RY empty.md', 'due:', { due: 'date' });
+  at = await parts(field('date'));
+  await tap(at.month);
+  await type('11032026');
+  await tap(at.away);
+  await sleep(150);
+  check((await saved('RY empty.md', 'due', '2026-11-03')) === '2026-11-03', `11032026 typed into an empty date saves 2026-11-03 (saved ${await read('RY empty.md', 'due')})`);
+
+  await open('RY day.md', 'due: 2026-12-02');
+  at = await parts(field('date'));
+  await tap(at.day);
+  await type('15');
+  await tap(at.away);
+  await sleep(150);
+  check((await saved('RY day.md', 'due', '2026-12-15')) === '2026-12-15', `typing 15 in the day part changes only the day (saved ${await read('RY day.md', 'due')})`);
+
+  await open('RY arrows.md', 'due: 2026-12-02');
+  at = await parts(field('date'));
+  await tap(at.month);
+  await press('ArrowRight');
+  await press('ArrowRight');
+  await type('2027');
+  await press('ArrowLeft');
+  await press('ArrowUp');
+  await tap(at.away);
+  await sleep(150);
+  check((await saved('RY arrows.md', 'due', '2027-12-03')) === '2027-12-03', `arrow keys move between parts and step one (saved ${await read('RY arrows.md', 'due')})`);
+
+  await open('RY enter.md', 'due: 2026-12-02');
+  at = await parts(field('date'));
+  await tap(at.month);
+  await type('11');
+  await press('Enter');
+  await sleep(100);
+  const left = await run(() => document.activeElement?.classList.contains('property') ? document.activeElement.dataset.key : document.activeElement?.tagName);
+  check((await saved('RY enter.md', 'due', '2026-11-02')) === '2026-11-02' && left === 'due', `Enter keeps the typed month and leaves the field for its row (saved ${await read('RY enter.md', 'due')}, focus ${left})`);
+
+  await open('RY cleared.md', 'due: 2026-12-02');
+  at = await parts(field('date'));
+  await tap(at.month);
+  await press('Backspace');
+  await type('4');
+  await tap(at.away);
+  await sleep(150);
+  check((await saved('RY cleared.md', 'due', '2026-04-02')) === '2026-04-02', `Backspace then a digit replaces the month (saved ${await read('RY cleared.md', 'due')})`);
+
+  await open('RY timed.md', 'when: 2026-12-02T08:15');
+  at = await parts(field('datetime'));
+  await tap(at.month);
+  await type('110320260945P');
+  await tap(at.away);
+  await sleep(150);
+  check((await saved('RY timed.md', 'when', '2026-11-03T21:45')) === '2026-11-03T21:45', `a datetime typed as digits saves what was typed (saved ${await read('RY timed.md', 'when')})`);
+
+  // A value changed outside the field (here, the note's text) still shows in it.
+  await run(() => {
+    const view = ws.editors.viewOf(ws.groups()[0]);
+    const text = view.state.doc.toString();
+    const from = text.indexOf('2026-11-03T21:45');
+    view.dispatch({ changes: { from, to: from + 16, insert: '2025-01-09T10:00' } });
+  });
+  await sleep(150);
+  check((await run((selector) => document.querySelector(selector).value, field('datetime'))).startsWith('2025-01-09T10:00'), 'a value written elsewhere still shows in the field');
+});

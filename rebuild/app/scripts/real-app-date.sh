@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Round RY in the real Grove (WebKitGTK): typing into a date property for real. A click on the field
+# (a virtual pointer added to the private session by real-app-pointer.c, built here), Escape for the
+# calendar that opens, digits typed with wtype, then a click away; the note is read back from disk.
+# Inside a private headless sway with its own XDG_RUNTIME_DIR and socket, DISPLAY unset, its own
+# config dirs and a scratch vault in a new private directory (mode 700) under /tmp/grove-s1208-ry-app.*.
+#
+#   cd src-tauri && CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-ry cargo build --release --offline
+#   BIN=/mnt/build/cargo/grove-s1208-ry/release/grove bash scripts/real-app-date.sh
+# (With another dev server on 1420, build with TAURI_CONFIG='{"build":{"devUrl":"http://localhost:1427"}}' and set PORT=1427.)
+#
+# LOCATE=1 only opens the first note and takes a screenshot. Exits 1 if a check fails (each prints FAIL).
+set -euo pipefail
+APP=$(cd "$(dirname "$0")/.." && pwd)
+BIN=${BIN:?set BIN to a release build without custom-protocol (it loads the dev server)}
+PORT=${PORT:-1420}
+OUT=$(mktemp -d /tmp/grove-s1208-ry-app.XXXXXX)
+chmod 700 "$OUT"
+RUN=$OUT/run XDG=$OUT/xdg VAULT=$OUT/vault
+echo "output in $OUT"
+command -v sway wtype grim wayland-scanner gcc >/dev/null || { echo "needs sway, wtype, grim, wayland-scanner and gcc"; exit 1; }
+VP_XML=${VP_XML:-$(ls "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml /mnt/build/cargo-home/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml 2>/dev/null | head -1 || true)}
+[ -f "$VP_XML" ] || { echo "wlr-virtual-pointer-unstable-v1.xml not found (set VP_XML)"; exit 1; }
+mkdir -p "$OUT/pointer"
+wayland-scanner client-header "$VP_XML" "$OUT/pointer/wlr-virtual-pointer-unstable-v1-client-protocol.h"
+wayland-scanner private-code "$VP_XML" "$OUT/pointer/protocol.c"
+gcc -O2 -I"$OUT/pointer" -o "$OUT/pointer/vpointer" "$APP/scripts/real-app-pointer.c" "$OUT/pointer/protocol.c" $(pkg-config --cflags --libs wayland-client)
+if curl -s -o /dev/null "http://localhost:$PORT/"; then echo "port $PORT is in use"; exit 1; fi
+mkdir -m 700 "$RUN" "$XDG"; mkdir -p "$XDG/config/com.benaghca.grove" "$XDG/data" "$XDG/cache" "$VAULT/.obsidian"
+# One note per case, each with the date property first, so the field sits at the same place.
+note() { printf -- '---\n%s\n---\nBody line.\n' "$2" > "$VAULT/$1.md"; }
+note "Typed" "due: 2026-12-02"
+note "Empty" "due:"
+note "Day" "due: 2026-12-02"
+note "Arrows" "due: 2026-12-02"
+note "Enter" "due: 2026-12-02"
+note "Cleared" "due: 2026-12-02"
+note "Timed" "when: 2026-12-02T08:15"
+note "Picked" "due: 2026-12-02"
+note "Pasted" "due: 2026-12-02"
+note "Refilled" "due: 2026-12-02"
+printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
+printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
+printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
+SWAY="" VITE="" GROVE="" POINTER="" COPY=""
+cleanup() { exec 9>&- 2>/dev/null || true; for pid in $COPY $GROVE $POINTER $VITE $SWAY; do kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; }
+trap cleanup EXIT
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE I3SOCK
+export XDG_RUNTIME_DIR=$RUN
+WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman sway -c "$RUN/sway.conf" > "$OUT/sway.log" 2>&1 &
+SWAY=$!
+SOCK=""
+for i in $(seq 50); do
+  for name in wayland-0 wayland-1; do if [ -S "$RUN/$name" ] && [ -O "$RUN/$name" ]; then SOCK=$name; fi; done
+  if [ -n "$SOCK" ] || ! kill -0 "$SWAY" 2>/dev/null; then break; fi
+  sleep 0.2
+done
+if [ -z "$SOCK" ]; then echo "sway socket never appeared in $RUN; stopping"; exit 1; fi
+export WAYLAND_DISPLAY=$SOCK GDK_BACKEND=wayland
+echo "sway pid $SWAY socket $RUN/$SOCK"
+mkfifo "$RUN/pointer.fifo"
+"$OUT/pointer/vpointer" 1280 800 < "$RUN/pointer.fifo" > "$OUT/pointer.log" 2>&1 &
+POINTER=$!
+exec 9> "$RUN/pointer.fifo"
+(cd "$APP" && exec node node_modules/vite/bin/vite.js --port "$PORT" --strictPort > "$OUT/vite.log" 2>&1) &
+VITE=$!
+up=""
+for i in $(seq 150); do
+  if curl -s -o /dev/null "http://localhost:$PORT/"; then up=1; break; fi
+  if ! kill -0 "$VITE" 2>/dev/null; then break; fi
+  sleep 0.2
+done
+if [ -z "$up" ]; then echo "vite never answered on port $PORT; stopping"; exit 1; fi
+XDG_CONFIG_HOME=$XDG/config XDG_DATA_HOME=$XDG/data XDG_CACHE_HOME=$XDG/cache "$BIN" > "$OUT/app.log" 2>&1 &
+GROVE=$!
+shot() { grim "$OUT/$1.png"; echo "shot $1"; }
+# Each wtype call is a new virtual keyboard and the app drops its first key: spend it on Shift.
+wt() { wtype -k Shift_L "$@"; }
+ctrl() { wt -M ctrl "$1" -m ctrl; }
+pointer() { echo "$*" >&9; sleep 0.05; }
+tap() { pointer move "$1" "$2"; sleep 0.3; pointer down; sleep 0.08; pointer up; }
+FAILED=0
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1"; FAILED=1; }
+saved() { sed -n "s/^$2: *//p" "$VAULT/$1.md"; }
+open() { ctrl o; sleep 1; wt -d 110 "$1"; sleep 1; wt -k Return; sleep 2.5; }
+sleep "${BOOT:-25}"
+shot boot
+open Typed
+pointer move 1000 700; sleep 0.5
+shot typed-open
+if [ -n "${LOCATE:-}" ]; then echo "located; stopping"; exit 0; fi
+# The field's parts (MM/DD/YYYY here) on the first property row, and a place in the body to click away to.
+MONTH="636 212" DAY="658 212" YEAR="690 212" ICON="615 212" AWAY="900 500"
+# One case: open the note, click a part, Escape for the calendar, then the keys (one wtype keyboard,
+# kept connected while the shot is taken), then a click away; the saved value is read from disk.
+case_() {
+  local name=$1 at=$2 keys=$3 key=${4:-due}
+  [ "$name" = Typed ] || open "$name"
+  tap $at; sleep 1.2
+  shot "$name-clicked"
+  wt -k Escape; sleep 0.6
+  wt $keys -s 1500 -k Shift_L & local typing=$!
+  sleep "$(( ${#keys} / 8 + 2 ))"
+  shot "$name-typed"
+  wait $typing
+  tap $AWAY; sleep 1.2
+  shot "$name-away"
+  echo "$name saved: $key: $(saved "$name" "$key")"
+}
+check() { [ "$(saved "$1" "${3:-due}")" = "$2" ] && pass "$1: $2" || fail "$1: expected $2, saved '$(saved "$1" "${3:-due}")'"; }
+case_ Typed "$MONTH" "-d 120 11032026"; check Typed 2026-11-03
+if [ -n "${ONLY_FIRST:-}" ]; then echo "first case only; stopping"; exit $FAILED; fi
+case_ Empty "$MONTH" "-d 120 11032026"; check Empty 2026-11-03
+case_ Day "$DAY" "-d 120 15"; check Day 2026-12-15
+case_ Arrows "$MONTH" "-k Right -k Right -d 120 2027 -k Left -k Up"; check Arrows 2027-12-03
+case_ Enter "$MONTH" "-d 120 11 -k Return"; check Enter 2026-11-02
+# A part cleared and left is a half date, which the field doesn't hold: nothing is written (as before).
+case_ Cleared "$MONTH" "-k BackSpace"; check Cleared 2026-12-02
+case_ Refilled "$MONTH" "-k BackSpace -d 120 4"; check Refilled 2026-04-02
+case_ Timed "$MONTH" "-d 120 110320260945 -d 120 00p" when; check Timed 2026-11-03T21:45 when
+# Ctrl+V of a date: the native field takes no paste; nothing changes.
+printf '2026-11-03' > "$OUT/clip.txt"
+wl-copy --foreground < "$OUT/clip.txt" & COPY=$!
+sleep 0.3
+case_ Pasted "$MONTH" "-M ctrl v -m ctrl"; check Pasted 2026-12-02
+# The calendar: a click on the 15th.
+open Picked
+tap $ICON; sleep 1.5
+shot Picked-calendar
+tap 627 339; sleep 1
+tap $AWAY; sleep 1.2
+shot Picked-away
+check Picked 2026-12-15
+echo "done: $OUT"
+exit $FAILED
