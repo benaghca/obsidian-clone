@@ -1,9 +1,9 @@
 // File, heading and block completions share CodeMirror's fuzzy matcher.
-import { acceptCompletion, autocompletion, currentCompletions, selectedCompletionIndex, setSelectedCompletion, type Completion, type CompletionContext, type CompletionResult } from "@codemirror/autocomplete";
+import { autocompletion, currentCompletions, selectedCompletionIndex, setSelectedCompletion, type Completion, type CompletionContext, type CompletionResult } from "@codemirror/autocomplete";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { isolateHistory } from "@codemirror/commands";
 import { ChangeSet, type ChangeSpec, type EditorState, type Extension, type Text } from "@codemirror/state";
-import { keymap, tooltips, ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
+import { tooltips, ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode, Tree } from "@lezer/common";
 import { parentDir } from "../paths";
 import { frontmatterField } from "./frontmatter";
@@ -267,5 +267,5 @@ export function cellLinkSuggest(note: EditorView): Extension {
     linkDocument: host.linkDocument && ((target) => host.linkDocument!(target, note)),
     insertBlockId: host.insertBlockId && ((target, change) => host.insertBlockId!(target, change, note)),
   };
-  return [editorHost.of(linkHost), linkCompletion(true), tooltips({ parent: note.dom }), keymap.of([{ key: "Tab", run: acceptCompletion }])];
+  return [editorHost.of(linkHost), linkCompletion(true), tooltips({ parent: note.dom })];
 }

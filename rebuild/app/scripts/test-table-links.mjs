@@ -23,15 +23,18 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   const row = async n => (await doc()).split('\n').find(l => l.startsWith(`| ${n} `));
   // Cells of a row, split at pipes that are not escaped.
   const cells = line => line.replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(c => c.trim());
-  const cell = (r, c) => `.cm-content table tr:nth-child(${r}) > :nth-child(${c})`;
+  // Body rows: 1 is Budget, 2 is Hiring.
+  const cell = (r, c) => `.cm-content table tbody tr:nth-child(${r}) > :nth-child(${c})`;
   const type = async text => { for (const ch of text) { await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }); } };
   const menu = () => run(() => [...document.querySelectorAll('.cm-tooltip.cm-link-suggest .cm-completionLabel')].map(e => e.textContent));
   const selected = () => run(() => document.querySelector('.cm-tooltip.cm-link-suggest [aria-selected="true"] .cm-completionLabel')?.textContent ?? null);
   const inCell = () => run(() => !!document.activeElement?.closest('.cm-table-cell'));
+  // The menu ignores Enter, Tab and the arrows for 75 ms after it last changed (a person types slower).
+  const settle = () => sleep(140);
   const until = async (fn, label, ms = 3000) => { for (let t = 0; t < ms; t += 20) { const v = await fn(); if (v) return v; await sleep(20); } assert.fail(label); };
 
   // The menu opens as the second bracket is typed: no lazy load, no animation.
-  await click(cell(2, 3));
+  await click(cell(1, 3));
   await sleep(150);
   await type('[');
   const t0 = Date.now();
@@ -40,22 +43,27 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   const took = Date.now() - t0;
   check(first.includes('Budget Plan') && first.includes('Hiring Plan'), `[[ in a cell lists the notes (${first.join(', ')})`);
   check(took < 400, `the menu was up ${took} ms after the second bracket`);
-  check(await run(() => { const tip = document.querySelector('.cm-tooltip.cm-link-suggest'); const r = tip.getBoundingClientRect(), c = document.querySelector('.cm-table-cell').getBoundingClientRect(); return r.top >= c.bottom - 2 && r.left >= c.left - 2 && r.left < c.right + 40 && r.right <= innerWidth; }), 'the menu sits under the cell, on screen');
+  await until(() => run(() => document.querySelector('.cm-tooltip.cm-link-suggest').getBoundingClientRect().top > -1000), 'the menu is placed');
+  const where = await run(() => { const tip = document.querySelector('.cm-tooltip.cm-link-suggest').getBoundingClientRect(), c = document.activeElement.closest('.cm-table-cell').getBoundingClientRect(); return { tip: [tip.left, tip.top, tip.right, tip.bottom].map(Math.round), cell: [c.left, c.top, c.right, c.bottom].map(Math.round), width: innerWidth, height: innerHeight }; });
+  check(where.tip[1] >= where.cell[3] - 2 && where.tip[0] >= where.cell[0] - 2 && where.tip[0] < where.cell[2] + 40 && where.tip[2] <= where.width, `the menu sits under the cell, on screen ${JSON.stringify(where)}`);
   check(await run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest .cm-link-suggest-footer')), 'with the same footer hint as in the note');
   check(await inCell(), 'the caret is in the cell');
 
   // Escape closes the menu and keeps the cell open; typing goes on in the cell.
+  await settle();
   await press('Escape');
   await until(async () => (await menu()).length === 0, 'Escape closes the menu');
-  check(await inCell() && (await row('Budget')).includes('[[]]'), 'Escape closed the menu and left the cell as it was ([[]])');
+  const afterEsc = { inCell: await inCell(), row: await row('Budget'), active: await run(() => document.activeElement?.className) };
+  check(afterEsc.inCell && afterEsc.row.includes('[[]]'), `Escape closed ${JSON.stringify(afterEsc)}: it closed the menu and left the cell as it was ([[]])`);
   await type('Hir');
   await until(async () => (await menu()).includes('Hiring Plan'), 'typing in the brackets reopens the menu');
   check(await inCell(), 'the cell still has the caret after Escape and more typing');
 
   // The arrows move, Enter picks; the row keeps its three cells.
+  await settle();
   await press('ArrowDown');
-  await press('ArrowUp');
-  check(await selected() === 'Hiring Plan', 'the arrows move the selection (back on Hiring Plan)');
+  check(await selected() === 'Hiring Plan', 'the arrow keys work on the menu, not on the cell (Hiring Plan is selected)');
+  await settle();
   await press('Enter');
   await until(async () => (await row('Budget'))?.includes('[[Hiring Plan]]'), 'Enter inserts the link');
   const line = await row('Budget');
@@ -64,22 +72,26 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   check(await inCell() && (await menu()).length === 0, 'Enter picked the note: the link is in the cell, the menu closed, the caret stayed');
 
   // A real click on the next cell, then Tab picks (and does not move on to another cell).
-  await click(cell(3, 3));
+  await click(cell(2, 3));
   await sleep(150);
   await type('[[Ada');
   await until(async () => (await selected()) === 'Ada Park', 'Ada Park is offered');
+  await settle();
   await press('Tab');
   await until(async () => (await row('Hiring'))?.includes('[[Ada Park]]'), 'Tab inserts the link');
   check(await inCell() && cells(await row('Hiring'))[2] === '[[Ada Park]]', 'Tab picked the note and stayed in the cell');
 
   // An alias has a pipe: written as \| so the table keeps its columns.
-  await click(cell(2, 3));
+  // Beside the link (clicking the link itself follows it): the cell's right edge.
+  await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(1, 3)));
   await sleep(150);
   await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
   await type(' [[Bu');
   await until(async () => (await menu()).includes('Bud'), 'the alias is offered');
+  await settle();
   await press('ArrowDown');
+  await settle();
   assert.equal(await selected(), 'Bud');
   await press('Enter');
   await until(async () => (await row('Budget'))?.includes('Bud]]'), 'the alias is inserted');

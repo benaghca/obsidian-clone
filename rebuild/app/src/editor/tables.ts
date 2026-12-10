@@ -2,7 +2,7 @@
 // editor; its changes and selection go to the note's existing undo history.
 // Row/column actions still use the same padded table formatter below.
 
-import { completionStatus, selectedCompletionIndex } from "@codemirror/autocomplete";
+import { acceptCompletion, closeCompletion, completionStatus, moveCompletionSelection, selectedCompletionIndex } from "@codemirror/autocomplete";
 import { defaultKeymap, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import { ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, Transaction } from "@codemirror/state";
@@ -200,8 +200,13 @@ export class TableWidget extends BlockWidget {
             Prec.highest(EditorView.domEventHandlers({ blur() { queueMicrotask(sync); }, keydown(e, cellView) {
               e.stopPropagation();
               // An open [[ menu has these keys first: Escape closes it, Enter and Tab pick, the arrows move.
-              const menu = completionStatus(cellView.state) === "active";
-              if (menu && (e.key === "Escape" || e.key === "ArrowUp" || e.key === "ArrowDown" || ((e.key === "Enter" || e.key === "Tab") && selectedCompletionIndex(cellView.state) != null))) return false;
+              // (Taken here, not left to the menu's keymap: that one ignores keys for 75 ms after it changes,
+              // and the cell's own handling of the same keys would then move the caret or leave the cell.)
+              if (completionStatus(cellView.state) === "active") {
+                if (e.key === "Escape") { closeCompletion(cellView); return true; }
+                if (e.key === "ArrowDown" || e.key === "ArrowUp") { moveCompletionSelection(e.key === "ArrowDown")(cellView); return true; }
+                if ((e.key === "Enter" || e.key === "Tab") && selectedCompletionIndex(cellView.state) != null) { acceptCompletion(cellView); return true; }
+              }
               if (e.key === "Escape") return leave(1);
               if ((e.ctrlKey || e.metaKey) && /^(z|y)$/i.test(e.key) && runScopeHandlers(view, e, "editor")) return true;
               const go = (op: TableOp) => { editTable(view, op, true); sync(); return true; };
