@@ -65,6 +65,51 @@ I reused the existing render-key skip (`renderLinked`) and the shared `noteBackl
 
 **Nit: integration.** `package.json`'s `test` script appends `test-backlinks-burst.mjs`. Main at 128cd15 appends `test-s1208-pl.mjs` to the same line, so an integration must keep both. I did not integrate main.
 
+### Review r2 fixes (FIX_RD_r2)
+
+**Blocker 1: a native read that answers after a rollback.**
+- **The hole:** the backlinks and search commands run against whatever vault the backend has open when they execute. A read sent before a switch could answer with the destination's data. If that answer landed after a rollback restored the old root and lifted the seal, r1's "same root and not sealed" check passed it.
+- **Root generation:** `vaultRoot.ts` now has `rootGeneration()`, bumped on every backend root change, so a round trip from A to B and back to A still counts as a change. The new `pageRead(read)` refuses to start while the page does not own the backend, and drops the reply with `VaultMoved` if the generation moved at all meanwhile.
+- **Why this is enough:** native open replaces the vault only while the page is sealed. After a successful open, `vaultSwitch` always calls `setBackendRoot` with the destination, so the generation moves. Rollback then calls `setBackendRoot` back to the old root.
+- **Who uses it:** the shared backlinks cache (pane and status bar) is keyed to the generation and reads through `pageRead`. So do the unlinked-mentions search, the context-line reads and the Link action's note read.
+- **Kept small:** I made no Rust change. `vault.ts` uses the same idea for its list reads, a counter bumped on root change. The save and journal code is untouched.
+
+**Blocker 2: context and Link reads.**
+- `noteText` in `sideView.ts` now passes the page's vault to `read_note`, which the native command already checks, so the backend refuses another vault's file. This also covers the search pane's use of `noteText`.
+- The backlinks pane reads a context batch through `pageRead`, and keeps either all of it or none of it.
+- The Link action reads through `pageRead` with the page's vault. On `VaultMoved` it writes nothing.
+
+**Should-fix: catching up after a rollback, with no endless poll.**
+- **Notification:** `vaultRoot.onPageRegainsDisk(hear)` fires, after the current task, when the page owns the backend again after not owning it. That means a rollback: the root is back and the seal is lifted. `saveSeal.ts` reports seal changes to `vaultRoot`; that is three lines, and the seal's behaviour is unchanged. A finished switch reloads the page, and a page that stays sealed never hears anything.
+- **Pane:** a dropped read, a blocked refresh, a blocked or dropped unlinked search, or a dropped context batch either refreshes at once (if the page already owns the backend again) or subscribes once for the rollback. The 400 ms poll is gone, so a page left sealed wakes nothing. Hiding the view drops the subscription.
+- **Status bar:** `main.ts` refreshes the backlink count whenever ownership comes back.
+
+**Should-fix: tests of native ordering and rollback recovery.** The new case (c) in `test-backlinks-burst.mjs` goes like this:
+1. Unlinked mentions and more context are on.
+2. A change sends the backlinks read (shared by the pane and status bar), the unlinked search and the context-line reads. The test holds all of them.
+3. The switch runs: seal, move to the destination, roll back, unseal.
+4. Then the held reads answer with destination data at the same paths: 7 backlinks, a `DESTINATION` search hit, and `DESTINATION` context lines.
+
+Every frame for 2.5 s, the test checks the linked list, the context lines, the unlinked list and the status bar.
+
+| | Result |
+|---|---|
+| f3d45b7 (r1) | **fails**: destination data shown in all four places; pane stuck at 7, status at "7 backlinks", context lines not this vault's |
+| r2 | passes: nothing shown; pane 426, status "426 backlinks", this vault's context lines and unlinked search |
+
+The unit tests are 4 in `links/backlinks.test.ts` (new: a reply sent before the switch that lands after the rollback is dropped and not cached) and 3 in the new `vaultRoot.test.ts` (the generation round trip, `pageRead`, and the regain notification on rollback but not on a finished switch). Full vitest: 136 files, 2,068 tests pass.
+
+**Real app (private headless sway, r2 code):**
+- **Rename:** the 1,045-backlink rename took 505 ms on disk with the pane open.
+- **Switch, day vault → vault2:** `/tmp/grove-s1208-rd-vault2` has the same `People/Ben Ortiz.md` path with 3 different backlinks. The switch worked.
+- **Switch, vault2 → day vault:** I watched the pane and status bar every 16 ms on average while switching back from vault2 with `Ben Ortiz` open.
+  - The old page showed vault2's 3 backlinks for 8 frames, then reloaded.
+  - The new page briefly showed "No backlinks found." (its own first paint), then 1,045.
+  - The old page never showed the destination's answers.
+- **Not done:** a rollback cannot be forced from the UI, so the rollback path is checked only in headless Chromium, as above.
+
+**Nit (integration).** When merging with local main 2f615c1, keep every test command from both sides: main adds `test-embed-typing`, `test-s1208-pl` and `test-link-display`; RD adds `test-backlinks-burst`. I did not integrate main.
+
 ## Measurements in the real app
 
 The vault was the same in every run: `People/Ben Ortiz` with 1,045 backlinks from 500 notes. The rename went through the inline title. The time is from Enter until every one of the 500 notes on disk has the new link.
@@ -125,6 +170,11 @@ They use `VaultMoved`, which 451f7c0 does not have, so they cannot pass there; I
 
 **First 38 commands:** all passed (1,463 PASS lines).
 
+**r2 rerun:** I ran all 100 `test` commands and the 12 posttest commands one by one in one gheavy job, continuing past failures.
+- 107 of 112 passed, including vitest (2,068 tests) and `test-backlinks-burst.mjs`: 5 rebuilds, and nothing from the destination shown in the rollback window.
+- The same 4 base failures failed again (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`).
+- `test-r22-bugs` also failed once, with a headless "Document is not focused" clipboard error. Rerun alone, it passed (26 checks).
+
 **r1 rerun:** after the r1 fixes, I ran all 100 `test` commands and the 12 posttest commands one by one in a single gheavy job, continuing past failures.
 - 108 of 112 passed. That includes `vitest run` (all unit tests) and `test-backlinks-burst.mjs`: 5 rebuilds, and every switch-window check.
 - The same 4 failed, each a failure that d460e82 has too: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math` (findings #9b and #9c).
@@ -133,15 +183,19 @@ They use `VaultMoved`, which 451f7c0 does not have, so they cannot pass there; I
 - 70 of 73 passed, including `test-backlinks-burst.mjs` (5 rebuilds for 120 refreshes).
 - 3 failed: `test-r27g`, `test-canvas-notes` and `test-math`. Each fails identically with d460e82's `backlinksView.ts`. See findings #9c.
 
-## Net line change (against d460e82, after r1)
+## Net line change (against d460e82, after r2)
 
 | File | Change |
 |---|---|
-| `src/shell/backlinksView.ts` | +62 / −7 |
-| `src/links/backlinks.ts` | +20 / −4 |
-| `src/main.ts` | +4 / −2 |
-| `src/links/backlinks.test.ts` | +55 / −2 |
-| `scripts/test-backlinks-burst.mjs` | +181 (new) |
+| `src/shell/backlinksView.ts` | +97 / −13 |
+| `src/vaultRoot.ts` | +58 / −1 |
+| `src/links/backlinks.ts` | +12 / −4 |
+| `src/main.ts` | +7 / −3 |
+| `src/saveSeal.ts` | +3 / −1 |
+| `src/shell/sideView.ts` | +3 / −1 |
+| `src/links/backlinks.test.ts` | +75 / −2 |
+| `src/vaultRoot.test.ts` | +57 (new) |
+| `scripts/test-backlinks-burst.mjs` | +269 (new) |
 | `package.json` | one test command added |
 | Notes and findings | docs only |
 
@@ -151,5 +205,6 @@ They use `VaultMoved`, which 451f7c0 does not have, so they cannot pass there; I
 - **Other views:** I did not change the under-note backlinks (`main.ts:291`), the outgoing-links pane or the status bar count. They did not show up in the rename measurement: with the right sidebar closed, the rename took 1.2 s on d460e82.
 - **Not fixed in RD:** findings #2 to #12. #2 is already fixed on RA's branch. The others are logged with steps.
 - **Hot reload:** while the app ran on Vite during the day, a hot reload of `backlinksView.ts` once left the quick switcher open with keys still going to the editor. It did not happen after a clean restart, and I don't count it as a product bug. I re-measured after a clean restart.
-- **Vault switch in the real app (r1):** I checked the switch window with the headless-browser test, which drives `vaultRoot` the way `vaultSwitch` does: the backend moves, then a rollback. I did not run a real two-vault switch in the Tauri app for r1. The production change is only the extra guards; the burst fix measured in the real app is unchanged.
+- **Vault switch in the real app:** in r2 I ran real two-vault switches in the Tauri app (see the r2 section). A rollback after native open cannot be triggered from the UI, so that path is covered by the headless-browser test, which drives `vaultRoot` and `saveSeal` in the same order `vaultSwitch` does.
+- **Backlinks and search commands:** these still carry no vault identity to the backend. The page drops their replies by generation instead. If another consumer ever needs these commands across a switch, binding them in Rust, as `read_note` is, would be the stronger fix.
 - **External drops:** dropping a file from outside the app could not be tested, since headless sway has no drag source.

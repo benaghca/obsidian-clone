@@ -119,7 +119,8 @@ await withBrowser(async ({ run, click, check }) => {
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     const { api } = await import('/src/api.ts');
     const roots = await import('/src/vaultRoot.ts');
-    const home = '/tmp/grove-s1208-rd-home-vault', away = '/tmp/grove-s1208-rd-destination-vault';
+    // Home is the page's own (mock) vault, so reads bound to it are served.
+    const home = roots.pageVault() || roots.backendRoot(), away = '/tmp/grove-s1208-rd-destination-vault';
     roots.setBackendRoot(home); roots.setPageVault(home);
     const indexChanged = () => { ws.vault.links = { ...ws.vault.links }; ws.vault.changed('links'); };
     const settle = async (want) => { const t0 = performance.now(); while (performance.now() - t0 < 2000 && linked() !== want) await wait(25); return linked(); };
@@ -178,4 +179,91 @@ await withBrowser(async ({ run, click, check }) => {
   check(waiting.before === '424' && waiting.reads.length === 0, `a refresh waiting when the backend moves reads nothing from the destination vault (shown ${waiting.before}; reads ${JSON.stringify(waiting.reads)})`);
   check(waiting.during === '424', `the pane keeps this vault's list while the switch holds the page (${waiting.during})`);
   check(waiting.after === '425', `after a rolled-back switch the pane catches up with the change it was owed (${waiting.after})`);
+
+  // (c) The native command runs against whatever vault the backend has open, so a
+  // read sent before a switch can answer with the destination's data at the same
+  // paths, and land after the switch rolled back and the page owns its vault
+  // again. Every consumer must drop it: the pane and the status bar (which share
+  // one read), the unlinked search, and the context lines. Then each catches up.
+  const roll = await run(async (linkedIn) => {
+    const linked = eval(linkedIn);
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const { api } = await import('/src/api.ts');
+    const roots = await import('/src/vaultRoot.ts');
+    const seal = await import('/src/saveSeal.ts');
+    const home = roots.pageVault() || roots.backendRoot();
+    const pane = [...document.querySelectorAll('.backlink-pane')].find((p) => p.offsetParent && !p.classList.contains('outgoing-link-pane') && !p.classList.contains('tag-pane'));
+    const status = () => document.querySelector('.status-bar-item[aria-label="Show backlinks"]')?.textContent ?? '';
+    const contextButton = pane.parentElement.querySelector('[aria-label="Show more context"]') ?? document.querySelector('.mod-right-split [aria-label="Show more context"]');
+    // Unlinked mentions open, and more context on.
+    pane.querySelectorAll('.backlink-section .backlink-header')[1].click();
+    contextButton.click();
+    await wait(1200);
+    const destination = {
+      backlinks: ([path]) => ({ [path]: Array.from({ length: 7 }, (_, i) => ({ from: `Burst/Mention ${i}.md`, line: 1, text: 'DESTINATION [[Burst target]]' })) }),
+      search: () => [{ path: 'Burst/Mention 1.md', line: 1, text: 'DESTINATION Burst target, unlinked' }],
+      // The same lines as this vault's notes, with destination text around them.
+      readNote: () => 'Called [[Burst target]] here.\nDESTINATION AFTER 2\nDESTINATION AFTER 3\nDESTINATION AFTER 4\n',
+    };
+    const held = [];
+    let holding = true;
+    const originals = { backlinks: api.backlinks, search: api.search, readNote: api.readNote };
+    for (const name of Object.keys(originals)) {
+      api[name] = (...args) => {
+        if (!holding || (name === 'readNote' && !String(args[0]).startsWith('Burst/'))) return originals[name](...args);
+        return new Promise((resolve) => held.push({ name, release: () => resolve(destination[name](...args)) }));
+      };
+    }
+    const out = {};
+    try {
+      // A change whose reads go out before the switch: status bar and pane share one,
+      // the unlinked search follows the refresh, and context reads follow a redraw.
+      await api.writeNote('Burst/Mention 296.md', 'Called [[Burst target]] about item 296.\nAgain [[Burst target]].\n');
+      ws.vault.links = { ...ws.vault.links };
+      ws.vault.changed('links');
+      await wait(900);
+      contextButton.click();
+      contextButton.click();
+      await wait(100);
+      out.held = held.map((h) => h.name).sort().filter((n, i, all) => all.indexOf(n) === i);
+      // The switch: seal, the backend opens the destination, it fails and rolls back, unseal.
+      seal.sealWrites();
+      roots.setBackendRoot('/tmp/grove-s1208-rd-destination-vault');
+      roots.setBackendRoot(home);
+      holding = false;
+      seal.unsealWrites();
+      await wait(50);
+      // The destination's answers land now, with this vault's root and no seal.
+      for (const h of held.splice(0)) h.release();
+      // Watch every frame for any destination answer, in each place it could show.
+      const seen = new Set();
+      const sections = pane.querySelectorAll('.backlink-section');
+      const look = () => {
+        if (linked() === '7' || sections[0].innerText.includes('DESTINATION [[')) seen.add('linked list');
+        if (sections[0].innerText.includes('DESTINATION AFTER')) seen.add('context lines');
+        if (sections[1].innerText.includes('DESTINATION')) seen.add('unlinked mentions');
+        if (status().startsWith('7 ')) seen.add('status bar');
+      };
+      const t0 = performance.now();
+      while (performance.now() - t0 < 2500) {
+        await new Promise((r) => requestAnimationFrame(r));
+        look();
+      }
+      out.shown = [...seen];
+      out.linked = linked();
+      out.status = status();
+      out.context = [...sections[0].querySelectorAll('.search-result-context')].some((el) => el.textContent.includes('Again [[Burst target]]'));
+      out.unlinked = pane.querySelectorAll('.backlink-section')[1].innerText.replace(/\s+/g, ' ').slice(0, 120);
+    } finally {
+      Object.assign(api, originals);
+    }
+    return out;
+  }, linkedIn);
+  console.log('rollback window', JSON.stringify(roll));
+  check(['backlinks', 'readNote', 'search'].every((n) => roll.held.includes(n)), `the backlinks, unlinked search and context reads were all out when the switch began (${roll.held.join(', ')})`);
+  check(roll.shown.length === 0, `no destination answer is shown after a rollback, at any frame: not in the linked list, the context lines, the unlinked list or the status bar (seen in: ${roll.shown.join(', ') || 'none'})`);
+  check(roll.context, `this vault's context lines are shown after the rollback (${roll.context})`);
+  check(roll.linked === '426', `the pane catches up with this vault after the rollback (${roll.linked})`);
+  check(roll.status === '426 backlinks', `the status bar catches up too (${roll.status})`);
+  check(!roll.unlinked.includes('DESTINATION') && roll.unlinked.length > 0, `the unlinked mentions show this vault's search (${roll.unlinked})`);
 }, { height: 900 });

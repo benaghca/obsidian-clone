@@ -7,13 +7,22 @@
 let root = "";
 let page = "";
 let clock = 0;
+/** Bumped on every backend root change: a round trip A to B to A still reads as a change. */
+let generation = 0;
 const gens = new Map<string, number>();
 const rootWatchers = new Set<() => void>();
 
 export function setBackendRoot(path: string): void {
   if (root === path) return;
   root = path;
+  generation += 1;
   for (const hear of rootWatchers) hear();
+  ownershipMayHaveChanged();
+}
+
+/** Which backend root this is: a reply is this vault's only if the generation is the same when it lands. */
+export function rootGeneration(): number {
+  return generation;
 }
 
 /** Fired when the backend root actually changes. In-flight list reads must not install after this. */
@@ -29,6 +38,7 @@ export function backendRoot(): string {
 /** The vault whose notes, canvases, and settings are on this page. */
 export function setPageVault(path: string): void {
   page = path;
+  ownershipMayHaveChanged();
 }
 
 export function pageVault(): string {
@@ -59,8 +69,54 @@ function writesSealedLazy(): boolean {
 
 let sealedNow = () => false;
 
-export function registerSeal(read: () => boolean): void {
+/** The seal module calls the returned function whenever it seals or unseals. */
+export function registerSeal(read: () => boolean): () => void {
   sealedNow = read;
+  return ownershipMayHaveChanged;
+}
+
+/** A read the page made from its own vault was dropped: a switch held the page, or the backend moved meanwhile. */
+export class VaultMoved extends Error {
+  constructor() {
+    super("vault-moved");
+  }
+}
+
+/**
+ * Run a backend read for this page's vault. It does not start while the page does
+ * not own the backend, and its reply is dropped (VaultMoved) if the backend root
+ * changed at all meanwhile, even to another vault and back: the command runs
+ * against whatever vault the backend has open when it executes.
+ */
+export async function pageRead<T>(read: () => Promise<T>): Promise<T> {
+  if (!pageOwnsDisk()) throw new VaultMoved();
+  const from = generation;
+  const reply = await read();
+  if (generation !== from || !pageOwnsDisk()) throw new VaultMoved();
+  return reply;
+}
+
+let owned = true;
+const regainWatchers = new Set<() => void>();
+
+/**
+ * Hear when the page owns the backend again after it did not: a switch rolled
+ * back. A finished switch reloads the page instead, and one that stays sealed
+ * never calls. Called after the current task, so the switch code runs on first.
+ */
+export function onPageRegainsDisk(hear: () => void): () => void {
+  regainWatchers.add(hear);
+  return () => { regainWatchers.delete(hear); };
+}
+
+function ownershipMayHaveChanged(): void {
+  const now = pageOwnsDisk();
+  const regained = now && !owned;
+  owned = now;
+  if (regained) setTimeout(() => {
+    if (!pageOwnsDisk()) return;
+    for (const hear of [...regainWatchers]) hear();
+  }, 0);
 }
 
 /**
@@ -88,5 +144,6 @@ export function resetBackendRootForTests(): void {
   root = "";
   page = "";
   clock = 0;
+  owned = true;
   gens.clear();
 }

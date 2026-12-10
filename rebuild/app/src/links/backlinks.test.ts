@@ -88,3 +88,23 @@ test("a cached read from one backend vault is not served once the backend is ano
   expect(await read("A.md")).toEqual([]);
   expect(api.backlinks).toHaveBeenCalledTimes(2);
 });
+
+test("a reply sent before a switch that lands after a rollback to the same vault is dropped", async () => {
+  setBackendRoot("/old"); setPageVault("/old");
+  let answer!: (found: Record<string, Backlink[]>) => void;
+  vi.mocked(api.backlinks)
+    .mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }))
+    .mockResolvedValue({ "A.md": [{ from: "Old.md", line: 1, text: "[[A]]" }] });
+  const read = noteBacklinks(workspace());
+  const first = read("A.md");
+  // The native command may run against the destination; the switch then rolls back.
+  sealWrites();
+  setBackendRoot("/new");
+  setBackendRoot("/old");
+  unsealWrites();
+  answer({ "A.md": [{ from: "Destination only.md", line: 1, text: "[[A]]" }] });
+  await expect(first).rejects.toBeInstanceOf(VaultMoved);
+  // Same root, same snapshots as before: the destination answer was not kept.
+  expect(await read("A.md")).toEqual([{ from: "Old.md", line: 1, text: "[[A]]" }]);
+  expect(api.backlinks).toHaveBeenCalledTimes(2);
+});

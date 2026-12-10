@@ -3,6 +3,7 @@
 // that fold a group, "Show N more" rows and highlighted matches.
 
 import { noteName } from "../paths";
+import { pageVault } from "../vaultRoot";
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
 import { icon, type IconName } from "./icons";
@@ -262,7 +263,8 @@ export async function noteText(ws: Workspace, path: string): Promise<string> {
   try {
     // Loaded only when a closed note is read, so importing this file does not touch `window`.
     const { api } = await import("../api");
-    return await api.readNote(path);
+    // Bound to this page's vault: during a switch the backend may already serve another.
+    return await api.readNote(path, pageVault() || undefined);
   } catch {
     return "";
   }
