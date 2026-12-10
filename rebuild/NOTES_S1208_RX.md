@@ -92,7 +92,13 @@ Everything ran in a private headless sway:
   - `test-bases-view-keys` fails "the current view is highlighted on open (null)", "Down moves to \"By status\" (null)" and "one highlight", then stops on "Enter opens \"By status\"".
 - **My test's own first bug.** The first run on this branch failed "typed into the field (null)". The search row's menu item carries `aria-label="Search views"` too, so the query found the row and not the input. A per-keystroke trace showed the typing had worked. The test now asks for `input[aria-label="Search views"]`.
 
-Full suite: running through the gate; the results are added in the next commit.
+**Full suite.** Run once, through the gate. Each of the 121 commands of `test` and `posttest` ran separately, because the `&&` chain stops at the first failure: 116 passed and 5 failed. Then:
+- **`vitest run`.** The runner called it outside npm, where it is not on the PATH. Rerun with `npx vitest run`: 140 files and 2,181 tests pass.
+- **`test-r27a` and `test-r27g`.** "Status bar is a right-hand cluster" and "pills are 13px …" fail. Both already fail on main in this environment (see `NOTES_S1208_SM.md` and `NOTES_S1208_PL.md`).
+- **`test-drawing`.** "Offset embed ln fits" failed once in the suite under load. Rerun alone it passes, on this branch and with fafea20's three files.
+- **`test-web-embeds`.** "With the caret on its line it stays drawn, as an image does" fails alone too, the same way with fafea20's `menu.ts`, `bases/menus.ts` and `bases.css` swapped in. So it fails on main and is not caused by this change. It concerns the editor's web embeds, which RX does not touch.
+
+Tracked screenshots that the runs rewrote were restored.
 
 ## Net line change
 Source +18 / −7, a net of +11:
