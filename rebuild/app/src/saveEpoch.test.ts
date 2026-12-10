@@ -1,5 +1,6 @@
 // Review 4: the page's vault, each window's journal, and path holds.
 // No window is opened.
+import { resetEditGateForTests } from "./editGate";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api, type FileEntry } from "./api";
 import canvasViewSource from "./canvas/view.ts?raw";
@@ -189,6 +190,9 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  // A path hold is tracked work until DONE (S1208 RA review r15); a test whose peer never
+  // sends it must not leave that work to the next test.
+  resetEditGateForTests();
   resetVaultSwitchForTests();
   unsealWrites();
   resetHandoffForTests();

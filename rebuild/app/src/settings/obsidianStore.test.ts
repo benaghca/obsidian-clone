@@ -812,7 +812,7 @@ test("a close that can keep nothing (storage refuses) leaves the window open unl
   const destroy = vi.fn(async () => {});
   const discard = vi.fn(async () => false);
   let handler!: (event: { preventDefault(): void }) => void | Promise<void>;
-  await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushOpenSaves(async () => true), 2_000, { discard });
+  await bindCloseFlush({ onCloseRequested: async (next) => { handler = next; }, destroy }, () => flushOpenSaves(async () => true), 2_000, undefined, discard);
   let closing = handler({ preventDefault() {} });
   await vi.advanceTimersByTimeAsync(3_000);
   await closing;
