@@ -6,10 +6,11 @@
 // state up to date" is an identity check.
 
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
-import { forceParsing, indentUnit } from "@codemirror/language";
+import { forceParsing, indentUnit, syntaxTree } from "@codemirror/language";
 import { insertNewlineContinueMarkupCommand } from "@codemirror/lang-markdown";
 import { Compartment, EditorSelection, EditorState, type Extension, Prec, type StateEffect } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
+import type { SyntaxNode } from "@lezer/common";
 import { kept } from "../memo";
 import { APP, defaults, type SettingsOf } from "../settings/schema";
 import { autoConvertHTML } from "./clipboard";
@@ -37,10 +38,34 @@ const NONE: Extension = [];
 // most 100 ms, as the list commands in format.ts do. A plain line skips that.
 const continueMarkup = insertNewlineContinueMarkupCommand({ nonTightLists: false });
 const MARKUP_LINE = /^(?:\s|>|[-+*](?:\s|$)|\d+[.)])/;
+// Enter on an empty quote line (nothing after its ">" marks) leaves the quote, or
+// steps out one level, at once, as Obsidian does; CodeMirror's command only does that
+// on a second empty quote line in a row. When the quote has text on the line above,
+// the emptied line stays as the separator (blank, or ">" for an outer quote) and the
+// caret goes below it: without it, text typed next would be a lazy continuation of the
+// quote's paragraph and be drawn in the quote. Two empty quote lines in a row are
+// still CodeMirror's: it clears both, which leaves the same blank separator.
+const EMPTY_QUOTE = /^([\s>]*?)>\s*$/;
+const leaveQuote = (view: EditorView) => {
+  const { state } = view, range = state.selection.main, line = state.doc.lineAt(range.head);
+  const outer = EMPTY_QUOTE.exec(line.text)?.[1];
+  if (outer === undefined || state.selection.ranges.length > 1 || !range.empty || range.head <= line.from + outer.length) return false;
+  let quote: SyntaxNode | null = syntaxTree(state).resolveInner(line.from + outer.length + 1, -1);
+  while (quote && quote.name !== "Blockquote") {
+    if (/^(?:FencedCode|CodeBlock|HTMLBlock)$/.test(quote.name)) return false;
+    quote = quote.parent;
+  }
+  if (!quote) return false;
+  const above = quote.from < line.from ? state.doc.line(line.number - 1).text : null;
+  if (above !== null && EMPTY_QUOTE.exec(above)?.[1] === outer) return false;
+  const insert = above === null ? outer : outer.trimEnd() + state.lineBreak + outer;
+  view.dispatch({ changes: { from: line.from, to: line.to, insert }, selection: { anchor: line.from + insert.length }, scrollIntoView: true, userEvent: "input" });
+  return true;
+};
 const continueList = (view: EditorView) => {
   const head = view.state.selection.main.head;
   if (MARKUP_LINE.test(view.state.doc.lineAt(head).text)) forceParsing(view, head, 100);
-  return continueMarkup(view);
+  return leaveQuote(view) || continueMarkup(view);
 };
 const smartLists = Prec.high(
   keymap.of([

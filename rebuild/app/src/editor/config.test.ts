@@ -101,3 +101,29 @@ test("Enter in a long note just opened continues a list there, and parses nothin
   expect(list.enter()).toBe(true);
   expect(list.state.doc.lineAt(list.state.selection.main.head).text).toBe("- ");
 });
+
+test("Enter on an empty quote line leaves the quote, or one level of it, at once", () => {
+  const enter = (doc: string, anchor = doc.length) => {
+    const view = editor(doc, anchor);
+    const handled = view.enter();
+    const { state } = view, head = state.selection.main.head, text = state.doc.toString();
+    return handled ? text.slice(0, head) + "|" + text.slice(head) : null;
+  };
+  // S1208 SE: it took a second empty "> " line; the first one now ends the quote.
+  expect(enter("> [!note] Call\n> Bring the plan.\n> ")).toBe("> [!note] Call\n> Bring the plan.\n\n|");
+  expect(enter("> a\n>")).toBe("> a\n\n|");
+  expect(enter("> > a\n> > ")).toBe("> > a\n>\n> |");
+  expect(enter("> one\n> \n> two", 8)).toBe("> one\n\n|\n> two");
+  expect(enter("- item\n  > q\n  > ")).toBe("- item\n  > q\n\n  |");
+  expect(enter("> - a\n> ")).toBe("> - a\n\n|"); // the empty quote line a list in it ended on
+  // Nothing in the quote above: the marks go and the caret stays.
+  expect(enter("> ")).toBe("|");
+  expect(enter("text\n\n> ")).toBe("text\n\n|");
+  // Two empty quote lines in a row are still CodeMirror's, with the same result.
+  expect(enter("> a\n>\n> ")).toBe("> a\n\n|");
+  // Not a quote, or not at its end: CodeMirror's command or a plain newline.
+  expect(enter("```\n> \n```", 6)).toBe(null);
+  expect(enter("> a\n> ", 4)).toBe(null);
+  expect(enter("> a\n> b")).toBe("> a\n> b\n> |");
+  expect(enter("- a\n- ")).toBe("- a\n|");
+});
