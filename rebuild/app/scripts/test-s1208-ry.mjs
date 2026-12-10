@@ -195,9 +195,25 @@ await withBrowser(async ({ send, run, press, move, check }) => {
   await sleep(400);
   const rolled = await read('RY rolled.md', 'due');
   const shows = await run((selector) => document.querySelector(selector).value, field('date'));
-  // Chromium's field writes the month itself (its change after each part): 2026-11-02 is the last value
-  // saved when the draft starts. WebKitGTK keeps 2026-12-02 (real-app-date.sh, Rolled).
-  check(rolled === '2026-11-02' && shows === '2026-11-02', `an unfinished draft, left, keeps the last value saved (saved ${rolled}, shows ${shows})`);
+  // Chromium sends change after each part it fills; nothing is written until the field is left.
+  check(rolled === '2026-12-02' && shows === '2026-12-02', `an unfinished draft over a date, left, keeps the date saved before (saved ${rolled}, shows ${shows})`);
+
+  // Review r3: a part typed wrong over a date. Chromium's change after the first digit (01, or 03 for
+  // the day) must not write it, and leaving goes back to the date saved before the typing.
+  for (const [name, part, keys] of [['thirteen', 'month', '13'], ['thirtynine', 'day', '39']]) {
+    await open(`RY ${name}.md`, 'due: 2026-12-02');
+    at = await parts(field('date'));
+    await tap(at[part]);
+    await type(keys[0]);
+    await sleep(500);
+    const first = await read(`RY ${name}.md`, 'due');
+    await type(keys.slice(1));
+    await tap(at.away);
+    await sleep(500);
+    const left = await read(`RY ${name}.md`, 'due');
+    const shown = await run((selector) => document.querySelector(selector).value, field('date'));
+    check(first === '2026-12-02' && left === '2026-12-02' && shown === '2026-12-02', `${keys} typed in the ${part} of 2026-12-02 leaves it saved and shown (after ${keys[0]}: ${first}, left: ${left}, shows ${shown})`);
+  }
 
   // A value changed outside the field (here, the note's text) still shows in it.
   await open('RY outside.md', 'when: 2026-11-03T21:45');

@@ -51,6 +51,12 @@ note "Shortyear" "due:"
 note "Minutes" "when:"
 note "Rolled" "due: 2026-12-02"
 note "Chosen" "due: 2026-12-02"
+note "Thirteen" "due: 2026-12-02"
+note "Thirtynine" "due: 2026-12-02"
+note "Seconds" "when: 2026-12-02T08:15:37"
+note "Sixtynine" "when:"
+note "Samepick" "due: 2026-12-02"
+note "Badpick" "due: 2026-12-02"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -94,7 +100,8 @@ tap() { pointer move "$1" "$2"; sleep 0.3; pointer down; sleep 0.08; pointer up;
 FAILED=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; FAILED=1; }
-saved() { sed -n "s/^$2: *//p" "$VAULT/$1.md"; }
+# The value saved, or <missing> when the note has no such line (an empty value is a line with nothing after it).
+saved() { grep -q "^$2:" "$VAULT/$1.md" && sed -n "s/^$2: *//p" "$VAULT/$1.md" || echo "<missing>"; }
 open() { ctrl o; sleep 1; wt -d 110 "$1"; sleep 1; wt -k Return; sleep 2.5; }
 sleep "${BOOT:-25}"
 shot boot
@@ -163,6 +170,44 @@ wait $typing
 tap $AWAY; sleep 1.2
 shot Chosen-away
 check Chosen 2026-11-10
+# Review r3: a part typed wrong over a date leaves the date saved before; cleared seconds are none;
+# seconds typed as 69 are refused and a click goes back to them; a calendar choice of the date a draft
+# shows, or after a part typed wrong, is written. Keyboards stay connected where a draft must stay live.
+case_ Thirteen "$MONTH" "-d 120 13"; check Thirteen 2026-12-02
+case_ Thirtynine "$DAY" "-d 120 39"; check Thirtynine 2026-12-02
+case_ Seconds "$MONTH" "-d 120 110320260945 -k BackSpace -d 120 p" when; check Seconds 2026-11-03T21:45 when
+open Sixtynine
+tap $MONTH; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -d 120 11/03/2026 -k space -d 120 09:45:69p -s 4000 -k Escape -s 600 -d 120 30 -s 1500 -k Shift_L & typing=$!
+sleep 4
+shot Sixtynine-typed
+tap $MONTH
+wait $typing
+shot Sixtynine-fixed
+tap $AWAY; sleep 1.2
+check Sixtynine 2026-11-03T21:45:30 when
+pick_() {
+  local name=$1 keys=$2 x=$3 y=$4
+  open "$name"
+  tap $MONTH; sleep 1.2
+  wt -k Escape; sleep 0.6
+  wt $keys -s 7000 -k Shift_L & typing=$!
+  sleep 2.5
+  shot "$name-typed"
+  tap $ICON; sleep 1.5
+  shot "$name-calendar"
+  tap "$x" "$y"; sleep 1
+  shot "$name-chosen"
+  wait $typing
+  tap $AWAY; sleep 1.2
+}
+# The draft shows November 2; the calendar opens on it, and the 2nd is clicked. GTK's calendar sends
+# nothing for the day it already has selected (it stays open, Samepick-chosen.png), so there is no
+# choice to write: the draft is left unfinished and the date saved before stays.
+pick_ Samepick "-d 120 1103 -k Left -k BackSpace" 595 320; check Samepick 2026-12-02
+# 13 typed in the month (WebKitGTK shows 12), then the 15th of December clicked.
+pick_ Badpick "-d 120 13" 627 339; check Badpick 2026-12-15
 # Ctrl+V of a date: the native field takes no paste; nothing changes.
 printf '2026-11-03' > "$OUT/clip.txt"
 wl-copy --foreground < "$OUT/clip.txt" & COPY=$!

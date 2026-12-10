@@ -59,6 +59,7 @@ function field(value: string, engine: "webkitgtk" | "chromium", { quiet = false,
     let prevented = false;
     fire("keydown", { shiftKey: false, ...e, preventDefault: () => (prevented = true) });
     if (!prevented) native((e as { key: string }).key);
+    fire("keyup", { ...e, preventDefault: () => {} });
     return prevented;
   };
   return {
@@ -78,11 +79,52 @@ function field(value: string, engine: "webkitgtk" | "chromium", { quiet = false,
       fire("blur");
       focused = input.value;
     },
-    /** A date chosen in the calendar. */
+    /** A date chosen in the calendar: no key is down. The field sends nothing if the date is the one it shows. */
     pick: (date: string) => {
+      if (date === input.value) return;
       input.value = date;
+      fire("input");
       fire("change");
     },
+  };
+}
+
+/**
+ * A datetime-local field (en-US, with seconds): the keys this takes, and digits the field takes
+ * itself, given with the value the field then shows.
+ */
+function clock(value: string, today: Date) {
+  const listeners: Record<string, Listener[]> = {};
+  const classes = new Set<string>();
+  const input = {
+    type: "datetime-local",
+    step: "1",
+    lang: "en-US",
+    value,
+    validity: { valid: true },
+    classList: { toggle: (c: string, on: boolean) => (on ? classes.add(c) : classes.delete(c)), remove: (c: string) => classes.delete(c) },
+    addEventListener: (t: string, fn: Listener) => (listeners[t] ??= []).push(fn),
+  };
+  const fire = (t: string, e: object = {}) => listeners[t]?.forEach((fn) => fn(e as never));
+  const written: string[] = [];
+  typeDates(input as unknown as HTMLInputElement, () => written.push(input.value), () => today);
+  const key = (key: string, shows?: string) => {
+    let prevented = false;
+    fire("keydown", { key, shiftKey: false, preventDefault: () => (prevented = true) });
+    if (!prevented && shows !== undefined) {
+      input.value = shows;
+      fire("input");
+    }
+    fire("keyup", { key, preventDefault: () => {} });
+  };
+  return {
+    input,
+    written,
+    key,
+    type: (keys: string) => [...keys].forEach((k) => key(k)),
+    partial: () => classes.has("is-partial"),
+    click: () => fire("mousedown"),
+    blur: () => fire("blur"),
   };
 }
 
@@ -106,8 +148,8 @@ describe("typing a date as digits", () => {
       f.type("11032026");
       expect(f.input.value).toBe("2026-11-03");
       f.blur();
-      // Chromium writes each part as it fills (November 2 first); WebKitGTK only when left.
-      expect(f.written).toEqual(engine === "webkitgtk" ? ["2026-11-03"] : ["2026-01-02", "2026-11-02", "2026-11-03"]);
+      // Chromium sends change after each digit; nothing is written until the field is left.
+      expect(f.written).toEqual(["2026-11-03"]);
     });
 
     test(`${engine}: a single-digit month moves on at once (4 then 15 then 2027)`, () => {
@@ -204,6 +246,42 @@ describe("typing a date as digits", () => {
     expect([h.input.value, h.written]).toEqual(["2026-04-02", []]);
   });
 
+  for (const engine of ["webkitgtk", "chromium"] as const) {
+    test(`${engine}: a part typed wrong over a date leaves the date saved before: 13 as a month, 39 as a day, nothing written`, () => {
+      const f = field("2026-12-02", engine);
+      f.type("13");
+      f.blur();
+      expect([f.input.value, f.written]).toEqual(["2026-12-02", []]);
+      const g = field("2026-12-02", engine);
+      g.click(1);
+      g.type("39");
+      g.blur();
+      expect([g.input.value, g.written]).toEqual(["2026-12-02", []]);
+      const h = field("2026-12-02", engine);
+      h.type("1103");
+      h.keys(["ArrowLeft", "Backspace"]);
+      h.blur();
+      expect([h.input.value, h.written]).toEqual(["2026-12-02", []]);
+    });
+  }
+
+  test("a calendar choice wins over a draft showing the same date, and over a part typed wrong", () => {
+    const f = field("2026-12-02", "webkitgtk");
+    f.type("1103");
+    f.keys(["ArrowLeft", "Backspace"]);
+    expect(f.input.value).toBe("2026-11-02");
+    // The calendar shows the draft's date; choosing another day of it is a choice, written at once.
+    f.pick("2026-11-15");
+    expect(f.written).toEqual(["2026-11-15"]);
+    f.blur();
+    expect([f.input.value, f.written]).toEqual(["2026-11-15", ["2026-11-15"]]);
+    const g = field("2026-12-02", "webkitgtk");
+    g.type("13");
+    g.pick("2026-12-15");
+    g.blur();
+    expect([g.input.value, g.written]).toEqual(["2026-12-15", ["2026-12-15"]]);
+  });
+
   test("a calendar choice during an unfinished date wins, and leaving doesn't undo it", () => {
     const f = field("2026-12-02", "webkitgtk");
     f.type("1103");
@@ -272,39 +350,52 @@ describe("typing a date as digits", () => {
   });
 
   test("a datetime takes its time parts and AM or PM; a colon after an hour that moved on doesn't skip the minutes", () => {
-    const listeners: Record<string, Listener[]> = {};
-    const input = {
-      type: "datetime-local",
-      step: "1",
-      lang: "en-US",
-      value: "",
-      validity: { valid: true },
-      classList: { toggle: () => {}, remove: () => {} },
-      addEventListener: (t: string, fn: Listener) => (listeners[t] ??= []).push(fn),
-    };
-    const written: string[] = [];
-    typeDates(input as unknown as HTMLInputElement, () => written.push(input.value), () => new Date(2026, 11, 10, 8, 15));
-    for (const key of "11032026 09:45:00p") listeners.keydown.forEach((fn) => fn({ key, shiftKey: false, preventDefault: () => {} } as never));
-    listeners.blur.forEach((fn) => fn({} as never));
-    expect(written).toEqual(["2026-11-03T21:45"]);
+    const c = clock("", new Date(2026, 11, 10, 8, 15));
+    c.type("11032026 09:45:00p");
+    c.blur();
+    expect(c.written).toEqual(["2026-11-03T21:45"]);
   });
 
   test("an empty datetime takes a time to the minute: seconds may be left out", () => {
-    const listeners: Record<string, Listener[]> = {};
-    const input = {
-      type: "datetime-local",
-      step: "1",
-      lang: "en-US",
-      value: "",
-      validity: { valid: true },
-      classList: { toggle: () => {}, remove: () => {} },
-      addEventListener: (t: string, fn: Listener) => (listeners[t] ??= []).push(fn),
+    const c = clock("", new Date(2026, 11, 10, 8, 15, 30));
+    c.type("11/03/2026 09:45P");
+    c.blur();
+    expect(c.written).toEqual(["2026-11-03T21:45"]);
+  });
+
+  test("seconds: cleared ones are none, minutes typed again drop the old ones, a day typed alone keeps them", () => {
+    const over = (keys: string[]) => {
+      const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+      c.key("1", "2026-01-02T08:15:37");
+      c.key("1", "2026-11-02T08:15:37");
+      keys.forEach((k) => c.key(k));
+      c.blur();
+      return c.written;
     };
-    const written: string[] = [];
-    typeDates(input as unknown as HTMLInputElement, () => written.push(input.value), () => new Date(2026, 11, 10, 8, 15, 30));
-    for (const key of "11/03/2026 09:45P") listeners.keydown.forEach((fn) => fn({ key, shiftKey: false, preventDefault: () => {} } as never));
-    listeners.blur.forEach((fn) => fn({} as never));
-    expect(written).toEqual(["2026-11-03T21:45"]);
+    expect(over([..."0320260945", "Backspace", "p"])).toEqual(["2026-11-03T21:45"]);
+    expect(over([..."0320260945p"])).toEqual(["2026-11-03T21:45"]);
+    expect(over([..."032026094530p"])).toEqual(["2026-11-03T21:45:30"]);
+    const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    c.key("1", "2026-12-01T08:15:37");
+    c.key("5", "2026-12-15T08:15:37");
+    c.type("2027");
+    c.blur();
+    expect(c.written).toEqual(["2027-12-15T08:15:37"]);
+  });
+
+  test("seconds typed past their range (69) are refused, and a click goes back to them", () => {
+    const c = clock("", new Date(2026, 11, 10, 8, 15));
+    c.type("11/03/2026 09:45:69P");
+    expect(c.partial()).toBe(true);
+    c.click();
+    c.type("30");
+    expect(c.partial()).toBe(false);
+    c.blur();
+    expect(c.written).toEqual(["2026-11-03T21:45:30"]);
+    const d = clock("", new Date(2026, 11, 10, 8, 15));
+    d.type("11/03/2026 09:45:69P");
+    d.blur();
+    expect([d.input.value, d.written]).toEqual(["", []]);
   });
 
   test("keys with Ctrl, Enter and Escape are left to the field, even while it fills the parts", () => {

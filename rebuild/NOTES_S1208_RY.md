@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r2 (what r1 and r2 changed are under "Review r1 fixes" and "Review r2 fixes").
+As of review r3 (what each review changed is under "Review r1 fixes", "Review r2 fixes" and "Review r3 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -51,7 +51,16 @@ As of review r2 (what r1 and r2 changed are under "Review r1 fixes" and "Review 
   - seconds may be left out;
   - no part was typed past its range.
   - Otherwise the field goes back to the last value saved, and nothing is written.
-- **One writer.** `typeDates` also takes the field's native `change`. A calendar choice wins over a draft. Digits the field took itself are checked the same way before they are written (13 as a month, which WebKitGTK shows as 12, or a year of two digits).
+- **One writer, on leaving.** Typing writes nothing until the field is left, whether the field took the digits itself or Grove did.
+  - The field's own digits get the same checks (13 as a month, which WebKitGTK shows as 12, or a year of two digits).
+  - Chromium's `change` after each part it fills writes nothing, so a part typed wrong never leaves another date saved.
+  - Leaving an unfinished or wrong entry goes back to the date saved before the typing began.
+- **A calendar choice** (a value the field takes with no key down: `input` with no key between keydown and keyup) is written at once and ends any draft or wrong part.
+- **Seconds:**
+  - Untouched seconds are kept when another part is edited.
+  - Typing the minutes again sets seconds not typed to none.
+  - Backspace on the seconds clears them to none, not to the old ones.
+- **A digit where no digit fits** (AM/PM) right after a part moved on by itself stays with that part: seconds typed 69 are 69, refused. Anywhere else it is dropped, never left to the field underneath.
 - **A click on the field:**
   - Unfinished: Grove goes on at the first blank part.
   - Finished: the date is written, and the field takes the keys itself again.
@@ -126,9 +135,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r2:
-- **App source:** `dateTyping.ts` +286 (new), `properties.ts` +27/-4, `properties.css` +4.
-- **Tests:** `dateTyping.test.ts` +316 (new), `test-s1208-ry.mjs` +212 (new), `real-app-date.sh` +180 (new).
+Against `c6fd9f4`, after review r3:
+- **App source:** `dateTyping.ts` +319 (new), `properties.ts` +27/-4, `properties.css` +4.
+- **Tests:** `dateTyping.test.ts` +407 (new), `test-s1208-ry.mjs` +228 (new), `real-app-date.sh` +225 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -140,7 +149,11 @@ Against `c6fd9f4`, after review r2:
 - **Tab and Shift+Tab past the field's ends** move to the next or previous focusable control in document order (`tabAway`), not through the browser's own focus navigation.
 - **When a digit changes nothing and two parts show it** (a 4 typed on April 4, or a 1 on 01/01), the part stays unknown until a digit changes something. Review r2 asked to change this only if it could be done safely; it wasn't changed (see "Review r2 fixes").
 - **Leaving the window in the middle of a date ends it.** WebKitGTK blurs the field when its window loses keyboard focus, so an unfinished draft goes back to the last value saved, and a whole one is written. Seen in the real app with the probe described under "Review r2 fixes".
-- **In Chromium the field writes each part itself** (its `change` after each part, as Obsidian's Electron field does). So there, the last value saved can include the parts typed before Grove took over.
+- **The calendar can't choose the date the field already shows.**
+  - GTK's calendar sends nothing for the day it already has selected; it stays open. A native field behaves the same way.
+  - So with an unfinished draft showing November 2, clicking the 2nd chooses nothing. Leaving keeps the date saved before (real app, Samepick).
+  - Chromium's picker likewise sends no event for an unchanged value.
+- **The headless Chromium test reads notes through the browser mock backend,** not files on disk: there is no disk there. The WebKitGTK script reads the files. Since r3 it tells a missing line from an empty value.
 - **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked.
 - **Paste into a date field** does nothing, as before. Obsidian's native field doesn't take a paste either.
 - **Not checked in Obsidian itself;** its behaviour above is from its public help and forum.
@@ -261,3 +274,61 @@ The three blockers had one cause: the first version read its own seeded and clam
 - Screenshots the run rewrote were restored.
 
 **Integration (not done now, as asked):** `package.json`'s test line conflicts with main `c8158f5`. Keep both sides.
+
+## Review r3 fixes (Codex, 9ad54b5: FAIL)
+
+**Blocker: an invalid edit of an existing date left another date saved in Chromium.**
+- **Fixed:** typing writes nothing until the field is left. Chromium's `change` after each digit, or after each part it fills, is no longer written.
+- On leaving, the field's own digits get the same checks as Grove's. An entry that is unfinished or wrong goes back to the date saved before the typing began.
+- **On 2026-12-02 in headless Chromium:**
+  - month `13`: the note still holds 2026-12-02 after the 1 and after leaving.
+  - day `39`: the same.
+  - `1103`, Left, Backspace, then leaving: 2026-12-02.
+- **On 9ad54b5:** after the 1 the note holds 2026-01-02, after the 3 it holds 2026-12-03, and the Rolled case saves 2026-11-02.
+
+**Should-fix: a calendar choice could be dropped during a draft.**
+- **Fixed:** a calendar choice is told apart by how it arrives, not by its value. The field takes a value with no key down (`input` with no key between keydown and keyup).
+  - Such a choice is written at once, ends the draft and clears any part marked wrong.
+  - Typed values, and WebKitGTK's `change` on leaving, wait for leaving.
+- **Real app:**
+  - Badpick: `13` in the month, then the 15th clicked, saves 2026-12-15 (9ad54b5: 2026-12-02).
+  - Chosen still saves 2026-11-10.
+- **Real app, the date the draft already shows (Samepick):** the draft shows November 2, and the 2nd is clicked in the calendar.
+  - GTK's calendar sends nothing for its selected day. It stays open (`Samepick-chosen.png`), and no `input` or `change` reaches the page.
+  - So there is no choice to write, and leaving keeps 2026-12-02. A native field behaves the same way (Known gaps).
+
+**Should-fix: cleared seconds came back as the old ones.**
+- **Fixed:** Backspace or Delete on the seconds clears them to none. Typing the minutes again sets seconds not typed to none. A part edited alone (a day) keeps the seconds.
+- Over `2026-12-02T08:15:37`:
+  - `110320260945`, Backspace, `p` saves `2026-11-03T21:45` (real app, Seconds; 9ad54b5: `T21:45:37`).
+  - The same without Backspace also gives `T21:45`.
+  - The day typed alone then the year gives `2027-12-15T08:15:37`.
+
+**Should-fix: a click on a wrong seconds draft went to the day.**
+- **Fixed:** the click goes to the first wrong part, seconds included.
+- **Also fixed:** before, seconds typed as 69 could not be wrong. A 6 fills the seconds and moves on (as in the native field), and the 9 then fell through to the native field underneath, changing whichever part that was on.
+  - Now a digit where none fits (AM/PM), right after a part moved on by itself, stays with that part. 69 is refused, and a click goes back to the seconds.
+  - Anywhere else such a digit is dropped.
+- **Real app, Sixtynine:** `11/03/2026 09:45:69p`, a click, then `30` saves `2026-11-03T21:45:30`. On 9ad54b5 it saves `T21:45:06`.
+
+**Nit: missing versus empty.**
+- `real-app-date.sh` now reports `<missing>` when the note has no such line, so its nothing-saved checks need the line present and empty.
+- The headless Chromium test already told them apart (`null` for no line). It reads through the browser's mock backend because there is no disk there (Known gaps).
+
+**Tests:**
+- **`real-app-date.sh` (WebKitGTK, private headless sway, 28 cases):** six new cases: Thirteen, Thirtynine, Seconds, Sixtynine, Samepick, Badpick.
+  - On 9ad54b5 four fail: Seconds, Sixtynine, Badpick, and Samepick, which then expected the 2nd to be chosen.
+  - All 28 pass now. Output: `/tmp/grove-s1208-ry-app.xUsfiF` (9ad54b5), `/tmp/grove-s1208-ry-app.o9zCTk` (now).
+- **`test-s1208-ry.mjs` (headless Chromium, 22 checks):** the Rolled check now expects 2026-12-02. Two new checks for the invalid edit of an existing date (month 13, day 39), with a read after the first digit.
+  - All three fail on 9ad54b5; all 22 pass now.
+- **`dateTyping.test.ts` (32 tests):** 5 fail on 9ad54b5.
+  - The simulated field now sends keyup after each key.
+  - A calendar choice there sends `input` then `change`, and nothing for the date already shown.
+
+**Full run after r3:**
+- tsc passes. 117 of the 123 test and posttest commands pass, with `vitest run` and `test-s1208-ry.mjs` among them.
+- The five main also fails stay the same.
+- `test-drawing` ("Offset embed ln fits") failed under load again and passed twice alone.
+- Screenshots the run rewrote were restored.
+
+**Integration (not done now, as asked):** `package.json`'s test line conflicts with main `dbcbdbf`. Keep every test command from both sides.
