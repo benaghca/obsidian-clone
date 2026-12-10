@@ -142,12 +142,21 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
     el.style.backgroundPosition = `${x}px ${y}px`;
   }
   const schedule = () => { frame ||= requestAnimationFrame(draw); };
+  // Obsidian's fit: the bounds with 5% room on each side of the pane. Where that reaches under
+  // the controls column (a split, a narrow pane), the bounds fit the room left of it instead,
+  // 8px clear of it.
   function fit(next = bounds, max = 1) {
     if (held || !next || !width || !height) return;
     stopGlide();
     gesture = false; flushBand = true;
-    state = { path, cx: (next.left + next.right) / 2, cy: (next.top + next.bottom) / 2,
-      scale: clamp(Math.min(max, width / (Math.max(1, next.right - next.left) * 1.1), height / (Math.max(1, next.bottom - next.top) * 1.1))) };
+    const w = Math.max(1, next.right - next.left), h = Math.max(1, next.bottom - next.top);
+    const fitIn = (room: number) => clamp(Math.min(max, room / (w * 1.1), height / (h * 1.1)));
+    let scale = fitIn(width), shift = 0;
+    const room = controls.offsetLeft - 8;
+    if (controls.offsetWidth && room > width / 2 && (width + w * scale) / 2 > controls.offsetLeft && (height - h * scale) / 2 < controls.offsetTop + controls.offsetHeight) {
+      scale = fitIn(room); shift = (width - room) / 2 / scale;
+    }
+    state = { path, cx: (next.left + next.right) / 2 + shift, cy: (next.top + next.bottom) / 2, scale };
     draw();
   }
   function zoom(scale: number, x = width / 2, y = height / 2) {
