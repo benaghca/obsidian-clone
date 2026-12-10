@@ -299,6 +299,22 @@
   grid-row: 1 / span 2;
   color: var(--text-faint);
 }
+/* A note in a folder: its name, and the folder on a second, smaller line. */
+.cm-editor .cm-tooltip.cm-link-suggest > ul > li.mod-in-folder {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  min-height: 47.1px;
+}
+.cm-editor .cm-tooltip.cm-link-suggest > ul > li.mod-in-folder .cm-completionDetail {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 18px;
+}
 .cm-editor .cm-tooltip.cm-link-suggest > ul > li[aria-selected] {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
