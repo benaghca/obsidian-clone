@@ -27,6 +27,7 @@ type El = {
   setAttribute: (key: string, value: string) => void;
   addEventListener: (type: string, fn: (event: { preventDefault: () => void; target: El }) => void) => void;
   click: () => void;
+  cloneNode: () => El;
 };
 
 function createElement(tag: string): El {
@@ -49,7 +50,13 @@ function createElement(tag: string): El {
       (el.listeners[type] ??= []).push(fn);
     },
     click() {
-      for (const fn of el.listeners.click ?? []) fn({ preventDefault() {}, target: el });
+      for (const fn of el.listeners.click ?? []) fn({ preventDefault() {}, stopPropagation() {}, target: el } as never);
+    },
+    cloneNode() {
+      const copy = createElement(tag);
+      copy.attrs = { ...el.attrs };
+      copy.children = el.children.map((child) => (typeof child === "string" ? child : child.cloneNode()));
+      return copy;
     },
   };
   return el;
@@ -70,7 +77,7 @@ function find(el: El, pred: (node: El) => boolean): El | undefined {
 
 beforeEach(() => {
   io.searchEmbedded.mockReset();
-  vi.stubGlobal("document", { createElement });
+  vi.stubGlobal("document", { createElement, createElementNS: (_ns: string, tag: string) => createElement(tag) });
   vi.stubGlobal("window", new EventTarget());
   vi.useFakeTimers();
 });
@@ -153,6 +160,14 @@ describe("embedded query search", () => {
       expect(open).toHaveBeenCalledTimes(1);
       expect(open).toHaveBeenCalledWith("A note.md", 2);
       expect(find(parent, (node) => node.attrs["data-from"] === "0")?.children).toContain("alpha");
+      // The row's chevron shows its whole line ("Show more context") without opening the note.
+      const row = find(parent, (node) => node.attrs["data-line"] === "2")!;
+      const chevron = find(row, (node) => node.className.includes("backlink-context-toggle"))!;
+      expect(chevron.attrs["aria-label"]).toBe("Show more context");
+      chevron.click();
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(row.className).toContain("is-expanded");
+      expect(chevron.attrs["aria-label"]).toBe("Hide context");
 
       refreshEmbeddedQueries();
       await vi.advanceTimersByTimeAsync(400);

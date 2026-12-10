@@ -15,7 +15,7 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
 - **Fix, CSS only** (`src/styles/tabs.css`):
   - A second container query, `@container (width < 72px)` (a tab under 78 px), hides the × on inactive, unpinned tabs.
   - It also drops the title's hover fade there, as there is no button for it to fade under.
-  - A click anywhere on such a tab now selects it.
+  - A click on such a tab's title or view icon now selects it. A linked tab's unlink icon still takes its own click (it unlinks).
 - **This is RD's suggestion,** at a threshold that covers base and canvas tabs. Below 78 px, the 20 px × covers more than half of a view tab's title room (7 px padding, 16 px icon, 2 px gap, then the title).
 - **Closing is kept:**
   - The active tab still shows its × down to 53 px, and clicking it closes the tab.
@@ -38,13 +38,21 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
   - Each excerpt runs from about 60 characters before a hit to 60 after it, cut at a word boundary.
   - Excerpts start from the first hit that is *displayed*. A hit inside a list, task or quote marker that the row drops no longer anchors the excerpt.
   - Repeats of a word past its excerpt are left out of the compact row. That is what keeps a long repeating paragraph short.
-  - A *different* matched word further along gets its own excerpt, after "…". Every distinct term on the line stays visible.
-  - **"Show more context"** (the row's chevron, or the pane-wide option) now shows the whole matching line with every hit highlighted, in Search and Backlinks. So every match, including a repeated word or a second link to the same note, is visible and clickable from its row.
+  - A *different* matched text further along (case counts) gets its own excerpt, after "…".
+  - A compact row has a total budget of about 240 characters (four windows). Past that, the rest is one click away.
+  - A line whose only hit is in its list/quote marker shows the start of its body, cut the same way.
+  - **"Show more context"** (the row's chevron, or the pane-wide option) shows the whole matching line, marker included, with every hit highlighted.
+    - It works in Search, in Backlinks and, since r2, in embedded query blocks.
+    - So every match, including a repeated word or a second link to the same note, is visible and clickable from its row.
   - A cut with no space nearby moves off the middle of a surrogate pair, so an emoji is never split.
   - Short lines are shown whole, as before, and the note's result count is unchanged.
   - Highlights keep their source columns, so clicking one opens the note at that match.
 - **Where it applies.** `snippetParts` is shared, so the Search view, Backlinks/unlinked-mention rows and embedded query blocks all get the shorter rows.
   - In Backlinks only the row's display changed: one argument in `mentionRow`. The pane's refresh code is untouched.
+  - **Embedded query rows** (`editor/queryBlock.ts`) get the same hover chevron.
+    - It toggles the row between the compact excerpt and the whole line the index sent. The native command caps that at the line's first 240 characters and 16 hits (`clip_embedded` in `search.rs`), so text past the cap is not in the payload.
+    - Clicking the row (not the chevron) still opens the note at that line, as before.
+    - An expanded row wraps; a compact one stays on one line as before.
 - **Obsidian comparison: not observed,** for the same reason as item 3. What is on disk:
   - `PROPERTIES_SEARCH_NOTES.md:53` and `CLEANUP2_TASK.md:66` record that Obsidian's search wraps long result lines rather than cutting them to one line. Grove wraps too (`pre-wrap`).
   - `ROUND27N_NOTES.md:37` records Obsidian's hover chevron per row for "Show more context", which Grove has. That chevron is now the way to see a long line whole.
@@ -74,8 +82,8 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
 
 ## Tests
 
-- `node scripts/test-s1208-rt.mjs`: 25 checks after review r1, added to `npm test` after `test-s1208-pl.mjs`.
-- `npx vitest run src/shell/mentions.test.ts`: 14 passed after review r1.
+- `node scripts/test-s1208-rt.mjs`: 35 checks after review r2, added to `npm test` after `test-s1208-pl.mjs`.
+- `npx vitest run src/shell/mentions.test.ts`: 18 passed after review r2.
 - `node scripts/test-tabs.mjs` passes. Five T1 checks needed an update, and nothing else in it changed.
   - The checks are: linked note, graph and canvas tabs at their minimum width; inactive graph and canvas tabs at 53 px.
   - They measured the gap between an icon and the hover ×. With the × now hidden on those inactive narrow tabs, its empty box read as a negative gap.
@@ -89,24 +97,32 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
 
 ## Net line change
 
-Against `128cd15`, after review r1:
+Against `128cd15`, after review r2:
 
-- **App source: +69 / -22.**
-  - `mentions.ts` +47/-16
+- **App source: +125 / -31.**
+  - `mentions.ts` +58/-19
+  - `queryBlock.ts` +31/-3
   - `tabs.css` +16
+  - `blocks.css` +9
+  - `searchView.ts` +4/-3
   - `sideView.ts` +3/-3
   - `backlinksView.ts` +2/-2
-  - `searchView.ts` +1/-1
+  - `sideViews.css` +2/-1
 - **Tests:**
-  - `mentions.test.ts` +44
-  - `test-s1208-rt.mjs` new, 188 lines
+  - `mentions.test.ts` +80
+  - `queryBlock.test.ts` +17/-2
+  - `test-s1208-rt.mjs` new, 249 lines
   - `test-tabs.mjs` +5/-4
 - **`package.json`:** one command added.
 
 ## Known gaps
 
 - Obsidian was not observed for either item (see above).
-- In a compact row, repeats of a word past its excerpt aren't highlighted. "Show more context" shows them all.
+- In a compact row, repeats of a word past its excerpt, and anything past the row's budget, aren't shown. "Show more context" shows them all.
+- In an embedded query, "Show more context" can only show what the index sends: the first 240 characters and 16 hits of the line.
+- **Pre-existing, not fixed here (logged per review r2):** with no native spans, the fallback highlighter (`spansOf` in `searchQuery.ts`) finds words in the lowercased line and uses those indices as source columns.
+  - Lowercasing can change a line's length: `İ` becomes two code units. After such a character, a highlight and its jump land one unit late.
+  - This predates RT.
 - With the pane-wide "Show more context" on, long lines show whole again, as the option asks.
 - An inactive *linked* tab under 78 px keeps its unlink icon, and its 22 px right padding stays reserved for the now-hidden ×.
 - An active plain tab under 53 px still has no × (T2). Close it with Ctrl+W, middle-click or its menu.
@@ -164,4 +180,55 @@ Against `128cd15`, after review r1:
   - 108 of 113 commands pass. Besides the four known environment failures, which also fail on 128cd15 (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`), two failed:
     - `test-tabs`: my first version of the active-linked check broke it (above). That check was moved to `test-s1208-rt.mjs`, and `test-tabs` now passes alone.
     - `test-r27h`: the harness's "scratch mock vault loaded" startup check, under load. It passed when rerun alone.
+- Screenshots the run rewrote were restored.
+
+## Review r2 (Codex, 0674d69: FAIL)
+
+**Blocker: embedded queries had no reveal.**
+- **Fixed:** each embedded query row has the same hover chevron as Search and Backlinks (`queryBlock.ts`). It toggles the row between the compact excerpt and the whole line the index sent, wrapped, with every hit highlighted.
+- **Native caps, accounted for:** `clip_embedded` sends at most the first 240 characters and 16 hits of a line, so that is what the reveal can show. This is documented in Known gaps.
+- **Kept:** clicking the row still opens the note at its line. The chevron stops the click, so it doesn't open the note.
+- **Tests that fail on 0674d69:**
+  - Browser: hovering an embedded row shows "Show more context" (0674d69: no chevron). Clicking it shows the whole line with both `embedneedle` hits and offers "Hide context" (0674d69: one hit).
+  - Unit (`queryBlock.test.ts`): the chevron toggles `is-expanded` and its label without calling `open`.
+- **Also passing:** the chevron doesn't open the note; clicking the row opens the source at line 3.
+- The `queryBlock` unit test's fake DOM gained `createElementNS` and `cloneNode`, so it can build the chevron's icon. No existing assertion changed.
+
+**Blocker: no total budget.**
+- **Fixed:** a compact row stops opening new excerpts once it would pass about 240 characters (4 × the 60-character window). The rest waits for "Show more context".
+- **Unit test:** thirty `item<N>` matches about 70 characters apart. On 0674d69 they joined into one continuous row; now the row is under 300 characters, and the expanded row has all thirty hits.
+- **Browser test:** twelve different words about 70 characters apart, typed as an OR query.
+  - The mock sends no regex highlights, so the regex form is covered by the unit test.
+  - 0674d69: 859 of 865 characters. Now: 212, and "Show more context" shows all twelve.
+
+**Should-fix: an expanded row dropped hits in the marker.** Fixed: expanded rows keep the whole line, marker included, with every hit at its source columns. Compact rows still drop the marker. Covered by a unit test that fails on 0674d69.
+
+**Should-fix: case-sensitive repeats.** Fixed: a repeat is now identical text, so `Foo` and `foo` each get an excerpt. Covered by a unit test that fails on 0674d69.
+
+**Should-fix: a line whose only hit is in its marker showed the whole body.** Fixed: it shows the start of the body, cut at the same 120-character tail with "…". The expanded row shows the marker hit. Covered by a unit test that fails on 0674d69.
+
+**Should-fix: the Search chevron label.** Fixed: the label and `is-expanded` follow the row's real expansion state, as in Backlinks. Before, they depended on whether neighbouring lines existed. Browser test on a one-line note: "Hide context" after expanding; 0674d69 said "Show more context".
+
+**Should-fix: Unicode case-folding offsets.** Pre-existing (`spansOf` in `searchQuery.ts`); logged under Known gaps and not fixed, as the request says.
+
+**Should-fix: comparison and interaction evidence.**
+- Obsidian still cannot be run here; see items 3 and 5.
+- **Added a right-click check** on a crowded inactive tab:
+  - its menu is up right after the release (opacity 1, with "Close"), checked with no wait;
+  - its Close closes that tab.
+
+**Should-fix: integration.** Unchanged and noted for the tender: keep `test-s1208-rt.mjs` together with main's `test-embed-typing.mjs`, `test-bases-links.mjs` and `test-relative-links.mjs`.
+
+**Nits, both fixed:**
+- **Notes wording:** a narrow tab is selected by a click on its title or view icon. The unlink icon keeps its own click.
+- **Whole-word cut test:** it now checks that the character at the cut in the source line is a space.
+
+**Tests after r2:**
+- `tsc --noEmit` passes.
+- `npx vitest run`: 2,069 passed.
+- `test-s1208-rt.mjs`: 35 checks pass.
+- Whole chain (test + posttest), once, continuing past failures:
+  - Everything passed except:
+    - `vitest`: the `queryBlock` fake DOM had no SVG support. Fixed as above, then the whole vitest suite passed.
+    - The four known environment failures that also fail on 128cd15: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`.
 - Screenshots the run rewrote were restored.

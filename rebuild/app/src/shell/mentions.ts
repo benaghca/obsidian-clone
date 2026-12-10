@@ -62,13 +62,16 @@ const whole = (text: string, at: number, dir: 1 | -1) =>
  * A line cut down for display: leading markers dropped, and the words around
  * the hits kept. Each excerpt runs from about `before` characters ahead of a
  * hit to `before` characters past it, so a long paragraph that repeats the
- * word shows one match, not the whole paragraph. A later hit of a different
- * word gets its own excerpt after "…"; later repeats are left out (pass
- * Infinity to keep the whole line, as "Show more context" does). Ranges stay
- * in the line's own columns.
+ * word shows one match, not the whole paragraph. A later hit with different
+ * text (case counts) gets its own excerpt after "…"; later repeats are left
+ * out, and so is anything past about four times `before` characters in all.
+ * A line whose only hits are in its marker shows its start, cut the same way.
+ * Pass Infinity for the whole line with every hit, marker included, as "Show
+ * more context" does. Ranges stay in the line's own columns.
  */
 export function snippetParts(text: string, spans: Span[], before = 60): SnippetPart[] {
-  const lead = LEAD.exec(text)![0].length;
+  const lead = before === Infinity ? 0 : LEAD.exec(text)![0].length;
+  const budget = before * 4;
   // A hit inside the dropped marker shows only its part after it, if any.
   const shown = spans.filter((span) => span.to > lead).map((span) => (span.from < lead ? { from: lead, to: span.to } : span));
   const cutStart = (from: number, at: number) => {
@@ -84,23 +87,28 @@ export function snippetParts(text: string, spans: Span[], before = 60): SnippetP
     return space > at ? space : whole(text, end, -1);
   };
   const parts: SnippetPart[] = [];
+  const push = (part: SnippetPart) => { parts.push(part); if (part.text !== "…") used += part.text.length; };
   const seen = new Set<string>();
+  let used = 0;
   let at = lead;
-  let limit = shown.length ? -1 : text.length;
+  let limit = shown.length ? -1 : lead + 2 * before;
   for (const span of shown) {
     if (span.to <= at) continue;
-    const word = text.slice(span.from, span.to).toLowerCase();
+    const word = text.slice(span.from, span.to);
     if (span.from >= limit) {
       if (seen.has(word)) continue;
       const start = cutStart(span.from, at);
       if (limit < 0) {
-        if (start > lead) parts.push({ text: "…", hit: false });
+        if (start > lead) push({ text: "…", hit: false });
         at = start;
       } else {
         const end = cutEnd(limit, at);
-        if (start > end) {
-          if (at < end) parts.push({ text: text.slice(at, end), hit: false });
-          parts.push({ text: "…", hit: false });
+        const join = start <= end;
+        // Past the row's budget the rest waits for "Show more context".
+        if (used + (join ? span.to - at : end - at + span.to - start) + before > budget) break;
+        if (!join) {
+          if (at < end) push({ text: text.slice(at, end), hit: false });
+          push({ text: "…", hit: false });
           at = start;
         }
       }
@@ -108,8 +116,8 @@ export function snippetParts(text: string, spans: Span[], before = 60): SnippetP
     }
     seen.add(word);
     const from = Math.max(span.from, at);
-    if (from > at) parts.push({ text: text.slice(at, from), hit: false });
-    parts.push({ text: text.slice(from, span.to), hit: true, range: { from, to: span.to } });
+    if (from > at) push({ text: text.slice(at, from), hit: false });
+    push({ text: text.slice(from, span.to), hit: true, range: { from, to: span.to } });
     at = span.to;
   }
   const end = cutEnd(limit, at);

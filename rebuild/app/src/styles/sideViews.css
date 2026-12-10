@@ -204,7 +204,8 @@
 .backlink-pane .search-result-file-match:hover .backlink-context-toggle,
 .backlink-pane .search-result-file-match.is-selected .backlink-context-toggle,
 .search-view .search-result-file-match:hover .backlink-context-toggle,
-.search-view .search-result-file-match.is-selected .backlink-context-toggle {
+.search-view .search-result-file-match.is-selected .backlink-context-toggle,
+.embedded-query .search-result-file-match:hover .backlink-context-toggle {
   display: flex;
 }
 .search-result-file-match-replace-button {

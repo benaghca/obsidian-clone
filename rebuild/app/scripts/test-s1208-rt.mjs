@@ -60,6 +60,15 @@ await withBrowser(async ({ send, run, evaluate, chord, move, point, check }) => 
   check(!middle.active, 'The plain narrow tab is inactive');
   await tap(middle.spot, 'middle');
   check(!(await state(plain)).open && await tabs() === count - 1, 'Middle-click still closes an inactive narrow tab');
+  // Right-click on a crowded inactive tab: its menu is up at once, and its Close closes that tab (review r2).
+  const menuTab = `${STRIP} .workspace-tab-header[aria-label^="RT tab 5"]:not(.is-closing)`, menuSpot = (await state(menuTab)).spot;
+  count = await tabs();
+  await move(menuSpot); await mouse('mousePressed', menuSpot, 'right'); await mouse('mouseReleased', menuSpot, 'right');
+  const menu = await run(() => { const m = document.querySelector('.menu'); return m && { opacity: +getComputedStyle(m).opacity, items: [...m.querySelectorAll('.menu-item-title')].map(t => t.textContent) }; });
+  check(!!menu && menu.opacity === 1 && menu.items.includes('Close'), `Right-clicking a crowded inactive tab opens its menu at once (${JSON.stringify(menu)})`);
+  const closeItem = await run(() => { const t = [...document.querySelectorAll('.menu .menu-item-title')].find(e => e.textContent === 'Close'); const r = t?.getBoundingClientRect(); return r && { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+  if (closeItem) await tap(closeItem);
+  check(!(await state(menuTab)).open && await tabs() === count - 1, 'Its menu\'s Close closes that narrow tab');
   // A roomy tab is unchanged: hovering an inactive one shows its ×.
   await run(sel => document.querySelector(sel).style.removeProperty('--tab-width'), STRIP);
   await run(() => { ws.closeTabs(ws.tabs.filter(t => /RT tab [3-5]/.test(t.path ?? ''))); ws.activate(ws.tabs.find(t => t.path === 'RT tab 6.md')); });
@@ -185,4 +194,56 @@ await withBrowser(async ({ send, run, evaluate, chord, move, point, check }) => 
     const c = await caret();
     check(c.path === 'RT source.md' && c.line === 1 && c.col >= second && c.col <= second + 13, `Clicking the second link opens the source at it (${JSON.stringify(c)}, link at ${second})`);
   }
+
+  // ---- r2: a row budget, the chevron's label, and embedded queries ----
+  // Twelve different matched words, each just over a window apart: the compact row stays short.
+  // (The mock sends no regex highlights, so the words are typed as an OR query; the unit test covers /item[0-9]+/.)
+  const names = 'alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima'.split(' ');
+  const items = names.map(w => `${w} ${'filler words of prose '.repeat(3)}`).join('');
+  await run(async (text) => { const { api } = await import('/src/api.ts'); await api.createNote('RT items.md', `${text}\n`); await ws.vault.refreshFiles(); grove.run('global-search:open'); }, items);
+  await sleep(300);
+  await typeQuery(names.join(' OR '));
+  let itemRow = await until(async () => (await rowsIn(SEARCH, 'RT items'))?.[0]);
+  console.log(`  twelve words: snippet ${itemRow?.text.length} of ${items.length} characters, ${itemRow?.hits.length} highlights`);
+  check(!!itemRow && itemRow.text.length <= 300 && itemRow.text.endsWith('…') && itemRow.hits.length >= 1, `A line of twelve different matches stays a short row (${itemRow?.text.length} of ${items.length} characters)`);
+  // The note is that one line: "Show more context" shows it whole, and the chevron then says "Hide context".
+  await move(itemRow.centre); await sleep(200);
+  await tap((await rowsIn(SEARCH, 'RT items'))[0].chevron);
+  itemRow = await until(async () => (await rowsIn(SEARCH, 'RT items'))?.find(r => r.hits.length === names.length));
+  const label = await run(() => { const g = [...document.querySelectorAll('.search-view .search-result')].find(r => r.querySelector('.search-result-file-name')?.textContent === 'RT items'); return g?.querySelector('.backlink-context-toggle')?.getAttribute('aria-label'); });
+  check(!!itemRow, `"Show more context" shows all twelve matches (${itemRow?.hits.length ?? 0})`);
+  check(label === 'Hide context', `On a one-line note the expanded row's chevron says "Hide context" (${label})`);
+
+  // An embedded query: the compact row shows the first match; the row's chevron shows the line the index sent, with both.
+  const embedLine = `embedneedle ${'quiet words between them '.repeat(5)}embedneedle again`;
+  await run(async (text) => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('RT embed source.md', `# Source\n\n${text}\n`);
+    await api.createNote('RT embed.md', '# Embed\n\nAbove the block.\n\n```query\nembedneedle\n```\n\nBelow the block.\n');
+    await ws.vault.refreshFiles(); await ws.open('RT embed.md');
+  }, embedLine);
+  const EMBED = '.embedded-query', embedRow = () => run(() => {
+    const row = document.querySelector('.embedded-query .search-result-file-match[data-path="RT embed source.md"]');
+    const mid = e => { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
+    return row && { centre: mid(row), text: row.querySelector('.search-result-file-match-text').textContent, hits: [...row.querySelectorAll('.search-result-file-matched-text')].map(h => +h.dataset.from),
+      chevron: row.querySelector('.backlink-context-toggle') && getComputedStyle(row.querySelector('.backlink-context-toggle')).display !== 'none' ? mid(row.querySelector('.backlink-context-toggle')) : null,
+      label: row.querySelector('.backlink-context-toggle')?.getAttribute('aria-label') ?? null };
+  });
+  let embed = await until(embedRow);
+  check(!!embed && embed.hits.length === 1 && embed.hits[0] === 0, `The embedded query's compact row highlights the first match (${JSON.stringify(embed?.hits)})`);
+  if (embed) { await move(embed.centre); await sleep(200); embed = await embedRow(); }
+  check(!!embed?.chevron && embed.label === 'Show more context', `Hovering an embedded query row shows its "Show more context" chevron (${embed?.label})`);
+  if (embed?.chevron) {
+    await tap(embed.chevron);
+    embed = await until(async () => { const e = await embedRow(); return e?.hits.length > 1 && e; }, 20);
+  }
+  const later = embedLine.lastIndexOf('embedneedle');
+  check(!!embed && embed.hits.length === 2 && embed.hits[1] === later && embed.text === embedLine && embed.label === 'Hide context', `…which shows the whole line with both matches and offers "Hide context" (${JSON.stringify(embed?.hits)})`);
+  check(await evaluate('ws.active.path') === 'RT embed.md', 'The chevron does not open the note');
+  if (embed) {
+    await tap(embed.centre);
+    const c = await caret();
+    check(c.path === 'RT embed source.md' && c.line === 3, `Clicking the embedded row still opens the source at its line (${JSON.stringify(c)})`);
+  }
+  void EMBED;
 });

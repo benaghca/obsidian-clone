@@ -60,7 +60,8 @@ test("a long paragraph that repeats the word shows the words around the first hi
   expect(parts.at(-1)?.text).toBe("…");
   expect(parts.find((p) => p.hit)?.range).toEqual(spans[0]);
   expect(parts.filter((p) => p.hit).every((p) => p.range!.from < spans[0].to + 60)).toBe(true);
-  expect(line.includes(text.slice(0, -1))).toBe(true); // a whole-word cut of the line itself
+  const body = text.slice(0, -1);
+  expect(line.startsWith(body) && line[body.length]).toBe(" "); // the cut falls on a space in the line itself
   // "Show more context" keeps the whole line, every repeat highlighted at its column.
   const all = snippetParts(line, spans, Infinity);
   expect(all.map((p) => p.text).join("")).toBe(line);
@@ -118,4 +119,39 @@ test("pressed highlights use their source columns, with a first-match fallback",
   expect(hitColumns(event({ dataset: { from: "33", to: "36" } }), spans)).toEqual([33, 36]);
   expect(hitColumns(event(null), spans)).toEqual([5, 8]);
   expect(hitColumns(event(null), [])).toBeUndefined();
+});
+
+test("a compact row has a total budget: many different hits just over a window apart don't join into the whole paragraph", () => {
+  const line = Array.from({ length: 30 }, (_, i) => `item${i + 1} ${"filler words of prose ".repeat(3)}`).join("");
+  const spans = [...line.matchAll(/item[0-9]+/g)].map((m) => ({ from: m.index, to: m.index + m[0].length }));
+  const parts = snippetParts(line, spans);
+  const text = parts.map((p) => p.text).join("");
+  expect(text.length).toBeLessThan(300);
+  expect(parts.at(-1)?.text).toBe("…");
+  expect(parts.filter((p) => p.hit).length).toBeLessThan(spans.length);
+  // The rest is one "Show more context" away: the whole line, every hit.
+  expect(snippetParts(line, spans, Infinity).filter((p) => p.hit).map((p) => p.range)).toEqual(spans);
+});
+
+test("expanded, the whole line shows, marker and any hit in it included", () => {
+  const line = `- ${"filler ".repeat(12)}needle`;
+  const spans = [{ from: 0, to: 2 }, { from: line.indexOf("needle"), to: line.length }];
+  const parts = snippetParts(line, spans, Infinity);
+  expect(parts.map((p) => p.text).join("")).toBe(line);
+  expect(parts.filter((p) => p.hit).map((p) => p.range)).toEqual(spans);
+});
+
+test("hits that differ in case are different hits, each with its excerpt", () => {
+  const line = `Foo ${"filler ".repeat(20)}foo ${"filler ".repeat(20)}end`;
+  const spans = [{ from: 0, to: 3 }, { from: line.indexOf("foo"), to: line.indexOf("foo") + 3 }];
+  expect(snippetParts(line, spans).filter((p) => p.hit).map((p) => p.text)).toEqual(["Foo", "foo"]);
+});
+
+test("a line whose only hit is in its marker still gets a short row", () => {
+  const line = `- ${"a long list item body ".repeat(30)}`;
+  const parts = snippetParts(line, [{ from: 0, to: 1 }]);
+  const text = parts.map((p) => p.text).join("");
+  expect(text.length).toBeLessThan(140);
+  expect(parts[0].text.startsWith("a long")).toBe(true);
+  expect(parts.at(-1)?.text).toBe("…");
 });

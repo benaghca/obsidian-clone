@@ -604,3 +604,12 @@ button.web-embed-ask {
 .embedded-query .search-result {
   margin: 0;
 }
+/* Room for the hover chevron that shows the row's whole line ("Show more context"). */
+.embedded-query .search-result-file-match {
+  position: relative;
+  padding-right: 26px;
+}
+.embedded-query .search-result-file-match.is-expanded {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
