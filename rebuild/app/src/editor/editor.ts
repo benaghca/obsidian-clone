@@ -21,7 +21,7 @@ import { propertiesBlock } from "./properties";
 import { readingMode } from "./render";
 import { sourceMode } from "./sourceMode";
 import { markdownSyntax } from "./syntax";
-import { tableKeys } from "./tables";
+import { tableKeys, tableUpdates } from "./tables";
 import { mathHelpers } from "./mathHelp";
 import { wikilinkCompletion } from "./wikilinkComplete";
 
@@ -76,6 +76,7 @@ export const VIEW_MODES: Record<ViewMode, Extension> = {
     blocks,
     propertiesBlock,
     readingMode.of(true),
+    tableUpdates,
     EditorView.editable.of(false),
     EditorView.contentAttributes.of({ tabindex: "0" }),
     EditorState.readOnly.of(true),
