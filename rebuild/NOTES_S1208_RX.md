@@ -112,3 +112,50 @@ Also changed: `package.json` (+1 / −1), and the new test (+71). No dead code w
 - **No key for the configure (›) button.** It is still mouse-only, as the brief asks. A possible later step is → on a highlighted view to open Configure view. I left it out because nothing in Obsidian's docs shows such a key, and → has to keep moving the caret in the search field.
 - **Other search fields in menus.** The Filter menu's property picker (`Filter property search`, opened through `showMenuChild`) and the Properties popover's "Find or create..." field have the same early return for arrows while their field has the focus. The fix there is one attribute, `data-menu-keys` on the field, plus a check of each one's rows (the Properties list is checkboxes, not menu items). I left them alone to keep this round to the logged finding.
 - **Rust side not rebuilt.** The real-app check used a debug binary built from RD's tree at 18:16 Dec 9. This change is frontend-only, so nothing on the Rust side affects it.
+
+## Review r1 fixes
+Codex review RX r1 of 190d540: FAIL, with no blockers, four should-fixes and one nit.
+
+- **Pointer leaving the menu dropped the highlight** (`shell/menu.ts`, `mouseleave`).
+  - **Before:** leaving the menu cleared the selection. The Bases CSS then painted the current view as a fallback, so a row looked highlighted but Enter did nothing. With a filter that hid the current view, nothing was highlighted at all.
+  - **Now:** while the menu's own search field (`data-menu-keys`) has the focus, leaving keeps the selection. So the row that looks highlighted is the one Enter opens.
+  - **Other menus:** unchanged. They have no such field and still clear on leave.
+- **Input-method composition** (`bases/menus.ts`, `shell/menu.ts` `onKey`).
+  - **Filtering:** every `input` event ran `draw(true)`, which remounts the search field and briefly gives the focus back to the view button. Mid-composition, that can break the composition. The view search now filters only on committed text: an `input` event outside composition, or `compositionend`. It skips a redraw when the text has not changed, so the two events never redraw twice. While composing, the list stays as it was and the field stays mounted and focused.
+  - **Keys:** the key guard now returns first for any key in an input during composition (`isComposing`, or `keyCode` 229). Escape (cancel) and Enter (commit) go to the input method, not the menu. This applies to every menu input, but it changes nothing outside composition.
+- **Keyed row out of view** (`shell/menu.ts` `select`).
+  - **The problem:** the menu scrolls past `max-height: calc(100vh - 16px)`, so ↑ wrapping to "Add view", or opening on a current view below the fold, could highlight a row you can't see.
+  - **The fix:** `select(i, reveal)` scrolls the menu by the least amount that shows the row. Arrow keys, Home/End, type-ahead and the `selected` option on open reveal the row. Hover does not, so nothing moves under the pointer.
+  - **The first choice:** revealing it scrolls to the very top, so the search row above it shows too.
+  - **Focus scroll:** the view menu now focuses its field with `preventScroll`. Before, focusing scrolled the menu back to the top and undid the reveal on open. The first run of the new test caught this.
+- **Integration note** (`package.json`). Against main c6fd9f4, the `test` chain conflicts. When main is integrated, both `test-bases-view-keys.mjs` and main's `test-s1208-rt.mjs` must stay, each once. Main is not integrated in this round, as asked.
+- **Nit** (`shell/menu.ts`). The `selected` option's comment now says the index is into the list after `tidy()` drops falsy entries and redundant separators.
+
+**Tests.** `scripts/test-bases-view-keys.mjs` has three new sections. Each can run alone with `RX_ONLY=exit|ime|scroll`, to list its failures on old code.
+- **Pointer exit:**
+  - hovering "All projects" highlights it;
+  - moving the pointer out of the menu keeps "All projects" highlighted, and the field keeps the focus;
+  - Enter opens "All projects".
+- **Composition:**
+  - `Input.imeSetComposition` composes "st";
+  - the menu stays open with its field focused and never blurred, and Escape while composing does not close the menu;
+  - `Input.insertText` commits the text, which filters the list to "By status" and highlights it;
+  - Enter opens it, and the `.base` file is unchanged.
+- **Scrolling** (a base with 50 views, taller than the menu):
+  - ↑ wraps to "Add view", and ↑ again reaches "View 50", each in view;
+  - Enter opens "View 50";
+  - reopening highlights "View 50", scrolled into view;
+  - ↓ goes to "Add view", in view;
+  - ↓ wraps to "View 01", with the menu at the top and the search field visible.
+
+**Results.** Everything ran through `gheavy`, one job at a time.
+- **This branch:**
+  - `tsc --noEmit` is clean, and vitest passes 140 files and 2,181 tests;
+  - `test-bases-view-keys` passes all 41 checks;
+  - every suite script that drives menus by key or pointer passes: `test-bases-menus`, `-columns`, `-config`, `-group-order`, `-list`, `-edit`, `-search`, `-embed`, `-card-links`, `-kanban`, `-kanban-edge`, `test-canvas-board-menu`, `-edge-menu`, `-controls`, `-notes`, `-present`, `test-close-freeze`, `test-math`, `test-link-display`, `test-paste`, `test-r27n/o/p/q/t` and `test-s1208-pl`.
+- **190d540's `menu.ts` and `bases/menus.ts`** (`CHECK_SOFT=1`, one section at a time):
+  - **exit:** fails "the highlight stays after the pointer leaves (null)", then stops on "Enter after the pointer left opens".
+  - **ime:** fails "the composing field never loses the focus", "Escape while composing does not close the menu", "committed text filters" and "highlights the first match".
+  - **scroll:** fails four checks. "Add view" and "View 50" are highlighted but out of view after ↑, after reopening, and after ↓, with `scrollTop` 0 throughout.
+- **Lines:** source +30 / −14, a net of +16 (`menu.ts` +25 / −12, `bases/menus.ts` +5 / −2). The test gains +50 / −1.
+- **Not rerun:** the real app. The r1 changes are in the same frontend code paths that the headless Chromium test drives with real CDP keys, pointer and IME events.

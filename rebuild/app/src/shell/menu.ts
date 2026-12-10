@@ -43,7 +43,8 @@ interface MenuOptions {
   point?: { x: number; y: number };
   /** A row that keeps an outline while this menu is open. */
   highlight?: HTMLElement;
-  /** Highlight this item (its index in the items) on open, e.g. the current view. */
+  /** Highlight this item on open, e.g. the current view: its index after `tidy()` drops
+   *  falsy entries and redundant separators (the same as in `items` when there are none). */
   selected?: number;
 }
 
@@ -98,7 +99,8 @@ class Menu {
       return row;
     });
     this.el.addEventListener("mouseleave", () => {
-      if (!this.child) this.select(-1);
+      // While the menu's search field has the focus, the highlight is what Enter opens: keep it.
+      if (!this.child && !this.el.querySelector(KEYS_FIELD)?.contains(document.activeElement)) this.select(-1);
       clearTimeout(this.timer);
     });
     // The menu never takes focus, so a press inside it must not move focus either.
@@ -132,11 +134,19 @@ class Menu {
     });
   }
 
-  select(i: number) {
-    if (i === this.selected) return;
-    this.rows[this.selected]?.classList.remove("selected");
-    this.selected = i;
-    this.rows[i]?.classList.add("selected");
+  /** `reveal`: keys moved it, so scroll the row into the menu's view (never on hover). */
+  select(i: number, reveal = false) {
+    if (i !== this.selected) {
+      this.rows[this.selected]?.classList.remove("selected");
+      this.selected = i;
+      this.rows[i]?.classList.add("selected");
+    }
+    const row = this.rows[i];
+    if (!reveal || !row) return;
+    // The first choice scrolls to the very top, so a search row above it shows too.
+    if (!this.items.slice(0, i).some(selectable)) this.el.scrollTop = 0;
+    else if (row.offsetTop < this.el.scrollTop) this.el.scrollTop = row.offsetTop;
+    else if (row.offsetTop + row.offsetHeight > this.el.scrollTop + this.el.clientHeight) this.el.scrollTop = row.offsetTop + row.offsetHeight - this.el.clientHeight;
   }
 
   /** Mouse over an item: highlight it, and open or close submenus after a short delay. */
@@ -160,7 +170,7 @@ class Menu {
     if (i < 0) i = dir > 0 ? -1 : n;
     do i = (i + dir + n) % n;
     while (!selectable(this.items[i]));
-    this.select(i);
+    this.select(i, true);
   }
 
   first() {
@@ -179,7 +189,7 @@ class Menu {
     for (let k = 1; k <= n; k++) {
       const i = (this.selected + k + n) % n;
       const item = this.items[i];
-      if (selectable(item) && item.title.toLowerCase().startsWith(letter)) return this.select(i);
+      if (selectable(item) && item.title.toLowerCase().startsWith(letter)) return this.select(i, true);
     }
   }
 
@@ -306,7 +316,7 @@ export function showMenu(items: MenuItems, at: MenuAnchor, opts: MenuOptions = {
   place(menu.el, Math.min(x, innerWidth - size.width - EDGE), Math.min(y, innerHeight - size.height - EDGE));
   root = menu;
   if (opts.keyboard) menu.first();
-  else if (opts.selected !== undefined && selectable(menu.items[opts.selected])) menu.select(opts.selected);
+  else if (opts.selected !== undefined && selectable(menu.items[opts.selected])) menu.select(opts.selected, true);
   window.addEventListener("keydown", onKey, true);
   document.addEventListener("pointerdown", onPress, true);
   window.addEventListener("blur", closeMenu);
@@ -330,8 +340,11 @@ function onPress(e: MouseEvent) {
 
 function onKey(e: KeyboardEvent) {
   if (!root) return;
-  if ((e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) && e.key !== "Escape" &&
-    !(e.target.matches(KEYS_FIELD) && !e.isComposing && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter"))) return;
+  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) {
+    // Keys that belong to an input method (Escape cancels, Enter commits) stay with it.
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key !== "Escape" && !(e.target.matches(KEYS_FIELD) && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter"))) return;
+  }
   if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
   e.preventDefault();
   e.stopPropagation();

@@ -148,9 +148,12 @@ export function baseMenus(ws: Workspace, file: BaseFile, current: () => Model, t
           const names=new Set(b.views.map(v=>mapping(v).name));let n=0;while(names.has(n?`View ${n}`:"View"))n++;
           return addView(source,n?`View ${n}`:"View");
         },configure,b=>b.views.length);
-      }}],at,{className:"bases-view-menu",selected:start<0?undefined:start+1});search.focus();
+      }}],at,{className:"bases-view-menu",selected:start<0?undefined:start+1});search.focus({preventScroll:true});
     };
-    search.addEventListener("input",()=>draw(true));draw();
+    // Redrawing remounts the field, which would break an input method's composition:
+    // filter on committed text only (compositionend, or an input outside composition).
+    let query="";const filter=()=>{if(search.value!==query){query=search.value;draw(true);}};
+    search.addEventListener("input",e=>{if(!(e as InputEvent).isComposing)filter();});search.addEventListener("compositionend",filter);draw();
   }
   function filters(at: HTMLElement) {
     filterMenu({filters:local=>local?current().view.filters:current().root.filters,
