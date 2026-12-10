@@ -65,7 +65,7 @@ await withBrowser(async ({ run, send, click, move, press, chord, check }) => {
     const measure = () => run(() => [...ws.view.contentDOM.children].map(el => {
       const style = getComputedStyle(el);
       const pos = ws.view.posAtDOM(el, 0);
-      return { text: el.textContent.slice(0, 40), margin: [parseFloat(style.marginTop), parseFloat(style.marginBottom)], delta: ws.view.documentTop + ws.view.lineBlockAt(pos).top - el.getBoundingClientRect().top };
+      return { text: el.textContent.slice(0, 40), margin: [parseFloat(style.marginTop), parseFloat(style.marginBottom)], delta: ws.view.documentTop + ((b=>(Array.isArray(b.type)&&b.type.find(p=>p.from===pos&&p.type===0))||b)(ws.view.lineBlockAt(pos))).top - el.getBoundingClientRect().top };
     }));
     let rows = await measure();
     for (let i = 0; i < 50 && rows.some(r => Math.abs(r.delta) > 1); i++) { await sleep(20); rows = await measure(); }

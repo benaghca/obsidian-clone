@@ -7,7 +7,7 @@
 // rendered callouts, tables and embeds show (render.ts).
 
 import { syntaxTree } from "@codemirror/language";
-import { EditorSelection, type EditorState, type Range, type SelectionRange, StateEffect, type Text } from "@codemirror/state";
+import { EditorSelection, type EditorState, type Range, type SelectionRange, StateEffect, StateField, type Text } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
@@ -36,7 +36,7 @@ import { footnoteDecorations, footnotesField } from "./footnoteView";
 import { tableSource } from "./tables";
 import { MathWidget } from "./math";
 import { mathTex } from "./mathSyntax";
-import { DrawnWidget, embedChain, paintWith, readingMode, tickLine } from "./render";
+import { DrawnWidget, embedChain, paintWith, readingMode, rhythm, tickLine } from "./render";
 import { isWebPage, webEmbedMode, WebEmbedWidget } from "./webEmbed";
 
 /** The vault's files changed: links are drawn again (one to a missing note looks unresolved). */
@@ -164,6 +164,8 @@ interface Look {
   reading: boolean;
   /** The editor whose links and files decide what a link or embed points at. */
   view: EditorView;
+  /** Decorating that editor itself (not text rendered into a widget): Reading view's gaps are spacer widgets. */
+  own?: boolean;
 }
 
 /**
@@ -172,7 +174,7 @@ interface Look {
  * you're not typing in (or a note just opened elsewhere) keeps its headings'
  * # hidden, even with its caret on that line.
  */
-function decorate(state: EditorState, ranges: readonly { from: number; to: number }[], { sel, reading, view }: Look): Range<Decoration>[] {
+function decorate(state: EditorState, ranges: readonly { from: number; to: number }[], { sel, reading, view, own }: Look): Range<Decoration>[] {
   const doc = state.doc;
   const touches = (from: number, to: number) => sel.some((r) => r.from <= to && r.to >= from);
   const touchesLines = (from: number, to: number) => touches(doc.lineAt(from).from, doc.lineAt(to).to);
@@ -206,7 +208,10 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   for (const { from, to } of ranges) {
     if (to < bodyFrom) continue;
     const visible = { from: Math.max(from, bodyFrom), to };
-    if (reading) mark("cm-reading-text", visible.from, visible.to);
+    // Reading view's I-beam span, in Live Preview too (unstyled there): the lines keep one
+    // shape in both views, so Ctrl+E redraws no embed, image or formula inside them.
+    mark("cm-reading-text", visible.from, visible.to);
+    if (reading) decos.push(...rhythm(state, visible.from, visible.to, bodyFrom, own ? "lines" : "classes"));
     const lineClass = (cls: string, from: number, to: number) => {
       const start = Math.max(from, visible.from);
       const end = Math.min(to, visible.to);
@@ -392,7 +397,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
       const page = isWebPage(href.trim()) && node.to <= line.to && line.text.trim() === doc.sliceString(node.from, node.to);
       if (page && webMode !== "off") {
         if (editing === node.from) return;
-        const widget = new WebEmbedWidget(href.trim(), alt, marks[0].to - node.from, url.from - node.from, url.to - url.from, webMode, reading);
+        const widget = new WebEmbedWidget(href.trim(), alt, marks[0].to - node.from, url.from - node.from, url.to - url.from, webMode);
         decos.push(Decoration.replace({ widget }).range(node.from, node.to));
       } else if (!touches(node.from, node.to)) decos.push(Decoration.replace({ widget: new RemoteImageWidget(alt, href, page) }).range(node.from, node.to));
     } else if (IMAGE_EXT.test(href) && editing !== node.from) {
@@ -581,7 +586,7 @@ export class LivePreview {
   }
   build() {
     const { view } = this;
-    return Decoration.set(decorate(view.state, view.visibleRanges, { sel: this.revealed, reading: view.state.facet(readingMode), view }), true);
+    return Decoration.set(decorate(view.state, view.visibleRanges, { sel: this.revealed, reading: view.state.facet(readingMode), view, own: true }), true);
   }
   update(u: ViewUpdate) {
     const held = this.held !== null;
@@ -698,4 +703,25 @@ const linkClicks = EditorView.domEventHandlers({
   },
 });
 
-export const livePreview = [editingEmbed, footnotesField, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks];
+/** Reading view's gaps above a block right under another (render.ts rhythm): block widgets, so
+ *  from a state field (CodeMirror takes no block widgets from a view plugin). Reading view only: the
+ *  note as far as it is parsed, then, as the parser goes on, only what it adds (from the last block
+ *  the old tree had, which may have been cut short). */
+const bodyOf = (state: EditorState) => (state.field(frontmatterField, false)?.end ?? -1) + 1;
+const gapsOf = (state: EditorState, from = 0): Range<Decoration>[] =>
+  bodyOf(state) <= state.doc.length ? rhythm(state, from, state.doc.length, bodyOf(state), "gaps") : [];
+const readingGaps = StateField.define<DecorationSet>({
+  create: (state) => (state.facet(readingMode) ? Decoration.set(gapsOf(state)) : Decoration.none),
+  update(gaps, tr) {
+    const reading = tr.state.facet(readingMode);
+    if (reading !== tr.startState.facet(readingMode) || (reading && tr.docChanged)) return reading ? Decoration.set(gapsOf(tr.state)) : Decoration.none;
+    const tree = syntaxTree(tr.state), old = syntaxTree(tr.startState);
+    if (!reading || tree === old) return gaps;
+    if (tree.length <= old.length) return Decoration.set(gapsOf(tr.state));
+    const from = tree.topNode.childBefore(old.length)?.from ?? 0;
+    return gaps.update({ filter: (pos) => pos < from, add: gapsOf(tr.state, from) });
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks];

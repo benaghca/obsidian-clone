@@ -33,7 +33,7 @@ await withBrowser(async ({ send, run, press, chord, point, move, click, check })
   const geometry = async label => {
     const rows = await run(() => [...ws.view.contentDOM.children].map(el => {
       const style = getComputedStyle(el), pos = ws.view.posAtDOM(el, 0);
-      return { text: el.textContent, margins: [style.marginTop, style.marginBottom], delta: el.classList.contains('cm-line') ? ws.view.documentTop + ws.view.lineBlockAt(pos).top - el.getBoundingClientRect().top : 0 };
+      return { text: el.textContent, margins: [style.marginTop, style.marginBottom], delta: el.classList.contains('cm-line') ? ws.view.documentTop + ((b=>(Array.isArray(b.type)&&b.type.find(p=>p.from===pos&&p.type===0))||b)(ws.view.lineBlockAt(pos))).top - el.getBoundingClientRect().top : 0 };
     }));
     for (const r of rows) { assert.deepEqual(r.margins, ['0px', '0px']); assert.ok(Math.abs(r.delta) <= 1, JSON.stringify(r)); }
     check(rows.length > 3, label + ': moved note keeps zero margins and line tops within 1px');
