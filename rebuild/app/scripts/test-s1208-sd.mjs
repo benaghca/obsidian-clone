@@ -8,7 +8,7 @@ import { withBrowser, sleep } from './browser.mjs';
 
 const CANVAS = 'Notes/Week board.canvas';
 
-await withBrowser(async ({ run, click, check, open }) => {
+await withBrowser(async ({ run, click, move, point, check, open }) => {
   const wait = async (fn, ms = 4000) => { for (let t = 0; t < ms; t += 50) { if (await fn()) return true; await sleep(50); } return false; };
   await run(async (canvas) => {
     const { api } = await import('/src/api.ts');
@@ -70,7 +70,18 @@ await withBrowser(async ({ run, click, check, open }) => {
   await click(`.nav-files-container [data-path="${CANVAS}"]`);
   check(await wait(() => run(() => ws.active.type === 'canvas')), 'back on the canvas');
   check(await wait(async () => (await pane())?.unlinked.files.join() === 'SD Prose', 6000), 'its unlinked mention is listed again');
-  await click('.mod-right-split .backlink-section:nth-child(2) .search-result-file-match-replace-button');
+  // Link shows on the row's hover: point at the row, then click the button that appears.
+  const proseRow = '.mod-right-split .backlink-section:nth-child(2) .search-result-file-match';
+  if (await run((sel) => !!document.querySelector(sel), proseRow)) {
+    await move(await point(proseRow));
+    const button = await run((sel) => {
+      const b = document.querySelector(`${sel} .search-result-file-match-replace-button`);
+      const r = b?.getBoundingClientRect();
+      return r && r.width && getComputedStyle(b).visibility !== 'hidden' && getComputedStyle(b).opacity !== '0' ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+    }, proseRow);
+    check(button !== null, 'pointing at the unlinked row shows its Link button');
+    if (button) await click(button);
+  }
   const prose = () => run(async () => { const { api } = await import('/src/api.ts'); return api.readNote('SD Prose.md'); });
   check(await wait(async () => /^The \[\[[^\]|]*Week board\.canvas\|week board\]\] is on the wall\.\n$/.test(await prose())), `Link wraps it in a link to the canvas (${JSON.stringify(await prose())})`);
   await run(() => ws.vault.refreshLinks());
