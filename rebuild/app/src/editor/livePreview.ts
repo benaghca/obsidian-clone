@@ -753,18 +753,19 @@ const readingGaps = StateField.define<DecorationSet>({
  * So the embed just before the caret gets `is-caret-after` and the one just after it
  * `is-caret-before`, and the buffer between it and the caret keeps its box. The class goes on the
  * widget's own element, which CodeMirror leaves alone: a line decoration would draw the embed
- * again (reloading a PDF or web page) each time the caret came to or left its line's edge. Run as
- * each update ends, with the DOM and the caret's DOM position already in place.
+ * again (reloading a PDF or web page) each time the caret came to or left its line's edge. It runs
+ * where CodeMirror reads the content's attributes (it adds none): each update, once the DOM is drawn
+ * and before the caret is put in it, as WebKitGTK moves a caret it is given where nothing has a box
+ * at once (Chromium only after a key press).
  */
 const besideCaret = new WeakMap<EditorView, HTMLElement[]>();
-const caretEmbeds = EditorView.updateListener.of((u) => {
-  const { view } = u;
+const caretEmbeds = EditorView.contentAttributes.of((view) => {
   const marked = besideCaret.get(view) ?? [];
   for (const el of marked) el.classList.remove("is-caret-after", "is-caret-before");
   marked.length = 0;
   besideCaret.set(view, marked);
   const decos = view.plugin(livePreviewPlugin)?.decorations;
-  if (!decos) return;
+  if (!decos) return null;
   for (const r of view.state.selection.ranges) {
     if (!r.empty) continue;
     const sides: [number, string][] = [];
@@ -779,6 +780,7 @@ const caretEmbeds = EditorView.updateListener.of((u) => {
       if (side?.[1]) { el.classList.add(side[1]); marked.push(el); }
     }
   }
+  return null;
 });
 
 export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, caretEmbeds, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];
