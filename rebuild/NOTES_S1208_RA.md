@@ -1085,6 +1085,44 @@ The r13 follow-ups (the large-rewrite vault-menu delay, the cancellation-notice 
   - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
 - **Line count.** Against 0163ba8 with these fixes, the branch is +8759/−373 in 61 files.
 
+## Review r21 (REVIEW_RA_r21.md, verdict FAIL at 81919f7): what changed
+
+The r13 follow-ups (the large-rewrite vault-menu delay, the cancellation-notice wording) are still not started. Local main is now 8038b29 (RV merged); it is not integrated here, as instructed.
+
+- **Owed work, generalized.** An owed entry (`Owed`) is now a key, the exact payload text that must not stay replayable there (`raw`), any older texts it superseded (`prior`), and, for a replacement, its job. `retireLanded` (replacing `retireSuperseded`) decides when a landed payload is done:
+  - its own text and the older texts are gone from its key;
+  - the records its key names are gone, or named by what the key now stores: a tombstone, or a later payload, which rightly replays.
+
+  It tries once to get there, writing a tombstone over its own text if need be. Notes now use it as well as replacements (`settleOrOwe`).
+- **Blocker: a later export could finish while the earlier one's retirement was owed.** Fixed in `submitBytes`. While a landed replacement of the file is owed, a later one does not take the direct path. It queues and takes the owed one over (`supersede`):
+  - **Same key:** it inherits the key's markers and the older texts (`prior`).
+  - **Another key:** the older key's markers and texts are carried on as its own.
+
+  The earlier caller's promise is chained to the later one, so neither reports done before nothing can replay. With storage still refusing, the later one lands and is owed in turn. After storage recovers, the next flush settles it.
+  - **Test:** "a later replacement of the file is not done while the earlier one's retirement is owed", using r20's fixture, then export C. It fails on 81919f7, where C reported done at once. The test waits a macrotask before checking the caller: on the old code the direct call's promise resolves a few microtasks after vault quiet.
+- **Blocker: a refused note marker could be reported kept, and lost at the second restart.** Fixed in three places.
+  - **Commit:** `releaseLosers` reports a refused write of the newer note's record naming the older one. `persistOwn` then fails, so `preserveAccepted` returns false and the close asks. The mark stays on the key, so the next commit and the acknowledgement try again.
+  - **Acknowledgement:** a landed note goes through `retireLanded`. If the tombstone naming the older record is refused, the note is owed: pending, the keep fails, and every flush and commit tries again.
+  - **Recovery:** where the loader finds two records of one note, `takeNote` names the older record (an item record by its exact text, a legacy row by content) on the newer one's key. So the newer one's acknowledgement after a restart retires it, or leaves a tombstone naming it, instead of being acknowledged away while the older one stays loadable.
+  - **Test:** "a newer note whose marker storage refuses is not kept, and the older record stays out through two restarts". This page's records may not name another record, so the marker and tombstone writes are refused. The keep fails, and two restarts each replay "newer" and never the older text. Once storage recovers, the tombstone is written, and a restart loads neither record. It fails on 81919f7, where the keep reported success.
+- **Should-fix: a failed acknowledgement of a landed replacement was ignored.** Fixed. `retireLanded` treats the job's own text still at its key as replayable. It retries the removal, and the replacement is owed until it goes.
+  - **Test:** "a replacement whose own record storage cannot remove after it lands is not done until it is". It fails on 81919f7, where the flush reported success at once.
+- **Nit: the durability comment.** The comment in `quitFlush.ts` now covers:
+  - the general owed rule, for notes and replacements;
+  - a later replacement waiting behind an owed one;
+  - that a settled older record may stay in storage, unread;
+  - that a refused note marker is not kept;
+  - the loader naming the older of two records.
+- **Harness.** `scripts/ra-day/verify.sh` old mode adds the three r21 regression tests against 81919f7. I ran the same swaps by hand; I did not run `verify.sh`.
+- **Checks run (narrow, through `heavy`, one job at a time):**
+  - `tsc --noEmit` clean.
+  - Vitest:
+    - `saveBoundary`: 57 of 57;
+    - the r20 wide set: 23 files, 368 of 368, run before the one test's macrotask wait was added; `saveBoundary` was run again after.
+  - Old code, by hand: each of the three regression tests fails on 81919f7 at its assertion, with only `vaultWrite.ts` swapped back.
+  - Not run: `npm test`, `verify.sh`, cargo (no Rust change), the real app.
+- **Line count.** Against 0163ba8 with these fixes, the branch is +8953/−378 in 61 files.
+
 ## Measurements
 
 Real app, main 180a5b8, headless sway; times include ~30–50 ms of harness. The full table is in the findings file.

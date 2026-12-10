@@ -164,11 +164,16 @@ export async function bindCloseFlush(
         // replacement, a newer note releasing another page's older one, a legacy row) names it
         // until it is gone, through later commits, its acknowledgement (a tombstone) and further
         // moves; a load skips what is named, and a record that still names a live source is not
-        // removed before it (review r18-r20). A replacement that landed while storage refused
-        // both its record and the older one's removal is not done: it stays pending and the keep
-        // fails until the older one is retired (review r20). Where storage refused the newer
-        // record and nothing landed, the older record stays, with its old path or bytes, and the
-        // keep reports that it could not keep the newer one; in each case the close asks.
+        // removed before it (review r18-r20). A note or a replacement that landed is done only
+        // once nothing it leaves can replay: its own record, an older text under its key, and
+        // what its key names (gone, or named by a tombstone or a later payload there). Until
+        // then it is owed: pending, a later replacement of the file waits behind it and takes it
+        // over, and the keep fails (review r20, r21). Settled that way, an older record may still
+        // be in storage, but no load reads it. A commit whose note could not be stored naming
+        // an older record it releases is not kept; where two records of a note load, the newer
+        // one's key names the older (review r21). Where storage refused the newer record and
+        // nothing landed, the older record stays, with its old path or bytes, and the keep
+        // reports that it could not keep the newer one; in each case the close asks.
         if (!clean && frozen.ok && !workPending() && tryPreserve(preserve)) clean = true;
         if (!clean && !confirmUnsaved) {
           // Not kept and no one to ask: the window stays, with the edits, and can be closed again.

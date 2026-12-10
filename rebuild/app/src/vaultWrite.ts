@@ -484,7 +484,7 @@ export function handoffPending(vault = backendRoot()): boolean {
   if (propJobs.some((job) => job.vault === vault)) return true;
   if (copies.some((job) => job.vault === vault)) return true;
   if (later.some((job) => job.vault === vault)) return true;
-  if (owed.some((job) => job.vault === vault)) return true;
+  if (owed.some((entry) => entry.vault === vault)) return true;
   return false;
 }
 
@@ -891,16 +891,17 @@ function persistOwn(): boolean {
       if (!writeItem(key, { movedFrom: left })) ok = false;
     } else if (!dropKey(key)) ok = false;
   }
-  if (ok) releaseLosers();
+  if (ok && !releaseLosers()) ok = false;
   return ok;
 }
 
 /** Drop an older per-item copy of a note this page just committed. */
-function releaseLosers(): void {
+function releaseLosers(): boolean {
   const mine = [...notes.values()].filter((note) => note.key.startsWith(STORE + "."));
-  if (!mine.length) return;
+  if (!mine.length) return true;
   const disk = storage();
-  if (!disk) return;
+  if (!disk) return false;
+  let ok = true;
   for (const key of storedKeys(disk)) {
     if (key.startsWith(STORE + ".")) continue;
     if (itemKind(key) === "n") {
@@ -917,7 +918,9 @@ function releaseLosers(): void {
       if (left.length) {
         const mark: Move = { key, raw };
         keyMoves.set(hit.key, [...(keyMoves.get(hit.key) ?? []).filter((move) => move.key !== key || move.raw !== raw), mark]);
-        ownItem(hit, hit.key, noteRecord(hit));
+        // Refused (the record with the older one's text is too big, say): not kept (review r21).
+        // The mark stays on the key, so the next commit and the acknowledgement try again.
+        if (!ownItem(hit, hit.key, noteRecord(hit))) ok = false;
         continue;
       }
       try { disk.removeItem(key); } catch { /* the other page's newer bytes stay */ }
@@ -929,6 +932,7 @@ function releaseLosers(): void {
       notes: (body.notes ?? []).filter((note) => !mine.some((ours) => ours.vault === note.vault && ours.path === note.path && ours.gen >= (note.gen ?? 0))),
     }));
   }
+  return ok;
 }
 
 function sendNote(path: string, text: string, expected?: DiskVersion, vault?: string, approved?: string[]): Promise<void> {
@@ -1014,8 +1018,22 @@ function takeNote(key: string, note: { vault?: string; path?: string; text?: str
     ...(!expected && typeof note.base === "string" ? { base: note.base } : {}),
   };
   const prev = notes.get(id);
-  if (prev && prev.gen > next.gen) return;
   if (raw !== undefined) owned.set(next, raw);
+  // Two records of one note: the newer generation replays, and its key names the older record,
+  // so its acknowledgement retires that one or leaves a tombstone naming it (review r21). Else
+  // the older could load at a later restart, once the newer one was acknowledged away.
+  const record = (job: NoteHandoff, text?: string): Move | null =>
+    itemKind(job.key) ? (text !== undefined ? { key: job.key, raw: text } : null) : { key: job.key, note: { vault: job.vault, path: job.path, gen: job.gen } };
+  const mark = (winner: NoteHandoff, loser: Move | null) => {
+    if (!loser || !itemKind(winner.key) || loser.key === winner.key) return;
+    const id = JSON.stringify(loser);
+    keyMoves.set(winner.key, [...(keyMoves.get(winner.key) ?? []).filter((move) => JSON.stringify(move) !== id), loser]);
+  };
+  if (prev && prev.gen > next.gen) {
+    mark(prev, record(next, raw));
+    return;
+  }
+  if (prev) mark(next, record(prev, owned.get(prev)));
   notes.set(id, next);
 }
 
@@ -1260,7 +1278,10 @@ export function submitBytes(source: string, path: string, bytes: Uint8Array, op:
   const file = bytesId(source, path);
   // A replacement waits behind an older one for the same file, queued or out (review r18): it
   // goes through the queue then, superseding what is queued, and the replay keeps the order.
-  const behind = op === "replace" && (bytesOut.has(file) || bytesJobs.some((job) => job.vault === source && job.path === path && job.op === "replace"));
+  // So does one behind a landed replacement still owed (review r21): it takes over that one's
+  // retirement, and is not done before it.
+  const owedFor = () => owed.filter((entry) => entry.job && entry.job.vault === source && entry.job.path === path && entry.job.op === "replace");
+  const behind = op === "replace" && (bytesOut.has(file) || bytesJobs.some((job) => job.vault === source && job.path === path && job.op === "replace") || owedFor().length > 0);
   if (canSubmit(source, path) && !behind) {
     bytesOut.set(file, (bytesOut.get(file) ?? 0) + 1);
     const work = op === "replace" ? api.replaceFileBytes(path, bytes) : api.writeFileBytes(path, bytes);
@@ -1274,6 +1295,12 @@ export function submitBytes(source: string, path: string, bytes: Uint8Array, op:
     // never superseded: each accepted write is its own record and its own payload (review r18).
     const older = op === "replace" ? bytesJobs.filter((other) => other.vault === source && other.path === path && other.op === "replace") : [];
     for (const other of older) bytesJobs.splice(bytesJobs.indexOf(other), 1);
+    if (op === "replace") {
+      for (const entry of owedFor()) {
+        owed.splice(owed.indexOf(entry), 1);
+        older.push(entry.job!);
+      }
+    }
     bytesJobs.push(job);
     for (const other of older) supersede(other, job);
     persistOwn();
@@ -1286,13 +1313,15 @@ export function submitBytes(source: string, path: string, bytes: Uint8Array, op:
  * Its record goes only once the newer one is stored: the newer record names it as a move does
  * (keyMoves; a legacy blob's row by its content), so its write removes it, a refused one leaves
  * it, and a load skips it while the newer record is there. The older caller is done when the
- * newer bytes land and the older record is retired or durably named (retireSuperseded).
+ * newer bytes land and the older record is retired or durably named (retireLanded).
  */
 function supersede(older: BytesHandoff, newer: BytesHandoff): void {
   const raw = owned.get(older);
   const marks: Move[] = [];
   if (older.key !== newer.key && itemKind(older.key)) {
     for (const text of [...(older.prior ?? []), ...(raw !== undefined ? [raw] : [])]) marks.push({ key: older.key, raw: text });
+    // What the older key still names (a landed one's owed records) is the newer one's too (r21).
+    marks.push(...(keyMoves.get(older.key) ?? []));
   } else if (!itemKind(older.key)) {
     marks.push({ key: older.key, bytes: { vault: older.vault, path: older.path, op: older.op, b64: older.b64 } });
   }
@@ -1311,45 +1340,66 @@ function supersede(older: BytesHandoff, newer: BytesHandoff): void {
 }
 
 /**
- * Landed replacements whose superseded records are not yet retired or durably named (S1208 RA
- * review r20): storage refused both. Each is pending, its caller waits, and every flush and commit
- * tries again; the keep reports failure meanwhile, so the close asks.
+ * A payload that landed while what it leaves behind could still replay (S1208 RA review r20, r21):
+ * its own record at `key` (`raw`), an older text it superseded there (`prior`), or a record its
+ * key names that neither a durable tombstone nor a later payload there names. Storage refused
+ * what would settle it. While owed it is pending, a replacement's caller waits, a later
+ * replacement of the file queues behind it and takes it over, the keep fails so the close asks,
+ * and every flush and commit tries again; the payload is not sent again.
  */
-const owed: BytesHandoff[] = [];
+interface Owed {
+  key: string;
+  raw?: string;
+  prior?: string[];
+  vault: string;
+  job?: BytesHandoff;
+}
+const owed: Owed[] = [];
 
 /**
- * After `job` landed and its own record was acknowledged: are the records it superseded gone, or
- * named by what is stored at its key so no load replays them? Tries once to make it so: removes
- * an older text left under its key, the older records it names, and failing that stores a
- * tombstone naming them. A tombstone with nothing left to name goes.
+ * After a payload landed and its record was acknowledged: is nothing it leaves at `key` able to
+ * replay? Its own text (`raw`) and the older ones (`prior`) must be gone, and the records the key
+ * names must be gone or named by what the key stores now: a tombstone, or a later payload (which
+ * replays rightly). Tries once to make it so, writing a tombstone over its own text if need be;
+ * a tombstone with nothing left to name goes.
  */
-function retireSuperseded(job: BytesHandoff): boolean {
+function retireLanded(key: string, raw: string | undefined, prior: string[] = []): boolean {
+  if (!itemKind(key)) return true;
   const disk = storage();
   if (!disk) return false;
   try {
-    for (const raw of job.prior ?? []) if (disk.getItem(job.key) === raw) disk.removeItem(job.key);
-    if ((job.prior ?? []).some((raw) => disk.getItem(job.key) === raw)) return false;
+    for (const text of prior) if (disk.getItem(key) === text) disk.removeItem(key);
+    if (prior.some((text) => disk.getItem(key) === text)) return false;
   } catch {
     return false;
   }
-  const left = settleKey(job.key);
+  const left = settleKey(key);
   let held: string | null = null;
-  try { held = disk.getItem(job.key); } catch { return false; }
+  try { held = disk.getItem(key); } catch { return false; }
+  const ours = raw !== undefined && held === raw;
   if (!left.length) {
-    if (held !== null && !holdsPayload(held)) dropKey(job.key);
+    if (ours) return dropKey(key);
+    if (held !== null && !holdsPayload(held)) dropKey(key);
     return true;
   }
-  if (held !== null && namesAll(job.key, left)) return true;
-  if (held !== null && holdsPayload(held)) return false;
-  return writeItem(job.key, { movedFrom: left });
+  if (!ours && held !== null && namesAll(key, left)) return true;
+  if (!ours && holdsPayload(held)) return false;
+  return writeItem(key, { movedFrom: left });
+}
+
+/** Record `entry` as owed unless it is settled now. True when settled. */
+function settleOrOwe(entry: Owed): boolean {
+  if (retireLanded(entry.key, entry.raw, entry.prior)) return true;
+  owed.push(entry);
+  return false;
 }
 
 /** Retry the owed retirements; each one done resolves its caller. */
 function settleOwed(): void {
-  for (const job of [...owed]) {
-    if (!retireSuperseded(job)) continue;
-    owed.splice(owed.indexOf(job), 1);
-    job.resolve?.();
+  for (const entry of [...owed]) {
+    if (!retireLanded(entry.key, entry.raw, entry.prior)) continue;
+    owed.splice(owed.indexOf(entry), 1);
+    entry.job?.resolve?.();
   }
 }
 
@@ -1527,6 +1577,8 @@ export async function flushHandoff(): Promise<boolean> {
           : sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved));
         try { saved.notify?.(); } catch { /* the bytes landed */ }
         ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path && (note.gen ?? 0) <= saved.gen)) }));
+        // Nothing it leaves at its key may replay: an older record it names included (review r21).
+        if (!settleOrOwe({ key: saved.key, raw: owned.get(saved), vault: saved.vault })) failed = true;
       } catch {
         failed = true;
         if (!notes.has(id)) notes.set(id, saved);
@@ -1583,10 +1635,9 @@ export async function flushHandoff(): Promise<boolean> {
       const done = () => {
         if (job.op === "write") landedNew.add(file);
         ack(job, (body) => ({ ...body, bytes: (body.bytes ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.op === job.op)) }));
-        // Done only once what it superseded cannot replay after it (review r20); else owed.
-        if (!retireSuperseded(job)) {
+        // Done only once neither it nor what it superseded can replay (review r20, r21); else owed.
+        if (!settleOrOwe({ key: job.key, raw: owned.get(job), prior: job.prior, vault: job.vault, job })) {
           failed = true;
-          owed.push(job);
           return;
         }
         job.resolve?.();
@@ -1656,7 +1707,7 @@ export async function flushHandoff(): Promise<boolean> {
       }
     })),
   ]);
-  if (owed.some((job) => job.vault === vault)) failed = true;
+  if (owed.some((entry) => entry.vault === vault)) failed = true;
   if (failed || retryLanes || waiting) scheduleRetry();
   else if (!handoffPending(vault)) clearRetry();
   return !failed && !waiting;

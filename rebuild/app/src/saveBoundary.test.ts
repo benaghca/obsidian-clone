@@ -1557,3 +1557,92 @@ test("a released older note whose move is unfinished cannot replay even when sto
   writes();
   removes();
 });
+
+test("a later replacement of the file is not done while the earlier one's retirement is owed", async () => {
+  // S1208 RA review r21: with B landed and owed, export C took the direct path and reported
+  // done with nothing durable naming A; a restart then wrote A over C.
+  const theirs = other("b", "/vault-a\0Pic.png\0replace");
+  store.set(theirs, JSON.stringify({ vault: "/vault-a", path: "Pic.png", op: "replace", b64: "AQEB" }));
+  restoreDurableHandoff();
+  sealWrites();
+  const writes = failWrites((key) => key.includes(encodeURIComponent("Pic.png")) && key !== theirs);
+  const removes = failRemovesOf((key) => key === theirs);
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([2, 2, 2]), "replace");
+  unsealWrites();
+  vi.mocked(api.replaceFileBytes).mockResolvedValue(entry("Pic.png") as never);
+  await expect(flushHandoff()).resolves.toBe(false);
+  let laterDone = false;
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([3, 3, 3]), "replace").then(() => { laterDone = true; });
+  // Its own flush sends it; it lands, and is owed in turn.
+  await flushHandoff();
+  await vaultQuiet();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(vi.mocked(api.replaceFileBytes).mock.calls.map((call) => Array.from(call[1] as Uint8Array))).toContainEqual([3, 3, 3]);
+  expect(laterDone).toBe(false);
+  expect(handoffPending("/vault-a")).toBe(true);
+  writes();
+  removes();
+  await flushHandoff();
+  await vi.waitFor(() => expect(laterDone).toBe(true));
+  restoreDurableHandoff();
+  expect(queuedBytes("/vault-a", "Pic.png")).toBeUndefined();
+  const sent = vi.mocked(api.replaceFileBytes).mock.calls.map((call) => Array.from(call[1] as Uint8Array));
+  expect(sent[sent.length - 1]).toEqual([3, 3, 3]);
+  expect(sent).not.toContainEqual([1, 1, 1]);
+});
+
+test("a newer note whose marker storage refuses is not kept, and the older record stays out through two restarts", async () => {
+  // S1208 RA review r21: the newer note's plain record fit, its rewrite naming the older record
+  // did not, and the commit still reported kept. Its acknowledgement could not write the
+  // tombstone either; after one restart it was acknowledged away, and the next restart loaded
+  // the older text at the moved path.
+  const source = other("n", "/vault-a\0Folder/N.md");
+  const sourceRaw = JSON.stringify({ vault: "/vault-a", path: "Folder/N.md", text: "old place", gen: 1 });
+  store.set(source, sourceRaw);
+  const moved = other("n", "/vault-a\0Moved/N.md");
+  store.set(moved, JSON.stringify({ vault: "/vault-a", path: "Moved/N.md", text: "old place", gen: 1, movedFrom: [{ key: source, raw: sourceRaw }] }));
+  const removes = failRemoves("Folder/N.md");
+  const disk = localStorage as unknown as { setItem(key: string, value: string): void };
+  const real = disk.setItem;
+  // Too big: any record of this page that names another one.
+  disk.setItem = (key: string, value: string) => {
+    if (!key.includes("otherpage") && value.includes("movedFrom")) throw new Error("quota exceeded");
+    real(key, value);
+  };
+  setDirtyCapture(() => [{ path: "Moved/N.md", text: "newer", gen: 2 }]);
+  expect(preserveAccepted("/vault-a")).toBe(false);
+  setDirtyCapture(() => []);
+  await expect(flushHandoff()).resolves.toBe(false);
+  expect(handoffPending("/vault-a")).toBe(true);
+  for (let restart = 1; restart <= 2; restart++) {
+    restoreDurableHandoff();
+    expect(queuedNote("/vault-a", "Folder/N.md")).toBeUndefined();
+    expect(queuedNote("/vault-a", "Moved/N.md")).toBe("newer");
+    await flushHandoff();
+  }
+  disk.setItem = real;
+  await expect(flushHandoff()).resolves.toBe(true);
+  restoreDurableHandoff();
+  expect(queuedNote("/vault-a", "Folder/N.md")).toBeUndefined();
+  expect(queuedNote("/vault-a", "Moved/N.md")).toBeUndefined();
+  removes();
+});
+
+test("a replacement whose own record storage cannot remove after it lands is not done until it is", async () => {
+  // S1208 RA review r21: the replay ignored a failed acknowledgement, so the landed bytes were
+  // reported done and stayed stored to replay over a later export.
+  sealWrites();
+  let done = false;
+  void submitBytes("/vault-a", "Pic.png", new Uint8Array([2, 2, 2]), "replace").then(() => { done = true; });
+  unsealWrites();
+  vi.mocked(api.replaceFileBytes).mockResolvedValue(entry("Pic.png") as never);
+  const removes = failRemovesOf((key) => key.includes(encodeURIComponent("Pic.png")));
+  await expect(flushHandoff()).resolves.toBe(false);
+  expect(done).toBe(false);
+  removes();
+  await expect(flushHandoff()).resolves.toBe(true);
+  await vi.waitFor(() => expect(done).toBe(true));
+  restoreDurableHandoff();
+  expect(queuedBytes("/vault-a", "Pic.png")).toBeUndefined();
+  expect(api.replaceFileBytes).toHaveBeenCalledOnce();
+});
