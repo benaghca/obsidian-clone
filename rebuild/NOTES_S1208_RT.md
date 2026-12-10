@@ -39,7 +39,9 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
   - Excerpts start from the first hit that is *displayed*. A hit inside a list, task or quote marker that the row drops no longer anchors the excerpt.
   - Repeats of a word past its excerpt are left out of the compact row. That is what keeps a long repeating paragraph short.
   - A *different* matched text further along (case counts) gets its own excerpt, after "…".
-  - A compact row has a total budget of about 240 characters (four windows). Past that, the rest is one click away.
+  - A compact row renders at most 240 UTF-16 units (four windows), "…" marks included.
+    - Past that it is cut, inside a long match too. A cut match keeps its whole source range, so clicking it selects the whole match.
+    - The rest is one click away.
   - A line whose only hit is in its list/quote marker shows the start of its body, cut the same way.
   - **"Show more context"** (the row's chevron, or the pane-wide option) shows the whole matching line, marker included, with every hit highlighted.
     - It works in Search, in Backlinks and, since r2, in embedded query blocks.
@@ -53,6 +55,8 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
     - It toggles the row between the compact excerpt and the whole line the index sent. The native command caps that at the line's first 240 characters and 16 hits (`clip_embedded` in `search.rs`), so text past the cap is not in the payload.
     - Clicking the row (not the chevron) still opens the note at that line, as before.
     - An expanded row wraps; a compact one stays on one line as before.
+    - Since r3 the chevron is a real `<button>` with `aria-expanded`. Tab reaches it, it shows while it has keyboard focus, and Enter or Space toggles the row.
+    - Since r3 an expanded row the index probably cut (240 characters, or 16 hits) ends in a faint "… continues in the note".
 - **Obsidian comparison: not observed,** for the same reason as item 3. What is on disk:
   - `PROPERTIES_SEARCH_NOTES.md:53` and `CLEANUP2_TASK.md:66` record that Obsidian's search wraps long result lines rather than cutting them to one line. Grove wraps too (`pre-wrap`).
   - `ROUND27N_NOTES.md:37` records Obsidian's hover chevron per row for "Show more context", which Grove has. That chevron is now the way to see a long line whole.
@@ -82,8 +86,8 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
 
 ## Tests
 
-- `node scripts/test-s1208-rt.mjs`: 35 checks after review r2, added to `npm test` after `test-s1208-pl.mjs`.
-- `npx vitest run src/shell/mentions.test.ts`: 18 passed after review r2.
+- `node scripts/test-s1208-rt.mjs`: 41 checks after review r3, added to `npm test` after `test-s1208-pl.mjs`.
+- `npx vitest run src/shell/mentions.test.ts src/editor/queryBlock.test.ts`: 32 passed after review r3.
 - `node scripts/test-tabs.mjs` passes. Five T1 checks needed an update, and nothing else in it changed.
   - The checks are: linked note, graph and canvas tabs at their minimum width; inactive graph and canvas tabs at 53 px.
   - They measured the gap between an icon and the hover ×. With the × now hidden on those inactive narrow tabs, its empty box read as a negative gap.
@@ -97,21 +101,21 @@ Branch `rebuild/s1208-rt` from local main `128cd15`, in `/mnt/build/grove-s1208-
 
 ## Net line change
 
-Against `128cd15`, after review r2:
+Against `128cd15`, after review r3:
 
-- **App source: +125 / -31.**
-  - `mentions.ts` +58/-19
-  - `queryBlock.ts` +31/-3
+- **App source: +201 / -32.**
+  - `mentions.ts` +91/-20
+  - `queryBlock.ts` +41/-3
+  - `blocks.css` +34
   - `tabs.css` +16
-  - `blocks.css` +9
+  - `sideViews.css` +8
   - `searchView.ts` +4/-3
+  - `backlinksView.ts` +4/-3
   - `sideView.ts` +3/-3
-  - `backlinksView.ts` +2/-2
-  - `sideViews.css` +2/-1
 - **Tests:**
-  - `mentions.test.ts` +80
-  - `queryBlock.test.ts` +17/-2
-  - `test-s1208-rt.mjs` new, 249 lines
+  - `mentions.test.ts` +104
+  - `queryBlock.test.ts` +36/-2
+  - `test-s1208-rt.mjs` new, 309 lines
   - `test-tabs.mjs` +5/-4
 - **`package.json`:** one command added.
 
@@ -120,6 +124,9 @@ Against `128cd15`, after review r2:
 - Obsidian was not observed for either item (see above).
 - In a compact row, repeats of a word past its excerpt, and anything past the row's budget, aren't shown. "Show more context" shows them all.
 - In an embedded query, "Show more context" can only show what the index sends: the first 240 characters and 16 hits of the line.
+  - The "continues in the note" marker is inferred from those caps, because the payload carries no flag. A line of exactly 240 characters, or with exactly 16 hits, gets the marker even when nothing was cut.
+  - A flag would need a Rust and IPC change. I left that out as more than this round's display fix needs.
+- **Keyboard access was checked in Reading view only.** Whether Tab leaves a Live Preview editor for the chevron was not checked.
 - **Pre-existing, not fixed here (logged per review r2):** with no native spans, the fallback highlighter (`spansOf` in `searchQuery.ts`) finds words in the lowercased line and uses those indices as source columns.
   - Lowercasing can change a line's length: `İ` becomes two code units. After such a character, a highlight and its jump land one unit late.
   - This predates RT.
@@ -165,7 +172,7 @@ Against `128cd15`, after review r2:
 
 **Should-fix: integration guard (package.json).** Noted for the tender.
 - This branch adds only `node scripts/test-s1208-rt.mjs` to `test`, right after `test-s1208-pl.mjs`.
-- A merge with main must keep it *and* main's newer commands: `test-embed-typing.mjs`, `test-bases-links.mjs`, `test-relative-links.mjs`.
+- A merge with main must keep it *and* main's newer commands: `test-link-display.mjs`, `test-embed-typing.mjs`, `test-ra-day.mjs`, `test-close-freeze.mjs`, `test-link-switch-guard.mjs`, `test-bases-card-links.mjs`, `test-bases-links.mjs`, `test-relative-links.mjs`.
 
 **Nit: wording.** Corrected in `tabs.css` and above.
 - Middle-click and the tab menu close an inactive tab directly. Ctrl+W closes the active tab.
@@ -232,3 +239,51 @@ Against `128cd15`, after review r2:
     - `vitest`: the `queryBlock` fake DOM had no SVG support. Fixed as above, then the whole vitest suite passed.
     - The four known environment failures that also fail on 128cd15: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`.
 - Screenshots the run rewrote were restored.
+
+## Review r3 (Codex, 96d3037: FAIL)
+
+**Blocker: a long match beat the budget.**
+- **Fixed:** after the excerpts are built, `fit()` holds every compact row to 240 rendered UTF-16 units, "…" marks included.
+  - This covers the first hit and hits inside a window.
+  - Where the room runs out the row is cut: inside a long match too (never inside a surrogate pair), and plain text at a nearby space. The row then ends in "…".
+  - A cut match keeps its whole source range, so a click selects the whole match.
+- **Expanded rows are untouched** and show the complete match.
+- **Unit tests that fail on 96d3037:**
+  - one `BEGIN … END` match over 3,000 columns;
+  - a short first hit followed by a 3,000-unit span of emoji that starts inside the window.
+  - Both now come out at 240 units or fewer, with the hit ranges intact and no lone surrogate.
+- **Nit:** the twelve-word and thirty-item checks now assert the 240-unit bound, "…" included, instead of a loose 300.
+
+**Should-fix: expanded Backlinks rows stayed clamped.**
+- **Fixed:** an expanded row gets `is-expanded`, and the three-line clamp and hidden overflow are lifted on the row and on its inner text (`sideViews.css`).
+- **Browser test** with a source that has lines before and after the link line: the expanded row shows its context, and the second link is the element at its own point once the *pane* is scrolled to it. Clicking it opens the source there (column 671, link at 652).
+  - It fails on 96d3037.
+  - The test scrolls only the pane, as a user can. `scrollIntoView` had also scrolled the clamped box itself, which hid the bug in a first try.
+
+**Should-fix: the embedded reveal was pointer-only.**
+- **Fixed:** the chevron is a `<button type="button">` with `aria-label` and `aria-expanded`.
+  - It is laid out but transparent and takes no pointer events until the row is hovered or the button has keyboard focus. With `display: none`, Tab skipped it.
+  - The stopped click and the row's line navigation are unchanged.
+- **Browser test with real keys, in Reading view:**
+  - Tab reaches the button in 8 presses, and it shows while focused.
+  - Enter expands the row (2 hits); Space collapses it.
+  - The note doesn't open.
+  - Fails on 96d3037.
+- **Unit test:** the control is a button with `aria-expanded` that follows the toggle.
+
+**Should-fix: native clipping was invisible.** It was cheap to indicate from the known caps, without an IPC change.
+- An expanded embedded row whose text reached 240 characters, or whose hits reached 16, ends in a faint "… continues in the note". Clicking the row opens the note at that line.
+- The inference and its false positive are in Known gaps.
+- **Unit test:** a 240-character line shows the marker when expanded; a short line doesn't. Fails on 96d3037.
+
+**Nit: the fake DOM doesn't bubble events.** Noted, not changed. `queryBlock.test.ts`'s fake `click()` calls only the element's own listeners, so its unchanged `open` count can't tell whether `stopPropagation` ran.
+- The real-pointer check in `test-s1208-rt.mjs` covers this: "The chevron does not open the note" and "The keys do not open the note".
+- Its `as never` is only the fake event's type.
+
+**Tests after r3:**
+- `tsc --noEmit` and the whole `npm test` chain, run once through the gate: 110 of 114 commands pass.
+  - The four that fail (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`) are the environment failures that also fail on `128cd15`.
+  - Screenshots the run rewrote were restored.
+- **Integration:** a merge with main must keep `test-s1208-rt.mjs` and all of main's newer commands listed under Tests.
+- Unit: 32 passed (mentions + queryBlock).
+- `test-s1208-rt.mjs`: 41 checks pass.

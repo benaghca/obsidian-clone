@@ -64,7 +64,9 @@ const whole = (text: string, at: number, dir: 1 | -1) =>
  * hit to `before` characters past it, so a long paragraph that repeats the
  * word shows one match, not the whole paragraph. A later hit with different
  * text (case counts) gets its own excerpt after "…"; later repeats are left
- * out, and so is anything past about four times `before` characters in all.
+ * out. The row renders at most four times `before` UTF-16 units, "…" marks
+ * included: past that it is cut, inside a long match too (whose part keeps
+ * the match's whole source range), and ends in "…".
  * A line whose only hits are in its marker shows its start, cut the same way.
  * Pass Infinity for the whole line with every hit, marker included, as "Show
  * more context" does. Ranges stay in the line's own columns.
@@ -87,7 +89,7 @@ export function snippetParts(text: string, spans: Span[], before = 60): SnippetP
     return space > at ? space : whole(text, end, -1);
   };
   const parts: SnippetPart[] = [];
-  const push = (part: SnippetPart) => { parts.push(part); if (part.text !== "…") used += part.text.length; };
+  const push = (part: SnippetPart) => { parts.push(part); used += part.text.length; };
   const seen = new Set<string>();
   let used = 0;
   let at = lead;
@@ -105,7 +107,7 @@ export function snippetParts(text: string, spans: Span[], before = 60): SnippetP
         const end = cutEnd(limit, at);
         const join = start <= end;
         // Past the row's budget the rest waits for "Show more context".
-        if (used + (join ? span.to - at : end - at + span.to - start) + before > budget) break;
+        if (used + (join ? span.to - at : end - at + 1 + span.to - start) + before > budget) break;
         if (!join) {
           if (at < end) push({ text: text.slice(at, end), hit: false });
           push({ text: "…", hit: false });
@@ -123,5 +125,35 @@ export function snippetParts(text: string, spans: Span[], before = 60): SnippetP
   const end = cutEnd(limit, at);
   if (at < end) parts.push({ text: text.slice(at, end), hit: false });
   if (end < text.length) parts.push({ text: "…", hit: false });
-  return parts;
+  return fit(parts, budget);
+}
+
+/** A cut at most `n` units into `s`, off the middle of a surrogate pair; plain text ends at a space if one is near. */
+function cutAt(s: string, n: number, plain: boolean) {
+  const space = plain ? s.lastIndexOf(" ", n) : -1;
+  const at = space > n / 2 ? space : n;
+  return at > 0 && /[\uD800-\uDBFF]/.test(s[at - 1]) ? at - 1 : at;
+}
+
+/**
+ * `parts` within `budget` rendered UTF-16 units. Over it, they are cut where
+ * the room runs out (a long match too, its part keeping the match's source
+ * range) and end in "…", counted in the budget.
+ */
+function fit(parts: SnippetPart[], budget: number): SnippetPart[] {
+  if (parts.reduce((n, part) => n + part.text.length, 0) <= budget) return parts;
+  const out: SnippetPart[] = [];
+  let room = budget - 1;
+  for (const part of parts) {
+    if (part.text.length <= room) {
+      out.push(part);
+      room -= part.text.length;
+      continue;
+    }
+    const cut = part.text.slice(0, cutAt(part.text, room, !part.hit));
+    if (cut) out.push({ ...part, text: cut });
+    break;
+  }
+  if (out.at(-1)?.text !== "…") out.push({ text: "…", hit: false });
+  return out;
 }

@@ -126,7 +126,7 @@ test("a compact row has a total budget: many different hits just over a window a
   const spans = [...line.matchAll(/item[0-9]+/g)].map((m) => ({ from: m.index, to: m.index + m[0].length }));
   const parts = snippetParts(line, spans);
   const text = parts.map((p) => p.text).join("");
-  expect(text.length).toBeLessThan(300);
+  expect(text.length).toBeLessThanOrEqual(240); // rendered units, "…" included
   expect(parts.at(-1)?.text).toBe("…");
   expect(parts.filter((p) => p.hit).length).toBeLessThan(spans.length);
   // The rest is one "Show more context" away: the whole line, every hit.
@@ -153,5 +153,29 @@ test("a line whose only hit is in its marker still gets a short row", () => {
   const text = parts.map((p) => p.text).join("");
   expect(text.length).toBeLessThan(140);
   expect(parts[0].text.startsWith("a long")).toBe(true);
+  expect(parts.at(-1)?.text).toBe("…");
+});
+
+test("one long match (a regex like /BEGIN.*END/) is cut to the row's budget, keeping its source range", () => {
+  const line = `Notes: BEGIN ${"x".repeat(3000)} END and more`;
+  const span = { from: line.indexOf("BEGIN"), to: line.indexOf("END") + 3 };
+  const parts = snippetParts(line, [span]);
+  const text = parts.map((p) => p.text).join("");
+  expect(text.length).toBeLessThanOrEqual(240);
+  expect(parts.at(-1)?.text).toBe("…");
+  const hit = parts.find((p) => p.hit)!;
+  expect(hit.text.startsWith("BEGIN")).toBe(true);
+  expect(hit.range).toEqual(span); // a click still selects the whole match
+  expect(snippetParts(line, [span], Infinity).find((p) => p.hit)?.text).toBe(line.slice(span.from, span.to));
+});
+
+test("a long span starting inside the first excerpt is cut too, and never inside an emoji", () => {
+  const line = `a needle ${"😀".repeat(1500)} tail`;
+  const spans = [{ from: 2, to: 8 }, { from: 9, to: 9 + 3000 }];
+  const parts = snippetParts(line, spans);
+  const text = parts.map((p) => p.text).join("");
+  expect(text.length).toBeLessThanOrEqual(240);
+  expect(parts.filter((p) => p.hit).map((p) => p.range)).toEqual(spans);
+  expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(text)).toBe(false);
   expect(parts.at(-1)?.text).toBe("…");
 });

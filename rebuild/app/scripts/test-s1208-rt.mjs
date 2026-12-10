@@ -2,7 +2,7 @@
 // search snippets keep to the words around the match. Real pointer and keyboard input.
 import { sleep, withBrowser } from './browser.mjs';
 
-await withBrowser(async ({ send, run, evaluate, chord, move, point, check }) => {
+await withBrowser(async ({ send, run, evaluate, press, chord, move, point, check }) => {
   await run(() => new Promise(resolve => { const wait = () => (window.ws?.vault?.notes?.length ? resolve() : setTimeout(wait, 50)); wait(); }));
   const mouse = (type, p, button = 'left') => send('Input.dispatchMouseEvent', { type, ...p, button, clickCount: 1, buttons: type === 'mousePressed' ? (button === 'middle' ? 4 : 1) : 0 });
   const tap = async (p, button = 'left') => { await move(p); await mouse('mousePressed', p, button); await mouse('mouseReleased', p, button); await sleep(400); };
@@ -205,7 +205,7 @@ await withBrowser(async ({ send, run, evaluate, chord, move, point, check }) => 
   await typeQuery(names.join(' OR '));
   let itemRow = await until(async () => (await rowsIn(SEARCH, 'RT items'))?.[0]);
   console.log(`  twelve words: snippet ${itemRow?.text.length} of ${items.length} characters, ${itemRow?.hits.length} highlights`);
-  check(!!itemRow && itemRow.text.length <= 300 && itemRow.text.endsWith('…') && itemRow.hits.length >= 1, `A line of twelve different matches stays a short row (${itemRow?.text.length} of ${items.length} characters)`);
+  check(!!itemRow && itemRow.text.length <= 240 && itemRow.text.endsWith('…') && itemRow.hits.length >= 1, `A line of twelve different matches stays a short row (${itemRow?.text.length} of ${items.length} characters)`);
   // The note is that one line: "Show more context" shows it whole, and the chevron then says "Hide context".
   await move(itemRow.centre); await sleep(200);
   await tap((await rowsIn(SEARCH, 'RT items'))[0].chevron);
@@ -226,7 +226,7 @@ await withBrowser(async ({ send, run, evaluate, chord, move, point, check }) => 
     const row = document.querySelector('.embedded-query .search-result-file-match[data-path="RT embed source.md"]');
     const mid = e => { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
     return row && { centre: mid(row), text: row.querySelector('.search-result-file-match-text').textContent, hits: [...row.querySelectorAll('.search-result-file-matched-text')].map(h => +h.dataset.from),
-      chevron: row.querySelector('.backlink-context-toggle') && getComputedStyle(row.querySelector('.backlink-context-toggle')).display !== 'none' ? mid(row.querySelector('.backlink-context-toggle')) : null,
+      chevron: row.querySelector('.backlink-context-toggle') && +getComputedStyle(row.querySelector('.backlink-context-toggle')).opacity > 0.5 ? mid(row.querySelector('.backlink-context-toggle')) : null,
       label: row.querySelector('.backlink-context-toggle')?.getAttribute('aria-label') ?? null };
   });
   let embed = await until(embedRow);
@@ -246,4 +246,64 @@ await withBrowser(async ({ send, run, evaluate, chord, move, point, check }) => 
     check(c.path === 'RT embed source.md' && c.line === 3, `Clicking the embedded row still opens the source at its line (${JSON.stringify(c)})`);
   }
   void EMBED;
+
+  // ---- r3: the embedded chevron from the keyboard, in Reading view ----
+  await run(async () => { await ws.open('RT embed.md'); grove.run('markdown:toggle-preview'); });
+  await until(async () => (await run(() => !!document.querySelector('.workspace-leaf.mod-active .markdown-reading-view .embedded-query .search-result-file-match[data-path="RT embed source.md"], .mod-active .embedded-query .search-result-file-match[data-path="RT embed source.md"]'))));
+  const focusedChevron = () => run(() => {
+    const b = document.activeElement;
+    const row = b?.closest?.('.embedded-query .search-result-file-match[data-path="RT embed source.md"]');
+    return row && b.matches('.backlink-context-toggle') ? { shown: +getComputedStyle(b).opacity > 0.5, expanded: b.getAttribute('aria-expanded'), hits: row.querySelectorAll('.search-result-file-matched-text').length } : null;
+  });
+  let tabs1 = 0, kb = null;
+  for (; tabs1 < 80 && !(kb = await focusedChevron()); tabs1++) await press('Tab');
+  if (kb) { await sleep(250); kb = await focusedChevron(); } // its fade-in
+  check(!!kb && kb.shown && kb.expanded === 'false', `Tab reaches the embedded row's chevron, which shows while focused (${tabs1} presses, ${JSON.stringify(kb)})`);
+  // Enter and Space as a keyboard sends them, with their characters (a button acts on those).
+  const realKey = async (key, code, vk, text) => { await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, text }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk }); };
+  if (kb) {
+    await realKey('Enter', 'Enter', 13, '\r'); await sleep(100);
+    const on = await focusedChevron();
+    check(on?.expanded === 'true' && on.hits === 2, `Enter on it shows the whole line (${JSON.stringify(on)})`);
+    await realKey(' ', 'Space', 32, ' '); await sleep(100);
+    const off = await focusedChevron();
+    check(off?.expanded === 'false' && off.hits === 1, `Space on it shows the excerpt again (${JSON.stringify(off)})`);
+    check(await evaluate('ws.active.path') === 'RT embed.md', 'The keys do not open the note');
+  }
+  await run(() => grove.run('markdown:toggle-preview'));
+
+  // ---- r3: an expanded Backlinks row with context lines is not clamped: its later link is on screen and clickable ----
+  const clampLine = `Start [[RT clamp target]] ${filler} and again [[RT clamp target]] end.`;
+  await run(async (text) => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('RT clamp target.md', '# Clamp target\n'); await api.createNote('RT clamp source.md', `The line before.\n${text}\nThe line after.\n`);
+    await ws.vault.refreshFiles(); await ws.open('RT clamp target.md'); grove.run('backlink:open');
+  }, clampLine);
+  let clamp = await until(async () => (await rowsIn(BACK, 'RT clamp source'))?.[0]);
+  if (clamp) {
+    await move(clamp.centre); await sleep(200);
+    await tap((await rowsIn(BACK, 'RT clamp source'))[0].chevron);
+    clamp = await until(async () => (await rowsIn(BACK, 'RT clamp source'))?.find(r => r.hits.length > 1));
+  }
+  const secondClamp = clampLine.lastIndexOf('[[RT clamp target]]');
+  const reach = await run((root, from) => {
+    const h = [...document.querySelectorAll(`${root} .search-result-file-matched-text`)].find(e => e.dataset.from === String(from) && e.closest('.search-result')?.querySelector('.search-result-file-name')?.textContent === 'RT clamp source');
+    if (!h) return null;
+    // Scroll only the pane, as a user can: a clamped (overflow hidden) box stays at its top.
+    let scroller = null;
+    for (let e = h.parentElement; e; e = e.parentElement) {
+      const o = getComputedStyle(e).overflowY;
+      if (o === 'hidden') e.scrollTop = 0;
+      else if (!scroller && (o === 'auto' || o === 'scroll') && e.scrollHeight > e.clientHeight) scroller = e;
+    }
+    if (scroller) { const pr = scroller.getBoundingClientRect(); scroller.scrollTop += h.getBoundingClientRect().top - pr.top - pr.height / 2; }
+    const r = h.getBoundingClientRect(), x = r.left + Math.min(r.width / 2, 8), y = r.top + r.height / 2;
+    return { x, y, top: document.elementFromPoint(x, y) === h || document.elementFromPoint(x, y)?.closest('.search-result-file-matched-text') === h, context: !!h.closest('.search-result-file-match').querySelector('.search-result-context') };
+  }, BACK, secondClamp);
+  check(!!clamp && !!reach?.context && reach.top, `An expanded backlink row with context lines shows its later link unclipped (${JSON.stringify(reach)})`);
+  if (reach?.top) {
+    await tap(reach);
+    const c = await caret();
+    check(c.path === 'RT clamp source.md' && c.line === 2 && c.col >= secondClamp && c.col <= secondClamp + 19, `…and clicking it opens the source at that link (${JSON.stringify(c)}, link at ${secondClamp})`);
+  }
 });

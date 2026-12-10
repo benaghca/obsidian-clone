@@ -251,6 +251,25 @@ describe("embedded query search", () => {
     }
   });
 
+  test("an expanded row says when the index cut the line, and is a button with its state", () => {
+    const parent = createElement("div");
+    const cut = "word ".repeat(48); // 240 characters: the native cap
+    fillEmbeddedQuery(parent as unknown as HTMLElement, "word", {
+      message: null,
+      rows: [{ path: "N.md", lines: [{ line: 1, text: cut, spans: [{ from: 0, to: 4 }] }, { line: 2, text: "word here", spans: [{ from: 0, to: 4 }] }] }],
+    }, () => {});
+    const more = (line: string) => find(find(parent, (node) => node.attrs["data-line"] === line)!, (node) => node.className === "embedded-query-more");
+    const toggle = (line: string) => find(find(parent, (node) => node.attrs["data-line"] === line)!, (node) => node.className.includes("backlink-context-toggle"))!;
+    expect(toggle("1").tag).toBe("button");
+    expect(toggle("1").attrs["aria-expanded"]).toBe("false");
+    expect(more("1")).toBeUndefined();
+    toggle("1").click();
+    toggle("2").click();
+    expect(toggle("1").attrs["aria-expanded"]).toBe("true");
+    expect(more("1")?.children.join("")).toContain("continues in the note");
+    expect(more("2")).toBeUndefined(); // a short line was sent whole
+  });
+
   test("draws server spans and does not compile the pattern", () => {
     const text = "a".repeat(32) + "c";
     const parent = createElement("div");
