@@ -109,7 +109,7 @@ No dead code was left behind. The old `afterprint` path in `exportPdf` was repla
 ## Known gaps
 
 - Logged, not fixed (findings 7–11): a date property typed as bare digits in WebKitGTK; Export to PDF's printer and file name defaults (needs native print settings); keyboard choice in the Bases view menu; no link menu in a table cell; RU's duplicate file-card name in presentations.
-- Fix 2 covers leaving forward from a table that ends the note (with no final newline, one, or a blank line already there). Leaving forward from a table in the middle of a note still lands on the line right under it, as before this round. Leaving backward (↑/← from the first cell) from a table that starts the note still puts the caret at the start of the table's source. And a line typed directly under a table still joins it as a row, which is GFM.
+- Fix 2 covers leaving forward from a table that ends the note, followed by nothing or only blank lines, which may hold spaces (review r2). Leaving forward from a table in the middle of a note still lands on the line right under it, as before this round. Leaving backward (↑/← from the first cell) from a table that starts the note still puts the caret at the start of the table's source. And a line typed directly under a table still joins it as a row, which is GFM.
 - `test-rw-day.mjs` runs in headless Chromium, which hides WebKit-only issues; the drawing baseline fix is pinned by a render unit test instead, and was checked in the real app.
 - Export to PDF's print dialog itself is native GTK and not covered by any test.
 
@@ -155,3 +155,34 @@ On the teardown point under the export item: a page teardown in the two frames b
   - `test-rw-day.mjs` +63 −22
   - `lib.rs` smoke handler ±1
   - `render.test.ts` ±1
+
+## Review r2 fixes
+
+Review RW r2 (`/mnt/build/grove-s1208-rw-review/REVIEW_RW_r2.md`) confirmed the one-final-newline case, the export guard and the Rust recovery ingress test. It found one blocker.
+
+**BLOCKER, `tables.ts`:** the r1 tail check `/^\n{0,2}$/` let any other blank ending fall back to `end + 1`. This covers three or more final newlines, and blank lines holding spaces (`\n  \n`, `\n  `). The caret then landed on the line right under the table, and typing made a new row.
+
+- **The fix:** `leave()` now treats any tail of only spaces, tabs and line breaks as "the table ends the note".
+  - If that tail already has a blank line under the table (two line breaks), the caret goes to the start of the line after it, with nothing inserted.
+  - Otherwise it adds what is missing at the note's end: `\n\n` after a bare table, one `\n` after a single line break, with or without spaces on the line. The caret goes to the new end.
+  - Tables followed by other content are unchanged, as are backward exits.
+  - The Markdown is never rewritten: existing blank lines and their spaces stay as they are.
+- **Test:** `scripts/test-rw-day.mjs` part K now runs seven endings: `""`, `\n`, `\n\n`, `\n\n\n`, `\n\n\n\n`, `\n  \n` and `\n  `.
+  - Each one checks the exact note after typing `after`. For example, `\n\n\n` gives `…| 12 |\n\nafter\n`, and `\n  ` gives `…| 12 |\n  \nafter`.
+  - Each one checks that five Backspaces take back only the typing.
+  - With e620263's `tables.ts` it gives 5 failures. The `\n\n\n` and `\n\n\n\n` cases give `…| 12 |\nafter…`, a row. The `\n  \n` case gives `…| 12 |\nafter  \n`, and the `\n  ` case gives `…| 12 |\nafter  `, both rows.
+- **Checks (through `gheavy`):**
+  - `tsc` clean.
+  - `vitest run src/editor`: 28 files, 278 tests passed.
+  - `test-rw-day.mjs`: 37 of 37 passed, twice. With e620263's `tables.ts`: 5 failures. The file was put back afterwards.
+- **Real app** (private headless sway, Vite live): a note ending `| Running | 12 |\n\n\n`. Click `12`, Escape, type "Ran five times.".
+  - The file is `…| 12 |\n\nRan five times.\n`: a paragraph under the table, the table unchanged, the last newline kept.
+  - The session was stopped and the scratch note removed.
+- **Net line change:** `tables.ts` +7 −5. `test-rw-day.mjs` +16 −7.
+
+**SHOULD-FIX (integration only), `package.json`:** not changed now, as told. At integration, the `test` line must keep `test-rw-day.mjs` and main's `test-s1208-rt.mjs` and `test-s1208-ru.mjs`.
+
+**Nits, left as they are:**
+- The Clear ordering check in `smoke.rs` cannot see a history write that lands later. A second save inside the interval is held until the interval is due, which is minutes, beyond the test. The check covers the snapshot that existed before Clear, and the ingress ordering.
+- A forward exit that types nothing can still add the separator. The reasons are in the r1 section.
+- The roughly 33 ms export teardown window is documented in the r1 section.

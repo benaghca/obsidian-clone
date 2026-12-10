@@ -12,8 +12,8 @@
 //   palette closes, before the blocking dialog opens; before, the palette stayed on screen behind it.
 //   A second export before the first prints is ignored, so the first prints a prepared page and
 //   the page is put back once.
-// - K: Escape in a cell of a table that ends the note (with or without a final newline) puts the
-//   caret on a paragraph line under it, after a blank line. Before,
+// - K: Escape in a cell of a table that ends the note (with no, one or more final newlines, or blank
+//   lines holding spaces) puts the caret on a paragraph line under it, after a blank line. Before,
 //   the caret stayed at the end of the table's hidden last line, so typing went into the table's
 //   source and Backspace deleted its pipes and cells out of sight.
 import assert from 'node:assert/strict';
@@ -193,10 +193,19 @@ await withBrowser(async ({ send, run, click, press, chord, check, open }) => {
   check(twice.after.marked === 0 && twice.after.dark && twice.after.modes === twice.after.was,
     `after two quick exports the page is put back (${JSON.stringify(twice.after)})`);
 
-  // ---- K: leaving a table that ends the note: with no final newline, one (the usual file end),
-  // and a blank line already there.
+  // ---- K: leaving a table that ends the note: with no final newline, one (the usual file end), a
+  // blank line already there, more blank lines, and blank lines holding spaces. The caret goes to
+  // the line after the first blank line under the table, adding only the line breaks needed for it.
   const TABLE = '# Habits\n\n| Habit | Days |\n|---|---|\n| Running | 12 |';
-  for (const [n, end] of [['', ''], ['1', '\n'], ['2', '\n\n']]) {
+  for (const [n, end, typed] of [
+    ['', '', '\n\nafter'],
+    ['1', '\n', '\n\nafter'],
+    ['2', '\n\n', '\n\nafter'],
+    ['3', '\n\n\n', '\n\nafter\n'],
+    ['4', '\n\n\n\n', '\n\nafter\n\n'],
+    ['s', '\n  \n', '\n  \nafter'],
+    ['t', '\n  ', '\n  \nafter'],
+  ]) {
     const file = `RwTable${n}.md`;
     const label = `(table, then ${JSON.stringify(end)})`;
     await open(file, TABLE + end, 300);
@@ -215,9 +224,9 @@ await withBrowser(async ({ send, run, click, press, chord, check, open }) => {
     await type('after');
     await sleep(150);
     const tableDoc = () => run((path) => ws.editors.doc(path)?.toString(), file);
-    check(await tableDoc() === `${TABLE}\n\nafter`, `typing after Escape starts a paragraph under the table ${label}: ${JSON.stringify(await tableDoc())}`);
+    check(await tableDoc() === TABLE + typed, `typing after Escape starts a paragraph under the table ${label}: ${JSON.stringify(await tableDoc())}`);
     for (let i = 0; i < 5; i++) await press('Backspace');
     await sleep(150);
-    check(await tableDoc() === `${TABLE}\n\n`, `Backspace takes back only the typing, not the table ${label}: ${JSON.stringify(await tableDoc())}`);
+    check(await tableDoc() === TABLE + typed.replace('after', ''), `Backspace takes back only the typing, not the table ${label}: ${JSON.stringify(await tableDoc())}`);
   }
 });

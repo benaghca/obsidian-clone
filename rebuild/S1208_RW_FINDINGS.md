@@ -58,9 +58,9 @@ A day lived in the real Tauri app, the way the owner keeps his vault, on merged 
 
 **Cause:** `leave(1)` in `editor/tables.ts` put the caret one past the table's end, clamped to the note's length. When the table ends the note, the clamp is the end of the table itself.
 
-**Fix:** leaving forward from a table that ends the note puts the caret on the line after a blank line. It adds only what the note's end lacks: `\n\n` after a bare table, one `\n` after a final newline, nothing after a blank line (review r1). With only one newline, typed text would still be a row of the table: GFM continues a table on the line right under it.
+**Fix:** leaving forward from a table that ends the note puts the caret on the line after a blank line. It adds only what the note's end lacks: `\n\n` after a bare table, one `\n` after a single final line break, and nothing when a blank line is already there. That includes more blank lines, and blank lines holding spaces (reviews r1 and r2). With only one newline, typed text would still be a row of the table: GFM continues a table on the line right under it.
 
-**Test:** `scripts/test-rw-day.mjs` (part K), for a table followed by nothing, by one newline and by a blank line: click the last cell, Escape, type `after`. The note must be the table, a blank line, then `after`. Five Backspaces must take back only the typing.
+**Test:** `scripts/test-rw-day.mjs` (part K), for a table followed by nothing, by one to four newlines, and by blank lines holding spaces: click the last cell, Escape, type `after`. The note must be the table, a blank line, then `after`. Five Backspaces must take back only the typing.
 
 **Checked in the real app:** in the Monthly Review, click `12`, Escape, type "Done for the month.": a paragraph under the table, and the table is unchanged.
 

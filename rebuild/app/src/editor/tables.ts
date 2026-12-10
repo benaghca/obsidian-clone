@@ -103,16 +103,18 @@ export class TableWidget extends BlockWidget {
     const leave = (dir: number) => {
       const from = start();
       const end = from + widget.text.length;
-      // Leaving forward from a table that ends the note puts the caret on the line after a blank
-      // line, adding what the note's end lacks of it (all of it, or what follows a final newline).
+      // Leaving forward from a table that ends the note (only blank lines, or none, after it) puts
+      // the caret at the start of the line after the first blank line, adding the line breaks the
+      // note's end lacks for that (two after a bare table, one after a single final newline).
       // The end of the table's last line is inside its drawn source, where the next keys would edit
       // pipes and cells out of sight; and a line right under a table is one more row of it.
       const { doc } = view.state;
       const at = Math.min(end, doc.length);
       const tail = dir > 0 ? doc.sliceString(at) : null;
-      const last = tail !== null && /^\n{0,2}$/.test(tail);
-      const insert = last ? "\n\n".slice(tail.length) : "";
-      const anchor = dir < 0 ? Math.max(0, from - 1) : last ? at + 2 : end + 1;
+      const last = tail !== null && /^[ \t\n]*$/.test(tail);
+      const second = last ? tail.indexOf("\n", tail.indexOf("\n") + 1) : -1;
+      const insert = last && second < 0 ? (tail.includes("\n") ? "\n" : "\n\n") : "";
+      const anchor = dir < 0 ? Math.max(0, from - 1) : !last ? end + 1 : second >= 0 ? at + second + 1 : doc.length + insert.length;
       view.dispatch({ changes: insert ? { from: doc.length, insert } : [], selection: { anchor } });
       dismissedAt = anchor;
       view.focus();
