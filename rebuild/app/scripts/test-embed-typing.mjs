@@ -236,6 +236,8 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await watchFocus();
   await press('End');
   await type(' ![[Broken.pdf');
+  // The first Escape closes the [[ menu and keeps the cell; the second leaves it.
+  await press('Escape');
   await press('Escape');
   await click('.cm-content .cm-line:last-child');
   await press('End');
@@ -392,9 +394,12 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await click('.cm-content table tbody td:first-child');
   await press('End');
   await type(' ![[Doc.pdf');
+  // Escape closes the [[ menu (Tab would pick from it); Tab then goes to the next cell.
+  await press('Escape');
   await press('Tab');
   await press('End');
   await type(' ![[Broken.pdf');
+  await press('Escape');
   await press('Escape');
   await click('.cm-content > .cm-line:last-child');
   check(await wait('.cm-content table .pdf-embed .pdf-embed-hold') && await count('.cm-content table .pdf-embed .pdf-embed-hold') === 2, 'both PDFs typed into the table wait');
