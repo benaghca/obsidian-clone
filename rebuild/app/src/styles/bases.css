@@ -101,7 +101,8 @@
 .bases-sort-row.drop-after::after { bottom: 0; }
 .bases-view-menu { width: 225px; }
 .bases-view-option { display: flex; align-items: center; gap: 8px; width: 100%; }
-.bases-view-menu .menu-item:has(.is-current-view) { background: var(--background-modifier-hover); }
+/* One highlight: the current view shows it until the keys or the pointer move it to another row. */
+.bases-view-menu:not(:has(.menu-item.selected)) .menu-item:has(.is-current-view) { background: var(--background-modifier-hover); }
 .bases-search { display: flex; align-items: center; gap: 4px; width: 100%; border-radius: 4px; background: var(--background-modifier-form-field); box-shadow: var(--input-shadow); padding: 0 6px; margin-bottom: 4px; }
 .bases-search input { border: 0; outline: none; background: transparent; box-shadow: none; width: 100%; min-width: 0; height: 28px; font: inherit; }
 .bases-properties-popover .menu-item.is-disabled, .bases-properties-popover .menu-item.is-disabled .menu-item-icon { color: var(--text-normal); }

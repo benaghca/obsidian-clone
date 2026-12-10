@@ -8,7 +8,7 @@
 import type { PropertyType } from "../editor/frontmatter";
 import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
-import { closeMenu, showMenu, showMenuChild } from "../shell/menu";
+import { closeMenu, composing, showMenu, showMenuChild } from "../shell/menu";
 import { drag, reordered } from "./drag";
 import { isEmpty, type Value } from "./functions";
 import { arrangeGroups, MANUAL_LIMIT, parseManual, valueKey, writeViewSetting, type Manual, type RowGroup } from "./groups";
@@ -173,7 +173,7 @@ export function groupMenu(at: HTMLElement, host: GroupMenuHost, refresh = false)
       }
       const add = h("input", { type: "text", class: "bases-group-add", placeholder: "Add group", "aria-label": "Add group", spellcheck: "false" });
       add.addEventListener("keydown", e => {
-        if (e.key !== "Enter") return;
+        if (e.key !== "Enter" || composing(e)) return;
         e.preventDefault();
         const text = add.value.trim();
         if (!text) return;
