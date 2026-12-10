@@ -87,6 +87,8 @@ interface EditorEvents {
   loaded(): void;
   /** A note's text changed in an editor. */
   changed(): void;
+  /** An editor's selection was set or its text changed (the outline ends a heading jump when the caret leaves it). */
+  selected?(view: EditorView): void;
   /** A note's disk text changed (save or external reload). */
   saved(path: string): void;
   /**
@@ -469,6 +471,7 @@ export class NoteEditors {
     // Frozen: an edit is not applied. CodeMirror puts back any DOM the browser changed.
     if (editsFrozen() && trs.some((tr) => tr.docChanged && !admitted(tr))) return;
     view.update(trs);
+    if (trs.some((tr) => tr.selection || tr.docChanged)) this.events.selected?.(view);
     // A PDF embed held or shown in one pane is held or shown in every pane of the note.
     const gate = trs.flatMap((tr) => (tr.annotation(copied) ? [] : gateEffects(tr)));
     if (!trs.some((tr) => tr.docChanged || gateEffects(tr).length)) return;

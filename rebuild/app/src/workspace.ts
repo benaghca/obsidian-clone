@@ -72,6 +72,7 @@ export class Workspace {
   private changes = listeners<[Change, Group?]>();
   private moves = listeners<[(path: string) => string]>();
   private headingJumps = listeners<[EditorView, number]>();
+  private selections = listeners<[EditorView]>();
   private shownKey = "";
   private closed: ClosedTab[] = [];
   /** A new empty tab's tab it was opened from: closing it while still empty goes back there. */
@@ -87,6 +88,7 @@ export class Workspace {
       },
       loaded: () => this.settle(),
       changed: () => this.emit("doc"),
+      selected: (view) => this.selections.emit(view),
       saved: (path) => this.vault.written(path),
       keepCopy: (path, text) => keepConflictCopy(this, path, text),
       copied: () => void this.vault.refreshFiles(),
@@ -686,6 +688,11 @@ export class Workspace {
    */
   onHeadingJump(fn: (view: EditorView, pos: number) => void): () => void {
     return this.headingJumps.on(fn);
+  }
+
+  /** Called when an editor's selection is set or its text changes, from any source (keys, pointer, commands). */
+  onSelection(fn: (view: EditorView) => void): () => void {
+    return this.selections.on(fn);
   }
 
   /**

@@ -169,11 +169,19 @@ export function createOutlineView(ws: Workspace): SideView {
   }
 
   /**
-   * The last heading jumped to (outline click or heading link), while that jump still stands: its editor, the
-   * heading's position, and the scroll it left (read at the first follow after it). The user moving the caret
-   * or scrolling ends it.
+   * The last heading jumped to (outline click or heading link) while the outline is shown, as long as that jump
+   * stands: its editor and the heading's position. It ends when the caret leaves the heading (any selection
+   * change), when the user scrolls the note themselves (wheel, touch, scrollbar; at the scroll limit too), when
+   * the pane shows another note, and when the outline is hidden. A scroll the user did not make (CodeMirror
+   * keeping its place as line heights settle) does not end it.
    */
-  let jumped: { view: EditorView; pos: number; top: number | null } | null = null;
+  let jumped: { view: EditorView; pos: number } | null = null;
+
+  function endJump() {
+    if (!jumped) return;
+    jumped = null;
+    if (active) requestAnimationFrame(follow);
+  }
 
   /**
    * The last heading at or above the line at the top of the note. Highlight always; scroll only while auto-scroll is on.
@@ -190,12 +198,7 @@ export function createOutlineView(ws: Workspace): SideView {
     const pos = docTop >= 0 ? 0 : view.lineBlockAtHeight(-docTop).from;
     let current = 0;
     for (let n = 0; n < headings.length; n++) if (headings[n].from <= pos) current = n;
-    if (jumped) {
-      const left = jumped.view !== view || view.state.selection.main.head !== jumped.pos ||
-        (jumped.top !== null && Math.abs(scroller.scrollTop - jumped.top) > 1);
-      if (left) jumped = null;
-      else jumped.top ??= scroller.scrollTop;
-    }
+    if (jumped && (jumped.view !== view || view.state.selection.main.head !== jumped.pos)) jumped = null;
     const atEnd = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
     if (jumped && atEnd) {
       const at = headings.findIndex((hd) => hd.from === jumped!.pos);
@@ -219,24 +222,31 @@ export function createOutlineView(ws: Workspace): SideView {
     const next = active ? ws.view.dom.closest<HTMLElement>(".view-content") ?? ws.view.scrollDOM : null;
     if (next === scroller) return;
     scroller?.removeEventListener("scroll", follow);
-    scroller?.removeEventListener("pointerup", caretMoved);
-    scroller?.removeEventListener("keyup", caretMoved);
+    scroller?.removeEventListener("wheel", endJump);
+    scroller?.removeEventListener("touchmove", endJump);
+    scroller?.removeEventListener("pointerdown", onScrollbar);
     scroller = next;
     scroller?.addEventListener("scroll", follow, { passive: true });
-    scroller?.addEventListener("pointerup", caretMoved);
-    scroller?.addEventListener("keyup", caretMoved);
+    // The user's own scroll gestures end a jump, even at the scroll limit where the offset does not change.
+    scroller?.addEventListener("wheel", endJump, { passive: true });
+    scroller?.addEventListener("touchmove", endJump, { passive: true });
+    scroller?.addEventListener("pointerdown", onScrollbar);
   }
 
-  /** The user may have moved the caret off a heading jumped to: look again (the jump then ends). */
-  function caretMoved() {
-    if (jumped) requestAnimationFrame(follow);
+  /** A press on the scroller itself (not its content) is on its scrollbar. */
+  function onScrollbar(e: PointerEvent) {
+    if (e.target === scroller) endJump();
   }
 
   query.addEventListener("input", paint);
   // After the jump's scroll (CodeMirror measures and scrolls in the frame the dispatch asked for).
   ws.onHeadingJump((view, pos) => {
-    jumped = { view, pos, top: null };
-    if (active) requestAnimationFrame(follow);
+    if (!active) return;
+    jumped = { view, pos };
+    requestAnimationFrame(follow);
+  });
+  ws.onSelection((view) => {
+    if (jumped && view === jumped.view && view.state.selection.main.head !== jumped.pos) endJump();
   });
   ws.on((change) => {
     if (change === "show" || change === "pane") jumped = null;
@@ -257,6 +267,8 @@ export function createOutlineView(ws: Workspace): SideView {
     setActive(next) {
       if (next === active) return;
       active = next;
+      // Hidden, the outline stops noticing scrolls: a jump made before does not survive it.
+      if (!active) jumped = null;
       watchScroll();
       if (active) {
         shownDoc = null;

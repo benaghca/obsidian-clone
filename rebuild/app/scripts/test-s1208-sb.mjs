@@ -9,7 +9,9 @@
 //   link), while the view cannot scroll any further, the outline marks that heading (review r1).
 //   That includes a short note with no scroll range, and a second jump that does not scroll at all.
 //   The rule lasts only as long as the jump: moving the caret or scrolling away and back returns
-//   to the top-edge rule (review r2).
+//   to the top-edge rule (review r2). So does any wheel over the note, also at the scroll limit
+//   where nothing moves, scrolling while the outline is hidden, and a caret moved without the
+//   pointer or a key (review r3).
 // - Ctrl+H with the caret in the find field opens the replace row and moves the caret into it.
 // - The replace row reads like the find row: its field has the same box, and its buttons say
 //   "Replace" and "Replace all" in the normal text colour (they were lowercase in the button's
@@ -171,6 +173,54 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   end = await atEnd();
   check(end.endsWith(':true') && e.marked === e.above && e.marked !== 'Last words', `scrolled back to the end, the old jump is over: the top edge is marked (${e.marked}, top edge in ${e.above}; ${end})`);
 
+  // ---- review r3: a wheel at the scroll limit ends the jump, though nothing scrolls
+  await clickAt(await outlineRow('Penultimate'));
+  check((await edge()).marked === 'Penultimate', 'a click on "Penultimate" in the outline marks it');
+  const before = await scrollTop();
+  await wheel(150, 3);
+  e = await edge();
+  check(await scrollTop() === before, `a wheel down at the end of the note does not scroll it (${await scrollTop()} vs ${before})`);
+  check(e.marked === e.above && e.marked !== 'Penultimate', `but it ends the jump: the outline marks the top-edge section (${e.marked}, top edge in ${e.above})`);
+
+  // ---- review r3: scrolling while the outline is hidden ends the jump
+  const sidebarButton = (label) => run((label) => {
+    const el = [...document.querySelectorAll(`[aria-label="${label}"]`)].find((b) => b.offsetParent && b.getBoundingClientRect().x > innerWidth / 2);
+    const r = el.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  }, label);
+  await clickAt(await outlineRow('Last words'));
+  check((await edge()).marked === 'Last words', 'a click on "Last words" in the outline marks it');
+  const caret = await run(() => ws.view.state.selection.main.head);
+  await clickAt(await sidebarButton('Backlinks'));
+  check(await run(() => !document.querySelector('.outline-item')?.offsetParent), 'a click on "Backlinks" in the right sidebar hides the outline');
+  await wheel(-150, 3);
+  await wheel(150, 12);
+  check((await atEnd()).endsWith(':true') && await run(() => ws.view.state.selection.main.head) === caret, 'the wheel scrolls the note up and back to its end, with the caret still on "Last words"');
+  await clickAt(await sidebarButton('Outline'));
+  check(await wait(() => run(() => !!document.querySelector('.outline-item.is-active'))), 'a click on "Outline" shows the outline again');
+  await sleep(200);
+  e = await edge();
+  check(e.marked === e.above && e.marked !== 'Last words', `the jump made before the outline was hidden is over: the top edge is marked (${e.marked}, top edge in ${e.above})`);
+  // The same with the whole right sidebar hidden and shown again.
+  await clickAt(await outlineRow('Last words'));
+  check((await edge()).marked === 'Last words', 'a click on "Last words" in the outline marks it again');
+  await run(() => grove.run('app:toggle-right-sidebar'));
+  await sleep(200);
+  await wheel(-150, 3);
+  await wheel(150, 12);
+  await run(() => grove.run('app:toggle-right-sidebar'));
+  await sleep(300);
+  e = await edge();
+  check((await atEnd()).endsWith(':true') && e.marked === e.above && e.marked !== 'Last words', `with the sidebar hidden while scrolling, the old jump is over too (${e.marked}, top edge in ${e.above})`);
+
+  // ---- review r3: a caret moved without the pointer or a key (another surface, a command) ends the jump
+  await clickAt(await outlineRow('Last words'));
+  check((await edge()).marked === 'Last words', 'a click on "Last words" in the outline marks it once more');
+  await run(() => { const doc = ws.view.state.doc.toString(); ws.view.dispatch({ selection: { anchor: doc.indexOf('A short last section.') + 2 } }); });
+  await sleep(200);
+  e = await edge();
+  check(e.marked === e.above && e.marked !== 'Last words', `a selection set from elsewhere ends the jump: the top edge is marked (${e.marked}, top edge in ${e.above})`);
+
   // ---- a short note with no scroll range: a jump to its second heading marks it
   await open('SB short.md', '# Short\n\n## One\n\nA line.\n\n## Two\n\nAnother line.\n', 300);
   check(await wait(() => run(() => [...document.querySelectorAll('.outline-item')].map((r) => r.textContent).join('|') === 'Short|One|Two')), 'the outline lists the short note');
@@ -179,6 +229,8 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   await clickAt(await outlineRow('Two'));
   at = await where('## Two\n');
   check(at.caret && at.marked === 'Two', `in a note with no scroll range, a click on "Two" in the outline marks it (${at.marked})`);
+  await wheel(150, 3);
+  check((await edge()).marked === 'Short', `a wheel over a note with no scroll range ends the jump: the top heading is marked (${(await edge()).marked})`);
 
   // ---- find, then Ctrl+H from the find field
   await open('SB replace.md', '# Replace\n\nalpha beta alpha gamma alpha\n', 300);

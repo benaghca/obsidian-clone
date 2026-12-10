@@ -212,3 +212,67 @@ r2 checks, all through gheavy (08:31–08:57):
 - 122 of the 124 `test`/`posttest` commands passed, test-bases-card-links included.
 - The two that failed are test-r27a and test-r27g, with the same assertions as on b02b993, so they
   were already failing.
+
+## Review r3 fixes
+
+Review SB r3 of 2ede4d7: FAIL, no blocker. The r2 cases are confirmed fixed. What ends a heading jump
+is now decided by what the user does, not by the scroll offset.
+
+- **Item 1: a jump outlived scrolling while the outline was hidden.**
+  - `setActive(false)` now drops the jump.
+  - `onHeadingJump` records a jump only while the outline is shown, so a jump made while it is
+    hidden is never held.
+  - When the outline is shown again, it marks by the top-edge rule.
+- **Item 2: a wheel at the scroll limit left the jump active.** The user's own scroll gestures on
+  the note's scroller now end the jump directly:
+  - `wheel` and `touchmove` (passive);
+  - a `pointerdown` whose target is the scroller itself, which is its scrollbar.
+
+  This works at the scroll limit and in a note with no scroll range, where the offset never
+  changes. The scroll-offset comparison is gone, so a scroll the user did not make (CodeMirror
+  holding its place as line heights settle) no longer ends a jump.
+- **Nit: caret tracking.**
+  - `NoteEditors` gets an optional `selected(view)` event, called for every transaction that sets
+    the selection or changes the text, whatever its source: keys, pointer, a drag that ends
+    elsewhere, a command, another surface.
+  - The workspace passes it on as `onSelection`. The outline ends the jump when the caret in the
+    jumped editor leaves the heading.
+  - This replaces the r2 `pointerup`/`keyup` listeners on the scroller.
+  - The jump's own selection dispatch ends any earlier jump before the new one is recorded.
+- **Nit: the subscription while hidden.** Covered by item 1, since jumps are ignored while hidden.
+  The one outline instance keeps its one subscription.
+
+Tests added to `scripts/test-s1208-sb.mjs`, which now has 54 checks:
+- **At the scroll limit:** outline "Penultimate", then three wheel notches down at the end. The
+  scroll does not move, and the top-edge section is marked.
+- **Outline hidden by another view:** outline "Last words", then a real click on Backlinks in the
+  right sidebar. Wheel up 3 and back to the end with the caret unchanged, then a real click on
+  Outline: the top edge is marked, not "Last words".
+- **Whole sidebar hidden:** the same with the right sidebar toggled off and on (Toggle right
+  sidebar).
+- **Selection set from elsewhere:** outline "Last words", then a selection set by a dispatch with
+  no pointer or key: the top edge is marked.
+- **No scroll range:** in the short note, after "Two" is marked, a wheel over the note marks the
+  top heading again ("Short").
+
+Results by tree:
+
+| Tree | Checks failing | Which |
+|------|----------------|-------|
+| r3 | 0 of 54 | none |
+| 2ede4d7 | 5 | exactly the five new cases |
+| b02b993 | 25 | |
+
+Real app, private headless sway, real hover, clicks and wheel:
+- SB jumps at its end, outline "Penultimate", then a wheel down that does not scroll: Section 40,
+  the top edge, marked (g-01, g-02).
+- Outline "Last words", then Backlinks, wheel up and back down, then Outline: Section 40 marked,
+  not "Last words" (g-03 to g-06).
+- SB short, outline "Two", then a wheel over the note: "SB short" marked (g-07, g-08).
+
+r3 checks, all through gheavy (10:00–10:27):
+- tsc passed, and test-s1208-sb, test-r27o and test-link-subpaths passed.
+- 122 of the 124 `test`/`posttest` commands passed, vitest included (the NoteEditors unit tests
+  build it without `selected`, which is optional).
+- The two that failed are test-r27a and test-r27g, with the same assertions as on b02b993, so they
+  were already failing.
