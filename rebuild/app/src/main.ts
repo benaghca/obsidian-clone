@@ -37,7 +37,7 @@ import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveC
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
 import { installVaultSwitch, savesPending } from "./vaultSwitch";
-import { onPageRegainsDisk, setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
+import { onPageRegainsDisk, pageOwnsDisk, setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
 import { discardHandoff, replayHandoff, retargetHandoff, setConfigCapture, setDirtyCapture } from "./vaultWrite";
 import { updateLinks } from "./links/update";
 import { noteBacklinks, VaultMoved } from "./links/backlinks";
@@ -266,6 +266,7 @@ function renderCounts() {
   statusBar.hidden = !path || [backlinks, propertyCount, editorStatus, wordCount].every((el) => el.hidden);
 }
 let backlinkRequest = 0;
+let countAgain = 0;
 // A switch that rolls back leaves the page on this vault: read the count again.
 onPageRegainsDisk(() => void renderBacklinks());
 async function renderBacklinks() {
@@ -273,8 +274,12 @@ async function renderBacklinks() {
   const path = ws.active.path;
   if (!path) return;
   const mentions = await noteBacklinks(ws)(path).catch((err) => {
-    // A vault switch is under way: keep the count. A rollback asks again (below).
-    if (err instanceof VaultMoved) return null;
+    // A vault switch is under way: keep the count. A rollback asks again (below);
+    // if the page already owns its vault again, ask again now.
+    if (err instanceof VaultMoved) {
+      if (pageOwnsDisk()) countAgain ||= window.setTimeout(() => { countAgain = 0; void renderBacklinks(); }, 0);
+      return null;
+    }
     console.warn("Could not read backlink count", err);
     return [];
   });

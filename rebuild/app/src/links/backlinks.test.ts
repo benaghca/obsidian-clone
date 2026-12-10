@@ -126,3 +126,17 @@ test("in a peer window, a reply sent before BARRIER that lands after THAW is dro
   expect(await read("A.md")).toEqual([{ from: "Old.md", line: 1, text: "[[A]]" }]);
   expect(api.backlinks).toHaveBeenCalledTimes(2);
 });
+
+test("a valid read survives an initiator aborting the switch before it sealed", async () => {
+  setBackendRoot("/old"); setPageVault("/old");
+  let answer!: (found: Record<string, Backlink[]>) => void;
+  vi.mocked(api.backlinks).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+  const read = noteBacklinks(workspace());
+  const first = read("A.md");
+  // A peer refused BARRIER: the initiator unseals without having sealed; the backend never moved.
+  unsealWrites();
+  answer({ "A.md": [{ from: "Old.md", line: 1, text: "[[A]]" }] });
+  expect(await first).toEqual([{ from: "Old.md", line: 1, text: "[[A]]" }]);
+  expect(read("A.md")).toBe(first);
+  expect(api.backlinks).toHaveBeenCalledOnce();
+});

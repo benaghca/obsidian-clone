@@ -69,3 +69,17 @@ test("a peer window's seal cycle is a new generation although its root never mov
   expect(rootGeneration()).toBe(before + 2);
   expect(await pageRead(async () => "home")).toBe("home");
 });
+
+test("an unseal that finds the page unsealed (an abort before sealing) is not a new generation", async () => {
+  setBackendRoot("/a"); setPageVault("/a");
+  const before = rootGeneration();
+  // The initiator unseals when a peer refuses BARRIER, before it sealed itself.
+  const pending = pageRead(async () => { unsealWrites(); return "still /a"; });
+  expect(await pending).toBe("still /a");
+  expect(rootGeneration()).toBe(before);
+  // A real seal and unseal still count twice.
+  sealWrites();
+  sealWrites();
+  unsealWrites();
+  expect(rootGeneration()).toBe(before + 2);
+});

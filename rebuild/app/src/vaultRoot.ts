@@ -74,10 +74,20 @@ function writesSealedLazy(): boolean {
 
 let sealedNow = () => false;
 
-/** The seal module calls the returned function whenever it seals or unseals. */
+let sealedBefore = false;
+
+/**
+ * The seal module calls the returned function whenever it seals or unseals.
+ * Only a real change of state is a new generation: an unseal that finds the
+ * page unsealed (an initiator aborting before it sealed) leaves reads alone.
+ */
 export function registerSeal(read: () => boolean): () => void {
   sealedNow = read;
+  sealedBefore = read();
   return () => {
+    const now = sealedNow();
+    if (now === sealedBefore) return;
+    sealedBefore = now;
     generation += 1;
     ownershipMayHaveChanged();
   };
@@ -154,5 +164,6 @@ export function resetBackendRootForTests(): void {
   page = "";
   clock = 0;
   owned = true;
+  sealedBefore = sealedNow();
   gens.clear();
 }

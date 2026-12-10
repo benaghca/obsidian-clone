@@ -151,6 +151,39 @@ On de6fcdb, the peer's context check passes, because r2's expected-vault binding
 - `main.ts` keeps RD's `onPageRegainsDisk` and `VaultMoved` imports, and RA's `setConflictCopier` and link-update imports.
 - The Link action in `backlinksView.ts` keeps RA's base-text argument to `updateNoteText`.
 
+### Review r4 fixes (FIX_RD_r4)
+
+**Blocker: an abort before sealing dropped a valid count.**
+- **The cause:** when a peer refuses or times out at BARRIER, the initiator calls `unseal` before it ever sealed. `unsealWrites()` reports that no-op, and since r3 every report moved the generation. So a valid in-flight backlink count was dropped although the backend never left A. No regain event followed, so with the pane hidden the status bar kept an older count.
+- **The fix in `vaultRoot.ts`:** the generation moves only when the seal really changes state. `vaultRoot` remembers the last seal state, so a seal or unseal that finds the page already in that state is ignored. A real BARRIER/THAW cycle still counts as two changes, so the peer fix stands.
+- **Backstop in `main.ts`:** if a count read is dropped while the page owns its vault, the status bar asks once more (one coalesced zero-delay timer), as the pane already did since r3.
+
+**Should-fix: a sharper peer test.** In case (d), B's `Burst/Mention 1.md` now has five links where A has two. That makes B's count 430, unlike A's 426 before the change and 427 after.
+- **Distinct B payloads:** the test asserts each one separately. The backlinks answer has 430 entries with B's `DESTINATION 5 [[Burst target]]` line. The search answer has B's `Burst plain.md` text.
+- **Frame loop:** it now also checks the status bar (`430 backlinks`) and the pane count, alongside the linked, context and unlinked text.
+- **Home row:** the distinctive home unlinked row is still asserted exactly in both (c) and (d).
+
+**New case (e): abort before sealing.** The right sidebar is hidden, so only the status bar reads.
+1. A change sends a count read, which the test holds.
+2. The page is unsealed without having been sealed, as an initiator does when a peer refuses BARRIER.
+3. The held read gets its real answer from this vault.
+4. The status bar must show the new count (428).
+
+**Unit tests:**
+- `vaultRoot.test.ts`: an unseal while unsealed keeps the generation, and a real seal/unseal still counts twice, even with a repeated seal.
+- `links/backlinks.test.ts`: a valid read survives an abort before sealing, and stays cached.
+
+**Results:**
+
+| | Result |
+|---|---|
+| 0fc0071 (r3) | **fails** case (e): the status bar stays at "427 backlinks" after the abort |
+| r4 | passes all 27 checks: (e) shows "428 backlinks"; in (d), B's 430 is never shown and the peer ends on 427 |
+
+`tsc` is clean, and all 2,072 unit tests pass.
+
+**Nit (integration with fafea20, not done):** keep both sides. `package.json` keeps RD's `test-backlinks-burst` and main's `test-link-display`, `test-embed-typing`, `test-s1208-pl`, `test-ra-day`, `test-close-freeze` and `test-link-switch-guard`. `main.ts` keeps RD's `onPageRegainsDisk`, `pageOwnsDisk` and `VaultMoved` imports, and main's conflict-copy and link-update imports. The Link action keeps main's closed-note base-text argument.
+
 ## Measurements in the real app
 
 The vault was the same in every run: `People/Ben Ortiz` with 1,045 backlinks from 500 notes. The rename went through the inline title. The time is from Enter until every one of the 500 notes on disk has the new link.
@@ -211,6 +244,10 @@ They use `VaultMoved`, which 451f7c0 does not have, so they cannot pass there; I
 
 **First 38 commands:** all passed (1,463 PASS lines).
 
+**r4 rerun:** all 100 `test` commands and the 12 posttest commands, one by one in one gheavy job.
+- 108 of 112 passed, including vitest (2,072 tests) and `test-backlinks-burst.mjs` (27 checks).
+- The only failures were the 4 base ones (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`).
+
 **r3 rerun:** all 100 `test` commands and the 12 posttest commands, one by one in one gheavy job.
 - 108 of 112 passed, including vitest (2,070 tests) and `test-backlinks-burst.mjs` (24 checks, the peer case included).
 - The only failures were the 4 base ones (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`).
@@ -228,19 +265,19 @@ They use `VaultMoved`, which 451f7c0 does not have, so they cannot pass there; I
 - 70 of 73 passed, including `test-backlinks-burst.mjs` (5 rebuilds for 120 refreshes).
 - 3 failed: `test-r27g`, `test-canvas-notes` and `test-math`. Each fails identically with d460e82's `backlinksView.ts`. See findings #9c.
 
-## Net line change (against d460e82, after r3)
+## Net line change (against d460e82, after r4)
 
 | File | Change |
 |---|---|
 | `src/shell/backlinksView.ts` | +112 / −13 |
-| `src/vaultRoot.ts` | +67 / −1 |
+| `src/vaultRoot.ts` | +78 / −1 |
 | `src/links/backlinks.ts` | +12 / −4 |
-| `src/main.ts` | +7 / −3 |
+| `src/main.ts` | +12 / −3 |
 | `src/saveSeal.ts` | +3 / −1 |
 | `src/shell/sideView.ts` | +3 / −1 |
-| `src/links/backlinks.test.ts` | +93 / −2 |
-| `src/vaultRoot.test.ts` | +71 (new) |
-| `scripts/test-backlinks-burst.mjs` | +360 (new) |
+| `src/links/backlinks.test.ts` | +107 / −2 |
+| `src/vaultRoot.test.ts` | +85 (new) |
+| `scripts/test-backlinks-burst.mjs` | +402 (new) |
 | `package.json` | one test command added |
 | Notes and findings | docs only |
 

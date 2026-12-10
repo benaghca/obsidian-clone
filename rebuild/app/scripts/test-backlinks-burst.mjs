@@ -317,12 +317,16 @@ await withBrowser(async ({ run, click, check }) => {
       const homeText = {};
       for (const path of paths) homeText[path] = await originals.readNote(path);
       await api.openVault(destinationVault);
-      await api.writeNote('Burst/Mention 1.md', 'DESTINATION [[Burst target]] from B.\nDESTINATION Burst target again.\n');
+      // In B, Mention 1 links five times (A has two there): B's count is 427 - 2 + 5 = 430,
+      // unlike both A's count before this change (426) and after it (427).
+      await api.writeNote('Burst/Mention 1.md', [1, 2, 3, 4, 5].map((n) => `DESTINATION ${n} [[Burst target]] from B.`).join('\n') + '\n');
       await api.writeNote('Burst plain.md', 'DESTINATION plain words about Burst target.\n');
       // The held reads execute now, against B.
       const ran = held.splice(0);
       const outcomes = await Promise.all(ran.map((h) => originals[h.name](...h.args).then((value) => ({ value }), (error) => ({ error: String(error) }))));
-      out.answeredByB = outcomes.some((o, i) => ran[i].name !== 'readNote' && JSON.stringify(o.value ?? '').includes('DESTINATION'));
+      const answer = (name) => outcomes.filter((o, i) => ran[i].name === name).map((o) => o.value);
+      out.backlinksFromB = answer('backlinks').some((v) => Object.values(v ?? {}).some((list) => list.length === 430 && JSON.stringify(list).includes('DESTINATION 5 [[Burst target]]')));
+      out.searchFromB = answer('search').some((v) => JSON.stringify(v ?? []).includes('DESTINATION plain words about Burst target'));
       out.contextRefusedByB = ran.some((h) => h.name === 'readNote') && outcomes.every((o, i) => ran[i].name !== 'readNote' || /different vault/.test(o.error ?? ''));
       // The initiator restores A, then THAW reaches this window.
       for (const path of paths) await api.writeNote(path, homeText[path]);
@@ -336,8 +340,9 @@ await withBrowser(async ({ run, click, check }) => {
       const t0 = performance.now();
       while (performance.now() - t0 < 2500) {
         await new Promise((r) => requestAnimationFrame(r));
-        if (sections[0].innerText.includes('DESTINATION')) seen.add('linked list or context');
+        if (sections[0].innerText.includes('DESTINATION') || linked() === '430') seen.add('linked list or context');
         if (sections[1].innerText.includes('DESTINATION')) seen.add('unlinked mentions');
+        if (status() === '430 backlinks') seen.add('status bar');
       }
       out.shown = [...seen];
       out.linked = linked();
@@ -351,10 +356,47 @@ await withBrowser(async ({ run, click, check }) => {
   }, linkedIn);
   console.log('peer window', JSON.stringify(peer));
   check(['backlinks', 'readNote', 'search'].every((n) => peer.held.includes(n)) && peer.rootKept, `a peer's backlinks, unlinked search and context reads were out at BARRIER, and its root marker never moved (${peer.held.join(', ')})`);
-  check(peer.answeredByB, 'the shared backend answered those reads from B, with B text at the same paths');
+  check(peer.backlinksFromB, "the shared backend answered the backlinks read from B: 430 entries with B's text at the same paths");
+  check(peer.searchFromB, "the shared backend answered the unlinked search from B, with B's text at the same path");
   check(peer.contextRefusedByB, "the backend refused the peer's context reads, bound to its vault, while it served B");
-  check(peer.shown.length === 0, `a peer shows none of B's answers delivered after THAW, at any frame (seen in: ${peer.shown.join(', ') || 'none'})`);
+  check(peer.shown.length === 0, `a peer shows none of B's answers delivered after THAW, at any frame: not in the linked list, context, unlinked list or status bar (seen in: ${peer.shown.join(', ') || 'none'})`);
   check(peer.linked === '427' && peer.status === '427 backlinks', `the peer's pane and status bar catch up with its own vault (${peer.linked}; ${peer.status})`);
   check(peer.context, `the peer's context lines are its own vault's again (${peer.context})`);
   check(peer.unlinked.length === 1 && peer.unlinked[0].includes('Plain HOMEVAULT words about Burst target'), `the peer's unlinked mentions show its own row (${JSON.stringify(peer.unlinked)})`);
+
+  // (e) The initiator aborts before it sealed: a peer refused BARRIER, so the
+  // initiator unseals without having sealed, and the backend never left this
+  // vault. A count read in flight is valid and must show, with the Backlinks pane
+  // hidden (only the status bar reads it).
+  const abort = await run(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const { api } = await import('/src/api.ts');
+    const seal = await import('/src/saveSeal.ts');
+    const status = () => document.querySelector('.status-bar-item[aria-label="Show backlinks"]')?.textContent ?? '';
+    document.querySelector('.sidebar-toggle-button.mod-right').click();
+    await wait(800);
+    const paneShown = !document.querySelector('.is-right-sidebar-collapsed');
+    const original = api.backlinks;
+    const held = [];
+    api.backlinks = (...args) => new Promise((resolve, reject) => held.push(() => original(...args).then(resolve, reject)));
+    try {
+      const before = status();
+      await api.writeNote('Burst/Mention 294.md', 'Called [[Burst target]] about item 294.\nAgain [[Burst target]].\n');
+      ws.vault.links = { ...ws.vault.links };
+      ws.vault.changed('links');
+      await wait(100);
+      const sent = held.length;
+      api.backlinks = original;
+      // The abort: unseal without a seal.
+      seal.unsealWrites();
+      for (const release of held.splice(0)) release();
+      await wait(500);
+      return { paneShown, before, sent, after: status() };
+    } finally {
+      api.backlinks = original;
+    }
+  });
+  console.log('abort before seal', JSON.stringify(abort));
+  check(!abort.paneShown && abort.sent === 1 && abort.before === '427 backlinks', `with the pane hidden, the status bar's count read was in flight when the switch aborted (${abort.sent} read; ${abort.before})`);
+  check(abort.after === '428 backlinks', `an abort before sealing keeps that valid count: the status bar shows it (${abort.after})`);
 }, { height: 900 });
