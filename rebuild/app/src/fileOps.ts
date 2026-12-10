@@ -5,11 +5,12 @@
 
 import { api, type FileEntry } from "./api";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
+import { trackWork } from "./editGate";
 import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, sourceVault } from "./vaultRoot";
-import { discardHandoff, flushHandoff, queueVaultCopy, queueVaultCreate, retargetHandoff, writeVaultNote } from "./vaultWrite";
+import { changedSinceRead, discardHandoff, keptOtherVersion, flushHandoff, queueVaultCopy, queueVaultCreate, retargetHandoff, writeOverBase, writeVaultNote } from "./vaultWrite";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
@@ -17,6 +18,7 @@ import type { NoteRef } from "./editor/host";
 import { fileName, isUnder, movedPath, parentDir, viewFileExt } from "./paths";
 import type { OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
+import { conflictCopyStem } from "./editor/merge3";
 
 /** What these ask of the settings (Settings → Editor, Files and links, Note composer); set by the app. */
 export const fileSettings = {
@@ -57,6 +59,28 @@ export async function createNote(ws: Workspace, path: string, content = "", sour
   }
   const created = bindVault !== undefined ? api.createNote(path, content, bindVault) : api.createNote(path, content);
   return publish(ws, await created, epoch);
+}
+
+/**
+ * A version from disk the editor could not merge with its typing, kept as a new note next to the
+ * one it came from (S1208 RA review). Created like any note, so the explorer shows it at once.
+ */
+export async function keepConflictCopy(ws: Workspace, path: string, text: string): Promise<string> {
+  const slash = path.lastIndexOf("/"), dot = path.lastIndexOf(".");
+  const ext = dot > slash ? path.slice(dot) : "";
+  const stem = conflictCopyStem(path, new Date());
+  // The file list can lag behind the disk (a copy another device made this minute): a name the
+  // backend refuses is skipped, and the next free one is tried.
+  const taken = new Set<string>();
+  for (;;) {
+    const name = freeName(ws, stem, ext, false, taken);
+    try {
+      return (await createNote(ws, name, text)).path;
+    } catch (err) {
+      if (taken.size >= 50 || !/already exists/i.test(String(err))) throw err;
+      taken.add(name.toLowerCase());
+    }
+  }
 }
 
 async function makeFolder(path: string, source = sourceVault()): Promise<FileEntry> {
@@ -127,10 +151,10 @@ export async function newFolder(ws: Workspace, parent = ""): Promise<string> {
 }
 
 /** A path no file has: `stem` and `ext`, else with " 1", " 2", ... after the stem (only those, if `numbered`). */
-function freeName(ws: Workspace, stem: string, ext: string, numbered = false) {
+function freeName(ws: Workspace, stem: string, ext: string, numbered = false, refused?: ReadonlySet<string>) {
   for (let i = Number(numbered); ; i++) {
     const path = `${stem}${i ? ` ${i}` : ""}${ext}`;
-    if (!pathTaken(ws.vault, path)) return path;
+    if (!pathTaken(ws.vault, path) && !refused?.has(path.toLowerCase())) return path;
   }
 }
 
@@ -227,10 +251,23 @@ async function relocateNow(ws: Workspace, from: string, to: string) {
   // Other windows flush and hold this path before the rename. A failed peer
   // save aborts quietly: there is no dialog, and the file stays where it is.
   // The vault captured here is checked again in the same turn as renamePath.
-  await coordinatePaths(from, to, () => relocateHeld(ws, from, to, vault));
+  // The whole rename is work the user accepted, from asking the other windows to hold until they
+  // are told it is done and this window's tabs and bookmarks follow (Workspace.onMove): a close
+  // waits for it and counts it, so its bookmark move is in the close's flush and durable keep,
+  // and the other windows are not left holding the path (S1208 RA review r14, r15).
+  const untrack = trackWork(`the tabs and bookmarks for “${fileName(to)}”`);
+  // An error after the backend rename landed does not make the move an abort: the other windows
+  // are told it moved (DONE ok), and the error is reported once they have been (review r16).
+  let afterMove: { err: unknown } | null = null;
+  try {
+    await coordinatePaths(from, to, () => relocateHeld(ws, from, to, vault, (err) => { afterMove ??= { err }; }));
+  } finally {
+    untrack();
+  }
+  if (afterMove) throw (afterMove as { err: unknown }).err;
 }
 
-async function relocateHeld(ws: Workspace, from: string, to: string, vault: string): Promise<boolean> {
+async function relocateHeld(ws: Workspace, from: string, to: string, vault: string, failedAfter: (err: unknown) => void): Promise<boolean> {
   const under = (p: string) => isUnder(p, from);
   // Hold before the gap, after draining writes that already left. A keystroke
   // or a retry during linkSources/renamePath stays dirty and does not recreate
@@ -252,18 +289,40 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     }
     const epoch = ws.vault?.fileEpoch?.() ?? 0;
     await api.renamePath(from, to);
-    const swap = (p: string) => movedPath(p, from, to);
-    ws.editors.move(under, swap);
-    retargetCanvases(under, swap);
-    retargetDrawings(under, swap);
-    retargetHandoff(vault, under, swap);
+    // The file has moved: from the backend's reply nothing undoes that (S1208 RA review r15, r16,
+    // r17). Each step after it runs whatever the others do: editors, canvases, drawings and the
+    // queue follow it, the hold is released, tabs and bookmarks follow, the other windows are
+    // told it moved, and links are offered. An error is handed to the caller, reported after the
+    // others were told. The hold blocked a retry of the old path. The queue now names the new one.
     moved = true;
-    releaseSaves(ws, under);
-    // The hold blocked a retry of the old path. The queue now names the new one.
-    await flushHandoff();
-    await flushSaves(ws, (p) => isUnder(p, to));
-    await ws.followMove(swap, epoch);
-    fileSettings.renamed(from, to, before, sources);
+    const swap = (p: string) => movedPath(p, from, to);
+    // These five stay in the backend reply's turn, as before.
+    const now = (run: () => void) => {
+      try {
+        run();
+      } catch (err) {
+        failedAfter(err);
+      }
+    };
+    const step = async (run: () => unknown) => {
+      try {
+        await run();
+      } catch (err) {
+        failedAfter(err);
+      }
+    };
+    now(() => ws.editors.move(under, swap));
+    now(() => retargetCanvases(under, swap));
+    now(() => retargetDrawings(under, swap));
+    now(() => retargetHandoff(vault, under, swap));
+    now(() => releaseSaves(ws, under));
+    await step(async () => {
+      await flushHandoff();
+      await flushSaves(ws, (p) => isUnder(p, to));
+    });
+    await step(() => ws.followMove(swap, epoch));
+    // Asks first; the link updates the user accepts are tracked on their own (links/update.ts).
+    await step(() => fileSettings.renamed(from, to, before, sources));
     return true;
   } catch (err) {
     if (!moved) releaseSaves(ws, under);
@@ -400,17 +459,35 @@ async function deleteHeld(ws: Workspace, path: string, under: (p: string) => boo
  * Change a note's text from outside its editors (link updates after a
  * rename): only the lines that differ are replaced, through the editor if
  * the note is loaded (so it is undoable and saved as usual), else on disk.
+ * `base` is the text `next` was computed from. On disk the write then replaces
+ * only that text: a newer version from another writer is merged in (or kept as
+ * a conflicted copy), as an editor save does (S1208 RA review r2).
  */
-export async function updateNoteText(ws: Workspace, path: string, next: string) {
+export async function updateNoteText(ws: Workspace, path: string, next: string, base?: string, userEvent?: string) {
   const source = sourceVault();
   const doc = ws.editors.doc(path);
   if (!doc) {
-    await track(writing, writeVaultNote(path, next, () => ws.vault.written(path), undefined, source));
+    try {
+      await track(writing, writeVaultNote(path, next, () => ws.vault.written(path), undefined, source, undefined, undefined, undefined, base));
+    } catch (err) {
+      if (keptOtherVersion(err) !== null) {
+        ws.vault.written(path);
+        return;
+      }
+      if (base === undefined || changedSinceRead(err) === null) throw err;
+      // Another writer's version reached the note after `next` was computed from `base`.
+      await track(writing, writeOverBase(path, next, base));
+      ws.vault.written(path);
+    }
     return;
   }
+  // A closing window refuses edits (S1208 RA review r8); the caller hears of it, not of success.
+  const apply = (changes: { from: number; to: number; insert: string }[]) => {
+    if (!ws.editors.change(path, { changes, userEvent })) throw new Error(`${path} was not changed: Grove is closing`);
+  };
   const lines = next.split("\n");
   if (lines.length !== doc.lines) {
-    ws.editors.change(path, { changes: { from: 0, to: doc.length, insert: next } });
+    apply([{ from: 0, to: doc.length, insert: next }]);
     return;
   }
   const changes: { from: number; to: number; insert: string }[] = [];
@@ -418,5 +495,5 @@ export async function updateNoteText(ws: Workspace, path: string, next: string) 
     const line = doc.line(i + 1);
     if (line.text !== text) changes.push({ from: line.from, to: line.to, insert: text });
   });
-  if (changes.length) ws.editors.change(path, { changes });
+  if (changes.length) apply(changes);
 }

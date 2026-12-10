@@ -20,7 +20,8 @@ test("rewrites from a pre-rename source list", async () => {
   const ask = vi.fn().mockResolvedValue(true);
   expect(await updateLinks(ws, "Old.md", "New.md", before, ["Source.md"], style, ask)).toBe(2);
   expect(ask).toHaveBeenCalledWith(2, 1);
-  expect(updateNoteText).toHaveBeenCalledWith(ws, "Source.md", "[[New]] and [label](New.md#Heading)");
+  // The text the rewrite was computed from goes with it, so a note changed since is merged, not overwritten.
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Source.md", "[[New]] and [label](New.md#Heading)", "[[Old]] and [label](Old.md#Heading)", "tracked.links");
 });
 
 test("maps sources inside a moved folder forward exactly once and uses live editor text", async () => {
@@ -31,7 +32,7 @@ test("maps sources inside a moved folder forward exactly once and uses live edit
   });
   expect(await updateLinks(ws, "Old", "New", before, ["Old/Source.md"], style, null)).toBe(1);
   expect(ws.editors.text).toHaveBeenCalledWith("New/Source.md");
-  expect(updateNoteText).toHaveBeenCalledWith(ws, "New/Source.md", "unsaved [[Target]]");
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "New/Source.md", "unsaved [[Target]]", expect.any(String), "tracked.links");
 });
 
 test("declining the rename-link confirmation leaves source text untouched", async () => {
@@ -57,8 +58,8 @@ test("a 50-note folder move rewrites every linking note", async () => {
   });
   expect(await updateLinks(ws, "Old", "New", before, linkers.map((n) => n.path), style, null)).toBe(50);
   expect(updateNoteText).toHaveBeenCalledTimes(50);
-  expect(updateNoteText).toHaveBeenCalledWith(ws, "Link0.md", "[[Note0]]");
-  expect(updateNoteText).toHaveBeenCalledWith(ws, "Link49.md", "[[Note49]]");
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Link0.md", "[[Note0]]", expect.any(String), "tracked.links");
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Link49.md", "[[Note49]]", expect.any(String), "tracked.links");
 });
 
 test("renaming a drawing rewrites its embeds, keeps their size, and leaves a same-named note's links", async () => {
@@ -72,7 +73,7 @@ test("renaming a drawing rewrites its embeds, keeps their size, and leaves a sam
     editors: { text: vi.fn().mockResolvedValue("![[Sketch.excalidraw]]\n![[Sketch.excalidraw|400]] [[Sketch]] ![[Sketch]]\n![drawn](Sketch.excalidraw)") },
   });
   expect(await updateLinks(ws, "Sketch.excalidraw", "Plan 2.excalidraw", before, ["Source.md"], style, null)).toBe(3);
-  expect(updateNoteText).toHaveBeenCalledWith(ws, "Source.md", "![[Plan 2.excalidraw]]\n![[Plan 2.excalidraw|400]] [[Sketch]] ![[Sketch]]\n![drawn](Plan%202.excalidraw)");
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Source.md", "![[Plan 2.excalidraw]]\n![[Plan 2.excalidraw|400]] [[Sketch]] ![[Sketch]]\n![drawn](Plan%202.excalidraw)", expect.any(String), "tracked.links");
 });
 
 test("a drawing moved into a folder with a same-named drawing is linked by its path", async () => {
@@ -87,7 +88,7 @@ test("a drawing moved into a folder with a same-named drawing is linked by its p
   });
   // Shortest: the bare name now matches two drawings, so the moved one is written as its path.
   expect(await updateLinks(ws, "Sketch.excalidraw", "Archive/Sketch.excalidraw", before, ["Source.md"], style, null)).toBe(1);
-  expect(updateNoteText).toHaveBeenCalledWith(ws, "Source.md", "![[Archive/Sketch.excalidraw]] and ![[Other/Sketch.excalidraw|200]]");
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Source.md", "![[Archive/Sketch.excalidraw]] and ![[Other/Sketch.excalidraw|200]]", expect.any(String), "tracked.links");
 });
 
 test("a folder move rewrites links to its notes and embeds of its drawings together", async () => {
@@ -103,7 +104,7 @@ test("a folder move rewrites links to its notes and embeds of its drawings toget
   const ask = vi.fn().mockResolvedValue(true);
   expect(await updateLinks(ws, "Old", "New", before, ["Index.md"], { format: "absolute", wikilinks: true }, ask)).toBe(2);
   expect(ask).toHaveBeenCalledWith(2, 1);
-  expect(updateNoteText).toHaveBeenCalledWith(ws, "Index.md", "[[New/Note]] ![[New/Map.excalidraw]]");
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Index.md", "[[New/Note]] ![[New/Map.excalidraw]]", expect.any(String), "tracked.links");
 });
 
 test("renaming a note leaves embeds of a drawing with the same stem alone", async () => {
@@ -113,7 +114,7 @@ test("renaming a note leaves embeds of a drawing with the same stem alone", asyn
     editors: { text: vi.fn().mockResolvedValue("[[Sketch]] ![[Sketch.excalidraw|300]]") },
   });
   expect(await updateLinks(ws, "Sketch.md", "Renamed.md", before, ["Source.md"], style, null)).toBe(1);
-  expect(updateNoteText).toHaveBeenCalledWith(ws, "Source.md", "[[Renamed]] ![[Sketch.excalidraw|300]]");
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Source.md", "[[Renamed]] ![[Sketch.excalidraw|300]]", expect.any(String), "tracked.links");
 });
 
 // A small vault for the one-pass folder move: names that clash across folders,
@@ -255,6 +256,47 @@ test("an embed that a note and an image both answer is rewritten as one pass per
     const after = [source, note].map((n) => ({ ...n, path: n.path.replace("Move/", "New/") }));
     const ws = fake({ vault: { notes: after }, editors: { text: async () => "![[photo.png|300]]" } });
     expect(await updateLinks(ws, "Move", "New", [...files], [source.path], { format, wikilinks: true }, null), `${format} ${files[1].path}`).toBe(count);
-    expect(updateNoteText, `${format} ${files[1].path}`).toHaveBeenCalledWith(ws, "New/Img/Source.md", expected);
+    expect(updateNoteText, `${format} ${files[1].path}`).toHaveBeenCalledWith(ws, "New/Img/Source.md", expected, expect.any(String), "tracked.links");
   }
+});
+
+test("an accepted update names the notes it could not change", async () => {
+  // S1208 RA review r10: a note whose write the backend refused, or that could not be read,
+  // counted as zero and was only logged. The caller now gets those notes, to tell the user.
+  const before = [{ path: "Old.md", name: "Old" }, { path: "A.md", name: "A" }, { path: "B.md", name: "B" }, { path: "C.md", name: "C" }];
+  const ws = fake({
+    vault: { notes: [{ path: "New.md", name: "New" }, ...before.slice(1)] },
+    editors: {
+      text: vi.fn(async (path: string) => {
+        if (path === "C.md") throw new Error("unreadable");
+        return "[[Old]]";
+      }),
+    },
+  });
+  vi.mocked(updateNoteText).mockImplementation(async (_ws, path) => {
+    if (path === "B.md") throw new Error("refused by the backend");
+  });
+  const failed = vi.fn();
+  const report = failed as (paths: string[]) => void;
+  const run = updateLinks as (...args: unknown[]) => Promise<number>;
+  expect(await run(ws, "Old.md", "New.md", before, ["A.md", "B.md", "C.md"], style, async () => true, report)).toBe(1);
+  expect(failed).toHaveBeenCalledOnce();
+  expect([...failed.mock.calls[0][0]].sort()).toEqual(["B.md", "C.md"]);
+  vi.mocked(updateNoteText).mockResolvedValue(undefined);
+});
+
+test("the failure notice names the notes and says their links may still be old", async () => {
+  // S1208 RA review r10: main.ts shows it as a notice.
+  const update = await import("./update");
+  const lines = (update as { linkFailureLines?: (from: string, to: string, failed: string[]) => string[] }).linkFailureLines;
+  expect(lines?.("Old.md", "New.md", ["B.md", "C.md"])).toEqual([
+    "Grove could not update the links to “New” in 2 notes: B.md, C.md.",
+    "Their links may still point at “Old”.",
+  ]);
+  expect(lines?.("Old.md", "New.md", ["1.md", "2.md", "3.md", "4.md", "5.md", "6.md", "7.md"])?.[0]).toBe(
+    "Grove could not update the links to “New” in 7 notes: 1.md, 2.md, 3.md, 4.md, 5.md and 2 more.",
+  );
+  const { default: main } = await import("../main.ts?raw");
+  expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed(, cancelled)?\)/);
+  expect(main).toMatch(/const failed = \(paths: string\[\]\) => notice\(linkFailureLines\(from, to, paths\)/);
 });

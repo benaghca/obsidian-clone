@@ -24,13 +24,17 @@ import { createSaveNotices, saveFailureReason } from "./saveNotices";
 import { writesSealed } from "./saveSeal";
 import { notice } from "./shell/notice";
 import { bumpPathGen, pageOwnsDisk, pageVault, pathGen, sourceVault } from "./vaultRoot";
-import { authoritativeNote, isDiskConflict, queuedNote, writeVaultNote } from "./vaultWrite";
+import { authoritativeNote, changedSinceRead, isDiskConflict, keepConflictCopy, keptOtherVersion, queuedNote, writeVaultNote } from "./vaultWrite";
 import { countsField } from "./editor/counts";
+import { gateEffects, gateOf } from "./editor/embeds";
 import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
+import { merge3 } from "./editor/merge3";
+import { fileName } from "./paths";
 import { calloutHeader } from "./editor/callouts";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
 import { historyAfter } from "./editor/reloadHistory";
 import type { EditorHost } from "./editor/host";
+import { editsFrozen, freezeEdits, TRACKED_EDIT } from "./editGate";
 import { kept } from "./memo";
 import { type Group, memoryOf, type Tab } from "./tabs";
 
@@ -85,6 +89,13 @@ interface EditorEvents {
   changed(): void;
   /** A note's disk text changed (save or external reload). */
   saved(path: string): void;
+  /**
+   * Keep `text` (a version from disk the editor could not merge) as a new file next to `path`.
+   * Resolves to the new file's path. Without it the copy is created through the API directly.
+   */
+  keepCopy?(path: string, text: string): Promise<string>;
+  /** A conflicted copy the backend made: the file list should show it. */
+  copied?(path: string): void;
 }
 
 /** A saved selection, kept inside a (possibly shorter) document. */
@@ -93,6 +104,11 @@ function clampSelection(sel: EditorSelection, length: number): EditorSelection {
     sel.ranges.map((r) => EditorSelection.range(Math.min(r.anchor, length), Math.min(r.head, length))),
     sel.mainIndex,
   );
+}
+
+/** Edits a shut close gate still takes: text from disk, and edits of tracked work (S1208 RA r8, r9). */
+function admitted(tr: Transaction): boolean {
+  return tr.isUserEvent("external") || tr.isUserEvent(TRACKED_EDIT);
 }
 
 export class NoteEditors {
@@ -119,6 +135,14 @@ export class NoteEditors {
   /** Renames and deletes hold these paths so a new save cannot use the old name. */
   private holds: Array<(path: string) => boolean> = [];
   private reloads = new Map<string, symbol>();
+  /**
+   * The text each loaded note last had on disk, as far as this page knows: what it read, wrote or
+   * took from an outside change. It is the base an outside change is merged against while the
+   * editor holds typing that is not saved yet.
+   */
+  private disk = new Map<string, string>();
+  /** One merge of an outside version at a time per note, so two cannot both keep a copy of it. */
+  private absorbing = new Map<string, Promise<void>>();
   /** Bumped when a note changes on disk, so an in-flight `load` does not publish the old text. */
   private loadEpoch = new Map<string, number>();
   /** One disk read per path. Callers that arrive while it runs share the result. */
@@ -231,6 +255,7 @@ export class NoteEditors {
             extensions: this.mirrorKeys,
             selection: clampSelection(memory?.selection ?? owner.state.selection, doc.length),
             counts: owner.state.field(countsField, false),
+            gate: gateOf(owner.state),
           }),
         );
       }
@@ -438,11 +463,19 @@ export class NoteEditors {
 
   /** Every transaction of every pane's editor comes through here. */
   private dispatch(trs: readonly Transaction[], view: EditorView) {
+    // Frozen: an edit is not applied. CodeMirror puts back any DOM the browser changed.
+    if (editsFrozen() && trs.some((tr) => tr.docChanged && !admitted(tr))) return;
     view.update(trs);
-    if (!trs.some((tr) => tr.docChanged)) return;
+    // A PDF embed held or shown in one pane is held or shown in every pane of the note.
+    const gate = trs.flatMap((tr) => (tr.annotation(copied) ? [] : gateEffects(tr)));
+    if (!trs.some((tr) => tr.docChanged || gateEffects(tr).length)) return;
     const path = this.paneOfView.get(view)?.path;
     if (!path) return;
     if (this.owners.get(path) === view) this.states.set(path, view.state);
+    if (gate.length) {
+      for (const pane of this.panes.values()) if (pane.path === path && pane.view !== view) pane.view.dispatch({ effects: gate, annotations: copied.of(true) });
+    }
+    if (!trs.some((tr) => tr.docChanged)) return;
     for (const tr of trs) {
       if (!tr.docChanged || tr.annotation(copied)) continue;
       this.forward(path, tr, view);
@@ -520,6 +553,7 @@ export class NoteEditors {
       if (raced) return raced;
       if ((this.loadEpoch.get(path) ?? 0) !== generation) continue;
       this.states.set(path, created);
+      this.disk.set(path, created.doc.toString());
       return created;
     }
   }
@@ -551,17 +585,21 @@ export class NoteEditors {
   }
 
   /** Apply a change to a note from outside its editors (wherever it is shown, or just its state). */
-  change(path: string, spec: TransactionSpec) {
+  change(path: string, spec: TransactionSpec): boolean {
     const owner = this.owners.get(path);
     if (owner) {
-      owner.dispatch(spec);
-      return;
+      const tr = owner.state.update(spec);
+      owner.dispatch(tr);
+      // False when a closing window's gate refused it (S1208 RA review r9).
+      return !tr.docChanged || owner.state.doc === tr.state.doc || owner.state.doc.eq(tr.state.doc);
     }
     const state = this.states.get(path);
-    if (!state) return;
+    if (!state) return true;
     const tr = state.update(spec);
+    if (editsFrozen() && tr.docChanged && !admitted(tr)) return false;
     this.states.set(path, tr.state);
     if (tr.docChanged && !tr.isUserEvent("external")) this.noteEdited(path);
+    return true;
   }
 
   /**
@@ -583,6 +621,7 @@ export class NoteEditors {
    */
   acceptDisk(path: string, text: string, revision?: number) {
     if (revision !== undefined && pathGen(path) !== revision) return;
+    if (this.states.has(path)) this.disk.set(path, normalizeLineBreaks(text));
     const doc = this.doc(path);
     if (doc && doc.toString() !== text) {
       this.change(path, { changes: { from: 0, to: doc.length, insert: text }, userEvent: "external" });
@@ -610,39 +649,135 @@ export class NoteEditors {
     this.scheduleSave(path);
   }
 
-  /** A loaded note changed on disk (not by us, nothing unsaved): take the new text. */
+  /**
+   * A loaded note changed on disk (not by us): take the new text. With typing that is not on disk
+   * yet, the outside change is merged into it (see `absorb`), and the next save writes both.
+   * Before, the outside change was dropped and that save wrote over it (S1208 RA).
+   */
   async reload(path: string) {
     // A batch queued against the old vault must not replace this page once the backend has moved.
     if (!pageOwnsDisk()) return;
     // Even when this note is not loaded yet: the open that is in flight must not keep the old text.
     this.loadEpoch.set(path, (this.loadEpoch.get(path) ?? 0) + 1);
-    if (!this.states.has(path) || this.dirty.has(path) || this.saveTimers.has(path) || this.retryTimers.has(path) || this.slots.get(path)?.job) return;
-    const before = this.doc(path);
+    if (!this.states.has(path)) return;
     const mine = Symbol();
     this.reloads.set(path, mine);
-    const read = await api.readNote(path).catch(() => null);
-    if (this.reloads.get(path) !== mine) return;
+    // Typing during the reads below makes the editor's text the newer side of a merge too.
+    const before = this.doc(path);
+    const cleanBefore = before !== undefined && !this.unsaved(path);
+    let read: string | null = null;
+    for (let tries = 0; ; tries++) {
+      // A write in flight first, so the read below sees whether it landed after the outside change.
+      const job = this.slots.get(path)?.job;
+      if (job) await job.catch(() => false);
+      if (this.reloads.get(path) !== mine) return;
+      const known = this.disk.get(path);
+      read = await api.readNote(path).catch(() => null);
+      if (this.reloads.get(path) !== mine) return;
+      // A save of this page landed or merged while the read ran, so the read may be older than it.
+      // That save only replaced what this page had seen (or merged what it found), so read again.
+      if (this.disk.get(path) === known) break;
+      if (tries >= 3) {
+        this.reloads.delete(path);
+        return;
+      }
+    }
     this.reloads.delete(path);
     const current = this.doc(path);
-    // A newer reload or local typing while the read ran takes precedence.
-    if (read === null || !current || current !== before || this.dirty.has(path) || this.saveTimers.has(path) || this.retryTimers.has(path) || this.slots.get(path)?.job) return;
+    if (read === null || !current) return;
     // The editor holds "\n" line breaks; a CRLF file with the same text is not a change.
     // Checked before anything else, so a watcher event for an unchanged note reads no layout.
     const text = normalizeLineBreaks(read), was = current.toString();
-    if (text === was) return;
+    if (text === was) {
+      if (!this.unsaved(path)) this.disk.set(path, text);
+      return;
+    }
+    if (this.unsaved(path) || current !== before) {
+      await this.absorb(path, text, cleanBefore ? before!.toString() : undefined).catch((err) => {
+        // The outside version could not be kept, so it was not merged; the next save finds it again.
+        console.error(`Could not merge the outside change to ${path}`, err);
+      });
+      return;
+    }
     // The cursor and scroll positions are read only when an edit inserts text, which could land on one.
-    const changes = minimalChanges(was, text, () => this.places(path));
-    if (!changes.length) return;
-    // Only what changed is replaced, so every pane's cursor, selection and scroll map across it.
-    // It stays out of undo (history maps across it), so Ctrl+Z cannot put the old text back and save it.
+    const sync = ChangeSet.of(minimalChanges(was, text, () => this.places(path)), was.length);
+    this.disk.set(path, text);
+    if (sync.empty) return;
+    this.applyOutside(path, sync);
+  }
+
+  /**
+   * Apply an outside change. Only what changed is replaced, so every pane's cursor, selection and
+   * scroll map across it. It stays out of undo (history maps across it), so Ctrl+Z cannot put the
+   * old text back and save it.
+   */
+  private applyOutside(path: string, sync: ChangeSet) {
     this.change(path, {
-      changes,
+      changes: sync,
       userEvent: "external",
       annotations: [Transaction.addToHistory.of(false), isolateHistory.of("full")],
     });
     // Undo and redo steps that overlap or touch the outside edit cannot be mapped across it safely.
-    this.keepHistory(path, ChangeSet.of(changes, was.length));
+    this.keepHistory(path, sync);
     this.events.saved(path); // Refresh cached previews after canonical text has reloaded.
+  }
+
+  /**
+   * `text` is on disk now, and the editor holds typing that is not (S1208 RA). Merge it in against
+   * the text this page last knew on disk (`fallback` when it knows none): see editor/merge3.ts.
+   * Where both sides changed the same lines differently the editor keeps its own lines, and the
+   * whole outside version is first kept as a conflicted copy next to the note. Only then is it
+   * taken as the disk text, so the next save may replace it. When the copy fails this throws and
+   * the disk text stays as it was, so the next save is refused again and the merge runs again.
+   */
+  private absorb(path: string, text: string, fallback?: string): Promise<void> {
+    const run = (this.absorbing.get(path) ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => this.absorbNow(path, text, fallback));
+    this.absorbing.set(path, run);
+    void run.catch(() => {}).finally(() => {
+      if (this.absorbing.get(path) === run) this.absorbing.delete(path);
+    });
+    return run;
+  }
+
+  private async absorbNow(path: string, text: string, fallback?: string): Promise<void> {
+    const base = this.disk.get(path) ?? fallback;
+    // Nothing new on disk since this page's own read or write (or no base to merge against).
+    if (base === undefined || base === text || !this.doc(path)) return;
+    if (merge3(base, this.doc(path)!.toString(), text).conflicts) {
+      const copy = await this.keepCopy(path, text);
+      this.tellSaveNotice(() => notice([
+        `${fileName(path)} changed on disk while you were typing, and both changed the same lines.`,
+        `Your lines were kept. The version from disk is in ${fileName(copy)}.`,
+      ], 12000));
+    }
+    const doc = this.doc(path), known = this.disk.get(path);
+    // A save landed meanwhile with a merge of its own: that merge already took this version.
+    if (!doc || (known !== undefined && known !== base)) return;
+    // Typing during the copy's write is in `doc` too: merge against the text as it is now.
+    const { changes } = merge3(base, doc.toString(), text);
+    this.disk.set(path, text);
+    if (!changes.empty) this.applyOutside(path, changes);
+    // The merged text is not on disk yet. A reload (no save pending) must still write it.
+    if (this.doc(path)!.toString() !== text && !this.unsaved(path)) this.scheduleSave(path);
+  }
+
+  private tellKept(path: string, copy: string) {
+    this.events.copied?.(copy);
+    this.tellSaveNotice(() => notice([
+      `Another app saved ${fileName(path)} at the same moment as Grove.`,
+      `Your text was saved. The other version is in ${fileName(copy)}.`,
+    ], 12000));
+  }
+
+  private keepCopy(path: string, text: string): Promise<string> {
+    return this.events.keepCopy ? this.events.keepCopy(path, text) : keepConflictCopy(path, text);
+  }
+
+  /** Whether the editor holds text for `path` that is not on disk yet (or a write of it is pending). */
+  private unsaved(path: string): boolean {
+    return this.dirty.has(path) || this.saveTimers.has(path) || this.retryTimers.has(path) || !!this.slots.get(path)?.job;
   }
 
   /**
@@ -696,6 +831,7 @@ export class NoteEditors {
   move(under: (path: string) => boolean, swap: (path: string) => string) {
     this.rekey(this.states, under, swap);
     this.rekey(this.scrollTops, under, swap);
+    this.rekey(this.disk, under, swap);
     this.rekey(this.owners, under, swap);
     this.rekey(this.saveTimers, under, swap);
     this.rekey(this.retryTimers, under, swap);
@@ -726,6 +862,7 @@ export class NoteEditors {
     for (const pane of this.panes.values()) if (pane.path && under(pane.path)) this.releasePane(pane);
     for (const p of [...this.states.keys()].filter(under)) this.states.delete(p);
     for (const p of [...this.scrollTops.keys()].filter(under)) this.scrollTops.delete(p);
+    for (const p of [...this.disk.keys()].filter(under)) this.disk.delete(p);
     this.dropSaves(under);
   }
 
@@ -765,6 +902,22 @@ export class NoteEditors {
     const at = this.holds.lastIndexOf(under);
     if (at >= 0) this.holds.splice(at, 1);
     popPathHold(under);
+  }
+
+  /**
+   * Take no edit, in any editor or through `change`, until the returned function is called.
+   * Text from disk is still taken. A closing window freezes before its last check for unsaved
+   * text and stays frozen through its destruction, which completes after the page asked for it.
+   * This is the app's one edit gate (`editGate.ts`), which canvases, drawings and settings
+   * check as well (S1208 RA review r7, r8).
+   */
+  freeze(): () => void {
+    return freezeEdits();
+  }
+
+  /** The notes whose text has not reached disk yet. */
+  unsavedPaths(): string[] {
+    return [...this.pending(() => true)].sort();
   }
 
   /** True when a note still has text that has not reached disk. */
@@ -838,7 +991,7 @@ export class NoteEditors {
     return job;
   }
 
-  private async write(slot: SaveSlot): Promise<boolean> {
+  private async write(slot: SaveSlot, merges = 0): Promise<boolean> {
     this.clearTimer(this.saveTimers, slot.path);
     this.clearTimer(this.retryTimers, slot.path);
     const path = slot.path;
@@ -866,34 +1019,53 @@ export class NoteEditors {
     const text = state.doc.toString();
     const genAtWrite = slot.gen;
     const expected = slot.expected;
+    // An ordinary save replaces only the text this page last read or wrote (S1208 RA). Another
+    // writer's version that reached disk first, before the watcher told this page, is merged in
+    // below instead of overwritten. A restore save checks the file's identity instead.
+    const base = expected ? undefined : this.disk.get(path);
     const source = slot.vault || sourceVault();
     let failed = false;
     let rejection: unknown;
     try {
-      const status = await writeVaultNote(path, text, undefined, slot.gen, source, expected, slot.vault, slot.approved);
+      const status = await writeVaultNote(path, text, undefined, slot.gen, source, expected, slot.vault, slot.approved, base);
       if (status !== "sent") {
         this.dirty.add(path);
         this.scheduleSave(path);
         return false;
       }
     } catch (err) {
-      if (isDiskConflict(err)) {
-        slot.expected = undefined;
-        slot.vault = undefined;
-        slot.approved = undefined;
-        slot.expectedGen = undefined;
-        slot.expectPending = false;
-        if (pathGen(path) === genAtWrite) {
-          this.dirty.delete(path);
-          this.retryAttempt.delete(path);
-          this.clearTimer(this.saveTimers, path);
-          this.clearTimer(this.retryTimers, path);
+      const kept = keptOtherVersion(err);
+      // Saved. Another writer's version had replaced the note in the instant before the write;
+      // the backend kept it, as it was, in a conflicted copy (S1208 RA review r3).
+      if (kept !== null) this.tellKept(path, kept);
+      else {
+        const found = changedSinceRead(err);
+        if (found === null && isDiskConflict(err)) {
+          slot.expected = undefined;
+          slot.vault = undefined;
+          slot.approved = undefined;
+          slot.expectedGen = undefined;
+          slot.expectPending = false;
+          if (pathGen(path) === genAtWrite) {
+            this.dirty.delete(path);
+            this.retryAttempt.delete(path);
+            this.clearTimer(this.saveTimers, path);
+            this.clearTimer(this.retryTimers, path);
+          }
+          throw err;
         }
-        throw err;
+        if (found !== null && merges < 4) {
+          try {
+            await this.absorb(path, normalizeLineBreaks(found));
+            return await this.write(slot, merges + 1);
+          } catch (mergeErr) {
+            err = mergeErr;
+          }
+        }
+        console.error(`Could not save ${path}`, err);
+        failed = true;
+        rejection = err;
       }
-      console.error(`Could not save ${path}`, err);
-      failed = true;
-      rejection = err;
     }
     const landed = slot.path;
     if (!this.states.has(landed)) {
@@ -907,6 +1079,7 @@ export class NoteEditors {
     }
     const latest = this.states.get(landed);
     const moved = !!latest && latest.doc.toString() !== text;
+    if (!failed) this.disk.set(landed, text);
     if (failed) {
       this.dirty.add(landed);
       // Arm the next write before reading the rejection. A notice problem must not cancel the retry.
@@ -941,19 +1114,22 @@ export class NoteEditors {
   }
 
   /** Dirty note text, for a vault handoff that has to survive reload. */
-  snapshot(): { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] }[] {
-    const out: { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] }[] = [];
+  snapshot(): { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[]; base?: string }[] {
+    const out: { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[]; base?: string }[] = [];
     for (const path of this.dirty) {
       const text = this.states.get(path)?.doc.toString();
       if (text === undefined) continue;
       const slot = this.slots.get(path);
-      const snap: { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[] } = {
+      const snap: { path: string; text: string; gen: number; expected?: DiskVersion; approved?: string[]; base?: string } = {
         path,
         text,
         gen: slot?.gen ?? pathGen(path),
       };
       if (slot?.expected) snap.expected = slot.expected;
       if (slot?.approved) snap.approved = slot.approved;
+      // The text it may replace, so a replay after a vault switch is guarded like a save.
+      const base = this.disk.get(path);
+      if (!slot?.expected && base !== undefined) snap.base = base;
       out.push(snap);
     }
     return out;

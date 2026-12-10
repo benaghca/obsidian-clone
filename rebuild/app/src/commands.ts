@@ -10,6 +10,7 @@
 // A command can belong to a core plugin; while that plugin is off the command
 // is gone: not listed, not run, its hotkeys free.
 
+import { editsFrozen } from "./editGate";
 import { listeners } from "./listeners";
 import type { IconName } from "./shell/icons";
 import { isMac } from "./shell/keys";
@@ -61,6 +62,22 @@ function codeKey(code: string): string | undefined {
   return CODE_KEYS[code];
 }
 
+/**
+ * How a key press is named, the same for the hotkey recorder and the dispatcher, so a recorded
+ * chord is the one the same press runs (S1208 RA review). A Latin letter or digit is always the
+ * layout's own: AZERTY's Ctrl+Z is Ctrl+Z, never Ctrl+W at its place on a US keyboard. A character
+ * Shift or Alt made ("?", "π", "З") is named by its physical key. Another key a layout has there
+ * ("з", "ü") keeps its own name, and `fallback` is the physical key the dispatcher also tries, so
+ * Ctrl+з still runs Ctrl+P.
+ */
+export function pressKey(e: Pick<KeyboardEvent, "key" | "code" | "altKey" | "shiftKey">): { key: string; fallback?: string } {
+  const key = e.key.toLowerCase();
+  const physical = codeKey(e.code);
+  if (!physical || physical === key || /^[a-z0-9]$/.test(key)) return { key };
+  if (e.altKey || e.shiftKey) return { key: physical };
+  return { key, fallback: physical };
+}
+
 const comboOf = (mod: boolean, alt: boolean, shift: boolean, key: string) =>
   `${mod ? "Mod+" : ""}${alt ? "Alt+" : ""}${shift ? "Shift+" : ""}${key}`;
 
@@ -70,14 +87,11 @@ const MODIFIER_KEYS = new Set(["control", "shift", "alt", "meta", "os", "altgrap
 
 /**
  * The hotkey a key press makes, for Settings → Hotkeys' "press a hotkey":
- * null while only modifiers are down. Keys whose character changes with
- * Alt or Shift on some layouts are taken from the physical key.
+ * null while only modifiers are down. Named as the dispatcher names it (`pressKey`).
  */
 export function hotkeyFromEvent(e: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">): Hotkey | null {
-  const key = e.key.toLowerCase();
-  if (MODIFIER_KEYS.has(key)) return null;
-  const physical = codeKey(e.code);
-  const hk: Hotkey = { key: (e.altKey || e.shiftKey) && physical ? physical : key };
+  if (MODIFIER_KEYS.has(e.key.toLowerCase())) return null;
+  const hk: Hotkey = { key: pressKey(e).key };
   if (e.ctrlKey || e.metaKey) hk.mod = true;
   if (e.altKey) hk.alt = true;
   if (e.shiftKey) hk.shift = true;
@@ -223,7 +237,7 @@ export class CommandRegistry {
   /** Run a command if it is available; returns whether it ran. */
   run(id: string): boolean {
     const cmd = this.get(id);
-    if (!this.isAvailable(cmd)) return false;
+    if (editsFrozen() || !this.isAvailable(cmd)) return false;
     void cmd.run();
     return true;
   }
@@ -265,11 +279,17 @@ export class CommandRegistry {
   handleKeydown(e: KeyboardEvent): boolean {
     const mod = e.ctrlKey || e.metaKey;
     if (!mod && !e.altKey && !/^F\d/.test(e.key)) return false;
-    if (e.isComposing || this.suspended()) return false;
-    const key = e.key.toLowerCase();
-    const candidates = [...(this.byCombo.get(comboOf(mod, e.altKey, e.shiftKey, key)) ?? [])];
-    const physical = codeKey(e.code);
-    if (physical && physical !== key) candidates.push(...(this.byCombo.get(comboOf(mod, e.altKey, e.shiftKey, physical)) ?? []));
+    // A closing window takes no command (S1208 RA review r8).
+    if (e.isComposing || this.suspended() || editsFrozen()) return false;
+    // The key as typed first, as on main, so a binding stored as Ctrl+Shift+? still wins over one
+    // stored as Ctrl+Shift+/ (S1208 RA review r2). Then the recorder's name for the press, then the
+    // physical key for a layout with no Latin letter there. A layout's own letter has no physical
+    // fallback, so AZERTY's Ctrl+Z never runs a Ctrl+W binding (S1208 RA).
+    const { key, fallback } = pressKey(e);
+    const candidates: Command[] = [];
+    for (const name of new Set([e.key.toLowerCase(), key, fallback])) {
+      if (name) candidates.push(...(this.byCombo.get(comboOf(mod, e.altKey, e.shiftKey, name)) ?? []));
+    }
     const cmd = candidates.find((c) => this.isAvailable(c));
     if (!cmd) return false;
     e.preventDefault();

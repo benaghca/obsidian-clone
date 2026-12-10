@@ -11,6 +11,7 @@ import type { Workspace } from "../workspace";
 import { h } from "./dom";
 import { icon } from "./icons";
 import { type MenuItems, SEPARATOR, showMenu } from "./menu";
+import { notice } from "./notice";
 import { hints, openPrompt, suggestionText } from "./prompt";
 import { addRecent, readRecents, rememberVault, type VaultRef } from "./recentVaults";
 
@@ -89,7 +90,11 @@ async function useVault(ws: Workspace, path: string, create: boolean) {
     dirty: () => savesPending(ws.editors),
     vault: () => ws.vault.path ?? "",
     reload: () => location.reload(),
-    warn: (message, err) => console.warn(message, err ?? ""),
+    // The switch did not happen: say why where the user can see it (S1208 RA review r10).
+    warn: (message, err) => {
+      console.warn(message, err ?? "");
+      notice([`${message}.`]);
+    },
     open: async (folder, creating) => {
       const info = creating ? await api.createVault(folder) : await api.openVault(folder);
       rememberVault(info);

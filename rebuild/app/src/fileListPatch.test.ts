@@ -1,4 +1,5 @@
 import { EditorState, type TransactionSpec } from "@codemirror/state";
+import { resetEditGateForTests } from "./editGate";
 import type { EditorView, ViewUpdate } from "@codemirror/view";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, type FileEntry } from "./api";
@@ -54,6 +55,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // A path hold is tracked work until DONE (S1208 RA review r15); a test whose peer never
+  // sends it must not leave that work to the next test.
+  resetEditGateForTests();
   unsealWrites();
   resetBackendRootForTests();
   vi.unstubAllGlobals();

@@ -84,3 +84,6 @@
 .bases-card-value .property-pill {
   flex: none;
 }
+/* [[links]] in a value (bases/linkText.ts). */
+.bases-card-value .internal-link { color: var(--text-accent); text-decoration: underline; cursor: pointer; }
+.bases-card-value .internal-link.is-unresolved { opacity: 0.7; text-decoration-color: color-mix(in srgb, var(--text-accent) 30%, transparent); }

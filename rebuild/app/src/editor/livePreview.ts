@@ -7,11 +7,12 @@
 // rendered callouts, tables and embeds show (render.ts).
 
 import { syntaxTree } from "@codemirror/language";
-import { EditorSelection, type EditorState, type Range, type SelectionRange, StateEffect, StateField, type Text } from "@codemirror/state";
+import { EditorSelection, type EditorState, Prec, type Range, type SelectionRange, StateEffect, StateField, type Text } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
   EditorView,
+  keymap,
   type MouseSelectionStyle,
   ViewPlugin,
   type ViewUpdate,
@@ -27,7 +28,7 @@ import { h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { DrawingEmbedWidget } from "../drawing/embed";
 import { mediaKind } from "../media";
-import { BaseWidget, editingEmbed, embedSize, IMAGE_EXT, ImageWidget, MediaWidget, NoteEmbedWidget, PdfWidget } from "./embeds";
+import { BaseWidget, editingEmbed, embedSize, IMAGE_EXT, ImageWidget, MediaWidget, NoteEmbedWidget, PdfWidget, pdfEmbedFile } from "./embeds";
 import { type HighlightColor, highlightColor } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
@@ -41,6 +42,20 @@ import { isWebPage, webEmbedMode, WebEmbedWidget } from "./webEmbed";
 
 /** The vault's files changed: links are drawn again (one to a missing note looks unresolved). */
 export const filesChanged = StateEffect.define<null>();
+
+/** The " > " drawn for a link's `#` ("Tax prep > Plan"), inside the link: clicks and hovers on it are the link's. */
+class LinkSeparatorWidget extends WidgetType {
+  eq() {
+    return true;
+  }
+  toDOM() {
+    return h("span", { class: "cm-link-separator" }, " > ");
+  }
+  ignoreEvent() {
+    return false;
+  }
+}
+const linkSeparator = Decoration.replace({ widget: new LinkSeparatorWidget() });
 
 /** An empty span drawn by CSS: a list bullet, a horizontal rule, the external link icon, a highlight's swatch. */
 class SpanWidget extends WidgetType {
@@ -189,6 +204,12 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   // Read from the editor, as links are: a note embedded in it shows pages as the editor does.
   const webMode = view.state.facet(webEmbedMode);
 
+  // An embed drawn in place of its source, unless that source is being edited: after its edit
+  // button, or with the caret (or a selection's end) inside it. Keys typed there go where the
+  // caret is; a widget over the caret would take them elsewhere.
+  const drawn = (from: number, to: number) => editing !== from && !sel.some((r) => (r.from > from && r.from < to) || (r.to > from && r.to < to));
+
+  const slice = (from: number, to: number) => doc.sliceString(from, to);
   const hide = (from: number, to: number) => {
     if (to > from) decos.push(hidden.range(from, to));
   };
@@ -396,21 +417,23 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
       const line = doc.lineAt(node.from);
       const page = isWebPage(href.trim()) && node.to <= line.to && line.text.trim() === doc.sliceString(node.from, node.to);
       if (page && webMode !== "off") {
-        if (editing === node.from) return;
+        if (!drawn(node.from, node.to)) return;
         const widget = new WebEmbedWidget(href.trim(), alt, marks[0].to - node.from, url.from - node.from, url.to - url.from, webMode);
         decos.push(Decoration.replace({ widget }).range(node.from, node.to));
       } else if (!touches(node.from, node.to)) decos.push(Decoration.replace({ widget: new RemoteImageWidget(alt, href, page) }).range(node.from, node.to));
-    } else if (IMAGE_EXT.test(href) && editing !== node.from) {
+    } else if (IMAGE_EXT.test(href) && drawn(node.from, node.to)) {
       const widget = new ImageWidget(resolve(href), raw, url.from - node.from, embedSize(alt), marks[0].to - node.from, alt, node.to - node.from);
       decos.push(Decoration.replace({ widget }).range(node.from, node.to));
-    } else if (editing !== node.from) {
+    } else if (drawn(node.from, node.to)) {
       const file = href.split("#")[0];
       const kind = mediaKind(file);
+      // A PDF: what the note's PDF gate holds, by the same test.
+      const pdf = pdfEmbedFile(node, slice);
       if (kind === "audio" || kind === "video") {
         const widget = new MediaWidget(kind, resolve(file), raw, url.from - node.from, embedSize(alt), node.to - node.from);
         decos.push(Decoration.replace({ widget }).range(node.from, node.to));
-      } else if (kind === "pdf") {
-        const widget = new PdfWidget(resolve(file), raw, url.from - node.from, embedSize(alt), node.to - node.from);
+      } else if (pdf !== null) {
+        const widget = new PdfWidget(resolve(pdf), raw, url.from - node.from, embedSize(alt), node.to - node.from);
         decos.push(Decoration.replace({ widget }).range(node.from, node.to));
       }
     }
@@ -422,7 +445,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const from = node.from - 1;
     const src = doc.sliceString(target.from, target.to).trim();
     if (IMAGE_EXT.test(src)) {
-      if (editing === from) return false;
+      if (!drawn(from, node.to)) return false;
       const aliasText = alias ? doc.sliceString(alias.from, alias.to) : null;
       // No alias: a resize writes "|width" after the target (an empty "|" alias counts as one).
       const sizeAt = (alias?.from ?? (doc.sliceString(target.to, target.to + 1) === "|" ? target.to + 1 : target.to)) - from;
@@ -433,18 +456,20 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     }
     const file = src.split("#")[0];
     const kind = mediaKind(file);
-    if (kind === "audio" || kind === "video" || kind === "pdf") {
-      if (editing === from) return false;
+    // A PDF: what the note's PDF gate holds, by the same test.
+    const pdf = pdfEmbedFile(node, slice);
+    if (kind === "audio" || kind === "video" || pdf !== null) {
+      if (!drawn(from, node.to)) return false;
       const aliasText = alias ? doc.sliceString(alias.from, alias.to) : null;
       const size = embedSize(aliasText ?? "");
-      const widget = kind === "pdf"
-        ? new PdfWidget(resolve(file), src, target.from - from, size, node.to - from)
-        : new MediaWidget(kind, resolve(file), src, target.from - from, size, node.to - from);
+      const widget = pdf !== null
+        ? new PdfWidget(resolve(pdf), src, target.from - from, size, node.to - from)
+        : new MediaWidget(kind as "audio" | "video", resolve(file), src, target.from - from, size, node.to - from);
       decos.push(Decoration.replace({ widget }).range(from, node.to));
       return true;
     }
     if (/\.excalidraw$/i.test(file)) {
-      if (editing === from) return false;
+      if (!drawn(from, node.to)) return false;
       const aliasText = alias ? doc.sliceString(alias.from, alias.to) : null;
       const size = embedSize(aliasText ?? "");
       decos.push(Decoration.replace({ widget: new DrawingEmbedWidget(resolve(file), src, size.width, size.height) }).range(from, node.to));
@@ -478,6 +503,16 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     hide(node.from, shown.from);
     mark(`${cls} cm-rendered-link`, shown.from, shown.to, href);
     hide(shown.to, node.to);
+    // Without an alias, a heading or block reads "Note > Heading" (the source keeps its `#`).
+    // A link to this note's own heading has no name before it, so its `#` is just hidden.
+    if (!alias) {
+      const text = doc.sliceString(target.from, target.to);
+      for (const m of text.matchAll(/\s*#\s*/g)) {
+        const from = target.from + m.index, to = from + m[0].length;
+        if (!text.slice(0, m.index).replace(/#/g, "").trim() || to === target.to) hide(from, to);
+        else decos.push(linkSeparator.range(from, to));
+      }
+    }
   }
 
   function decorateListMark(node: SyntaxNode) {
@@ -543,8 +578,21 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   }
 
   decos.push(...footnoteDecorations(state, view, ranges, sel, reading, state.field(tableSource, false) ?? null));
+  // The caret at the end (or start) of a line: if a block-level embed is drawn there, the widget
+  // buffer between it and the caret keeps its box on this line (blocks.css hides it elsewhere, so
+  // that no empty line shows beside the embed). Without it the caret has no place there, and the
+  // browser puts the selection at the note's start, where typed keys would then go.
+  for (const r of sel) {
+    if (r.from !== r.to) continue;
+    const line = doc.lineAt(r.to);
+    if (line.from === line.to) continue;
+    if (r.to === line.to) decos.push(caretAfter.range(line.from));
+    else if (r.to === line.from) decos.push(caretBefore.range(line.from));
+  }
   return decos;
 }
+const caretAfter = Decoration.line({ class: "cm-caret-after" });
+const caretBefore = Decoration.line({ class: "cm-caret-before" });
 
 
 // Rendered text (callout bodies, table cells, embedded notes) looks like Reading view.
@@ -703,6 +751,17 @@ const linkClicks = EditorView.domEventHandlers({
   },
 });
 
+// Esc after an embed's "Edit this block": done editing; the caret goes just past the embed, so
+// it is drawn again (with the caret left inside its source, the source would stay).
+const leaveEmbed = Prec.high(keymap.of([{ key: "Escape", run: (view) => {
+  const at = view.state.field(editingEmbed, false);
+  if (at == null) return false;
+  let node: SyntaxNode | null = syntaxTree(view.state).resolveInner(at + 1, 1);
+  while (node && node.name !== "Image" && node.name !== "WikiLink") node = node.parent;
+  view.dispatch({ selection: { anchor: node ? node.to : at } });
+  return true;
+} }]));
+
 /** Reading view's gaps above a block right under another (render.ts rhythm): block widgets, so
  *  from a state field (CodeMirror takes no block widgets from a view plugin). Reading view only: the
  *  note as far as it is parsed, then, as the parser goes on, only what it adds (from the last block
@@ -724,4 +783,4 @@ const readingGaps = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
-export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks];
+export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];

@@ -149,12 +149,13 @@ function changedAgain(host: RestoreHost, path: string, revision: number, text: s
 
 function isDiskConflict(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
-  return message.includes("note-changed-on-disk");
+  return message.startsWith("note-changed-on-disk");
 }
 
 function couldNotPreserve(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
-  return message.includes("couldn't preserve");
+  // The first line only: the preserved note's text follows it.
+  return message.split("\n", 1)[0].includes("couldn't preserve");
 }
 
 /** The identity and text preserved with a `note-changed-on-disk` conflict. */
