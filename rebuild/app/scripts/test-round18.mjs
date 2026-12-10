@@ -84,11 +84,11 @@ await withBrowser(async ({ send, evaluate, run, key, press, chord, point, click:
   await click('.markdown-embed-content .cm-h1 .cm-reading-text');
   check(await evaluate('ws.view.state.readOnly && !ws.view.contentDOM.innerText.includes("![[Embedded18]]")'), 'Reading embed text remains rendered and read-only');
   const heading = '.is-reading-mode .cm-content > .cm-line.cm-h1';
-  check(await run(selector => { const s = getComputedStyle(document.querySelector(selector)); return s.fontSize === '31px' && s.paddingTop === '16px' && s.marginTop === '0px'; }, heading), 'Reading H1 is 31px with measured top padding and zero margin');
-  check(await evaluate('(()=>{const s=getComputedStyle(document.querySelector(".is-reading-mode .cm-content > .cm-line.cm-h2"));return s.paddingTop === "16px" && s.marginTop === "0px"})()'), 'Reading secondary headings use measured padding rather than margins');
+  check(await run(selector => { const s = getComputedStyle(document.querySelector(selector)); return s.fontSize === '25.888px' && s.paddingTop === '16px' && s.marginTop === '0px'; }, heading), 'Reading H1 is Live Preview\'s size (1.618em; its 31px is the line box) with top padding and zero margin');
+  check(await evaluate('(()=>{const s=getComputedStyle(document.querySelector(".is-reading-mode .cm-content > .cm-line.cm-h2"));return s.paddingTop === "24px" && s.marginTop === "0px"})()'), 'Reading secondary headings under a blank line: 24px padding (40px with the gap), no margins');
   await shot('reading');
   await run(() => ws.setMode('live')); await sleep(100);
-  check(await evaluate('getComputedStyle(document.querySelector(".cm-content > .cm-line.cm-h1")).fontSize !== "31px"'), 'Reading heading CSS leaves Live Preview typography alone');
+  check(await evaluate('getComputedStyle(document.querySelector(".cm-content > .cm-line.cm-h1")).fontSize === "25.888px"'), 'Live Preview H1 is the same size');
   await run(async () => { await ws.open('Round18.md'); ws.view.dispatch({ selection: { anchor: 0 } }); });
   const tagStart = await run(() => {
     const tag = document.querySelector('.cm-tag'), range = document.createRange();

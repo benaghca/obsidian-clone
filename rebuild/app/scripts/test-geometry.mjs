@@ -10,11 +10,13 @@ await withBrowser(async ({ send, run, press, move, click, check }) => {
     await ws.vault.refreshFiles();
   });
   const geometry = async label => {
-    const rows = await run(() => [...ws.view.contentDOM.children].map(el => {
+    // The line's own text part of its block: Reading view puts a spacer block widget before a block
+    // that touches the one above it, and CodeMirror counts it in the line's block.
+    const rows = await run(() => { const textTop = pos => { const b = ws.view.lineBlockAt(pos); return (Array.isArray(b.type) && b.type.find(p => p.from === pos && p.type === 0) || b).top; }; return [...ws.view.contentDOM.children].map(el => {
       const style = getComputedStyle(el);
       const pos = ws.view.posAtDOM(el, 0);
-      return { text: el.textContent, margin: [parseFloat(style.marginTop), parseFloat(style.marginBottom)], delta: el.classList.contains('cm-line') ? ws.view.documentTop + ws.view.lineBlockAt(pos).top - el.getBoundingClientRect().top : 0 };
-    }));
+      return { text: el.textContent, margin: [parseFloat(style.marginTop), parseFloat(style.marginBottom)], delta: el.classList.contains('cm-line') ? ws.view.documentTop + textTop(pos) - el.getBoundingClientRect().top : 0 };
+    }); });
     assert.ok(rows.length > 3, label + ' rendered lines');
     for (const row of rows) {
       assert.ok(Math.abs(row.delta) <= 1, `${label}: ${JSON.stringify(row)}`);

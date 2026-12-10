@@ -15,6 +15,7 @@
 import { history, historyField, isolateHistory, redo, undo } from "@codemirror/commands";
 import { Annotation, ChangeSet, EditorSelection, type EditorState, Prec, type Text, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
+import { syntaxTree } from "@codemirror/language";
 import { api, type DiskVersion } from "./api";
 import { configEffects } from "./editor/config";
 import { retryDelay } from "./fileSave";
@@ -26,6 +27,7 @@ import { bumpPathGen, pageOwnsDisk, pageVault, pathGen, sourceVault } from "./va
 import { authoritativeNote, isDiskConflict, queuedNote, writeVaultNote } from "./vaultWrite";
 import { countsField } from "./editor/counts";
 import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
+import { calloutHeader } from "./editor/callouts";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
 import { historyAfter } from "./editor/reloadHistory";
 import type { EditorHost } from "./editor/host";
@@ -38,6 +40,14 @@ const SAVE_DELAY = 300;
 const copied = Annotation.define<boolean>();
 
 /** A tab group's editor and what it shows. */
+/** A place to keep on screen across a mode switch: position `pos` (on `side`) `offset` px below the scroller's top. */
+interface Hold {
+  scroller: HTMLElement;
+  pos: number;
+  side: -1 | 1;
+  offset: number;
+}
+
 interface Pane {
   group: Group;
   view: EditorView;
@@ -311,13 +321,90 @@ export class NoteEditors {
   }
 
   /** Configure a view's state for its tab's mode (a no-op when it already is). */
-  private applyMode(view: EditorView, mode: ViewMode) {
-    if (viewModeOf(view.state) !== mode) view.dispatch({ effects: viewModeCompartment.reconfigure(VIEW_MODES[mode]) });
+  private applyMode(view: EditorView, mode: ViewMode, hold?: Hold | null) {
+    if (viewModeOf(view.state) === mode) return;
+    view.dispatch({ effects: viewModeCompartment.reconfigure(VIEW_MODES[mode]) });
+    if (hold) this.restore(view, hold);
   }
 
-  /** A tab switched modes: the editor showing it follows. */
+  /**
+   * Put the held text back at its height in the pane, now, in the key's own task: not left to a
+   * later frame, where it would undo a scroll made in between (a wheel, a scrollbar drag, a
+   * script). Before anything is drawn. A layout read makes CodeMirror measure the new mode's
+   * lines first; when the held line is not drawn (it moved out of the drawn stretch), CodeMirror's
+   * estimate brings it in, and the next round measures it.
+   */
+  private restore(view: EditorView, { scroller, pos, side, offset }: Hold) {
+    for (let round = 0; round < 4; round++) {
+      view.requestMeasure();
+      const at = view.coordsAtPos(pos, side);
+      const top = scroller.getBoundingClientRect().top;
+      const off = (at ? at.top : view.documentTop + view.lineBlockAt(pos).top) - top - offset;
+      if (Math.abs(off) < 1) return;
+      const was = scroller.scrollTop;
+      scroller.scrollTop = was + off;
+      if (Math.abs(scroller.scrollTop - was) < 1) return; // at an end of the note: as far as it goes
+    }
+  }
+
+  /**
+   * A tab switched modes: the editor showing it follows, and the text you were
+   * reading stays where it was on screen (Ctrl+E must not jump). Headings, embeds
+   * and blank lines are not the same height in both modes.
+   */
   showMode(tab: Tab) {
-    for (const pane of this.panes.values()) if (pane.tab === tab && tab.path) this.applyMode(pane.view, tab.mode);
+    for (const pane of this.panes.values()) if (pane.tab === tab && tab.path) this.applyMode(pane.view, tab.mode, this.holdTop(pane));
+  }
+
+  /**
+   * What to keep in place: the first block of text starting in the pane (or the one covering its
+   * top, when that fills the upper half), where its text starts and how far below the pane's top.
+   * In place of CodeMirror's own anchoring, which only holds a focused editor, and Reading view is
+   * not editable.
+   */
+  private holdTop({ view, scroller }: Pane): Hold | null {
+    if (!scroller || scroller.scrollTop <= 0) return null;
+    const top = scroller.getBoundingClientRect().top;
+    const height = top - view.documentTop;
+    let block = view.lineBlockAtHeight(Math.max(0, height));
+    const doc = view.state.doc;
+    // Cut off by the pane's top and mostly above it: the next block, unless the caret is in this one
+    // (being edited, it is what the reader is on, and may grow into its source on the way back).
+    const head = view.state.selection.main.head;
+    if (block.top < height - 1 && block.bottom < height + scroller.clientHeight / 2 && block.to < doc.length && !(head >= block.from && head <= block.to)) {
+      block = view.lineBlockAt(block.to + 1);
+    }
+    // Not a blank line: blank lines are what changes height (Reading view's rhythm).
+    while (!doc.sliceString(block.from, block.to).trim() && block.to < doc.length && block.bottom < height + scroller.clientHeight / 2) {
+      block = view.lineBlockAt(block.to + 1);
+    }
+    // Inside a block one view draws differently (a formula, callout, table, base or query block
+    // being edited, drawn as a widget in the other view; a comment or footnote definition, which
+    // Reading view hides): its first line, which the widget takes the place of. An ordinary quote,
+    // list or code block keeps its lines in both views, so the visible line stays the anchor; and
+    // it is the fallback when the first line is not drawn (far above, out of CodeMirror's viewport).
+    const line = doc.lineAt(block.from);
+    let node = syntaxTree(view.state).resolve(line.from + /^\s*/.exec(line.text)![0].length, 1);
+    while (node.parent?.parent) node = node.parent;
+    const opener = doc.lineAt(node.from).text;
+    const redrawn = node.name === "FencedCode" ? /^\s*(`{3,}|~{3,})\s*(base|query)\b/.test(opener)
+      : node.name === "Blockquote" ? !!calloutHeader(opener) : /^(MathBlock|Table|CommentBlock|FootnoteDef)$/.test(node.name);
+    const candidates = node.parent && node.from < line.from && redrawn ? [view.lineBlockAt(node.from), block] : [block];
+    // Where a block's text (or drawing) starts. A line that is only a block-level embed gives no
+    // box at its start (its text span has none: blocks.css), only at its end: then the end, side -1.
+    const anchor = (b: typeof block) => {
+      const inside = (r: { top: number } | null) => !!r && r.top >= view.documentTop + b.top - 1 && r.top <= view.documentTop + b.bottom;
+      const start = view.coordsAtPos(b.from, 1);
+      if (inside(start)) return { pos: b.from, side: 1 as const, at: start! };
+      const end = view.coordsAtPos(b.to, -1);
+      if (inside(end)) return { pos: b.to, side: -1 as const, at: end! };
+      return null;
+    };
+    let found: ReturnType<typeof anchor> = null;
+    for (const b of candidates) if ((found = anchor(b))) break;
+    if (!found) return null;
+    // Measured again the same way (the same position and side).
+    return { scroller, pos: found.pos, side: found.side, offset: found.at.top - top };
   }
 
   /** Bring a view's state up to the current editor settings (a no-op when it already is). */

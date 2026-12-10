@@ -23,11 +23,11 @@ export class DrawingEmbedWidget extends DrawnWidget {
   toDOM(view: EditorView) {
     const editor = view.state.facet(editorHost);
     const embeds = editor?.embeds;
-    if (!this.path || !embeds) return h("span", { class: "internal-embed file-embed mod-empty" }, `“${this.src}” could not be found.`);
+    if (!this.path || !embeds) return h("span", { class: "internal-embed block-embed file-embed mod-empty" }, `“${this.src}” could not be found.`);
     const svgHost = h("span", { class: "drawing-embed-body" });
     const open = () => editor?.openLink(this.path ?? this.src, false, view);
     const link = h("div", { class: "markdown-embed-link clickable-icon", "aria-label": "Open link", onclick: (event) => { event.preventDefault(); open(); } }, icon("maximize-2"));
-    const dom = h("span", { class: "internal-embed media-embed drawing-embed" }, svgHost, link);
+    const dom = h("span", { class: "internal-embed block-embed media-embed drawing-embed" }, svgHost, link);
     let images: ReturnType<typeof openDrawingImages> | null = null;
     let text = "";
     let generation = 0;
