@@ -19,7 +19,7 @@ Branch `rebuild/s1208-rw` from local main fafea20 (includes RA, RP, BV, FW). Fin
 | 3 | After naming a new list/tags/aliases property, and on Enter on its row, the caret goes to its new-item field, so typed values land | `src/editor/properties.ts` | `scripts/test-rw-day.mjs` part A |
 | 4 | One suggestion popover at a time; it closes when focus or a pointer press goes elsewhere, so a re-render that removes the field no longer strands it on screen | `src/shell/suggest.ts` | `scripts/test-rw-day.mjs` part B |
 | 5 | Export to PDF puts the page back when `window.print()` returns (WebKitGTK sends no `afterprint`), and calls it two frames late so the palette is gone and Reading view is painted | `src/appCommands.ts` | `scripts/test-rw-day.mjs` part F |
-| 6 | Drawing text: each line's `<tspan>` carries `dominant-baseline`, since WebKit does not inherit it from `<text>` | `src/drawing/render.ts` (+ snapshot) | `src/drawing/render.test.ts` "hangs every line of a text from its top edge, in WebKit too" |
+| 6 | Drawing text: each line's `<tspan>` carries `dominant-baseline`, since WebKit does not inherit it from `<text>` | `src/drawing/render.ts` (+ snapshot) | `src/drawing/render.test.ts` "sets the top-edge baseline on every line's tspan, not only on the text (WebKit does not inherit it)" |
 
 `scripts/test-rw-day.mjs` is added to `npm test`.
 
@@ -59,7 +59,7 @@ Each regression test was run on this branch and on fafea20's code (the fix remov
 | Test | fafea20 | This branch |
 |---|---|---|
 | `cargo test` `every_ticket_command_goes_through_the_write_ingress` (fix 1) | fails: "clear_file_recovery takes a WriteTicket but is not a write command" | passes (12 ticketed commands checked) |
-| `render.test.ts` "hangs every line of a text from its top edge, in WebKit too" (fix 6) | fails | passes |
+| `render.test.ts` "sets the top-edge baseline on every line's tspan, not only on the text (WebKit does not inherit it)" (fix 6) | fails | passes |
 | `test-rw-day.mjs` part K, with only `tables.ts` reverted (fix 2) | 2 failures | passes |
 | `test-rw-day.mjs` part A, with only `properties.ts` reverted (fix 3) | 5 failures | passes |
 | `test-rw-day.mjs` part B, with only `suggest.ts` reverted (fix 4) | 1 failure (the list is left on screen) | passes |
@@ -109,6 +109,49 @@ No dead code was left behind. The old `afterprint` path in `exportPdf` was repla
 ## Known gaps
 
 - Logged, not fixed (findings 7–11): a date property typed as bare digits in WebKitGTK; Export to PDF's printer and file name defaults (needs native print settings); keyboard choice in the Bases view menu; no link menu in a table cell; RU's duplicate file-card name in presentations.
-- Fix 2 covers leaving forward from a table that ends the note. Leaving backward (↑/← from the first cell) from a table that starts the note still puts the caret at the start of the table's source. And a line typed directly under a table still joins it as a row, which is GFM.
+- Fix 2 covers leaving forward from a table that ends the note (with no final newline, one, or a blank line already there). Leaving forward from a table in the middle of a note still lands on the line right under it, as before this round. Leaving backward (↑/← from the first cell) from a table that starts the note still puts the caret at the start of the table's source. And a line typed directly under a table still joins it as a row, which is GFM.
 - `test-rw-day.mjs` runs in headless Chromium, which hides WebKit-only issues; the drawing baseline fix is pinned by a render unit test instead, and was checked in the real app.
 - Export to PDF's print dialog itself is native GTK and not covered by any test.
+
+## Review r1 fixes
+
+Review RW r1 (`/mnt/build/grove-s1208-rw-review/REVIEW_RW_r1.md`) found one blocker, two should-fix items and two nits.
+
+| Item | What changed | Test (fails without the change) |
+|---|---|---|
+| **BLOCKER** `tables.ts`: leaving forward from a table followed by a single final newline (an ordinary file end) landed on the line right under it, so typing made a new table row | `leave()` keeps what the note's end already has (nothing, a final newline, or a blank line) and adds only what is missing of `\n\n`. The caret goes to the line after the blank line. | `test-rw-day.mjs` part K now runs three files: the table then `""`, `"\n"` and `"\n\n"`. With a24bbe1's `tables.ts`, the `"\n"` case gives `…| 12 |\nafter` (a row), and the `"\n\n"` case gives `…| 12 |\nafter\n`: 3 failures. |
+| **SHOULD-FIX** `appCommands.ts`: two exports before the first prints | `exportPdf` holds an `exporting` flag from the end of its setup until the `finally` that puts the page back (cleared first there). A second run in that time is ignored. | `test-rw-day.mjs` part F, new step: split right, force the dark theme, then run the command, activate the other pane and run it again, all before a frame. Expects one print, of one marked pane in Reading view and the light theme, then nothing marked, dark again and every tab's mode as before. With a24bbe1's `appCommands.ts`: two prints, the second of an unprepared page (`printing:false, targets:0, mode:live`). |
+| **SHOULD-FIX** `lib.rs` test only read source text | New behavioural test `smoke::file_recovery_clear_and_preserve_run_through_ipc` sends real IPC requests through `wrap_handler` and the write ingress (MockRuntime). The smoke handler now also registers `preserve_snapshot` and `clear_file_recovery`. Steps: (1) a save, waiting until its snapshot is listed; (2) a second save and Clear sent together, with the save accepted first; Clear's answer must leave 0 notes in history; (3) Preserve, after whose answer a snapshot with exactly the preserved text must be listed and readable, and the note on disk unchanged. The config dir sits beside the vault, since recovery refuses to write inside it. | With fafea20's `queue.rs` and `write_dispatch.rs`: `clear_file_recovery failed: InvokeError(String("vault write queue is closed"))`. The structural test stays as a guard for commands added later. |
+| NIT: a navigation-only exit at the end of a note adds newlines | Kept, deliberately. The caret needs a real position outside the table's source, and when the note ends at the table (or one newline after it) there is none until text is added. Adding the separator only on typing would mean catching every way an edit can arrive at that spot (typed text, IME composition, paste, drop, Enter, completions, commands); one missed path is the hidden table edit this fix removes, which loses data. The cost of adding them now is one or two newlines at the end of the file: valid Markdown, one Undo, and only on leaving forward from a table that ends the note. | — |
+| NIT: render test title | Renamed to "sets the top-edge baseline on every line's tspan, not only on the text (WebKit does not inherit it)". The visual evidence is the real-app screenshots (finding 6). | — |
+
+Not done here: the review's `package.json` merge note against main c6fd9f4 (`test-rw-day.mjs` and RT's `test-s1208-rt.mjs` must both survive). The fix brief says not to integrate main unless asked; whoever integrates must keep both commands.
+
+On the teardown point under the export item: a page teardown in the two frames between setup and print (about 33 ms) would skip the `finally`. No close or reload handler can run while `print()` blocks, so only those two frames are exposed. The theme is a class on the page and is not saved. The one lasting effect would be the exported tab remembered in Reading view, which the user can switch back. I left it rather than add teardown handling for that window.
+
+### Checks (all through `gheavy`)
+
+- `tsc --noEmit`: clean.
+- `vitest run src/drawing/render.test.ts src/editor`: 29 files, 313 tests passed.
+- Full `vitest run`: 2181 of 2182 passed. The one failure was the timing test `src/shell/unlinked.test.ts` "is quick on a long note" (341 ms against a 300 ms limit), in code this round does not touch. Rerun alone, it passed (4 of 4).
+- `cargo test --offline`: 341 passed, 7 ignored (340 + the new smoke test).
+  - The new smoke test passed 3 more runs alone.
+  - With fafea20's queue files, it fails as above.
+- `test-rw-day.mjs`: 25 checks, all pass.
+  - With a24bbe1's `tables.ts`: 3 failures (part K).
+  - With a24bbe1's `appCommands.ts`: 1 failure (the new F step).
+  - Each reverted file was put back from a copy afterwards.
+- Real app (private headless sway, this worktree's Vite, the existing debug binary; the r1 frontend changes are live through Vite):
+  - A note ending `| Running | 12 |\n`. Click `12`, Escape, type "Ran four times this week.". The file is the table, a blank line, then the sentence, drawn as a paragraph under the table.
+  - Export to PDF opens the print dialog, and Escape puts back the dark theme and Live Preview.
+  - A second Export to PDF opens the dialog again, so the guard is released.
+  - The session was stopped and the scratch note removed.
+
+### Net line change (r1)
+
+- Product code: `tables.ts` +11 −7, `appCommands.ts` +7. Net +11.
+- Tests:
+  - `smoke.rs` +78
+  - `test-rw-day.mjs` +63 −22
+  - `lib.rs` smoke handler ±1
+  - `render.test.ts` ±1

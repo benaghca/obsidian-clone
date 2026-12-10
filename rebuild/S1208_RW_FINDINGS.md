@@ -58,9 +58,9 @@ A day lived in the real Tauri app, the way the owner keeps his vault, on merged 
 
 **Cause:** `leave(1)` in `editor/tables.ts` put the caret one past the table's end, clamped to the note's length. When the table ends the note, the clamp is the end of the table itself.
 
-**Fix:** leaving a table that ends the note forward adds a blank line and a line after it, and puts the caret there. With only one newline, typed text would still be a row of the table: GFM continues a table on the line right under it.
+**Fix:** leaving forward from a table that ends the note puts the caret on the line after a blank line. It adds only what the note's end lacks: `\n\n` after a bare table, one `\n` after a final newline, nothing after a blank line (review r1). With only one newline, typed text would still be a row of the table: GFM continues a table on the line right under it.
 
-**Test:** `scripts/test-rw-day.mjs` (part K): click the last cell of a note-ending table, Escape, type `after`. The note must be the table, a blank line, then `after`. Five Backspaces must take back only the typing.
+**Test:** `scripts/test-rw-day.mjs` (part K), for a table followed by nothing, by one newline and by a blank line: click the last cell, Escape, type `after`. The note must be the table, a blank line, then `after`. Five Backspaces must take back only the typing.
 
 **Checked in the real app:** in the Monthly Review, click `12`, Escape, type "Done for the month.": a paragraph under the table, and the table is unchanged.
 
@@ -111,7 +111,7 @@ A day lived in the real Tauri app, the way the owner keeps his vault, on merged 
 
 **Cause:** in WebKitGTK, `window.print()` blocks until the dialog closes (timed in the app: called at 3202 ms, returned at 5811 ms when Cancel was clicked). It sends neither `beforeprint` nor `afterprint`. `exportPdf` in `appCommands.ts` put the page back only on `afterprint`, so the page was never put back. Calling `print()` at once also meant no frame was painted after the palette closed.
 
-**Fix:** `print()` runs two animation frames later, and the page is put back in a `finally` once it returns. The `afterprint` listener is gone.
+**Fix:** `print()` runs two animation frames later, and the page is put back in a `finally` once it returns. The `afterprint` listener is gone. One export runs at a time (review r1): a second one before the first prints is ignored, so it can't take the print theme as the state to return to.
 
 **Test:** `scripts/test-rw-day.mjs` (part F). It stubs `print()` the way WebKitGTK behaves: it returns when the dialog closes and sends no events. Then:
 - Export to PDF is run with real keys;
@@ -134,7 +134,7 @@ A day lived in the real Tauri app, the way the owner keeps his vault, on merged 
 
 **Fix:** each line's `<tspan>` carries the baseline itself. The drawing snapshots were updated for the added attribute.
 
-**Test:** `src/drawing/render.test.ts`, "hangs every line of a text from its top edge, in WebKit too".
+**Test:** `src/drawing/render.test.ts`, "sets the top-edge baseline on every line's tspan, not only on the text (WebKit does not inherit it)".
 
 **Checked in the real app:** "Shed floor" and "Door here" now sit inside their boxes, and a click on the words selects the text.
 

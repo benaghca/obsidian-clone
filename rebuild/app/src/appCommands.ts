@@ -267,7 +267,12 @@ export function registerAppCommands(parts: AppParts) {
   // Export to PDF: the note as Reading view shows it (in the light scheme),
   // printed through the webview, whose print dialog writes the PDF ("Print to
   // File"). Only that pane is printed, all of it (base.css, @media print).
+  // One export at a time, from its setup until the page is put back: a second one before the first
+  // prints would take the print theme and Reading view as the state to return to, and be put back
+  // by the first before its own print.
+  let exporting = false;
   const exportPdf = () => {
+    if (exporting) return;
     const tab = ws.active;
     const { mode } = tab;
     const root = document.documentElement;
@@ -280,6 +285,7 @@ export function registerAppCommands(parts: AppParts) {
     document.body.classList.add("is-printing");
     target?.classList.add("print-target");
     for (const el of path) el.classList.add("print-path");
+    exporting = true;
     // window.print() blocks until its dialog is closed, and WebKitGTK sends no afterprint, so the
     // page is put back when it returns (after Print or Cancel). It runs two frames late: called at
     // once, it froze the last frame, the palette that ran it and the note not yet in Reading view.
@@ -287,6 +293,7 @@ export function registerAppCommands(parts: AppParts) {
       try {
         window.print();
       } finally {
+        exporting = false;
         document.body.classList.remove("is-printing");
         target?.classList.remove("print-target");
         for (const el of path) el.classList.remove("print-path");

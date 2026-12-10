@@ -10,7 +10,10 @@
 //   dialog closes. WebKitGTK sends no afterprint, so before, the app stayed in the light print
 //   theme and the note in Reading view after Print or Cancel. And a frame is painted after the
 //   palette closes, before the blocking dialog opens; before, the palette stayed on screen behind it.
-// - K: Escape in a cell of a table that ends the note puts the caret on a paragraph line under it. Before,
+//   A second export before the first prints is ignored, so the first prints a prepared page and
+//   the page is put back once.
+// - K: Escape in a cell of a table that ends the note (with or without a final newline) puts the
+//   caret on a paragraph line under it, after a blank line. Before,
 //   the caret stayed at the end of the table's hidden last line, so typing went into the table's
 //   source and Backspace deleted its pipes and cells out of sight.
 import assert from 'node:assert/strict';
@@ -157,26 +160,64 @@ await withBrowser(async ({ send, run, click, press, chord, check, open }) => {
   check(after.printing === 0 && after.mode === before.mode && after.theme === before.theme,
     `after the dialog closes the page is as before: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
 
-  // ---- K: leaving a table that ends the note.
-  const TABLE = '# Habits\n\n| Habit | Days |\n|---|---|\n| Running | 12 |';
-  await open('RwTable.md', TABLE, 300);
-  await run(() => ws.setMode('live'));
-  await sleep(100);
-  const cell = await run(() => {
-    const td = [...document.querySelectorAll('.cm-content .cm-table-widget td')].find((td) => td.textContent.trim() === '12');
-    const r = td.getBoundingClientRect();
-    return { x: r.x + r.width - 6, y: r.y + r.height / 2 };
+  // Two exports before the first one prints (the command run again, on another pane, within two
+  // frames): one print, of a page made ready for it, and the page put back after it, in the dark
+  // theme the user had.
+  await run(() => grove.run('workspace:split-vertical'));
+  await sleep(300);
+  const twice = await run(async () => {
+    const root = document.documentElement;
+    const light = root.classList.contains('theme-light');
+    if (light) root.classList.replace('theme-light', 'theme-dark');
+    const first = ws.active;
+    const prints = [];
+    window.print = () => prints.push({
+      printing: document.body.classList.contains('is-printing'),
+      targets: document.querySelectorAll('.print-target').length,
+      mode: first.mode,
+      light: root.classList.contains('theme-light'),
+    });
+    const modes = () => ws.tabs.map((t) => t.mode).join();
+    const was = modes();
+    grove.run('workspace:export-pdf');
+    ws.activate(ws.tabs.find((t) => t !== first));
+    grove.run('workspace:export-pdf');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const after = { modes: modes(), was, dark: root.classList.contains('theme-dark'), marked: document.querySelectorAll('.is-printing, .print-path, .print-target').length };
+    if (light) root.classList.replace('theme-dark', 'theme-light');
+    ws.closeTab(ws.active);
+    return { prints, after };
   });
-  await click(cell);
-  await sleep(150);
-  check(await run(() => !!document.activeElement.closest('.cm-table-cell')), 'a click on the last cell edits it');
-  await press('Escape');
-  await sleep(150);
-  await type('after');
-  await sleep(150);
-  const tableDoc = () => run(() => ws.editors.doc('RwTable.md')?.toString());
-  check(await tableDoc() === `${TABLE}\n\nafter`, `typing after Escape starts a paragraph under the table (${JSON.stringify(await tableDoc())})`);
-  for (let i = 0; i < 5; i++) await press('Backspace');
-  await sleep(150);
-  check(await tableDoc() === `${TABLE}\n\n`, `Backspace takes back only the typing, not the table (${JSON.stringify(await tableDoc())})`);
+  check(twice.prints.length === 1 && twice.prints[0].printing && twice.prints[0].targets === 1 && twice.prints[0].mode === 'reading' && twice.prints[0].light,
+    `two exports before the first prints make one print of one prepared pane (${JSON.stringify(twice.prints)})`);
+  check(twice.after.marked === 0 && twice.after.dark && twice.after.modes === twice.after.was,
+    `after two quick exports the page is put back (${JSON.stringify(twice.after)})`);
+
+  // ---- K: leaving a table that ends the note: with no final newline, one (the usual file end),
+  // and a blank line already there.
+  const TABLE = '# Habits\n\n| Habit | Days |\n|---|---|\n| Running | 12 |';
+  for (const [n, end] of [['', ''], ['1', '\n'], ['2', '\n\n']]) {
+    const file = `RwTable${n}.md`;
+    const label = `(table, then ${JSON.stringify(end)})`;
+    await open(file, TABLE + end, 300);
+    await run(() => ws.setMode('live'));
+    await sleep(100);
+    const cell = await run(() => {
+      const td = [...document.querySelectorAll('.workspace-tabs.mod-active .cm-content .cm-table-widget td')].find((td) => td.textContent.trim() === '12');
+      const r = td.getBoundingClientRect();
+      return { x: r.x + r.width - 6, y: r.y + r.height / 2 };
+    });
+    await click(cell);
+    await sleep(150);
+    check(await run(() => !!document.activeElement.closest('.cm-table-cell')), `a click on the last cell edits it ${label}`);
+    await press('Escape');
+    await sleep(150);
+    await type('after');
+    await sleep(150);
+    const tableDoc = () => run((path) => ws.editors.doc(path)?.toString(), file);
+    check(await tableDoc() === `${TABLE}\n\nafter`, `typing after Escape starts a paragraph under the table ${label}: ${JSON.stringify(await tableDoc())}`);
+    for (let i = 0; i < 5; i++) await press('Backspace');
+    await sleep(150);
+    check(await tableDoc() === `${TABLE}\n\n`, `Backspace takes back only the typing, not the table ${label}: ${JSON.stringify(await tableDoc())}`);
+  }
 });

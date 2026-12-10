@@ -881,7 +881,7 @@ fn search_embedded<R: tauri::Runtime>(
 fn smoke_commands(
     builder: tauri::Builder<tauri::test::MockRuntime>,
 ) -> tauri::Builder<tauri::test::MockRuntime> {
-    builder.invoke_handler(wrap_handler(tauri::generate_handler![open_vault, write_note, rename_path]))
+    builder.invoke_handler(wrap_handler(tauri::generate_handler![open_vault, write_note, rename_path, preserve_snapshot, clear_file_recovery]))
 }
 
 #[cfg(test)]

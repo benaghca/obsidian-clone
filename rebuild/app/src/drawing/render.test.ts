@@ -55,7 +55,7 @@ describe("drawingColor", () => {
 });
 
 describe("shapes", () => {
-  it("hangs every line of a text from its top edge, in WebKit too", () => {
+  it("sets the top-edge baseline on every line's tspan, not only on the text (WebKit does not inherit it)", () => {
     // WebKit (the app's webview) does not pass dominant-baseline from <text> down to its
     // <tspan>s, so lines sat on their alphabetic baseline at the element's top: every text was
     // drawn about one ascent above its box, and a click on the words missed it. Chromium inherits
