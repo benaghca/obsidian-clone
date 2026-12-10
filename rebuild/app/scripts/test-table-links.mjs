@@ -26,8 +26,10 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   // Body rows: 1 is Budget, 2 is Hiring.
   const cell = (r, c) => `.cm-content table tbody tr:nth-child(${r}) > :nth-child(${c})`;
   const type = async text => { for (const ch of text) { await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }); } };
-  const menu = () => run(() => [...document.querySelectorAll('.cm-tooltip.cm-link-suggest .cm-completionLabel')].map(e => e.textContent));
-  const selected = () => run(() => document.querySelector('.cm-tooltip.cm-link-suggest [aria-selected="true"] .cm-completionLabel')?.textContent ?? null);
+  // The cell's menu has its own tooltip class; the note's menu is the one without it.
+  const TIP = '.cm-tooltip.cm-link-suggest.cm-cell-suggest';
+  const menu = (tip = TIP) => run(tip => [...document.querySelectorAll(`${tip} .cm-completionLabel`)].map(e => e.textContent), tip);
+  const selected = () => run(tip => document.querySelector(`${tip} [aria-selected="true"] .cm-completionLabel`)?.textContent ?? null, TIP);
   const inCell = () => run(() => !!document.activeElement?.closest('.cm-table-cell'));
   // The menu ignores Enter, Tab and the arrows for 75 ms after it last changed (a person types slower).
   const settle = () => sleep(140);
@@ -43,10 +45,11 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   const took = Date.now() - t0;
   check(first.includes('Budget Plan') && first.includes('Hiring Plan'), `[[ in a cell lists the notes (${first.join(', ')})`);
   check(took < 400, `the menu was up ${took} ms after the second bracket`);
-  await until(() => run(() => document.querySelector('.cm-tooltip.cm-link-suggest').getBoundingClientRect().top > -1000), 'the menu is placed');
-  const where = await run(() => { const tip = document.querySelector('.cm-tooltip.cm-link-suggest').getBoundingClientRect(), c = document.activeElement.closest('.cm-table-cell').getBoundingClientRect(); return { tip: [tip.left, tip.top, tip.right, tip.bottom].map(Math.round), cell: [c.left, c.top, c.right, c.bottom].map(Math.round), width: innerWidth, height: innerHeight }; });
+  await until(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, TIP), 'the menu is placed');
+  const where = await run(() => { const tip = document.querySelector('.cm-tooltip.cm-link-suggest.cm-cell-suggest').getBoundingClientRect(), c = document.activeElement.closest('.cm-table-cell').getBoundingClientRect(); return { tip: [tip.left, tip.top, tip.right, tip.bottom].map(Math.round), cell: [c.left, c.top, c.right, c.bottom].map(Math.round), width: innerWidth, height: innerHeight }; });
   check(where.tip[1] >= where.cell[3] - 2 && where.tip[0] >= where.cell[0] - 2 && where.tip[0] < where.cell[2] + 40 && where.tip[2] <= where.width, `the menu sits under the cell, on screen ${JSON.stringify(where)}`);
-  check(await run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest .cm-link-suggest-footer')), 'with the same footer hint as in the note');
+  check(await run(tip => !!document.querySelector(`${tip} .cm-link-suggest-footer`), TIP), 'with the same footer hint as in the note');
+  check(await run(() => [...document.querySelectorAll('.cm-tooltip.cm-link-suggest')].filter(t => t.getBoundingClientRect().top > -1000).length) === 1, 'one menu is showing, not two');
   check(await inCell(), 'the caret is in the cell');
 
   // Escape closes the menu and keeps the cell open; typing goes on in the cell.
@@ -101,10 +104,10 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   check(true, `an alias is written [[Budget Plan\\|Bud]] and the row keeps its 3 cells (${aliased})`);
 
   // The note outside the table still has its own menu.
-  await click('.cm-line:last-child');
+  await click(await run(() => { const r = ws.view.contentDOM.lastElementChild.getBoundingClientRect(); return { x: r.left + 40, y: r.top + r.height / 2 }; }));
   await sleep(100);
   await type(' [[');
-  await until(async () => (await menu()).length > 0, 'the menu still opens in the note');
+  await until(async () => (await menu('.cm-tooltip.cm-link-suggest:not(.cm-cell-suggest)')).length > 0, 'the menu still opens in the note');
   check(true, 'the note\'s own [[ menu still opens');
   await press('Escape');
 });
