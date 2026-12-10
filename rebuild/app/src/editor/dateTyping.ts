@@ -2,32 +2,33 @@
  * A date typed as digits. Chromium (and so Obsidian) moves a date field to its next part once a
  * part is full, so 11032026 is 11/03/2026. WebKitGTK's field doesn't: every digit rolls the part it
  * is on, and 11032026 left a clamped month on the old date. Script can't move the native field's
- * focus, so once the part being typed is full this takes the next keys and fills the next parts
- * itself, in the order the field shows them, until the field is clicked or left.
+ * focus, so once the part being typed is full this takes the keys and fills the next parts itself,
+ * in the order the field shows them, until the field is clicked or left.
+ *
+ * What it fills is kept apart from what the field shows: a part may be blank, and a day may not fit
+ * the month yet (29 before the year 2028). The field shows the parts with blanks taken from the date
+ * it held (or today) and the day cut to the month, greyed while incomplete. Leaving it writes the
+ * date only when every part was entered and the date is real; otherwise the field goes back to what
+ * it held, as a native field leaves an unfinished date unsaved.
  */
 type Kind = "year" | "month" | "day" | "hour" | "minute" | "second" | "dayPeriod";
-type Fields = Record<Exclude<Kind, "dayPeriod">, number>;
+type Num = Exclude<Kind, "dayPeriod">;
+/** Parts as the field shows them: hour is 1-12 on a 12-hour clock, with pm. Null is blank. */
+type Parts = Record<Num, number | null> & { pm: boolean | null };
 
-const MAX: Record<Exclude<Kind, "dayPeriod" | "hour">, number> = { year: 9999, month: 12, day: 31, minute: 59, second: 59 };
+const NUMS: Num[] = ["year", "month", "day", "hour", "minute", "second"];
 const FORM = /^(\d{4,})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2}))?)?/;
 const SEPARATOR = /^[/\-.:, ]$/;
+const TABBABLE = 'a[href], button, input, select, textarea, [tabindex], [contenteditable="true"]';
 
-const max = (kind: Kind, h12: boolean) => (kind === "hour" ? (h12 ? 12 : 23) : kind === "dayPeriod" ? 1 : MAX[kind]);
+const range = (kind: Num, h12: boolean): [number, number] =>
+  kind === "year" ? [1, 9999] : kind === "month" ? [1, 12] : kind === "day" ? [1, 31] : kind === "hour" ? (h12 ? [1, 12] : [0, 23]) : [0, 59];
 /** A part is full at its width, or when no further digit could fit (a month starting with 2). */
-export const full = (kind: Kind, digits: string, h12: boolean) => !!digits && (digits.length >= String(max(kind, h12)).length || +digits * 10 > max(kind, h12));
-
+export const full = (kind: Num, digits: string, h12: boolean) => {
+  const high = range(kind, h12)[1];
+  return !!digits && (digits.length >= String(high).length || +digits * 10 > high);
+};
 const days = (year: number, month: number) => new Date(Date.UTC(year, month, 0)).getUTCDate();
-
-function read(value: string): Fields | null {
-  const m = FORM.exec(value);
-  return m && { year: +m[1], month: +m[2], day: +m[3], hour: +(m[4] ?? 0), minute: +(m[5] ?? 0), second: +(m[6] ?? 0) };
-}
-
-function write(f: Fields, time: boolean): string {
-  const p = (n: number, w = 2) => String(n).padStart(w, "0");
-  const date = `${p(f.year, 4)}-${p(f.month)}-${p(Math.min(f.day, days(f.year, f.month)))}`;
-  return time ? `${date}T${p(f.hour)}:${p(f.minute)}${f.second ? `:${p(f.second)}` : ""}` : date;
-}
 
 /** The field's parts in the order this locale shows them, and whether its hours are 1-12. */
 export function partOrder(time: boolean, seconds: boolean, lang?: string): { kinds: Kind[]; h12: boolean } {
@@ -40,63 +41,143 @@ export function partOrder(time: boolean, seconds: boolean, lang?: string): { kin
   const kinds = format
     .formatToParts(new Date(2026, 10, 3, 21, 45, 30))
     .map((p) => p.type)
-    .filter((t): t is Kind => t === "dayPeriod" || t in MAX || t === "hour");
+    .filter((t): t is Kind => t === "dayPeriod" || (NUMS as string[]).includes(t));
   return { kinds, h12: !!format.resolvedOptions().hour12 };
 }
 
-/** Follow typing in a date or datetime-local `input`; `commit` writes its value, `leave` moves focus off it. */
-export function typeDates(input: HTMLInputElement, commit: () => void, leave: () => void, now = () => new Date()) {
+function read(value: string, h12: boolean): Parts | null {
+  const m = FORM.exec(value);
+  if (!m) return null;
+  const hour = +(m[4] ?? 0);
+  return { year: +m[1], month: +m[2], day: +m[3], hour: h12 ? hour % 12 || 12 : hour, minute: +(m[5] ?? 0), second: +(m[6] ?? 0), pm: hour >= 12 };
+}
+
+/** The value for `p`, its blanks taken from `fill` and its day cut to the month. */
+function write(p: Parts, fill: Parts, time: boolean, h12: boolean): string {
+  const [year, month, day, hour, minute, second] = NUMS.map((k) => p[k] ?? fill[k]!);
+  const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+  const date = `${pad(year, 4)}-${pad(month)}-${pad(Math.min(day, days(year, month)))}`;
+  if (!time) return date;
+  const h = h12 ? (hour % 12) + ((p.pm ?? fill.pm) ? 12 : 0) : hour;
+  return `${date}T${pad(h)}:${pad(minute)}${second ? `:${pad(second)}` : ""}`;
+}
+
+/** Focus the control before or after `from` in tab order, as Tab past a field's first or last part does. */
+function tabAway(from: HTMLElement, back: boolean) {
+  const all = [...document.querySelectorAll<HTMLElement>(TABBABLE)].filter((e) => e.tabIndex >= 0 && !e.matches(":disabled") && e.getClientRects().length);
+  const to = all[all.indexOf(from) + (back ? -1 : 1)];
+  if (to) to.focus();
+  else from.blur();
+}
+
+/** Follow typing in a date or datetime-local `input`; `commit` writes its value. */
+export function typeDates(input: HTMLInputElement, commit: () => void, now = () => new Date()) {
   const time = input.type === "datetime-local";
-  // at: the part this fills (null while the field moves itself); typed: the digits in the current part.
-  let at: number | null = null;
+  let order: ReturnType<typeof partOrder> | null = null;
+  // parts: what this fills (null while the field moves itself); at: the part it is on; typed: the
+  // digits typed into the current part; kind: the part the field itself is on, once known.
+  let parts: Parts | null = null;
+  let at = 0;
   let typed = "";
-  let kind: Kind | null = null;
+  let kind: Num | null = null;
+  // A digit the field is taking: the value before it, until its input event (or the next key) says where it went.
   let before = "";
-  let dirty = false;
+  // What the field held when this took over: shown in blank parts, and put back if the date is left unfinished.
+  let start = "";
   // Whether the field has held a whole date: one whose part was just cleared (Backspace) is typed natively again.
   let held = !!input.value;
+
+  const complete = (p: Parts) => order!.kinds.every((k) => (k === "dayPeriod" ? p.pm !== null : p[k] !== null)) && p.day! <= days(p.year!, p.month!);
+  const show = () => {
+    const { h12 } = order!;
+    const d = now();
+    const today: Parts = { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(), hour: h12 ? d.getHours() % 12 || 12 : d.getHours(), minute: d.getMinutes(), second: 0, pm: d.getHours() >= 12 };
+    input.value = write(parts!, read(start, h12) ?? today, time, h12);
+    input.classList.toggle("is-partial", !complete(parts!));
+  };
   const reset = () => {
-    at = null;
+    parts = null;
     typed = "";
     kind = null;
+    before = "";
+  };
+  // Leaving: a whole, real date is written; anything else goes back to what the field held.
+  const finish = () => {
+    if (parts) {
+      input.classList.remove("is-partial");
+      if (complete(parts)) held = true;
+      else input.value = start;
+      commit();
+    }
+    reset();
+  };
+  // Where the field put the digit typed over `was`: the part that changed, or else the one part showing what was typed.
+  const learn = (was: string) => {
+    const { h12 } = order!;
+    const a = read(was, h12);
+    const b = read(input.value, h12);
+    if (b) held = true;
+    if (!a || !b) return;
+    const typedAs = (k: Num) => Math.min(Math.max(+typed, range(k, h12)[0]), range(k, h12)[1]);
+    const changed = NUMS.filter((k) => a[k] !== b[k]);
+    const shows = NUMS.filter((k) => order!.kinds.includes(k) && b[k] === typedAs(k));
+    const found = changed.length ? changed[0] : shows.length === 1 ? shows[0] : null;
+    // A new part (Chromium moved on) holds only the last digit; so does one that doesn't show all of them.
+    if (found && (kind ? found !== kind : b[found] !== typedAs(found))) typed = typed.slice(-1);
+    kind = found ?? kind;
   };
   // Not on focus: WebKitGTK sends focus events to the field when its value is set while focused. A
-  // focus from elsewhere follows a blur, which resets.
-  input.addEventListener("mousedown", reset);
-  input.addEventListener("blur", () => {
-    reset();
-    if (dirty) commit();
-    dirty = false;
+  // focus from elsewhere follows a blur, which finishes.
+  input.addEventListener("blur", finish);
+  input.addEventListener("mousedown", () => {
+    // A click moves the native part, which this can't see. Unfinished, it goes on at the first blank part;
+    // finished, the date is written and the field takes the keys again.
+    const blank = parts ? order!.kinds.findIndex((k) => (k === "dayPeriod" ? parts!.pm === null : parts![k] === null)) : -1;
+    if (blank >= 0) {
+      at = blank;
+      typed = "";
+    } else finish();
   });
-  // A digit the field took itself: which part changed says where it is.
+  // A key this took keeps its keyup from the field too: WebKitGTK opens the calendar on Space's keyup.
+  let took = "";
+  input.addEventListener("keyup", (e) => {
+    if (e.key !== took) return;
+    took = "";
+    e.preventDefault();
+  });
   input.addEventListener("input", () => {
-    const was = before && read(before);
-    const is = read(input.value);
+    if (parts || !before) return;
+    const was = before;
     before = "";
-    if (is) held = true;
-    if (at !== null || !was || !is) return;
-    const changed = (Object.keys(is) as (keyof Fields)[]).find((k) => is[k] !== was[k]);
-    if (changed) kind = changed;
+    learn(was);
   });
   input.addEventListener("keydown", (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
-    const { kinds, h12 } = partOrder(time, time && +input.step < 60, input.lang);
-    const f = read(input.value);
+    order ??= partOrder(time, time && +input.step < 60, input.lang);
+    const { kinds, h12 } = order;
     const digit = /^\d$/.test(e.key);
-    if (at === null) {
-      if (digit && !f && !held) {
-        // Empty: nothing to read the part from, so typing starts at the first part, over today.
-        const d = now();
-        input.value = write({ year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(), hour: d.getHours(), minute: d.getMinutes(), second: 0 }, time);
+    if (!parts) {
+      // The last digit sent no input event (its part already showed it): place it now.
+      if (before) {
+        learn(before);
+        before = "";
+      }
+      if (digit && !input.value && !held) {
+        // Empty: nothing tells which part the field is on, so typing starts at the first part.
+        parts = { year: null, month: null, day: null, hour: null, minute: null, second: null, pm: null };
+        start = "";
         at = 0;
-        dirty = held = true;
+        typed = "";
       } else if (digit && kind && full(kind, typed, h12) && kinds.indexOf(kind) < kinds.length - 1) {
+        parts = read(input.value, h12);
+        if (!parts) return reset();
+        start = input.value;
         at = kinds.indexOf(kind) + 1;
         typed = "";
       } else {
         if (digit) {
           before = input.value;
-          typed += e.key;
+          typed = kind && full(kind, typed, h12) ? e.key : typed + e.key;
         } else if (e.key !== "Shift") {
           typed = "";
           kind = null;
@@ -104,50 +185,50 @@ export function typeDates(input: HTMLInputElement, commit: () => void, leave: ()
         return;
       }
     }
-    const fields = read(input.value);
-    if (!fields || at === null) return;
+    const p = parts!;
     const part = kinds[at];
-    const pm = fields.hour >= 12;
+    const last = kinds.length - 1;
     if (digit && part !== "dayPeriod") {
       typed = (full(part, typed, h12) ? "" : typed) + e.key;
-      const n = Math.min(+typed, max(part, h12));
-      if (n || part === "minute" || part === "second" || (part === "hour" && !h12)) fields[part] = part === "hour" && h12 ? (n % 12) + (pm ? 12 : 0) : n;
-      if (full(part, typed, h12) && at < kinds.length - 1) {
+      const [low, high] = range(part, h12);
+      p[part] = +typed < low ? null : Math.min(+typed, high);
+      if (full(part, typed, h12) && at < last) {
         at++;
         typed = "";
       }
     } else if (/^[ap]$/i.test(e.key) && kinds.includes("dayPeriod")) {
-      fields.hour = (fields.hour % 12) + (e.key.toLowerCase() === "p" ? 12 : 0);
-    } else if (e.key === "ArrowRight" || SEPARATOR.test(e.key) || (e.key === "Tab" && !e.shiftKey && at < kinds.length - 1)) {
-      at = Math.min(at + 1, kinds.length - 1);
+      p.pm = e.key.toLowerCase() === "p";
+    } else if (SEPARATOR.test(e.key)) {
+      // A separator ends the part being typed; right after a part moved on by itself, it is already ended.
+      if (typed && at < last) at++;
       typed = "";
-    } else if (e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey && at > 0)) {
-      at = Math.max(at - 1, 0);
+    } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      at = Math.min(Math.max(at + (e.key === "ArrowRight" ? 1 : -1), 0), last);
       typed = "";
-    } else if (e.key === "Tab" && !e.shiftKey) {
-      e.preventDefault();
-      leave();
-      return;
+    } else if (e.key === "Tab") {
+      typed = "";
+      if (e.shiftKey ? at === 0 : at === last) {
+        e.preventDefault();
+        tabAway(input, e.shiftKey);
+        return;
+      }
+      at += e.shiftKey ? -1 : 1;
     } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       const by = e.key === "ArrowUp" ? 1 : -1;
-      if (part === "dayPeriod") fields.hour = (fields.hour + 12) % 24;
-      else if (part === "year") fields.year = Math.max(1, fields.year + by);
-      else if (part === "hour" && h12) fields.hour = (((fields.hour % 12) + by + 12) % 12) + (pm ? 12 : 0);
+      if (part === "dayPeriod") p.pm = !(p.pm ?? false);
       else {
-        const low = part === "month" || part === "day" ? 1 : 0;
-        const high = part === "day" ? days(fields.year, fields.month) : max(part, h12);
-        fields[part] = ((fields[part] - low + by + high - low + 1) % (high - low + 1)) + low;
+        const [low, high] = range(part, h12);
+        const cur = p[part];
+        p[part] = cur === null ? (by > 0 ? low : high) : part === "year" ? Math.min(Math.max(cur + by, low), high) : ((cur - low + by + high - low + 1) % (high - low + 1)) + low;
       }
       typed = "";
     } else if (e.key === "Backspace" || e.key === "Delete") {
-      // The value can't hold an empty part: the next digits replace this one instead.
+      if (part === "dayPeriod") p.pm = null;
+      else p[part] = null;
       typed = "";
     } else return;
     e.preventDefault();
-    const next = write(fields, time);
-    if (next !== input.value) {
-      input.value = next;
-      dirty = true;
-    }
+    took = e.key;
+    show();
   });
 }

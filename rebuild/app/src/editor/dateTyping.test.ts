@@ -3,76 +3,73 @@ import { full, partOrder, typeDates } from "./dateTyping";
 
 type Listener = (e: never) => void;
 const ORDER = ["month", "day", "year"] as const;
+// The native field's own limits, written out here rather than taken from the module.
+const WIDTH = { month: 2, day: 2, year: 4 };
+const MOST = { month: 12, day: 31, year: 9999 };
 
 /**
- * A native date field, as each engine types into it: WebKitGTK rolls every digit into the part it
- * is on; Chromium moves on once the part is full. Arrow keys and Tab move the part.
+ * A native en-US date field, as each engine types into it: WebKitGTK rolls every digit into the part
+ * it is on; Chromium moves on once the part is full. Arrows and Tab move the part, and so does "/"
+ * after a digit. An empty field holds no value until every part is set. `quiet`: no input event when
+ * a digit changes nothing.
  */
-function field(value: string, engine: "webkitgtk" | "chromium", start = 0) {
+function field(value: string, engine: "webkitgtk" | "chromium", { quiet = false, today = new Date(2026, 11, 10) } = {}) {
   const listeners: Record<string, Listener[]> = {};
-  let part = start;
+  let part = 0;
   let buffer = "";
+  const classes = new Set<string>();
   const input = {
     type: "date",
     step: "",
     lang: "en-US",
     value,
+    classList: { toggle: (c: string, on: boolean) => (on ? classes.add(c) : classes.delete(c)), remove: (c: string) => classes.delete(c) },
     addEventListener: (type: string, fn: Listener) => (listeners[type] ??= []).push(fn),
   };
   const fire = (type: string, e: object = {}) => listeners[type]?.forEach((fn) => fn(e as never));
-  let commits = 0;
-  let left = 0;
-  typeDates(input as unknown as HTMLInputElement, () => commits++, () => left++, () => new Date(2026, 11, 10));
+  const written: string[] = [];
+  typeDates(input as unknown as HTMLInputElement, () => written.push(input.value), () => today);
+  const filled = (kind: (typeof ORDER)[number]) => buffer.length >= WIDTH[kind] || +buffer * 10 > MOST[kind];
   const native = (key: string) => {
-    const [y, m, d] = input.value.split("-");
-    const parts: Record<string, string> = { year: y, month: m, day: d };
     const kind = ORDER[part];
     if (/^\d$/.test(key)) {
-      if (!input.value) return; // an empty field holds no value until every part is set
-      const width = kind === "year" ? 4 : 2;
-      buffer = full(kind, buffer, false) ? key : buffer + key;
-      const most = kind === "year" ? 9999 : kind === "month" ? 12 : 31;
-      parts[kind] = String(Math.max(1, Math.min(+buffer, most))).padStart(width, "0");
-      input.value = `${parts.year}-${parts.month}-${parts.day}`;
-      fire("input");
-      if (engine === "chromium" && full(kind, buffer, false) && part < 2) {
+      if (!input.value) return;
+      const [y, m, d] = input.value.split("-");
+      const parts: Record<string, string> = { year: y, month: m, day: d };
+      buffer = buffer && filled(kind) ? key : buffer + key;
+      parts[kind] = String(Math.max(1, Math.min(+buffer, MOST[kind]))).padStart(WIDTH[kind], "0");
+      const next = `${parts.year}-${parts.month}-${parts.day}`;
+      const same = next === input.value;
+      input.value = next;
+      if (!(quiet && same)) fire("input");
+      if (engine === "chromium" && filled(kind) && part < 2) {
         part++;
         buffer = "";
       }
-    } else if (key === "ArrowRight" || key === "Tab") {
+    } else if (key === "ArrowRight" || key === "Tab" || (key === "/" && buffer)) {
       part = Math.min(part + 1, 2);
       buffer = "";
     }
   };
-  const type = (keys: string[]) => {
-    for (const key of keys) {
-      let prevented = false;
-      fire("keydown", { key, shiftKey: false, preventDefault: () => (prevented = true) });
-      if (!prevented) native(key);
-    }
+  const press = (e: object) => {
+    let prevented = false;
+    fire("keydown", { shiftKey: false, ...e, preventDefault: () => (prevented = true) });
+    if (!prevented) native((e as { key: string }).key);
+    return prevented;
   };
   return {
     input,
-    /** One keydown; whether it was taken. */
-    press: (e: object) => {
-      let prevented = false;
-      fire("keydown", { shiftKey: false, ...e, preventDefault: () => (prevented = true) });
-      return prevented;
-    },
-    type: (text: string) => type([...text]),
-    keys: type,
+    written,
+    partial: () => classes.has("is-partial"),
+    press,
+    type: (text: string) => [...text].forEach((key) => press({ key })),
+    keys: (keys: string[]) => keys.forEach((key) => press({ key })),
     click: (at: number) => {
       part = at;
       buffer = "";
       fire("mousedown");
     },
     blur: () => fire("blur"),
-    get commits() {
-      return commits;
-    },
-    get left() {
-      return left;
-    },
   };
 }
 
@@ -87,6 +84,7 @@ describe("typing a date as digits", () => {
   test("a part is full at its width, or when no digit could follow", () => {
     expect([full("month", "1", false), full("month", "2", false), full("month", "11", false)]).toEqual([false, true, true]);
     expect([full("day", "3", false), full("day", "4", false), full("year", "202", false), full("year", "2026", false)]).toEqual([false, true, false, true]);
+    expect([full("hour", "1", true), full("hour", "2", true), full("hour", "2", false), full("minute", "6", false)]).toEqual([false, true, false, true]);
   });
 
   for (const engine of ["webkitgtk", "chromium"] as const) {
@@ -95,7 +93,7 @@ describe("typing a date as digits", () => {
       f.type("11032026");
       expect(f.input.value).toBe("2026-11-03");
       f.blur();
-      expect(f.commits).toBe(1);
+      expect(f.written).toEqual(["2026-11-03"]);
     });
 
     test(`${engine}: a single-digit month moves on at once (4 then 15 then 2027)`, () => {
@@ -112,67 +110,128 @@ describe("typing a date as digits", () => {
       f.type("2027");
       expect(f.input.value).toBe("2027-12-15");
     });
+
+    test(`${engine}: a digit its part already shows still fills that part (4 on April, then 15)`, () => {
+      for (const quiet of [false, true]) {
+        const f = field("2026-04-02", engine, { quiet });
+        f.type("415");
+        expect([quiet, f.input.value]).toEqual([quiet, "2026-04-15"]);
+      }
+    });
+
+    test(`${engine}: slashes typed over a date are the field's own and still work`, () => {
+      const f = field("2026-12-02", engine);
+      f.type("11/03/2026");
+      expect(f.input.value).toBe("2026-11-03");
+    });
   }
 
-  test("an empty field starts at its first part, over today", () => {
+  test("an empty field starts at its first part, shown over today and faint until whole", () => {
     const f = field("", "webkitgtk");
     f.type("11");
-    expect(f.input.value).toBe("2026-11-10");
+    expect([f.input.value, f.partial()]).toEqual(["2026-11-10", true]);
     f.type("032026");
-    expect(f.input.value).toBe("2026-11-03");
+    expect([f.input.value, f.partial()]).toEqual(["2026-11-03", false]);
     f.blur();
-    expect(f.commits).toBe(1);
+    expect(f.written).toEqual(["2026-11-03"]);
   });
 
-  test("once it fills the parts itself, arrows, separators, Up and Backspace act on its part", () => {
+  test("a leap day typed into an empty field in a non-leap year is kept until the year makes it real", () => {
+    const f = field("", "webkitgtk");
+    f.type("0229");
+    expect([f.input.value, f.partial()]).toEqual(["2026-02-28", true]);
+    f.type("2028");
+    expect([f.input.value, f.partial()]).toEqual(["2028-02-29", false]);
+    f.blur();
+    expect(f.written).toEqual(["2028-02-29"]);
+  });
+
+  test("a date that isn't real is not written: the field goes back to what it held", () => {
+    const f = field("", "webkitgtk");
+    f.type("02292027");
+    expect(f.partial()).toBe(true);
+    f.blur();
+    expect(f.input.value).toBe("");
+  });
+
+  test("slashes after a part that moved on by itself don't skip the next part", () => {
+    const f = field("", "webkitgtk");
+    f.type("11/03/2026");
+    expect(f.input.value).toBe("2026-11-03");
+    const g = field("", "webkitgtk");
+    g.type("4/5/2027");
+    expect(g.input.value).toBe("2027-04-05");
+  });
+
+  test("an unfinished entry in an empty field writes nothing: one digit, or a day typed alone", () => {
+    for (const keys of ["0", "1", "15", "1103"]) {
+      const f = field("", "webkitgtk");
+      f.type(keys);
+      f.blur();
+      expect([keys, f.input.value, f.written.filter(Boolean)]).toEqual([keys, "", []]);
+    }
+  });
+
+  test("once it fills the parts itself, arrows, separators and Up act on its part", () => {
     const f = field("2026-12-02", "webkitgtk");
     f.type("11032027");
     expect(f.input.value).toBe("2027-11-03");
     f.keys(["ArrowLeft", "ArrowUp"]);
     expect(f.input.value).toBe("2027-11-04");
-    f.keys(["ArrowLeft", "Backspace", "0", "1"]);
+    f.keys(["ArrowLeft", "ArrowLeft", "0", "1"]);
     expect(f.input.value).toBe("2027-01-04");
-    f.keys(["/", "ArrowDown"]);
+    f.keys(["ArrowRight", "ArrowDown"]);
     expect(f.input.value).toBe("2026-01-04");
-    f.keys(["Tab"]);
-    expect(f.left).toBe(1);
   });
 
-  test("Backspace then a digit, before it fills parts itself, is the field's own: the other parts stay", () => {
+  test("Backspace blanks the part: faint, and left that way the field goes back to what it held", () => {
     const f = field("2026-12-02", "webkitgtk");
-    f.keys(["Backspace"]);
-    f.input.value = ""; // the field holds no value while a part is blank
-    f.type("4");
-    expect(f.press({ key: "1" })).toBe(false);
+    f.type("1103");
+    f.keys(["ArrowLeft", "Backspace"]);
+    expect(f.partial()).toBe(true);
+    f.blur();
+    expect(f.input.value).toBe("2026-11-02");
+    const g = field("2026-12-02", "webkitgtk");
+    g.type("1103");
+    g.keys(["ArrowLeft", "Delete", "2", "8"]);
+    expect([g.input.value, g.partial()]).toEqual(["2026-11-28", false]);
   });
 
-  test("a day past the month's end is the month's last day", () => {
-    const f = field("2026-12-02", "webkitgtk");
-    f.type("1131");
-    expect(f.input.value).toBe("2026-11-30");
-  });
-
-  test("a click starts over: the field moves itself again from the part clicked", () => {
+  test("a click starts over: unfinished at the first blank part, finished from the part clicked", () => {
     const f = field("2026-12-02", "webkitgtk");
     f.type("1103");
     f.click(2);
+    expect(f.written).toEqual(["2026-11-03"]);
     f.type("2030");
     expect(f.input.value).toBe("2030-11-03");
+    const g = field("", "webkitgtk");
+    g.type("11");
+    g.click(2);
+    g.type("03");
+    expect([g.input.value, g.partial()]).toEqual(["2026-11-03", true]);
   });
 
-  test("a datetime takes its time parts and AM or PM", () => {
+  test("a datetime takes its time parts and AM or PM; a colon after an hour that moved on doesn't skip the minutes", () => {
     const listeners: Record<string, Listener[]> = {};
-    const input = { type: "datetime-local", step: "1", lang: "en-US", value: "", addEventListener: (t: string, fn: Listener) => (listeners[t] ??= []).push(fn) };
-    typeDates(input as unknown as HTMLInputElement, () => {}, () => {}, () => new Date(2026, 11, 10, 8, 15));
-    for (const key of "11032026094500p") listeners.keydown.forEach((fn) => fn({ key, preventDefault: () => {} } as never));
-    expect(input.value).toBe("2026-11-03T21:45");
+    const input = {
+      type: "datetime-local",
+      step: "1",
+      lang: "en-US",
+      value: "",
+      classList: { toggle: () => {}, remove: () => {} },
+      addEventListener: (t: string, fn: Listener) => (listeners[t] ??= []).push(fn),
+    };
+    const written: string[] = [];
+    typeDates(input as unknown as HTMLInputElement, () => written.push(input.value), () => new Date(2026, 11, 10, 8, 15));
+    for (const key of "11032026 09:45:00p") listeners.keydown.forEach((fn) => fn({ key, shiftKey: false, preventDefault: () => {} } as never));
+    listeners.blur.forEach((fn) => fn({} as never));
+    expect(written).toEqual(["2026-11-03T21:45"]);
   });
 
   test("keys with Ctrl, Enter and Escape are left to the field, even while it fills the parts", () => {
     const f = field("2026-12-02", "webkitgtk");
-    f.type("11");
+    f.type("110");
     expect(["Enter", "Escape"].map((key) => f.press({ key }))).toEqual([false, false]);
     expect(f.press({ key: "5", ctrlKey: true })).toBe(false);
-    expect(f.input.value).toBe("2026-11-02");
   });
 });

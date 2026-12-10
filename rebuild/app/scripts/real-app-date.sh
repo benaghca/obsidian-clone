@@ -39,6 +39,12 @@ note "Timed" "when: 2026-12-02T08:15"
 note "Picked" "due: 2026-12-02"
 note "Pasted" "due: 2026-12-02"
 note "Refilled" "due: 2026-12-02"
+note "Leap" "due:"
+note "Slashes" "due:"
+note "Colon" "when:"
+note "Unfinished" "due:"
+note "April" "due: 2026-04-02"
+note "Tabbed" "due: 2026-12-02"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -119,6 +125,14 @@ case_ Enter "$MONTH" "-d 120 11 -k Return"; check Enter 2026-11-02
 case_ Cleared "$MONTH" "-k BackSpace"; check Cleared 2026-12-02
 case_ Refilled "$MONTH" "-k BackSpace -d 120 4"; check Refilled 2026-04-02
 case_ Timed "$MONTH" "-d 120 110320260945 -d 120 00p" when; check Timed 2026-11-03T21:45 when
+# Review r1: a leap day from an empty field in a non-leap year (2026), slashes and a colon right after a
+# part that moved on by itself, one digit then Enter, a digit its part already shows, Tab past the end.
+case_ Leap "$MONTH" "-d 120 02292028"; check Leap 2028-02-29
+case_ Slashes "$MONTH" "-d 120 11/03/2026"; check Slashes 2026-11-03
+case_ Colon "$MONTH" "-d 120 11/03/2026 -k space -d 120 09:45:00p" when; check Colon 2026-11-03T21:45 when
+case_ Unfinished "$MONTH" "-d 120 0 -k Return"; check Unfinished ""
+case_ April "$MONTH" "-d 120 415"; check April 2026-04-15
+case_ Tabbed "$MONTH" "-d 120 11032027 -k Tab"; check Tabbed 2027-11-03
 # Ctrl+V of a date: the native field takes no paste; nothing changes.
 printf '2026-11-03' > "$OUT/clip.txt"
 wl-copy --foreground < "$OUT/clip.txt" & COPY=$!

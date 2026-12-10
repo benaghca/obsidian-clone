@@ -219,6 +219,8 @@ class Block {
   /** A row added with "Add property" whose key isn't written yet. */
   private pending: HTMLElement | null = null;
   private focusNext: FocusAt | null = null;
+  /** The date field whose own value is being written (render keeps its row). */
+  private writing: HTMLInputElement | null = null;
   /** Values shown in their chosen type after "Display as ...?" (that type, by name). */
   private readonly updated = new Map<string, PropertyType>();
 
@@ -297,10 +299,11 @@ class Block {
     const fm = this.fm;
     const props = fm?.props ?? [];
     const active = document.activeElement as HTMLElement | null;
-    // A date field writes as each part fills (Chromium sends change while its focus moves between parts): a row
-    // whose field already shows the value is kept, and not focused again, so the field stays on the part it is on.
+    // A date field writing its own value (Chromium writes each part as it fills, while its focus moves between
+    // parts) keeps its row, unfocused by this, so the field stays on the part it is on.
+    const writing = this.writing?.closest<HTMLElement>(".property") ?? null;
     const unvalued = (sig: string) => sig.split("\u0000").toSpliced(2, 1).join("\u0000");
-    let typed = false;
+    let kept = false;
     const focusAt =
       this.focusNext ?? (active && this.rows.contains(active) ? { key: active.closest<HTMLElement>(".property")!.dataset.key!, part: active.dataset.part ?? "row" } : null);
     const old = new Map<string, HTMLElement>();
@@ -309,9 +312,9 @@ class Block {
       const shown = this.shownAs(p);
       const sig = [p.key, p.type, JSON.stringify(p.value), shown.type, shown.want, shown.mismatch].join("\u0000");
       let row = old.get(sig);
-      if (!row) {
-        row = [...old.values()].find((r) => unvalued(r.dataset.sig!) === unvalued(sig) && r.querySelector<HTMLInputElement>('input[type^="date"]')?.value === shown.value);
-        typed ||= !!row;
+      if (!row && writing && old.get(writing.dataset.sig!) === writing && unvalued(writing.dataset.sig!) === unvalued(sig) && this.writing!.value === shown.value) {
+        row = writing;
+        kept = true;
       }
       row ??= this.row(p);
       old.delete(row.dataset.sig!);
@@ -324,7 +327,7 @@ class Block {
     });
     if (this.pending) this.rows.append(this.pending);
     this.el.classList.toggle("is-empty", !props.length && !this.pending);
-    if (focusAt && !typed && !this.rows.contains(document.activeElement)) this.focus(focusAt);
+    if (focusAt && !kept && !this.rows.contains(document.activeElement)) this.focus(focusAt);
   }
 
   private focus({ key, part }: FocusAt) {
@@ -525,10 +528,18 @@ class Block {
         // The default step is 60s, which rejects a value that has seconds and draws a blank field.
         if (type === "datetime") input.step = "1";
         input.value = typeof value === "string" ? value : "";
-        const commit = () => input.validity.valid && set(input.value, "value");
+        const commit = () => {
+          if (!input.validity.valid) return;
+          this.writing = input;
+          try {
+            set(input.value, "value");
+          } finally {
+            this.writing = null;
+          }
+        };
         input.addEventListener("change", commit);
         input.addEventListener("keydown", (e) => e.key === "Enter" && leave(input));
-        typeDates(input, commit, () => leave(input));
+        typeDates(input, commit);
         // Both values keep a calendar on the left. The native picker glyph is hidden and its click target covers that icon, so a datetime still opens the clock.
         const field = h("label", { class: "property-date" }, input, h("span", { class: "property-date-icon", "aria-hidden": "true" }, dateGlyph()));
         box.append(field);

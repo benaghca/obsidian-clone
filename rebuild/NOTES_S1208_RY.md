@@ -29,25 +29,39 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-**`src/editor/dateTyping.ts` (new, 153 lines):** `typeDates(input, commit, leave)` follows typing in a date or datetime field.
-- **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in from what changed in the value.
-- **Once that part is full, Grove takes the next keys.** A part is full at its width, or when no further digit could fit, like a month starting with 2.
-  - Digits fill the following parts in the order the locale shows them (`Intl.DateTimeFormat().formatToParts`: month, day, year in en-US).
-  - Right and Left, Tab and Shift+Tab, and the separators `/ - . : , space` move between those parts. Up and Down step the part. Backspace starts the part over. For a datetime, A or P set AM or PM.
-  - The value is written when the field is left (blur, Enter, Tab past the last part), through the same writer as `change`.
-- **Keys left to the field:** Ctrl, Alt and Meta chords, Enter and Escape. In WebKitGTK the first two digits of a part still go through the field itself, as before.
-- **Resetting:** a click on the field starts over from the part clicked, and so does leaving it.
-- **An empty field** has no value to read a part from, so typing starts at its first part, over today's date.
-  - WebKitGTK already shows today's date as the empty field's grey placeholder.
-  - A field whose part was just cleared with Backspace isn't "empty" this way: it is typed natively, and its other parts stay.
-- **Saved values** stay in Obsidian's format: `YYYY-MM-DD`, and `YYYY-MM-DDTHH:MM` (`:SS` only when the seconds aren't zero).
-- **Day overflow:** a day past the month's end becomes that month's last day (11/31 is 11/30). That is visible in the field before it is saved.
+As of review r1 (the first version and what r1 changed are under "Review r1 fixes").
 
-**`src/editor/properties.ts` (+16/-4):**
-- `value()` hooks `typeDates` onto the date and datetime inputs. `change` and the new writer share one `commit`.
-- `render()` keeps a row whose date field already shows the value just written: same name, type and display, only the value differs. It doesn't focus that row again, so Chromium's field stays on the part it is on.
-- A value changed elsewhere (another pane, the note's text, the disk) still replaces the row, because the field doesn't show that value.
+**`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
+- **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
+  - Mostly from what changed in the value.
+  - When nothing changed (a 4 on April), from the one part already showing what was typed. That also works when the field sends no `input` event for such a digit.
+- **Once that part is full, Grove takes the keys.** A part is full at its width, or when no further digit could fit, like a month starting with 2.
+  - Digits fill the following parts in the order the locale shows them (`Intl.DateTimeFormat().formatToParts`: month, day, year in en-US). The order is worked out once per field.
+  - Right and Left, Tab and Shift+Tab move between those parts.
+  - A separator (`/ - . : , space`) ends the part being typed. Right after a part moved on by itself, the separator does nothing.
+  - Up and Down step the part. Backspace and Delete blank it. For a datetime, A or P set AM or PM.
+  - Tab past the last part, or Shift+Tab before the first, moves to the next or previous control, as the native field does.
+  - A key Grove takes also keeps its keyup from the field: WebKitGTK opens the calendar on Space.
+- **What Grove fills is kept apart from what the field shows.**
+  - A part may be blank, and a typed day is never cut: 29 stays 29 until the year is typed.
+  - The field shows blank parts from the date it held (or today, for an empty field), with the day cut to the month for display only.
+  - While the date is incomplete or isn't a real date, it is faint (`.is-partial` in `properties.css`).
+- **Leaving the field** (blur, Enter, Tab past the end) writes the date only if every part was entered and it is a real date. Otherwise the field goes back to the value it held when Grove took over. The writer is the same one `change` uses.
+- **A click on the field:**
+  - Unfinished: Grove goes on at the first blank part.
+  - Finished: the date is written, and the field takes the keys itself again.
+- **Keys left to the field:** Ctrl, Alt and Meta chords, Enter and Escape. In WebKitGTK the first digits of a part still go through the field itself, as before.
+- **An empty field** has no value to read a part from, so typing starts at its first part. Leaving it unfinished saves nothing.
+  - A field whose part was just cleared natively with Backspace isn't "empty" this way: it is typed natively, and its other parts stay.
+- **Saved values** stay in Obsidian's format: `YYYY-MM-DD`, and `YYYY-MM-DDTHH:MM` (`:SS` only when the seconds aren't zero).
+
+**`src/editor/properties.ts`:**
+- `value()` hooks `typeDates` onto the date and datetime inputs. `change` and the new writer share one `commit`, which marks the input as the one writing.
+- `render()` keeps that input's row while its own value is written, as long as only the value differs and the field shows exactly what was written. Only in that case does it skip putting focus back. Chromium's field then stays on the part it is on.
+- Any other change redraws as before, including a value changed elsewhere and other rows' focus.
 - This covers both the note's Properties block and the File properties view.
+
+**`src/styles/properties.css`:** the faint `.is-partial` date (+4).
 
 **Not changed:**
 - The calendar icon and picker, and the datetime clock.
@@ -88,6 +102,8 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## Tests
 
+First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
+
 - **`src/editor/dateTyping.test.ts`, 15 tests.** They run against a simulated native field in both behaviours: WebKitGTK, which rolls every digit, and Chromium, which moves on.
   - Coverage: part order for en-US, en-GB, sv-SE and datetime; when a part is full; 11032026 in both engines; a one-digit month; the day part alone; an empty field; arrows, separators, Up, Backspace and Tab once Grove fills the parts; day overflow; a click starting over; datetime with PM; Backspace then a digit left native; Ctrl, Enter and Escape left to the field.
   - The module doesn't exist at `c6fd9f4`.
@@ -105,20 +121,79 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## Net line change
 
-Against `c6fd9f4`:
-- App source: `dateTyping.ts` +153 (new), `properties.ts` +16/-4.
-- Tests: `dateTyping.test.ts` +178 (new), `test-s1208-ry.mjs` +130 (new), `real-app-date.sh` +136 (new).
-- `package.json`: one command added.
+Against `c6fd9f4`, after review r1:
+- **App source:** `dateTyping.ts` +234 (new), `properties.ts` +27/-4, `properties.css` +4.
+- **Tests:** `dateTyping.test.ts` +237 (new), `test-s1208-ry.mjs` +178 (new), `real-app-date.sh` +150 (new).
+- **`package.json`:** one command added.
 
 ## Known gaps
 
 - **The part order comes from `Intl` in the page's locale.** WebKitGTK lays the field out from the same system locale; they matched here (en-US). A system whose `Intl` locale differs from the field's would fill the wrong next part.
 - **WebKitGTK draws no highlight on the focused part here,** so nothing shows which part Grove is filling. In Chromium the native highlight stays on the part where Grove took over.
-- **An empty field always starts at its first part.** A click on its day placeholder followed by digits types the month. There is no value to tell the part from.
-- **Backspace while Grove fills the parts** starts that part over without blanking it. The value can't hold a half date.
-- **Shift+Tab on the first part, and Tab past the last part, aren't the native moves:**
-  - Shift+Tab on the first part is left to the field.
-  - Tab past the last part leaves the field to its row, as Enter does.
+- **An empty field always starts at its first part.** A click on its day placeholder followed by digits types the month. There is no value to tell the part from. Since r1 such an unfinished entry saves nothing.
+- **A blanked part shows the date's old part, faint, not WebKitGTK's blank.** The value can't hold a half date. Left that way, nothing is saved.
+- **Tab and Shift+Tab past the field's ends** move to the next or previous focusable control in document order (`tabAway`), not through the browser's own focus navigation.
+- **When a digit changes nothing and two parts show it** (a 1 typed on 01/01), the part stays unknown until a digit changes something.
 - **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked.
 - **Paste into a date field** does nothing, as before. Obsidian's native field doesn't take a paste either.
 - **Not checked in Obsidian itself;** its behaviour above is from its public help and forum.
+
+## Review r1 fixes (Codex, 8c076c3: FAIL)
+
+The three blockers had one cause: the first version read its own seeded and clamped value back from the field. It now keeps what it fills apart from what the field shows (see "What changed").
+
+**Blocker: a leap day saved as February 28.**
+- **Fixed:** a typed day is never cut. 02/29 typed before the year stays 29 and shows faint as 02/28. Typing 2028 makes it 02/29/2028, whole.
+- A date that never becomes real (02/29/2027) isn't written: the field goes back to what it held.
+
+**Blocker: a separator skipped a part.**
+- **Fixed:** a separator only ends a part that has digits typed in it. Right after a part moved on by itself, it does nothing.
+- So `11/03/2026` into an empty field is 2026-11-03, and `11/03/2026 09:45:00P` into an empty datetime is 2026-11-03T21:45.
+- Over an existing date, slashes stay the field's own, as before.
+
+**Blocker: an unfinished entry saved an invented date.**
+- **Fixed:** leaving writes only a date whose every part was entered; anything else goes back to what the field held.
+- One digit then Enter in an empty field saves nothing. So does a day typed alone (15) or `1103`.
+
+**Should-fix: a digit its part already shows.**
+- **Fixed:** when a digit changes nothing, the part is the one that already shows what was typed, if only one does. So 4 on April is the month, and the next digits fill the day.
+- If the field sends no `input` event for such a digit (Chromium may not), the next key places it.
+
+**Should-fix: focus kept off the whole block.**
+- **Fixed:** `commit` marks its own input as the one writing. `render()` keeps only that input's row, and skips putting focus back only then.
+- An external update, another row or a reorder redraws and refocuses as before.
+
+**Should-fix: Backspace, Delete, Tab and Shift+Tab after Grove takes over.**
+- **Fixed:** Backspace and Delete blank the part. The date shows faint and can't be saved until the part is typed again; left blank, the field goes back to what it held.
+- Tab past the last part and Shift+Tab before the first move to the next or previous control.
+- Found in the real app while checking this: a Space that Grove took as a separator still opened WebKitGTK's calendar on its keyup, and the calendar took the rest of the keys. A key Grove takes now also keeps its keyup from the field.
+
+**Should-fix: the external-refresh check depended on the check before it.**
+- **Fixed:** it seeds its own note (`RY outside.md`). It checks that the value was found before replacing it.
+
+**Nit:** the part order is worked out once per field, not on every key.
+
+**Tests that fail on 8c076c3, with real keys:**
+- **`test-s1208-ry.mjs` (headless Chromium, 15 checks), 6 failing there:**
+  - leap day: 2028-02-28
+  - slashes into an empty date: 2026-11-10
+  - colon after the hour: 0003-04-05T14:02:06
+  - one digit then Enter: 2026-12-10 saved
+  - 4 on April then 15: 0005-04-01
+  - Tab past the end: focus on the row
+- **`real-app-date.sh` (WebKitGTK in a private headless sway, 16 cases), 5 failing there:**
+  - Leap: 2028-02-28
+  - Slashes: 2026-11-10
+  - Colon: 0003-11-10T02:02:06
+  - Unfinished: 2026-12-10
+  - April: 2026-12-05
+  - All 16 pass now. Output: `/tmp/grove-s1208-ry-app.8khiT6` (8c076c3), `/tmp/grove-s1208-ry-app.PCZ98C` (now).
+- **`dateTyping.test.ts` (22 tests), 10 failing there.** Its simulated field now has its own part limits rather than the module's `full`, and can stay silent when a digit changes nothing.
+
+**Full run after r1:**
+- tsc passes. 117 of the 123 test and posttest commands pass, with `vitest run` (2,200+ tests) and `test-s1208-ry.mjs` among them.
+- `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` and `test-web-embeds` also fail on main.
+- `test-drawing` ("Offset embed ln fits") failed under load and passed twice alone.
+- Screenshots the run rewrote were restored.
+
+**Integration (not done now, as asked):** against main `7c9994f`, `package.json`'s test line conflicts. Keep both sides: main's `test-bases-view-keys`, `test-rw-day`, `test-s1208-ru` and `test-backlinks-burst`, plus RY's `test-s1208-ry`.

@@ -118,13 +118,61 @@ await withBrowser(async ({ send, run, press, move, check }) => {
   await sleep(150);
   check((await saved('RY timed.md', 'when', '2026-11-03T21:45')) === '2026-11-03T21:45', `a datetime typed as digits saves what was typed (saved ${await read('RY timed.md', 'when')})`);
 
+  // Review r1: a leap day from an empty field in a non-leap year, slashes and a colon right after a
+  // part that moved on by itself, an unfinished entry, a digit its part already shows, Tab past the end.
+  await open('RY leap.md', 'due:', { due: 'date' });
+  at = await parts(field('date'));
+  await tap(at.month);
+  await type('02292028');
+  await tap(at.away);
+  check((await saved('RY leap.md', 'due', '2028-02-29')) === '2028-02-29', `02292028 into an empty date saves the leap day (saved ${await read('RY leap.md', 'due')})`);
+
+  await open('RY slashes.md', 'due:', { due: 'date' });
+  at = await parts(field('date'));
+  await tap(at.month);
+  await type('11/03/2026');
+  await tap(at.away);
+  check((await saved('RY slashes.md', 'due', '2026-11-03')) === '2026-11-03', `11/03/2026 into an empty date saves 2026-11-03 (saved ${await read('RY slashes.md', 'due')})`);
+
+  await open('RY colon.md', 'when:', { when: 'datetime' });
+  at = await parts(field('datetime'));
+  await tap(at.month);
+  await type('11/03/2026 09:45:00P');
+  await tap(at.away);
+  check((await saved('RY colon.md', 'when', '2026-11-03T21:45')) === '2026-11-03T21:45', `11/03/2026 09:45:00P into an empty datetime saves 2026-11-03T21:45 (saved ${await read('RY colon.md', 'when')})`);
+
+  await open('RY unfinished.md', 'due:', { due: 'date' });
+  at = await parts(field('date'));
+  await tap(at.month);
+  await type('0');
+  await press('Enter');
+  await sleep(400);
+  check((await read('RY unfinished.md', 'due')) === '', `one digit then Enter in an empty date saves nothing (saved '${await read('RY unfinished.md', 'due')}')`);
+
+  await open('RY april.md', 'due: 2026-04-02');
+  at = await parts(field('date'));
+  await tap(at.month);
+  await type('415');
+  await tap(at.away);
+  check((await saved('RY april.md', 'due', '2026-04-15')) === '2026-04-15', `4 on an April date, then 15, fills the day (saved ${await read('RY april.md', 'due')})`);
+
+  await open('RY tab.md', 'due: 2026-12-02');
+  at = await parts(field('date'));
+  await tap(at.month);
+  await type('11032027');
+  await press('Tab');
+  await sleep(100);
+  const after = await run(() => document.activeElement?.className ?? '');
+  check(after.includes('property-daily') && (await saved('RY tab.md', 'due', '2027-11-03')) === '2027-11-03', `Tab past the last part moves to the next control and saves (focus ${after}, saved ${await read('RY tab.md', 'due')})`);
+
   // A value changed outside the field (here, the note's text) still shows in it.
-  await run(() => {
+  await open('RY outside.md', 'when: 2026-11-03T21:45');
+  const outside = await run(() => {
     const view = ws.editors.viewOf(ws.groups()[0]);
-    const text = view.state.doc.toString();
-    const from = text.indexOf('2026-11-03T21:45');
-    view.dispatch({ changes: { from, to: from + 16, insert: '2025-01-09T10:00' } });
+    const from = view.state.doc.toString().indexOf('2026-11-03T21:45');
+    if (from >= 0) view.dispatch({ changes: { from, to: from + 16, insert: '2025-01-09T10:00' } });
+    return from;
   });
   await sleep(150);
-  check((await run((selector) => document.querySelector(selector).value, field('datetime'))).startsWith('2025-01-09T10:00'), 'a value written elsewhere still shows in the field');
+  check(outside >= 0 && (await run((selector) => document.querySelector(selector).value, field('datetime'))).startsWith('2025-01-09T10:00'), 'a value written elsewhere still shows in the field');
 });
