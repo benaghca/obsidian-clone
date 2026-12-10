@@ -165,6 +165,40 @@ await withBrowser(async ({ send, run, press, move, check }) => {
   const after = await run(() => document.activeElement?.className ?? '');
   check(after.includes('property-daily') && (await saved('RY tab.md', 'due', '2027-11-03')) === '2027-11-03', `Tab past the last part moves to the next control and saves (focus ${after}, saved ${await read('RY tab.md', 'due')})`);
 
+  // Review r2: a part typed past its range or a year short of four digits saves nothing; a datetime
+  // without seconds; an unfinished draft over a date, left, keeps the saved date.
+  for (const [name, keys] of [['overday', '12/39/2026'], ['overmonth', '13/03/2026'], ['shortyear', '11/03/20']]) {
+    await open(`RY ${name}.md`, 'due:', { due: 'date' });
+    at = await parts(field('date'));
+    await tap(at.month);
+    await type(keys);
+    await press('Enter');
+    await tap(at.away);
+    await sleep(400);
+    check((await read(`RY ${name}.md`, 'due')) === '', `${keys} into an empty date saves nothing (saved '${await read(`RY ${name}.md`, 'due')}')`);
+  }
+
+  await open('RY minutes.md', 'when:', { when: 'datetime' });
+  at = await parts(field('datetime'));
+  await tap(at.month);
+  await type('11/03/2026 09:45P');
+  await tap(at.away);
+  check((await saved('RY minutes.md', 'when', '2026-11-03T21:45')) === '2026-11-03T21:45', `11/03/2026 09:45P into an empty datetime saves 2026-11-03T21:45 (saved ${await read('RY minutes.md', 'when')})`);
+
+  await open('RY rolled.md', 'due: 2026-12-02');
+  at = await parts(field('date'));
+  await tap(at.month);
+  await type('1103');
+  await press('ArrowLeft');
+  await press('Backspace');
+  await tap(at.away);
+  await sleep(400);
+  const rolled = await read('RY rolled.md', 'due');
+  const shows = await run((selector) => document.querySelector(selector).value, field('date'));
+  // Chromium's field writes the month itself (its change after each part): 2026-11-02 is the last value
+  // saved when the draft starts. WebKitGTK keeps 2026-12-02 (real-app-date.sh, Rolled).
+  check(rolled === '2026-11-02' && shows === '2026-11-02', `an unfinished draft, left, keeps the last value saved (saved ${rolled}, shows ${shows})`);
+
   // A value changed outside the field (here, the note's text) still shows in it.
   await open('RY outside.md', 'when: 2026-11-03T21:45');
   const outside = await run(() => {

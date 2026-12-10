@@ -45,6 +45,12 @@ note "Colon" "when:"
 note "Unfinished" "due:"
 note "April" "due: 2026-04-02"
 note "Tabbed" "due: 2026-12-02"
+note "Overday" "due:"
+note "Overmonth" "due:"
+note "Shortyear" "due:"
+note "Minutes" "when:"
+note "Rolled" "due: 2026-12-02"
+note "Chosen" "due: 2026-12-02"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -133,6 +139,30 @@ case_ Colon "$MONTH" "-d 120 11/03/2026 -k space -d 120 09:45:00p" when; check C
 case_ Unfinished "$MONTH" "-d 120 0 -k Return"; check Unfinished ""
 case_ April "$MONTH" "-d 120 415"; check April 2026-04-15
 case_ Tabbed "$MONTH" "-d 120 11032027 -k Tab"; check Tabbed 2027-11-03
+# Review r2: a part typed past its range, a two-digit year, a datetime without seconds, and an unfinished
+# draft over a date: left, it keeps the saved date; a calendar choice made during it wins.
+case_ Overday "$MONTH" "-d 120 12/39/2026 -k Return"; check Overday ""
+case_ Overmonth "$MONTH" "-d 120 13/03/2026 -k Return"; check Overmonth ""
+case_ Shortyear "$MONTH" "-d 120 11/03/20"; check Shortyear ""
+case_ Minutes "$MONTH" "-d 120 11/03/2026 -k space -d 120 09:45p" when; check Minutes 2026-11-03T21:45 when
+case_ Rolled "$MONTH" "-d 120 1103 -k Left -k BackSpace"; check Rolled 2026-12-02
+# The keyboard stays connected until the date is chosen: WebKitGTK blurs the field when the window
+# loses keyboard focus, which would end the draft first. The calendar opens on the draft's month
+# (November, shown over the 2nd), so the click lands on the 10th.
+open Chosen
+tap $MONTH; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -d 120 1103 -k Left -k BackSpace -s 7000 -k Shift_L & typing=$!
+sleep 2.5
+shot Chosen-typed
+tap $ICON; sleep 1.5
+shot Chosen-calendar
+tap 627 339; sleep 1
+shot Chosen-chosen
+wait $typing
+tap $AWAY; sleep 1.2
+shot Chosen-away
+check Chosen 2026-11-10
 # Ctrl+V of a date: the native field takes no paste; nothing changes.
 printf '2026-11-03' > "$OUT/clip.txt"
 wl-copy --foreground < "$OUT/clip.txt" & COPY=$!

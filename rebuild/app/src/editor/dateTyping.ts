@@ -5,11 +5,15 @@
  * focus, so once the part being typed is full this takes the keys and fills the next parts itself,
  * in the order the field shows them, until the field is clicked or left.
  *
- * What it fills is kept apart from what the field shows: a part may be blank, and a day may not fit
- * the month yet (29 before the year 2028). The field shows the parts with blanks taken from the date
- * it held (or today) and the day cut to the month, greyed while incomplete. Leaving it writes the
- * date only when every part was entered and the date is real; otherwise the field goes back to what
- * it held, as a native field leaves an unfinished date unsaved.
+ * What it fills is kept apart from what the field shows: a part may be blank, and holds the number
+ * typed even when it doesn't fit (a day of 39, or 29 before the year 2028). The field shows the
+ * parts with blanks taken from the date it held (or today) and each part cut to fit, greyed while
+ * the date isn't whole and real. Leaving it writes the date only when every part was entered, the
+ * year with all four digits, and the date is real; otherwise the field goes back to the last value
+ * saved, as a native field leaves an unfinished date unsaved. Seconds may be left out.
+ *
+ * This is the field's only writer: it also takes the native `change` (a picker choice wins over an
+ * unfinished date; digits the field took itself are checked the same way before they are written).
  */
 type Kind = "year" | "month" | "day" | "hour" | "minute" | "second" | "dayPeriod";
 type Num = Exclude<Kind, "dayPeriod">;
@@ -52,9 +56,12 @@ function read(value: string, h12: boolean): Parts | null {
   return { year: +m[1], month: +m[2], day: +m[3], hour: h12 ? hour % 12 || 12 : hour, minute: +(m[5] ?? 0), second: +(m[6] ?? 0), pm: hour >= 12 };
 }
 
-/** The value for `p`, its blanks taken from `fill` and its day cut to the month. */
+/** The value for `p`, its blanks taken from `fill` and each part cut to fit (a no-op for a whole, real date). */
 function write(p: Parts, fill: Parts, time: boolean, h12: boolean): string {
-  const [year, month, day, hour, minute, second] = NUMS.map((k) => p[k] ?? fill[k]!);
+  const [year, month, day, hour, minute, second] = NUMS.map((k) => {
+    const [low, high] = range(k, h12);
+    return Math.min(Math.max(p[k] ?? fill[k] ?? 0, low), high);
+  });
   const pad = (n: number, w = 2) => String(n).padStart(w, "0");
   const date = `${pad(year, 4)}-${pad(month)}-${pad(Math.min(day, days(year, month)))}`;
   if (!time) return date;
@@ -70,7 +77,7 @@ function tabAway(from: HTMLElement, back: boolean) {
   else from.blur();
 }
 
-/** Follow typing in a date or datetime-local `input`; `commit` writes its value. */
+/** Follow typing in a date or datetime-local `input`; `commit` writes its value (and nothing else does). */
 export function typeDates(input: HTMLInputElement, commit: () => void, now = () => new Date()) {
   const time = input.type === "datetime-local";
   let order: ReturnType<typeof partOrder> | null = null;
@@ -82,34 +89,59 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   let kind: Num | null = null;
   // A digit the field is taking: the value before it, until its input event (or the next key) says where it went.
   let before = "";
-  // What the field held when this took over: shown in blank parts, and put back if the date is left unfinished.
+  // The value last saved (put back when a date is left unfinished), and the draft's value as last shown.
+  let saved = input.value;
+  let shown = "";
+  // What the field held when this took over: shown in blank parts.
   let start = "";
   // Whether the field has held a whole date: one whose part was just cleared (Backspace) is typed natively again.
   let held = !!input.value;
+  // Parts the field took digits for that don't fit (13 as a month, which WebKitGTK shows as 12) or a year
+  // of fewer than four digits: such a value isn't written. Cleared by a click or new typing.
+  const bad = new Set<Num>();
 
-  const complete = (p: Parts) => order!.kinds.every((k) => (k === "dayPeriod" ? p.pm !== null : p[k] !== null)) && p.day! <= days(p.year!, p.month!);
+  const fits = (k: Num, n: number) => n >= range(k, order!.h12)[0] && n <= range(k, order!.h12)[1];
+  // Parts typed in the draft: their digits, so a year of two digits is known to be unfinished.
+  const digitsOf: Partial<Record<Num, string>> = {};
+  const whole = (p: Parts) =>
+    order!.kinds.every((k) =>
+      k === "dayPeriod" ? p.pm !== null : k === "second" ? p.second === null || fits(k, p.second) : p[k] !== null && fits(k, p[k]!) && (k !== "year" || (digitsOf.year ?? "0000").length >= 4),
+    ) && p.day! <= days(p.year!, p.month!);
+  const done = (p: Parts) => whole(p) && !bad.size;
+  // The first part that keeps the draft from being written.
+  const wrong = (p: Parts) => {
+    const i = order!.kinds.findIndex((k) => (k === "dayPeriod" ? p.pm === null : bad.has(k) || (k !== "second" && (p[k] === null || !fits(k, p[k]!) || (k === "year" && (digitsOf.year ?? "0000").length < 4)))));
+    return i >= 0 ? i : done(p) ? -1 : order!.kinds.indexOf("day");
+  };
   const show = () => {
     const { h12 } = order!;
     const d = now();
     const today: Parts = { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(), hour: h12 ? d.getHours() % 12 || 12 : d.getHours(), minute: d.getMinutes(), second: 0, pm: d.getHours() >= 12 };
-    input.value = write(parts!, read(start, h12) ?? today, time, h12);
-    input.classList.toggle("is-partial", !complete(parts!));
+    input.value = shown = write(parts!, read(start, h12) ?? today, time, h12);
+    input.classList.toggle("is-partial", !done(parts!));
   };
   const reset = () => {
     parts = null;
     typed = "";
     kind = null;
     before = "";
+    for (const k in digitsOf) delete digitsOf[k as Num];
+    input.classList.remove("is-partial");
   };
-  // Leaving: a whole, real date is written; anything else goes back to what the field held.
+  const save = () => {
+    if (!input.validity.valid || input.value === saved) return;
+    commit();
+    saved = input.value;
+  };
+  // Leaving (or a click on a whole draft): a whole, real date is written; anything else goes back to the last value saved.
   const finish = () => {
-    if (parts) {
-      input.classList.remove("is-partial");
-      if (complete(parts)) held = true;
-      else input.value = start;
-      commit();
+    if (parts ? !done(parts) : bad.size) input.value = saved;
+    else if (parts) {
+      held = true;
+      save();
     }
     reset();
+    bad.clear();
   };
   // Where the field put the digit typed over `was`: the part that changed, or else the one part showing what was typed.
   const learn = (was: string) => {
@@ -125,16 +157,29 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     // A new part (Chromium moved on) holds only the last digit; so does one that doesn't show all of them.
     if (found && (kind ? found !== kind : b[found] !== typedAs(found))) typed = typed.slice(-1);
     kind = found ?? kind;
+    if (!kind) return;
+    // What was typed, not what the field made of it: 13 for a month, or a year still short of four digits.
+    if (fits(kind, +typed) && (kind !== "year" || typed.length >= 4)) bad.delete(kind);
+    else bad.add(kind);
   };
   // Not on focus: WebKitGTK sends focus events to the field when its value is set while focused. A
   // focus from elsewhere follows a blur, which finishes.
   input.addEventListener("blur", finish);
+  input.addEventListener("change", () => {
+    if (parts) {
+      // The draft's own value: leaving decides. Any other is a picker choice, which wins.
+      if (input.value === shown) return;
+      reset();
+    } else if (bad.size) return; // leaving puts the field back
+    save();
+  });
   input.addEventListener("mousedown", () => {
-    // A click moves the native part, which this can't see. Unfinished, it goes on at the first blank part;
-    // finished, the date is written and the field takes the keys again.
-    const blank = parts ? order!.kinds.findIndex((k) => (k === "dayPeriod" ? parts!.pm === null : parts![k] === null)) : -1;
-    if (blank >= 0) {
-      at = blank;
+    // A click moves the native part, which this can't see. A draft that isn't whole goes on at its first
+    // wrong part; a whole one is written and the field takes the keys again.
+    if (!parts) return reset();
+    const i = wrong(parts);
+    if (i >= 0) {
+      at = i;
       typed = "";
     } else finish();
   });
@@ -171,6 +216,10 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       } else if (digit && kind && full(kind, typed, h12) && kinds.indexOf(kind) < kinds.length - 1) {
         parts = read(input.value, h12);
         if (!parts) return reset();
+        // The part the field took keeps what was typed into it, not what the field cut it to (13 for a month).
+        if (!fits(kind, +typed)) parts[kind] = +typed;
+        digitsOf[kind] = typed;
+        bad.delete(kind);
         start = input.value;
         at = kinds.indexOf(kind) + 1;
         typed = "";
@@ -190,8 +239,9 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     const last = kinds.length - 1;
     if (digit && part !== "dayPeriod") {
       typed = (full(part, typed, h12) ? "" : typed) + e.key;
-      const [low, high] = range(part, h12);
-      p[part] = +typed < low ? null : Math.min(+typed, high);
+      // The number typed, kept even when it doesn't fit; blank until a leading zero has its digit.
+      p[part] = +typed < range(part, h12)[0] && !full(part, typed, h12) ? null : +typed;
+      digitsOf[part] = typed;
       if (full(part, typed, h12) && at < last) {
         at++;
         typed = "";
@@ -218,8 +268,9 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       if (part === "dayPeriod") p.pm = !(p.pm ?? false);
       else {
         const [low, high] = range(part, h12);
-        const cur = p[part];
+        const cur = p[part] === null ? null : Math.min(Math.max(p[part]!, low), high);
         p[part] = cur === null ? (by > 0 ? low : high) : part === "year" ? Math.min(Math.max(cur + by, low), high) : ((cur - low + by + high - low + 1) % (high - low + 1)) + low;
+        delete digitsOf[part];
       }
       typed = "";
     } else if (e.key === "Backspace" || e.key === "Delete") {
@@ -227,6 +278,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       else p[part] = null;
       typed = "";
     } else return;
+    if (part !== "dayPeriod" && (digit || /^(ArrowUp|ArrowDown|Backspace|Delete)$/.test(e.key))) bad.delete(part);
     e.preventDefault();
     took = e.key;
     show();

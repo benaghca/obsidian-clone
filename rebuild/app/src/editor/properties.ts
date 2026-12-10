@@ -537,8 +537,8 @@ class Block {
             this.writing = null;
           }
         };
-        input.addEventListener("change", commit);
         input.addEventListener("keydown", (e) => e.key === "Enter" && leave(input));
+        // The field's only writer: typed dates, and the native change (picker, or digits the field took).
         typeDates(input, commit);
         // Both values keep a calendar on the left. The native picker glyph is hidden and its click target covers that icon, so a datetime still opens the clock.
         const field = h("label", { class: "property-date" }, input, h("span", { class: "property-date-icon", "aria-hidden": "true" }, dateGlyph()));
