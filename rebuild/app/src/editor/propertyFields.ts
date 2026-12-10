@@ -255,11 +255,77 @@ export function editable(
   });
   // New text comes in on one line, as typed text does (Enter leaves the field): a pasted
   // line break becomes a space. Through insertText, so the paste stays on the undo stack.
+  // What the field should read afterwards is worked out first, from the selection clamped
+  // to the field; unless the command leaves exactly that (it may refuse, throw, report
+  // success without inserting, or change something else), the field is given that text.
   el.addEventListener("paste", (e) => {
     const pasted = e.clipboardData?.getData("text/plain");
     if (!editing || pasted === undefined || !/[\r\n]/.test(pasted)) return;
     e.preventDefault();
-    document.execCommand("insertText", false, pasted.replace(/\s*[\r\n]+\s*/g, " "));
+    const line = pasted.replace(/\s*[\r\n]+\s*/g, " ");
+    const before = el.textContent ?? "";
+    const [from, to] = selectedOffsets(el, before.length);
+    const expected = before.slice(0, from) + line + before.slice(to);
+    if (document.activeElement === el) {
+      select(el, from, to);
+      try {
+        document.execCommand("insertText", false, line);
+      } catch {
+        // Refused: the field is checked below either way.
+      }
+    }
+    const end = from + line.length;
+    const after = el.textContent ?? "";
+    // The command's own result stands when it is exactly the expected text, or when it changed
+    // the field and differs only by no-break spaces inside the pasted span (how a browser keeps
+    // a typed space in a no-wrap cell). Anything else, a no-op included, gets the expected text.
+    const kept =
+      after === expected ||
+      (after !== before &&
+        after.length === expected.length &&
+        after.slice(0, from) === before.slice(0, from) &&
+        after.slice(end) === before.slice(to) &&
+        after.slice(from, end).replace(/\u00a0/g, " ") === line);
+    if (!kept) el.textContent = expected;
+    // The caret goes after the paste, also when the text was already there (a selection
+    // replaced by the same text stays unselected, so the next key types after it).
+    select(el, end, end);
+    if (!kept) el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: line }));
   });
   return el;
+}
+
+/** The selection as text offsets in `el`, clamped to it (its end without a selection). */
+function selectedOffsets(el: HTMLElement, length: number): [number, number] {
+  const sel = getSelection();
+  if (!sel?.rangeCount) return [length, length];
+  const r = sel.getRangeAt(0);
+  const at = (node: Node, offset: number) => {
+    const field = document.createRange();
+    field.selectNodeContents(el);
+    const side = field.comparePoint(node, offset);
+    if (side !== 0) return side < 0 ? 0 : length;
+    field.setEnd(node, offset);
+    return field.toString().length;
+  };
+  return [at(r.startContainer, r.startOffset), at(r.endContainer, r.endOffset)];
+}
+
+/** Select the text from `from` to `to` in `el`. */
+function select(el: HTMLElement, from: number, to: number) {
+  const point = (offset: number): [Node, number] => {
+    const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      const size = n.textContent!.length;
+      if (offset <= size) return [n, offset];
+      offset -= size;
+    }
+    return [el, el.childNodes.length];
+  };
+  const range = document.createRange();
+  range.setStart(...point(from));
+  range.setEnd(...point(to));
+  const sel = getSelection();
+  sel?.removeAllRanges();
+  sel?.addRange(range);
 }
