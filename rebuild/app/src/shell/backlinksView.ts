@@ -32,6 +32,12 @@ interface Mention {
 }
 
 const UNLINKED_DELAY = 300;
+/**
+ * Least time between two refreshes that link-index or file-list changes start. A
+ * rename's link update or a sync refreshes the index once per note it writes, and
+ * every refresh rebuilds the list: a burst is shown a few times a second instead.
+ */
+const INDEX_REFRESH_GAP = 400;
 const SEARCH_LIMIT = 500;
 /** Matches shown per note before a "show more" row; keeps the DOM small for heavily linked notes. */
 const PAGE = 25;
@@ -105,6 +111,11 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   let linkedSeq = 0;
   let linkedPath: string | null = null;
   let linkedEntries: Backlink[] = [];
+  /** A refresh is reading; an index or file change meanwhile sets `again`. */
+  let reading = false;
+  let again = false;
+  let lastRefresh = -Infinity;
+  let indexTimer = 0;
 
   const rowKey = (m: Mention) => `${m.from}:${m.line}`;
   const wantsContext = (m: Mention) => !closed.has(rowKey(m)) && (moreContext || opened.has(rowKey(m)));
@@ -296,33 +307,54 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     await updateNoteText(ws, m.from, lines.join("\n"));
   }
 
+  /** The link index or file list changed: refresh after the running one, and at most once per gap. */
+  function indexChanged() {
+    if (reading) again = true;
+    else if (!indexTimer) indexTimer = window.setTimeout(refresh, Math.max(0, lastRefresh + INDEX_REFRESH_GAP - performance.now()));
+  }
+
   async function refresh() {
+    clearTimeout(indexTimer);
+    indexTimer = 0;
     if (!active) return;
+    // This read supersedes one still running, and covers the changes it was owed.
+    reading = again = false;
+    lastRefresh = performance.now();
     const mine = ++linkedSeq;
     const path = pathOf();
     noteCache = new Map();
-    shownLinked = "";
+    // Another note's list starts over at once; the same note's stays until the new read is in.
     if (path !== linkedPath) {
       linkedPath = path;
       linkedEntries = [];
+      shownLinked = "";
+      renderLinked();
     }
-    renderLinked();
     scheduleUnlinked(UNLINKED_DELAY);
     if (!path) return;
+    reading = true;
     try {
       const entries = await noteBacklinks(ws)(path);
       if (!active || mine !== linkedSeq || pathOf() !== path) return;
       linkedEntries = entries;
-      renderLinked();
+      renderLinked(true);
     } catch (err) {
       console.error("Could not read backlinks", err);
+    } finally {
+      if (mine === linkedSeq) {
+        reading = false;
+        if (again) {
+          again = false;
+          indexChanged();
+        }
+      }
     }
   }
 
   ws.on((change) => {
     if (!active) return;
     if (change === "show" || change === "pane") afterPaint(refresh);
-    else if (change === "links" || change === "files") refresh();
+    else if (change === "links" || change === "files") indexChanged();
   });
 
   return {
@@ -331,7 +363,14 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       if (next === active) return;
       active = next;
       if (active) afterPaint(refresh);
-      else { clearTimeout(unlinkedTimer); ++linkedSeq; ++unlinkedSeq; }
+      else {
+        clearTimeout(unlinkedTimer);
+        clearTimeout(indexTimer);
+        indexTimer = 0;
+        reading = again = false;
+        ++linkedSeq;
+        ++unlinkedSeq;
+      }
     },
   };
 }
