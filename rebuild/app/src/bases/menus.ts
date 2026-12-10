@@ -130,22 +130,25 @@ export function baseMenus(ws: Workspace, file: BaseFile, current: () => Model, t
   }
   function views(at: HTMLElement) {
     const configure=()=>configureView(at,current(),(key,value)=>save((source,b)=>writeView(source,key,value,b.viewIndex)),()=>draw(true));
-    const search=h("input",{type:"search",placeholder:"Search...","aria-label":"Search views"});
+    const search=h("input",{type:"search",placeholder:"Search...","aria-label":"Search views","data-menu-keys":""});
     const content=h("div",{class:"bases-search",onclick:(e:MouseEvent)=>e.stopPropagation()},icon("search",14),search);
     const draw=(refresh=false)=>{
       const base=current();
       if(refresh)closeMenu();
-      showMenu([{title:"Search views",content},...base.views.flatMap((v,i)=>{
+      const shown=base.views.flatMap((v,i)=>{
         const title=typeof mapping(v).name==="string"?String(mapping(v).name):"View";
         if(!title.toLowerCase().includes(search.value.toLowerCase()))return [];
         const viewType = mapping(v).type;
         return [{title,content:h("div",{class:`bases-view-option${i===base.viewIndex?" is-current-view":""}`},icon(viewGlyph(String(viewType ?? "")),14),h("span",{class:"menu-item-title"},title),h("button",{class:"bases-view-options",type:"button","aria-label":"Configure view",onclick:(e:MouseEvent)=>{e.stopPropagation();if(i===current().viewIndex)configure();else void changed(i).then(configure);}},icon("chevron-right",14))),disabled:viewType!=null&&viewType!=="table"&&viewType!=="cards"&&viewType!=="kanban"&&viewType!=="list"&&viewType!=="board",action:()=>void changed(i)}];
-      }),SEPARATOR,{title:"Add view",icon:"plus",action:()=>{
+      });
+      // The keys start on the current view; while searching, on the first view that matches.
+      const start=search.value?shown.findIndex(v=>!v.disabled):shown.findIndex(v=>v.content.classList.contains("is-current-view"));
+      showMenu([{title:"Search views",content},...shown,SEPARATOR,{title:"Add view",icon:"plus",action:()=>{
         save((source,b)=>{
           const names=new Set(b.views.map(v=>mapping(v).name));let n=0;while(names.has(n?`View ${n}`:"View"))n++;
           return addView(source,n?`View ${n}`:"View");
         },configure,b=>b.views.length);
-      }}],at,{className:"bases-view-menu"});search.focus();
+      }}],at,{className:"bases-view-menu",selected:start<0?undefined:start+1});search.focus();
     };
     search.addEventListener("input",()=>draw(true));draw();
   }

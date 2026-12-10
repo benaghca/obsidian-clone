@@ -43,6 +43,8 @@ interface MenuOptions {
   point?: { x: number; y: number };
   /** A row that keeps an outline while this menu is open. */
   highlight?: HTMLElement;
+  /** Highlight this item (its index in the items) on open, e.g. the current view. */
+  selected?: number;
 }
 
 const SUBMENU_DELAY = 150;
@@ -64,8 +66,11 @@ export function tidy(items: MenuItems): (MenuEntry | typeof SEPARATOR)[] {
   return out;
 }
 
+// A menu's own search field (`data-menu-keys`) keeps typing, but Down, Up and Enter
+// still move and choose, as in a suggester; its row is never highlighted itself.
+const KEYS_FIELD = "[data-menu-keys]";
 const selectable = (item: MenuEntry | typeof SEPARATOR | undefined): item is MenuEntry =>
-  !!item && item !== SEPARATOR && !item.disabled && !item.label;
+  !!item && item !== SEPARATOR && !item.disabled && !item.label && !item.content?.matches(KEYS_FIELD) && !item.content?.querySelector(KEYS_FIELD);
 
 class Menu {
   readonly el: HTMLElement;
@@ -301,6 +306,7 @@ export function showMenu(items: MenuItems, at: MenuAnchor, opts: MenuOptions = {
   place(menu.el, Math.min(x, innerWidth - size.width - EDGE), Math.min(y, innerHeight - size.height - EDGE));
   root = menu;
   if (opts.keyboard) menu.first();
+  else if (opts.selected !== undefined && selectable(menu.items[opts.selected])) menu.select(opts.selected);
   window.addEventListener("keydown", onKey, true);
   document.addEventListener("pointerdown", onPress, true);
   window.addEventListener("blur", closeMenu);
@@ -324,7 +330,8 @@ function onPress(e: MouseEvent) {
 
 function onKey(e: KeyboardEvent) {
   if (!root) return;
-  if ((e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) && e.key !== "Escape") return;
+  if ((e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) && e.key !== "Escape" &&
+    !(e.target.matches(KEYS_FIELD) && !e.isComposing && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter"))) return;
   if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
   e.preventDefault();
   e.stopPropagation();
