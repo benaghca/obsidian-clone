@@ -22,13 +22,15 @@ Grove keeps Obsidian's framing wherever it already clears the column. It moves t
 
 ## Change
 
-`canvas/navigation.ts` `fit()`, +47 −6 (and `view.ts` passes the cards to it, +3 −3):
+`canvas/navigation.ts` `fit()`, +55 −6 (and `view.ts` passes the cards to it, +3 −3):
 - It computes Obsidian's fit first.
 - If a card, or a group's label, in that framing would be under the controls column, it fits the bounds into the room left of the column instead, centred there and 8px clear. Each card's fitted rectangle is tested (review r1; the first version tested the bounds' rectangle), and so is each group label's (review r2).
 - If a label still reaches past that room (a label can run past its group's right edge), the board moves further left until the label is 8px clear (review r2).
 - The board never moves past the pane's left edge. If even the minimum zoom (1/16) leaves the board wider than the room, it moves left until its left edge meets the pane's. That clears the column when it can and covers less of the board when it can't. Nothing is cut off (reviews r1 and r2).
-- It never moves a card or label from the strip right of the column (between the column and the pane's edge) under the column. The shift stops where the first such item would reach the column (review r3).
+- It never moves a card or label from the strip right of the column (between the column and the pane's edge) under the column (review r3).
 - Each candidate framing is scored by the area the column covers. A candidate is taken only if it covers nothing that Obsidian's framing left clear, and covers less in total than Obsidian's framing. Otherwise Obsidian's framing stays (review r3).
+- The candidates are the centred-in-the-room shift and every shift where a nearby card's or label's edge meets one of the column's edges, up to the pane's left-edge cap. The covered area only changes slope at those shifts, so the least-covering shift is among them (review r4).
+- The column's edges are read unrounded, in the pane's own coordinates, so a fractional pane width (a split at 200.25px) is measured as drawn (review r4).
 - Only an item whose rectangle actually intersects the column (both horizontal edges and both vertical edges) moves the board. An item already clear on the right does not (review r3).
 - The same fit serves:
   - opening a board, and the first fit after a resize with no saved view;
@@ -93,8 +95,8 @@ The session was stopped afterwards: sway, the app and Vite are down, and :1440 i
 ## Net lines
 
 Against dbcbdbf, after review r1:
-- Product: `navigation.ts` +47 −6, `view.ts` +3 −3.
-- Test: +252, and package.json +1 −1.
+- Product: `navigation.ts` +55 −6, `view.ts` +3 −3.
+- Test: +312, and package.json +1 −1.
 - Shots: six PNGs, 520 KB.
 
 ## Known gaps
@@ -103,9 +105,10 @@ Against dbcbdbf, after review r1:
 - The left half of a split keeps the view it had before the split, as Grove did before on resize (there is no refit once a view exists). Zoom to fit, or Shift+1, applies the new framing.
 - Shift+1 acts on the focused board. A wheel over the other half does not move the focus there; that is unchanged.
 - At the minimum zoom, in a pane too narrow for the board even at 1/16, a card can stay under the column. The board is then against the pane's left edge, or as far left as the strip right of the column allows, without being cut off.
-- The fit tries two shifts and keeps whichever of those and Obsidian's framing covers least without covering anything new. The first shift clears the column, capped at the pane's left edge. The second is the first, capped where the strip's nearest item would reach the column. The fit doesn't search every shift in between, so it may miss a slightly better one, but it is never worse than Obsidian's framing.
+- The score is the summed covered area. Two overlapping items count twice, and a shift may cover more of one already-covered item to clear another, as long as the total drops.
+- The shifts are scored at the room's fit zoom only. The Obsidian zoom is kept only as the unshifted framing.
 - The fit sizes the board by its cards' bounds; a label that runs past them moves the board left but doesn't shrink it. A label wider than the room itself can't clear the column; the board stops at the pane's left edge.
-- The label's width is measured with canvas `measureText` in the board's font, rounded up, because a culled card's label is not laid out. A label with a different font (a theme's snippet) can be off by its difference.
+- The label's width is measured with canvas `measureText` in the board's font, on the text as `white-space: nowrap` renders it, rounded up to the 1/64px layout unit, because a culled card's label is not laid out. A label with a different font (a theme's snippet) can be off by its difference.
 
 ## Review r1 fixes (FIX_SG_r1.md)
 
@@ -201,3 +204,46 @@ Against dbcbdbf, after review r1:
 - `test-canvas-navigation` passes.
 - The same test on a 66baebc export fails 6 checks: Side 4, Strip 2.
 - Full `npm test` (through `gheavy`): 124 of 128 commands passed; vitest 141 files, 2204 tests. `test-canvas-navigation` passes. The same 4 failures as before (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`), each also failing on dbcbdbf. The scratch runner was rebuilt after a reboot cleared /tmp, and its first pass ran vitest without npm's `node_modules/.bin` on the PATH ("vitest: command not found"). vitest was then run alone (`npx vitest run`) and passed.
+
+## Review r4 fixes (FIX_SG_r4.md)
+
+**BLOCKER: rounded column edges** (`navigation.ts` `fit()`).
+- `fit()` read the column from `offsetLeft`/`offsetTop`, which round. A split's pane can be 200.25px wide (the ResizeObserver gives the unrounded width), so the column there is at x 158.25–192.25 while the code used 158–192.
+- It now reads `controls.getBoundingClientRect()` against `el.getBoundingClientRect()` (less the pane's border). These are the pane's own coordinates, unrounded, the same frame as the fitted transform.
+- An edge that only touches the column covers nothing: overlaps under 1e-6px are ignored, so a shift that puts an edge exactly on the column's edge isn't counted as a cover by floating-point error.
+- Regression: in the test, the right pane is dragged to its 200px minimum, then 0.25px back (CDP mouse events take fractional x). That gives a 200.25px pane with the column at x 158.25–192.25 in it. The test checks both widths are fractional.
+  - Side again, real Zoom to fit click and real Shift+1: `strip` stays right of the real column (its left edge lands exactly on the column's right edge), and `near` is less under than in Obsidian's framing.
+  - On 8144795, 2 checks fail: `strip` lands 0.25px under the column (left 1271.75 against 1272).
+- Note on the reviewer's geometry: the column is 34px wide (32px buttons plus their 1px borders), at x 158–192 in a 200px pane, not 160–192. The fixtures that depend on it are placed from the measured column.
+
+**SHOULD-FIX 1: the least-covering shift between the candidates.**
+- The covered area is piecewise linear in the shift. It changes slope only where a card's or label's edge meets one of the column's edges.
+- Scored shifts:
+  - the centred-in-the-room shift first (so the normal case is unchanged);
+  - for each nearby item, the shifts that put its right edge on the room's edge, or on either of the column's edges, and its left edge on either of the column's edges;
+  - the pane's left-edge cap.
+- Only "nearby" items are scored: level with the column, right of its left edge, and within the cap's reach of its right edge. That is a handful in practice: a strip the cap plus 34px wide and the column's height. So the fit stays one pass with no search loop.
+- A shift is taken only if it covers less in total than Obsidian's framing and covers nothing that framing left clear, as in r3.
+- Regression `Mid.canvas` (the reviewer's case, `a` placed from the measured column so it is 2px under, `b` 1px under), 200px pane, real Zoom to fit and Shift+1:
+  - Obsidian's framing covers 28px²;
+  - the full 5px shift would cover 32px² (`b` fully under);
+  - the fit takes the 2px shift: `a` is clear, every card is inside, and the cover is 24px²;
+  - on 8144795, 2 checks fail (it kept 28px²).
+
+**SHOULD-FIX 2: label text as rendered.**
+- The label is measured on its text as `white-space: nowrap` renders it: runs of spaces, tabs and newlines collapse to one space, and white space at both ends is dropped.
+- The width is rounded up to the 1/64px layout unit instead of a whole pixel, so a tight boundary isn't overstated by up to 1px.
+- Regression `Padded.canvas`, in the 468px pane:
+  - setup: the label `"   Weekly   review   "`, with its group placed (from the rendered width of "Weekly review" on the label board) so that at 100% the rendered label ends 2px left of the column, level with it;
+  - precondition: it renders exactly as wide as "Weekly review", 2.00px clear;
+  - opening, Zoom to fit and Shift+1 keep Obsidian's framing, with the label 2.00px clear;
+  - on 8144795, 4 checks fail (the precondition and the three framings): the raw string's spaces registered an overlap and moved the board, and the label ended 55px clear.
+
+**Integration note, not resolved:** `package.json` still conflicts with main e9cb453 on the `npm test` line (keep both sides' commands).
+
+**Results after r4:**
+- tsc is clean.
+- `test-s1208-sg`: 83 of 83 pass.
+- `test-canvas-navigation` passes.
+- The same test on an 8144795 export fails 8 checks: Padded 4, Mid 2, fractional Side 2. That run also failed the padded board's setup check, through a test bug fixed afterwards; it reads the same on both trees.
+- Full `npm test` (through `gheavy`, vitest with npm's PATH): 124 of 128 commands passed; vitest 141 files, 2204 tests. `test-s1208-sg` (83 checks) and `test-canvas-navigation` pass. The same 4 failures as before (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`), each also failing on dbcbdbf.

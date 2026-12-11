@@ -146,10 +146,9 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
   const schedule = () => { frame ||= requestAnimationFrame(draw); };
   // Obsidian's fit: the bounds with 5% room on each side of the pane. Where that puts a card or a
   // group's label under the controls column (a split, a narrow pane), the bounds fit the room left
-  // of it instead, 8px clear of it. A board too wide for that room even at the minimum zoom moves
-  // left only as far as its left edge stays in the pane, and only as far as nothing in the strip
-  // right of the column moves under it. A framing is taken only if it newly covers nothing and
-  // covers less than Obsidian's.
+  // of it instead, 8px clear of it. Where that room is too narrow (the minimum zoom), the board moves
+  // left by the shift that leaves least under the column, never past the pane's left edge. A
+  // framing is taken only if it newly covers nothing and covers less than Obsidian's.
   function fit(next = bounds, max = 1, boxes = cards) {
     if (held || !next || !width || !height) return;
     stopGlide();
@@ -157,8 +156,13 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
     const w = Math.max(1, next.right - next.left), h = Math.max(1, next.bottom - next.top), cx = (next.left + next.right) / 2, cy = (next.top + next.bottom) / 2;
     const fitIn = (room: number) => clamp(Math.min(max, room / (w * 1.1), height / (h * 1.1)));
     let scale = fitIn(width), shift = 0, family = "";
-    const left = controls.offsetLeft, right = left + controls.offsetWidth, room = left - 8, top = controls.offsetTop, bottom = top + controls.offsetHeight;
-    const textWidth = (text: string) => { measure ??= document.createElement("canvas").getContext("2d"); if (!measure) return 0; measure.font = `600 22.5px ${family ||= getComputedStyle(world).fontFamily}`; return Math.ceil(measure.measureText(text).width); };
+    // The column in the pane's own coordinates, unrounded like the transform (a split's pane can be
+    // 200.25px wide; offsetLeft would round it).
+    const pane = el.getBoundingClientRect(), column = controls.getBoundingClientRect();
+    const left = column.left - pane.left - el.clientLeft, right = left + column.width, room = left - 8, top = column.top - pane.top - el.clientTop, bottom = top + column.height;
+    // Rendered label text: nowrap collapses runs of white space and drops it at both ends. Text
+    // widths are laid out in 1/64px units.
+    const textWidth = (text: string) => { measure ??= document.createElement("canvas").getContext("2d"); if (!measure) return 0; measure.font = `600 22.5px ${family ||= getComputedStyle(world).fontFamily}`; return Math.ceil(measure.measureText(text.replace(/[\t\n\f\r ]+/g, " ").trim()).width * 64) / 64; };
     // The cards and group labels on screen at a zoom, before any shift, in one order at every zoom.
     // A label as canvas.css places it: 22.5px text padded 4px 8px, from the card's left edge to 3px
     // above it, inside its 1px border, growing from that corner to stay about 14px on screen when
@@ -171,20 +175,24 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
       ]);
     };
     type Rect = ReturnType<typeof rects>[number];
-    const level = (r: Rect) => r.top < bottom && r.bottom > top;
-    // How much of a rectangle the column covers once the board moves px to the left.
-    const under = (r: Rect, px: number) => Math.max(0, Math.min(r.right - px, right) - Math.max(r.left - px, left)) * Math.max(0, Math.min(r.bottom, bottom) - Math.max(r.top, top));
+    // How much of a rectangle the column covers once the board moves px to the left (edges that
+    // only touch cover nothing).
+    const span = (from: number, to: number) => to - from > 1e-6 ? to - from : 0;
+    const under = (r: Rect, px: number) => span(Math.max(r.left - px, left), Math.min(r.right - px, right)) * span(Math.max(r.top, top), Math.min(r.bottom, bottom));
     const plain = rects(scale).map(r => under(r, 0)), sum = (areas: number[]) => areas.reduce((a, b) => a + b, 0);
-    if (controls.offsetWidth && room > width / 2 && sum(plain)) {
-      const fitted = fitIn(room), at = rects(fitted), moved = at.filter(level);
-      // Centred in the room, or further left where a label reaches past it; at most to the pane's
-      // left edge. Then at most as far as the first thing in the strip right of the column can go.
-      const most = Math.min(Math.max(0, (width - w * fitted) / 2), Math.max((width - room) / 2, ...moved.filter(r => r.left < right).map(r => r.right - room)));
-      const safe = Math.min(most, ...moved.filter(r => r.left >= right).map(r => r.left - right));
+    if (column.width && room > width / 2 && sum(plain)) {
+      const fitted = fitIn(room), at = rects(fitted), cap = Math.max(0, (width - w * fitted) / 2);
+      // What the column can reach as the board moves left by up to cap: the only things to score.
+      const near = at.flatMap((r, i) => r.top < bottom && r.bottom > top && r.right > left && r.left - cap < right ? [i] : []);
+      // First the board centred in the room, or further left where a label reaches past it, at most
+      // to the pane's left edge. Then, as the cover only changes slope where an edge meets the
+      // column's, each shift that puts one there, and the cap.
+      const most = Math.min(cap, Math.max((width - room) / 2, ...near.filter(i => at[i].left < right).map(i => at[i].right - room)));
+      const shifts = [most, ...near.flatMap(i => [at[i].right - room, at[i].right - left, at[i].right - right, at[i].left - left, at[i].left - right]), cap].filter(px => px >= 0 && px <= cap);
       let least = sum(plain);
-      for (const px of [most, safe]) {
-        const areas = at.map(r => under(r, px));
-        if (sum(areas) < least && areas.every((area, i) => !area || plain[i])) { least = sum(areas); scale = fitted; shift = px / fitted; }
+      for (const px of shifts) {
+        const areas = near.map(i => under(at[i], px));
+        if (sum(areas) < least && near.every((i, k) => !areas[k] || plain[i])) { least = sum(areas); scale = fitted; shift = px / fitted; }
       }
     }
     state = { path, cx: cx + shift, cy, scale };

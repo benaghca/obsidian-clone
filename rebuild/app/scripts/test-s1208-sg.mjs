@@ -10,6 +10,9 @@
 // less than Obsidian's framing, cutting nothing off (Floor).
 // Review r3: a card in the strip right of the column never moves under it (Side), and a card that
 // is already clear there does not move the board at all (Strip).
+// Review r4: the column's edges are read unrounded (Side again in a 200.25px pane); a shift between
+// the old two candidates is found where it covers least (Mid); and a label's spaces are collapsed
+// as rendered, so a padded label whose box is 2px clear does not move the board (Padded).
 import { withBrowser, sleep } from './browser.mjs';
 
 const BOARD = 'Notes/Week board.canvas';
@@ -39,6 +42,11 @@ const LABEL = 'Notes/Label.canvas';
 // in the 8px strip right of it. Strip is the same board without 'near': nothing is under the column.
 const SIDE = 'Notes/Side.canvas', STRIP = 'Notes/Strip.canvas';
 const near = card('near', 2400, 160, 160, 200, 'Near'), strip = card('strip', 3008, 160, 32, 200, 'Strip'), low = card('low', 0, 12600, 400, 200, 'Low');
+// The reviewer's r4 case: at 1/16 'a' is 2px and 'b' 1px under the column; a 2px shift clears 'a'.
+// The column is 34px wide (its buttons' borders), so 'a' is placed once the column is measured.
+const MID = 'Notes/Mid.canvas';
+// A group label padded with spaces, its rendered box 2px left of the column; written once measured.
+const PADDED = 'Notes/Padded.canvas';
 
 await withBrowser(async ({ send, run, click, move, point, check, chord, press }) => {
   const wait = async (fn, ms = 4000) => { for (let t = 0; t < ms; t += 50) { if (await fn()) return true; await sleep(50); } return false; };
@@ -75,7 +83,7 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
     const under = cards.filter(r => r.right > c.left && r.left < c.right && r.bottom > c.top && r.top < c.bottom).map(r => r.id);
     const outside = cards.filter(r => r.left < v.left || r.right > v.right || r.top < v.top || r.bottom > v.bottom).map(r => r.id);
     // Obsidian's framing of these cards in this pane: the bounds with 5% room on each side.
-    const W = view.clientWidth, H = view.clientHeight, ns = [...view.querySelectorAll('.canvas-node')].map(n => ({ x: parseFloat(n.style.left), y: parseFloat(n.style.top), w: parseFloat(n.style.width), h: parseFloat(n.style.height) }));
+    const W = v.width, H = v.height, ns = [...view.querySelectorAll('.canvas-node')].map(n => ({ x: parseFloat(n.style.left), y: parseFloat(n.style.top), w: parseFloat(n.style.width), h: parseFloat(n.style.height) }));
     const bw = Math.max(...ns.map(n => n.x + n.w)) - Math.min(...ns.map(n => n.x)), bh = Math.max(...ns.map(n => n.y + n.h)) - Math.min(...ns.map(n => n.y));
     const ps = Math.max(1 / 16, Math.min(1, W / (bw * 1.1), H / (bh * 1.1)));
     const plain = { scale: ps, left: v.left + (W - bw * ps) / 2, top: v.top + (H - bh * ps) / 2, right: v.left + (W + bw * ps) / 2 };
@@ -159,6 +167,24 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
   await wheelAt(200, 150);
   await fitKey();
   check((await labelled('Shift+1 on the label board')).transform === labelOpen.transform, 'Shift+1 frames the label board as opening did');
+
+  // Review r4: the same label padded with spaces, which nowrap collapses and drops at both ends. The
+  // group is placed so that, at 100%, the rendered label ends 2px left of the column.
+  const labelWidth = labelOpen.label.right - labelOpen.label.left, columnAt = labelOpen.controls.left - labelOpen.view.left;
+  const gx = 2 * (columnAt - 2 - labelWidth + 25 - labelOpen.width / 2);
+  check(gx > 60 && (gx + 50) * 1.1 <= labelOpen.width, `the padded board fits at 100% (group at x ${gx.toFixed(2)})`);
+  await run(async (path, text) => { const { api } = await import('/src/api.ts'); await api.createNote(path, text); await ws.vault.refreshFiles(); }, PADDED, JSON.stringify({ nodes: [
+    card('left', 0, 0, 100, tall, 'Left'),
+    { id: 'group', type: 'group', x: gx, y: 0, width: 50, height: 40, label: '   Weekly   review   ' },
+  ], edges: [] }, null, '\t'));
+  await openRight(PADDED, 2);
+  const padOpen = await layout();
+  check(Math.abs(padOpen.controls.left - padOpen.label.right - 2) < 0.5 && padOpen.label.top < padOpen.controls.bottom && padOpen.label.right - padOpen.label.left === labelWidth, `the padded label renders as "Weekly review", ${(padOpen.controls.left - padOpen.label.right).toFixed(2)}px left of the column and level with it`);
+  for (const [how, act] of [['opening', null], ['Zoom to fit', () => click(fitButton)], ['Shift+1', fitKey]]) {
+    if (act) { await wheelAt(-200, -150); await act(); }
+    const l = await layout();
+    check(l.isPlain && l.under.length === 0 && l.label.right <= l.controls.left, `${how} on the padded board: Obsidian's framing, the label clear of the column (gap ${(l.controls.left - l.label.right).toFixed(2)}px)`);
+  }
 
   // Review r1: an empty corner of the bounds under the column keeps Obsidian's framing.
   await openRight(CORNER, 2);
@@ -247,6 +273,40 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
     await act();
     const l = await layout();
     check(l.isPlain && l.under.length === 0 && l.outside.length === 0, `${how} on the strip board: the framing is Obsidian's and nothing is under the column (under: ${l.under.join(', ') || 'none'})`);
+  }
+
+  // Review r4, the reviewer's middle case in the 200px pane: shifting the whole way (5px) covers more
+  // than Obsidian's framing, but a 2px shift clears 'a' and covers less in all.
+  const cover = l => l.cards.reduce((sum, r) => sum + Math.max(0, Math.min(r.right, l.controls.right) - Math.max(r.left, l.controls.left)) * Math.max(0, Math.min(r.bottom, l.controls.bottom) - Math.max(r.top, l.controls.top)), 0);
+  // At 1/16 the board (x 0–3040) is 190px wide and centred: x on screen = width/2 + (x - 1520)/16.
+  const m = await layout(), aRight = (m.controls.left - m.view.left + 2 - m.width / 2) * 16 + 1520;
+  await run(async (path, text) => { const { api } = await import('/src/api.ts'); await api.createNote(path, text); await ws.vault.refreshFiles(); }, MID, JSON.stringify({ nodes: [
+    card('a', aRight - 160, 160, 160, 160, 'A'), card('b', 2976, 160, 64, 128, 'B'), low,
+  ], edges: [] }, null, '\t'));
+  await openRight(MID, 3);
+  const midOpen = await layout(), midPlain = cover({ cards: midOpen.plainCards, controls: midOpen.controls });
+  check(midOpen.plain.scale === 1 / 16 && midOpen.plainUnder.join() === 'a,b', `in Obsidian's framing at 1/16 'a' and 'b' are under the column (${midPlain.toFixed(1)}px²)`);
+  for (const [how, act] of fits) {
+    await wheelAt(-150, -100);
+    await act();
+    const l = await layout();
+    check(!l.under.includes('a') && !l.under.includes('low') && l.outside.length === 0 && cover(l) < midPlain - 1, `${how} on the middle board: 'a' is clear, every card inside, and the column covers less than in Obsidian's framing (${cover(l).toFixed(1)} against ${midPlain.toFixed(1)}px²)`);
+  }
+
+  // Review r4: a pane 200.25px wide, so the column's edges are not whole pixels. Side again: 'strip'
+  // must not slip under the real column's right edge.
+  await openRight(SIDE, 3);
+  await dragDivider(-0.25);
+  const frac = await layout();
+  const local = x => x - frac.view.left;
+  check(Math.abs(frac.width - Math.round(frac.width)) > 0.1 && Math.abs(local(frac.controls.right) - Math.round(local(frac.controls.right))) > 0.1, `the right pane is a fractional width (${frac.width}px; the column at x ${local(frac.controls.left)}–${local(frac.controls.right)} in it)`);
+  check(frac.plainCards.find(r => r.id === 'strip').left >= frac.controls.right && frac.plainUnder.join() === 'near', `in Obsidian's framing 'strip' is right of the column there (left ${frac.plainCards.find(r => r.id === 'strip').left} against ${frac.controls.right})`);
+  for (const [how, act] of fits) {
+    await wheelAt(-150, -100);
+    await act();
+    const l = await layout(), at = id => l.cards.find(r => r.id === id);
+    check(!l.under.includes('strip') && at('strip').left >= l.controls.right && l.outside.length === 0, `${how} in the ${l.width}px pane: 'strip' is not under the column (left ${at('strip').left} against ${l.controls.right}; under: ${l.under.join(', ') || 'none'})`);
+    check(at('near').right < frac.plainCards.find(r => r.id === 'near').right - 0.5, `${how}: 'near' is less under the column than in Obsidian's framing`);
   }
 }, { height: 900 });
 console.log('test-s1208-sg: all passed');
