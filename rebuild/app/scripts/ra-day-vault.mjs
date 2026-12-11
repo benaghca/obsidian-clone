@@ -7,7 +7,7 @@
 // a .obsidian/ with daily-notes, templates and app settings pointing at those folders, a
 // daily-note template, and ~300 notes with links, tags, properties, tasks, callouts,
 // tables, code, math, footnotes, images, a canvas and a base. <dir> is replaced and must
-// sit under /tmp/grove-s1208-<round>-*.
+// sit under /tmp/grove-s1208-<round>-* (scripts/sb-day-vault.mjs builds on it under /tmp/grove-s1208-sb-*).
 
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { deflateSync } from "node:zlib";
