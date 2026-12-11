@@ -153,21 +153,30 @@ impl NoteFormat {
     }
 }
 
-/// Windows: std has no stable file identity in `Metadata`, so `dev` and `ino` are 0 and a
-/// restore compares the modified time and size alone.
-fn disk_version(meta: &fs::Metadata) -> DiskVersion {
-    DiskVersion {
+/// Windows: std has no stable file identity in `Metadata`, so `dev` and `ino` come from the open
+/// file's handle: its volume serial and its file index, folded to what the page can hold
+/// ([`crate::win::page_file_id`]; S1208 SF review r1).
+fn disk_version(file: &fs::File, meta: &fs::Metadata) -> Result<DiskVersion, String> {
+    #[cfg(windows)]
+    let (dev, ino) = crate::win::page_file_id(file).map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    let _ = file;
+    Ok(DiskVersion {
         mtime_ms: fsutil::mtime_ms(meta),
         size: meta.len(),
         #[cfg(unix)]
         dev: meta.dev(),
         #[cfg(unix)]
         ino: meta.ino(),
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        dev,
+        #[cfg(windows)]
+        ino,
+        #[cfg(not(any(unix, windows)))]
         dev: 0,
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         ino: 0,
-    }
+    })
 }
 
 /// An ordinary save's read of the note it replaces. Unlike [`open_regular`] it follows a
@@ -235,7 +244,7 @@ fn open_regular(path: &Path) -> std::io::Result<fs::File> {
 fn read_displaced(path: &Path) -> Result<(DiskVersion, Option<String>), String> {
     let mut file = open_regular(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
-    let version = disk_version(&meta);
+    let version = disk_version(&file, &meta)?;
     let text = preserve_body(&mut file, meta.len())?;
     Ok((version, text))
 }
@@ -497,7 +506,7 @@ impl Vault {
             Err(err) => return Err(err.to_string()),
         };
         let meta = file.metadata().map_err(|e| e.to_string())?;
-        let version = disk_version(&meta);
+        let version = disk_version(&file, &meta)?;
         let body = preserve_body(&mut file, meta.len())?;
         drop(file);
         if version != expected {
@@ -508,10 +517,20 @@ impl Vault {
         };
         let seen_norm = crate::history::normalize_editor(&existing);
         let written = self.observe_format(&rel, Some(&existing)).apply(content);
+        // Windows has no exchange: the note is moved aside instead, without first staging for an
+        // exchange that cannot happen (S1208 SF review r1).
+        if cfg!(windows) {
+            return self.restore_moving_aside(&rel, &full, &written, existing, &seen_norm, expected, approved, preserve);
+        }
         let (receipt, displaced) = match fsutil::publish_exchange(&full, written.as_bytes()) {
             Ok(pair) => pair,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(2) => {
                 return Ok(NoteWrite::Conflict { preserved: None, version: None });
+            }
+            // Tests run the Windows restore on Linux through a refused exchange. A Linux build on a
+            // file system without `RENAME_EXCHANGE` still reports the error, as before.
+            Err(err) if cfg!(test) && fsutil::exchange_refused(&err) => {
+                return self.restore_moving_aside(&rel, &full, &written, existing, &seen_norm, expected, approved, preserve);
             }
             Err(err) => return Err(err.to_string()),
         };
@@ -551,6 +570,91 @@ impl Vault {
         Ok(NoteWrite::Saved)
     }
 
+    /// [`Self::write_note_expected`] where the note cannot be exchanged (Windows; S1208 SF review
+    /// r1). The note is moved aside, which takes exactly the file that was at the path, and that
+    /// file is judged as the exchange judges the one it displaced:
+    /// - It may go (the expected version, a text the editor holds, or one `preserve` stored): the
+    ///   restored bytes are published only while the path is free, then the aside is removed. A
+    ///   file created at the path meanwhile stays and the restore is a conflict; a set-aside
+    ///   expected version is stored first, or kept as a conflicted copy if that fails.
+    /// - Otherwise it is moved back while the path is free, else kept as a conflicted copy.
+    ///
+    /// The path is empty between the moves. If Grove stops there, the aside keeps the note and
+    /// the next vault open puts it back ([`fsutil::recover_asides`]).
+    #[allow(clippy::too_many_arguments)]
+    fn restore_moving_aside(
+        &mut self,
+        rel: &str,
+        full: &Path,
+        written: &str,
+        existing: String,
+        seen_norm: &str,
+        expected: DiskVersion,
+        approved: &[String],
+        preserve: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    ) -> Result<NoteWrite, String> {
+        let staged = fsutil::stage_noreplace(full, written.as_bytes()).map_err(|err| err.to_string())?;
+        let aside = match fsutil::move_aside(full) {
+            Ok(aside) => aside,
+            Err(err) => {
+                fsutil::discard(staged);
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(NoteWrite::Conflict { preserved: None, version: None });
+                }
+                return Err(err.to_string());
+            }
+        };
+        #[cfg(test)]
+        fsutil::fire_step("restore-aside", full);
+        let kept_at = |err: &dyn std::fmt::Display| format!("{err}; the note is kept at {}", aside.display());
+        let taken = |err: &std::io::Error| err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17);
+        let put_back = |staged: fsutil::Staged, version: Option<DiskVersion>| {
+            fsutil::discard(staged);
+            match fsutil::move_noreplace(&aside, full) {
+                Ok(()) => Ok(NoteWrite::Conflict { preserved: None, version }),
+                Err(err) if taken(&err) => {
+                    fsutil::keep_as_copy(&aside, full).map_err(|err| kept_at(&err))?;
+                    Ok(NoteWrite::Conflict { preserved: None, version: None })
+                }
+                Err(err) => Err(kept_at(&err)),
+            }
+        };
+        let (version, body) = match read_displaced(&aside) {
+            Ok(pair) => pair,
+            Err(_) => return put_back(staged, None),
+        };
+        let norm = body.as_deref().map(crate::history::normalize_editor);
+        let seen = version == expected && norm.as_deref() == Some(seen_norm);
+        let approved_hit = norm.as_deref().is_some_and(|text| approved.iter().any(|item| item == text));
+        if !(seen || approved_hit || body.as_deref().is_some_and(|text| preserve(rel, text).is_ok())) {
+            return put_back(staged, Some(version));
+        }
+        match fsutil::publish_staged(staged, full) {
+            Ok(receipt) => {
+                let _ = fs::remove_file(&aside);
+                let md = receipt.metadata();
+                self.index.upsert_note(&self.root, rel, written, Stamp::of(md));
+                self.record_own(rel, md);
+                self.recovery_previous = Some((rel.to_string(), Some(existing)));
+                Ok(NoteWrite::Saved)
+            }
+            Err(err) if taken(&err) => {
+                let stored = !seen || body.as_deref().is_some_and(|text| preserve(rel, text).is_ok());
+                if stored {
+                    let _ = fs::remove_file(&aside);
+                } else {
+                    fsutil::keep_as_copy(&aside, full).map_err(|err| kept_at(&err))?;
+                }
+                Ok(NoteWrite::Conflict { preserved: None, version: None })
+            }
+            Err(err) => {
+                // Put the note back; if even that fails, the aside keeps it for the next open.
+                let _ = fsutil::move_noreplace(&aside, full);
+                Err(err.to_string())
+            }
+        }
+    }
+
     /// An ordinary editor save (S1208 RA): replace the note only while it still holds `base`, the
     /// text the editor last read or wrote, compared in editor form (no BOM, "\n" breaks).
     /// Otherwise nothing is written and the note's text comes back for the editor to merge.
@@ -578,6 +682,11 @@ impl Vault {
         };
         if crate::history::normalize_editor(&existing) != base {
             return Ok(BasedWrite::Changed(crate::history::normalize_editor(&existing)));
+        }
+        // Windows has no exchange: straight to the move-aside save, without first staging bytes
+        // for an exchange that cannot happen (S1208 SF review r1).
+        if cfg!(windows) {
+            return self.replace_moving_aside(&rel, &full, &base, &existing, content);
         }
         let written = self.observe_format(&rel, Some(&existing)).apply(content);
         let (receipt, aside) = match fsutil::publish_exchange_aside(&full, written.as_bytes()) {
@@ -752,7 +861,7 @@ impl Vault {
         match open_regular(&full) {
             Ok(mut file) => {
                 let meta = file.metadata().map_err(|e| e.to_string())?;
-                let version = disk_version(&meta);
+                let version = disk_version(&file, &meta)?;
                 let text = preserve_body(&mut file, meta.len())?;
                 Ok(Some(NoteDisk { version, text }))
             }

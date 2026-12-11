@@ -1,14 +1,15 @@
 //! Windows forms of the few file system calls Grove makes that std has no stable form of: a
 //! rename that never replaces, a file's identity, the local time, whether a process is running,
-//! and an open that does not follow a link. Plain `kernel32` declarations (std links it on every
-//! Windows target); no crate. Compiled on Windows only (`lib.rs`).
+//! an open that does not follow a link, and the `openat` family (a name opened, created, removed
+//! or renamed relative to an open folder's handle). Plain `kernel32` and `ntdll` declarations
+//! (std links both on every Windows target); no crate. Compiled on Windows only (`lib.rs`).
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 
 /// What Grove reports for a swap of two names: Windows has no `RENAME_EXCHANGE`, so callers
@@ -20,11 +21,52 @@ pub const ERROR_DIRECTORY: i32 = 267;
 pub const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
 
 const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_NO_MORE_FILES: i32 = 18;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+/// A reparse tag whose point names another place (a symbolic link, a junction).
+const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const STILL_ACTIVE: u32 = 259;
+
+// NtCreateFile access, sharing, disposition and option values (winnt.h, winternl.h).
+const FILE_LIST_DIRECTORY: u32 = 0x1;
+const FILE_TRAVERSE: u32 = 0x20;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const DELETE: u32 = 0x1_0000;
+const SYNCHRONIZE: u32 = 0x10_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const GENERIC_READ: u32 = 0x8000_0000;
+const FILE_SHARE_ALL: u32 = 0x7;
+const FILE_OPEN: u32 = 1;
+const FILE_CREATE: u32 = 2;
+const FILE_DIRECTORY_FILE: u32 = 0x1;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// Names compare as Win32 compares them (`CreateFileW` asks for this too).
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+// FILE_INFORMATION_CLASS values for NtSetInformationFile.
+const FILE_RENAME_INFORMATION: u32 = 10;
+const FILE_DISPOSITION_INFORMATION: u32 = 13;
+const FILE_DISPOSITION_INFORMATION_EX: u32 = 64;
+const FILE_DISPOSITION_DELETE: u32 = 0x1;
+const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x2;
+// FILE_INFO_BY_HANDLE_CLASS values for GetFileInformationByHandleEx.
+const FILE_BASIC_INFO: u32 = 0;
+const FILE_ATTRIBUTE_TAG_INFO: u32 = 9;
+const FILE_FULL_DIRECTORY_INFO: u32 = 14;
+const FILE_FULL_DIRECTORY_RESTART_INFO: u32 = 15;
+// What a Windows without POSIX deletes answers `FileDispositionInformationEx` with.
+const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002_u32 as i32;
+const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
+const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
+const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BB_u32 as i32;
+
+type Handle = *mut c_void;
 
 #[repr(C)]
 struct SystemTime {
@@ -58,6 +100,54 @@ struct ByHandleFileInformation {
     index_low: u32,
 }
 
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: Handle,
+    object_name: *const UnicodeString,
+    attributes: u32,
+    security_descriptor: *const c_void,
+    security_quality_of_service: *const c_void,
+}
+
+#[repr(C)]
+struct IoStatusBlock {
+    status: usize,
+    information: usize,
+}
+
+/// `FILE_RENAME_INFORMATION`. The new name runs on past `name` in the same buffer.
+#[repr(C)]
+struct RenameInformation {
+    replace_if_exists: u8,
+    root_directory: Handle,
+    name_length: u32,
+    name: [u16; 1],
+}
+
+/// `FILE_BASIC_INFO`.
+#[repr(C)]
+struct BasicInfo {
+    creation: i64,
+    access: i64,
+    write: i64,
+    change: i64,
+    attributes: u32,
+}
+
+#[repr(C)]
+struct AttributeTagInfo {
+    attributes: u32,
+    reparse_tag: u32,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
@@ -66,6 +156,26 @@ extern "system" {
     fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
+    fn GetFileInformationByHandleEx(file: *mut c_void, class: u32, info: *mut c_void, size: u32) -> i32;
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtCreateFile(
+        handle: *mut Handle,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        io: *mut IoStatusBlock,
+        allocation: *const i64,
+        file_attributes: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        ea: *const c_void,
+        ea_length: u32,
+    ) -> i32;
+    fn NtSetInformationFile(handle: Handle, io: *mut IoStatusBlock, info: *const c_void, length: u32, class: u32) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
 }
 
 /// Move `from` to `to` only while nothing is at `to` (`MoveFileExW` without
@@ -99,7 +209,8 @@ pub fn process_alive(pid: u32) -> bool {
     !asked || code == STILL_ACTIVE
 }
 
-/// Volume serial number and file index of an open file: the `(dev, ino)` of Windows.
+/// Volume serial number and file index of an open file: the `(dev, ino)` of Windows. The 64-bit
+/// NTFS index is unique on its volume; a ReFS id is 128 bits, and this low half may not be.
 pub fn file_id(file: &File) -> io::Result<(u64, u64)> {
     let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
@@ -108,17 +219,47 @@ pub fn file_id(file: &File) -> io::Result<(u64, u64)> {
     Ok((u64::from(info.volume_serial), (u64::from(info.index_high) << 32) | u64::from(info.index_low)))
 }
 
+/// [`file_id`] for a [`crate::vault::DiskVersion`], which the page keeps as JavaScript numbers
+/// and sends back: the index folded into 53 bits ([`crate::fsutil::fold_53`]), as NTFS puts a
+/// sequence number in its top 16 bits and a larger number would come back changed.
+pub fn page_file_id(file: &File) -> io::Result<(u64, u64)> {
+    let (volume, index) = file_id(file)?;
+    Ok((volume, crate::fsutil::fold_53(index)))
+}
+
 /// Whether two paths name one file or folder (the same volume and file index).
 pub fn same_file(a: &Path, b: &Path) -> bool {
     let id = |path: &Path| OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).and_then(|f| file_id(&f));
     matches!((id(a), id(b)), (Ok(x), Ok(y)) if x == y)
 }
 
+/// An open file's volume, file index and change time (`ChangeTime`, the `ctime` of Windows: any
+/// write or attribute change moves it, also one that puts the modified time back).
+pub type Identity = (u64, u64, i64);
+
+pub fn identity(file: &File) -> io::Result<Identity> {
+    let (volume, index) = file_id(file)?;
+    let mut info = BasicInfo { creation: 0, access: 0, write: 0, change: 0, attributes: 0 };
+    let size = std::mem::size_of::<BasicInfo>() as u32;
+    let out = (&mut info as *mut BasicInfo).cast::<c_void>();
+    if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FILE_BASIC_INFO, out, size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((volume, index, info.change))
+}
+
+/// The file at `path` (followed, as an editor's open follows) is still `id` ([`identity`]): the
+/// same file, unchanged since. Unreadable is not the same.
+pub fn path_has(path: &Path, id: Identity) -> bool {
+    File::open(path).and_then(|file| identity(&file)).is_ok_and(|now| now == id)
+}
+
 /// Open `path` for reading without following a symbolic link or junction at its last name
 /// (`O_NOFOLLOW`): one is [`ERROR_CANT_RESOLVE_FILENAME`]. `folder` opens a folder, and
 /// anything else there is [`ERROR_DIRECTORY`]. A reparse point that names no other place (a
-/// OneDrive or other cloud placeholder, a deduplicated file) is opened as usual, so its bytes
-/// are fetched.
+/// OneDrive or other cloud placeholder, a deduplicated file) is opened again as usual, so its
+/// bytes are fetched, and that open is kept only if it reached the same file: a link put there
+/// between the two opens is refused, not followed (S1208 SF review r1).
 pub fn open_no_follow(path: &Path, folder: bool) -> io::Result<File> {
     let base = if folder { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
     let file = OpenOptions::new().read(true).custom_flags(base | FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
@@ -130,14 +271,242 @@ pub fn open_no_follow(path: &Path, folder: bool) -> io::Result<File> {
         return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
     }
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return OpenOptions::new().read(true).custom_flags(base).open(path);
+        let again = OpenOptions::new().read(true).custom_flags(base).open(path)?;
+        return same_or_refused(&file, again);
     }
     Ok(file)
+}
+
+/// `again`, a following open of what `first` opened without following, when both are one file.
+fn same_or_refused(first: &File, again: File) -> io::Result<File> {
+    if file_id(&again)? != file_id(first)? {
+        return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
+    }
+    Ok(again)
 }
 
 /// A folder by path, following links (the trusted anchor, as `open(O_DIRECTORY)` on Linux).
 pub fn open_folder(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)
+}
+
+/// What one name in a folder is, as `history::Kind` tells them apart.
+pub enum ChildKind {
+    Folder,
+    File,
+    /// A symbolic link or junction (a name-surrogate reparse point), never followed.
+    Link,
+}
+
+/// `name` as one name in a folder, for an `NtCreateFile` relative to the folder's handle. Empty,
+/// `.`, `..`, a separator, a drive or stream colon, or a NUL is refused: a single name only.
+fn nt_name(name: &OsStr) -> io::Result<Vec<u16>> {
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let dot = u16::from(b'.');
+    let bad = wide.is_empty()
+        || wide == [dot]
+        || wide == [dot, dot]
+        || wide.len() > 32_000
+        || wide.iter().any(|&c| c == 0 || c == u16::from(b'\\') || c == u16::from(b'/') || c == u16::from(b':'));
+    if bad {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a name in this folder"));
+    }
+    Ok(wide)
+}
+
+fn nt_result(status: i32) -> io::Result<()> {
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32))
+    }
+}
+
+/// `openat`: `name` opened relative to the open folder `dir`. The folder is reached through its
+/// handle, never by its path again, so a folder above it renamed or swapped for a junction
+/// meanwhile changes nothing (S1208 SF review r1). Synchronous I/O, every sharing mode (as std
+/// opens), and Win32's case-insensitive names.
+fn open_at(dir: &File, name: &OsStr, access: u32, disposition: u32, options: u32) -> io::Result<File> {
+    let wide = nt_name(name)?;
+    let bytes = (wide.len() * 2) as u16;
+    let text = UnicodeString { length: bytes, maximum_length: bytes, buffer: wide.as_ptr() };
+    let attributes = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: dir.as_raw_handle(),
+        object_name: &text,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null(),
+        security_quality_of_service: std::ptr::null(),
+    };
+    let mut io = IoStatusBlock { status: 0, information: 0 };
+    let mut handle: Handle = std::ptr::null_mut();
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+            &attributes,
+            &mut io,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_ALL,
+            disposition,
+            options | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    nt_result(status)?;
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Attributes and reparse tag of an open file.
+fn attribute_tag(file: &File) -> io::Result<(u32, u32)> {
+    let mut info = AttributeTagInfo { attributes: 0, reparse_tag: 0 };
+    let size = std::mem::size_of::<AttributeTagInfo>() as u32;
+    let out = (&mut info as *mut AttributeTagInfo).cast::<c_void>();
+    if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FILE_ATTRIBUTE_TAG_INFO, out, size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.attributes, info.reparse_tag))
+}
+
+/// `name` in `dir`, opened without following a link or junction there (the `O_NOFOLLOW` of
+/// `openat`): one is [`ERROR_CANT_RESOLVE_FILENAME`]. A reparse point that names no other place
+/// (a cloud placeholder) is opened again, relative to the same handle, so its contents are
+/// fetched, and kept only if it is still the same file.
+fn open_child(dir: &File, name: &OsStr, access: u32, options: u32) -> io::Result<File> {
+    let file = open_at(dir, name, access, FILE_OPEN, options | FILE_OPEN_REPARSE_POINT)?;
+    let (attributes, tag) = attribute_tag(&file)?;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(file);
+    }
+    if tag & IO_REPARSE_TAG_NAME_SURROGATE != 0 {
+        return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
+    }
+    let again = open_at(dir, name, access, FILE_OPEN, options)?;
+    same_or_refused(&file, again)
+}
+
+/// A folder in `dir`, never through a link or junction; a file there is [`ERROR_DIRECTORY`].
+pub fn open_folder_at(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_child(dir, name, FILE_LIST_DIRECTORY | FILE_TRAVERSE, FILE_DIRECTORY_FILE)
+}
+
+/// A file in `dir` for reading, never through a link.
+pub fn open_file_at(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_child(dir, name, GENERIC_READ, 0)
+}
+
+/// A new file in `dir` for writing, only while nothing has the name (`O_CREAT|O_EXCL`): a link
+/// already there is `AlreadyExists`, never followed.
+pub fn create_file_at(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_at(dir, name, GENERIC_WRITE, FILE_CREATE, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)
+}
+
+/// A new folder in `dir` (`mkdirat`); an existing name is `AlreadyExists`.
+pub fn create_folder_at(dir: &File, name: &OsStr) -> io::Result<()> {
+    open_at(dir, name, FILE_LIST_DIRECTORY, FILE_CREATE, FILE_DIRECTORY_FILE).map(drop)
+}
+
+/// What `name` in `dir` is: the entry itself, never what a link leads to.
+pub fn classify_at(dir: &File, name: &OsStr) -> io::Result<ChildKind> {
+    let file = open_at(dir, name, 0, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?;
+    let (attributes, tag) = attribute_tag(&file)?;
+    Ok(if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & IO_REPARSE_TAG_NAME_SURROGATE != 0 {
+        ChildKind::Link
+    } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        ChildKind::Folder
+    } else {
+        ChildKind::File
+    })
+}
+
+/// Remove `name` from `dir` (`unlinkat`): a link itself, never what it leads to. `folder`
+/// removes an empty folder only, as `AT_REMOVEDIR`. POSIX semantics where Windows has them (10
+/// 1709 on): the name goes at once, even while another program holds the file open.
+pub fn remove_at(dir: &File, name: &OsStr, folder: bool) -> io::Result<()> {
+    let kind = if folder { FILE_DIRECTORY_FILE } else { FILE_NON_DIRECTORY_FILE };
+    let file = open_at(dir, name, DELETE, FILE_OPEN, kind | FILE_OPEN_REPARSE_POINT)?;
+    let mut io = IoStatusBlock { status: 0, information: 0 };
+    let flags: u32 = FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS;
+    let status = unsafe {
+        NtSetInformationFile(file.as_raw_handle(), &mut io, (&flags as *const u32).cast(), 4, FILE_DISPOSITION_INFORMATION_EX)
+    };
+    if !matches!(status, STATUS_NOT_IMPLEMENTED | STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED) {
+        return nt_result(status);
+    }
+    let delete: u8 = 1;
+    nt_result(unsafe {
+        NtSetInformationFile(file.as_raw_handle(), &mut io, (&delete as *const u8).cast(), 1, FILE_DISPOSITION_INFORMATION)
+    })
+}
+
+/// Rename `from` in `dir` to `to` in `to_dir` (`renameat`): the entry itself, never what a link
+/// leads to. `replace` replaces a file already at `to`, as `renameat` does; without it an
+/// existing `to` is `AlreadyExists` and both stay (`RENAME_NOREPLACE`). Both folders are named
+/// by their handles.
+pub fn rename_at(dir: &File, from: &OsStr, to_dir: &File, to: &OsStr, replace: bool) -> io::Result<()> {
+    let target = nt_name(to)?;
+    let source = open_at(dir, from, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?;
+    let offset = std::mem::offset_of!(RenameInformation, name);
+    let bytes = target.len() * 2;
+    let size = (offset + bytes).max(std::mem::size_of::<RenameInformation>());
+    let mut buffer = vec![0u64; size.div_ceil(8)];
+    unsafe {
+        let base = buffer.as_mut_ptr().cast::<u8>();
+        let info = base.cast::<RenameInformation>();
+        (*info).replace_if_exists = u8::from(replace);
+        (*info).root_directory = to_dir.as_raw_handle();
+        (*info).name_length = bytes as u32;
+        std::ptr::copy_nonoverlapping(target.as_ptr(), base.add(offset).cast::<u16>(), target.len());
+    }
+    let mut io = IoStatusBlock { status: 0, information: 0 };
+    nt_result(unsafe {
+        NtSetInformationFile(source.as_raw_handle(), &mut io, buffer.as_ptr().cast(), size as u32, FILE_RENAME_INFORMATION)
+    })
+}
+
+/// The names in the open folder `dir`, read through its handle (never its path), without `.`
+/// and `..`. Starts from the first entry every time, on a cloned handle too.
+pub fn list_at(dir: &File) -> io::Result<Vec<OsString>> {
+    // FILE_FULL_DIR_INFO: NextEntryOffset at 0, FileNameLength at 60, FileName at 68.
+    const NAME_LENGTH: usize = 60;
+    const NAME: usize = 68;
+    let mut buffer = vec![0u64; 8192];
+    let size = (buffer.len() * 8) as u32;
+    let dot = u16::from(b'.');
+    let mut names = Vec::new();
+    let mut class = FILE_FULL_DIRECTORY_RESTART_INFO;
+    loop {
+        if unsafe { GetFileInformationByHandleEx(dir.as_raw_handle(), class, buffer.as_mut_ptr().cast(), size) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                return Ok(names);
+            }
+            return Err(err);
+        }
+        class = FILE_FULL_DIRECTORY_INFO;
+        let base = buffer.as_ptr().cast::<u8>();
+        let mut at = 0usize;
+        loop {
+            let (next, length) = unsafe {
+                (
+                    std::ptr::read_unaligned(base.add(at).cast::<u32>()) as usize,
+                    std::ptr::read_unaligned(base.add(at + NAME_LENGTH).cast::<u32>()) as usize,
+                )
+            };
+            let name: Vec<u16> = (0..length / 2)
+                .map(|i| unsafe { std::ptr::read_unaligned(base.add(at + NAME + i * 2).cast::<u16>()) })
+                .collect();
+            if name != [dot] && name != [dot, dot] {
+                names.push(OsString::from_wide(&name));
+            }
+            if next == 0 {
+                break;
+            }
+            at += next;
+        }
+    }
 }
 
 /// `path` for a wide-string call: made absolute (which also turns `/` into `\`), and given the

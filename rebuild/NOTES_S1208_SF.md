@@ -62,7 +62,7 @@ scripts (they run against the Vite server and the mock backend), so these result
   source. New `process_alive` (Linux: the same `/proc/<pid>` test as before), `canonical`,
   `plain_windows_path`, `windows_unsafe_component`; `ignored_component` folds case on Windows.
 - `src/history.rs`: the `openat` `Dir` gated `#[cfg(unix)]`; a Windows `Dir` (path + open
-  handle), `Dir::anchor` for the drive/share a chain starts at, Windows `rename_at`, `ident`,
+  handle; since r1 the handle only), `Dir::anchor` for the drive/share a chain starts at, Windows `rename_at`, `ident`,
   `is_eloop`, `is_not_dir`; `is_absent_msg` also takes "(os error 3)" on Windows. `same_dir`
   moved unchanged into an impl block both share. Four symlink tests gated `#[cfg(unix)]`.
 - `src/config_io.rs`: `PermissionsExt` and the `/proc` liveness tests gated; Windows copies no
@@ -123,29 +123,28 @@ on Windows or from tests. Linux test names and counts: see the table.
 | `fsutil::process_alive` | `/proc/<pid>` exists | `OpenProcess` + `GetExitCodeProcess == STILL_ACTIVE`; access denied or an error counts as running |
 | `fsutil::ignored_component` | exact names | ASCII case folded (`.OBSIDIAN` is `.obsidian`) |
 | `fsutil::normalize_rel` | as before | also refuses trailing dot/space, `* ? " < > |`, control chars, device names (`CON`, `NUL`, `COM0-9`, `LPT0-9`, `CONIN$`...) |
-| `fsutil::canonical` | `canonicalize` | `canonicalize`, then `\\?\C:\…` → `C:\…`, `\\?\UNC\s\sh\…` → `\\s\sh\…` (other verbatim forms kept) |
-| `history::open_chain` | from `/` by `openat` | from the drive/share root (`Dir::anchor`), each name opened no-follow |
+| `fsutil::canonical` | `canonicalize` | `canonicalize`, then `\\?\C:\…` → `C:\…`, `\\?\UNC\s\sh\…` → `\\s\sh\…` only where lossless (r1: no trailing dot/space or device name, under 248 units); other verbatim forms kept |
+| `history::open_chain` | from `/` by `openat` | from the drive/share root (`Dir::anchor`), each name opened no-follow relative to the handle before it |
 | `history::Dir::open_path` | `openat(O_DIRECTORY)` | `CreateFile` with `FILE_FLAG_BACKUP_SEMANTICS` (follows, as the trusted anchor) |
-| `Dir::open_dir_child` | `openat(O_DIRECTORY|O_NOFOLLOW)` | `open_no_follow(folder)`: link/junction → error 1921 (`is_eloop`), not a folder → 267 (`is_not_dir`) |
-| `Dir::classify` | `openat(O_PATH|O_NOFOLLOW)` + fstat | `symlink_metadata` (links and junctions are `Symlink`) |
-| `Dir::entries` | `read_dir(/proc/self/fd/N)` | `read_dir(path)` |
-| `Dir::mkdir` / `unlink` | `mkdirat` / `unlinkat` | `create_dir` / `remove_file` or `remove_dir` by path |
-| `Dir::rename_child` (`rename_at`) | `renameat` | `fs::rename` by path |
-| `Dir::rename_noreplace` | `renameat2(NOREPLACE)`, else `linkat` + unlink | `MoveFileExW` without replace |
+| `Dir::open_dir_child` | `openat(O_DIRECTORY|O_NOFOLLOW)` | r1: `NtCreateFile` relative to the folder handle, `FILE_OPEN_REPARSE_POINT`: link/junction → 1921 (`is_eloop`), not a folder → 267 (`is_not_dir`); a cloud placeholder reopened relative to the handle and kept only if the same file id |
+| `Dir::classify` | `openat(O_PATH|O_NOFOLLOW)` + fstat | r1: `NtCreateFile(FILE_OPEN_REPARSE_POINT)` relative to the handle + attribute/reparse tag (name-surrogate reparse points are `Symlink`) |
+| `Dir::entries` | `read_dir(/proc/self/fd/N)` | r1: `GetFileInformationByHandleEx(FileFullDirectoryRestartInfo)` on the handle |
+| `Dir::mkdir` / `unlink` | `mkdirat` / `unlinkat` | r1: `NtCreateFile(FILE_CREATE)` / delete disposition (POSIX, else classic) on a no-follow handle, both relative to the folder handle |
+| `Dir::rename_child` (`rename_at`), `rename_noreplace` | `renameat`, `renameat2(NOREPLACE)` | r1: `FileRenameInformation` on a no-follow handle, `RootDirectory` = the target folder handle, `ReplaceIfExists` true / false |
 | `Dir::exchange` | `renameat2(EXCHANGE)`, `Ok(false)` if refused | always `Ok(false)` |
-| `Dir::create_new` | `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` | `create_new` (std opens it with `FILE_FLAG_OPEN_REPARSE_POINT`) |
-| `Dir::open_file` | `openat(O_NONBLOCK|O_NOFOLLOW)` + regular-file check | `open_no_follow(file)` + regular-file check |
+| `Dir::create_new` | `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` | r1: `NtCreateFile(FILE_CREATE, FILE_OPEN_REPARSE_POINT)` relative to the handle |
+| `Dir::open_file` | `openat(O_NONBLOCK|O_NOFOLLOW)` + regular-file check | r1: no-follow open relative to the handle (as `open_dir_child`) + regular-file check |
 | `Dir::sync` | `fsync` the folder | no-op (Windows cannot flush a folder opened for reading; NTFS journals renames; files are flushed before rename) |
 | `history::ident` | `(dev, ino)` | `win::file_id` (volume serial, file index) |
 | `history::is_absent_msg` | "(os error 2)", "No such file" | also "(os error 3)" (path not found) |
 | `config_io::read_in` mode / staged permissions | copies mode bits | none: a new file takes its folder's ACL |
 | `config_io` kept-copy and temp liveness | `/proc/<pid>` | `fsutil::process_alive` |
-| `vault::disk_version` | `dev`, `ino` from metadata | `dev = ino = 0`: a restore compares mtime and size |
+| `vault::disk_version` | `dev`, `ino` from metadata | r1: `dev` = volume serial, `ino` = file index folded to 53 bits (`fsutil::fold_53`), from the open file's handle |
 | `vault::open_note_for_save` | `O_NONBLOCK` (FIFO) | plain open (Windows has no FIFO) |
 | `vault::open_regular` | `O_NONBLOCK|O_NOFOLLOW` | `open_no_follow` |
 | `vault::rename_path` | `to` existing is refused | same, unless `to` differs only in case and `win::same_file` says it is the same file: then renamed |
 | `vault::file_id` (already split) | `(dev, ino)` | `None` (stamp only), as before this round |
-| `edit::same_file` (already split) | dev/ino/ctime | size and mtime, as before this round |
+| `edit::same_file` (already split) | dev/ino/ctime | size and mtime, plus (r1) `win::identity` of the read handle (volume, file index, ChangeTime) checked against the path after the read and before the write |
 
 What that means for a user on Windows:
 - **Notes save** through `write_note_based`'s existing no-exchange path (`replace_moving_aside`,
@@ -155,8 +154,8 @@ What that means for a user on Windows:
 - **Existing `.obsidian` files are not replaced** (`config_io` needs an exchange): the write is
   `config-no-safe-replace`, which the page already handles (the setting applies and is kept in
   Grove; one notice). New `.obsidian` files and all `.grove` files save.
-- **Restore of a File recovery snapshot over an existing note** (`write_note_expected`, uses
-  `publish_exchange`) fails on Windows with the "not supported" error, as it does on Linux NFS.
+- **Restore of a File recovery snapshot over an existing note**: since review r1, moved aside,
+  judged and published without replacing (`restore_moving_aside`; see "Review r1 fixes").
 - **Link safety**: a symlink or junction leading out of the vault is still refused: user paths go
   through `ensure_inside`, which canonicalizes (follows links and junctions) and compares with the
   canonical root; the settings and recovery stores open each name without following a link.
@@ -198,18 +197,12 @@ listed in the table above. They were type-checked for both Windows targets and r
 - Existing `.obsidian` settings files are not rewritten on Windows (no atomic exchange; by
   design of `config_io`). A Windows exchange would need `ReplaceFileW` semantics checked
   against `config_io`'s guarantees; left alone.
-- Snapshot restore over an existing note is refused on Windows (needs a no-exchange path like
-  `replace_moving_aside`).
 - PDFs: the built-in viewer needs the WebKitGTK main-frame hook; on Windows the page shows its
   existing "viewer unavailable" fallback. A WebView2 guard needs `webview2-com`, not a direct
-  dependency.
-- The recovery and settings stores on Windows walk by path, one name at a time, checking each
-  for a link; a folder swapped for a junction between that check and the next call is a race
-  `openat` closes on Linux. The stores sit in the user's own AppData and vault.
+  dependency. WebView2 itself can show PDFs; the gap is Grove's integration.
 - A folder on the way to the app config dir that is itself a junction (some managed PCs move
   `C:\Users`) makes File recovery refuse to run ("refused to follow a symlink"), as a symlinked
   ancestor does on Linux.
-- `dev`/`ino` are 0 in `DiskVersion` on Windows (std has no stable file index in `Metadata`).
 - A save over a note another program holds open without delete sharing (some editors, a
   virus scanner mid-scan) can fail with "Access is denied" (Windows refuses to rename over a file
   open that way). Not reproduced here.
@@ -217,7 +210,154 @@ listed in the table above. They were type-checked for both Windows targets and r
   `ERROR_NOT_SAME_DEVICE`, which these same-folder moves do not produce.
 - `clippy` was not run: no current round runs it.
 
+## Review r1 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r1.md` (static, of 07e9249). Every item is
+addressed in code or stated as a gap below. Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the same 5 lib warnings as Linux (test-only helpers), none from the test build |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the same 5 warnings |
+| Linux `cargo test` | 348 passed, 0 failed, 7 ignored: the 344 of 07e9249 plus the 4 new tests (names diffed), the same 7 ignored, the same 5 warnings. Run with `TMPDIR=/tmp/grove-s1208-sf-tmp` |
+| `npm test` | not rerun: no page, script or package file changed (`git diff 07e9249 -- src scripts package.json package-lock.json index.html public` is empty) |
+
+**Blocker 1, a case-only rename erased File recovery history.** `history::relocate_locked` now
+hands the move to `move_history`, which compares the opened source and destination folders'
+identities (`ident`: dev/ino, Windows volume serial and file index) before merging. When they are
+one folder (`a.md` and `A.md` on a volume that ignores case) only the name changes (`rename_at`,
+or nothing when the names are equal); no merge, no clear, no removal. Notes and folders take the
+same path. On Linux two different names are never one folder, so the merge path runs exactly as
+before. Tests: `a_history_moved_onto_itself_keeps_its_snapshots_and_pending_text` (Linux, runs:
+a note with two snapshots and a pending revision, and a folder, each moved onto itself, keep every
+file and text; with the identity check disabled it fails, the history erased: checked once
+through the gate and put back), and `a_case_only_rename_keeps_the_history_on_windows`
+(Windows only: `relocate("A.md", "a.md")` and `relocate("Sub", "sub")`).
+
+**Blocker 2, Windows lost the directory-handle confinement.** The Windows `Dir` no longer keeps
+a path. Every child operation goes through the folder's own handle with ntdll calls declared in
+`win.rs` (std already links ntdll; no crate):
+- open, create, mkdir, classify: `NtCreateFile` with `RootDirectory` = the folder handle (the
+  `openat` of NT), `FILE_OPEN_REPARSE_POINT`, case-insensitive as Win32;
+- remove: a no-follow handle given a delete disposition (POSIX semantics where Windows has them,
+  else the classic one);
+- rename and no-replace rename: `FileRenameInformation` on a no-follow handle, with
+  `RootDirectory` = the target folder's handle;
+- listing: `GetFileInformationByHandleEx(FileFullDirectoryRestartInfo)` on the handle.
+A folder above a held handle renamed and replaced by a junction changes nothing: no name is
+resolved from a path again. Links and junctions (name-surrogate reparse points) are refused at
+every step, as `O_NOFOLLOW` does. A non-surrogate reparse point (a OneDrive placeholder) is opened
+again to fetch its contents, relative to the same handle, and kept only if its file id equals the
+no-follow open's; otherwise 1921 (refused). `win::open_no_follow` (the vault's path-based reads)
+does the same check instead of the unchecked reopen. Tests (Windows only, compiled not run):
+`a_junction_in_the_history_is_refused_on_windows` (record, relocate, list refused; clear removes
+the junction, not its target), `a_folder_handle_ignores_a_junction_put_above_it_on_windows`
+(create, mkdir, rename, list and remove through a held handle after its parent is moved and
+replaced by a junction; Windows may instead refuse that move while the handle is open, and the
+test accepts either), `junctions_are_refused_in_either_folder_on_windows` (`config_io`: read and
+write refused for a junctioned `.obsidian` or `.grove`, the target untouched).
+
+**3, WebView2 main-frame navigation.** wry 0.57's WebView2 backend connects `on_navigation` to
+the main WebView's `NavigationStarting` only (`wry-0.57.0/src/webview2/mod.rs:741`), so on Windows
+Grove now passes `NavFrame::Main`: only the app (and `about:blank`, the dev server in dev) may
+load there, and a registered embed origin can no longer replace the Grove document. Frame
+navigations are not seen at all on WebView2; that and the PDF viewer are in WINDOWS.md as
+Windows gaps, and its embed parity claim is gone. Linux still passes `Unknown`.
+
+**4, paths.**
+- `plain_windows_path` now returns the plain form only where it is lossless: no name with a
+  trailing dot or space or a device name (`windows_unsafe_component`), and under 248 UTF-16
+  units. Otherwise `canonical` keeps the `\\?\` path, so the vault root and every path compared
+  with it is the one Windows opened. (The root the page shows is then the `\\?\` spelling; no
+  separate display path was needed.)
+- `rel_of` (the watcher's path to vault-relative mapping) falls back on Windows to `windows_rel`,
+  which matches the root through `\\?\`/plain, `\\?\UNC\`/`\\`, `/`/`\` and case. A trailing dot
+  or space is another folder. 8.3 short names are not expanded (gap).
+- `recover_asides` and `sweep_temps` skip hidden folders through `skip_dir`/`is_config_dir`,
+  which fold case on Windows as `ignored_component` does.
+- Tests (Linux, run): `windows_event_paths_match_the_root_however_it_is_spelled`, the extended
+  `plain_windows_paths_drop_only_a_drive_or_share_verbatim_prefix` (lossy forms kept) and
+  `hidden_folder_names_fold_case_only_on_windows` (the sweep helpers).
+
+**5, Windows edit identity.** `set_property` takes `win::identity` from the handle it reads
+(volume serial, file index, and `ChangeTime`, the Windows `ctime`: it moves on any write or
+attribute change, also one that puts the modified time back) and checks the path against it after
+the read and again just before the write. `DiskVersion` on Windows now carries the volume serial
+and the file index folded to 53 bits (`fsutil::fold_53`): NTFS keeps a sequence number in the
+index's top 16 bits, and the page holds the version as JavaScript numbers. Test (Linux, run):
+`file_indexes_fold_into_what_a_javascript_number_holds`. The path-based check-to-publish race at
+the final write is the same as on Linux (unchanged).
+
+**6, the Windows save.** `write_note_based` goes straight to `replace_moving_aside` on Windows
+(`cfg!(windows)`): no exchange staging first. The limits are now spelled out in WINDOWS.md: the
+path is empty between the two renames; an aside from another PC or a live process, or one that
+cannot be moved back, stays as the aside or a conflicted copy; the cut-short save's new text is
+lost (the editor still holds it); a sharing violation fails the save; a read-only note saves but
+leaves its old copy at the aside name; no folder flush on Windows. None of this has run on
+Windows; sharing violations, recovery and CRLF preservation there are unverified.
+
+**7, existing-note restore.** Implemented: `Vault::restore_moving_aside`. Windows takes it
+directly. The note is staged-for (`stage_noreplace`), moved aside (`move_aside`), and the file
+that move took is judged as the exchange path judges the one it displaces: the expected version,
+an approved text, or one `preserve` stored may go, and then the snapshot is published only while
+the path is free (`publish_staged`); anything else is moved back (or kept as a conflicted copy if
+the path was taken). A note created at the path in between stays; the restore is a conflict, and
+an expected version set aside is stored first (else kept as a copy). A crash in between leaves an
+aside that `recover_asides` handles, as for saves. On Linux it runs only in tests (`cfg!(test)`
+on a refused exchange), so a Linux build without `RENAME_EXCHANGE` still reports the error as
+before. Test (Linux, run): `a_restore_without_an_exchange_moves_the_note_aside_and_judges_it`
+(plain restore, a version replaced after the check stored then restored over, put back when it
+cannot be stored, an approved CRLF text, a note created at the empty path). Existing `.obsidian`
+files and PDFs stay gaps, now stated plainly in WINDOWS.md.
+
+**8, WINDOWS.md.** Opens with what was checked (the cross-target `cargo check`) and says the
+first Windows build is also its first test. Node: 22.12 or newer on the 22 line (or 24 LTS), from
+the locked Commander (`>=22.12.0`) and Vite (`^20.19.0 || >=22.12.0`).
+
+**NIT, tests.** Added where Linux can run them (above). The Windows-only behavior (file
+identity, case-only rename, junctions, held handles, settings) has Windows-only tests that
+compile for both Windows targets and have never run. The watcher and save on Windows still have
+none.
+
+**Linux unchanged (r1).** Every r1 change on Linux is one of: `#[cfg(windows)]` code; a
+`cfg!(windows)` branch that is false; `cfg!(test)`-only code (the restore fallback); a helper
+that returns what the old code computed (`skip_dir`/`is_config_dir` are the old `SKIP_DIRS`
+comparisons; `disk_version` reads the same metadata and cannot fail on Linux; `rel_of` tries the
+same `strip_prefix` first and has no fallback on Linux); or `move_history`'s identity check, which
+two different names on Linux never pass. `history.rs` imports `std::fs` only on unix at the top
+(the tests import it themselves); `Kind::Other` and `NavFrame::Unknown` gain
+`#[cfg_attr(windows, allow(dead_code))]`.
+
+**Gaps after r1.**
+- Still not built, linked, bundled or run on Windows; the new ntdll code is type-checked only.
+  `NtCreateFile` relative opens, `FileRenameInformation` with a `RootDirectory`, the POSIX delete
+  and the handle listing are standard NT calls (std's own `remove_dir_all` opens relative to a folder handle with
+  `NtCreateFile` and deletes by disposition too), but their
+  access rights and error mapping here have not met a real NTFS volume, OneDrive placeholder or
+  SMB share.
+- `Dir::sync` is still a no-op on Windows (no folder flush).
+- 8.3 short names in watcher events are not expanded.
+- ReFS file ids are 128 bits; `win::file_id` uses the 64-bit index, which may not be unique there.
+- Frame navigations inside embeds are not guarded on WebView2 (wry has no `FrameNavigationStarting`
+  hook); PDFs show the fallback; existing `.obsidian` files are not replaced.
+
 ## Line counts
+
+Review r1 commit against 07e9249 (`git diff --numstat 07e9249 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/win.rs` | 378 | 9 |
+| `src-tauri/src/history.rs` (tests included) | 238 | 48 |
+| `src-tauri/src/fsutil.rs` (tests included) | 154 | 12 |
+| `src-tauri/src/vault.rs` | 119 | 10 |
+| `src-tauri/src/config_io.rs` (one Windows-only test) | 19 | 0 |
+| `src-tauri/src/edit.rs` | 15 | 0 |
+| `src-tauri/src/lockdown.rs` | 13 | 4 |
+| `rebuild/app/WINDOWS.md` | 42 | 15 |
+| **total** | **978** | **98** |
+
+Net +880 for r1 (Rust +853, docs +27), plus this notes file. The first round's counts follow.
 
 Code commit against the base (`git diff --numstat 4614a71`):
 

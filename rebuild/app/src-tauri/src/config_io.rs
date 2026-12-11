@@ -803,4 +803,23 @@ mod tests {
         assert!(fs::symlink_metadata(real.path.join(".obsidian/app.json")).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_to_string(real.path.join("Note.json")).unwrap(), "{}");
     }
+
+    /// Windows: a junction (which needs no rights to make) in place of either folder is refused,
+    /// and nothing is read, written or removed where it leads (S1208 SF review r1). Compiled, not
+    /// run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn junctions_are_refused_in_either_folder_on_windows() {
+        let dir = tmp_dir("cfgio-junction");
+        let outside = tmp_dir("cfgio-junction-out");
+        fs::write(outside.path.join("app.json"), "{\"secret\":1}").unwrap();
+        crate::fsutil::junction(&outside.path, &dir.path.join(".obsidian"));
+        crate::fsutil::junction(&outside.path, &dir.path.join(".grove"));
+        assert!(read(&dir.path, "obsidian/app.json").is_err());
+        assert!(write(&dir.path, "obsidian/app.json", "{\"a\":1}", Some(Some("{\"secret\":1}"))).is_err());
+        assert!(read(&dir.path, "app.json").is_err());
+        assert!(write(&dir.path, "app.json", "{}", None).is_err());
+        assert_eq!(names_in(&outside.path), vec!["app.json".to_string()]);
+        assert_eq!(fs::read_to_string(outside.path.join("app.json")).unwrap(), "{\"secret\":1}");
+    }
 }

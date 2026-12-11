@@ -22,7 +22,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(unix)]
 use std::ffi::CString;
 use std::ffi::OsStr;
-use std::fs::{self, File};
+// Windows reaches folders through `crate::win` only; the tests use `fs` on both.
+#[cfg(unix)]
+use std::fs;
+use std::fs::File;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -641,20 +644,36 @@ fn relocate_locked(store: &Store, from: &str, to: &str) -> Result<(), String> {
     }
     let dst_parent = parent_rel_create(&notes, &to)?;
     let dst_name = OsStr::new(to.rsplit('/').next().unwrap_or(&to)).to_os_string();
-    match dst_parent.classify(&dst_name) {
+    move_history(&src, &src_parent, &src_name, &dst_parent, &dst_name)
+}
+
+/// Move a note's or folder's history `src` (`src_name` in `src_parent`) to `dst_name` in
+/// `dst_parent`, merging it into a history already there.
+///
+/// On a volume that ignores case (Windows, macOS) `a.md` and `A.md` name one folder. Merging that
+/// folder into itself and clearing the source would erase every snapshot and pending revision
+/// (S1208 SF review r1), so when the destination is the source itself only its name changes.
+fn move_history(src: &Dir, src_parent: &Dir, src_name: &OsStr, dst_parent: &Dir, dst_name: &OsStr) -> Result<(), String> {
+    match dst_parent.classify(dst_name) {
         Err(e) if is_missing(&e) => {
-            rename_at(&src_parent, &src_name, &dst_parent, &dst_name).map_err(map_io)?;
+            rename_at(src_parent, src_name, dst_parent, dst_name).map_err(map_io)?;
             Ok(())
         }
         Err(e) => Err(map_io(e)),
         Ok(Kind::Symlink) | Ok(Kind::Other) => Err("file recovery refused to follow a symlink".into()),
         Ok(Kind::File) => Err("snapshot destination is not a directory".into()),
         Ok(Kind::Dir) => {
-            let dst = dst_parent.open_dir_child(&dst_name).map_err(map_io)?;
-            merge_dirs(&src, &dst)?;
-            clear_contents(&src)?;
-            if src_parent.same_dir(&src_name, &src)? {
-                src_parent.unlink(&src_name, true).map_err(map_io)?;
+            let dst = dst_parent.open_dir_child(dst_name).map_err(map_io)?;
+            if ident(&src.file).map_err(map_io)? == ident(&dst.file).map_err(map_io)? {
+                if src_name != dst_name {
+                    rename_at(src_parent, src_name, dst_parent, dst_name).map_err(map_io)?;
+                }
+                return Ok(());
+            }
+            merge_dirs(src, &dst)?;
+            clear_contents(src)?;
+            if src_parent.same_dir(src_name, src)? {
+                src_parent.unlink(src_name, true).map_err(map_io)?;
             }
             Ok(())
         }
@@ -1505,17 +1524,17 @@ pub(crate) enum Kind {
     Dir,
     File,
     Symlink,
+    /// A device node or fifo. Windows folders hold neither, so its `classify` never says so.
+    #[cfg_attr(windows, allow(dead_code))]
     Other,
 }
 
 /// A directory held open by descriptor; children are opened relative to it, never
-/// following a symlink. Settings files (`config_io`) use it too.
+/// following a symlink. Settings files (`config_io`) use it too. On Windows the descriptor is a
+/// folder handle, and children are reached through it with `NtCreateFile` ([`crate::win`]), never
+/// by a path that would be resolved again (S1208 SF review r1).
 pub(crate) struct Dir {
     file: File,
-    /// Windows has no `openat`: children are reached by path from here, one name at a time,
-    /// each opened without following a link or junction ([`crate::win::open_no_follow`]).
-    #[cfg(windows)]
-    path: std::path::PathBuf,
 }
 
 impl Dir {
@@ -1714,12 +1733,12 @@ impl Dir {
     pub(crate) fn open_path(path: &Path) -> io::Result<Self> {
         Ok(Self {
             file: crate::win::open_folder(path)?,
-            path: path.to_path_buf(),
         })
     }
 
     /// Windows cannot flush a folder's entries (`FlushFileBuffers` needs a folder opened for
-    /// writing); NTFS journals a rename itself. The files are flushed before they are renamed.
+    /// writing), so a rename is as durable as NTFS's own journal makes it. The files are flushed
+    /// before they are renamed.
     pub(crate) fn sync(&self) -> io::Result<()> {
         Ok(())
     }
@@ -1727,29 +1746,17 @@ impl Dir {
     fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             file: self.file.try_clone()?,
-            path: self.path.clone(),
         })
     }
 
-    /// `name` in this folder. One name only: a separator, a drive (`:`), `.` or `..` is refused.
-    fn child(&self, name: &OsStr) -> io::Result<PathBuf> {
-        let text = name.to_string_lossy();
-        if text.is_empty() || text == "." || text == ".." || text.contains(['/', '\\', ':']) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a name in this folder"));
-        }
-        Ok(self.path.join(name))
-    }
-
     pub(crate) fn open_dir_child(&self, name: &OsStr) -> io::Result<Self> {
-        let path = self.child(name)?;
         Ok(Self {
-            file: crate::win::open_no_follow(&path, true)?,
-            path,
+            file: crate::win::open_folder_at(&self.file, name)?,
         })
     }
 
     pub(crate) fn mkdir(&self, name: &OsStr) -> io::Result<()> {
-        match fs::create_dir(self.child(name)?) {
+        match crate::win::create_folder_at(&self.file, name) {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             other => other,
         }
@@ -1757,25 +1764,19 @@ impl Dir {
 
     /// The entry itself, never what a link or junction leads to.
     pub(crate) fn classify(&self, name: &OsStr) -> io::Result<Kind> {
-        let kind = fs::symlink_metadata(self.child(name)?)?.file_type();
-        Ok(if kind.is_symlink() {
-            Kind::Symlink
-        } else if kind.is_dir() {
-            Kind::Dir
-        } else if kind.is_file() {
-            Kind::File
-        } else {
-            Kind::Other
+        Ok(match crate::win::classify_at(&self.file, name)? {
+            crate::win::ChildKind::Link => Kind::Symlink,
+            crate::win::ChildKind::Folder => Kind::Dir,
+            crate::win::ChildKind::File => Kind::File,
         })
     }
 
     pub(crate) fn entries(&self) -> io::Result<Vec<std::ffi::OsString>> {
-        fs::read_dir(&self.path)?.map(|entry| entry.map(|e| e.file_name())).collect()
+        crate::win::list_at(&self.file)
     }
 
     pub(crate) fn unlink(&self, name: &OsStr, directory: bool) -> io::Result<()> {
-        let path = self.child(name)?;
-        match if directory { fs::remove_dir(&path) } else { fs::remove_file(&path) } {
+        match crate::win::remove_at(&self.file, name, directory) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             other => other,
         }
@@ -1787,7 +1788,7 @@ impl Dir {
 
     /// Rename `from` to `to` in this folder only if `to` doesn't exist, in one step.
     pub(crate) fn rename_noreplace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
-        crate::win::move_noreplace(&self.child(from)?, &self.child(to)?)
+        crate::win::rename_at(&self.file, from, &self.file, to, false)
     }
 
     /// Windows cannot swap two names in one step: always `Ok(false)`, as on a Linux file system
@@ -1797,13 +1798,13 @@ impl Dir {
         Ok(false)
     }
 
-    /// A new file; std opens a new name without following a link already put there.
+    /// A new file, never through a link already put at the name.
     pub(crate) fn create_new(&self, name: &OsStr) -> io::Result<File> {
-        fs::OpenOptions::new().write(true).create_new(true).open(self.child(name)?)
+        crate::win::create_file_at(&self.file, name)
     }
 
     pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<File> {
-        let file = crate::win::open_no_follow(&self.child(name)?, false)?;
+        let file = crate::win::open_file_at(&self.file, name)?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
         }
@@ -1813,7 +1814,7 @@ impl Dir {
 
 #[cfg(windows)]
 fn rename_at(from_dir: &Dir, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
-    fs::rename(from_dir.child(from)?, to_dir.child(to)?)
+    crate::win::rename_at(&from_dir.file, from, &to_dir.file, to, true)
 }
 
 #[cfg(unix)]
@@ -1852,7 +1853,7 @@ fn is_eloop(err: &io::Error) -> bool {
     err.raw_os_error() == Some(40)
 }
 
-/// Windows: a link or junction [`crate::win::open_no_follow`] refused.
+/// Windows: a link or junction [`crate::win`] refused to follow.
 #[cfg(windows)]
 fn is_eloop(err: &io::Error) -> bool {
     err.raw_os_error() == Some(crate::win::ERROR_CANT_RESOLVE_FILENAME)
@@ -1865,7 +1866,7 @@ pub(crate) fn is_not_dir(err: &io::Error) -> bool {
     is_eloop(err) || err.raw_os_error() == Some(20)
 }
 
-/// Windows: a link or junction, or a file where a folder was opened ([`crate::win::open_no_follow`]).
+/// Windows: a link or junction, or a file where a folder was opened ([`crate::win`]).
 #[cfg(windows)]
 pub(crate) fn is_not_dir(err: &io::Error) -> bool {
     is_eloop(err) || err.raw_os_error() == Some(crate::win::ERROR_DIRECTORY)
@@ -2214,6 +2215,7 @@ fn take_items(items: &mut VecDeque<Item>) -> Vec<Item> {
 mod tests {
     use super::*;
     use crate::fsutil::tmp_dir;
+    use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
@@ -2391,6 +2393,112 @@ mod tests {
         let right = texts(&store, "Right.md", 10, &policy);
         assert!(right.contains(&"left".to_string()) && right.contains(&"right".to_string()), "{right:?}");
         assert_eq!(files_under(&vault.path), before, "rename must not write in the vault");
+    }
+
+    /// Snapshots and pending text of `A.md` (two snapshots and a pending revision) and of
+    /// `Sub/B.md` (two snapshots), for the case-only rename tests.
+    fn history_with_pending(store: &Store) {
+        let slow = Policy { interval_ms: DEFAULT_INTERVAL_MS, ..fast() };
+        record(store, "A.md", Some("first"), "second", 1, &slow).unwrap();
+        record(store, "A.md", Some("second"), "third", 2, &slow).unwrap();
+        record(store, "Sub/B.md", Some("b1"), "b2", 3, &slow).unwrap();
+    }
+
+    fn pending_text(hist: &Path, rel: &str) -> String {
+        fs::read_to_string(hist.join("notes").join(rel).join("pending.snap")).unwrap()
+    }
+
+    #[test]
+    fn a_history_moved_onto_itself_keeps_its_snapshots_and_pending_text() {
+        // S1208 SF review r1: on a volume that ignores case, renaming `a.md` to `A.md` finds the
+        // source folder as its own destination, and merging it into itself then clearing the
+        // source erased it. Linux has one name per folder, so the move here reaches that folder
+        // by its own name, which is the case that rename meets.
+        let vault = tmp_dir("fr-self-v");
+        let hist = tmp_dir("fr-self-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        history_with_pending(&store);
+        let before = files_under(&hist.path);
+        assert!(before.iter().any(|f| f.ends_with("A.md/pending.snap")), "{before:?}");
+        let root = open_existing(&store.history_root).unwrap().unwrap();
+        let notes = open_notes(&root, false).unwrap().unwrap();
+        for name in ["A.md", "Sub"] {
+            let src = open_rel(&notes, name, false).unwrap().unwrap();
+            move_history(&src, &notes, OsStr::new(name), &notes, OsStr::new(name)).unwrap();
+        }
+        assert_eq!(files_under(&hist.path), before);
+        assert_eq!(pending_text(&hist.path, "A.md"), "third");
+        let slow = Policy { interval_ms: DEFAULT_INTERVAL_MS, ..fast() };
+        assert_eq!(texts(&store, "A.md", 3, &slow), vec!["second".to_string(), "first".to_string()]);
+        assert_eq!(texts(&store, "Sub/B.md", 4, &slow), vec!["b2".to_string(), "b1".to_string()]);
+    }
+
+    /// Windows (NTFS ignores case): a case-only rename of a note and of a folder keeps every
+    /// snapshot and the pending text under the new spelling. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_case_only_rename_keeps_the_history_on_windows() {
+        let vault = tmp_dir("fr-case-v");
+        let hist = tmp_dir("fr-case-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        history_with_pending(&store);
+        relocate(&store, "A.md", "a.md").unwrap();
+        relocate(&store, "Sub", "sub").unwrap();
+        let names = fs::read_dir(hist.path.join("notes")).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>();
+        assert!(names.contains(&"a.md".into()) && names.contains(&"sub".into()), "{names:?}");
+        assert_eq!(pending_text(&hist.path, "a.md"), "third");
+        let slow = Policy { interval_ms: DEFAULT_INTERVAL_MS, ..fast() };
+        assert_eq!(texts(&store, "a.md", 3, &slow), vec!["second".to_string(), "first".to_string()]);
+        assert_eq!(texts(&store, "sub/B.md", 4, &slow), vec!["b2".to_string(), "b1".to_string()]);
+    }
+
+    /// Windows: a junction anywhere in the history's chain is refused, and nothing is written or
+    /// deleted where it leads (S1208 SF review r1). Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_the_history_is_refused_on_windows() {
+        let vault = tmp_dir("fr-junction-v");
+        let hist = tmp_dir("fr-junction-h");
+        let outside = tmp_dir("fr-junction-out");
+        fs::create_dir_all(outside.path.join("A.md")).unwrap();
+        fs::write(outside.path.join("A.md/1.snap"), "outside").unwrap();
+        crate::fsutil::junction(&outside.path, &hist.path.join("notes"));
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let before = files_under(&outside.path);
+        assert!(record(&store, "A.md", Some("old"), "new", 1, &fast()).is_err());
+        assert!(relocate(&store, "A.md", "B.md").is_err());
+        assert!(list(&store, 2, &fast()).is_err());
+        assert_eq!(files_under(&outside.path), before);
+        // A clear removes the junction itself, never what it leads to.
+        let _ = clear(&store);
+        assert_eq!(files_under(&outside.path), before);
+    }
+
+    /// Windows: a folder handle keeps its place when a folder above it is moved and a junction
+    /// put in its stead; Windows may also refuse that move while the handle is open. Either way
+    /// nothing reaches the junction's target (S1208 SF review r1). Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_handle_ignores_a_junction_put_above_it_on_windows() {
+        let hist = tmp_dir("fr-swap-h");
+        let outside = tmp_dir("fr-swap-out");
+        fs::create_dir_all(outside.path.join("b")).unwrap();
+        fs::create_dir_all(hist.path.join("a/b")).unwrap();
+        let held = open_existing(&hist.path.join("a/b")).unwrap().unwrap();
+        let moved = fs::rename(hist.path.join("a"), hist.path.join("moved")).is_ok();
+        if moved {
+            crate::fsutil::junction(&outside.path, &hist.path.join("a"));
+        }
+        let mut file = held.create_new(OsStr::new("x")).unwrap();
+        file.write_all(b"x").unwrap();
+        drop(file);
+        held.mkdir(OsStr::new("y")).unwrap();
+        held.rename_noreplace(OsStr::new("x"), OsStr::new("z")).unwrap();
+        assert_eq!(held.entries().unwrap().len(), 2);
+        held.unlink(OsStr::new("z"), false).unwrap();
+        let home = hist.path.join(if moved { "moved/b" } else { "a/b" });
+        assert!(home.join("y").is_dir() && !home.join("z").exists());
+        assert!(files_under(&outside.path) == vec!["dir:b".to_string()], "{:?}", files_under(&outside.path));
     }
 
     #[test]
@@ -2982,6 +3090,88 @@ mod tests {
         assert!(!called);
         assert!(matches!(result, crate::vault::NoteWrite::Saved));
         assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "restored");
+    }
+
+    /// S1208 SF review r1: the restore Windows takes, with no exchange (the note moved aside,
+    /// judged as the exchange judges the file it displaces, and the restored bytes put in only
+    /// while the path is free), run here through a refused exchange. The outcomes of the exchange
+    /// tests above, a file created meanwhile kept, and no temp or aside left.
+    #[test]
+    fn a_restore_without_an_exchange_moves_the_note_aside_and_judges_it() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::fsutil::refuse_exchange(None);
+                crate::fsutil::before_rename(None);
+                crate::fsutil::on_step("restore-aside", None);
+            }
+        }
+        let _reset = Reset;
+        let leftovers = |dir: &Path| {
+            let mut out = grove_temps(dir);
+            out.extend(fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("grove-aside")));
+            out
+        };
+        let restore = |label: &str, hook: Option<&'static str>, approved: &[String], keep: Result<(), String>| {
+            let dir = tmp_dir(label);
+            let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+            vault.create_note("A.md", "seen").unwrap();
+            let version = vault.note_version("A.md").unwrap().unwrap();
+            crate::fsutil::refuse_exchange(Some(95));
+            if let Some(text) = hook {
+                crate::fsutil::before_rename(Some(Box::new(move |path| fs::write(path, text).unwrap())));
+            }
+            let mut kept = Vec::new();
+            let result = vault
+                .write_note_expected("A.md", "restored", Some(version), approved, &mut |rel, text| {
+                    assert_eq!(rel, "A.md");
+                    kept.push(text.to_string());
+                    keep.clone()
+                })
+                .unwrap();
+            crate::fsutil::refuse_exchange(None);
+            let on_disk = fs::read_to_string(dir.path.join("A.md")).unwrap();
+            assert!(leftovers(&dir.path).is_empty(), "{label}: {:?}", leftovers(&dir.path));
+            (result, kept, on_disk)
+        };
+        // Nothing else wrote: restored.
+        let (result, kept, on_disk) = restore("fr-move-plain", None, &[], Ok(()));
+        assert!(matches!(result, crate::vault::NoteWrite::Saved));
+        assert!(kept.is_empty());
+        assert_eq!(on_disk, "restored");
+        // Replaced after the identity check: that version is stored, then restored over.
+        let (result, kept, on_disk) = restore("fr-move-unseen", Some("unseen"), &[], Ok(()));
+        assert!(matches!(result, crate::vault::NoteWrite::Saved));
+        assert_eq!(kept, vec!["unseen".to_string()]);
+        assert_eq!(on_disk, "restored");
+        // ...and when it cannot be stored, it goes back where it was.
+        let (result, _, on_disk) = restore("fr-move-back", Some("unseen"), &[], Err("full".into()));
+        assert!(matches!(result, crate::vault::NoteWrite::Conflict { preserved: None, version: Some(_) }));
+        assert_eq!(on_disk, "unseen");
+        // A text the editor already holds is not stored again.
+        let (result, kept, on_disk) = restore("fr-move-crlf", Some("a\r\nb"), &["a\nb".into()], Ok(()));
+        assert!(matches!(result, crate::vault::NoteWrite::Saved));
+        assert!(kept.is_empty());
+        assert_eq!(on_disk, "restored");
+
+        // A note created at the path while it was empty stays; the version set aside is stored.
+        let dir = tmp_dir("fr-move-taken");
+        let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        vault.create_note("A.md", "seen").unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        crate::fsutil::refuse_exchange(Some(95));
+        crate::fsutil::on_step("restore-aside", Some(Box::new(|path| fs::write(path, "theirs").unwrap())));
+        let mut kept = Vec::new();
+        let result = vault
+            .write_note_expected("A.md", "restored", Some(version), &[], &mut |_, text| {
+                kept.push(text.to_string());
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(result, crate::vault::NoteWrite::Conflict { preserved: None, version: None }));
+        assert_eq!(kept, vec!["seen".to_string()]);
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "theirs");
+        assert!(leftovers(&dir.path).is_empty(), "{:?}", leftovers(&dir.path));
     }
 
     #[test]

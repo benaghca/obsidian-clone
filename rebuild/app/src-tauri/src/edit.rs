@@ -448,6 +448,13 @@ impl crate::vault::Vault {
                 Ok(file) => file,
                 Err(e) => return Ok(EditResult::refused(e.to_string())),
             };
+            // Windows keeps no file identity or change time in `Metadata` (S1208 SF review r1):
+            // the handle read from gives them, and the path is checked against it below.
+            #[cfg(windows)]
+            let read_id = match crate::win::identity(&file) {
+                Ok(id) => id,
+                Err(e) => return Ok(EditResult::refused(e.to_string())),
+            };
             let mut bytes = Vec::with_capacity(md.len() as usize);
             if let Err(e) = file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes) {
                 return Ok(EditResult::refused(e.to_string()));
@@ -466,6 +473,10 @@ impl crate::vault::Vault {
                 Err(_) => continue,
             };
             if !same_file(&md, &read_stamp) {
+                continue;
+            }
+            #[cfg(windows)]
+            if !crate::win::path_has(&full, read_id) {
                 continue;
             }
             let mut prepared = edit_property(&text, edit);
@@ -487,6 +498,10 @@ impl crate::vault::Vault {
                 Err(_) => continue,
             };
             if !same_file(&read_stamp, &final_stamp) {
+                continue;
+            }
+            #[cfg(windows)]
+            if !crate::win::path_has(&full, read_id) {
                 continue;
             }
             prepared.result.stamp(fsutil::mtime_ms(&final_stamp));

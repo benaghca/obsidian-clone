@@ -57,6 +57,8 @@ pub enum NavFrame {
     /// Embedded frame. Allowed when the origin was registered. Constructed by the guard table.
     #[allow(dead_code)]
     Child,
+    /// WebKitGTK's navigation callback. WebView2's is always `Main` (the window's `on_navigation`).
+    #[cfg_attr(windows, allow(dead_code))]
     Unknown,
 }
 
@@ -344,16 +346,23 @@ fn build_window(
     frame_flags.insert(label, Arc::clone(&pdf_frames));
     let window = WebviewWindowBuilder::from_config(app, &config)?
         .on_navigation(move |url| {
-            // Unknown: this callback cannot tell the main frame from a subframe. The response
-            // policy hook below refuses a main-frame document that is not the app. The PDF
-            // exception stays off until that hook is connected on this window.
+            // WebKitGTK: Unknown, this callback cannot tell the main frame from a subframe. The
+            // response policy hook below refuses a main-frame document that is not the app. The
+            // PDF exception stays off until that hook is connected on this window.
+            #[cfg(not(windows))]
+            let place = NavFrame::Unknown;
+            // WebView2: wry 0.57 connects this callback to the main WebView's
+            // `NavigationStarting` only, so it is always the main frame, and only the app may load
+            // there (S1208 SF review r1). Frames are not seen here at all.
+            #[cfg(windows)]
+            let place = NavFrame::Main;
             let allowed = navigation_allowed(
                 url,
                 dev_url.as_ref(),
                 &frames,
                 &pdf_nav,
                 pdf_frames_nav.load(Ordering::Acquire),
-                NavFrame::Unknown,
+                place,
                 &nav_label,
             );
             if !allowed {

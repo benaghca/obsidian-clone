@@ -88,6 +88,25 @@ fn ignored_component(name: &str) -> bool {
     SKIP_DIRS.contains(&name) || name.contains(TEMP_MARK) || name.ends_with(ASIDE_MARK)
 }
 
+/// A folder of [`SKIP_DIRS`], as [`ignored_component`] compares them: on Windows in any case, so
+/// the startup sweeps skip `.OBSIDIAN` as the page does (S1208 SF review r1).
+fn skip_dir(name: &str) -> bool {
+    #[cfg(windows)]
+    let name = name.to_ascii_lowercase();
+    #[cfg(windows)]
+    let name = name.as_str();
+    SKIP_DIRS.contains(&name)
+}
+
+/// `.grove` ([`CONFIG_DIR`]); on Windows in any case.
+fn is_config_dir(name: &str) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(CONFIG_DIR)
+    } else {
+        name == CONFIG_DIR
+    }
+}
+
 /// A name Windows would not keep as written: a trailing dot or space (dropped, so `.obsidian.`
 /// is `.obsidian`), a character Windows forbids (`* ? " < > |`, control characters; `:` and `\`
 /// are refused on every target), or a device name (`CON`, `NUL`, `COM1`, `LPT1`..., with any
@@ -129,9 +148,14 @@ pub fn resolve_in_vault(root: &Path, rel: &str) -> Result<(String, PathBuf), Str
     Ok((rel, full))
 }
 
-/// Vault-relative form of an absolute path, or `None` when it is outside or ignored.
+/// Vault-relative form of an absolute path, or `None` when it is outside or ignored. On Windows a
+/// path that spells the root another way (`\\?\` or plain, `/` or `\`, another case) is inside
+/// too ([`windows_rel`]), so a watcher event is never dropped for its spelling.
 pub fn rel_of(root: &Path, path: &Path) -> Option<String> {
-    let rel = path.strip_prefix(root).ok()?;
+    let rel = path.strip_prefix(root).ok().map(Path::to_path_buf);
+    #[cfg(windows)]
+    let rel = rel.or_else(|| windows_rel(root.to_str()?, path.to_str()?).map(PathBuf::from));
+    let rel = rel?;
     if rel.as_os_str().is_empty() {
         return None;
     }
@@ -160,8 +184,9 @@ fn ensure_inside(root: &Path, full: &Path) -> Result<(), String> {
 }
 
 /// `path` with every link resolved, as [`Path::canonicalize`]. On Windows the `\\?\` form that
-/// gives is turned back into the plain one (`C:\…`, `\\server\share\…`) where that names the
-/// same place, so the vault root, and every path compared with it, has the form the user knows.
+/// gives is turned back into the plain one (`C:\…`, `\\server\share\…`) only where the plain one
+/// names the same place ([`plain_windows_path`]); otherwise it stays as it is, so the path Grove
+/// reads and writes through is never another one (S1208 SF review r1).
 pub fn canonical(path: &Path) -> io::Result<PathBuf> {
     let real = path.canonicalize()?;
     #[cfg(windows)]
@@ -172,16 +197,60 @@ pub fn canonical(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// The plain form of a `\\?\` path: `\\?\C:\a` is `C:\a`, `\\?\UNC\srv\share\a` is
-/// `\\srv\share\a`. `None` for anything else (a volume GUID path, a device path), which stays as
-/// it is. Plain strings, so Linux tests it.
+/// `\\srv\share\a`. `None` where the plain form would name another place or none, so the path
+/// stays as it is: a volume GUID or device path, a name the plain form changes (a trailing dot or
+/// space, a device name; [`windows_unsafe_component`]), or a path too long for the plain form.
+/// Plain strings, so Linux tests it.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn plain_windows_path(path: &str) -> Option<String> {
     let rest = path.strip_prefix(r"\\?\")?;
-    if let Some(unc) = rest.strip_prefix(r"UNC\") {
-        return Some(format!(r"\\{unc}"));
+    let (plain, names) = if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        (format!(r"\\{unc}"), unc.split('\\').skip(2))
+    } else {
+        let bytes = rest.as_bytes();
+        if !(bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\') {
+            return None;
+        }
+        (rest.to_string(), rest.split('\\').skip(1))
+    };
+    let lossless = plain.len() < 248 && !names.filter(|name| !name.is_empty()).any(windows_unsafe_component);
+    lossless.then_some(plain)
+}
+
+/// `path` relative to `root`, `/`-separated, when `path` is inside `root` by a spelling Windows
+/// takes for the same folder: `\\?\` or plain, `\\?\UNC\` or `\\`, `/` or `\`, any case. `None`
+/// when it is not inside, or is `root` itself. A name differing in a trailing dot or space is
+/// another folder. 8.3 short names are not expanded. Plain strings, so Linux tests it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_rel(root: &str, path: &str) -> Option<String> {
+    fn parts(path: &str) -> (bool, Vec<String>) {
+        let path = path.replace('/', "\\");
+        let (unc, rest) = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            (true, rest)
+        } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+            (false, rest)
+        } else if let Some(rest) = path.strip_prefix(r"\\") {
+            (true, rest)
+        } else {
+            (false, path.as_str())
+        };
+        (unc, rest.split('\\').filter(|name| !name.is_empty()).map(str::to_string).collect())
     }
-    let bytes = rest.as_bytes();
-    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\').then(|| rest.to_string())
+    let (root_unc, root) = parts(root);
+    let (path_unc, path) = parts(path);
+    if root_unc != path_unc || root.is_empty() || path.len() <= root.len() {
+        return None;
+    }
+    root.iter().zip(&path).all(|(a, b)| a.to_lowercase() == b.to_lowercase()).then(|| path[root.len()..].join("/"))
+}
+
+/// A 64-bit file index in the 53 bits a JavaScript number holds exactly: the bits above 53 xored
+/// into the low ones. Windows file identities go to the page this way ([`crate::win`]). Plain
+/// arithmetic, so Linux tests it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn fold_53(index: u64) -> u64 {
+    const MASK: u64 = (1 << 53) - 1;
+    (index & MASK) ^ (index >> 53)
 }
 
 /// Largest settings file the config commands read or write.
@@ -761,7 +830,7 @@ pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if kind.is_dir() {
-            if !SKIP_DIRS.contains(&name.as_ref()) {
+            if !skip_dir(&name) {
                 done.extend(recover_asides(&entry.path())?);
             }
             continue;
@@ -1078,7 +1147,7 @@ pub fn sweep_temps(root: &Path) -> io::Result<usize> {
             // settings saves leave temps there, and those are swept. `.obsidian` is never
             // swept by path: `config_io` removes its own dead temps there, through the folder
             // handle, for the allowlisted files only.
-            let skipped = SKIP_DIRS.contains(&name.as_ref()) && name.as_ref() != CONFIG_DIR;
+            let skipped = skip_dir(&name) && !is_config_dir(&name);
             if !skipped {
                 removed += sweep_temps(&entry.path())?;
             }
@@ -1152,6 +1221,13 @@ pub fn expand_user(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(path)
+}
+
+/// Tests on Windows: a junction at `link` to `target` (made by `mklink /J`, which needs no rights).
+#[cfg(all(test, windows))]
+pub fn junction(target: &Path, link: &Path) {
+    let out = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(link).arg(target).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
 }
 
 #[cfg(test)]
@@ -1385,6 +1461,66 @@ mod tests {
         for kept in [r"C:\Users\chris", r"\\server\share", r"\\?\Volume{0b1c}\Vault", r"\\?\GLOBALROOT\Device\X", r"\\?\C:", "/home/chris"] {
             assert_eq!(plain_windows_path(kept), None, "{kept}");
         }
+        // S1208 SF review r1: where the plain form names another place, the `\\?\` one stays.
+        let long = format!(r"\\?\C:\{}", "a".repeat(250));
+        for lossy in [
+            r"\\?\C:\Vault.",
+            r"\\?\C:\Vault \Notes",
+            r"\\?\C:\Users\CON\Vault",
+            r"\\?\C:\Users\nul.txt",
+            r"\\?\UNC\server\share\Vault.",
+            long.as_str(),
+        ] {
+            assert_eq!(plain_windows_path(lossy), None, "{lossy}");
+        }
+        assert_eq!(plain_windows_path(r"\\?\UNC\server\share.\Vault").as_deref(), Some(r"\\server\share.\Vault"));
+    }
+
+    /// S1208 SF review r1: a watcher event under the vault is inside it however Windows spells
+    /// the root, and only then.
+    #[test]
+    fn windows_event_paths_match_the_root_however_it_is_spelled() {
+        for (root, path) in [
+            (r"C:\Users\chris\Vault", r"C:\Users\chris\Vault\Notes\A.md"),
+            (r"C:\Users\chris\Vault", r"c:\users\CHRIS\vault\Notes\A.md"),
+            (r"C:\Users\chris\Vault", r"\\?\C:\Users\chris\Vault\Notes\A.md"),
+            (r"\\?\C:\Users\chris\Vault", r"C:/Users/chris/Vault/Notes/A.md"),
+            (r"\\server\share\Vault", r"\\?\UNC\server\share\Vault\Notes\A.md"),
+            (r"\\?\UNC\Server\Share\Vault\", r"\\server\share\vault\Notes\A.md"),
+        ] {
+            assert_eq!(windows_rel(root, path).as_deref(), Some("Notes/A.md"), "{root} {path}");
+        }
+        for (root, path) in [
+            (r"C:\Users\chris\Vault", r"C:\Users\chris\Vault"),
+            (r"C:\Users\chris\Vault", r"C:\Users\chris\Vault2\A.md"),
+            (r"C:\Users\chris\Vault", r"C:\Users\chris\Vault.\A.md"),
+            (r"C:\Users\chris\Vault", r"D:\Users\chris\Vault\A.md"),
+            (r"\\server\share\Vault", r"C:\server\share\Vault\A.md"),
+            (r"C:\Users\chris\Vault", r"\\C:\Users\chris\Vault\A.md"),
+            ("", r"C:\A.md"),
+        ] {
+            assert_eq!(windows_rel(root, path), None, "{root} {path}");
+        }
+        // Linux paths keep their plain prefix match, case and all.
+        let root = Path::new("/tmp/Vault");
+        assert_eq!(rel_of(root, Path::new("/tmp/Vault/Notes/A.md")).as_deref(), Some("Notes/A.md"));
+        assert_eq!(rel_of(root, Path::new("/tmp/vault/Notes/A.md")).is_some(), cfg!(windows));
+    }
+
+    /// S1208 SF review r1: a Windows file index passes 2^53 once its NTFS sequence number does;
+    /// the page keeps it as a JavaScript number, so it goes there folded.
+    #[test]
+    fn file_indexes_fold_into_what_a_javascript_number_holds() {
+        const SAFE: u64 = (1 << 53) - 1;
+        for small in [0, 1, 12_345, SAFE] {
+            assert_eq!(fold_53(small), small);
+        }
+        let ntfs = |sequence: u64, record: u64| (sequence << 48) | record;
+        for index in [ntfs(40, 7), ntfs(41, 7), ntfs(0xffff, 1 << 47), u64::MAX] {
+            assert!(fold_53(index) <= SAFE, "{index:x}");
+        }
+        assert_ne!(fold_53(ntfs(40, 7)), fold_53(ntfs(41, 7)));
+        assert_ne!(fold_53(ntfs(40, 7)), fold_53(ntfs(40, 8)));
     }
 
     /// S1208 SF: Linux names keep their case; only Windows folds it for the hidden folders.
@@ -1394,6 +1530,12 @@ mod tests {
         assert_eq!(is_ignored_rel("Notes/.Git/config"), cfg!(windows));
         assert_eq!(is_ignored_rel("a/.NOTE.MD.1.2.GROVE-TMP"), cfg!(windows));
         assert!(is_ignored_rel(".obsidian/app.json"));
+        // The startup sweeps compare the same way (S1208 SF review r1).
+        assert_eq!(skip_dir(".OBSIDIAN"), cfg!(windows));
+        assert_eq!(skip_dir(".Trash"), cfg!(windows));
+        assert!(skip_dir(".obsidian") && skip_dir(".grove") && !skip_dir("Notes"));
+        assert_eq!(is_config_dir(".GROVE"), cfg!(windows));
+        assert!(is_config_dir(".grove") && !is_config_dir(".obsidian"));
     }
 
     #[test]
