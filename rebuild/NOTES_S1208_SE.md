@@ -79,7 +79,7 @@ complaint. So:
 
 ## Change
 
-`src/editor/config.ts` (+61/−3 after review r1): `leaveQuote`, run by the Enter binding in
+`src/editor/config.ts` (+69/−3 after review r2): `leaveQuote`, run by the Enter binding in
 `continueList` ahead of `continueMarkup`. It matches a line of only `>` marks with spaces and tabs,
 and checks in the parse tree that every `>` is a `QuoteMark` (not code, HTML or text). Then it makes
 one change: the line becomes `outer` (no paragraph above), or `outer` trimmed, a line break, and
@@ -136,8 +136,8 @@ Screenshots: `/tmp/grove-s1208-se-shots/` (before-1, after-1, after-2). They are
 
 ## Net line change
 
-+258/−4 in `rebuild/app` against c8158f5: code +61/−3, tests +196, `package.json` ±1 (review r1 added
-+96/−18 of it).
++320/−5 in `rebuild/app` against c8158f5: code +69/−3, tests +250/−1, `package.json` ±1. Review r1
+added +96/−18 of it, and review r2 added +71/−10.
 
 ## Known gaps
 
@@ -223,3 +223,75 @@ inside a quote.
 
 **Integration note (not done now):** `package.json` conflicts with main e9cb453, whose test line has
 test-bases-picker-keys and test-s1208-sd. Keep every test command from both sides, with test-s1208-se.
+
+## Review r2 fixes
+
+Codex review SE r2 of 0b493a2 (FAIL). Fixed in 27889a4 and 4927bc2, on `rebuild/s1208-se` only; main
+(e9cb453) not integrated.
+
+**Blocker: a nonbreaking space lost at a caret that is not the main one.** The copy CodeMirror reads
+covered only the main caret's line and the one above. With carets after the U+00A0 in `> a\n>  `
+and after `b` in `\n> b` (the main caret), CodeMirror trimmed the U+00A0 on the real text.
+`continueMarkupKeepingText` now checks every caret's line and the line above it. If any holds such a
+character, the copy covers the span from the first to the last of those lines. Now
+`> a\n>  \n\n> b` with both carets gives `> a\n>  \n> \n\n> b\n> `.
+
+**Should-fix 2: the placeholder made Markdown.** `x` turned `- [U+00A0] text` into a task in the copy,
+so CodeMirror wrote `- [ ] `. The placeholder is now `a`: no list, quote or task mark, and no task box,
+is made of it. CodeMirror builds what it inserts only from spaces, digits and marks it matched, so the
+placeholder never reaches the note. Lezer's block parser takes U+00A0 as text just like a letter
+(`space()` is only space, tab, CR and LF), so the copy's quotes and lists are the note's own.
+`- [U+00A0] text` ⏎ now gives a plain `- `.
+
+**Should-fix 3: the default Enter after CodeMirror's command declines.** This is out of scope here and
+pre-existing. CodeMirror's `insertNewlineAndIndent` (`@codemirror/commands`) is the default Enter when
+the markup command declines: in fenced code, in a plain paragraph, or everywhere with Smart lists
+off. It takes `\s` after the caret, and before it when only whitespace is there, so it can drop a
+U+00A0 there too, as it did before SE. SE's guarantee is for Enter through the Smart lists binding
+in quotes and lists. Covering the default Enter would mean a binding ahead of every other Enter handler
+(tables, suggestions, math), which is beyond a quote fix.
+
+**Should-fix 4: keep Enter cheap.**
+- Without an odd space on a caret's line or the line above it, Enter goes straight to CodeMirror.
+  The check is one regex over two lines per caret.
+- With one, the copy is a single change over those lines, not one per character. So the word count
+  (`counts.ts`) updates incrementally from the lines around it, as for a typed letter, instead of
+  recounting the note.
+- Measured on a 5000-line note (2500 paragraphs), parsed, 30 runs each, Enter run through the
+  installed keymap (median / max):
+
+  | Enter on | c8158f5 | 0b493a2 (r1) | now |
+  |---|---|---|---|
+  | a plain line | 0.043 / 0.78 ms | 0.042 / 0.86 ms | 0.033–0.043 / 0.87 ms |
+  | a quote line | 0.95 / 3.4 ms | 0.84 / 3.5 ms | 0.83–1.06 / 3.7 ms |
+  | a quote line with U+00A0, U+00A0 on the line above | 0.82 / 1.0 ms (the character lost) | 2.37 / 5.1 ms | 1.53 / 3.1 ms |
+  | the same, four U+00A0 | 0.94 / 1.3 ms (lost) | 2.27 / 4.8 ms | 1.46 / 3.0 ms |
+
+  The measuring test was temporary and is not committed. test-friction's Enter budgets pass in the full
+  run: Enter on a list item painted in 17 ms, and on a plain line in a long note just opened, in 25 ms.
+  Ordinary typing does not go through this path.
+
+**Nit:** `config.test.ts` runs the same checks for U+2007, U+202F, U+3000 and U+FEFF: an empty-looking
+quote line, the character before the caret, and an empty-looking list item.
+
+**Tests:**
+- `config.test.ts`: the `- [U+00A0] text` bullet, the other spaces, and a new test "Enter with
+  several carets keeps a nonbreaking space at every one of them". It has three two-caret notes: the
+  U+00A0 at the other caret only, U+00A0 at both, and a quote and a list item.
+- `scripts/test-s1208-se.mjs`, now 33 checks:
+  - The bullet is typed with key events, including the U+00A0.
+  - Two carets: a click after the U+00A0, then a real Ctrl+click on `> b`, which becomes the main
+    caret (checked). After Enter the editor and the saved file are both `> a\n>  \n> \n\n> b\n> `.
+- Results: all 33 pass. On 0b493a2, 3 fail (the bullet and both two-caret checks). On c8158f5, 22
+  fail. tsc and vitest pass (141 files, 2206 tests).
+- Real app (private headless sway; U+00A0 typed with `wtype` on its socket). For Ctrl+click I added a
+  `ctrlclick` command to my copy of the virtual input helper.
+  - `- [`, U+00A0, End, ` text`, ⏎, `next` saved `- [\302\240] text\n- next`.
+  - In "SE Carets" (`> a\n> \302\240\n\n> b`): a click at the end of line 2, Ctrl+click at the end of
+    line 4 (screenshot r2-3: two carets), ⏎. Saved `> a\n> \302\240\n> \n\n> b\n> `.
+- Full list: 124 of 128 commands exit 0, including test-s1208-se, test-friction, tsc and vitest. The
+  other four are the pre-existing r27a, r27g, canvas-notes and math failures listed above.
+  test-bases-card-links passed this time.
+
+**Integration note (not done now):** `package.json` still conflicts with main e9cb453. Keep every test
+command from both sides (test-bases-picker-keys, test-s1208-sd and test-s1208-se).
