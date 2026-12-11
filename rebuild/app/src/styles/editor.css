@@ -580,6 +580,22 @@ sup.cm-footnote-ref a.cm-footnote {
 .cm-search.is-replacing [name=toggle-replace] .svg-icon {
   transform: rotate(90deg);
 }
+.cm-editor .cm-panel.cm-search .cm-search-text-button {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: var(--radius-s);
+  color: var(--text-normal);
+  background: var(--interactive-normal);
+  box-shadow: var(--input-shadow);
+  font-size: var(--font-ui-small);
+  cursor: pointer;
+}
+.cm-editor .cm-panel.cm-search .cm-search-text-button:hover {
+  background: var(--interactive-hover);
+}
+.cm-editor .cm-panel.cm-search .cm-search-text-button:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+}
 
 /* Reading view's rhythm (editor/render.ts rhythm): blocks 16px apart however
    many blank lines are between them, 40px above a heading. Headings keep Live

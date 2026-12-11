@@ -9,7 +9,7 @@ import { EditorView } from "@codemirror/view";
 import { api } from "./api";
 import { writeVaultNote } from "./vaultWrite";
 import type { ViewMode } from "./editor/editor";
-import { headingPos } from "./editor/headings";
+import { headingPos, isBlockTarget } from "./editor/headings";
 import type { EditorHost, EmbedHost, PropertyHost } from "./editor/host";
 import { isDrawingPath } from "./drawing/render";
 import { IMAGE_EXT } from "./editor/embeds";
@@ -71,6 +71,8 @@ export class Workspace {
   private opens = new WeakMap<Group, symbol>();
   private changes = listeners<[Change, Group?]>();
   private moves = listeners<[(path: string) => string]>();
+  private headingJumps = listeners<[EditorView, number]>();
+  private selections = listeners<[EditorView]>();
   private shownKey = "";
   private closed: ClosedTab[] = [];
   /** A new empty tab's tab it was opened from: closing it while still empty goes back there. */
@@ -86,6 +88,7 @@ export class Workspace {
       },
       loaded: () => this.settle(),
       changed: () => this.emit("doc"),
+      selected: (view) => this.selections.emit(view),
       saved: (path) => this.vault.written(path),
       keepCopy: (path, text) => keepConflictCopy(this, path, text),
       copied: () => void this.vault.refreshFiles(),
@@ -649,10 +652,13 @@ export class Workspace {
     const selection = line && opts.ch ? { anchor: clamp(opts.ch[0]), head: clamp(opts.ch[1]) } : { anchor: pos };
     // Within the note on screen the jump glides; into a just-switched note
     // it lands at once, so the first frame already shows the target.
-    if (alreadyShown) this.jumpTo(selection);
+    // A heading lands at the top of the view (Obsidian); a line, a match or a block (#^id) lands in the middle.
+    const y = line || isBlockTarget(opts.heading!) ? "center" : "start";
+    if (alreadyShown) this.jumpTo(selection, y);
     else {
-      view.dispatch({ selection, effects: EditorView.scrollIntoView(selection.anchor, { y: "center" }) });
+      view.dispatch({ selection, effects: EditorView.scrollIntoView(selection.anchor, y === "start" ? { y, yMargin: 0 } : { y }) });
       view.focus();
+      if (y === "start") this.headingJumps.emit(view, selection.anchor);
     }
   }
 
@@ -668,11 +674,25 @@ export class Workspace {
     this.show(group, tab, layoutChanged);
   }
 
-  /** Put the caret (or a selection) in the active pane's note and glide it into view. */
-  jumpTo(selection: { anchor: number; head?: number }) {
+  /** Put the caret (or a selection) in the active pane's note and glide it into view (a heading: to the top). */
+  jumpTo(selection: { anchor: number; head?: number }, y: "center" | "start" = "center") {
     this.view.dispatch({ selection });
-    void this.editors.glide(this.activeGroup, selection.anchor);
+    void this.editors.glide(this.activeGroup, selection.anchor, y);
     this.view.focus();
+    if (y === "start") this.headingJumps.emit(this.view, selection.anchor);
+  }
+
+  /**
+   * Called after a jump to a heading (an outline click or a heading link) with the editor and the
+   * heading's position, once the caret is on it. The scroll may not change (the outline uses this).
+   */
+  onHeadingJump(fn: (view: EditorView, pos: number) => void): () => void {
+    return this.headingJumps.on(fn);
+  }
+
+  /** Called when an editor's selection is set or its text changes, from any source (keys, pointer, commands). */
+  onSelection(fn: (view: EditorView) => void): () => void {
+    return this.selections.on(fn);
   }
 
   /**
