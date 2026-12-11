@@ -102,12 +102,15 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // Parts the field took digits for that don't fit (13 as a month, which WebKitGTK shows as 12) or a year
   // of fewer than four digits: such a value isn't written. Cleared by leaving, or a calendar choice.
   const bad = new Set<Num>();
-  // The key down that the field may take as a change (a digit, a letter for AM/PM, Backspace, Up...),
-  // by its code: the input event that comes before its own keyup is that typing. Another key's keyup
-  // doesn't end it; its input, any other keydown, a click or leaving does. Any other input event (no
-  // such key: the calendar takes the keys while it is open) is a choice.
-  let expect: string | null = null;
+  // The keys down that the field may take as a change (a digit, a letter for AM/PM, Backspace, Up...),
+  // by code, oldest first: an input event while one is down is typing, and is taken as the oldest's.
+  // A key's own keyup ends its mark; so do a click, leaving, and a key that may open the calendar.
+  // Other keys (Shift, Tab between parts, F2) leave the marks alone. Any other input event (no such
+  // key: the calendar takes the keys while it is open) is a choice.
+  let marks: string[] = [];
   const keyOf = (e: KeyboardEvent) => e.code || e.key;
+  const edits = (e: KeyboardEvent) =>
+    (e.key.length === 1 && e.key !== " ") || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(e.key);
   // The seconds were set in this edit (typed, stepped or cleared): typing the minutes keeps them.
   let secondsSet = false;
 
@@ -148,8 +151,8 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     commit();
     saved = input.value;
   };
-  // Leaving (or a click on a whole draft): a whole, real date is written, typed here or by the field
-  // itself; anything else goes back to the value saved before the typing began.
+  // Leaving: a whole, real date is written, typed here or by the field itself; anything else goes back
+  // to the value saved before the typing began.
   const finish = () => {
     // A digit the field took that sent no input event (it changed nothing) is placed first.
     if (!parts && before) learn(before);
@@ -163,7 +166,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     }
     reset();
     bad.clear();
-    expect = null;
+    marks = [];
   };
   // Where the field put the digit typed over `was`: the part that changed, or else the part it is on.
   const learn = (was: string) => {
@@ -201,10 +204,11 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     save();
   });
   input.addEventListener("mousedown", () => {
-    expect = null;
+    marks = [];
     // A click moves the native part, which this can't see. A digit the field took that sent no input
     // event is placed first, so a part it made wrong stays wrong. A draft that isn't whole goes on at its
-    // first wrong part; a whole one is written and the field takes the keys again.
+    // first wrong part; a whole one stays in the field, unsaved, and the field takes the keys again:
+    // leaving writes it (or what is typed over it), or goes back to the value saved before.
     if (!parts) {
       if (before) learn(before);
       return reset();
@@ -213,30 +217,37 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     if (i >= 0) {
       at = i;
       typed = "";
-    } else finish();
+    } else {
+      held = true;
+      reset();
+    }
   });
   // A key this took keeps its keyup from the field too: WebKitGTK opens the calendar on Space's keyup.
   let took = "";
   input.addEventListener("keyup", (e) => {
     // The key's own input event comes before its keyup; one after it isn't that key's.
-    if (keyOf(e) === expect) expect = null;
+    marks = marks.filter((k) => k !== keyOf(e));
     if (e.key !== took) return;
     took = "";
     e.preventDefault();
   });
   input.addEventListener("input", (e) => {
     if (e.isTrusted === false) return;
-    picked = expect === null;
-    expect = null;
+    picked = !marks.length;
     if (picked) return;
+    marks.shift();
     if (parts || !before) return;
     const was = before;
     before = "";
     learn(was);
   });
   input.addEventListener("keydown", (e) => {
-    expect = null;
+    // What may open the calendar: Alt+Down or Up, F4, and Space unless a draft takes it as a separator
+    // (WebKitGTK opens the calendar on Space's keyup, which the draft keeps from the field).
+    if ((e.altKey && /^Arrow(Up|Down)$/.test(e.key)) || e.key === "F4" || (e.key === " " && !parts)) marks = [];
     if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+    // Marked whoever handles it: a key a draft doesn't take (Page Up) goes to the field.
+    if (edits(e)) marks.push(keyOf(e));
     order ??= partOrder(time, time && +input.step < 60, input.lang);
     const { kinds, h12 } = order;
     const digit = /^\d$/.test(e.key);
@@ -276,8 +287,6 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
           typed = "";
           kind = null;
         }
-        // Space changes no date (WebKitGTK opens the calendar on its keyup), so it marks nothing.
-        if ((e.key.length === 1 && e.key !== " ") || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(e.key)) expect = keyOf(e);
         return;
       }
     }

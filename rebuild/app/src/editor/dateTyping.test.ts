@@ -162,7 +162,7 @@ function clock(value: string, today: Date, lang = "en-US") {
     blur: () => fire("blur"),
     /** Events one at a time, for orderings: a key down (not let go), a key up, and the field's input and change. */
     down: (key: string, extra: object = {}) => fire("keydown", { key, shiftKey: false, ...extra, preventDefault: () => {} }),
-    up: (key: string) => fire("keyup", { key, preventDefault: () => {} }),
+    up: (key: string, extra: object = {}) => fire("keyup", { key, ...extra, preventDefault: () => {} }),
     send: (shows: string) => {
       input.value = shows;
       fire("input");
@@ -425,17 +425,51 @@ describe("typing a date as digits", () => {
   });
 
   test("a click starts over: unfinished at the first blank part, finished from the part clicked", () => {
+    // A whole draft isn't written on the click: the field types on over it, and leaving writes it.
     const f = field("2026-12-02", "webkitgtk");
     f.type("1103");
     f.click(2);
-    expect(f.written).toEqual(["2026-11-03"]);
+    expect([f.input.value, f.written]).toEqual(["2026-11-03", []]);
     f.type("2030");
-    expect(f.input.value).toBe("2030-11-03");
+    expect([f.input.value, f.written]).toEqual(["2030-11-03", []]);
+    f.blur();
+    expect(f.written).toEqual(["2030-11-03"]);
     const g = field("", "webkitgtk");
     g.type("11");
     g.click(2);
     g.type("03");
     expect([g.input.value, g.partial()]).toEqual(["2026-11-03", true]);
+  });
+
+  test("a click on a whole draft keeps the date saved before until the field is left", () => {
+    // Left as it is: the draft is written then.
+    const f = field("2026-12-02", "webkitgtk");
+    f.type("1103");
+    f.click(0);
+    expect(f.written).toEqual([]);
+    f.blur();
+    expect([f.input.value, f.written]).toEqual(["2026-11-03", ["2026-11-03"]]);
+    // A part then cleared in the field and left blank, or typed wrong: the date saved before.
+    const g = field("2026-12-02", "webkitgtk");
+    g.type("1103");
+    g.click(1);
+    g.keys(["Backspace"]);
+    g.blur();
+    expect([g.input.value, g.written]).toEqual(["2026-12-02", []]);
+    const h = field("2026-12-02", "webkitgtk");
+    h.type("1103");
+    h.click(0);
+    h.type("13");
+    h.blur();
+    expect([h.input.value, h.written]).toEqual(["2026-12-02", []]);
+    // The click opened the calendar: dismissed, nothing is written; a day chosen there is written at once.
+    const i = field("2026-12-02", "webkitgtk");
+    i.type("1103");
+    i.click(0);
+    i.pick("2026-11-20");
+    expect(i.written).toEqual(["2026-11-20"]);
+    i.blur();
+    expect([i.input.value, i.written]).toEqual(["2026-11-20", ["2026-11-20"]]);
   });
 
   test("a datetime takes its time parts and AM or PM; a colon after an hour that moved on doesn't skip the minutes", () => {
@@ -590,6 +624,60 @@ describe("typing a date as digits", () => {
     f.down(" ");
     f.send("2026-12-15T08:15:37");
     expect(f.written).toEqual(["2026-12-15T08:15:37"]);
+  });
+
+  test("a key that isn't typing doesn't end another key's typing: Shift, Alt, F2 and Tab between parts", () => {
+    // p down on AM/PM, then another key down, then p's input and change, then p up: typing, written on leaving.
+    const keys: [string, object][] = [["Shift", { shiftKey: true }], ["Alt", { altKey: true }], ["F2", {}], ["Tab", {}], ["Escape", {}], ["ArrowDown", { ctrlKey: true }]];
+    for (const [other, extra] of keys) {
+      const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+      for (let i = 0; i < 6; i++) c.key("ArrowRight");
+      c.down("p", { code: "KeyP" });
+      c.down(other, extra);
+      c.send("2026-12-02T20:15:37");
+      c.up("p", { code: "KeyP" });
+      expect([other, c.written]).toEqual([other, []]);
+      c.blur();
+      expect([other, c.written]).toEqual([other, ["2026-12-02T20:15:37"]]);
+      // After 13 in the month: leaving keeps the date, and nothing is written before it.
+      const d = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+      d.key("1", "2026-01-02T08:15:37", true);
+      d.key("3", "2026-12-02T08:15:37", true);
+      for (let i = 0; i < 6; i++) d.key("ArrowRight");
+      d.down("p", { code: "KeyP" });
+      d.down(other, extra);
+      d.send("2026-12-02T20:15:37");
+      d.up("p", { code: "KeyP" });
+      d.blur();
+      expect([other, d.input.value, d.written]).toEqual([other, "2026-12-02T08:15:37", []]);
+    }
+    // Two keys down before either's input: both inputs are typing.
+    const e = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    for (let i = 0; i < 6; i++) e.key("ArrowRight");
+    e.down("p", { code: "KeyP" });
+    e.down("ArrowUp", { code: "ArrowUp" });
+    e.send("2026-12-02T20:15:37");
+    e.send("2026-12-02T08:15:37");
+    e.up("p", { code: "KeyP" });
+    e.up("ArrowUp", { code: "ArrowUp" });
+    expect(e.written).toEqual([]);
+  });
+
+  test("a key's mark ends at the keyup with its code, whatever text the key then has", () => {
+    // p down, Shift down, then p up reads "P": the same key. A choice after it is written at once.
+    const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    c.down("p", { code: "KeyP" });
+    c.down("Shift", { code: "ShiftLeft", shiftKey: true });
+    c.up("P", { code: "KeyP", shiftKey: true });
+    c.up("Shift", { code: "ShiftLeft" });
+    c.send("2026-12-15T08:15:37");
+    expect(c.written).toEqual(["2026-12-15T08:15:37"]);
+    // A keyup with p's text but another code is another key's: p's mark stays, and the input is typing.
+    const d = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    d.down("p", { code: "KeyP" });
+    d.up("p", { code: "Numpad1" });
+    d.send("2026-12-15T08:15:37");
+    expect(d.written).toEqual([]);
   });
 
   test("a letter the field takes for AM or PM is typing: written on leaving, and a part typed wrong before it still keeps the date", () => {

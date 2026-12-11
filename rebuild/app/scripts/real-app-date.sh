@@ -70,6 +70,8 @@ note "Calkeys" "due: 2026-12-02"
 note "Caldraft" "due: 2026-12-02"
 note "Gb45" "when: 2026-12-02T08:15:37"
 note "Gbclick" "when: 2026-12-02T08:15:37"
+note "Handoff" "due: 2026-12-02"
+note "AmPmShift" "when: 2026-12-02T08:15:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -140,6 +142,8 @@ case_() {
   shot "$name-away"
   echo "$name saved: $key: $(saved "$name" "$key")"
 }
+# The note read in the middle of a case: name, when, the value expected, the key.
+mid() { local got; got=$(saved "$1" "${4:-due}"); [ "$got" = "$3" ] && pass "$1 $2: $got" || fail "$1 $2: expected $3, saved '$got'"; }
 check() { [ "$(saved "$1" "${3:-due}")" = "$2" ] && pass "$1: $2" || fail "$1: expected $2, saved '$(saved "$1" "${3:-due}")'"; }
 # A case whose note is read while the field is still being typed in (the keyboard still connected).
 during() {
@@ -249,6 +253,10 @@ during AmPm "$MONTH" "-k Right -k Right -k Right -k Right -k Right -k Right -d 1
 check AmPm 2026-12-02T20:15:37 when
 during AmPmBad "$MONTH" "-d 120 13 -k Right -k Right -k Right -k Right -k Right -k Right -d 120 p" when 2026-12-02T08:15:37
 check AmPmBad 2026-12-02T08:15:37 when
+# Review r7: p down, Shift down, p let go (its keyup reads "P", the same key), Shift let go: typing,
+# written on leaving.
+during AmPmShift "$MONTH" "-k Right -k Right -k Right -k Right -k Right -k Right -d 120 -P p -P Shift_L -p p -p Shift_L" when 2026-12-02T08:15:37
+check AmPmShift 2026-12-02T20:15:37 when
 # The calendar driven by keys (each key its own wtype keyboard). While it is open the page gets no key
 # events. Five Tabs, then Down and Right, change nothing; Space then works its previous-month button: the
 # field gets input and change with no key (11/02, then 11/30), a choice, written at once. Return after it
@@ -292,6 +300,27 @@ tap 627 339; sleep 1
 tap $AWAY; sleep 1.2
 shot Picked-away
 check Picked 2026-12-15
+# Review r7: a whole draft (1103 over 12/02/2026); the pointer hovers over the year, then clicks it,
+# which opens the calendar; Escape closes it and 2030 is typed into the year, the keyboard connected
+# throughout. Nothing is saved until the field is left, which writes 2030-11-03.
+open Handoff
+tap $MONTH; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -d 120 1103 -s 6000 -k Escape -s 600 -d 120 2030 -s 4000 -k Shift_L & typing=$!
+sleep 2.5
+pointer move $YEAR; sleep 1
+shot Handoff-hover
+mid Handoff "after hover" 2026-12-02
+pointer down; sleep 0.08; pointer up; sleep 1
+shot Handoff-clicked
+mid Handoff "after the click" 2026-12-02
+sleep 4.5
+shot Handoff-typed
+mid Handoff "with 2030 typed" 2026-12-02
+wait $typing
+tap $AWAY; sleep 1.2
+shot Handoff-away
+check Handoff 2030-11-03
 # Review r5: a 24-hour field, seconds last. The app again, in an en_GB locale compiled into this run's
 # private directory (LOCPATH): WebKitGTK lays the field out 02/12/2026, 08:15:37. Five Rights from the
 # first part to the seconds, then 69: the 6 is the field's own (06), the 9 rolls it to 59, and 69 is
@@ -315,12 +344,10 @@ wt -k Right -k Right -k Right -k Right -k Right -d 120 69 -s 9000 -k Shift_L & t
 sleep 3
 pointer move $DAY; sleep 1
 shot Gbclick-hover
-got=$(saved Gbclick when)
-[ "$got" = 2026-12-02T08:15:37 ] && pass "Gbclick after hover: $got" || fail "Gbclick after hover: expected 2026-12-02T08:15:37, saved '$got'"
+mid Gbclick "after hover" 2026-12-02T08:15:37 when
 pointer down; sleep 0.08; pointer up; sleep 1
 shot Gbclick-clicked
-got=$(saved Gbclick when)
-[ "$got" = 2026-12-02T08:15:37 ] && pass "Gbclick after the click: $got" || fail "Gbclick after the click: expected 2026-12-02T08:15:37, saved '$got'"
+mid Gbclick "after the click" 2026-12-02T08:15:37 when
 wait $typing
 tap $AWAY; sleep 1.2
 shot Gbclick-away

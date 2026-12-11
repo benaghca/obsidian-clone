@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r6 (what each review changed is under "Review r1 fixes" to "Review r6 fixes").
+As of review r7 (what each review changed is under "Review r1 fixes" to "Review r7 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -57,8 +57,10 @@ As of review r6 (what each review changed is under "Review r1 fixes" to "Review 
   - Chromium's `change` after each part it fills writes nothing, so a part typed wrong never leaves another date saved.
   - Leaving an unfinished or wrong entry goes back to the date saved before the typing began.
 - **A calendar choice** is an `input` event the page didn't see a key coming for.
-  - A keydown the field may take as a change marks the `input` that comes before its own keyup as that typing. The keys are a digit, a letter (AM/PM), Backspace, Delete, Up, Down, Page Up or Down, Home or End; not Space, which changes no date.
-  - The mark belongs to that key (by its `code`). Another key's keyup doesn't end it. Its `input`, any other keydown, a click or leaving does.
+  - A keydown the field may take as a change marks that key as typing while it is down. The keys are a digit, a letter (AM/PM), Backspace, Delete, Up, Down, Page Up or Down, Home or End; not Space, which changes no date.
+  - A mark belongs to its key (by its `code`), and an `input` while any key is marked is typing. Marks are kept oldest first, and each `input` uses up the oldest.
+  - A key's own keyup ends its mark, even when the key's text changed (Shift pressed meanwhile). So do a click, leaving, and a key that may open the calendar: Alt+Down or Up, F4, and Space outside a draft.
+  - Other keys leave the marks alone: Shift, Alt, Ctrl chords, Tab between parts, F2, Escape, another key's keyup.
   - Any other trusted `input` is a choice. It is written at once (on its `change`) and ends any draft or wrong part.
   - With the calendar open, the page gets no keydown in either engine, so a day chosen there by keys is a choice too (see "Review r5 fixes").
   - Events sent by script (`isTrusted` false) write nothing.
@@ -71,7 +73,7 @@ As of review r6 (what each review changed is under "Review r1 fixes" to "Review 
 - **The last part filled early by one digit** (a 6 in 24-hour seconds) takes the next digit as its own, whether Grove or the field types it: 69 is refused, whatever the field rolls it to (WebKitGTK shows 59).
 - **A click on the field:**
   - Unfinished: Grove goes on at the first blank part.
-  - Finished: the date is written, and the field takes the keys itself again.
+  - Finished: the draft stays in the field, unsaved, and the field takes the keys itself again. Leaving writes it, or what was typed over it. A part then cleared or typed wrong goes back to the date saved before. A calendar choice is written at once.
 - **Keys left to the field:** Ctrl, Alt and Meta chords, Enter and Escape. In WebKitGTK the first digits of a part still go through the field itself, as before.
 - **An empty field** has no value to read a part from, so typing starts at its first part. Leaving it unfinished saves nothing.
   - A field whose part was just cleared natively with Backspace isn't "empty" this way: it is typed natively, and its other parts stay.
@@ -143,9 +145,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r6:
-- **App source:** `dateTyping.ts` +356 (new), `properties.ts` +27/-4, `properties.css` +4.
-- **Tests:** `dateTyping.test.ts` +644 (new), `test-s1208-ry.mjs` +301 (new), `real-app-date.sh` +329 (new).
+Against `c6fd9f4`, after review r7:
+- **App source:** `dateTyping.ts` +365 (new), `properties.ts` +27/-4, `properties.css` +4.
+- **Tests:** `dateTyping.test.ts` +732 (new), `test-s1208-ry.mjs` +301 (new), `real-app-date.sh` +356 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -165,7 +167,8 @@ Against `c6fd9f4`, after review r6:
   - With the calendar open, the page got no keydown in either engine (r5 probes).
   - Seen in both engines: a key's own `input` comes between its keydown and its keyup.
   - An `input` arriving after that key's keyup, or a native edit with no keydown before it, would count as a choice. Neither was seen.
-  - A key the field took without a change, held down while the calendar opens with no click or other key, would leave its mark for the calendar's first `input`. That choice would then wait for leaving. Here the calendar opened on a click (both engines) or on Space's keyup (WebKitGTK, r1). A click ends the mark and Space makes none; any other key that opened it would end the mark with its own keydown.
+  - With two editing keys down at once, which key made which `input` isn't known. Each `input` is taken as the oldest marked key's. Either way both are typing, and a key that made no change keeps its mark until its keyup.
+  - A key the field took without a change, held down while the calendar opens with no click or opening key, would leave its mark for the calendar's first `input`. That choice would then wait for leaving. Here the calendar opened on a click (both engines) or on Space's keyup (WebKitGTK, r1). A click ends every mark, and so does Space; so do Alt+Down, Alt+Up and F4, taken as opening keys. A calendar opened by any other key would not end them.
 - **WebKitGTK's calendar barely takes the keyboard here.** Down and Return do nothing when it opens; after Tabs, Space works its month buttons. Seen with wtype's virtual keyboard in the private headless sway; not checked with a physical keyboard.
 - **Clearing every part clears the property,** as a native empty field does. One part left blank keeps the date.
 - **Digits typed natively in the last part roll within it,** as WebKitGTK's own field does. Grove takes over only once the part is full: after a 6 in the seconds no digit fits, so the 9 is Grove's and makes 69, refused.
@@ -528,3 +531,48 @@ The three blockers had one cause: the first version read its own seeded and clam
 - Keep every command from both sides.
 - From main: `test-backlinks-burst`, `test-bases-picker-keys`, `test-bases-view-keys`, `test-rw-day`, `test-s1208-ru`, `test-s1208-sa` and `test-s1208-sd`.
 - From this branch: `test-s1208-ry`.
+
+## Review r7 fixes (Codex, dfe539b: FAIL)
+
+**Should-fix 1: another key's keydown ended the typing mark before its key was let go.**
+- **Fixed:** keys that may edit are kept as marks, by `code` and oldest first, until each one's own keyup.
+  - Shift, Alt and other modifiers, Ctrl chords, F2, Escape and Tab between parts leave the marks alone.
+  - Keys that may open the calendar end every mark: Alt+Down, Alt+Up, F4, and Space outside a draft. A bare Alt is not one of them.
+  - An `input` while any key is marked is typing, and uses up the oldest mark. A click, leaving or a key's own keyup ends marks as before.
+  - Keys are marked whether a draft or the field takes them. Page Up in a Grove draft goes to the field, and its change now waits for leaving instead of counting as a choice.
+- **Unit:** p down on AM/PM, then Shift, Alt, F2, Tab, Escape or Ctrl+Down down, then p's input and change, then p up.
+  - Each writes nothing at once and `T20:15:37` on leaving.
+  - After 13 in the month, each writes nothing and leaving keeps `T08:15:37`.
+  - On dfe539b this test fails: Shift's keydown made p's change a choice, written at once.
+  - Two keys down before either's input: both inputs are typing.
+- **Still ambiguous (Known gaps):** with two editing keys down, which one made which `input` isn't known. Each is taken as the oldest's; both are typing either way.
+
+**Should-fix 2: a click on a whole Grove draft wrote it before the field was left.**
+- **Fixed:** the click hands the draft to the field unsaved. The field takes the keys again, and the date saved before stays the rollback.
+  - Leaving writes the draft, or what was typed over it.
+  - A part then cleared and left blank, or typed wrong (13), goes back to the date saved before.
+  - A calendar choice after the click is still written at once.
+  - The same click opens WebKitGTK's calendar, so opening and dismissing it no longer writes anything either.
+- **Unit:** "a click starts over" now expects nothing written on the click and `2030-11-03` on leaving. A new test covers leaving, a part cleared, 13 typed and a calendar choice after the click. Both fail on dfe539b.
+- **Real app, Handoff:** `1103` over 12/02/2026, the keyboard kept connected. Then the pointer hovers over the year, clicks it (the calendar opens, `Handoff-clicked.png`), Escape, and `2030` is typed into the year.
+  - The note holds 2026-12-02 after the hover, after the click and with 2030 typed. Leaving writes 2030-11-03.
+  - On dfe539b the click wrote 2026-11-03 (two checks fail).
+
+**Nit: the ownership fixture sent no `code`.**
+- The fixture's `down` and `up` now take a `code`.
+- p down, Shift down, then p's keyup reading "P" with code `KeyP`: the mark ends, and a choice after it is written at once.
+- A keyup with p's text but another code leaves p's mark, and the input after it is typing. This would fail if marks were kept by `key`.
+- **Real app, AmPmShift:** p pressed on AM/PM, Shift pressed, p let go, Shift let go, through wtype's separate press and release. The note holds `T08:15:37` before leaving and `T20:15:37` after.
+
+**Tests, before and after (new tests copied onto a dfe539b tree):**
+- **`dateTyping.test.ts` (47 tests):** 3 fail on dfe539b: the two click tests and the keydown test. All 47 pass now.
+- **`real-app-date.sh` (WebKitGTK, private headless sway, 40 cases, 53 checks):** on dfe539b only the two Handoff checks before leaving fail. All 53 pass now.
+  - Output: `/tmp/grove-s1208-ry-app.zo86Nd` (dfe539b), `/tmp/grove-s1208-ry-app.p6jo6V` (now).
+- **`test-s1208-ry.mjs` (headless Chromium):** unchanged. Chromium moves on by itself, so it never makes a Grove draft.
+
+**Full run after r7:** tsc passes. 117 of the 122 test and posttest commands pass, `vitest run` among them (in the chain this time, with `node_modules/.bin` on the runner's PATH).
+- `test-bases-card-links` failed under load in the chain and passes alone.
+- `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` and `test-web-embeds` fail; they also fail on main.
+- Screenshots the runs rewrote were restored.
+
+**Integration (not done now, as asked):** `package.json`'s test line conflicts with main `e9cb453`. Keep every test command from both sides, as listed under "Review r6 fixes".
