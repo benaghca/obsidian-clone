@@ -136,9 +136,9 @@ Screenshots: `/tmp/grove-s1208-se-shots/` (before-1, after-1, after-2). They are
 
 ## Net line change
 
-+666/−14 in `rebuild/app` against c8158f5: code +165/−9, tests +500/−4, `package.json` ±1. Review r1
-added +96/−18 of it, review r2 +71/−10, review r3 +96/−21, review r4 +164/−43, and review r5
-+210/−69.
++782/−14 in `rebuild/app` against c8158f5: code +192/−9, tests +589/−4, `package.json` ±1. Review r1
+added +96/−18 of it, review r2 +71/−10, review r3 +96/−21, review r4 +164/−43, review r5 +210/−69,
+and review r6 +185/−69.
 
 ## Known gaps
 
@@ -592,9 +592,10 @@ through the whole Enter chain. "now" is two runs, before and after 3ce6594's run
 | code block `y|` U+00A0 `z` (default Enter) | 0.84 / 1.2 ms | 0.86–0.96 / 2.3 ms |
 | `> *` U+00A0 `*` and `- ` U+00A0 (copy rejected) | 5.49 / 8.6 ms (item lost) | 4.01–4.39 / 7.1 ms |
 | nine `- ` U+00A0 carets | 4.42 / 6.3 ms | 8.91–9.01 / 11.7 ms |
-| `y|` U+00A0 `|` U+00A0 `z` | 0.95 / 1.9 ms (doubled) | 1.84–2.06 / 5.6 ms |
+| `y|` U+00A0 `|` U+00A0 `z` | 0.95 / 1.9 ms (both U+00A0s after the first caret) | 1.84–2.06 / 5.6 ms |
 
-The nine-caret case is the worst: 8 copies and nine command runs, about 9 ms, still inside one frame.
+The nine-caret case is the largest measured case: 8 copies and nine command runs, about 9 ms. (r6 adds
+larger ones below.)
 The measuring test was temporary and is not committed. Vitest's 5 s per-test limit stopped it after
 its last case had been written, which does not affect the figures.
 
@@ -642,3 +643,171 @@ its last case had been written, which does not affect the figures.
 **Integration note (not done now):** `package.json` still conflicts with main e9cb453. When
 integrating, keep every test command from both sides: test-bases-picker-keys, test-s1208-sd and
 test-s1208-se.
+
+## Review r6 fixes
+
+Codex review SE r6 of 4c56fb3 (FAIL). Fixed in 8265429, on `rebuild/s1208-se` only. Main (c4f2f6d)
+is not integrated.
+
+**Blocker 1: a U+00A0 after a selected emoji was lost.** The repair found deleted odd spaces by
+index into `[...gone]`, which counts code points. CodeMirror positions count UTF-16 units, so after
+a selected emoji (two units) the index was one short, and the U+00A0 after the selection counted as
+selected. The repair now works only with document positions:
+- it tests the deleted text before the caret's range (`fromA` to `range.from`) and after it
+  (`range.to` to `toA`) for odd spaces;
+- the range itself is what the user selected, and is replaced.
+
+The scan of other carets' selections is gone. A U+00A0 that one caret's blanks reach inside another
+caret's selection is left in place by the first caret and replaced by the second, because each
+caret's change is shrunk before the merge. `x[`😀`]` U+00A0 `y` and `x]`😀`[` U+00A0 `y` give `x`,
+`|` U+00A0 `y`, by Enter and by Shift+Enter. On 4c56fb3 all four gave `x`, `|y`.
+
+**Blocker 2: one caret's markup edit could change another caret's marker.** CodeMirror's own
+multi-caret markup Enter does this, and per-caret runs merged with the same API kept it. Two cases:
+- `1. a|`, `2. b|`, `3. c|`: the first two carets' commands both renumber `3.` to `4.`. On 4c56fb3
+  this gave `1. a`, `2. |`, `3. b`, `3. |`, `44. c`, `4. |`.
+- `> a`, `> |`, `> |`: the second caret's paired empty-quote exit clears the `>` on the line
+  above, where the first caret is. On 4c56fb3 this gave `> a`, blank, `> |`, `|`.
+
+With several carets, the markup command now always runs once per caret, even with no odd space
+near. Then `crosses` checks every caret's edit. If any part of one caret's edit meets any of these,
+Smart lists steps aside:
+- another caret's position or selection;
+- another caret's edit;
+- another caret's line, when the edit is not on its own caret's line.
+
+The default Enter then runs for all carets. It inserts a newline (and indent) at each caret and
+trims only blanks around it, so every caret's text and marker stays. One undo step, as before.
+Results:
+- `1. a|`, `2. b|`, `3. c|` gives `1. a`, `|`, `2. b`, `|`, `3. c`, `|`. With a U+00A0 after `a`, it
+  stays.
+- `> a`, `> |`, `> |` gives `> a`, `> `, `|`, `> `, `|`.
+- Carets whose edits stay on their own lines go on as before:
+  - `- a|`, `- b|` gives two new items;
+  - two separate ordered lists each get a `2.`;
+  - a single caret still renumbers the items below it.
+- Carets on one line, each editing at its own spot (`> a|` U+00A0 `|b`), go on as before.
+
+I chose this fallback over renumbering across carets, which would mean running the carets one after
+another on intermediate parsed states. That is more synchronous parse work on Enter, which should-fix
+2 asks to bound. The cost is that several carets in one ordered list, or on adjacent empty quote
+lines, get plain new lines instead of continued markup. No text or marker changes.
+
+**Should-fix 1: the above-only copy's coverage.** A copy now needs both trees parsed through the
+caret's own line, not only through the rewritten lines. The new test publishes a parse that
+CodeMirror reports as covering the start of the caret's line only (`syntaxTreeAvailable` is true
+there and false at its end). There, a copy that rewrites only the line above (`> ` U+00A0 above
+`> x|`) is no longer used. Parsed through, it is. 4c56fb3 used the copy at the boundary.
+
+In practice this is a guard more than a fix. Lezer's Markdown parser finishes the line it stops in,
+so the tree itself reached the caret's line end. CodeMirror does not report that, so it is no
+longer relied on.
+
+**Should-fix 2: bounded work on Enter.**
+- The forced parse goes only to the farthest caret on a markup line. r5 went to the farthest caret
+  of all, so a plain-text caret near the end of a note just opened cost a parse of the whole note:
+  20.5 ms on 4c56fb3, 2.1 ms now.
+- Copies stop when 5 ms have passed since Enter began, as well as at 8. Later carets read the note
+  as it is, which keeps their text, as in r5.
+- The odd-space check reads only a range's own lines and the line above, not the middle of a large
+  selection.
+- The per-caret commands' transactions are never dispatched, and this code reads only their
+  changes and selection, not their `state`. The copies are the temporary states that update the
+  note's fields. Each is one contiguous change, so counts update incrementally.
+
+The time limit for copies is checked before each one starts. A single copy's parse runs under
+CodeMirror's own 20 ms slice, but it is an incremental reparse of one or two lines in a tree
+already parsed through the caret, so it measures well under 1 ms.
+
+The one Enter cost still over a frame is the forced parse on a list line in a long note just opened
+(`cold_list` below: 16.5 ms in this run, the same on 4c56fb3). That forced parse comes from F1 on
+main (`forceParsing`, 100 ms cap), so a list continues in a long note opened a moment ago. It runs
+only when Enter lands on a markup line before the editor's background parser has reached it. I left
+its cap alone: lowering it would bring back the F1 bug, where Enter on a list item in a long note
+ends the list.
+
+**Should-fix 3: Shift+Enter and undo.** The unit helper now presses Shift+Enter through the keymap
+as well as Enter. It undoes once after every r5 and r6 case and checks that the note is back. The
+browser test checks:
+- one Ctrl+Z after the emphasis case, the selections, the overlap, the ordered list and the quote
+  pair;
+- Shift+Enter for both selection directions, U+00A0 and emoji;
+- Shift+Enter for the overlap, after its undo restores both carets.
+
+**Nit:** the r5 overlap is now described one way (both U+00A0s after the first caret), and the
+nine-caret case is called the largest measured case.
+
+**Enter stays instant.** This is the same measurement as before, now on the note's own state
+(`createNoteState`): a 5000-line note, 30 runs, median / max. The machine was loaded during this
+run: a plain line took 2.0 ms here and 0.85 ms in r5. Old and new ran back to back.
+
+| Enter on | 4c56fb3 (r5) | now (two runs) |
+|---|---|---|
+| a plain line | 2.04 / 6.3 ms | 2.06–2.08 / 6.5 ms |
+| `> ` U+00A0 (marks only) | 3.98 / 9.8 ms | 3.77–3.89 / 9.8 ms |
+| two carets 4890 lines apart, lines of marks | 6.57 / 9.1 ms | 6.45–6.51 / 10.5 ms |
+| `> *` U+00A0 `*` and `- ` U+00A0 | 5.39 / 6.8 ms | 5.51–5.89 / 10.3 ms |
+| nine `- ` U+00A0 carets | 11.05 / 20.5 ms | 8.20 / 12.5 ms |
+| note just opened, list line at 4501 (forced parse) | 16.63 / 19.3 ms | 16.54 / 17.4 ms |
+| note just opened, plain line | 1.20 / 1.8 ms | 1.19–1.20 / 1.6 ms |
+| just opened, `- ` U+00A0 at line 10 and a plain caret at 4900 | 20.46 / 24.9 ms | 2.15–2.17 / 3.2 ms |
+| just opened, list carets at lines 10 and 4900 | 20.52 / 22.0 ms | 20.22–20.68 / 25.0 ms |
+| the whole note selected, U+00A0 at both ends | 5.69 / 12.5 ms | 3.04–3.06 / 4.5 ms |
+| `1. a|`, `2. b|`, `3. c|` | 2.90 / 4.0 ms (`44.`) | 2.98–3.01 / 4.8 ms |
+| 200 carets on `- a` items | 10.53 / 17.3 ms | 12.06–12.49 / 21.9 ms |
+| 200 carets before a U+00A0 in text | 9.69 / 11.3 ms | 9.20–9.45 / 17.5 ms |
+
+The 200-caret markup case costs about 2 ms more than before, because every caret's command now runs
+on its own. The measuring test was temporary and is not committed.
+
+**Tests:**
+- `config.test.ts`:
+  - The r5 helper is now shared. It presses Enter or Shift+Enter through the note's keymap and undoes
+    once.
+  - New: "Enter and Shift+Enter keep what lies past a wide character, and no caret edits another's
+    marker".
+  - New: "A copy that rewrites only the line above needs the caret's own line parsed".
+  - 14 tests, all passing.
+- `scripts/test-s1208-se.mjs`: 102 checks, all passing. `caretsAt` takes any number of spots
+  (one click, then Ctrl+clicks). New:
+  - `SE Select` (U+00A0 and emoji, left and right, Enter and Shift+Enter): the selection checked,
+    then the result, the saved file and one Ctrl+Z.
+  - Ctrl+Z after `SE Emph` and `SE Overlap`, then Shift+Enter on the overlap.
+  - `SE Ordered`: three clicked carets, Enter, the markers, the file and one Ctrl+Z.
+  - `SE Quote Pair`: two clicked carets, Enter, both `>` marks, the file and one Ctrl+Z.
+- On 4c56fb3's code, the browser test stops at the first emoji selection (69 checks passed before
+  it). With `expect.soft`, 8 of the r6 checks fail:
+  - the four emoji cases;
+  - both ordered-list cases;
+  - the quote pair;
+  - the above-only copy at the parse boundary.
+
+  These pass on both: a U+00A0 selected by Shift+Enter, the overlap by Shift+Enter, two bullet
+  carets, and two separate lists.
+- Real app, in a private headless sway, on the private socket only (`wtype` and a virtual pointer;
+  files read from disk):
+  - `SE EmojiL`: typed `x`, 😀, U+00A0, `y`, then ← ←, Shift+←, Shift+⏎. Saved `x\n\302\240y`.
+    One Ctrl+Z saved `x😀\302\240y`.
+  - `SE EmojiR`: typed the same, then ← ← ←, Shift+→, ⏎. Saved `x\n\302\240y`; one Ctrl+Z put it
+    back.
+  - `SE Ordered` (given `1. a\n2. b\n3. c`): a click past the end of line 3, Ctrl+clicks past the
+    ends of lines 1 and 2, then ⏎. Saved `1. a\n\n2. b\n\n3. c\n`; one Ctrl+Z saved the original.
+  - `SE QuotePair` (given `> a\n> \n> `): a click past line 3, a Ctrl+click past line 2, then ⏎.
+    Saved `> a\n> \n\n> \n`; one Ctrl+Z saved the original.
+  - The sway, app and vite I started were stopped afterwards; port 1421 is free.
+- Full list on 8265429: 123 of 128 commands exit 0, including tsc, vitest (141 files, 2212 tests)
+  and test-s1208-se. Four of the five failures are the known r27a, r27g, canvas-notes and math. The
+  fifth is test-bases-card-links, at "List embedded: a notice when the found note cannot be loaded".
+  It failed the same way in two runs alone, so I ran a copy with logging, with this branch's editor
+  files and with c8158f5's.
+  - The List view's row of properties is wider than the 1280 px window and scrolls sideways.
+  - Some runs leave that row scrolled by 378 px after the earlier clicks and some don't. When it
+    isn't scrolled, the `./Vanish` link is at x = 1461, off screen, and the click hits nothing.
+  - With c8158f5's editor files it passed once and failed once at that step (link at x = 1461).
+  - With this branch's files it passed that step once (row scrolled, link at x = 1083) and then threw
+    in the test's own `scrollTo` helper. That is the failure noted in r1.
+  - So the failure comes from the test's layout and timing, not from SE. I left it alone, because it
+    belongs to the Bases tests.
+
+**Integration note (not done now):** `package.json` conflicts with main c4f2f6d. When integrating,
+keep every test command from both sides: test-bases-picker-keys, test-s1208-sd and test-s1208-se.
