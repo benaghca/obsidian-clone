@@ -8,6 +8,7 @@ import { canvasViewports } from "./viewports";
 import { clampZoom, glideAt, glideMs, retarget, zoomAround, type Glide } from "./zoomGlide";
 
 interface Bounds { left: number; top: number; right: number; bottom: number }
+type Box = Pick<CanvasNode, "x" | "y" | "width" | "height">;
 export { canvasViewports };
 const clamp = clampZoom;
 
@@ -47,7 +48,7 @@ export interface CanvasViewport { x: number; y: number; width: number; height: n
 export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, path: string, history: (forward: boolean) => void, refresh: () => void, onPresent?: () => void) {
   let state = canvasViewports.get(tab);
   if (state?.path !== path) state = undefined;
-  let bounds: Bounds | null = null, width = 0, height = 0, frame = 0, drawn = "", settle = 0, gesture = false, flushBand = false, wheelPan = false;
+  let bounds: Bounds | null = null, cards: readonly Box[] = [], width = 0, height = 0, frame = 0, drawn = "", settle = 0, gesture = false, flushBand = false, wheelPan = false;
   let rect: DOMRect | undefined, menu: HTMLElement | undefined, styled: HTMLElement | undefined;
   let space = false, dragging = false, suppressClick = false, titles = false;
   let held = false, gliding = false, glideGen = 0, glideResize = false;
@@ -142,21 +143,23 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
     el.style.backgroundPosition = `${x}px ${y}px`;
   }
   const schedule = () => { frame ||= requestAnimationFrame(draw); };
-  // Obsidian's fit: the bounds with 5% room on each side of the pane. Where that reaches under
-  // the controls column (a split, a narrow pane), the bounds fit the room left of it instead,
-  // 8px clear of it.
-  function fit(next = bounds, max = 1) {
+  // Obsidian's fit: the bounds with 5% room on each side of the pane. Where that puts a card
+  // under the controls column (a split, a narrow pane), the bounds fit the room left of it
+  // instead, 8px clear of it: unless even the minimum zoom is too wide for that room, which
+  // keeps Obsidian's framing (inside the pane) rather than cut the board off on the left.
+  function fit(next = bounds, max = 1, boxes = cards) {
     if (held || !next || !width || !height) return;
     stopGlide();
     gesture = false; flushBand = true;
-    const w = Math.max(1, next.right - next.left), h = Math.max(1, next.bottom - next.top);
+    const w = Math.max(1, next.right - next.left), h = Math.max(1, next.bottom - next.top), cx = (next.left + next.right) / 2, cy = (next.top + next.bottom) / 2;
     const fitIn = (room: number) => clamp(Math.min(max, room / (w * 1.1), height / (h * 1.1)));
     let scale = fitIn(width), shift = 0;
-    const room = controls.offsetLeft - 8;
-    if (controls.offsetWidth && room > width / 2 && (width + w * scale) / 2 > controls.offsetLeft && (height - h * scale) / 2 < controls.offsetTop + controls.offsetHeight) {
+    const room = controls.offsetLeft - 8, top = controls.offsetTop, bottom = top + controls.offsetHeight;
+    const covered = (b: Box) => (width / 2 + (b.x + b.width - cx) * scale) > controls.offsetLeft && (width / 2 + (b.x - cx) * scale) < controls.offsetLeft + controls.offsetWidth && (height / 2 + (b.y - cy) * scale) < bottom && (height / 2 + (b.y + b.height - cy) * scale) > top;
+    if (controls.offsetWidth && room > width / 2 && boxes.some(covered) && w * fitIn(room) <= room) {
       scale = fitIn(room); shift = (width - room) / 2 / scale;
     }
-    state = { path, cx: (next.left + next.right) / 2 + shift, cy: (next.top + next.bottom) / 2, scale };
+    state = { path, cx: cx + shift, cy, scale };
     draw();
   }
   function zoom(scale: number, x = width / 2, y = height / 2) {
@@ -331,14 +334,15 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
   return {
     snapshot,
     watch(onChange: () => void, onPause: () => void) { changed = onChange; pause = onPause; },
-    zoomTo(nodes: Pick<CanvasNode, "x" | "y" | "width" | "height">[]) { if (nodes.length) fit({ left: Math.min(...nodes.map(n => n.x)), top: Math.min(...nodes.map(n => n.y)), right: Math.max(...nodes.map(n => n.x + n.width)), bottom: Math.max(...nodes.map(n => n.y + n.height)) }, 2); },
+    zoomTo(nodes: Box[]) { if (nodes.length) fit({ left: Math.min(...nodes.map(n => n.x)), top: Math.min(...nodes.map(n => n.y)), right: Math.max(...nodes.map(n => n.x + n.width)), bottom: Math.max(...nodes.map(n => n.y + n.height)) }, 2, nodes); },
     updateHistory(back: boolean, forward: boolean) {
       for (const [button, enabled] of [[undo, back], [redo, forward]] as const) {
         const disabled = !enabled || canvasReadOnly.has(el);
         button.classList.toggle("is-disabled", disabled); button.setAttribute("aria-disabled", String(disabled)); button.tabIndex = disabled ? -1 : 0;
       }
     },
-    loaded(next: Bounds) { bounds = next; if (!state) fit(); else draw(); },
+    /** The board's bounds and its cards (the fit keeps them clear of the controls). */
+    loaded(next: Bounds, boxes: readonly Box[]) { bounds = next; cards = boxes; if (!state) fit(); else draw(); },
     camera() { return state && width && height ? { cx: state.cx, cy: state.cy, scale: state.scale, width, height } : undefined; },
     reflow() { width = el.clientWidth; height = el.clientHeight; rect = undefined; },
     jump(next: Camera) {
