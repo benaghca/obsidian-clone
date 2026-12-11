@@ -154,16 +154,17 @@ await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   await enter();
   check(await at() === '- [\u00a0] text\n- |', `Enter continues it with a plain "- ", no task box (${JSON.stringify(await at())})`);
 
-  // Two carets: the second added with Ctrl+click on the line with the nonbreaking space.
+  // Two carets: a click after the nonbreaking space, then Ctrl+click adds the main caret on another
+  // line, so the caret by the nonbreaking space is not the main one.
   await start('SE Carets.md', '> a\n> \u00a0\n\n> b');
   const coords = pos => run(pos => { const c = ws.view.coordsAtPos(pos, -1); return { x: Math.round(c.right), y: Math.round((c.top + c.bottom) / 2) }; }, pos);
-  await click(await coords(12)); await sleep(100);
-  const p = await coords(7);
+  await click(await coords(7)); await sleep(100);
+  const p = await coords(12);
   await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...p, modifiers: 2 });
   for (const t of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type: t, ...p, button: 'left', clickCount: 1, modifiers: 2 });
   await sleep(150);
-  const carets = await run(() => ws.view.state.selection.ranges.map(r => r.head));
-  check(JSON.stringify(carets.slice().sort((a, b) => a - b)) === '[7,12]', `Ctrl+click adds a caret after the nonbreaking space (${JSON.stringify(carets)})`);
+  const carets = await run(() => ({ all: ws.view.state.selection.ranges.map(r => r.head), main: ws.view.state.selection.main.head }));
+  check(JSON.stringify(carets.all) === '[7,12]' && carets.main === 12, `Ctrl+click adds the main caret on the last line; the other stays after the nonbreaking space (${JSON.stringify(carets)})`);
   await enter();
   check(await run(() => ws.view.state.doc.toString()) === '> a\n> \u00a0\n> \n\n> b\n> ', `Enter continues both quotes and keeps the nonbreaking space (${JSON.stringify(await run(() => ws.view.state.doc.toString()))})`);
   check(await saved() === '> a\n> \u00a0\n> \n\n> b\n> ', 'the file keeps it too');
