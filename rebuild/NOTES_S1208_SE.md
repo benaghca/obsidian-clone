@@ -136,9 +136,9 @@ Screenshots: `/tmp/grove-s1208-se-shots/` (before-1, after-1, after-2). They are
 
 ## Net line change
 
-+782/−14 in `rebuild/app` against c8158f5: code +192/−9, tests +589/−4, `package.json` ±1. Review r1
++852/−15 in `rebuild/app` against c8158f5: code +207/−9, tests +644/−5, `package.json` ±1. Review r1
 added +96/−18 of it, review r2 +71/−10, review r3 +96/−21, review r4 +164/−43, review r5 +210/−69,
-and review r6 +185/−69.
+review r6 +185/−69 and review r7 +87/−18.
 
 ## Known gaps
 
@@ -808,6 +808,125 @@ on its own. The measuring test was temporary and is not committed.
     in the test's own `scrollTo` helper. That is the failure noted in r1.
   - So the failure comes from the test's layout and timing, not from SE. I left it alone, because it
     belongs to the Bases tests.
+
+**Integration note (not done now):** `package.json` conflicts with main c4f2f6d. When integrating,
+keep every test command from both sides: test-bases-picker-keys, test-s1208-sd and test-s1208-se.
+
+## Review r7 fixes
+
+Codex review SE r7 of db376df (FAIL). Fixed in fecd2d6, on `rebuild/s1208-se` only; main was not
+merged. `test-bases-card-links` was left alone, as asked.
+
+**Blocker: carets on one line lost their quote or list continuation.** In `> a| |b`, the first
+caret's markup edit inserts a new line at offset 3. The second caret's edit replaces the space at
+3–4, the blank that markup Enter trims. The r6 check treated touching spans as a collision, so both
+carets fell back to plain Enter and lost both `> ` prefixes. 4c56fb3 continued both.
+
+The check (`crosses` in `config.ts`) now tells two kinds of edit apart:
+- An edit that removes text other than blanks (a marker being renumbered or cleared, or what a
+  caret selected) still may not touch another caret or another caret's edit, even end to end. This
+  is what catches `44. c` and the paired quote exit.
+- Edits that only insert, or remove only blanks, may meet or overlap. Every insertion stays and only
+  blanks go, as in CodeMirror's own multi-caret Enter. Odd spaces have already been taken out of
+  these trims by `keepOddSpaces`, so a U+00A0 is never among the blanks removed.
+- An edit off its own caret's lines still may not touch another caret's lines (the quote-pair case).
+
+| Enter with carets at | 4c56fb3 (r5) | 8265429 (r6) | now |
+|---|---|---|---|
+| `> a\| \|b` | `> a\n> \|\n> \|b` | `> a\n\|\n\|b` | `> a\n> \|\n> \|b` |
+| `- a\| \|b` | `- a\n- \|\n- \|b` | `- a\n\|\n\|b` | `- a\n- \|\n- \|b` |
+| `1. a\| \|b` | `1. a\n2. \|\n2. \|b` | `1. a\n\|\n\|b` | `1. a\n2. \|\n2. \|b` |
+| `> a\|  \|b` (two spaces) | continues | plain | continues |
+| `- a \|  \|b` (one trim holds the other caret) | continues | plain | continues |
+| `> a\| \|b\| \|c` | continues at all four | plain | continues at all four |
+| `- a\|`, `- b\| \|c` | continues at all three | plain | continues at all three |
+| `1. a\| \|b`, `2. c` below | `33. c` | plain | plain (both renumber `2.`) |
+| `> a\|`U+00A0`\|b` (r5 case) | `> a\n> \|`U+00A0`\n> \|b` | same | same |
+
+Both choices of main caret give the same text. One Ctrl+Z restores the note in every case.
+
+**Should-fix 1: synchronous work on Enter.**
+- The check is now a sweep over the carets and edit spans, sorted by position. Each item is compared
+  only with the items it touches, rather than every caret with every other caret's edits. Edits off
+  their caret's lines are looked up against the carets' lines by binary search. In practice it was
+  never the main cost: 200 carets on one line measured 9.6 ms with the r6 pairwise check and 9.5 ms
+  with the sweep.
+- I did not find a small, safe way to cut the cold cost:
+  - The forced parse is the whole of it (`cold_list` 16.6–16.9 ms, `cold_far_list` 20.5–21.1 ms
+    median, up to 24.7 ms max). It is the same on 4c56fb3, 8265429 and now.
+  - That parse is F1's on main. Markup Enter needs the tree up to the caret, and lowering the 100 ms
+    cap would end lists in a long note just opened. I left it as it is.
+  - It is paid only when Enter lands on a list or quote line that the background parser has not
+    reached yet, in practice right after opening a long note. Plain lines in a note just opened
+    stay cheap (`cold_plain` 1.2 ms, `cold_far_plain` 2.2 ms).
+- Copies: the 5 ms limit is checked before each copy starts. A copy is only made where both trees
+  are already parsed through the caret's line, so the copy's own parse is incremental. It runs under
+  CodeMirror's 20 ms slice, but the copy cases measure 3.5–8.3 ms in total (`nbsp_marks`,
+  `far_marks`, `emph_reject`, `nine_items`).
+- Many carets: 200 carets cost 9.5–12.4 ms median and up to 23 ms max under load (table below).
+  That is 1.5–2 ms more than CodeMirror's own multi-caret command (4c56fb3, no odd spaces), because
+  each caret's command runs on its own state so its edit can be checked.
+- So the claim is now this. Warm Enter is about 2–4 ms for one or a few carets, 8 ms for nine
+  U+00A0 items, and 10–12 ms for 200 carets. The one case over a frame is a list or quote caret
+  before the note is parsed that far (17–21 ms). That is F1's parse, unchanged by SE.
+
+| Enter on (5000-line note, 30 runs, median / max) | 4c56fb3 (r5) | 8265429 (r6) | now (two runs) |
+|---|---|---|---|
+| a plain line | 2.09 / 6.3 | 2.07 / 6.4 | 2.06–2.07 / 6.5 |
+| `> ` U+00A0 (marks only) | 3.55 / 4.9 | 3.95 / 5.0 | 3.52–3.88 / 9.3 |
+| nine `- ` U+00A0 carets | 11.20 / 17.4 | 8.05 / 10.5 | 8.07–8.26 / 13.0 |
+| note just opened, list line at 4501 | 16.95 / 23.3 | 17.20 / 18.0 | 16.64–16.86 / 21.9 |
+| note just opened, plain line | 1.20 / 1.8 | 1.18 / 2.1 | 1.20 / 1.3 |
+| just opened, `- ` U+00A0 at line 10, plain caret at 4900 | 20.77 / 28.4 | 2.14 / 2.6 | 2.17–2.24 / 4.1 |
+| just opened, list carets at lines 10 and 4900 | 20.85 / 22.5 | 21.38 / 24.7 | 20.54–21.06 / 24.7 |
+| the whole note selected | 5.71 / 8.0 | 3.00 / 4.2 | 2.98–3.35 / 5.4 |
+| 200 carets on `- a` items | 10.65 / 35.8 | 12.39 / 23.2 | 11.87–12.34 / 19.5 |
+| 200 carets on one quote line, either side of 100 spaces (new) | 8.10 / 10.9 | 9.61 / 15.2 | 9.52–9.54 / 16.0 |
+| 200 carets before a U+00A0 in text | 10.40 / 15.1 | 10.11 / 15.7 | 10.09–10.34 / 16.1 |
+
+All times are in ms. The machine was lightly loaded (load average about 1), and the runs went back
+to back. The measuring test is temporary and is not committed.
+
+**Should-fix 2: the copy-count test no longer depends on time.** The nine- and eight-item
+assertions run with `performance.now` held still (`vi.spyOn`), so only the count of copies decides.
+Two items with a still clock both continue. Expiry has its own check, where every reading of the
+clock is 3 ms later than the one before. The second caret's copy would start past the 5 ms limit,
+so that caret reads the note as it is, and the default Enter keeps both items. Nothing else on the
+Enter path reads `performance.now`; CodeMirror's parser uses `Date.now`.
+
+**Tests:**
+- `config.test.ts`:
+  - Next to the same-line U+00A0 case, the same with an ordinary space (`> a| |b`), for both
+    choices of main caret.
+  - New: "Carets on one line each continue the list or quote, when their edits only insert and trim
+    blanks". It covers the table above, including the ordered list whose shared renumbering still
+    falls back.
+  - The clock-controlled count and expiry checks.
+  - 15 tests, all passing. On 8265429's `config.ts`, the r4 test (with the new ordinary-space case)
+    and the new r7 test fail. The clock checks pass on both, because they test the test, not a bug.
+- `test-s1208-se.mjs`: "SE Same Line" (`> a b`) and "SE Same Item" (`- a b`). Each places one
+  click and one Ctrl+click either side of the space, then checks:
+  - Enter continues at both carets: the state, the carets and the saved file;
+  - one Ctrl+Z restores the note and both carets;
+  - Enter again, then typing `x`, gives `x` on both new lines.
+  
+  114 checks, all passing.
+- Real app (private headless sway, private socket only; files read from disk):
+  - `SE SameItem` (`- a b`): a click past the end, ←, then a Ctrl+click in the right half of `a`.
+    A typed `Q` (then undone) showed the carets at `- aQ Qb`. ⏎ saved `- a\n- \n- b`, one Ctrl+Z
+    saved `- a b`, and ⏎ then `x` saved `- a\n- x\n- xb`.
+  - `SE SameLine` (`> a b`): plain clicks land where expected. A click at x = 486 gives `> aQ b`,
+    and one at 492 gives `> a Qb`. With Ctrl held, though, the click landed inside the hidden `> `
+    mark. The run saved `>\n>  a\n> b`, which fits carets at offsets 1 and 4. All the text was kept,
+    and one Ctrl+Z restored it. So the exact quote input was not produced by pointer in the real
+    app. The browser test covers it with real clicks and keys.
+  - Where a Ctrl+click lands on a hidden quote mark is pointer handling, not Enter, so it is outside
+    SE. I note it here only.
+  - The sway, app and vite I started were stopped afterwards.
+- Full list on fecd2d6: 123 of 128 commands exit 0, including tsc, vitest (141 files, 2213 tests)
+  and test-s1208-se. The five failures are the known r27a, r27g, canvas-notes and math, and
+  test-bases-card-links. That one passed 107 checks, then threw in its own `scrollTo` helper, the
+  r6 failure explained above. I left it alone, as the review asked.
 
 **Integration note (not done now):** `package.json` conflicts with main c4f2f6d. When integrating,
 keep every test command from both sides: test-bases-picker-keys, test-s1208-sd and test-s1208-se.
