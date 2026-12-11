@@ -301,8 +301,12 @@ export class Vault {
     });
   }
 
-  /** Open the last vault; a note's own window (`reuse`) joins the one the backend already has open. */
-  async open(reuse = false) {
+  /**
+   * Open the last vault; a note's own window (`reuse`) joins the one the backend already has open.
+   * With no last vault (the first launch) `askFolder` asks for one, starting from the suggested
+   * path; null leaves the app without a vault. The app passes its folder prompt (with Browse).
+   */
+  async open(reuse = false, askFolder: (suggested: string) => Promise<string | null> | string | null = (suggested) => window.prompt("Vault folder to open", suggested)) {
     this.abandon();
     this.suspended = false;
     this.stopChanges?.();
@@ -311,9 +315,7 @@ export class Vault {
     const last = await api.lastVault();
     let info = last;
     if (isTauri && !(reuse && last)) {
-      const path =
-        last?.path ??
-        window.prompt("Vault folder to open", "/home/chris/workspaces/remote/grove-test-vault");
+      const path = last?.path ?? (await askFolder("/home/chris/workspaces/remote/grove-test-vault"));
       info = path ? await api.openVault(path) : null;
     }
     if (listen !== this.listenEpoch) return;

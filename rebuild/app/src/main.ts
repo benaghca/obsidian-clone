@@ -53,6 +53,7 @@ import { type SettingsFile, settings } from "./settings/store";
 import { preloadKinds, warmHeavyViews } from "./viewLoad";
 import { isRecoveryOpen } from "./fileRecovery/modal";
 import { confirmDialog, isConfirmOpen } from "./shell/confirm";
+import { askFirstVault } from "./shell/folderPrompt";
 import { installTooltips, h, iconButton } from "./shell/dom";
 import { icon, type IconName } from "./shell/icons";
 import { installHoverPreviews } from "./shell/hoverPreview";
@@ -637,7 +638,7 @@ window.addEventListener("beforeunload", () => {
   void flushOpenSaves(() => ws.editors.flush());
 });
 
-await ws.vault.open(!!popoutNote);
+await ws.vault.open(!!popoutNote, askFirstVault);
 if (ws.vault.path) {
   setBackendRoot(ws.vault.path);
   setPageVault(ws.vault.path);

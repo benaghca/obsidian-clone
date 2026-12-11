@@ -26,6 +26,7 @@ mod edit_fuzz;
 mod link_page_tests;
 #[cfg(test)]
 mod smoke;
+mod folder_dialog;
 mod fsutil;
 mod history;
 /// Fix B (piece HZ, prototype): `GROVE_FRAME_PACING=compositor`.
@@ -142,6 +143,7 @@ pub fn run() {
             properties, tags, read_config, write_config, read_foreign_config,
             open_note_window, allow_frame_origin, allow_pdf_blob, release_pdf_blob, list_snapshots,
             read_snapshot, read_note_preview, note_version, clear_file_recovery, preserve_snapshot,
+            pick_folder,
         ]))
         .build(tauri::generate_context!())
         .expect("error while building grove")
@@ -520,6 +522,13 @@ fn write_file_bytes<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Windo
         emit_other_windows(&window, if existed { model::ChangeKind::Modify } else { model::ChangeKind::Create }, entry.path.clone());
         Ok(entry)
     }
+}
+
+/// "Browse" beside a vault folder path: the system's own folder chooser over this window
+/// (`folder_dialog`). The chosen folder's path, or `None` when it was cancelled. Opens nothing.
+#[tauri::command]
+async fn pick_folder<R: tauri::Runtime>(window: tauri::WebviewWindow<R>, title: String, start: Option<String>) -> Result<Option<String>, String> {
+    folder_dialog::pick(window, title, start).await
 }
 
 /// "Open in new window": the note (a percent-encoded vault path) in a window of its own.

@@ -62,6 +62,42 @@
 .search-input-clear-button:hover {
   color: var(--text-muted);
 }
+/* A control beside the input (Browse on the vault path prompts): the clear
+   button sits between the text and it, and nothing moves while typing. */
+.prompt-input-container.has-accessory {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 10px;
+}
+.prompt-input-container.has-accessory .prompt-input {
+  flex: 1;
+  min-width: 0;
+  padding-right: 4px;
+}
+.prompt-input-container.has-accessory .search-input-clear-button {
+  position: static;
+  transform: none;
+}
+.prompt-browse-button {
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--interactive-normal);
+  color: var(--text-normal);
+  font: inherit;
+  font-size: 13px;
+  cursor: var(--cursor, default);
+}
+.prompt-browse-button:hover {
+  background: var(--interactive-hover);
+}
+.prompt-browse-button:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
+}
 .prompt-results {
   overflow-y: auto;
   padding: 6px;

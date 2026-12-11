@@ -37,6 +37,20 @@ export function mockCopiedClipboardImage(): Uint8Array | null {
   return mockCopiedImage;
 }
 
+/**
+ * What the mock's `pick_folder` answers: a path, null (cancelled), or a promise of either,
+ * so a test can hold the "dialog" open. Unarmed, it fails: the browser has no folder dialog.
+ */
+let mockFolderPick: (() => string | null | Promise<string | null>) | null = null;
+/** Each `pick_folder` call's arguments, for browser tests. */
+export const mockFolderPicks: { title: string; start?: string }[] = [];
+
+/** Arm `pick_folder`'s answer (a function called per pick), or null to disarm. Clears the call log. */
+export function setMockFolderPick(answer: (() => string | null | Promise<string | null>) | null): void {
+  mockFolderPick = answer;
+  mockFolderPicks.length = 0;
+}
+
 /** Arm the body `read_clipboard_image` returns, or null. Resets the read count. */
 export function setMockClipboardImage(packed: Uint8Array | null): void {
   mockClipboardPacked = packed ? new Uint8Array(packed) : null;
@@ -507,6 +521,11 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
 
   const commands: Record<string, (a: any) => unknown> = {
     open_vault: ({ path }) => persistVault(String(path ?? "")),
+    pick_folder: ({ title, start }) => {
+      mockFolderPicks.push(start ? { title: String(title), start: String(start) } : { title: String(title) });
+      if (!mockFolderPick) throw new Error("no folder dialog in the browser mock");
+      return mockFolderPick();
+    },
     // A new folder name only. The parent and "already exists" checks that
     // touch the disk live in the Rust command; here a path is refused when it
     // is empty, the sample vault, the vault already open, or one this tab

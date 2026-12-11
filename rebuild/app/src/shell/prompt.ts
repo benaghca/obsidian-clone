@@ -22,6 +22,19 @@ export interface PromptOptions<T> {
   className?: string;
   /** Give focus back to where it was before running the choice (commands act on the editor). */
   restoreFocusOnChoose?: boolean;
+  /** The text the input starts with (empty by default). */
+  query?: string;
+  /** A control beside the input (the vault path prompts' Browse button). Tab reaches it from the input. */
+  accessory?(prompt: PromptAccess): HTMLElement;
+  /** Closed without a choice: Escape, a click outside, or the accessory closing it. */
+  onDismiss?(): void;
+}
+
+/** What an accessory may do with the prompt it sits in. */
+export interface PromptAccess {
+  query(): string;
+  setQuery(query: string): void;
+  isOpen(): boolean;
 }
 
 /** The usual footer: navigate, what Enter does, dismiss. */
@@ -62,8 +75,11 @@ let openCount = 0;
 /** Whether a prompt is open (hotkeys and menus leave the keyboard to it). */
 export const isPromptOpen = () => openCount > 0;
 
+/** Whether a modal is up (a prompt opened now would not show). */
+export const isModalOpen = () => !!document.querySelector(".modal-container:not(.is-closing)");
+
 export function openPrompt<T>(opts: PromptOptions<T>) {
-  if (document.querySelector(".modal-container:not(.is-closing)")) return;
+  if (isModalOpen()) return;
   const restoreFocus = document.activeElement as HTMLElement | null;
 
   const input = h("input", { class: "prompt-input", placeholder: opts.placeholder, spellcheck: "false", "aria-label": opts.placeholder });
@@ -91,6 +107,7 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
   let items: T[] = [];
   let selected = 0;
   let closed = false;
+  let chosen = false;
 
   function render() {
     results.replaceChildren(
@@ -135,6 +152,7 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
   function choose(i: number, e: KeyboardEvent | MouseEvent) {
     const item = items[i];
     if (item === undefined) return;
+    chosen = true;
     close(!!opts.restoreFocusOnChoose);
     opts.choose(item, e);
   }
@@ -146,6 +164,20 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
     overlay.remove();
     // preventScroll: focusing a long note's content would scroll its top into view.
     if (restore) restoreFocus?.focus({ preventScroll: true });
+    if (!chosen) opts.onDismiss?.();
+  }
+
+  if (opts.accessory) {
+    const container = input.parentElement!;
+    container.classList.add("has-accessory");
+    container.append(opts.accessory({ query: () => input.value, setQuery: (q) => setQuery(q), isOpen: () => !closed }));
+    // Escape from the accessory (the input handles its own keys below).
+    container.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || e.target === input) return;
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    });
   }
 
   input.addEventListener("input", () => update());
@@ -167,7 +199,7 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
 
   openCount++;
   document.body.append(overlay);
-  setQuery("");
+  setQuery(opts.query ?? "");
 }
 
 /**
