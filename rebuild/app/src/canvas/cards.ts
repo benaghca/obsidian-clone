@@ -1,11 +1,10 @@
-import { completionStatus } from "@codemirror/autocomplete";
 import { EditorView } from "@codemirror/view";
 import { readClipboard, readClipboardImageFile } from "../editor/clipboard";
 import { writeAttachments } from "../editor/saveAttachments";
 import { createNoteState } from "../editor/editor";
 import { IMAGE_EXT } from "../editor/embeds";
 import type { EditorHost } from "../editor/host";
-import { cellMenuShown } from "../editor/wikilinkComplete";
+import { cellMenuShown, noteMenuShown } from "../editor/wikilinkComplete";
 import { loneWebUrl } from "../links/external";
 import { noteName, parentDir } from "../paths";
 import { confirmDialog } from "../shell/confirm";
@@ -265,7 +264,7 @@ function escapeGoesToMenu(target: EventTarget | null): boolean {
   const dom = (target as Element | null)?.closest?.<HTMLElement>(".cm-editor");
   const editor = dom && EditorView.findFromDOM(dom);
   if (!editor) return false;
-  return editor.dom.classList.contains("cm-table-cell") ? cellMenuShown(editor) : completionStatus(editor.state) != null;
+  return editor.dom.classList.contains("cm-table-cell") ? cellMenuShown(editor) : noteMenuShown(editor);
 }
 
 // A temporary note editor owns only the card's Markdown, never a vault note.

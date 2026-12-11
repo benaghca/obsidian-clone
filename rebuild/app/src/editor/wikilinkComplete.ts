@@ -212,6 +212,9 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
   private readonly hooked = new WeakSet<object>();
   private readonly watch = new MutationObserver(() => { const tip = this.tip(); if (tip) this.fit(tip.dom); });
   private readonly moved = () => { if (this.tip()) this.request(); };
+  // A pan or zoom of a Canvas moves the world with a `transform` on an ancestor: no scroll, no resize, and the tooltip's
+  // own style is untouched. While a menu is open the anchor is recomputed when an ancestor's style changes.
+  private readonly ancestry = new MutationObserver(() => this.moved());
   constructor(readonly view: EditorView) {}
   destroy() { this.release(); }
   /** The menu's tooltip, by the same lookup the cell's key gate uses: this editor's own, not a class match in the DOM. */
@@ -228,6 +231,8 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     const act = on ? "addEventListener" : "removeEventListener";
     window[act]("scroll", this.moved, true);
     window[act]("resize", this.moved);
+    this.ancestry.disconnect();
+    if (on) for (let el = this.view.dom.parentElement; el && el !== document.documentElement; el = el.parentElement) this.ancestry.observe(el, { attributes: true, attributeFilter: ["style"] });
   }
   /** The menu closed (or was replaced): its listeners and its watch go with it. */
   private release() {
@@ -384,9 +389,18 @@ export function menuOptionShown(tip: HTMLElement): boolean {
  * shows in part counts.
  */
 export function cellMenuShown(cell: EditorView): boolean {
-  for (const tip of cell.state.facet(showTooltip)) {
-    const dom = tip && getTooltip(cell, tip)?.dom;
-    if (!dom || !dom.classList.contains("cm-cell-suggest") || dom.style.top === "-10000px") continue;
+  return menuShown(cell, "cm-cell-suggest");
+}
+
+/** The same for the note editor's own `[[` menu (not a table cell's): a list on screen, not a query still pending. */
+export function noteMenuShown(note: EditorView): boolean {
+  return menuShown(note, "cm-link-suggest");
+}
+
+function menuShown(view: EditorView, kind: string): boolean {
+  for (const tip of view.state.facet(showTooltip)) {
+    const dom = tip && getTooltip(view, tip)?.dom;
+    if (!dom || !dom.classList.contains(kind) || dom.style.top === "-10000px") continue;
     if (getComputedStyle(dom).visibility !== "hidden" && menuOptionShown(dom)) return true;
   }
   return false;

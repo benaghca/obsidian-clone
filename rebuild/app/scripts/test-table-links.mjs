@@ -447,10 +447,16 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await sleep(800);
   const card = () => run(() => document.querySelector('.canvas-node.is-editing .cm-content')?.innerText ?? '');
   const editing = () => run(() => !!document.querySelector('.canvas-node.is-editing'));
+  // Which options are in view, judged here and not by the code under test: each option's box against the card's
+  // scrollport, the list's own scrollport and the window, on both axes.
   const optionBoxes = () => run(() => {
-    const c = document.querySelector('.canvas-node.is-editing .canvas-node-content'), k = c.getBoundingClientRect(), sy = k.height / c.offsetHeight;
-    const top = k.top + c.clientTop * sy, bottom = k.top + (c.clientTop + c.clientHeight) * sy;
-    return [...document.querySelectorAll('.cm-tooltip.cm-cell-suggest li')].map(li => { const r = li.getBoundingClientRect(); return { label: li.querySelector('.cm-completionLabel')?.textContent, shown: r.bottom > top + 1 && r.top < bottom - 1, selected: li.getAttribute('aria-selected') === 'true' }; });
+    const port = el => { const r = el.getBoundingClientRect(), sx = el.offsetWidth ? r.width / el.offsetWidth : 1, sy = el.offsetHeight ? r.height / el.offsetHeight : 1; return { left: r.left + el.clientLeft * sx, top: r.top + el.clientTop * sy, right: r.left + (el.clientLeft + el.clientWidth) * sx, bottom: r.top + (el.clientTop + el.clientHeight) * sy }; };
+    const meet = (a, b) => ({ left: Math.max(a.left, b.left), top: Math.max(a.top, b.top), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
+    const card = port(document.querySelector('.canvas-node.is-editing .canvas-node-content'));
+    const win = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+    const list = document.querySelector('.cm-tooltip.cm-cell-suggest ul');
+    const clip = list ? meet(meet(card, port(list)), win) : meet(card, win);
+    return [...document.querySelectorAll('.cm-tooltip.cm-cell-suggest li')].map(li => { const r = meet(li.getBoundingClientRect(), clip); return { label: li.querySelector('.cm-completionLabel')?.textContent, shown: r.right - r.left > 1 && r.bottom - r.top > 1, selected: li.getAttribute('aria-selected') === 'true' }; });
   });
   // Click inside the part of the first body row's second cell that the card shows; entering the cell is required.
   const enterCardCell = async () => {
@@ -528,5 +534,54 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await press('Escape');
   await until(async () => !(await editing()), 'the second Escape ends the card editing', 3000);
   check(true, 'the second Escape ended the card editing');
+
+  // A canvas pan with the menu clamped at the window's right edge: the world moves by a transform on an ancestor (no
+  // scroll, no resize, no change to the tooltip's own style), and the menu must follow its brackets once they are clear
+  // of the edge. The card is moved right with the same kind of write the canvas makes, the menu opened (clamped), and
+  // the card moved back in.
+  const shiftWorld = dx => run(dx => { const w = document.querySelector('.canvas-world'); const m = new DOMMatrix(getComputedStyle(w).transform); w.style.transform = new DOMMatrix([m.a, m.b, m.c, m.d, m.e + dx, m.f]).toString(); }, dx);
+  await double(await point('.canvas-node'));
+  await until(() => run(() => !!document.querySelector('.canvas-node.is-editing table tbody tr:last-child')), 'the card is editing again', 5000);
+  await sleep(500);
+  await shiftWorld(await run(() => 1000 - document.querySelector('.canvas-node.is-editing table tbody tr:first-child > :nth-child(2)').getBoundingClientRect().left));
+  await sleep(300);
+  await enterCardCell();
+  await openCardMenu('');
+  const clamped = { tip: await tipLeftRight(), at: await bracketsEnd() };
+  check(Math.abs(clamped.tip.left - clamped.at) > 20, `at the right edge the menu is clamped, away from its brackets (${clamped.tip.left} and ${Math.round(clamped.at)})`);
+  await shiftWorld(-450);
+  await sleep(400);
+  const panned = { tip: await tipLeftRight(), at: await bracketsEnd() };
+  check(await inCell() && Math.abs(panned.tip.left - panned.at) <= 1.5, `after the canvas moved in, the menu is at its brackets again (${panned.tip.left} and ${Math.round(panned.at)})`);
+  await press('Escape');
+  await press('Escape');
+
+  // A plain text card (no table): Escape goes to the menu only while one is on screen. A query that is still pending
+  // (no list yet) does not take it: the first Escape ends the card.
+  const PLAIN = { nodes: [{ id: 'p', type: 'text', x: 0, y: 0, width: 260, height: 120, text: 'hello' }], edges: [] };
+  await open('Plain.canvas', PLAIN, 400);
+  await sleep(400);
+  await double(await point('.canvas-node'));
+  await until(() => run(() => !!document.querySelector('.canvas-node.is-editing .cm-editor')), 'the plain card opens its editor', 5000);
+  await sleep(500);
+  await press('End');
+  await type(' [[We');
+  await until(() => run(() => !!document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest li')), 'the menu opens in the plain card');
+  await settle();
+  await press('Escape');
+  await until(() => run(() => !document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest')), 'the first Escape closes the plain card\'s menu');
+  check(await editing(), 'in a plain card a visible menu takes the first Escape: the card stays in editing');
+  // Another note's headings are asked for from its editor state, which is slow here: the query is pending, no list.
+  await run(() => { window.realLoad = ws.editors.load; ws.editors.load = async function (...a) { await new Promise(r => setTimeout(r, 5000)); return window.realLoad.apply(this, a); }; });
+  try {
+    await type(' [[Welcome#');
+    await sleep(400);
+    check(await run(() => !document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest li')), 'the heading query is pending and no list shows');
+    await press('Escape');
+    await until(async () => !(await editing()), 'the first Escape ends the plain card while its query is pending', 3000);
+    check(true, 'with no list on screen the first Escape ended the card (it did not stop at the pending query)');
+  } finally {
+    await run(() => { ws.editors.load = window.realLoad; });
+  }
 });
 console.log('test-table-links: all passed');
