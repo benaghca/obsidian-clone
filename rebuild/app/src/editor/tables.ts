@@ -205,7 +205,7 @@ export class TableWidget extends BlockWidget {
               // "On screen" is the tooltip itself: CodeMirror keeps the old list, dimmed, while a source (the
               // aliases) is still working on a longer query, and then reports no completions. Plain keys only:
               // Shift+Enter, Shift+Tab, Shift+arrows keep their meaning in the cell.
-              if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && cellMenuShown(view)) {
+              if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && cellMenuShown(cellView)) {
                 const live = currentCompletions(cellView.state).length > 0;
                 if (e.key === "Escape" && closeCompletion(cellView)) return true;
                 if (e.key === "ArrowDown" || e.key === "ArrowUp") { moveCompletionSelection(e.key === "ArrowDown")(cellView); return true; }

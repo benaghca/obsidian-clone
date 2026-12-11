@@ -33,6 +33,9 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   const inCell = () => run(() => !!document.activeElement?.closest('.cm-table-cell'));
   // The menu ignores Enter, Tab and the arrows for 75 ms after it last changed (a person types slower).
   const settle = () => sleep(140);
+  const lastLine = async () => { await run(() => ws.view.contentDOM.lastElementChild.scrollIntoView({ block: 'center' })); await sleep(300); return run(() => { const r = ws.view.contentDOM.lastElementChild.getBoundingClientRect(); return { x: r.left + 40, y: r.top + r.height / 2 }; }); };
+  const toTop = async () => { await run(() => { ws.view.scrollDOM.scrollTop = 0; }); await sleep(300); };
+  const wheel = async (deltaX, deltaY, x = 1200, y = 500) => { await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX, deltaY }); await sleep(450); };
   const until = async (fn, label, ms = 3000) => { for (let t = 0; t < ms; t += 20) { const v = await fn(); if (v) return v; await sleep(20); } assert.fail(label); };
 
   // The menu opens as the second bracket is typed: no lazy load, no animation.
@@ -129,12 +132,25 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
     // A longer query before the aliases arrive: for a moment (CodeMirror's updateSyncTime, 100 ms) it keeps
     // the old list on screen, dimmed, and reports no completions. The keys still belong to what is on screen,
     // so Escape goes straight after the list is seen dimmed.
-    await type('B');
-    await until(async () => (await menu()).includes('Budget Plan'), 'the menu is back with the notes');
-    await type('u');
-    await until(async () => (await tooltips()).some(c => c.includes('cm-tooltip-autocomplete-disabled')), 'the list is kept, dimmed, for the longer query', 2000);
-    await press('Escape');
-    await until(async () => (await tooltips()).length === 0, 'the first Escape closes the list');
+    // The state is recorded at the keydown itself, not read in a call before it.
+    await run(() => { window.escapes = []; window.addEventListener('keydown', e => { if (e.key === 'Escape') window.escapes.push({ dimmed: !!document.querySelector('.cm-tooltip.cm-cell-suggest.cm-tooltip-autocomplete-disabled:not([style*="-10000px"])'), inCell: !!document.activeElement?.closest('.cm-table-cell'), cell: document.activeElement?.closest('.cm-table-cell')?.innerText ?? null, caret: getSelection()?.anchorOffset ?? null }); }, true); });
+    let caught = null;
+    for (let attempt = 0; attempt < 12 && !caught; attempt++) {
+      await type('B');
+      await until(async () => (await menu()).includes('Budget Plan'), 'the menu is back with the notes');
+      await type('u');
+      // Dimmed AND placed (CodeMirror parks the tooltip for a frame after each key): then Escape, straight away.
+      const shown = () => run(() => { const t = document.querySelector('.cm-tooltip.cm-cell-suggest.cm-tooltip-autocomplete-disabled'); return !!t && t.style.top !== '-10000px'; });
+      const t0 = Date.now();
+      while (Date.now() - t0 < 120 && !(await shown())) { /* poll without sleeping: the window is about 80 ms */ }
+      await press('Escape');
+      const at = await run(() => window.escapes.at(-1));
+      if (at.dimmed) caught = at;
+      else { await until(async () => (await tooltips()).length === 0, 'Escape closes the list'); await press('Backspace'); await press('Backspace'); }
+    }
+    assert.ok(caught, 'Escape reached a dimmed, placed list in one of eight tries');
+    check(caught.inCell, `Escape arrived while the list was dimmed and placed, with the caret in the cell (${JSON.stringify(caught)})`);
+    await until(async () => (await tooltips()).length === 0, 'the first Escape closes the dimmed list');
     const dimmedEsc = { inCell: await inCell(), row: await row('Ops') };
     check(dimmedEsc.inCell && dimmedEsc.row.includes('[[Bu]]'), `Escape on the dimmed list closed it, and the cell kept the caret and its text (${JSON.stringify(dimmedEsc)})`);
   } finally {
@@ -154,7 +170,9 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
 
   // The menu stays on screen near the right edge, and keeps its place when the window changes with it open.
   const resize = async width => { await send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false }); await sleep(400); };
-  const tipLeftRight = () => run(tip => { const r = document.querySelector(tip).getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), width: innerWidth }; }, TIP);
+  // Not parked, and inside the window both ways.
+  const onScreen = t => t.left >= 0 && t.right <= t.width && t.top > -1000 && t.top >= 0 && t.top < t.height;
+  const tipLeftRight = () => run(tip => { const r = document.querySelector(tip).getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: innerWidth, height: innerHeight }; }, TIP);
   const bracketsEnd = () => run(() => { const line = document.activeElement.closest('.cm-table-cell').querySelector('.cm-line'); const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT); let last = null; for (let n = walker.nextNode(); n; n = walker.nextNode()) { const at = n.data.lastIndexOf('[['); if (at >= 0) { const r = document.createRange(); r.setStart(n, at); r.setEnd(n, at + 2); last = r.getBoundingClientRect().right; } } return last; });
   await resize(640);
   // The Budget cell holds links now; click beside them, at its right edge.
@@ -166,15 +184,15 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   await until(async () => (await menu()).length > 0, 'the menu opens in a narrow window');
   await until(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, TIP), 'the menu is placed');
   const narrow = await tipLeftRight();
-  check(narrow.left >= 0 && narrow.right <= narrow.width, `in a ${narrow.width}px window the menu stays on screen (${narrow.left} to ${narrow.right})`);
+  check(onScreen(narrow), `in a ${narrow.width}px window the menu is visible and on screen ${JSON.stringify(narrow)}`);
   // Wider with it open: back at the brackets, now that there is room.
   await resize(1280);
   const wide = await tipLeftRight(), wideAt = await bracketsEnd();
-  check(wide.right <= wide.width && Math.abs(wide.left - wideAt) <= 12, `widened with the menu open it is at the brackets (menu ${wide.left}, brackets ${Math.round(wideAt)})`);
+  check(onScreen(wide) && Math.abs(wide.left - wideAt) <= 12, `widened with the menu open it is at the brackets (menu ${wide.left}, brackets ${Math.round(wideAt)})`);
   // Narrower again, still open: on screen, not pushed out by the earlier shift.
   await resize(640);
   const again = await tipLeftRight();
-  check(again.left >= 0 && again.right <= again.width, `narrowed again with the menu open it stays on screen (${again.left} to ${again.right})`);
+  check(onScreen(again), `narrowed again with the menu open it is visible and on screen ${JSON.stringify(again)}`);
   await press('Escape');
   await press('Escape');
   await resize(1280);
@@ -188,7 +206,7 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
     await type(' [[');
     await until(async () => (await menu()).length > 0, 'the menu is open with the aliases pending');
-    await click(await run(() => { const r = ws.view.contentDOM.lastElementChild.getBoundingClientRect(); return { x: r.left + 40, y: r.top + r.height / 2 }; }));
+    await click(await lastLine());
     await sleep(3200);
     check(!await inCell(), 'the cell was left with the menu open; the late alias answer raised no error (the run fails on any browser exception)');
   } finally {
@@ -196,19 +214,92 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   }
 
   // The note outside the table still has its own menu.
-  await click(await run(() => { const r = ws.view.contentDOM.lastElementChild.getBoundingClientRect(); return { x: r.left + 40, y: r.top + r.height / 2 }; }));
+  await click(await lastLine());
   await sleep(100);
   await type(' [[');
   await until(async () => (await menu('.cm-tooltip.cm-link-suggest:not(.cm-cell-suggest)')).length > 0, 'the menu still opens in the note');
   const NOTE_TIP = '.cm-tooltip.cm-link-suggest:not(.cm-cell-suggest)';
   await until(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, NOTE_TIP), 'the note\'s menu is placed');
-  const noteAt = () => run(tip => { const r = document.querySelector(tip).getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), anchor: Math.round(ws.view.coordsAtPos(ws.view.state.selection.main.head).left), width: innerWidth }; }, NOTE_TIP);
+  const noteAt = () => run(tip => { const r = document.querySelector(tip).getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), height: innerHeight, anchor: Math.round(ws.view.coordsAtPos(ws.view.state.selection.main.head).left), width: innerWidth }; }, NOTE_TIP);
   const placed = await noteAt();
-  check(Math.abs(placed.left - placed.anchor) <= 12 && placed.right <= placed.width, `the note's own menu keeps its place at the brackets ${JSON.stringify(placed)}`);
+  check(Math.abs(placed.left - placed.anchor) <= 12 && placed.right <= placed.width && onScreen(placed), `the note's own menu keeps its place at the brackets ${JSON.stringify(placed)}`);
   await resize(640);
   const squeezed = await noteAt();
-  check(squeezed.left >= 0 && squeezed.right <= squeezed.width, `and stays on screen when the window narrows with it open ${JSON.stringify(squeezed)}`);
+  check(onScreen(squeezed), `and stays visible and on screen when the window narrows with it open ${JSON.stringify(squeezed)}`);
   await resize(1280);
+  const widened = await noteAt();
+  check(onScreen(widened) && Math.abs(widened.left - widened.anchor) <= 12, `and is back at the brackets when the window widens again ${JSON.stringify(widened)}`);
+  await press('Escape');
+
+  // A table that scrolls sideways. Its first column is wider than the window, so a cell in the later columns
+  // can be scrolled out of sight with its caret still in it.
+  await open('Wide.md', `| A | B | C | D | E | F |\n| --- | --- | --- | --- | --- | --- |\n| ${'W'.repeat(150)} | x | | ${'V'.repeat(150)} | | |\n| y | z | | | | |\n\nAfter the wide table.\n`, 250);
+  await run(() => { ws.setMode('live'); });
+  await sleep(300);
+  const over = await run(() => { const r = document.querySelector('.cm-table-widget').getBoundingClientRect(); return { x: r.left + 60, y: r.top + r.height / 2 }; });
+  // The wheel first; a wheel over a cell being edited is sometimes taken by the cell, and then the scroll box is moved directly (the same scroll event).
+  const scrollTable = async x => {
+    const was = await run(() => document.querySelector('.cm-table-widget').scrollLeft);
+    await wheel(x, 0, over.x, over.y);
+    if (await run(() => document.querySelector('.cm-table-widget').scrollLeft) === was) { await run(x => { document.querySelector('.cm-table-widget').scrollLeft += x; }, x); await sleep(300); }
+  };
+  const tableScroll = () => run(() => document.querySelector('.cm-table-widget').scrollLeft);
+  const rightEdge = sel => run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, sel);
+  const parkedList = () => run(() => [...document.querySelectorAll('.cm-tooltip.cm-cell-suggest')].some(t => t.style.top === '-10000px' && t.querySelector('li')));
+  const openInC = async row => {
+    // Column C is brought to the middle of the window; the menu opens there, then the table is scrolled so that
+    // C is out of sight with the caret still in it.
+    await run(sel => { const w = document.querySelector('.cm-table-widget'); w.scrollLeft = 0; w.scrollLeft += document.querySelector(sel).getBoundingClientRect().left - 450; }, cell(row, 3));
+    await sleep(300);
+    await click(await rightEdge(cell(row, 3)));
+    await sleep(150);
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
+    await type(' [[');
+    await until(async () => (await menu()).length > 0, 'the menu opens in the scrolled table');
+    await until(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, TIP), 'the menu is placed');
+    await scrollTable(-1500);
+    await until(parkedList, 'the list is parked when its cell is scrolled out of sight');
+    check(await inCell(), 'the cell keeps the caret, its list parked off screen');
+  };
+  // A list that is parked takes no keys: Escape leaves the cell as it always does, Tab goes to the next cell.
+  await openInC(1);
+  await press('Escape');
+  await until(async () => !(await inCell()), 'Escape leaves the cell when the list is parked');
+  check(true, 'with a parked list, Escape left the cell (the invisible list took no key)');
+  await openInC(2);
+  await press('Tab');
+  check(await run(() => document.activeElement?.closest('.cm-table-cell')?.closest('td, th')?.cellIndex) === 3, 'with a parked list, Tab went to the next cell (it picked nothing)');
+  const wideRow = await run(() => ws.view.state.doc.toString().split('\n')[3]);
+  check(!wideRow.includes('[[Plan') && !wideRow.includes('[[Budget') && !wideRow.includes('[[Hiring'), `and nothing was picked from the invisible list (${wideRow.slice(-40)})`);
+  await press('Escape');
+  await press('Escape');
+
+  // Scrolling the table sideways with the menu open (CodeMirror moves its tooltip on a scroll of its own).
+  // The third column is brought to the middle of the window first, so small scrolls keep it in sight.
+  // (A wheel past the left edge would ask the browser to go back a page, so the start is set directly.)
+  await run(sel => { const w = document.querySelector('.cm-table-widget'); w.scrollLeft = 0; w.scrollLeft += document.querySelector(sel).getBoundingClientRect().left - 450; }, cell(1, 3));
+  await click(await rightEdge(cell(1, 3)));
+  await sleep(150);
+  await type('[[');
+  await until(async () => (await menu()).length > 0, 'the menu opens in the scrolled table');
+  await until(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, TIP), 'the menu is placed');
+  const expectedLeft = async () => { const at = await bracketsEnd(), t = await tipLeftRight(); return { at, t, want: Math.max(0, Math.min(at, t.width - (t.right - t.left) - 2)) }; };
+  const scrolled = await expectedLeft();
+  check(onScreen(scrolled.t) && Math.abs(scrolled.t.left - scrolled.want) <= 12 && scrolled.at < 1000, `with the cell in the middle of the window the menu is at the brackets ${JSON.stringify(scrolled)}`);
+  let followed = 0;
+  // The cell is in the middle of the window and the table goes on to its right: these steps keep it in sight, or take it out.
+  for (const dx of [-120, 220, -150, 100, 400]) {
+    const was = await tableScroll();
+    await scrollTable(dx);
+    await sleep(300);
+    check(await tableScroll() !== was, `the wheel scrolled the table (${was} to ${await tableScroll()})`);
+    if (await parkedList()) { check(true, `scrolled by ${dx} the cell left the window and its list was parked, not left on screen`); continue; }
+    const got = await expectedLeft();
+    check(onScreen(got.t) && Math.abs(got.t.left - got.want) <= 12, `scrolled sideways by ${dx} with the menu open, it stays on screen and at the brackets ${JSON.stringify(got)}`);
+    followed++;
+  }
+  check(followed >= 3, `the menu followed the brackets through ${followed} sideways scrolls`);
   await press('Escape');
 });
 console.log('test-table-links: all passed');

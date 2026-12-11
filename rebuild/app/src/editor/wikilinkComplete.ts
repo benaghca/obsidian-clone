@@ -3,7 +3,7 @@ import { autocompletion, currentCompletions, selectedCompletionIndex, setSelecte
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { isolateHistory } from "@codemirror/commands";
 import { ChangeSet, type ChangeSpec, type EditorState, type Extension, type Text } from "@codemirror/state";
-import { tooltips, ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
+import { getTooltip, showTooltip, tooltips, ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode, Tree } from "@lezer/common";
 import { parentDir } from "../paths";
 import { frontmatterField } from "./frontmatter";
@@ -189,6 +189,22 @@ interface SuggestPlace { tip: HTMLElement; subpath: boolean; dx: number | null; 
 /** Anchor the popup at the character after `[[`, keep the footer last, and leave `[[#` with nothing picked. */
 const linkSuggestLayout = ViewPlugin.fromClass(class {
   private primed = "";
+  private queued = 0;
+  // CodeMirror also repositions a tooltip when something scrolls (a table's own scroll box too) or the window
+  // changes, without a view update; the anchor is applied again once it has.
+  private readonly again = () => {
+    if (this.queued || bracketQuery(this.view.state) == null) return;
+    this.queued = requestAnimationFrame(() => { this.place(); this.queued = requestAnimationFrame(() => { this.queued = 0; this.place(); }); });
+  };
+  constructor(readonly view: EditorView) {
+    window.addEventListener("scroll", this.again, true);
+    window.addEventListener("resize", this.again);
+  }
+  destroy() {
+    window.removeEventListener("scroll", this.again, true);
+    window.removeEventListener("resize", this.again);
+    cancelAnimationFrame(this.queued);
+  }
   update(update: ViewUpdate) {
     const view = update.view;
     const query = bracketQuery(update.state);
@@ -202,6 +218,10 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
         if (same && selectedCompletionIndex(view.state) == null) view.dispatch({ effects: setSelectedCompletion(0) });
       });
     }
+    this.place();
+  }
+  place() {
+    const view = this.view;
     const read = (retried: boolean): SuggestPlace | null => {
       // A table cell's menu is put in the note's editor (cellLinkSuggest), so each editor looks for its own.
       const cell = view.dom.classList.contains("cm-table-cell");
@@ -252,9 +272,20 @@ const linkCompletion = (cell: boolean) => [
 ];
 export const wikilinkCompletion = linkCompletion(false);
 
-/** Whether a table cell's `[[` menu is on screen in `note`, including one CodeMirror keeps (dimmed) while a source is still working. */
-export function cellMenuShown(note: EditorView): boolean {
-  return !!note.dom.querySelector(".cm-tooltip.cm-cell-suggest li");
+/**
+ * Whether the `[[` menu of this table cell's editor is on screen: its own tooltip (not another cell's, not the
+ * note's), with options, including one CodeMirror keeps dimmed while a source is still working, but not one
+ * parked at `top: -10000px` (before its first placement, or with its anchor scrolled out of sight) or outside
+ * the window.
+ */
+export function cellMenuShown(cell: EditorView): boolean {
+  for (const tip of cell.state.facet(showTooltip)) {
+    const dom = tip && getTooltip(cell, tip)?.dom;
+    if (!dom || !dom.classList.contains("cm-cell-suggest") || !dom.querySelector("li") || dom.style.top === "-10000px") continue;
+    const r = dom.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth && getComputedStyle(dom).visibility !== "hidden") return true;
+  }
+  return false;
 }
 
 /**
