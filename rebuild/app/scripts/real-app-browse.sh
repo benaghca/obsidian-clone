@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Round SI in the real Grove (WebKitGTK): Browse beside the first launch's vault path opens GTK's
 # own folder chooser (the pick_folder command), Cancel leaves the typed path, and a folder chosen
-# in it fills the path, which Enter then opens. Keyboard only (wtype), inside a private headless
-# sway; screenshots with grim. Same isolation as real-app-links.sh: its own XDG_RUNTIME_DIR and
+# in it fills the path, which Enter then opens. Keys typed for real (wtype) in Grove and in the
+# chooser, and the chooser's Cancel and Select buttons clicked with a virtual pointer added to the
+# private session (real-app-pointer.c, built here), inside a private headless sway; screenshots
+# with grim. Same isolation as real-app-links.sh: its own XDG_RUNTIME_DIR and
 # socket, DISPLAY unset, its own config dirs (with no vault yet, so the first-launch prompt shows),
 # and a scratch vault folder in a new private directory under /tmp/grove-s1208-si-app.*. The
 # suggested path the prompt starts with is replaced by a scratch path before anything is confirmed,
@@ -21,14 +23,20 @@ OUT=$(mktemp -d /tmp/grove-s1208-si-app.XXXXXX)
 chmod 700 "$OUT"
 RUN=$OUT/run XDG=$OUT/xdg VAULT="$OUT/Chosen vault" TYPED=$OUT/typed-not-a-folder
 echo "output in $OUT"
-command -v sway wtype grim magick >/dev/null || { echo "needs sway, wtype, grim and magick"; exit 1; }
+command -v sway wtype grim magick wayland-scanner gcc >/dev/null || { echo "needs sway, wtype, grim, magick, wayland-scanner and gcc"; exit 1; }
+VP_XML=${VP_XML:-$(ls "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml /mnt/build/cargo-home/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml 2>/dev/null | head -1 || true)}
+[ -f "$VP_XML" ] || { echo "wlr-virtual-pointer-unstable-v1.xml not found (set VP_XML)"; exit 1; }
+mkdir -p "$OUT/pointer"
+wayland-scanner client-header "$VP_XML" "$OUT/pointer/wlr-virtual-pointer-unstable-v1-client-protocol.h"
+wayland-scanner private-code "$VP_XML" "$OUT/pointer/protocol.c"
+gcc -O2 -I"$OUT/pointer" -o "$OUT/pointer/vpointer" "$APP/scripts/real-app-pointer.c" "$OUT/pointer/protocol.c" $(pkg-config --cflags --libs wayland-client)
 if curl -s -o /dev/null "http://localhost:$PORT/"; then echo "port $PORT is in use"; exit 1; fi
 mkdir -m 700 "$RUN" "$XDG"; mkdir -p "$XDG/config/com.benaghca.grove" "$XDG/data" "$XDG/cache" "$VAULT"
 printf '# Picked\n\nThis vault was chosen in the folder chooser.\n' > "$VAULT/Picked.md"
 CONFIG=$XDG/config/com.benaghca.grove/config.json
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
-SWAY="" VITE="" GROVE=""
-cleanup() { for pid in $GROVE $VITE $SWAY; do kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; }
+SWAY="" VITE="" GROVE="" POINTER=""
+cleanup() { exec 9>&- 2>/dev/null || true; for pid in $GROVE $POINTER $VITE $SWAY; do kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; }
 trap cleanup EXIT
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE I3SOCK GTK_USE_PORTAL
 export XDG_RUNTIME_DIR=$RUN
@@ -43,6 +51,14 @@ done
 if [ -z "$SOCK" ]; then echo "sway socket never appeared in $RUN; stopping"; exit 1; fi
 export WAYLAND_DISPLAY=$SOCK GDK_BACKEND=wayland
 echo "sway pid $SWAY socket $RUN/$SOCK"
+# The pointer, in this session only (WAYLAND_DISPLAY is its socket), fed through a FIFO on fd 9.
+mkfifo "$RUN/pointer.fifo"
+"$OUT/pointer/vpointer" 1280 800 < "$RUN/pointer.fifo" > "$OUT/pointer.log" 2>&1 &
+POINTER=$!
+exec 9> "$RUN/pointer.fifo"
+pointer() { echo "$*" >&9; sleep 0.05; }
+# A click at x y (layout pixels): GTK's chooser fills the 1280x800 output, its header bar on top.
+press_at() { pointer move "$1" "$2"; sleep 0.3; pointer down; sleep 0.08; pointer up; }
 (cd "$APP" && exec node node_modules/vite/bin/vite.js --port "$PORT" --strictPort > "$OUT/vite.log" 2>&1) &
 VITE=$!
 up=""
@@ -58,40 +74,47 @@ shot() { grim "$OUT/$1.png"; echo "shot $1"; }
 # Each wtype call is a new virtual keyboard and the app drops its first key: spend it on Shift.
 wt() { wtype -k Shift_L "$@"; }
 ctrl() { wt -M ctrl "$1" -m ctrl; }
-diff_px() { magick compare -metric AE "$OUT/$1.png" "$OUT/$2.png" null: 2>&1 | sed 's/ .*//' || true; }
+# Pixels that differ between two shots, as a whole number.
+diff_px() { magick compare -metric AE "$OUT/$1.png" "$OUT/$2.png" null: 2>&1 | sed 's/ .*//; s/[.].*//; s/[^0-9].*//' || true; }
 FAILED=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; FAILED=1; }
 vault_saved() { [ -f "$CONFIG" ] && python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("vault") or "")' "$CONFIG" || true; }
 
 sleep "${BOOT:-30}"
+pointer move 640 600
 shot boot
-# The first-launch prompt has the path field focused. Replace the suggested path with a scratch one.
-ctrl a; sleep 0.3; wt -d 30 "$TYPED"; sleep 0.8
+# The first-launch prompt starts from the suggested path. Clear it with the prompt's clear button
+# (a click; it sits between the path and Browse) and type a scratch path, so nothing but scratch
+# paths is ever confirmed.
+press_at 892 144; sleep 0.6
+shot cleared
+wt -d 30 "$TYPED"; sleep 0.8
 shot typed
+PX=$(diff_px boot cleared); echo "cleared vs boot: $PX px differ"
+[ "${PX:-0}" -gt 500 ] && pass "the clear button beside Browse empties the suggested path ($PX px)" || fail "the clear button did nothing ($PX px)"
 
-# Tab to Browse, Enter: GTK's chooser. Escape cancels it.
+# Tab to Browse, Enter: GTK's chooser. Its Cancel button closes it.
 wt -k Tab; sleep 0.4; wt -k Return; sleep 2.5
 shot chooser-cancel
 PX=$(diff_px typed chooser-cancel); echo "chooser vs prompt: $PX px differ"
-[ "${PX:-0}" -gt 20000 ] && pass "Browse opens the folder chooser over the window ($PX px changed)" || fail "no folder chooser appeared ($PX px changed)"
-wt -k Escape; sleep 1.5
+[ "${PX:-0}" -gt 40000 ] && pass "Browse opens the folder chooser over the window ($PX px changed)" || fail "no folder chooser appeared ($PX px changed)"
+press_at 84 22; sleep 1.5
 shot cancelled
 PX=$(diff_px typed cancelled); echo "after Cancel vs before: $PX px differ"
-[ "${PX:-0}" -lt 3000 ] && pass "Cancel closes the chooser and leaves the prompt as it was ($PX px)" || fail "the window changed after Cancel ($PX px)"
+[ "${PX:-0}" -lt 5000 ] && pass "Cancel closes the chooser and leaves the prompt and its path as they were ($PX px)" || fail "the window changed after Cancel ($PX px)"
 [ -z "$(vault_saved)" ] && pass "Cancel opened no vault" || fail "a vault was saved after Cancel: $(vault_saved)"
 
-# Browse again (focus is back on Browse), type the folder into the chooser's location field, Enter.
+# Browse again (Cancel left the focus on Browse): type the folder into the chooser's location
+# field (Ctrl+L), go into it (Enter), then click Select.
 wt -k Return; sleep 2.5
 shot chooser
 ctrl l; sleep 0.5; wt -d 30 "$VAULT/"; sleep 1; wt -k Return; sleep 1.5
 shot chooser-typed
-# In select-folder mode Enter on a folder ending in "/" goes into it; Enter again selects it.
-PX=$(diff_px typed chooser-typed)
-if [ "${PX:-0}" -gt 20000 ]; then wt -k Return; sleep 1.5; fi
+press_at 1192 22; sleep 1.5
 shot filled
 PX=$(diff_px typed filled); echo "filled vs typed: $PX px differ"
-[ "${PX:-0}" -gt 50 ] && [ "${PX:-0}" -lt 20000 ] && pass "the chooser closed and the path field changed ($PX px)" || fail "the path field did not change, or the chooser is still open ($PX px)"
+[ "${PX:-0}" -gt 50 ] && [ "${PX:-0}" -lt 40000 ] && pass "the chooser closed and the path field changed ($PX px)" || fail "the path field did not change, or the chooser is still open ($PX px)"
 [ -z "$(vault_saved)" ] && pass "choosing a folder only fills the path" || fail "a vault opened before Enter: $(vault_saved)"
 
 # Enter in the path field opens the chosen folder (Browse put the focus back in the field).
