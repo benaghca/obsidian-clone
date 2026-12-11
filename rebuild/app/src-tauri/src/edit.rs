@@ -425,6 +425,11 @@ impl crate::vault::Vault {
                 Ok(p) => p,
                 Err(e) => return Ok(EditResult::refused(e)),
             };
+            // Windows: the folders the note is in are held for the edit (S1208 SF review r4).
+            let _anchor = match fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &full), false) {
+                Ok(anchor) => anchor,
+                Err(e) => return Ok(EditResult::refused(e)),
+            };
             // Atomic rename must not replace a symlink itself with a different file.
             let md = match fs::symlink_metadata(&full) {
                 Ok(md) if md.is_file() => md,

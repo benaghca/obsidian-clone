@@ -148,6 +148,54 @@ pub fn resolve_in_vault(root: &Path, rel: &str) -> Result<(String, PathBuf), Str
     Ok((rel, full))
 }
 
+/// The folders a vault change is made in, held for as long as this lives (S1208 SF review r4).
+///
+/// Windows: the vault root (opened by its path: the trusted anchor) and every folder from it down
+/// to the one the change is made in, each opened relative to the one above without following a
+/// link or junction, and held so that no one can move or delete any of them ([`crate::win::
+/// hold_folders`]). A link or junction put on the way after the path was checked is refused here,
+/// and none can be put there while the change runs, so the paths the change uses name these
+/// folders. Elsewhere nothing is held, as before; `create` makes the missing folders with
+/// `create_dir_all`, as the callers did.
+pub struct Anchor {
+    #[cfg(windows)]
+    _held: Vec<fs::File>,
+}
+
+/// Hold the folders from `root` down to `dir`, a folder in the vault ([`Anchor`]); `create` makes
+/// any of them that is missing first.
+pub fn anchor(root: &Path, dir: &Path, create: bool) -> Result<Anchor, String> {
+    #[cfg(test)]
+    fire_step("before-anchor", dir);
+    #[cfg(windows)]
+    {
+        let invalid = || format!("invalid path: {}", dir.display());
+        let rel = dir.strip_prefix(root).map_err(|_| invalid())?;
+        let mut names = Vec::new();
+        for part in rel.components() {
+            match part {
+                std::path::Component::Normal(name) => names.push(name),
+                _ => return Err(invalid()),
+            }
+        }
+        let held = crate::win::hold_folders(root, &names, create).map_err(|err| format!("{err}: {}", dir.display()))?;
+        Ok(Anchor { _held: held })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        if create {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        Ok(Anchor {})
+    }
+}
+
+/// The folder `full`, a path in the vault, is in: [`anchor`]'s `dir` for a change of `full`.
+pub fn folder_of<'a>(root: &'a Path, full: &'a Path) -> &'a Path {
+    full.parent().unwrap_or(root)
+}
+
 /// Vault-relative form of an absolute path, or `None` when it is outside or ignored. On Windows a
 /// path that spells the root another way (`\\?\` or plain, `/` or `\`, another case) is inside
 /// too ([`windows_rel`]), so a watcher event is never dropped for its spelling.
@@ -897,10 +945,11 @@ pub fn hold_refused(err: &io::Error) -> String {
 ///
 /// `Ok(None)` when nothing was replaced and the caller may read again: the file differs from
 /// `expected` (moved back, or kept as a conflicted copy if a file was created at the path
-/// meanwhile), is gone, or a file was created at the path while it was empty (that file stays;
-/// the aside, which held `expected`, is removed). A file that cannot be held (Windows: open for
-/// writing in another program) is moved back and its error returned ([`hold_refused`]). An error
-/// that leaves the file at its aside names it.
+/// meanwhile), is gone, or a file was created at the path while it was empty (that file stays, and
+/// the version set aside is kept beside it as a conflicted copy, as it was never compared with the
+/// newcomer; S1208 SF review r4). A file that cannot be held (Windows: open for writing in another
+/// program) is moved back and its error returned ([`hold_refused`]). An error says whether the
+/// file went back, or names the aside that keeps it, after the error that stopped the change.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn replace_if_unchanged(path: &Path, expected: &[u8], bytes: &[u8]) -> io::Result<Option<WriteReceipt>> {
     let staged = stage_noreplace(path, bytes)?;
@@ -917,8 +966,8 @@ pub fn replace_if_unchanged(path: &Path, expected: &[u8], bytes: &[u8]) -> io::R
         Ok(held) => held,
         Err(err) => {
             discard(staged);
-            aside_back(&aside, path)?;
-            return Err(io::Error::new(err.kind(), format!("{}; nothing was written", hold_refused(&err))));
+            let err = io::Error::new(err.kind(), format!("{}; nothing was written", hold_refused(&err)));
+            return Err(back_after(&aside, path, err));
         }
     };
     match held.read() {
@@ -931,24 +980,37 @@ pub fn replace_if_unchanged(path: &Path, expected: &[u8], bytes: &[u8]) -> io::R
         Err(err) => {
             drop(held);
             discard(staged);
-            aside_back(&aside, path)?;
-            return Err(err);
+            return Err(back_after(&aside, path, err));
         }
     }
+    #[cfg(test)]
+    fire_step("before-publish", path);
     match publish_staged(staged, path) {
         Ok(receipt) => {
             let _ = held.remove();
             Ok(Some(receipt))
         }
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let _ = held.remove();
-            Ok(None)
+            drop(held);
+            keep_as_copy(&aside, path)
+                .map(|_| None)
+                .map_err(|err| io::Error::new(err.kind(), format!("{err}; the note is kept at {}", aside.display())))
         }
         Err(err) => {
             drop(held);
-            aside_back(&aside, path)?;
-            Err(err)
+            Err(back_after(&aside, path, err))
         }
+    }
+}
+
+/// `err`, after which the file set aside by [`replace_if_unchanged`] is put back ([`aside_back`]):
+/// the message says it went back, or how it failed to and where the file is kept, after `err`
+/// itself (S1208 SF review r4: the first error is never dropped).
+fn back_after(aside: &Path, path: &Path, err: io::Error) -> io::Error {
+    let kind = err.kind();
+    match aside_back(aside, path) {
+        Ok(()) => io::Error::new(kind, format!("{err}; the note was put back as it was")),
+        Err(back) => io::Error::new(kind, format!("{err}; the note could not be put back: {back}")),
     }
 }
 
@@ -987,7 +1049,7 @@ pub fn keep_as_copy(from: &Path, original: &Path) -> io::Result<PathBuf> {
             Err(err) => return Err(err),
         }
     }
-    Err(io::Error::from_raw_os_error(17))
+    Err(if cfg!(unix) { io::Error::from_raw_os_error(17) } else { io::Error::new(io::ErrorKind::AlreadyExists, "no free conflicted-copy name") })
 }
 
 /// The local date and time as "YYYY-MM-DD HHmm".
@@ -1125,7 +1187,16 @@ pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
                 continue;
             }
         };
-        let mut bytes = held.read()?;
+        // A read that fails on Windows keeps the claimed aside and the scan goes on, as a failed
+        // hold does (S1208 SF review r4); elsewhere it ends the scan, as before.
+        let mut bytes = match held.read() {
+            Ok(bytes) => bytes,
+            Err(_) if cfg!(windows) => {
+                done.push(Recovered::Left(claimed));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         #[cfg(test)]
         fire_step("aside-read", &aside);
         if seal(&bytes) == sealed {
@@ -1142,7 +1213,13 @@ pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
                 Err((err, Ok(again))) if taken(&err) => {
                     held = again;
                     if cfg!(windows) {
-                        bytes = held.read()?;
+                        match held.read() {
+                            Ok(now) => bytes = now,
+                            Err(_) => {
+                                done.push(Recovered::Left(claimed));
+                                continue;
+                            }
+                        }
                     }
                 }
                 Err(_) => {
@@ -1151,12 +1228,27 @@ pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
                 }
             }
         }
-        if fs::read(&original).map(|now| now == bytes).unwrap_or(false) {
+        // Windows: the note at the path is held too, without following a link, from before it is
+        // read until the aside is removed, so it can be neither written, moved nor deleted in
+        // between, and a link or a folder there is no note. A note that cannot be held keeps the
+        // aside, as a conflicted copy (S1208 SF review r4). Elsewhere it is read by its path, as
+        // before.
+        #[cfg(windows)]
+        let note = hold_aside(&original).ok();
+        #[cfg(windows)]
+        let same = note.as_ref().is_some_and(|note| note.read().is_ok_and(|now| now == bytes));
+        #[cfg(not(windows))]
+        let same = fs::read(&original).map(|now| now == bytes).unwrap_or(false);
+        #[cfg(test)]
+        fire_step("original-read", &original);
+        if same {
             done.push(removed(held, claimed)?);
         } else {
             drop(held);
             done.push(keep_as_copy(&claimed, &original).map(Recovered::Copied).unwrap_or(Recovered::Left(claimed)));
         }
+        #[cfg(windows)]
+        drop(note);
     }
     Ok(done)
 }
@@ -1851,9 +1943,13 @@ mod tests {
         // S1208 SF review r3: an empty name (what a zeroed buffer reads as), a next record that
         // starts inside this one's name, or one not on an 8-byte boundary: errors.
         assert!(names(&record(0, "")).is_err());
-        let long_name = "x".repeat(20);
-        let mut overlap = record(72, &long_name);
-        overlap.extend(record(0, "B.md"));
+        // Review r4: a valid last record at offset 72, inside the first record's 32-byte name
+        // (68..100), which a parser checking only the header length would take as "B".
+        let mut overlap = record(72, &"x".repeat(16));
+        overlap.resize(144, 0);
+        overlap[72..76].copy_from_slice(&0u32.to_le_bytes());
+        overlap[132..136].copy_from_slice(&2u32.to_le_bytes());
+        overlap[140..142].copy_from_slice(&u16::from(b'B').to_le_bytes());
         assert!(names(&overlap).is_err());
         let mut aligned = record(first.len() as u32 + 4, "A.md");
         aligned.extend([0u8; 4]);
@@ -1889,6 +1985,7 @@ mod tests {
                 fail_step("aside-back", None);
                 fail_step("aside-read", None);
                 fail_step("aside-hold", None);
+                on_step("before-publish", None);
             }
         }
         let _reset = Reset;
@@ -1940,6 +2037,31 @@ mod tests {
         assert!(asides(&dir.path).is_empty());
         let sharing = io::Error::from_raw_os_error(32);
         assert_eq!(hold_refused(&sharing).contains("open in another program"), cfg!(windows));
+        // S1208 SF review r4: a file with other bytes is created at the path while it is empty.
+        // It stays, and the version set aside, never compared with it, is kept as a conflicted
+        // copy beside it; the caller reads again.
+        on_step("before-publish", Some(Box::new(|path| fs::write(path, "theirs").unwrap())));
+        assert!(replace_if_unchanged(&note, b"old", b"new").unwrap().is_none());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "theirs");
+        let copies: Vec<PathBuf> = fs::read_dir(&dir.path)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("conflicted copy"))
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(fs::read_to_string(&copies[0]).unwrap(), "old");
+        assert!(asides(&dir.path).is_empty());
+        // The hold and then the move back fail: both errors, and the aside that keeps the note.
+        fs::remove_file(&copies[0]).unwrap();
+        fs::write(&note, "old").unwrap();
+        fail_step("aside-hold", Some(5));
+        fail_step("aside-back", Some(5));
+        let err = replace_if_unchanged(&note, b"old", b"new").err().unwrap().to_string();
+        let kept = asides(&dir.path);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(err.contains("could not be held") && err.contains("could not be put back") && err.contains(&kept[0]), "{err}");
+        assert_eq!(fs::read_to_string(dir.path.join(&kept[0])).unwrap(), "old");
     }
 
     /// S1208 SF review r1: a watcher event under the vault is inside it however Windows spells

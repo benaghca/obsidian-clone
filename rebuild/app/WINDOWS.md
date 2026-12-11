@@ -74,14 +74,20 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
   - If a step fails after that, Grove moves the note back and says so. If even that move fails,
     the message names the hidden `.grove-aside` file next to the note that keeps it.
   - If Grove stops in between, the old note stays at that aside name. The next time this PC's
-    Grove opens the vault it holds the aside as a save does before judging it: it puts it back
-    while the note's path is free, keeps it as a conflicted copy when the note holds other bytes,
-    and removes it only when the note holds the same bytes, through that hold, so nothing written
-    to it meanwhile is lost. An aside Grove cannot hold (a program that had the note open still
-    has it open for writing) is kept as it is, under a new hidden aside name, for a later open.
-    An aside from another PC, or from a Grove still running, is left alone; one Grove cannot
-    move back (the move fails) stays as the aside. The new text of the save that was cut short
-    is lost; the editor still holds it.
+    Grove opens the vault it holds the aside as a save does before judging it, and judges only
+    what it holds:
+    - an aside that still holds only what Grove itself put there (an empty placeholder or an
+      unpublished draft) is removed, whether or not a note is at its path;
+    - otherwise it goes back while the note's path is free;
+    - when a note is there, Grove holds that note too (never through a link), and removes the
+      aside only while both are held and hold the same bytes, so neither can change or go in
+      between; a note that differs, or that Grove cannot hold, gets the aside as a conflicted
+      copy beside it.
+    An aside Grove cannot hold or read (a program that had the note open still has it open for
+    writing) is kept as it is, under a new hidden aside name, for a later open. An aside from
+    another PC, or from a Grove still running, is left alone; one Grove cannot move back (the
+    move fails) stays as the aside. The new text of the save that was cut short is lost; the
+    editor still holds it.
   - A read-only note saves, but its old copy cannot be removed and stays at its aside name. The
     next vault open keeps it as a conflicted copy when the note holds other bytes; when it holds
     the same bytes, the old copy cannot be removed then either and stays at a hidden aside name.
@@ -93,8 +99,27 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
   created at the path in that moment stays, and the restore reports a conflict. A note open for
   writing in another program is put back and not restored over.
 - **Property edits** take the same steps too: the note is replaced only while it still holds
-  exactly what Grove read; otherwise Grove reads it again. A note Grove cannot hold is put back
-  and the edit fails with the reason.
+  exactly what Grove read; otherwise Grove reads it again. If another program puts a file at the
+  note's path while it is empty, that file stays and the version Grove set aside is kept beside
+  it as a conflicted copy. A note Grove cannot hold is put back and the edit fails with the
+  reason; if it cannot be put back either, the message gives both reasons and names the aside
+  that keeps the note.
+- **Folders are held while Grove changes a note or file in them.** A save, restore, property
+  edit, new note, new file, new folder, rename or delete first opens every folder from the vault
+  down to the one it changes, each inside the one above, refusing a symbolic link or junction on
+  the way, and holds them so that no other program can move or delete them until the change is
+  done. A folder swapped for a link to somewhere outside the vault after Grove checked the path
+  is refused, so a change never lands outside the vault through it. A folder another program
+  holds open with delete access (in the middle of moving it, say) makes the change fail. The
+  vault folder's own path is trusted, as on Linux.
+- **Renames and moves to the trash never replace.** A file that arrives at the new name, or at
+  the trash name, after Grove checked that it was free makes the move fail, and both files stay.
+  A rename that only changes the case of a name still works. A new file Grove was not asked to
+  replace is put in only while its name is free.
+- **Cloud files (OneDrive and other providers).** Where Grove opens a file or folder without
+  following links (restores, recovery, history, holding a note), a cloud file is used only when
+  all of it is on this PC; one not yet downloaded, and any other kind of reparse point, is
+  refused rather than followed. Opening a note in the editor downloads it as usual.
 - **Settings in `.obsidian`**: Windows cannot swap two files in one step, so Grove does not
   replace an existing `.obsidian` settings file (Obsidian could lose a change it makes at the
   same moment). A setting changed in Grove applies and is kept in Grove only, so Grove's and

@@ -543,7 +543,126 @@ Windows only; `verbatim_windows_wide` and the parser are pure functions Linux on
 - An attribute-only handle opened before the pin is not excluded (see 2).
 - None of the r3 Windows behavior has run on Windows.
 
+## Review r4 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r4.md` (static, of f20c798). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the same 5 lib warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the same 5 lib warnings |
+| Linux `cargo test` | 354 passed, 0 failed, 7 ignored; the same test names as r3 (the new Linux cases are in existing tests; the four new tests are Windows only); the same 5 warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+**Blocker 1, recovery could remove an aside on the word of a note that then went.** On Windows
+recovery now holds the note at the aside's path too (`hold_aside(&original)`: opened relative to
+its folder without following a link, a regular file, sharing reading only) from before it reads
+it until the aside has been removed, and removes the aside only while both are held and hold the
+same bytes. While the note is held no other program can write to it, move it or delete it, so the
+bytes that justified the removal are still at the note's path afterwards. A note that cannot be
+held (a link or junction, a folder, a cloud file not wholly on this PC, or one open for writing
+elsewhere) is not trusted: the aside is kept as a conflicted copy beside it. Linux reads the note
+by its path, as before. Test: `recovery_holds_the_note_it_compares_with_on_windows` (Windows only,
+compiled, not run: from a new `original-read` test step right after the comparison, deleting and
+rewriting the note both fail, the aside is removed, and the note keeps its bytes). No test makes
+a file symbolic link (that needs a privilege on Windows); a link is refused by the same hold that
+refuses junctions in the r1 tests. WINDOWS.md lists what recovery removes, puts back and keeps.
+
+**Blocker 2, a lost publication race removed the old note.** When `replace_if_unchanged` finds a
+file created at the note's path while it was empty (`AlreadyExists` from the no-replace publish),
+that file stays and the version Grove set aside (held, and equal to what the edit read) is now
+kept beside it as a conflicted copy, never removed: it was never compared with the newcomer. The
+caller reads the newcomer again, as before. If the copy cannot be made the error names the aside.
+Test: in `a_replace_if_unchanged_keeps_every_other_version` (Linux runs it, through a new
+`before-publish` test step that puts other bytes at the path: the newcomer stays, the conflicted
+copy holds the old bytes, no aside is left).
+
+**Blocker 3, a folder swapped for a junction after the check.** New `fsutil::anchor(root, dir,
+create)` → `win::hold_folders`: the vault root is opened by its path (the trusted anchor, as
+history's handles start from), and every folder below it down to `dir` relative to the one above,
+without following a link or junction (one is refused, as is a cloud folder not wholly on this
+PC), each held with `FILE_SHARE_FOLDER` (reading and writing shared, deleting not), so no folder
+on the way can be moved, deleted or replaced while the change runs. With `create`, a missing folder
+is made relative to the one above (`create_folder_at`) and then opened the same way. Every vault
+change holds one for as long as it runs: `write_note_expected` (saves and restores),
+`write_note_based`, `put_file_bytes`, `create_note`, `create_folder` (whose folders it makes),
+`rename_path` (both folders, the new one made), `delete_path` (and the trash folder, made), and
+`set_property`. A swap before the hold is refused by it; a swap after it cannot happen. The paths
+the change then uses run through exactly these folders, because none of their names can change
+while held. Linux: `anchor` does nothing, or `create_dir_all` where the caller did, with the same
+error text; the write paths pass `create` only on Windows (`cfg!(windows)`), as their own writes
+make missing folders later on Linux. Test: `a_folder_swapped_for_a_junction_is_refused_on_windows`
+(Windows only, compiled, not run: from the new `before-anchor` step, a swap to a junction to a
+folder outside makes the save fail with nothing outside touched; from `before-aside`, once the
+folders are held, the swap's rename fails and the save lands in the vault).
+
+**4, the no-follow retry.** Grove no longer follows a reparse point anywhere it opens without
+following (`open_child`, so `open_no_follow`, `open_file_at`, `open_folder_at`; `hold`;
+`hold_folders`). A symbolic link or junction is refused as before; a cloud file or folder whose
+contents are all on this PC (the Cloud Files tag, no offline or recall attribute) is used through
+its no-follow handle, which reads its local contents with nothing followed; any other reparse
+point (a placeholder not wholly downloaded, a deduplicated file, an unknown tag) is refused
+(`Unsupported`). The pin and the second, following open are gone (`pinned`, `followed`,
+`FILE_SHARE_PINNED`, and `Held`'s separate reader). This corrects the r2 and r3 notes, which
+described reading a placeholder through a following open made while the name was pinned.
+
+**5, both errors kept.** `replace_if_unchanged` now returns the error that stopped it (the hold,
+the aside read or the publication) followed by what the move back did (`back_after`): "put back
+as it was", or "could not be put back: …" with the aside's name. WINDOWS.md makes a successful
+rollback conditional for property edits too. Test: the hold-and-move-back case in
+`a_replace_if_unchanged_keeps_every_other_version`.
+
+**6, a read error no longer ends the scan.** On Windows a failed read of a held aside (the first
+read and the one after the hold is taken again) keeps the claimed file (`Left`) and the scan goes
+on; Linux still ends the scan with the error, as before. WINDOWS.md says recovery removes Grove's
+own sealed placeholders whether or not a note is at the path.
+
+**7, moves and create-only writes that replaced.** Windows: `rename_path` moves with
+`move_noreplace` (a name that arrives after the check fails the rename: "already exists"), except
+a change of case only, which still uses `fs::rename` onto the same file; `delete_path` moves to the
+trash with `move_noreplace`; `put_file_bytes` without `replace` publishes with
+`publish_noreplace` ("already exists"). Linux keeps `fs::rename` and `atomic_write`. Test:
+`moves_never_replace_a_file_that_arrives_after_the_check_on_windows` (Windows only, compiled, not
+run: a file put at the new name and at the trash name from the second `before-anchor` step, after
+the free-name check, stays and the move fails; a change of case renames). Also: `keep_as_copy`'s
+"no free name" error is raw 17 on Unix only, `AlreadyExists` elsewhere.
+
+**NITs.** The overlap fixture now has a valid last record at offset 72, inside the first record's
+name, which a parser checking only the header length would accept; only the new overlap check
+rejects it. The Windows writer recovery test asserts that the aside kept is the claimed one, not
+the original (so the hold refused it, not the claim).
+
+**Linux unchanged (r4).** `anchor` on Linux holds nothing; where it replaced a caller's
+`create_dir_all(parent)` it calls exactly that with the same error text, and the write paths pass
+`create = cfg!(windows)`. The Windows-only branches are `cfg!(windows)` or `#[cfg(windows)]`
+(recovery's note hold and read errors, the no-replace moves and publication); `win.rs` is Windows
+only; `replace_if_unchanged` runs on Linux in tests only; the new test steps are `#[cfg(test)]`.
+
+**Gaps after r4.** Those after r3, except the two about the pin (there is no pin and no following
+open now), and:
+- A vault change on Windows fails while another program holds one of the folders it is in open
+  with delete access.
+- A cloud file or folder that is not wholly on this PC can no longer be restored over, recovered
+  next to, held, or used by history until it is downloaded (the editor's open downloads notes).
+- The vault root's own path is trusted, on Windows as on Linux: a folder above the vault swapped
+  while a change runs is not guarded against.
+- None of the r4 Windows behavior has run on Windows.
+
 ## Line counts
+
+Review r4 commit against f20c798 (`git diff --numstat f20c798 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/vault.rs` (tests included) | 153 | 8 |
+| `src-tauri/src/fsutil.rs` (tests included) | 141 | 19 |
+| `src-tauri/src/win.rs` | 105 | 49 |
+| `src-tauri/src/edit.rs` | 5 | 0 |
+| `rebuild/app/WINDOWS.md` | 35 | 10 |
+| **total** | **439** | **86** |
+
+Net +353 for r4, plus this notes file.
 
 Review r3 commit against d9a2dc3 (`git diff --numstat d9a2dc3 -- rebuild/app`):
 

@@ -543,6 +543,8 @@ impl Vault {
         preserve: &mut dyn FnMut(&str, &str) -> Result<(), String>,
     ) -> Result<NoteWrite, String> {
         let (rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
+        // Windows: the folders the note is in are held for the change, missing ones made first (S1208 SF review r4).
+        let _anchor = fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &full), cfg!(windows))?;
         if full.is_dir() {
             return Err(format!("not a file: {path}"));
         }
@@ -742,6 +744,8 @@ impl Vault {
     ///   before anything is moved (S1208 RA review r4).
     pub fn write_note_based(&mut self, path: &str, content: &str, base: &str) -> Result<BasedWrite, String> {
         let (rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
+        // Windows: the folders the note is in are held for the change, missing ones made first (S1208 SF review r4).
+        let _anchor = fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &full), cfg!(windows))?;
         if full.is_dir() {
             return Err(format!("not a file: {path}"));
         }
@@ -1057,6 +1061,8 @@ impl Vault {
             return Err(format!("too large to save: {path}"));
         }
         let (rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
+        // Windows: the folders the note is in are held for the change, missing ones made first (S1208 SF review r4).
+        let _anchor = fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &full), cfg!(windows))?;
         let existed = full.exists();
         if existed && !replace {
             return Err(format!("already exists: {rel}"));
@@ -1064,7 +1070,17 @@ impl Vault {
         if full.is_dir() {
             return Err(format!("not a file: {rel}"));
         }
-        let receipt = atomic_write(&full, bytes).map_err(|e| e.to_string())?;
+        // Windows: a file that was not to be replaced is put in only while its path is free, so
+        // one that arrives after the check stays (S1208 SF review r4).
+        let receipt = if cfg!(windows) && !replace {
+            match fsutil::publish_noreplace(&full, bytes) {
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("already exists: {rel}")),
+                other => other,
+            }
+        } else {
+            atomic_write(&full, bytes)
+        };
+        let receipt = receipt.map_err(|e| e.to_string())?;
         self.index.refresh_path(&self.root, &rel);
         self.record_own(&rel, receipt.metadata());
         Ok((self.entry_for(&rel), existed))
@@ -1072,6 +1088,8 @@ impl Vault {
 
     pub fn create_note(&mut self, path: &str, content: &str) -> Result<FileEntry, String> {
         let (rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
+        // Windows: the folders the note is in are held for the change, missing ones made first (S1208 SF review r4).
+        let _anchor = fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &full), cfg!(windows))?;
         if full.exists() {
             return Err(format!("already exists: {rel}"));
         }
@@ -1097,7 +1115,9 @@ impl Vault {
         if full.exists() {
             return Err(format!("already exists: {rel}"));
         }
-        fs::create_dir_all(&full).map_err(|e| e.to_string())?;
+        // Windows: every folder made relative to the one above, none through a link or junction
+        // (S1208 SF review r4); elsewhere `create_dir_all`, as before.
+        let _anchor = fsutil::anchor(&self.root, &full, true)?;
         self.index.refresh_path(&self.root, &rel);
         self.remember_id(&rel);
         Ok(self.entry_for(&rel))
@@ -1106,6 +1126,8 @@ impl Vault {
     pub fn rename_path(&mut self, from: &str, to: &str) -> Result<(), String> {
         let (from_rel, from_full) = fsutil::resolve_in_vault(&self.root, from)?;
         let (to_rel, to_full) = fsutil::resolve_in_vault(&self.root, to)?;
+        // Windows: the folders both names are in are held for the move (S1208 SF review r4).
+        let _from = fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &from_full), false)?;
         if !from_full.exists() {
             return Err(format!("no such file: {from}"));
         }
@@ -1123,10 +1145,17 @@ impl Vault {
         if to_full.exists() && !case_only {
             return Err(format!("already exists: {to_rel}"));
         }
-        if let Some(parent) = to_full.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let _to = fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &to_full), true)?;
+        // Windows: only while the new name is free, so a file that arrives after the check stays;
+        // a change of case only renames the entry onto its own name (S1208 SF review r4).
+        if cfg!(windows) && !case_only {
+            fsutil::move_noreplace(&from_full, &to_full).map_err(|err| match err.kind() {
+                std::io::ErrorKind::AlreadyExists => format!("already exists: {to_rel}"),
+                _ => err.to_string(),
+            })?;
+        } else {
+            fs::rename(&from_full, &to_full).map_err(|e| e.to_string())?;
         }
-        fs::rename(&from_full, &to_full).map_err(|e| e.to_string())?;
         self.relocate_formats(&from_rel, &to_rel);
         // One map rebuild for the move and the reload of the destination.
         {
@@ -1145,6 +1174,8 @@ impl Vault {
     /// "Deleted files: Permanently delete" setting), remove it for good.
     pub fn delete_path(&mut self, path: &str, permanent: bool) -> Result<(), String> {
         let (rel, full) = fsutil::resolve_in_vault(&self.root, path)?;
+        // Windows: the folders the note is in are held for the change (S1208 SF review r4).
+        let _anchor = fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &full), false)?;
         if !full.exists() {
             return Err(format!("no such file: {path}"));
         }
@@ -1158,10 +1189,13 @@ impl Vault {
             }
         } else {
             let dest = trash_dest(&self.root, &rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let _trash = fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &dest), true)?;
+            // Windows: only while the trash name is free (S1208 SF review r4).
+            if cfg!(windows) {
+                fsutil::move_noreplace(&full, &dest).map_err(|e| e.to_string())?;
+            } else {
+                fs::rename(&full, &dest).map_err(|e| e.to_string())?;
             }
-            fs::rename(&full, &dest).map_err(|e| e.to_string())?;
         }
         self.remove_formats(&rel);
         self.forget_id_tree(&rel);
@@ -2040,6 +2074,8 @@ mod tests {
             fsutil::fail_step("aside-back", None);
             fsutil::fail_step("aside-read", None);
             fsutil::fail_step("aside-hold", None);
+            fsutil::on_step("before-anchor", None);
+            fsutil::on_step("original-read", None);
             fsutil::fail_claim_lookup(None);
             fsutil::crash_at(None);
         }
@@ -2392,12 +2428,121 @@ mod tests {
         let mut writer = fs::OpenOptions::new().write(true).open(&aside).unwrap();
         let done = fsutil::recover_asides(&dir.path).unwrap();
         let [fsutil::Recovered::Left(kept)] = done.as_slice() else { panic!("{done:?}") };
+        // Claimed (moved to a name of this process's own), then refused by the hold.
+        assert_ne!(kept, &aside);
         writer.rewind().unwrap();
         writer.set_len(0).unwrap();
         writer.write_all(b"late\n").unwrap();
         drop(writer);
         assert_eq!(fs::read_to_string(kept).unwrap(), "late\n");
         assert_eq!(fs::read_to_string(&note).unwrap(), "the note\n");
+    }
+
+    /// S1208 SF review r4 (Windows): recovery compares an aside with a note recreated at its path
+    /// with the same bytes. The note is held from before it is read until the aside is removed, so
+    /// another program can neither delete nor rewrite it in between, and the bytes survive in the
+    /// note. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn recovery_holds_the_note_it_compares_with_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("recover-note-held");
+        let me = fsutil::machine_tag().expect("this machine has an id");
+        let note = dir.path.join("A.md");
+        let aside = dir.path.join(format!(".A.md.{me}.{}.4000000000.11{}", fsutil::seal(b"grove placeholder 11 11\n"), fsutil::ASIDE_MARK));
+        fs::write(&aside, "the note\n").unwrap();
+        fs::write(&note, "the note\n").unwrap();
+        let changed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = std::rc::Rc::clone(&changed);
+        fsutil::on_step(
+            "original-read",
+            Some(Box::new(move |path| {
+                let removed = fs::remove_file(path).is_ok();
+                let written = fs::write(path, "other\n").is_ok();
+                seen.set(Some(removed || written));
+            })),
+        );
+        let done = fsutil::recover_asides(&dir.path).unwrap();
+        assert_eq!(changed.get(), Some(false));
+        assert!(matches!(done.as_slice(), [fsutil::Recovered::Removed(_)]), "{done:?}");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "the note\n");
+    }
+
+    /// S1208 SF review r4 (Windows): the folder a note is in is swapped for a junction to a folder
+    /// outside the vault after the path was checked. Before the folders are held, holding them
+    /// refuses the junction and nothing outside is touched; once they are held, the swap itself
+    /// fails and the save lands in the vault. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_swapped_for_a_junction_is_refused_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("swap-vault");
+        let outside = tmp_dir("swap-outside");
+        fs::create_dir(dir.path.join("sub")).unwrap();
+        fs::write(dir.path.join("sub/A.md"), "seen\n").unwrap();
+        fs::write(outside.path.join("A.md"), "seen\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        let (sub, moved, target) = (dir.path.join("sub"), dir.path.join("sub-moved"), outside.path.clone());
+        let (sub2, moved2) = (sub.clone(), moved.clone());
+        fsutil::on_step(
+            "before-anchor",
+            Some(Box::new(move |_| {
+                fs::rename(&sub2, &moved2).unwrap();
+                fsutil::junction(&target, &sub2);
+            })),
+        );
+        assert!(based(&mut vault, "sub/A.md", "mine\n", "seen\n").is_err());
+        assert_eq!(fs::read_to_string(outside.path.join("A.md")).unwrap(), "seen\n");
+        assert_eq!(fs::read_dir(&outside.path).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(moved.join("A.md")).unwrap(), "seen\n");
+        // The junction itself goes; the folder comes back.
+        fs::remove_dir(&sub).unwrap();
+        fs::rename(&moved, &sub).unwrap();
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = std::rc::Rc::clone(&swapped);
+        let (sub3, moved3) = (sub.clone(), moved.clone());
+        fsutil::on_step("before-aside", Some(Box::new(move |_| seen.set(Some(fs::rename(&sub3, &moved3).is_ok())))));
+        assert_eq!(based(&mut vault, "sub/A.md", "mine\n", "seen\n"), Ok(BasedWrite::Saved));
+        assert_eq!(swapped.get(), Some(false));
+        assert_eq!(fs::read_to_string(sub.join("A.md")).unwrap(), "mine\n");
+        assert_eq!(fs::read_to_string(outside.path.join("A.md")).unwrap(), "seen\n");
+    }
+
+    /// S1208 SF review r4 (Windows): a file that arrives at a rename's new name, or at the trash
+    /// name, after the check is never replaced: the move fails and both files stay. A change of
+    /// case still renames. Compiled, not run, on Linux (which keeps its replacing rename).
+    #[cfg(windows)]
+    #[test]
+    fn moves_never_replace_a_file_that_arrives_after_the_check_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("move-noreplace");
+        fs::write(dir.path.join("A.md"), "mine\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        // The first anchor (the folder moved from) arms the next (the folder moved to), which
+        // puts a file at the new name: after the check that it is free.
+        let arrive = |at: PathBuf| -> Box<dyn FnMut(&Path)> {
+            Box::new(move |_| {
+                let at = at.clone();
+                fsutil::on_step(
+                    "before-anchor",
+                    Some(Box::new(move |_| {
+                        fs::create_dir_all(at.parent().unwrap()).unwrap();
+                        fs::write(&at, "theirs\n").unwrap();
+                    })),
+                );
+            })
+        };
+        fsutil::on_step("before-anchor", Some(arrive(dir.path.join("B.md"))));
+        assert!(vault.rename_path("A.md", "B.md").unwrap_err().contains("already exists"));
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "mine\n");
+        assert_eq!(fs::read_to_string(dir.path.join("B.md")).unwrap(), "theirs\n");
+        fsutil::on_step("before-anchor", Some(arrive(dir.path.join(".trash/A.md"))));
+        assert!(vault.delete_path("A.md", false).is_err());
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "mine\n");
+        assert_eq!(fs::read_to_string(dir.path.join(".trash/A.md")).unwrap(), "theirs\n");
+        vault.rename_path("A.md", "a.md").unwrap();
+        let names: Vec<String> = fs::read_dir(&dir.path).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.contains(&"a.md".to_string()) && !names.contains(&"A.md".to_string()), "{names:?}");
     }
 
     /// S1208 SF review r3: a save whose aside cannot be held puts the note back and reports the
