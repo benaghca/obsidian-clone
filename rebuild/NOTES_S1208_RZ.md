@@ -102,4 +102,4 @@ Review (Codex, `01ac201`): FAIL, two blockers, three should-fixes, two nits. Fix
 - **Nit: the dimmed probe** no longer records a caret offset (an earlier edit had missed it).
 
 Checks on the final commit: `tsc --noEmit` clean; `vitest run` all pass (including `menuShift.test.ts`); `test-table-links.mjs`, `test-embed-typing.mjs`, `test-editing-feel.mjs`, `test-reading.mjs`, `test-link-display.mjs`, `test-links-embeds-edge-browser.mjs` pass; `audit-offline` passes. Real app (private headless sway, the patched RW debug binary): `[[` and a quick Down and Return picks into the cell; `[[Hir` and Shift+Enter writes `<br>` with no pick; sway and the app stopped. The full chain was not rerun (changes only in `wikilinkComplete.ts`, a unit test and the test script).
-Net since `01ac201` (`git diff --numstat`): `wikilinkComplete.ts` +98/-50, `menuShift.test.ts` +41 (new), `test-table-links.mjs` +54/-6; `tables.ts` unchanged.
+Net since `01ac201` (`git diff --numstat`): `wikilinkComplete.ts` +98/-50, `menuShift.test.ts` +41 (new), `test-table-links.mjs` +59/-6; `tables.ts` unchanged.
