@@ -24,6 +24,12 @@
 //   and keeps the U+00A0 (with "a" in its place `<address>` opened an HTML block, and the default Enter
 //   dropped it).
 // - After the two-caret Enter, the main caret is still the one that was main.
+// Review r4:
+// - `$$`, a U+00A0 line, `> y` U+00A0 `z`, `> $$` (given; the caret moved by keys): Enter after `y` splits the quote and keeps the U+00A0
+//   (with "a" in the copy, the math block reached its closer and swallowed the quote).
+// - In a code block CodeMirror's default Enter keeps the U+00A0 after the caret.
+// - Two carets, one in a quote before a U+00A0 and one in plain text: the default Enter keeps it.
+// - Two carets around one U+00A0 in a quote: three quote lines, the U+00A0 on the middle one.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
@@ -186,6 +192,57 @@ await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   await enter();
   check(await at() === '<\u00a0ddress> literal\n> y\n> |\u00a0z', `Enter splits the quote and keeps the nonbreaking space (${JSON.stringify(await at())})`);
   check(await saved() === '<\u00a0ddress> literal\n> y\n> \u00a0z', `the file keeps it (${JSON.stringify(await read())})`);
+
+  // Review r4. A U+00A0 line is blank to the math block's lookahead, so "$$" does not reach its closer and
+  // the quote line is a quote; with "a" in the copy CodeMirror read, the math block swallowed it.
+  const state = () => run(() => { const s = ws.view.state, d = s.doc.toString(); let out = d; for (const r of [...s.selection.ranges].reverse()) out = out.slice(0, r.head) + '|' + out.slice(r.head); return { doc: out, main: s.selection.mainIndex }; });
+  const caretsAt = async (a, b) => {
+    // A click, then a Ctrl+click: just right of each spot, in the left half of the character after it,
+    // or past the end of the line for a spot at its end.
+    const xy = pos => run(pos => { const s = ws.view.state, end = s.doc.lineAt(pos).to === pos, c = ws.view.coordsAtPos(pos, end ? -1 : 1); return { x: Math.round(end ? c.right + 40 : c.left + 1), y: Math.round((c.top + c.bottom) / 2) }; }, pos);
+    await click(await xy(a)); await sleep(100);
+    const q = await xy(b);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...q, modifiers: 2 });
+    for (const t of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type: t, ...q, button: 'left', clickCount: 1, modifiers: 2 });
+    await sleep(150);
+  };
+  // (Typed, "$$" and Enter would open a math block with its closer: the note is given, the caret moved by keys.)
+  await start('SE Math.md', '$$\n\u00a0\n> y\u00a0z\n> $$');
+  await chord('Home'); await press('ArrowDown'); await press('ArrowDown'); await press('End'); await press('ArrowLeft'); await press('ArrowLeft'); await sleep(100);
+  check(await at() === '$$\n\u00a0\n> y|\u00a0z\n> $$', `"$$", a U+00A0 line, a quote and "$$", caret after "y" (${JSON.stringify(await at())})`);
+  check((await blockOf(3)).quotes === 1, `the quote line is a quote (${JSON.stringify(await blockOf(3))})`);
+  await enter();
+  check(await at() === '$$\n\u00a0\n> y\n> |\u00a0z\n> $$', `Enter splits the quote and keeps the U+00A0 (${JSON.stringify(await at())})`);
+  check(await saved() === '$$\n\u00a0\n> y\n> \u00a0z\n> $$', `the file keeps it (${JSON.stringify(await read())})`);
+
+  // CodeMirror's default Enter in a code block: the U+00A0 after the caret starts the new line.
+  await start('SE Fence.md');
+  await type('```'); await enter(); await type('y\u00a0z');
+  await press('ArrowLeft'); await press('ArrowLeft'); await sleep(100);
+  check(/^```\ny\|\u00a0z\n```\n?$/.test(await at()), `typed a code block, caret after "y" (${JSON.stringify(await at())})`);
+  await enter();
+  check(/^```\ny\n\|\u00a0z\n```\n?$/.test(await at()), `Enter keeps the U+00A0 (${JSON.stringify(await at())})`);
+  check(/^```\ny\n\u00a0z\n```\n?$/.test(await saved()), `the file keeps it (${JSON.stringify(await read())})`);
+
+  // A caret in plain text makes CodeMirror's command decline for both carets: the default Enter runs
+  // for the quote's caret too, and keeps its U+00A0.
+  await start('SE Decline.md');
+  await type('> y\u00a0z'); await enter(); await enter(); await type('plain text');
+  check(await at() === '> y\u00a0z\n\nplain text|', `typed a quote and a plain line (${JSON.stringify(await at())})`);
+  await caretsAt(3, 17);
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: '> y|\u00a0z\n\nplain text|', main: 1 }), `carets after "y" and at the end of the plain line (${JSON.stringify(await state())})`);
+  await enter();
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: '> y\n|\u00a0z\n\nplain text\n|', main: 1 }), `Enter keeps the U+00A0 at the quote's caret; the main caret stays main (${JSON.stringify(await state())})`);
+  check(await saved() === '> y\n\u00a0z\n\nplain text\n', `the file keeps it (${JSON.stringify(await read())})`);
+
+  // Two carets around one U+00A0: each caret's own edit keeps its place.
+  await start('SE Around.md');
+  await type('> a\u00a0b');
+  await caretsAt(3, 4);
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: '> a|\u00a0|b', main: 1 }), `carets before and after the U+00A0 (${JSON.stringify(await state())})`);
+  await enter();
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: '> a\n> |\u00a0\n> |b', main: 1 }), `Enter gives three quote lines, the U+00A0 on the middle one (${JSON.stringify(await state())})`);
+  check(await saved() === '> a\n> \u00a0\n> b', `the file too (${JSON.stringify(await read())})`);
 
   // Two empty quote lines in a row with indented marks.
   await start('SE Indented.md', '> text\n >\n > ');

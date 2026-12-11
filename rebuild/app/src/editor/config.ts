@@ -8,7 +8,7 @@
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { forceParsing, indentUnit, syntaxTree } from "@codemirror/language";
 import { insertNewlineContinueMarkupCommand } from "@codemirror/lang-markdown";
-import { type ChangeSpec, Compartment, EditorSelection, EditorState, type Extension, type Line, Prec, type StateEffect, type Transaction } from "@codemirror/state";
+import { type ChangeSpec, ChangeSet, Compartment, EditorSelection, EditorState, type Extension, type Line, Prec, type StateCommand, type StateEffect, type Transaction } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { kept } from "../memo";
@@ -83,54 +83,77 @@ const leaveQuote = (view: EditorView) => {
 // - A line of only quote or list marks and such characters looks empty to it, so it
 //   clears the line (an empty list item, or two empty quote lines). On those lines,
 //   and only those, it reads a copy where the characters are "a" (the same length, so
-//   its edit applies to the real text). The line is a paragraph line either way and
-//   holds no "<", so Markdown's blocks come out the same; a line with other text is
-//   never rewritten, as a letter there could make a different block (`<address`).
-// - Before a caret it trims them with the spaces. Its edit is changed to keep them.
+//   its edit applies to the real text). A line with other text is never rewritten, as a
+//   letter there could make a different block (`<address`). Even a line of marks can
+//   change Grove's own parsers, which also read blank with \s (a math block runs on
+//   past a U+00A0 line once it is "a"), so the copy is used only where its syntax tree
+//   is the note's at every caret and rewritten line: first with the lines above the
+//   carets, then with the carets' own lines only, else not at all.
+// - It deletes them with the blanks before a caret, and its default Enter with those
+//   after it too. `keepOddSpaces` puts them back.
 const ODD_SPACE = /[^\S \t\r\n]/;
 const ODD_SPACES = /[^\S \t\r\n]/g;
 const MARKS_ONLY = /^(?:\s|>|[-+*]|\d+[.)])*$/;
-const continueMarkupKeepingText = (view: EditorView) => {
-  const { state } = view, { doc } = state;
-  const odd = new Map<number, Line>();
-  for (const range of state.selection.ranges) {
-    const line = doc.lineAt(range.head);
-    for (const l of line.number > 1 ? [doc.line(line.number - 1), line] : [line]) if (ODD_SPACE.test(l.text)) odd.set(l.number, l);
-  }
-  if (!odd.size) return continueMarkup(view);
-  // The copy rewrites only those lines: one change per caret (a line and the one above
-  // it together), never the text between carets.
-  const changes: { from: number; to: number }[] = [];
-  for (const l of [...odd.values()].filter((l) => MARKS_ONLY.test(l.text)).sort((a, b) => a.from - b.from)) {
+const shape = (state: EditorState, pos: number, side: -1 | 1) => {
+  const out: (string | number)[] = [];
+  for (let n: SyntaxNode | null = syntaxTree(state).resolveInner(pos, side); n; n = n.parent) out.push(n.name, n.from);
+  return out.join();
+};
+/** The note with odd spaces on these lines read as "a", if its syntax tree stays the note's there; null if not. */
+const readAs = (state: EditorState, lines: Line[]) => {
+  if (!lines.length) return state;
+  const changes: { from: number; to: number }[] = []; // one change per caret, never the text between carets
+  for (const l of lines) {
     const last = changes[changes.length - 1];
     if (last && last.to + 1 === l.from) last.to = l.to;
     else changes.push({ from: l.from, to: l.to });
   }
-  const read = changes.length
-    ? state.update({ changes: changes.map((c) => ({ ...c, insert: doc.sliceString(c.from, c.to).replace(ODD_SPACES, "a") })), selection: state.selection, filter: false }).state
-    : state;
+  const { doc } = state;
+  const copy = state.update({ changes: changes.map((c) => ({ ...c, insert: doc.sliceString(c.from, c.to).replace(ODD_SPACES, "a") })), selection: state.selection, filter: false }).state;
+  const points: [number, -1 | 1][] = [...state.selection.ranges.map((r): [number, -1] => [r.head, -1]), ...lines.flatMap((l): [number, -1 | 1][] => [[l.from, 1], [l.to, -1]])];
+  return points.every(([pos, side]) => shape(copy, pos, side) === shape(state, pos, side)) ? copy : null;
+};
+/**
+ * An Enter edit with the odd spaces it deleted, with the blanks next to a caret, put back:
+ * those before the caret end its line, those after it start the new one. Each caret's own
+ * edit is repaired on its own (CodeMirror puts the caret at the end of what it inserted).
+ */
+const keepOddSpaces = (state: EditorState, tr: Transaction) => {
+  const ranges = state.selection.ranges, heads = tr.newSelection.ranges, fix: ChangeSpec[] = [];
+  if (heads.length !== ranges.length) return null;
+  tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+    const head = ranges[heads.findIndex((r) => r.head === toB)]?.head;
+    if (fromA === toA || inserted.lines < 2 || head === undefined || head < fromA || head > toA) return;
+    const gone = state.doc.sliceString(fromA, toA);
+    if (!/^\s+$/.test(gone) || !ODD_SPACE.test(gone)) return;
+    const before = gone.slice(0, head - fromA).replace(/[ \t]+$/, ""), after = gone.slice(head - fromA).replace(/^[ \t]+/, "");
+    if (before) fix.push({ from: fromB, insert: before });
+    if (after) fix.push({ from: toB, insert: after });
+  }, true);
+  if (!fix.length) return null;
+  const extra = ChangeSet.of(fix, tr.newDoc.length, state.lineBreak);
+  return { changes: tr.changes.compose(extra), selection: tr.newSelection.map(extra), scrollIntoView: true, userEvent: "input" };
+};
+/** A command whose Enter keeps the odd spaces next to each caret. `read` is the state it reads, the same length as the view's. */
+export const keepingOddSpaces = (command: StateCommand, read?: (state: EditorState) => EditorState) => (view: EditorView) => {
+  const { state } = view;
   let made: Transaction | null = null;
-  if (!continueMarkup({ state: read, dispatch: (tr: Transaction) => { made = tr; } }) || !made) return false;
-  let { changes: edit, selection } = made as Transaction;
-  // A run of blanks it deletes, with such a character in it, ends after the last of them.
-  const kept: ChangeSpec[] = [];
-  let trimmed = false;
-  edit.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
-    const gone = doc.sliceString(fromA, toA);
-    let from = fromA;
-    if (/^\s+$/.test(gone) && ODD_SPACE.test(gone)) {
-      from += gone.length - gone.split("").reverse().findIndex((c) => ODD_SPACE.test(c));
-      trimmed = true;
-    }
-    kept.push({ from, to: toA, insert: inserted });
-  });
-  if (trimmed) {
-    edit = state.changes(kept);
-    selection = EditorSelection.create(state.selection.ranges.map((r) => EditorSelection.cursor(edit.mapPos(r.head, 1))), state.selection.mainIndex);
-  }
-  view.dispatch({ changes: edit, selection, scrollIntoView: true, userEvent: "input" });
+  if (!command({ state: read ? read(state) : state, dispatch: (tr) => { made = tr; } }) || !made) return false;
+  const tr: Transaction = made;
+  view.dispatch(keepOddSpaces(state, tr) ?? (tr.startState === state ? tr : { changes: tr.changes, selection: tr.newSelection, scrollIntoView: true, userEvent: "input" }));
   return true;
 };
+const continueMarkupKeepingText = keepingOddSpaces(continueMarkup, (state) => {
+  const { doc } = state, near: Line[] = [], own: Line[] = [];
+  for (const range of state.selection.ranges) {
+    const line = doc.lineAt(range.head);
+    if (line.number > 1) near.push(doc.line(line.number - 1));
+    near.push(line);
+    own.push(line);
+  }
+  const marks = (lines: Line[]) => [...new Map(lines.filter((l) => ODD_SPACE.test(l.text) && MARKS_ONLY.test(l.text)).map((l) => [l.number, l])).values()].sort((a, b) => a.from - b.from);
+  return readAs(state, marks(near)) ?? readAs(state, marks(own)) ?? state;
+});
 const continueList = (view: EditorView) => {
   const head = view.state.selection.main.head;
   if (MARKUP_LINE.test(view.state.doc.lineAt(head).text)) forceParsing(view, head, 100);

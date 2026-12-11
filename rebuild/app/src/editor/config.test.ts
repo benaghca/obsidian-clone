@@ -179,6 +179,7 @@ test("Enter with several carets keeps a nonbreaking space at every one of them (
   const far = ["> \u00a0", ...Array.from({ length: 2000 }, (_, i) => (i % 2 ? "" : `Paragraph ${i}.`)), "- \u00a0"].join("\n");
   const after = earlier(far, [3, far.length]);
   expect(after.doc).toBe(far.replace("> \u00a0", "> \u00a0\n> ") + "\n- ");
+  expect(after).toEqual({ doc: after.doc, carets: [6, after.doc.length], main: 0 }); // r4
 });
 
 test("A letter in place of U+00A0 would make an HTML block: lines with other text are read as they are (S1208 SE r3)", () => {
@@ -193,4 +194,40 @@ test("A letter in place of U+00A0 would make an HTML block: lines with other tex
   expect(enter(doc, doc.indexOf("y") + 1)).toBe("<\u00a0ddress> literal\n> y\n> |\u00a0z");
   // The other way round: "<address" and U+00A0 is an HTML block to Markdown, also left as it is.
   expect(enter("<address\u00a0x\n> y\u00a0", 15)).toBe(null);
+});
+
+test("Enter keeps a nonbreaking space when Grove's parsers or CodeMirror's default Enter would lose it (S1208 SE r4)", () => {
+  // The whole Enter chain of a note: Smart lists, then the note keymap's default Enter. "|" marks carets.
+  const press = (marked: string, main = -1) => {
+    const doc = marked.replaceAll("|", ""), carets = [...marked.matchAll(/\|/g)].map((m, i) => m.index - i);
+    let state = EditorState.create({
+      doc, selection: EditorSelection.create(carets.map((c) => EditorSelection.cursor(c)), main < 0 ? carets.length - 1 : main),
+      extensions: [EditorState.allowMultipleSelections.of(true), markdownSyntax, configExtensions(), keymap.of(noteKeymap)],
+    });
+    ensureSyntaxTree(state, state.doc.length, 5000);
+    const view = { get state() { return state; }, dispatch(...specs: TransactionSpec[]) { state = state.update(...specs).state; } } as unknown as EditorView;
+    expect(state.facet(keymap).flat().some((b) => b.key === "Enter" && !!b.run?.(view))).toBe(true);
+    let out = state.doc.toString();
+    for (const r of [...state.selection.ranges].reverse()) out = out.slice(0, r.head) + "|" + out.slice(r.head);
+    return { doc: out, main: state.selection.mainIndex };
+  };
+  // A U+00A0 line is blank to the math block's lookahead, so "$$" does not reach its closer. In a
+  // copy with "a" there it would, swallow the quote, and CodeMirror would leave Enter to the default.
+  expect(press("$$\n\u00a0\n> y|\u00a0z\n$$")).toEqual({ doc: "$$\n\u00a0\n> y\n> |\u00a0z\n$$", main: 0 });
+  // The same with the caret on a line of marks: only that line is read as "a".
+  expect(press("$$\n\u00a0\n- \u00a0|\n$$")).toEqual({ doc: "$$\n\u00a0\n- \u00a0\n- |\n$$", main: 0 });
+  // And with a frontmatter closer, which "---a" would no longer be.
+  expect(press("---\na: b\n---\u00a0\n- \u00a0|")).toEqual({ doc: "---\na: b\n---\u00a0\n- \u00a0\n- |", main: 0 });
+  // CodeMirror's default Enter (no quote or list here) takes the blanks after the caret, and an
+  // all-blank start of the line before it: U+00A0 among them stays.
+  expect(press("```\ny|\u00a0z\n```")).toEqual({ doc: "```\ny\n|\u00a0z\n```", main: 0 });
+  expect(press("```\n\u00a0|\n```")).toEqual({ doc: "```\n\u00a0\n |\n```", main: 0 }); // its indent, one column, as before
+  expect(press("```\ny| \u00a0 \u00a0 z\n```")).toEqual({ doc: "```\ny\n|\u00a0 \u00a0 z\n```", main: 0 });
+  // A caret in plain text makes CodeMirror's command decline for both: the quote's caret keeps it too.
+  expect(press("> y|\u00a0z\n\nplain| text")).toEqual({ doc: "> y\n|\u00a0z\n\nplain\n|text", main: 1 });
+  // Ordinary blanks go as before.
+  expect(press("```\ny|  z\n```")).toEqual({ doc: "```\ny\n|z\n```", main: 0 });
+  // Two carets around one U+00A0: each caret's edit is repaired on its own.
+  expect(press("> a|\u00a0|b")).toEqual({ doc: "> a\n> |\u00a0\n> |b", main: 1 });
+  expect(press("> a|\u00a0|b", 0)).toEqual({ doc: "> a\n> |\u00a0\n> |b", main: 0 });
 });
