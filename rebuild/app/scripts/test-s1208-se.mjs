@@ -30,6 +30,11 @@
 // - In a code block CodeMirror's default Enter keeps the U+00A0 after the caret.
 // - Two carets, one in a quote before a U+00A0 and one in plain text: the default Enter keeps it.
 // - Two carets around one U+00A0 in a quote: three quote lines, the U+00A0 on the middle one.
+// Review r5:
+// - Carets after `> *` U+00A0 `*` and after `- ` U+00A0: the first caret's copy is rejected (emphasis);
+//   the list item still continues and keeps its U+00A0.
+// - A U+00A0 selected with Shift+Left or Shift+Right is replaced by Enter.
+// - Two carets before two U+00A0 in plain text: each U+00A0 stays after its own caret.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
@@ -243,6 +248,37 @@ await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   await enter();
   check(JSON.stringify(await state()) === JSON.stringify({ doc: '> a\n> |\u00a0\n> |b', main: 1 }), `Enter gives three quote lines, the U+00A0 on the middle one (${JSON.stringify(await state())})`);
   check(await saved() === '> a\n> \u00a0\n> b', `the file too (${JSON.stringify(await read())})`);
+
+  // Review r5. "*" U+00A0 "*" read as "*a*" is emphasis, so that caret reads the note as it is; the
+  // other caret's "- " U+00A0 must still continue the list, not be cleared as an empty item.
+  await start('SE Emph.md', '> *\u00a0*\n\n- \u00a0');
+  await caretsAt(5, 10);
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: '> *\u00a0*|\n\n- \u00a0|', main: 1 }), `carets at the ends of the quote and the item (${JSON.stringify(await state())})`);
+  await enter();
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: '> *\u00a0*\n> |\n\n- \u00a0\n- |', main: 1 }), `Enter continues both and keeps every U+00A0 (${JSON.stringify(await state())})`);
+  check(await saved() === '> *\u00a0*\n> \n\n- \u00a0\n- ', `the file too (${JSON.stringify(await read())})`);
+
+  // A selected U+00A0 is replaced by Enter, selected either way.
+  for (const [name, keys] of [['SE Select Left.md', ['ArrowLeft']], ['SE Select Right.md', ['ArrowLeft', 'ArrowLeft']]]) {
+    await start(name);
+    await type('x\u00a0y');
+    for (const k of keys) await press(k);
+    await press(keys.length === 1 ? 'ArrowLeft' : 'ArrowRight', 8); await sleep(100);
+    const sel = await run(() => { const r = ws.view.state.selection.main; return [r.anchor, r.head]; });
+    check(JSON.stringify(sel) === (keys.length === 1 ? '[2,1]' : '[1,2]'), `${name}: Shift+arrow selects the U+00A0 (${JSON.stringify(sel)})`);
+    await enter();
+    check(await at() === 'x\n|y', `${name}: Enter replaces it (${JSON.stringify(await at())})`);
+    check(await saved() === 'x\ny', `${name}: the file too (${JSON.stringify(await read())})`);
+  }
+
+  // Overlapping blanks: two carets, each before a U+00A0 in plain text; the default Enter's scans overlap.
+  await start('SE Overlap.md');
+  await type('y\u00a0\u00a0z');
+  await caretsAt(1, 2);
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: 'y|\u00a0|\u00a0z', main: 1 }), `carets before each U+00A0 (${JSON.stringify(await state())})`);
+  await enter();
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: 'y\n|\u00a0\n|\u00a0z', main: 1 }), `Enter keeps each U+00A0 after its own caret (${JSON.stringify(await state())})`);
+  check(await saved() === 'y\n\u00a0\n\u00a0z', `the file too (${JSON.stringify(await read())})`);
 
   // Two empty quote lines in a row with indented marks.
   await start('SE Indented.md', '> text\n >\n > ');

@@ -1,11 +1,13 @@
 import { deleteBracketPair } from "@codemirror/autocomplete";
-import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
-import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
+import { ensureSyntaxTree, syntaxTree, syntaxTreeAvailable } from "@codemirror/language";
+import { EditorSelection, EditorState, type SelectionRange, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { afterEach, expect, test } from "vitest";
 import { APP, defaults } from "../settings/schema";
-import { configExtensions, pairingExtensions, setEditorConfig } from "./config";
-import { noteKeymap } from "./editor";
+import { configExtensions, pairingExtensions, readForMarkup, setEditorConfig } from "./config";
+import { createNoteState, noteKeymap } from "./editor";
+import { frontmatterField } from "./frontmatter";
+import type { EditorHost } from "./host";
 import { cellTransaction } from "./tables";
 import { markdownSyntax } from "./syntax";
 
@@ -200,10 +202,8 @@ test("Enter keeps a nonbreaking space when Grove's parsers or CodeMirror's defau
   // The whole Enter chain of a note: Smart lists, then the note keymap's default Enter. "|" marks carets.
   const press = (marked: string, main = -1) => {
     const doc = marked.replaceAll("|", ""), carets = [...marked.matchAll(/\|/g)].map((m, i) => m.index - i);
-    let state = EditorState.create({
-      doc, selection: EditorSelection.create(carets.map((c) => EditorSelection.cursor(c)), main < 0 ? carets.length - 1 : main),
-      extensions: [EditorState.allowMultipleSelections.of(true), markdownSyntax, configExtensions(), keymap.of(noteKeymap)],
-    });
+    // A note's own state (r5): its frontmatter and count fields, its keymap.
+    let state = createNoteState({ doc, host: {} as EditorHost, selection: EditorSelection.create(carets.map((c) => EditorSelection.cursor(c)), main < 0 ? carets.length - 1 : main) });
     ensureSyntaxTree(state, state.doc.length, 5000);
     const view = { get state() { return state; }, dispatch(...specs: TransactionSpec[]) { state = state.update(...specs).state; } } as unknown as EditorView;
     expect(state.facet(keymap).flat().some((b) => b.key === "Enter" && !!b.run?.(view))).toBe(true);
@@ -230,4 +230,74 @@ test("Enter keeps a nonbreaking space when Grove's parsers or CodeMirror's defau
   // Two carets around one U+00A0: each caret's edit is repaired on its own.
   expect(press("> a|\u00a0|b")).toEqual({ doc: "> a\n> |\u00a0\n> |b", main: 1 });
   expect(press("> a|\u00a0|b", 0)).toEqual({ doc: "> a\n> |\u00a0\n> |b", main: 0 });
+});
+
+test("Each caret's Enter is its own: a rejected copy, a selection, overlapping blanks (S1208 SE r5)", () => {
+  // A note's own state; "|" marks carets, "[" a selection's anchor and "]" its head.
+  const press = (marked: string, main = -1) => {
+    const doc = marked.replace(/[|[\]]/g, ""), ranges: SelectionRange[] = [];
+    let anchor = -1, head = -1, gone = 0;
+    for (const m of marked.matchAll(/[|[\]]/g)) {
+      const at = m.index - gone++;
+      if (m[0] === "|") ranges.push(EditorSelection.cursor(at));
+      else if (m[0] === "[") anchor = at;
+      else head = at;
+      if (anchor >= 0 && head >= 0) { ranges.push(EditorSelection.range(anchor, head)); anchor = head = -1; }
+    }
+    let state = createNoteState({ doc, host: {} as EditorHost, selection: EditorSelection.create(ranges, main < 0 ? ranges.length - 1 : main) });
+    ensureSyntaxTree(state, state.doc.length, 5000);
+    const view = { get state() { return state; }, dispatch(...specs: TransactionSpec[]) { state = state.update(...specs).state; } } as unknown as EditorView;
+    expect(state.facet(keymap).flat().some((b) => b.key === "Enter" && !!b.run?.(view))).toBe(true);
+    let out = state.doc.toString();
+    for (const r of [...state.selection.ranges].reverse()) out = out.slice(0, r.head) + "|" + out.slice(r.head);
+    return { doc: out, main: state.selection.mainIndex };
+  };
+  // "*" U+00A0 "*" is text; read as "*a*" it is emphasis, so that caret reads the note as it is.
+  // The other caret's "- " U+00A0 is still read as an item with text, and continues the list.
+  expect(press("> *\u00a0*|\n\n- \u00a0|")).toEqual({ doc: "> *\u00a0*\n> |\n\n- \u00a0\n- |", main: 1 });
+  expect(press("> *\u00a0*|\n\n- \u00a0|", 0)).toEqual({ doc: "> *\u00a0*\n> |\n\n- \u00a0\n- |", main: 0 });
+  // More carets than copies: the last reads the note as it is, where CodeMirror would clear its
+  // "- " U+00A0 as an empty item. Then the markup command steps aside and the default Enter keeps
+  // every one; with as many carets as copies the list goes on.
+  const items = (n: number) => Array.from({ length: n }, () => "- \u00a0|").join("\n");
+  const nine = press(items(9)).doc;
+  expect(nine.split("\n").filter((l) => l === "- \u00a0").length).toBe(9);
+  expect(nine.split("\n").length).toBe(18);
+  expect(nine).not.toContain("- \u00a0\n- |");
+  expect(press(items(8)).doc).toBe(Array.from({ length: 8 }, () => "- \u00a0\n- |").join("\n"));
+  // A selected U+00A0 is replaced, in either direction.
+  expect(press("x[\u00a0]y")).toEqual({ doc: "x\n|y", main: 0 });
+  expect(press("x]\u00a0[y")).toEqual({ doc: "x\n|y", main: 0 });
+  // A selection with an odd space after it: that one stays, it was not selected.
+  expect(press("x[\u00a0]\u00a0y")).toEqual({ doc: "x\n|\u00a0y", main: 0 });
+  // Overlapping blanks: each caret keeps the U+00A0 after it, on its own line.
+  expect(press("y|\u00a0|\u00a0z")).toEqual({ doc: "y\n|\u00a0\n|\u00a0z", main: 1 });
+  expect(press("y|\u00a0|\u00a0z", 0)).toEqual({ doc: "y\n|\u00a0\n|\u00a0z", main: 0 });
+});
+
+test("The copy CodeMirror reads leaves frontmatter alone and needs a parsed tree (S1208 SE r5)", () => {
+  // "parse": parse it all; "publish": also hand that tree to the state, as the editor's parser does.
+  const at = (doc: string, pos = doc.length, parse: "no" | "parse" | "publish" = "publish") => {
+    let state = createNoteState({ doc, host: {} as EditorHost, selection: EditorSelection.single(pos) });
+    if (parse !== "no") ensureSyntaxTree(state, state.doc.length, 5000);
+    if (parse === "publish") state = state.update({}).state;
+    return { state, read: readForMarkup(state, state.selection.main, { copies: 8 }) };
+  };
+  // "---" U+00A0 closes the frontmatter: it is never rewritten, so the copy keeps the same frontmatter.
+  const fm = at("---\na: b\n---\u00a0\n- \u00a0");
+  expect(fm.read.doc.toString()).toBe("---\na: b\n---\u00a0\n- a");
+  expect(fm.read.field(frontmatterField)).toBe(fm.state.field(frontmatterField));
+  expect(fm.state.field(frontmatterField)?.props).toMatchObject([{ key: "a", value: "b" }]);
+  // Nor is a line inside it.
+  expect(at("---\n- \u00a0\n---", 6).read.doc.toString()).toBe("---\n- \u00a0\n---");
+  // Not parsed up to the caret (a new state parses its first 3000 characters): no copy.
+  const long = Array.from({ length: 400 }, (_, i) => `Paragraph ${i}.`).join("\n\n") + "\n\n- \u00a0";
+  const unparsed = at(long, long.length, "no");
+  expect(syntaxTreeAvailable(unparsed.state, long.length)).toBe(false);
+  expect(unparsed.read.doc).toBe(unparsed.state.doc);
+  // Parsed but not yet handed to the state: CodeMirror would read the old, short tree. No copy.
+  const unpublished = at(long, long.length, "parse");
+  expect(syntaxTreeAvailable(unpublished.state, long.length)).toBe(true);
+  expect(unpublished.read.doc).toBe(unpublished.state.doc);
+  expect(at(long).read.doc.toString()).toBe(long.slice(0, -1) + "a");
 });
