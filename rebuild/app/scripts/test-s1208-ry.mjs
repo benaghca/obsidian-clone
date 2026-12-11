@@ -337,16 +337,20 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
 
   // Review r10: the page reloaded (the browser's own reload, so its beforeunload) with 15 typed into a
   // date's day, the field still focused: the date goes to the note's write before the page is gone. The
-  // browser mock keeps notes in memory only, so each write to that note is recorded in sessionStorage as
-  // it is sent, and read after the reload.
+  // browser mock keeps notes in memory only, so every note write is recorded in sessionStorage as it is
+  // sent (its note and due value), and read after the reload: one write, to this note, with the date.
   await open('RY unload.md', 'due: 2026-12-02');
   at = await parts(field('date'));
+  // Earlier notes' saves land first, so the record holds only what this check makes.
+  await sleep(1500);
   await run(async () => {
     const { api } = await import('/src/api.ts');
     const write = api.writeNote;
-    sessionStorage.removeItem('ry-unload');
+    sessionStorage.setItem('ry-unload', '[]');
     api.writeNote = (path, content, ...rest) => {
-      if (path === 'RY unload.md') sessionStorage.setItem('ry-unload', content.match(/^due:(.*)$/m)?.[1].trim() ?? '<none>');
+      const sent = JSON.parse(sessionStorage.getItem('ry-unload'));
+      sent.push({ path, due: content.match(/^due:(.*)$/m)?.[1].trim() ?? null });
+      sessionStorage.setItem('ry-unload', JSON.stringify(sent));
       return write(path, content, ...rest);
     };
   });
@@ -362,6 +366,6 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     } catch { /* the page is still loading */ }
     await sleep(100);
   }
-  check(typedUnload.field === '2026-12-15' && typedUnload.focused && typedUnload.sent === null && sentUnload === '2026-12-15',
-    `15 typed in the day, then the page reloaded with the field focused: 2026-12-15 is written as the page goes (before the reload: ${JSON.stringify(typedUnload)}, written during it: ${sentUnload})`);
+  check(typedUnload.field === '2026-12-15' && typedUnload.focused && typedUnload.sent === '[]' && sentUnload === JSON.stringify([{ path: 'RY unload.md', due: '2026-12-15' }]),
+    `15 typed in the day, then the page reloaded with the field focused: one write, of 2026-12-15 to that note, as the page goes (before the reload: ${JSON.stringify(typedUnload)}, written during it: ${sentUnload})`);
 });

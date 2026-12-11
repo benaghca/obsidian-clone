@@ -84,7 +84,9 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   const time = input.type === "datetime-local";
   let order: ReturnType<typeof partOrder> | null = null;
   // parts: what this fills (null while the field moves itself); at: the part it is on; typed: the
-  // digits typed into the current part; kind: the part the field itself is on, once known.
+  // digits typed into the current part; kind: the part the field itself is on, once known (learned from a
+  // digit, or the part it changed when a draft is handed to it; kept by Backspace, Delete, a step or a
+  // letter, moved by Left, Right and Tab, lost on a click or any other key).
   let parts: Parts | null = null;
   let at = 0;
   let typed = "";
@@ -124,14 +126,15 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     ) && p.day! <= days(p.year!, p.month!);
   const done = (p: Parts) => whole(p) && !bad.size;
   // A part that keeps the draft from being written (seconds may be blank, not wrong; a day past its
-  // month's end is wrong, whatever else is).
+  // month's end is wrong, whatever else is; one already wrong stays so, AM/PM too).
   const off = (p: Parts, k: Kind) =>
-    k === "dayPeriod"
+    bad.has(k) ||
+    (k === "dayPeriod"
       ? p.pm === null
-      : bad.has(k) ||
+      :
         (p[k] === null
           ? k !== "second"
-          : !fits(k, p[k]!) || (k === "year" && (digitsOf.year ?? "0000").length < 4) || (k === "day" && p.year !== null && p.month !== null && fits("month", p.month) && p.day! > days(p.year, p.month)));
+          : !fits(k, p[k]!) || (k === "year" && (digitsOf.year ?? "0000").length < 4) || (k === "day" && p.year !== null && p.month !== null && fits("month", p.month) && p.day! > days(p.year, p.month))));
   // The first such part.
   const wrong = (p: Parts) => order!.kinds.findIndex((k) => off(p, k));
   // The last whole value the field held, as shown by the draft or seen in an input event: kept while a part
@@ -174,6 +177,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       save();
     }
     bad.clear();
+    blind = false;
     reset();
     marks.clear();
   };
@@ -195,23 +199,50 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     bad.clear();
     for (const k of left) if (!mine.includes(k)) bad.add(k);
     reset();
+    // The field is on the part it changed.
+    if (mine.length === 1 && mine[0] !== "dayPeriod") kind = mine[0];
   };
-  // Where the field put the digit typed over `was`: the part that changed, or else the part it is on.
+  // Digits the field took while it had no value (another part still blank), in a part not known (after a
+  // click): what they set can't be checked, so once the field has a value again every part is wrong until
+  // set again (or the field is left, going back).
+  let blind = false;
+  const unchecked = () => {
+    blind = false;
+    kind = null;
+    for (const k of order!.kinds) bad.add(k);
+  };
+  // Where the field put the digit typed over `was`: the part it is on, if known and that part changed (or
+  // nothing did); else the one part that changed, or else the one part showing it.
   const learn = (was: string) => {
     const { h12 } = order!;
     const a = read(was, h12);
     const b = read(input.value, h12);
     if (b) held = true;
-    if (!a || !b) return;
     const typedAs = (k: Num) => Math.min(Math.max(+typed, range(k, h12)[0]), range(k, h12)[1]);
-    const changed = NUMS.filter((k) => a[k] !== b[k]);
-    const shows = NUMS.filter((k) => order!.kinds.includes(k) && b[k] === typedAs(k));
-    // Nothing changed: the digit is the known part's (the field moves on only from a full part that
-    // isn't last, and Grove takes over before then), or else the one part showing it (a 4 on April).
-    const found = changed.length ? changed[0] : kind ?? (shows.length === 1 ? shows[0] : null);
-    // A new part (Chromium moved on) holds only the last digit; so does one that doesn't show all of them.
-    if (found && (kind ? found !== kind : b[found] !== typedAs(found))) typed = typed.slice(-1);
-    kind = found ?? kind;
+    if (!b) {
+      // Still no value: the digit is checked in the part the field is on, if known, and the last whole
+      // value takes it, so the part that gives the field its value again is told from this one.
+      const s = read(seen, h12);
+      if (!kind) blind = true;
+      else if (s) {
+        s[kind] = typedAs(kind);
+        seen = write(s, s, time, h12);
+      }
+    } else if (blind) return unchecked();
+    else if (a) {
+      const changed = NUMS.filter((k) => a[k] !== b[k]);
+      const shows = NUMS.filter((k) => order!.kinds.includes(k) && b[k] === typedAs(k));
+      // Nothing changed: the digit is the known part's (the field moves on only from a full part that
+      // isn't last, and Grove takes over before then), or else the one part showing it (a 4 on April).
+      // A part set again to what it had, in a part not known, is the one part showing it, or none.
+      const found = kind && (changed.includes(kind) || !changed.length) ? kind : changed.length === 1 ? changed[0] : !changed.length && shows.length === 1 ? shows[0] : null;
+      // Several parts changed (across a gap with no value), none of them known to be the one typed in:
+      // which took what isn't known, so each is wrong until set again.
+      if (!found) for (const k of changed) bad.add(k);
+      // A new part (Chromium moved on) holds only the last digit; so does one that doesn't show all of them.
+      if (found && (kind ? found !== kind : b[found] !== typedAs(found))) typed = typed.slice(-1);
+      kind = found ?? kind;
+    }
     if (!kind) return;
     // What was typed, not what the field made of it: 13 for a month, or a year still short of four digits.
     if (fits(kind, +typed) && (kind !== "year" || typed.length >= 4)) bad.delete(kind);
@@ -228,6 +259,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     if (e.isTrusted === false || !picked) return;
     picked = false;
     bad.clear();
+    blind = false;
     reset();
     save();
   });
@@ -273,11 +305,16 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       before = "";
       learn(typed);
     } else {
-      // A step or a letter (Up, AM/PM): the field's part is whole and in range, so a part it changed
-      // that was wrong (left so by a draft handed over) is right now. A letter that makes the field whole
-      // set AM/PM, even to what it was before it was cleared.
-      for (const k of changed(was)) bad.delete(k);
-      if (letter && FORM.test(input.value)) bad.delete("dayPeriod");
+      // A step or a letter (Up, AM/PM): the field's part is whole and in range, so the part it changed
+      // that was wrong (left so by a draft handed over) is right now: the part the field is on, if known,
+      // or else the one part that changed. A letter that makes the field whole set AM/PM, even to what it
+      // was before it was cleared. After digits typed in a part not known, nothing is right.
+      const moved = changed(was);
+      if (blind && FORM.test(input.value)) unchecked();
+      else {
+        for (const k of moved) if (kind ? k === kind : moved.length === 1) bad.delete(k);
+        if (letter && FORM.test(input.value)) bad.delete("dayPeriod");
+      }
     }
     // Greyed while a part keeps the date from being written (after a draft handed over, or 13 typed).
     input.classList.toggle("is-partial", bad.size > 0);
@@ -327,8 +364,13 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
           const early = kind && full(kind, typed, h12) && typed.length < String(range(kind, h12)[1]).length && kinds.indexOf(kind) === kinds.length - 1;
           typed = kind && full(kind, typed, h12) && !early ? e.key : typed + e.key;
         } else if (e.key !== "Shift") {
+          // A full part may have moved the field on by itself (Chromium): its part isn't known then.
+          if (kind && full(kind, typed, h12) && kinds.indexOf(kind) < kinds.length - 1) kind = null;
           typed = "";
-          kind = null;
+          // The field's part moves with Left, Right and Tab; Backspace, Delete, a step or a letter keep it.
+          const by = e.key === "ArrowRight" || (e.key === "Tab" && !e.shiftKey) ? 1 : e.key === "ArrowLeft" || e.key === "Tab" ? -1 : 0;
+          const to: Kind | undefined = kind ? kinds[Math.min(Math.max(kinds.indexOf(kind) + by, 0), kinds.length - 1)] : undefined;
+          if (by || !(letter || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown)$/.test(e.key))) kind = by && to && to !== "dayPeriod" ? to : null;
         }
         return;
       }
