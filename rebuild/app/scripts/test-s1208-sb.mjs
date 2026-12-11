@@ -19,6 +19,10 @@
 //   Each Reading-view key has its own jump; a key that moves nothing is not credited with a correction
 //   in the next frame; PageDown on a control ends the jump even if its scroll comes late; Space on a
 //   button keeps it; no overlay guess, and an overflow: hidden gutter is not a scrollbar (review r6).
+//   A key on a widget inside the note's content is the control's, not the editor's or the reading
+//   surface's: PageUp or ArrowUp on the Properties heading (Live Preview) or on Reading view's Copy
+//   button ends the jump with the caret left alone (ArrowUp shown to scroll); Space that folds the
+//   properties or presses Copy, and a Page key a handler takes, keep it (review r7).
 // - Ctrl+H with the caret in the find field opens the replace row and moves the caret into it.
 // - The replace row reads like the find row: its field has the same box, and its buttons say
 //   "Replace" and "Replace all" in the normal text colour (they were lowercase in the button's
@@ -233,6 +237,13 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
     for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32, modifiers, ...(type === 'keyDown' ? { text: ' ' } : {}) });
     await sleep(120);
   };
+  // The element a key goes to (the focused one), for the messages (review r7).
+  const focused = () => run(() => {
+    const a = document.activeElement;
+    if (!a) return 'nothing';
+    const cls = typeof a.className === 'string' && a.className.trim() ? `.${a.className.trim().split(/\s+/).join('.')}` : '';
+    return `${a.tagName.toLowerCase()}${cls}${a.isContentEditable ? ' (editable)' : ''}`;
+  });
   await run(() => grove.run('markdown:toggle-preview'));
   check(await wait(() => run(() => ws.active.mode === 'reading')), 'the note is in Reading view');
   await sleep(300);
@@ -251,13 +262,13 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   };
   let read = await readJump('Shift+Space');
   await space(8);
-  check(await scrollTop() < read.top, `Shift+Space scrolls Reading view up (${await scrollTop()} from ${read.top})`);
+  check(await scrollTop() < read.top, `Shift+Space scrolls Reading view up (${await scrollTop()} from ${read.top}; key on ${await focused()})`);
   await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; });
   await sleep(200);
   await readEnded('Shift+Space', read);
   read = await readJump('Space at the bottom');
   await space();
-  check(await scrollTop() === read.top, 'Space at the bottom scrolls nothing');
+  check(await scrollTop() === read.top, `Space at the bottom scrolls nothing (key on ${await focused()})`);
   await readEnded('Space at the bottom', read);
   // (End is no such case: in Reading view CodeMirror moves the caret to the line's end, so the caret rule could
   // end the jump as well.)
@@ -281,7 +292,7 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   await press('Home');
   await sleep(300);
   e = await edge();
-  check(await head() === held.caret && await scrollTop() === held.top, 'Home at the start of the heading moves neither the caret nor the view');
+  check(await head() === held.caret && await scrollTop() === held.top, `Home at the start of the heading moves neither the caret nor the view (key on ${await focused()})`);
   check(e.marked === 'Last words', `so the jump stands: "Last words" stays marked (${e.marked})`);
 
   // ---- review r6: Home that moves nothing, while a correction moves the view in the next frame, keeps the jump
@@ -293,44 +304,12 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   });
   await press('Home');
   await sleep(300);
-  check(await head() === held.caret, 'Home at the heading start leaves the caret where it was');
+  check(await head() === held.caret, `Home at the heading start leaves the caret where it was (key on ${await focused()})`);
   check(!(await atEnd()).endsWith(':true'), `the correction moved the view in the frame after the key (${await atEnd()})`);
   await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; });
   await sleep(200);
   e = await edge();
   check(e.marked === 'Last words', `the key is not credited with the correction: "Last words" stays marked (${e.marked})`);
-
-  // ---- review r6: PageDown on a control in the note is a keyboard scroll, even when the scroll comes late
-  await run(() => {
-    const b = Object.assign(document.createElement('button'), { textContent: 'SB probe button', id: 'sb-probe-button' });
-    b.addEventListener('click', () => { b.dataset.pressed = String(Number(b.dataset.pressed ?? 0) + 1); });
-    ws.view.dom.closest('.markdown-sizer').append(b);
-  });
-  await jumpLast('PageDown on a button');
-  await clickAt(await point('#sb-probe-button'));
-  check(await run(() => document.activeElement?.id === 'sb-probe-button'), 'a real click puts the focus on a button in the note');
-  check((await edge()).marked === 'Last words', 'focusing the button keeps "Last words" marked');
-  // The browser's own scroll is held back until well after the key (cancelled after the note has seen it, then
-  // made by script five frames later), as a deferred or smooth scroll would be.
-  await run(() => window.addEventListener('keydown', (k) => k.preventDefault(), { once: true }));
-  await press('PageDown');
-  await run(() => new Promise((done) => { let n = 0; const tick = () => (++n < 5 ? requestAnimationFrame(tick) : done()); requestAnimationFrame(tick); }));
-  await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop -= 300; });
-  await sleep(200);
-  await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; });
-  await sleep(200);
-  e = await edge();
-  check(e.marked === e.above && e.marked !== 'Last words', `PageDown on the button ended the jump although its scroll came late (${e.marked}, top edge in ${e.above})`);
-  // Space presses a button rather than scrolling: that keeps a jump.
-  await jumpLast('Space on a button');
-  await clickAt(await point('#sb-probe-button'));
-  const pressed = await run(() => Number(document.getElementById('sb-probe-button').dataset.pressed ?? 0));
-  await press(' ');
-  await sleep(300);
-  e = await edge();
-  check(await run(() => Number(document.getElementById('sb-probe-button').dataset.pressed ?? 0)) === pressed + 1, 'Space presses the button');
-  check(e.marked === 'Last words', `Space on a button is not a scroll: "Last words" stays marked (${e.marked})`);
-  await run(() => document.getElementById('sb-probe-button').remove());
 
   // ---- review r5: typing a space into the in-note find field keeps the jump
   await chord('f');
@@ -349,7 +328,7 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   await sleep(300);
   e = await edge();
   check(await run(() => document.activeElement?.value) === 'zq ', 'the keys, the space too, went into the find field');
-  check(await head() === held.caret && await scrollTop() === held.top, `typing it moves neither the caret nor the view (caret ${held.caret} -> ${await head()}, top ${held.top} -> ${await scrollTop()})`);
+  check(await head() === held.caret && await scrollTop() === held.top, `typing it moves neither the caret nor the view (caret ${held.caret} -> ${await head()}, top ${held.top} -> ${await scrollTop()}; keys on ${await focused()})`);
   check(e.marked === 'Last words', `so the jump stands: "Last words" stays marked (${e.marked})`);
   await press('Escape');
   check(await wait(() => run(() => !document.querySelector('.cm-search'))), 'Escape closes find');
@@ -470,6 +449,101 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
     check(!geometry.hiddenOverflowEdge, 'with overflow: hidden and nothing reserved, a point 8px from the edge is padding');
     check(geometry.hiddenGutterWidth > 0 && !geometry.hiddenGutter, `with overflow: hidden, a ${geometry.hiddenGutterWidth}px stable gutter is not a scrollbar`);
   }
+
+  // ---- review r7: real widgets inside the note's content. CodeMirror draws them with contenteditable=false inside
+  // its content; a key on one is the control's. Its own handler or Space's activation may take the key (the jump
+  // stands); otherwise the key is a keyboard scroll (the jump ends). The note is short, so the Properties block at
+  // its top is still drawn with the view at the end.
+  // Headless Chromium does not scroll for a Page key whose focus is on such a control (the key reaches the note
+  // unhandled, and nothing moves), while an arrow key does: the scroll itself is asserted with ArrowUp, and PageUp
+  // is asserted for the caret and the jump, with the scroll positions reported.
+  const WIDGETS = '---\ntags: [sb]\nstatus: draft\n---\n# SB widgets\n\n## Opening\n\nA line.\n\n## Middle\n\nA line.\n\n## Last words\n\nA short last section.\n\n```js\nconst sb = 1;\n```\n';
+  await open('SB widgets.md', WIDGETS, 300);
+  check(await wait(() => run(() => [...document.querySelectorAll('.outline-item')].map((r) => r.textContent).join('|') === 'SB widgets|Opening|Middle|Last words')), 'the outline lists the widget note');
+  const toEnd = async () => { await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; }); await sleep(200); };
+  const focusOn = (sel) => run((sel) => { const el = document.querySelector(sel); el?.focus({ preventScroll: true }); return !!el && document.activeElement === el; }, sel);
+  const scrollRange = () => run(() => { const s = ws.view.dom.closest('.view-content'); return s.scrollHeight - s.clientHeight; });
+  // A key on a widget control after a fresh jump: the caret stays, the jump ends. Returns the scroll before and after.
+  const widgetKey = async (key, what, sel, jump) => {
+    const was = await jump(`${key} on ${what}`);
+    check(await focusOn(sel), `the focus is on ${what}`);
+    check((await edge()).marked === 'Last words', `focusing ${what} keeps "Last words" marked`);
+    await press(key);
+    await sleep(400);
+    const moved = { from: was.top, to: await scrollTop(), on: await focused() };
+    check(await head() === was.caret, `${key} on ${what} leaves the caret where it was (key on ${moved.on}; scroll ${moved.from} -> ${moved.to})`);
+    await toEnd();
+    const end = await edge();
+    check(end.marked !== 'Last words', `${key} on ${what} ended the jump: back at the end "Last words" is not marked (${end.marked}, top edge in ${end.above})`);
+    return moved;
+  };
+
+  // Live Preview: the Properties heading (focusable, takes only Enter and Space; CodeMirror ignores its events).
+  const liveJump = async (when) => {
+    await jumpLast(`widget note, ${when}`);
+    check(await scrollRange() > 100 && await run(() => !!document.querySelector('.cm-content .properties-heading')), `at the end of the note (scroll range ${await scrollRange()}px) the Properties heading is drawn inside the note's content`);
+    return { caret: await head(), top: await scrollTop() };
+  };
+  await liveJump('the Properties heading');
+  await focusOn('.cm-content .properties-heading');
+  check(await run(() => { const a = document.activeElement; return !a.isContentEditable && a.closest('.cm-content')?.isContentEditable === true; }), 'the Properties heading is not editable, though the content around it is');
+  await widgetKey('PageUp', 'the Properties heading', '.cm-content .properties-heading', liveJump);
+  let moved = await widgetKey('ArrowUp', 'the Properties heading', '.cm-content .properties-heading', liveJump);
+  check(moved.to < moved.from, `ArrowUp on the Properties heading scrolls the note up (${moved.from} -> ${moved.to})`);
+
+  await liveJump('Space on the Properties heading');
+  check(await focusOn('.cm-content .properties-heading'), 'the focus is on the Properties heading again');
+  held = { caret: await head() };
+  await press(' ');
+  await sleep(300);
+  check(await run(() => !!document.querySelector('.cm-content .properties.is-collapsed')), `Space folds the properties: the heading takes the key (key on ${await focused()})`);
+  check(await head() === held.caret, 'folding leaves the caret on "Last words"');
+  await toEnd();
+  e = await edge();
+  check(e.marked === 'Last words', `a key the control takes is not a scroll: "Last words" stays marked (${e.marked})`);
+  await focusOn('.cm-content .properties-heading');
+  await press(' ');
+  await sleep(300);
+  check(await run(() => !document.querySelector('.cm-content .properties.is-collapsed')), 'Space on the heading again unfolds the properties');
+
+  // Reading view: the code block's Copy button, shown on hover.
+  await run(() => grove.run('markdown:toggle-preview'));
+  check(await wait(() => run(() => ws.active.mode === 'reading')), 'the widget note is in Reading view');
+  await sleep(300);
+  const copyJump = async (when) => {
+    const was = await readJump(`widget note, ${when}`);
+    const p = await run(() => { const r = document.querySelector('.cm-content .cm-codeblock-begin').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+    await move(p);
+    await sleep(300);
+    check(await run(() => getComputedStyle(document.querySelector('.cm-content .copy-code-button')).opacity === '1'), 'a hover over the code block shows its Copy button, inside the note\'s content');
+    return was;
+  };
+  read = await copyJump('Space on the Copy button');
+  check(await focusOn('.cm-content .copy-code-button'), 'the focus is on the Copy button');
+  await run(() => { window.sbCopyPressed = 0; document.querySelector('.cm-content .copy-code-button').addEventListener('click', () => { window.sbCopyPressed++; }); });
+  await press(' ');
+  await sleep(300);
+  check(await run(() => window.sbCopyPressed) === 1, `Space presses the Copy button (key on ${await focused()})`);
+  check(await scrollTop() === read.top && await head() === read.caret, 'and moves neither the view nor the caret');
+  e = await edge();
+  check(e.marked === 'Last words', `Space on a button inside Reading view's content is not a scroll: "Last words" stays marked (${e.marked})`);
+
+  // Uncancelled keys with room above: each is the key's own scroll, whenever it lands.
+  await widgetKey('PageUp', 'the Copy button', '.cm-content .copy-code-button', copyJump);
+  moved = await widgetKey('ArrowUp', 'the Copy button', '.cm-content .copy-code-button', copyJump);
+  check(moved.to < moved.from, `ArrowUp on the Copy button scrolls the note up (${moved.from} -> ${moved.to})`);
+
+  // The same key, taken by a handler on the control: nothing scrolls, and the jump stands.
+  read = await copyJump('PageUp taken by a handler on the Copy button');
+  check(await focusOn('.cm-content .copy-code-button'), 'the focus is on the Copy button once more');
+  await run(() => document.querySelector('.cm-content .copy-code-button').addEventListener('keydown', (k) => k.preventDefault(), { once: true }));
+  await press('PageUp');
+  await sleep(400);
+  check(await scrollTop() === read.top && await head() === read.caret, `with PageUp taken by the button's handler, nothing scrolls and the caret stays (key on ${await focused()})`);
+  e = await edge();
+  check(e.marked === 'Last words', `a Page key the control took is not a scroll: "Last words" stays marked (${e.marked})`);
+  await run(() => grove.run('markdown:toggle-preview'));
+  check(await wait(() => run(() => ws.active.mode !== 'reading')), 'the widget note is back in Live Preview');
 
   // ---- a short note with no scroll range: a jump to its second heading marks it
   await open('SB short.md', '# Short\n\n## One\n\nA line.\n\n## Two\n\nAnother line.\n', 300);

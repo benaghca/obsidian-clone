@@ -567,3 +567,94 @@ r6 checks, all through gheavy (three trees 22:19; real app 22:47; full suite 22:
   test-bases-card-links.
 - test-r27a ("status bar is a right-hand cluster") and test-r27g ("pills are 13px normal text…")
   failed with the same assertions as on b02b993, so they were already failing.
+
+## Review r7 fixes
+
+Review SB r7 of 6d781f8: FAIL, no blocker. These r6 fixes are confirmed:
+- the overlay scrollbar guess is gone;
+- the r6 nit is fixed;
+- the two-frame sample is gone.
+
+Should-fix 1 was partly fixed. There are three should-fix items and a nit.
+
+- **Items 1 and 2: a key on a widget inside the note's content was judged by its ancestors.**
+  - **The problem:** r6 looked up the tree from the key's target.
+    - Any `[contenteditable=true]` ancestor counted as "the editor took the key". CodeMirror draws its widgets
+      (`contenteditable=false`) inside its editable content, so in Live Preview a Page key on the Properties
+      heading was left to the caret rule. The browser scrolls the note there and the caret stays, so the
+      jump stood and came back at the end.
+    - Any `.cm-content` ancestor counted as Reading view's surface. That rule ran before `defaultPrevented`
+      and Space activation were checked. So Space on Reading view's Copy button, or Space folding the
+      Properties heading, ended the jump.
+  - **The fix:** `onKey` in `outlineView.ts` now classifies the focused element itself (the key's target):
+    - **an editing host or a text field:** `target.isContentEditable` (the element's own state, false inside
+      a widget), or a `textarea`, `select` or text-like `input`. The caret rule decides, as before.
+    - **Reading view's surface itself** (`target.matches(".cm-content")`, not editable there): a plain scroll
+      key ends the jump, also at the scroll limit. CodeMirror's own `preventDefault` for its Page-key caret
+      move does not count here.
+    - **anything else is a control:** a widget's button or heading inside the content, or a link. A plain
+      scroll key ends the jump unless a handler took it (`defaultPrevented`) or Space presses the control.
+      Pressed controls are buttons, `summary`, the pressed input types, and the button-like roles.
+  - Checkboxes, radios and other pressed input types are no longer counted as fields. A Page key on one
+    scrolls, and Space on one presses it.
+- **Item 3: the late-scroll probe did not show that the key started a scroll.**
+  - The old probe cancelled PageDown, then scrolled by script, and used a probe button outside
+    `.cm-content`. It is removed.
+  - The no-op overlap probe (Home during a correction) stays.
+  - The new probes use real widgets on a short note (`SB widgets.md`: properties, three short sections and a
+    code block). Its Properties block is still drawn with the view at the end.
+  - **Live Preview, Properties heading:**
+    - focused (`focus({preventScroll:true})`), not editable inside an editable ancestor;
+    - a real PageUp, then a real ArrowUp, each with a fresh jump. Each has separate checks: the caret is
+      unchanged, and the jump is cleared ("Last words" is not marked back at the end). ArrowUp also checks
+      that the note scrolled up;
+    - a real Space folds the block (the heading takes the key), the caret stays and "Last words" stays
+      marked; Space again unfolds it.
+  - **Reading view, the code block's Copy button:** a real hover shows it, then the focus goes to it.
+    - Space presses it (a click counter goes up by one), nothing moves, and the jump stands.
+    - An uncancelled PageUp and an uncancelled ArrowUp, with room above: the caret stays and the jump ends.
+      ArrowUp also checks the scroll.
+    - A consumed key is checked on its own: a `keydown` handler on the button takes PageUp. Nothing scrolls,
+      the caret stays, and the jump stands.
+  - **Why the scroll is asserted with ArrowUp:** in headless Chromium, a Page key with the focus on such a
+    control reaches the note unhandled and scrolls nothing, while an arrow key scrolls. A probe showed both:
+    PageUp on the Copy button 233 -> 233, `defaultPrevented` false; ArrowUp 233 -> 193. PageUp is asserted
+    for the caret and the jump, and its message reports the scroll. The real app (WebKitGTK) does scroll on
+    a Page key there; see below.
+- **Nit:** the key checks name the focused element in their messages, for example `key on
+  div.properties-heading`, `key on button.copy-code-button`, `key on div.cm-content (editable)`.
+
+Tests in `scripts/test-s1208-sb.mjs`: now 151 checks.
+
+| Tree | Checks failing | Which |
+|------|----------------|-------|
+| r7 | 0 of 151 | none (tsc clean) |
+| 6d781f8 | 4 | PageUp and ArrowUp on the Properties heading kept the jump; Space on the Copy button ended it; a PageUp the button's handler took ended it |
+
+Real app (dev-URL build on WebKitGTK), private headless sway, real clicks and keys. Scratch-vault notes
+`Notes/SB widgets.md` and `Notes/SB props.md` (properties and two short sections):
+- **Reading view, SB widgets** (k-10 to k-12):
+  - outline "Last words", then Tab: the focus goes to the Properties heading, and WebKit scrolls it into
+    view;
+  - a real PageDown there scrolls the note back to its end (WebKitGTK scrolls for a Page key on the
+    control, unlike headless Chromium);
+  - "Last words" is not marked: the jump ended.
+- **Reading view, SB props** (k-21 to k-25):
+  - outline "Last words", then Tab to the Properties heading, and "Last words" is still marked;
+  - a real Space folds the properties, so the note no longer scrolls, and "Last words" stays marked: the
+    consumed Space keeps the jump. On 6d781f8 the `.cm-content` rule would have ended it;
+  - a real PageDown, with nothing to scroll, ends it ("Opening" is marked);
+  - Space unfolds the block again.
+- **Live Preview, SB props:**
+  - **Tab is no way in** (k-09): in the editor, Tab indents the line (the scratch note was restored with
+    Ctrl+Z).
+  - **A press on the Properties heading with a jump standing** (k-03 to k-07): WebKitGTK first moves
+    CodeMirror's caret to the top and scrolls a little. That press's click is lost (no fold), and the caret
+    rule ends the jump; a second press folds. This happens before any key and is outside this change; it is
+    noted here, not changed.
+
+r7 checks, all through gheavy (two trees; widget probe; real app 00:46; full suite 00:49–01:17):
+- tsc passed; test-s1208-sb, test-r27o and test-link-subpaths passed.
+- 126 of the 128 `test`/`posttest` commands passed, including vitest and test-bases-card-links.
+- test-r27a ("status bar is a right-hand cluster") and test-r27g ("pills are 13px normal text…")
+  failed with the same assertions as on b02b993, so they were already failing.

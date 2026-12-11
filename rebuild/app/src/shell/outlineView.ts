@@ -245,32 +245,39 @@ export function createOutlineView(ws: Workspace): SideView {
 
   /** Keys whose default action scrolls the page when the focus is not in a field: what a reader uses to scroll. */
   const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "]);
-  /** Fields: they take these keys for typing, a caret move or a selection of their own. */
-  const FIELDS = "input, textarea, select, [contenteditable]:not([contenteditable=false])";
+  /** Fields that take these keys for typing, a caret move, a value or a selection of their own (not the
+   *  input types that are only pressed). */
+  const FIELDS = "textarea, select, input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=reset], [type=image], [type=color], [type=file])";
   /** Controls that Space presses instead of scrolling. */
-  const PRESSED_BY_SPACE = "button, summary, [role=button], [role=checkbox], [role=switch], [role=menuitem], [role=tab], [role=option]";
+  const PRESSED_BY_SPACE =
+    "button, summary, input, [role=button], [role=checkbox], [role=switch], [role=menuitem], [role=tab], [role=option]";
 
   /**
    * A key in the note ends the jump when it is a keyboard scroll, judged by what the key means where it was
    * pressed, not by whether something moved afterwards (a layout correction can move the view at any time, and
-   * a smooth scroll can start late):
-   * - in the editor (Live Preview, Source), the inline title or a field such as find, the key is the field's:
-   *   CodeMirror keeps the caret in view, so a key that scrolls there moves the caret, and the caret rule
-   *   decides; a key that moves nothing (Home at the heading's start, typing in find) keeps the jump;
-   * - on the note's content that is only read (Reading view), a plain scroll key ends the jump at once, also
-   *   at the scroll limit where nothing moves (CodeMirror or the browser does the scrolling);
-   * - elsewhere in the note (a link or a button the focus is on), a plain scroll key whose default action is
-   *   still to come scrolls the note, so it ends the jump too, unless a handler took it or Space presses the
-   *   control.
+   * a smooth scroll can start late). The key's target is the focused element, and that decides:
+   * - an editing host (the editor in Live Preview or Source, the inline title) or a field such as find: the key
+   *   is the field's. CodeMirror keeps the caret in view, so a key that scrolls there moves the caret, and the
+   *   caret rule decides; a key that moves nothing (Home at the heading's start, typing in find) keeps the jump.
+   *   `isContentEditable` is the element's own state, so a widget CodeMirror draws inside its editable content
+   *   (`contenteditable=false`) is not counted as the editor;
+   * - CodeMirror's content when it is only read (Reading view), the surface itself: a plain scroll key ends the
+   *   jump at once, also at the scroll limit where nothing moves (CodeMirror or the browser does the scrolling,
+   *   so its own `preventDefault` says nothing here);
+   * - anything else is a control: a widget's button or heading inside the note's content (Reading view's Copy,
+   *   the Properties heading), a link. A plain scroll key whose default action is still to come scrolls the
+   *   note, so it ends the jump, however late that scroll lands; not when a handler took the key
+   *   (`defaultPrevented`, as the Properties heading does with Space to fold) or Space presses the control.
    * Keys with Ctrl, Alt or Meta, Shift other than Shift+Space, and a modifier pressed alone never end it here.
+   * The left and right arrows are left out: a sideways scroll does not change which heading is on screen.
    */
   function onKey(e: KeyboardEvent) {
     if (!jumped || e.isComposing) return;
     const plain = !e.ctrlKey && !e.altKey && !e.metaKey && (!e.shiftKey || e.key === " ");
     if (!plain || !SCROLL_KEYS.has(e.key)) return;
     const target = e.target as HTMLElement;
-    if (target.closest(FIELDS)) return;
-    if (target.closest(".cm-content")) return endJump();
+    if (target.isContentEditable || target.matches(FIELDS)) return;
+    if (target.matches(".cm-content")) return endJump();
     if (e.defaultPrevented || (e.key === " " && target.closest(PRESSED_BY_SPACE))) return;
     endJump();
   }
