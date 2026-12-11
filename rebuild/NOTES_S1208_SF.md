@@ -1305,7 +1305,205 @@ Linux `cargo test` runs the same 363 tests as r7, all passing; every new test is
   file's name can stay "delete pending" until its last handle closes.
 - Two PCs cloned from one Windows image with the same computer name share a machine tag.
 
+## Review r9 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r9.md` (static, of 7760e33). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 356 passed, 0 failed, 7 ignored; the same 363 test names as r8; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+**Blocker 1, a merge could remove the last copy of a source revision.** On Windows, `merge_held`
+now returns, with the source hold, the holds of the destination files that keep its text:
+- for an equal numbered snapshot, the destination snapshot is held (`hold_file_at`) and read
+  through that hold;
+- for a collision with different text, it is the new snapshot, still held from
+  `write_text_snap_held`.
+
+`merge_moving` keeps these guards until every source has been disposed. A destination copy that
+another program has open (a sharing violation) leaves that source file, and so its folder, where
+they are. The pending body is merged by `merge_pending` (Should-fix 1), which also keeps its
+destination copies held: the equal body, the snapshot that keeps the replaced destination body
+(`newest_held` or a new one), and the new body from `replace_held`. Test (Windows only, compiled,
+not run): `a_merge_holds_the_destination_copy_until_the_source_is_removed_on_windows`. At
+`history-merged`, the matching destination snapshot cannot be written to, removed, or replaced
+by a rename.
+
+**Blocker 2, recording and promotion.** Windows has its own `record_locked`.
+- It holds `pending.snap` (`take_pending`) before any decision, and takes the ledger's "before"
+  size from that handle.
+- The duplicate and due branches clear through that same hold. The due branch keeps its new
+  snapshot held until then.
+- Inside the interval it replaces exactly the held body (`replace_held`), or publishes without
+  replacement when there was none (`publish_new`).
+
+`replace_held` no longer removes the old body first:
+- it moves the old body through its hold to `.{name}.old.{pid}.{tag}.tmp`;
+- it publishes the new body without replacement;
+- only then does it dispose of the old one, and if the publish fails, it moves the old one back.
+
+`sweep_tmps` puts such an `.old` temp back once its process is gone, if the name is free.
+`promote_one` keeps the snapshot that holds the promoted text (`newest_held` or a new one) held
+until the pending body is removed. `WINDOWS.md`'s File recovery paragraph says this and that the
+time records remain by name.
+
+**Blocker 3, the restore dropped its safeguard.** The new `history::preserve_guarded` (Windows)
+returns a `Safeguard`. It holds:
+- the snapshot itself (read and `DELETE` access, sharing reading only);
+- the note's history `Dir`, and through it every folder up to the drive;
+- a registration of (folder identity, snapshot id) in a process-wide list.
+
+Pruning and expiry, on any thread, skip a registered snapshot (`is_protected`). `preserve` on
+Windows is `preserve_guarded(..).map(drop)`. The bridge's restore closure (`lib.rs`, Windows)
+pushes each guard into a local vector that drops only after `write_note_expected` returns, that
+is after the aside is retired or put back. `prune_notes_keeping` is gone, and its exemption is now
+the registry. Test (Windows only, compiled, not run):
+`a_restore_keeps_its_stored_version_protected_until_the_aside_is_released_on_windows` (vault). It
+uses a new `restore-retire` step just before `fsutil::retire`. There, the snapshot cannot be
+written to or removed, the history folder cannot be moved, and `history::maintain` on a zero
+budget leaves the snapshot.
+
+**Blocker 4, attachment replacement.** On Windows, `put_file_bytes` with `replace` now calls the
+new `fsutil::replace_file`, and `publish_over` and `win::hold_file` are gone.
+1. The new bytes are staged first.
+2. `take_aside` holds the file and moves it through that hold to an aside name. The hold is the
+   existence check: `NotFound` takes the no-replace branch, and the replaced flag comes from it.
+3. The new bytes are published without replacement.
+4. Only then is the aside retired.
+
+If the publish fails, the aside goes back (`back_after`). If another file took the name, the old
+one is kept as a conflicted copy and the error, still "already exists: …", says where. A crash
+leaves the aside for vault-open recovery. Tests (Windows only, compiled, not run):
+- the updated `an_attachment_replacement_replaces_only_the_file_it_found_on_windows`: at the
+  publish, the old file is at its aside, held;
+- the new `a_failed_attachment_replacement_puts_the_old_file_back_on_windows`: an injected
+  publish failure puts the old file back; a file planted at the name keeps the old one as a copy.
+
+**Blocker 5, `~` names.** On Windows, `preserve_guarded` and `record_locked` now write under
+`encode_rel`, where `read`, `list` and `relocate` already look. `adopt_legacy` moves a history an
+earlier Windows build wrote under the raw name to the encoded one; it reuses `relocate_in`, so the
+move or merge goes through held handles. It runs before `read`, `preserve`, `record` and
+`relocate` touch that note. It moves only raw names no encoded name can be: some part starts with
+`~` and none starts with `~~` or `~.`. Linux keeps writing the raw name, as before. Test (Windows
+only, compiled, not run): `a_tilde_note_history_is_written_where_it_is_read_on_windows` (a new
+`~A.md` safeguard is readable; a raw `~F/~B.md` history is read and moved to `~~F/~~B.md`).
+
+**Should-fix 1, pending timestamps.** `merge_moving` skips `pending.snap`, `pending.at` and
+`pending.due` in its loop and calls `merge_pending` once after it:
+- no source body: the source's times go;
+- no destination body: the source body moves through its hold;
+- a different destination body: it is kept as a snapshot, then replaced as read;
+- in every case with a source body, the destination then gets exactly the source's times (or
+  none), and the source times go.
+
+Test (Windows only, compiled, not run): `a_pending_body_merges_with_its_own_times_on_windows`
+(destination body without times; after the merge it has the source body and times, and its old
+body is a snapshot).
+
+**Should-fix 2, identity classes.**
+- `win::file_key` falls back to the 64-bit index only when the 128-bit query says the class is
+  unsupported (errors 1/50/87/124) and `narrow_ids_safe` holds. That check uses
+  `GetVolumeInformationByHandleW`: the volume's file system must be named and must not be ReFS.
+- `list_ids_at` falls back to narrow listings under the same rule.
+- The new `win::has_key` compares in the recorded key's class. Pruning's pending check uses it,
+  and so does `remove_file_keyed`.
+- The safeguard registry compares the folder key (both from `file_key`) and the snapshot id, never
+  a listing key against a handle key.
+- The `no_ids` text no longer says "nothing was changed": it says Grove stopped there and keeps
+  what it finished before.
+
+`WINDOWS.md` now separates the handle ids that every change needs from the listing ids that
+deleting for good, vault-open cleanup and File recovery maintenance need.
+
+**Should-fix 3, budget evidence.**
+- `account_tree` (Windows) reads each size through `win::listed_len`: an attribute-only open
+  checked to be the listed entry.
+- A removal that pruning skips (folder gone or changed, file changed, pending busy) marks the
+  remembered ledger unknown (`forget_ledger`), so the next full walk counts again.
+- `promote_all` on Windows walks the listing and descends only through `open_listed_child`.
+
+**Should-fix 4, access and refusals.**
+- `expire_tree` (Windows) reads the pending age from the time records first, opens the body only
+  when it has expired, and leaves a busy one.
+- `newest_held` treats a busy newest snapshot as absent, so a new snapshot is written.
+- Permanent delete opens the entry with `DELETE | FILE_READ_ATTRIBUTES` only. A folder is listed
+  through a second handle from `ReOpenFile` (`reopen_listing`), which shares deletion so that it
+  does not conflict with the pinned handle.
+- `WINDOWS.md` states that a reader without delete sharing blocks attachment replacement, and
+  that the restore safeguard makes a concurrent history move or clear fail.
+
+**Should-fix 5, deeper-parent ambiguity.** Before `hold_folders` makes a missing folder, it now
+checks every folder this hold has already opened against the registry (`collides`: the same
+folded spelling, a different identity). A clash above the missing folder is refused before
+anything is made.
+
+**Should-fix 6, stale copy names.** `HeldAside::keep` (Windows) records the copy's identity
+(`KEPT_IDS`). `Vault::take_kept` lists a copy only while `fsutil::kept_still_at` finds the same
+file at that path; it reindexes the path either way. The bridge announces the reply's own copy as
+created only when `take_kept` confirmed it. On Linux `take_kept` is empty and that check is
+skipped (`!cfg!(windows)`).
+
+**Nit, junction test.** The error-code list is gone. The create branch now checks:
+- the refusal came after the folder was held and converted;
+- it is not one of Grove's own earlier refusals (a name taken, two spellings);
+- nothing is in the folder or outside the vault, there are no temps, and the note is not listed.
+
+### Linux unchanged
+
+Every Windows change is behind `#[cfg(windows)]` or `cfg!(windows)`. Shared code changed shape
+only:
+- history:
+  - `preserve` on Linux is the same body, now under `#[cfg(not(windows))]`;
+  - `record_locked`, `promote_all` and `counted_len` are the same code under
+    `#[cfg(not(windows))]`;
+  - `read` and `relocate_locked` gain Windows-only lines.
+- vault: a test-only `restore-retire` step before two `retire` calls. `take_kept` is empty on
+  Linux (`there` is `true`). `put_file_bytes` keeps `atomic_write`.
+- lib.rs: the Linux restore closure is the same call. `told_there` is `true` on Linux, so the
+  copy's create event is sent as before.
+
+Linux `cargo test` runs the same 363 tests as r8, all passing; every new or changed test is Windows only.
+
+### Gaps
+
+- None of the Windows tests have run on Windows; they compile for both Windows targets.
+  `ReOpenFile` on a pinned folder and `GetVolumeInformationByHandleW` are untried there.
+- While a restore's safeguard is held, moving that note's history or clearing File recovery fails
+  rather than waits.
+- File recovery's time records (`clock`, `pending.at`, `pending.due`) are still written and
+  removed by name, and promotion and expiry trust them for a pending body's age.
+- `record`'s "previous" snapshot and its dedupe against the newest snapshot read by name without a
+  hold (the decision only skips a write).
+- After a crash inside `replace_held`, the old pending body stays at its `.old` temp until the
+  sweep: it is put back if `pending.snap` is free, otherwise removed (the new body was in).
+- Raw (pre-r9 Windows) histories of notes whose names start with `~~` or `~.` are left and list
+  under another name. `adopt_legacy` can make the encoded parent folders on a read.
+- The 64-bit index is trusted on non-ReFS volumes without 128-bit ids (FAT's changes with the
+  entry's place).
+- A reader that does not share deletion blocks the pending hold, attachment replacement and
+  permanent delete of that file.
+- A conflicted copy whose identity cannot be read when it is kept is not announced (the watcher
+  reports it).
+
 ## Line counts
+
+Review r9 commit against 7760e33 (`git diff --numstat 7760e33 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/history.rs` (tests included; Windows `record_locked`, `promote_all` and `merge_pending` new) | 507 | 122 |
+| `src-tauri/src/vault.rs` (tests included) | 120 | 22 |
+| `src-tauri/src/win.rs` | 110 | 29 |
+| `src-tauri/src/fsutil.rs` | 80 | 33 |
+| `src-tauri/src/lib.rs` | 20 | 3 |
+| `rebuild/app/WINDOWS.md` | 67 | 33 |
+| **total** | **904** | **242** |
+
+Net +662 for r9, plus this notes file.
 
 Review r8 commit against 2fa07de (`git diff --numstat 2fa07de -- rebuild/app`):
 

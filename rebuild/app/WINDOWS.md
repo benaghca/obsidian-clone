@@ -138,7 +138,8 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
   `\\?\` prefix ignored), and detects collisions among the folders it holds: two held folders
   whose names differ in case only (a case-sensitive folder) share that spelling, and a change
   that would hold both (a move from `Work` to `work`) is refused, never made in either, and
-  before any missing folder is made for it. A change spelled some other way that reaches a held
+  before any missing folder is made for it, also when the clash is in a folder above the missing
+  one. A change spelled some other way that reaches a held
   folder (an 8.3 short name, another drive letter or share mapped to the vault, a link to a
   vault folder) is refused when the folder it is in, or one above, opened by its path, is a held
   one; that check is best effort: it goes by path and can be raced. What else still goes by
@@ -173,13 +174,19 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
   between Grove's read and its write is replaced unseen there. The one place Grove replaces a
   file without keeping what it displaces, on Windows as on Linux, is an attachment it was asked
   to replace (pasting or dropping a file over an existing one and choosing to replace it). On
-  Windows that replaces exactly the file Grove found there when it checked: it is held from the
-  check (another program that has it open for writing makes the replacement fail; one that tries
-  to write or replace it meanwhile is refused), removed through that hold, and the new file put
-  in only while the name is free. When nothing was there to replace, the new file is put in only
-  while the name is free, so a file that arrives first stays and the paste says it already
-  exists. The confirmation the page asks for is not tied to a version: what is replaced is the
-  file there when Grove checks.
+  Windows the new file is written first; then the file at the name is held (that hold, not an
+  earlier look, decides whether there is one to replace) and moved aside through the hold, so
+  nothing can write to it, move it or delete it until Grove lets it go. The new file is put in
+  only while the name is free, and only then is the old one removed, through its hold. If the new
+  file cannot go in, the old one goes back; if another file took the name in that moment, that
+  file stays, the old one is kept beside it as a conflicted copy, and the paste says the name
+  already exists and where the old file is. A crash in between leaves the old file at a hidden
+  aside name, which the next vault open puts back (or, if the new file is already in, keeps
+  beside it as a conflicted copy). When nothing was there to replace, the new
+  file is put in only while the name is free, so a file that arrives first stays and the paste
+  says it already exists. The confirmation the page asks for is not tied to a version: what is
+  replaced is the file there when Grove holds it. Another program that has the old file open
+  without sharing deletion (some readers do) makes the replacement fail, and nothing changes.
 - **Renames and moves to the trash never replace.** The file or folder moved is opened once, at
   the start, and held until it is moved through that handle: no other program can move or
   delete it meanwhile, so the entry moved is the one Grove checked. A file that arrives at the new
@@ -198,8 +205,10 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
   is listed with its identity and checked, once opened, to be the entry listed before anything is
   done to it: one put at a listed name after the listing (a folder moved out and another moved
   in) makes the delete fail, and is left as it is. Each file is removed through the handle it was
-  opened with; a link or junction is removed itself. A file another program has open without
-  sharing reading, writing or deletion makes the delete fail.
+  opened with; a link or junction is removed itself. The entry is opened for deletion and its
+  attributes only (a folder is listed through a second handle on the same folder), so a file
+  another program has open without sharing deletion makes the delete fail, and nothing more is
+  asked of a file than its removal needs.
 - **Temporary files** (`.<name>.<process>.<time>.<PC>.grove-tmp`) carry a tag for this PC, made
   from its Windows installation's id (`MachineGuid`) and its computer name. When a vault opens,
   Grove removes only temporary files with this PC's tag left by a Grove that is no longer
@@ -215,7 +224,9 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
   and leaves them for the user to rename back if their note is missing.
 - **Conflicted copies** keep the note's extension, so they show in the file list and in search
   like any note (`Note (conflicted copy 2026-12-11 0930).md`). Each one a save, restore or
-  property edit makes is listed at once and announced to every window. No automatic cleanup of
+  property edit makes is listed at once and announced to every window, while it is still the file
+  Grove kept at that name (checked by its identity); one moved or replaced in that moment is not
+  announced under the old name, and the file watcher reports what happened to it. No automatic cleanup of
   Grove's removes them; they are ordinary notes, to move or delete as any other. Each property
   edit retry, save and recovery that keeps a version adds one, so several can gather next to a
   busy note. Up to 50 can share one minute's name; after that the version stays at its hidden
@@ -233,34 +244,57 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
   While File recovery works, every folder from the drive down to the one it works in is held, so
   none can be moved or deleted by another program (one that holds such a folder open with delete
   access makes File recovery fail). When a restore stores the version it is about to replace,
-  that snapshot is held from when it is written (or read, when the newest snapshot already holds
-  that text) until it is stored, and pruning keeps it even past the size budget; only then does
-  the restore release the version it set aside. Moving a note's history after a rename moves the
-  folder through a handle held from when it was found, or, when the new name already has a
-  history, merges it file by file: each file is held while it is read and merged, then removed
-  through that hold; the old folder is removed only once empty, so a file put there meanwhile, or
-  one that is not File recovery's, stays with it. Promoting or expiring a pending version holds
-  that version from before it is judged until it is removed, and a merge replaces a pending
-  version only as the one it read. Pruning removes a snapshot or pending version only while the
-  folder and the file are the ones it counted, by identity. Its temporary files carry this PC's
-  tag and process, and only this PC's whose process is gone are cleaned up. Clearing File
-  recovery removes everything below its folder, each entry checked to be the one listed. Still
-  by name: its small time records (`clock`, `pending.at`, `pending.due`), which are replaced and
-  removed by name.
+  that snapshot (the newest one, when it already holds that text, or a new one) stays protected
+  until the restore has finished with the version it set aside, whether it releases it or puts it
+  back: the snapshot is held (no other program can write to it, move it or delete it), so is
+  every folder from the drive down to it, and File recovery's own pruning and expiry, on any
+  thread, leave it even past the size budget. While that lasts, moving that note's history or
+  clearing File recovery fails rather than wait. Recording a save holds the note's pending
+  version from before it decides anything until it is replaced or removed through that hold: a
+  new pending version replaces exactly the one held, the old one kept at a temporary name until
+  the new one is in (and put back if it cannot go in, or after a crash once the process is gone),
+  or goes in only while there is none. Promoting a pending version keeps the snapshot that holds
+  its text held until the pending version is removed. Moving a note's history after a rename moves
+  the folder through a handle held from when it was found, or, when the new name already has a
+  history, merges it file by file: each file is held while it is read and merged, and removed
+  through that hold only once every file is done, while the copy in the new history that keeps its
+  text (the matching file, or the snapshot just written) is held too, so neither can be replaced or
+  removed in between; a file whose copy cannot be held is left. The pending version and its time
+  records are merged as one: the old note's pending version, with its own times, takes the place
+  of the new name's (which is kept as a snapshot first), or the times go when there is no pending
+  version. The old folder is removed only once empty, so a file put there meanwhile, or one that is
+  not File recovery's, stays with it. Expiry looks at a pending version's age first and opens only
+  one that has expired; one another program has open is left for a later pass. Pruning removes a
+  snapshot or pending version only while the folder and the file are the ones it counted, by
+  identity, and counts each file's size through an open checked to be the file listed; anything it
+  had to leave makes it count again on the next pass. Its temporary files carry this PC's tag and
+  process, and only this PC's whose process is gone are cleaned up. Clearing File recovery removes
+  everything below its folder, each entry checked to be the one listed. Still by name: its small
+  time records (`clock`, `pending.at`, `pending.due`), which are replaced and removed by name, and
+  which promotion and expiry trust for a pending version's age. A note whose name starts with `~`
+  has its history kept under the encoded name File recovery reads (`~~A.md` for `~A.md`); one an
+  earlier Windows build wrote under the raw name is moved there the next time that note's history
+  is read, written or moved. A raw history of a note whose name starts with `~~` or `~.` cannot be
+  told from another note's and is left; it lists under the other name.
 - **Settings files** (`.grove` and new `.obsidian` files) are staged the same way: a temporary
   file created only while its name is free, held, and put in or removed through its handle, so a
   temporary file Grove did not make is never removed. A `.grove` settings file is Grove's own and
   is replaced by whatever Grove writes, as on Linux. Before a write to an `.obsidian` file, only
   this PC's dead temporary files for that file are removed, each only while it is the file listed.
 - **Drives and shares without file ids.** Grove tells files and folders apart on Windows by their
-  file ids. Where a drive or network share reports none, or only a placeholder (0 or all ones),
-  or cannot list a folder with them, Grove refuses rather than going by name: saving, restoring,
-  editing properties of, creating, renaming, moving or deleting anything in the vault fails (every
-  change holds its folders, which needs their ids); deleting for good, File recovery, and the
-  cleanup and recovery when the vault opens fail too. Opening and reading the vault still work.
-  The error says the drive or share reports no usable file ids and that nothing was changed; the
-  vault-open cleanup writes the same error to the log and the vault opens anyway, so this first
-  shows when something is changed. NTFS and ReFS report ids; FAT32, exFAT and some network shares
+  file ids: the 128-bit id where the file system gives one, otherwise the 64-bit index, but never
+  on ReFS (whose ids do not fit 64 bits) or a volume whose file system cannot be named. Two ids are
+  only ever compared in the same width. Two kinds of id are needed. The id of an open file or
+  folder is needed by every change (each holds its folders and checks them by id): where a drive
+  or network share reports none, or only a placeholder (0 or all ones), saving, restoring,
+  editing properties of, creating, renaming, moving or deleting anything in the vault fails, and
+  so does File recovery. The ids a folder listing gives are needed by deleting a folder for good,
+  the cleanup and recovery when the vault opens, and File recovery's maintenance and merges; a
+  share that gives ids for open files but cannot list with them still saves and creates, and
+  fails only those. Grove stops at the first file or folder whose id it needs and cannot get, and
+  the error says so; it does not undo what it finished before (a folder made for a move, entries
+  already deleted from a folder deleted for good). The vault-open cleanup writes the error to the
+  log and the vault opens anyway. NTFS and ReFS report ids; FAT32, exFAT and some network shares
   may not, and which do has not been tried.
 - **Settings in `.obsidian`**: Windows cannot swap two files in one step, so Grove does not
   replace an existing `.obsidian` settings file (Obsidian could lose a change it makes at the

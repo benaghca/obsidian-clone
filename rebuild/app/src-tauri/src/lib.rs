@@ -467,9 +467,20 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
                 Some(version) => {
                     let root = v.root.clone();
                     let config = config_dir.clone();
-                    v.write_note_expected(&path, &content, Some(version), &approved, &mut |rel, text| {
+                    // Windows: each version the restore stores stays protected (held, attached and
+                    // kept from pruning) until the restore has finished with the version it set aside
+                    // (S1208 SF review r9); these drop only once `write_note_expected` returns.
+                    #[cfg(windows)]
+                    let mut safeguards = Vec::new();
+                    #[cfg(windows)]
+                    let written = v.write_note_expected(&path, &content, Some(version), &approved, &mut |rel, text| {
+                        history::preserve_guarded(&history::Store::new(&config, &root), rel, text, history::now_ms(), &history::policy_from_vault(&root)).map(|guard| safeguards.push(guard))
+                    })?;
+                    #[cfg(not(windows))]
+                    let written = v.write_note_expected(&path, &content, Some(version), &approved, &mut |rel, text| {
                         history::preserve(&history::Store::new(&config, &root), rel, text, history::now_ms(), &history::policy_from_vault(&root))
-                    })?
+                    })?;
+                    written
                 }
             };
             match outcome {
@@ -500,6 +511,10 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
             Ok(WriteOutcome::Kept { copy, .. }) => Some(copy.clone()),
             _ => None,
         };
+        // Windows: the copy the reply names is announced as created only while it is still the file
+        // kept there (S1208 SF review r9: [`vault::Vault::take_kept`] lists only those); elsewhere
+        // as before.
+        let told_there = !cfg!(windows) || kept.iter().any(|item| matches!(item, vault::KeptAt::Copy(copy) if Some(copy) == told.as_ref()));
         announce_kept(&window, kept, told.as_deref());
         match outcome? {
             WriteOutcome::Saved(path) => {
@@ -519,7 +534,9 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
             WriteOutcome::Changed(text) => Err(format!("note-changed-since-read\n{text}")),
             WriteOutcome::Kept { rel, copy } => {
                 emit_other_windows(&window, model::ChangeKind::Modify, rel);
-                emit_other_windows(&window, model::ChangeKind::Create, copy.clone());
+                if told_there {
+                    emit_other_windows(&window, model::ChangeKind::Create, copy.clone());
+                }
                 Err(format!("note-saved-other-kept\n{copy}"))
             }
             // The page names where the other version is; no window lists a hidden file.

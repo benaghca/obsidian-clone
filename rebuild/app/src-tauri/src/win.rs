@@ -193,6 +193,17 @@ extern "system" {
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
     fn GetFileInformationByHandleEx(file: *mut c_void, class: u32, info: *mut c_void, size: u32) -> i32;
+    fn GetVolumeInformationByHandleW(
+        file: *mut c_void,
+        volume_name: *mut u16,
+        volume_name_size: u32,
+        serial: *mut u32,
+        max_component: *mut u32,
+        flags: *mut u32,
+        fs_name: *mut u16,
+        fs_name_size: u32,
+    ) -> i32;
+    fn ReOpenFile(file: *mut c_void, access: u32, share: u32, flags: u32) -> *mut c_void;
 }
 
 #[link(name = "advapi32")]
@@ -310,26 +321,67 @@ fn key_of(file: &File, wide: bool) -> io::Result<Key> {
     Ok(key)
 }
 
-/// The error for a drive or share that does not give Grove file ids (S1208 SF review r8): what
-/// went wrong, that nothing was changed, and what to do.
+/// The error for a drive or share that does not give Grove file ids (S1208 SF review r8, r9): what
+/// went wrong, that Grove stopped there, and what to do. Grove stops at the first file or folder
+/// whose id it needs and cannot get; what it finished before that (a folder made for a move, an
+/// entry already deleted in a folder deleted for good) is not undone, so the error does not claim
+/// that nothing changed.
 fn no_ids(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
             "this drive or network share {what}; on Windows Grove needs file ids to be sure the file \
-             or folder it changes is the one it checked, so nothing was changed. Keep the vault on \
-             an NTFS or ReFS drive, or a share that reports file ids"
+             or folder it changes is the one it checked, so it stopped there instead of going by name \
+             (anything it had finished before that is kept). Keep the vault on an NTFS or ReFS drive, \
+             or a share that reports file ids"
         ),
     )
 }
 
+/// Whether an error says the file system has no such information class (no 128-bit ids, or no
+/// listing with them): `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_PARAMETER`,
+/// `ERROR_INVALID_LEVEL`.
+fn class_unsupported(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(1 | 50 | 87 | 124))
+}
+
+/// Whether the 64-bit file index of the volume `file` is on can stand for an identity (S1208 SF
+/// review r9): used only where the file system gives no 128-bit ids at all, and never on ReFS,
+/// whose ids do not fit 64 bits (its 64-bit index need not be unique). A volume whose file system
+/// cannot be named is not trusted either.
+fn narrow_ids_safe(file: &File) -> bool {
+    let mut name = [0u16; 64];
+    let null = std::ptr::null_mut();
+    let named = unsafe { GetVolumeInformationByHandleW(file.as_raw_handle(), null, 0, null.cast(), null.cast(), null.cast(), name.as_mut_ptr(), name.len() as u32) } != 0;
+    let len = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
+    named && len > 0 && !String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("ReFS")
+}
+
 /// The identity of the file or folder `file` is open on ([`Key`]); a drive or share that reports
-/// none, or only a placeholder (0, all ones), is an error that says so ([`no_ids`]).
+/// none, or only a placeholder (0, all ones), is an error that says so ([`no_ids`]). The 128-bit id
+/// where the file system gives one; the 64-bit index only where it gives none and that index is
+/// unique there ([`narrow_ids_safe`]; S1208 SF review r9: not after any other failure, nor on
+/// ReFS).
 pub fn file_key(file: &File) -> io::Result<Key> {
-    key_of(file, true).or_else(|_| key_of(file, false)).map_err(|err| match err.kind() {
+    let key = match key_of(file, true) {
+        Err(err) if class_unsupported(&err) && narrow_ids_safe(file) => key_of(file, false),
+        Err(err) if class_unsupported(&err) => Err(no_ids("gives no 128-bit file ids, and its 64-bit ones are not known to be unique")),
+        other => other,
+    };
+    key.map_err(|err| match err.kind() {
         io::ErrorKind::Unsupported => err,
         _ => no_ids(&format!("did not report a file id ({err})")),
     })
+}
+
+/// Whether the open entry `file` has the identity `key` recorded earlier, read in the same class
+/// as `key` (128-bit or 64-bit; S1208 SF review r9: a listing and an open handle can give different
+/// classes, and two identities are only ever compared within one). An unusable `key` is an error.
+pub fn has_key(file: &File, key: Key) -> io::Result<bool> {
+    if !usable_id(key.wide, key.id) {
+        return Err(no_ids("lists entries without usable file ids"));
+    }
+    Ok(key_of(file, key.wide)? == key)
 }
 
 /// Whether the open entry `file` is the one `listed` saw: both identities usable and equal
@@ -576,6 +628,14 @@ pub fn hold_folders(root: &Path, names: &[&OsStr], create: bool) -> io::Result<F
                     if !matches!(find(&key(&below)), Found::Nothing) {
                         return Err(ambiguous(&below));
                     }
+                    // Nor below a folder this hold opened whose spelling another held folder has
+                    // (S1208 SF review r9): checked before the first folder is made, so the refusal
+                    // that registering it would bring leaves nothing new behind.
+                    for (at, opened) in paths.iter().zip(&held).skip(1) {
+                        if collides(&key(at), file_key(opened)?) {
+                            return Err(ambiguous(at));
+                        }
+                    }
                     match create_folder_at(dir, name) {
                         Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
                         _ => {}
@@ -749,6 +809,11 @@ fn find(wanted: &str) -> Found {
     })
 }
 
+/// Whether the registry holds, under the spelling `wanted`, a folder whose identity is not `id`.
+fn collides(wanted: &str, id: Key) -> bool {
+    HELD.with(|registry| registry.borrow().iter().any(|entry| entry.key == wanted && entry.id != id))
+}
+
 fn ambiguous(dir: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -898,12 +963,26 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 }
 
 /// `name` in `dir` for [`remove_tree`], in one open whatever it is (S1208 SF review r8: no second
-/// open by name after a folder-only open fails): never followed, with `DELETE` access and the
-/// access a folder needs to be listed, sharing reading and writing but not deletion, so no other
-/// program can move or delete it while Grove has it. A file another program has open without
-/// sharing reading, writing or deletion cannot be opened so, and the delete fails.
+/// open by name after a folder-only open fails): never followed, with `DELETE` access and access
+/// to read its attributes only (S1208 SF review r9: no more than a file's removal needs), sharing
+/// reading and writing but not deletion, so no other program can move or delete it while Grove has
+/// it. A file another program has open without sharing deletion cannot be opened so, and the
+/// delete fails. A folder is listed through a second handle on the same folder ([`reopen_listing`]).
 fn open_pinned(dir: &File, name: &OsStr) -> io::Result<File> {
-    open_at_shared(dir, name, DELETE | FILE_LIST_DIRECTORY | FILE_TRAVERSE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SHARE_FOLDER)
+    open_at_shared(dir, name, DELETE | FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SHARE_FOLDER)
+}
+
+/// A second handle on the folder `pinned` is open on (the same object, never reopened by name), for
+/// listing it and opening its entries: `ReOpenFile`, sharing deletion only so as not to conflict
+/// with `pinned`'s own `DELETE` access (`pinned`, which does not share deletion, still keeps every
+/// other program from moving or deleting the folder).
+fn reopen_listing(pinned: &File) -> io::Result<File> {
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let handle = unsafe { ReOpenFile(pinned.as_raw_handle(), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) };
+    if handle.is_null() || handle as isize == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 /// Empty the open entry `entry` (`path`, for test steps) when it is a folder and not a link, then
@@ -912,7 +991,8 @@ fn remove_pinned(entry: &File, path: &Path) -> io::Result<()> {
     let (attributes, tag) = attribute_tag(entry)?;
     let link = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & IO_REPARSE_TAG_NAME_SURROGATE != 0;
     if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && !link {
-        remove_children(entry, path)?;
+        let listing = reopen_listing(entry)?;
+        remove_children(&listing, path)?;
     }
     dispose(entry)
 }
@@ -987,16 +1067,6 @@ pub fn take_entry(path: &Path) -> io::Result<File> {
     open_at_shared(&dir, name, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SHARE_FOLDER)
 }
 
-/// The file at `path`, held as [`hold_file_at`] holds one, relative to its held folder; `None`
-/// when nothing is there (an attachment Grove was asked to replace; S1208 SF review r8).
-pub fn hold_file(path: &Path) -> io::Result<Option<File>> {
-    let (dir, name) = change_parent_and_name(path)?;
-    match hold_file_at(&dir, name, None) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        other => other.map(Some),
-    }
-}
-
 /// What the open entry `file` is.
 fn kind_of_open(file: &File) -> io::Result<ChildKind> {
     let (attributes, tag) = attribute_tag(file)?;
@@ -1012,6 +1082,21 @@ pub fn dispose_if_empty(dir: &File) -> io::Result<bool> {
         Err(err) if err.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY) => Ok(false),
         Err(err) => Err(err),
     }
+}
+
+/// The size of the file `listed` in `dir`, read through an open of that entry checked to be the one
+/// listed (attributes only, which no sharing mode refuses; S1208 SF review r9: a budget never pairs
+/// one file's identity with another's size). `None`: it is gone, not a file, or another entry now.
+pub fn listed_len(dir: &File, listed: &Listed) -> io::Result<Option<u64>> {
+    let file = match open_at(dir, &listed.name, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !matches!(kind_of_open(&file)?, ChildKind::File) || !is_listed(&file, listed)? {
+        return Ok(None);
+    }
+    Ok(Some(file.metadata()?.len()))
 }
 
 /// The folder `name` in `dir`, held as [`hold_folders`] holds one ([`FILE_SHARE_FOLDER`]: no
@@ -1054,10 +1139,7 @@ pub fn remove_file_keyed(dir: &File, name: &OsStr, key: Option<Key>) -> io::Resu
         return Ok(false);
     }
     if let Some(key) = key {
-        if !usable_id(key.wide, key.id) {
-            return Err(no_ids("lists entries without usable file ids"));
-        }
-        if key_of(&file, key.wide)? != key {
+        if !has_key(&file, key)? {
             return Ok(false);
         }
     }
@@ -1319,9 +1401,8 @@ impl Listed {
 /// r7). Starts from the first entry every time.
 pub fn list_ids_at(dir: &File) -> io::Result<Vec<Listed>> {
     let listed = match list_records(dir, true) {
-        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER, ERROR_INVALID_LEVEL:
-        // no 128-bit ids here.
-        Err(err) if matches!(err.raw_os_error(), Some(1 | 50 | 87 | 124)) => list_records(dir, false),
+        // No 128-bit ids here: the 64-bit ones only where they are unique (S1208 SF review r9).
+        Err(err) if class_unsupported(&err) && narrow_ids_safe(dir) => list_records(dir, false),
         other => other,
     };
     // A listing that cannot give ids says so, and what to do (S1208 SF review r8).

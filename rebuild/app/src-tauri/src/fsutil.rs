@@ -718,37 +718,6 @@ fn publish_open(file: &fs::File, to: &Path) -> io::Result<()> {
     crate::win::rename_open(file, to, false)
 }
 
-/// Windows (S1208 SF review r8): put `bytes` at `path` in place of exactly the file `old` holds
-/// ([`crate::win::hold_file`]: nothing else could write to, move or delete it since it was
-/// checked). The new bytes are staged in a held temp first; then `old` is removed through its hold
-/// and the temp put at the path only while it is free, so a file that arrives in between stays and
-/// this fails. If that last step fails, the file replaced is already gone; the error says so.
-#[cfg(windows)]
-pub fn publish_over(path: &Path, old: fs::File, bytes: &[u8]) -> io::Result<WriteReceipt> {
-    let file = stage_held(path, &temp_path_for(path), bytes)?;
-    let metadata = match file.metadata() {
-        Ok(metadata) => metadata,
-        Err(err) => {
-            let _ = crate::win::dispose(&file);
-            return Err(err);
-        }
-    };
-    #[cfg(test)]
-    fire_before_rename(path);
-    if let Err(err) = crate::win::dispose(&old) {
-        let _ = crate::win::dispose(&file);
-        return Err(err);
-    }
-    drop(old);
-    match publish_open(&file, path) {
-        Ok(()) => Ok(WriteReceipt { metadata }),
-        Err(err) => {
-            let _ = crate::win::dispose(&file);
-            Err(io::Error::new(err.kind(), format!("{err}; the file it was to replace was already removed")))
-        }
-    }
-}
-
 /// Write `bytes` to a temp file next to `path` and sync it. The caller publishes it.
 #[cfg(not(windows))]
 fn stage_temp(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File, fs::Metadata)> {
@@ -1275,7 +1244,13 @@ impl HeldAside {
         // Windows: each copy is recorded for the vault to list and announce ([`take_kept`]; S1208
         // SF review r7).
         #[cfg(windows)]
-        return copy_names(original, |copy| self.held.rename(copy)).inspect(|copy| note_kept(Kept::Copy(copy.clone())));
+        return copy_names(original, |copy| self.held.rename(copy)).inspect(|copy| {
+            // Its identity too, so the copy is announced only while it is still there ([`kept_still_at`]).
+            if let Ok(key) = crate::win::file_key(self.held.file()) {
+                KEPT_IDS.with(|ids| ids.borrow_mut().push((copy.clone(), key)));
+            }
+            note_kept(Kept::Copy(copy.clone()));
+        });
         #[cfg(not(windows))]
         keep_as_copy(&self.path, original)
     }
@@ -1371,6 +1346,25 @@ thread_local! {
 }
 
 #[cfg(windows)]
+thread_local! {
+    /// Windows: the identity of each conflicted copy in [`KEPT`] when it was made (S1208 SF review r9).
+    static KEPT_IDS: std::cell::RefCell<Vec<(PathBuf, crate::win::Key)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Windows: whether the conflicted copy Grove kept at `copy` ([`HeldAside::keep`]) is still there,
+/// the same file (S1208 SF review r9: a copy moved or replaced since is not announced under a name
+/// it no longer has). Opened relative to its folder, never through a link. Asks once per copy.
+#[cfg(windows)]
+pub fn kept_still_at(copy: &Path) -> bool {
+    let key = KEPT_IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        let at = ids.iter().position(|(path, _)| path == copy)?;
+        Some(ids.remove(at).1)
+    });
+    key.is_some_and(|key| crate::win::open_no_follow(copy, false).and_then(|file| crate::win::has_key(&file, key)).unwrap_or(false))
+}
+
+#[cfg(windows)]
 fn note_kept(kept: Kept) {
     KEPT.with(|list| list.borrow_mut().push(kept));
 }
@@ -1381,7 +1375,12 @@ fn note_kept(kept: Kept) {
 /// bridge can announce it; elsewhere always empty, as before.
 pub fn take_kept() -> Vec<Kept> {
     #[cfg(windows)]
-    return KEPT.with(|list| std::mem::take(&mut *list.borrow_mut()));
+    return KEPT.with(|list| {
+        let kept = std::mem::take(&mut *list.borrow_mut());
+        // Identities of copies no longer listed are dropped with them.
+        KEPT_IDS.with(|ids| ids.borrow_mut().retain(|(path, _)| kept.iter().any(|item| *item == Kept::Copy(path.clone()))));
+        kept
+    });
     #[cfg(not(windows))]
     Vec::new()
 }
@@ -1487,6 +1486,54 @@ pub fn replace_keeping(path: &Path, read: Option<&[u8]>, bytes: &[u8]) -> io::Re
         }
         Ok(receipt) => Ok(Replaced::Written(receipt, Some(keep(held)))),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(Replaced::Taken(Some(keep(held)))),
+        Err(err) => Err(back_after(held, path, err)),
+    }
+}
+
+/// Windows (S1208 SF review r9): put `bytes` at `path`, an attachment Grove was asked to replace,
+/// without ever losing the file it replaces when the new one cannot go in. The new bytes are
+/// staged first. The file at the path is then held and moved through that hold to a hidden aside
+/// name ([`take_aside`]): the hold is the check that a file is there, so the file set aside is the
+/// one replaced, and nothing else can write to it, move it or delete it until it is let go. The
+/// new bytes go in only while the path is free; only then is the aside removed, through its hold.
+/// When they cannot go in, the old file goes back (or, when another file took the path first, it
+/// is kept beside it as a conflicted copy, and the error, `AlreadyExists`, names where). A crash
+/// in between leaves the aside for the next vault open's recovery. `Ok((_, false))`: nothing was
+/// there, and the new file was put in only while the path was free.
+#[cfg(windows)]
+pub fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<(WriteReceipt, bool)> {
+    let staged = stage_noreplace(path, bytes)?;
+    let held = match take_aside(path) {
+        Ok(held) => held,
+        Err((err, None)) if err.kind() == io::ErrorKind::NotFound => {
+            #[cfg(test)]
+            fire_before_rename(path);
+            return publish_staged(staged, path).map(|receipt| (receipt, false));
+        }
+        Err((err, None)) => {
+            discard(staged);
+            return Err(err);
+        }
+        Err((err, Some(unheld))) => {
+            discard(staged);
+            return Err(back_after(unheld, path, err));
+        }
+    };
+    #[cfg(test)]
+    fire_before_rename(path);
+    match publish_staged(staged, path) {
+        Ok(receipt) => {
+            retire(held);
+            Ok((receipt, true))
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let aside = held.path().to_path_buf();
+            let kept = held.keep(path).unwrap_or_else(|_| {
+                note_kept(Kept::Aside(aside.clone()));
+                aside
+            });
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{err}; another file took its name first; the file it was to replace is kept at {}", kept.display())))
+        }
         Err(err) => Err(back_after(held, path, err)),
     }
 }
