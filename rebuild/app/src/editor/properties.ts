@@ -174,11 +174,12 @@ const dateViews = new WeakMap<HTMLInputElement, EditorView>();
 /**
  * Leave a date field of `view`'s note that has focus, while `view` still shows that note: what was typed
  * there is written on leaving (or dropped, if unfinished). Called before `view` shows another note, which
- * takes the field off the page without a blur and would leave nowhere to write it.
+ * takes the field off the page without a blur and would leave nowhere to write it. With no `view`, a
+ * focused date field of any note: the page is going (a reload), and gets no blur either.
  */
-export function leaveDate(view: EditorView) {
+export function leaveDate(view?: EditorView) {
   const el = document.activeElement;
-  if (el instanceof HTMLInputElement && dateViews.get(el) === view) el.blur();
+  if (el instanceof HTMLInputElement && dateViews.has(el) && (!view || dateViews.get(el) === view)) el.blur();
 }
 
 /** The File properties view's rows: `view`'s note's properties, as its block shows them but without the heading (`render` again when they change). */

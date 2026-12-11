@@ -334,4 +334,34 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
   });
   await sleep(150);
   check(outside >= 0 && (await run((selector) => document.querySelector(selector).value, field('datetime'))).startsWith('2025-01-09T10:00'), 'a value written elsewhere still shows in the field');
+
+  // Review r10: the page reloaded (the browser's own reload, so its beforeunload) with 15 typed into a
+  // date's day, the field still focused: the date goes to the note's write before the page is gone. The
+  // browser mock keeps notes in memory only, so each write to that note is recorded in sessionStorage as
+  // it is sent, and read after the reload.
+  await open('RY unload.md', 'due: 2026-12-02');
+  at = await parts(field('date'));
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const write = api.writeNote;
+    sessionStorage.removeItem('ry-unload');
+    api.writeNote = (path, content, ...rest) => {
+      if (path === 'RY unload.md') sessionStorage.setItem('ry-unload', content.match(/^due:(.*)$/m)?.[1].trim() ?? '<none>');
+      return write(path, content, ...rest);
+    };
+  });
+  await tap(at.day);
+  await type('15');
+  await sleep(150);
+  const typedUnload = { field: await run((selector) => document.querySelector(selector).value, field('date')), focused: await run((selector) => document.activeElement === document.querySelector(selector), field('date')), sent: await run(() => sessionStorage.getItem('ry-unload')) };
+  await send('Page.reload');
+  let sentUnload;
+  for (let i = 0; i < 100; i++) {
+    try {
+      if (await run(() => !!window.ws)) { sentUnload = await run(() => sessionStorage.getItem('ry-unload')); break; }
+    } catch { /* the page is still loading */ }
+    await sleep(100);
+  }
+  check(typedUnload.field === '2026-12-15' && typedUnload.focused && typedUnload.sent === null && sentUnload === '2026-12-15',
+    `15 typed in the day, then the page reloaded with the field focused: 2026-12-15 is written as the page goes (before the reload: ${JSON.stringify(typedUnload)}, written during it: ${sentUnload})`);
 });

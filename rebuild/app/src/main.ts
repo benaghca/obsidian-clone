@@ -32,7 +32,7 @@ import { openDailyNote } from "./editorHost";
 import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
-import { refreshPropertyTypes } from "./editor/properties";
+import { leaveDate, refreshPropertyTypes } from "./editor/properties";
 import { fileSettings, keepConflictCopy, newNote } from "./fileOps";
 import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
@@ -625,6 +625,8 @@ if (isTauri) {
 }
 window.addEventListener("beforeunload", () => {
   rememberWorkspace();
+  // A date typed in a property and not yet left is written first, so the flush takes it.
+  leaveDate();
   void flushOpenSaves(() => ws.editors.flush());
 });
 

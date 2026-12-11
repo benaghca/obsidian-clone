@@ -78,6 +78,7 @@ note "SwitchC" "due: 2026-12-02"
 note "Paged" "due: 2026-12-02"
 note "SplitA" "due: 2026-12-02"
 note "SplitB" "due: 2026-10-01"
+note "Recleared" "when: 2026-12-02T08:15:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -263,6 +264,10 @@ check AmPmBad 2026-12-02T08:15:37 when
 # written on leaving.
 during AmPmShift "$MONTH" "-k Right -k Right -k Right -k Right -k Right -k Right -d 120 -P p -P Shift_L -p p -p Shift_L" when 2026-12-02T08:15:37
 check AmPmShift 2026-12-02T20:15:37 when
+# Review r10: AM/PM cleared with Backspace (the field has no value then), then p: whole again, written
+# on leaving.
+during Recleared "$MONTH" "-k Right -k Right -k Right -k Right -k Right -k Right -k BackSpace -d 120 p" when 2026-12-02T08:15:37
+check Recleared 2026-12-02T20:15:37 when
 # The calendar driven by keys (each key its own wtype keyboard). While it is open the page gets no key
 # events. Five Tabs, then Down and Right, change nothing; Space then works its previous-month button: the
 # field gets input and change with no key (11/02, then 11/30), a choice, written at once. Return after it

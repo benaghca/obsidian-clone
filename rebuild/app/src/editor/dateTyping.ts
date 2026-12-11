@@ -123,15 +123,19 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       k === "dayPeriod" ? p.pm !== null : k === "second" ? p.second === null || fits(k, p.second) : p[k] !== null && fits(k, p[k]!) && (k !== "year" || (digitsOf.year ?? "0000").length >= 4),
     ) && p.day! <= days(p.year!, p.month!);
   const done = (p: Parts) => whole(p) && !bad.size;
-  // A part that keeps the draft from being written (seconds may be blank, not wrong).
+  // A part that keeps the draft from being written (seconds may be blank, not wrong; a day past its
+  // month's end is wrong, whatever else is).
   const off = (p: Parts, k: Kind) =>
-    k === "dayPeriod" ? p.pm === null : bad.has(k) || (p[k] === null ? k !== "second" : !fits(k, p[k]!) || (k === "year" && (digitsOf.year ?? "0000").length < 4));
-  // The first such part (or the day, past the month's end).
-  const wrong = (p: Parts) => {
-    const i = order!.kinds.findIndex((k) => off(p, k));
-    return i >= 0 ? i : done(p) ? -1 : order!.kinds.indexOf("day");
-  };
-  // The value the field last held, as shown by the draft or seen in an input event.
+    k === "dayPeriod"
+      ? p.pm === null
+      : bad.has(k) ||
+        (p[k] === null
+          ? k !== "second"
+          : !fits(k, p[k]!) || (k === "year" && (digitsOf.year ?? "0000").length < 4) || (k === "day" && p.year !== null && p.month !== null && fits("month", p.month) && p.day! > days(p.year, p.month)));
+  // The first such part.
+  const wrong = (p: Parts) => order!.kinds.findIndex((k) => off(p, k));
+  // The last whole value the field held, as shown by the draft or seen in an input event: kept while a part
+  // is cleared (no value), so the part set again is told by what changed across the gap.
   let seen = input.value;
   const show = () => {
     const { h12 } = order!;
@@ -148,7 +152,8 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     before = "";
     for (const k in digitsOf) delete digitsOf[k as Num];
     secondsSet = false;
-    input.classList.remove("is-partial");
+    // Greyed while a part keeps the date from being written (left so by a draft handed over, or 13 typed).
+    input.classList.toggle("is-partial", bad.size > 0);
   };
   const save = () => {
     if (!input.validity.valid || input.value === saved) return;
@@ -168,8 +173,8 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       if (parts) held = true;
       save();
     }
-    reset();
     bad.clear();
+    reset();
     marks.clear();
   };
   // The field changed the draft itself, with a key the draft leaves to it (Page Up, Home...): it takes the
@@ -186,12 +191,10 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     const p = parts!;
     const mine = changed(was);
     const left = order!.kinds.filter((k) => off(p, k));
-    if (!left.length && !done(p)) left.push("day");
     held = true;
-    reset();
     bad.clear();
     for (const k of left) if (!mine.includes(k)) bad.add(k);
-    input.classList.toggle("is-partial", bad.size > 0);
+    reset();
   };
   // Where the field put the digit typed over `was`: the part that changed, or else the part it is on.
   const learn = (was: string) => {
@@ -224,8 +227,8 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   input.addEventListener("change", (e) => {
     if (e.isTrusted === false || !picked) return;
     picked = false;
-    reset();
     bad.clear();
+    reset();
     save();
   });
   input.addEventListener("mousedown", () => {
@@ -256,10 +259,12 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     took = "";
     e.preventDefault();
   });
+  // The last key down was a letter the field may take for AM or PM.
+  let letter = false;
   input.addEventListener("input", (e) => {
     if (e.isTrusted === false) return;
     const was = seen;
-    seen = input.value;
+    if (FORM.test(input.value)) seen = input.value;
     picked = !marks.size;
     if (picked) return;
     if (parts) return handOff(was);
@@ -269,13 +274,16 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       learn(typed);
     } else {
       // A step or a letter (Up, AM/PM): the field's part is whole and in range, so a part it changed
-      // that was wrong (left so by a draft handed over) is right now.
+      // that was wrong (left so by a draft handed over) is right now. A letter that makes the field whole
+      // set AM/PM, even to what it was before it was cleared.
       for (const k of changed(was)) bad.delete(k);
+      if (letter && FORM.test(input.value)) bad.delete("dayPeriod");
     }
     // Greyed while a part keeps the date from being written (after a draft handed over, or 13 typed).
     input.classList.toggle("is-partial", bad.size > 0);
   });
   input.addEventListener("keydown", (e) => {
+    letter = /^[ap]$/i.test(e.key);
     // What may open the calendar: Alt+Down or Up, F4, and Space unless a draft takes it as a separator
     // (WebKitGTK opens the calendar on Space's keyup, which the draft keeps from the field).
     if ((e.altKey && /^Arrow(Up|Down)$/.test(e.key)) || e.key === "F4" || (e.key === " " && !parts)) marks.clear();
@@ -312,7 +320,8 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
         typed = "";
       } else {
         if (digit) {
-          before = input.value;
+          // A part cleared, the field has no value: the digit is placed against the last one it had.
+          before = input.value || seen;
           // As in the draft: the last part filled early by one digit (a 6 in 24-hour seconds) takes the
           // next digit as its own, so 69 is 69, refused, whatever the field rolls it to.
           const early = kind && full(kind, typed, h12) && typed.length < String(range(kind, h12)[1]).length && kinds.indexOf(kind) === kinds.length - 1;

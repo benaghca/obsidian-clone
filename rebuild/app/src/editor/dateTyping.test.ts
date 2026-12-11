@@ -751,6 +751,107 @@ describe("typing a date as digits", () => {
     expect(f.written).toEqual(["2026-12-03T08:15:37"]);
   });
 
+  describe("a part cleared in the field after a draft is handed to it, then set again, is told against the last whole value", () => {
+    // As above: an empty datetime typed to the minute, AM/PM blank, Page Up in the field; AM/PM stays wrong.
+    type Clock = ReturnType<typeof clock>;
+    const handed = (typing = (c: Clock) => c.type("110320260945"), shows = "2026-11-03T09:45", paged = "2026-12-03T09:45") => {
+      const c = clock("", new Date(2026, 11, 10, 8, 15));
+      typing(c);
+      expect(c.input.value).toBe(shows);
+      c.down("PageUp", { code: "PageUp" });
+      c.send(paged);
+      c.up("PageUp", { code: "PageUp" });
+      expect(c.partial()).toBe(true);
+      return c;
+    };
+    test("AM/PM cleared (no value), then p: whole again, AM/PM set, written on leaving", () => {
+      const c = handed();
+      c.key("Backspace", "", true);
+      c.key("p", "2026-12-03T21:45", true);
+      expect([c.partial(), c.written]).toEqual([false, []]);
+      c.blur();
+      expect(c.written).toEqual(["2026-12-03T21:45"]);
+    });
+    test("AM/PM cleared, then a, the AM it showed before: the letter set it", () => {
+      const c = handed();
+      c.key("Backspace", "", true);
+      c.key("a", "2026-12-03T09:45", true);
+      c.blur();
+      expect(c.written).toEqual(["2026-12-03T09:45"]);
+    });
+    test("another part still wrong (the day left blank in the draft) stays wrong: leaving goes back", () => {
+      // 11, Right, the year and time: the day blank, shown as today's 10.
+      const c = handed(
+        (c) => {
+          c.type("11");
+          c.key("ArrowRight");
+          c.type("20260945");
+        },
+        "2026-11-10T09:45",
+        "2026-12-10T09:45",
+      );
+      c.key("Backspace", "", true);
+      c.key("p", "2026-12-10T21:45", true);
+      expect(c.partial()).toBe(true);
+      c.blur();
+      expect([c.input.value, c.written]).toEqual(["", []]);
+    });
+    test("a numeric part: the day cleared in the field and 5 typed there sets it", () => {
+      // The day cleared in a draft over a date (the field types 11 in the month, Grove the day, Left and
+      // Backspace blank it), Page Up in the field; then the day cleared in the field, and 5.
+      const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+      c.key("1", "2026-01-02T08:15:37", true);
+      c.key("1", "2026-11-02T08:15:37", true);
+      c.type("03");
+      c.key("ArrowLeft");
+      c.key("Backspace");
+      c.down("PageUp", { code: "PageUp" });
+      c.send("2026-12-02T08:15:37");
+      c.up("PageUp", { code: "PageUp" });
+      expect(c.partial()).toBe(true);
+      c.key("Backspace", "", true);
+      c.key("5", "2026-12-05T08:15:37", true);
+      expect(c.partial()).toBe(false);
+      c.blur();
+      expect(c.written).toEqual(["2026-12-05T08:15:37"]);
+    });
+    test("a click in the field after the handoff keeps it greyed while AM/PM is still wrong", () => {
+      const c = handed();
+      c.click();
+      expect(c.partial()).toBe(true);
+      c.blur();
+      expect(c.written).toEqual([]);
+    });
+  });
+
+  describe("a day past its month's end stays wrong when a draft with another part wrong is handed to the field", () => {
+    // 02/31/2026 09:45, AM/PM blank: shown as February 28, AM. Page Up steps the month in the field to
+    // March, the day carried over as 28; p then sets AM/PM.
+    const handed = () => {
+      const c = clock("", new Date(2026, 11, 10, 8, 15));
+      c.type("023120260945");
+      expect(c.input.value).toBe("2026-02-28T09:45");
+      c.down("PageUp", { code: "PageUp" });
+      c.send("2026-03-28T09:45");
+      c.up("PageUp", { code: "PageUp" });
+      c.key("p", "2026-03-28T21:45", true);
+      return c;
+    };
+    test("the day was never typed as a real one: leaving goes back to the empty value", () => {
+      const c = handed();
+      expect(c.partial()).toBe(true);
+      c.blur();
+      expect([c.input.value, c.written]).toEqual(["", []]);
+    });
+    test("the day then set in the field: written", () => {
+      const c = handed();
+      c.key("ArrowUp", "2026-03-29T21:45", true);
+      expect(c.partial()).toBe(false);
+      c.blur();
+      expect(c.written).toEqual(["2026-03-29T21:45"]);
+    });
+  });
+
   test("one key's input and keyup don't use up another key still down: its input later is typing", () => {
     // On the minutes, 4 and Up down; Up's input and change (16), Up let go, then 4's input and change, then
     // 4 let go. Typing: written on leaving.
