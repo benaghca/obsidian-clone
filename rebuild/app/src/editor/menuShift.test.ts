@@ -34,6 +34,12 @@ test("at 2x a nonzero correction does not alternate (the page would be redrawn f
   expect(new Set(wrong).size).toBeGreaterThan(1);
 });
 
+test("a scaled menu wider than the window starts at its left edge and settles there", () => {
+  const { seen, left } = settle(400, 2, 300, 1280, 800);
+  expect(new Set(seen).size).toBe(1);
+  expect(left).toBe(0);
+});
+
 test("a menu that would run off the window ends at its right edge", () => {
   const { left } = settle(900, 1, 1200, 1280, 438);
   expect(left).toBeCloseTo(1280 - 438 - 2, 0);

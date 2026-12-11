@@ -12,7 +12,7 @@ import { h } from "../shell/dom";
 import { autoConvertHTML, clipboard } from "./clipboard";
 import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
-import { cellLinkSuggest, cellMenuShown } from "./wikilinkComplete";
+import { cellLinkSuggest, cellMenuShown, selectedOptionShown } from "./wikilinkComplete";
 import { footnotePaintOf, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
 import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release } from "./render";
 
@@ -73,7 +73,7 @@ const tableDOM = new WeakMap<HTMLElement, (widget: TableWidget) => void>();
 const tableSync = new WeakMap<EditorView, Set<(u?: ViewUpdate) => void>>();
 
 /** The keys a [[ menu on screen takes in a cell; the layout is read only for these (never while typing). */
-const MENU_KEYS = new Set(["Escape", "Enter", "Tab", "ArrowUp", "ArrowDown"]);
+const MENU_KEYS = new Set(["Escape", "Enter", "Tab", "ArrowUp", "ArrowDown", "PageUp", "PageDown"]);
 
 export class TableWidget extends BlockWidget {
   updateDOM(dom: HTMLElement) {
@@ -212,8 +212,11 @@ export class TableWidget extends BlockWidget {
                 const live = currentCompletions(cellView.state).length > 0;
                 if (e.key === "Escape" && closeCompletion(cellView)) return true;
                 if (e.key === "ArrowDown" || e.key === "ArrowUp") { moveCompletionSelection(e.key === "ArrowDown")(cellView); return true; }
+                if (e.key === "PageDown" || e.key === "PageUp") { moveCompletionSelection(e.key === "PageDown", "page")(cellView); return true; }
                 if (e.key === "Enter" || e.key === "Tab") {
-                  if (live && selectedCompletionIndex(cellView.state) != null) { acceptCompletion(cellView); return true; }
+                  // Only a choice that shows is inserted: a list can show its first rows while the highlighted one is
+                  // out of sight (a card's clip); then the key keeps its meaning in the cell.
+                  if (live && selectedCompletionIndex(cellView.state) != null && selectedOptionShown(cellView)) { acceptCompletion(cellView); return true; }
                   if (!live) return true;
                 }
               }

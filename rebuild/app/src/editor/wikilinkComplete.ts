@@ -207,12 +207,21 @@ export function menuShift(rectLeft: number, rectWidth: number, applied: number, 
 const linkSuggestLayout = ViewPlugin.fromClass(class {
   private primed = "";
   private listening = false;
+  private current: HTMLElement | null = null;
   private readonly applied = new WeakMap<HTMLElement, number>();
-  private readonly watched = new WeakSet<HTMLElement>();
-  private readonly watch = new MutationObserver(() => { for (const tip of this.tips()) this.fit(tip); });
-  private readonly moved = () => { if (this.tips().length) this.request(); };
+  private readonly hooked = new WeakSet<object>();
+  private readonly watch = new MutationObserver(() => { const tip = this.tip(); if (tip) this.fit(tip.dom); });
+  private readonly moved = () => { if (this.tip()) this.request(); };
   constructor(readonly view: EditorView) {}
-  destroy() { this.watch.disconnect(); this.listen(false); }
+  destroy() { this.release(); }
+  /** The menu's tooltip, by the same lookup the cell's key gate uses: this editor's own, not a class match in the DOM. */
+  private tip(): { dom: HTMLElement; view: { dom: HTMLElement; positioned?(space: unknown): void } } | null {
+    for (const t of this.view.state.facet(showTooltip)) {
+      const tv = t && getTooltip(this.view, t);
+      if (tv && tv.dom.classList.contains("cm-link-suggest")) return { dom: tv.dom, view: tv };
+    }
+    return null;
+  }
   private listen(on: boolean) {
     if (on === this.listening) return;
     this.listening = on;
@@ -220,12 +229,11 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     window[act]("scroll", this.moved, true);
     window[act]("resize", this.moved);
   }
-  /** This editor's own tooltip: a table cell's menu lives in the note's editor (cellLinkSuggest). */
-  private tips(): HTMLElement[] {
-    const cell = this.view.dom.classList.contains("cm-table-cell");
-    const root = cell ? this.view.dom.parentElement?.closest(".cm-editor") : this.view.dom;
-    const tip = root?.querySelector(cell ? ".cm-tooltip.cm-cell-suggest" : ".cm-tooltip.cm-link-suggest:not(.cm-cell-suggest)") as HTMLElement | null | undefined;
-    return tip ? [tip] : [];
+  /** The menu closed (or was replaced): its listeners and its watch go with it. */
+  private release() {
+    this.listen(false);
+    this.watch.disconnect();
+    this.current = null;
   }
   /** Where the menu's left edge goes, as a shift from CodeMirror's own base position; null while that is unknown. */
   private shift(tip: HTMLElement): number | null {
@@ -247,7 +255,7 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     this.applied.set(tip, dx);
     tip.style.transform = `translateX(${dx}px)`;
   }
-  /** Applied straight away, from the watch; the watch's record of that very write is dropped. */
+  /** Applied straight away, from CodeMirror's own placement; the watch's record of that very write is dropped. */
   private fit(tip: HTMLElement) {
     const dx = this.shift(tip);
     if (dx == null) return;
@@ -257,26 +265,37 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
   private request() {
     const view = this.view;
     const read = (retried: boolean) => {
-      const [tip] = this.tips();
+      const tip = this.tip();
       const open = bracketQuery(view.state);
       if (!tip || open == null) return null;
-      return { tip, subpath: /[#^]/.test(open), dx: this.shift(tip), retried };
+      return { tip, subpath: /[#^]/.test(open), dx: this.shift(tip.dom), retried };
     };
     const write = (data: ReturnType<typeof read>) => {
-      if (!data) return;
-      const { tip } = data;
-      if (!this.watched.has(tip)) { this.watched.add(tip); this.watch.observe(tip, { attributes: true, attributeFilter: ["style"] }); }
+      if (!data) { this.release(); return; }
+      const { dom, view: tv } = data.tip;
+      if (this.current !== dom) {
+        // A new tooltip: watched and hooked, the old one forgotten.
+        this.watch.disconnect();
+        this.watch.observe(dom, { attributes: true, attributeFilter: ["style"] });
+        this.current = dom;
+      }
+      // CodeMirror calls this after every placement, also when it left the tooltip's style as it was.
+      if (!this.hooked.has(tv)) {
+        this.hooked.add(tv);
+        const placed = tv.positioned?.bind(tv);
+        tv.positioned = (space) => { placed?.(space); if (this.current === dom) this.fit(dom); };
+      }
       this.listen(true);
-      tip.classList.toggle("cm-link-subpath", data.subpath);
-      const footer = tip.querySelector(".cm-link-suggest-footer");
+      dom.classList.toggle("cm-link-subpath", data.subpath);
+      const footer = dom.querySelector(".cm-link-suggest-footer");
       if (data.subpath) footer?.remove();
       // The list is rebuilt after the footer on the next key, so the footer goes back to the end.
-      else if (!footer || footer !== tip.lastElementChild) tip.append(footer ?? linkFooter());
+      else if (!footer || footer !== dom.lastElementChild) dom.append(footer ?? linkFooter());
       if (data.dx == null) {
         if (!data.retried) view.requestMeasure({ read: () => read(true), write });
         return;
       }
-      this.apply(tip, data.dx);
+      this.apply(dom, data.dx);
     };
     view.requestMeasure({ key: this, read: () => read(false), write });
   }
@@ -293,7 +312,7 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
         if (same && selectedCompletionIndex(view.state) == null) view.dispatch({ effects: setSelectedCompletion(0) });
       });
     }
-    if (query == null) { this.listen(false); return; }
+    if (query == null) { this.release(); return; }
     this.request();
   }
 });
@@ -302,8 +321,9 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
 const linkCompletion = (cell: boolean) => [
   autocompletion({
     override: [wikilinkSource, aliasSource, latexSource], icons: false, activateOnTypingDelay: 0, selectOnOpen: false, maxRenderedOptions: 50,
-    // A cell takes the menu's keys itself (tables.ts), so a quick Enter, Tab or arrow must act, not wait out the default 75 ms.
-    ...(cell ? { interactionDelay: 0 } : {}),
+    // A cell takes the menu's keys itself (tables.ts), so a quick Enter, Tab or arrow must act, not wait out the default
+    // 75 ms, and the menu's own keymap is off: for a menu the cell does not own, a key must keep its meaning in the cell.
+    ...(cell ? { interactionDelay: 0, defaultKeymap: false } : {}),
     // A note in a folder takes two lines, the folder under the name, as Obsidian draws it.
     optionClass: completion => `mod-link-${completion.type}${completion.type === "note" && completion.detail ? " mod-in-folder" : ""}`,
     tooltipClass: (state) => `${mathSuggestAt(state) ? "cm-link-suggest cm-math-suggest" : "cm-link-suggest"}${cell ? " cm-cell-suggest" : ""}`,
@@ -366,6 +386,17 @@ export function cellMenuShown(cell: EditorView): boolean {
     const dom = tip && getTooltip(cell, tip)?.dom;
     if (!dom || !dom.classList.contains("cm-cell-suggest") || dom.style.top === "-10000px") continue;
     if (getComputedStyle(dom).visibility !== "hidden" && menuOptionShown(dom)) return true;
+  }
+  return false;
+}
+
+/** Whether the highlighted choice of this cell's menu shows, which is what Enter or Tab would insert. */
+export function selectedOptionShown(cell: EditorView): boolean {
+  for (const tip of cell.state.facet(showTooltip)) {
+    const dom = tip && getTooltip(cell, tip)?.dom;
+    if (!dom || !dom.classList.contains("cm-cell-suggest")) continue;
+    const option = dom.querySelector<HTMLElement>('li[aria-selected="true"]');
+    if (option && shownPart(option)) return true;
   }
   return false;
 }

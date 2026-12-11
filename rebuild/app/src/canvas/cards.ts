@@ -273,7 +273,8 @@ export function editTextCard(card: HTMLElement, content: HTMLElement, text: stri
     EditorView.updateListener.of(update => { if (update.docChanged) changed(update.state.doc.toString()); }),
   ] }) });
   view.dom.addEventListener("keydown", e => {
-    if (e.key !== "Escape") return;
+    // A completion menu in the card (also a table cell's) takes the first Escape; the card ends with the next.
+    if (e.key !== "Escape" || view.dom.querySelector(".cm-tooltip-autocomplete")) return;
     e.preventDefault(); e.stopPropagation(); stop(); card.closest<HTMLElement>(".canvas-view")?.focus();
   }, { capture: true, signal: events.signal });
   document.addEventListener("pointerdown", e => { if (!card.contains(e.target as Node) && !isCardControl(e.target)) stop(); }, { capture: true, signal: events.signal });
