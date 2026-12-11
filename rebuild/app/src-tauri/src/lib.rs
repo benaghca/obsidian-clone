@@ -35,6 +35,7 @@ mod index;
 mod link_reads;
 mod lockdown;
 mod model;
+mod pdf_export;
 mod queue;
 mod search_scan;
 mod vault;
@@ -140,7 +141,7 @@ pub fn run() {
             create_note, create_folder, rename_path, delete_path, search, search_notes,
             search_lines, search_match, search_embedded, link_index, link_changes, backlinks, link_sources, frontmatter,
             properties, tags, read_config, write_config, read_foreign_config,
-            open_note_window, allow_frame_origin, allow_pdf_blob, release_pdf_blob, list_snapshots,
+            open_note_window, allow_frame_origin, allow_pdf_blob, release_pdf_blob, print_pdf, list_snapshots,
             read_snapshot, read_note_preview, note_version, clear_file_recovery, preserve_snapshot,
         ]))
         .build(tauri::generate_context!())
@@ -526,6 +527,14 @@ fn write_file_bytes<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Windo
 #[tauri::command]
 async fn open_note_window(app: AppHandle, note: String) -> Result<(), String> {
     lockdown::create_note_window(&app, &note)
+}
+
+/// Export to PDF: the print dialog on "Print to File", offering `<name>.pdf` (`pdf_export`).
+/// Resolves when the dialog is cancelled or the file is written; false where the page should
+/// call `window.print()` itself (not Linux).
+#[tauri::command(async)]
+async fn print_pdf(window: tauri::WebviewWindow, name: String) -> Result<bool, String> {
+    pdf_export::print(window, name).await
 }
 
 /// Register one http(s) origin so an embedded frame may load it. The main frame may not.

@@ -266,7 +266,7 @@ export function registerAppCommands(parts: AppParts) {
 
   // Export to PDF: the note as Reading view shows it (in the light scheme),
   // printed through the webview, whose print dialog writes the PDF ("Print to
-  // File"). Only that pane is printed, all of it (base.css, @media print).
+  // File", offering "<note name>.pdf"). Only that pane is printed, all of it (base.css, @media print).
   // One export at a time, from its setup until the page is put back: a second one before the first
   // prints would take the print theme and Reading view as the state to return to, and be put back
   // by the first before its own print.
@@ -286,12 +286,16 @@ export function registerAppCommands(parts: AppParts) {
     target?.classList.add("print-target");
     for (const el of path) el.classList.add("print-path");
     exporting = true;
-    // window.print() blocks until its dialog is closed, and WebKitGTK sends no afterprint, so the
-    // page is put back when it returns (after Print or Cancel). It runs two frames late: called at
-    // once, it froze the last frame, the palette that ran it and the note not yet in Reading view.
-    requestAnimationFrame(() => requestAnimationFrame(() => {
+    // WebKitGTK sends no afterprint, so the page is put back when printPdf settles (after Cancel,
+    // or once the PDF is written). It runs two frames late: called at once, it froze the last
+    // frame, the palette that ran it and the note not yet in Reading view.
+    const name = noteName(tab.path!);
+    requestAnimationFrame(() => requestAnimationFrame(async () => {
       try {
-        window.print();
+        await api.printPdf(name);
+      } catch (err) {
+        console.warn("Could not export to PDF", err);
+        baseNotice("Couldn't export this note to PDF.");
       } finally {
         exporting = false;
         document.body.classList.remove("is-printing");
