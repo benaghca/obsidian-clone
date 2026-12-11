@@ -2,7 +2,10 @@
 
 #[cfg(unix)]
 use std::ffi::CString;
-use std::fs::{self, OpenOptions};
+use std::fs;
+// Windows creates files through held folders (`crate::win::create_new`).
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -159,11 +162,13 @@ pub fn resolve_in_vault(root: &Path, rel: &str) -> Result<(String, PathBuf), Str
 /// `create_dir_all`, as the callers did.
 pub struct Anchor {
     #[cfg(windows)]
-    _held: Vec<fs::File>,
+    _held: crate::win::FolderHold,
 }
 
 /// Hold the folders from `root` down to `dir`, a folder in the vault ([`Anchor`]); `create` makes
-/// any of them that is missing first.
+/// any of them that is missing first. Windows: while it lives, every file call this module makes
+/// in those folders goes through their held handles ([`crate::win::FolderHold`]; S1208 SF review
+/// r5), not their paths.
 pub fn anchor(root: &Path, dir: &Path, create: bool) -> Result<Anchor, String> {
     #[cfg(test)]
     fire_step("before-anchor", dir);
@@ -179,6 +184,8 @@ pub fn anchor(root: &Path, dir: &Path, create: bool) -> Result<Anchor, String> {
             }
         }
         let held = crate::win::hold_folders(root, &names, create).map_err(|err| format!("{err}: {}", dir.display()))?;
+        #[cfg(test)]
+        fire_step("anchored", dir);
         Ok(Anchor { _held: held })
     }
     #[cfg(not(windows))]
@@ -187,8 +194,25 @@ pub fn anchor(root: &Path, dir: &Path, create: bool) -> Result<Anchor, String> {
         if create {
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
+        #[cfg(test)]
+        fire_step("anchored", dir);
         Ok(Anchor {})
     }
+}
+
+/// [`anchor`] for the walks at vault open, with the I/O error: the folders from `root` down to
+/// `dir`, held and known to the file calls (Windows only).
+#[cfg(windows)]
+fn hold_tree(root: &Path, dir: &Path) -> io::Result<crate::win::FolderHold> {
+    let rel = dir.strip_prefix(root).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "not in the vault"))?;
+    let mut names = Vec::new();
+    for part in rel.components() {
+        match part {
+            std::path::Component::Normal(name) => names.push(name),
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a folder in the vault")),
+        }
+    }
+    crate::win::hold_folders(root, &names, false)
 }
 
 /// The folder `full`, a path in the vault, is in: [`anchor`]'s `dir` for a change of `full`.
@@ -473,7 +497,7 @@ fn replace(path: &Path, bytes: &[u8], sync_dir: bool) -> io::Result<WriteReceipt
     #[cfg(not(unix))]
     let _ = sync_dir;
     let tmp = temp_path_for(path);
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let mut file = create_new(&tmp)?;
     #[cfg(test)]
     let mut leave_temp = false;
     let write_res = (|| -> io::Result<WriteReceipt> {
@@ -500,7 +524,7 @@ fn replace(path: &Path, bytes: &[u8], sync_dir: bool) -> io::Result<WriteReceipt
                 "injected crash before rename",
             ));
         }
-        fs::rename(&tmp, path)?;
+        rename_replacing(&tmp, path)?;
         #[cfg(test)]
         if take_crash(CrashPoint::BeforeDirSync) {
             leave_temp = true;
@@ -526,7 +550,7 @@ fn replace(path: &Path, bytes: &[u8], sync_dir: bool) -> io::Result<WriteReceipt
         if leave_temp {
             return write_res;
         }
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_path(&tmp);
     }
     write_res
 }
@@ -575,7 +599,7 @@ fn stage_at(path: &Path, tmp: PathBuf, bytes: &[u8]) -> io::Result<(PathBuf, fs:
             fs::create_dir_all(parent)?;
         }
     }
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let mut file = create_new(&tmp)?;
     let staged = (|| -> io::Result<fs::Metadata> {
         let permissions = match fs::metadata(path) {
             Ok(old) => Some(old.permissions()),
@@ -593,7 +617,7 @@ fn stage_at(path: &Path, tmp: PathBuf, bytes: &[u8]) -> io::Result<(PathBuf, fs:
         Ok(metadata) => Ok((tmp, file, metadata)),
         Err(err) => {
             drop(file);
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_path(&tmp);
             Err(err)
         }
     }
@@ -606,10 +630,12 @@ fn flag_refused(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(22 | 38 | 95))
 }
 
-/// Windows: only [`rename_with`]'s own refusal of an exchange (`ERROR_NOT_SUPPORTED`).
+/// Windows: never. A move without replacing that the file system refuses fails as it is: there
+/// is no fallback (S1208 SF review r5: a link followed by an unlink by path, or a check followed by
+/// a replacing rename, are the Unix fallbacks this must not take).
 #[cfg(windows)]
-fn flag_refused(err: &io::Error) -> bool {
-    err.raw_os_error() == Some(crate::win::ERROR_NOT_SUPPORTED)
+fn flag_refused(_err: &io::Error) -> bool {
+    false
 }
 
 /// [`publish_noreplace`] where `RENAME_NOREPLACE` is refused. A hard link does not replace
@@ -656,7 +682,7 @@ pub fn publish_noreplace(path: &Path, bytes: &[u8]) -> io::Result<WriteReceipt> 
         Err(err) if flag_refused(&err) => {
             let fallback = publish_without_noreplace(&tmp, path);
             // After a hard link the temp is a second name; after a rename it is already gone.
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_path(&tmp);
             fallback
         }
         other => other,
@@ -668,7 +694,7 @@ pub fn publish_noreplace(path: &Path, bytes: &[u8]) -> io::Result<WriteReceipt> 
             Ok(WriteReceipt { metadata })
         }
         Err(err) => {
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_path(&tmp);
             Err(err)
         }
     }
@@ -690,7 +716,7 @@ pub fn stage_noreplace(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
     match move_noreplace(&tmp, &proven) {
         Ok(()) => Ok(Staged { tmp: proven, metadata }),
         Err(err) => {
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_path(&tmp);
             Err(err)
         }
     }
@@ -701,7 +727,7 @@ pub fn stage_noreplace(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
 pub fn publish_staged(staged: Staged, path: &Path) -> io::Result<WriteReceipt> {
     #[cfg(test)]
     if let Some(err) = injected("publish-staged") {
-        let _ = fs::remove_file(&staged.tmp);
+        let _ = remove_path(&staged.tmp);
         return Err(err);
     }
     match move_noreplace(&staged.tmp, path) {
@@ -710,7 +736,7 @@ pub fn publish_staged(staged: Staged, path: &Path) -> io::Result<WriteReceipt> {
             Ok(WriteReceipt { metadata: staged.metadata })
         }
         Err(err) => {
-            let _ = fs::remove_file(&staged.tmp);
+            let _ = remove_path(&staged.tmp);
             Err(err)
         }
     }
@@ -718,7 +744,7 @@ pub fn publish_staged(staged: Staged, path: &Path) -> io::Result<WriteReceipt> {
 
 /// Drop what [`stage_noreplace`] staged, unpublished.
 pub fn discard(staged: Staged) {
-    let _ = fs::remove_file(&staged.tmp);
+    let _ = remove_path(&staged.tmp);
 }
 
 /// Exchange `bytes` onto `path`. The inode that was at `path` stays at the
@@ -745,7 +771,7 @@ fn exchange_from(path: &Path, staged: (PathBuf, fs::File, fs::Metadata)) -> io::
     fire_before_rename(path);
     #[cfg(test)]
     if let Some(errno) = REFUSE_EXCHANGE.with(|slot| slot.get()) {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_path(&tmp);
         return Err(io::Error::from_raw_os_error(errno));
     }
     match rename_with(&tmp, path, RENAME_EXCHANGE) {
@@ -755,7 +781,7 @@ fn exchange_from(path: &Path, staged: (PathBuf, fs::File, fs::Metadata)) -> io::
             Ok((WriteReceipt { metadata }, tmp))
         }
         Err(err) => {
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_path(&tmp);
             Err(err)
         }
     }
@@ -770,7 +796,7 @@ pub fn move_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         Err(err) if flag_refused(&err) => {
             publish_without_noreplace(from, to)?;
             // After a hard link `from` is a second name; after the rename it is already gone.
-            let _ = fs::remove_file(from);
+            let _ = remove_path(from);
             Ok(())
         }
         other => other,
@@ -829,10 +855,10 @@ pub fn move_aside(path: &Path) -> io::Result<PathBuf> {
         let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let placeholder = format!("grove placeholder {} {nanos}\n", std::process::id());
         let candidate = aside_path(path, placeholder.as_bytes());
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match create_new(&candidate) {
             Ok(mut file) => {
                 if let Err(err) = file.write_all(placeholder.as_bytes()) {
-                    let _ = fs::remove_file(&candidate);
+                    let _ = remove_path(&candidate);
                     return Err(err);
                 }
                 break candidate;
@@ -841,13 +867,13 @@ pub fn move_aside(path: &Path) -> io::Result<PathBuf> {
             Err(err) => return Err(err),
         }
     };
-    match fs::rename(path, &aside) {
+    match rename_replacing(path, &aside) {
         Ok(()) => {
             sync_parent(path)?;
             Ok(aside)
         }
         Err(err) => {
-            let _ = fs::remove_file(&aside);
+            let _ = remove_path(&aside);
             Err(err)
         }
     }
@@ -908,7 +934,7 @@ impl HeldAside {
         #[cfg(windows)]
         return self.held.remove();
         #[cfg(not(windows))]
-        fs::remove_file(&self.path)
+        remove_path(&self.path)
     }
 
     /// Move it to `to` only while nothing is there ([`move_noreplace`]). Windows lets go of the
@@ -996,6 +1022,81 @@ pub fn replace_if_unchanged(path: &Path, expected: &[u8], bytes: &[u8]) -> io::R
                 .map(|_| None)
                 .map_err(|err| io::Error::new(err.kind(), format!("{err}; the note is kept at {}", aside.display())))
         }
+        Err(err) => {
+            drop(held);
+            Err(back_after(&aside, path, err))
+        }
+    }
+}
+
+/// What [`replace_keeping`] did.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Replaced {
+    /// The new bytes are at the path. The version they displaced, when it was not exactly what the
+    /// caller read, is kept beside the note as this conflicted copy.
+    Written(WriteReceipt, Option<PathBuf>),
+    /// A file was created at the path while it was empty: it stays, and nothing was written. The
+    /// version set aside before that is kept beside it as this conflicted copy.
+    Taken(Option<PathBuf>),
+}
+
+/// Put `bytes` at `path` in place of whatever is there, without ever losing a version the caller
+/// did not read (S1208 SF review r5: a Windows save with no base, which Linux makes by renaming
+/// over the note). The file at the path is moved aside and held, so no one can write to it; the
+/// new bytes go in only while the path is free; the version set aside is removed, through its
+/// hold, only when the new bytes went in and it is exactly `read`, the bytes the caller read
+/// (`None`: there was no file). Any other version is kept beside the note as a conflicted copy.
+/// A file that cannot be held is moved back and the save fails ([`hold_refused`]); an error after
+/// the move aside moves it back, or names the aside that keeps it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn replace_keeping(path: &Path, read: Option<&[u8]>, bytes: &[u8]) -> io::Result<Replaced> {
+    let staged = stage_noreplace(path, bytes)?;
+    #[cfg(test)]
+    fire_step("before-aside", path);
+    let aside = match move_aside(path) {
+        Ok(aside) => aside,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return match publish_staged(staged, path) {
+                Ok(receipt) => Ok(Replaced::Written(receipt, None)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(Replaced::Taken(None)),
+                Err(err) => Err(err),
+            };
+        }
+        Err(err) => {
+            discard(staged);
+            return Err(err);
+        }
+    };
+    let held = match hold_aside(&aside) {
+        Ok(held) => held,
+        Err(err) => {
+            discard(staged);
+            let err = io::Error::new(err.kind(), format!("{}; nothing was written", hold_refused(&err)));
+            return Err(back_after(&aside, path, err));
+        }
+    };
+    let displaced = match held.read() {
+        Ok(displaced) => displaced,
+        Err(err) => {
+            drop(held);
+            discard(staged);
+            return Err(back_after(&aside, path, err));
+        }
+    };
+    #[cfg(test)]
+    fire_step("before-publish", path);
+    let keep = |held: HeldAside| -> io::Result<PathBuf> {
+        drop(held);
+        keep_as_copy(&aside, path).map_err(|err| io::Error::new(err.kind(), format!("{err}; the note's earlier version is kept at {}", aside.display())))
+    };
+    match publish_staged(staged, path) {
+        Ok(receipt) if read == Some(displaced.as_slice()) => {
+            // A removal that fails leaves the aside for the next open's recovery.
+            let _ = held.remove();
+            Ok(Replaced::Written(receipt, None))
+        }
+        Ok(receipt) => Ok(Replaced::Written(receipt, Some(keep(held)?))),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(Replaced::Taken(Some(keep(held)?))),
         Err(err) => {
             drop(held);
             Err(back_after(&aside, path, err))
@@ -1139,118 +1240,159 @@ pub enum Recovered {
 /// Nothing on a note's path is replaced. Asides from another machine sharing the vault are left
 /// for that machine's Grove (S1208 RA review r4: a process id says nothing across machines).
 pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
-    let mut done = Vec::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if kind.is_dir() {
-            if !skip_dir(&name) {
-                done.extend(recover_asides(&entry.path())?);
-            }
-            continue;
-        }
-        if !kind.is_file() || !name.ends_with(ASIDE_MARK) {
-            continue;
-        }
-        let aside = entry.path();
-        let (Some((note, pid)), Some((machine, sealed))) = (aside_owner(&name), aside_seal(&name)) else {
-            done.push(Recovered::Unrecognised(aside));
-            continue;
-        };
-        if machine_tag() != Some(machine.as_str()) {
-            done.push(Recovered::Left(aside));
-            continue;
-        }
-        let live = pid == std::process::id() || process_alive(pid);
-        if live {
-            continue;
-        }
-        let original = root.join(&note);
-        // Claim it: a name of this process's own, with the same seal. A crash from here on
-        // leaves it for the next open, as any aside.
-        let claimed = claim_path(&original, &machine, &sealed);
-        if claim_move(&aside, &claimed).is_err() {
-            done.push(Recovered::Left(aside));
-            continue;
-        }
-        // Held from here until it is removed or let go (S1208 SF review r3): on Windows no other
-        // program can write to it, so the bytes judged are the bytes removed. One that cannot be
-        // held (Windows: a program that had the note open survived the Grove that set it aside,
-        // and still has it open for writing) is kept as it is, under its claimed name, for a
-        // later open. Elsewhere the hold is the path and cannot fail.
-        let mut held = match hold_aside(&claimed) {
-            Ok(held) => held,
-            Err(_) => {
-                done.push(Recovered::Left(claimed));
-                continue;
-            }
-        };
-        // A read that fails on Windows keeps the claimed aside and the scan goes on, as a failed
-        // hold does (S1208 SF review r4); elsewhere it ends the scan, as before.
-        let mut bytes = match held.read() {
-            Ok(bytes) => bytes,
-            Err(_) if cfg!(windows) => {
-                done.push(Recovered::Left(claimed));
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-        #[cfg(test)]
-        fire_step("aside-read", &aside);
-        if seal(&bytes) == sealed {
-            done.push(removed(held, claimed)?);
-            continue;
-        }
-        let taken = |err: &io::Error| err.kind() == io::ErrorKind::AlreadyExists || (cfg!(unix) && err.raw_os_error() == Some(17));
-        if matches!(fs::symlink_metadata(&original), Err(err) if err.kind() == io::ErrorKind::NotFound) {
-            match held.move_noreplace(&original) {
-                Ok(()) => {
-                    done.push(Recovered::Restored(original));
-                    continue;
+    #[cfg(windows)]
+    {
+        let mut done = Vec::new();
+        recover_held(root, root, &mut done)?;
+        Ok(done)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut done = Vec::new();
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if kind.is_dir() {
+                if !skip_dir(&name) {
+                    done.extend(recover_asides(&entry.path())?);
                 }
-                Err((err, Ok(again))) if taken(&err) => {
-                    held = again;
-                    if cfg!(windows) {
-                        match held.read() {
-                            Ok(now) => bytes = now,
-                            Err(_) => {
-                                done.push(Recovered::Left(claimed));
-                                continue;
-                            }
+                continue;
+            }
+            if !kind.is_file() || !name.ends_with(ASIDE_MARK) {
+                continue;
+            }
+            recover_one(root, entry.path(), &name, &mut done)?;
+        }
+        Ok(done)
+    }
+}
+
+/// Windows: [`recover_asides`] walking the vault through held folders (S1208 SF review r5). `dir`
+/// and every folder above it up to `root` are held ([`hold_tree`]) while its entries are listed
+/// and judged, so each claim, hold, comparison, move back, copy and removal is made relative to
+/// the folder that was listed, and a folder below is held, without following a link or junction,
+/// before it is walked. A folder below that cannot be held (swapped for a junction after it was
+/// listed, a cloud folder not wholly on this PC, in use) is left for a later open.
+#[cfg(windows)]
+fn recover_held(root: &Path, dir: &Path, done: &mut Vec<Recovered>) -> io::Result<()> {
+    let _held = match hold_tree(root, dir) {
+        Ok(held) => held,
+        Err(_) if dir != root => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let children = crate::win::children(dir)?;
+    #[cfg(test)]
+    fire_step("listed", dir);
+    for (name, kind) in children {
+        let text = name.to_string_lossy();
+        match kind {
+            crate::win::ChildKind::Folder if !skip_dir(&text) => recover_held(root, &dir.join(&name), done)?,
+            crate::win::ChildKind::File if text.ends_with(ASIDE_MARK) => recover_one(dir, dir.join(&name), &text, done)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// One aside file, `aside`, named `name`, in the folder `root` ([`recover_asides`]).
+fn recover_one(root: &Path, aside: PathBuf, name: &str, done: &mut Vec<Recovered>) -> io::Result<()> {
+    let (Some((note, pid)), Some((machine, sealed))) = (aside_owner(&name), aside_seal(&name)) else {
+        done.push(Recovered::Unrecognised(aside));
+        return Ok(());
+    };
+    if machine_tag() != Some(machine.as_str()) {
+        done.push(Recovered::Left(aside));
+        return Ok(());
+    }
+    let live = pid == std::process::id() || process_alive(pid);
+    if live {
+        return Ok(());
+    }
+    let original = root.join(&note);
+    // Claim it: a name of this process's own, with the same seal. A crash from here on
+    // leaves it for the next open, as any aside.
+    let claimed = claim_path(&original, &machine, &sealed);
+    if claim_move(&aside, &claimed).is_err() {
+        done.push(Recovered::Left(aside));
+        return Ok(());
+    }
+    // Held from here until it is removed or let go (S1208 SF review r3): on Windows no other
+    // program can write to it, so the bytes judged are the bytes removed. One that cannot be
+    // held (Windows: a program that had the note open survived the Grove that set it aside,
+    // and still has it open for writing) is kept as it is, under its claimed name, for a
+    // later open. Elsewhere the hold is the path and cannot fail.
+    let mut held = match hold_aside(&claimed) {
+        Ok(held) => held,
+        Err(_) => {
+            done.push(Recovered::Left(claimed));
+            return Ok(());
+        }
+    };
+    // A read that fails on Windows keeps the claimed aside and the scan goes on, as a failed
+    // hold does (S1208 SF review r4); elsewhere it ends the scan, as before.
+    let mut bytes = match held.read() {
+        Ok(bytes) => bytes,
+        Err(_) if cfg!(windows) => {
+            done.push(Recovered::Left(claimed));
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    #[cfg(test)]
+    fire_step("aside-read", &aside);
+    if seal(&bytes) == sealed {
+        done.push(removed(held, claimed)?);
+        return Ok(());
+    }
+    let taken = |err: &io::Error| err.kind() == io::ErrorKind::AlreadyExists || (cfg!(unix) && err.raw_os_error() == Some(17));
+    if matches!(fs::symlink_metadata(&original), Err(err) if err.kind() == io::ErrorKind::NotFound) {
+        match held.move_noreplace(&original) {
+            Ok(()) => {
+                done.push(Recovered::Restored(original));
+                return Ok(());
+            }
+            Err((err, Ok(again))) if taken(&err) => {
+                held = again;
+                if cfg!(windows) {
+                    match held.read() {
+                        Ok(now) => bytes = now,
+                        Err(_) => {
+                            done.push(Recovered::Left(claimed));
+                            return Ok(());
                         }
                     }
                 }
-                Err(_) => {
-                    done.push(Recovered::Left(claimed));
-                    continue;
-                }
+            }
+            Err(_) => {
+                done.push(Recovered::Left(claimed));
+                return Ok(());
             }
         }
-        // Windows: the note at the path is held too, without following a link, from before it is
-        // read until the aside is removed, so it can be neither written, moved nor deleted in
-        // between, and a link or a folder there is no note. A note that cannot be held keeps the
-        // aside, as a conflicted copy (S1208 SF review r4). Elsewhere it is read by its path, as
-        // before.
-        #[cfg(windows)]
-        let note = hold_aside(&original).ok();
-        #[cfg(windows)]
-        let same = note.as_ref().is_some_and(|note| note.read().is_ok_and(|now| now == bytes));
-        #[cfg(not(windows))]
-        let same = fs::read(&original).map(|now| now == bytes).unwrap_or(false);
-        #[cfg(test)]
-        fire_step("original-read", &original);
-        if same {
-            done.push(removed(held, claimed)?);
-        } else {
-            drop(held);
-            done.push(keep_as_copy(&claimed, &original).map(Recovered::Copied).unwrap_or(Recovered::Left(claimed)));
-        }
-        #[cfg(windows)]
-        drop(note);
     }
-    Ok(done)
+    // Windows: the note at the path is held too, without following a link, from before it is
+    // read until the aside is removed, so it can be neither written, moved nor deleted in
+    // between, and a link or a folder there is no note. A note that cannot be held keeps the
+    // aside, as a conflicted copy (S1208 SF review r4). Elsewhere it is read by its path, as
+    // before.
+    #[cfg(windows)]
+    let note = hold_aside(&original).ok();
+    #[cfg(windows)]
+    let same = note.as_ref().is_some_and(|note| note.read().is_ok_and(|now| now == bytes));
+    #[cfg(not(windows))]
+    let same = fs::read(&original).map(|now| now == bytes).unwrap_or(false);
+    #[cfg(test)]
+    fire_step("original-read", &original);
+    if same {
+        done.push(removed(held, claimed)?);
+    } else {
+        drop(held);
+        done.push(keep_as_copy(&claimed, &original).map(Recovered::Copied).unwrap_or(Recovered::Left(claimed)));
+    }
+    #[cfg(windows)]
+    drop(note);
+    Ok(())
 }
 
 /// A held aside [`recover_asides`] found nothing to keep of, removed through its hold. On Windows
@@ -1303,6 +1445,10 @@ fn claim_path(original: &Path, machine: &str, sealed: &str) -> PathBuf {
 /// Whether an exchange failed because the file system has no `RENAME_EXCHANGE`
 /// (EINVAL, ENOSYS, EOPNOTSUPP: NFS, SMB, most FUSE, 9p).
 pub fn exchange_refused(err: &io::Error) -> bool {
+    // Windows: [`rename_with`]'s own refusal of an exchange (`ERROR_NOT_SUPPORTED`).
+    #[cfg(windows)]
+    return err.raw_os_error() == Some(crate::win::ERROR_NOT_SUPPORTED);
+    #[cfg(not(windows))]
     flag_refused(err)
 }
 
@@ -1516,6 +1662,56 @@ fn sync_file(file: &fs::File) -> io::Result<()> {
     SYNC_TIME.with(|v| v.set(v.get() + start.elapsed()));
     result
 }
+/// A new file at `path` for writing, created exclusively. Windows: in a held folder relative to its
+/// handle ([`crate::win::create_new`]; S1208 SF review r5). Elsewhere `create_new`, as before.
+fn create_new(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    return crate::win::create_new(path);
+    #[cfg(not(windows))]
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Remove the file at `path`. Windows: in a held folder relative to its handle.
+fn remove_path(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return crate::win::remove_file(path);
+    #[cfg(not(windows))]
+    fs::remove_file(path)
+}
+
+/// Rename `from` over `to`, replacing a file there. Windows: between held folders relative to
+/// their handles.
+fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return crate::win::rename(from, to, true);
+    #[cfg(not(windows))]
+    fs::rename(from, to)
+}
+
+/// A new folder at `path`, only while nothing has the name (a folder already there is
+/// `AlreadyExists`). Windows: in a held folder relative to its handle (S1208 SF review r5).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn create_dir_new(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return crate::win::create_dir(path);
+    #[cfg(not(windows))]
+    fs::create_dir(path)
+}
+
+/// Remove the file or folder at `path` with everything in it, never through a link (one is
+/// removed itself). Windows: in a held folder relative to its handle, folder by folder.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return crate::win::remove_tree(path);
+    #[cfg(not(windows))]
+    if fs::symlink_metadata(path)?.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
 /// Unix exposes directory fsync; std has no equivalent on other targets.
 fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -1534,6 +1730,47 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 /// Remove abandoned write temps without following links or deleting active writes.
 /// Each live process owns temps bearing its PID; startup never steals those files.
 pub fn sweep_temps(root: &Path) -> io::Result<usize> {
+    #[cfg(windows)]
+    return sweep_held(root, root);
+    #[cfg(not(windows))]
+    sweep_by_path(root)
+}
+
+/// Windows: [`sweep_temps`] walking the vault through held folders, as [`recover_held`] does
+/// (S1208 SF review r5): a temp is removed relative to the held folder it was listed in, and a
+/// folder below that cannot be held (swapped for a junction after it was listed) is skipped.
+#[cfg(windows)]
+fn sweep_held(root: &Path, dir: &Path) -> io::Result<usize> {
+    let _held = match hold_tree(root, dir) {
+        Ok(held) => held,
+        Err(_) if dir != root => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    let children = crate::win::children(dir)?;
+    #[cfg(test)]
+    fire_step("listed", dir);
+    let mut removed = 0;
+    for (name, kind) in children {
+        let text = name.to_string_lossy();
+        match kind {
+            // The same folders as on Linux: `.grove` is swept, other hidden folders are not.
+            crate::win::ChildKind::Folder if !(skip_dir(&text) && !is_config_dir(&text)) => removed += sweep_held(root, &dir.join(&name))?,
+            crate::win::ChildKind::File => {
+                if let Some(pid) = temp_owner(&text) {
+                    if !(pid == std::process::id() || process_alive(pid)) {
+                        remove_path(&dir.join(&name))?;
+                        removed += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(removed)
+}
+
+#[cfg(not(windows))]
+fn sweep_by_path(root: &Path) -> io::Result<usize> {
     let mut removed = 0;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -1547,7 +1784,7 @@ pub fn sweep_temps(root: &Path) -> io::Result<usize> {
             // handle, for the allowlisted files only.
             let skipped = skip_dir(&name) && !is_config_dir(&name);
             if !skipped {
-                removed += sweep_temps(&entry.path())?;
+                removed += sweep_by_path(&entry.path())?;
             }
         } else if let Some(pid) = kind.is_file().then(|| temp_owner(&name)).flatten() {
             let live = pid == std::process::id() || process_alive(pid);
@@ -1655,6 +1892,8 @@ pub fn tmp_dir(label: &str) -> Tmp {
 mod tests {
     use super::*;
 
+    // The Unix fallbacks; Windows has none (S1208 SF review r5).
+    #[cfg(unix)]
     #[test]
     fn the_last_no_replace_fallback_never_replaces_a_file_that_appears_meanwhile() {
         // S1208 RA review r3: with neither RENAME_NOREPLACE nor hard links (some FUSE), the last
@@ -1697,6 +1936,8 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
+    // The Unix fallbacks; Windows has none (S1208 SF review r5).
+    #[cfg(unix)]
     #[test]
     fn a_move_that_cannot_be_published_atomically_keeps_its_source() {
         // S1208 RA review r4: the last resort copied the bytes into an exclusive file, checked
@@ -2062,6 +2303,69 @@ mod tests {
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert!(err.contains("could not be held") && err.contains("could not be put back") && err.contains(&kept[0]), "{err}");
         assert_eq!(fs::read_to_string(dir.path.join(&kept[0])).unwrap(), "old");
+    }
+
+    /// S1208 SF review r5: the save with no base Windows makes, run on Linux. The new bytes always
+    /// go in (unless a file takes the empty path), and the version they displace is removed only
+    /// when it is exactly what the caller read; any other is kept as a conflicted copy.
+    #[test]
+    fn a_replace_keeping_never_loses_a_version_it_did_not_read() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                on_step("before-aside", None);
+                on_step("before-publish", None);
+                fail_step("aside-hold", None);
+            }
+        }
+        let _reset = Reset;
+        let dir = tmp_dir("replace-keeping");
+        let note = dir.path.join("A.md");
+        let copies = |dir: &Path| {
+            let mut found: Vec<(String, String)> = fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains("conflicted copy"))
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read_to_string(e.path()).unwrap()))
+                .collect();
+            found.sort();
+            found
+        };
+        let hidden = |dir: &Path| {
+            fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(ASIDE_MARK) || n.contains(TEMP_MARK)).collect::<Vec<_>>()
+        };
+        // What was read is what it displaces: replaced, nothing kept.
+        fs::write(&note, "old").unwrap();
+        assert!(matches!(replace_keeping(&note, Some(b"old"), b"new").unwrap(), Replaced::Written(_, None)));
+        assert_eq!(fs::read_to_string(&note).unwrap(), "new");
+        assert!(copies(&dir.path).is_empty() && hidden(&dir.path).is_empty());
+        // Another program wrote after the read: replaced, and its version kept.
+        on_step("before-aside", Some(Box::new(|path| fs::write(path, "theirs").unwrap())));
+        let Replaced::Written(_, Some(kept)) = replace_keeping(&note, Some(b"new"), b"mine").unwrap() else { panic!("not kept") };
+        assert_eq!(fs::read_to_string(&note).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "theirs");
+        fs::remove_file(&kept).unwrap();
+        // No file was read, but one is there: replaced, and kept.
+        let Replaced::Written(_, Some(kept)) = replace_keeping(&note, None, b"fresh").unwrap() else { panic!("not kept") };
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "mine");
+        fs::remove_file(&kept).unwrap();
+        // A file takes the empty path before the new bytes go in: it stays, and the version set
+        // aside is kept too.
+        on_step("before-publish", Some(Box::new(|path| fs::write(path, "newcomer").unwrap())));
+        let Replaced::Taken(Some(kept)) = replace_keeping(&note, Some(b"fresh"), b"lost").unwrap() else { panic!("not taken") };
+        assert_eq!(fs::read_to_string(&note).unwrap(), "newcomer");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "fresh");
+        fs::remove_file(&kept).unwrap();
+        // It cannot be held: put back, nothing written, the error itself.
+        fail_step("aside-hold", Some(5));
+        let err = replace_keeping(&note, Some(b"newcomer"), b"x").err().unwrap().to_string();
+        assert!(err.contains("could not be held") && err.contains("put back as it was"), "{err}");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "newcomer");
+        // No file at all: written.
+        fs::remove_file(&note).unwrap();
+        assert!(matches!(replace_keeping(&note, None, b"first").unwrap(), Replaced::Written(_, None)));
+        assert_eq!(fs::read_to_string(&note).unwrap(), "first");
+        assert!(copies(&dir.path).is_empty() && hidden(&dir.path).is_empty(), "{:?} {:?}", copies(&dir.path), hidden(&dir.path));
     }
 
     /// S1208 SF review r1: a watcher event under the vault is inside it however Windows spells

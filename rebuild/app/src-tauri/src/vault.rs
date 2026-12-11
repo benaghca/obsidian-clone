@@ -886,6 +886,8 @@ impl Vault {
         };
         let taken = |err: &std::io::Error| err.kind() == std::io::ErrorKind::AlreadyExists || (cfg!(unix) && err.raw_os_error() == Some(17));
         if editor_form(&moved).as_deref() == Some(base) {
+            #[cfg(test)]
+            fsutil::fire_step("before-publish", full);
             return match fsutil::publish_staged(staged, full) {
                 Ok(receipt) => {
                     let _ = held.remove();
@@ -893,7 +895,16 @@ impl Vault {
                     Ok(BasedWrite::Saved)
                 }
                 Err(err) if taken(&err) => {
-                    let _ = held.remove();
+                    // Windows: the version set aside matched the editor's base only once
+                    // normalized, and was never compared with the file that took the path: it is
+                    // kept beside it as a conflicted copy (S1208 SF review r5). Linux removes it,
+                    // as before.
+                    if cfg!(windows) {
+                        drop(held);
+                        fsutil::keep_as_copy(&aside, full).map_err(|err| kept_at(&err))?;
+                    } else {
+                        let _ = held.remove();
+                    }
                     self.found_instead(full)
                 }
                 Err(err) => {
@@ -935,6 +946,24 @@ impl Vault {
             None => None,
         };
         let written = self.observe_format(rel, existing.as_deref()).apply(content);
+        // Windows: the note at the path is moved aside and held, the new text goes in only while
+        // the path is free, and the version it displaced is removed only when it is exactly what
+        // was read above; any other is kept beside the note as a conflicted copy, and a file that
+        // took the path meanwhile stays (a conflict). Linux renames over the note, as before, and
+        // a version written there after the read above is replaced unseen (S1208 SF review r5).
+        #[cfg(windows)]
+        let receipt = match fsutil::replace_keeping(full, existing.as_deref().map(str::as_bytes), written.as_bytes()) {
+            Ok(fsutil::Replaced::Written(receipt, _kept)) => receipt,
+            Ok(fsutil::Replaced::Taken(_kept)) => {
+                self.index.refresh_path(&self.root, rel);
+                return Ok(NoteWrite::Conflict { preserved: None, version: None });
+            }
+            Err(err) => {
+                self.index.refresh_path(&self.root, rel);
+                return Err(err.to_string());
+            }
+        };
+        #[cfg(not(windows))]
         let receipt = atomic_write(full, written.as_bytes()).map_err(|e| e.to_string())?;
         let md = receipt.metadata();
         self.index.upsert_note(&self.root, rel, &written, Stamp::of(md));
@@ -1115,9 +1144,19 @@ impl Vault {
         if full.exists() {
             return Err(format!("already exists: {rel}"));
         }
-        // Windows: every folder made relative to the one above, none through a link or junction
-        // (S1208 SF review r4); elsewhere `create_dir_all`, as before.
-        let _anchor = fsutil::anchor(&self.root, &full, true)?;
+        // Windows: the folders above made relative to each other, none through a link or junction
+        // (S1208 SF review r4), and the new folder itself only while its name is free, so one
+        // another program made first is "already exists" (review r5). Elsewhere `create_dir_all`,
+        // as before.
+        if cfg!(windows) {
+            let _anchor = fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &full), true)?;
+            fsutil::create_dir_new(&full).map_err(|err| match err.kind() {
+                std::io::ErrorKind::AlreadyExists => format!("already exists: {rel}"),
+                _ => err.to_string(),
+            })?;
+        } else {
+            let _anchor = fsutil::anchor(&self.root, &full, true)?;
+        }
         self.index.refresh_path(&self.root, &rel);
         self.remember_id(&rel);
         Ok(self.entry_for(&rel))
@@ -1138,6 +1177,7 @@ impl Vault {
             return Err("can't move a folder into itself".into());
         }
         // Windows names ignore case: `Note.md` to `note.md` is the same file under a new name.
+        // Only lets the rename past the check below; the rename itself never replaces on Windows.
         #[cfg(windows)]
         let case_only = to_rel.to_lowercase() == from_rel.to_lowercase() && crate::win::same_file(&from_full, &to_full);
         #[cfg(not(windows))]
@@ -1146,9 +1186,11 @@ impl Vault {
             return Err(format!("already exists: {to_rel}"));
         }
         let _to = fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &to_full), true)?;
-        // Windows: only while the new name is free, so a file that arrives after the check stays;
-        // a change of case only renames the entry onto its own name (S1208 SF review r4).
-        if cfg!(windows) && !case_only {
+        // Windows: only while the new name is free, so a file that arrives after the check stays
+        // (S1208 SF review r4). A change of case only goes the same way (review r5): the file
+        // system lets an entry take its own name in another case without replacing, and a
+        // distinct file at that name (a case-sensitive folder) makes it fail.
+        if cfg!(windows) {
             fsutil::move_noreplace(&from_full, &to_full).map_err(|err| match err.kind() {
                 std::io::ErrorKind::AlreadyExists => format!("already exists: {to_rel}"),
                 _ => err.to_string(),
@@ -1179,7 +1221,11 @@ impl Vault {
         if !full.exists() {
             return Err(format!("no such file: {path}"));
         }
-        if permanent {
+        if permanent && cfg!(windows) {
+            // Relative to the held folder, folder by folder, a link removed itself (S1208 SF
+            // review r5).
+            fsutil::remove_tree(&full).map_err(|e| e.to_string())?;
+        } else if permanent {
             // symlink_metadata: a symlink is removed itself, never followed.
             let md = fs::symlink_metadata(&full).map_err(|e| e.to_string())?;
             if md.is_dir() {
@@ -1811,7 +1857,10 @@ mod tests {
     }
 
     /// Clears the publish test hooks on drop, so a failing assertion does not leak them.
+    // Only the Unix fallback tests use it (S1208 SF review r5).
+    #[cfg(unix)]
     struct PublishHooks;
+    #[cfg(unix)]
     impl Drop for PublishHooks {
         fn drop(&mut self) {
             fsutil::refuse_noreplace(None);
@@ -1832,6 +1881,8 @@ mod tests {
     /// A filesystem that refuses `renameat2(RENAME_NOREPLACE)` (NFS, FUSE, 9p: EINVAL, ENOSYS,
     /// EOPNOTSUPP) still creates notes, as main did, and never replaces an existing file:
     /// neither one that was there before nor one that appears while the create is under way.
+    // The Unix fallbacks; Windows has none (S1208 SF review r5).
+    #[cfg(unix)]
     #[test]
     fn create_falls_back_when_the_filesystem_refuses_noreplace() {
         let _hooks = PublishHooks;
@@ -1856,6 +1907,8 @@ mod tests {
         assert!(temps_in(&dir.path).is_empty(), "temps left: {:?}", temps_in(&dir.path));
     }
 
+    // The Unix fallbacks; Windows has none (S1208 SF review r5).
+    #[cfg(unix)]
     #[test]
     fn create_fallback_never_overwrites_an_existing_file() {
         let _hooks = PublishHooks;
@@ -1882,6 +1935,8 @@ mod tests {
     }
 
     /// Any other publish error is still the create's error, as before: no fallback, nothing left.
+    // The Unix fallbacks; Windows has none (S1208 SF review r5).
+    #[cfg(unix)]
     #[test]
     fn create_reports_other_publish_errors() {
         let _hooks = PublishHooks;
@@ -2076,6 +2131,9 @@ mod tests {
             fsutil::fail_step("aside-hold", None);
             fsutil::on_step("before-anchor", None);
             fsutil::on_step("original-read", None);
+            fsutil::on_step("anchored", None);
+            fsutil::on_step("listed", None);
+            fsutil::on_step("before-publish", None);
             fsutil::fail_claim_lookup(None);
             fsutil::crash_at(None);
         }
@@ -2235,6 +2293,8 @@ mod tests {
         }
     }
 
+    // The Unix fallbacks; Windows has none (S1208 SF review r5).
+    #[cfg(unix)]
     #[test]
     fn without_an_atomic_no_replace_publish_a_save_is_refused_and_the_note_left_whole() {
         // S1208 RA review r4: with no RENAME_EXCHANGE, no RENAME_NOREPLACE and no hard links, the
@@ -2343,6 +2403,8 @@ mod tests {
         assert!(files.iter().any(|(_, bytes)| bytes == b"the note\n"), "the note is gone: {files:?}");
     }
 
+    // The Unix fallbacks; Windows has none (S1208 SF review r5).
+    #[cfg(unix)]
     #[test]
     fn recovery_without_rename_noreplace_claims_an_aside_in_one_step() {
         // S1208 RA review r6: without RENAME_NOREPLACE (NFS) the claim fell back to a hard link to
@@ -2367,6 +2429,8 @@ mod tests {
         assert!(files.iter().any(|(_, bytes)| bytes == b"the note\n"), "the note is gone: {done:?} {files:?}");
     }
 
+    // The Unix fallbacks; Windows has none (S1208 SF review r5).
+    #[cfg(unix)]
     #[test]
     fn a_claim_whose_target_cannot_be_looked_up_leaves_the_aside() {
         // S1208 RA review r7: without RENAME_NOREPLACE the claim renames onto its fresh name once
@@ -3899,6 +3963,189 @@ mod tests {
         assert_eq!(vault.read_note(&format!("{folder}/A.md")).unwrap(), "long");
         vault.create_note(&format!("{folder}/B.md"), "new").unwrap();
         assert_eq!(fs::read_to_string(dir.path.join(&folder).join("B.md")).unwrap(), "new");
+    }
+
+    /// S1208 SF review r5 (Windows): the walks at vault open (temp sweep, recovery) hold each folder
+    /// before they list it, and the folder below before they walk it. A folder swapped for a
+    /// junction to a folder outside after it was listed is not walked: a dead temp there and an
+    /// aside whose note holds its bytes are both left. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_swapped_after_it_was_listed_is_not_walked_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("walk-swap");
+        let outside = tmp_dir("walk-outside");
+        let me = fsutil::machine_tag().expect("this machine has an id");
+        fs::create_dir(dir.path.join("sub")).unwrap();
+        fs::write(outside.path.join(format!(".A.md.4000000000.5{}", fsutil::TEMP_MARK)), "temp").unwrap();
+        fs::write(outside.path.join(format!(".A.md.{me}.{}.4000000000.12{}", fsutil::seal(b"grove placeholder 12 12\n"), fsutil::ASIDE_MARK)), "the note\n").unwrap();
+        fs::write(outside.path.join("A.md"), "the note\n").unwrap();
+        let before = all_files(&outside.path);
+        let swap = |vault: PathBuf, target: PathBuf| -> Box<dyn FnMut(&Path)> {
+            Box::new(move |_| {
+                fs::rename(vault.join("sub"), vault.join("sub-moved")).unwrap();
+                fsutil::junction(&target, &vault.join("sub"));
+            })
+        };
+        let restore = |vault: &Path| {
+            fs::remove_dir(vault.join("sub")).unwrap();
+            fs::rename(vault.join("sub-moved"), vault.join("sub")).unwrap();
+        };
+        fsutil::on_step("listed", Some(swap(dir.path.clone(), outside.path.clone())));
+        assert_eq!(fsutil::sweep_temps(&dir.path).unwrap(), 0);
+        assert_eq!(all_files(&outside.path), before);
+        restore(&dir.path);
+        fsutil::on_step("listed", Some(swap(dir.path.clone(), outside.path.clone())));
+        let done = fsutil::recover_asides(&dir.path).unwrap();
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(all_files(&outside.path), before);
+        restore(&dir.path);
+    }
+
+    /// S1208 SF review r5 (Windows): an empty folder a change is made in is turned into a junction
+    /// to a folder outside where it is, after Grove held it. The change's file calls go through the
+    /// held handle, never the folder's path again, so nothing lands outside: a rename into it, and
+    /// a new note in it. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn an_empty_held_folder_turned_into_a_junction_does_not_redirect_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("inplace-vault");
+        let outside = tmp_dir("inplace-outside");
+        fs::create_dir(dir.path.join("dest")).unwrap();
+        fs::create_dir(dir.path.join("empty")).unwrap();
+        fs::write(dir.path.join("A.md"), "mine\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        // "anchored" fires once each folder is held: for the rename, first the folder moved from,
+        // then the one moved to, which is the one converted.
+        let (dest, target) = (dir.path.join("dest"), outside.path.clone());
+        fsutil::on_step(
+            "anchored",
+            Some(Box::new(move |_| {
+                let (dest, target) = (dest.clone(), target.clone());
+                fsutil::on_step("anchored", Some(Box::new(move |_| crate::win::make_junction_in_place(&dest, &target).unwrap())));
+            })),
+        );
+        let _ = vault.rename_path("A.md", "dest/A.md");
+        assert_eq!(fs::read_dir(&outside.path).unwrap().count(), 0, "a file landed outside the vault");
+        let target = outside.path.clone();
+        fsutil::on_step("anchored", Some(Box::new(move |held| crate::win::make_junction_in_place(held, &target).unwrap())));
+        let _ = vault.create_note("empty/B.md", "new\n");
+        assert_eq!(fs::read_dir(&outside.path).unwrap().count(), 0, "a file landed outside the vault");
+    }
+
+    /// S1208 SF review r5 (Windows): a save with no base (the bridge's plain save) whose note
+    /// another program rewrote after Grove read it. The new text goes in, and the version it
+    /// displaced is kept as a conflicted copy, never lost. Compiled, not run, on Linux (which
+    /// renames over the note, as before).
+    #[cfg(windows)]
+    #[test]
+    fn a_save_with_no_base_keeps_a_version_written_after_its_read_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("unbased-keep");
+        fs::write(dir.path.join("A.md"), "old\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        fsutil::on_step("before-aside", Some(Box::new(|path| fs::write(path, "theirs\n").unwrap())));
+        vault.write_note("A.md", "mine\n").unwrap();
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "mine\n");
+        let copies: Vec<_> = all_files(&dir.path).into_iter().filter(|(name, _)| name.contains("conflicted copy")).collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(copies[0].1, b"theirs\n");
+        assert!(asides_in(&dir.path).is_empty() && temps_in(&dir.path).is_empty());
+    }
+
+    /// S1208 SF review r5 (Windows): an editor save whose publish finds a file put at the empty
+    /// path keeps the version it set aside (which matched the base only once normalized) as a
+    /// conflicted copy, and gives the editor the newcomer. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_based_save_keeps_its_set_aside_version_when_a_file_takes_the_path_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("based-collision");
+        fs::write(dir.path.join("A.md"), "seen\r\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        fsutil::on_step("before-publish", Some(Box::new(|path| fs::write(path, "newcomer\n").unwrap())));
+        assert_eq!(based(&mut vault, "A.md", "mine\n", "seen\n"), Ok(BasedWrite::Changed("newcomer\n".into())));
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "newcomer\n");
+        let copies: Vec<_> = all_files(&dir.path).into_iter().filter(|(name, _)| name.contains("conflicted copy")).collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(copies[0].1, b"seen\r\n");
+        assert!(asides_in(&dir.path).is_empty() && temps_in(&dir.path).is_empty());
+    }
+
+    /// S1208 SF review r5 (Windows): in a case-sensitive folder, `A.md` and `a.md` are two names
+    /// of one file (a hard link), so a rename between them passes as a change of case; then `a.md`
+    /// becomes a file of its own. The rename never replaces it. Skipped where a folder cannot be
+    /// made case-sensitive. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_case_only_rename_never_replaces_a_distinct_file_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("case-sensitive");
+        let folder = dir.path.join("cs");
+        fs::create_dir(&folder).unwrap();
+        let enabled = std::process::Command::new("fsutil.exe")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(&folder)
+            .arg("enable")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !enabled {
+            eprintln!("skipped: this Windows cannot make a folder case-sensitive");
+            return;
+        }
+        fs::write(folder.join("A.md"), "mine\n").unwrap();
+        fs::hard_link(folder.join("A.md"), folder.join("a.md")).unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        // The first hold (the folder moved from) comes before the check; the second (the folder
+        // moved to) after it, and that is when `a.md` becomes another file.
+        let other = folder.join("a.md");
+        fsutil::on_step(
+            "before-anchor",
+            Some(Box::new(move |_| {
+                let other = other.clone();
+                fsutil::on_step(
+                    "before-anchor",
+                    Some(Box::new(move |_| {
+                        fs::remove_file(&other).unwrap();
+                        fs::write(&other, "theirs\n").unwrap();
+                    })),
+                );
+            })),
+        );
+        assert!(vault.rename_path("cs/A.md", "cs/a.md").is_err());
+        assert_eq!(fs::read_to_string(folder.join("A.md")).unwrap(), "mine\n");
+        assert_eq!(fs::read_to_string(folder.join("a.md")).unwrap(), "theirs\n");
+    }
+
+    /// S1208 SF review r5 (Windows): a move without replacing that the file system refuses has no
+    /// fallback there (no link and unlink, no check and replace): the new note is not created.
+    /// Compiled, not run, on Linux (whose fallbacks the tests above cover).
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_no_replace_move_has_no_fallback_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("no-fallback");
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        fsutil::refuse_noreplace(Some(50));
+        assert!(vault.create_note("A.md", "new\n").is_err());
+        fsutil::refuse_noreplace(None);
+        assert!(!dir.path.join("A.md").exists());
+        assert!(temps_in(&dir.path).is_empty());
+    }
+
+    /// S1208 SF review r5 (Windows): a folder another program makes first, after Grove checked the
+    /// name was free, is "already exists", never taken for the one Grove made. Compiled, not run,
+    /// on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_folder_another_program_made_first_already_exists_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("folder-race");
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        let at = dir.path.join("New");
+        fsutil::on_step("anchored", Some(Box::new(move |_| fs::create_dir(&at).unwrap())));
+        assert!(vault.create_folder("New").unwrap_err().contains("already exists"));
     }
 }
 

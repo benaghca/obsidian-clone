@@ -108,18 +108,46 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
   edit, new note, new file, new folder, rename or delete first opens every folder from the vault
   down to the one it changes, each inside the one above, refusing a symbolic link or junction on
   the way, and holds them so that no other program can move or delete them until the change is
-  done. A folder swapped for a link to somewhere outside the vault after Grove checked the path
-  is refused, so a change never lands outside the vault through it. A folder another program
-  holds open with delete access (in the middle of moving it, say) makes the change fail. The
-  vault folder's own path is trusted, as on Linux.
+  done. Every file step of the change (the temporary file, the move aside, putting the new file
+  in, moving back, the conflicted copy, a removal, a new folder) is then made inside those held
+  folders by their handles, never by their paths again. So a folder swapped for a link to
+  somewhere outside the vault before Grove holds it is refused, and one turned into a junction
+  where it stands afterwards does not redirect the change. A folder another program holds open
+  with delete access (in the middle of moving it, say) makes the change fail. Grove's first read
+  of a note before an ordinary save still goes by its path, and the vault folder's own path is
+  trusted, as on Linux. When the vault opens, the cleanup of Grove's leftover temporary files and
+  the recovery of interrupted saves walk the vault the same way, folder by folder, each held
+  before it is listed; a folder that cannot be held (swapped for a junction meanwhile) is
+  skipped.
+- **A save without a base** (a Bases cell or view, and other writes that do not come from the
+  editor) moves the old note aside and holds it too. The new text goes in only while the path is
+  free; the old version is removed only when it is exactly what Grove read before writing, and
+  otherwise kept beside the note as a conflicted copy. A file another program puts at the path
+  in that moment stays, and the save reports that the note changed on disk. On Linux such a save
+  renames over the note, as it always has: a version another program wrote between Grove's read
+  and its write is replaced unseen there. The one place Grove replaces a file without keeping
+  what it displaces, on Windows as on Linux, is an attachment it was asked to replace (pasting or
+  dropping a file over an existing one and choosing to replace it).
 - **Renames and moves to the trash never replace.** A file that arrives at the new name, or at
   the trash name, after Grove checked that it was free makes the move fail, and both files stay.
-  A rename that only changes the case of a name still works. A new file Grove was not asked to
-  replace is put in only while its name is free.
+  A rename that only changes the case of a name goes the same way: Windows lets an entry take
+  its own name in another case, and a distinct file at that name (in a case-sensitive folder)
+  makes the rename fail. A new file Grove was not asked to replace, and a new folder, are put in
+  only while the name is free; a folder another program made there first is "already exists".
+  Where the file system cannot rename without replacing at all, these fail; Grove has no fallback
+  on Windows.
+- **Conflicted copies** keep the note's extension, so they show in the file list and in search
+  like any note (`Note (conflicted copy 2026-12-11 0930).md`). Grove never removes them: each
+  property edit retry, save and recovery that keeps a version adds one, so several can gather
+  next to a busy note. Up to 50 can share one minute's name; after that the version stays at its
+  hidden `.grove-aside` name for the next vault open.
 - **Cloud files (OneDrive and other providers).** Where Grove opens a file or folder without
-  following links (restores, recovery, history, holding a note), a cloud file is used only when
-  all of it is on this PC; one not yet downloaded, and any other kind of reparse point, is
-  refused rather than followed. Opening a note in the editor downloads it as usual.
+  following links (restores, recovery, history, holding a note, and every folder above a note it
+  changes), a cloud file or folder is used only when all of it is on this PC; one not yet
+  downloaded, and any other kind of reparse point, is refused rather than followed. Opening a note
+  in the editor downloads that note, but not necessarily its folder: in a OneDrive folder that is
+  only partly on this PC, saving, renaming or deleting a note there can fail until the folder is
+  made available offline ("Always keep on this device"). Not tried on Windows yet.
 - **Settings in `.obsidian`**: Windows cannot swap two files in one step, so Grove does not
   replace an existing `.obsidian` settings file (Obsidian could lose a change it makes at the
   same moment). A setting changed in Grove applies and is kept in Grove only, so Grove's and
