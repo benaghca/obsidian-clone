@@ -2469,9 +2469,12 @@ mod tests {
         assert!(relocate(&store, "A.md", "B.md").is_err());
         assert!(list(&store, 2, &fast()).is_err());
         assert_eq!(files_under(&outside.path), before);
-        // A clear removes the junction itself, never what it leads to.
-        let _ = clear(&store);
+        // A clear refuses it (a junction is removed as a file, which Windows refuses for a folder
+        // link), and neither the junction nor what it leads to is touched (S1208 SF review r2).
+        assert!(clear(&store).is_err());
         assert_eq!(files_under(&outside.path), before);
+        assert_eq!(fs::read_to_string(outside.path.join("A.md/1.snap")).unwrap(), "outside");
+        assert!(fs::symlink_metadata(hist.path.join("notes")).is_ok());
     }
 
     /// Windows: a folder handle keeps its place when a folder above it is moved and a junction
@@ -3092,10 +3095,13 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "restored");
     }
 
-    /// S1208 SF review r1: the restore Windows takes, with no exchange (the note moved aside,
-    /// judged as the exchange judges the file it displaces, and the restored bytes put in only
-    /// while the path is free), run here through a refused exchange. The outcomes of the exchange
-    /// tests above, a file created meanwhile kept, and no temp or aside left.
+    /// S1208 SF review r1, r2: the restore Windows takes, with no exchange (the note moved aside,
+    /// held, judged as the exchange judges the file it displaces, and the restored bytes put in
+    /// only while the path is free). Linux reaches it through a refused exchange, Windows directly;
+    /// the other writer's version is put in place through the `before-aside` step, which both
+    /// reach. The outcomes of the exchange tests above, a file created meanwhile kept, a failed
+    /// publication put back, a failed rollback reported with the aside's name, and no temp or
+    /// aside left otherwise.
     #[test]
     fn a_restore_without_an_exchange_moves_the_note_aside_and_judges_it() {
         struct Reset;
@@ -3104,6 +3110,9 @@ mod tests {
                 crate::fsutil::refuse_exchange(None);
                 crate::fsutil::before_rename(None);
                 crate::fsutil::on_step("restore-aside", None);
+                crate::fsutil::on_step("before-aside", None);
+                crate::fsutil::fail_step("publish-staged", None);
+                crate::fsutil::fail_step("aside-back", None);
             }
         }
         let _reset = Reset;
@@ -3119,7 +3128,7 @@ mod tests {
             let version = vault.note_version("A.md").unwrap().unwrap();
             crate::fsutil::refuse_exchange(Some(95));
             if let Some(text) = hook {
-                crate::fsutil::before_rename(Some(Box::new(move |path| fs::write(path, text).unwrap())));
+                crate::fsutil::on_step("before-aside", Some(Box::new(move |path| fs::write(path, text).unwrap())));
             }
             let mut kept = Vec::new();
             let result = vault
@@ -3172,6 +3181,34 @@ mod tests {
         assert_eq!(kept, vec!["seen".to_string()]);
         assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "theirs");
         assert!(leftovers(&dir.path).is_empty(), "{:?}", leftovers(&dir.path));
+
+        // Publication fails: the note goes back as it was, and the error says so.
+        let dir = tmp_dir("fr-move-publish");
+        let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        vault.create_note("A.md", "seen").unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        crate::fsutil::refuse_exchange(Some(95));
+        crate::fsutil::fail_step("publish-staged", Some(5));
+        let err = vault.write_note_expected("A.md", "restored", Some(version), &[], &mut |_, _| Ok(())).err().unwrap();
+        assert!(err.contains("put back as it was"), "{err}");
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "seen");
+        assert!(leftovers(&dir.path).is_empty(), "{:?}", leftovers(&dir.path));
+
+        // ...and when even the move back fails, the error names the aside, which keeps the note.
+        let dir = tmp_dir("fr-move-stuck");
+        let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        vault.create_note("A.md", "seen").unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        crate::fsutil::refuse_exchange(Some(95));
+        crate::fsutil::fail_step("publish-staged", Some(5));
+        crate::fsutil::fail_step("aside-back", Some(5));
+        let err = vault.write_note_expected("A.md", "restored", Some(version), &[], &mut |_, _| Ok(())).err().unwrap();
+        let asides: Vec<String> = leftovers(&dir.path).into_iter().filter(|n| n.contains("grove-aside")).collect();
+        assert_eq!(asides.len(), 1, "{:?}", leftovers(&dir.path));
+        assert!(err.contains("could not be put back") && err.contains(&asides[0]), "{err}");
+        assert_eq!(fs::read_to_string(dir.path.join(&asides[0])).unwrap(), "seen");
+        assert!(!dir.path.join("A.md").exists());
+        assert!(grove_temps(&dir.path).is_empty(), "{:?}", grove_temps(&dir.path));
     }
 
     #[test]

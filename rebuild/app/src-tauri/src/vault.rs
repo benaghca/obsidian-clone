@@ -241,6 +241,57 @@ fn open_regular(path: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
+/// A save's or restore's move of the note back from its aside, only while its path is free.
+fn move_back(aside: &Path, full: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(err) = fsutil::injected("aside-back") {
+        return Err(err);
+    }
+    fsutil::move_noreplace(aside, full)
+}
+
+/// `err` after a step failed with the note at its aside: the note is moved back while its path is
+/// free, and the message says so, or says where the note is kept when it cannot go back (S1208 SF
+/// review r2: a failed rollback is reported, never dropped).
+fn back_from_aside(aside: &Path, full: &Path, err: &dyn std::fmt::Display) -> String {
+    match move_back(aside, full) {
+        Ok(()) => format!("{err}; the note was put back as it was"),
+        Err(back) => format!("{err}; the note could not be put back ({back}) and is kept at {}", aside.display()),
+    }
+}
+
+/// Why a note set aside could not be held (Windows: another program has it open for writing).
+fn in_use(err: &std::io::Error) -> String {
+    format!("the note is open in another program ({err}); nothing was written")
+}
+
+/// The identity and text of a held aside ([`fsutil::HeldAside`]), as [`read_displaced`] reads a
+/// path: on Windows through the held handle.
+fn read_held(held: &fsutil::HeldAside) -> Result<(DiskVersion, Option<String>), String> {
+    #[cfg(windows)]
+    {
+        let file = held.file();
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        let version = disk_version(file, &meta)?;
+        if meta.len() > RESTORE_PRESERVE_MAX {
+            return Ok((version, None));
+        }
+        let bytes = held.read().map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > RESTORE_PRESERVE_MAX {
+            return Ok((version, None));
+        }
+        Ok((version, String::from_utf8(bytes).ok()))
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(test)]
+        if let Some(err) = fsutil::injected("aside-read") {
+            return Err(err.to_string());
+        }
+        read_displaced(held.path())
+    }
+}
+
 fn read_displaced(path: &Path) -> Result<(DiskVersion, Option<String>), String> {
     let mut file = open_regular(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -594,6 +645,8 @@ impl Vault {
         preserve: &mut dyn FnMut(&str, &str) -> Result<(), String>,
     ) -> Result<NoteWrite, String> {
         let staged = fsutil::stage_noreplace(full, written.as_bytes()).map_err(|err| err.to_string())?;
+        #[cfg(test)]
+        fsutil::fire_step("before-aside", full);
         let aside = match fsutil::move_aside(full) {
             Ok(aside) => aside,
             Err(err) => {
@@ -610,7 +663,7 @@ impl Vault {
         let taken = |err: &std::io::Error| err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17);
         let put_back = |staged: fsutil::Staged, version: Option<DiskVersion>| {
             fsutil::discard(staged);
-            match fsutil::move_noreplace(&aside, full) {
+            match move_back(&aside, full) {
                 Ok(()) => Ok(NoteWrite::Conflict { preserved: None, version }),
                 Err(err) if taken(&err) => {
                     fsutil::keep_as_copy(&aside, full).map_err(|err| kept_at(&err))?;
@@ -619,19 +672,35 @@ impl Vault {
                 Err(err) => Err(kept_at(&err)),
             }
         };
-        let (version, body) = match read_displaced(&aside) {
+        // Held from here until it is released or put back: on Windows no other program can write
+        // to it meanwhile, so the version judged is the version removed (S1208 SF review r2). One
+        // that still has the note open for writing makes this fail, and the note goes back.
+        let held = match fsutil::hold_aside(&aside) {
+            Ok(held) => held,
+            Err(err) => {
+                fsutil::discard(staged);
+                return Err(back_from_aside(&aside, full, &in_use(&err)));
+            }
+        };
+        #[cfg(test)]
+        fsutil::fire_step("aside-held", &aside);
+        let (version, body) = match read_held(&held) {
             Ok(pair) => pair,
-            Err(_) => return put_back(staged, None),
+            Err(_) => {
+                drop(held);
+                return put_back(staged, None);
+            }
         };
         let norm = body.as_deref().map(crate::history::normalize_editor);
         let seen = version == expected && norm.as_deref() == Some(seen_norm);
         let approved_hit = norm.as_deref().is_some_and(|text| approved.iter().any(|item| item == text));
         if !(seen || approved_hit || body.as_deref().is_some_and(|text| preserve(rel, text).is_ok())) {
+            drop(held);
             return put_back(staged, Some(version));
         }
         match fsutil::publish_staged(staged, full) {
             Ok(receipt) => {
-                let _ = fs::remove_file(&aside);
+                let _ = held.remove();
                 let md = receipt.metadata();
                 self.index.upsert_note(&self.root, rel, written, Stamp::of(md));
                 self.record_own(rel, md);
@@ -641,16 +710,16 @@ impl Vault {
             Err(err) if taken(&err) => {
                 let stored = !seen || body.as_deref().is_some_and(|text| preserve(rel, text).is_ok());
                 if stored {
-                    let _ = fs::remove_file(&aside);
+                    let _ = held.remove();
                 } else {
+                    drop(held);
                     fsutil::keep_as_copy(&aside, full).map_err(|err| kept_at(&err))?;
                 }
                 Ok(NoteWrite::Conflict { preserved: None, version: None })
             }
             Err(err) => {
-                // Put the note back; if even that fails, the aside keeps it for the next open.
-                let _ = fsutil::move_noreplace(&aside, full);
-                Err(err.to_string())
+                drop(held);
+                Err(back_from_aside(&aside, full, &err))
             }
         }
     }
@@ -761,6 +830,8 @@ impl Vault {
     fn replace_moving_aside(&mut self, rel: &str, full: &Path, base: &str, existing: &str, content: &str) -> Result<BasedWrite, String> {
         let written = self.observe_format(rel, Some(existing)).apply(content);
         let staged = fsutil::stage_noreplace(full, written.as_bytes()).map_err(|err| err.to_string())?;
+        #[cfg(test)]
+        fsutil::fire_step("before-aside", full);
         let aside = match fsutil::move_aside(full) {
             Ok(aside) => aside,
             // Removed meanwhile: create it, only while it is still missing.
@@ -785,10 +856,26 @@ impl Vault {
             return Err("injected crash after moving the note aside".into());
         }
         let kept_at = |err: &dyn std::fmt::Display| format!("{err}; the note is kept at {}", aside.display());
-        let moved = match fs::read(&aside) {
+        // Held from here until it is removed or moved back: on Windows no other program can write
+        // to it meanwhile (S1208 SF review r2). Linux: the path, as before; this never fails.
+        let held = match fsutil::hold_aside(&aside) {
+            Ok(held) => held,
+            Err(err) => {
+                fsutil::discard(staged);
+                return Err(back_from_aside(&aside, full, &in_use(&err)));
+            }
+        };
+        #[cfg(test)]
+        fsutil::fire_step("aside-held", &aside);
+        let moved = match held.read() {
             Ok(moved) => moved,
             Err(err) => {
                 fsutil::discard(staged);
+                drop(held);
+                // Windows: the note's path is empty; put the note back (S1208 SF review r2).
+                if cfg!(windows) {
+                    return Err(back_from_aside(&aside, full, &err));
+                }
                 return Err(kept_at(&err));
             }
         };
@@ -796,21 +883,27 @@ impl Vault {
         if editor_form(&moved).as_deref() == Some(base) {
             return match fsutil::publish_staged(staged, full) {
                 Ok(receipt) => {
-                    let _ = fs::remove_file(&aside);
+                    let _ = held.remove();
                     self.saved_over(rel, &written, receipt.metadata(), Some(existing.to_string()));
                     Ok(BasedWrite::Saved)
                 }
                 Err(err) if taken(&err) => {
-                    let _ = fs::remove_file(&aside);
+                    let _ = held.remove();
                     self.found_instead(full)
                 }
                 Err(err) => {
+                    drop(held);
+                    // Windows: say where the note is if it cannot go back (S1208 SF review r2).
+                    if cfg!(windows) {
+                        return Err(back_from_aside(&aside, full, &err));
+                    }
                     // Put the note back; if even that fails, the aside keeps it for the next open.
                     let _ = fsutil::move_noreplace(&aside, full);
                     Err(err.to_string())
                 }
             };
         }
+        drop(held);
         fsutil::discard(staged);
         match fsutil::move_noreplace(&aside, full) {
             Ok(()) => editor_form(&moved).map(BasedWrite::Changed).ok_or_else(|| "the note on disk is not UTF-8".to_string()),
@@ -1940,6 +2033,11 @@ mod tests {
             fsutil::on_step("part-written", None);
             fsutil::on_step("aside-read", None);
             fsutil::on_step("linked", None);
+            fsutil::on_step("before-aside", None);
+            fsutil::on_step("aside-held", None);
+            fsutil::fail_step("publish-staged", None);
+            fsutil::fail_step("aside-back", None);
+            fsutil::fail_step("aside-read", None);
             fsutil::fail_claim_lookup(None);
             fsutil::crash_at(None);
         }
@@ -3510,6 +3608,84 @@ mod tests {
         assert_eq!(out[0].paths, vec!["b.md".to_string()]);
         assert_eq!(out[1].kind, ChangeKind::Modify);
         assert_eq!(out[1].paths, vec!["a.md".to_string()]);
+    }
+
+    /// S1208 SF review r2 (Windows): a program that has the note open for writing, sharing delete
+    /// as most programs do, keeps its handle across Grove's move aside. Grove cannot hold the
+    /// aside against that handle, so it puts the note back and writes nothing, and what the
+    /// program writes afterwards lands in the note. Saves and restores alike. Compiled, not run,
+    /// on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_writer_holding_the_note_keeps_what_it_writes_later_on_windows() {
+        use std::io::{Seek, Write};
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("held-writer");
+        let note = dir.path.join("A.md");
+        fs::write(&note, "seen\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        let mut writer = fs::OpenOptions::new().write(true).open(&note).unwrap();
+        let err = based(&mut vault, "A.md", "mine\n", "seen\n").unwrap_err();
+        assert!(err.contains("open in another program") && err.contains("put back"), "{err}");
+        writer.rewind().unwrap();
+        writer.write_all(b"late\n").unwrap();
+        drop(writer);
+        assert_eq!(fs::read_to_string(&note).unwrap(), "late\n");
+        assert!(asides_in(&dir.path).is_empty() && temps_in(&dir.path).is_empty());
+
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        let mut writer = fs::OpenOptions::new().write(true).open(&note).unwrap();
+        let err = vault.write_note_expected("A.md", "restored", Some(version), &[], &mut |_, _| Ok(())).err().unwrap();
+        assert!(err.contains("open in another program") && err.contains("put back"), "{err}");
+        writer.rewind().unwrap();
+        writer.write_all(b"later\n").unwrap();
+        drop(writer);
+        assert_eq!(fs::read_to_string(&note).unwrap(), "later\n");
+        assert!(asides_in(&dir.path).is_empty() && temps_in(&dir.path).is_empty());
+    }
+
+    /// S1208 SF review r2 (Windows): while Grove holds the aside, no other program can open it for
+    /// writing, move it or delete it. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_aside_cannot_be_written_moved_or_deleted_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("held-aside");
+        let note = dir.path.join("A.md");
+        fs::write(&note, "seen\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        let refused = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::clone(&refused);
+        fsutil::on_step(
+            "aside-held",
+            Some(Box::new(move |aside| {
+                let write = fs::OpenOptions::new().write(true).open(aside);
+                let moved = fs::rename(aside, aside.with_file_name("elsewhere.md"));
+                let removed = fs::remove_file(aside);
+                seen.set(write.is_err() && moved.is_err() && removed.is_err());
+            })),
+        );
+        assert_eq!(based(&mut vault, "A.md", "mine\n", "seen\n"), Ok(BasedWrite::Saved));
+        assert!(refused.get());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "mine\n");
+        assert!(asides_in(&dir.path).is_empty() && !dir.path.join("elsewhere.md").exists());
+    }
+
+    /// S1208 SF review r2 (Windows): a short vault root is kept plain and a long note under it
+    /// canonicalizes to its `\\?\` form; both are still inside the vault, for a note that exists
+    /// and for a new one under a long folder. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn notes_under_a_long_folder_are_inside_a_short_vault_on_windows() {
+        let dir = tmp_dir("long-folder");
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        let folder = (0..6).map(|i| format!("folder-{i}-{}", "x".repeat(40))).collect::<Vec<_>>().join("/");
+        fs::create_dir_all(dir.path.join(&folder)).unwrap();
+        fs::write(dir.path.join(&folder).join("A.md"), "long").unwrap();
+        assert!(dir.path.join(&folder).join("A.md").as_os_str().len() > 260);
+        assert_eq!(vault.read_note(&format!("{folder}/A.md")).unwrap(), "long");
+        vault.create_note(&format!("{folder}/B.md"), "new").unwrap();
+        assert_eq!(fs::read_to_string(dir.path.join(&folder).join("B.md")).unwrap(), "new");
     }
 }
 

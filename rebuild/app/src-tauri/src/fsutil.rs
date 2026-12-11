@@ -171,8 +171,17 @@ fn ensure_inside(root: &Path, full: &Path) -> Result<(), String> {
     let mut probe = full.to_path_buf();
     loop {
         if probe.exists() {
-            let real = canonical(&probe).map_err(|e| e.to_string())?;
-            if !real.starts_with(root) {
+            #[cfg(not(windows))]
+            let inside = canonical(&probe).map_err(|e| e.to_string())?.starts_with(root);
+            // Windows: `canonical` keeps a long or lossy path in its `\\?\` form and gives a short
+            // one plainly, so a root and its descendant can come back spelled two ways. Compared
+            // both in the `\\?\` form, which is lossless (S1208 SF review r2).
+            #[cfg(windows)]
+            let inside = root
+                .to_str()
+                .map(|root| PathBuf::from(verbatim_windows_path(root)))
+                .is_some_and(|root| probe.canonicalize().is_ok_and(|real| real.starts_with(&root)));
+            if !inside {
                 return Err(format!("invalid path: {}", full.display()));
             }
             return Ok(());
@@ -213,8 +222,26 @@ pub(crate) fn plain_windows_path(path: &str) -> Option<String> {
         }
         (rest.to_string(), rest.split('\\').skip(1))
     };
-    let lossless = plain.len() < 248 && !names.filter(|name| !name.is_empty()).any(windows_unsafe_component);
+    let lossless = plain.encode_utf16().count() < 248 && !names.filter(|name| !name.is_empty()).any(windows_unsafe_component);
     lossless.then_some(plain)
+}
+
+/// The `\\?\` form of a plain Windows path, the inverse of [`plain_windows_path`]: `C:\a` is
+/// `\\?\C:\a`, `\\srv\share\a` is `\\?\UNC\srv\share\a`. A path already in a `\\?\` form, or any other
+/// form, is returned as it is. Plain strings, so Linux tests it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn verbatim_windows_path(path: &str) -> String {
+    if path.starts_with(r"\\?\") {
+        return path.to_string();
+    }
+    if let Some(unc) = path.strip_prefix(r"\\") {
+        return format!(r"\\?\UNC\{unc}");
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return format!(r"\\?\{path}");
+    }
+    path.to_string()
 }
 
 /// `path` relative to `root`, `/`-separated, when `path` is inside `root` by a spelling Windows
@@ -242,6 +269,44 @@ pub(crate) fn windows_rel(root: &str, path: &str) -> Option<String> {
         return None;
     }
     root.iter().zip(&path).all(|(a, b)| a.to_lowercase() == b.to_lowercase()).then(|| path[root.len()..].join("/"))
+}
+
+/// The names in one `FILE_FULL_DIR_INFO` buffer. Every record is checked against the buffer
+/// before it is read (S1208 SF review r2): a whole header, an even name length, a name that ends
+/// inside the buffer, and a next offset that moves forward past the header and stays inside. A
+/// record that breaks any of these is an I/O error, never a read past the buffer. Windows lists
+/// folders with it ([`crate::win`]); plain bytes, so Linux tests it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn full_dir_names(bytes: &[u8]) -> io::Result<Vec<Vec<u16>>> {
+    // FILE_FULL_DIR_INFO: NextEntryOffset at 0, FileNameLength at 60, FileName at 68.
+    const NAME_LENGTH: usize = 60;
+    const NAME: usize = 68;
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed directory listing");
+    let u32_at = |at: usize| -> io::Result<usize> {
+        let field = bytes.get(at..at + 4).ok_or_else(bad)?;
+        Ok(u32::from_le_bytes([field[0], field[1], field[2], field[3]]) as usize)
+    };
+    let mut names = Vec::new();
+    let mut at = 0usize;
+    loop {
+        if bytes.len().saturating_sub(at) < NAME {
+            return Err(bad());
+        }
+        let next = u32_at(at)?;
+        let length = u32_at(at + NAME_LENGTH)?;
+        let end = (at + NAME).checked_add(length).ok_or_else(bad)?;
+        if length % 2 != 0 || end > bytes.len() {
+            return Err(bad());
+        }
+        names.push(bytes[at + NAME..end].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect());
+        if next == 0 {
+            return Ok(names);
+        }
+        if next < NAME || next.checked_add(at).is_none_or(|start| start >= bytes.len()) {
+            return Err(bad());
+        }
+        at += next;
+    }
 }
 
 /// A 64-bit file index in the 53 bits a JavaScript number holds exactly: the bits above 53 xored
@@ -318,6 +383,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<WriteReceipt> {
 /// loss (KANBAN_PLAN §4.3). That doubles a write's cost on a real disk (about 4 → 9 ms on
 /// btrfs), so only `set_property`, which runs off the GTK thread, uses it; note and settings
 /// saves run on the main thread and keep the plain write.
+// Windows property edits publish through `replace_if_unchanged` instead (S1208 SF review r2).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn atomic_write_durable(path: &Path, bytes: &[u8]) -> io::Result<WriteReceipt> {
     replace(path, bytes, true)
 }
@@ -568,6 +635,11 @@ pub fn stage_noreplace(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
 /// Publish what [`stage_noreplace`] staged, only while `path` is free. The temp is removed
 /// either way.
 pub fn publish_staged(staged: Staged, path: &Path) -> io::Result<WriteReceipt> {
+    #[cfg(test)]
+    if let Some(err) = injected("publish-staged") {
+        let _ = fs::remove_file(&staged.tmp);
+        return Err(err);
+    }
     match move_noreplace(&staged.tmp, path) {
         Ok(()) => {
             sync_parent(path)?;
@@ -714,6 +786,141 @@ pub fn move_aside(path: &Path) -> io::Result<PathBuf> {
             let _ = fs::remove_file(&aside);
             Err(err)
         }
+    }
+}
+
+/// A note's aside, held while a save or restore judges it and lets it go (S1208 SF review r2).
+///
+/// Windows: opened so that no other program can write to it, move it or delete it for as long as
+/// this lives ([`crate::win::hold`]); its bytes are read through that handle and it is removed
+/// through it, so a writer that still had the note open cannot change it after it was judged.
+/// A program that has it open for writing makes [`hold_aside`] fail, and the caller puts the note
+/// back instead. Elsewhere it is the path, read and removed by name as before.
+pub struct HeldAside {
+    #[cfg_attr(windows, allow(dead_code))]
+    path: PathBuf,
+    #[cfg(windows)]
+    held: crate::win::Held,
+}
+
+pub fn hold_aside(path: &Path) -> io::Result<HeldAside> {
+    Ok(HeldAside {
+        path: path.to_path_buf(),
+        #[cfg(windows)]
+        held: crate::win::hold(path)?,
+    })
+}
+
+impl HeldAside {
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// All its bytes.
+    pub fn read(&self) -> io::Result<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(err) = injected("aside-read") {
+            return Err(err);
+        }
+        #[cfg(windows)]
+        return self.held.read_all();
+        #[cfg(not(windows))]
+        fs::read(&self.path)
+    }
+
+    /// Windows: the held handle its bytes are read from.
+    #[cfg(windows)]
+    pub fn file(&self) -> &fs::File {
+        self.held.file()
+    }
+
+    /// Remove it: on Windows through the held handle, so exactly the file that was judged.
+    pub fn remove(self) -> io::Result<()> {
+        #[cfg(windows)]
+        return self.held.remove();
+        #[cfg(not(windows))]
+        fs::remove_file(&self.path)
+    }
+}
+
+/// Replace the file at `path` with `bytes`, but only while it still holds exactly `expected`, with
+/// no moment in which another writer's version can be replaced (S1208 SF review r2; a Windows
+/// property edit uses it, Linux keeps its rename over the note). The file is moved aside (which
+/// takes exactly the file that was there), held so that no one can write to it, compared with
+/// `expected`, and the new bytes are published only while the path is free.
+///
+/// `Ok(None)` when nothing was replaced and the caller may read again: the file differs from
+/// `expected` (moved back, or kept as a conflicted copy if a file was created at the path
+/// meanwhile), is gone, is open for writing in another program (moved back), or a file was
+/// created at the path while it was empty (that file stays; the aside, which held `expected`, is
+/// removed). An error that leaves the file at its aside names it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn replace_if_unchanged(path: &Path, expected: &[u8], bytes: &[u8]) -> io::Result<Option<WriteReceipt>> {
+    let staged = stage_noreplace(path, bytes)?;
+    #[cfg(test)]
+    fire_step("before-aside", path);
+    let aside = match move_aside(path) {
+        Ok(aside) => aside,
+        Err(err) => {
+            discard(staged);
+            return if err.kind() == io::ErrorKind::NotFound { Ok(None) } else { Err(err) };
+        }
+    };
+    let held = match hold_aside(&aside) {
+        Ok(held) => held,
+        Err(_) => {
+            discard(staged);
+            return aside_back(&aside, path).map(|()| None);
+        }
+    };
+    match held.read() {
+        Ok(now) if now == expected => {}
+        Ok(_) => {
+            drop(held);
+            discard(staged);
+            return aside_back(&aside, path).map(|()| None);
+        }
+        Err(err) => {
+            drop(held);
+            discard(staged);
+            aside_back(&aside, path)?;
+            return Err(err);
+        }
+    }
+    match publish_staged(staged, path) {
+        Ok(receipt) => {
+            let _ = held.remove();
+            Ok(Some(receipt))
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = held.remove();
+            Ok(None)
+        }
+        Err(err) => {
+            drop(held);
+            aside_back(&aside, path)?;
+            Err(err)
+        }
+    }
+}
+
+/// Put a file set aside by [`replace_if_unchanged`] back while its path is free; a file created
+/// there meanwhile stays, and the one set aside is kept as a conflicted copy beside it. An error
+/// names where the file is kept.
+fn aside_back(aside: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    let moved = match injected("aside-back") {
+        Some(err) => Err(err),
+        None => move_noreplace(aside, path),
+    };
+    #[cfg(not(test))]
+    let moved = move_noreplace(aside, path);
+    let kept = |err: io::Error| io::Error::new(err.kind(), format!("{err}; the note is kept at {}", aside.display()));
+    match moved {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => keep_as_copy(aside, path).map(drop).map_err(kept),
+        Err(err) => Err(kept(err)),
     }
 }
 
@@ -976,6 +1183,31 @@ pub fn on_step(name: &'static str, hook: Option<Box<dyn FnMut(&Path)>>) {
 #[cfg(test)]
 thread_local! {
     static STEPS: std::cell::RefCell<Vec<(&'static str, Box<dyn FnMut(&Path)>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FAILS: std::cell::RefCell<Vec<(&'static str, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests only: the next call of step `name` on this thread fails with `errno` (once). `None`
+/// clears it. Steps: `publish-staged` ([`publish_staged`]), `aside-read` ([`HeldAside::read`]),
+/// `aside-back` (a save's or restore's move of the note back from its aside).
+#[cfg(test)]
+pub fn fail_step(name: &'static str, errno: Option<i32>) {
+    FAILS.with(|fails| {
+        let mut fails = fails.borrow_mut();
+        fails.retain(|(step, _)| *step != name);
+        if let Some(errno) = errno {
+            fails.push((name, errno));
+        }
+    });
+}
+
+/// Tests only: the failure armed for step `name`, taken.
+#[cfg(test)]
+pub fn injected(name: &'static str) -> Option<io::Error> {
+    FAILS.with(|fails| {
+        let mut fails = fails.borrow_mut();
+        let at = fails.iter().position(|(step, _)| *step == name)?;
+        Some(io::Error::from_raw_os_error(fails.remove(at).1))
+    })
 }
 
 #[cfg(test)]
@@ -1474,6 +1706,129 @@ mod tests {
             assert_eq!(plain_windows_path(lossy), None, "{lossy}");
         }
         assert_eq!(plain_windows_path(r"\\?\UNC\server\share.\Vault").as_deref(), Some(r"\\server\share.\Vault"));
+    }
+
+    /// S1208 SF review r2: the `\\?\` form containment is compared in, and back; the length limit is
+    /// counted in UTF-16 units, as Windows counts it.
+    #[test]
+    fn verbatim_windows_paths_are_the_inverse_of_plain_ones() {
+        for (plain, verbatim) in [
+            (r"C:\Users\chris\Vault", r"\\?\C:\Users\chris\Vault"),
+            (r"d:\", r"\\?\d:\"),
+            (r"\\server\share\Vault", r"\\?\UNC\server\share\Vault"),
+        ] {
+            assert_eq!(verbatim_windows_path(plain), verbatim);
+            assert_eq!(verbatim_windows_path(verbatim), verbatim);
+            assert_eq!(plain_windows_path(verbatim).as_deref(), Some(plain));
+        }
+        for other in ["/home/chris", r"relative\x", r"\\?\Volume{0b1c}\Vault"] {
+            assert_eq!(verbatim_windows_path(other), other);
+        }
+        // A long descendant is kept verbatim and a short root plain; in the verbatim form the root
+        // is its prefix again.
+        let root = r"\\?\C:\Vault";
+        let long = format!(r"{root}\{}\A.md", "n".repeat(260));
+        assert_eq!(plain_windows_path(&long), None);
+        let plain_root = plain_windows_path(root).unwrap();
+        assert!(long.starts_with(&verbatim_windows_path(&plain_root)));
+        // 200 two-byte letters: 400 bytes, 200 units, under the limit.
+        let accented = format!(r"\\?\C:\{}", "\u{e9}".repeat(200));
+        assert_eq!(plain_windows_path(&accented).as_deref(), Some(&accented[4..]));
+    }
+
+    /// S1208 SF review r2: the Windows directory listing is read record by record within the
+    /// buffer; a malformed record is an error, never a read past it.
+    #[test]
+    fn directory_records_are_read_only_within_the_buffer() {
+        let record = |next: u32, name: &str| {
+            let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut bytes = vec![0u8; 68];
+            bytes[0..4].copy_from_slice(&next.to_le_bytes());
+            bytes[60..64].copy_from_slice(&(wide.len() as u32).to_le_bytes());
+            bytes.extend(wide);
+            while bytes.len() % 8 != 0 {
+                bytes.push(0);
+            }
+            bytes
+        };
+        let names = |bytes: &[u8]| {
+            full_dir_names(bytes).map(|names| names.iter().map(|n| String::from_utf16(n).unwrap()).collect::<Vec<_>>())
+        };
+        let first = record(0, "A.md");
+        let mut two = record(first.len() as u32, "A.md");
+        two.extend(record(0, "Notes"));
+        assert_eq!(names(&two).unwrap(), vec!["A.md".to_string(), "Notes".to_string()]);
+        assert_eq!(names(&record(0, "")).unwrap(), vec![String::new()]);
+        // A short header, an odd name length, a name past the end, a next offset inside the
+        // header, past the end, or overflowing: errors.
+        assert!(names(&first[..40]).is_err());
+        let mut odd = first.clone();
+        odd[60..64].copy_from_slice(&7u32.to_le_bytes());
+        assert!(names(&odd).is_err());
+        let mut long = first.clone();
+        long[60..64].copy_from_slice(&4096u32.to_le_bytes());
+        assert!(names(&long).is_err());
+        for next in [4u32, 0x10_0000, u32::MAX] {
+            let mut bad = first.clone();
+            bad[0..4].copy_from_slice(&next.to_le_bytes());
+            assert!(names(&bad).is_err(), "{next}");
+        }
+        assert!(names(&[]).is_err());
+    }
+
+    /// S1208 SF review r2: the property-edit publication Windows uses, run on Linux. It replaces
+    /// only the bytes it was given, and keeps any other version: one written before the move
+    /// aside stays, and a note it cannot put back is reported with the aside's name.
+    #[test]
+    fn a_replace_if_unchanged_keeps_every_other_version() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                on_step("before-aside", None);
+                fail_step("publish-staged", None);
+                fail_step("aside-back", None);
+                fail_step("aside-read", None);
+            }
+        }
+        let _reset = Reset;
+        let asides = |dir: &Path| {
+            fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(ASIDE_MARK) || n.contains(TEMP_MARK)).collect::<Vec<_>>()
+        };
+        let dir = tmp_dir("riu");
+        let note = dir.path.join("A.md");
+        fs::write(&note, "old").unwrap();
+        assert!(replace_if_unchanged(&note, b"old", b"new").unwrap().is_some());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "new");
+        assert!(asides(&dir.path).is_empty());
+        // Changed before it was moved aside: moved back, nothing replaced.
+        on_step("before-aside", Some(Box::new(|path| fs::write(path, "theirs").unwrap())));
+        assert!(replace_if_unchanged(&note, b"new", b"mine").unwrap().is_none());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "theirs");
+        assert!(asides(&dir.path).is_empty());
+        // Gone: nothing written.
+        fs::remove_file(&note).unwrap();
+        assert!(replace_if_unchanged(&note, b"theirs", b"mine").unwrap().is_none());
+        assert!(!note.exists());
+        // Publication fails: put back, and the error is returned.
+        fs::write(&note, "old").unwrap();
+        fail_step("publish-staged", Some(5));
+        assert!(replace_if_unchanged(&note, b"old", b"new").is_err());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "old");
+        assert!(asides(&dir.path).is_empty());
+        // ...and when it cannot be put back, the error names the aside that keeps it.
+        fail_step("publish-staged", Some(5));
+        fail_step("aside-back", Some(5));
+        let err = replace_if_unchanged(&note, b"old", b"new").err().unwrap().to_string();
+        let kept = asides(&dir.path);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(err.contains(&kept[0]), "{err}");
+        assert_eq!(fs::read_to_string(dir.path.join(&kept[0])).unwrap(), "old");
+        fs::rename(dir.path.join(&kept[0]), &note).unwrap();
+        // The aside cannot be read: put back, the error returned.
+        fail_step("aside-read", Some(5));
+        assert!(replace_if_unchanged(&note, b"old", b"new").is_err());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "old");
+        assert!(asides(&dir.path).is_empty());
     }
 
     /// S1208 SF review r1: a watcher event under the vault is inside it however Windows spells

@@ -509,6 +509,19 @@ impl crate::vault::Vault {
                 return Ok(prepared.result);
             }
             let updated = prepared.text.as_ref().expect("done edit has text");
+            // Windows: published only while the note still holds the bytes read, through a held
+            // aside, so a version another program writes meanwhile is never replaced (S1208 SF
+            // review r2). `None`: it changed; read it again.
+            #[cfg(windows)]
+            let receipt = match fsutil::replace_if_unchanged(&full, text.as_bytes(), updated.as_bytes()) {
+                Ok(Some(receipt)) => receipt,
+                Ok(None) => continue,
+                Err(error) => {
+                    self.index.refresh_path(&self.root, &rel);
+                    return Err(error.to_string());
+                }
+            };
+            #[cfg(not(windows))]
             let receipt = match fsutil::atomic_write_durable(&full, updated.as_bytes()) {
                 Ok(receipt) => receipt,
                 // A directory-fsync error can occur after rename. Reconcile whichever
@@ -718,6 +731,40 @@ mod tests {
             .contains("external3"));
         no_temps(&dir.path);
     }
+    /// S1208 SF review r2: after the read, another program puts a version of the same length in
+    /// place and sets the modified time back, by replacing the file or by writing into it. Size
+    /// and modified time match; the identity check (Linux: inode and ctime; Windows: file index
+    /// and ChangeTime) sees it, and the edit is made on that version, which is kept.
+    #[test]
+    fn a_same_length_version_with_the_old_modified_time_is_not_overwritten() {
+        for replace in [true, false] {
+            let dir = tmp_dir(&format!("k2-same-length-{replace}"));
+            let mut vault = Vault::open(dir.path.clone()).unwrap();
+            vault.create_note("A.md", "---\nstatus: todo\n---\naaaa").unwrap();
+            let mut once = true;
+            BEFORE_STAT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |path| {
+                    if !once {
+                        return;
+                    }
+                    once = false;
+                    let mtime = fs::metadata(path).unwrap().modified().unwrap();
+                    let target = if replace { path.with_file_name("other.tmp") } else { path.to_path_buf() };
+                    fs::write(&target, "---\nstatus: todo\n---\nbbbb").unwrap();
+                    fs::OpenOptions::new().write(true).open(&target).unwrap().set_modified(mtime).unwrap();
+                    if replace {
+                        fs::rename(&target, path).unwrap();
+                    }
+                    assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), mtime);
+                }))
+            });
+            let result = vault.set_property("A.md", &edit("status: todo", "doing"), false).unwrap();
+            BEFORE_STAT.with(|h| *h.borrow_mut() = None);
+            assert_eq!(status(&result), "done");
+            assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "---\nstatus: doing\n---\nbbbb");
+        }
+    }
+
     #[test]
     fn rejects_invalid_paths_bytes_and_large_notes_without_writing() {
         let dir = tmp_dir("k2-refuse");

@@ -250,8 +250,8 @@ every step, as `O_NOFOLLOW` does. A non-surrogate reparse point (a OneDrive plac
 again to fetch its contents, relative to the same handle, and kept only if its file id equals the
 no-follow open's; otherwise 1921 (refused). `win::open_no_follow` (the vault's path-based reads)
 does the same check instead of the unchecked reopen. Tests (Windows only, compiled not run):
-`a_junction_in_the_history_is_refused_on_windows` (record, relocate, list refused; clear removes
-the junction, not its target), `a_folder_handle_ignores_a_junction_put_above_it_on_windows`
+`a_junction_in_the_history_is_refused_on_windows` (record, relocate, list refused; clear is
+refused too and leaves the junction and its target: corrected in r2, see below), `a_folder_handle_ignores_a_junction_put_above_it_on_windows`
 (create, mkdir, rename, list and remove through a held handle after its parent is moved and
 replaced by a junction; Windows may instead refuse that move while the handle is open, and the
 test accepts either), `junctions_are_refused_in_either_folder_on_windows` (`config_io`: read and
@@ -267,7 +267,7 @@ Windows gaps, and its embed parity claim is gone. Linux still passes `Unknown`.
 **4, paths.**
 - `plain_windows_path` now returns the plain form only where it is lossless: no name with a
   trailing dot or space or a device name (`windows_unsafe_component`), and under 248 UTF-16
-  units. Otherwise `canonical` keeps the `\\?\` path, so the vault root and every path compared
+  units (in r1 the code counted UTF-8 bytes; r2 counts UTF-16 units, as written here). Otherwise `canonical` keeps the `\\?\` path, so the vault root and every path compared
   with it is the one Windows opened. (The root the page shows is then the `\\?\` spelling; no
   separate display path was needed.)
 - `rel_of` (the watcher's path to vault-relative mapping) falls back on Windows to `windows_rel`,
@@ -341,7 +341,137 @@ two different names on Linux never pass. `history.rs` imports `std::fs` only on 
 - Frame navigations inside embeds are not guarded on WebView2 (wry has no `FrameNavigationStarting`
   hook); PDFs show the fallback; existing `.obsidian` files are not replaced.
 
+## Review r2 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r2.md` (static, of c415137). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the same 5 lib warnings; none from the test build (a first run caught 4 test-only errors, `unwrap_err` on types without `Debug`, and 4 Windows-only warnings; fixed) |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the same 5 lib warnings (run after a machine reboot, with the scratch shim recreated as before) |
+| Linux `cargo test` | 352 passed, 0 failed, 7 ignored: r1's 348 plus the 4 new tests (names diffed), the same 7 ignored, the same 5 warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+**Blocker, a write through a handle kept open across the move aside could be lost.** A save, a
+restore and (new in r2) a Windows property edit now hold the aside from the moment it is judged
+until it is released: `fsutil::hold_aside` → `win::hold`, which opens the aside without following
+a link, with `DELETE` access and sharing reading only. While that handle is open no other program
+can open the file for writing, move it or delete it; a program that already has it open for
+writing (or deleting) makes the open fail with a sharing violation. The aside's bytes (and, for a
+restore, its identity) are read through that handle, history is stored while it is held, and the
+aside is removed through it (`win::dispose` on the held handle), so the bytes judged are the bytes
+removed. When the hold fails, nothing is judged or removed: the staged bytes are dropped and the
+note is moved back (`back_from_aside`), with an error saying the note is open in another program,
+or naming the aside if it cannot go back. Linux: `HeldAside` is the path; `read` is `fs::read`,
+`remove` is `fs::remove_file`, as before, and `hold_aside` cannot fail. A cloud placeholder aside
+is held through the no-follow handle and read through a second, following open made while the
+name is pinned by the first and checked to be the same file.
+Tests: `a_writer_holding_the_note_keeps_what_it_writes_later_on_windows` (a writer opened with
+std's read/write/delete sharing before the save and before the restore; both put the note back
+and fail; the writer's later bytes are in the note; no aside or temp), and
+`a_held_aside_cannot_be_written_moved_or_deleted_on_windows` (from the new `aside-held` test
+step: open for writing, rename and delete all fail; the save completes). Both Windows only,
+compiled, not run. A writer that gets in after the aside read is exactly what the hold makes
+impossible, so no test can order one there. WINDOWS.md no longer promises unconditional
+preservation: it says what the hold covers and that a program writing other than through the file
+system is out of Grove's sight.
+
+**2, long descendants of a short root.** `ensure_inside` on Windows compares
+`probe.canonicalize()` (always the `\\?\` form on Windows) with the root turned into that form
+(`verbatim_windows_path`, the inverse of `plain_windows_path`, so lossless). A short root kept
+plain and a long descendant kept verbatim are compared in one form. Linux still compares
+`canonical(probe).starts_with(root)`. Tests: `verbatim_windows_paths_are_the_inverse_of_plain_ones`
+(Linux, runs: drive, UNC, round trip, other forms kept, a 260-letter descendant under a short root)
+and `notes_under_a_long_folder_are_inside_a_short_vault_on_windows` (Windows only: read an existing
+note and create a new one under a 300-character folder).
+
+**3, property edit publication.** On Windows `set_property` publishes through
+`fsutil::replace_if_unchanged`: stage, move the note aside, hold it, compare its bytes with the
+bytes the edit was made from, publish only while the path is free, remove the held aside. A
+different version is moved back (or kept as a conflicted copy if a file was created at the path)
+and the edit loop reads again (`continue`, the same three tries, then `Conflict`); a file created
+at the empty path stays and the loop reads it. Linux keeps `atomic_write_durable` (rename over the
+note), unchanged. Test: `a_replace_if_unchanged_keeps_every_other_version` (Linux, runs the Windows
+function: replaced; changed before the move aside, moved back; gone; publication failure put back;
+a failed move back named in the error with the aside keeping the bytes; a failed aside read put
+back).
+
+**4, rollback after a failure past the first move.** Save (Windows): an aside read failure now
+moves the note back no-replace, and a failed publication reports a failed move back with the
+aside's name (`back_from_aside`); Linux keeps both branches as they were (`cfg!(windows)`).
+Restore (Windows directly, Linux in tests only): every failure after the move aside moves the note
+back, and a failed move back is in the error with the aside's name. WINDOWS.md separates a failed
+first move (nothing changed) from a failure after the path was emptied (moved back, or the aside
+named). Tests: the publication-failure and failed-rollback cases in
+`a_restore_without_an_exchange_moves_the_note_aside_and_judges_it` and
+`a_replace_if_unchanged_keeps_every_other_version`, through the test-only `fail_step` points
+`publish-staged`, `aside-back` and `aside-read`.
+
+**5, the no-follow retry.** Both retries (the path-based `win::open_no_follow` and the
+handle-relative `open_child`) now pin the name before the following open: a second no-follow open
+of the same name that shares reading and writing but not deleting, checked to have the first
+open's file id, and held across the following open. While it is held no one can rename or delete
+the file at that name, so no link can be put in its place and the following open reaches that file
+(a cloud placeholder's own reparse point is handled by its filter, which names no other place); the
+file-id check after it stays. A pin that cannot be had (another program holds the file with delete
+access) fails the open rather than retrying without it. `open_no_follow` now tests the
+name-surrogate tag explicitly (`attribute_tag`) instead of `is_symlink()`. The folders above the
+last name of a path-based open are followed, as on Linux.
+
+**6, the listing parser.** The `FILE_FULL_DIR_INFO` walk moved to `fsutil::full_dir_names`, plain
+bytes: each record is checked for a whole 68-byte header, an even name length, a name that ends
+inside the buffer, and a next offset that is at least a header long and lands inside the buffer;
+anything else is `InvalidData`. Test: `directory_records_are_read_only_within_the_buffer` (Linux,
+runs: two records, an empty name, a short header, an odd and an overlong name length, next offsets
+inside the header, past the end and at `u32::MAX`, an empty buffer).
+
+**7, tests that Windows can run.** The restore test now puts the other writer's version in place
+through a `before-aside` test step that save, restore and `replace_if_unchanged` all fire just
+before their move aside, so on Windows (which never reaches the exchange's before-rename hook) the
+unseen, put-back and approved-text cases exercise the same path (compiled there, not run); publication failure and a failed move back were
+added. New: `a_same_length_version_with_the_old_modified_time_is_not_overwritten` (edit, Linux
+runs it: after the read another version of the same length is put in place, by rename and by
+writing into the file, and the modified time set back; the edit sees it through the identity check
+(Linux: inode and ctime; Windows: file index and ChangeTime) and is made on that version).
+
+**NITs.** The canonicalization cutoff now counts UTF-16 units, as the notes said (test: 200
+two-byte letters stay plain). The junction test now asserts that clear is refused and that the
+sentinel's bytes and the junction are unchanged; the r1 note saying clear removes the junction is
+corrected above.
+
+**Linux unchanged (r2).** On Linux: `hold_aside`/`HeldAside` do the same `fs::read` and
+`fs::remove_file` on the same path at the same points, and cannot fail; the new rollback and
+messages in the save are behind `cfg!(windows)`; the property edit's new publication is
+`#[cfg(windows)]`; `ensure_inside`'s new comparison is `#[cfg(windows)]`; `win.rs` is Windows only;
+`plain_windows_path`, `verbatim_windows_path` and `full_dir_names` are pure functions Linux only
+tests; `fail_step`, `injected` and the new `fire_step` points are `#[cfg(test)]`; the restore path
+runs on Linux only in tests, as in r1.
+
+**Gaps after r2.** Those after r1, and:
+- The hold, the pin and the property-edit publication are type-checked only; their sharing
+  behavior is as documented for NTFS and has not met a real volume, OneDrive placeholder (a
+  placeholder that must still be downloaded while pinned may fail to read) or SMB share.
+- A property edit on Windows now takes the move-aside path, so it has the same empty-path moment
+  as a save.
+- A program that holds the note with delete access when Grove pins a cloud placeholder makes that
+  read fail instead of retrying.
+
 ## Line counts
+
+Review r2 commit against c415137 (`git diff --numstat c415137 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/fsutil.rs` (tests included) | 358 | 3 |
+| `src-tauri/src/vault.rs` (tests included) | 187 | 11 |
+| `src-tauri/src/win.rs` | 102 | 39 |
+| `src-tauri/src/edit.rs` (one test included) | 47 | 0 |
+| `src-tauri/src/history.rs` (tests) | 44 | 7 |
+| `rebuild/app/WINDOWS.md` | 28 | 19 |
+| **total** | **766** | **79** |
+
+Net +687 for r2 (Rust +678, docs +9), plus this notes file. Earlier rounds' counts follow.
 
 Review r1 commit against 07e9249 (`git diff --numstat 07e9249 -- rebuild/app`):
 

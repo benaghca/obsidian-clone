@@ -56,28 +56,37 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
 ## Known differences on Windows
 
 - **Notes save** by moving the old note aside, checking it, and putting the new one in place
-  only while the path is still free (the steps Grove takes on a network drive on Linux). What
-  that does and does not promise:
-  - Another program's version is never replaced unseen: one saved just before Grove's save
-    comes back to the editor to merge, or is kept as a conflicted copy.
+  only while the path is still free (the steps Grove takes on a network drive on Linux). While
+  Grove checks the note it holds it so that no other program can write to it, move it or delete
+  it. What that does and does not promise (none of it has been tried on Windows yet):
+  - A version another program saved just before Grove's save, by replacing the file or writing
+    into it, comes back to the editor to merge or is kept as a conflicted copy. A program that
+    still has the note open for writing when Grove sets it aside makes Grove put the note back
+    and save nothing (the save says the note is open in another program); what that program
+    writes later lands in the note. Grove cannot see a program that writes in some other way
+    than through the file system (a sync client that replaces files below it, say).
   - For a moment the note's path is empty. A program that opens the note in that moment (a sync
     client, a backup) finds no file.
-  - If Grove stops in between, the old note stays at a hidden `.grove-aside` name next to it, and
-    the next time this PC's Grove opens the vault it puts the note back. An aside from another
-    PC, or from a Grove still running, is left alone; one Grove cannot move back (a file is now
-    at the note's path, or the move fails) stays as a conflicted copy or as the aside. The new
-    text of the save that was cut short is lost; the editor still holds it.
-  - A note another program holds open without letting it be moved (some sync clients and
-    virus scanners do) cannot be set aside: that save fails and says so, and the note stays as
-    it was. A read-only note saves, but its old copy cannot be removed and stays at its aside
-    name; the next vault open keeps it as a conflicted copy. Neither case has been tried on
-    Windows yet.
-  - Windows cannot flush a folder's entries, so the renames are as durable as NTFS's journal
-    makes them. A power cut right after a save can lose that save, not older text.
+  - If the first move fails (another program has the note open without letting it be moved;
+    some sync clients and virus scanners do), nothing has changed: the save fails and says so.
+  - If a step fails after that, Grove moves the note back and says so. If even that move fails,
+    the message names the hidden `.grove-aside` file next to the note that keeps it.
+  - If Grove stops in between, the old note stays at that aside name, and the next time this
+    PC's Grove opens the vault it puts the note back. An aside from another PC, or from a Grove
+    still running, is left alone; one Grove cannot move back (a file is now at the note's path,
+    or the move fails) stays as a conflicted copy or as the aside. The new text of the save that
+    was cut short is lost; the editor still holds it.
+  - A read-only note saves, but its old copy cannot be removed and stays at its aside name; the
+    next vault open keeps it as a conflicted copy.
+  - Windows cannot flush a folder's entries, so a rename is as durable as NTFS makes it on its
+    own. What a power cut right after a save leaves has not been tested.
 - **Restoring a File recovery snapshot over a note that exists** takes the same steps: the note
-  is moved aside and checked, and the snapshot goes in only while the path is free. A version
-  saved meanwhile by another program is stored in File recovery first, or put back; one created
-  at the path in that moment stays, and the restore reports a conflict.
+  is moved aside, held and checked, and the snapshot goes in only while the path is free. A
+  version saved meanwhile by another program is stored in File recovery first, or put back; one
+  created at the path in that moment stays, and the restore reports a conflict. A note open for
+  writing in another program is put back and not restored over.
+- **Property edits** take the same steps too: the note is
+  replaced only while it still holds exactly what Grove read; otherwise Grove reads it again.
 - **Settings in `.obsidian`**: Windows cannot swap two files in one step, so Grove does not
   replace an existing `.obsidian` settings file (Obsidian could lose a change it makes at the
   same moment). A setting changed in Grove applies and is kept in Grove only, so Grove's and
