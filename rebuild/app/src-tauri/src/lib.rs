@@ -247,11 +247,16 @@ fn emit_other_windows<R: tauri::Runtime>(window: &tauri::Window<R>, kind: model:
 
 #[tauri::command(async)]
 fn open_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String) -> Reply<Result<VaultInfo, String>> {
-    install_vault(&state, ticket, move || {
-        let raw = fsutil::expand_user(path.trim());
-        if !raw.is_dir() { return Err(format!("not a folder: {}", raw.display())); }
-        Ok(raw)
-    })
+    install_vault(&state, ticket, move || vault_folder(&path))
+}
+
+/// The folder `open_vault` opens: the path exactly as given when that is a folder (a folder
+/// chosen with Browse may end in a space), otherwise the trimmed path, as typed paths always were.
+fn vault_folder(path: &str) -> Result<std::path::PathBuf, String> {
+    let exact = fsutil::expand_user(path);
+    let raw = if exact.is_dir() { exact } else { fsutil::expand_user(path.trim()) };
+    if !raw.is_dir() { return Err(format!("not a folder: {}", raw.display())); }
+    Ok(raw)
 }
 
 /// A new empty vault folder, then the same remember-and-watch path as `open_vault`.
@@ -895,6 +900,27 @@ fn smoke_commands(
 
 #[cfg(test)]
 mod tests {
+    /// A folder chosen with Browse whose name ends in a space opens as itself, not as its
+    /// trimmed sibling; a typed path with stray spaces still opens the trimmed folder.
+    #[test]
+    fn open_vault_keeps_an_exact_folder_and_trims_a_typed_path() {
+        let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-{}", std::process::id()));
+        let spaced = root.join("Vault ");
+        let plain = root.join("Vault");
+        let only = root.join("Only");
+        for dir in [&spaced, &plain, &only] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let text = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        assert_eq!(super::vault_folder(&text(&spaced)), Ok(spaced.clone()));
+        assert_eq!(super::vault_folder(&text(&plain)), Ok(plain.clone()));
+        assert_eq!(super::vault_folder(&format!("  {}  ", text(&only))), Ok(only.clone()));
+        assert_eq!(super::vault_folder(&format!("{} ", text(&only))), Ok(only.clone()));
+        assert!(super::vault_folder(&text(&root.join("Missing "))).unwrap_err().contains("not a folder"));
+        assert!(super::vault_folder("  ").unwrap_err().contains("not a folder"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A command that takes a `WriteTicket` only gets one through the write ingress: it must be
     /// listed in `is_write_command` and dispatched by `write_dispatch::run`. File recovery's
     /// restore and clear were neither, so in the app both failed with "vault write queue is closed".

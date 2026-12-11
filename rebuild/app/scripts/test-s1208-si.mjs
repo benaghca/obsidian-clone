@@ -239,9 +239,26 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   await press('Enter');
   check(await waitVault('Vault A'), 'Enter on the picked folder opens that vault');
 
+  // A picked folder whose name ends in a space opens as picked, not as its trimmed sibling.
+  await openManage('Open another vault...');
+  await arm('/tmp/grove-s1208-si-picked/Vault ');
+  await click('.prompt-browse-button');
+  let sp = await waitFor((x) => x.value === '/tmp/grove-s1208-si-picked/Vault ', 'space filled');
+  check(sp.value === '/tmp/grove-s1208-si-picked/Vault ' && sp.row === '/tmp/grove-s1208-si-picked/Vault ', `a picked name ending in a space is kept in the field and its row (${JSON.stringify({ value: sp.value, row: sp.row })})`);
+  await press('Enter');
+  check(await waitVault('Vault '), 'Enter opens the picked folder itself, its trailing space kept');
+
   // And a path typed by hand still opens, as before.
   await openManage('Open another vault...');
   await typeKeys('/tmp/grove-s1208-si-typed/Typed B');
   await press('Enter');
   check(await waitVault('Typed B'), 'a typed path still opens its vault');
+
+  // Typed paths are still trimmed, as before.
+  await openManage('Open another vault...');
+  await typeKeys('/tmp/grove-s1208-si-typed/Typed C  ');
+  sp = await state();
+  check(sp.row === '/tmp/grove-s1208-si-typed/Typed C', `a typed path's row is trimmed, as before (${JSON.stringify(sp.row)})`);
+  await press('Enter');
+  check(await waitVault('Typed C'), 'a typed path with trailing spaces opens the trimmed folder, as before');
 });

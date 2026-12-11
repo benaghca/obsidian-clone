@@ -42,13 +42,17 @@ let picking = false;
 /** False if another modal is already open (nothing is shown then). */
 export function openFolderPrompt(opts: FolderPromptOptions): boolean {
   if (isModalOpen()) return false;
+  // What Browse last put in the path. A typed path is trimmed, as always; this one is the
+  // folder the system chose and is kept exactly, so a name that ends in a space still opens
+  // that folder and not a sibling.
+  let browsed: string | null = null;
   openPrompt<string>({
     placeholder: opts.placeholder,
     instructions: hints(opts.enter),
     emptyText: opts.emptyText ?? "Type a folder path, or Browse",
     query: opts.query,
     items: (query) => {
-      const path = query.trim();
+      const path = query === browsed ? query : query.trim();
       return path ? [path] : [];
     },
     render: (path, row) => suggestionText(row, path, []),
@@ -72,7 +76,10 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
             picking = true;
             try {
               const picked = await api.pickFolder(opts.title, opts.start);
-              if (picked && prompt.isOpen()) prompt.setQuery(opts.mode === "create" ? inFolder(picked, prompt.query()) : picked);
+              if (picked && prompt.isOpen()) {
+                browsed = opts.mode === "create" ? inFolder(picked, prompt.query()) : picked;
+                prompt.setQuery(browsed);
+              }
             } catch (err) {
               console.warn("Could not open the folder chooser", err);
               if (prompt.isOpen()) notice(["Could not open the folder chooser. Type the folder path instead."]);
@@ -104,7 +111,8 @@ export function askFirstVault(suggested: string): Promise<string | null> {
       query: suggested,
       emptyEnter: true,
       emptyText: "Type a folder path, or Browse. Enter with no path starts without a vault.",
-      choose: (path) => resolve(path.trim() || null),
+      // Typed paths arrive trimmed, browsed ones exactly as chosen; "" is an empty Enter.
+      choose: (path) => resolve(path || null),
       dismiss: () => resolve(null),
     });
     if (!shown) resolve(null);

@@ -81,16 +81,19 @@ Nothing else asks for a vault folder:
   - The async command waits on a channel in `spawn_blocking`, so no runtime worker is blocked.
 - **Windows: the shell's `IFileOpenDialog`** with `FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
   FOS_PATHMUSTEXIST`, owned by the Grove window (`hwnd()`), so the window is modal behind it.
-  - It runs on a `folder-chooser` thread of its own: COM single-threaded apartment, initialised and
-    released around the call.
+  - It is created and shown on the owner window's own UI thread (Tauri's main thread, through
+    `run_on_main_thread`), which is already a COM single-threaded apartment. COM is initialised
+    (S_FALSE) and released around the call. Review r3 moved it there from a thread of its own; see
+    "Review r3 fixes".
   - Cancel (`ERROR_CANCELLED`) answers `None`. The start folder is set with
     `SHCreateItemFromParsingName` + `SetFolder` when that folder exists.
   - It uses the `windows` crate. Tauri, tao and wry already build it on Windows: 0.62.2 in
     Cargo.lock.
   - It is now named directly in `[target.'cfg(windows)'.dependencies]`, with only
-    `Win32_Foundation`, `Win32_System_Com`, `Win32_System_Threading`, `Win32_UI_Shell`,
-    `Win32_UI_Shell_Common` and `Win32_UI_WindowsAndMessaging` (the last two added in review r2).
-    All six are already on in the Windows build (tao and wry turn them on): checked with
+    `Win32_Foundation`, `Win32_System_Com`, `Win32_UI_Shell`, `Win32_UI_Shell_Common` and
+    `Win32_UI_WindowsAndMessaging` (for `IsWindow`; review r2 added it, and r3 dropped r2's
+    `Win32_System_Threading` again). All five are already on in the Windows build (tao and wry
+    turn them on): checked with
     `cargo tree --target x86_64-pc-windows-msvc -e features -i windows@0.62.2`.
   - So there is no new crate and no new feature. The only Cargo.lock change is the `windows` edge
     in grove's own dependency list. Linux builds do not compile it.
@@ -164,12 +167,15 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
       typed in those runs did not exist, so they opened nothing.
 - **Rust:**
   - `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
-  - `cargo test --lib -- tests::every folder_dialog`: 11 passed after review r2 (r1 added two
-    folder_dialog tests, r2 five more). These include
+  - `cargo test --lib -- tests::every folder_dialog tests::open_vault_keeps`: 10 passed and 1
+    ignored after review r3. r3 dropped r2's Windows stand-in tests and its synthetic GLib test,
+    and added the `open_vault` path test and the ignored GTK test (run by
+    `scripts/real-gtk-chooser.sh` in a private headless sway). These include
     `every_command_is_in_build_manifest_and_default_capability`, which covers `pick_folder` in
     build.rs and the capability.
-  - Windows: the function `windows_pick`, verbatim, checks with 0 errors for
-    `x86_64-pc-windows-msvc` against `windows` 0.62.2 in a scratch crate.
+  - Windows: folder_dialog.rs, verbatim (its `//!` lines dropped), checks with 0 errors for
+    `x86_64-pc-windows-msvc` against `windows` 0.62.2 in a scratch crate with a small `tauri`
+    stand-in (`hwnd`, `run_on_main_thread`, `spawn_blocking`).
   - The whole crate for `x86_64-pc-windows-msvc`: the same 24 errors as main, all in config_io.rs,
     fsutil.rs, history.rs and vault.rs (round SF's files). None are in the new code.
 - **tsc `--noEmit`:** clean.
@@ -188,14 +194,14 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 
 ## Net line change
 
-Against c4f2f6d, after review r2 (notes and brief left out): +1256 −32, net **+1224**. After r1
-it was net +969, and before r1 net +745.
-- App code: net +238. That is folderPrompt.ts 152, prompt.ts +47, prompt.css 36, api.ts 6,
-  vault.ts +2, main.ts +1, and vaultSwitcher.ts −6 (the old `askPath` is gone). The mock is +19.
-- Rust and config: net +440. That is folder_dialog.rs 422 (126 of them its tests), lib.rs 9,
+Against c4f2f6d, after review r3 (notes and brief left out): +1383 −42, net **+1341**. After r2
+it was net +1224, after r1 net +969, and before r1 net +745.
+- App code: net +246. That is folderPrompt.ts 160, prompt.ts +47, prompt.css 36, api.ts 6,
+  vault.ts +2, main.ts +1, and vaultSwitcher.ts −6 (the old `askPath` is gone). The mock is +48.
+- Rust and config: net +457. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +35,
   Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1. The generated permission file is +11.
-- Tests and scripts: +516. That is test-s1208-si.mjs 247, real-app-browse.sh 142, and two vitest
-  files 127.
+- Tests and scripts: +579. That is test-s1208-si.mjs 264, real-app-browse.sh 142,
+  real-gtk-chooser.sh 46, and two vitest files 127.
 
 ## Known gaps
 
@@ -203,8 +209,8 @@ it was net +969, and before r1 net +745.
   - folder_dialog.rs itself (only its `//!` lines dropped) is checked against the real `windows`
     0.62.2 crate for `x86_64-pc-windows-msvc`, in a scratch crate (/tmp/grove-s1208-si-wincheck)
     with a small stand-in for the Tauri items it uses (`WebviewWindow::hwnd`,
-    `on_window_event`, `WindowEvent`, `spawn_blocking`). The real Tauri calls are type-checked
-    in the whole-crate check.
+    `run_on_main_thread`, `spawn_blocking`). The real Tauri calls are type-checked in the
+    whole-crate check.
   - The whole crate still does not check for Windows on main: 24 errors, all in config_io.rs,
     fsutil.rs, history.rs and vault.rs (the unix-only code round SF is fixing). None are in
     folder_dialog.rs or lib.rs's new command. Once SF is merged, the whole crate's Windows check
@@ -441,3 +447,142 @@ All through gheavy, one job at a time. Logs are in /tmp/grove-s1208-si-out/r7a, 
   were stopped.
 - Full suite (131 commands, one by one): 127 passed. The 4 failures are the ones that fail on main:
   test-r27a, test-r27g, test-canvas-notes and test-math.
+
+## Review r3 fixes
+
+Review r3 of 0ac3d17 (FIX_SI_r3) gave two Windows blockers, two should-fixes and a nit. All are
+fixed. The Windows design is replaced by a smaller one; the reasoning is below.
+
+### Blockers 1 and 2: the Windows chooser now runs on the owner's own UI thread
+
+- **Problems in r2's design:**
+  - The chooser ran on a thread of its own, while the owner lived on Tauri's main thread.
+  - Owner loss raced with the launch: the thread could pass its check and then call `Show` after
+    the owner was gone.
+  - The `Destroyed` handler could post `WM_CLOSE` by a thread id that might already be reused.
+  - The slot could be freed before the old chooser had stopped.
+  - The handler registration was queued rather than confirmed, and it piled up per Browse.
+- **Design now:** `show` hands one task to the main thread (`run_on_main_thread`). That task looks
+  up the owner's HWND, creates and sets up the dialog, checks the owner with `IsWindow` right
+  before `Show`, runs `Show` modally over the owner, and releases the dialog. Only after all that
+  does it send the answer. The slot is held by the waiting command until that answer, so it is
+  never freed while a chooser exists.
+- **Why this closes the gaps:**
+  - **No other thread can destroy the owner.** Win32's `DestroyWindow` rule is that only the
+    thread that created a window can destroy it. The owner was created on Tauri's main thread,
+    and the chooser task is running on that thread. Between `IsWindow` and `Show` no other code
+    runs there, so the owner checked is the owner `Show` gets. There is no launch gap and no
+    stale or reused HWND to rely on.
+  - **No cross-thread cancel.** With no other thread involved, there is no thread id, no
+    `WM_CLOSE`, and no per-Browse event handler, so nothing builds up (this also settles the nit).
+  - **While `Show` is open,** its modal loop runs on the main thread. tao's Windows runner sees
+    its handler is busy and queues its own events instead of re-entering Tauri
+    (`EventLoopRunner::should_buffer` in tao 0.37.1; WM_PAINT is guarded the same way). Tauri's
+    events, including a close request and other windows' `run_on_main_thread` work, therefore
+    wait until the chooser closes. The owner is disabled behind the modal chooser.
+  - **The owner destroyed during `Show`** can only happen on this same thread, from inside the
+    modal loop (for example a synchronous Tauri command from another window that destroys it).
+    Windows then destroys the owned chooser with its owner. That is documented `DestroyWindow`
+    behaviour for owned windows. `Show` returns, the dialog is released, and only then is the
+    answer sent and the slot freed.
+  - **The task dropped unrun** (the event loop is gone) drops the answer's sender, which the
+    command reads as a cancel and frees the slot.
+- **The one assumption left:** `Show` creates its window before it dispatches any message. If it
+  dispatched one first, and that message's handler destroyed the owner, `Show` would be creating
+  under a destroyed handle. Even then, nothing on another thread could reuse the handle in that
+  instant, and the slot would still be held until `Show` returns.
+- **Cost:** while the chooser is open, Tauri's main-thread work for other windows waits, as with
+  any modal dialog. Their web content keeps running.
+- **Not run on Windows** (none here). Checked by compiling:
+  - folder_dialog.rs whole in the scratch crate: 0 errors.
+  - The whole crate: the same 24 errors as main, none in this file.
+- **Tests that run on Linux** (the shared slot and answer logic):
+  - `browse_stays_refused_until_the_chooser_has_answered`: every second Browse is refused while
+    the chooser is open, there is no answer until it closes, and Browse is free after the answer.
+  - `a_chooser_task_dropped_unrun_is_a_cancel`.
+  - `one_chooser_at_a_time` and `the_chooser_answers_once`, as before.
+  - r2's three Windows owner-race tests are gone with the design they tested.
+
+### Should-fix 1: a real GTK test through GTK's own signals
+
+- The production GTK code is now one function, `gtk_chooser(parent, title, start, answer)`. The
+  app calls it on the main thread with the Grove window, and the test calls it with a plain GTK
+  window.
+- **`gtk_chooser_answers_once_however_it_goes_away`** (ignored in the normal run because it needs
+  a display) is run by the new `scripts/real-gtk-chooser.sh` in a private headless sway. That
+  script uses the same isolation as real-app-browse.sh: its own runtime dir and socket,
+  `DISPLAY` unset, no session bus, `GTK_USE_PORTAL=0`. Each step opens a real chooser, checks it
+  is shown, that there is no answer yet and that a second Browse is refused, then:
+  1. `hide()` with no response: answers `None`, and Browse is free.
+  2. `destroy()` with no response: answers `None`, and the next chooser opens.
+  3. **Select** in GTK's own dialog (`response(Accept)` on the `GtkFileChooserDialog` inside the
+     native chooser, so GTK's own hide-then-response path runs): answers the folder. The folder
+     is a scratch folder whose name ends in a space (`.../Vault `), and it comes back exactly.
+  4. **Cancel** in GTK's own dialog: `None`.
+  5. The window that asked is destroyed while its chooser is open: `None`, and the chooser is
+     gone. A chooser over a second window then opens and answers.
+  - The test waits at most 5 s for each answer, so a chooser that never answers fails it rather
+    than hanging.
+- **The test fails without the fix:** with the `notify::visible` handler disconnected, it fails
+  at step 1 (the chooser never answered). That check ran in the gate before the real runs.
+
+### Should-fix 2: a browsed folder is kept exactly through Enter
+
+- **Problem:** a folder named `Vault ` (trailing space) filled the path exactly, but the prompt's
+  row and `open_vault` trimmed it. Enter then opened a sibling `Vault`, or failed.
+- **Front end:** the folder prompt remembers what Browse last put in the path. If the path is
+  still exactly that at Enter, it is used as is. Anything typed is trimmed, as before.
+  `askFirstVault` no longer trims again: typed paths arrive trimmed already.
+- **Backend:** `open_vault` now opens the path exactly as given when that is a folder, and
+  otherwise the trimmed path, as before (`vault_folder` in lib.rs). Typed paths arrive trimmed,
+  so for them nothing changes. `create_vault` is unchanged: a browsed parent is always followed
+  by a separator and a typed name, so trimming cannot cut into the parent. Its trim is in
+  fsutil.rs, which is round SF's.
+- **The mock does the same:** `open_vault` keeps a path exactly when `pick_folder` answered it.
+  The picked folders are kept in sessionStorage, and so is the saved vault, without trimming. A
+  vault switch reloads the page and reopens the vault, and a real folder is still on disk then.
+- **Tests:**
+  - Rust `open_vault_keeps_an_exact_folder_and_trims_a_typed_path`, under
+    /tmp/grove-s1208-si-unit-*. With both `Vault ` and `Vault` present, each opens itself. A
+    padded typed path opens the trimmed folder, and a missing or blank path is refused.
+  - test-s1208-si.mjs: Browse to `.../Vault ` keeps it in the field and its row, and Enter opens
+    `Vault `. A path typed with real keys and trailing spaces still shows trimmed and opens the
+    trimmed folder.
+  - The real GTK test's Select returns `.../Vault ` exactly.
+
+### Nit
+
+- The per-Browse Windows event handlers are gone with the threaded design (see above).
+
+### Results after the fixes
+
+All runs went through gheavy, one job at a time. Logs are in /tmp/grove-s1208-si-out (r9a–r9f).
+- `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
+- `cargo test --lib -- tests::every folder_dialog tests::open_vault_keeps`: 10 passed, 1 ignored
+  (the GTK test, run by the next item).
+- `scripts/real-gtk-chooser.sh` (private headless sway, no session bus, no portal): 6 PASS and
+  `test result: ok. 1 passed`, twice (/tmp/grove-s1208-si-gtk.08tnuS and .S7YPUI). Its Select
+  answered `.../Vault ` exactly.
+  - Mutation: with the `notify::visible` handler replaced by one that does nothing, the test
+    fails ("the chooser never answered" at its hide step). The file was restored and compared
+    byte for byte.
+- Windows: folder_dialog.rs checks with 0 errors for `x86_64-pc-windows-msvc` in the scratch crate.
+  The whole crate gives the same 24 errors as main, all in round SF's files, none in
+  folder_dialog.rs.
+- tsc: clean. vitest: 144 files, 2220 tests passed.
+- test-s1208-si.mjs: 45 PASS (41 before, plus the 4 trailing-space checks). On c4f2f6d it
+  still fails at the first Browse checks.
+  - The first run of the new Enter check failed: the mock trimmed the vault when the page
+    reloaded into it. The mock now keeps picked folders and the saved vault exactly (see
+    should-fix 2), and the rerun passed.
+- Real app (`scripts/real-app-browse.sh`): 8 PASS, 0 FAIL (/tmp/grove-s1208-si-app.Rnv904).
+- Full suite (131 commands, one by one, r9b): the 4 failures that fail on main (test-r27a,
+  test-r27g, test-canvas-notes, test-math), plus test-s1208-si at the mock trim above. The reruns
+  after the mock fix:
+  - test-s1208-si, test-r27f and test-r27t: passed.
+  - test-r27a with CHECK_SOFT=1: 34 PASS and only the status-bar FAIL, as on main.
+  - test-bases-card-links is flaky on c4f2f6d too. In 3 runs each, c4f2f6d failed 2 times and
+    this branch failed 2 times. Every failure but one was at the same step, where the test's
+    `scrollTo` finds no element. The other branch failure was a "List embedded" notice check.
+    Over this round it passed 4 times and failed 4 times on this branch. This round changes no
+    Bases code; it changes the mock only for folders that `pick_folder` answered.
