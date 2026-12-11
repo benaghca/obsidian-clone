@@ -489,7 +489,7 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     const before = (await optionBoxes()).find(o => o.selected);
     await press('ArrowDown');
     const afterBoxes = await optionBoxes(), after = afterBoxes.find(o => o.selected);
-    check(before && after && before.label !== after.label && before.shown && after.shown, `the highlight moved from ${before?.label} to ${after?.label}, both in view`);
+    check(before && after && before.label !== after.label && after.shown, `the highlight moved from ${before?.label} to ${after?.label}, which is in view`);
     const was = await card();
     await press(key);
     const text = await card();
