@@ -185,18 +185,41 @@ function currentNoteHeadings(state: EditorState): boolean {
 }
 
 /**
+ * The shift, in the menu's own CSS pixels, that puts its left edge at `anchor` (a window coordinate), or ends it at
+ * the window's right edge when it would not fit. `rectLeft` and `rectWidth` are the menu as measured now (window
+ * pixels) with `applied` of shift already on it; `scale` is window pixels per CSS pixel (a zoomed Canvas), so the
+ * base position under the shift comes out in the same unit it is measured in.
+ */
+export function menuShift(rectLeft: number, rectWidth: number, applied: number, scale: number, anchor: number, windowWidth: number): number {
+  const base = rectLeft - applied * scale;
+  const left = Math.max(0, Math.min(anchor, windowWidth - rectWidth - 2));
+  return (left - base) / scale;
+}
+
+/**
  * Anchor the popup at the character after `[[`, keep the footer last, and leave `[[#` with nothing picked.
  * CodeMirror places its tooltip again on its own (a scroll anywhere, a resize, the tooltip's own size changing),
  * with no update of this view, so the anchor is also applied from a watch on the tooltip's style: it runs in the
- * same task as CodeMirror's write, before the next paint, against the base position CodeMirror just chose.
+ * same task as CodeMirror's write, before the next paint, against the base position CodeMirror just chose. A scroll
+ * or resize that leaves CodeMirror's own position as it was (so no style write) is covered by a measure of ours,
+ * asked for only while a menu is open.
  */
 const linkSuggestLayout = ViewPlugin.fromClass(class {
   private primed = "";
+  private listening = false;
   private readonly applied = new WeakMap<HTMLElement, number>();
   private readonly watched = new WeakSet<HTMLElement>();
   private readonly watch = new MutationObserver(() => { for (const tip of this.tips()) this.fit(tip); });
+  private readonly moved = () => { if (this.tips().length) this.request(); };
   constructor(readonly view: EditorView) {}
-  destroy() { this.watch.disconnect(); }
+  destroy() { this.watch.disconnect(); this.listen(false); }
+  private listen(on: boolean) {
+    if (on === this.listening) return;
+    this.listening = on;
+    const act = on ? "addEventListener" : "removeEventListener";
+    window[act]("scroll", this.moved, true);
+    window[act]("resize", this.moved);
+  }
   /** This editor's own tooltip: a table cell's menu lives in the note's editor (cellLinkSuggest). */
   private tips(): HTMLElement[] {
     const cell = this.view.dom.classList.contains("cm-table-cell");
@@ -214,9 +237,8 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     try { coords = view.coordsAtPos(Math.min(view.state.doc.length, pos + 2)) ?? view.coordsAtPos(pos); } catch { return null; }
     if (!coords) return null;
     const rect = tip.getBoundingClientRect();
-    // At the brackets when there is room; where the viewport ends the menu otherwise (CodeMirror's own clamp).
-    const left = Math.max(0, Math.min(coords.left, document.documentElement.clientWidth - rect.width - 2));
-    return left - (rect.left - (this.applied.get(tip) ?? 0));
+    const scale = tip.offsetWidth ? rect.width / tip.offsetWidth : 1;
+    return menuShift(rect.left, rect.width, this.applied.get(tip) ?? 0, scale || 1, coords.left, document.documentElement.clientWidth);
   }
   private apply(tip: HTMLElement, shift: number) {
     // Rounded, so that measuring the box it just moved gives the same number back (the watch would not settle).
@@ -225,10 +247,38 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     this.applied.set(tip, dx);
     tip.style.transform = `translateX(${dx}px)`;
   }
-  /** Applied straight away, from the watch. */
+  /** Applied straight away, from the watch; the watch's record of that very write is dropped. */
   private fit(tip: HTMLElement) {
     const dx = this.shift(tip);
-    if (dx != null) this.apply(tip, dx);
+    if (dx == null) return;
+    this.apply(tip, dx);
+    this.watch.takeRecords();
+  }
+  private request() {
+    const view = this.view;
+    const read = (retried: boolean) => {
+      const [tip] = this.tips();
+      const open = bracketQuery(view.state);
+      if (!tip || open == null) return null;
+      return { tip, subpath: /[#^]/.test(open), dx: this.shift(tip), retried };
+    };
+    const write = (data: ReturnType<typeof read>) => {
+      if (!data) return;
+      const { tip } = data;
+      if (!this.watched.has(tip)) { this.watched.add(tip); this.watch.observe(tip, { attributes: true, attributeFilter: ["style"] }); }
+      this.listen(true);
+      tip.classList.toggle("cm-link-subpath", data.subpath);
+      const footer = tip.querySelector(".cm-link-suggest-footer");
+      if (data.subpath) footer?.remove();
+      // The list is rebuilt after the footer on the next key, so the footer goes back to the end.
+      else if (!footer || footer !== tip.lastElementChild) tip.append(footer ?? linkFooter());
+      if (data.dx == null) {
+        if (!data.retried) view.requestMeasure({ read: () => read(true), write });
+        return;
+      }
+      this.apply(tip, data.dx);
+    };
+    view.requestMeasure({ key: this, read: () => read(false), write });
   }
   update(update: ViewUpdate) {
     const view = update.view;
@@ -243,29 +293,8 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
         if (same && selectedCompletionIndex(view.state) == null) view.dispatch({ effects: setSelectedCompletion(0) });
       });
     }
-    if (query == null) return;
-    const read = (retried: boolean) => {
-      const [tip] = this.tips();
-      const open = bracketQuery(view.state);
-      if (!tip || open == null) return null;
-      return { tip, subpath: /[#^]/.test(open), dx: this.shift(tip), retried };
-    };
-    const write = (data: ReturnType<typeof read>) => {
-      if (!data) return;
-      const { tip } = data;
-      if (!this.watched.has(tip)) { this.watched.add(tip); this.watch.observe(tip, { attributes: true, attributeFilter: ["style"] }); }
-      tip.classList.toggle("cm-link-subpath", data.subpath);
-      const footer = tip.querySelector(".cm-link-suggest-footer");
-      if (data.subpath) footer?.remove();
-      // The list is rebuilt after the footer on the next key, so the footer goes back to the end.
-      else if (!footer || footer !== tip.lastElementChild) tip.append(footer ?? linkFooter());
-      if (data.dx == null) {
-        if (!data.retried) view.requestMeasure({ read: () => read(true), write });
-        return;
-      }
-      this.apply(tip, data.dx);
-    };
-    view.requestMeasure({ read: () => read(false), write });
+    if (query == null) { this.listen(false); return; }
+    this.request();
   }
 });
 
@@ -273,6 +302,8 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
 const linkCompletion = (cell: boolean) => [
   autocompletion({
     override: [wikilinkSource, aliasSource, latexSource], icons: false, activateOnTypingDelay: 0, selectOnOpen: false, maxRenderedOptions: 50,
+    // A cell takes the menu's keys itself (tables.ts), so a quick Enter, Tab or arrow must act, not wait out the default 75 ms.
+    ...(cell ? { interactionDelay: 0 } : {}),
     // A note in a folder takes two lines, the folder under the name, as Obsidian draws it.
     optionClass: completion => `mod-link-${completion.type}${completion.type === "note" && completion.detail ? " mod-in-folder" : ""}`,
     tooltipClass: (state) => `${mathSuggestAt(state) ? "cm-link-suggest cm-math-suggest" : "cm-link-suggest"}${cell ? " cm-cell-suggest" : ""}`,
@@ -284,40 +315,57 @@ export const wikilinkCompletion = linkCompletion(false);
 
 /** Whether `cs` makes its element the containing block of a `position` (and so what clips it). */
 function holdsPositioned(cs: CSSStyleDeclaration, position: string): boolean {
-  const moved = cs.transform !== "none" || cs.perspective !== "none" || cs.filter !== "none" || /paint|layout|strict|content/.test(cs.contain) || /transform|perspective/.test(cs.willChange);
+  const own = (name: string) => { const v = cs.getPropertyValue(name); return v !== "" && v !== "none"; };
+  const moved = cs.transform !== "none" || own("translate") || own("rotate") || own("scale") || cs.perspective !== "none" || cs.filter !== "none"
+    || /paint|layout|strict|content/.test(cs.contain) || /transform|perspective/.test(cs.willChange);
   return position === "fixed" ? moved : moved || cs.position !== "static";
 }
 
-/** The part of `dom` that shows: inside the window and inside every ancestor that clips it. Null when none of it does. */
-export function shownPart(dom: HTMLElement): { left: number; top: number; right: number; bottom: number } | null {
-  const r = dom.getBoundingClientRect();
-  let box = { left: Math.max(0, r.left), top: Math.max(0, r.top), right: Math.min(innerWidth, r.right), bottom: Math.min(innerHeight, r.bottom) };
-  let position = getComputedStyle(dom).position, held = position !== "fixed" && position !== "absolute";
-  for (let el = dom.parentElement; el && box.right - box.left > 1 && box.bottom - box.top > 1; el = el.parentElement) {
+/**
+ * The part of `node` that shows: inside the window and inside every ancestor that clips it (each axis on its own),
+ * with an ancestor's own scrollport as its clip box. A fixed or absolute box is clipped only from its containing
+ * block outwards. Null when none of it shows. Boxes are measured as bounding rectangles scaled by the ancestor's
+ * width and height ratio, so a zoom is right; a rotated, skewed or mirrored clipping ancestor is approximated.
+ */
+export function shownPart(node: HTMLElement): { left: number; top: number; right: number; bottom: number } | null {
+  const r = node.getBoundingClientRect();
+  const box = { left: Math.max(0, r.left), top: Math.max(0, r.top), right: Math.min(innerWidth, r.right), bottom: Math.min(innerHeight, r.bottom) };
+  let position = "static", held = true;
+  const enter = (cs: CSSStyleDeclaration) => { if (cs.position === "fixed" || cs.position === "absolute") { position = cs.position; held = false; } };
+  enter(getComputedStyle(node));
+  for (let el = node.parentElement; el && box.right - box.left > 1 && box.bottom - box.top > 1; el = el.parentElement) {
     const cs = getComputedStyle(el);
-    // A fixed or absolute box is clipped only from its containing block outwards.
-    if (!held) { if (!holdsPositioned(cs, position)) continue; held = true; position = "static"; }
-    if (cs.overflowX === "visible" && cs.overflowY === "visible") continue;
-    const e = el.getBoundingClientRect(), scale = el.offsetWidth ? e.width / el.offsetWidth : 1;
-    box = {
-      left: Math.max(box.left, e.left + el.clientLeft * scale), top: Math.max(box.top, e.top + el.clientTop * scale),
-      right: Math.min(box.right, e.left + (el.clientLeft + el.clientWidth) * scale), bottom: Math.min(box.bottom, e.top + (el.clientTop + el.clientHeight) * scale),
-    };
+    if (!held) { if (!holdsPositioned(cs, position)) continue; held = true; }
+    const paint = /paint|strict|content/.test(cs.contain);
+    const clipX = paint || cs.overflowX !== "visible", clipY = paint || cs.overflowY !== "visible";
+    if (clipX || clipY) {
+      const e = el.getBoundingClientRect(), sx = el.offsetWidth ? e.width / el.offsetWidth : 1, sy = el.offsetHeight ? e.height / el.offsetHeight : 1;
+      if (clipX) { box.left = Math.max(box.left, e.left + el.clientLeft * sx); box.right = Math.min(box.right, e.left + (el.clientLeft + el.clientWidth) * sx); }
+      if (clipY) { box.top = Math.max(box.top, e.top + el.clientTop * sy); box.bottom = Math.min(box.bottom, e.top + (el.clientTop + el.clientHeight) * sy); }
+    }
+    enter(cs);
   }
   return box.right - box.left > 1 && box.bottom - box.top > 1 ? box : null;
 }
 
+/** Whether any option of a menu shows (not only its footer, not clipped away by the menu's own list or an ancestor). */
+export function menuOptionShown(tip: HTMLElement): boolean {
+  for (const option of tip.querySelectorAll<HTMLElement>("li")) if (shownPart(option)) return true;
+  return false;
+}
+
 /**
  * Whether the `[[` menu of this table cell's editor is on screen: its own tooltip (not another cell's, not the
- * note's), with options, including one CodeMirror keeps dimmed while a source is still working. Not one parked
- * at `top: -10000px` (before its first placement, or with its anchor scrolled out of sight), hidden, outside the
- * window, or lying wholly outside a box that clips it (a Canvas card's body); a list that shows in part is shown.
+ * note's), including one CodeMirror keeps dimmed while a source is still working, with an option that shows. Not
+ * one parked at `top: -10000px` (before its first placement, or with its anchor scrolled out of sight), hidden,
+ * outside the window, or with every option outside a box that clips it (a Canvas card's body); an option that
+ * shows in part counts.
  */
 export function cellMenuShown(cell: EditorView): boolean {
   for (const tip of cell.state.facet(showTooltip)) {
     const dom = tip && getTooltip(cell, tip)?.dom;
-    if (!dom || !dom.classList.contains("cm-cell-suggest") || !dom.querySelector("li") || dom.style.top === "-10000px") continue;
-    if (getComputedStyle(dom).visibility !== "hidden" && shownPart(dom)) return true;
+    if (!dom || !dom.classList.contains("cm-cell-suggest") || dom.style.top === "-10000px") continue;
+    if (getComputedStyle(dom).visibility !== "hidden" && menuOptionShown(dom)) return true;
   }
   return false;
 }

@@ -132,7 +132,7 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     // the old list on screen, dimmed, and reports no completions. The keys still belong to what is on screen,
     // so Escape goes straight after the list is seen dimmed.
     // The state is recorded at the keydown itself, not read in a call before it.
-    await run(() => { window.escapes = []; window.probeEscape = e => { if (e.key === 'Escape') window.escapes.push({ dimmed: !!document.querySelector('.cm-tooltip.cm-cell-suggest.cm-tooltip-autocomplete-disabled:not([style*="-10000px"])'), inCell: !!document.activeElement?.closest('.cm-table-cell'), cell: document.activeElement?.closest('.cm-table-cell')?.innerText ?? null, caret: getSelection()?.anchorOffset ?? null }); }; window.addEventListener('keydown', window.probeEscape, true); });
+    await run(() => { window.escapes = []; window.probeEscape = e => { if (e.key === 'Escape') window.escapes.push({ dimmed: !!document.querySelector('.cm-tooltip.cm-cell-suggest.cm-tooltip-autocomplete-disabled:not([style*="-10000px"])'), inCell: !!document.activeElement?.closest('.cm-table-cell'), cell: document.activeElement?.closest('.cm-table-cell')?.innerText ?? null}); }; window.addEventListener('keydown', window.probeEscape, true); });
     let caught = null;
     for (let attempt = 0; attempt < 12 && !caught; attempt++) {
       await type('B');
@@ -311,7 +311,7 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   // The rule, on boxes built to show each case: a box that clips (overflow) hides what lies wholly outside it,
   // keeps what shows in part, and a fixed box is clipped only from a transformed ancestor outwards.
   const clip = await run(async () => {
-    const { shownPart } = await import('/src/editor/wikilinkComplete.ts');
+    const { shownPart, menuOptionShown } = await import('/src/editor/wikilinkComplete.ts');
     const root = document.createElement('div');
     root.style.cssText = 'position:fixed;left:20px;top:20px;width:300px;height:200px;z-index:-1';
     document.body.append(root);
@@ -333,11 +333,54 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     const outer = make('position:relative;width:200px;height:100px');
     const bystander = document.createElement('div'); bystander.style.cssText = 'overflow:hidden;width:50px;height:20px'; outer.append(bystander);
     out.absBystander = !!shownPart(tip(bystander, 'position:absolute;left:0;top:60px'));
+    // A menu (three options and a footer) at the top of a clipping box: the options above the box's top, with only the footer in.
+    const menuAt = top => {
+      const box = make('position:relative;overflow:hidden;width:200px;height:100px');
+      const m = document.createElement('div'); m.style.cssText = `position:absolute;left:0;top:${top}px;width:150px`;
+      m.innerHTML = '<ul style="margin:0;padding:0;list-style:none"><li style="height:30px">a</li><li style="height:30px">b</li><li style="height:30px">c</li></ul><div style="height:32px">footer</div>';
+      box.append(m); return m;
+    };
+    out.footerOnly = menuOptionShown(menuAt(-90));
+    out.optionInPart = menuOptionShown(menuAt(-70));
+    out.optionsInside = menuOptionShown(menuAt(0));
+    out.belowBox = menuOptionShown(menuAt(105));
     root.remove();
     return out;
   });
   check(clip.absInside && clip.absPart && !clip.absBelow, `an absolute list wholly outside a clipping box is hidden, in part or inside it shows ${JSON.stringify(clip)}`);
+  check(!clip.footerOnly && clip.optionInPart && clip.optionsInside && !clip.belowBox, `a menu counts as shown only if an option shows: footer alone no, an option in part yes ${JSON.stringify(clip)}`);
   check(!clip.transformedBelow && clip.fixedPlain && clip.absBystander, `a fixed list is clipped only from a transformed ancestor out, and a box between a list and its containing block does not clip it ${JSON.stringify(clip)}`);
+
+  // A key right after the menu shows acts at once: the default 75 ms wait is off in a cell.
+  await open('Quick.md', '| A | B |\n| --- | --- |\n| x | |\n\nend\n', 250);
+  await run(() => { ws.setMode('live'); });
+  await sleep(300);
+  await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(1, 2)));
+  await sleep(150);
+  await type('[[');
+  await until(async () => (await menu()).length > 0, 'the menu opens');
+  await until(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, TIP), 'the menu is placed');
+  await press('ArrowDown');
+  await press('Enter');
+  const quickRow = (await doc()).split('\n')[2];
+  check(/\[\[[^\]]+\]\]/.test(quickRow) && !quickRow.includes('[[]]') && cells(quickRow).length === 2 && await inCell(), `ArrowDown and Enter straight after the menu showed moved and picked (${quickRow})`);
+
+  // A zoomed editor (the Canvas world is scaled): the menu settles at its anchor and the page is not redrawn for ever.
+  await open('Zoom.md', 'some text\n', 250);
+  await run(() => { ws.setMode('live'); const box = ws.view.dom.parentElement; box.style.transformOrigin = '0 0'; box.style.transform = 'scale(2)'; });
+  await sleep(300);
+  await click(await lastLine());
+  await press('End');
+  await type(' [[');
+  await until(async () => (await menu(NOTE_TIP)).length > 0, 'the menu opens in the zoomed editor');
+  await until(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, NOTE_TIP), 'the zoomed menu is placed');
+  await sleep(300);
+  await run(tip => { window.zoomWrites = 0; window.zoomWatch = new MutationObserver(records => { window.zoomWrites += records.length; }); window.zoomWatch.observe(document.querySelector(tip), { attributes: true, attributeFilter: ['style'] }); }, NOTE_TIP);
+  await sleep(700);
+  const zoomed = await run(tip => { const r = document.querySelector(tip).getBoundingClientRect(); window.zoomWatch.disconnect(); return { writes: window.zoomWrites, left: Math.round(r.left), anchor: Math.round(ws.view.coordsAtPos(ws.view.state.selection.main.head).left), scale: Math.round(r.width / document.querySelector(tip).offsetWidth * 100) / 100 }; }, NOTE_TIP);
+  check(zoomed.scale >= 1.9 && zoomed.writes <= 2 && Math.abs(zoomed.left - zoomed.anchor) <= 12, `at 2x the menu is at its anchor and its style is not rewritten again and again ${JSON.stringify(zoomed)}`);
+  await press('Escape');
+  await run(() => { const box = ws.view.dom.parentElement; box.style.transform = ''; box.style.transformOrigin = ''; });
 
   // The same in a Canvas card, with real clicks and keys: a table in a short text card, the caret in its last row.
   const CARD = { nodes: [{ id: 't', type: 'text', x: 0, y: 0, width: 260, height: 96, text: '| A | B |\n| --- | --- |\n| x | y |\n| p | |\n' }], edges: [] };
@@ -347,11 +390,14 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await until(() => run(() => !!document.querySelector('.canvas-node.is-editing .cm-editor')), 'the card opens its editor', 5000);
   await until(() => run(() => !!document.querySelector('.canvas-node.is-editing table tbody tr:last-child')), 'the card draws its table', 5000);
   await sleep(800);
-  await click(await run(() => { const r = document.querySelector('.canvas-node.is-editing table tbody tr:last-child > :nth-child(2)').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }));
+  await run(() => { const rm = DOMTokenList.prototype.remove; window.editStops = []; DOMTokenList.prototype.remove = function (...a) { if (a.includes('is-editing')) window.editStops.push(new Error().stack.split('\n').slice(2, 7).map(l => l.trim().replace(/\(?https?:\/\/[^/]+/, '(')).join(' < ')); return rm.apply(this, a); }; window.restoreRemove = () => { DOMTokenList.prototype.remove = rm; }; });
+  // The card is shorter than its table: click the part of the last row that lies inside the card.
+  await click(await run(() => { const r = document.querySelector('.canvas-node.is-editing table tbody tr:last-child > :nth-child(2)').getBoundingClientRect(), c = document.querySelector('.canvas-node.is-editing .canvas-node-content'), k = c.getBoundingClientRect(), inside = k.top + (c.clientTop + c.clientHeight) * (k.height / c.offsetHeight); return { x: r.left + r.width / 2, y: Math.min(r.top + r.height / 2, (Math.max(r.top, 0) + inside) / 2 + (r.top < inside - 4 ? 0 : 0), inside - 5) }; }));
   await sleep(500);
   const entered = await run(() => !!document.activeElement?.closest('.cm-table-cell'));
+  console.log('canvas card: what ended the card editing:', JSON.stringify(await run(() => { window.restoreRemove(); return window.editStops; })));
   if (!entered) {
-    console.log('canvas card: the click did not put the caret in a table cell, so the list cannot be reached there', JSON.stringify(await run(() => ({ editing: !!document.querySelector('.canvas-node.is-editing'), cells: document.querySelectorAll('.canvas-node .cm-table-cell').length, active: document.activeElement?.className?.slice(0, 40) }))));
+    console.log('SKIPPED (not passed): the canvas-card list was not reached, the click did not put the caret in a table cell', JSON.stringify(await run(() => ({ editing: !!document.querySelector('.canvas-node.is-editing'), cells: document.querySelectorAll('.canvas-node .cm-table-cell').length, active: document.activeElement?.className?.slice(0, 40) }))));
   } else {
     await type('[[');
     await until(async () => (await menu()).length > 0, 'the menu opens in the card');
