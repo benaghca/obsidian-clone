@@ -19,6 +19,11 @@
 // - Two carets (a Ctrl+click adds the second): Enter keeps the nonbreaking space at the caret that
 //   is not the main one too.
 // - `- [` U+00A0 `] text`, Enter: a plain `- ` bullet, not a task box.
+// Review r3:
+// - `<` U+00A0 `ddress> literal`, then `> y` U+00A0 `z` with the caret after `y`: Enter splits the quote
+//   and keeps the U+00A0 (with "a" in its place `<address>` opened an HTML block, and the default Enter
+//   dropped it).
+// - After the two-caret Enter, the main caret is still the one that was main.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
@@ -168,6 +173,19 @@ await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   await enter();
   check(await run(() => ws.view.state.doc.toString()) === '> a\n> \u00a0\n> \n\n> b\n> ', `Enter continues both quotes and keeps the nonbreaking space (${JSON.stringify(await run(() => ws.view.state.doc.toString()))})`);
   check(await saved() === '> a\n> \u00a0\n> \n\n> b\n> ', 'the file keeps it too');
+  const mainAfter = await run(() => ({ all: ws.view.state.selection.ranges.map(r => r.head), main: ws.view.state.selection.main.head }));
+  check(JSON.stringify(mainAfter.all) === '[10,18]' && mainAfter.main === 18, `after Enter both carets are on the new lines, the main one still main (${JSON.stringify(mainAfter)})`);
+
+  // Text that would be an HTML block with a letter in place of the U+00A0 is read as it is.
+  await start('SE Html.md');
+  await type('<\u00a0ddress> literal');
+  await enter();
+  await type('> y\u00a0z');
+  await press('ArrowLeft'); await press('ArrowLeft'); await sleep(100);
+  check(await at() === '<\u00a0ddress> literal\n> y|\u00a0z', `typed the text line and the quote, caret after "y" (${JSON.stringify(await at())})`);
+  await enter();
+  check(await at() === '<\u00a0ddress> literal\n> y\n> |\u00a0z', `Enter splits the quote and keeps the nonbreaking space (${JSON.stringify(await at())})`);
+  check(await saved() === '<\u00a0ddress> literal\n> y\n> \u00a0z', `the file keeps it (${JSON.stringify(await read())})`);
 
   // Two empty quote lines in a row with indented marks.
   await start('SE Indented.md', '> text\n >\n > ');

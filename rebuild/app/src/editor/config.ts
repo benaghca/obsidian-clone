@@ -8,7 +8,7 @@
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { forceParsing, indentUnit, syntaxTree } from "@codemirror/language";
 import { insertNewlineContinueMarkupCommand } from "@codemirror/lang-markdown";
-import { Compartment, EditorSelection, EditorState, type Extension, type Line, Prec, type StateEffect, type Transaction } from "@codemirror/state";
+import { type ChangeSpec, Compartment, EditorSelection, EditorState, type Extension, type Line, Prec, type StateEffect, type Transaction } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { kept } from "../memo";
@@ -79,28 +79,56 @@ const leaveQuote = (view: EditorView) => {
   return true;
 };
 // CodeMirror reads blank with JavaScript's \s, which takes a nonbreaking space and the
-// like (U+00A0, U+2007, U+202F...), text to Markdown: it would trim one before a caret,
-// or take its line for an empty quote line or list item and clear it. When such a
-// character is on a line it reads (each caret's line and the one above), it is asked
-// about a copy where they are "a": the same length, so its edit applies to the real
-// text, and a letter that no Markdown mark or task box is made of. The copy is one
-// change over those lines, so the note's fields update as for a typed letter.
+// like (U+00A0, U+2007, U+202F...), text to Markdown. Two ways that loses text:
+// - A line of only quote or list marks and such characters looks empty to it, so it
+//   clears the line (an empty list item, or two empty quote lines). On those lines,
+//   and only those, it reads a copy where the characters are "a" (the same length, so
+//   its edit applies to the real text). The line is a paragraph line either way and
+//   holds no "<", so Markdown's blocks come out the same; a line with other text is
+//   never rewritten, as a letter there could make a different block (`<address`).
+// - Before a caret it trims them with the spaces. Its edit is changed to keep them.
 const ODD_SPACE = /[^\S \t\r\n]/;
 const ODD_SPACES = /[^\S \t\r\n]/g;
+const MARKS_ONLY = /^(?:\s|>|[-+*]|\d+[.)])*$/;
 const continueMarkupKeepingText = (view: EditorView) => {
   const { state } = view, { doc } = state;
-  let from = doc.length, to = -1;
+  const odd = new Map<number, Line>();
   for (const range of state.selection.ranges) {
-    const line = doc.lineAt(range.head), above = line.number > 1 ? doc.line(line.number - 1) : line;
-    if (ODD_SPACE.test(doc.sliceString(above.from, line.to))) [from, to] = [Math.min(from, above.from), Math.max(to, line.to)];
+    const line = doc.lineAt(range.head);
+    for (const l of line.number > 1 ? [doc.line(line.number - 1), line] : [line]) if (ODD_SPACE.test(l.text)) odd.set(l.number, l);
   }
-  if (to < 0) return continueMarkup(view);
-  const insert = doc.sliceString(from, to).replace(ODD_SPACES, "a");
-  const copy = state.update({ changes: { from, to, insert }, selection: state.selection, filter: false }).state;
+  if (!odd.size) return continueMarkup(view);
+  // The copy rewrites only those lines: one change per caret (a line and the one above
+  // it together), never the text between carets.
+  const changes: { from: number; to: number }[] = [];
+  for (const l of [...odd.values()].filter((l) => MARKS_ONLY.test(l.text)).sort((a, b) => a.from - b.from)) {
+    const last = changes[changes.length - 1];
+    if (last && last.to + 1 === l.from) last.to = l.to;
+    else changes.push({ from: l.from, to: l.to });
+  }
+  const read = changes.length
+    ? state.update({ changes: changes.map((c) => ({ ...c, insert: doc.sliceString(c.from, c.to).replace(ODD_SPACES, "a") })), selection: state.selection, filter: false }).state
+    : state;
   let made: Transaction | null = null;
-  if (!continueMarkup({ state: copy, dispatch: (tr: Transaction) => { made = tr; } }) || !made) return false;
-  const { changes, selection } = made as Transaction;
-  view.dispatch({ changes, selection, scrollIntoView: true, userEvent: "input" });
+  if (!continueMarkup({ state: read, dispatch: (tr: Transaction) => { made = tr; } }) || !made) return false;
+  let { changes: edit, selection } = made as Transaction;
+  // A run of blanks it deletes, with such a character in it, ends after the last of them.
+  const kept: ChangeSpec[] = [];
+  let trimmed = false;
+  edit.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+    const gone = doc.sliceString(fromA, toA);
+    let from = fromA;
+    if (/^\s+$/.test(gone) && ODD_SPACE.test(gone)) {
+      from += gone.length - gone.split("").reverse().findIndex((c) => ODD_SPACE.test(c));
+      trimmed = true;
+    }
+    kept.push({ from, to: toA, insert: inserted });
+  });
+  if (trimmed) {
+    edit = state.changes(kept);
+    selection = EditorSelection.create(state.selection.ranges.map((r) => EditorSelection.cursor(edit.mapPos(r.head, 1))), state.selection.mainIndex);
+  }
+  view.dispatch({ changes: edit, selection, scrollIntoView: true, userEvent: "input" });
   return true;
 };
 const continueList = (view: EditorView) => {

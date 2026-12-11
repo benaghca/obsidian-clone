@@ -1,5 +1,5 @@
 import { deleteBracketPair } from "@codemirror/autocomplete";
-import { syntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { afterEach, expect, test } from "vitest";
@@ -158,10 +158,39 @@ test("Enter with several carets keeps a nonbreaking space at every one of them (
     });
     const view = { get state() { return state; }, dispatch(...specs: TransactionSpec[]) { state = state.update(...specs).state; } } as unknown as EditorView;
     expect(state.facet(keymap).flat().some((b) => b.key === "Enter" && !!b.run?.(view))).toBe(true);
-    return { doc: state.doc.toString(), carets: state.selection.ranges.map((r) => r.head) };
+    return { doc: state.doc.toString(), carets: state.selection.ranges.map((r) => r.head), main: state.selection.mainIndex };
   };
   const doc = "> a\n> \u00a0\n\n> b";
-  expect(enter(doc, [7, 12])).toEqual({ doc: "> a\n> \u00a0\n> \n\n> b\n> ", carets: [10, 18] });
-  expect(enter("> a\n> \u00a0\n\n> b\u00a0", [7, 13])).toEqual({ doc: "> a\n> \u00a0\n> \n\n> b\u00a0\n> ", carets: [10, 19] });
-  expect(enter("> \u00a0\n- \u00a0", [3, 7])).toEqual({ doc: "> \u00a0\n> \n- \u00a0\n- ", carets: [6, 13] });
+  expect(enter(doc, [7, 12])).toEqual({ doc: "> a\n> \u00a0\n> \n\n> b\n> ", carets: [10, 18], main: 1 });
+  expect(enter("> a\n> \u00a0\n\n> b\u00a0", [7, 13])).toEqual({ doc: "> a\n> \u00a0\n> \n\n> b\u00a0\n> ", carets: [10, 19], main: 1 });
+  expect(enter("> \u00a0\n- \u00a0", [3, 7])).toEqual({ doc: "> \u00a0\n> \n- \u00a0\n- ", carets: [6, 13], main: 1 });
+  // r3: the main caret earlier in the note, and two carets on one line, each after a U+00A0.
+  expect(enter("> a\n\n> b\n> \u00a0", [12, 3].reverse())).toEqual({ doc: "> a\n> \n\n> b\n> \u00a0\n> ", carets: [6, 18], main: 1 });
+  const earlier = (doc: string, carets: number[]) => {
+    let state = EditorState.create({ doc, selection: EditorSelection.create(carets.map((c) => EditorSelection.cursor(c)), 0), extensions: [EditorState.allowMultipleSelections.of(true), markdownSyntax, configExtensions()] });
+    ensureSyntaxTree(state, state.doc.length, 5000); // a note open for a while: parsed past every caret
+    const view = { get state() { return state; }, dispatch(...specs: TransactionSpec[]) { state = state.update(...specs).state; } } as unknown as EditorView;
+    state.facet(keymap).flat().some((b) => b.key === "Enter" && !!b.run?.(view));
+    return { doc: state.doc.toString(), carets: state.selection.ranges.map((r) => r.head), main: state.selection.mainIndex };
+  };
+  expect(earlier("> a\n\n> b\n> \u00a0", [3, 12])).toEqual({ doc: "> a\n> \n\n> b\n> \u00a0\n> ", carets: [6, 18], main: 0 });
+  expect(earlier("> a\u00a0b\u00a0c", [4, 6])).toEqual({ doc: "> a\u00a0\n> b\u00a0\n> c", carets: [7, 12], main: 0 });
+  // Carets far apart: each one's own lines are read, the note between them is not touched.
+  const far = ["> \u00a0", ...Array.from({ length: 2000 }, (_, i) => (i % 2 ? "" : `Paragraph ${i}.`)), "- \u00a0"].join("\n");
+  const after = earlier(far, [3, far.length]);
+  expect(after.doc).toBe(far.replace("> \u00a0", "> \u00a0\n> ") + "\n- ");
+});
+
+test("A letter in place of U+00A0 would make an HTML block: lines with other text are read as they are (S1208 SE r3)", () => {
+  const enter = (doc: string, anchor: number) => {
+    const view = editor(doc, anchor);
+    const handled = view.enter();
+    const { state } = view, head = state.selection.main.head, text = state.doc.toString();
+    return handled ? text.slice(0, head) + "|" + text.slice(head) : null;
+  };
+  // "<" U+00A0 "ddress>" is text; with "a" it would open an <address> block and swallow the quote.
+  const doc = "<\u00a0ddress> literal\n> y\u00a0z";
+  expect(enter(doc, doc.indexOf("y") + 1)).toBe("<\u00a0ddress> literal\n> y\n> |\u00a0z");
+  // The other way round: "<address" and U+00A0 is an HTML block to Markdown, also left as it is.
+  expect(enter("<address\u00a0x\n> y\u00a0", 15)).toBe(null);
 });
