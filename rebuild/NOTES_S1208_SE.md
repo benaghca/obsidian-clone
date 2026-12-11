@@ -79,7 +79,7 @@ complaint. So:
 
 ## Change
 
-`src/editor/config.ts` (+97/−3 after review r3): `leaveQuote`, run by the Enter binding in
+`src/editor/config.ts` (+120/−3 after review r4, plus `src/editor/editor.ts` +8/−4): `leaveQuote`, run by the Enter binding in
 `continueList` ahead of `continueMarkup`. It matches a line of only `>` marks with spaces and tabs,
 and checks in the parse tree that every `>` is a `QuoteMark` (not code, HTML or text). Then it makes
 one change: the line becomes `outer` (no paragraph above), or `outer` trimmed, a line break, and
@@ -136,8 +136,8 @@ Screenshots: `/tmp/grove-s1208-se-shots/` (before-1, after-1, after-2). They are
 
 ## Net line change
 
-+396/−6 in `rebuild/app` against c8158f5: code +97/−3, tests +298/−2, `package.json` ±1. Review r1
-added +96/−18 of it, review r2 +71/−10, and review r3 +96/−21.
++521/−10 in `rebuild/app` against c8158f5: code +128/−7, tests +392/−2, `package.json` ±1. Review r1
+added +96/−18 of it, review r2 +71/−10, review r3 +96/−21, and review r4 +164/−43.
 
 ## Known gaps
 
@@ -315,7 +315,9 @@ paragraph can be.
 markers (`MARKS_ONLY`). On those lines the structure is provably the same either way: there is no
 `<` and no other text, so with `a` the line is one paragraph character. Without it, the line is only
 marks, which is what CodeMirror would otherwise misread as blank. Lines with other text are given to
-CodeMirror as they are.
+CodeMirror as they are. *(Corrected in review r4: "provably the same" held for
+Lezer's own blocks only. Grove's math-block lookahead and frontmatter check read blank with `trim()`,
+so a line of only U+00A0 that becomes `a` can change them. See "Review r4 fixes".)*
 
 CodeMirror can still trim a run of whitespace that holds an odd space before a caret on such a line
 (`> a ` ⏎). That trim is now caught in its result: for each removed range that is all
@@ -379,6 +381,123 @@ broad, in place.
   - test-canvas-cards failed under load and passed alone.
   The remaining four are the pre-existing r27a, r27g, canvas-notes and math failures listed above.
   Screenshots the run rewrote were restored.
+
+**Integration note (not done now):** `package.json` still conflicts with main e9cb453. When
+integrating, keep every test command from both sides: test-bases-picker-keys, test-s1208-sd and
+test-s1208-se.
+
+## Review r4 fixes
+
+Codex review SE r4 of 1be5f34 (FAIL). Fixed in 3ce6594, on `rebuild/s1208-se` only. Main (e9cb453)
+is not integrated.
+
+**Blocker 1: a line of marks rewritten for CodeMirror could still change Grove's own parsers.** Take
+`$$`, a line of only U+00A0, `> y` U+00A0 `z` and `> $$`. Grove's math lookahead reads the U+00A0
+line as blank (`trim()`), so `$$` never reaches its closer and line 3 is a quote. In the copy, that
+line was `a`, the lookahead ran on to `> $$`, and a math block swallowed the quote. CodeMirror then
+declined, and the default Enter deleted the U+00A0. The frontmatter check (`trim()` on `---`) can be
+changed the same way, for example by `---` U+00A0.
+
+No stand-in character can be blank to `\s` for Grove's parsers and not blank for CodeMirror, because
+both read `\s`. So `continueMarkupKeepingText` now checks the copy instead of trusting it. `readAs`
+builds the copy and compares its syntax tree with the note's at every caret (the node chain above
+the caret: names and starts) and at both ends of every rewritten line. Only if they all match is
+the copy used. It tries, in order:
+1. the marks-only lines at each caret and the line above it, as before;
+2. the carets' own lines only (in the math case with `- ` U+00A0 on line 3, the U+00A0 line above
+   is what changed the tree);
+3. the note as it is.
+
+Step 3 is reached only if a caret's own marks-only line changes the tree. CodeMirror then reads the
+real note. A whitespace trim it makes is still repaired (below), but if it reads such a line as an
+empty item and removes it, the line goes as it did before SE. I could not build a note that reaches
+this step, so no test covers it.
+
+**Blocker 2: the default Enter after CodeMirror declines.** `keepOddSpaces` now runs on every Enter
+edit through `keepingOddSpaces(command)`, which wraps:
+- CodeMirror's markup command (Smart lists);
+- CodeMirror's `insertNewlineAndIndent`, the default Enter (and Shift+Enter) in the note keymap
+  (`editor.ts`).
+
+The command runs as before. Then, for each caret's own change (`iterChanges` with `individual`), if
+the change deleted a run of blanks around the caret that holds an odd space, the odd spaces are put
+back:
+- those before the caret, with any blanks between them, stay at the end of its line;
+- those after it start the new line.
+
+The extra insertions are composed onto the command's change, and the carets are mapped through them,
+so it is one transaction and one undo step. Enter that deletes no odd space dispatches the command's
+own transaction unchanged. Results:
+- In a code block, `y|` U+00A0 `z` gives `y`, `|` U+00A0 `z`.
+- On a line of only U+00A0, the U+00A0 stays. CodeMirror still copies the line's indent, one column,
+  as a space on the new line, as before.
+- With `> y|` U+00A0 `z` plus a caret in plain text, CodeMirror's command declines for both carets.
+  The default Enter now keeps the U+00A0.
+- Ordinary blanks after the caret still go (`y|  z` gives `y`, `|z`).
+
+**Should-fix 3: adjacent changes were merged.** The r3 repair used `iterChanges` without
+`individual`. For two carets around one U+00A0 (`> a|` U+00A0 `|b`), it saw the first caret's
+insertion and the second's trim as one change and moved both past the U+00A0. Each change is now
+matched to its caret: CodeMirror leaves each caret at the end of what it inserted. `> a|` U+00A0 `|b`
+gives `> a`, `> |` U+00A0, `> |b`. Both heads and the main index are checked, with the main caret
+second and first.
+
+**Nit:** the far-apart two-caret case now asserts both heads and the main index.
+
+**Correction.** The r3 note's "provably the same" (Lezer's blocks only) is marked in place.
+
+**Enter stays instant.** This was measured as in r3: a 5000-line note, 30 runs, median / max. It now
+runs the note keymap too, so a plain line goes through the default Enter. That is why these figures
+differ from r3's.
+
+| Enter on | e2c3551 (r3) | now (two runs) |
+|---|---|---|
+| a plain line | 0.87 / 4.8 ms | 0.80–1.04 / 5.1 ms |
+| a quote line | 0.85 / 2.5 ms | 0.82–0.97 / 2.8 ms |
+| a quote line with U+00A0 in text, U+00A0 above | 0.85 / 2.2 ms | 0.80–0.98 / 2.3 ms |
+| `> ` U+00A0 (marks only) | 1.58 / 2.9 ms | 1.45–1.50 / 6.6 ms |
+| two carets 4890 lines apart, U+00A0 in text | 1.66 / 5.5 ms | 1.81–1.93 / 4.9 ms |
+| the same, lines of marks | 4.18 / 4.6 ms | 3.18–3.20 / 4.4 ms |
+| `$$`, U+00A0 line, `- ` U+00A0 (copy retried) | 1.87 / 4.6 ms (U+00A0 lost) | 2.54–2.57 / 5.7 ms |
+| code block `y|` U+00A0 `z` (default Enter) | 0.97 / 2.3 ms (lost) | 0.79 / 1.9 ms |
+
+The tree check is a few `resolveInner` calls. The retry costs a second copy only when the first one
+changes the tree. The measuring test was temporary and is not committed.
+
+**Tests:**
+- `config.test.ts` has a new test "Enter keeps a nonbreaking space when Grove's parsers or
+  CodeMirror's default Enter would lose it". It runs the note's whole Enter chain: Smart lists, then
+  the note keymap. It covers:
+  - the math case, with a quote and with a list item;
+  - `---` U+00A0 frontmatter;
+  - the code block, after the caret, on a U+00A0-only line, and mixed with spaces;
+  - ordinary spaces;
+  - the declining two-caret case;
+  - the two carets around one U+00A0, with either caret main.
+  There are 10 tests, all passing.
+- `scripts/test-s1208-se.mjs` has 51 checks, all passing:
+  - The math note is given, because typed `$$` and Enter open a math block with its closer. The
+    caret is moved by keys and Enter is pressed.
+  - The code block is typed.
+  - The declining case is typed, with its carets placed by a click and a CDP Ctrl+click.
+  - The two carets around a U+00A0 are placed the same way.
+- On e2c3551 the browser test stops at the math check (36 checks passed before it). The new unit
+  test fails on e2c3551; its per-case results are below.
+- With `expect.soft` on e2c3551, 8 of the 10 cases fail: both math cases, the three code-block
+  cases, the declining two carets, and both carets-around-U+00A0 cases. The two that pass on
+  e2c3551 are the frontmatter case and the ordinary blanks. The frontmatter case gives the same
+  result on e2c3551; on the new code it guards the tree check's retry.
+- Real app, in a private headless sway, on the private socket only (`wtype`, a virtual pointer for
+  the clicks, files read from disk):
+  - `SE Math`: the note is given, the caret is moved by keys, then ⏎ and `w`. Saved
+    `$$\n\302\240\n> y\n> w\302\240z\n> $$`.
+  - `SE Fence` (given): ⏎ after `y`, then `w`. Saved `` ```\ny\nw\302\240z\n``` ``.
+  - `SE Decline`: typed `> y`, U+00A0, `z`, ⏎ ⏎, `play text`. Then a click at the end of line 1,
+    ← ←, a Ctrl+click at the end of line 3, ⏎ and `w`. Saved `> y\nw\302\240z\n\nplay text\nw`.
+  - The sway, app and vite I started were stopped afterwards; port 1421 is free.
+- Full list, one gated run: 124 of 128 commands exit 0, including tsc, vitest (141 files, 2208
+  tests), test-friction and test-s1208-se. The other four are the pre-existing r27a, r27g,
+  canvas-notes and math failures listed above. Screenshots the run rewrote were restored.
 
 **Integration note (not done now):** `package.json` still conflicts with main e9cb453. When
 integrating, keep every test command from both sides: test-bases-picker-keys, test-s1208-sd and
