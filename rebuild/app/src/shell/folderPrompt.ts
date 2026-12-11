@@ -3,7 +3,8 @@
 // prompt: the path is typed into the same instant prompt the rest of the app
 // uses, and Enter runs it, as before. Browse (beside the input, Tab reaches
 // it) opens the system's own folder chooser through the backend's pick_folder
-// command. A picked folder fills the path; Cancel leaves it as it was.
+// command. A picked folder fills the path; Cancel leaves it as it was. Either
+// way the keyboard is back in the path field.
 
 import { api } from "../api";
 import { h } from "./dom";
@@ -16,8 +17,8 @@ export interface FolderPromptOptions {
   enter: string;
   /**
    * "open": the picked folder is the path. "create": the picked folder is where the
-   * new vault goes; a name already typed (no slash in it) is kept after it, and
-   * otherwise the path ends in a separator for the name to be typed.
+   * new vault goes; the name in the path (its last part, as typed or from an earlier
+   * Browse) is kept after it, and otherwise the path ends in a separator for the name.
    */
   mode: "open" | "create";
   /** The chooser's title. */
@@ -26,10 +27,17 @@ export interface FolderPromptOptions {
   query?: string;
   /** The folder the chooser starts in, if it exists. */
   start?: string;
+  /** Enter on an empty path answers "" (the first launch: start with no vault). Otherwise it does nothing. */
+  emptyEnter?: boolean;
+  /** Shown under an empty path. */
+  emptyText?: string;
   choose(path: string): void;
   /** Closed without a path (Escape or a click outside). */
   dismiss?(): void;
 }
+
+/** One chooser per window at a time (the backend refuses a second one across windows too). */
+let picking = false;
 
 /** False if another modal is already open (nothing is shown then). */
 export function openFolderPrompt(opts: FolderPromptOptions): boolean {
@@ -37,7 +45,7 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
   openPrompt<string>({
     placeholder: opts.placeholder,
     instructions: hints(opts.enter),
-    emptyText: "Type a folder path, or Browse",
+    emptyText: opts.emptyText ?? "Type a folder path, or Browse",
     query: opts.query,
     items: (query) => {
       const path = query.trim();
@@ -46,9 +54,14 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
     render: (path, row) => suggestionText(row, path, []),
     choose: (path) => opts.choose(path),
     onDismiss: opts.dismiss,
-    accessory: (prompt) => {
-      let picking = false;
-      return h(
+    onKey: (e, _selected, query, close) => {
+      if (!opts.emptyEnter || e.key !== "Enter" || e.isComposing || query.trim()) return false;
+      close();
+      opts.choose("");
+      return true;
+    },
+    accessory: (prompt) =>
+      h(
         "button",
         {
           type: "button",
@@ -65,41 +78,71 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
               if (prompt.isOpen()) notice(["Could not open the folder chooser. Type the folder path instead."]);
             } finally {
               picking = false;
+              // Cancel and errors too: typing goes on in the path, which is unchanged.
+              if (prompt.isOpen()) prompt.focus();
             }
           },
         },
         "Browse",
-      );
-    },
+      ),
   });
   return true;
 }
 
 /**
  * The first launch's "Vault folder to open": the folder prompt, starting from `suggested`.
- * The path chosen, or null when it is dismissed (the app then opens with no vault, as before).
+ * The path chosen, or null when it is dismissed or confirmed empty (the app then opens with
+ * no vault, as Cancel or an empty OK on the old prompt did).
  */
 export function askFirstVault(suggested: string): Promise<string | null> {
   return new Promise((resolve) => {
-    const shown = openFolderPrompt({ placeholder: "Vault folder to open", enter: "to open", mode: "open", title: "Open vault folder", query: suggested, choose: resolve, dismiss: () => resolve(null) });
+    const shown = openFolderPrompt({
+      placeholder: "Vault folder to open",
+      enter: "to open",
+      mode: "open",
+      title: "Open vault folder",
+      query: suggested,
+      emptyEnter: true,
+      emptyText: "Type a folder path, or Browse. Enter with no path starts without a vault.",
+      choose: (path) => resolve(path.trim() || null),
+      dismiss: () => resolve(null),
+    });
     if (!shown) resolve(null);
   });
 }
 
-/** `folder` with the typed vault name after it (or nothing yet), in the folder's own separator. */
+/** A Windows path: a drive (`C:\`) or a UNC share (`\\server\share`). Anything else follows POSIX rules. */
+const isWindowsPath = (path: string) => /^[A-Za-z]:[\\/]/.test(path) || /^[\\/]{2}[^\\/]/.test(path);
+const separators = (windows: boolean) => (windows ? /[\\/]/ : /\//);
+
+/**
+ * `folder` with the vault name after it, in the folder's own separator. The name is the
+ * last part of what is typed (so a second Browse keeps the name a first one filled in), or
+ * nothing when it ends in a separator. On POSIX a backslash is part of a name.
+ */
 export function inFolder(folder: string, typed: string): string {
-  const sep = folder.includes("\\") && !folder.includes("/") ? "\\" : "/";
-  const name = typed.trim();
-  const keep = name && !/[\\/]/.test(name) ? name : "";
-  return (folder.endsWith(sep) ? folder : folder + sep) + keep;
+  const windows = isWindowsPath(folder);
+  const sep = windows && !(folder.includes("/") && !folder.includes("\\")) ? "\\" : "/";
+  const text = typed.trim();
+  let name = text.split(separators(windows)).pop() ?? "";
+  if (name === "." || name === ".." || (windows && name.endsWith(":"))) name = "";
+  return (separators(windows).test(folder.slice(-1)) ? folder : folder + sep) + name;
 }
 
 /** The folder a vault path sits in, for the chooser to start there; undefined at a root. */
 export function parentFolder(path: string | null | undefined): string | undefined {
-  const trimmed = path?.replace(/[\\/]+$/, "") ?? "";
-  const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-  if (cut <= 0) return cut === 0 ? trimmed.slice(0, 1) : undefined;
-  const parent = trimmed.slice(0, cut);
-  // "C:" alone is the drive's current folder on Windows, not its root.
-  return /^[A-Za-z]:$/.test(parent) ? `${parent}\\` : parent;
+  if (!path) return undefined;
+  if (isWindowsPath(path)) {
+    const trimmed = path.replace(/[\\/]+$/, "");
+    // The root: `C:` or `\\server\share` (a share is not inside its server).
+    const root = /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.exec(trimmed)?.[0] ?? trimmed.slice(0, 2);
+    const rest = trimmed.slice(root.length);
+    if (!rest) return undefined;
+    const parent = rest.slice(0, Math.max(rest.lastIndexOf("\\"), rest.lastIndexOf("/")));
+    return root + (parent || "\\");
+  }
+  const trimmed = path.replace(/\/+$/, "");
+  const cut = trimmed.lastIndexOf("/");
+  if (cut < 0) return undefined;
+  return cut === 0 ? (trimmed.length > 1 ? "/" : undefined) : trimmed.slice(0, cut);
 }

@@ -75,6 +75,20 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r', unmodifiedText: '\r' });
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
   };
+  // Real character keys: a keyDown carrying the character, then its keyUp, for each one.
+  const typeKeys = async (text) => {
+    for (const ch of text) {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch, unmodifiedText: ch });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
+    }
+  };
+  const SHIFT = 8;
+  const firstAnswer = () => run(() => new Promise((resolve) => setTimeout(() => resolve(window.__siFirstAnswer), 50)));
+  const askFirst = () => run(async () => {
+    const { askFirstVault } = await import('/src/shell/folderPrompt.ts');
+    window.__siFirstAnswer = 'pending';
+    askFirstVault('/tmp/grove-s1208-si-suggested').then((path) => { window.__siFirstAnswer = path; });
+  });
 
   // ----- Open another vault: the button, instantly, beside the path -----
   await openManage('Open another vault...');
@@ -85,9 +99,14 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   check(s.button && s.input && s.button.left >= s.input.right - 1 && Math.abs((s.button.top + s.button.bottom) / 2 - (s.input.top + s.input.bottom) / 2) < 3, `Browse sits right of the path, on its row (${JSON.stringify({ input: s.input, button: s.button })})`);
   check(s.value === '' && s.focused === 'input', `the path field starts empty and focused (${JSON.stringify(s.value)}, ${s.focused})`);
 
-  // A typed path shows its clear button, between the text and Browse, overlapping neither.
-  await fill('.prompt-input', '/tmp/grove-s1208-si-typed');
+  // A path typed key by key shows its clear button, between the text and Browse, overlapping neither.
+  await typeKeys('/tmp/grove-s1208-si-typed');
   s = await state();
+  check(s.value === '/tmp/grove-s1208-si-typed' && s.row === '/tmp/grove-s1208-si-typed', `a path typed with character keys is the path and its row (${JSON.stringify({ value: s.value, row: s.row })})`);
+  await press('ArrowDown');
+  await press('ArrowUp');
+  const arrows = await state();
+  check(arrows.value === s.value && arrows.row === s.row && arrows.focused === 'input', `ArrowDown and ArrowUp keep the path, its row and the focus (${JSON.stringify({ value: arrows.value, row: arrows.row, focused: arrows.focused })})`);
   check(s.clear && s.clear.right <= s.button.left && s.clear.left >= s.input.right - 1, `the clear button sits between the path and Browse (${JSON.stringify({ input: s.input, clear: s.clear, button: s.button })})`);
 
   // Cancel in the chooser: nothing changes.
@@ -97,12 +116,18 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   const cancelled = await picks();
   check(cancelled.length === 1 && cancelled[0].title === 'Open vault folder' && cancelled[0].start === '/mock', `Browse asks the chooser once, titled, starting beside the vault (${JSON.stringify(cancelled)})`);
   check(s.open && s.value === '/tmp/grove-s1208-si-typed' && s.row === '/tmp/grove-s1208-si-typed' && s.vault === 'Sample Vault', `Cancel leaves the typed path and the vault as they were (${JSON.stringify({ value: s.value, row: s.row, vault: s.vault })})`);
+  check(s.focused === 'input', `after Cancel the keyboard is back in the path field (${s.focused})`);
+  await typeKeys('x');
+  s = await state();
+  check(s.value === '/tmp/grove-s1208-si-typedx' && (await picks()).length === 1, `typing right after Cancel goes into the path, and reopens no chooser (${s.value})`);
+  await press('Backspace');
 
   // No chooser on this system: say so, keep the prompt and the path.
   await arm('none');
   await click('.prompt-browse-button');
   s = await waitFor((x) => x.notice.includes('folder chooser'), 'notice');
   check(s.open && s.value === '/tmp/grove-s1208-si-typed' && /Type the folder path/.test(s.notice), `without a chooser a notice says to type the path, and the path stays (${JSON.stringify({ value: s.value, notice: s.notice })})`);
+  check(s.focused === 'input', `after an error the keyboard is back in the path field (${s.focused})`);
 
   // A picked folder fills the path (replacing what was typed), and the field keeps the keyboard.
   await arm('/tmp/grove-s1208-si-picked/Vault A');
@@ -119,23 +144,34 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   check(s.focused === 'browse', `Tab from the path field focuses Browse (${s.focused})`);
   await enterKey();
   s = await waitFor((x) => x.value === '/tmp/grove-s1208-si-picked/By keys', 'filled by keys');
-  check(s.value === '/tmp/grove-s1208-si-picked/By keys', `Enter on Browse picks and fills the path (${s.value})`);
+  check(s.value === '/tmp/grove-s1208-si-picked/By keys' && s.focused === 'input', `Enter on Browse picks, fills the path and returns to it (${s.value}, ${s.focused})`);
+  const order = [];
+  for (const shift of [0, 0, SHIFT, SHIFT]) { await press('Tab', shift); order.push((await state()).focused); }
+  check(order.join(',') === 'browse,input,browse,input', `Tab and Shift+Tab stay between the path and Browse (${order.join(',')})`);
   await press('Tab');
   check((await state()).focused === 'browse', 'Tab reaches Browse again');
   await press('Escape');
   s = await state();
   check(!s.open && s.vault === 'Sample Vault', `Escape on Browse closes the prompt without opening anything (${JSON.stringify({ open: s.open, vault: s.vault })})`);
 
-  // A pick still open when the prompt is dismissed changes nothing when it answers.
+  // A pick still open when the prompt is dismissed: no second chooser meanwhile, and its late
+  // answer changes nothing.
   await openManage('Open another vault...');
   await arm('hold');
   await click('.prompt-browse-button');
   await press('Escape');
   check(!(await state()).open, 'the prompt closes while a pick is pending');
+  await openManage('Open another vault...');
+  await click('.prompt-browse-button');
+  check((await picks()).length === 1, `Browse in a new prompt while a pick is pending opens no second chooser (${(await picks()).length} picks)`);
   await run(() => window.__siRelease('/tmp/grove-s1208-si-late'));
   await sleep(100);
   s = await state();
-  check(!s.open && s.vault === 'Sample Vault', `a late answer after the prompt closed reopens nothing and opens nothing (${JSON.stringify({ open: s.open, vault: s.vault })})`);
+  check(s.open && s.value === '' && s.vault === 'Sample Vault', `the late answer fills nothing in the new prompt and opens nothing (${JSON.stringify({ value: s.value, vault: s.vault })})`);
+  await arm(null);
+  await click('.prompt-browse-button');
+  check((await picks()).length === 1, 'once it answered, Browse opens a chooser again');
+  await press('Escape');
 
   // Typing still works exactly as before: an empty Enter does nothing.
   await openManage('Open another vault...');
@@ -158,26 +194,40 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   const firstPick = (await picks())[0];
   check(firstPick?.title === 'Open vault folder' && firstPick.start === undefined, `the first launch chooser has no vault to start beside (${JSON.stringify(firstPick)})`);
   await press('Enter');
-  check(await run(() => new Promise((resolve) => setTimeout(() => resolve(window.__siFirstAnswer), 50))) === '/tmp/grove-s1208-si-first', 'Enter on the picked path answers the first launch with it');
-  await run(async () => {
-    const { askFirstVault } = await import('/src/shell/folderPrompt.ts');
-    window.__siFirstAnswer = 'pending';
-    askFirstVault('/tmp/grove-s1208-si-suggested').then((path) => { window.__siFirstAnswer = path; });
-  });
+  check(await firstAnswer() === '/tmp/grove-s1208-si-first', 'Enter on the picked path answers the first launch with it');
+  await askFirst();
   await press('Escape');
-  check(await run(() => new Promise((resolve) => setTimeout(() => resolve(window.__siFirstAnswer), 50))) === null, 'Escape answers the first launch with no folder (as Cancel on the old prompt did)');
+  check(await firstAnswer() === null, 'Escape answers the first launch with no folder (as Cancel on the old prompt did)');
+  // Cleared and confirmed: start without a vault, as an empty OK on the old prompt did.
+  await askFirst();
+  await click('.prompt .search-input-clear-button');
+  s = await state();
+  check(s.open && s.value === '' && s.focused === 'input', `the clear button empties the suggested path (${JSON.stringify({ value: s.value, focused: s.focused })})`);
+  await press('Enter');
+  s = await state();
+  check(!s.open && await firstAnswer() === null, `Enter on the emptied first-launch path answers no vault and closes the prompt (${s.open})`);
+  // Tab and Shift+Tab keep the keyboard in the first-launch prompt, so Escape still settles it.
+  await askFirst();
+  for (const shift of [0, 0, SHIFT]) await press('Tab', shift);
+  check((await state()).focused === 'browse', 'after Tab, Tab, Shift+Tab the first-launch prompt still has the keyboard');
+  await press('Escape');
+  check(!(await state()).open && await firstAnswer() === null, 'Escape from there answers the first launch with no folder');
 
   // ----- Create new vault: Browse picks where it goes, a typed name is kept -----
   await openManage('Create new vault...');
   s = await state();
   check(s.open && s.browse && s.placeholder === 'Folder for the new vault', `"Create new vault..." shows Browse too (${JSON.stringify({ browse: s.browse, placeholder: s.placeholder })})`);
-  await fill('.prompt-input', 'Fresh SI');
+  await typeKeys('Fresh SI');
   await arm('/tmp/grove-s1208-si-place');
   await click('.prompt-browse-button');
   s = await waitFor((x) => x.value === '/tmp/grove-s1208-si-place/Fresh SI', 'create filled');
   const createPick = (await picks())[0];
   check(createPick?.title === 'Choose where to create the vault', `the create chooser says what it picks (${createPick?.title})`);
   check(s.value === '/tmp/grove-s1208-si-place/Fresh SI', `the typed name is kept inside the picked folder (${s.value})`);
+  await arm('/tmp/grove-s1208-si-place2');
+  await click('.prompt-browse-button');
+  s = await waitFor((x) => x.value === '/tmp/grove-s1208-si-place2/Fresh SI', 'create refilled');
+  check(s.value === '/tmp/grove-s1208-si-place2/Fresh SI', `a second Browse keeps the name and changes the place (${s.value})`);
   await press('Enter');
   check(await waitVault('Fresh SI'), 'Enter creates and opens the vault at the picked place');
 
@@ -191,7 +241,7 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
 
   // And a path typed by hand still opens, as before.
   await openManage('Open another vault...');
-  await fill('.prompt-input', '/tmp/grove-s1208-si-typed/Typed B');
+  await typeKeys('/tmp/grove-s1208-si-typed/Typed B');
   await press('Enter');
   check(await waitVault('Typed B'), 'a typed path still opens its vault');
 });

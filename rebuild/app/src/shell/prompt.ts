@@ -34,6 +34,8 @@ export interface PromptOptions<T> {
 export interface PromptAccess {
   query(): string;
   setQuery(query: string): void;
+  /** Put the keyboard back in the input, its text and selection as they were. */
+  focus(): void;
   isOpen(): boolean;
 }
 
@@ -170,13 +172,26 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
   if (opts.accessory) {
     const container = input.parentElement!;
     container.classList.add("has-accessory");
-    container.append(opts.accessory({ query: () => input.value, setQuery: (q) => setQuery(q), isOpen: () => !closed }));
-    // Escape from the accessory (the input handles its own keys below).
+    const accessory = opts.accessory({ query: () => input.value, setQuery: (q) => setQuery(q), focus: () => input.focus(), isOpen: () => !closed });
+    container.append(accessory);
     container.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape" || e.target === input) return;
-      e.preventDefault();
-      e.stopPropagation();
-      close();
+      if (e.key === "Tab") {
+        // The keyboard stays in the prompt, as in a dialog: Tab and Shift+Tab go between the
+        // input and the control, never to the app underneath (Escape then still closes it).
+        e.preventDefault();
+        e.stopPropagation();
+        (e.target === input ? accessory : input).focus();
+      } else if (e.key === "Escape" && e.target !== input) {
+        // Escape from the control (the input handles its own keys below).
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      }
+    });
+    // A press elsewhere in the prompt (its rows, its footer) leaves the keyboard where it was,
+    // so it never drops to the page underneath. A row still chooses on click.
+    container.parentElement!.addEventListener("mousedown", (e) => {
+      if (e.target !== input && !accessory.contains(e.target as Node)) e.preventDefault();
     });
   }
 

@@ -24,15 +24,16 @@ Nothing else asks for a vault folder:
   - **Browse** calls `api.pickFolder(title, start)`.
     - A picked folder fills the path field (and its row) and puts the focus back in the field, so
       Enter confirms it. Nothing opens until Enter.
-    - Cancel (null) changes nothing.
+    - Cancel (null) changes nothing, and the keyboard goes back to the path field (review r1).
     - An error (no chooser on this system) shows a notice: "Could not open the folder chooser.
       Type the folder path instead." The prompt and the path stay.
     - An answer that arrives after the prompt was closed is ignored.
   - **Open:** the picked folder is the path.
   - **Create:** the picked folder is the place the new vault goes.
     - The path becomes `<folder>/` (or `<folder>\` for a Windows path), so the name can be typed.
-    - A name typed before Browse (no slash in it) is kept after the folder:
-      `Fresh SI` + pick `/tmp/x` gives `/tmp/x/Fresh SI`.
+    - The name is the last part of the path field, by the picked folder's own rules, and it is
+      kept after the folder: `Fresh SI` + pick `/tmp/x` gives `/tmp/x/Fresh SI`. A second Browse
+      keeps that name (review r1).
     - `create_vault` still refuses an existing folder, as before. To use an empty folder made in
       the chooser, use Open instead.
   - **Where the chooser starts:** for the switcher, the folder the current vault sits in
@@ -160,7 +161,8 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
       typed in those runs did not exist, so they opened nothing.
 - **Rust:**
   - `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
-  - `cargo test --lib -- tests::every`: 4 passed. These include
+  - `cargo test --lib -- tests::every folder_dialog`: 6 passed (review r1 added the two
+    folder_dialog tests). These include
     `every_command_is_in_build_manifest_and_default_capability`, which covers `pick_folder` in
     build.rs and the capability.
   - Windows: the function `windows_pick`, verbatim, checks with 0 errors for
@@ -168,25 +170,29 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
   - The whole crate for `x86_64-pc-windows-msvc`: the same 24 errors as main, all in config_io.rs,
     fsutil.rs, history.rs and vault.rs (round SF's files). None are in the new code.
 - **tsc `--noEmit`:** clean.
-- **Full suite** (every `test` and `posttest` command, one by one, 131 commands): 126 passed.
-  - vitest: 144 files, 2216 tests, all passed. Main was 142 files and 2211 tests; this round adds
-    2 files and 5 tests.
+- **Full suite** (every `test` and `posttest` command, one by one, 131 commands): 127 passed
+  after review r1 (126 before it; see below).
+  - vitest: 144 files, 2218 tests, all passed. Main was 142 files and 2211 tests; this round adds
+    2 files and 7 tests.
   - Failed: test-r27a, test-r27g, test-canvas-notes and test-math. All four fail on main as well,
     as the SG merged-tree verification recorded.
     - test-r27a's only failure is the status-bar check. With CHECK_SOFT=1 it gives the same 34
       PASS and the same 1 FAIL on c4f2f6d and on this branch, including all its typed
       open/create vault checks.
-  - Failed: test-bases-card-links (a timing flake). Rerun alone, it passed.
+  - Before review r1, test-bases-card-links also failed once (a timing flake). Rerun alone, it
+    passed. In the r1 run it passed with the rest.
   - test-r27f and test-r27t, which cover the vault switcher's menu: passed.
 
 ## Net line change
 
-Against c4f2f6d: +777 −32, net **+745**.
-- App code: net +176. That is folderPrompt.ts 105, prompt.ts +32, prompt.css 36, api.ts 6, vault.ts +2,
-  main.ts +1, and vaultSwitcher.ts −6 (the old `askPath` is gone). The mock is +19.
-- Rust and config: net +131. That is folder_dialog.rs 113, lib.rs 9, Cargo.toml 6, build.rs 1,
+Against c4f2f6d, after review r1 (notes and brief left out): +1001 −32, net **+969**. Before r1 it
+was +777 −32, net +745.
+- App code: net +234. That is folderPrompt.ts 148, prompt.ts +47, prompt.css 36, api.ts 6,
+  vault.ts +2, main.ts +1, and vaultSwitcher.ts −6 (the old `askPath` is gone). The mock is +19.
+- Rust and config: net +215. That is folder_dialog.rs 197, lib.rs 9, Cargo.toml 6, build.rs 1,
   capability +1 and Cargo.lock 1. The generated permission file is +11.
-- Tests and scripts: +408. That is test-s1208-si.mjs 197, real-app-browse.sh 130, and two vitest files 81.
+- Tests and scripts: +490. That is test-s1208-si.mjs 247, real-app-browse.sh 140, and two vitest
+  files 103.
 
 ## Known gaps
 
@@ -199,9 +205,134 @@ Against c4f2f6d: +777 −32, net **+745**.
     folder_dialog.rs or lib.rs's new command. Once SF is merged, the whole crate's Windows check
     covers this file too.
 - **The real-app check drives the first-launch prompt only.** The switcher's open and create
-  prompts are the same component and the same command; they are covered in the browser test. Its
-  run has no pointer, so it does not click the sidebar footer.
+  prompts are the same component and the same command; they are covered in the browser test. The
+  script has a virtual pointer (it clicks the chooser's buttons and the clear button), but it
+  does not open the vault switcher from the sidebar footer.
 - **Create + Browse picks the parent, not the vault folder itself.** This matches `create_vault`
   (a new folder name in an existing parent). A folder made with the chooser's "New folder" button
   already exists, so it is opened with Open rather than Create.
-- **macOS and other systems have no chooser.** The notice says to type the path.
+- **macOS and other systems have no chooser and no in-app folder browser.** Browse shows a notice
+  saying to type the path. That is enough for Grove's systems, Linux and Windows (FIX_SI_r1 put an
+  in-app browser out of scope).
+
+## Review r1 fixes
+
+Review r1 of f8d11ba (FIX_SI_r1) gave two blockers and six should-fixes. Each is fixed below, with
+the test that covers it.
+
+### Blocker 1: empty Enter on first launch
+
+- **Problem:** the first-launch prompt ignored Enter on an empty path (the switcher's rule), so a
+  user who cleared the path could not start without a vault. The old `window.prompt` answered
+  "no vault" there.
+- **Fix:** `openFolderPrompt` takes `emptyEnter`. With it, Enter on an empty (or blank) path closes
+  the prompt and answers `""`. `askFirstVault` sets it and turns `""` into null, so `open` starts
+  with no vault, as before. Its hint says so: "Type a folder path, or Browse. Enter with no path
+  starts without a vault." Manage vaults does not set it, so empty Enter there still does nothing.
+- **Tests (test-s1208-si.mjs):** the clear button empties the suggested path, then Enter answers
+  the first launch with no vault and closes the prompt. "Enter on an empty path does nothing" still
+  passes for Open another vault.
+
+### Blocker 2: a chooser that outlives its window, and two choosers at once
+
+- **One chooser at a time:** `pick` takes a process-wide slot (`InFlight`, an `AtomicBool`) before
+  it opens anything, and frees it when the command finishes, by any path. A second `pick_folder`
+  while one is open returns the error "a folder chooser is already open" and opens nothing. The
+  prompt also keeps one pick per window (`picking`): Browse does nothing while a pick is pending,
+  even in a new prompt.
+- **No owner, no chooser:** on Linux, if the window has no GTK window any more, the command answers
+  the error "folder chooser: the window that asked is gone". On Windows the same happens when the
+  window has no HWND. The prompt then shows its notice ("Type the folder path instead"). No
+  unowned chooser is opened.
+- **The owner closes while the chooser is open (Linux):** the chooser is connected to its parent's
+  `destroy` signal. When the parent goes, the chooser is destroyed and the command answers null
+  (cancelled), so `pick_folder` completes and the slot is freed. When the chooser answers first,
+  the `destroy` handler is disconnected. Either way the answer is sent once.
+- **Windows:** the dialog is shown modal to the owner HWND. Windows destroys owned windows with
+  their owner, so `Show` returns and the command completes. This is not run (no Windows here).
+- **Tests:**
+  - Rust: `one_chooser_at_a_time` (the second take fails with that error; once the first is
+    dropped, a chooser opens again).
+  - test-s1208-si.mjs, with the mock's pick held open: the prompt closes while the pick is
+    pending; Browse in a new prompt asks no second chooser (1 pick logged); the late answer fills
+    nothing and opens nothing; once it answered, Browse opens a chooser again.
+
+### Should-fix 1: focus after Cancel and errors
+
+- After every Browse answer (a pick, Cancel or an error), the focus goes back to the path field if
+  the prompt is still open. The path is not changed by Cancel or an error.
+- **Tests:** after Cancel and after an error the focus is in the path field. Typing "x" right
+  after Cancel lands in the path (`/tmp/grove-s1208-si-typedx`) and asks no new chooser. The real
+  app checks the same: after clicking the chooser's Cancel, typing `z` changes the path field.
+
+### Should-fix 2: the keyboard stays in the first-launch prompt
+
+- `prompt.ts`: when a prompt has a control beside its input (Browse), Tab and Shift+Tab go between
+  the input and that control and never leave the prompt. Escape from the control closes the prompt
+  (the input already handled Escape). A mousedown on the prompt's background no longer takes focus
+  out of the input.
+- **Tests:** Tab and Shift+Tab from the path give Browse, path, Browse, path. On first launch,
+  Tab, Tab, Shift+Tab leave the keyboard in the prompt, and Escape from there answers no folder.
+
+### Should-fix 3: COM init and non-UTF-8 paths
+
+- **Windows:** the result of `CoInitializeEx` is checked before `CoCreateInstance`. On failure the
+  command returns that error and does not call `CoUninitialize`. After success, every interface is
+  dropped before `CoUninitialize`.
+- **Linux:** a chosen folder whose path is not valid UTF-8 is an error ("the chosen folder's name is
+  not valid Unicode; type its path instead"), not a path with replaced characters. Windows' path
+  text uses the same message.
+- **Tests:** Rust `a_path_that_is_not_unicode_is_an_error_not_a_substitute` (`/tmp/caf\xe9`).
+  The Windows function, verbatim, checks with 0 errors in the scratch crate.
+
+### Should-fix 4: platform path rules
+
+- A path counts as Windows only if it starts with a drive (`C:\`, `C:/`) or a UNC share
+  (`\\server\...`). For any other path, `/` is the only separator, and a backslash is part of a
+  name.
+- `parentFolder` (where the switcher's chooser starts) stops at the root: `/`, `C:\`, or the UNC
+  share root `\\server\share\`. For `\\server\share\Vault` it gives `\\server\share\`; at the
+  share root it gives none.
+- **Create:** the name kept after Browse is the last part of the path field, split by those rules.
+  `.`, `..` and a bare `C:` give no name. A second Browse therefore keeps the typed name and only
+  changes the place.
+- **Tests:** vitest `folderPrompt.test.ts` (POSIX backslash names, UNC and drive roots, repeat
+  Browse) and test-s1208-si.mjs: `Fresh SI` + pick `place` then pick `place2` gives
+  `/tmp/grove-s1208-si-place2/Fresh SI`.
+
+### Should-fix 5: real typing
+
+- test-s1208-si.mjs types paths with real character key events (keyDown with text, then keyUp,
+  one per character) instead of setting the value.
+- **Checks:** a typed path is the path and its row; ArrowDown and ArrowUp keep the path, its row
+  and the focus; the clear button empties the first-launch path; Enter on that empty path answers
+  no vault (Blocker 1); a typed path opens its vault.
+
+### Should-fix 6: the real-app run's session bus
+
+- `real-app-browse.sh` points `DBUS_SESSION_BUS_ADDRESS` at a socket path in its private runtime
+  dir that does not exist, and sets `GTK_USE_PORTAL=0` and `GIO_USE_VFS=local`, so GTK uses its
+  own chooser in the private sway and cannot reach the desktop's portal. `NO_AT_BRIDGE=1` keeps
+  the accessibility bus away too.
+
+### Nit
+
+- The notes no longer say the real-app run had no pointer. It has one (it clicks the clear button
+  and the chooser's buttons); it just does not open the switcher.
+
+### Results after the fixes
+
+All through gheavy, one job at a time. Logs are in /tmp/grove-s1208-si-out/r5.
+
+- `cargo build --offline`: 0 errors, the same 5 warnings as main.
+- `cargo test --lib -- tests::every folder_dialog`: 6 passed.
+- Windows: the scratch crate with `windows_pick` verbatim: 0 errors. Whole crate
+  (`x86_64-pc-windows-msvc`): the same 24 errors as main, all in config_io.rs, fsutil.rs,
+  history.rs and vault.rs; none in folder_dialog.rs or lib.rs (log /tmp/grove-s1208-si-out/r6-win.log).
+- tsc: clean. vitest: 144 files, 2218 tests passed.
+- test-s1208-si.mjs: 41 PASS, 0 FAIL. On c4f2f6d it still fails at the first checks (no Browse).
+- Real app (`scripts/real-app-browse.sh`, run /tmp/grove-s1208-si-app.Y8G4P7, no session bus):
+  8 PASS, 0 FAIL. GTK's chooser opened; Cancel kept the path; typing after Cancel went into the
+  path; Select filled it; Enter opened "Chosen vault". Sway, Vite and the app were stopped.
+- Full suite (131 commands, one by one): 127 passed. The 4 failures are the ones that fail on main:
+  test-r27a, test-r27g, test-canvas-notes and test-math.

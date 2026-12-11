@@ -5,7 +5,8 @@
 # chooser, and the chooser's Cancel and Select buttons clicked with a virtual pointer added to the
 # private session (real-app-pointer.c, built here), inside a private headless sway; screenshots
 # with grim. Same isolation as real-app-links.sh: its own XDG_RUNTIME_DIR and
-# socket, DISPLAY unset, its own config dirs (with no vault yet, so the first-launch prompt shows),
+# socket, DISPLAY unset, no session bus (so GTK draws its own chooser in the private sway and never
+# asks a desktop portal on the user's screen), its own config dirs (with no vault yet, so the first-launch prompt shows),
 # and a scratch vault folder in a new private directory under /tmp/grove-s1208-si-app.*. The
 # suggested path the prompt starts with is replaced by a scratch path before anything is confirmed,
 # so no other folder is ever opened.
@@ -38,8 +39,11 @@ printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sw
 SWAY="" VITE="" GROVE="" POINTER=""
 cleanup() { exec 9>&- 2>/dev/null || true; for pid in $GROVE $POINTER $VITE $SWAY; do kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; }
 trap cleanup EXIT
-unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE I3SOCK GTK_USE_PORTAL
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE I3SOCK
 export XDG_RUNTIME_DIR=$RUN
+# No session bus: GTK's own chooser, never a desktop portal (which would draw on the user's
+# screen), and no gvfs or accessibility bus from the user's session either.
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN/no-session-bus" GTK_USE_PORTAL=0 GIO_USE_VFS=local NO_AT_BRIDGE=1
 WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman sway -c "$RUN/sway.conf" > "$OUT/sway.log" 2>&1 &
 SWAY=$!
 SOCK=""
@@ -104,16 +108,22 @@ shot cancelled
 PX=$(diff_px typed cancelled); echo "after Cancel vs before: $PX px differ"
 [ "${PX:-0}" -lt 5000 ] && pass "Cancel closes the chooser and leaves the prompt and its path as they were ($PX px)" || fail "the window changed after Cancel ($PX px)"
 [ -z "$(vault_saved)" ] && pass "Cancel opened no vault" || fail "a vault was saved after Cancel: $(vault_saved)"
+# Cancel puts the keyboard back in the path: a key typed now lands there (the path stays a
+# scratch path that is not a folder).
+wt -d 30 "z"; sleep 0.6
+shot typed-after-cancel
+PX=$(diff_px cancelled typed-after-cancel); echo "typed after Cancel: $PX px differ"
+[ "${PX:-0}" -gt 20 ] && [ "${PX:-0}" -lt 5000 ] && pass "typing right after Cancel goes into the path field ($PX px)" || fail "typing after Cancel did not reach the path field ($PX px)"
 
-# Browse again (Cancel left the focus on Browse): type the folder into the chooser's location
-# field (Ctrl+L), go into it (Enter), then click Select.
-wt -k Return; sleep 2.5
+# Browse again (Tab from the path, Enter): type the folder into the chooser's location field
+# (Ctrl+L), go into it (Enter), then click Select.
+wt -k Tab; sleep 0.4; wt -k Return; sleep 2.5
 shot chooser
 ctrl l; sleep 0.5; wt -d 30 "$VAULT/"; sleep 1; wt -k Return; sleep 1.5
 shot chooser-typed
 press_at 1192 22; sleep 1.5
 shot filled
-PX=$(diff_px typed filled); echo "filled vs typed: $PX px differ"
+PX=$(diff_px typed-after-cancel filled); echo "filled vs typed: $PX px differ"
 [ "${PX:-0}" -gt 50 ] && [ "${PX:-0}" -lt 40000 ] && pass "the chooser closed and the path field changed ($PX px)" || fail "the path field did not change, or the chooser is still open ($PX px)"
 [ -z "$(vault_saved)" ] && pass "choosing a folder only fills the path" || fail "a vault opened before Enter: $(vault_saved)"
 
