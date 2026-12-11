@@ -160,9 +160,9 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
     // 200.25px wide; offsetLeft would round it).
     const pane = el.getBoundingClientRect(), column = controls.getBoundingClientRect();
     const left = column.left - pane.left - el.clientLeft, right = left + column.width, room = left - 8, top = column.top - pane.top - el.clientTop, bottom = top + column.height;
-    // Rendered label text: nowrap collapses runs of white space and drops it at both ends. Text
-    // widths are laid out in 1/64px units.
-    const textWidth = (text: string) => { measure ??= document.createElement("canvas").getContext("2d"); if (!measure) return 0; measure.font = `600 22.5px ${family ||= getComputedStyle(world).fontFamily}`; return Math.ceil(measure.measureText(text.replace(/[\t\n\f\r ]+/g, " ").trim()).width * 64) / 64; };
+    // Rendered label text: nowrap collapses runs of white space (not no-break spaces, which render)
+    // and drops the collapsed space at both ends. Text widths are laid out in 1/64px units.
+    const textWidth = (text: string) => { measure ??= document.createElement("canvas").getContext("2d"); if (!measure) return 0; measure.font = `600 22.5px ${family ||= getComputedStyle(world).fontFamily}`; return Math.ceil(measure.measureText(text.replace(/[\t\n\f\r ]+/g, " ").replace(/^ | $/g, "")).width * 64) / 64; };
     // The cards and group labels on screen at a zoom, before any shift, in one order at every zoom.
     // A label as canvas.css places it: 22.5px text padded 4px 8px, from the card's left edge to 3px
     // above it, inside its 1px border, growing from that corner to stay about 14px on screen when
@@ -186,11 +186,13 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
       const near = at.flatMap((r, i) => r.top < bottom && r.bottom > top && r.right > left && r.left - cap < right ? [i] : []);
       // First the board centred in the room, or further left where a label reaches past it, at most
       // to the pane's left edge. Then, as the cover only changes slope where an edge meets the
-      // column's, each shift that puts one there, and the cap.
+      // column's, each shift that puts one there, and both ends: no shift and the cap. Once one
+      // covers nothing, none can do better.
       const most = Math.min(cap, Math.max((width - room) / 2, ...near.filter(i => at[i].left < right).map(i => at[i].right - room)));
-      const shifts = [most, ...near.flatMap(i => [at[i].right - room, at[i].right - left, at[i].right - right, at[i].left - left, at[i].left - right]), cap].filter(px => px >= 0 && px <= cap);
+      const shifts = new Set([most, ...near.flatMap(i => [at[i].right - room, at[i].right - left, at[i].right - right, at[i].left - left, at[i].left - right]), 0, cap].filter(px => px >= 0 && px <= cap));
       let least = sum(plain);
       for (const px of shifts) {
+        if (!least) break;
         const areas = near.map(i => under(at[i], px));
         if (sum(areas) < least && near.every((i, k) => !areas[k] || plain[i])) { least = sum(areas); scale = fitted; shift = px / fitted; }
       }

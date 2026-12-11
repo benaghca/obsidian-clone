@@ -13,6 +13,8 @@
 // Review r4: the column's edges are read unrounded (Side again in a 200.25px pane); a shift between
 // the old two candidates is found where it covers least (Mid); and a label's spaces are collapsed
 // as rendered, so a padded label whose box is 2px clear does not move the board (Padded).
+// Review r5: no-break spaces are not collapsed; trailing ones that run into the column move the
+// board (Nbsp).
 import { withBrowser, sleep } from './browser.mjs';
 
 const BOARD = 'Notes/Week board.canvas';
@@ -46,7 +48,7 @@ const near = card('near', 2400, 160, 160, 200, 'Near'), strip = card('strip', 30
 // The column is 34px wide (its buttons' borders), so 'a' is placed once the column is measured.
 const MID = 'Notes/Mid.canvas';
 // A group label padded with spaces, its rendered box 2px left of the column; written once measured.
-const PADDED = 'Notes/Padded.canvas';
+const PADDED = 'Notes/Padded.canvas', NBSP = 'Notes/Nbsp.canvas';
 
 await withBrowser(async ({ send, run, click, move, point, check, chord, press }) => {
   const wait = async (fn, ms = 4000) => { for (let t = 0; t < ms; t += 50) { if (await fn()) return true; await sleep(50); } return false; };
@@ -185,6 +187,23 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
     const l = await layout();
     check(l.isPlain && l.under.length === 0 && l.label.right <= l.controls.left, `${how} on the padded board: Obsidian's framing, the label clear of the column (gap ${(l.controls.left - l.label.right).toFixed(2)}px)`);
   }
+
+  // Review r5: the same label with three trailing no-break spaces, which render, so the label now
+  // runs about 16px into the column; the board moves until it is 8px clear.
+  await run(async (path, text) => { const { api } = await import('/src/api.ts'); await api.createNote(path, text); await ws.vault.refreshFiles(); }, NBSP, JSON.stringify({ nodes: [
+    card('left', 0, 0, 100, tall, 'Left'),
+    { id: 'group', type: 'group', x: gx, y: 0, width: 50, height: 40, label: 'Weekly review\u00a0\u00a0\u00a0' },
+  ], edges: [] }, null, '\t'));
+  await openRight(NBSP, 2);
+  const nbspOpen = await labelled('opening the no-break-space board');
+  const ndx = nbspOpen.plain.left - nbspOpen.left;
+  check(nbspOpen.label.right - nbspOpen.label.left > labelWidth + 10 && nbspOpen.label.right + ndx > nbspOpen.controls.left + 10 && nbspOpen.cards.every(r => r.right + ndx <= nbspOpen.controls.left), `the no-break spaces render (label ${(nbspOpen.label.right - nbspOpen.label.left).toFixed(2)}px against ${labelWidth.toFixed(2)}px), so in Obsidian's framing the label alone would be under the column`);
+  await wheelAt(-200, -150);
+  await click(fitButton);
+  await labelled('Zoom to fit on the no-break-space board');
+  await wheelAt(200, 150);
+  await fitKey();
+  await labelled('Shift+1 on the no-break-space board');
 
   // Review r1: an empty corner of the bounds under the column keeps Obsidian's framing.
   await openRight(CORNER, 2);

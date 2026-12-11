@@ -22,7 +22,7 @@ Grove keeps Obsidian's framing wherever it already clears the column. It moves t
 
 ## Change
 
-`canvas/navigation.ts` `fit()`, +55 −6 (and `view.ts` passes the cards to it, +3 −3):
+`canvas/navigation.ts` `fit()`, +57 −6 (and `view.ts` passes the cards to it, +3 −3):
 - It computes Obsidian's fit first.
 - If a card, or a group's label, in that framing would be under the controls column, it fits the bounds into the room left of the column instead, centred there and 8px clear. Each card's fitted rectangle is tested (review r1; the first version tested the bounds' rectangle), and so is each group label's (review r2).
 - If a label still reaches past that room (a label can run past its group's right edge), the board moves further left until the label is 8px clear (review r2).
@@ -95,8 +95,8 @@ The session was stopped afterwards: sway, the app and Vite are down, and :1440 i
 ## Net lines
 
 Against dbcbdbf, after review r1:
-- Product: `navigation.ts` +55 −6, `view.ts` +3 −3.
-- Test: +312, and package.json +1 −1.
+- Product: `navigation.ts` +57 −6, `view.ts` +3 −3.
+- Test: +331, and package.json +1 −1.
 - Shots: six PNGs, 520 KB.
 
 ## Known gaps
@@ -105,8 +105,11 @@ Against dbcbdbf, after review r1:
 - The left half of a split keeps the view it had before the split, as Grove did before on resize (there is no refit once a view exists). Zoom to fit, or Shift+1, applies the new framing.
 - Shift+1 acts on the focused board. A wheel over the other half does not move the focus there; that is unchanged.
 - At the minimum zoom, in a pane too narrow for the board even at 1/16, a card can stay under the column. The board is then against the pane's left edge, or as far left as the strip right of the column allows, without being cut off.
-- The score is the summed covered area. Two overlapping items count twice, and a shift may cover more of one already-covered item to clear another, as long as the total drops.
-- The shifts are scored at the room's fit zoom only. The Obsidian zoom is kept only as the unshifted framing.
+- The guarantee is summed per-item coverage: a framing is taken only if the sum, over cards and labels, of each one's area under the column drops, and nothing clear becomes covered. Two overlapping items count twice. So a lower sum can mean more distinct board area behind the column (the reviewer's example: 55 to 45px² summed, 35 to 45px² distinct), and one already-covered item can end up more covered to clear another.
+- Card edges are projected from the canvas file's numbers, while the column's edges come from CSS layout. The browser lays cards out on a 1/64px grid in board units before the zoom, so a rendered edge can differ from the modeled one by under 1/64px times the zoom. That is at most 0.016 CSS px for Zoom to fit (zoom ≤ 1) and 0.031 px for Zoom to selection (≤ 2); the reviewer's 1/128-unit case at 1/16 is 0.0005 px. A card modeled as just touching the column can be that far under it, far below a device pixel. Overlaps under 1e-6px count as none.
+- A label's width is rounded up to the next 1/64px, so a label that exactly touches the column can count as under it and move the board. The difference is under 0.016px.
+- Cost: only items the column can reach (level with it, within the cap's reach) are scored, at up to 5 shifts each plus three; duplicate shifts are dropped, and scoring stops at the first shift that covers nothing (the normal case, the first one tried). When nothing can clear, it is n distinct shifts × n items for n such items. That is a strip the cap plus 34px wide and the column's height, at the fitted zoom; the existing fixtures have at most three.
+- The shifts are scored at the room's fit zoom only (from no shift up to the cap). The Obsidian zoom is kept only as the unshifted framing.
 - The fit sizes the board by its cards' bounds; a label that runs past them moves the board left but doesn't shrink it. A label wider than the room itself can't clear the column; the board stops at the pane's left edge.
 - The label's width is measured with canvas `measureText` in the board's font, on the text as `white-space: nowrap` renders it, rounded up to the 1/64px layout unit, because a culled card's label is not laid out. A label with a different font (a theme's snippet) can be off by its difference.
 
@@ -247,3 +250,39 @@ Against dbcbdbf, after review r1:
 - `test-canvas-navigation` passes.
 - The same test on an 8144795 export fails 8 checks: Padded 4, Mid 2, fractional Side 2. That run also failed the padded board's setup check, through a test bug fixed afterwards; it reads the same on both trees.
 - Full `npm test` (through `gheavy`, vitest with npm's PATH): 124 of 128 commands passed; vitest 141 files, 2204 tests. `test-s1208-sg` (83 checks) and `test-canvas-navigation` pass. The same 4 failures as before (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`), each also failing on dbcbdbf.
+
+## Review r5 fixes (FIX_SG_r5.md)
+
+Kept small, as asked: the visible items are fixed, and the sub-pixel ones are measured and written down under Known gaps.
+
+**BLOCKER: card edges from the file, column edges from layout.** Documented, no code.
+- Chromium lays each card's `left`/`width` out on a 1/64px grid in board units, before the zoom transform. So a rendered card edge is within 1/64px × zoom of the modeled one.
+- The fit zooms to at most 1 (Zoom to fit) or 2 (Zoom to selection). The worst case is therefore 0.016 or 0.031 CSS px, and the reviewer's case is 0.0005px. That is far below a device pixel, even at 2× DPR (0.5 CSS px).
+- No visible case exists. Making the check conservative would move boards whose cards only touch the column, a visible change made for an invisible one.
+- The 1e-6px cutoff is of the same order and also stays.
+
+**SHOULD-FIX 1: no-break spaces.**
+- The label text is now collapsed as nowrap does (runs of space, tab, newline, form feed and return become one space), and only that collapsed space is dropped at each end (`/^ | $/`). JavaScript's `.trim()`, which also removed NBSPs that CSS renders, is gone.
+- Regression `Nbsp.canvas` (468px pane, real input), the padded board's geometry with the label `"Weekly review"` plus three trailing NBSPs:
+  - the rendered label is 195.48px wide against 177.94px without them, so in Obsidian's framing it alone would run under the column;
+  - opening, Zoom to fit and Shift+1 move the board until the label is 9.5px clear;
+  - on f8011d9, 3 checks fail (the label is 15.5px under the column).
+- The 1/64px round-up is noted as a gap (under 0.016px; it can count an exact contact as an overlap).
+
+**SHOULD-FIX 2: no shift at the fitted zoom.** `0` is now a scored candidate with the cap and the edge contacts, so when the room's zoom alone covers less, it can be kept unshifted.
+
+**SHOULD-FIX 3: cost.**
+- Candidate shifts are deduplicated (a `Set`; the centred shift stays first).
+- Scoring stops at the first shift that covers nothing. That is the normal case, and since the first shift tried is the centred one, it ends after one pass.
+- The quadratic case (n distinct shifts × n items) only arises when nothing can clear, among the items the column can reach. The bound is in Known gaps; no sweep was added.
+
+**SHOULD-FIX 4: summed coverage.** No rework. The guarantee is stated in Known gaps as summed per-item coverage, with the reviewer's example (summed 55 to 45px², distinct 35 to 45px²).
+
+**Integration note, not resolved:** `package.json` still conflicts with main e9cb453 on the `npm test` line (keep both sides' commands).
+
+**Results after r5:**
+- tsc is clean.
+- `test-s1208-sg`: 91 of 91 pass.
+- `test-canvas-navigation` passes.
+- The same test on an f8011d9 export fails 3 checks (Nbsp).
+- Full `npm test` (through `gheavy`): 124 of 128 commands passed; vitest 141 files, 2204 tests. `test-s1208-sg` (91 checks) and `test-canvas-navigation` pass. The same 4 failures as before (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`), each also failing on dbcbdbf.
