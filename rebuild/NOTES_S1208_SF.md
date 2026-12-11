@@ -1489,7 +1489,196 @@ Linux `cargo test` runs the same 363 tests as r8, all passing; every new or chan
 - A conflicted copy whose identity cannot be read when it is kept is not announced (the watcher
   reports it).
 
+## Review r10 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r10.md` (static, of c423279). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 356 passed, 0 failed, 7 ignored; the same 363 test names as r9; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+**Blocker 1, the crash sweep removed an old pending body.** Windows `sweep_tmps` never removes
+a `.{name}.old.{pid}.{tag}.tmp` that `replace_held` left; nothing tells whether its replacement
+went in. Once its process is gone, `keep_old_body` holds it, while it is still the file listed,
+and moves it through that hold to a numbered snapshot, without replacing anything:
+- the number is the file's last-written time in milliseconds (now, if that cannot be read);
+- on a taken number it tries the next one, up to 1000 times.
+
+It never goes back to `pending.snap`, whose time records may belong to another body by then.
+When it cannot be held or moved, it stays. `replace_held`'s doc says so. Test (Windows only,
+compiled, not run):
+`an_old_pending_body_left_by_a_stopped_replacement_is_never_removed_on_windows`.
+- With `pending.snap` taken by another body, the leftover becomes `5000.snap` (its aged time) and
+  the other body is untouched.
+- A leftover held open without delete sharing stays where it is.
+
+`WINDOWS.md` says the recovery runs on a later recording, restore or rename of that note's
+history, not on a listing or maintenance.
+
+**Blocker 2, expiry could remove a replacement body on its predecessor's age.**
+- Recording (Windows `record_locked`, interval branch) now writes `pending.due` and `pending.at`
+  before it publishes the body. A stop in between leaves the old body with newer times, never a
+  new body with older ones.
+- `merge_pending` copies the time records before it moves or replaces the body, and removes the
+  source's records last (Should-fix 1).
+- Expiry (`expire_tree`) reads the age from the records without opening anything. Only for an
+  expired body, it holds the `pending.snap` that its listing saw (`hold_file_at` with that
+  listing; a different file there is refused). It then reads the records again while holding
+  the body, and removes the body only if it is still expired. Missing, changed, busy or
+  unsupported: left.
+- Promotion (`promote_one`) holds the body first (busy: left for a later pass) and only then
+  reads `pending.due` and the capture time. A body whose capture cannot be read is published
+  as of now rather than cleared. The retention branch uses the capture read under the hold.
+
+Test (Windows only, compiled, not run):
+`expiry_leaves_a_pending_body_put_in_after_its_age_was_read_on_windows`. A new `expiry-aged`
+step fires after the age was read. There a different body, with an equally old modified time,
+is renamed over `pending.snap`. Maintenance leaves it.
+
+I first tried binding the age to the body's modified time as well. I dropped it: existing
+cross-platform tests use made-up times that a real file time would override on Windows, and the
+write order plus the identity hold already cover the race.
+
+**Blocker 3, the duplicate recording let go of its snapshot early.** The duplicate branch of
+Windows `record_locked` now uses `newest_held(&note, 0)`. When the newest snapshot holds the new
+text, that hold is kept until `clear_pending_held` has removed the pending body. A snapshot
+another program has open is not taken as the copy; the text is recorded again. Test (Windows
+only, compiled, not run):
+`a_duplicate_recording_holds_its_snapshot_until_the_pending_body_goes_on_windows`. At the new
+`record-duplicate` step, the snapshot that holds the text cannot be opened for writing or
+removed. Afterwards the pending body is gone and the snapshot is intact.
+
+**Blocker 4, a failed restore let an approved version go.** In `restore_moving_aside`:
+- `stored_now` is true only when this call itself stored the version set aside (neither `seen`
+  nor `approved_hit`, and `preserve` succeeded).
+- When the publish is taken, the aside is retired only if `stored_now`, or if `preserve` succeeds
+  now. On Windows the bridge's guard keeps that snapshot protected until the call returns.
+- Otherwise the aside is kept as a conflicted copy.
+
+Before, a taken publish with `!seen` retired on the strength of the approved list alone. Test
+(Windows only, compiled, not run):
+`a_failed_restore_keeps_an_approved_version_it_could_not_store_on_windows`. The version on disk
+is approved but not the expected one, a third file takes the name at `aside-held`, and
+`preserve` refuses. Result: `Conflict`, `preserve` called once, the third file in place, and the
+approved text in exactly one conflicted copy.
+
+**Blocker 5, the published attachment was let go before the old one was retired.** New Windows
+`fsutil::publish_staged_held` returns the published handle with the receipt; `publish_staged`
+wraps it. `replace_file` keeps that handle until `retire(held)` has removed the old file, so the
+new file cannot be moved or removed in between. A new test step, `attachment-retire`, sits just
+before `retire`. The Windows test
+`an_attachment_replacement_replaces_only_the_file_it_found_on_windows` gains a second
+replacement. At that step:
+- the new file reads back;
+- it cannot be removed or renamed;
+- the old file is still at its aside.
+
+Afterwards no aside is left.
+
+**Should-fix 1, the merge took the source body by name.** `merge_moving` keeps the `Listed`
+entry of `pending.snap` from its listing and passes it to `merge_pending`, which holds the body
+only while it is that file (missing, changed or busy: the old folder keeps body and times).
+- Order: the time records are copied first, then the body is moved or merged, and the source's
+  records are removed last.
+- A merge that stops part way can run again: a source with records but no body, whose body
+  already moved, only has its records removed, and only while `pending.snap` is still absent
+  there.
+
+`WINDOWS.md` describes this.
+
+**Should-fix 2, busy files.**
+- Promotion leaves a busy pending body for a later pass instead of failing the listing.
+- Expiry leaves a busy numbered snapshot.
+- Pruning counts a busy snapshot as skipped, so the total is not remembered, and carries on.
+- `WINDOWS.md`:
+  - the delete paragraph now says that a folder is listed and emptied through a second handle
+    (opened from the first) and removed through the first;
+  - the attachment paragraph says that Grove's hold reads the file, so a program that has the old
+    file open for writing, or without delete sharing, makes the replacement fail.
+
+**Should-fix 3, accounting.** Windows `account_tree` carries a `complete` flag. It is cleared
+when an entry the listing saw cannot be counted as listed:
+- `listed_len` returns None for a snapshot or the pending body;
+- `open_listed_child` returns None.
+
+`prune_notes` calls `forget_ledger` before its first removal, whenever it chose any, so an error
+part way leaves the total unknown, never wrong. At the end it remembers the total only when the
+walk was complete and nothing was skipped; otherwise it forgets it.
+
+**Should-fix 4, visible copies.**
+- `Vault::take_kept` reindexes a kept copy first and checks its identity (`kept_still_at`)
+  after that, so the check is the last step before the reply.
+- The attachment command (`enqueue_write_file_bytes`) now drains `take_kept` in the same queued
+  job and `write_file_bytes` announces the copies itself, so a later note or property command no
+  longer picks them up. The one queue test that unwraps its reply reads the new shape.
+- `WINDOWS.md`'s conflicted copies paragraph says that a copy moved between that check and the
+  announcement can still be announced under its old name until the watcher reports it.
+
+**Should-fix 5, legacy `~` histories.** On Windows, `list` collects rows through
+`collect_marked`, which marks a row that comes from below a raw legacy folder (a part starting
+with `~` but not `~~` or `~.`). Each (note, id) pair is listed once, preferring the encoded
+row: that is what reading that number returns once `adopt_legacy` has moved the raw history
+in. `collect` is Linux-only and unchanged. `WINDOWS.md` now says that the move is refused when
+any part of the path starts with `~~` or `~.`, and how the duplicate numbers are listed.
+
+**Nit, junction test.** Windows `stage_held` fires a new `stage-create` test step just before
+`create_held`. The junction test counts it, and in its error branch asserts that it fired once,
+so the refusal came from the create in the held folder and not from an earlier, unrelated
+failure.
+
+### Linux unchanged
+
+Every Windows change is behind `#[cfg(windows)]` or `cfg!(windows)`, with these shared changes:
+- vault: `restore_moving_aside` computes `stored_now`. On Linux this function runs only in tests
+  (the refused-exchange path), and the one changed case, an approved but unexpected version
+  whose publish is taken, now calls `preserve` before retiring. In `take_kept`, Linux's `there`
+  is `true`, so the order change does nothing there.
+- history: `list` on Linux is the same `collect` call (now `#[cfg(not(windows))]`).
+- lib.rs: `enqueue_write_file_bytes` returns the write's result and `take_kept` together, and
+  `write_file_bytes` announces them. On Linux `take_kept` is empty, so it announces nothing and
+  emits the same event as before.
+- fsutil: `publish_staged_held`, `stage-create` and `attachment-retire` are Windows only.
+
+Linux `cargo test` runs the same 363 tests as r9, all passing. Every new or changed test is
+Windows only, except `queue_exit`'s one changed unwrap.
+
+### Gaps
+
+- None of the Windows tests have run on Windows; they compile for both Windows targets.
+- File recovery's time records (`clock`, `pending.at`, `pending.due`) are still written and
+  removed by name. Promotion and expiry trust them once the body is held; a program that
+  rewrites them can make a body look older.
+- An old pending body left by a crash is kept as a snapshot only when that note's history is
+  next recorded, restored or moved (not on listing or maintenance). Its number comes from its
+  write time, which can sit among other snapshots.
+- A copy moved between `kept_still_at` and the event is still announced under its old name until
+  the watcher reports it.
+- Raw (pre-r9 Windows) histories with a part starting with `~~` or `~.` are still left, and list
+  under the decoded name.
+- `record`'s "previous" snapshot write and its check against the newest snapshot still read by
+  name without a hold (the decision only skips a write).
+- A reader that does not share deletion still blocks the pending hold, attachment replacement and
+  permanent delete of that file.
+
 ## Line counts
+
+Review r10 commit against c423279 (`git diff --numstat c423279 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/history.rs` (tests included) | 335 | 82 |
+| `src-tauri/src/vault.rs` (tests included) | 71 | 3 |
+| `src-tauri/src/fsutil.rs` | 19 | 4 |
+| `src-tauri/src/lib.rs` | 13 | 3 |
+| `src-tauri/src/tests/queue_exit.rs` | 1 | 1 |
+| `rebuild/app/WINDOWS.md` | 72 | 43 |
+| **total** | **511** | **136** |
+
+Net +375 for r10, plus this notes file.
 
 Review r9 commit against 7760e33 (`git diff --numstat 7760e33 -- rebuild/app`):
 

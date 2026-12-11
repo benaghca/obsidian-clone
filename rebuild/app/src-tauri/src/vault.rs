@@ -719,7 +719,11 @@ impl Vault {
         let norm = body.as_deref().map(crate::history::normalize_editor);
         let seen = version == expected && norm.as_deref() == Some(seen_norm);
         let approved_hit = norm.as_deref().is_some_and(|text| approved.iter().any(|item| item == text));
-        if !(seen || approved_hit || body.as_deref().is_some_and(|text| preserve(rel, text).is_ok())) {
+        // Whether this call stored the version set aside (S1208 SF review r10: on Windows the bridge's
+        // `preserve` keeps what it stored protected until this returns), as opposed to letting it go
+        // on the strength of `seen` or `approved`.
+        let stored_now = !(seen || approved_hit) && body.as_deref().is_some_and(|text| preserve(rel, text).is_ok());
+        if !(seen || approved_hit || stored_now) {
             return put_back(staged, held, Some(version));
         }
         match fsutil::publish_staged(staged, full) {
@@ -733,8 +737,11 @@ impl Vault {
                 self.recovery_previous = Some((rel.to_string(), Some(existing)));
                 Ok(NoteWrite::Saved)
             }
+            // The restore failed: the version set aside is let go only when this call stored it, now
+            // or above, so that a protected copy holds it (S1208 SF review r10); an expected or
+            // approved version alone is not proof that it is anywhere else, and is kept as a copy.
             Err(err) if taken(&err) => {
-                let stored = !seen || body.as_deref().is_some_and(|text| preserve(rel, text).is_ok());
+                let stored = stored_now || body.as_deref().is_some_and(|text| preserve(rel, text).is_ok());
                 if stored {
                     #[cfg(test)]
                     fsutil::fire_step("restore-retire", full);
@@ -1053,11 +1060,13 @@ impl Vault {
                 // Windows: announced only while the copy is still the file kept there (S1208 SF
                 // review r9); one moved or replaced since is reindexed, and the watcher reports it.
                 fsutil::Kept::Copy(copy) => {
+                    // Reindexed first, then checked, so the check is the last word before the
+                    // reply (S1208 SF review r10).
+                    let rel = self.note_copy(&copy);
                     #[cfg(windows)]
                     let there = fsutil::kept_still_at(&copy);
                     #[cfg(not(windows))]
                     let there = true;
-                    let rel = self.note_copy(&copy);
                     if there {
                         out.push(KeptAt::Copy(rel));
                     }
@@ -2249,6 +2258,8 @@ mod tests {
             fsutil::on_step("original-read", None);
             fsutil::on_step("anchored", None);
             fsutil::on_step("restore-retire", None);
+            fsutil::on_step("stage-create", None);
+            fsutil::on_step("attachment-retire", None);
             fsutil::on_step("listed", None);
             fsutil::on_step("pinned", None);
             fsutil::on_step("pinned-listed", None);
@@ -4120,6 +4131,56 @@ mod tests {
         assert!(replaced && tried.get());
         assert_eq!(fs::read(&target).unwrap(), b"mine");
         assert!(temps_in(&dir.path).is_empty() && asides_in(&dir.path).is_empty());
+        // S1208 SF review r10: when the old file is let go, the new one is in and held: it cannot
+        // be moved or removed at that moment, so the old one is never removed for a file not there.
+        fsutil::before_rename(None);
+        let (folder, new, retired) = (dir.path.clone(), target.clone(), std::rc::Rc::new(std::cell::Cell::new(false)));
+        let seen = std::rc::Rc::clone(&retired);
+        fsutil::on_step(
+            "attachment-retire",
+            Some(Box::new(move |_| {
+                assert_eq!(fs::read(&new).unwrap(), b"newer");
+                assert!(fs::remove_file(&new).is_err(), "the new file was removed");
+                assert!(fs::rename(&new, new.with_file_name("moved.png")).is_err(), "the new file was moved");
+                assert_eq!(asides_in(&folder).len(), 1, "the old file is still aside");
+                seen.set(true);
+            })),
+        );
+        vault.replace_file_bytes("img.png", b"newer").unwrap();
+        assert!(retired.get());
+        assert_eq!(fs::read(&target).unwrap(), b"newer");
+        assert!(asides_in(&dir.path).is_empty());
+    }
+
+    /// S1208 SF review r10 (Windows): a restore whose version on disk was on the approved list (not
+    /// the expected one) and whose publish then fails because another file took the path keeps that
+    /// version when it cannot store it in File recovery, instead of letting it go on the strength of
+    /// the list. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_restore_keeps_an_approved_version_it_could_not_store_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("restore-approved");
+        let note = dir.path.join("A.md");
+        fs::write(&note, "old\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        fs::write(&note, "approved text\n").unwrap();
+        let planted = note.clone();
+        fsutil::on_step("aside-held", Some(Box::new(move |_| fs::write(&planted, "a third version\n").unwrap())));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&calls);
+        let mut refuse = move |_: &str, _: &str| -> Result<(), String> {
+            counted.set(counted.get() + 1);
+            Err("full".into())
+        };
+        let written = vault.write_note_expected("A.md", "restored\n", Some(version), &["approved text\n".into()], &mut refuse).unwrap();
+        assert!(matches!(written, NoteWrite::Conflict { .. }));
+        assert_eq!(calls.get(), 1, "the version set aside was not offered to File recovery");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "a third version\n");
+        let copies: Vec<_> = fs::read_dir(&dir.path).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("conflicted copy")).collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(fs::read_to_string(&copies[0]).unwrap(), "approved text\n");
     }
 
     /// S1208 SF review r9 (Windows): when the new attachment cannot be put in after the old one was
@@ -4415,7 +4476,13 @@ mod tests {
                 seen.set(seen.get() + 1);
             })),
         );
+        // The create must reach its file step in the held folder (S1208 SF review r10), where a
+        // folder converted meanwhile can refuse it.
+        let reached = std::rc::Rc::new(std::cell::Cell::new(0));
+        let step = std::rc::Rc::clone(&reached);
+        fsutil::on_step("stage-create", Some(Box::new(move |_| step.set(step.get() + 1))));
         let created = vault.create_note("empty/B.md", "new\n");
+        fsutil::on_step("stage-create", None);
         assert_eq!(converted.get(), 2, "the folder was not converted while held");
         assert_eq!(fs::read_dir(&outside.path).unwrap().count(), 0, "a file landed outside the vault");
         match created {
@@ -4426,6 +4493,7 @@ mod tests {
             // it: a name taken, a folder held under two spellings) and what it left: nothing in the
             // folder, nothing outside the vault, no temp, and no note listed.
             Err(err) => {
+                assert_eq!(reached.get(), 1, "refused before the create in the held folder: {err}");
                 assert!(!err.contains("already exists") && !err.contains("names two different folders"), "refused before the folder was used: {err}");
                 assert!(!vault.list_files().iter().any(|entry| entry.path == "empty/B.md"), "{err}");
                 assert_eq!(held_bytes(&empty_dir, "B.md"), None, "{err}");

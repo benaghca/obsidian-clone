@@ -566,9 +566,17 @@ fn set_property<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>
     }
 }
 
-fn enqueue_write_file_bytes(state: &AppState, ticket: WriteTicket, headers: &tauri::http::HeaderMap, body: &tauri::ipc::InvokeBody) -> Reply<Result<(FileEntry, bool), String>> {
+/// The write's result, and the versions it kept ([`vault::Vault::take_kept`]), drained by this
+/// command itself (S1208 SF review r10: an attachment replacement that kept the old file as a copy
+/// is announced here, never by a later command).
+type FileBytesWrite = (Result<(FileEntry, bool), String>, Vec<vault::KeptAt>);
+
+fn enqueue_write_file_bytes(state: &AppState, ticket: WriteTicket, headers: &tauri::http::HeaderMap, body: &tauri::ipc::InvokeBody) -> Reply<Result<FileBytesWrite, String>> {
     match path_from_headers(headers).and_then(|path| Ok((path, bytes_from_body(body)?.to_vec(), replace_from_headers(headers)))) {
-        Ok((path, bytes, replace)) => write_vault(state, ticket, move |v| if replace { v.replace_file_bytes(&path, &bytes) } else { v.write_file_bytes(&path, &bytes).map(|entry| (entry, false)) }),
+        Ok((path, bytes, replace)) => write_vault(state, ticket, move |v| {
+            let result = if replace { v.replace_file_bytes(&path, &bytes) } else { v.write_file_bytes(&path, &bytes).map(|entry| (entry, false)) };
+            Ok((result, v.take_kept()))
+        }),
         Err(err) => Reply::ready(Err(err)),
     }
 }
@@ -583,7 +591,9 @@ fn enqueue_write_file_bytes(state: &AppState, ticket: WriteTicket, headers: &tau
 fn write_file_bytes<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> impl Future<Output = Result<FileEntry, String>> {
     let fut = enqueue_write_file_bytes(&state, ticket, request.headers(), request.body());
     async move {
-        let (entry, existed) = fut.await?;
+        let (result, kept) = fut.await?;
+        announce_kept(&window, kept, None);
+        let (entry, existed) = result?;
         emit_other_windows(&window, if existed { model::ChangeKind::Modify } else { model::ChangeKind::Create }, entry.path.clone());
         Ok(entry)
     }

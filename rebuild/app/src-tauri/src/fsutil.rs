@@ -685,6 +685,9 @@ fn stage_held(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<fs::File> {
             fs::create_dir_all(parent)?;
         }
     }
+    // Tests: the change has reached the create in its held folder (S1208 SF review r10).
+    #[cfg(test)]
+    fire_step("stage-create", tmp);
     let mut file = crate::win::create_held(tmp)?;
     let staged = (|| -> io::Result<()> {
         let permissions = match crate::win::metadata_no_follow(path) {
@@ -932,6 +935,13 @@ pub fn publish_staged(staged: Staged, path: &Path) -> io::Result<WriteReceipt> {
 /// handle, is the published file's. On failure it is removed through the same handle.
 #[cfg(windows)]
 pub fn publish_staged(staged: Staged, path: &Path) -> io::Result<WriteReceipt> {
+    publish_staged_held(staged, path).map(|(receipt, _)| receipt)
+}
+
+/// Windows [`publish_staged`], which also returns the published file's handle, still held (no other
+/// program can write to it, move it or delete it while it is open; S1208 SF review r10).
+#[cfg(windows)]
+fn publish_staged_held(staged: Staged, path: &Path) -> io::Result<(WriteReceipt, fs::File)> {
     let file = staged.file;
     #[cfg(test)]
     if let Some(err) = injected("publish-staged") {
@@ -940,7 +950,7 @@ pub fn publish_staged(staged: Staged, path: &Path) -> io::Result<WriteReceipt> {
     }
     let published = file.metadata().and_then(|metadata| publish_open(&file, path).map(|()| metadata));
     match published {
-        Ok(metadata) => Ok(WriteReceipt { metadata }),
+        Ok(metadata) => Ok((WriteReceipt { metadata }, file)),
         Err(err) => {
             let _ = crate::win::dispose(&file);
             Err(err)
@@ -1490,7 +1500,7 @@ pub fn replace_keeping(path: &Path, read: Option<&[u8]>, bytes: &[u8]) -> io::Re
     }
 }
 
-/// Windows (S1208 SF review r9): put `bytes` at `path`, an attachment Grove was asked to replace,
+/// Windows (S1208 SF review r9, r10): put `bytes` at `path`, an attachment Grove was asked to replace,
 /// without ever losing the file it replaces when the new one cannot go in. The new bytes are
 /// staged first. The file at the path is then held and moved through that hold to a hidden aside
 /// name ([`take_aside`]): the hold is the check that a file is there, so the file set aside is the
@@ -1521,9 +1531,14 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<(WriteReceipt, bool
     };
     #[cfg(test)]
     fire_before_rename(path);
-    match publish_staged(staged, path) {
-        Ok(receipt) => {
+    match publish_staged_held(staged, path) {
+        // The new file stays held until the old one is gone (S1208 SF review r10), so it cannot be
+        // moved or removed in between and the old one removed on the strength of a file not there.
+        Ok((receipt, published)) => {
+            #[cfg(test)]
+            fire_step("attachment-retire", path);
             retire(held);
+            drop(published);
             Ok((receipt, true))
         }
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
