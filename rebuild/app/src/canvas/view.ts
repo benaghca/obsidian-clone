@@ -180,7 +180,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     const contexts = new Map<string, { view: EditorView; refs: number }>();
     const hosts = new Map<string, typeof host>();
     cleanups.push(() => { work.dispose(); bodies.dispose(); for (const context of contexts.values()) context.view.destroy(); contexts.clear(); });
-    navigation.loaded(bounds);
+    navigation.loaded(bounds, nodes);
     const drawing = svg("svg", { class: "canvas-edges", overflow: "visible" });
     // Alignment guides while a card is dragged: lines in board units, dots sized for the zoom.
     const guideLayer = svg("svg", { class: "canvas-guides", overflow: "visible" });
@@ -577,7 +577,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
         card.classList.toggle("is-colored", !!n.color); card.style.setProperty("--canvas-color", color(n.color)); backgrounds.get(n.id)?.();
       }
       bodies.changed(changed); edgeDrawing.changed(ids);
-      navigation.loaded(boundsOf());
+      navigation.loaded(boundsOf(), nodes);
     }, (nodes, deleted, changedEdges, deletedEdges, added = []) => {
       const next = editCanvas(source, nodes, deleted, added, changedEdges, deletedEdges);
       if (next === source) return;
@@ -621,7 +621,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     }
     if (cancelAutoEdit !== mine) startEditor?.();
     function boundsOf() { return nodes.length ? { left: Math.min(...nodes.map(n => n.x)), top: Math.min(...nodes.map(n => n.y)), right: Math.max(...nodes.map(n => n.x + n.width)), bottom: Math.max(...nodes.map(n => n.y + n.height)) } : { left: 0, top: 0, right: 0, bottom: 0 }; }
-    navigation.loaded(bounds);
+    navigation.loaded(bounds, nodes);
     navigation.updateHistory(undo.some(text => text !== source), redo.some(text => text !== source));
   }
   // Large-board construction yields, but Escape/board Undo must not disappear
