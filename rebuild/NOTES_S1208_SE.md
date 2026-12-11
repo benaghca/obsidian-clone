@@ -79,7 +79,7 @@ complaint. So:
 
 ## Change
 
-`src/editor/config.ts` (+69/−3 after review r2): `leaveQuote`, run by the Enter binding in
+`src/editor/config.ts` (+97/−3 after review r3): `leaveQuote`, run by the Enter binding in
 `continueList` ahead of `continueMarkup`. It matches a line of only `>` marks with spaces and tabs,
 and checks in the parse tree that every `>` is a `QuoteMark` (not code, HTML or text). Then it makes
 one change: the line becomes `outer` (no paragraph above), or `outer` trimmed, a line break, and
@@ -136,8 +136,8 @@ Screenshots: `/tmp/grove-s1208-se-shots/` (before-1, after-1, after-2). They are
 
 ## Net line change
 
-+320/−5 in `rebuild/app` against c8158f5: code +69/−3, tests +250/−1, `package.json` ±1. Review r1
-added +96/−18 of it, and review r2 added +71/−10.
++396/−6 in `rebuild/app` against c8158f5: code +97/−3, tests +298/−2, `package.json` ±1. Review r1
+added +96/−18 of it, review r2 +71/−10, and review r3 +96/−21.
 
 ## Known gaps
 
@@ -239,8 +239,10 @@ character, the copy covers the span from the first to the last of those lines. N
 **Should-fix 2: the placeholder made Markdown.** `x` turned `- [U+00A0] text` into a task in the copy,
 so CodeMirror wrote `- [ ] `. The placeholder is now `a`: no list, quote or task mark, and no task box,
 is made of it. CodeMirror builds what it inserts only from spaces, digits and marks it matched, so the
-placeholder never reaches the note. Lezer's block parser takes U+00A0 as text just like a letter
-(`space()` is only space, tab, CR and LF), so the copy's quotes and lists are the note's own.
+placeholder never reaches the note. *(Corrected in review r3: the claim first written here, that the
+copy's quotes and lists are always the note's own, was too broad. Lezer's HTML-block rules match tag
+names and use JavaScript's `\s`, so a letter in place of U+00A0 on a line with other text can make a
+different block. See "Review r3 fixes".)*
 `- [U+00A0] text` ⏎ now gives a plain `- `.
 
 **Should-fix 3: the default Enter after CodeMirror's command declines.** This is out of scope here and
@@ -295,3 +297,89 @@ quote line, the character before the caret, and an empty-looking list item.
 
 **Integration note (not done now):** `package.json` still conflicts with main e9cb453. Keep every test
 command from both sides (test-bases-picker-keys, test-s1208-sd and test-s1208-se).
+
+## Review r3 fixes
+
+Codex review SE r3 of 5a8837a (FAIL). Fixed in e2c3551, on `rebuild/s1208-se` only. Main (e9cb453)
+is not integrated.
+
+**Blocker: the stand-in letter could make an HTML block.** In r2 the copy CodeMirror reads had every
+U+00A0 on the caret lines replaced with `a`. Lezer's HTML-block rules match tag names and treat any
+JavaScript `\s` as a separator. So in `< ddress> literal` followed by `> y z`, the copy's
+first line read `<address> literal` and opened an HTML block that swallowed the quote below.
+CodeMirror then declined, and the default Enter deleted the U+00A0 after the caret. No letter or
+other stand-in is safe on a line with text, because any character changes what a tag name or a
+paragraph can be.
+
+`continueMarkupKeepingText` now rewrites only lines made of whitespace, `>`, list bullets and ordered
+markers (`MARKS_ONLY`). On those lines the structure is provably the same either way: there is no
+`<` and no other text, so with `a` the line is one paragraph character. Without it, the line is only
+marks, which is what CodeMirror would otherwise misread as blank. Lines with other text are given to
+CodeMirror as they are.
+
+CodeMirror can still trim a run of whitespace that holds an odd space before a caret on such a line
+(`> a ` ⏎). That trim is now caught in its result: for each removed range that is all
+whitespace and holds an odd space, the removal is cut back to stop at the last odd space, so the
+character stays. The change and the carets are rebuilt on the real note.
+
+- `< ddress> literal` ⏎ `> y z`, with the caret after `y` and then ⏎, now gives
+  `< ddress> literal\n> y\n> | z`. On 5a8837a it gave `< ddress> literal\n> y\n|z`.
+- Every earlier case is unchanged: `- [ ] text` continues as a plain bullet, an empty quote or
+  callout line is left at once with a blank separator, nested quotes step out one level, and empty
+  list items behave as before.
+
+**Should-fix 2: carets far apart.** The r2 copy spanned everything from the first caret's lines to the
+last. That made the word count recount the whole note, and a frontmatter change in the span did the
+same. Now each line is rewritten on its own, and adjacent lines are joined into one range. Lines with
+text are not rewritten at all, so the copy touches only marks-only lines next to a caret. This was
+measured on a 5000-line note (2500 paragraphs), parsed and counted first, with 30 runs each and
+Enter run through the installed keymap (median / max, one gated run):
+
+| Enter on | c8158f5 | 5a8837a (r2) | now |
+|---|---|---|---|
+| a plain line | 0.057 / 0.74 ms | 0.065 / 0.87 ms | 0.065 / 0.89–0.94 ms |
+| a quote line | 0.91 / 3.4 ms | 0.90 / 4.0 ms | 0.91 / 3.3–3.4 ms |
+| `> quoted line `, U+00A0 also above | 0.86 / 2.0 ms (lost) | 1.54 / 3.1 ms | 0.88–0.98 / 2.0 ms |
+| `>  ` (marks only) | 0.84 / 0.95 ms (lost) | 1.49 / 2.7 ms | 1.51–1.56 / 3.5 ms |
+| two carets 4890 lines apart, `> a ` and `> b ` | 1.80 / 3.8 ms (lost) | 19.5 / 23.0 ms | 1.74–1.80 / 3.8 ms |
+| the same, `>  ` and `-  ` | 1.86 / 5.6 ms (lost) | 19.9 / 23.1 ms | 3.40–3.48 / 6.0 ms |
+
+The bound is as follows. With carets on text lines, the cost is CodeMirror's own. When two or more
+carets each sit next to a marks-only line holding an odd space, the copy has more than one range, and
+the word count recounts once (about 1.6 ms on 5000 lines). The measuring test was temporary and is not
+committed.
+
+**Nit:**
+- `config.test.ts` now has a case with the main caret earlier in the note:
+  `> a\n\n> b\n>  ` with carets on lines 1 and 4 and the main one first. The result keeps
+  main = 0.
+- It also has a same-line pair, `> a b c`, split after each U+00A0, which gives
+  `> a \n> b \n> c` with main = 0.
+- It has the far-apart pair across 2000 lines.
+- Every multi-caret case asserts the main caret's index after Enter.
+- The browser test's two-caret check asserts that main is still the Ctrl+clicked caret after Enter.
+
+**Correction.** The r2 note that the copy keeps the note's own quotes and lists is now marked as too
+broad, in place.
+
+**Tests:**
+- `config.test.ts`: the new test "A letter in place of U+00A0 would make an HTML block: lines with
+  other text are read as they are" covers the `<address` case. It also checks that
+  `<address x\n> y ` declines, as it does without SE. There are 9 tests, all passing.
+- `scripts/test-s1208-se.mjs` has 37 checks. "SE Html" is typed with key events: `<`, U+00A0,
+  `ddress> literal`, ⏎, `> y`, U+00A0, `z`, ← ←, ⏎. The test then checks the editor and the saved
+  file.
+- All 37 pass. On 5a8837a, 2 fail (the two Html checks). On c8158f5, 23 fail. tsc passes.
+- Real app, in a private headless sway with U+00A0 typed by `wtype` on its socket: the keystrokes
+  above, then `w`, saved `<\302\240ddress> literal\n> y\n> w\302\240z`.
+- Full list, one gated run: 122 of 128 commands exit 0, including tsc, test-friction (its Enter
+  budgets) and test-s1208-se. Two of the other six passed when rerun alone through the gate:
+  - vitest exited 127 in my runner because the bare `vitest` was not on its PATH. Rerun with
+    `node_modules/.bin` on PATH: 141 files, 2207 tests passed.
+  - test-canvas-cards failed under load and passed alone.
+  The remaining four are the pre-existing r27a, r27g, canvas-notes and math failures listed above.
+  Screenshots the run rewrote were restored.
+
+**Integration note (not done now):** `package.json` still conflicts with main e9cb453. When
+integrating, keep every test command from both sides: test-bases-picker-keys, test-s1208-sd and
+test-s1208-se.
