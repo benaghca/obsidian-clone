@@ -456,7 +456,8 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   // its top is still drawn with the view at the end.
   // Headless Chromium does not scroll for a Page key whose focus is on such a control (the key reaches the note
   // unhandled, and nothing moves), while an arrow key does: the scroll itself is asserted with ArrowUp, and PageUp
-  // is asserted for the caret and the jump, with the scroll positions reported.
+  // is asserted for the caret and the jump, with the scroll positions reported. WebKitGTK does scroll for a Page
+  // key there; the Live Preview Page key is checked in the real app (NOTES_S1208_SB.md, "Review r8 fixes").
   const WIDGETS = '---\ntags: [sb]\nstatus: draft\n---\n# SB widgets\n\n## Opening\n\nA line.\n\n## Middle\n\nA line.\n\n## Last words\n\nA short last section.\n\n```js\nconst sb = 1;\n```\n';
   await open('SB widgets.md', WIDGETS, 300);
   check(await wait(() => run(() => [...document.querySelectorAll('.outline-item')].map((r) => r.textContent).join('|') === 'SB widgets|Opening|Middle|Last words')), 'the outline lists the widget note');

@@ -658,3 +658,64 @@ r7 checks, all through gheavy (two trees; widget probe; real app 00:46; full sui
 - 126 of the 128 `test`/`posttest` commands passed, including vitest and test-bases-card-links.
 - test-r27a ("status bar is a right-hand cluster") and test-r27g ("pills are 13px normal text…")
   failed with the same assertions as on b02b993, so they were already failing.
+
+## Review r8 fixes
+
+Review SB r8 of 860276f: FAIL, no blocker. Confirmed fixed from r7:
+- item 1;
+- the production side of item 2;
+- the r7 nit.
+
+Item 3 is partly confirmed. One should-fix item remains.
+
+- **Item: the Live Preview widget Page key did not assert that the note scrolls.**
+  - Headless Chromium does not scroll for a Page key with the focus on such a control (r7 notes). So the
+    browser test keeps ArrowUp for the scroll assertion, and PageUp for the caret and the jump (unchanged
+    apart from a comment pointing here).
+  - The Live Preview Page key is checked in the real app instead (WebKitGTK), with a separate check for
+    each of the three: the scroll offset changes, the caret stays, the jump is cleared.
+  - The check found no fault, so production code is unchanged.
+
+**How a Live Preview widget gets the focus while a jump stands.** A jump calls `view.focus()`, so a widget
+can only take the focus afterwards, and without moving the caret:
+- **Tab** does not work: in the editor it indents the line (r7).
+- **A press on the Properties heading** does not work either: WebKitGTK moves CodeMirror's caret first,
+  which ends the jump (r7).
+- **Escape, then Tab** does work. This is CodeMirror 6's tab-focus escape: after Escape, the next Tab within
+  two seconds is left to the browser. It moves the focus to the first focusable element in the content, the
+  Properties heading, and the caret stays where the jump put it. Nothing in this app takes Escape in a plain
+  note.
+
+**How the jump's state is read.**
+- **Folding the Properties block:** Space on the focused heading folds it, and the outline keeps that key as
+  the control's (r7). The short note `Notes/SB props.md` then has no scroll range, and the outline's
+  no-range rule applies: "Last words" is marked if the jump stands, "Opening" if it was cleared.
+- **A refresh the jump survives:** the outline recomputes its mark on a scroll event, a jump, an edit or a
+  mode change. Folding at scroll offset 0 fires no scroll event (see below), so a click on the header's mode
+  button (Reading view) is used. A mode change keeps a standing jump, and that click is outside the note's
+  scroller.
+- **The caret:** Shift+Tab from the heading gives the editor the focus back without moving the caret. Live
+  Preview then shows the heading's `##` with the caret before it.
+
+Real app (dev-URL build on WebKitGTK), private headless sway, real clicks and keys. The two runs differ only
+in the PageUp:
+
+| Step | Control run (no PageUp) | Page-key run |
+|------|-------------------------|--------------|
+| Outline "Last words" (a jump) | view at its end, Properties heading at y=110, caret at "## Last words", "Last words" marked (c-1) | the same (r-1) |
+| Escape, Tab | focus on the Properties heading; WebKit scrolls it into view (y 110 -> 138) | the same (r-2) |
+| PageUp | none | **scroll offset changes:** the content moves 38px, Properties y 138 -> 176, view at the top (r-3) |
+| Space (fold), Shift+Tab | **caret unchanged:** `\|## Last words` (c-3) | **caret unchanged:** `\|## Last words` (r-4) |
+| Mode button (refresh) | "Last words" marked: the jump stands (c-4) | **jump cleared:** "Opening" marked (r-5) |
+
+A first pass without the mode-button refresh gave the same frames (m-01 to m-09), but its final "Opening"
+could have been a mark that had not been refreshed, so the refresh was added.
+
+**Observed, outside this change: a mark that is not refreshed after a layout change.** Folding or
+unfolding the Properties block at scroll offset 0 changes the note's height but fires no scroll event. The
+outline then keeps its last mark until the next scroll, caret move, edit or mode change. In m-04, after an
+unfold with the view at the top, "Last words" was still marked from the folded, no-range state. This is not
+part of the heading-jump keys and is noted here, not changed.
+
+r8 checks: no code changed (one test comment). `node --check` on the test passed. The real-app session ran
+through gheavy, and sway, the app and Vite were stopped afterwards.
