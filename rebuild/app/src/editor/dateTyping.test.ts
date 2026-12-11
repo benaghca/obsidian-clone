@@ -702,6 +702,55 @@ describe("typing a date as digits", () => {
     expect(e.written).toEqual([]);
   });
 
+  test("a part a draft handed to the field left wrong is right once the field or a new draft sets it", () => {
+    // An empty datetime typed to the minute, AM/PM blank (shown as AM, from the clock); Page Up then steps
+    // the month in the field. AM/PM stays wrong, greyed.
+    const handed = () => {
+      const c = clock("", new Date(2026, 11, 10, 8, 15));
+      c.type("110320260945");
+      expect(c.input.value).toBe("2026-11-03T09:45");
+      c.down("PageUp", { code: "PageUp" });
+      c.send("2026-12-03T09:45");
+      c.up("PageUp", { code: "PageUp" });
+      expect(c.partial()).toBe(true);
+      return c;
+    };
+    // p typed into AM/PM by the field: written on leaving.
+    const c = handed();
+    c.key("p", "2026-12-03T21:45", true);
+    expect([c.partial(), c.written]).toEqual([false, []]);
+    c.blur();
+    expect(c.written).toEqual(["2026-12-03T21:45"]);
+    // Left so, leaving goes back to the empty value.
+    const d = handed();
+    d.blur();
+    expect([d.input.value, d.written]).toEqual(["", []]);
+    // The field types the hour (1, then 10), Grove takes the minutes (30), then p: Grove's AM/PM sets it.
+    const e = handed();
+    e.key("1", "2026-12-03T01:45", true);
+    e.key("0", "2026-12-03T10:45", true);
+    e.type("30p");
+    e.blur();
+    expect(e.written).toEqual(["2026-12-03T22:30"]);
+    // A numeric part: the day cleared in a draft over a date, Page Up in the field, then Up on the day
+    // in the field.
+    // The field types 11 in the month, Grove the day (03); Left and Backspace blank the day (shown 02).
+    const f = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    f.key("1", "2026-01-02T08:15:37", true);
+    f.key("1", "2026-11-02T08:15:37", true);
+    f.type("03");
+    f.key("ArrowLeft");
+    f.key("Backspace");
+    expect(f.input.value).toBe("2026-11-02T08:15:37");
+    f.down("PageUp", { code: "PageUp" });
+    f.send("2026-12-02T08:15:37");
+    f.up("PageUp", { code: "PageUp" });
+    expect(f.partial()).toBe(true);
+    f.key("ArrowUp", "2026-12-03T08:15:37", true);
+    f.blur();
+    expect(f.written).toEqual(["2026-12-03T08:15:37"]);
+  });
+
   test("one key's input and keyup don't use up another key still down: its input later is typing", () => {
     // On the minutes, 4 and Up down; Up's input and change (16), Up let go, then 4's input and change, then
     // 4 let go. Typing: written on leaving.

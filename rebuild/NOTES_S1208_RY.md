@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r8 (what each review changed is under "Review r1 fixes" to "Review r8 fixes").
+As of review r9 (what each review changed is under "Review r1 fixes" to "Review r9 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -74,8 +74,8 @@ As of review r8 (what each review changed is under "Review r1 fixes" to "Review 
 - **A click on the field:**
   - Unfinished: Grove goes on at the first blank part.
   - Finished: the draft stays in the field, unsaved, and the field takes the keys itself again. Leaving writes it, or what was typed over it. A part then cleared or typed wrong goes back to the date saved before. A calendar choice is written at once.
-- **A change the field makes itself during a draft** (a key the draft leaves to it, such as Page Up where the field steps a part) hands the draft to the field, as a click does. The part it changed is the field's own; any other part the draft had blank or wrong stays wrong until typed again. WebKitGTK's field does nothing with Page Up here.
-- **The note goes while its date has focus** (Ctrl+Tab, or anything else that shows another note in the pane): the field is left first, so what was typed is written to that note, or dropped if unfinished. The same for File properties when another pane becomes active. A field taken off the page any other way writes nothing: its row was replaced because the property changed under it (undo, the file changed on disk).
+- **A change the field makes itself during a draft** (a key the draft leaves to it, such as Page Up where the field steps a part) hands the draft to the field, as a click does. The part it changed is the field's own; any other part the draft had blank or wrong stays wrong, greyed, until set again. The field's own step or AM/PM letter on that part sets it, and so do its digits, or a new draft's. WebKitGTK's field does nothing with Page Up here.
+- **The note goes while its date has focus** (Ctrl+Tab or anything else that shows another note in the pane, or Ctrl+W closing a split's last tab): the field is left first, so what was typed is written to that note, or dropped if unfinished. The same for File properties when another pane becomes active. A field taken off the page any other way writes nothing: its row was replaced because the property changed under it (undo, the file changed on disk).
 - **Keys left to the field:** Ctrl, Alt and Meta chords, Enter and Escape. In WebKitGTK the first digits of a part still go through the field itself, as before.
 - **An empty field** has no value to read a part from, so typing starts at its first part. Leaving it unfinished saves nothing.
   - A field whose part was just cleared natively with Backspace isn't "empty" this way: it is typed natively, and its other parts stay.
@@ -147,9 +147,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r8:
-- **App source:** `dateTyping.ts` +385 (new), `properties.ts` +43/-4, `properties.css` +4, `noteEditors.ts` +3, `propertiesView.ts` +4/-1.
-- **Tests:** `dateTyping.test.ts` +806 (new), `test-s1208-ry.mjs` +301 (new), `real-app-date.sh` +412 (new).
+Against `c6fd9f4`, after review r9:
+- **App source:** `dateTyping.ts` +400 (new), `properties.ts` +43/-4, `properties.css` +4, `noteEditors.ts` +5, `propertiesView.ts` +4/-1.
+- **Tests:** `dateTyping.test.ts` +856 (new), `test-s1208-ry.mjs` +337 (new), `real-app-date.sh` +440 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -170,14 +170,15 @@ Against `c6fd9f4`, after review r8:
   - Seen in both engines: a key's own `input` comes between its keydown and its keyup.
   - An `input` arriving after that key's keyup, or a native edit with no keydown before it, would count as a choice. Neither was seen.
   - With two editing keys down at once, which key made which `input` isn't known; while either is down, every `input` is typing. A key that made no change keeps its mark until its keyup.
-  - A keyup the page never gets (the key let go while focus was elsewhere) leaves its mark until a click, leaving or an opening key. A calendar choice before then would wait for leaving.
+  - A keyup the page never gets (the key let go while focus was elsewhere) leaves its mark until a click, leaving or an opening key. A calendar choice before then would wait for leaving, and be undone by leaving if a part was still wrong.
+  - The other way round, a click or an opening key ends every mark, so a key's own `input` arriving after one of them would count as a choice. In both engines a key's `input` came before its keyup and nothing came between (r5 to r8 probes); neither ordering was seen.
   - A key the field took without a change, held down while the calendar opens with no click or opening key, would leave its mark for the calendar's first `input`. That choice would then wait for leaving. Here the calendar opened on a click (both engines) or on Space's keyup (WebKitGTK, r1). A click ends every mark, and so does Space; so do Alt+Down, Alt+Up and F4, taken as opening keys. A calendar opened by any other key would not end them.
 - **WebKitGTK's calendar barely takes the keyboard here.** Down and Return do nothing when it opens; after Tabs, Space works its month buttons. Seen with wtype's virtual keyboard in the private headless sway; not checked with a physical keyboard.
 - **Clearing every part clears the property,** as a native empty field does. One part left blank keeps the date.
 - **Digits typed natively in the last part roll within it,** as WebKitGTK's own field does. Grove takes over only once the part is full: after a 6 in the seconds no digit fits, so the 9 is Grove's and makes 69, refused.
 - **The headless Chromium test reads notes through the browser mock backend,** not files on disk: there is no disk there. The WebKitGTK script reads the files. Since r3 it tells a missing line from an empty value.
 - **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked.
-- **A blank AM/PM left by a draft handed to the field** stays wrong: the field's own AM/PM change isn't followed, so leaving goes back to the date saved before. It needs a draft typed into an empty datetime with AM/PM still blank, and then a change the field makes itself, which WebKitGTK's didn't for Page Up.
+- **A part left wrong by a draft handed to the field is set only by a change.** The field shows a blank part filled in (AM from the clock, say). Pressing the AM/PM it already shows changes nothing and sends nothing, so the part stays wrong and leaving goes back to the date saved before; the other letter, Up or a click on it then a letter does set it. This needs a draft with a blank part and then a change the field makes itself, which WebKitGTK's didn't for Page Up.
 - **A Bases cell's date field taken off the page** (the base redrawn while it has focus) writes nothing, like the Properties rows. Not seen.
 - **Paste into a date field** does nothing, as before. Obsidian's native field doesn't take a paste either.
 - **Not checked in Obsidian itself;** its behaviour above is from its public help and forum.
@@ -632,3 +633,51 @@ The three blockers had one cause: the first version read its own seeded and clam
 - Screenshots the run rewrote were restored.
 
 **Integration (not done now, as asked):** `package.json`'s test line conflicts with main `e9cb453`. Keep every test command from both sides, as listed under "Review r6 fixes". The merge also touches `properties.ts`, which merges cleanly per the review.
+
+## Review r9 fixes (Codex, fb9c1c4: FAIL)
+
+**Should-fix 1: closing a split's last tab with the date field focused lost what was typed.**
+- **The path:** Ctrl+W on a group's only tab, or a tab move that empties its group, collapses the split. That goes straight to `noteEditors.drop`, which stashed the note and destroyed the view without `present`'s blur.
+- **Fixed:** `drop` leaves a focused date field of that editor's note first (`leaveDate`, as `present` does since r8). It writes to that note or, if unfinished, goes back.
+  - File properties is covered at the same point: its rows are registered to the editor whose note they show, so `leaveDate` finds a focused row there too.
+  - The note is stashed after the write, so its undo history has the date. The note shown next is not touched.
+- **Chromium, `test-s1208-ry.mjs`, two new checks (inline Properties and File properties):**
+  - A split with note b on top and note a below, a's date focused. `15` is typed into its day, then Ctrl+W.
+  - It checks that a is written 2026-12-15, b keeps 2026-10-01, one group is left showing b, and that Ctrl+Z in a takes the date back to 2026-12-02.
+  - On fb9c1c4 both fail: a kept 2026-12-02. Both pass now.
+- **Real app, Split (WebKitGTK):** SplitB is open, then "Split down" puts SplitA alone in the bottom pane.
+  - The day is hovered and clicked, then Escape. `15` is typed natively, then Ctrl+W with the keyboard still connected. The split collapses to SplitB (`Split-panes.png`, `Split-hover.png`, `Split-closed.png`).
+  - SplitA holds 2026-12-02 before Ctrl+W and 2026-12-15 after it. SplitB, now shown, keeps 2026-10-01. Ctrl+Z in SplitA takes it back to 2026-12-02.
+  - On fb9c1c4 "SplitA after Ctrl+W" fails (kept 2026-12-02); the rest pass.
+- A tab dragged out of its group (the other way to collapse a split) goes through the same `drop`; it wasn't driven separately.
+
+**Should-fix 2: a part a handed-over draft left wrong couldn't be set by the field.**
+- **The path:** after a handoff, a blank or wrong part stays in the wrong parts. A later AM/PM letter or Up in the field makes an `input` with no digit before it, so nothing cleared the part, and leaving went back to the date saved before.
+- **Fixed:**
+  - The field's value is tracked across every trusted `input` (`seen`), not only the draft's.
+  - A typed `input` with no digit before it (a step or a letter) clears every part it changed: the field's part is whole and in range then.
+  - Digits typed natively already cleared their part; a new draft's AM/PM letter now clears the day period too, and so does Up or Down on it.
+  - The field is greyed while a part is wrong, and ungreyed once it is right.
+  - **The handoff's comparison:** a value that can't be read (a part cleared) now counts as changing no part, rather than every part. A field that ends a draft half empty then keeps every blank part wrong, instead of taking them all as its own.
+- **Unit (`dateTyping.test.ts`), one new test, four cases after a handoff with Page Up:**
+  - The other AM/PM letter in the field: the part is right, the field ungreyed, leaving writes `T21:45`.
+  - Leaving without a change: back to the date saved before.
+  - The hour's digits typed natively, then a new draft `30p`: leaving writes `T22:30`.
+  - A part the draft had wrong (the day cleared), then Up on the day in the field: leaving writes `2026-12-03T08:15:37`.
+  - On fb9c1c4 the test fails; it passes now.
+- **Known gap:** pressing the AM/PM the field already shows changes nothing and sends nothing, so it can't set the part. See "Known gaps".
+
+**Nit: mark lifetime depends on each key's own keyup.** Not changed: ending a mark any earlier would undo r8's fix, where one key's `input` and keyup used up another held key's mark. The two orderings that would go wrong (a keyup the page never gets, a key's `input` after a click or an opening key ended its mark) are under "Known gaps". Neither was seen in either engine.
+
+**Tests, before and after (new tests copied onto a fb9c1c4 tree):**
+- **`dateTyping.test.ts` (50 tests):** 1 fails on fb9c1c4 (the handoff correction). All 50 pass now.
+- **`test-s1208-ry.mjs` (headless Chromium, 31 checks):** the 2 split checks fail on fb9c1c4. All 31 pass now.
+- **`real-app-date.sh` (WebKitGTK, private headless sway, 45 cases, 69 checks):** on fb9c1c4 one fails (SplitA after Ctrl+W). All 69 pass now.
+  - Output: `/tmp/grove-s1208-ry-app.OnXWFh` (fb9c1c4), `/tmp/grove-s1208-ry-app.SyVxTC` (now).
+
+**Full run after r9:** tsc passes. 117 of the 122 test and posttest commands pass, `vitest run` and `test-s1208-ry.mjs` among them.
+- `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` and `test-web-embeds` fail; they also fail on main.
+- `test-bases-card-links` failed under load in the chain and passes alone.
+- Screenshots the run rewrote were restored.
+
+**Integration (not done now, as asked):** `package.json`'s test line conflicts with main `e9cb453`. Keep every test command from both sides, as listed under "Review r6 fixes".

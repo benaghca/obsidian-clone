@@ -328,6 +328,8 @@ export class NoteEditors {
   drop(group: Group) {
     const pane = this.panes.get(group);
     if (!pane) return;
+    // A date typed into its note's properties (inline, or in File properties) is written to it first.
+    leaveDate(pane.view);
     this.stash(pane);
     this.panes.delete(group);
     this.paneOfView.delete(pane.view);

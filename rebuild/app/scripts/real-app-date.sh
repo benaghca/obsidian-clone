@@ -76,6 +76,8 @@ note "SwitchA" "due: 2026-12-02"
 note "SwitchB" "due: 2026-10-01"
 note "SwitchC" "due: 2026-12-02"
 note "Paged" "due: 2026-12-02"
+note "SplitA" "due: 2026-12-02"
+note "SplitB" "due: 2026-10-01"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -387,6 +389,32 @@ kill "$GROVE"; wait "$GROVE" 2>/dev/null || true
 LOCPATH=$OUT/locales LC_ALL=en_GB.UTF-8 XDG_CONFIG_HOME=$XDG/config XDG_DATA_HOME=$XDG/data XDG_CACHE_HOME=$XDG/cache "$BIN" > "$OUT/app-gb.log" 2>&1 &
 GROVE=$!
 sleep "${BOOT:-25}"
+# Review r9: Ctrl+W closing a split's only tab. SplitB in the pane there is, then "Split down" and SplitA
+# in the new pane below (its only tab). The pointer hovers over SplitA's date (day first here), clicks it,
+# Escape closes the calendar, 15 is typed and Ctrl+W closes that pane, the keyboard still connected. The
+# date is written to SplitA; SplitB, left on screen, is unchanged. SplitA opened again, Ctrl+Z takes it back.
+open SplitB
+ctrl p; sleep 1; wt -d 110 "Split down"; sleep 1; wt -k Return; sleep 2
+open SplitA
+shot Split-panes
+pointer move 632 611; sleep 1
+shot Split-hover
+pointer down; sleep 0.08; pointer up; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -d 120 15 -s 3000 -M ctrl -k w -m ctrl -s 4000 -k Shift_L & typing=$!
+sleep 2
+shot Split-typed
+mid SplitA "before Ctrl+W" 2026-12-02
+sleep 3
+shot Split-closed
+mid SplitA "after Ctrl+W" 2026-12-15
+mid SplitB "shown after Ctrl+W" 2026-10-01
+wait $typing; sleep 1
+open SplitA
+ctrl z; sleep 2
+shot Split-undone
+mid SplitA "after Ctrl+Z" 2026-12-02
+check SplitB 2026-10-01
 during Gb69 "$MONTH" "-k Right -k Right -k Right -k Right -k Right -d 120 69" when 2026-12-02T08:15:37
 check Gb69 2026-12-02T08:15:37 when
 case_ Gb45 "$MONTH" "-k Right -k Right -k Right -k Right -k Right -d 120 45" when; check Gb45 2026-12-02T08:15:45 when

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { withBrowser, sleep } from './browser.mjs';
 
-await withBrowser(async ({ send, run, press, move, check }) => {
+await withBrowser(async ({ send, run, press, chord, move, check }) => {
   const field = (type) => `.cm-content .property-value[data-type="${type}"] input`;
   const rect = (selector) => run((selector) => {
     const r = document.querySelector(selector).getBoundingClientRect();
@@ -286,6 +286,42 @@ await withBrowser(async ({ send, run, press, move, check }) => {
     const chosen = await read(`RY ${name}.md`, 'due');
     const downs = await run(() => window.__ryDowns);
     check(down.saved === '2026-12-02' && down.shows === '2026-12-09' && chosen === '2026-12-09' && downs.length === 0, `${before ? `${before} in the month (field ${typed}), then ` : ''}Down and Enter in the open calendar: nothing written after Down, 2026-12-09 at Enter (after Down: ${JSON.stringify(down)}, after Enter: ${chosen}, keydowns on the field: ${JSON.stringify(downs)})`);
+  }
+
+  // Review r9: Ctrl+W on the only tab of a split, with 15 typed into its date's day (in the note, then in
+  // File properties), the field still focused: the close writes the date to that note first, and the
+  // note left on screen is unchanged. Undo in the note, opened again, takes the date back.
+  for (const where of ['note', 'file properties']) {
+    const a = `RY split ${where} a.md`, b = `RY split ${where} b.md`;
+    await open(b, 'due: 2026-10-01');
+    await open(a, 'due: 2026-12-02');
+    await run(async (b) => {
+      ws.closeOthers(ws.active);
+      ws.split(ws.active, 'bottom');
+      await ws.open(b);
+      ws.focusGroup(ws.groups()[0]);
+    }, b);
+    if (where === 'file properties') await run(() => grove.run('properties:open-local'));
+    await sleep(500);
+    const target = await run((where) => {
+      const top = ws.editors.viewOf(ws.groups()[0]).dom;
+      const input = where === 'note' ? top.querySelector('.property-value[data-type="date"] input') : document.querySelector('.file-properties .property-value[data-type="date"] input');
+      const r = input.getBoundingClientRect();
+      return { x: r.x + 52, y: r.y + r.height / 2, groups: ws.groups().length, shows: ws.active.path, value: input.value };
+    }, where);
+    await tap(target);
+    await type('15');
+    await sleep(150);
+    const mid = await read(a, 'due');
+    await chord('w');
+    await sleep(300);
+    const after = { a: await saved(a, 'due', '2026-12-15'), b: await read(b, 'due'), groups: await run(() => ws.groups().length), shows: await run(() => ws.active.path) };
+    await run(async (a) => { await ws.open(a); ws.view.focus(); }, a);
+    await sleep(300);
+    await chord('z');
+    const undone = await saved(a, 'due', '2026-12-02');
+    check(target.groups === 2 && target.shows === a && mid === '2026-12-02' && after.a === '2026-12-15' && after.b === '2026-10-01' && after.groups === 1 && after.shows === b && undone === '2026-12-02',
+      `${where}: 15 typed in the day, then Ctrl+W on the split's only tab writes 2026-12-15 to its note, leaves the other at 2026-10-01, and undo takes it back (before: ${JSON.stringify(target)}, typed: ${mid}, after: ${JSON.stringify(after)}, undone: ${undone})`);
   }
 
   // A value changed outside the field (here, the note's text) still shows in it.
