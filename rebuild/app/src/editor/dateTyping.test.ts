@@ -160,6 +160,14 @@ function clock(value: string, today: Date, lang = "en-US") {
     partial: () => classes.has("is-partial"),
     click: () => fire("mousedown"),
     blur: () => fire("blur"),
+    /** Events one at a time, for orderings: a key down (not let go), a key up, and the field's input and change. */
+    down: (key: string, extra: object = {}) => fire("keydown", { key, shiftKey: false, ...extra, preventDefault: () => {} }),
+    up: (key: string) => fire("keyup", { key, preventDefault: () => {} }),
+    send: (shows: string) => {
+      input.value = shows;
+      fire("input");
+      fire("change");
+    },
   };
 }
 
@@ -530,6 +538,58 @@ describe("typing a date as digits", () => {
     d.key("5", "2026-12-02T08:15:45", true);
     d.blur();
     expect(d.written).toEqual(["2026-12-02T08:15:45"]);
+  });
+
+  test("a click on another part after a digit the field took silently keeps that digit's part wrong", () => {
+    // en-GB, caret on the seconds: the 6 shows 06, the 9 changes nothing and sends no input event; then a
+    // click on the day, and leaving.
+    const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15), "en-GB");
+    for (let i = 0; i < 5; i++) c.key("ArrowRight");
+    c.key("6", "2026-12-02T08:15:06", true);
+    c.key("9");
+    c.click();
+    c.blur();
+    expect([c.input.value, c.written]).toEqual(["2026-12-02T08:15:37", []]);
+  });
+
+  test("typing is told by the key that made it: another key's keyup doesn't end it, and a key left down doesn't outlast a click or another key", () => {
+    // p down on AM/PM; Right (pressed before it) let go; then p's input and change. Typing: written on leaving.
+    const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    for (let i = 0; i < 5; i++) c.key("ArrowRight");
+    c.down("ArrowRight");
+    c.down("p");
+    c.up("ArrowRight");
+    c.send("2026-12-02T20:15:37");
+    c.up("p");
+    expect(c.written).toEqual([]);
+    c.blur();
+    expect(c.written).toEqual(["2026-12-02T20:15:37"]);
+    // The same after 13 in the month: leaving keeps the date.
+    const d = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    d.key("1", "2026-01-02T08:15:37", true);
+    d.key("3", "2026-12-02T08:15:37", true);
+    for (let i = 0; i < 6; i++) d.key("ArrowRight");
+    d.down("p");
+    d.up("3");
+    d.send("2026-12-02T20:15:37");
+    d.up("p");
+    d.blur();
+    expect([d.input.value, d.written]).toEqual(["2026-12-02T08:15:37", []]);
+    // Up held without a change, then the calendar opened by a click on its button, or by Alt+Down: the
+    // choice is written at once.
+    for (const open of ["click", "alt"]) {
+      const e = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+      e.down("ArrowUp");
+      if (open === "click") e.click();
+      else e.down("ArrowDown", { altKey: true });
+      e.send("2026-12-15T08:15:37");
+      expect([open, e.written]).toEqual([open, ["2026-12-15T08:15:37"]]);
+    }
+    // Space changes no date (WebKitGTK opens the calendar on it): a choice while it is down is written.
+    const f = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    f.down(" ");
+    f.send("2026-12-15T08:15:37");
+    expect(f.written).toEqual(["2026-12-15T08:15:37"]);
   });
 
   test("a letter the field takes for AM or PM is typing: written on leaving, and a part typed wrong before it still keeps the date", () => {

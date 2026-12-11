@@ -69,6 +69,7 @@ note "Gb69" "when: 2026-12-02T08:15:37"
 note "Calkeys" "due: 2026-12-02"
 note "Caldraft" "due: 2026-12-02"
 note "Gb45" "when: 2026-12-02T08:15:37"
+note "Gbclick" "when: 2026-12-02T08:15:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -304,5 +305,25 @@ sleep "${BOOT:-25}"
 during Gb69 "$MONTH" "-k Right -k Right -k Right -k Right -k Right -d 120 69" when 2026-12-02T08:15:37
 check Gb69 2026-12-02T08:15:37 when
 case_ Gb45 "$MONTH" "-k Right -k Right -k Right -k Right -k Right -d 120 45" when; check Gb45 2026-12-02T08:15:45 when
+# Review r6: 69 in the seconds, then the pointer hovers over the month part (nothing changes) and clicks
+# it, with the keyboard still connected; leaving keeps 08:15:37. (WebKitGTK sends input for the rolled 9,
+# so the 9 is placed before the click; the silent digit is in the unit tests.)
+open Gbclick
+tap $MONTH; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -k Right -k Right -k Right -k Right -k Right -d 120 69 -s 9000 -k Shift_L & typing=$!
+sleep 3
+pointer move $DAY; sleep 1
+shot Gbclick-hover
+got=$(saved Gbclick when)
+[ "$got" = 2026-12-02T08:15:37 ] && pass "Gbclick after hover: $got" || fail "Gbclick after hover: expected 2026-12-02T08:15:37, saved '$got'"
+pointer down; sleep 0.08; pointer up; sleep 1
+shot Gbclick-clicked
+got=$(saved Gbclick when)
+[ "$got" = 2026-12-02T08:15:37 ] && pass "Gbclick after the click: $got" || fail "Gbclick after the click: expected 2026-12-02T08:15:37, saved '$got'"
+wait $typing
+tap $AWAY; sleep 1.2
+shot Gbclick-away
+check Gbclick 2026-12-02T08:15:37 when
 echo "done: $OUT"
 exit $FAILED

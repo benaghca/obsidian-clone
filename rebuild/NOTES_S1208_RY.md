@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r5 (what each review changed is under "Review r1 fixes" to "Review r5 fixes").
+As of review r6 (what each review changed is under "Review r1 fixes" to "Review r6 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -57,7 +57,8 @@ As of review r5 (what each review changed is under "Review r1 fixes" to "Review 
   - Chromium's `change` after each part it fills writes nothing, so a part typed wrong never leaves another date saved.
   - Leaving an unfinished or wrong entry goes back to the date saved before the typing began.
 - **A calendar choice** is an `input` event the page didn't see a key coming for.
-  - A keydown the field may take as a change marks an `input` before its keyup as that typing: a digit, a letter (AM/PM), Backspace, Delete, Up, Down, Page Up or Down, Home or End.
+  - A keydown the field may take as a change marks the `input` that comes before its own keyup as that typing. The keys are a digit, a letter (AM/PM), Backspace, Delete, Up, Down, Page Up or Down, Home or End; not Space, which changes no date.
+  - The mark belongs to that key (by its `code`). Another key's keyup doesn't end it. Its `input`, any other keydown, a click or leaving does.
   - Any other trusted `input` is a choice. It is written at once (on its `change`) and ends any draft or wrong part.
   - With the calendar open, the page gets no keydown in either engine, so a day chosen there by keys is a choice too (see "Review r5 fixes").
   - Events sent by script (`isTrusted` false) write nothing.
@@ -142,9 +143,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r5:
-- **App source:** `dateTyping.ts` +349 (new), `properties.ts` +27/-4, `properties.css` +4.
-- **Tests:** `dateTyping.test.ts` +584 (new), `test-s1208-ry.mjs` +299 (new), `real-app-date.sh` +308 (new).
+Against `c6fd9f4`, after review r6:
+- **App source:** `dateTyping.ts` +356 (new), `properties.ts` +27/-4, `properties.css` +4.
+- **Tests:** `dateTyping.test.ts` +644 (new), `test-s1208-ry.mjs` +301 (new), `real-app-date.sh` +329 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -160,7 +161,11 @@ Against `c6fd9f4`, after review r5:
   - GTK's calendar sends nothing for the day it already has selected; it stays open. A native field behaves the same way.
   - So with an unfinished draft showing November 2, clicking the 2nd chooses nothing. Leaving keeps the date saved before (real app, Samepick).
   - Chromium's picker likewise sends no event for an unchanged value.
-- **A calendar choice is told from typing only by the keydown before it.** With the calendar open, the page got no keydown in either engine (r5 probes, both engines). A native edit with no keydown before it would count as a choice; none was seen.
+- **A calendar choice is told from typing only by the key whose keydown came before it.** The field's `input` carries no source.
+  - With the calendar open, the page got no keydown in either engine (r5 probes).
+  - Seen in both engines: a key's own `input` comes between its keydown and its keyup.
+  - An `input` arriving after that key's keyup, or a native edit with no keydown before it, would count as a choice. Neither was seen.
+  - A key the field took without a change, held down while the calendar opens with no click or other key, would leave its mark for the calendar's first `input`. That choice would then wait for leaving. Here the calendar opened on a click (both engines) or on Space's keyup (WebKitGTK, r1). A click ends the mark and Space makes none; any other key that opened it would end the mark with its own keydown.
 - **WebKitGTK's calendar barely takes the keyboard here.** Down and Return do nothing when it opens; after Tabs, Space works its month buttons. Seen with wtype's virtual keyboard in the private headless sway; not checked with a physical keyboard.
 - **Clearing every part clears the property,** as a native empty field does. One part left blank keeps the date.
 - **Digits typed natively in the last part roll within it,** as WebKitGTK's own field does. Grove takes over only once the part is full: after a 6 in the seconds no digit fits, so the 9 is Grove's and makes 69, refused.
@@ -470,6 +475,53 @@ The three blockers had one cause: the first version read its own seeded and clam
 - tsc passes. 116 of the 122 test and posttest commands pass in the full chain, with `vitest run` and `test-s1208-ry.mjs` among them.
 - `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` and `test-web-embeds` fail; they also fail on main.
 - `test-drawing` ("Offset embed ln fits") failed under load, as in r1 and r3, and passed twice alone. That makes 117 of 122.
+- Screenshots the runs rewrote were restored.
+
+**Integration (not done now, as asked):** `package.json`'s test line conflicts with main `e9cb453`.
+- Keep every command from both sides.
+- From main: `test-backlinks-burst`, `test-bases-picker-keys`, `test-bases-view-keys`, `test-rw-day`, `test-s1208-ru`, `test-s1208-sa` and `test-s1208-sd`.
+- From this branch: `test-s1208-ry`.
+
+## Review r6 fixes (Codex, bd5535a: FAIL)
+
+**Should-fix: a click on another part dropped a digit the field took silently.**
+- **Fixed:** a click on the field first places a digit the field took that sent no `input` event, then resets what Grove knows of the field's part. A part that digit made wrong stays wrong, so leaving puts the saved date back.
+- **Unit test (en-GB, caret on the seconds of 08:15:37):** the 6 shows 06, and the 9 changes nothing and sends no `input`. Then a click on the day, then leaving: 08:15:37 stays. On bd5535a it wrote `T08:15:06`.
+- **Real app (WebKitGTK in the en_GB run), Gbclick:** Five Rights, then 69. The pointer then hovers over the month part and clicks it, with the keyboard still connected, then leaves.
+  - The note holds 08:15:37 after the hover, after the click, and after leaving. `Gbclick-hover.png` shows the field rolled to 59 with nothing written.
+  - WebKitGTK sends `input` for the rolled 9, so there the 9 is placed before the click. The case passes on bd5535a too. Neither engine produced the silent digit with real keys here: WebKitGTK rolls it, and Chromium's 24-hour layout isn't reachable (r5). So the silent case is in the unit test.
+
+**Should-fix: the typing mark belonged to the next event, not the key that made it.**
+- **Fixed:** the mark is the code of the key that made it.
+  - It ends at that key's own keyup, at the `input` it marks, at any other keydown, at a click, or on leaving. Another key's keyup no longer ends it.
+  - So p's `input` arriving after an earlier key's release is still typing.
+  - A key left down that changed nothing can't outlast the calendar opened by a click (mousedown) or by another key (its keydown).
+- **Space no longer marks typing:** it changes no date, and WebKitGTK opens the calendar on its keyup.
+- **Unit test, ordering one event at a time:**
+  - Right down, p down, Right up, then p's `input` and `change`, then p up: nothing is written before leaving, and leaving writes `T20:15:37`.
+  - The same after 13 in the month, with 3's keyup late: leaving keeps 08:15:37.
+  - Up held with no change, then the calendar opened by a click or by Alt+Down, then a choice: written at once.
+  - Space down, then a choice: written at once.
+  - On bd5535a the test stops at the first ordering, which writes `T20:15:37` at once: Right's keyup cleared p's mark. By the code, the ordering after 13 also writes `T20:15:37`, and Space's mark makes the choice wait for leaving.
+- **Still ambiguous, and kept explicit (Known gaps):** the field's `input` carries no source. One arriving after its key's own keyup, or a native edit with no keydown before it, is taken as a choice. Neither was seen.
+- **Kept:** the observed AM/PM and calendar behavior.
+  - Chromium: `p` writes nothing before leaving. Down then Enter in the open calendar writes 2026-12-09 at Enter.
+  - Real app: AmPm, AmPmBad, Calkeys and Caldraft pass as before.
+
+**Nit: the Chromium calendar-key check pins both steps.**
+- After Down the note must still hold 2026-12-02 and the field must show 2026-12-09.
+- After Enter the note must hold 2026-12-09. The expected date is fixed, not taken from the field.
+- With 13 typed first, the check also records what the field showed before the calendar opened (2026-12-02 in this run).
+
+**Tests, before and after (new tests copied onto a bd5535a tree):**
+- **`dateTyping.test.ts` (44 tests):** 2 fail on bd5535a (the click after a silent digit, the key orderings). All 44 pass now.
+- **`test-s1208-ry.mjs` (headless Chromium, 29 checks):** only the calendar-key checks changed, now pinned. They pass on bd5535a and now; all 29 pass now.
+- **`real-app-date.sh` (WebKitGTK, private headless sway, 38 cases, 47 checks):** Gbclick is new, with real hover, click and typing. It passes on bd5535a as well (above).
+  - All 47 checks pass now, and again after a machine reboot cleared `/tmp` (the earlier output, the bd5535a run's included, went with it). Output of the rerun: `/tmp/grove-s1208-ry-app.aCTWAq`.
+
+**Full run after r6:** tsc passes. 117 of the 122 test and posttest commands pass.
+- `vitest run` was run alone through the gate (141 files, 2236 tests pass). The chain's plain shell lacked `node_modules/.bin` on PATH, so the bare command was not found there.
+- `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` and `test-web-embeds` fail; they also fail on main.
 - Screenshots the runs rewrote were restored.
 
 **Integration (not done now, as asked):** `package.json`'s test line conflicts with main `e9cb453`.

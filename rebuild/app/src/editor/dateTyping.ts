@@ -102,10 +102,12 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // Parts the field took digits for that don't fit (13 as a month, which WebKitGTK shows as 12) or a year
   // of fewer than four digits: such a value isn't written. Cleared by leaving, or a calendar choice.
   const bad = new Set<Num>();
-  // A key the field may take as a change (a digit, a letter for AM/PM, Backspace, Up...) is down: an
-  // input event before its keyup is that typing. Any other input event (no such key: the calendar takes
-  // the keys while it is open) is a choice.
-  let expect = false;
+  // The key down that the field may take as a change (a digit, a letter for AM/PM, Backspace, Up...),
+  // by its code: the input event that comes before its own keyup is that typing. Another key's keyup
+  // doesn't end it; its input, any other keydown, a click or leaving does. Any other input event (no
+  // such key: the calendar takes the keys while it is open) is a choice.
+  let expect: string | null = null;
+  const keyOf = (e: KeyboardEvent) => e.code || e.key;
   // The seconds were set in this edit (typed, stepped or cleared): typing the minutes keeps them.
   let secondsSet = false;
 
@@ -161,7 +163,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     }
     reset();
     bad.clear();
-    expect = false;
+    expect = null;
   };
   // Where the field put the digit typed over `was`: the part that changed, or else the part it is on.
   const learn = (was: string) => {
@@ -199,10 +201,14 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     save();
   });
   input.addEventListener("mousedown", () => {
-    expect = false;
-    // A click moves the native part, which this can't see. A draft that isn't whole goes on at its first
-    // wrong part; a whole one is written and the field takes the keys again.
-    if (!parts) return reset();
+    expect = null;
+    // A click moves the native part, which this can't see. A digit the field took that sent no input
+    // event is placed first, so a part it made wrong stays wrong. A draft that isn't whole goes on at its
+    // first wrong part; a whole one is written and the field takes the keys again.
+    if (!parts) {
+      if (before) learn(before);
+      return reset();
+    }
     const i = wrong(parts);
     if (i >= 0) {
       at = i;
@@ -212,16 +218,16 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // A key this took keeps its keyup from the field too: WebKitGTK opens the calendar on Space's keyup.
   let took = "";
   input.addEventListener("keyup", (e) => {
-    // The key's own input event came before its keyup; one after it isn't that key's.
-    expect = false;
+    // The key's own input event comes before its keyup; one after it isn't that key's.
+    if (keyOf(e) === expect) expect = null;
     if (e.key !== took) return;
     took = "";
     e.preventDefault();
   });
   input.addEventListener("input", (e) => {
     if (e.isTrusted === false) return;
-    picked = !expect;
-    expect = false;
+    picked = expect === null;
+    expect = null;
     if (picked) return;
     if (parts || !before) return;
     const was = before;
@@ -229,7 +235,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     learn(was);
   });
   input.addEventListener("keydown", (e) => {
-    expect = false;
+    expect = null;
     if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
     order ??= partOrder(time, time && +input.step < 60, input.lang);
     const { kinds, h12 } = order;
@@ -270,7 +276,8 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
           typed = "";
           kind = null;
         }
-        expect = e.key.length === 1 || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(e.key);
+        // Space changes no date (WebKitGTK opens the calendar on its keyup), so it marks nothing.
+        if ((e.key.length === 1 && e.key !== " ") || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(e.key)) expect = keyOf(e);
         return;
       }
     }

@@ -259,14 +259,17 @@ await withBrowser(async ({ send, run, press, move, check }) => {
   }
 
   // Review r5: the calendar driven by keys. Its button opens it; Down moves the day (input, no keydown
-  // reaches the page) and Enter takes it (keyup and change only): written then, as a choice. Again with
-  // 13 typed in the month first: the choice is written over the part typed wrong.
+  // reaches the page) and Enter takes it (keyup and change only): nothing is written after Down, and
+  // 2026-12-09 is written at Enter, as a choice. Again with 13 typed in the month first (the calendar opens
+  // on December all the same): the choice is written over the part typed wrong.
   for (const [name, before] of [['calendar keys', ''], ['calendar keys bad', '13']]) {
     await open(`RY ${name}.md`, 'due: 2026-12-02');
     at = await parts(field('date'));
+    let typed = null;
     if (before) {
       await tap(at.month);
       await type(before);
+      typed = await run((selector) => document.querySelector(selector).value, field('date'));
     }
     await run((selector) => {
       window.__ryDowns = [];
@@ -282,8 +285,7 @@ await withBrowser(async ({ send, run, press, move, check }) => {
     await sleep(500);
     const chosen = await read(`RY ${name}.md`, 'due');
     const downs = await run(() => window.__ryDowns);
-    const want = before ? down.shows : '2026-12-09';
-    check(down.shows === want && down.shows !== '2026-12-02' && chosen === want && downs.length === 0, `${before ? before + ' in the month, then ' : ''}Down and Enter in the open calendar write the day chosen (after Down: ${JSON.stringify(down)}, after Enter: ${chosen}, keydowns on the field: ${JSON.stringify(downs)})`);
+    check(down.saved === '2026-12-02' && down.shows === '2026-12-09' && chosen === '2026-12-09' && downs.length === 0, `${before ? `${before} in the month (field ${typed}), then ` : ''}Down and Enter in the open calendar: nothing written after Down, 2026-12-09 at Enter (after Down: ${JSON.stringify(down)}, after Enter: ${chosen}, keydowns on the field: ${JSON.stringify(downs)})`);
   }
 
   // A value changed outside the field (here, the note's text) still shows in it.
