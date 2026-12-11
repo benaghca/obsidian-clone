@@ -641,6 +641,8 @@ export function registerAppCommands(parts: AppParts) {
     editorCommand("editor:open-search", "Search current file", "search", openSearchPanel, mod("f")),
     {
       ...editorCommand("editor:open-search-replace", "Search & replace in current file", "replace", openSearchPanel, mod("h")),
+      // From the find field too (Obsidian): the note's own search panel is not typing elsewhere.
+      when: (focus) => canEdit(focus) || (hasNote() && ws.active.mode !== "reading" && !!(focus ?? document.activeElement)?.closest(".cm-search") && ws.view.dom.contains(focus ?? document.activeElement)),
       run: () => {
         openSearchPanel(ws.view);
         // CodeMirror's panel has one form for both; put the caret in the replace field.

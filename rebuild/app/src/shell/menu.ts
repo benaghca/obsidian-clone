@@ -24,6 +24,8 @@ export interface MenuEntry {
   /** Shortcut hint shown on the right, e.g. "Ctrl + B". */
   hotkey?: string;
   submenu?: MenuItems | (() => MenuItems);
+  /** Choosing it closes only this submenu: the menus above it stay as they are. */
+  keepsParent?: boolean;
 }
 
 export const SEPARATOR = "separator" as const;
@@ -72,6 +74,21 @@ export function tidy(items: MenuItems): (MenuEntry | typeof SEPARATOR)[] {
 const KEYS_FIELD = "[data-menu-keys]";
 /** A key that belongs to an input method mid-composition (Escape cancels it, Enter commits it). */
 export const composing = (e: KeyboardEvent) => e.isComposing || e.keyCode === 229;
+/** Whether this mousemove moved the pointer. WebKit also sends one, at the same place, when the
+ *  page scrolls or changes under a resting pointer (as when the keys scroll a list): that must
+ *  not take the highlight the keys just moved. Every move in the window is followed, so leaving
+ *  a menu and coming back to the same point still counts as a move (followed from the first menu on). */
+let lastX = NaN, lastY = NaN, lastMove: Event | null = null, following = false;
+const followPointer = () => {
+  if (following) return;
+  following = true;
+  window.addEventListener("mousemove", e => {
+    if (e.clientX !== lastX || e.clientY !== lastY) lastMove = e;
+    lastX = e.clientX;
+    lastY = e.clientY;
+  }, true);
+};
+export const pointerMoved = (e: MouseEvent) => e === lastMove;
 const selectable = (item: MenuEntry | typeof SEPARATOR | undefined): item is MenuEntry =>
   !!item && item !== SEPARATOR && !item.disabled && !item.label && !item.content?.matches(KEYS_FIELD) && !item.content?.querySelector(KEYS_FIELD);
 
@@ -121,7 +138,7 @@ class Menu {
       item.submenu ? h("div", { class: "menu-item-icon mod-submenu" }, icon("chevron-right", 16)) : null,
     );
     if (item.content) { row.replaceChildren(item.content); row.setAttribute("aria-label", item.title); }
-    row.addEventListener("mousemove", () => this.hover(i));
+    row.addEventListener("mousemove", e => { if (pointerMoved(e)) this.hover(i); });
     row.addEventListener("click", e => { if (!(e.target as Element).closest("input")) this.activate(i, false); });
     return row;
   }
@@ -206,7 +223,8 @@ class Menu {
     }
     const input = item.content?.querySelector<HTMLInputElement>('input[type="color"]');
     if (input) { input.focus(); input.showPicker(); return; }
-    closeMenu();
+    if (item.keepsParent && this.parent) this.parent.closeChild();
+    else closeMenu();
     item.action?.();
   }
 
@@ -288,6 +306,7 @@ export function showMenu(items: MenuItems, at: MenuAnchor, opts: MenuOptions = {
   closeMenu();
   // A second click on the button that opened this dropdown just closes it.
   if (sameAnchor) return;
+  followPointer();
   const menu = new Menu(items, null);
   if (!menu.items.length) return;
   if (opts.className) menu.el.classList.add(opts.className);
@@ -329,8 +348,12 @@ export function showMenu(items: MenuItems, at: MenuAnchor, opts: MenuOptions = {
 
 // A searchable picker beneath a control inside the root's custom content row.
 export const closeMenuChild = () => root?.closeChild();
-export function showMenuChild(items: MenuItems, at: HTMLElement, className: string) {
+/** Clear the highlight of the open menu that holds `inside` (content with a highlight of its own). */
+export const clearMenuHighlight = (inside: Element) => { const menu = root?.deepest(); if (menu?.el.contains(inside)) menu.select(-1); };
+/** `selected`: the item highlighted on open (its index in `items`), kept in view. */
+export function showMenuChild(items: MenuItems, at: HTMLElement, className: string, selected?: number) {
   if(!root||root.items[0]===SEPARATOR||!root.items[0])return;root.items[0].submenu=items;root.closeChild();root.openChild(0,false);delete root.items[0].submenu;const r=at.getBoundingClientRect(), child=root.child!;child.el.classList.add(className);const size=child.el.getBoundingClientRect();place(child.el,Math.min(r.left,innerWidth-size.width-EDGE),Math.min(r.bottom+4,innerHeight-size.height-EDGE));
+  if(selected!==undefined&&selectable(child.items[selected]))child.select(selected,true);
 }
 
 function onPress(e: MouseEvent) {

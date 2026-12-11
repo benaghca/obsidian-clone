@@ -166,9 +166,15 @@ function styleSearchPanel(panel: HTMLElement, field: HTMLInputElement) {
   const row = h("div", { class: "cm-search-row" }, replace && toggle,
     h("div", { class: "cm-search-input" }, field, count),
     button("prev", "Previous match", "arrow-up"), button("next", "Next match", "arrow-down"), ...options, button("close", "Close find", "x"));
-  const replacement = replace && h("div", { class: "cm-search-replace cm-search-row" }, replace,
-    panel.querySelector<HTMLButtonElement>("button[name=replace]")!,
-    panel.querySelector<HTMLButtonElement>("button[name=replaceAll]")!);
+  // The replace field gets the find field's box; its buttons read "Replace" and "Replace all".
+  const textButton = (name: string, label: string) => {
+    const el = panel.querySelector<HTMLButtonElement>(`button[name=${name}]`)!;
+    el.className = "cm-search-text-button";
+    el.textContent = label;
+    return el;
+  };
+  const replacement = replace && h("div", { class: "cm-search-replace cm-search-row" }, h("div", { class: "cm-search-input" }, replace),
+    textButton("replace", "Replace"), textButton("replaceAll", "Replace all"));
   panel.replaceChildren(row, ...(replacement ? [replacement] : []));
   if (focused) { field.focus(); field.setSelectionRange(...selection); }
 }
