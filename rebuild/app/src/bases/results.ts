@@ -5,7 +5,7 @@
 // chosen in a save dialog. Cancel writes nothing.
 
 import { h } from "../shell/dom";
-import { closeMenu, showMenu, SEPARATOR } from "../shell/menu";
+import { closeMenu, composing, showMenu, SEPARATOR } from "../shell/menu";
 import { confirmDialog } from "../shell/confirm";
 import { notice } from "../shell/notice";
 import { menuInputEscape } from "./menuInput";
@@ -186,7 +186,7 @@ export function resultsMenu(at:HTMLElement, limit:number|undefined, total:number
   let committed=false;
   const commit=()=>{const value=input.value===""?undefined:Number(input.value);if(input.validity.badInput||value!==undefined&&(!Number.isInteger(value)||value<0)){input.setCustomValidity("Enter a non-negative whole number");input.reportValidity();return false;}if(!committed&&value!==limit){committed=true;write(value);}return true;};
   input.addEventListener("input",()=>input.setCustomValidity(""));input.addEventListener("blur",commit);
-  input.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();if(commit())closeMenu();}});
+  input.addEventListener("keydown",e=>{if(e.key==="Enter"&&!composing(e)){e.preventDefault();if(commit())closeMenu();}});
   const content=h("div",{class:"bases-results-limit",onclick:(e:MouseEvent)=>e.stopPropagation()},h("span",null,"Limit number of results"),input);
   const cleanup=menuInputEscape(content);
   showMenu([{title:"Limit number of results",content},SEPARATOR,limit!==undefined&&limit<total&&{title:`Show all (${total})`,icon:"rotate-ccw",action:()=>write(undefined)},{title:"Copy to clipboard",icon:"copy",action:()=>{

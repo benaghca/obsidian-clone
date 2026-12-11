@@ -209,6 +209,9 @@ const blocks = new WeakMap<HTMLElement, Block>();
 /** Folded blocks, per pane's editor. */
 const folded = new WeakSet<EditorView>();
 
+/** Where a row's value is typed: its value field, or a list's field for a new item. */
+const valueField = (row: HTMLElement) => row.querySelector<HTMLElement>('[data-part="value"], [data-part="add"]');
+
 /** Which field had focus, so it can have it again once its row is redrawn. */
 type FocusAt = { key: string; part: string };
 
@@ -320,7 +323,7 @@ class Block {
   private focus({ key, part }: FocusAt) {
     const row = [...this.rows.children].find((r) => (r as HTMLElement).dataset.key === key) as HTMLElement | undefined;
     if (!row) return;
-    const target = part === "row" ? row : (row.querySelector<HTMLElement>(`[data-part="${part}"]`) ?? row);
+    const target = part === "row" ? row : (row.querySelector<HTMLElement>(`[data-part="${part}"]`) ?? valueField(row) ?? row);
     target.focus();
   }
 
@@ -412,7 +415,7 @@ class Block {
     row.addEventListener("keydown", (e) => {
       if (e.target !== row) return;
       if (e.key === "Delete" || e.key === "Backspace") this.remove(key);
-      else if (e.key === "Enter") row.querySelector<HTMLElement>('[data-part="value"]')?.focus();
+      else if (e.key === "Enter") valueField(row)?.focus();
       else return;
       e.preventDefault();
     });

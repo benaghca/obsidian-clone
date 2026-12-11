@@ -15,13 +15,15 @@ keymap), then reads commands from a FIFO, one per line:
 
     vinput.py FIFO WIDTH HEIGHT KEYMAP.xkb
 
-Refuses to run unless WAYLAND_DISPLAY is an absolute path under /tmp/grove-s1208-ra-,
+    mark PATH             (writes PATH once every command before it is delivered)
+
+Refuses to run unless WAYLAND_DISPLAY is an absolute path under /tmp/grove-s1208-<round>-,
 so it can never reach the user's own session.
 """
 import array, os, select, socket, struct, sys, time
 
 disp = os.environ.get("WAYLAND_DISPLAY", "")
-if not disp.startswith("/tmp/grove-s1208-ra-"):
+if not disp.startswith("/tmp/grove-s1208-"):
     sys.exit("WAYLAND_DISPLAY must be the private socket path")
 fifo, W, H, keymap_path = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 
@@ -197,4 +199,7 @@ while True:
                 delay = int(p[0]) / 1000
             elif cmd == "sleep":
                 time.sleep(int(p[0]) / 1000)
+            elif cmd == "mark":
+                read_events(block=False)
+                open(rest, "w").close()
             read_events(block=False)

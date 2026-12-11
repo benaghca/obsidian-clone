@@ -13,7 +13,7 @@ import { api, type Backlink, type SearchHit } from "../api";
 import { updateNoteText } from "../fileOps";
 import { kept } from "../memo";
 import { noteBacklinks, VaultMoved } from "../links/backlinks";
-import { compareFiles, isNoteFile, noteName, SORT_ORDERS, type SortOrder } from "../paths";
+import { compareFiles, explorerName, isNoteFile, noteName, SORT_ORDERS, type SortOrder } from "../paths";
 import { onPageRegainsDisk, pageOwnsDisk, pageRead, pageVault, rootGeneration } from "../vaultRoot";
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
@@ -44,11 +44,11 @@ const SEARCH_LIMIT = 500;
 const PAGE = 25;
 
 /**
- * The Backlinks view. `pathOf` is the note it is for: the active pane's in
- * the right sidebar; a pane's own note when shown under it ("Backlinks in
- * document").
+ * The Backlinks view. `pathOf` is the file it is for: in the right sidebar, the
+ * active pane's note, or its canvas (notes link to and embed a canvas as they do
+ * a note); a pane's own note when shown under it ("Backlinks in document").
  */
-export function createBacklinksView(ws: Workspace, pathOf: () => string | null = () => ws.active.path): SideView {
+export function createBacklinksView(ws: Workspace, pathOf: () => string | null = () => ws.active.path ?? (ws.active.type === "canvas" ? ws.active.viewFile ?? null : null)): SideView {
   const collapsedFiles = new Set<string>();
   /** A row opened from its chevron, and a row folded while Show more context is on. */
   const opened = new Set<string>();
@@ -262,7 +262,8 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       unlinked.count.textContent = "";
       return;
     }
-    const title = noteName(path);
+    // The name as the file explorer shows it: a canvas's without ".canvas".
+    const title = explorerName(path);
     let hits: SearchHit[] = [];
     try {
       hits = await pageRead(() => api.search(title, SEARCH_LIMIT));
@@ -283,30 +284,32 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
         mentions.push({ from: hit.path, line: hit.line, text: hit.text, count: 1, spans: () => [span] });
       }
     }
-    const n = renderGroups(unlinked.body, mentions, "No unlinked mentions found.", unlinkedRow);
+    const n = renderGroups(unlinked.body, mentions, "No unlinked mentions found.", (m) => unlinkedRow(m, path));
     unlinked.count.textContent = n ? n.toLocaleString() : "";
     queueContext(mentions, () => seq === unlinkedSeq && void renderUnlinked());
   }
 
-  /** The line, with this mention highlighted, and a Link button that wraps it. */
-  function unlinkedRow(m: Mention) {
+  /** The line, with this mention highlighted, and a Link button that wraps it in a link to `target`. */
+  function unlinkedRow(m: Mention, target: string) {
     const button = h("button", {
       class: "search-result-file-match-replace-button",
       type: "button",
       onclick: (e: MouseEvent) => {
         e.preventDefault();
         e.stopPropagation();
-        void linkMention(m);
+        void linkMention(m, target);
       },
     }, "Link");
     return mentionRow(m, button);
   }
 
-  /** Turn this one mention into a link in the other note, if that text is still there. */
-  async function linkMention(m: Mention) {
-    const target = pathOf();
+  /**
+   * Turn this one mention into a link to `target`, the file its row was found for, in the other
+   * note, if that text is still there. A row left from another file (the pane moved on) does nothing.
+   */
+  async function linkMention(m: Mention, target: string) {
     const span = m.spans()[0];
-    if (!target || !span) return;
+    if (!span || pathOf() !== target) return;
     const doc = ws.editors.doc(m.from);
     let note: string;
     try {
@@ -319,7 +322,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     const lines = note.split("\n");
     const line = lines[m.line - 1];
     if (line === undefined) return;
-    const still = mentionSpans(line, noteName(target)).some((s) => s.from === span.from && s.to === span.to);
+    const still = mentionSpans(line, explorerName(target)).some((s) => s.from === span.from && s.to === span.to);
     if (!still) return;
     const word = line.slice(span.from, span.to);
     lines[m.line - 1] = line.slice(0, span.from) + ws.linkTo(target, m.from, word) + line.slice(span.to);
@@ -383,6 +386,10 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       linkedEntries = [];
       shownLinked = "";
       renderLinked();
+      // The unlinked rows found for the last file go too, and their search's reply is dropped.
+      ++unlinkedSeq;
+      unlinked.body.replaceChildren();
+      unlinked.count.textContent = "";
     }
     scheduleUnlinked(UNLINKED_DELAY);
     if (!path) return;
