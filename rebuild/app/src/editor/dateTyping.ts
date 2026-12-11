@@ -100,14 +100,15 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // Whether the field has held a whole date: one whose part was just cleared (Backspace) is typed natively again.
   let held = !!input.value;
   // Parts the field took digits for that don't fit (13 as a month, which WebKitGTK shows as 12) or a year
-  // of fewer than four digits: such a value isn't written. Cleared by leaving, or a calendar choice.
-  const bad = new Set<Num>();
+  // of fewer than four digits, or a draft's parts left wrong when the field took it over: such a value
+  // isn't written. Cleared by leaving, or a calendar choice.
+  const bad = new Set<Kind>();
   // The keys down that the field may take as a change (a digit, a letter for AM/PM, Backspace, Up...),
-  // by code, oldest first: an input event while one is down is typing, and is taken as the oldest's.
-  // A key's own keyup ends its mark; so do a click, leaving, and a key that may open the calendar.
-  // Other keys (Shift, Tab between parts, F2) leave the marks alone. Any other input event (no such
-  // key: the calendar takes the keys while it is open) is a choice.
-  let marks: string[] = [];
+  // each by its code, once: an input event while any is down is typing. Only a key's own keyup ends its
+  // mark (another key's input or keyup doesn't); so do a click, leaving, and a key that may open the
+  // calendar. Other keys (Shift, Tab between parts, F2) leave the marks alone. Any other input event (no
+  // such key: the calendar takes the keys while it is open) is a choice.
+  const marks = new Set<string>();
   const keyOf = (e: KeyboardEvent) => e.code || e.key;
   const edits = (e: KeyboardEvent) =>
     (e.key.length === 1 && e.key !== " ") || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(e.key);
@@ -122,18 +123,21 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       k === "dayPeriod" ? p.pm !== null : k === "second" ? p.second === null || fits(k, p.second) : p[k] !== null && fits(k, p[k]!) && (k !== "year" || (digitsOf.year ?? "0000").length >= 4),
     ) && p.day! <= days(p.year!, p.month!);
   const done = (p: Parts) => whole(p) && !bad.size;
-  // The first part that keeps the draft from being written (seconds may be blank, not wrong).
+  // A part that keeps the draft from being written (seconds may be blank, not wrong).
+  const off = (p: Parts, k: Kind) =>
+    k === "dayPeriod" ? p.pm === null : bad.has(k) || (p[k] === null ? k !== "second" : !fits(k, p[k]!) || (k === "year" && (digitsOf.year ?? "0000").length < 4));
+  // The first such part (or the day, past the month's end).
   const wrong = (p: Parts) => {
-    const i = order!.kinds.findIndex((k) =>
-      k === "dayPeriod" ? p.pm === null : bad.has(k) || (p[k] === null ? k !== "second" : !fits(k, p[k]!) || (k === "year" && (digitsOf.year ?? "0000").length < 4)),
-    );
+    const i = order!.kinds.findIndex((k) => off(p, k));
     return i >= 0 ? i : done(p) ? -1 : order!.kinds.indexOf("day");
   };
+  // The value the draft last showed.
+  let shown = "";
   const show = () => {
     const { h12 } = order!;
     const d = now();
     const today: Parts = { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(), hour: h12 ? d.getHours() % 12 || 12 : d.getHours(), minute: d.getMinutes(), second: 0, pm: d.getHours() >= 12 };
-    input.value = write(parts!, read(start, h12) ?? today, time, h12);
+    input.value = shown = write(parts!, read(start, h12) ?? today, time, h12);
     input.classList.toggle("is-partial", !done(parts!));
   };
   const reset = () => {
@@ -166,7 +170,23 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     }
     reset();
     bad.clear();
-    marks = [];
+    marks.clear();
+  };
+  // The field changed the draft itself, with a key the draft leaves to it (Page Up, Home...): it takes the
+  // keys again, as after a click. The part it changed is its own now; any other part the draft had blank
+  // or wrong stays wrong, so leaving goes back to the value saved before unless that part is typed again.
+  const handOff = () => {
+    const p = parts!;
+    const { kinds, h12 } = order!;
+    const a = read(shown, h12);
+    const b = read(input.value, h12);
+    const changed = (k: Kind) => !a || !b || (k === "dayPeriod" ? a.pm !== b.pm : a[k] !== b[k]);
+    const left = kinds.filter((k) => off(p, k));
+    if (!left.length && !done(p)) left.push("day");
+    held = true;
+    reset();
+    bad.clear();
+    for (const k of left) if (!changed(k)) bad.add(k);
   };
   // Where the field put the digit typed over `was`: the part that changed, or else the part it is on.
   const learn = (was: string) => {
@@ -204,7 +224,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     save();
   });
   input.addEventListener("mousedown", () => {
-    marks = [];
+    marks.clear();
     // A click moves the native part, which this can't see. A digit the field took that sent no input
     // event is placed first, so a part it made wrong stays wrong. A draft that isn't whole goes on at its
     // first wrong part; a whole one stays in the field, unsaved, and the field takes the keys again:
@@ -226,17 +246,17 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   let took = "";
   input.addEventListener("keyup", (e) => {
     // The key's own input event comes before its keyup; one after it isn't that key's.
-    marks = marks.filter((k) => k !== keyOf(e));
+    marks.delete(keyOf(e));
     if (e.key !== took) return;
     took = "";
     e.preventDefault();
   });
   input.addEventListener("input", (e) => {
     if (e.isTrusted === false) return;
-    picked = !marks.length;
+    picked = !marks.size;
     if (picked) return;
-    marks.shift();
-    if (parts || !before) return;
+    if (parts) return handOff();
+    if (!before) return;
     const was = before;
     before = "";
     learn(was);
@@ -244,10 +264,10 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   input.addEventListener("keydown", (e) => {
     // What may open the calendar: Alt+Down or Up, F4, and Space unless a draft takes it as a separator
     // (WebKitGTK opens the calendar on Space's keyup, which the draft keeps from the field).
-    if ((e.altKey && /^Arrow(Up|Down)$/.test(e.key)) || e.key === "F4" || (e.key === " " && !parts)) marks = [];
+    if ((e.altKey && /^Arrow(Up|Down)$/.test(e.key)) || e.key === "F4" || (e.key === " " && !parts)) marks.clear();
     if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
     // Marked whoever handles it: a key a draft doesn't take (Page Up) goes to the field.
-    if (edits(e)) marks.push(keyOf(e));
+    if (edits(e)) marks.add(keyOf(e));
     order ??= partOrder(time, time && +input.step < 60, input.lang);
     const { kinds, h12 } = order;
     const digit = /^\d$/.test(e.key);

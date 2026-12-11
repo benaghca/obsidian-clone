@@ -72,6 +72,10 @@ note "Gb45" "when: 2026-12-02T08:15:37"
 note "Gbclick" "when: 2026-12-02T08:15:37"
 note "Handoff" "due: 2026-12-02"
 note "AmPmShift" "when: 2026-12-02T08:15:37"
+note "SwitchA" "due: 2026-12-02"
+note "SwitchB" "due: 2026-10-01"
+note "SwitchC" "due: 2026-12-02"
+note "Paged" "due: 2026-12-02"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -321,6 +325,58 @@ wait $typing
 tap $AWAY; sleep 1.2
 shot Handoff-away
 check Handoff 2030-11-03
+# Review r8: Ctrl+Tab to another tab while the field still has focus, the keyboard connected: what was
+# typed (15 in the day, typed by the field) is written to the note being left, and the note shown next
+# is untouched. Then the same with a whole draft handed to the field by a hover and a click on the year
+# (the calendar opens; Escape closes it). Before r8 the typed date was lost.
+open SwitchB
+ctrl t; sleep 1
+open SwitchA
+tap $DAY; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -d 120 15 -s 3000 -M ctrl -k Tab -m ctrl -s 5000 -k Shift_L & typing=$!
+sleep 2
+shot SwitchA-typed
+mid SwitchA "before the switch" 2026-12-02
+sleep 3
+shot SwitchA-switched
+mid SwitchA "after Ctrl+Tab" 2026-12-15
+mid SwitchB "shown after Ctrl+Tab" 2026-10-01
+wait $typing; sleep 1
+ctrl t; sleep 1
+open SwitchC
+tap $MONTH; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -d 120 1103 -s 6000 -k Escape -s 2000 -M ctrl -k Tab -m ctrl -s 5000 -k Shift_L & typing=$!
+sleep 2.5
+pointer move $YEAR; sleep 1
+shot SwitchC-hover
+pointer down; sleep 0.08; pointer up; sleep 1
+shot SwitchC-clicked
+mid SwitchC "after the click" 2026-12-02
+sleep 6
+shot SwitchC-switched
+mid SwitchC "after Ctrl+Tab" 2026-11-03
+mid SwitchB "shown after Ctrl+Tab" 2026-10-01
+wait $typing; sleep 1
+check SwitchC 2026-11-03
+check SwitchB 2026-10-01
+# Page Up in a draft: WebKitGTK's field does nothing with it (no input event), so the draft keeps the
+# keys: 2030 goes on into its year, written on leaving.
+open Paged
+tap $MONTH; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -d 120 1103 -s 2500 -k Page_Up -s 2500 -d 120 2030 -s 3000 -k Shift_L & typing=$!
+sleep 4.5
+shot Paged-pageup
+mid Paged "after Page Up" 2026-12-02
+sleep 2.5
+shot Paged-typed
+mid Paged "with 2030 typed" 2026-12-02
+wait $typing
+tap $AWAY; sleep 1.2
+shot Paged-away
+check Paged 2030-11-03
 # Review r5: a 24-hour field, seconds last. The app again, in an en_GB locale compiled into this run's
 # private directory (LOCPATH): WebKitGTK lays the field out 02/12/2026, 08:15:37. Five Rights from the
 # first part to the seconds, then 69: the 6 is the field's own (06), the 9 rolls it to 59, and 69 is

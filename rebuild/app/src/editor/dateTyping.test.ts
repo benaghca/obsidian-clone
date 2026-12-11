@@ -10,7 +10,7 @@ const MOST = { month: 12, day: 31, year: 9999 };
 /**
  * A native en-US date field, as each engine types into it: WebKitGTK rolls every digit into the part
  * it is on; Chromium moves on once the part is full. Arrows and Tab move the part, and so does "/"
- * after a digit. An empty field holds no value until every part is set. `quiet`: no input event when
+ * after a digit; Page Up steps the part. An empty field holds no value until every part is set. `quiet`: no input event when
  * a digit changes nothing. Change events as each engine sends them: WebKitGTK when the field is left,
  * Chromium after each digit that changes the value.
  */
@@ -69,6 +69,11 @@ function field(value: string, engine: "webkitgtk" | "chromium", { quiet = false,
       }
     } else if (key === "Backspace" || key === "Delete") {
       held[kind] = null;
+      buffer = "";
+      if (!set()) fire("input");
+      if (engine === "chromium") fire("change");
+    } else if (key === "PageUp") {
+      held[kind] = String(held[kind] === null ? 1 : (+held[kind]! % MOST[kind]) + 1).padStart(WIDTH[kind], "0");
       buffer = "";
       if (!set()) fire("input");
       if (engine === "chromium") fire("change");
@@ -472,6 +477,40 @@ describe("typing a date as digits", () => {
     expect([i.input.value, i.written]).toEqual(["2026-11-20", ["2026-11-20"]]);
   });
 
+  test("a key the draft leaves to the field (Page Up) hands the draft to the field: the part it changed is the field's, the rest keeps its verdict", () => {
+    // A whole draft, 11/03 over 12/02/2026; the field is still on the month, where its own digits went.
+    // Page Up steps it to 12, and leaving writes what the field shows.
+    const f = field("2026-12-02", "webkitgtk");
+    f.type("1103");
+    f.keys(["PageUp"]);
+    expect([f.input.value, f.written]).toEqual(["2026-12-03", []]);
+    f.blur();
+    expect(f.written).toEqual(["2026-12-03"]);
+    // Then Right and 15, typed by the field into the day: the draft doesn't draw over them.
+    const g = field("2026-12-02", "webkitgtk");
+    g.type("1103");
+    g.keys(["PageUp", "ArrowRight"]);
+    g.type("15");
+    expect([g.input.value, g.written]).toEqual(["2026-12-15", []]);
+    g.blur();
+    expect(g.written).toEqual(["2026-12-15"]);
+    // An unfinished draft (the day cleared) over 10/09/2026: Page Up steps the month, the day is still
+    // blank, and leaving goes back to the date saved before.
+    const h = field("2026-10-09", "webkitgtk");
+    h.type("1103");
+    h.keys(["ArrowLeft", "Backspace", "PageUp"]);
+    expect(h.input.value).toBe("2026-12-09");
+    h.blur();
+    expect([h.input.value, h.written]).toEqual(["2026-10-09", []]);
+    // The same, then the day typed in the field: written on leaving.
+    const i = field("2026-10-09", "webkitgtk");
+    i.type("1103");
+    i.keys(["ArrowLeft", "Backspace", "PageUp", "ArrowRight"]);
+    i.type("15");
+    i.blur();
+    expect([i.input.value, i.written]).toEqual(["2026-12-15", ["2026-12-15"]]);
+  });
+
   test("a datetime takes its time parts and AM or PM; a colon after an hour that moved on doesn't skip the minutes", () => {
     const c = clock("", new Date(2026, 11, 10, 8, 15));
     c.type("11032026 09:45:00p");
@@ -661,6 +700,42 @@ describe("typing a date as digits", () => {
     e.up("p", { code: "KeyP" });
     e.up("ArrowUp", { code: "ArrowUp" });
     expect(e.written).toEqual([]);
+  });
+
+  test("one key's input and keyup don't use up another key still down: its input later is typing", () => {
+    // On the minutes, 4 and Up down; Up's input and change (16), Up let go, then 4's input and change, then
+    // 4 let go. Typing: written on leaving.
+    const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    for (let i = 0; i < 4; i++) c.key("ArrowRight");
+    c.down("4", { code: "Digit4" });
+    c.down("ArrowUp", { code: "ArrowUp" });
+    c.send("2026-12-02T08:16:37");
+    c.up("ArrowUp", { code: "ArrowUp" });
+    c.send("2026-12-02T08:04:37");
+    c.up("4", { code: "Digit4" });
+    expect(c.written).toEqual([]);
+    c.blur();
+    expect(c.written).toEqual(["2026-12-02T08:04:37"]);
+    // After 13 in the month: nothing written, and leaving keeps the date.
+    const d = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    d.key("1", "2026-01-02T08:15:37", true);
+    d.key("3", "2026-12-02T08:15:37", true);
+    for (let i = 0; i < 4; i++) d.key("ArrowRight");
+    d.down("4", { code: "Digit4" });
+    d.down("ArrowUp", { code: "ArrowUp" });
+    d.send("2026-12-02T08:16:37");
+    d.up("ArrowUp", { code: "ArrowUp" });
+    d.send("2026-12-02T08:04:37");
+    expect(d.written).toEqual([]);
+    d.up("4", { code: "Digit4" });
+    d.blur();
+    expect([d.input.value, d.written]).toEqual(["2026-12-02T08:15:37", []]);
+    // A key held (repeats) is one mark: one keyup ends it, and a choice after it is written at once.
+    const e = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    for (let i = 0; i < 3; i++) e.down("ArrowUp", { code: "ArrowUp", repeat: i > 0 });
+    e.up("ArrowUp", { code: "ArrowUp" });
+    e.send("2026-12-15T08:15:37");
+    expect(e.written).toEqual(["2026-12-15T08:15:37"]);
   });
 
   test("a key's mark ends at the keyup with its code, whatever text the key then has", () => {

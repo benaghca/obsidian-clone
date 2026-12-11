@@ -168,6 +168,19 @@ export function openAlias(view: EditorView): boolean {
   return true;
 }
 
+// Date fields by the editor whose note they write (see leaveDate).
+const dateViews = new WeakMap<HTMLInputElement, EditorView>();
+
+/**
+ * Leave a date field of `view`'s note that has focus, while `view` still shows that note: what was typed
+ * there is written on leaving (or dropped, if unfinished). Called before `view` shows another note, which
+ * takes the field off the page without a blur and would leave nowhere to write it.
+ */
+export function leaveDate(view: EditorView) {
+  const el = document.activeElement;
+  if (el instanceof HTMLInputElement && dateViews.get(el) === view) el.blur();
+}
+
 /** The File properties view's rows: `view`'s note's properties, as its block shows them but without the heading (`render` again when they change). */
 export function propertyRows(view: EditorView): { el: HTMLElement; render(): void } {
   const block = new Block(view, false);
@@ -528,8 +541,10 @@ class Block {
         // The default step is 60s, which rejects a value that has seconds and draws a blank field.
         if (type === "datetime") input.step = "1";
         input.value = typeof value === "string" ? value : "";
+        // A field taken off the page writes nothing: its row was replaced because the property changed
+        // under it (undo, the file changed on disk), or its editor shows another note now.
         const commit = () => {
-          if (!input.validity.valid) return;
+          if (!input.validity.valid || !input.isConnected) return;
           this.writing = input;
           try {
             set(input.value, "value");
@@ -540,6 +555,7 @@ class Block {
         input.addEventListener("keydown", (e) => e.key === "Enter" && leave(input));
         // The field's only writer: typed dates, and the native change (picker, or digits the field took).
         typeDates(input, commit);
+        dateViews.set(input, this.view);
         // Both values keep a calendar on the left. The native picker glyph is hidden and its click target covers that icon, so a datetime still opens the clock.
         const field = h("label", { class: "property-date" }, input, h("span", { class: "property-date-icon", "aria-hidden": "true" }, dateGlyph()));
         box.append(field);

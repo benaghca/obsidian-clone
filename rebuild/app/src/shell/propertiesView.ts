@@ -11,7 +11,7 @@
 
 import type { EditorView } from "@codemirror/view";
 import { frontmatterField, rewriteProperty } from "../editor/frontmatter";
-import { propertyRows } from "../editor/properties";
+import { leaveDate, propertyRows } from "../editor/properties";
 import { TYPE_ICONS, typeItems } from "../editor/propertyFields";
 import { compareNames } from "../paths";
 import { settings } from "../settings/store";
@@ -167,6 +167,9 @@ export function createFilePropertiesView(ws: Workspace): SideView {
     const path = ws.active.path;
     const view = ws.view;
     const fm = path ? view.state.field(frontmatterField, false) : null;
+    // Another pane now: a date typed in the rows shown is written to their note (still shown in its own
+    // pane) before they go. Another note in the same pane was left before it changed (noteEditors).
+    if (shown && shown.view !== view) leaveDate(shown.view);
     if (!path) {
       shown = null;
       el.replaceChildren();

@@ -32,6 +32,7 @@ import { merge3 } from "./editor/merge3";
 import { fileName } from "./paths";
 import { calloutHeader } from "./editor/callouts";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
+import { leaveDate } from "./editor/properties";
 import { historyAfter } from "./editor/reloadHistory";
 import type { EditorHost } from "./editor/host";
 import { editsFrozen, freezeEdits, TRACKED_EDIT } from "./editGate";
@@ -231,6 +232,8 @@ export class NoteEditors {
       });
       return false;
     }
+    // A date typed into this note's properties is written to it before the note goes.
+    leaveDate(pane.view);
     this.stash(pane);
     pane.tab = tab;
     pane.path = path;
