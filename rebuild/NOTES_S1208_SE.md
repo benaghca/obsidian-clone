@@ -136,8 +136,9 @@ Screenshots: `/tmp/grove-s1208-se-shots/` (before-1, after-1, after-2). They are
 
 ## Net line change
 
-+521/−10 in `rebuild/app` against c8158f5: code +128/−7, tests +392/−2, `package.json` ±1. Review r1
-added +96/−18 of it, review r2 +71/−10, review r3 +96/−21, and review r4 +164/−43.
++666/−14 in `rebuild/app` against c8158f5: code +165/−9, tests +500/−4, `package.json` ±1. Review r1
+added +96/−18 of it, review r2 +71/−10, review r3 +96/−21, review r4 +164/−43, and review r5
++210/−69.
 
 ## Known gaps
 
@@ -486,7 +487,8 @@ changes the tree. The measuring test was temporary and is not committed.
 - With `expect.soft` on e2c3551, 8 of the 10 cases fail: both math cases, the three code-block
   cases, the declining two carets, and both carets-around-U+00A0 cases. The two that pass on
   e2c3551 are the frontmatter case and the ordinary blanks. The frontmatter case gives the same
-  result on e2c3551; on the new code it guards the tree check's retry.
+  result on e2c3551. (Corrected in r5: it did not guard the tree check's retry, because the
+  frontmatter field is not part of the tree that check compares. See "Review r5 fixes".)
 - Real app, in a private headless sway, on the private socket only (`wtype`, a virtual pointer for
   the clicks, files read from disk):
   - `SE Math`: the note is given, the caret is moved by keys, then ⏎ and `w`. Saved
@@ -498,6 +500,144 @@ changes the tree. The measuring test was temporary and is not committed.
 - Full list, one gated run: 124 of 128 commands exit 0, including tsc, vitest (141 files, 2208
   tests), test-friction and test-s1208-se. The other four are the pre-existing r27a, r27g,
   canvas-notes and math failures listed above. Screenshots the run rewrote were restored.
+
+**Integration note (not done now):** `package.json` still conflicts with main e9cb453. When
+integrating, keep every test command from both sides: test-bases-picker-keys, test-s1208-sd and
+test-s1208-se.
+
+## Review r5 fixes
+
+Codex review SE r5 of d198c2e (FAIL). Fixed in e05a22b, on `rebuild/s1208-se` only. Main (e9cb453)
+is not integrated.
+
+**Blocker 1: a copy rejected for one caret made another caret lose its item.** In r4 one copy served
+every caret. Take `> *` U+00A0 `*|`, a blank line and `- ` U+00A0 `|`. Read as `*a*`, line 1 becomes
+emphasis, so the copy was rejected and both carets read the note as it is. There CodeMirror took
+`- ` U+00A0 for an empty item and removed it, U+00A0 and all. My repair only puts back blanks
+around a caret, so that loss went through.
+
+Now each caret's Enter is worked out on its own (`keepingOddSpaces`):
+- its own copy (`readForMarkup`: its line and the one above, else its line, else the note);
+- its own run of the command, on a state with only that caret;
+- its own edit, kept only if every odd space it deletes is one of the blanks around the caret, or
+  one the user selected.
+
+The edits are merged with `changeByRange`, as CodeMirror merges carets, in one transaction and one
+undo step. If any caret's edit would delete an odd space along with other text (a cleared item),
+the markup command steps aside and the default Enter runs, which keeps it. So a rejected copy can
+cost a caret its list continuation, never text. In the example, the quote caret reads the note as it
+is and continues the quote, and the item caret reads its own copy and continues the list:
+`> *` U+00A0 `*`, `> |`, blank, `- ` U+00A0, `- |`. Both orders of the main caret are tested.
+
+**Blocker 2: a selected odd space came back.** The repair now leaves alone odd spaces inside any
+selection, so they are replaced like any selected text. `x[` U+00A0 `]y` and `x]` U+00A0 `[y` give
+`x`, `|y`. An unselected U+00A0 next to the selection still stays: `x[` U+00A0 `]` U+00A0 `y` gives
+`x`, `|` U+00A0 `y`.
+
+**Should-fix 3: overlapping blanks.** For `y|` U+00A0 `|` U+00A0 `z`, both carets' default Enter
+deletes the blanks to the end of the run, and CodeMirror merges the two deletions. r4 repaired the
+merged change, so both U+00A0s went after the first caret: `y`, `|` U+00A0 U+00A0, `|z`.
+Re-inserting per caret before the merge is not enough either, because each caret then puts back the
+whole run: my first try gave three U+00A0s. The repair no longer deletes and re-inserts. It shrinks
+each caret's change so the odd spaces are never deleted:
+- for blanks before the caret, it deletes only the plain spaces after the last odd space;
+- for blanks after the caret, it deletes only the plain spaces before the first odd space.
+
+Each caret's own change is fixed before the merge. A U+00A0 between two carets is either kept by the
+first or not touched by it, so nothing is counted twice. The result is `y`, `|` U+00A0, `|` U+00A0
+`z`, with both heads and the main index checked (main second and main first).
+
+**Should-fix 4: frontmatter.** The copy no longer rewrites a `---` line (any line whose trim is
+`---`) or a line inside the frontmatter. So `---` U+00A0 stays as it is, and the frontmatter field of
+the copy is the same object as the note's (asserted with `toBe`). The copy is one contiguous change
+at the caret's lines, so the counts field updates it incrementally rather than recounting.
+
+Why this could not change Enter even before: CodeMirror's markup command reads only the document and
+`syntaxTree`, never Grove's frontmatter or count fields. The copy is only read by that command and is
+never dispatched, and the edit applies to the real note. The new test is still meaningful: it fails if
+the copy rewrites the delimiter or a frontmatter line. The r4 note that the frontmatter case "guards
+the tree check's retry" was wrong and is corrected in place.
+
+**Should-fix 5: parsed coverage and bounded work.**
+- A copy is used only if the tree CodeMirror reads is parsed past the caret's lines, on both the
+  note and the copy. That means `syntaxTreeAvailable`, and also `syntaxTree(state).length`, because
+  a parse can be advanced (for example by `ensureSyntaxTree`) before the state's tree is updated.
+  Otherwise the caret reads the note as it is.
+- The tree comparison now checks each node's end as well as its name and start.
+- One Enter builds at most 8 copies, at most two per caret. Carets past that read the note as it
+  is. Smart lists force the parse (100 ms cap) up to the farthest caret when any caret is on a
+  markup line. r4 did this only for the main caret.
+- Tests:
+  - A 400-paragraph note, not parsed past 3000 characters, gets no copy.
+  - The same note, parsed but with the tree not yet handed to the state, gets no copy.
+  - Once the tree is handed to the state, the copy is used.
+  - Eight `- ` U+00A0 carets all continue their lists.
+  - With nine, the last caret reads the note as it is. Its item would be cleared, so the default Enter
+    runs and keeps all nine U+00A0s.
+
+**Nit:** the frontmatter claim above is corrected.
+
+**Enter stays instant.** This is the same measurement as r4: a 5000-line note, 30 runs, median / max,
+through the whole Enter chain. "now" is two runs, before and after 3ce6594's run.
+
+| Enter on | 3ce6594 (r4) | now (two runs) |
+|---|---|---|
+| a plain line | 0.85 / 5.1 ms | 0.85–0.89 / 5.1 ms |
+| a quote line | 0.83 / 2.5 ms | 0.81–0.83 / 2.6 ms |
+| a quote line with U+00A0 in text, U+00A0 above | 0.80 / 1.9 ms | 0.84–1.00 / 2.5 ms |
+| `> ` U+00A0 (marks only) | 1.47 / 2.6 ms | 1.50–1.81 / 3.0 ms |
+| two carets 4890 lines apart, U+00A0 in text | 1.77 / 3.9 ms | 1.67–1.84 / 2.7 ms |
+| the same, lines of marks | 3.27 / 8.3 ms | 3.80–3.93 / 9.0 ms |
+| `$$`, U+00A0 line, `- ` U+00A0 (copy retried) | 2.22 / 3.8 ms | 2.29–2.53 / 5.3 ms |
+| code block `y|` U+00A0 `z` (default Enter) | 0.84 / 1.2 ms | 0.86–0.96 / 2.3 ms |
+| `> *` U+00A0 `*` and `- ` U+00A0 (copy rejected) | 5.49 / 8.6 ms (item lost) | 4.01–4.39 / 7.1 ms |
+| nine `- ` U+00A0 carets | 4.42 / 6.3 ms | 8.91–9.01 / 11.7 ms |
+| `y|` U+00A0 `|` U+00A0 `z` | 0.95 / 1.9 ms (doubled) | 1.84–2.06 / 5.6 ms |
+
+The nine-caret case is the worst: 8 copies and nine command runs, about 9 ms, still inside one frame.
+The measuring test was temporary and is not committed. Vitest's 5 s per-test limit stopped it after
+its last case had been written, which does not affect the figures.
+
+**Tests:**
+- `config.test.ts`:
+  - The r4 test's helper now builds the note's own state with `createNoteState`, so it has the
+    production frontmatter and count fields and the keymap.
+  - New: "Each caret's Enter is its own: a rejected copy, a selection, overlapping blanks". It covers
+    the emphasis case (main caret either way), nine and eight items, both selection directions, the
+    selection with a U+00A0 after it, and the overlap (main caret either way).
+  - New: "The copy CodeMirror reads leaves frontmatter alone and needs a parsed tree".
+  - 12 tests, all passing.
+- `scripts/test-s1208-se.mjs`: 63 checks, all passing. New:
+  - `SE Emph`: carets placed by a click and a CDP Ctrl+click, then Enter. Checks the state and the
+    saved file.
+  - `SE Select Left` and `SE Select Right`: typed `x` U+00A0 `y`, the U+00A0 selected with
+    Shift+←/→ (selection checked), then Enter. Checks the state and the file.
+  - `SE Overlap`: typed `y` U+00A0 U+00A0 `z`, two clicked carets, then Enter. Checks the state and
+    the file.
+- On 3ce6594's code, the browser test stops at `SE Emph` (49 checks passed before it). With
+  `expect.soft`, 7 of the 9 r5 cases fail:
+  - emphasis, either main: the item is lost;
+  - select right: gives `x` U+00A0, `|y`;
+  - select left: gives `x`, `|` U+00A0 `y`;
+  - selection with a U+00A0 after it: gives `x` U+00A0, `|` U+00A0 `y`;
+  - overlap, either main: gives `y`, `|` U+00A0 U+00A0, `|z`.
+  Eight items and the frontmatter Enter pass on both.
+- Real app, in a private headless sway, on the private socket only (`wtype` and a virtual pointer;
+  files read from disk):
+  - `SE Emph` (given): a click past the end of line 3 and a Ctrl+click past the end of line 1, then ⏎
+    and `w`. Saved `> *\302\240*\n> w\n\n- \302\240\n- w`.
+  - `SE SelL`: typed `x`, U+00A0, `y`, then ←, Shift+←, ⏎ and `w`. Saved `x\nwy`.
+  - `SE SelR`: typed the same, then ← ←, Shift+→, ⏎ and `w`. Saved `x\nwy`.
+  - My first Emph attempt used Ctrl+End for the first caret. It did not move the caret there, so I
+    redid it with clicks; the result above is from the redo. The overlap case was not tried in the
+    app, because it needs two carets one character apart. The browser test covers it with real
+    clicks.
+  - The sway, app and vite I started were stopped afterwards; port 1421 is free.
+- Full list, one gated run on e05a22b: 123 of 128 commands exit 0, including tsc, vitest (141 files,
+  2210 tests) and test-s1208-se. Of the five that fail, r27a, r27g, canvas-notes and math are the
+  pre-existing failures listed above. canvas-cards failed on "Six on-screen link cards load a frame",
+  a timing check. Run again alone through the gate, it exits 0. The run rewrote no tracked
+  screenshots.
 
 **Integration note (not done now):** `package.json` still conflicts with main e9cb453. When
 integrating, keep every test command from both sides: test-bases-picker-keys, test-s1208-sd and
