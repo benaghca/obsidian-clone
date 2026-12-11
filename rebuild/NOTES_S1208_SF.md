@@ -1143,7 +1143,184 @@ passing.
   a collision. This is the pre-existing behavior; the brief keeps Linux the same.
 - Two PCs cloned from one Windows image with the same computer name share a machine tag.
 
+## Review r8 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r8.md` (static, of 2fa07de). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 356 passed, 0 failed, 7 ignored; the same 363 test names as r7; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+**Blocker 1, a history merge could erase what it never moved.** On Windows, moving a note's
+history after a rename (`relocate_in`) pins the old folder once (`Dir::pin_dir_child`: `DELETE`,
+no-follow, not movable or deletable by others) and never reopens it by name. When the new name
+has no history, the pinned folder is moved through its handle. A case-only rename compares the
+destination's identity, read with an attribute-only open (`win::key_at`), with the pinned
+folder's, and renames through the handle. Otherwise `merge_moving` lists the old folder with
+identities and handles each entry it listed:
+- a folder is pinned and checked against its listing (`win::pin_folder_at`), then moved by handle
+  or merged the same way and removed through its handle only once empty (`win::dispose_if_empty`);
+- a file of File recovery's is held (`win::hold_file_at`: read and `DELETE` access, sharing reading
+  only, checked against its listing), then moved by handle or read through the hold and merged;
+- anything else (a link, a file that is not File recovery's) is left.
+
+The holds of merged files are removed only after the loop, each through its hold, and the old
+folder is removed only if it is empty: a file put there meanwhile stays, and so does the folder.
+Test (Windows only, compiled, not run): `a_merged_history_removes_only_what_it_merged_on_windows`
+(at the new `history-merged` step a merged snapshot cannot be written, renamed or removed, and a
+snapshot added after the listing is left in the old folder with that folder).
+
+**Blocker 2, maintenance removed replacements.** On Windows:
+- promoting, expiring and clearing a pending version hold `pending.snap` from before it is judged
+  (`take_pending`: read and `DELETE`, sharing reading only) and remove it through that hold;
+- a merge replaces a destination's `pending.snap` only as the body it read (`replace_held`: the
+  body stays held from the read, a new body is staged, the old one disposed through the hold and
+  the new one published without replacement), so what it kept as a snapshot is what it replaced;
+- pruning records each charge's folder and file identity when it counts them, checks the folder
+  after reopening it, and removes the file only if it is still the one counted
+  (`win::remove_file_keyed`, which refuses without a usable identity);
+- expiry and accounting walk the listing with identities (`Dir::open_listed_child`);
+- `remove_empty` skips a folder another handle has open (a sharing violation) instead of failing;
+- File recovery's temps are now `.{name}.{pid}.{PC tag}.tmp`, and the sweep removes only this PC's
+  whose process is gone, each checked against its listing.
+
+`WINDOWS.md`'s File recovery paragraph says this, and that the small time records (`clock`,
+`pending.at`, `pending.due`) are still replaced and removed by name. Tests (Windows only, compiled,
+not run): `a_pending_body_is_held_from_its_read_until_it_is_removed_on_windows` (new
+`pending-held` step) and `the_history_temp_sweep_takes_only_this_pcs_dead_temps_on_windows` (a
+live one, another PC's, an untagged and a pre-r8 one stay).
+
+**Blocker 3, a restore's safeguard could land in a detached folder or be pruned.** History folders
+on Windows are now opened with `win::hold_folder_at` (sharing reading and writing, not deletion),
+and each `Dir` keeps its parent open (`up: Option<Rc<Dir>>`). The whole chain from the drive to
+the note's history is held while File recovery works, so no folder in it can be moved out from
+under the write. `preserve` on Windows keeps the snapshot that holds the displaced text held until
+it returns. That snapshot is the newest one, read through its hold (`newest_held`), when it is
+within the retention and holds that text; otherwise it is a new one written and kept held
+(`write_text_snap_held`). Pruning gets its identity and keeps it whatever the budget
+(`prune_notes_keeping`). The restore releases its aside only after `preserve` returns. Test
+(Windows only, compiled, not run): `a_restore_safeguard_stays_held_attached_and_unpruned_on_windows`
+(at the new `history-safeguard` step neither the note's history folder nor `notes` can be moved and
+the snapshot cannot be written or removed; with a zero budget the safeguard stays and the older
+snapshot goes).
+
+**Blocker 4, missing identities.** `win::usable_id` rejects 0 and all-ones identities.
+`key_of`/`file_key` turn a missing or placeholder identity into one actionable `Unsupported`
+error (`no_ids`): the drive or share reports no usable file ids, keep the vault on NTFS or ReFS
+or a share that reports them, nothing was changed. `list_ids_at` maps the "not supported" errors
+of a listing to the same error. `win::is_listed` requires a usable listed identity and equality,
+and every destructive comparison goes through it: `Held::is`, `remove_children`, `pin_folder_at`,
+`hold_file_at`, `FolderHold::descend`, `remove_file_keyed`. History's `ident` is now the 128-bit
+`win::Key` (`file_key`), not the legacy 64-bit index, for the merge, the case-only check, pruning
+and the safeguard. Test (Windows only, compiled, not run): `placeholder_ids_are_not_identities`.
+
+**Should-fix 1, rename and trash.** On Windows `rename_path` and the move to the trash open the
+source once (`win::take_entry`: `DELETE`, no-follow, sharing reading and writing only), then check
+case-only renames against that handle (`win::is_entry`) and move it through the handle
+(`win::rename_open`, no replacement). There is no `exists` probe first; `NotFound` from the open
+gives the same "no such file". `open_pinned` (permanent delete) is now one open with no kind flag,
+so the gap between a folder-only attempt and a file retry is gone. Test (Windows only, compiled,
+not run): `a_rename_and_a_trash_move_the_entry_they_checked_on_windows` (at the new `entry-taken`
+step neither source can be renamed or deleted by another program).
+
+**Should-fix 2, substituted entries at startup.** `FolderHold::descend` now takes the listing and
+checks the folder opened against its listed identity (`changed()` otherwise), so the vault-open
+walk (recovery and the temp sweep) and the `.obsidian` sweep (`config_io`'s `sweep_own_temps`
+through `Dir::listed`/`remove_listed_file`) act only on the entries they listed. The history temp
+sweep checks PC and process (Blocker 2). Test (Windows only, compiled, not run):
+`the_startup_walk_skips_a_folder_replaced_after_its_listing_on_windows`.
+
+**Should-fix 3, an attachment replacement.** `put_file_bytes` on Windows holds the file it found
+(`win::hold_file`) when the caller asked to replace, then `fsutil::publish_over` stages the new
+bytes, removes the held file through its hold and publishes without replacement. When nothing was
+there, it publishes without replacement (`publish_noreplace`), and a file that appeared first
+gives "already exists". Grove's own settings files still overwrite. Test (Windows only, compiled,
+not run): `an_attachment_replacement_replaces_only_the_file_it_found_on_windows`.
+
+**Should-fix 4, path-based decisions.** `hold_folders` now checks the registry for an ambiguous
+spelling before it makes a missing folder, so a refused move leaves no new empty folders.
+`WINDOWS.md`'s folders paragraph lists what still goes by path: the vault folder's own check when
+it opens, the path checks a property edit and a move make before they hold anything, the trash's
+choice of a free name, the index's reads after a change and reads outside a change.
+
+**Should-fix 5, kept outcomes.** `vault::take_kept` returns `KeptAt::Copy` (a visible conflicted
+copy), `KeptAt::Aside` (a hidden aside kept because no copy could be made) or `KeptAt::Left` (an
+aside that matched what Grove read but could not be removed). The latter two come from the new
+`fsutil::retire`, which replaces the four `let _ = held.remove()` sites. `announce_kept` sends a
+create event only for a `Copy` and logs `Aside` and `Left` with distinct messages. A save without a
+base that keeps the displaced version only at a hidden aside is `BasedWrite::KeptHidden`: the
+reply is `WriteOutcome::KeptHidden`, other windows get a modify event, and no create event is
+sent for the hidden path. The vault tests check each case.
+
+**Should-fix 6, compatibility.** `WINDOWS.md` has a new paragraph on drives and shares without file
+ids: which operations refuse (every vault change, permanent delete, File recovery, the vault-open
+cleanup, which only logs) and what the error says. The temp paragraph now states that temps from
+Windows builds before the PC tag can match a Linux Grove's cleanup, and that pre-r7 asides are no
+longer recognised.
+
+**Nits.** The vault junction test's create branch asserts the expected refusal (a reparse-point
+or privilege error, `os error` 1920, 1921 or 4390-4395) instead of accepting any error. The
+`FolderHold` registry docs describe a folded-spelling lookup with collision detection among
+registered handles.
+
+### Linux unchanged
+
+Every Windows change is behind `#[cfg(windows)]` or `cfg!(windows)`. Shared code changed shape
+only:
+- history: `preserve`, `relocate_in`, `move_history`, `promote_one`, `prune_notes`,
+  `expire_tree`, `account_tree`, `clear_pending`, `merge_file`, `merge_dirs`, `parent_rel` and
+  `sweep_tmps` are the same code under `#[cfg(not(windows))]`. The temp name is unchanged there.
+- fsutil: `retire` on Linux is `let _ = held.remove()`, the call it replaces. `Kept::Left` and
+  `publish_over` are Windows only.
+- vault: `take_kept` is still always empty on Linux, so the bridge's replies are the same.
+  `delete_path`'s check is `!cfg!(windows) && !exists_here`, the same as before on Linux.
+  `rename_path` and `put_file_bytes` keep their Linux probes and `fs::rename`/`atomic_write`.
+- lib.rs: `KeptHidden` is never produced on Linux, and `announce_kept` gets an empty list.
+
+Linux `cargo test` runs the same 363 tests as r7, all passing; every new test is Windows only.
+
+### Gaps
+
+- None of the Windows tests have run on Windows; they compile for both Windows targets. The
+  junction test's expected error codes are a guess at what an unprivileged junction creation
+  returns.
+- Holding the history chain means another program that has a folder in it open with delete access
+  makes File recovery fail. Grove's own `DELETE` opens on a held folder fail too: `remove_empty`
+  skips such folders, and relocate pins the old folder instead of opening it.
+- Between `preserve` returning and the restore releasing its aside, the safeguard is no longer held.
+- `publish_over` removes the old attachment before publishing the new one: if that last step
+  fails, the error says so, but the old file is gone.
+- File recovery's `clock`, `pending.at` and `pending.due` and the obsolete-metadata cleanup
+  (`drop_obsolete_meta`) still go by name, checked by type only.
+- The alias check for a held folder and the index's refresh after a change go by path.
+- Temps from pre-r8 Windows builds (history) and pre-r7 asides are left; r6-format Windows temps
+  can match the Linux cleanup's parser.
+- Drives and shares without usable file ids refuse every change; the vault-open cleanup only
+  logs.
+- Where the legacy disposition fallback is used (file systems without POSIX delete), a removed
+  file's name can stay "delete pending" until its last handle closes.
+- Two PCs cloned from one Windows image with the same computer name share a machine tag.
+
 ## Line counts
+
+Review r8 commit against 2fa07de (`git diff --numstat 2fa07de -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/history.rs` (tests included; Windows and Linux bodies split by cfg) | 719 | 47 |
+| `src-tauri/src/win.rs` (a test included) | 234 | 57 |
+| `src-tauri/src/vault.rs` (tests included) | 193 | 47 |
+| `src-tauri/src/fsutil.rs` | 59 | 10 |
+| `src-tauri/src/lib.rs` | 25 | 9 |
+| `src-tauri/src/config_io.rs` | 6 | 4 |
+| `rebuild/app/WINDOWS.md` | 86 | 35 |
+| **total** | **1322** | **209** |
+
+Net +1113 for r8, plus this notes file.
 
 Review r7 commit against fb78ee0 (`git diff --numstat fb78ee0 -- rebuild/app`):
 

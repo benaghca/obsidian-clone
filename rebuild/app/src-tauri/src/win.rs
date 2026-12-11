@@ -24,6 +24,10 @@ pub const ERROR_DIRECTORY: i32 = 267;
 pub const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
 
 const ERROR_ACCESS_DENIED: i32 = 5;
+/// A folder that still has entries cannot be removed (`ERROR_DIR_NOT_EMPTY`).
+pub const ERROR_DIR_NOT_EMPTY: i32 = 145;
+/// Another open of the entry does not share what this open asks for.
+pub const ERROR_SHARING_VIOLATION: i32 = 32;
 const ERROR_NO_MORE_FILES: i32 = 18;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -281,34 +285,80 @@ pub struct Key {
     id: u128,
 }
 
+/// Whether `id` can tell one entry from another (S1208 SF review r8): 0 and all ones are what file
+/// systems and redirectors without real file ids report, for every entry alike.
+fn usable_id(wide: bool, id: u128) -> bool {
+    id != 0 && id != if wide { u128::MAX } else { u128::from(u64::MAX) }
+}
+
 fn key_of(file: &File, wide: bool) -> io::Result<Key> {
-    if !wide {
+    let key = if wide {
+        let mut info = FileIdInfo { volume: 0, id: [0; 16] };
+        let size = std::mem::size_of::<FileIdInfo>() as u32;
+        let out = (&mut info as *mut FileIdInfo).cast::<c_void>();
+        if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FILE_ID_INFO, out, size) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Key { wide, volume: info.volume, id: u128::from_le_bytes(info.id) }
+    } else {
         let (volume, index) = file_id(file)?;
-        return Ok(Key { wide, volume, id: u128::from(index) });
-    }
-    let mut info = FileIdInfo { volume: 0, id: [0; 16] };
-    let size = std::mem::size_of::<FileIdInfo>() as u32;
-    let out = (&mut info as *mut FileIdInfo).cast::<c_void>();
-    if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FILE_ID_INFO, out, size) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(Key { wide, volume: info.volume, id: u128::from_le_bytes(info.id) })
-}
-
-/// The identity of the file or folder `file` is open on ([`Key`]).
-pub fn file_key(file: &File) -> io::Result<Key> {
-    key_of(file, true).or_else(|_| key_of(file, false))
-}
-
-/// Whether `a` and `b` name one entry (the same identity), each opened relative to its held
-/// folder without following a link (S1208 SF review r7: a case-only rename's check, made once both
-/// folders are held, never by path).
-pub fn same_entry(a: &Path, b: &Path) -> bool {
-    let key = |path: &Path| -> io::Result<Key> {
-        let (dir, name) = parent_and_name(path)?;
-        file_key(&open_at(&dir, name, 0, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?)
+        Key { wide, volume, id: u128::from(index) }
     };
-    matches!((key(a), key(b)), (Ok(x), Ok(y)) if x == y)
+    if !usable_id(wide, key.id) {
+        return Err(no_ids("gives no usable file id"));
+    }
+    Ok(key)
+}
+
+/// The error for a drive or share that does not give Grove file ids (S1208 SF review r8): what
+/// went wrong, that nothing was changed, and what to do.
+fn no_ids(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "this drive or network share {what}; on Windows Grove needs file ids to be sure the file \
+             or folder it changes is the one it checked, so nothing was changed. Keep the vault on \
+             an NTFS or ReFS drive, or a share that reports file ids"
+        ),
+    )
+}
+
+/// The identity of the file or folder `file` is open on ([`Key`]); a drive or share that reports
+/// none, or only a placeholder (0, all ones), is an error that says so ([`no_ids`]).
+pub fn file_key(file: &File) -> io::Result<Key> {
+    key_of(file, true).or_else(|_| key_of(file, false)).map_err(|err| match err.kind() {
+        io::ErrorKind::Unsupported => err,
+        _ => no_ids(&format!("did not report a file id ({err})")),
+    })
+}
+
+/// Whether the open entry `file` is the one `listed` saw: both identities usable and equal
+/// (S1208 SF review r8: a placeholder id never matches, not even itself). An entry whose identity
+/// cannot be read is an error ([`no_ids`]).
+fn is_listed(file: &File, listed: &Listed) -> io::Result<bool> {
+    if !usable_id(listed.key.wide, listed.key.id) {
+        return Err(no_ids("lists entries without usable file ids"));
+    }
+    Ok(key_of(file, listed.key.wide)? == listed.key)
+}
+
+/// The identity of `name` in `dir` itself (never what a link leads to), read through an open for
+/// attributes only, which no sharing mode refuses (history's case-only move check; S1208 SF
+/// review r8).
+pub fn key_at(dir: &File, name: &OsStr) -> io::Result<Key> {
+    file_key(&open_at(dir, name, 0, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?)
+}
+
+/// Whether the entry at `path`, opened relative to its held folder without following a link, is
+/// the one `file` is open on (the same usable identity): a case-only rename's check, made once
+/// both folders are held and the source is held ([`take_entry`]), never by path (S1208 SF review
+/// r7, r8).
+pub fn is_entry(file: &File, path: &Path) -> bool {
+    let at = || -> io::Result<Key> {
+        let (dir, name) = parent_and_name(path)?;
+        key_at(&dir, name)
+    };
+    matches!((file_key(file), at()), (Ok(x), Ok(y)) if x == y)
 }
 
 /// This Windows installation's `MachineGuid` (written when Windows is installed), or `None` when
@@ -489,9 +539,10 @@ impl Held {
         rename_open(&self.file, to, false)
     }
 
-    /// Whether the held file is the entry `listed` saw (the same identity; S1208 SF review r7).
+    /// Whether the held file is the entry `listed` saw (the same usable identity; S1208 SF review
+    /// r7, r8).
     pub fn is(&self, listed: &Listed) -> bool {
-        key_of(&self.file, listed.key.wide).is_ok_and(|key| key == listed.key)
+        is_listed(&self.file, listed).unwrap_or(false)
     }
 }
 
@@ -517,6 +568,14 @@ pub fn hold_folders(root: &Path, names: &[&OsStr], create: bool) -> io::Result<F
             let dir = held.last().expect("the root is held");
             match open_held_folder(dir, name) {
                 Err(err) if create && err.kind() == io::ErrorKind::NotFound => {
+                    // A missing folder whose spelling a held folder has (one that differs in case
+                    // only, in a case-sensitive folder) would be a second folder for that spelling:
+                    // refused before it is made, so a refused change leaves no new folder
+                    // (S1208 SF review r8).
+                    let below = paths.last().expect("the root's path").join(name);
+                    if !matches!(find(&key(&below)), Found::Nothing) {
+                        return Err(ambiguous(&below));
+                    }
                     match create_folder_at(dir, name) {
                         Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
                         _ => {}
@@ -572,13 +631,16 @@ thread_local! {
     static HELD: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A folder's path as the registry compares it (S1208 SF review r6): `/` as `\`, the verbatim
-/// prefix dropped (`\\?\C:\…` as `C:\…`, `\\?\UNC\server\…` as `\\server\…`), no trailing
-/// separator, and upper case, as Windows compares names. Another spelling of the same folder
-/// (a short 8.3 name, another drive letter or share for it) is not recognised: a change there in
-/// a held vault is refused ([`change_at`]), a read goes by path. Two folders whose names differ in
-/// case only (a case-sensitive folder) have one key: while both are held, the key is ambiguous and
-/// every call on it is refused ([`find`]; S1208 SF review r7).
+/// A folder's path as the registry compares it (S1208 SF review r6): a folded spelling, `/` as
+/// `\`, the verbatim prefix dropped (`\\?\C:\…` as `C:\…`, `\\?\UNC\server\…` as `\\server\…`), no
+/// trailing separator, and Rust's Unicode upper case of the path read lossily. That approximates,
+/// but is not, how the file system compares names. The registry is a lookup by this spelling,
+/// with collisions detected among the handles it holds: two held folders with one spelling but
+/// different identities (names that differ in case only, in a case-sensitive folder) make the
+/// spelling ambiguous, and every call on it is refused ([`find`]; S1208 SF review r7, r8).
+/// Another spelling of a held folder (a short 8.3 name, another drive letter or share for it) is
+/// not found here; a change there is refused by a best-effort check by path ([`change_at`]), and
+/// a read goes by path.
 fn key(path: &Path) -> String {
     let text = path.as_os_str().to_string_lossy().replace('/', "\\");
     let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -600,14 +662,17 @@ fn key(path: &Path) -> String {
 /// keeps its handle, so a change made through the handle still lands in it; a later read by path
 /// through it does not. A change in a folder of a held vault that is not itself held is refused; a
 /// read there goes by path (other work during a change, such as reindexing a moved folder). Folders
-/// are found by path spelling (`key`: case, separators and the `\\?\` prefix ignored). A spelling
-/// two different held folders share (names that differ in case only, in a case-sensitive folder)
-/// is refused for reads and changes alike, never resolved to either (S1208 SF review r7). A change
-/// at a path outside every held vault's spelling is checked by identity: when the folder it is in,
-/// or one above, opened by its path, is a held folder (an 8.3 name, another drive letter or share
-/// for it, a link to it), the change is refused. That check goes by path and can be raced; reads
-/// outside the vault's spelling are not checked. Paths outside every held vault go by path, as
-/// before.
+/// are found by a folded spelling lookup (`key`: an approximation of how Windows compares names),
+/// with collisions detected among the handles registered: a spelling two different held folders
+/// share (names that differ in case only, in a case-sensitive folder) is refused for reads and
+/// changes alike, never resolved to either (S1208 SF review r7), and no missing folder is made at
+/// a spelling a held folder already has (review r8). Identities that cannot tell entries apart
+/// (none, or a placeholder) are refused when a folder is held, so they never collide unseen. A
+/// change at a path outside every held vault's spelling is checked, best effort, by identity: when
+/// the folder it is in, or one above, opened by its path, is a held folder (an 8.3 name, another
+/// drive letter or share for it, a link to it), the change is refused. That check goes by path
+/// and can be raced; reads outside the vault's spelling are not checked. Paths outside every held
+/// vault go by path, as before.
 pub struct FolderHold {
     held: Vec<Rc<File>>,
     path: PathBuf,
@@ -635,11 +700,16 @@ impl FolderHold {
         remove_file_at(self.last(), &listed.name, Some(listed))
     }
 
-    /// The folder `name` in the deepest folder held, opened relative to its handle (never by
+    /// The folder `listed` in the deepest folder held, opened relative to its handle (never by
     /// path, never through a link or junction) and held the same way (S1208 SF review r6: a walk
-    /// goes on from the handle it listed).
-    pub fn descend(&self, name: &OsStr) -> io::Result<FolderHold> {
+    /// goes on from the handle it listed), only while it is still the folder listed (review r8:
+    /// one put at its name since is [`changed`]).
+    pub fn descend(&self, listed: &Listed) -> io::Result<FolderHold> {
+        let name = listed.name.as_os_str();
         let next = open_held_folder(self.last(), name)?;
+        if !is_listed(&next, listed)? {
+            return Err(changed(&self.path.join(name)));
+        }
         let id = file_key(&next)?;
         let next = Rc::new(next);
         let path = self.path.join(name);
@@ -827,13 +897,13 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     remove_pinned(&entry, path)
 }
 
-/// `name` in `dir` for [`remove_tree`]: a folder (or a link to one, itself) held against moves and
-/// deletion, or any other entry opened for deletion; never followed.
+/// `name` in `dir` for [`remove_tree`], in one open whatever it is (S1208 SF review r8: no second
+/// open by name after a folder-only open fails): never followed, with `DELETE` access and the
+/// access a folder needs to be listed, sharing reading and writing but not deletion, so no other
+/// program can move or delete it while Grove has it. A file another program has open without
+/// sharing reading, writing or deletion cannot be opened so, and the delete fails.
 fn open_pinned(dir: &File, name: &OsStr) -> io::Result<File> {
-    match open_at_shared(dir, name, DELETE | FILE_LIST_DIRECTORY | FILE_TRAVERSE, FILE_OPEN, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, FILE_SHARE_FOLDER) {
-        Err(err) if err.raw_os_error() == Some(ERROR_DIRECTORY) => open_at(dir, name, DELETE, FILE_OPEN, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT),
-        other => other,
-    }
+    open_at_shared(dir, name, DELETE | FILE_LIST_DIRECTORY | FILE_TRAVERSE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SHARE_FOLDER)
 }
 
 /// Empty the open entry `entry` (`path`, for test steps) when it is a folder and not a link, then
@@ -857,7 +927,7 @@ pub fn remove_children(dir: &File, path: &Path) -> io::Result<()> {
     crate::fsutil::fire_step("pinned-listed", path);
     for child in children {
         let entry = open_pinned(dir, &child.name)?;
-        if key_of(&entry, child.key.wide)? != child.key {
+        if !is_listed(&entry, &child)? {
             return Err(changed(&path.join(&child.name)));
         }
         remove_pinned(&entry, &path.join(&child.name))?;
@@ -881,9 +951,82 @@ pub fn pin_folder_at(dir: &File, name: &OsStr, listed: Option<&Listed>) -> io::R
         return Err(refused());
     }
     if let Some(listed) = listed {
-        if key_of(&file, listed.key.wide)? != listed.key {
+        if !is_listed(&file, listed)? {
             return Err(changed(Path::new(&listed.name)));
         }
+    }
+    Ok(file)
+}
+
+/// The file `name` in `dir`, held to be read and then moved or removed through this handle
+/// (S1208 SF review r8: file recovery's maintenance and merges act on the file they judged):
+/// never through a link, with read and `DELETE` access, sharing reading only, so while it is open
+/// no other program can write to it, rename it or delete it. A folder or link there is
+/// `InvalidInput`; with `listed`, an entry that is not the one listed is [`changed`]. A program
+/// that already has it open for writing or deleting makes this a sharing violation.
+pub fn hold_file_at(dir: &File, name: &OsStr, listed: Option<&Listed>) -> io::Result<File> {
+    let file = open_at_shared(dir, name, GENERIC_READ | DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SHARE_READ)?;
+    if !matches!(kind_of_open(&file)?, ChildKind::File) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+    if let Some(listed) = listed {
+        if !is_listed(&file, listed)? {
+            return Err(changed(Path::new(&listed.name)));
+        }
+    }
+    Ok(file)
+}
+
+/// The entry at `path` itself (a file, folder or link; never what a link leads to), opened once
+/// relative to its held folder with `DELETE` access, sharing reading and writing but not deletion,
+/// so that no other program can move or delete it until Grove moves it through this handle
+/// ([`rename_open`]; S1208 SF review r8: a rename or a move to the trash moves the entry it checked).
+/// `NotFound`: nothing is there.
+pub fn take_entry(path: &Path) -> io::Result<File> {
+    let (dir, name) = change_parent_and_name(path)?;
+    open_at_shared(&dir, name, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SHARE_FOLDER)
+}
+
+/// The file at `path`, held as [`hold_file_at`] holds one, relative to its held folder; `None`
+/// when nothing is there (an attachment Grove was asked to replace; S1208 SF review r8).
+pub fn hold_file(path: &Path) -> io::Result<Option<File>> {
+    let (dir, name) = change_parent_and_name(path)?;
+    match hold_file_at(&dir, name, None) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+/// What the open entry `file` is.
+fn kind_of_open(file: &File) -> io::Result<ChildKind> {
+    let (attributes, tag) = attribute_tag(file)?;
+    Ok(kind_of(attributes, tag))
+}
+
+/// Remove the open folder `dir` (opened with `DELETE` access) when it is empty: `Ok(false)`, and
+/// it stays, when it still has entries (S1208 SF review r8: a merged history folder that still
+/// holds something Grove did not move is left).
+pub fn dispose_if_empty(dir: &File) -> io::Result<bool> {
+    match dispose(dir) {
+        Ok(()) => Ok(true),
+        Err(err) if err.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// The folder `name` in `dir`, held as [`hold_folders`] holds one ([`FILE_SHARE_FOLDER`]: no
+/// other program can move or delete it while it is open), never through a link or junction (file
+/// recovery's folders; S1208 SF review r8).
+pub fn hold_folder_at(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_held_folder(dir, name)
+}
+
+/// [`hold_folder_at`], only while it is still the folder `listed`; one put at its name since is
+/// [`changed`].
+pub fn hold_listed_folder_at(dir: &File, listed: &Listed) -> io::Result<File> {
+    let file = open_held_folder(dir, &listed.name)?;
+    if !is_listed(&file, listed)? {
+        return Err(changed(Path::new(&listed.name)));
     }
     Ok(file)
 }
@@ -894,6 +1037,12 @@ pub fn pin_folder_at(dir: &File, name: &OsStr, listed: Option<&Listed>) -> io::R
 /// junction, nothing there, or (with `listed`) an entry that is not the one listed, is left:
 /// `Ok(false)`.
 pub fn remove_file_at(dir: &File, name: &OsStr, listed: Option<&Listed>) -> io::Result<bool> {
+    remove_file_keyed(dir, name, listed.map(|listed| listed.key))
+}
+
+/// [`remove_file_at`] against an identity recorded earlier (`key`, from a listing): a file that is
+/// not that one is left (S1208 SF review r8: pruning removes the snapshot it counted).
+pub fn remove_file_keyed(dir: &File, name: &OsStr, key: Option<Key>) -> io::Result<bool> {
     let file = match open_at(dir, name, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -904,8 +1053,11 @@ pub fn remove_file_at(dir: &File, name: &OsStr, listed: Option<&Listed>) -> io::
     if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 || link {
         return Ok(false);
     }
-    if let Some(listed) = listed {
-        if key_of(&file, listed.key.wide)? != listed.key {
+    if let Some(key) = key {
+        if !usable_id(key.wide, key.id) {
+            return Err(no_ids("lists entries without usable file ids"));
+        }
+        if key_of(&file, key.wide)? != key {
             return Ok(false);
         }
     }
@@ -1153,6 +1305,11 @@ impl Listed {
     pub fn kind(&self) -> ChildKind {
         kind_of(self.attributes, self.tag)
     }
+
+    /// Its identity as listed ([`remove_file_keyed`] checks a later open against it).
+    pub fn key(&self) -> Key {
+        self.key
+    }
 }
 
 /// The entries in the open folder `dir`, read through its handle (never its path), without `.`
@@ -1161,12 +1318,18 @@ impl Listed {
 /// ids), so an entry opened later by its name can be checked to be the one listed (S1208 SF review
 /// r7). Starts from the first entry every time.
 pub fn list_ids_at(dir: &File) -> io::Result<Vec<Listed>> {
-    match list_records(dir, true) {
+    let listed = match list_records(dir, true) {
         // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER, ERROR_INVALID_LEVEL:
         // no 128-bit ids here.
         Err(err) if matches!(err.raw_os_error(), Some(1 | 50 | 87 | 124)) => list_records(dir, false),
         other => other,
-    }
+    };
+    // A listing that cannot give ids says so, and what to do (S1208 SF review r8).
+    listed.map_err(|err| match (err.kind(), err.raw_os_error()) {
+        (io::ErrorKind::Unsupported, _) => err,
+        (_, Some(1 | 50 | 87 | 124)) => no_ids(&format!("cannot list a folder with file ids ({err})")),
+        _ => err,
+    })
 }
 
 fn list_records(dir: &File, wide: bool) -> io::Result<Vec<Listed>> {
@@ -1287,4 +1450,18 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
     }
     out.push(0);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// S1208 SF review r8: the placeholder ids file systems without real ids report are never an
+    /// identity.
+    #[test]
+    fn placeholder_ids_are_not_identities() {
+        assert!(!usable_id(true, 0) && !usable_id(false, 0));
+        assert!(!usable_id(true, u128::MAX) && !usable_id(false, u128::from(u64::MAX)));
+        assert!(usable_id(true, 1) && usable_id(false, 1) && usable_id(true, u128::from(u64::MAX)));
+    }
 }

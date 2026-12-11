@@ -133,19 +133,28 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
   vault before Grove holds it is refused, and one turned into a junction where it stands
   afterwards (possible only while it is empty) does not redirect the change. A folder another
   program holds open with delete access (in the middle of moving it, say) makes the change fail.
-  Grove finds a held folder by the spelling of its path, ignoring case, `/` or `\`, a trailing
-  separator and the `\\?\` prefix. Two held folders whose names differ in case only (a
-  case-sensitive folder) share that spelling: a change that would hold both (a move from
-  `Work` to `work`) is refused, never made in either. A change spelled some other way that
-  reaches a held folder (an 8.3 short name, another drive letter or share mapped to the vault, a
-  link to a vault folder) is refused when the folder it is in, or one above, opened by its path,
-  is a held one; that check goes by path and can be raced. What still goes by path: that check,
-  the search index's reads after a change (which skip a path that runs through a link or
-  junction, but can be raced), and reads outside a change. When the vault opens, the cleanup of
-  Grove's leftover temporary files and the recovery of interrupted saves walk the vault the same
-  way: the vault folder is held and listed through its handle, and each folder below is opened
-  from the handle that listed it and held before it is listed; a folder that cannot be held
-  (swapped for a junction meanwhile) is skipped.
+  Grove finds a held folder by a folded spelling of its path (case folded as Rust folds Unicode,
+  which approximates how Windows compares names; `/` or `\`, a trailing separator and the
+  `\\?\` prefix ignored), and detects collisions among the folders it holds: two held folders
+  whose names differ in case only (a case-sensitive folder) share that spelling, and a change
+  that would hold both (a move from `Work` to `work`) is refused, never made in either, and
+  before any missing folder is made for it. A change spelled some other way that reaches a held
+  folder (an 8.3 short name, another drive letter or share mapped to the vault, a link to a
+  vault folder) is refused when the folder it is in, or one above, opened by its path, is a held
+  one; that check is best effort: it goes by path and can be raced. What else still goes by
+  path, outside these guarantees: the vault folder's own check when it opens (it is resolved
+  once, by path, and trusted); the path checks a property edit and a move make before they hold
+  anything; the choice of a free name in the trash; the search index's reads after a change,
+  including a moved file's or folder's (they skip a path that runs through a link or junction,
+  but that check comes before the reads and can be raced, so a folder changed above a moved one
+  in that moment can make the index read the wrong file, or one outside the vault); and reads
+  outside a change. What a save, restore, property edit, rename, move to the trash or delete
+  removes or replaces is always reached through held handles. When the vault opens, the cleanup
+  of Grove's leftover temporary files and the recovery of interrupted saves walk the vault the
+  same way: the vault folder is held and listed through its handle with each entry's identity,
+  and each folder below is opened from the handle that listed it, held, and checked to be the
+  folder listed before it is listed in turn; a folder that cannot be held, or is not the one
+  listed (swapped for a junction or another folder meanwhile), is skipped.
 - **A save without a base** (a Bases cell or view, and other writes that do not come from the
   editor) moves the old note aside and holds it too. The new text goes in only while the path is
   free; the old version is removed only when it is exactly what Grove read before writing, and
@@ -157,36 +166,53 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
   version at a hidden aside the same way tells the editor its name. The next time this PC's
   Grove opens the vault, once no Grove that made it is running, it keeps that aside as a
   conflicted copy if the note then holds other bytes, and removes it if the note holds the same
-  bytes; if it still cannot make a copy, the aside stays. On Linux such a save
-  renames over the note, as it always has: a version another program wrote between Grove's read
-  and its write is replaced unseen there. The one place Grove replaces a file without keeping
-  what it displaces, on Windows as on Linux, is an attachment it was asked to replace (pasting or
-  dropping a file over an existing one and choosing to replace it).
-- **Renames and moves to the trash never replace.** A file that arrives at the new name, or at
-  the trash name, after Grove checked that it was free makes the move fail, and both files stay.
+  bytes; if it still cannot make a copy, the aside stays. An aside Grove meant to remove (its
+  version was exactly what Grove read) but could not (a read-only file) is written to the log too,
+  and the next open tries again. Hidden asides are never announced to other windows as new notes.
+  On Linux such a save renames over the note, as it always has: a version another program wrote
+  between Grove's read and its write is replaced unseen there. The one place Grove replaces a
+  file without keeping what it displaces, on Windows as on Linux, is an attachment it was asked
+  to replace (pasting or dropping a file over an existing one and choosing to replace it). On
+  Windows that replaces exactly the file Grove found there when it checked: it is held from the
+  check (another program that has it open for writing makes the replacement fail; one that tries
+  to write or replace it meanwhile is refused), removed through that hold, and the new file put
+  in only while the name is free. When nothing was there to replace, the new file is put in only
+  while the name is free, so a file that arrives first stays and the paste says it already
+  exists. The confirmation the page asks for is not tied to a version: what is replaced is the
+  file there when Grove checks.
+- **Renames and moves to the trash never replace.** The file or folder moved is opened once, at
+  the start, and held until it is moved through that handle: no other program can move or
+  delete it meanwhile, so the entry moved is the one Grove checked. A file that arrives at the new
+  name, or at the trash name, after Grove checked that it was free makes the move fail, and both
+  files stay.
   A rename that only changes the case of a name goes the same way: Windows lets an entry take
   its own name in another case, and a distinct file at that name (in a case-sensitive folder)
   makes the rename fail. A new file Grove was not asked to replace, and a new folder, are put in
   only while the name is free; a folder another program made there first is "already exists".
   Where the file system cannot rename without replacing at all, these fail; Grove has no fallback
   on Windows.
-- **Deleting for good** (the "Permanently delete" setting) opens the file or folder chosen once,
-  for its removal, and holds each folder from when Grove opens it until it is removed: no other
-  program can move it or delete it meanwhile, it is emptied through that handle, and removed
-  through the same handle, never opened by its name again. Each entry inside is listed with its
-  identity and checked, once opened, to be the entry listed before anything is done to it: one
-  put at a listed name after the listing (a folder moved out and another moved in) makes the
-  delete fail, and is left as it is. Each file is removed through the handle it was opened with;
-  a link or junction is removed itself.
+- **Deleting for good** (the "Permanently delete" setting) opens the file or folder chosen in one
+  open, whatever it is, for its removal, and holds each folder from when Grove opens it until it
+  is removed: no other program can move it or delete it meanwhile, it is emptied through that
+  handle, and removed through the same handle, never opened by its name again. Each entry inside
+  is listed with its identity and checked, once opened, to be the entry listed before anything is
+  done to it: one put at a listed name after the listing (a folder moved out and another moved
+  in) makes the delete fail, and is left as it is. Each file is removed through the handle it was
+  opened with; a link or junction is removed itself. A file another program has open without
+  sharing reading, writing or deletion makes the delete fail.
 - **Temporary files** (`.<name>.<process>.<time>.<PC>.grove-tmp`) carry a tag for this PC, made
   from its Windows installation's id (`MachineGuid`) and its computer name. When a vault opens,
   Grove removes only temporary files with this PC's tag left by a Grove that is no longer
   running, each only while it is still the file the walk listed. One from another PC sharing the
   vault, one named by an earlier build, and any whose PC cannot be told (the id cannot be read)
   are left alone; so are a renamed PC's own earlier ones. A Linux Grove sharing the vault never
-  takes a Windows temporary file for its own, nor the other way round. Two PCs made from one
+  takes a temporary file named this way for its own, nor does a Windows Grove take a Linux one.
+  Temporary files named by Windows builds before this tag (`.<name>.<8 hex digits>.<process>.<time>.grove-tmp`)
+  can match what a Linux Grove's cleanup looks for: a Linux Grove sharing the vault may remove
+  such a leftover when no process with that number runs on the Linux PC. Two PCs made from one
   copied Windows image keep the same id; if they also share a computer name, they cannot be told
-  apart.
+  apart. Asides named by earlier Windows builds are no longer recognised: the next open logs them
+  and leaves them for the user to rename back if their note is missing.
 - **Conflicted copies** keep the note's extension, so they show in the file list and in search
   like any note (`Note (conflicted copy 2026-12-11 0930).md`). Each one a save, restore or
   property edit makes is listed at once and announced to every window. No automatic cleanup of
@@ -204,13 +230,38 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
 - **File recovery's own folder** (in Grove's settings folder, outside the vault) is written the
   way notes are: each snapshot and record goes into a temporary file Grove holds from its
   creation until it is in place through its handle, a snapshot only under a number nothing has.
-  Its cleanups (clearing it, moving a note's history after a rename, pruning) remove each file
-  through the handle it was judged with, and each folder through a handle held from before it is
-  emptied, checked to be the folder listed where there was a listing.
+  While File recovery works, every folder from the drive down to the one it works in is held, so
+  none can be moved or deleted by another program (one that holds such a folder open with delete
+  access makes File recovery fail). When a restore stores the version it is about to replace,
+  that snapshot is held from when it is written (or read, when the newest snapshot already holds
+  that text) until it is stored, and pruning keeps it even past the size budget; only then does
+  the restore release the version it set aside. Moving a note's history after a rename moves the
+  folder through a handle held from when it was found, or, when the new name already has a
+  history, merges it file by file: each file is held while it is read and merged, then removed
+  through that hold; the old folder is removed only once empty, so a file put there meanwhile, or
+  one that is not File recovery's, stays with it. Promoting or expiring a pending version holds
+  that version from before it is judged until it is removed, and a merge replaces a pending
+  version only as the one it read. Pruning removes a snapshot or pending version only while the
+  folder and the file are the ones it counted, by identity. Its temporary files carry this PC's
+  tag and process, and only this PC's whose process is gone are cleaned up. Clearing File
+  recovery removes everything below its folder, each entry checked to be the one listed. Still
+  by name: its small time records (`clock`, `pending.at`, `pending.due`), which are replaced and
+  removed by name.
 - **Settings files** (`.grove` and new `.obsidian` files) are staged the same way: a temporary
   file created only while its name is free, held, and put in or removed through its handle, so a
-  temporary file Grove did not make is never removed. Before a write to an `.obsidian` file, only
-  this PC's dead temporary files for that file are removed.
+  temporary file Grove did not make is never removed. A `.grove` settings file is Grove's own and
+  is replaced by whatever Grove writes, as on Linux. Before a write to an `.obsidian` file, only
+  this PC's dead temporary files for that file are removed, each only while it is the file listed.
+- **Drives and shares without file ids.** Grove tells files and folders apart on Windows by their
+  file ids. Where a drive or network share reports none, or only a placeholder (0 or all ones),
+  or cannot list a folder with them, Grove refuses rather than going by name: saving, restoring,
+  editing properties of, creating, renaming, moving or deleting anything in the vault fails (every
+  change holds its folders, which needs their ids); deleting for good, File recovery, and the
+  cleanup and recovery when the vault opens fail too. Opening and reading the vault still work.
+  The error says the drive or share reports no usable file ids and that nothing was changed; the
+  vault-open cleanup writes the same error to the log and the vault opens anyway, so this first
+  shows when something is changed. NTFS and ReFS report ids; FAT32, exFAT and some network shares
+  may not, and which do has not been tried.
 - **Settings in `.obsidian`**: Windows cannot swap two files in one step, so Grove does not
   replace an existing `.obsidian` settings file (Obsidian could lose a change it makes at the
   same moment). A setting changed in Grove applies and is kept in Grove only, so Grove's and

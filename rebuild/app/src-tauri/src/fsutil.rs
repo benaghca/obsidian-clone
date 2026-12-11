@@ -718,6 +718,37 @@ fn publish_open(file: &fs::File, to: &Path) -> io::Result<()> {
     crate::win::rename_open(file, to, false)
 }
 
+/// Windows (S1208 SF review r8): put `bytes` at `path` in place of exactly the file `old` holds
+/// ([`crate::win::hold_file`]: nothing else could write to, move or delete it since it was
+/// checked). The new bytes are staged in a held temp first; then `old` is removed through its hold
+/// and the temp put at the path only while it is free, so a file that arrives in between stays and
+/// this fails. If that last step fails, the file replaced is already gone; the error says so.
+#[cfg(windows)]
+pub fn publish_over(path: &Path, old: fs::File, bytes: &[u8]) -> io::Result<WriteReceipt> {
+    let file = stage_held(path, &temp_path_for(path), bytes)?;
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            let _ = crate::win::dispose(&file);
+            return Err(err);
+        }
+    };
+    #[cfg(test)]
+    fire_before_rename(path);
+    if let Err(err) = crate::win::dispose(&old) {
+        let _ = crate::win::dispose(&file);
+        return Err(err);
+    }
+    drop(old);
+    match publish_open(&file, path) {
+        Ok(()) => Ok(WriteReceipt { metadata }),
+        Err(err) => {
+            let _ = crate::win::dispose(&file);
+            Err(io::Error::new(err.kind(), format!("{err}; the file it was to replace was already removed")))
+        }
+    }
+}
+
 /// Write `bytes` to a temp file next to `path` and sync it. The caller publishes it.
 #[cfg(not(windows))]
 fn stage_temp(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File, fs::Metadata)> {
@@ -1320,7 +1351,7 @@ pub fn replace_if_unchanged(path: &Path, expected: &[u8], bytes: &[u8]) -> io::R
     fire_step("before-publish", path);
     match publish_staged(staged, path) {
         Ok(receipt) => {
-            let _ = held.remove();
+            retire(held);
             Ok(Some(receipt))
         }
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -1364,6 +1395,22 @@ pub enum Kept {
     /// No copy could be made: the version stays at this hidden aside name, which the next vault
     /// open's recovery keeps as a copy ([`recover_asides`]).
     Aside(PathBuf),
+    /// The version was exactly what was read, so nothing of it needed keeping, but its hidden aside
+    /// could not be removed (a read-only file, say) and stays at this name for the next vault
+    /// open's recovery (S1208 SF review r8).
+    Left(PathBuf),
+}
+
+/// Remove an aside whose version needs no keeping (exactly what was read, or stored elsewhere).
+/// Windows: a removal that fails is recorded as [`Kept::Left`] for the caller to report
+/// ([`take_kept`]; S1208 SF review r8); elsewhere it is ignored, as before.
+pub fn retire(held: HeldAside) {
+    #[cfg(windows)]
+    let aside = held.path().to_path_buf();
+    if held.remove().is_err() {
+        #[cfg(windows)]
+        note_kept(Kept::Left(aside));
+    }
 }
 
 /// What [`replace_keeping`] did.
@@ -1433,8 +1480,9 @@ pub fn replace_keeping(path: &Path, read: Option<&[u8]>, bytes: &[u8]) -> io::Re
     };
     match publish_staged(staged, path) {
         Ok(receipt) if read == Some(displaced.as_slice()) => {
-            // A removal that fails leaves the aside for the next open's recovery.
-            let _ = held.remove();
+            // A removal that fails leaves the aside for the next open's recovery (and, on Windows,
+            // is reported: S1208 SF review r8).
+            retire(held);
             Ok(Replaced::Written(receipt, None))
         }
         Ok(receipt) => Ok(Replaced::Written(receipt, Some(keep(held)))),
@@ -1619,9 +1667,10 @@ pub fn recover_asides(root: &Path) -> io::Result<Vec<Recovered>> {
 /// `folder` is held while its entries are listed through its handle and judged, so each claim,
 /// hold, comparison, move back, copy and removal is made relative to the folder that was listed;
 /// a folder below is opened relative to that same handle, without following a link or junction,
-/// and held before it is walked ([`crate::win::FolderHold::descend`]). A folder below that cannot
-/// be held (swapped for a junction after it was listed, a cloud folder not wholly on this PC, in
-/// use) is left for a later open.
+/// held, and checked to be the folder listed before it is walked ([`crate::win::FolderHold::descend`];
+/// S1208 SF review r8). A folder below that cannot be held (swapped for a junction or another
+/// folder after it was listed, a cloud folder not wholly on this PC, in use) is left for a later
+/// open.
 #[cfg(windows)]
 fn recover_held(folder: &crate::win::FolderHold, done: &mut Vec<Recovered>) -> io::Result<()> {
     let dir = folder.path().to_path_buf();
@@ -1632,7 +1681,7 @@ fn recover_held(folder: &crate::win::FolderHold, done: &mut Vec<Recovered>) -> i
         let text = listed.name.to_string_lossy();
         match listed.kind() {
             crate::win::ChildKind::Folder if !skip_dir(&text) => {
-                if let Ok(below) = folder.descend(&listed.name) {
+                if let Ok(below) = folder.descend(&listed) {
                     recover_held(&below, done)?;
                 }
             }
@@ -2147,8 +2196,8 @@ pub fn sweep_temps(root: &Path) -> io::Result<usize> {
 }
 
 /// Windows: [`sweep_temps`] walking the vault through held folders, as [`recover_held`] does
-/// (S1208 SF review r5, r6): a folder below that cannot be held (swapped for a junction after it
-/// was listed) is skipped. Only temps this machine made are judged ([`temp_parts`]): one from
+/// (S1208 SF review r5, r6): a folder below that cannot be held, or is not the folder listed
+/// (swapped for a junction or another folder after it was listed; review r8), is skipped. Only temps this machine made are judged ([`temp_parts`]): one from
 /// another machine sharing the vault, or one named before temps carried this form of machine tag,
 /// is left alone. A temp is removed relative to the held folder it was listed in, through the
 /// handle it is opened with, and only while it is still the file listed (S1208 SF review r7): one
@@ -2164,7 +2213,7 @@ fn sweep_held(folder: &crate::win::FolderHold) -> io::Result<usize> {
         match listed.kind() {
             // The same folders as on Linux: `.grove` is swept, other hidden folders are not.
             crate::win::ChildKind::Folder if !(skip_dir(&text) && !is_config_dir(&text)) => {
-                if let Ok(below) = folder.descend(&listed.name) {
+                if let Ok(below) = folder.descend(&listed) {
                     removed += sweep_held(&below)?;
                 }
             }

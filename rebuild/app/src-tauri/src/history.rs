@@ -534,11 +534,38 @@ pub fn preserve(store: &Store, rel: &str, text: &str, now: u64, policy: &Policy)
         let notes = open_notes(&root, true)?.ok_or("file recovery history is not a directory")?;
         let note = open_rel(&notes, rel, true)?.ok_or("snapshot path is not a directory")?;
         sweep_tmps(&note);
-        if newest_text(&note)?.as_deref() != Some(text.as_str()) {
-            write_text_snap(&note, now, &text)?;
-            write_clock(&note, now)?;
+        #[cfg(not(windows))]
+        {
+            if newest_text(&note)?.as_deref() != Some(text.as_str()) {
+                write_text_snap(&note, now, &text)?;
+                write_clock(&note, now)?;
+            }
+            prune_notes(&notes, now, policy, &store.history_root)?;
         }
-        prune_notes(&notes, now, policy, &store.history_root)?;
+        // Windows (S1208 SF review r8): every folder from the drive down to the note's history is
+        // held while this runs ([`Dir`]), so the snapshot lands in File recovery's own tree, never
+        // in a folder moved out of it. The snapshot that keeps `text` (the newest one, when it
+        // already holds it and is not past the retention; otherwise a new one) is held from when
+        // it is read or written until this returns, so no other program can change, move or
+        // delete it, and the pruning below keeps it whatever the budget. Only then does the caller
+        // (a restore) release the version it set aside.
+        #[cfg(windows)]
+        {
+            let cutoff = now.saturating_sub(policy.retention_ms);
+            let safeguard = match newest_held(&note, cutoff)? {
+                Some((file, newest)) if newest == text => file,
+                _ => {
+                    let (_, file) = write_text_snap_held(&note, now, &text)?;
+                    write_clock(&note, now)?;
+                    file
+                }
+            };
+            let key = ident(&safeguard).map_err(map_io)?;
+            prune_notes_keeping(&notes, now, policy, &store.history_root, Some(key))?;
+            #[cfg(test)]
+            crate::fsutil::fire_step("history-safeguard", Path::new(""));
+            drop(safeguard);
+        }
         Ok(())
     })
 }
@@ -634,17 +661,49 @@ fn relocate_locked(store: &Store, from: &str, to: &str) -> Result<(), String> {
     let Some(notes) = open_notes(&root, false)? else {
         return Ok(());
     };
-    let Some(src) = open_rel(&notes, &from, false)? else {
+    relocate_in(&notes, &from, &to)
+}
+
+#[cfg(not(windows))]
+fn relocate_in(notes: &Dir, from: &str, to: &str) -> Result<(), String> {
+    let Some(src) = open_rel(notes, from, false)? else {
         return Ok(());
     };
-    let src_parent = parent_rel(&notes, &from)?;
-    let src_name = OsStr::new(from.rsplit('/').next().unwrap_or(&from)).to_os_string();
+    let src_parent = parent_rel(notes, from)?;
+    let src_name = OsStr::new(from.rsplit('/').next().unwrap_or(from)).to_os_string();
     if src_parent.classify(&src_name).map_err(map_io)? != Kind::Dir {
         return Err("file recovery refused to follow a symlink".into());
     }
-    let dst_parent = parent_rel_create(&notes, &to)?;
-    let dst_name = OsStr::new(to.rsplit('/').next().unwrap_or(&to)).to_os_string();
+    let dst_parent = parent_rel_create(notes, to)?;
+    let dst_name = OsStr::new(to.rsplit('/').next().unwrap_or(to)).to_os_string();
     move_history(&src, &src_parent, &src_name, &dst_parent, &dst_name)
+}
+
+/// Windows (S1208 SF review r8): the history folder is opened once, here, held so that no other
+/// program can move or delete it ([`Dir::pin_dir_child`]), and every step after goes through that
+/// handle: it is moved by it, or merged from it and removed by it only once empty.
+#[cfg(windows)]
+fn relocate_in(notes: &Dir, from: &str, to: &str) -> Result<(), String> {
+    if !safe_rel(from) {
+        return Err(format!("invalid snapshot path: {from}"));
+    }
+    let src_parent = match from.rsplit_once('/') {
+        Some((parent, _)) => match open_rel(notes, parent, false)? {
+            Some(dir) => dir,
+            None => return Ok(()),
+        },
+        None => notes.try_clone().map_err(map_io)?,
+    };
+    let src_name = OsStr::new(from.rsplit('/').next().unwrap_or(from)).to_os_string();
+    let src = match src_parent.pin_dir_child(&src_name) {
+        Ok(dir) => dir,
+        Err(err) if is_missing(&err) => return Ok(()),
+        Err(err) => return Err(map_io(err)),
+    };
+    sweep_tmps(&src);
+    let dst_parent = parent_rel_create(notes, to)?;
+    let dst_name = OsStr::new(to.rsplit('/').next().unwrap_or(to)).to_os_string();
+    move_history(src, &src_name, &dst_parent, &dst_name)
 }
 
 /// Move a note's or folder's history `src` (`src_name` in `src_parent`) to `dst_name` in
@@ -653,6 +712,7 @@ fn relocate_locked(store: &Store, from: &str, to: &str) -> Result<(), String> {
 /// On a volume that ignores case (Windows, macOS) `a.md` and `A.md` name one folder. Merging that
 /// folder into itself and clearing the source would erase every snapshot and pending revision
 /// (S1208 SF review r1), so when the destination is the source itself only its name changes.
+#[cfg(not(windows))]
 fn move_history(src: &Dir, src_parent: &Dir, src_name: &OsStr, dst_parent: &Dir, dst_name: &OsStr) -> Result<(), String> {
     match dst_parent.classify(dst_name) {
         Err(e) if is_missing(&e) => {
@@ -671,25 +731,153 @@ fn move_history(src: &Dir, src_parent: &Dir, src_name: &OsStr, dst_parent: &Dir,
                 return Ok(());
             }
             merge_dirs(src, &dst)?;
-            #[cfg(not(windows))]
-            {
-                clear_contents(src)?;
-                if src_parent.same_dir(src_name, src)? {
-                    src_parent.unlink(src_name, true).map_err(map_io)?;
-                }
-            }
-            // Windows: opened again to be removed, so that it cannot be moved while it is emptied
-            // (S1208 SF review r7), checked to be the folder merged, and emptied and removed
-            // through that handle.
-            #[cfg(windows)]
-            {
-                let pinned = src_parent.pin_dir_child(src_name).map_err(map_io)?;
-                if ident(&pinned.file).map_err(map_io)? != ident(&src.file).map_err(map_io)? {
-                    return Err("file recovery history changed while it was moved; the old folder was left".into());
-                }
-                pinned.remove_pinned().map_err(map_io)?;
+            clear_contents(src)?;
+            if src_parent.same_dir(src_name, src)? {
+                src_parent.unlink(src_name, true).map_err(map_io)?;
             }
             Ok(())
+        }
+    }
+}
+
+/// Windows [`move_history`] (S1208 SF review r8): `src` is the pinned history folder
+/// ([`relocate_in`]). A missing destination: `src` moves there through its handle, never
+/// replacing. A destination that is `src` itself (the same identity, read without opening it for
+/// anything but its attributes): only its name changes, through the handle. Otherwise its entries
+/// are merged into the destination ([`merge_moving`]), and `src` is removed through its handle only
+/// when nothing is left in it: an entry Grove did not move or match (something put there meanwhile,
+/// or not file recovery's) stays, and so does the folder.
+#[cfg(windows)]
+fn move_history(src: Dir, src_name: &OsStr, dst_parent: &Dir, dst_name: &OsStr) -> Result<(), String> {
+    match dst_parent.classify(dst_name) {
+        Err(e) if is_missing(&e) => src.move_to(dst_parent, dst_name).map_err(map_io),
+        Err(e) => Err(map_io(e)),
+        Ok(Kind::Symlink) | Ok(Kind::Other) => Err("file recovery refused to follow a symlink".into()),
+        Ok(Kind::File) => Err("snapshot destination is not a directory".into()),
+        Ok(Kind::Dir) => {
+            if crate::win::key_at(&dst_parent.file, dst_name).map_err(map_io)? == ident(&src.file).map_err(map_io)? {
+                if src_name != dst_name {
+                    src.move_to(dst_parent, dst_name).map_err(map_io)?;
+                }
+                return Ok(());
+            }
+            let dst = dst_parent.open_dir_child(dst_name).map_err(map_io)?;
+            merge_moving(&src, &dst)?;
+            crate::win::dispose_if_empty(&src.file).map_err(map_io)?;
+            Ok(())
+        }
+    }
+}
+
+/// Windows (S1208 SF review r8): merge the pinned folder `src` into `dst`, entry by entry as
+/// listed with their identities. A folder is pinned, checked to be the one listed, and moved by
+/// its handle when `dst` has none of that name, else merged the same way and removed through its
+/// handle once empty. A file of file recovery's is held ([`crate::win::hold_file_at`]: no other
+/// program can write to it, move it or delete it), checked to be the one listed, and either moved
+/// by its handle (when `dst` has none) or read through it and merged; each file merged is removed
+/// through the hold it was read with, once every entry is done. Anything else is left.
+#[cfg(windows)]
+fn merge_moving(src: &Dir, dst: &Dir) -> Result<(), String> {
+    let mut merged = Vec::new();
+    for listed in crate::win::list_ids_at(&src.file).map_err(map_io)? {
+        match listed.kind() {
+            crate::win::ChildKind::Link => {}
+            crate::win::ChildKind::Folder => {
+                let child = Dir::pinned(crate::win::pin_folder_at(&src.file, &listed.name, Some(&listed)).map_err(map_io)?);
+                match dst.classify(&listed.name) {
+                    Err(err) if is_missing(&err) => child.move_to(dst, &listed.name).map_err(map_io)?,
+                    Ok(Kind::Dir) => {
+                        let child_dst = dst.open_dir_child(&listed.name).map_err(map_io)?;
+                        merge_moving(&child, &child_dst)?;
+                        drop(child_dst);
+                        crate::win::dispose_if_empty(&child.file).map_err(map_io)?;
+                    }
+                    Ok(Kind::Symlink) | Ok(Kind::Other) => return Err("file recovery refused to follow a symlink".into()),
+                    Ok(_) => return Err("snapshot destination is not a directory".into()),
+                    Err(err) => return Err(map_io(err)),
+                }
+            }
+            crate::win::ChildKind::File => {
+                if let Some(held) = merge_held(src, dst, &listed)? {
+                    merged.push(held);
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    crate::fsutil::fire_step("history-merged", Path::new(""));
+    for held in merged {
+        crate::win::dispose(&held).map_err(map_io)?;
+    }
+    Ok(())
+}
+
+/// Windows: one file of `src` ([`merge_moving`]), as [`merge_file`] merges it, through a hold on
+/// the file listed. `Some`: the hold of a file that was merged (read and matched or copied), for
+/// the caller to remove; `None`: it was moved, or it is not file recovery's and was left.
+#[cfg(windows)]
+fn merge_held(src: &Dir, dst: &Dir, listed: &crate::win::Listed) -> Result<Option<File>, String> {
+    let name = listed.name.as_os_str();
+    let label = name.to_string_lossy();
+    let snap_id = label.strip_suffix(".snap").and_then(|id| id.parse::<u64>().ok());
+    let pending = label == "pending.snap";
+    let meta = label == "clock" || label == "pending.due" || label == "pending.at";
+    if snap_id.is_none() && !pending && !meta {
+        return Ok(None);
+    }
+    let held = crate::win::hold_file_at(&src.file, name, Some(listed)).map_err(map_io)?;
+    match dst.classify(name) {
+        Err(err) if is_missing(&err) => {
+            crate::win::rename_handle(&held, &dst.file, name, false).map_err(map_io)?;
+            Ok(None)
+        }
+        Err(err) => Err(map_io(err)),
+        Ok(Kind::Symlink) | Ok(Kind::Other) => Err("file recovery refused to follow a symlink".into()),
+        Ok(Kind::Dir) => Err("snapshot destination is not a file".into()),
+        Ok(Kind::File) if label == "clock" => {
+            let src_clock = read_held(&held)?.trim().parse::<u64>().ok();
+            let dst_clock = read_clock_file(dst, "clock")?;
+            let merged = match (src_clock, dst_clock) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, dst_only) => dst_only,
+            };
+            if let Some(value) = merged {
+                if dst_clock != Some(value) {
+                    write_clock(dst, value)?;
+                }
+            }
+            Ok(Some(held))
+        }
+        Ok(Kind::File) if label == "pending.at" || label == "pending.due" => Ok(Some(held)),
+        Ok(Kind::File) if pending => {
+            let src_text = read_held(&held)?;
+            // The destination's pending body is held too, from its read until it is replaced, so
+            // the body kept as a snapshot below is the one replaced (S1208 SF review r8).
+            let dst_body = crate::win::hold_file_at(&dst.file, OsStr::new("pending.snap"), None).map_err(map_io)?;
+            let dst_text = read_held(&dst_body)?;
+            if src_text != dst_text {
+                // The destination pending may belong to a deleted note. Keep it
+                // as a snapshot, then the note being renamed owns the pending slot.
+                if newest_text(dst)?.as_deref() != Some(dst_text.as_str()) {
+                    let at = pending_captured(dst, 0)?.unwrap_or_else(now_ms);
+                    write_text_snap(dst, at, &dst_text)?;
+                }
+                replace_held(dst, "pending.snap", dst_body, src_text.as_bytes())?;
+            }
+            copy_pending_time(src, dst, "pending.at")?;
+            copy_pending_time(src, dst, "pending.due")?;
+            Ok(Some(held))
+        }
+        Ok(Kind::File) => {
+            let id = snap_id.ok_or_else(|| "snapshot path is not a file".to_string())?;
+            let src_text = read_held(&held)?;
+            let dst_text = read_file(dst, &format!("{id}.snap"))?;
+            if src_text != dst_text {
+                // A fresh id when the timestamps collide.
+                write_text_snap(dst, id, &src_text)?;
+            }
+            Ok(Some(held))
         }
     }
 }
@@ -781,6 +969,7 @@ fn promote_all(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
     let Some(due) = read_clock_file(dir, "pending.due")? else {
         return Ok(());
@@ -813,6 +1002,38 @@ fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows (S1208 SF review r8): the pending body is held from before it is judged
+/// ([`take_pending`]), read through that hold, published, and removed through the same hold, so a
+/// body put at `pending.snap` after the read is never removed unpublished.
+#[cfg(windows)]
+fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
+    let Some(due) = read_clock_file(dir, "pending.due")? else {
+        return Ok(());
+    };
+    if now < due {
+        return Ok(());
+    }
+    let body = take_pending(dir)?;
+    #[cfg(test)]
+    crate::fsutil::fire_step("pending-held", Path::new(""));
+    let Some(captured) = pending_captured(dir, policy.interval_ms)? else {
+        return clear_pending_held(dir, body);
+    };
+    // A capture that is already past retention is deleted, not published under a fresh id.
+    if captured < now.saturating_sub(policy.retention_ms) {
+        return clear_pending_held(dir, body);
+    }
+    let Some(body) = body else {
+        return clear_pending_held(dir, None);
+    };
+    let text = read_held(&body)?;
+    if text.len() as u64 <= policy.max_note_bytes && newest_text(dir)?.as_deref() != Some(text.as_str()) {
+        write_text_snap(dir, captured, &text)?;
+        write_clock(dir, now)?;
+    }
+    clear_pending_held(dir, Some(body))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChargeKind {
     Snap,
@@ -825,12 +1046,17 @@ struct Charge {
     id: u64,
     bytes: u64,
     kind: ChargeKind,
+    /// Windows: the identities of the folder and the file counted (S1208 SF review r8), which a
+    /// removal checks first.
+    #[cfg(windows)]
+    keys: (crate::win::Key, crate::win::Key),
 }
 
 /// Age, bytes, and entry count. Pending files and clocks count. Dot-prefixed
 /// directories are walked, so a renamed history tree cannot hide snapshots.
 /// The full walk runs on maintenance and list. A save updates the ledger only
 /// when that total is already known.
+#[cfg(not(windows))]
 fn prune_notes(notes: &Dir, now: u64, policy: &Policy, history_root: &Path) -> Result<(), String> {
     let cutoff = now.saturating_sub(policy.retention_ms);
     expire_tree(notes, cutoff, policy.interval_ms)?;
@@ -863,6 +1089,65 @@ fn prune_notes(notes: &Dir, now: u64, policy: &Policy, history_root: &Path) -> R
     drop_obsolete_meta(notes)?;
     remove_empty(notes)?;
     remember_ledger(history_root, &charges[index..]);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn prune_notes(notes: &Dir, now: u64, policy: &Policy, history_root: &Path) -> Result<(), String> {
+    prune_notes_keeping(notes, now, policy, history_root, None)
+}
+
+/// Windows [`prune_notes`] (S1208 SF review r8). The same budget, but each removal is checked
+/// against what was counted: the folder walked to again must be the folder counted, and the
+/// snapshot or pending body removed must be the file counted (by identity, through the handle that
+/// removes it); anything else is left. `keep`, the identity of a snapshot a restore relies on
+/// ([`preserve`]), is never removed for the budget.
+#[cfg(windows)]
+fn prune_notes_keeping(notes: &Dir, now: u64, policy: &Policy, history_root: &Path, keep: Option<crate::win::Key>) -> Result<(), String> {
+    let cutoff = now.saturating_sub(policy.retention_ms);
+    expire_tree(notes, cutoff, policy.interval_ms)?;
+    drop_obsolete_meta(notes)?;
+    let mut charges = Vec::new();
+    account_tree(notes, "", &mut charges)?;
+    charges.sort_by_key(|charge| charge.id);
+    let mut total: u64 = charges.iter().map(|charge| charge.bytes.saturating_add(policy.entry_overhead)).sum();
+    let mut count = charges.len();
+    let mut drop = Vec::new();
+    let mut kept = Vec::new();
+    for charge in charges {
+        let over = total > policy.max_total_bytes || count > policy.max_entries;
+        let protected = charge.kind == ChargeKind::Snap && Some(charge.keys.1) == keep;
+        if over && !protected {
+            total = total.saturating_sub(charge.bytes.saturating_add(policy.entry_overhead));
+            count = count.saturating_sub(1);
+            drop.push(charge);
+        } else {
+            kept.push(charge);
+        }
+    }
+    for charge in drop {
+        let Some(dir) = walk_rel(notes, &charge.rel)? else { continue };
+        if ident(&dir.file).map_err(map_io)? != charge.keys.0 {
+            continue;
+        }
+        match charge.kind {
+            ChargeKind::Pending => {
+                let body = take_pending(&dir)?;
+                if let Some(body) = body {
+                    if ident(&body).map_err(map_io)? == charge.keys.1 {
+                        clear_pending_held(&dir, Some(body))?;
+                    }
+                }
+            }
+            ChargeKind::Snap => {
+                let name = format!("{}.snap", charge.id);
+                crate::win::remove_file_keyed(&dir.file, OsStr::new(&name), Some(charge.keys.1)).map_err(map_io)?;
+            }
+        }
+    }
+    drop_obsolete_meta(notes)?;
+    remove_empty(notes)?;
+    remember_ledger(history_root, &kept);
     Ok(())
 }
 
@@ -959,6 +1244,7 @@ fn pending_captured(dir: &Dir, interval_ms: u64) -> Result<Option<u64>, String> 
     Ok(Some(due.saturating_sub(interval_ms)))
 }
 
+#[cfg(not(windows))]
 fn expire_tree(dir: &Dir, cutoff: u64, interval_ms: u64) -> Result<(), String> {
     let names = dir.entries().map_err(map_io)?;
     if dir.classify(OsStr::new("pending.snap")).ok() == Some(Kind::File) {
@@ -991,6 +1277,89 @@ fn expire_tree(dir: &Dir, cutoff: u64, interval_ms: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows [`expire_tree`] (S1208 SF review r8): entries as listed with their identities; a
+/// folder walked into must be the folder listed (one put at its name since is skipped), a
+/// snapshot past the retention is removed only while it is the file listed, and the pending body
+/// is held from before it is judged until it is removed ([`take_pending`]).
+#[cfg(windows)]
+fn expire_tree(dir: &Dir, cutoff: u64, interval_ms: u64) -> Result<(), String> {
+    let listing = crate::win::list_ids_at(&dir.file).map_err(map_io)?;
+    if let Some(body) = take_pending(dir)? {
+        if pending_captured(dir, interval_ms)?.is_some_and(|at| at < cutoff) {
+            clear_pending_held(dir, Some(body))?;
+        }
+    }
+    for listed in listing {
+        let label = listed.name.to_string_lossy();
+        if skip_walk(&label) {
+            continue;
+        }
+        match listed.kind() {
+            crate::win::ChildKind::Folder => {
+                if let Some(child) = dir.open_listed_child(&listed)? {
+                    expire_tree(&child, cutoff, interval_ms)?;
+                }
+            }
+            crate::win::ChildKind::File => {
+                if let Some(id) = label.strip_suffix(".snap").and_then(|text| text.parse::<u64>().ok()) {
+                    if id < cutoff {
+                        crate::win::remove_file_at(&dir.file, &listed.name, Some(&listed)).map_err(map_io)?;
+                    }
+                }
+            }
+            crate::win::ChildKind::Link => {}
+        }
+    }
+    Ok(())
+}
+
+/// Windows [`account_tree`] (S1208 SF review r8): each charge carries the identities of its folder
+/// and its file as listed, for [`prune_notes_keeping`] to check before it removes anything.
+#[cfg(windows)]
+fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>) -> Result<(), String> {
+    let folder = ident(&dir.file).map_err(map_io)?;
+    let mut pending: Option<(u64, crate::win::Key)> = None;
+    let mut pending_id: Option<u64> = None;
+    for listed in crate::win::list_ids_at(&dir.file).map_err(map_io)? {
+        let label = listed.name.to_string_lossy().into_owned();
+        if skip_walk(&label) {
+            continue;
+        }
+        match listed.kind() {
+            crate::win::ChildKind::Link => {}
+            crate::win::ChildKind::Folder => {
+                if let Some(child) = dir.open_listed_child(&listed)? {
+                    let child_rel = if rel.is_empty() { label } else { format!("{rel}/{label}") };
+                    account_tree(&child, &child_rel, out)?;
+                }
+            }
+            crate::win::ChildKind::File if !rel.is_empty() => {
+                if let Some(id) = label.strip_suffix(".snap").and_then(|text| text.parse::<u64>().ok()) {
+                    if let Some(bytes) = file_len(dir, &listed.name)? {
+                        out.push(Charge { rel: rel.to_string(), id, bytes, kind: ChargeKind::Snap, keys: (folder, listed.key()) });
+                    }
+                } else if label == "pending.snap" {
+                    pending = file_len(dir, &listed.name)?.map(|bytes| (bytes, listed.key()));
+                } else if label == "pending.at" {
+                    pending_id = read_clock_file(dir, "pending.at")?;
+                }
+            }
+            crate::win::ChildKind::File => {}
+        }
+    }
+    if let Some((bytes, key)) = pending {
+        out.push(Charge {
+            rel: rel.to_string(),
+            id: pending_id.unwrap_or(0),
+            bytes,
+            kind: ChargeKind::Pending,
+            keys: (folder, key),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
 fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>) -> Result<(), String> {
     let names = dir.entries().map_err(map_io)?;
     let mut pending_bytes: Option<u64> = None;
@@ -1176,6 +1545,7 @@ fn open_rel(notes: &Dir, rel: &str, create: bool) -> Result<Option<Dir>, String>
     Ok(Some(dir))
 }
 
+#[cfg(not(windows))]
 fn parent_rel(notes: &Dir, rel: &str) -> Result<Dir, String> {
     match rel.rsplit_once('/') {
         Some((parent, _)) => open_rel(notes, parent, false)?.ok_or_else(|| "snapshot path is not a directory".into()),
@@ -1297,6 +1667,42 @@ fn newest_text(dir: &Dir) -> Result<Option<String>, String> {
     read_file_opt(dir, &format!("{id}.snap"))
 }
 
+/// Windows ([`preserve`]; S1208 SF review r8): the newest snapshot, held
+/// ([`crate::win::hold_file_at`]) and read through the hold, unless it is older than `cutoff`
+/// (pruning would remove it) or there is none.
+#[cfg(windows)]
+fn newest_held(dir: &Dir, cutoff: u64) -> Result<Option<(File, String)>, String> {
+    let ids = snap_ids(dir)?;
+    let Some(&id) = ids.last() else {
+        return Ok(None);
+    };
+    if id < cutoff {
+        return Ok(None);
+    }
+    match crate::win::hold_file_at(&dir.file, OsStr::new(&format!("{id}.snap")), None) {
+        Ok(file) => {
+            let text = read_held(&file)?;
+            Ok(Some((file, text)))
+        }
+        Err(err) if is_missing(&err) => Ok(None),
+        Err(err) => Err(map_io(err)),
+    }
+}
+
+/// Windows: the text of the open file `file`, through that handle, as [`read_file_opt`] reads a
+/// snapshot (S1208 SF review r8).
+#[cfg(windows)]
+fn read_held(file: &File) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    io::Read::take(file, DEFAULT_MAX_NOTE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > DEFAULT_MAX_NOTE_BYTES {
+        return Err("snapshot is too large".into());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 #[cfg(not(windows))]
 fn write_text_snap(dir: &Dir, now: u64, text: &str) -> Result<u64, String> {
     let mut id = now;
@@ -1327,8 +1733,15 @@ fn write_text_snap(dir: &Dir, now: u64, text: &str) -> Result<u64, String> {
 /// temp through its handle.
 #[cfg(windows)]
 fn write_text_snap(dir: &Dir, now: u64, text: &str) -> Result<u64, String> {
+    write_text_snap_held(dir, now, text).map(|(id, _)| id)
+}
+
+/// Windows [`write_text_snap`], which also returns the snapshot's handle, still held: while it is
+/// open no other program can write to it, move it or delete it (S1208 SF review r8).
+#[cfg(windows)]
+fn write_text_snap_held(dir: &Dir, now: u64, text: &str) -> Result<(u64, File), String> {
     let staged = stage_bytes(dir, &format!("{now}.snap"), text.as_bytes())?;
-    let fail = |err: String| -> Result<u64, String> {
+    let fail = |err: String| -> Result<(u64, File), String> {
         let _ = crate::win::dispose(&staged);
         Err(err)
     };
@@ -1337,7 +1750,7 @@ fn write_text_snap(dir: &Dir, now: u64, text: &str) -> Result<u64, String> {
         let name = format!("{id}.snap");
         match dir.classify(OsStr::new(&name)) {
             Err(err) if is_missing(&err) => match dir.publish(&staged, OsStr::new(&name), false) {
-                Ok(()) => return Ok(id),
+                Ok(()) => return Ok((id, staged)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(err) => return fail(map_io(err)),
             },
@@ -1381,6 +1794,55 @@ fn copy_pending_time(src: &Dir, dst: &Dir, name: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn clear_pending(dir: &Dir) -> Result<(), String> {
+    clear_pending_held(dir, take_pending(dir)?)
+}
+
+/// Windows (S1208 SF review r8): `pending.snap`, when it is a file, held as
+/// [`crate::win::hold_file_at`] holds one, from before it is judged until it is removed through
+/// the hold ([`clear_pending_held`]); `None` when there is none.
+#[cfg(windows)]
+fn take_pending(dir: &Dir) -> Result<Option<File>, String> {
+    match crate::win::hold_file_at(&dir.file, OsStr::new("pending.snap"), None) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if is_missing(&err) || err.kind() == io::ErrorKind::InvalidInput => Ok(None),
+        Err(err) => Err(map_io(err)),
+    }
+}
+
+/// Windows: remove the pending body `body` holds, through that hold, and the pending times.
+#[cfg(windows)]
+fn clear_pending_held(dir: &Dir, body: Option<File>) -> Result<(), String> {
+    if let Some(body) = body {
+        crate::win::dispose(&body).map_err(map_io)?;
+    }
+    for name in ["pending.due", "pending.at"] {
+        if dir.classify(OsStr::new(name)).ok() == Some(Kind::File) {
+            dir.remove_file(OsStr::new(name)).map_err(map_io)?;
+        }
+    }
+    Ok(())
+}
+
+/// Windows: put `bytes` at `name` in `dir` in place of exactly the file `old` holds (S1208 SF
+/// review r8: a pending body is replaced only as the body that was read): staged in a held temp,
+/// then `old` removed through its hold and the temp put in only while the name is free.
+#[cfg(windows)]
+fn replace_held(dir: &Dir, name: &str, old: File, bytes: &[u8]) -> Result<(), String> {
+    let staged = stage_bytes(dir, name, bytes)?;
+    if let Err(err) = crate::win::dispose(&old) {
+        let _ = crate::win::dispose(&staged);
+        return Err(map_io(err));
+    }
+    drop(old);
+    dir.publish(&staged, OsStr::new(name), false).map_err(|err| {
+        let _ = crate::win::dispose(&staged);
+        map_io(err)
+    })
+}
+
+#[cfg(not(windows))]
 fn clear_pending(dir: &Dir) -> Result<(), String> {
     for name in ["pending.snap", "pending.due", "pending.at"] {
         if dir.classify(OsStr::new(name)).ok() == Some(Kind::File) {
@@ -1430,7 +1892,9 @@ fn write_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> Result<(), String> {
 /// Grove has it), written and flushed. A failure after it was made removes it through its handle.
 #[cfg(windows)]
 fn stage_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> Result<File, String> {
-    let tmp = format!(".{}.{}.tmp", name.trim_start_matches('.'), std::process::id());
+    // This process and this PC in the name (S1208 SF review r8), so that only a temp of this PC's
+    // that its process left is ever swept ([`sweep_tmps`]).
+    let tmp = format!(".{}.{}.{}.tmp", name.trim_start_matches('.'), std::process::id(), crate::fsutil::machine_tag().unwrap_or("unknown"));
     let file = dir.create_held(OsStr::new(&tmp)).map_err(map_io)?;
     let written = (|| {
         (&file).write_all(bytes)?;
@@ -1480,6 +1944,7 @@ fn file_len(dir: &Dir, name: &OsStr) -> Result<Option<u64>, String> {
     }
 }
 
+#[cfg(not(windows))]
 fn merge_file(src: &Dir, dst: &Dir, name: &OsStr) -> Result<(), String> {
     let label = name.to_string_lossy();
     let snap_id = label.strip_suffix(".snap").and_then(|id| id.parse::<u64>().ok());
@@ -1544,6 +2009,7 @@ fn merge_file(src: &Dir, dst: &Dir, name: &OsStr) -> Result<(), String> {
     }
 }
 
+#[cfg(not(windows))]
 fn merge_dirs(src: &Dir, dst: &Dir) -> Result<(), String> {
     for name in src.entries().map_err(map_io)? {
         match src.classify(&name).map_err(map_io)? {
@@ -1604,24 +2070,61 @@ fn remove_empty(dir: &Dir) -> Result<(), String> {
     Ok(())
 }
 
-/// Windows (S1208 SF review r7): each folder the listing saw is opened relative to `dir`, checked
-/// to be the folder listed, and held so that it cannot be moved while it is emptied; it is removed
-/// through that handle once empty. A folder put at a listed name since makes this fail.
+/// Windows (S1208 SF review r7, r8): each folder the listing saw is opened relative to `dir`,
+/// checked to be the folder listed, and held so that it cannot be moved while it is emptied; it is
+/// removed through that handle only while empty (an entry that arrives first keeps it). A folder
+/// put at a listed name since makes this fail; one that is in use (by Grove itself, holding a
+/// note's history while it stores a snapshot, or by another program) is left for later.
 #[cfg(windows)]
 fn remove_empty(dir: &Dir) -> Result<(), String> {
     for listed in crate::win::list_ids_at(&dir.file).map_err(map_io)? {
         if !matches!(listed.kind(), crate::win::ChildKind::Folder) {
             continue;
         }
-        let child = Dir { file: crate::win::pin_folder_at(&dir.file, &listed.name, Some(&listed)).map_err(map_io)? };
+        let child = match crate::win::pin_folder_at(&dir.file, &listed.name, Some(&listed)) {
+            Ok(file) => Dir::pinned(file),
+            Err(err) if err.raw_os_error() == Some(crate::win::ERROR_SHARING_VIOLATION) => continue,
+            Err(err) => return Err(map_io(err)),
+        };
         remove_empty(&child)?;
         if child.entries().map_err(map_io)?.is_empty() {
-            crate::win::dispose(&child.file).map_err(map_io)?;
+            crate::win::dispose_if_empty(&child.file).map_err(map_io)?;
         }
     }
     Ok(())
 }
 
+/// Windows (S1208 SF review r8): only temps this PC's Grove made (`.{name}.{pid}.{PC}.tmp`,
+/// [`stage_bytes`]) whose process is gone, each removed only while it is the file listed. Temps of
+/// another PC, of a live Grove, or named otherwise (older builds) stay.
+#[cfg(windows)]
+fn sweep_tmps(dir: &Dir) {
+    let Some(tag) = crate::fsutil::machine_tag() else { return };
+    let Ok(listing) = crate::win::list_ids_at(&dir.file) else { return };
+    for listed in listing {
+        let Some((pid, machine)) = listed.name.to_str().and_then(history_temp_owner) else { continue };
+        let ours = machine == tag && pid != std::process::id() && !crate::fsutil::process_alive(pid);
+        if ours && matches!(listed.kind(), crate::win::ChildKind::File) {
+            let _ = crate::win::remove_file_at(&dir.file, &listed.name, Some(&listed));
+        }
+    }
+}
+
+/// The process and PC of a Windows history temp, when `label` is exactly [`stage_bytes`]'s
+/// `.{name}.{pid}.{PC}.tmp` with a PC tag (`w` and hex digits).
+#[cfg(windows)]
+fn history_temp_owner(label: &str) -> Option<(u32, &str)> {
+    let rest = label.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let (rest, machine) = rest.rsplit_once('.')?;
+    let (stem, pid) = rest.rsplit_once('.')?;
+    let tagged = machine.len() == 17 && machine.starts_with('w') && machine[1..].bytes().all(|b| b.is_ascii_hexdigit());
+    if stem.is_empty() || !tagged || pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((pid.parse().ok()?, machine))
+}
+
+#[cfg(not(windows))]
 fn sweep_tmps(dir: &Dir) {
     let Ok(names) = dir.entries() else { return };
     for name in names {
@@ -1653,6 +2156,11 @@ pub(crate) enum Kind {
 /// by a path that would be resolved again (S1208 SF review r1).
 pub(crate) struct Dir {
     file: File,
+    /// Windows: the folder this one was opened from, kept open (and so held, as this one is) for
+    /// as long as this one is (S1208 SF review r8): no folder from the anchor down can be moved or
+    /// deleted by another program while Grove works below it.
+    #[cfg(windows)]
+    up: Option<std::rc::Rc<Dir>>,
 }
 
 #[cfg(not(windows))]
@@ -1857,7 +2365,29 @@ impl Dir {
     pub(crate) fn open_path(path: &Path) -> io::Result<Self> {
         Ok(Self {
             file: crate::win::open_folder(path)?,
+            up: None,
         })
+    }
+
+    /// A folder opened to be moved or removed through its handle ([`crate::win::pin_folder_at`]).
+    fn pinned(file: File) -> Self {
+        Self { file, up: None }
+    }
+
+    /// Move this folder (opened with `DELETE` access) to `name` in `to`, through its handle, never
+    /// replacing (S1208 SF review r8).
+    fn move_to(&self, to: &Dir, name: &OsStr) -> io::Result<()> {
+        crate::win::rename_handle(&self.file, &to.file, name, false)
+    }
+
+    /// The folder `listed` in this one, held as [`Self::open_dir_child`] holds one, only while it
+    /// is the folder listed (S1208 SF review r8); `None` when it is gone or is another folder now.
+    fn open_listed_child(&self, listed: &crate::win::Listed) -> Result<Option<Self>, String> {
+        match crate::win::hold_listed_folder_at(&self.file, listed) {
+            Ok(file) => Ok(Some(Self { file, up: Some(std::rc::Rc::new(self.try_clone().map_err(map_io)?)) })),
+            Err(err) if is_missing(&err) || err.kind() == io::ErrorKind::Other => Ok(None),
+            Err(err) => Err(map_io(err)),
+        }
     }
 
     /// Windows cannot flush a folder's entries (`FlushFileBuffers` needs a folder opened for
@@ -1870,12 +2400,17 @@ impl Dir {
     fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             file: self.file.try_clone()?,
+            up: self.up.clone(),
         })
     }
 
+    /// The folder `name` in this one, held (S1208 SF review r8: [`crate::win::hold_folder_at`],
+    /// so no other program can move or delete it while it is open), with this one kept open above
+    /// it.
     pub(crate) fn open_dir_child(&self, name: &OsStr) -> io::Result<Self> {
         Ok(Self {
-            file: crate::win::open_folder_at(&self.file, name)?,
+            file: crate::win::hold_folder_at(&self.file, name)?,
+            up: Some(std::rc::Rc::new(self.try_clone()?)),
         })
     }
 
@@ -1906,6 +2441,17 @@ impl Dir {
         crate::win::remove_file_at(&self.file, name, None).map(drop)
     }
 
+    /// The entries in this folder with their identities ([`crate::win::list_ids_at`]).
+    pub(crate) fn listed(&self) -> io::Result<Vec<crate::win::Listed>> {
+        crate::win::list_ids_at(&self.file)
+    }
+
+    /// Remove the file `listed` only while it is the file listed ([`crate::win::remove_file_at`];
+    /// S1208 SF review r8). `Ok(false)`: it was left.
+    pub(crate) fn remove_listed_file(&self, listed: &crate::win::Listed) -> io::Result<bool> {
+        crate::win::remove_file_at(&self.file, &listed.name, Some(listed))
+    }
+
     /// A new file `name` for writing, only while nothing has the name, held from then on: no other
     /// program can write to it, rename it or delete it while it is open ([`crate::win::create_held_at`];
     /// S1208 SF review r7). Published with [`Self::publish`] or removed with [`crate::win::dispose`].
@@ -1922,7 +2468,7 @@ impl Dir {
     /// The folder `name`, opened to be removed ([`crate::win::pin_folder_at`]): never through a
     /// link, and no other program can move or delete it while it is open.
     fn pin_dir_child(&self, name: &OsStr) -> io::Result<Self> {
-        Ok(Self { file: crate::win::pin_folder_at(&self.file, name, None)? })
+        Ok(Self::pinned(crate::win::pin_folder_at(&self.file, name, None)?))
     }
 
     /// Empty this folder ([`Self::pin_dir_child`]) and remove it, through its handle
@@ -1939,13 +2485,6 @@ impl Dir {
         }
         Ok(file)
     }
-}
-
-/// Windows: never replaces (S1208 SF review r7). Every caller has just found the destination name
-/// free; a file or folder that appears there meanwhile makes the move fail and stays.
-#[cfg(windows)]
-fn rename_at(from_dir: &Dir, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
-    crate::win::rename_at(&from_dir.file, from, &to_dir.file, to, false)
 }
 
 #[cfg(unix)]
@@ -1970,9 +2509,11 @@ fn ident(file: &File) -> io::Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
+/// Windows: the full identity ([`crate::win::file_key`]: 128 bits where the file system has them,
+/// a placeholder id refused), never the 64-bit index alone (S1208 SF review r8).
 #[cfg(windows)]
-fn ident(file: &File) -> io::Result<(u64, u64)> {
-    crate::win::file_id(file)
+fn ident(file: &File) -> io::Result<crate::win::Key> {
+    crate::win::file_key(file)
 }
 
 pub(crate) fn is_missing(err: &io::Error) -> bool {
@@ -2554,8 +3095,13 @@ mod tests {
         let root = open_existing(&store.history_root).unwrap().unwrap();
         let notes = open_notes(&root, false).unwrap().unwrap();
         for name in ["A.md", "Sub"] {
-            let src = open_rel(&notes, name, false).unwrap().unwrap();
-            move_history(&src, &notes, OsStr::new(name), &notes, OsStr::new(name)).unwrap();
+            #[cfg(not(windows))]
+            {
+                let src = open_rel(&notes, name, false).unwrap().unwrap();
+                move_history(&src, &notes, OsStr::new(name), &notes, OsStr::new(name)).unwrap();
+            }
+            #[cfg(windows)]
+            move_history(notes.pin_dir_child(OsStr::new(name)).unwrap(), OsStr::new(name), &notes, OsStr::new(name)).unwrap();
         }
         assert_eq!(files_under(&hist.path), before);
         assert_eq!(pending_text(&hist.path, "A.md"), "third");
@@ -3553,5 +4099,131 @@ mod tests {
         assert_eq!(snap(1000).as_deref(), Some("planted"));
         assert_eq!(snap(1001).as_deref(), Some("kept\n"));
         assert!(!files.iter().any(|f| f.ends_with(".tmp") || f.ends_with("moved.snap")), "{files:?}");
+    }
+
+    /// S1208 SF review r8 (Windows): a merge removes only the source files it merged, each through
+    /// the hold it read it with (no other program can change one in between), and leaves the source
+    /// folder when something it did not merge is in it. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_merged_history_removes_only_what_it_merged_on_windows() {
+        let vault = tmp_dir("fr-merge-v");
+        let hist = tmp_dir("fr-merge-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        preserve(&store, "A.md", "a one\n", 1000, &fast()).unwrap();
+        preserve(&store, "B.md", "b one\n", 1000, &fast()).unwrap();
+        let src = hist.path.join("notes").join("A.md");
+        let tried = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, folder) = (std::rc::Rc::clone(&tried), src.clone());
+        crate::fsutil::on_step(
+            "history-merged",
+            Some(Box::new(move |_| {
+                let snap = folder.join("1000.snap");
+                assert!(fs::OpenOptions::new().write(true).open(&snap).is_err(), "written");
+                assert!(fs::remove_file(&snap).is_err(), "removed");
+                assert!(fs::rename(&snap, folder.join("moved.snap")).is_err(), "renamed");
+                fs::write(folder.join("2000.snap"), "added after the listing\n").unwrap();
+                seen.set(true);
+            })),
+        );
+        relocate(&store, "A.md", "B.md").unwrap();
+        crate::fsutil::on_step("history-merged", None);
+        assert!(tried.get());
+        assert!(!src.join("1000.snap").exists() && !src.join("clock").exists());
+        assert_eq!(fs::read_to_string(src.join("2000.snap")).unwrap(), "added after the listing\n");
+        let dst = hist.path.join("notes").join("B.md");
+        assert_eq!(fs::read_to_string(dst.join("1000.snap")).unwrap(), "b one\n");
+        assert_eq!(fs::read_to_string(dst.join("1001.snap")).unwrap(), "a one\n");
+    }
+
+    /// S1208 SF review r8 (Windows): promotion holds the pending body from before it is judged until
+    /// it is removed, so no other program can replace it in between. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_pending_body_is_held_from_its_read_until_it_is_removed_on_windows() {
+        let vault = tmp_dir("fr-pend-v");
+        let hist = tmp_dir("fr-pend-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        history_with_pending(&store);
+        let pending = hist.path.join("notes").join("A.md").join("pending.snap");
+        let tried = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, body) = (std::rc::Rc::clone(&tried), pending.clone());
+        crate::fsutil::on_step(
+            "pending-held",
+            Some(Box::new(move |_| {
+                assert!(fs::OpenOptions::new().write(true).open(&body).is_err(), "written");
+                assert!(fs::remove_file(&body).is_err(), "removed");
+                assert!(fs::rename(&body, body.with_file_name("moved.snap")).is_err(), "renamed");
+                seen.set(true);
+            })),
+        );
+        let slow = Policy { interval_ms: DEFAULT_INTERVAL_MS, ..fast() };
+        maintain(&store, 10 * DEFAULT_INTERVAL_MS, &slow).unwrap();
+        crate::fsutil::on_step("pending-held", None);
+        assert!(tried.get());
+        assert!(!pending.exists());
+        assert!(texts(&store, "A.md", 10 * DEFAULT_INTERVAL_MS, &slow).contains(&"third".to_string()));
+    }
+
+    /// S1208 SF review r8 (Windows): while a restore's version is stored, the note's history folder
+    /// and every folder above it are held (none can be moved, so the snapshot cannot land in a
+    /// folder moved out of File recovery), the snapshot itself is held, and pruning keeps it even
+    /// when the budget has no room. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_restore_safeguard_stays_held_attached_and_unpruned_on_windows() {
+        let vault = tmp_dir("fr-guard-v");
+        let hist = tmp_dir("fr-guard-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        preserve(&store, "A.md", "older\n", 1000, &fast()).unwrap();
+        let folder = hist.path.join("notes").join("A.md");
+        let tried = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, at) = (std::rc::Rc::clone(&tried), folder.clone());
+        crate::fsutil::on_step(
+            "history-safeguard",
+            Some(Box::new(move |_| {
+                assert!(fs::rename(&at, at.with_file_name("moved")).is_err(), "the note's history moved");
+                let notes = at.parent().unwrap();
+                assert!(fs::rename(notes, notes.with_file_name("notes-moved")).is_err(), "the notes folder moved");
+                let snap = at.join("2000.snap");
+                assert!(fs::OpenOptions::new().write(true).open(&snap).is_err(), "written");
+                assert!(fs::remove_file(&snap).is_err(), "removed");
+                seen.set(true);
+            })),
+        );
+        let tight = Policy { max_total_bytes: 0, max_entries: 0, ..fast() };
+        preserve(&store, "A.md", "safeguard\n", 2000, &tight).unwrap();
+        crate::fsutil::on_step("history-safeguard", None);
+        assert!(tried.get());
+        assert_eq!(fs::read_to_string(folder.join("2000.snap")).unwrap(), "safeguard\n");
+        assert!(!folder.join("1000.snap").exists(), "the budget was not applied to the rest");
+    }
+
+    /// S1208 SF review r8 (Windows): the history temp sweep removes only temps this PC's Grove made
+    /// whose process is gone. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn the_history_temp_sweep_takes_only_this_pcs_dead_temps_on_windows() {
+        let vault = tmp_dir("fr-tmp-v");
+        let hist = tmp_dir("fr-tmp-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        preserve(&store, "A.md", "one\n", 1000, &fast()).unwrap();
+        let folder = hist.path.join("notes").join("A.md");
+        let tag = crate::fsutil::machine_tag().expect("this PC has a tag");
+        let other = if tag == "w0000000000000000" { "w0000000000000001" } else { "w0000000000000000" };
+        let dead = format!(".1000.snap.{}.{tag}.tmp", u32::MAX);
+        let left = [
+            format!(".1000.snap.{}.{tag}.tmp", std::process::id()),
+            format!(".1000.snap.{}.{other}.tmp", u32::MAX),
+            format!(".1000.snap.{}.tmp", u32::MAX),
+            ".notes.tmp".to_string(),
+        ];
+        fs::write(folder.join(&dead), "temp").unwrap();
+        for name in &left {
+            fs::write(folder.join(name), "temp").unwrap();
+        }
+        preserve(&store, "A.md", "two\n", 2000, &fast()).unwrap();
+        assert!(!folder.join(&dead).exists());
+        assert!(left.iter().all(|name| folder.join(name).exists()), "{:?}", files_under(&hist.path));
     }
 }

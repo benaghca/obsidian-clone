@@ -391,20 +391,26 @@ enum WriteOutcome {
     /// An ordinary save was written, and another writer's version that replaced the base just
     /// before it is kept as the conflicted copy `copy` (S1208 RA review r3).
     Kept { rel: String, copy: String },
+    /// As `Kept`, but that version stays at the hidden aside `aside`: the page is told its name,
+    /// and no window is told of a new note (Windows only; S1208 SF review r8).
+    KeptHidden { rel: String, aside: String },
 }
 
 /// Announce the versions a change kept ([`vault::Vault::take_kept`]; Windows only, S1208 SF review
-/// r6, r7): each conflicted copy to every window, this one too (only Grove knows of it until a
-/// watcher sees it), except `told`, which the reply itself names. A version that stays at a hidden
-/// aside name is logged with that name; the next vault open's recovery keeps it.
-fn announce_kept<R: tauri::Runtime>(window: &tauri::Window<R>, kept: Vec<Result<String, String>>, told: Option<&str>) {
+/// r6, r7, r8): each conflicted copy to every window, this one too (only Grove knows of it until a
+/// watcher sees it), except `told`, which the reply itself names. A hidden aside is not a note and
+/// is never announced as one: one a version stays at because no copy could be made, and one that
+/// could not be removed though its version needed no keeping, are each logged with their name; the
+/// next vault open's recovery judges them again.
+fn announce_kept<R: tauri::Runtime>(window: &tauri::Window<R>, kept: Vec<vault::KeptAt>, told: Option<&str>) {
     for kept in kept {
         match kept {
-            Ok(copy) if Some(copy.as_str()) == told => {}
-            Ok(copy) => {
+            vault::KeptAt::Copy(copy) if Some(copy.as_str()) == told => {}
+            vault::KeptAt::Copy(copy) => {
                 let _ = window.emit("vault-changed", model::VaultChanged { kind: model::ChangeKind::Create, paths: vec![copy] });
             }
-            Err(aside) => eprintln!("A version Grove's change displaced is kept at {aside} until the vault is opened again"),
+            vault::KeptAt::Aside(aside) => eprintln!("A version Grove's change displaced is kept at {aside} (no conflicted copy could be made); the next vault open keeps it as a copy"),
+            vault::KeptAt::Left(aside) => eprintln!("A note's earlier copy, which matched what Grove read, could not be removed and is left at {aside}; the next vault open tries again"),
         }
     }
 }
@@ -449,7 +455,11 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
                         vault::BasedWrite::Saved => vault::NoteWrite::Saved,
                         vault::BasedWrite::Changed(text) => return Ok(WriteOutcome::Changed(text)),
                         vault::BasedWrite::Kept(copy) => {
-                            kept = Some(copy);
+                            kept = Some((copy, false));
+                            vault::NoteWrite::Saved
+                        }
+                        vault::BasedWrite::KeptHidden(aside) => {
+                            kept = Some((aside, true));
                             vault::NoteWrite::Saved
                         }
                     },
@@ -470,7 +480,8 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
                     };
                     history::submit_save(config_dir, v.root.clone(), rel.clone(), content, previous);
                     Ok(match kept {
-                        Some(copy) => WriteOutcome::Kept { rel, copy },
+                        Some((copy, false)) => WriteOutcome::Kept { rel, copy },
+                        Some((aside, true)) => WriteOutcome::KeptHidden { rel, aside },
                         None => WriteOutcome::Saved(rel),
                     })
                 }
@@ -510,6 +521,11 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
                 emit_other_windows(&window, model::ChangeKind::Modify, rel);
                 emit_other_windows(&window, model::ChangeKind::Create, copy.clone());
                 Err(format!("note-saved-other-kept\n{copy}"))
+            }
+            // The page names where the other version is; no window lists a hidden file.
+            WriteOutcome::KeptHidden { rel, aside } => {
+                emit_other_windows(&window, model::ChangeKind::Modify, rel);
+                Err(format!("note-saved-other-kept\n{aside}"))
             }
         }
     }

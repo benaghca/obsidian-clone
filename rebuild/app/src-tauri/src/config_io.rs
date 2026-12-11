@@ -545,14 +545,16 @@ fn sweep_own_temps(dir: &Dir, file: &str) {
 /// stay.
 #[cfg(windows)]
 fn sweep_own_temps(dir: &Dir, file: &str) {
-    let Ok(names) = dir.entries() else { return };
-    for name in names {
-        let Some(text) = name.to_str() else { continue };
+    // Listed with identities, and each removed only while it is the file listed (S1208 SF review
+    // r8): a file put at a dead temp's name after the listing stays.
+    let Ok(listing) = dir.listed() else { return };
+    for listed in listing {
+        let Some(text) = listed.name.to_str() else { continue };
         let Some((stem, machine, pid)) = crate::fsutil::temp_parts(text) else { continue };
         let ours = stem.strip_prefix('.') == Some(file) && crate::fsutil::machine_tag() == Some(machine);
         let live = pid == std::process::id() || crate::fsutil::process_alive(pid);
         if ours && !live {
-            let _ = dir.remove_file(&name);
+            let _ = dir.remove_listed_file(&listed);
         }
     }
 }
