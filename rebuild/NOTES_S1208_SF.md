@@ -954,7 +954,211 @@ unchanged (`#[cfg(not(windows))]`). Linux `cargo test` runs the same tests as r5
   It needs all 50 copy names of one minute taken.
 - Linux keeps the unbased-save gap from r5, as the brief asked.
 
+## Review r7 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r7.md` (static, of fb78ee0). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 356 passed, 0 failed, 7 ignored; r6's 362 test names plus `listings_with_identities_parse_both_layouts`; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+**Blocker 1, File recovery staging.** On Windows, `history.rs` no longer makes a temp with full
+sharing and moves it by name. The new `stage_bytes` creates each snapshot and record temp with
+`Dir::create_held` (`win::create_held_at`: created only while the name is free, never through a
+link, read/write/`DELETE` access, sharing reading only). It writes and flushes through that
+handle and keeps it until the end. `Dir::publish` renames the open file by handle relative to
+the history folder (`win::rename_handle`). A numbered snapshot (`write_text_snap`) is published
+without replacement: if its number is taken (a file appeared there after the number was picked),
+it tries the next number, and the file already there stays. A record (`write_bytes`, the
+`.meta`/`.time` files Grove alone owns) still replaces, but only through the held handle. Every
+failure disposes of the held temp through its handle, so a cleanup never removes another file.
+`preserve` returns only once the snapshot is in place, and the restore's callback releases the
+aside it displaced only after that. Tests (Windows only, compiled, not run):
+`a_preserved_snapshot_is_held_until_published_and_never_replaces_one_on_windows` (history: from
+the new `history-staged` step the temp cannot be written, renamed or deleted, and a snapshot
+planted at its number stays while the text goes to the next) and
+`a_restore_stores_the_version_it_displaces_without_replacing_a_snapshot_on_windows` (vault: the
+same through `write_note_expected`'s callback with the real `history::preserve`; the planted
+snapshot stays, the displaced version is at the next number, and the note is restored).
+
+**Blocker 2, the gap in recursive deletion.** `win::remove_tree` now opens the selected entry once
+(`DELETE`, no-follow, folders shared for reading and writing only, so not movable or deletable by
+others) and uses that handle for both the kind check and the removal. No existence probe by path
+is made first: the permanent delete on Windows skips `exists`, and a `NotFound` from the open
+gives the same "no such file" message. Each folder's children are listed with their identity
+(`win::list_ids_at`: `FileIdExtdDirectoryInformation`, or `FileIdBothDirectoryInformation` where
+the file system lacks it). Each child is then opened relative to the pinned folder and its file
+ID compared with the listed one; a mismatch fails the whole delete with "changed after Grove
+listed it; it was left as it is", before anything is done to that child. Test (Windows only,
+compiled, not run): `a_folder_deleted_for_good_cannot_be_moved_while_it_is_emptied_on_windows`
+now also moves `G/b` out from the new `pinned-listed` step (after the listing) and puts another
+tree at `G/b`. The delete fails, the new tree is intact, and so is the moved-out folder.
+
+**Blocker 3, File recovery cleanup reopened children by name.** On Windows, `clear_contents`,
+`same_dir` and the name-based `unlink`/`rename_child`/`rename_noreplace`/`exchange`/`create_new`
+of the Windows `Dir` are gone (not compiled there). Moving a note's history after a rename opens
+the old folder once with `Dir::pin_dir_child` (held, no-follow, not movable or deletable by
+others), compares its identity with the folder it was resolved as, then empties and removes it
+through `Dir::remove_pinned` (the identity-checked `win::remove_children`, then disposal of the
+pinned handle). `clear_locked` does the same. `remove_empty` lists with identities, pins each
+child against its listed identity (`win::pin_folder_at`), recurses through the pin and disposes
+it when empty. Every "classify, then unlink by name" site (pruning snapshots, expiry, obsolete
+records, pending-time copies, sweeping temps) now calls `Dir::remove_file`, which on Windows is
+`win::remove_file_at`: one no-follow `DELETE` open; folders and links are left; the file removed
+is the one opened. On Linux `remove_file` is the same `unlinkat` as before. The renames that
+move a note's history after a rename or merge it into another (each made only after finding the
+destination name free) no longer replace on Windows: an entry that appears there in between makes
+the move fail and stays.
+
+**Blocker 4, registry keys two folders share.** The held-folder registry still finds a folder by
+the spelling of its path, but now records each held folder's file ID. A spelling that two held
+entries with different IDs share (`Work` and `work` in a case-sensitive folder) is ambiguous.
+`held_folder` refuses it ("names two different folders held for this change (names that differ
+in case only); nothing was done"), and `is_held`/`change_at` treat it as not held and refuse the
+change. So a move from `Work/A.md` to `work/B.md` is refused rather than made from either folder.
+A spelling that is not registered but that reaches a held folder (8.3 name, other drive mapping,
+a link outside the vault to a vault folder) is now refused by identity: `change_at` opens the
+folder and each ancestor by path and compares file IDs with the held ones (`aliased`). This check
+goes by path and is documented as raceable. Tests (Windows only, compiled, not run): the case-only
+rename test now also makes `cs/Work/A.md` and `cs/work/A.md` and checks that the move to
+`cs/work/B.md` is refused with both notes unchanged and no `B.md`. The registry test checks that
+a folder made through a junction outside the vault to the held `Sub` (directly or below it) is
+`PermissionDenied`.
+
+**Should-fix 1, leaf identity in startup cleanup.** The sweep and the aside recovery now list each
+held folder with identities. A temp is removed through `FolderHold::remove_listed_file`, which
+opens it no-follow with `DELETE` and removes it only when its file ID is the listed one. An aside
+is judged only when the hold taken on it (`HeldAside::is`) is the listed file; otherwise it is
+`Left`. The Windows machine tag is now `w` plus 16 hex digits of a 64-bit FNV hash of the
+`MachineGuid` registry value and `COMPUTERNAME`, read with `RegGetValueW` from advapi32 (no
+crate). If the GUID cannot be read, there is no tag, and no temp or aside is taken as this PC's.
+Windows temps are now named `.{name}.{pid}.{nanos}.{tag}.grove-tmp`. Linux's parser
+(`temp_owner`) wants digits in the tag's place and so never takes one for its own, and the
+Windows parser (`temp_parts`) wants the `w` tag, so it never takes a Linux, legacy or r6 name.
+Tests (Windows only, compiled, not run): `the_sweep_leaves_temps_it_cannot_tell_are_its_own_on_windows`
+now uses the new form for another PC's temp, leaves Linux-style and r6-style names, leaves a dead
+temp replaced between the listing and the open (from the `listed` step), and leaves an aside
+replaced the same way (`Recovered::Left`, the replacement intact). WINDOWS.md's temp paragraph
+states the conditions: PCs cloned from one image with the same computer name cannot be told
+apart, and a renamed PC leaves its earlier temps.
+
+**Should-fix 2, path-following decisions.**
+- New notes (`create_note`) and attachments (`put_file_bytes`) check for an existing entry with
+  `exists_here`/`is_dir_here`, which on Windows look at the entry itself relative to its held
+  folder (not through a link).
+- A case-only rename now takes the hold on the destination folder before the check, and the check
+  (`win::same_entry`) opens both names no-follow relative to their held folders and compares file
+  IDs.
+- A path that reaches a held folder by another name is refused by identity (blocker 4).
+- `stage_held` refuses an unheld vault folder (`win::check_change`) before `create_dir_all`, so a
+  refused change makes no folders.
+- The index refresh after a change still reads by path; WINDOWS.md (the folders paragraph) says
+  so, and the gaps list it.
+
+**Should-fix 3, retained locations reported.** Every version a Windows change keeps is now
+recorded on the thread that made it (`fsutil::take_kept`: a conflicted copy from
+`HeldAside::keep`, or the hidden aside when no copy could be made). `Vault::take_kept` drains them
+after each change and returns them as relative paths: a copy (indexed at once) or an aside. This
+replaces r6's single `take_kept_copy`. The bridge (`lib.rs`) takes them after every
+`write_note` and `set_property` call, whatever the outcome (saves with or without a base,
+restores, conflicts, property-edit retries). It announces each copy to every window as
+created (`announce_kept`), except the copy the reply itself already names, and logs a hidden
+aside's path. A based (editor) save whose byte-only change cannot be copied now replies
+`BasedWrite::Kept` with the hidden aside's path, so the editor names it. A save without a base has
+no reply field for a path, so its aside is logged. WINDOWS.md says when the next open keeps or
+removes such an aside. Tests (Windows only, compiled, not run): a new `keep-copy` test injection
+fails `HeldAside::keep` as if every copy name were taken. The save-with-no-base test checks that
+the aside's name reaches the caller once and holds the other version. The byte-only based-save
+test checks that the editor gets the aside's name and the aside holds the exact `\r\n` bytes. The
+copy-named-once test uses `take_kept`.
+
+**Should-fix 4, settings staging.** On Windows `config_io::write` now refuses a replacement with a
+base (`Some(Some(_))`, which needs the exchange Windows lacks) before anything is staged. Its
+temp is made with `Dir::create_held` (exclusive, held, sharing reading only), written and flushed
+through that handle, then published by handle: replacing for an unbased write, no-replace for a
+new file. Every failure disposes of the temp through the handle, so a name collision during the
+exclusive create fails without removing anything. The Windows temp is named by
+`fsutil::temp_name` (with the machine tag). `sweep_own_temps` on Windows removes only dead temps
+with this PC's tag for that file, through `Dir::remove_file`. The Linux staging, exchange and
+sweep are unchanged (moved into `#[cfg(not(windows))] replace_exchanging` without edits). Test
+(Windows only, compiled, not run):
+`a_settings_write_holds_its_temp_and_sweeps_only_its_own_on_windows`.
+
+**Nit 1, tests.** The in-place junction test reads what each converted folder holds through a
+handle opened on it before the conversion. A rename that went through must have put `mine\n` in
+`dest`, and a refused one put nothing there. A create that went through must have put `new\n` in
+`empty/B.md`, and a refused one left that folder empty, with no temp. The startup sweep's junction
+test plants `fsutil::dead_temp("A.md", 5)`, a temp this PC's sweep would remove.
+
+**Nit 2, documentation.** The `Anchor` doc (fsutil.rs), the registry and `FolderHold` docs (win.rs)
+and WINDOWS.md's folders paragraph now say how a held folder is found: by spelling (case, slashes,
+trailing separator, `\\?\` ignored). They also say that a spelling two held folders share is
+refused, and that another name for a held folder is refused by an identity check that goes by
+path. The property-edit paragraph now says a note Grove cannot hold is left where it is (hold
+first), and the save's list says the same for the first step. New WINDOWS.md paragraphs cover File
+recovery's own folder and settings staging. The permanent-delete paragraph covers the root opened
+once and the per-child identity check. The temp paragraph covers the machine tag and its limits.
+
+### Linux unchanged
+
+Every Windows change is behind `#[cfg(windows)]` or `cfg!(windows)`. Shared code changed shape
+only:
+- history: the classify-then-unlink sites call `Dir::remove_file`, which on Unix is
+  `self.unlink(name, false)`, the same call as before. `clear_contents`, `remove_empty`,
+  `same_dir`, `write_bytes` and `write_text_snap` are the same code under `#[cfg(not(windows))]`.
+- config_io: steps 4 onward of `write` moved unchanged into `replace_exchanging`, with `nanos`
+  passed in. The temp name, staging, refusal and sweep are the same lines under
+  `#[cfg(not(windows))]`.
+- fsutil: `temp_path_for` builds the same Linux name through `temp_name`. `machine_tag` and
+  `aside_parts` accept the same forms on Linux (8 hex digits or `unknown`). `take_kept` always
+  returns nothing, `stage_held`'s new check does nothing (nothing is held), and the
+  directory-record parser is not used outside its test.
+- vault: `take_kept` is always empty, so the bridge's replies are the same.
+  `rename_path`, `delete_path`, `create_note` and `put_file_bytes` keep their Linux order and
+  probes (`exists_here`/`is_dir_here` are `Path::exists`/`is_dir`).
+- lib.rs: the closures return the kept list beside the result, and `announce_kept` gets an empty
+  list on Linux.
+
+Linux `cargo test` runs r6's 362 tests plus one new Linux test,
+`listings_with_identities_parse_both_layouts` (parsing both directory-record layouts), all
+passing.
+
+### Gaps
+
+- None of the Windows tests have run on Windows; they compile for both Windows targets.
+- The check that refuses another name for a held folder opens the path's folders by path, so it
+  can be raced. A spelling that reaches a held folder through a link created after the check is
+  not caught there (the change itself still goes through held handles).
+- The search index's reads after a change still go by path (they skip a path through a link or
+  junction, but can be raced).
+- File IDs are required: on a file system that gives none, holding a folder, sweeping, recovery
+  and deleting for good fail (closed) rather than going by name.
+- A save without a base that keeps a version at a hidden aside can only log that name; the page
+  has no place to show it. The next vault open keeps it as a copy when it can.
+- On Linux, `config_io`'s exclusive create of its temp still unlinks that name on a failure after
+  a collision. This is the pre-existing behavior; the brief keeps Linux the same.
+- Two PCs cloned from one Windows image with the same computer name share a machine tag.
+
 ## Line counts
+
+Review r7 commit against fb78ee0 (`git diff --numstat fb78ee0 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/win.rs` | 361 | 67 |
+| `src-tauri/src/vault.rs` (tests included) | 237 | 59 |
+| `src-tauri/src/fsutil.rs` (tests included) | 223 | 62 |
+| `src-tauri/src/history.rs` (tests included) | 202 | 36 |
+| `src-tauri/src/config_io.rs` (tests included; steps 4 on moved into `replace_exchanging`) | 160 | 27 |
+| `src-tauri/src/lib.rs` (the save closure re-indented) | 77 | 58 |
+| `rebuild/app/WINDOWS.md` | 73 | 39 |
+| **total** | **1333** | **348** |
+
+Net +985 for r7, plus this notes file.
 
 Review r6 commit against 0a26fb3 (`git diff --numstat 0a26fb3 -- rebuild/app`):
 

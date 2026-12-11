@@ -671,9 +671,23 @@ fn move_history(src: &Dir, src_parent: &Dir, src_name: &OsStr, dst_parent: &Dir,
                 return Ok(());
             }
             merge_dirs(src, &dst)?;
-            clear_contents(src)?;
-            if src_parent.same_dir(src_name, src)? {
-                src_parent.unlink(src_name, true).map_err(map_io)?;
+            #[cfg(not(windows))]
+            {
+                clear_contents(src)?;
+                if src_parent.same_dir(src_name, src)? {
+                    src_parent.unlink(src_name, true).map_err(map_io)?;
+                }
+            }
+            // Windows: opened again to be removed, so that it cannot be moved while it is emptied
+            // (S1208 SF review r7), checked to be the folder merged, and emptied and removed
+            // through that handle.
+            #[cfg(windows)]
+            {
+                let pinned = src_parent.pin_dir_child(src_name).map_err(map_io)?;
+                if ident(&pinned.file).map_err(map_io)? != ident(&src.file).map_err(map_io)? {
+                    return Err("file recovery history changed while it was moved; the old folder was left".into());
+                }
+                pinned.remove_pinned().map_err(map_io)?;
             }
             Ok(())
         }
@@ -697,7 +711,13 @@ fn clear_locked(store: &Store) -> Result<(), String> {
             return Ok(());
         }
     };
-    let child = match parent.open_dir_child(name) {
+    #[cfg(not(windows))]
+    let opened = parent.open_dir_child(name);
+    // Windows: held from this first open until it is removed through the same handle, so it
+    // cannot be moved while it is emptied (S1208 SF review r7).
+    #[cfg(windows)]
+    let opened = parent.pin_dir_child(name);
+    let child = match opened {
         Ok(dir) => dir,
         Err(e) if is_missing(&e) => {
             reset_ledger(&store.history_root);
@@ -708,10 +728,15 @@ fn clear_locked(store: &Store) -> Result<(), String> {
         }
         Err(e) => return Err(map_io(e)),
     };
-    clear_contents(&child)?;
-    if parent.same_dir(name, &child)? {
-        parent.unlink(name, true).map_err(map_io)?;
+    #[cfg(not(windows))]
+    {
+        clear_contents(&child)?;
+        if parent.same_dir(name, &child)? {
+            parent.unlink(name, true).map_err(map_io)?;
+        }
     }
+    #[cfg(windows)]
+    child.remove_pinned().map_err(map_io)?;
     reset_ledger(&store.history_root);
     Ok(())
 }
@@ -830,7 +855,7 @@ fn prune_notes(notes: &Dir, now: u64, policy: &Policy, history_root: &Path) -> R
             ChargeKind::Snap => {
                 let name = format!("{}.snap", charge.id);
                 if dir.classify(OsStr::new(&name)).ok() == Some(Kind::File) {
-                    dir.unlink(OsStr::new(&name), false).map_err(map_io)?;
+                    dir.remove_file(OsStr::new(&name)).map_err(map_io)?;
                 }
             }
         }
@@ -956,7 +981,7 @@ fn expire_tree(dir: &Dir, cutoff: u64, interval_ms: u64) -> Result<(), String> {
             Ok(Kind::File) => {
                 if let Some(id) = label.strip_suffix(".snap").and_then(|text| text.parse::<u64>().ok()) {
                     if id < cutoff {
-                        dir.unlink(&name, false).map_err(map_io)?;
+                        dir.remove_file(&name).map_err(map_io)?;
                     }
                 }
             }
@@ -1028,7 +1053,7 @@ fn drop_obsolete_meta(dir: &Dir) -> Result<(), String> {
     if !snaps && !pending {
         for name in ["clock", "pending.due", "pending.at"] {
             if dir.classify(OsStr::new(name)).ok() == Some(Kind::File) {
-                dir.unlink(OsStr::new(name), false).map_err(map_io)?;
+                dir.remove_file(OsStr::new(name)).map_err(map_io)?;
             }
         }
     }
@@ -1272,6 +1297,7 @@ fn newest_text(dir: &Dir) -> Result<Option<String>, String> {
     read_file_opt(dir, &format!("{id}.snap"))
 }
 
+#[cfg(not(windows))]
 fn write_text_snap(dir: &Dir, now: u64, text: &str) -> Result<u64, String> {
     let mut id = now;
     loop {
@@ -1295,6 +1321,39 @@ fn write_text_snap(dir: &Dir, now: u64, text: &str) -> Result<u64, String> {
     }
 }
 
+/// Windows (S1208 SF review r7): the text is staged once, in a temp held from its creation
+/// ([`stage_bytes`]), and published through that handle under the first free id from `now`, never
+/// over a snapshot: an id taken after it was checked moves on to the next. A failure removes the
+/// temp through its handle.
+#[cfg(windows)]
+fn write_text_snap(dir: &Dir, now: u64, text: &str) -> Result<u64, String> {
+    let staged = stage_bytes(dir, &format!("{now}.snap"), text.as_bytes())?;
+    let fail = |err: String| -> Result<u64, String> {
+        let _ = crate::win::dispose(&staged);
+        Err(err)
+    };
+    let mut id = now;
+    loop {
+        let name = format!("{id}.snap");
+        match dir.classify(OsStr::new(&name)) {
+            Err(err) if is_missing(&err) => match dir.publish(&staged, OsStr::new(&name), false) {
+                Ok(()) => return Ok(id),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return fail(map_io(err)),
+            },
+            Ok(Kind::File) => {}
+            Ok(Kind::Symlink) => return fail("snapshot path is a symlink".into()),
+            Ok(_) => return fail("snapshot path is not a file".into()),
+            Err(err) => return fail(map_io(err)),
+        }
+        let next = id.saturating_add(1);
+        if next == id {
+            return fail("snapshot id overflow".into());
+        }
+        id = next;
+    }
+}
+
 fn write_clock(dir: &Dir, now: u64) -> Result<(), String> {
     write_bytes(dir, "clock", now.to_string().as_bytes())
 }
@@ -1315,7 +1374,7 @@ fn copy_pending_time(src: &Dir, dst: &Dir, name: &str) -> Result<(), String> {
         Some(value) => write_bytes(dst, name, value.to_string().as_bytes()),
         None => {
             if dst.classify(OsStr::new(name)).ok() == Some(Kind::File) {
-                dst.unlink(OsStr::new(name), false).map_err(map_io)?;
+                dst.remove_file(OsStr::new(name)).map_err(map_io)?;
             }
             Ok(())
         }
@@ -1325,12 +1384,13 @@ fn copy_pending_time(src: &Dir, dst: &Dir, name: &str) -> Result<(), String> {
 fn clear_pending(dir: &Dir) -> Result<(), String> {
     for name in ["pending.snap", "pending.due", "pending.at"] {
         if dir.classify(OsStr::new(name)).ok() == Some(Kind::File) {
-            dir.unlink(OsStr::new(name), false).map_err(map_io)?;
+            dir.remove_file(OsStr::new(name)).map_err(map_io)?;
         }
     }
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn write_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> Result<(), String> {
     match dir.classify(OsStr::new(name)) {
         Ok(Kind::Symlink) => return Err("file recovery refused to follow a symlink".into()),
@@ -1345,6 +1405,44 @@ fn write_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> Result<(), String> {
     dir.rename_child(OsStr::new(&tmp), dir, OsStr::new(name))
         .map_err(map_io)?;
     Ok(())
+}
+
+/// Windows (S1208 SF review r7): `bytes` staged in a temp held from its creation ([`stage_bytes`])
+/// and put at `name` through that handle, so what is published is what Grove wrote; a failure
+/// removes the temp through its handle, never a file at its name.
+#[cfg(windows)]
+fn write_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> Result<(), String> {
+    match dir.classify(OsStr::new(name)) {
+        Ok(Kind::Symlink) => return Err("file recovery refused to follow a symlink".into()),
+        Ok(Kind::Dir) => return Err("snapshot path is not a file".into()),
+        Ok(Kind::File) | Ok(Kind::Other) | Err(_) => {}
+    }
+    let staged = stage_bytes(dir, name, bytes)?;
+    if let Err(err) = dir.publish(&staged, OsStr::new(name), true) {
+        let _ = crate::win::dispose(&staged);
+        return Err(map_io(err));
+    }
+    Ok(())
+}
+
+/// Windows: `bytes` in a new temp for `name`, created only while its name is free and held from
+/// then on ([`Dir::create_held`]: no other program can write to it, rename it or delete it while
+/// Grove has it), written and flushed. A failure after it was made removes it through its handle.
+#[cfg(windows)]
+fn stage_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> Result<File, String> {
+    let tmp = format!(".{}.{}.tmp", name.trim_start_matches('.'), std::process::id());
+    let file = dir.create_held(OsStr::new(&tmp)).map_err(map_io)?;
+    let written = (|| {
+        (&file).write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(err) = written {
+        let _ = crate::win::dispose(&file);
+        return Err(err.to_string());
+    }
+    #[cfg(test)]
+    crate::fsutil::fire_step("history-staged", Path::new(&tmp));
+    Ok(file)
 }
 
 fn read_file(dir: &Dir, name: &str) -> Result<String, String> {
@@ -1473,6 +1571,7 @@ fn merge_dirs(src: &Dir, dst: &Dir) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn clear_contents(dir: &Dir) -> Result<(), String> {
     for name in dir.entries().map_err(map_io)? {
         match dir.classify(&name).map_err(map_io)? {
@@ -1491,6 +1590,7 @@ fn clear_contents(dir: &Dir) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn remove_empty(dir: &Dir) -> Result<(), String> {
     for name in dir.entries().map_err(map_io)? {
         if dir.classify(&name).ok() == Some(Kind::Dir) {
@@ -1504,13 +1604,31 @@ fn remove_empty(dir: &Dir) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows (S1208 SF review r7): each folder the listing saw is opened relative to `dir`, checked
+/// to be the folder listed, and held so that it cannot be moved while it is emptied; it is removed
+/// through that handle once empty. A folder put at a listed name since makes this fail.
+#[cfg(windows)]
+fn remove_empty(dir: &Dir) -> Result<(), String> {
+    for listed in crate::win::list_ids_at(&dir.file).map_err(map_io)? {
+        if !matches!(listed.kind(), crate::win::ChildKind::Folder) {
+            continue;
+        }
+        let child = Dir { file: crate::win::pin_folder_at(&dir.file, &listed.name, Some(&listed)).map_err(map_io)? };
+        remove_empty(&child)?;
+        if child.entries().map_err(map_io)?.is_empty() {
+            crate::win::dispose(&child.file).map_err(map_io)?;
+        }
+    }
+    Ok(())
+}
+
 fn sweep_tmps(dir: &Dir) {
     let Ok(names) = dir.entries() else { return };
     for name in names {
         let label = name.to_string_lossy();
         if label.starts_with('.') && label.ends_with(".tmp") && dir.classify(&name).ok() == Some(Kind::File)
         {
-            let _ = dir.unlink(&name, false);
+            let _ = dir.remove_file(&name);
         }
     }
 }
@@ -1537,6 +1655,7 @@ pub(crate) struct Dir {
     file: File,
 }
 
+#[cfg(not(windows))]
 impl Dir {
     fn same_dir(&self, name: &OsStr, child: &Dir) -> Result<bool, String> {
         let again = match self.open_dir_child(name) {
@@ -1704,6 +1823,11 @@ impl Dir {
         Ok(file)
     }
 
+    /// Remove the file `name`: `unlinkat`, as before.
+    pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        self.unlink(name, false)
+    }
+
     fn open_at(&self, name: &OsStr, flags: i32) -> io::Result<i32> {
         let c = c_name(name)?;
         let fd = unsafe { openat(self.raw(), c.as_ptr(), flags, 0o644) };
@@ -1775,32 +1899,37 @@ impl Dir {
         crate::win::list_at(&self.file)
     }
 
-    pub(crate) fn unlink(&self, name: &OsStr, directory: bool) -> io::Result<()> {
-        match crate::win::remove_at(&self.file, name, directory) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            other => other,
-        }
+    /// Remove the file `name` when it is one, through the handle it is told apart with
+    /// ([`crate::win::remove_file_at`]; S1208 SF review r7): a folder, a link or nothing there is
+    /// left.
+    pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        crate::win::remove_file_at(&self.file, name, None).map(drop)
     }
 
-    pub(crate) fn rename_child(&self, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
-        rename_at(self, from, to_dir, to)
+    /// A new file `name` for writing, only while nothing has the name, held from then on: no other
+    /// program can write to it, rename it or delete it while it is open ([`crate::win::create_held_at`];
+    /// S1208 SF review r7). Published with [`Self::publish`] or removed with [`crate::win::dispose`].
+    pub(crate) fn create_held(&self, name: &OsStr) -> io::Result<File> {
+        crate::win::create_held_at(&self.file, name)
     }
 
-    /// Rename `from` to `to` in this folder only if `to` doesn't exist, in one step.
-    pub(crate) fn rename_noreplace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
-        crate::win::rename_at(&self.file, from, &self.file, to, false)
+    /// Give the open file `file` ([`Self::create_held`]) the name `name` in this folder through its
+    /// handle; `replace` replaces a file there, otherwise one there is `AlreadyExists`.
+    pub(crate) fn publish(&self, file: &File, name: &OsStr, replace: bool) -> io::Result<()> {
+        crate::win::rename_handle(file, &self.file, name, replace)
     }
 
-    /// Windows cannot swap two names in one step: always `Ok(false)`, as on a Linux file system
-    /// without `RENAME_EXCHANGE`.
-    pub(crate) fn exchange(&self, a: &OsStr, b: &OsStr) -> io::Result<bool> {
-        let _ = (a, b);
-        Ok(false)
+    /// The folder `name`, opened to be removed ([`crate::win::pin_folder_at`]): never through a
+    /// link, and no other program can move or delete it while it is open.
+    fn pin_dir_child(&self, name: &OsStr) -> io::Result<Self> {
+        Ok(Self { file: crate::win::pin_folder_at(&self.file, name, None)? })
     }
 
-    /// A new file, never through a link already put at the name.
-    pub(crate) fn create_new(&self, name: &OsStr) -> io::Result<File> {
-        crate::win::create_file_at(&self.file, name)
+    /// Empty this folder ([`Self::pin_dir_child`]) and remove it, through its handle
+    /// ([`crate::win::remove_children`]).
+    fn remove_pinned(self) -> io::Result<()> {
+        crate::win::remove_children(&self.file, Path::new(""))?;
+        crate::win::dispose(&self.file)
     }
 
     pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<File> {
@@ -1812,9 +1941,11 @@ impl Dir {
     }
 }
 
+/// Windows: never replaces (S1208 SF review r7). Every caller has just found the destination name
+/// free; a file or folder that appears there meanwhile makes the move fail and stays.
 #[cfg(windows)]
 fn rename_at(from_dir: &Dir, from: &OsStr, to_dir: &Dir, to: &OsStr) -> io::Result<()> {
-    crate::win::rename_at(&from_dir.file, from, &to_dir.file, to, true)
+    crate::win::rename_at(&from_dir.file, from, &to_dir.file, to, false)
 }
 
 #[cfg(unix)]
@@ -2492,13 +2623,13 @@ mod tests {
         if moved {
             crate::fsutil::junction(&outside.path, &hist.path.join("a"));
         }
-        let mut file = held.create_new(OsStr::new("x")).unwrap();
+        let mut file = held.create_held(OsStr::new("x")).unwrap();
         file.write_all(b"x").unwrap();
-        drop(file);
         held.mkdir(OsStr::new("y")).unwrap();
-        held.rename_noreplace(OsStr::new("x"), OsStr::new("z")).unwrap();
+        held.publish(&file, OsStr::new("z"), false).unwrap();
+        drop(file);
         assert_eq!(held.entries().unwrap().len(), 2);
-        held.unlink(OsStr::new("z"), false).unwrap();
+        held.remove_file(OsStr::new("z")).unwrap();
         let home = hist.path.join(if moved { "moved/b" } else { "a/b" });
         assert!(home.join("y").is_dir() && !home.join("z").exists());
         assert!(files_under(&outside.path) == vec!["dir:b".to_string()], "{:?}", files_under(&outside.path));
@@ -3387,5 +3518,40 @@ mod tests {
         assert!(safeguard_text("short", Some(big)).is_none());
         assert!(safeguard_text("same", Some("same".into())).is_none());
         assert_eq!(safeguard_text("new", Some("old".into())).as_deref(), Some("old"));
+    }
+
+    /// S1208 SF review r7 (Windows): a snapshot File recovery keeps (here before a restore) is
+    /// staged in a temp no other program can write to, rename or delete, and is published through
+    /// its handle under an id nothing has, never over a snapshot that appeared at its id after the
+    /// check: that one stays, and the text goes to the next id. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_preserved_snapshot_is_held_until_published_and_never_replaces_one_on_windows() {
+        let hist = tmp_dir("hist-held");
+        let vault = tmp_dir("hist-held-vault");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let tried = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (seen, root) = (std::rc::Rc::clone(&tried), hist.path.clone());
+        crate::fsutil::on_step(
+            "history-staged",
+            Some(Box::new(move |tmp| {
+                let name = tmp.file_name().unwrap().to_string_lossy().into_owned();
+                let rel = files_under(&root).into_iter().find(|f| f.ends_with(&format!("/{name}"))).expect("the staged temp");
+                let temp = root.join(&rel);
+                assert!(fs::OpenOptions::new().write(true).open(&temp).is_err(), "written");
+                assert!(fs::rename(&temp, temp.with_file_name("moved.snap")).is_err(), "renamed");
+                assert!(fs::remove_file(&temp).is_err(), "removed");
+                fs::write(temp.with_file_name("1000.snap"), "planted").unwrap();
+                seen.set(seen.get() + 1);
+            })),
+        );
+        preserve(&store, "A.md", "kept\n", 1000, &fast()).unwrap();
+        crate::fsutil::on_step("history-staged", None);
+        assert_eq!(tried.get(), 1);
+        let files = files_under(&hist.path);
+        let snap = |id: u64| files.iter().find(|f| f.ends_with(&format!("/{id}.snap"))).map(|f| fs::read_to_string(hist.path.join(f)).unwrap());
+        assert_eq!(snap(1000).as_deref(), Some("planted"));
+        assert_eq!(snap(1001).as_deref(), Some("kept\n"));
+        assert!(!files.iter().any(|f| f.ends_with(".tmp") || f.ends_with("moved.snap")), "{files:?}");
     }
 }

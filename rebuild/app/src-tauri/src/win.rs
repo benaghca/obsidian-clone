@@ -1,8 +1,9 @@
 //! Windows forms of the few file system calls Grove makes that std has no stable form of: a
 //! rename that never replaces, a file's identity, the local time, whether a process is running,
 //! an open that does not follow a link, and the `openat` family (a name opened, created, removed
-//! or renamed relative to an open folder's handle). Plain `kernel32` and `ntdll` declarations
-//! (std links both on every Windows target); no crate. Compiled on Windows only (`lib.rs`).
+//! or renamed relative to an open folder's handle). Plain `kernel32`, `advapi32` and `ntdll`
+//! declarations (std links them on every Windows target); no crate. Compiled on Windows only
+//! (`lib.rs`).
 
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -75,8 +76,16 @@ const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x2;
 // FILE_INFO_BY_HANDLE_CLASS values for GetFileInformationByHandleEx.
 const FILE_BASIC_INFO: u32 = 0;
 const FILE_ATTRIBUTE_TAG_INFO: u32 = 9;
+const FILE_ID_BOTH_DIRECTORY_INFO: u32 = 10;
+const FILE_ID_BOTH_DIRECTORY_RESTART_INFO: u32 = 11;
 const FILE_FULL_DIRECTORY_INFO: u32 = 14;
 const FILE_FULL_DIRECTORY_RESTART_INFO: u32 = 15;
+const FILE_ID_INFO: u32 = 18;
+const FILE_ID_EXTD_DIRECTORY_INFO: u32 = 19;
+const FILE_ID_EXTD_DIRECTORY_RESTART_INFO: u32 = 20;
+// `RegGetValueW`: the local machine's hive, a string value.
+const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+const RRF_RT_REG_SZ: u32 = 0x2;
 // What a Windows without POSIX deletes answers `FileDispositionInformationEx` with.
 const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002_u32 as i32;
 const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
@@ -160,6 +169,12 @@ struct BasicInfo {
 }
 
 #[repr(C)]
+struct FileIdInfo {
+    volume: u64,
+    id: [u8; 16],
+}
+
+#[repr(C)]
 struct AttributeTagInfo {
     attributes: u32,
     reparse_tag: u32,
@@ -174,6 +189,11 @@ extern "system" {
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
     fn GetFileInformationByHandleEx(file: *mut c_void, class: u32, info: *mut c_void, size: u32) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegGetValueW(key: *mut c_void, subkey: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, size: *mut u32) -> i32;
 }
 
 #[link(name = "ntdll")]
@@ -250,10 +270,72 @@ pub fn page_file_id(file: &File) -> io::Result<(u64, u64)> {
     Ok((volume, crate::fsutil::fold_53(index)))
 }
 
-/// Whether two paths name one file or folder (the same volume and file index).
-pub fn same_file(a: &Path, b: &Path) -> bool {
-    let id = |path: &Path| OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).and_then(|f| file_id(&f));
-    matches!((id(a), id(b)), (Ok(x), Ok(y)) if x == y)
+/// A file's or folder's identity, as an open handle and a folder listing both give it (S1208 SF
+/// review r7): its volume and file id, 128 bits where the file system gives them (`FileIdInfo`;
+/// ReFS ids do not fit 64 bits), else the 64-bit index. `wide` says which; identities read the two
+/// ways never match.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Key {
+    wide: bool,
+    volume: u64,
+    id: u128,
+}
+
+fn key_of(file: &File, wide: bool) -> io::Result<Key> {
+    if !wide {
+        let (volume, index) = file_id(file)?;
+        return Ok(Key { wide, volume, id: u128::from(index) });
+    }
+    let mut info = FileIdInfo { volume: 0, id: [0; 16] };
+    let size = std::mem::size_of::<FileIdInfo>() as u32;
+    let out = (&mut info as *mut FileIdInfo).cast::<c_void>();
+    if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FILE_ID_INFO, out, size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Key { wide, volume: info.volume, id: u128::from_le_bytes(info.id) })
+}
+
+/// The identity of the file or folder `file` is open on ([`Key`]).
+pub fn file_key(file: &File) -> io::Result<Key> {
+    key_of(file, true).or_else(|_| key_of(file, false))
+}
+
+/// Whether `a` and `b` name one entry (the same identity), each opened relative to its held
+/// folder without following a link (S1208 SF review r7: a case-only rename's check, made once both
+/// folders are held, never by path).
+pub fn same_entry(a: &Path, b: &Path) -> bool {
+    let key = |path: &Path| -> io::Result<Key> {
+        let (dir, name) = parent_and_name(path)?;
+        file_key(&open_at(&dir, name, 0, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?)
+    };
+    matches!((key(a), key(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// This Windows installation's `MachineGuid` (written when Windows is installed), or `None` when
+/// it cannot be read (S1208 SF review r7: what tells this PC's temps and asides from another's).
+pub fn machine_guid() -> Option<String> {
+    let text = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (subkey, value) = (text(r"SOFTWARE\Microsoft\Cryptography"), text("MachineGuid"));
+    let mut buffer = [0u16; 128];
+    let mut size = (buffer.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE as *mut c_void,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let length = (size as usize / 2).min(buffer.len());
+    let guid = String::from_utf16_lossy(&buffer[..length]);
+    let guid = guid.trim_end_matches('\0').trim();
+    (!guid.is_empty()).then(|| guid.to_string())
 }
 
 /// An open file's volume, file index and change time (`ChangeTime`, the `ctime` of Windows: any
@@ -300,7 +382,7 @@ fn parent_and_name(path: &Path) -> io::Result<(Rc<File>, &OsStr)> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no name to open"));
     };
-    if let Some(dir) = held_folder(parent) {
+    if let Some(dir) = held_folder(parent)? {
         return Ok((dir, name));
     }
     let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
@@ -406,6 +488,11 @@ impl Held {
     pub fn rename(&self, to: &Path) -> io::Result<()> {
         rename_open(&self.file, to, false)
     }
+
+    /// Whether the held file is the entry `listed` saw (the same identity; S1208 SF review r7).
+    pub fn is(&self, listed: &Listed) -> bool {
+        key_of(&self.file, listed.key.wide).is_ok_and(|key| key == listed.key)
+    }
 }
 
 /// The vault root `root` (opened by its path, following links: the trusted anchor, as history's
@@ -443,11 +530,12 @@ pub fn hold_folders(root: &Path, names: &[&OsStr], create: bool) -> io::Result<F
         let below = paths.last().expect("the root's path").join(name);
         paths.push(below);
     }
+    let ids = held.iter().map(file_key).collect::<io::Result<Vec<Key>>>()?;
     let held: Vec<Rc<File>> = held.into_iter().map(Rc::new).collect();
     HELD.with(|registry| {
         let mut registry = registry.borrow_mut();
-        for (at, (path, dir)) in paths.iter().zip(&held).enumerate() {
-            registry.push(Entry { key: key(path), dir: Rc::clone(dir), root: at == 0 });
+        for (at, ((path, dir), id)) in paths.iter().zip(&held).zip(ids).enumerate() {
+            registry.push(Entry { key: key(path), dir: Rc::clone(dir), id, root: at == 0 });
         }
     });
     let path = paths.pop().expect("the root's path");
@@ -471,10 +559,11 @@ fn open_held_folder(dir: &File, name: &OsStr) -> io::Result<File> {
 }
 
 /// One held folder in the registry: the path it was reached by, as [`key`] spells it; its handle;
-/// whether it is a vault root ([`hold_folders`]'s first folder).
+/// its identity ([`file_key`]); whether it is a vault root ([`hold_folders`]'s first folder).
 struct Entry {
     key: String,
     dir: Rc<File>,
+    id: Key,
     root: bool,
 }
 
@@ -487,7 +576,9 @@ thread_local! {
 /// prefix dropped (`\\?\C:\…` as `C:\…`, `\\?\UNC\server\…` as `\\server\…`), no trailing
 /// separator, and upper case, as Windows compares names. Another spelling of the same folder
 /// (a short 8.3 name, another drive letter or share for it) is not recognised: a change there in
-/// a held vault is refused ([`change_at`]), a read goes by path.
+/// a held vault is refused ([`change_at`]), a read goes by path. Two folders whose names differ in
+/// case only (a case-sensitive folder) have one key: while both are held, the key is ambiguous and
+/// every call on it is refused ([`find`]; S1208 SF review r7).
 fn key(path: &Path) -> String {
     let text = path.as_os_str().to_string_lossy().replace('/', "\\");
     let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -509,9 +600,14 @@ fn key(path: &Path) -> String {
 /// keeps its handle, so a change made through the handle still lands in it; a later read by path
 /// through it does not. A change in a folder of a held vault that is not itself held is refused; a
 /// read there goes by path (other work during a change, such as reindexing a moved folder). Folders
-/// are matched by path spelling (`key`: case, separators and the `\\?\` prefix ignored), not
-/// by identity: another name for a held folder (an 8.3 name, another mapping) is not recognized.
-/// Paths outside every held vault go by path, as before.
+/// are found by path spelling (`key`: case, separators and the `\\?\` prefix ignored). A spelling
+/// two different held folders share (names that differ in case only, in a case-sensitive folder)
+/// is refused for reads and changes alike, never resolved to either (S1208 SF review r7). A change
+/// at a path outside every held vault's spelling is checked by identity: when the folder it is in,
+/// or one above, opened by its path, is a held folder (an 8.3 name, another drive letter or share
+/// for it, a link to it), the change is refused. That check goes by path and can be raced; reads
+/// outside the vault's spelling are not checked. Paths outside every held vault go by path, as
+/// before.
 pub struct FolderHold {
     held: Vec<Rc<File>>,
     path: PathBuf,
@@ -527,26 +623,27 @@ impl FolderHold {
         self.held.last().expect("a hold holds a folder")
     }
 
-    /// The names in the deepest folder held and what each is ([`classify_at`]), listed and told
-    /// apart through its handle. A name that cannot be classified (gone, or refused) is left out.
-    pub fn children(&self) -> io::Result<Vec<(OsString, ChildKind)>> {
-        let dir = self.last();
-        let mut out = Vec::new();
-        for name in list_at(dir)? {
-            if let Ok(kind) = classify_at(dir, &name) {
-                out.push((name, kind));
-            }
-        }
-        Ok(out)
+    /// The entries in the deepest folder held, each with what it is and its identity as the
+    /// listing read them through its handle ([`list_ids_at`]; S1208 SF review r7).
+    pub fn children(&self) -> io::Result<Vec<Listed>> {
+        list_ids_at(self.last())
+    }
+
+    /// Remove the file `listed` in the deepest folder held, only while it is still the file
+    /// listed: [`remove_file_at`] (S1208 SF review r7). `Ok(false)`: it was left.
+    pub fn remove_listed_file(&self, listed: &Listed) -> io::Result<bool> {
+        remove_file_at(self.last(), &listed.name, Some(listed))
     }
 
     /// The folder `name` in the deepest folder held, opened relative to its handle (never by
     /// path, never through a link or junction) and held the same way (S1208 SF review r6: a walk
     /// goes on from the handle it listed).
     pub fn descend(&self, name: &OsStr) -> io::Result<FolderHold> {
-        let next = Rc::new(open_held_folder(self.last(), name)?);
+        let next = open_held_folder(self.last(), name)?;
+        let id = file_key(&next)?;
+        let next = Rc::new(next);
         let path = self.path.join(name);
-        HELD.with(|registry| registry.borrow_mut().push(Entry { key: key(&path), dir: Rc::clone(&next), root: false }));
+        HELD.with(|registry| registry.borrow_mut().push(Entry { key: key(&path), dir: Rc::clone(&next), id, root: false }));
         Ok(FolderHold { held: vec![next], path })
     }
 }
@@ -559,15 +656,64 @@ impl Drop for FolderHold {
     }
 }
 
-/// The held handle of the folder `dir`, when a [`FolderHold`] on this thread holds it.
-fn held_folder(dir: &Path) -> Option<Rc<File>> {
-    let wanted = key(dir);
-    HELD.with(|registry| registry.borrow().iter().rev().find(|entry| entry.key == wanted).map(|entry| Rc::clone(&entry.dir)))
+/// What the registry holds under one [`key`].
+enum Found {
+    Nothing,
+    One(Rc<File>),
+    /// Held folders with this spelling that are not one folder (S1208 SF review r7).
+    Ambiguous,
 }
 
-/// Whether a [`FolderHold`] on this thread holds the folder `dir`.
+fn find(wanted: &str) -> Found {
+    HELD.with(|registry| {
+        let registry = registry.borrow();
+        let mut hits = registry.iter().rev().filter(|entry| entry.key == wanted);
+        let Some(first) = hits.next() else {
+            return Found::Nothing;
+        };
+        if hits.all(|entry| entry.id == first.id) {
+            Found::One(Rc::clone(&first.dir))
+        } else {
+            Found::Ambiguous
+        }
+    })
+}
+
+fn ambiguous(dir: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{} names two different folders held for this change (names that differ in case only); nothing was done", dir.display()),
+    )
+}
+
+/// The held handle of the folder `dir`, when a [`FolderHold`] on this thread holds it; refused
+/// when its spelling names two different held folders ([`Found::Ambiguous`]).
+fn held_folder(dir: &Path) -> io::Result<Option<Rc<File>>> {
+    match find(&key(dir)) {
+        Found::Nothing => Ok(None),
+        Found::One(held) => Ok(Some(held)),
+        Found::Ambiguous => Err(ambiguous(dir)),
+    }
+}
+
+/// Whether a [`FolderHold`] on this thread holds the folder `dir` (and no other folder with its
+/// spelling).
 pub fn is_held(dir: &Path) -> bool {
-    held_folder(dir).is_some()
+    matches!(find(&key(dir)), Found::One(_))
+}
+
+/// Refused when a change at `path` would be: its folder is in a held vault but not held, its
+/// spelling is ambiguous, or it is a held folder reached by another name ([`change_at`]).
+pub fn check_change(path: &Path) -> io::Result<()> {
+    change_at(path).map(drop)
+}
+
+/// Whether `dir` or a folder above it, each opened by its path (following links, as Windows
+/// resolves a path), is one of `held` (S1208 SF review r7: a held folder reached by another name).
+fn aliased(dir: &Path, held: &[Key]) -> bool {
+    dir.ancestors()
+        .filter(|at| !at.as_os_str().is_empty())
+        .any(|at| open_folder(at).and_then(|folder| file_key(&folder)).is_ok_and(|id| held.contains(&id)))
 }
 
 /// For a change at `path`: its held folder and its last name; an error when that folder is in a
@@ -577,20 +723,29 @@ fn change_at(path: &Path) -> io::Result<Option<(Rc<File>, &OsStr)>> {
         return Ok(None);
     };
     let wanted = key(parent);
-    HELD.with(|registry| {
+    match find(&wanted) {
+        Found::One(held) => return Ok(Some((held, name))),
+        Found::Ambiguous => return Err(ambiguous(parent)),
+        Found::Nothing => {}
+    }
+    let (inside, held) = HELD.with(|registry| {
         let registry = registry.borrow();
-        if let Some(entry) = registry.iter().rev().find(|entry| entry.key == wanted) {
-            return Ok(Some((Rc::clone(&entry.dir), name)));
-        }
         let inside = registry.iter().any(|entry| entry.root && (wanted == entry.key || wanted.starts_with(&format!("{}\\", entry.key))));
-        if inside {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{} is in the vault but not held for this change", parent.display()),
-            ));
-        }
-        Ok(None)
-    })
+        (inside, registry.iter().map(|entry| entry.id).collect::<Vec<Key>>())
+    });
+    if inside {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is in the vault but not held for this change", parent.display()),
+        ));
+    }
+    if !held.is_empty() && aliased(parent, &held) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is a vault folder reached by another name; nothing was changed", parent.display()),
+        ));
+    }
+    Ok(None)
 }
 
 /// A new file at `path`, only while nothing has the name, for writing and reading, with `DELETE`
@@ -600,7 +755,13 @@ fn change_at(path: &Path) -> io::Result<Option<(Rc<File>, &OsStr)>> {
 /// handle, never through a link already at the name.
 pub fn create_held(path: &Path) -> io::Result<File> {
     let (dir, name) = change_parent_and_name(path)?;
-    open_at_shared(&dir, name, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_CREATE, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, FILE_SHARE_READ)
+    create_held_at(&dir, name)
+}
+
+/// [`create_held`] for the name `name` in the open folder `dir` (file recovery and settings
+/// staging; S1208 SF review r7).
+pub fn create_held_at(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_at_shared(dir, name, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_CREATE, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, FILE_SHARE_READ)
 }
 
 /// The entry at `path` itself (never what a link leads to), read relative to its held folder:
@@ -650,18 +811,20 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Remove the file or folder at `path` with everything in it (S1208 SF review r6). Each folder is
-/// opened once, relative to the one above, with `DELETE` access and without sharing deletion, so
-/// no other program can move or delete it while Grove empties it; it is listed through that
-/// handle, and removed through that same handle once empty, never opened by its name again. Each
-/// file is removed through the handle it was opened with. A link or junction is removed itself,
-/// never followed. In a held folder relative to its handle.
+/// Remove the file or folder at `path` with everything in it (S1208 SF review r6, r7). The entry
+/// chosen is opened first and only once, relative to its held folder: a folder with `DELETE`
+/// access and without sharing deletion, so no other program can move or delete it while Grove
+/// empties it. Its entries are listed through that handle with their identities
+/// ([`remove_children`]); each is opened relative to it, checked to be the entry listed, held the
+/// same way, emptied the same way, and removed through its own handle, never opened by its name
+/// again. An entry put at a listed name after the listing makes the removal fail, and that entry
+/// is left. A link or junction is removed itself, never followed. `NotFound`: nothing is there.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     let (dir, name) = change_parent_and_name(path)?;
     let entry = open_pinned(&dir, name)?;
     #[cfg(test)]
     crate::fsutil::fire_step("pinned", path);
-    remove_pinned(&entry)
+    remove_pinned(&entry, path)
 }
 
 /// `name` in `dir` for [`remove_tree`]: a folder (or a link to one, itself) held against moves and
@@ -673,15 +836,81 @@ fn open_pinned(dir: &File, name: &OsStr) -> io::Result<File> {
     }
 }
 
-fn remove_pinned(entry: &File) -> io::Result<()> {
+/// Empty the open entry `entry` (`path`, for test steps) when it is a folder and not a link, then
+/// remove it through that handle.
+fn remove_pinned(entry: &File, path: &Path) -> io::Result<()> {
     let (attributes, tag) = attribute_tag(entry)?;
     let link = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & IO_REPARSE_TAG_NAME_SURROGATE != 0;
     if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && !link {
-        for name in list_at(entry)? {
-            remove_pinned(&open_pinned(entry, &name)?)?;
-        }
+        remove_children(entry, path)?;
     }
     dispose(entry)
+}
+
+/// Remove every entry of the open folder `dir` (`path`, for test steps), [`remove_tree`]'s way:
+/// listed with identities through `dir`'s handle, each opened relative to it ([`open_pinned`])
+/// and checked to be the entry listed before anything is done to it (S1208 SF review r7). `dir`
+/// is opened so that it cannot be moved meanwhile ([`open_pinned`], [`pin_folder_at`]).
+pub fn remove_children(dir: &File, path: &Path) -> io::Result<()> {
+    let children = list_ids_at(dir)?;
+    #[cfg(test)]
+    crate::fsutil::fire_step("pinned-listed", path);
+    for child in children {
+        let entry = open_pinned(dir, &child.name)?;
+        if key_of(&entry, child.key.wide)? != child.key {
+            return Err(changed(&path.join(&child.name)));
+        }
+        remove_pinned(&entry, &path.join(&child.name))?;
+    }
+    Ok(())
+}
+
+fn changed(path: &Path) -> io::Error {
+    io::Error::other(format!("{} changed after Grove listed it; it was left as it is", path.display()))
+}
+
+/// The folder `name` in `dir`, opened to be emptied and removed ([`remove_children`],
+/// [`dispose`]; S1208 SF review r7): never through a link or junction (refused,
+/// [`ERROR_CANT_RESOLVE_FILENAME`]), a file there is [`ERROR_DIRECTORY`], with `DELETE` access and
+/// without sharing deletion, so no other program can move or delete it while Grove has it.
+/// `listed`: it must be the entry that listing saw, or nothing is opened.
+pub fn pin_folder_at(dir: &File, name: &OsStr, listed: Option<&Listed>) -> io::Result<File> {
+    let file = open_at_shared(dir, name, DELETE | FILE_LIST_DIRECTORY | FILE_TRAVERSE, FILE_OPEN, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, FILE_SHARE_FOLDER)?;
+    let (attributes, tag) = attribute_tag(&file)?;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & IO_REPARSE_TAG_NAME_SURROGATE != 0 {
+        return Err(refused());
+    }
+    if let Some(listed) = listed {
+        if key_of(&file, listed.key.wide)? != listed.key {
+            return Err(changed(Path::new(&listed.name)));
+        }
+    }
+    Ok(file)
+}
+
+/// Remove the file `name` in `dir` when it is one (S1208 SF review r7): opened once, relative to
+/// `dir`, without following a link, with `DELETE` access; what it is is read through that handle,
+/// and a file is removed through it, so the file removed is the file judged. A folder, a link or
+/// junction, nothing there, or (with `listed`) an entry that is not the one listed, is left:
+/// `Ok(false)`.
+pub fn remove_file_at(dir: &File, name: &OsStr, listed: Option<&Listed>) -> io::Result<bool> {
+    let file = match open_at(dir, name, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let (attributes, tag) = attribute_tag(&file)?;
+    let link = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & IO_REPARSE_TAG_NAME_SURROGATE != 0;
+    if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 || link {
+        return Ok(false);
+    }
+    if let Some(listed) = listed {
+        if key_of(&file, listed.key.wide)? != listed.key {
+            return Ok(false);
+        }
+    }
+    dispose(&file)?;
+    Ok(true)
 }
 
 /// What one name in a folder is, as `history::Kind` tells them apart.
@@ -801,12 +1030,6 @@ pub fn open_file_at(dir: &File, name: &OsStr) -> io::Result<File> {
     open_child(dir, name, GENERIC_READ, 0)
 }
 
-/// A new file in `dir` for writing, only while nothing has the name (`O_CREAT|O_EXCL`): a link
-/// already there is `AlreadyExists`, never followed.
-pub fn create_file_at(dir: &File, name: &OsStr) -> io::Result<File> {
-    open_at(dir, name, GENERIC_WRITE, FILE_CREATE, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)
-}
-
 /// A new folder in `dir` (`mkdirat`); an existing name is `AlreadyExists`.
 pub fn create_folder_at(dir: &File, name: &OsStr) -> io::Result<()> {
     open_at(dir, name, FILE_LIST_DIRECTORY, FILE_CREATE, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT).map(drop)
@@ -816,13 +1039,17 @@ pub fn create_folder_at(dir: &File, name: &OsStr) -> io::Result<()> {
 pub fn classify_at(dir: &File, name: &OsStr) -> io::Result<ChildKind> {
     let file = open_at(dir, name, 0, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?;
     let (attributes, tag) = attribute_tag(&file)?;
-    Ok(if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & IO_REPARSE_TAG_NAME_SURROGATE != 0 {
+    Ok(kind_of(attributes, tag))
+}
+
+fn kind_of(attributes: u32, tag: u32) -> ChildKind {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & IO_REPARSE_TAG_NAME_SURROGATE != 0 {
         ChildKind::Link
     } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         ChildKind::Folder
     } else {
         ChildKind::File
-    })
+    }
 }
 
 /// Remove `name` from `dir` (`unlinkat`): a link itself, never what it leads to. `folder`
@@ -861,8 +1088,9 @@ pub fn rename_at(dir: &File, from: &OsStr, to_dir: &File, to: &OsStr, replace: b
 }
 
 /// Rename the file `source` is open on (with `DELETE` access) to `to` in `to_dir`, through that
-/// handle (`FileRenameInformation`).
-fn rename_handle(source: &File, to_dir: &File, to: &OsStr, replace: bool) -> io::Result<()> {
+/// handle (`FileRenameInformation`): exactly that file moves, whatever has its old name. `replace`
+/// replaces a file at `to`; without it one there is `AlreadyExists` and both stay.
+pub fn rename_handle(source: &File, to_dir: &File, to: &OsStr, replace: bool) -> io::Result<()> {
     let target = nt_name(to)?;
     let offset = std::mem::offset_of!(RenameInformation, name);
     let bytes = target.len() * 2;
@@ -906,6 +1134,72 @@ pub fn list_at(dir: &File) -> io::Result<Vec<OsString>> {
         for name in crate::fsutil::full_dir_names(bytes)? {
             if name != [dot] && name != [dot, dot] {
                 names.push(OsString::from_wide(&name));
+            }
+        }
+    }
+}
+
+/// One entry of a folder as [`list_ids_at`] read it (S1208 SF review r7): its name, and what it
+/// was and its identity at that moment.
+pub struct Listed {
+    pub name: OsString,
+    attributes: u32,
+    tag: u32,
+    key: Key,
+}
+
+impl Listed {
+    /// What it was when listed ([`classify_at`]'s answer, from the listing itself).
+    pub fn kind(&self) -> ChildKind {
+        kind_of(self.attributes, self.tag)
+    }
+}
+
+/// The entries in the open folder `dir`, read through its handle (never its path), without `.`
+/// and `..`, each with its attributes, reparse tag and identity as the listing gives them
+/// (`FileIdExtdDirectoryInfo`, or `FileIdBothDirectoryInfo` where the file system has no 128-bit
+/// ids), so an entry opened later by its name can be checked to be the one listed (S1208 SF review
+/// r7). Starts from the first entry every time.
+pub fn list_ids_at(dir: &File) -> io::Result<Vec<Listed>> {
+    match list_records(dir, true) {
+        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER, ERROR_INVALID_LEVEL:
+        // no 128-bit ids here.
+        Err(err) if matches!(err.raw_os_error(), Some(1 | 50 | 87 | 124)) => list_records(dir, false),
+        other => other,
+    }
+}
+
+fn list_records(dir: &File, wide: bool) -> io::Result<Vec<Listed>> {
+    let volume = key_of(dir, wide)?.volume;
+    let (mut class, next) = if wide {
+        (FILE_ID_EXTD_DIRECTORY_RESTART_INFO, FILE_ID_EXTD_DIRECTORY_INFO)
+    } else {
+        (FILE_ID_BOTH_DIRECTORY_RESTART_INFO, FILE_ID_BOTH_DIRECTORY_INFO)
+    };
+    let mut buffer = vec![0u64; 8192];
+    let size = (buffer.len() * 8) as u32;
+    let dot = u16::from(b'.');
+    let mut out = Vec::new();
+    loop {
+        // Zeroed each time, as in `list_at`.
+        buffer.fill(0);
+        if unsafe { GetFileInformationByHandleEx(dir.as_raw_handle(), class, buffer.as_mut_ptr().cast(), size) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                return Ok(out);
+            }
+            return Err(err);
+        }
+        class = next;
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len() * 8) };
+        for record in crate::fsutil::dir_records(bytes, wide)? {
+            if record.name != [dot] && record.name != [dot, dot] {
+                out.push(Listed {
+                    name: OsString::from_wide(&record.name),
+                    attributes: record.attributes,
+                    tag: record.tag,
+                    key: Key { wide, volume, id: record.id },
+                });
             }
         }
     }

@@ -391,9 +391,22 @@ enum WriteOutcome {
     /// An ordinary save was written, and another writer's version that replaced the base just
     /// before it is kept as the conflicted copy `copy` (S1208 RA review r3).
     Kept { rel: String, copy: String },
-    /// A save with no base was written, and a version it had not read is kept as the conflicted
-    /// copy `copy` (Windows only; S1208 SF review r6): saved, and the copy is announced.
-    SavedCopy { rel: String, copy: String },
+}
+
+/// Announce the versions a change kept ([`vault::Vault::take_kept`]; Windows only, S1208 SF review
+/// r6, r7): each conflicted copy to every window, this one too (only Grove knows of it until a
+/// watcher sees it), except `told`, which the reply itself names. A version that stays at a hidden
+/// aside name is logged with that name; the next vault open's recovery keeps it.
+fn announce_kept<R: tauri::Runtime>(window: &tauri::Window<R>, kept: Vec<Result<String, String>>, told: Option<&str>) {
+    for kept in kept {
+        match kept {
+            Ok(copy) if Some(copy.as_str()) == told => {}
+            Ok(copy) => {
+                let _ = window.emit("vault-changed", model::VaultChanged { kind: model::ChangeKind::Create, paths: vec![copy] });
+            }
+            Err(aside) => eprintln!("A version Grove's change displaced is kept at {aside} until the vault is opened again"),
+        }
+    }
 }
 
 fn disk_conflict_message(version: Option<vault::DiskVersion>, text: Option<&str>) -> String {
@@ -418,59 +431,66 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
     let (tx, rx) = std::sync::mpsc::channel();
     let approved: Vec<String> = approved.unwrap_or_default().iter().map(|text| history::normalize_editor(text)).collect();
     let fut = write_vault(&state, ticket, move |v| {
-        if let Some(asked) = vault.as_deref() {
-            if !v.serves(asked) {
-                return Err("file recovery is for a different vault".into());
-            }
-        }
-        let mut kept = None;
-        let mut kept_quietly = None;
-        let outcome = match expected {
-            None => match base {
-                None => {
-                    v.write_note(&path, &content)?;
-                    kept_quietly = v.take_kept_copy();
-                    vault::NoteWrite::Saved
+        // Every version the change kept is reported, whatever its outcome (S1208 SF review r7).
+        let outcome = (|| -> Result<WriteOutcome, String> {
+            if let Some(asked) = vault.as_deref() {
+                if !v.serves(asked) {
+                    return Err("file recovery is for a different vault".into());
                 }
-                Some(base) => match v.write_note_based(&path, &content, &base)? {
-                    vault::BasedWrite::Saved => vault::NoteWrite::Saved,
-                    vault::BasedWrite::Changed(text) => return Ok(WriteOutcome::Changed(text)),
-                    vault::BasedWrite::Kept(copy) => {
-                        kept = Some(copy);
+            }
+            let mut kept = None;
+            let outcome = match expected {
+                None => match base {
+                    None => {
+                        v.write_note(&path, &content)?;
                         vault::NoteWrite::Saved
                     }
+                    Some(base) => match v.write_note_based(&path, &content, &base)? {
+                        vault::BasedWrite::Saved => vault::NoteWrite::Saved,
+                        vault::BasedWrite::Changed(text) => return Ok(WriteOutcome::Changed(text)),
+                        vault::BasedWrite::Kept(copy) => {
+                            kept = Some(copy);
+                            vault::NoteWrite::Saved
+                        }
+                    },
                 },
-            },
-            Some(version) => {
-                let root = v.root.clone();
-                let config = config_dir.clone();
-                v.write_note_expected(&path, &content, Some(version), &approved, &mut |rel, text| {
-                    history::preserve(&history::Store::new(&config, &root), rel, text, history::now_ms(), &history::policy_from_vault(&root))
-                })?
+                Some(version) => {
+                    let root = v.root.clone();
+                    let config = config_dir.clone();
+                    v.write_note_expected(&path, &content, Some(version), &approved, &mut |rel, text| {
+                        history::preserve(&history::Store::new(&config, &root), rel, text, history::now_ms(), &history::policy_from_vault(&root))
+                    })?
+                }
+            };
+            match outcome {
+                vault::NoteWrite::Saved => {
+                    let (rel, previous) = match v.take_recovery_previous() {
+                        Some(pair) => pair,
+                        None => (path.clone(), None),
+                    };
+                    history::submit_save(config_dir, v.root.clone(), rel.clone(), content, previous);
+                    Ok(match kept {
+                        Some(copy) => WriteOutcome::Kept { rel, copy },
+                        None => WriteOutcome::Saved(rel),
+                    })
+                }
+                vault::NoteWrite::Conflict { preserved: Some(text), version } => {
+                    history::submit_preserve(config_dir, v.root.clone(), path, text.clone(), tx);
+                    Ok(WriteOutcome::Conflict { version, text: Some(text) })
+                }
+                vault::NoteWrite::Conflict { preserved: None, version } => Ok(WriteOutcome::Conflict { version, text: None }),
             }
-        };
-        match outcome {
-            vault::NoteWrite::Saved => {
-                let (rel, previous) = match v.take_recovery_previous() {
-                    Some(pair) => pair,
-                    None => (path.clone(), None),
-                };
-                history::submit_save(config_dir, v.root.clone(), rel.clone(), content, previous);
-                Ok(match (kept, kept_quietly) {
-                    (Some(copy), _) => WriteOutcome::Kept { rel, copy },
-                    (None, Some(copy)) => WriteOutcome::SavedCopy { rel, copy },
-                    (None, None) => WriteOutcome::Saved(rel),
-                })
-            }
-            vault::NoteWrite::Conflict { preserved: Some(text), version } => {
-                history::submit_preserve(config_dir, v.root.clone(), path, text.clone(), tx);
-                Ok(WriteOutcome::Conflict { version, text: Some(text) })
-            }
-            vault::NoteWrite::Conflict { preserved: None, version } => Ok(WriteOutcome::Conflict { version, text: None }),
-        }
+        })();
+        Ok((outcome, v.take_kept()))
     });
     async move {
-        match fut.await? {
+        let (outcome, kept) = fut.await?;
+        let told = match &outcome {
+            Ok(WriteOutcome::Kept { copy, .. }) => Some(copy.clone()),
+            _ => None,
+        };
+        announce_kept(&window, kept, told.as_deref());
+        match outcome? {
             WriteOutcome::Saved(path) => {
                 emit_other_windows(&window, model::ChangeKind::Modify, path);
                 Ok(())
@@ -486,13 +506,6 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
             }
             WriteOutcome::Conflict { text: None, .. } => Err("note-changed-on-disk: couldn't preserve the file on disk".into()),
             WriteOutcome::Changed(text) => Err(format!("note-changed-since-read\n{text}")),
-            // Saved; the reply names the copy so the page can say where the other version is.
-            WriteOutcome::SavedCopy { rel, copy } => {
-                emit_other_windows(&window, model::ChangeKind::Modify, rel);
-                // Every window, this one too: only Grove knows of the copy until a watcher sees it.
-                let _ = window.emit("vault-changed", model::VaultChanged { kind: model::ChangeKind::Create, paths: vec![copy] });
-                Ok(())
-            }
             WriteOutcome::Kept { rel, copy } => {
                 emit_other_windows(&window, model::ChangeKind::Modify, rel);
                 emit_other_windows(&window, model::ChangeKind::Create, copy.clone());
@@ -506,9 +519,15 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
 #[tauri::command(async)]
 fn set_property<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, path: String, edit: edit::PropertyEdit, dry_run: Option<bool>) -> impl Future<Output = Result<edit::EditResult, String>> {
     let dry_run = dry_run.unwrap_or(false);
-    let fut = write_vault(&state, ticket, move |v| v.set_property(&path, &edit, dry_run).map(|r| (r, path)));
+    // A conflicted copy a retry kept is announced (S1208 SF review r7; Windows only).
+    let fut = write_vault(&state, ticket, move |v| {
+        let result = v.set_property(&path, &edit, dry_run);
+        Ok((result, path, v.take_kept()))
+    });
     async move {
-        let (result, path) = fut.await?;
+        let (result, path, kept) = fut.await?;
+        announce_kept(&window, kept, None);
+        let result = result?;
         if !dry_run && result.done() { emit_other_windows(&window, model::ChangeKind::Modify, path); }
         Ok(result)
     }

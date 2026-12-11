@@ -158,12 +158,15 @@ pub fn resolve_in_vault(root: &Path, rel: &str) -> Result<(String, PathBuf), Str
 /// link or junction, and held so that no other program can move or delete any of them
 /// ([`crate::win::hold_folders`]). A link or junction put on the way before they are held is
 /// refused here. While it lives, the changes this module makes in a held folder go through that
-/// folder's handle, and a change in an unheld folder of the vault is refused; reads that pass a
-/// path (the index, an ordinary save's first open of a folder that is not held) still go by path.
-/// What the hold cannot stop: an empty held folder can still be turned into a junction where it
-/// stands, which redirects a later path read through it, though not a change made through its
-/// handle (S1208 SF review r6). Elsewhere nothing is held, as before; `create` makes the missing
-/// folders with `create_dir_all`, as the callers did.
+/// folder's handle, and a change in an unheld folder of the vault is refused. Held folders are
+/// found by the spelling of a path ([`crate::win::FolderHold`]): a spelling two different held
+/// folders share (names that differ in case only) is refused for reads and changes; a change
+/// spelled another way is refused when its folder, or one above, opened by path, is a held one
+/// (a check that goes by path and can be raced; S1208 SF review r7). Reads outside a held folder
+/// (the index) still go by path. What the hold cannot stop: an empty held folder can still be
+/// turned into a junction where it stands, which redirects a later path read through it, though
+/// not a change made through its handle (S1208 SF review r6). Elsewhere nothing is held, as
+/// before; `create` makes the missing folders with `create_dir_all`, as the callers did.
 pub struct Anchor {
     #[cfg(windows)]
     _held: crate::win::FolderHold,
@@ -379,6 +382,63 @@ pub(crate) fn full_dir_names(bytes: &[u8]) -> io::Result<Vec<Vec<u16>>> {
         }
         // The next record starts on an 8-byte boundary, at or past this one's name, and inside
         // the buffer (S1208 SF review r3: one overlapping the name was taken).
+        if next % 8 != 0 || next.checked_add(at).is_none_or(|start| start < end || start >= bytes.len()) {
+            return Err(bad());
+        }
+        at += next;
+    }
+}
+
+/// One record of a folder listing that carries identities ([`dir_records`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct DirRecord {
+    pub name: Vec<u16>,
+    pub attributes: u32,
+    /// The reparse tag; meaningful only when `attributes` marks a reparse point.
+    pub tag: u32,
+    pub id: u128,
+}
+
+/// The records in one buffer of `FILE_ID_EXTD_DIR_INFO` (`wide`) or `FILE_ID_BOTH_DIR_INFO`
+/// entries, as `GetFileInformationByHandleEx` fills it ([`crate::win::list_ids_at`]; S1208 SF
+/// review r7). The same checks as [`full_dir_names`]. Plain byte parsing, so Linux tests it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn dir_records(bytes: &[u8], wide: bool) -> io::Result<Vec<DirRecord>> {
+    // Both: NextEntryOffset at 0, FileAttributes at 56, FileNameLength at 60.
+    // FILE_ID_EXTD_DIR_INFO: ReparsePointTag at 68, FileId (16 bytes) at 72, FileName at 88.
+    // FILE_ID_BOTH_DIR_INFO: EaSize (a reparse point's tag) at 64, FileId (8 bytes) at 96,
+    // FileName at 104.
+    const ATTRIBUTES: usize = 56;
+    const NAME_LENGTH: usize = 60;
+    let (tag_at, id_at, id_len, name_at) = if wide { (68, 72, 16, 88) } else { (64, 96, 8, 104) };
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed directory listing");
+    let u32_at = |at: usize| -> io::Result<u32> {
+        let field = bytes.get(at..at + 4).ok_or_else(bad)?;
+        Ok(u32::from_le_bytes([field[0], field[1], field[2], field[3]]))
+    };
+    let mut records = Vec::new();
+    let mut at = 0usize;
+    loop {
+        if bytes.len().saturating_sub(at) < name_at {
+            return Err(bad());
+        }
+        let next = u32_at(at)? as usize;
+        let length = u32_at(at + NAME_LENGTH)? as usize;
+        let end = (at + name_at).checked_add(length).ok_or_else(bad)?;
+        if length == 0 || length % 2 != 0 || end > bytes.len() {
+            return Err(bad());
+        }
+        let mut id = [0u8; 16];
+        id[..id_len].copy_from_slice(&bytes[at + id_at..at + id_at + id_len]);
+        records.push(DirRecord {
+            name: bytes[at + name_at..end].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect(),
+            attributes: u32_at(at + ATTRIBUTES)?,
+            tag: u32_at(at + tag_at)?,
+            id: u128::from_le_bytes(id),
+        });
+        if next == 0 {
+            return Ok(records);
+        }
         if next % 8 != 0 || next.checked_add(at).is_none_or(|start| start < end || start >= bytes.len()) {
             return Err(bad());
         }
@@ -612,11 +672,14 @@ fn noreplace_rename(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Windows: `bytes` written to a new temp at `tmp` next to `path` and synced, the file held
 /// ([`crate::win::create_held`]: no other program can write to it, rename it or delete it while
-/// it is open; S1208 SF review r6). The folder is made only when no change holds it (a held
-/// folder exists), and the old file's attributes are read from the entry itself, relative to the
-/// held folder, never through a link. A failure removes the temp through its handle.
+/// it is open; S1208 SF review r6). A change the held-folder registry refuses (a folder of a held
+/// vault that is not held, an ambiguous or aliased one) is refused before anything is made (review
+/// r7). The folder is made only when no change holds it (a held folder exists), and the old file's
+/// attributes are read from the entry itself, relative to the held folder, never through a link. A
+/// failure removes the temp through its handle.
 #[cfg(windows)]
 fn stage_held(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<fs::File> {
+    crate::win::check_change(tmp)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !crate::win::is_held(parent) {
             fs::create_dir_all(parent)?;
@@ -985,23 +1048,40 @@ fn fnv64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// This machine, as 8 hex digits of its systemd machine id (else its host name; on Windows,
-/// its computer name). None when neither can be read: then no aside is ever taken for this
-/// machine's own.
+/// This machine, as 8 hex digits of its systemd machine id (else its host name). None when
+/// neither can be read: then no aside is ever taken for this machine's own.
+///
+/// Windows (S1208 SF review r7): `w` and 16 hex digits of the installation's `MachineGuid` with
+/// the computer name, so two PCs that share a name are told apart, a renamed PC counts as another
+/// (its earlier temps and asides are left alone), and no Linux client's parser takes it for a
+/// process id or a Linux tag ([`temp_owner`], [`aside_parts`]). None when the GUID cannot be read:
+/// then nothing is ever judged this PC's own.
 pub fn machine_tag() -> Option<&'static str> {
     static TAG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     TAG.get_or_init(|| {
-        #[cfg(unix)]
-        let ids = ["/etc/machine-id", "/var/lib/dbus/machine-id", "/proc/sys/kernel/hostname"]
-            .iter()
-            .filter_map(|file| fs::read_to_string(file).ok());
         #[cfg(windows)]
-        let ids = std::env::var("COMPUTERNAME").ok().into_iter();
-        ids.map(|id| id.trim().to_string())
+        return crate::win::machine_guid().map(|guid| {
+            let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+            format!("w{:016x}", fnv64(format!("{guid}\n{name}").as_bytes()))
+        });
+        #[cfg(not(windows))]
+        ["/etc/machine-id", "/var/lib/dbus/machine-id", "/proc/sys/kernel/hostname"]
+            .iter()
+            .filter_map(|file| fs::read_to_string(file).ok())
+            .map(|id| id.trim().to_string())
             .find(|id| !id.is_empty())
             .map(|id| format!("{:08x}", fnv64(id.as_bytes()) >> 32))
     })
     .as_deref()
+}
+
+/// Whether `machine` has the form [`machine_tag`] gives on this platform, or is `unknown`.
+fn machine_shaped(machine: &str) -> bool {
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    #[cfg(windows)]
+    return machine == "unknown" || machine.strip_prefix('w').is_some_and(|rest| hex(rest, 16));
+    #[cfg(not(windows))]
+    return hex(machine, 8) || machine == "unknown";
 }
 
 /// Set the note at `path` aside and hold it ([`HeldAside`]) for a save, restore or edit to judge.
@@ -1156,10 +1236,23 @@ impl HeldAside {
     /// the hold, so the copy is exactly the file judged (S1208 SF review r6); on failure it stays
     /// at its aside name. Elsewhere by its path, as before.
     pub fn keep(self, original: &Path) -> io::Result<PathBuf> {
+        // Tests: "keep-copy" fails as copy_names does when every copy name is taken.
+        #[cfg(test)]
+        if let Some(err) = injected("keep-copy") {
+            return Err(err);
+        }
+        // Windows: each copy is recorded for the vault to list and announce ([`take_kept`]; S1208
+        // SF review r7).
         #[cfg(windows)]
-        return copy_names(original, |copy| self.held.rename(copy));
+        return copy_names(original, |copy| self.held.rename(copy)).inspect(|copy| note_kept(Kept::Copy(copy.clone())));
         #[cfg(not(windows))]
         keep_as_copy(&self.path, original)
+    }
+
+    /// Windows: whether the held file is the entry `listed` saw ([`crate::win::Held::is`]).
+    #[cfg(windows)]
+    fn is(&self, listed: &crate::win::Listed) -> bool {
+        self.held.is(listed)
     }
 
     /// Windows: give it the name `to` through the hold and keep holding it.
@@ -1240,9 +1333,31 @@ pub fn replace_if_unchanged(path: &Path, expected: &[u8], bytes: &[u8]) -> io::R
     }
 }
 
+#[cfg(windows)]
+thread_local! {
+    /// Windows: the versions this thread's changes kept since the vault last asked ([`take_kept`]).
+    static KEPT: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(windows)]
+fn note_kept(kept: Kept) {
+    KEPT.with(|list| list.borrow_mut().push(kept));
+}
+
+/// The versions this thread's saves, restores, property edits and recoveries kept beside a note
+/// (conflicted copies) or left at a hidden aside name after the change itself was made, since the
+/// last call: Windows only (S1208 SF review r7), so the vault can list each copy at once and the
+/// bridge can announce it; elsewhere always empty, as before.
+pub fn take_kept() -> Vec<Kept> {
+    #[cfg(windows)]
+    return KEPT.with(|list| std::mem::take(&mut *list.borrow_mut()));
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
 /// Where [`replace_keeping`] kept a version it did not read.
 #[cfg_attr(not(windows), allow(dead_code))]
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Kept {
     /// Beside the note, as this conflicted copy.
     Copy(PathBuf),
@@ -1256,10 +1371,11 @@ pub enum Kept {
 pub enum Replaced {
     /// The new bytes are at the path. The version they displaced, when it was not exactly what the
     /// caller read, is kept ([`Kept`]).
-    Written(WriteReceipt, Option<Kept>),
+    // Windows callers learn of kept versions from [`take_kept`]; the tests read these fields.
+    Written(WriteReceipt, #[cfg_attr(windows, allow(dead_code))] Option<Kept>),
     /// A file was created at the path while it was empty: it stays, and nothing was written. The
     /// version set aside before that is kept ([`Kept`]).
-    Taken(Option<Kept>),
+    Taken(#[cfg_attr(windows, allow(dead_code))] Option<Kept>),
 }
 
 /// Put `bytes` at `path` in place of whatever is there, without ever losing a version the caller
@@ -1308,7 +1424,11 @@ pub fn replace_keeping(path: &Path, read: Option<&[u8]>, bytes: &[u8]) -> io::Re
         let aside = held.path().to_path_buf();
         match held.keep(path) {
             Ok(copy) => Kept::Copy(copy),
-            Err(_) => Kept::Aside(aside),
+            Err(_) => {
+                #[cfg(windows)]
+                note_kept(Kept::Aside(aside.clone()));
+                Kept::Aside(aside)
+            }
         }
     };
     match publish_staged(staged, path) {
@@ -1431,7 +1551,7 @@ fn aside_parts(name: &str) -> Option<(String, String, String, u32)> {
     let (rest, seal) = rest.rsplit_once('.')?;
     let (rest, machine) = rest.rsplit_once('.')?;
     let note = rest.strip_prefix('.')?;
-    let ok = !note.is_empty() && digits(nanos) && digits(pid) && hex(seal, 12) && (hex(machine, 8) || machine == "unknown");
+    let ok = !note.is_empty() && digits(nanos) && digits(pid) && hex(seal, 12) && machine_shaped(machine);
     ok.then(|| Some((note.to_string(), machine.to_string(), seal.to_string(), pid.parse().ok()?))).flatten()
 }
 
@@ -1508,23 +1628,24 @@ fn recover_held(folder: &crate::win::FolderHold, done: &mut Vec<Recovered>) -> i
     let children = folder.children()?;
     #[cfg(test)]
     fire_step("listed", &dir);
-    for (name, kind) in children {
-        let text = name.to_string_lossy();
-        match kind {
+    for listed in children {
+        let text = listed.name.to_string_lossy();
+        match listed.kind() {
             crate::win::ChildKind::Folder if !skip_dir(&text) => {
-                if let Ok(below) = folder.descend(&name) {
+                if let Ok(below) = folder.descend(&listed.name) {
                     recover_held(&below, done)?;
                 }
             }
-            crate::win::ChildKind::File if text.ends_with(ASIDE_MARK) => recover_one(&dir, dir.join(&name), &text, done)?,
+            crate::win::ChildKind::File if text.ends_with(ASIDE_MARK) => recover_one(&dir, dir.join(&listed.name), &text, &listed, done)?,
             _ => {}
         }
     }
     Ok(())
 }
 
-/// One aside file, `aside`, named `name`, in the folder `root` ([`recover_asides`]).
-fn recover_one(root: &Path, aside: PathBuf, name: &str, done: &mut Vec<Recovered>) -> io::Result<()> {
+/// One aside file, `aside`, named `name`, in the folder `root` ([`recover_asides`]). Windows:
+/// `listed`, the entry the walk listed, which the file held must be (S1208 SF review r7).
+fn recover_one(root: &Path, aside: PathBuf, name: &str, #[cfg(windows)] listed: &crate::win::Listed, done: &mut Vec<Recovered>) -> io::Result<()> {
     let (Some((note, pid)), Some((machine, sealed))) = (aside_owner(&name), aside_seal(&name)) else {
         done.push(Recovered::Unrecognised(aside));
         return Ok(());
@@ -1547,11 +1668,13 @@ fn recover_one(root: &Path, aside: PathBuf, name: &str, done: &mut Vec<Recovered
     // claim took (review r6); one that cannot be held (a program that had the note open survived
     // the Grove that set it aside, and still has it open for writing) is left as it is, for a
     // later open. Elsewhere the claim is a rename, and the hold is the path and cannot fail.
+    // Windows: only the file the walk listed is judged; one put at its name since is left
+    // (S1208 SF review r7).
     #[cfg(windows)]
     let mut held = {
         let held = match hold_aside(&aside) {
-            Ok(held) => held,
-            Err(_) => {
+            Ok(held) if held.is(listed) => held,
+            _ => {
                 done.push(Recovered::Left(aside));
                 return Ok(());
             }
@@ -1755,7 +1878,8 @@ thread_local! {
 
 /// Tests only: the next call of step `name` on this thread fails with `errno` (once). `None`
 /// clears it. Steps: `publish-staged` ([`publish_staged`]), `aside-read` ([`HeldAside::read`]),
-/// `aside-back` (a save's or restore's move of the note back from its aside).
+/// `aside-back` (a save's or restore's move of the note back from its aside), `keep-copy`
+/// ([`HeldAside::keep`]).
 #[cfg(test)]
 pub fn fail_step(name: &'static str, errno: Option<i32>) {
     FAILS.with(|fails| {
@@ -2023,30 +2147,30 @@ pub fn sweep_temps(root: &Path) -> io::Result<usize> {
 }
 
 /// Windows: [`sweep_temps`] walking the vault through held folders, as [`recover_held`] does
-/// (S1208 SF review r5, r6): a temp is removed relative to the held folder it was listed in, and a
-/// folder below that cannot be held (swapped for a junction after it was listed) is skipped. Only
-/// temps this machine made are judged ([`temp_machine_owner`]): one from another machine sharing
-/// the vault, or one named before temps carried a machine, is left alone.
+/// (S1208 SF review r5, r6): a folder below that cannot be held (swapped for a junction after it
+/// was listed) is skipped. Only temps this machine made are judged ([`temp_parts`]): one from
+/// another machine sharing the vault, or one named before temps carried this form of machine tag,
+/// is left alone. A temp is removed relative to the held folder it was listed in, through the
+/// handle it is opened with, and only while it is still the file listed (S1208 SF review r7): one
+/// put at its name since is left.
 #[cfg(windows)]
 fn sweep_held(folder: &crate::win::FolderHold) -> io::Result<usize> {
-    let dir = folder.path().to_path_buf();
     let children = folder.children()?;
     #[cfg(test)]
-    fire_step("listed", &dir);
+    fire_step("listed", folder.path());
     let mut removed = 0;
-    for (name, kind) in children {
-        let text = name.to_string_lossy();
-        match kind {
+    for listed in children {
+        let text = listed.name.to_string_lossy();
+        match listed.kind() {
             // The same folders as on Linux: `.grove` is swept, other hidden folders are not.
             crate::win::ChildKind::Folder if !(skip_dir(&text) && !is_config_dir(&text)) => {
-                if let Ok(below) = folder.descend(&name) {
+                if let Ok(below) = folder.descend(&listed.name) {
                     removed += sweep_held(&below)?;
                 }
             }
             crate::win::ChildKind::File => {
-                if let Some((machine, pid)) = temp_machine_owner(&text) {
-                    if machine_tag() == Some(machine) && !(pid == std::process::id() || process_alive(pid)) {
-                        remove_path(&dir.join(&name))?;
+                if let Some((_, machine, pid)) = temp_parts(&text) {
+                    if machine_tag() == Some(machine) && !(pid == std::process::id() || process_alive(pid)) && folder.remove_listed_file(&listed)? {
                         removed += 1;
                     }
                 }
@@ -2090,6 +2214,7 @@ fn sweep_by_path(root: &Path) -> io::Result<usize> {
 
 /// The process that made a temp, when `name` is exactly [`temp_path_for`]'s
 /// `.{name}.{pid}.{nanos}.grove-tmp`. Any other file is not Grove's and is never swept.
+#[cfg(not(windows))]
 pub(crate) fn temp_owner(name: &str) -> Option<u32> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let (rest, nanos) = name.strip_suffix(TEMP_MARK)?.rsplit_once('.')?;
@@ -2101,30 +2226,36 @@ pub(crate) fn temp_owner(name: &str) -> Option<u32> {
 
 fn temp_path_for(path: &Path) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(temp_name(&name))
+}
+
+/// A temp's name for the file `name`: `.{name}.{pid}.{nanos}.grove-tmp`. Windows adds this PC's
+/// [`machine_tag`] last (S1208 SF review r6, r7), `.{name}.{pid}.{nanos}.{machine}.grove-tmp`, so a
+/// client on a shared vault judges only its own temps, and a Linux client, whose parser
+/// ([`temp_owner`]) wants digits in that place, never takes it for one of its own.
+pub(crate) fn temp_name(name: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    // Windows: the machine too, so a client on a shared vault judges only its own temps (S1208
-    // SF review r6): `.{name}.{machine}.{pid}.{nanos}.grove-tmp`.
     #[cfg(windows)]
-    return parent.join(format!(".{name}.{}.{}.{nanos}{TEMP_MARK}", machine_tag().unwrap_or("unknown"), std::process::id()));
+    return format!(".{name}.{}.{nanos}.{}{TEMP_MARK}", std::process::id(), machine_tag().unwrap_or("unknown"));
     #[cfg(not(windows))]
-    parent.join(format!(".{name}.{}.{nanos}{TEMP_MARK}", std::process::id()))
+    format!(".{name}.{}.{nanos}{TEMP_MARK}", std::process::id())
 }
 
-/// Windows: the machine ([`machine_tag`]) and process that made a temp, when `name` is exactly
-/// [`temp_path_for`]'s `.{name}.{machine}.{pid}.{nanos}.grove-tmp`.
+/// Windows: the stem (`.{name}`), machine ([`machine_tag`]) and process of a temp, when `name` is
+/// exactly [`temp_name`]'s `.{name}.{pid}.{nanos}.{machine}.grove-tmp` with a machine of this
+/// form.
 #[cfg(windows)]
-fn temp_machine_owner(name: &str) -> Option<(&str, u32)> {
+pub(crate) fn temp_parts(name: &str) -> Option<(&str, &str, u32)> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let (rest, nanos) = name.strip_suffix(TEMP_MARK)?.rsplit_once('.')?;
-    let (rest, pid) = rest.rsplit_once('.')?;
-    let (rest, machine) = rest.rsplit_once('.')?;
-    let hex = machine.len() == 8 && machine.bytes().all(|b| b.is_ascii_hexdigit());
-    (rest.len() > 1 && rest.starts_with('.') && digits(nanos) && digits(pid) && hex)
-        .then(|| pid.parse().ok().map(|pid| (machine, pid)))
+    let (rest, machine) = name.strip_suffix(TEMP_MARK)?.rsplit_once('.')?;
+    let (rest, nanos) = rest.rsplit_once('.')?;
+    let (stem, pid) = rest.rsplit_once('.')?;
+    (stem.len() > 1 && stem.starts_with('.') && digits(nanos) && digits(pid) && machine_shaped(machine) && machine != "unknown")
+        .then(|| pid.parse().ok().map(|pid| (stem, machine, pid)))
         .flatten()
 }
 
@@ -2132,7 +2263,7 @@ fn temp_machine_owner(name: &str) -> Option<(&str, u32)> {
 #[cfg(test)]
 pub fn dead_temp(stem: &str, nanos: u64) -> String {
     #[cfg(windows)]
-    return format!(".{stem}.{}.{}.{nanos}{TEMP_MARK}", machine_tag().unwrap_or("unknown"), u32::MAX);
+    return format!(".{stem}.{}.{nanos}.{}{TEMP_MARK}", u32::MAX, machine_tag().unwrap_or("unknown"));
     #[cfg(not(windows))]
     format!(".{stem}.{}.{nanos}{TEMP_MARK}", u32::MAX)
 }
@@ -2527,6 +2658,36 @@ mod tests {
             assert!(names(&bad).is_err(), "{next}");
         }
         assert!(names(&[]).is_err());
+    }
+
+    #[test]
+    fn listings_with_identities_parse_both_layouts() {
+        // S1208 SF review r7: `dir_records` reads the attributes, tag, id and name of each record
+        // in both layouts, and refuses a record that runs past the buffer.
+        let record = |wide: bool, next: u32, name: &str, attributes: u32, tag: u32, id: u128| -> Vec<u8> {
+            let (tag_at, id_at, id_len, name_at) = if wide { (68, 72, 16, 88) } else { (64, 96, 8, 104) };
+            let wide_name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut out = vec![0u8; (name_at + wide_name.len()).next_multiple_of(8)];
+            out[0..4].copy_from_slice(&next.to_le_bytes());
+            out[56..60].copy_from_slice(&attributes.to_le_bytes());
+            out[60..64].copy_from_slice(&(wide_name.len() as u32).to_le_bytes());
+            out[tag_at..tag_at + 4].copy_from_slice(&tag.to_le_bytes());
+            out[id_at..id_at + id_len].copy_from_slice(&id.to_le_bytes()[..id_len]);
+            out[name_at..name_at + wide_name.len()].copy_from_slice(&wide_name);
+            out
+        };
+        for wide in [true, false] {
+            let id = if wide { 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10_u128 } else { 0x0506_0708_090a_0b0c_u128 };
+            let bytes = record(wide, 0, "Sub", 0x410, 0xA000_0003, id);
+            let head = record(wide, 0, "x", 0, 0, 0);
+            let two = [record(wide, head.len() as u32, "x", 0, 0, 0), record(wide, 0, "a.md", 0x20, 0, 7)].concat();
+            let one = dir_records(&bytes, wide).unwrap();
+            assert_eq!((String::from_utf16(&one[0].name).unwrap().as_str(), one[0].attributes, one[0].tag, one[0].id), ("Sub", 0x410, 0xA000_0003, id));
+            let read = dir_records(&two, wide).unwrap();
+            assert_eq!(read.iter().map(|r| String::from_utf16(&r.name).unwrap()).collect::<Vec<_>>(), ["x", "a.md"]);
+            assert_eq!((read[1].attributes, read[1].id), (0x20, 7));
+            assert!(dir_records(&bytes[..bytes.len() - 8], wide).is_err());
+        }
     }
 
     /// S1208 SF review r2: the property-edit publication Windows uses, run on Linux. It replaces
