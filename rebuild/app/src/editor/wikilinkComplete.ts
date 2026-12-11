@@ -184,26 +184,51 @@ function currentNoteHeadings(state: EditorState): boolean {
   return !!query && query.startsWith("#") && !query.startsWith("#^");
 }
 
-interface SuggestPlace { tip: HTMLElement; subpath: boolean; dx: number | null; retried: boolean }
-
-/** Anchor the popup at the character after `[[`, keep the footer last, and leave `[[#` with nothing picked. */
+/**
+ * Anchor the popup at the character after `[[`, keep the footer last, and leave `[[#` with nothing picked.
+ * CodeMirror places its tooltip again on its own (a scroll anywhere, a resize, the tooltip's own size changing),
+ * with no update of this view, so the anchor is also applied from a watch on the tooltip's style: it runs in the
+ * same task as CodeMirror's write, before the next paint, against the base position CodeMirror just chose.
+ */
 const linkSuggestLayout = ViewPlugin.fromClass(class {
   private primed = "";
-  private queued = 0;
-  // CodeMirror also repositions a tooltip when something scrolls (a table's own scroll box too) or the window
-  // changes, without a view update; the anchor is applied again once it has.
-  private readonly again = () => {
-    if (this.queued || bracketQuery(this.view.state) == null) return;
-    this.queued = requestAnimationFrame(() => { this.place(); this.queued = requestAnimationFrame(() => { this.queued = 0; this.place(); }); });
-  };
-  constructor(readonly view: EditorView) {
-    window.addEventListener("scroll", this.again, true);
-    window.addEventListener("resize", this.again);
+  private readonly applied = new WeakMap<HTMLElement, number>();
+  private readonly watched = new WeakSet<HTMLElement>();
+  private readonly watch = new MutationObserver(() => { for (const tip of this.tips()) this.fit(tip); });
+  constructor(readonly view: EditorView) {}
+  destroy() { this.watch.disconnect(); }
+  /** This editor's own tooltip: a table cell's menu lives in the note's editor (cellLinkSuggest). */
+  private tips(): HTMLElement[] {
+    const cell = this.view.dom.classList.contains("cm-table-cell");
+    const root = cell ? this.view.dom.parentElement?.closest(".cm-editor") : this.view.dom;
+    const tip = root?.querySelector(cell ? ".cm-tooltip.cm-cell-suggest" : ".cm-tooltip.cm-link-suggest:not(.cm-cell-suggest)") as HTMLElement | null | undefined;
+    return tip ? [tip] : [];
   }
-  destroy() {
-    window.removeEventListener("scroll", this.again, true);
-    window.removeEventListener("resize", this.again);
-    cancelAnimationFrame(this.queued);
+  /** Where the menu's left edge goes, as a shift from CodeMirror's own base position; null while that is unknown. */
+  private shift(tip: HTMLElement): number | null {
+    const view = this.view, open = bracketQuery(view.state);
+    // CodeMirror parks a new tooltip at top -10000 until its own measure sets `left`.
+    if (open == null || tip.style.top === "-10000px") return null;
+    const pos = view.state.selection.main.head - open.length - 2;
+    let coords: { left: number } | null;
+    try { coords = view.coordsAtPos(Math.min(view.state.doc.length, pos + 2)) ?? view.coordsAtPos(pos); } catch { return null; }
+    if (!coords) return null;
+    const rect = tip.getBoundingClientRect();
+    // At the brackets when there is room; where the viewport ends the menu otherwise (CodeMirror's own clamp).
+    const left = Math.max(0, Math.min(coords.left, document.documentElement.clientWidth - rect.width - 2));
+    return left - (rect.left - (this.applied.get(tip) ?? 0));
+  }
+  private apply(tip: HTMLElement, shift: number) {
+    // Rounded, so that measuring the box it just moved gives the same number back (the watch would not settle).
+    const dx = Math.round(shift * 4) / 4;
+    if (this.applied.get(tip) === dx) return;
+    this.applied.set(tip, dx);
+    tip.style.transform = `translateX(${dx}px)`;
+  }
+  /** Applied straight away, from the watch. */
+  private fit(tip: HTMLElement) {
+    const dx = this.shift(tip);
+    if (dx != null) this.apply(tip, dx);
   }
   update(update: ViewUpdate) {
     const view = update.view;
@@ -218,42 +243,27 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
         if (same && selectedCompletionIndex(view.state) == null) view.dispatch({ effects: setSelectedCompletion(0) });
       });
     }
-    this.place();
-  }
-  place() {
-    const view = this.view;
-    const read = (retried: boolean): SuggestPlace | null => {
-      // A table cell's menu is put in the note's editor (cellLinkSuggest), so each editor looks for its own.
-      const cell = view.dom.classList.contains("cm-table-cell");
-      const tip = (cell ? view.dom.parentElement?.closest(".cm-editor") : view.dom)?.querySelector(cell ? ".cm-tooltip.cm-cell-suggest" : ".cm-tooltip.cm-link-suggest:not(.cm-cell-suggest)") as HTMLElement | null | undefined;
+    if (query == null) return;
+    const read = (retried: boolean) => {
+      const [tip] = this.tips();
       const open = bracketQuery(view.state);
       if (!tip || open == null) return null;
-      const subpath = /[#^]/.test(open);
-      // CodeMirror parks a new tooltip at top -10000 until its own measure sets `left`.
-      // Reading then makes dx equal the caret x, and the later `left` doubles it.
-      if (tip.style.top === "-10000px") return { tip, subpath, dx: null, retried };
-      const head = view.state.selection.main.head;
-      const pos = head - open.length - 2;
-      const coords = view.coordsAtPos(Math.min(view.state.doc.length, pos + 2)) ?? view.coordsAtPos(pos);
-      if (!coords) return { tip, subpath, dx: null, retried };
-      const rect = tip.getBoundingClientRect();
-      const shift = new DOMMatrix(getComputedStyle(tip).transform).m41;
-      // At the brackets when there is room; where the viewport ends the menu otherwise (CodeMirror's own clamp).
-      const left = Math.max(0, Math.min(coords.left, document.documentElement.clientWidth - rect.width - 2));
-      return { tip, subpath, dx: left - (rect.left - shift), retried };
+      return { tip, subpath: /[#^]/.test(open), dx: this.shift(tip), retried };
     };
-    const write = (data: SuggestPlace | null) => {
+    const write = (data: ReturnType<typeof read>) => {
       if (!data) return;
-      data.tip.classList.toggle("cm-link-subpath", data.subpath);
-      const footer = data.tip.querySelector(".cm-link-suggest-footer");
+      const { tip } = data;
+      if (!this.watched.has(tip)) { this.watched.add(tip); this.watch.observe(tip, { attributes: true, attributeFilter: ["style"] }); }
+      tip.classList.toggle("cm-link-subpath", data.subpath);
+      const footer = tip.querySelector(".cm-link-suggest-footer");
       if (data.subpath) footer?.remove();
-      // The list is rebuilt after the footer on the next key, so append moves it back to the end.
-      else data.tip.append(footer ?? linkFooter());
+      // The list is rebuilt after the footer on the next key, so the footer goes back to the end.
+      else if (!footer || footer !== tip.lastElementChild) tip.append(footer ?? linkFooter());
       if (data.dx == null) {
         if (!data.retried) view.requestMeasure({ read: () => read(true), write });
         return;
       }
-      data.tip.style.transform = `translateX(${data.dx}px)`;
+      this.apply(tip, data.dx);
     };
     view.requestMeasure({ read: () => read(false), write });
   }
@@ -272,18 +282,42 @@ const linkCompletion = (cell: boolean) => [
 ];
 export const wikilinkCompletion = linkCompletion(false);
 
+/** Whether `cs` makes its element the containing block of a `position` (and so what clips it). */
+function holdsPositioned(cs: CSSStyleDeclaration, position: string): boolean {
+  const moved = cs.transform !== "none" || cs.perspective !== "none" || cs.filter !== "none" || /paint|layout|strict|content/.test(cs.contain) || /transform|perspective/.test(cs.willChange);
+  return position === "fixed" ? moved : moved || cs.position !== "static";
+}
+
+/** The part of `dom` that shows: inside the window and inside every ancestor that clips it. Null when none of it does. */
+export function shownPart(dom: HTMLElement): { left: number; top: number; right: number; bottom: number } | null {
+  const r = dom.getBoundingClientRect();
+  let box = { left: Math.max(0, r.left), top: Math.max(0, r.top), right: Math.min(innerWidth, r.right), bottom: Math.min(innerHeight, r.bottom) };
+  let position = getComputedStyle(dom).position, held = position !== "fixed" && position !== "absolute";
+  for (let el = dom.parentElement; el && box.right - box.left > 1 && box.bottom - box.top > 1; el = el.parentElement) {
+    const cs = getComputedStyle(el);
+    // A fixed or absolute box is clipped only from its containing block outwards.
+    if (!held) { if (!holdsPositioned(cs, position)) continue; held = true; position = "static"; }
+    if (cs.overflowX === "visible" && cs.overflowY === "visible") continue;
+    const e = el.getBoundingClientRect(), scale = el.offsetWidth ? e.width / el.offsetWidth : 1;
+    box = {
+      left: Math.max(box.left, e.left + el.clientLeft * scale), top: Math.max(box.top, e.top + el.clientTop * scale),
+      right: Math.min(box.right, e.left + (el.clientLeft + el.clientWidth) * scale), bottom: Math.min(box.bottom, e.top + (el.clientTop + el.clientHeight) * scale),
+    };
+  }
+  return box.right - box.left > 1 && box.bottom - box.top > 1 ? box : null;
+}
+
 /**
  * Whether the `[[` menu of this table cell's editor is on screen: its own tooltip (not another cell's, not the
- * note's), with options, including one CodeMirror keeps dimmed while a source is still working, but not one
- * parked at `top: -10000px` (before its first placement, or with its anchor scrolled out of sight) or outside
- * the window.
+ * note's), with options, including one CodeMirror keeps dimmed while a source is still working. Not one parked
+ * at `top: -10000px` (before its first placement, or with its anchor scrolled out of sight), hidden, outside the
+ * window, or lying wholly outside a box that clips it (a Canvas card's body); a list that shows in part is shown.
  */
 export function cellMenuShown(cell: EditorView): boolean {
   for (const tip of cell.state.facet(showTooltip)) {
     const dom = tip && getTooltip(cell, tip)?.dom;
     if (!dom || !dom.classList.contains("cm-cell-suggest") || !dom.querySelector("li") || dom.style.top === "-10000px") continue;
-    const r = dom.getBoundingClientRect();
-    if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth && getComputedStyle(dom).visibility !== "hidden") return true;
+    if (getComputedStyle(dom).visibility !== "hidden" && shownPart(dom)) return true;
   }
   return false;
 }

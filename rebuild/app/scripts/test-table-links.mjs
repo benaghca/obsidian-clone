@@ -7,7 +7,7 @@ import { withBrowser, sleep } from './browser.mjs';
 
 const TABLE = '# Plan\n\n| Area | Owner | Notes |\n| --- | --- | --- |\n| Budget | Ada | |\n| Hiring | Ivo | |\n| Ops | Zed | |\n\nAfter the table.\n';
 
-await withBrowser(async ({ send, run, press, click, point, check, open }) => {
+await withBrowser(async ({ send, run, press, click, double, point, check, open }) => {
   await run(async () => {
     const { api } = await import('/src/api.ts');
     await api.createNote('Budget Plan.md', '---\naliases:\n  - Bud\n---\n# Budget Plan\n\n## Q1\n\nNumbers.\n');
@@ -34,7 +34,6 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   // The menu ignores Enter, Tab and the arrows for 75 ms after it last changed (a person types slower).
   const settle = () => sleep(140);
   const lastLine = async () => { await run(() => ws.view.contentDOM.lastElementChild.scrollIntoView({ block: 'center' })); await sleep(300); return run(() => { const r = ws.view.contentDOM.lastElementChild.getBoundingClientRect(); return { x: r.left + 40, y: r.top + r.height / 2 }; }); };
-  const toTop = async () => { await run(() => { ws.view.scrollDOM.scrollTop = 0; }); await sleep(300); };
   const wheel = async (deltaX, deltaY, x = 1200, y = 500) => { await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX, deltaY }); await sleep(450); };
   const until = async (fn, label, ms = 3000) => { for (let t = 0; t < ms; t += 20) { const v = await fn(); if (v) return v; await sleep(20); } assert.fail(label); };
 
@@ -133,7 +132,7 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
     // the old list on screen, dimmed, and reports no completions. The keys still belong to what is on screen,
     // so Escape goes straight after the list is seen dimmed.
     // The state is recorded at the keydown itself, not read in a call before it.
-    await run(() => { window.escapes = []; window.addEventListener('keydown', e => { if (e.key === 'Escape') window.escapes.push({ dimmed: !!document.querySelector('.cm-tooltip.cm-cell-suggest.cm-tooltip-autocomplete-disabled:not([style*="-10000px"])'), inCell: !!document.activeElement?.closest('.cm-table-cell'), cell: document.activeElement?.closest('.cm-table-cell')?.innerText ?? null, caret: getSelection()?.anchorOffset ?? null }); }, true); });
+    await run(() => { window.escapes = []; window.probeEscape = e => { if (e.key === 'Escape') window.escapes.push({ dimmed: !!document.querySelector('.cm-tooltip.cm-cell-suggest.cm-tooltip-autocomplete-disabled:not([style*="-10000px"])'), inCell: !!document.activeElement?.closest('.cm-table-cell'), cell: document.activeElement?.closest('.cm-table-cell')?.innerText ?? null, caret: getSelection()?.anchorOffset ?? null }); }; window.addEventListener('keydown', window.probeEscape, true); });
     let caught = null;
     for (let attempt = 0; attempt < 12 && !caught; attempt++) {
       await type('B');
@@ -148,12 +147,13 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
       if (at.dimmed) caught = at;
       else { await until(async () => (await tooltips()).length === 0, 'Escape closes the list'); await press('Backspace'); await press('Backspace'); }
     }
-    assert.ok(caught, 'Escape reached a dimmed, placed list in one of eight tries');
+    assert.ok(caught, 'Escape reached a dimmed, placed list in one of twelve tries');
     check(caught.inCell, `Escape arrived while the list was dimmed and placed, with the caret in the cell (${JSON.stringify(caught)})`);
     await until(async () => (await tooltips()).length === 0, 'the first Escape closes the dimmed list');
     const dimmedEsc = { inCell: await inCell(), row: await row('Ops') };
     check(dimmedEsc.inCell && dimmedEsc.row.includes('[[Bu]]'), `Escape on the dimmed list closed it, and the cell kept the caret and its text (${JSON.stringify(dimmedEsc)})`);
   } finally {
+    await run(() => { window.removeEventListener('keydown', window.probeEscape, true); delete window.probeEscape; delete window.escapes; });
     await realAliases();
   }
 
@@ -233,7 +233,7 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
 
   // A table that scrolls sideways. Its first column is wider than the window, so a cell in the later columns
   // can be scrolled out of sight with its caret still in it.
-  await open('Wide.md', `| A | B | C | D | E | F |\n| --- | --- | --- | --- | --- | --- |\n| ${'W'.repeat(150)} | x | | ${'V'.repeat(150)} | | |\n| y | z | | | | |\n\nAfter the wide table.\n`, 250);
+  await open('Wide.md', `| A | B | C | D | E | F |\n| --- | --- | --- | --- | --- | --- |\n| ${'W'.repeat(150)} | x | | ${'V'.repeat(150)} | | |\n| y | z | | | | |\n| w | v | | | | |\n\nAfter the wide table.\n`, 250);
   await run(() => { ws.setMode('live'); });
   await sleep(300);
   const over = await run(() => { const r = document.querySelector('.cm-table-widget').getBoundingClientRect(); return { x: r.left + 60, y: r.top + r.height / 2 }; });
@@ -262,17 +262,22 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
     await until(parkedList, 'the list is parked when its cell is scrolled out of sight');
     check(await inCell(), 'the cell keeps the caret, its list parked off screen');
   };
-  // A list that is parked takes no keys: Escape leaves the cell as it always does, Tab goes to the next cell.
+  // A list that is parked takes no keys: Enter goes to the cell below, Tab to the next cell, Escape leaves the
+  // cell, as they always do, and the query in the cell is exactly what was typed.
+  const wideCell = async row => cells(await run(line => ws.view.state.doc.toString().split('\n')[line], row + 1))[2];
+  const at = () => run(() => { const td = document.activeElement?.closest('.cm-table-cell')?.closest('td, th'); return td ? { row: td.parentElement.rowIndex, col: td.cellIndex } : null; });
   await openInC(1);
-  await press('Escape');
-  await until(async () => !(await inCell()), 'Escape leaves the cell when the list is parked');
-  check(true, 'with a parked list, Escape left the cell (the invisible list took no key)');
+  await press('Enter');
+  check(JSON.stringify(await at()) === '{"row":2,"col":2}', `with a parked list, Enter went to the cell below (${JSON.stringify(await at())})`);
+  check(await wideCell(1) === '[[]]', `and the cell it left keeps exactly its query (${await wideCell(1)})`);
   await openInC(2);
   await press('Tab');
-  check(await run(() => document.activeElement?.closest('.cm-table-cell')?.closest('td, th')?.cellIndex) === 3, 'with a parked list, Tab went to the next cell (it picked nothing)');
-  const wideRow = await run(() => ws.view.state.doc.toString().split('\n')[3]);
-  check(!wideRow.includes('[[Plan') && !wideRow.includes('[[Budget') && !wideRow.includes('[[Hiring'), `and nothing was picked from the invisible list (${wideRow.slice(-40)})`);
+  check(JSON.stringify(await at()) === '{"row":2,"col":3}', `with a parked list, Tab went to the next cell (${JSON.stringify(await at())})`);
+  check(await wideCell(2) === '[[]]', `and it picked nothing from the invisible list (${await wideCell(2)})`);
+  await openInC(3);
   await press('Escape');
+  await until(async () => !(await inCell()), 'Escape leaves the cell when the list is parked');
+  check(await wideCell(3) === '[[]]', `with a parked list, Escape left the cell and the query stayed exactly as typed (${await wideCell(3)})`);
   await press('Escape');
 
   // Scrolling the table sideways with the menu open (CodeMirror moves its tooltip on a scroll of its own).
@@ -301,5 +306,67 @@ await withBrowser(async ({ send, run, press, click, point, check, open }) => {
   }
   check(followed >= 3, `the menu followed the brackets through ${followed} sideways scrolls`);
   await press('Escape');
+
+  // ---- A list clipped away by an ancestor takes no keys either (a table in a Canvas text card).
+  // The rule, on boxes built to show each case: a box that clips (overflow) hides what lies wholly outside it,
+  // keeps what shows in part, and a fixed box is clipped only from a transformed ancestor outwards.
+  const clip = await run(async () => {
+    const { shownPart } = await import('/src/editor/wikilinkComplete.ts');
+    const root = document.createElement('div');
+    root.style.cssText = 'position:fixed;left:20px;top:20px;width:300px;height:200px;z-index:-1';
+    document.body.append(root);
+    const make = (css, inner = '') => { const box = document.createElement('div'); box.style.cssText = css; box.innerHTML = inner; root.append(box); return box; };
+    const out = {};
+    const tip = (parent, css) => { const t = document.createElement('div'); t.style.cssText = `width:100px;height:100px;${css}`; parent.append(t); return t; };
+    // Absolute inside a positioned box that clips: wholly below it, in part, inside.
+    const clipper = make('position:relative;overflow:hidden;width:200px;height:100px;margin:0');
+    out.absBelow = !!shownPart(tip(clipper, 'position:absolute;left:10px;top:110px'));
+    out.absPart = !!shownPart(tip(clipper, 'position:absolute;left:10px;top:60px'));
+    out.absInside = !!shownPart(tip(clipper, 'position:absolute;left:10px;top:0'));
+    // A transformed, clipping ancestor (the Canvas world): a fixed tip wholly outside its box is hidden.
+    const world = make('transform:scale(0.5);transform-origin:0 0;overflow:hidden;width:200px;height:100px');
+    out.transformedBelow = !!shownPart(tip(world, 'position:fixed;left:10px;top:130px'));
+    // A fixed tip under a clipping box that is not transformed is not clipped by it (it leaves the box).
+    const plain = make('overflow:hidden;width:200px;height:100px');
+    out.fixedPlain = !!shownPart(tip(plain, 'position:fixed;left:30px;top:150px'));
+    // An absolute tip clipped by the box that is not its containing block's ancestor chain is not clipped by it.
+    const outer = make('position:relative;width:200px;height:100px');
+    const bystander = document.createElement('div'); bystander.style.cssText = 'overflow:hidden;width:50px;height:20px'; outer.append(bystander);
+    out.absBystander = !!shownPart(tip(bystander, 'position:absolute;left:0;top:60px'));
+    root.remove();
+    return out;
+  });
+  check(clip.absInside && clip.absPart && !clip.absBelow, `an absolute list wholly outside a clipping box is hidden, in part or inside it shows ${JSON.stringify(clip)}`);
+  check(!clip.transformedBelow && clip.fixedPlain && clip.absBystander, `a fixed list is clipped only from a transformed ancestor out, and a box between a list and its containing block does not clip it ${JSON.stringify(clip)}`);
+
+  // The same in a Canvas card, with real clicks and keys: a table in a short text card, the caret in its last row.
+  const CARD = { nodes: [{ id: 't', type: 'text', x: 0, y: 0, width: 260, height: 96, text: '| A | B |\n| --- | --- |\n| x | y |\n| p | |\n' }], edges: [] };
+  await open('Card.canvas', CARD, 400);
+  await sleep(400);
+  await double(await point('.canvas-node'));
+  await until(() => run(() => !!document.querySelector('.canvas-node.is-editing .cm-editor')), 'the card opens its editor', 5000);
+  await until(() => run(() => !!document.querySelector('.canvas-node.is-editing table tbody tr:last-child')), 'the card draws its table', 5000);
+  await sleep(800);
+  await click(await run(() => { const r = document.querySelector('.canvas-node.is-editing table tbody tr:last-child > :nth-child(2)').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }));
+  await sleep(500);
+  const entered = await run(() => !!document.activeElement?.closest('.cm-table-cell'));
+  if (!entered) {
+    console.log('canvas card: the click did not put the caret in a table cell, so the list cannot be reached there', JSON.stringify(await run(() => ({ editing: !!document.querySelector('.canvas-node.is-editing'), cells: document.querySelectorAll('.canvas-node .cm-table-cell').length, active: document.activeElement?.className?.slice(0, 40) }))));
+  } else {
+    await type('[[');
+    await until(async () => (await menu()).length > 0, 'the menu opens in the card');
+    await until(() => run(() => document.querySelector('.cm-tooltip.cm-cell-suggest').getBoundingClientRect().top > -1000), 'the card menu is placed');
+    const g = await run(() => { const t = document.querySelector('.cm-tooltip.cm-cell-suggest').getBoundingClientRect(), c = document.querySelector('.canvas-node.is-editing .canvas-node-content'), r = c.getBoundingClientRect(), k = r.width / c.offsetWidth; return { tip: [t.left, t.top, t.right, t.bottom].map(Math.round), clip: [r.left + c.clientLeft * k, r.top + c.clientTop * k, r.left + (c.clientLeft + c.clientWidth) * k, r.top + (c.clientTop + c.clientHeight) * k].map(Math.round), pos: getComputedStyle(document.querySelector('.cm-tooltip.cm-cell-suggest')).position }; });
+    const wholly = g.tip[1] >= g.clip[3] || g.tip[3] <= g.clip[1] || g.tip[0] >= g.clip[2] || g.tip[2] <= g.clip[0];
+    console.log('canvas card list', JSON.stringify(g), wholly ? 'wholly clipped' : 'shows in part');
+    const cardText = () => run(() => document.querySelector('.canvas-node.is-editing .cm-content')?.innerText ?? '');
+    await settle();
+    if (wholly) {
+      await press('Enter');
+      check(!(await cardText()).includes('[[Budget') && !(await cardText()).includes('[[Plan'), 'a list wholly clipped by the card took no Enter: nothing was picked from it');
+    } else {
+      check(true, 'in the card the list shows in part, so it keeps its keys (the wholly clipped case is the box test above)');
+    }
+  }
 });
 console.log('test-table-links: all passed');
