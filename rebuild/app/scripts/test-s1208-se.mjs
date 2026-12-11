@@ -201,16 +201,20 @@ await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   // Review r4. A U+00A0 line is blank to the math block's lookahead, so "$$" does not reach its closer and
   // the quote line is a quote; with "a" in the copy CodeMirror read, the math block swallowed it.
   const state = () => run(() => { const s = ws.view.state, d = s.doc.toString(); let out = d; for (const r of [...s.selection.ranges].reverse()) out = out.slice(0, r.head) + '|' + out.slice(r.head); return { doc: out, main: s.selection.mainIndex }; });
-  const caretsAt = async (a, b) => {
-    // A click, then a Ctrl+click: just right of each spot, in the left half of the character after it,
-    // or past the end of the line for a spot at its end.
+  const caretsAt = async (a, ...more) => {
+    // A click, then a Ctrl+click for each other spot: just right of each spot, in the left half of the
+    // character after it, or past the end of the line for a spot at its end.
     const xy = pos => run(pos => { const s = ws.view.state, end = s.doc.lineAt(pos).to === pos, c = ws.view.coordsAtPos(pos, end ? -1 : 1); return { x: Math.round(end ? c.right + 40 : c.left + 1), y: Math.round((c.top + c.bottom) / 2) }; }, pos);
     await click(await xy(a)); await sleep(100);
-    const q = await xy(b);
-    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...q, modifiers: 2 });
-    for (const t of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type: t, ...q, button: 'left', clickCount: 1, modifiers: 2 });
-    await sleep(150);
+    for (const b of more) {
+      const q = await xy(b);
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...q, modifiers: 2 });
+      for (const t of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type: t, ...q, button: 'left', clickCount: 1, modifiers: 2 });
+      await sleep(150);
+    }
   };
+  // One Ctrl+Z, then the note's text.
+  const undoOnce = async () => { await chord('z'); await sleep(150); return run(() => ws.view.state.doc.toString()); };
   // (Typed, "$$" and Enter would open a math block with its closer: the note is given, the caret moved by keys.)
   await start('SE Math.md', '$$\n\u00a0\n> y\u00a0z\n> $$');
   await chord('Home'); await press('ArrowDown'); await press('ArrowDown'); await press('End'); await press('ArrowLeft'); await press('ArrowLeft'); await sleep(100);
@@ -257,18 +261,28 @@ await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   await enter();
   check(JSON.stringify(await state()) === JSON.stringify({ doc: '> *\u00a0*\n> |\n\n- \u00a0\n- |', main: 1 }), `Enter continues both and keeps every U+00A0 (${JSON.stringify(await state())})`);
   check(await saved() === '> *\u00a0*\n> \n\n- \u00a0\n- ', `the file too (${JSON.stringify(await read())})`);
+  check(await undoOnce() === '> *\u00a0*\n\n- \u00a0', `one Ctrl+Z takes back both carets' lines (r6) (${JSON.stringify(await state())})`);
 
-  // A selected U+00A0 is replaced by Enter, selected either way.
-  for (const [name, keys] of [['SE Select Left.md', ['ArrowLeft']], ['SE Select Right.md', ['ArrowLeft', 'ArrowLeft']]]) {
-    await start(name);
-    await type('x\u00a0y');
-    for (const k of keys) await press(k);
-    await press(keys.length === 1 ? 'ArrowLeft' : 'ArrowRight', 8); await sleep(100);
-    const sel = await run(() => { const r = ws.view.state.selection.main; return [r.anchor, r.head]; });
-    check(JSON.stringify(sel) === (keys.length === 1 ? '[2,1]' : '[1,2]'), `${name}: Shift+arrow selects the U+00A0 (${JSON.stringify(sel)})`);
-    await enter();
-    check(await at() === 'x\n|y', `${name}: Enter replaces it (${JSON.stringify(await at())})`);
-    check(await saved() === 'x\ny', `${name}: the file too (${JSON.stringify(await read())})`);
+  // A selected U+00A0 is replaced by Enter, selected either way; and (r6) by Shift+Enter, and one
+  // Ctrl+Z brings it back. (r6) A selected emoji is two UTF-16 units: the U+00A0 after it stays.
+  for (const [what, text, sel, after] of [['U+00A0', 'x\u00a0y', [2, 1], 'x\n|y'], ['emoji', 'x\u{1F600}\u00a0y', [3, 1], 'x\n|\u00a0y']]) {
+    for (const [side, keys] of [['Left', ['ArrowLeft']], ['Right', ['ArrowLeft', 'ArrowLeft']]]) {
+      for (const shift of [false, true]) {
+        const name = `SE Select ${what === 'emoji' ? 'Emoji ' : ''}${side}${shift ? ' Shift' : ''}.md`;
+        await start(name);
+        await type(text);
+        if (what === 'emoji') await press('ArrowLeft');
+        for (const k of keys) await press(k);
+        await press(side === 'Left' ? 'ArrowLeft' : 'ArrowRight', 8); await sleep(100);
+        const got = await run(() => { const r = ws.view.state.selection.main; return [r.anchor, r.head]; });
+        const want = side === 'Left' ? sel : [sel[1], sel[0]];
+        check(JSON.stringify(got) === JSON.stringify(want), `${name}: Shift+arrow selects the ${what} (${JSON.stringify(got)})`);
+        await press('Enter', shift ? 8 : 0); await sleep(80);
+        check(await at() === after, `${name}: ${shift ? 'Shift+Enter' : 'Enter'} replaces it (${JSON.stringify(await at())})`);
+        check(await saved() === after.replace('|', ''), `${name}: the file too (${JSON.stringify(await read())})`);
+        check(await undoOnce() === text, `${name}: one Ctrl+Z brings it back (${JSON.stringify(await at())})`);
+      }
+    }
   }
 
   // Overlapping blanks: two carets, each before a U+00A0 in plain text; the default Enter's scans overlap.
@@ -279,6 +293,29 @@ await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   await enter();
   check(JSON.stringify(await state()) === JSON.stringify({ doc: 'y\n|\u00a0\n|\u00a0z', main: 1 }), `Enter keeps each U+00A0 after its own caret (${JSON.stringify(await state())})`);
   check(await saved() === 'y\n\u00a0\n\u00a0z', `the file too (${JSON.stringify(await read())})`);
+  check(await undoOnce() === 'y\u00a0\u00a0z', `one Ctrl+Z takes it back (r6) (${JSON.stringify(await state())})`);
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: 'y|\u00a0|\u00a0z', main: 1 }), `with both carets back (${JSON.stringify(await state())})`);
+  await press('Enter', 8); await sleep(80);
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: 'y\n|\u00a0\n|\u00a0z', main: 1 }), `Shift+Enter does the same (${JSON.stringify(await state())})`);
+  check(await saved() === 'y\n\u00a0\n\u00a0z', `the file too (${JSON.stringify(await read())})`);
+
+  // Review r6. Carets on three items of an ordered list: CodeMirror's commands for the first two both
+  // renumber "3." ("44. c"), so the markup command steps aside and the default Enter keeps every marker.
+  await start('SE Ordered.md', '1. a\n2. b\n3. c');
+  await caretsAt(4, 9, 14);
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: '1. a|\n2. b|\n3. c|', main: 2 }), `carets at the ends of three items (${JSON.stringify(await state())})`);
+  await enter();
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: '1. a\n|\n2. b\n|\n3. c\n|', main: 2 }), `Enter adds a line at each caret and leaves every marker as it was (${JSON.stringify(await state())})`);
+  check(await saved() === '1. a\n\n2. b\n\n3. c\n', `the file too (${JSON.stringify(await read())})`);
+  check(await undoOnce() === '1. a\n2. b\n3. c', `one Ctrl+Z takes it back (${JSON.stringify(await state())})`);
+  // Two empty quote lines, a caret on each: the second caret's command would clear the first line's ">".
+  await start('SE Quote Pair.md', '> a\n> \n> ');
+  await caretsAt(6, 9);
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: '> a\n> |\n> |', main: 1 }), `carets on two empty quote lines (${JSON.stringify(await state())})`);
+  await enter();
+  check(JSON.stringify(await state()) === JSON.stringify({ doc: '> a\n> \n|\n> \n|', main: 1 }), `Enter keeps both ">" marks (${JSON.stringify(await state())})`);
+  check(await saved() === '> a\n> \n\n> \n', `the file too (${JSON.stringify(await read())})`);
+  check(await undoOnce() === '> a\n> \n> ', `one Ctrl+Z takes it back (${JSON.stringify(await state())})`);
 
   // Two empty quote lines in a row with indented marks.
   await start('SE Indented.md', '> text\n >\n > ');

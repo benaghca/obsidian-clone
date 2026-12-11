@@ -96,8 +96,9 @@ const leaveQuote = (view: EditorView) => {
 const ODD_SPACE = /[^\S \t\r\n]/;
 const ODD_SPACES = /[^\S \t\r\n]/g;
 const MARKS_ONLY = /^(?:\s|>|[-+*]|\d+[.)])*$/;
-/** Copies one Enter may parse (two per caret at most): past that, carets read the note as it is. */
-const MAX_COPIES = 8;
+/** Copies one Enter may parse (two per caret at most), and the time it may spend starting them: past that, carets read the note as it is. */
+const MAX_COPIES = 8, COPY_MS = 5;
+type Budget = { copies: number; until: number };
 const shape = (state: EditorState, pos: number, side: -1 | 1) => {
   const out: (string | number)[] = [];
   for (let n: SyntaxNode | null = syntaxTree(state).resolveInner(pos, side); n; n = n.parent) out.push(n.name, n.from, n.to);
@@ -111,20 +112,21 @@ const parsed = (state: EditorState, upto: number) => syntaxTreeAvailable(state, 
 /** The note with odd spaces on these adjacent lines read as "a", if both trees are parsed and the same there; else null. */
 const readAs = (state: EditorState, range: SelectionRange, lines: Line[]) => {
   const from = lines[0].from, to = lines[lines.length - 1].to, { doc } = state;
-  if (!parsed(state, Math.min(doc.length, to + 1))) return null;
+  const upto = Math.min(doc.length, Math.max(to, doc.lineAt(range.head).to) + 1); // the rewritten lines and the caret's
+  if (!parsed(state, upto)) return null;
   const copy = state.update({ changes: { from, to, insert: doc.sliceString(from, to).replace(ODD_SPACES, "a") }, selection: EditorSelection.create([range]), filter: false }).state;
-  if (!parsed(copy, Math.min(doc.length, to + 1))) return null;
+  if (!parsed(copy, upto)) return null;
   const points: [number, -1 | 1][] = [[range.head, -1], [range.head, 1], ...lines.flatMap((l): [number, -1 | 1][] => [[l.from, 1], [l.to, -1]])];
   return points.every(([pos, side]) => shape(copy, pos, side) === shape(state, pos, side)) ? copy : null;
 };
 /** What CodeMirror's markup command reads for one caret: a copy with its line and the one above it rewritten, else its line alone, else the note. Exported for its tests. */
-export const readForMarkup = (state: EditorState, range: SelectionRange, budget: { copies: number }) => {
+export const readForMarkup = (state: EditorState, range: SelectionRange, budget: Budget) => {
   const { doc } = state, line = doc.lineAt(range.head), fm = state.field(frontmatterField, false);
   const rewrite = (l: Line) => ODD_SPACE.test(l.text) && MARKS_ONLY.test(l.text) && l.text.trim() !== "---" && !(fm && l.from <= fm.end);
   const own = rewrite(line) ? [line] : [];
   const above = line.number > 1 && rewrite(doc.line(line.number - 1)) ? [doc.line(line.number - 1)] : [];
   for (const lines of above.length && own.length ? [[...above, ...own], own] : [[...above, ...own]]) {
-    if (!lines.length || budget.copies <= 0) break;
+    if (!lines.length || budget.copies <= 0 || performance.now() > budget.until) break;
     budget.copies--;
     const copy = readAs(state, range, lines);
     if (copy) return copy;
@@ -134,21 +136,21 @@ export const readForMarkup = (state: EditorState, range: SelectionRange, budget:
 /**
  * One caret's Enter edit, changed to leave in place the odd spaces it would delete with the
  * blanks around the caret: those before it end its line, those after it start the new one.
- * Odd spaces the user selected are replaced as usual. Kept in place rather than inserted
- * again, so carets whose blanks overlap each keep their own and none is doubled. Null if the
- * edit deletes one with other text.
+ * What the caret selected is replaced as usual. Kept in place rather than inserted again, so
+ * carets whose blanks overlap each keep their own and none is doubled. Null if the edit deletes
+ * one with other text. Positions, not string indexes, so a character outside the BMP counts two.
  */
 const keepOddSpaces = (state: EditorState, range: SelectionRange, tr: Transaction) => {
-  const selected = state.selection.ranges.filter((r) => !r.empty), specs: ChangeSpec[] = [];
-  const moves: { fromB: number; toB: number; shift: number; kept: number }[] = [];
+  const { doc } = state, specs: ChangeSpec[] = [], moves: { fromB: number; toB: number; shift: number; kept: number }[] = [];
+  const odd = (from: number, to: number) => from < to && ODD_SPACE.test(doc.sliceString(from, to));
   let lost = false, shift = 0;
   tr.changes.iterChanges((fromA, toA, fromB, toB, text) => {
     if (lost) return;
     let from = fromA, to = toA;
-    const gone = state.doc.sliceString(fromA, toA);
-    if ([...gone].some((c, i) => ODD_SPACE.test(c) && !selected.some((r) => r.from <= fromA + i && fromA + i < r.to))) {
-      const before = state.doc.sliceString(fromA, range.from), after = state.doc.sliceString(range.to, toA);
-      if (fromA > range.from || toA < range.to || !/^\s*$/.test(before + after)) { lost = true; return; }
+    if (odd(fromA, Math.min(toA, range.from)) || odd(Math.max(fromA, range.to), toA)) {
+      if (fromA > range.from || toA < range.to) { lost = true; return; }
+      const before = doc.sliceString(fromA, range.from), after = doc.sliceString(range.to, toA);
+      if (!/^\s*$/.test(before + after)) { lost = true; return; }
       from = fromA + before.replace(/[ \t]+$/, "").length;
       to = range.to + after.length - after.replace(/^[ \t]+/, "").length;
     }
@@ -162,36 +164,61 @@ const keepOddSpaces = (state: EditorState, range: SelectionRange, tr: Transactio
     return pos + shift;
   };
   const { anchor, head } = tr.newSelection.main;
-  return { changes: ChangeSet.of(specs, state.doc.length, state.lineBreak), range: EditorSelection.range(map(anchor), map(head)) };
+  return { changes: ChangeSet.of(specs, doc.length, state.lineBreak), range: EditorSelection.range(map(anchor), map(head)) };
 };
-/** Whether a caret, its line or the line above it holds an odd space (else Enter cannot lose one). */
+/**
+ * Whether Enter could lose an odd space: one on a caret's line, the line above it, or the line
+ * where a selection ends. The middle of a selection is replaced anyway, so it is not scanned.
+ */
 const nearOddSpace = (state: EditorState) => state.selection.ranges.some((r) => {
-  const { doc } = state, first = doc.lineAt(r.from);
-  return ODD_SPACE.test(doc.sliceString(first.number > 1 ? doc.line(first.number - 1).from : first.from, doc.lineAt(r.to).to));
+  const { doc } = state, first = doc.lineAt(r.from), last = doc.lineAt(r.to);
+  return ODD_SPACE.test(doc.sliceString(first.number > 1 ? doc.line(first.number - 1).from : first.from, first.to)) || ODD_SPACE.test(last.text);
 });
+type Edit = { changes: ChangeSet; range: SelectionRange };
+/**
+ * Whether one caret's markup edit meets another caret, another caret's edit, or another caret's
+ * line away from its own. CodeMirror's own multi-caret markup Enter does that: two carets in an
+ * ordered list renumber the same marker ("4" twice gives "44."), and two empty quote lines in a
+ * row clear the marker of the line above, where another caret may be. Carets on one line, each
+ * editing at its own spot, do not.
+ */
+const crosses = (state: EditorState, edits: Edit[]) => {
+  const { doc } = state, ranges = state.selection.ranges;
+  type Span = [number, number];
+  const meets = (a: Span, b: Span) => a[0] <= b[1] && b[0] <= a[1], lines = (r: SelectionRange): Span => [doc.lineAt(r.from).from, doc.lineAt(r.to).to];
+  const spans = edits.map((e) => { const out: Span[] = []; e.changes.iterChanges((from, to) => out.push([from, to]), true); return out; });
+  return spans.some((mine, i) => mine.some((span) => {
+    const home = lines(ranges[i]), away = !(home[0] <= span[0] && span[1] <= home[1]);
+    return ranges.some((r, j) => j !== i && (meets(span, [r.from, r.to]) || (away && meets(span, lines(r))) || spans[j].some((other) => meets(span, other))));
+  }));
+};
 /**
  * An Enter command that keeps the odd spaces next to each caret. Each caret's edit is the
  * command's for that caret alone (on what `read` gives it), merged as CodeMirror merges carets.
+ * For markup with several carets that is always done, and if one caret's edit reaches another
+ * caret's lines, the command steps aside for the default Enter, which keeps every caret's text.
  */
-export const keepingOddSpaces = (command: StateCommand, read: (state: EditorState, range: SelectionRange, budget: { copies: number }) => EditorState = only) => (view: EditorView) => {
-  const { state } = view;
-  if (!nearOddSpace(state)) return command(view);
-  const budget = { copies: MAX_COPIES }, edits: { changes: ChangeSet; range: SelectionRange }[] = [];
-  for (const range of state.selection.ranges) {
+export const keepingOddSpaces = (command: StateCommand, read: (state: EditorState, range: SelectionRange, budget: Budget) => EditorState = only, markup = false) => (view: EditorView) => {
+  const { state } = view, { ranges } = state.selection;
+  if (!(markup && ranges.length > 1) && !nearOddSpace(state)) return command(view);
+  const budget = { copies: MAX_COPIES, until: performance.now() + COPY_MS }, edits: Edit[] = [];
+  for (const range of ranges) {
     let made: Transaction | null = null;
     if (!command({ state: read(state, range, budget), dispatch: (tr) => { made = tr; } }) || !made) return false; // as CodeMirror: one caret declines, all do
-    const kept = keepOddSpaces(state, range, made as Transaction);
-    if (!kept) return false;
-    edits.push(kept);
+    const edit = keepOddSpaces(state, range, made as Transaction);
+    if (!edit) return false;
+    edits.push(edit);
   }
+  if (markup && crosses(state, edits)) return false;
   let i = 0;
   view.dispatch(state.update(state.changeByRange(() => edits[i++]), { scrollIntoView: true, userEvent: "input" }));
   return true;
 };
-const continueMarkupKeepingText = keepingOddSpaces(continueMarkup, readForMarkup);
+const continueMarkupKeepingText = keepingOddSpaces(continueMarkup, readForMarkup, true);
+/** Parse (at most 100 ms, a note just opened) up to the farthest caret on a line of markup; plain-text carets need no tree. */
 const continueList = (view: EditorView) => {
-  const { state } = view, heads = state.selection.ranges.map((r) => r.head);
-  if (heads.some((h) => MARKUP_LINE.test(state.doc.lineAt(h).text))) forceParsing(view, Math.max(...heads), 100);
+  const { state } = view, heads = state.selection.ranges.map((r) => r.head).filter((h) => MARKUP_LINE.test(state.doc.lineAt(h).text));
+  if (heads.length) forceParsing(view, Math.max(...heads), 100);
   return leaveQuote(view) || continueMarkupKeepingText(view);
 };
 const smartLists = Prec.high(
