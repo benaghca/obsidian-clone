@@ -3,7 +3,7 @@ import { undo } from "@codemirror/commands";
 import { ensureSyntaxTree, syntaxTree, syntaxTreeAvailable } from "@codemirror/language";
 import { EditorSelection, EditorState, type SelectionRange, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { APP, defaults } from "../settings/schema";
 import { configExtensions, pairingExtensions, readForMarkup, setEditorConfig } from "./config";
 import { createNoteState, noteKeymap } from "./editor";
@@ -231,6 +231,9 @@ test("Enter keeps a nonbreaking space when Grove's parsers or CodeMirror's defau
   // Two carets around one U+00A0: each caret's edit is repaired on its own.
   expect(press("> a|\u00a0|b")).toEqual({ doc: "> a\n> |\u00a0\n> |b", main: 1 });
   expect(press("> a|\u00a0|b", 0)).toEqual({ doc: "> a\n> |\u00a0\n> |b", main: 0 });
+  // The same with an ordinary space, which goes (S1208 SE r7): both carets continue the quote.
+  expect(press("> a| |b")).toEqual({ doc: "> a\n> |\n> |b", main: 1 });
+  expect(press("> a| |b", 0)).toEqual({ doc: "> a\n> |\n> |b", main: 0 });
 });
 
 // A note's own state; "|" marks carets, "[" a selection's anchor and "]" its head. Presses Enter
@@ -272,12 +275,32 @@ test("Each caret's Enter is its own: a rejected copy, a selection, overlapping b
   // More carets than copies: the last reads the note as it is, where CodeMirror would clear its
   // "- " U+00A0 as an empty item. Then the markup command steps aside and the default Enter keeps
   // every one; with as many carets as copies the list goes on.
+  // The clock stands still here (r7), so only the count of copies decides.
   const items = (n: number) => Array.from({ length: n }, () => "- \u00a0|").join("\n");
-  const nine = press(items(9)).doc;
-  expect(nine.split("\n").filter((l) => l === "- \u00a0").length).toBe(9);
-  expect(nine.split("\n").length).toBe(18);
-  expect(nine).not.toContain("- \u00a0\n- |");
-  expect(press(items(8)).doc).toBe(Array.from({ length: 8 }, () => "- \u00a0\n- |").join("\n"));
+  const continued = (n: number) => Array.from({ length: n }, () => "- \u00a0\n- |").join("\n");
+  const still = vi.spyOn(performance, "now").mockReturnValue(1000);
+  try {
+    const nine = press(items(9)).doc;
+    expect(nine.split("\n").filter((l) => l === "- \u00a0").length).toBe(9);
+    expect(nine.split("\n").length).toBe(18);
+    expect(nine).not.toContain("- \u00a0\n- |");
+    expect(press(items(8)).doc).toBe(continued(8));
+    expect(press(items(2)).doc).toBe(continued(2));
+  } finally {
+    still.mockRestore();
+  }
+  // Past the time for copies (r7: each reading of the clock here is 3 ms on), the second caret reads
+  // the note as it is, and the default Enter keeps both items, as with too many carets.
+  let t = 1000;
+  const late = vi.spyOn(performance, "now").mockImplementation(() => (t += 3));
+  try {
+    const two = press(items(2)).doc;
+    expect(two.split("\n").filter((l) => l === "- \u00a0").length).toBe(2);
+    expect(two.split("\n").length).toBe(4);
+    expect(two).not.toContain("- \u00a0\n- |");
+  } finally {
+    late.mockRestore();
+  }
   // A selected U+00A0 is replaced, in either direction.
   expect(press("x[\u00a0]y")).toEqual({ doc: "x\n|y", main: 0 });
   expect(press("x]\u00a0[y")).toEqual({ doc: "x\n|y", main: 0 });
@@ -308,6 +331,22 @@ test("Enter and Shift+Enter keep what lies past a wide character, and no caret e
   expect(press("1. a|\n\ntext\n\n1. b|")).toEqual({ doc: "1. a\n2. |\n\ntext\n\n1. b\n2. |", main: 1 });
   expect(press("1. a|")).toEqual({ doc: "1. a\n2. |", main: 0 });
   expect(press("1. a|\n2. b")).toEqual({ doc: "1. a\n2. |\n3. b", main: 0 });
+});
+
+test("Carets on one line each continue the list or quote, when their edits only insert and trim blanks (S1208 SE r7)", () => {
+  // The first caret inserts at the space, the second trims it: both new lines get the marker.
+  for (const main of [-1, 0]) {
+    expect(press("- a| |b", main).doc).toBe("- a\n- |\n- |b");
+    expect(press("1. a| |b", main).doc).toBe("1. a\n2. |\n2. |b");
+    expect(press("> a|  |b", main).doc).toBe("> a\n> |\n> |b");
+    expect(press("- a|  |b", main).doc).toBe("- a\n- |\n- |b");
+    // One caret's trim has the other inside it: only blanks go, both insertions stay.
+    expect(press("- a |  |b", main).doc).toBe("- a\n- |\n- |b");
+  }
+  expect(press("> a| |b| |c")).toEqual({ doc: "> a\n> |\n> |b\n> |\n> |c", main: 3 });
+  expect(press("- a|\n- b| |c")).toEqual({ doc: "- a\n- |\n- b\n- |\n- |c", main: 2 });
+  // Both would renumber the "2." below ("33. c"): a marker that goes is never shared, so plain Enter.
+  expect(press("1. a| |b\n2. c")).toEqual({ doc: "1. a\n|\n|b\n2. c", main: 1 });
 });
 
 test("A copy that rewrites only the line above needs the caret's own line parsed (S1208 SE r6)", () => {

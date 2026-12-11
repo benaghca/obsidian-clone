@@ -316,6 +316,21 @@ await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   check(JSON.stringify(await state()) === JSON.stringify({ doc: '> a\n> \n|\n> \n|', main: 1 }), `Enter keeps both ">" marks (${JSON.stringify(await state())})`);
   check(await saved() === '> a\n> \n\n> \n', `the file too (${JSON.stringify(await read())})`);
   check(await undoOnce() === '> a\n> \n> ', `one Ctrl+Z takes it back (${JSON.stringify(await state())})`);
+  // Review r7. Two carets around an ordinary space on one line: one inserts at the space, the other
+  // trims it. Those compose, so both continue the quote (and both bullets).
+  for (const [name, mark] of [['SE Same Line.md', '>'], ['SE Same Item.md', '-']]) {
+    await start(name, `${mark} a b`);
+    await caretsAt(3, 4);
+    check(JSON.stringify(await state()) === JSON.stringify({ doc: `${mark} a| |b`, main: 1 }), `${name}: carets either side of the space (${JSON.stringify(await state())})`);
+    await enter();
+    check(JSON.stringify(await state()) === JSON.stringify({ doc: `${mark} a\n${mark} |\n${mark} |b`, main: 1 }), `${name}: Enter continues at both carets (${JSON.stringify(await state())})`);
+    check(await saved() === `${mark} a\n${mark} \n${mark} b`, `${name}: the file too (${JSON.stringify(await read())})`);
+    check(await undoOnce() === `${mark} a b`, `${name}: one Ctrl+Z takes it back (${JSON.stringify(await state())})`);
+    check(JSON.stringify(await state()) === JSON.stringify({ doc: `${mark} a| |b`, main: 1 }), `${name}: with both carets (${JSON.stringify(await state())})`);
+    await enter();
+    await type('x');
+    check(await saved() === `${mark} a\n${mark} x\n${mark} xb`, `${name}: typing goes in at both new lines (${JSON.stringify(await read())})`);
+  }
 
   // Two empty quote lines in a row with indented marks.
   await start('SE Indented.md', '> text\n >\n > ');

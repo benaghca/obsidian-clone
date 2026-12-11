@@ -176,21 +176,36 @@ const nearOddSpace = (state: EditorState) => state.selection.ranges.some((r) => 
 });
 type Edit = { changes: ChangeSet; range: SelectionRange };
 /**
- * Whether one caret's markup edit meets another caret, another caret's edit, or another caret's
- * line away from its own. CodeMirror's own multi-caret markup Enter does that: two carets in an
- * ordered list renumber the same marker ("4" twice gives "44."), and two empty quote lines in a
- * row clear the marker of the line above, where another caret may be. Carets on one line, each
- * editing at its own spot, do not.
+ * Whether one caret's markup edit reaches another caret or its edit, or another caret's line away
+ * from its own. CodeMirror's own multi-caret markup Enter does that: two carets in an ordered list
+ * renumber the same marker ("4" twice gives "44."), and two empty quote lines in a row clear the
+ * marker of the line above, where another caret may be. An edit that removes text (a marker, or
+ * what a caret selected) may not even touch another caret or edit. Edits that only insert, or trim
+ * blanks, may meet or overlap ("> a| |b": an insertion at the space, and the next caret's trim of
+ * it): every insertion stays and only blanks go, as CodeMirror's own multi-caret Enter has it. Odd
+ * spaces are out of the trims by then. Sorted, so many carets cost little more than one each.
  */
 const crosses = (state: EditorState, edits: Edit[]) => {
   const { doc } = state, ranges = state.selection.ranges;
-  type Span = [number, number];
-  const meets = (a: Span, b: Span) => a[0] <= b[1] && b[0] <= a[1], lines = (r: SelectionRange): Span => [doc.lineAt(r.from).from, doc.lineAt(r.to).to];
-  const spans = edits.map((e) => { const out: Span[] = []; e.changes.iterChanges((from, to) => out.push([from, to]), true); return out; });
-  return spans.some((mine, i) => mine.some((span) => {
-    const home = lines(ranges[i]), away = !(home[0] <= span[0] && span[1] <= home[1]);
-    return ranges.some((r, j) => j !== i && (meets(span, [r.from, r.to]) || (away && meets(span, lines(r))) || spans[j].some((other) => meets(span, other))));
-  }));
+  type Item = { from: number; to: number; owner: number; hard: boolean };
+  const items: Item[] = ranges.map((r, owner) => ({ from: r.from, to: r.to, owner, hard: false }));
+  const lines = ranges.map((r) => [doc.lineAt(r.from).from, doc.lineAt(r.to).to]), away: Item[] = [];
+  edits.forEach((e, owner) => e.changes.iterChanges((from, to) => {
+    const item = { from, to, owner, hard: !/^\s*$/.test(doc.sliceString(from, to)) };
+    items.push(item);
+    if (from < lines[owner][0] || to > lines[owner][1]) away.push(item);
+  }, true));
+  items.sort((a, b) => a.from - b.from);
+  for (let k = 0; k < items.length; k++)
+    for (let m = k + 1; m < items.length && items[m].from <= items[k].to; m++)
+      if (items[k].owner !== items[m].owner && (items[k].hard || items[m].hard)) return true;
+  // An edit off its caret's lines may not touch another caret's lines (sorted with the carets).
+  return away.some((e) => {
+    let lo = 0, hi = lines.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (lines[mid][1] < e.from) lo = mid + 1; else hi = mid; }
+    for (let j = lo; j < lines.length && lines[j][0] <= e.to; j++) if (j !== e.owner) return true;
+    return false;
+  });
 };
 /**
  * An Enter command that keeps the odd spaces next to each caret. Each caret's edit is the
