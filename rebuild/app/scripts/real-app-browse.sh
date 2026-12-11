@@ -119,7 +119,9 @@ PX=$(diff_px cancelled typed-after-cancel); echo "typed after Cancel: $PX px dif
 # (Ctrl+L), go into it (Enter), then click Select.
 wt -k Tab; sleep 0.4; wt -k Return; sleep 2.5
 shot chooser
-ctrl l; sleep 0.5; wt -d 30 "$VAULT/"; sleep 1; wt -k Return; sleep 1.5
+# The location field takes a moment to open, and once lost the "t" of "/tmp" typed right after
+# its "/": type the "/" alone, then the rest, slowly.
+ctrl l; sleep 1; wt "/"; sleep 0.8; wt -d 60 "${VAULT#/}/"; sleep 1; wt -k Return; sleep 1.5
 shot chooser-typed
 press_at 1192 22; sleep 1.5
 shot filled

@@ -111,31 +111,35 @@ export function askFirstVault(suggested: string): Promise<string | null> {
   });
 }
 
-/** A Windows path: a drive (`C:\`) or a UNC share (`\\server\share`). Anything else follows POSIX rules. */
-const isWindowsPath = (path: string) => /^[A-Za-z]:[\\/]/.test(path) || /^[\\/]{2}[^\\/]/.test(path);
+/**
+ * Paths follow the rules of the system Grove runs on, not the look of the path: on Windows
+ * `\` and `/` both separate and a root is a drive (`C:\`) or a UNC share (`\\server\share`);
+ * elsewhere only `/` separates, `/` is the root, and a backslash or a leading `//` is just
+ * part of a POSIX path.
+ */
+export const onWindows = typeof navigator !== "undefined" && /^Win/.test(navigator.platform);
 const separators = (windows: boolean) => (windows ? /[\\/]/ : /\//);
 
 /**
  * `folder` with the vault name after it, in the folder's own separator. The name is the
  * last part of what is typed (so a second Browse keeps the name a first one filled in), or
- * nothing when it ends in a separator. On POSIX a backslash is part of a name.
+ * nothing when it ends in a separator.
  */
-export function inFolder(folder: string, typed: string): string {
-  const windows = isWindowsPath(folder);
+export function inFolder(folder: string, typed: string, windows = onWindows): string {
   const sep = windows && !(folder.includes("/") && !folder.includes("\\")) ? "\\" : "/";
-  const text = typed.trim();
-  let name = text.split(separators(windows)).pop() ?? "";
+  let name = typed.trim().split(separators(windows)).pop() ?? "";
   if (name === "." || name === ".." || (windows && name.endsWith(":"))) name = "";
   return (separators(windows).test(folder.slice(-1)) ? folder : folder + sep) + name;
 }
 
 /** The folder a vault path sits in, for the chooser to start there; undefined at a root. */
-export function parentFolder(path: string | null | undefined): string | undefined {
+export function parentFolder(path: string | null | undefined, windows = onWindows): string | undefined {
   if (!path) return undefined;
-  if (isWindowsPath(path)) {
+  if (windows) {
     const trimmed = path.replace(/[\\/]+$/, "");
-    // The root: `C:` or `\\server\share` (a share is not inside its server).
-    const root = /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.exec(trimmed)?.[0] ?? trimmed.slice(0, 2);
+    // The root: `\\server\share` (a share is not inside its server) or `C:`.
+    const root = /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.exec(trimmed)?.[0] ?? /^[A-Za-z]:/.exec(trimmed)?.[0];
+    if (root === undefined) return undefined;
     const rest = trimmed.slice(root.length);
     if (!rest) return undefined;
     const parent = rest.slice(0, Math.max(rest.lastIndexOf("\\"), rest.lastIndexOf("/")));

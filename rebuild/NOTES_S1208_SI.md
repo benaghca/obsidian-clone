@@ -30,8 +30,9 @@ Nothing else asks for a vault folder:
     - An answer that arrives after the prompt was closed is ignored.
   - **Open:** the picked folder is the path.
   - **Create:** the picked folder is the place the new vault goes.
-    - The path becomes `<folder>/` (or `<folder>\` for a Windows path), so the name can be typed.
-    - The name is the last part of the path field, by the picked folder's own rules, and it is
+    - The path becomes `<folder>/` (or `<folder>\` on Windows), so the name can be typed.
+    - The name is the last part of the path field, by the path rules of the system Grove runs on
+      (review r2), and it is
       kept after the folder: `Fresh SI` + pick `/tmp/x` gives `/tmp/x/Fresh SI`. A second Browse
       keeps that name (review r1).
     - `create_vault` still refuses an existing folder, as before. To use an empty folder made in
@@ -87,8 +88,9 @@ Nothing else asks for a vault folder:
   - It uses the `windows` crate. Tauri, tao and wry already build it on Windows: 0.62.2 in
     Cargo.lock.
   - It is now named directly in `[target.'cfg(windows)'.dependencies]`, with only
-    `Win32_Foundation`, `Win32_System_Com`, `Win32_UI_Shell` and `Win32_UI_Shell_Common`. All four
-    are already on in the Windows build: checked with
+    `Win32_Foundation`, `Win32_System_Com`, `Win32_System_Threading`, `Win32_UI_Shell`,
+    `Win32_UI_Shell_Common` and `Win32_UI_WindowsAndMessaging` (the last two added in review r2).
+    All six are already on in the Windows build (tao and wry turn them on): checked with
     `cargo tree --target x86_64-pc-windows-msvc -e features -i windows@0.62.2`.
   - So there is no new crate and no new feature. The only Cargo.lock change is the `windows` edge
     in grove's own dependency list. Linux builds do not compile it.
@@ -100,7 +102,8 @@ Nothing else asks for a vault folder:
   the path fills. Cancel or Escape: nothing changes.
 - **Windows:** Browse opens the standard Windows "Select Folder" dialog. It behaves the same way.
   Typed paths still work, including `C:\...` paths.
-  - Path helpers keep the folder's own separator, and `C:` alone becomes `C:\`.
+  - Path helpers use Windows rules there (`\` and `/`, drive and UNC roots) and keep the
+    folder's own separator. On Linux only `/` separates (review r2).
   - Not run on a real Windows machine (none here): see Known gaps.
 
 ## Tests
@@ -161,8 +164,8 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
       typed in those runs did not exist, so they opened nothing.
 - **Rust:**
   - `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
-  - `cargo test --lib -- tests::every folder_dialog`: 6 passed (review r1 added the two
-    folder_dialog tests). These include
+  - `cargo test --lib -- tests::every folder_dialog`: 11 passed after review r2 (r1 added two
+    folder_dialog tests, r2 five more). These include
     `every_command_is_in_build_manifest_and_default_capability`, which covers `pick_folder` in
     build.rs and the capability.
   - Windows: the function `windows_pick`, verbatim, checks with 0 errors for
@@ -172,8 +175,8 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 - **tsc `--noEmit`:** clean.
 - **Full suite** (every `test` and `posttest` command, one by one, 131 commands): 127 passed
   after review r1 (126 before it; see below).
-  - vitest: 144 files, 2218 tests, all passed. Main was 142 files and 2211 tests; this round adds
-    2 files and 7 tests.
+  - vitest: 144 files, 2220 tests after review r2, all passed. Main was 142 files and 2211
+    tests; this round adds 2 files and 9 tests.
   - Failed: test-r27a, test-r27g, test-canvas-notes and test-math. All four fail on main as well,
     as the SG merged-tree verification recorded.
     - test-r27a's only failure is the status-bar check. With CHECK_SOFT=1 it gives the same 34
@@ -185,21 +188,23 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 
 ## Net line change
 
-Against c4f2f6d, after review r1 (notes and brief left out): +1001 −32, net **+969**. Before r1 it
-was +777 −32, net +745.
-- App code: net +234. That is folderPrompt.ts 148, prompt.ts +47, prompt.css 36, api.ts 6,
+Against c4f2f6d, after review r2 (notes and brief left out): +1256 −32, net **+1224**. After r1
+it was net +969, and before r1 net +745.
+- App code: net +238. That is folderPrompt.ts 152, prompt.ts +47, prompt.css 36, api.ts 6,
   vault.ts +2, main.ts +1, and vaultSwitcher.ts −6 (the old `askPath` is gone). The mock is +19.
-- Rust and config: net +215. That is folder_dialog.rs 197, lib.rs 9, Cargo.toml 6, build.rs 1,
-  capability +1 and Cargo.lock 1. The generated permission file is +11.
-- Tests and scripts: +490. That is test-s1208-si.mjs 247, real-app-browse.sh 140, and two vitest
-  files 103.
+- Rust and config: net +440. That is folder_dialog.rs 422 (126 of them its tests), lib.rs 9,
+  Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1. The generated permission file is +11.
+- Tests and scripts: +516. That is test-s1208-si.mjs 247, real-app-browse.sh 142, and two vitest
+  files 127.
 
 ## Known gaps
 
 - **The Windows dialog is compile-checked, not run.** No Windows machine or VM is available.
-  - The function is checked verbatim against the real `windows` 0.62.2 crate for
-    `x86_64-pc-windows-msvc`, in a scratch crate (/tmp/grove-s1208-si-wincheck) that includes it:
-    0 errors.
+  - folder_dialog.rs itself (only its `//!` lines dropped) is checked against the real `windows`
+    0.62.2 crate for `x86_64-pc-windows-msvc`, in a scratch crate (/tmp/grove-s1208-si-wincheck)
+    with a small stand-in for the Tauri items it uses (`WebviewWindow::hwnd`,
+    `on_window_event`, `WindowEvent`, `spawn_blocking`). The real Tauri calls are type-checked
+    in the whole-crate check.
   - The whole crate still does not check for Windows on main: 24 errors, all in config_io.rs,
     fsutil.rs, history.rs and vault.rs (the unix-only code round SF is fixing). None are in
     folder_dialog.rs or lib.rs's new command. Once SF is merged, the whole crate's Windows check
@@ -334,5 +339,105 @@ All through gheavy, one job at a time. Logs are in /tmp/grove-s1208-si-out/r5.
 - Real app (`scripts/real-app-browse.sh`, run /tmp/grove-s1208-si-app.Y8G4P7, no session bus):
   8 PASS, 0 FAIL. GTK's chooser opened; Cancel kept the path; typing after Cancel went into the
   path; Select filled it; Enter opened "Chosen vault". Sway, Vite and the app were stopped.
+- Full suite (131 commands, one by one): 127 passed. The 4 failures are the ones that fail on main:
+  test-r27a, test-r27g, test-canvas-notes and test-math.
+
+## Review r2 fixes
+
+Review r2 of 68df342 (FIX_SI_r2) gave one blocker and two should-fixes. All three are fixed.
+
+### Blocker: Windows owner closing before the chooser shows
+
+- **Problem:** the owner's HWND was looked up, then the chooser thread started COM and set up the
+  dialog before `Show`. If the window closed in between, `Show` still got the old handle. If a
+  chooser then opened and waited, the slot stayed taken and Browse was blocked everywhere.
+- **Fix:** the owner going away now covers the whole time from the lookup to the answer.
+  - **One answer (`Settle`):** the command's answer is sent once, by whichever comes first: the
+    chooser thread's answer, or the owner's Tauri `Destroyed` event. Later answers are dropped.
+  - **The owner's `Destroyed` event** (registered before the thread starts) answers `None` at
+    once. The command finishes and the slot is freed even while the chooser thread is still
+    starting, so Browse works again from any other window. If the chooser thread had not answered
+    yet, the event also posts `WM_CLOSE` to the shown windows of that thread (the dialog, if it is
+    up), which cancels it. It only does that when it answered first, so the thread is still
+    running and its id cannot belong to another thread.
+  - **Right before `Show`**, the chooser thread checks that nothing has answered yet and that the
+    owner is still a window (`IsWindow`) of the same UI thread as at the lookup
+    (`GetWindowThreadProcessId`). Otherwise it answers "the window that asked is gone" and no
+    chooser opens.
+  - **A close in the last instant** (after that check, before `Show` makes its window): `Show`
+    creates its dialog under a handle that is no longer a window, which fails, so no chooser
+    opens. The `Destroyed` event has already answered and freed the slot.
+  - **A close while the chooser is open:** Windows destroys an owned dialog with its owner, and
+    `Show` returns. The `Destroyed` event has already answered `None`.
+- **Lookup:** a handle with no owning thread (already gone) is refused before any thread starts.
+- **Tauri:** there is no way to remove a window event handler, so each Browse on Windows leaves a
+  small closure on its window. It holds only the shared answer (empty once answered) and a
+  thread id.
+- **Features:** this uses `Win32_UI_WindowsAndMessaging` and `Win32_System_Threading` from the
+  same `windows` 0.62.2. Both are already on in the Windows build (tao and wry), so nothing new is
+  compiled.
+- **Not run on Windows** (none here). Checked by compiling, and by Rust tests of the shared state
+  that run on Linux:
+  - `owner_closing_before_the_chooser_shows`: the `Destroyed` answer gives the command `None` and
+    frees Browse at once; the chooser thread's check before `Show` then refuses, whether or not
+    the handle still looks alive, and its own late answer is dropped.
+  - `owner_gone_at_the_check_before_show`: no chooser; the command answers "the window that asked
+    is gone" (the front end's notice says to type the path); the `Destroyed` that follows is
+    dropped; Browse is free.
+  - `owner_closing_while_the_chooser_is_open`: the command answers `None` and Browse is free; the
+    chooser's late answer (even a folder) is dropped.
+  - `the_chooser_answers_once`: the first answer wins and the slot is freed when the command ends.
+  - The whole of folder_dialog.rs compiles for `x86_64-pc-windows-msvc` in the scratch crate
+    (Windows API calls, borrows and threads), and the whole-crate check shows no error in it.
+
+### Should-fix 1: GTK chooser hidden with no response
+
+- **Problem:** if GTK hid or destroyed the chooser without a `response`, nothing answered and the
+  slot stayed taken while the window stayed open.
+- **Fix:** the chooser's `notify::visible` handler answers `None` when it becomes hidden, but only
+  on the next idle turn of the main loop. GTK hides a native dialog just before it emits
+  `response`, in the same call, so a normal Select or Cancel answers first, and the idle `None`
+  is then dropped. A hide or destroy with no response answers `None`.
+- **Test:** `a_hidden_chooser_answers_none_unless_a_response_follows` runs the same idle step on
+  a real GLib main context. Hidden then answered (GTK's order) gives the folder; hidden alone
+  gives `None` and frees Browse. A response-less hide cannot be caused from the chooser's own
+  buttons, so the real-app run still covers Select and Cancel only.
+
+### Should-fix 2: path rules by platform, not by syntax
+
+- **Problem:** a Linux path starting with `//` (for example `//tmp/Notes`) was read as a UNC share.
+- **Fix:** `inFolder` and `parentFolder` use the rules of the system Grove runs on
+  (`navigator.platform` starts with `Win`, as `isMac` in keys.ts is read):
+  - On Windows, `\` and `/` separate, and a root is a drive or a UNC share.
+  - Elsewhere only `/` separates. `/` is the only root, and `//tmp/Notes` is an ordinary path.
+  - Both take the platform as an optional last argument, for tests.
+- **Tests (vitest):** on Linux, `inFolder("//tmp/Notes", "A\B")` gives `//tmp/Notes/A\B`,
+  `parentFolder("//tmp/Notes")` gives `//tmp`, and `C:\Notes\Vault` is not a drive. On Windows,
+  the same `//tmp/Notes` is a share root, and a relative path has no start folder. The earlier
+  cases run with the platform their paths belong to.
+
+### Real-app script
+
+- The first real-app run after these fixes failed at its last step for a reason in the script:
+  in GTK's location field the "t" of `/tmp` typed right after the "/" was lost, so the chooser
+  returned `/mp/.../Chosen vault`, which does not exist, and Enter opened nothing (screenshots in
+  /tmp/grove-s1208-si-app.8NZkoS). The script now waits for the field to open, types the "/"
+  alone and the rest more slowly. Two runs after that: 8 PASS, 0 FAIL each.
+
+### Results after the fixes
+
+All through gheavy, one job at a time. Logs are in /tmp/grove-s1208-si-out/r7a, r7 and r8.
+
+- `cargo build --offline`: 0 errors, the same 5 warnings as main.
+- `cargo test --lib -- tests::every folder_dialog`: 11 passed (the 4 manifest tests and the 7
+  folder_dialog tests, 5 of them new).
+- Windows: folder_dialog.rs in the scratch crate, for `x86_64-pc-windows-msvc`: 0 errors. Whole
+  crate: the same 24 errors as main, in config_io.rs, fsutil.rs, history.rs and vault.rs; none in
+  folder_dialog.rs.
+- tsc: clean. vitest: 144 files, 2220 tests passed (2 more than after r1).
+- test-s1208-si.mjs: 41 PASS, 0 FAIL.
+- Real app (private headless sway, no session bus): 8 PASS, 0 FAIL, twice
+  (/tmp/grove-s1208-si-app.6Tywa1 and /tmp/grove-s1208-si-app.BdPMPS). Sway, Vite and the app
+  were stopped.
 - Full suite (131 commands, one by one): 127 passed. The 4 failures are the ones that fail on main:
   test-r27a, test-r27g, test-canvas-notes and test-math.

@@ -1,5 +1,11 @@
 import { expect, it } from "vitest";
-import { inFolder, parentFolder } from "./folderPrompt";
+import { inFolder as inFolderOn, parentFolder as parentFolderOn } from "./folderPrompt";
+
+// Each path is read by the rules of the system it belongs to: Windows paths as on Windows,
+// the rest as on Linux.
+const win = (path: string | null | undefined) => !!path && (/^[A-Za-z]:/.test(path) || path.startsWith("\\\\"));
+const inFolder = (folder: string, typed: string) => inFolderOn(folder, typed, win(folder));
+const parentFolder = (path: string | null | undefined) => parentFolderOn(path, win(path));
 
 it("puts the typed vault name inside the folder picked for a new vault", () => {
   expect(inFolder("/home/me/Notes", "")).toBe("/home/me/Notes/");
@@ -42,4 +48,22 @@ it("never starts outside a UNC share", () => {
   // A vault at the share's root has no folder above it on that share.
   expect(parentFolder("\\\\server\\share")).toBeUndefined();
   expect(parentFolder("\\\\server\\share\\")).toBeUndefined();
+});
+
+it("keeps a POSIX double leading slash as an ordinary path, not a share", () => {
+  expect(inFolderOn("//tmp/Notes", "A\\B", false)).toBe("//tmp/Notes/A\\B");
+  expect(inFolderOn("//tmp/Notes", "/home/me/Work", false)).toBe("//tmp/Notes/Work");
+  expect(parentFolderOn("//tmp/Notes", false)).toBe("//tmp");
+  expect(parentFolderOn("//tmp/Notes/Vault", false)).toBe("//tmp/Notes");
+  // On Windows the same text is a UNC share root.
+  expect(parentFolderOn("//tmp/Notes", true)).toBeUndefined();
+  expect(inFolderOn("//tmp/Notes", "A\\B", true)).toBe("//tmp/Notes/B");
+});
+
+it("goes by the system Grove runs on, not the look of the path", () => {
+  // A drive-like POSIX name is not a drive on Linux.
+  expect(parentFolderOn("C:\\Notes\\Vault", false)).toBeUndefined();
+  expect(inFolderOn("/tmp", "C:\\Old\\Work", false)).toBe("/tmp/C:\\Old\\Work");
+  // A relative path on Windows has no root to start from.
+  expect(parentFolderOn("Notes\\Vault", true)).toBeUndefined();
 });
