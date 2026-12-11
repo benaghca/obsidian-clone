@@ -23,7 +23,6 @@ pub const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_NO_MORE_FILES: i32 = 18;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -44,9 +43,11 @@ const FILE_SHARE_READ: u32 = 0x1;
 const FILE_SHARE_WRITE: u32 = 0x2;
 const FILE_SHARE_DELETE: u32 = 0x4;
 const FILE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-/// Sharing that lets others read and write but never move or delete the name while held: what
-/// pins a name between a no-follow open and the following one (S1208 SF review r2).
-const FILE_SHARE_PINNED: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+/// Sharing that pins a name between a no-follow open and the following one: others may read, but
+/// not write, move or delete it while the pin is held, and the pin cannot be had while another
+/// program has the file open for writing or deleting (S1208 SF review r2, r3). A pin opens for
+/// reading, as sharing binds only an open that reads, writes or deletes.
+const FILE_SHARE_PINNED: u32 = FILE_SHARE_READ;
 const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
 const FILE_DIRECTORY_FILE: u32 = 0x1;
@@ -262,36 +263,48 @@ pub fn path_has(path: &Path, id: Identity) -> bool {
 
 /// Open `path` for reading without following a symbolic link or junction at its last name
 /// (`O_NOFOLLOW`): one (a name-surrogate reparse point) is [`ERROR_CANT_RESOLVE_FILENAME`].
-/// `folder` opens a folder, and anything else there is [`ERROR_DIRECTORY`]. A reparse point that
-/// names no other place (a OneDrive or other cloud placeholder, a deduplicated file) is opened
-/// again as usual, so its bytes are fetched. Before that second open the name is pinned: opened
-/// once more without following, sharing neither moving nor deleting, and checked to be the same
-/// file. While the pin is held no one can put a link in its place, so the second open reaches
-/// that file and nothing else (S1208 SF review r2). The folders above the last name are followed,
-/// as on Linux.
+/// `folder` opens a folder, and anything else there is [`ERROR_DIRECTORY`]. The folder it is in is
+/// opened once, following links as on Linux, and the name is opened relative to that handle
+/// ([`open_child`], S1208 SF review r3), so the folders above are resolved once only. A reparse
+/// point that names no other place (a cloud placeholder) is opened again, following it, while the
+/// name is pinned ([`open_child`]).
 pub fn open_no_follow(path: &Path, folder: bool) -> io::Result<File> {
-    let base = if folder { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
-    let open = |share: u32, flags: u32| OpenOptions::new().read(true).share_mode(share).custom_flags(base | flags).open(path);
-    let file = open(FILE_SHARE_ALL, FILE_FLAG_OPEN_REPARSE_POINT)?;
-    let (attributes, tag) = attribute_tag(&file)?;
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & IO_REPARSE_TAG_NAME_SURROGATE != 0 {
-        return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
+    let (dir, name) = parent_and_name(path)?;
+    if folder {
+        open_folder_at(&dir, name)
+    } else {
+        open_file_at(&dir, name)
     }
-    if folder && attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-        return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
-    }
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        return Ok(file);
-    }
-    let pin = same_or_refused(&file, open(FILE_SHARE_PINNED, FILE_FLAG_OPEN_REPARSE_POINT)?)?;
-    let again = open(FILE_SHARE_ALL, 0)?;
-    same_or_refused(&pin, again)
 }
 
-/// `again`, a following open of what `first` opened without following, when both are one file.
-fn same_or_refused(first: &File, again: File) -> io::Result<File> {
-    if file_id(&again)? != file_id(first)? {
-        return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
+/// The folder `path` is in, opened ([`open_folder`]), and its last name.
+fn parent_and_name(path: &Path) -> io::Result<(File, &OsStr)> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no name to open"));
+    };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    Ok((open_folder(parent)?, name))
+}
+
+fn refused() -> io::Error {
+    io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME)
+}
+
+/// `pin`, a second no-follow open of what `first` opened, when it is the same file and still has
+/// the reparse point `seen` (attributes and tag) read from `first`: checked on the pin itself, which
+/// is what is held across the following open (S1208 SF review r3).
+fn pinned(first: &File, pin: File, seen: (u32, u32)) -> io::Result<File> {
+    if file_id(&pin)? != file_id(first)? || attribute_tag(&pin)? != seen {
+        return Err(refused());
+    }
+    Ok(pin)
+}
+
+/// `again`, the following open made while `pin` was held, when it reached the pinned file itself
+/// and the pin still has the reparse point `seen`; anything else is refused.
+fn followed(pin: &File, again: File, seen: (u32, u32)) -> io::Result<File> {
+    if file_id(&again)? != file_id(pin)? || attribute_tag(pin)? != seen {
+        return Err(refused());
     }
     Ok(again)
 }
@@ -314,13 +327,10 @@ pub struct Held {
 }
 
 pub fn hold(path: &Path) -> io::Result<Held> {
-    let pinned = OpenOptions::new()
-        .read(true)
-        .access_mode(GENERIC_READ | DELETE)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let (attributes, tag) = attribute_tag(&pinned)?;
+    let (dir, name) = parent_and_name(path)?;
+    let pinned = open_at_shared(&dir, name, GENERIC_READ | DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SHARE_READ)?;
+    let seen = attribute_tag(&pinned)?;
+    let (attributes, tag) = seen;
     if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
@@ -328,10 +338,10 @@ pub fn hold(path: &Path) -> io::Result<Held> {
         return Ok(Held { pinned, reader: None });
     }
     if tag & IO_REPARSE_TAG_NAME_SURROGATE != 0 {
-        return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
+        return Err(refused());
     }
-    let reader = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path)?;
-    let reader = same_or_refused(&pinned, reader)?;
+    let reader = open_at_shared(&dir, name, GENERIC_READ, FILE_OPEN, 0, FILE_SHARE_READ | FILE_SHARE_DELETE)?;
+    let reader = followed(&pinned, reader, seen)?;
     Ok(Held { pinned, reader: Some(reader) })
 }
 
@@ -444,22 +454,27 @@ fn attribute_tag(file: &File) -> io::Result<(u32, u32)> {
 /// `name` in `dir`, opened without following a link or junction there (the `O_NOFOLLOW` of
 /// `openat`): one is [`ERROR_CANT_RESOLVE_FILENAME`]. A reparse point that names no other place
 /// (a cloud placeholder) is opened again, relative to the same handle, so its contents are
-/// fetched. The name is pinned first, as in [`open_no_follow`]: a no-follow open that shares
-/// neither moving nor deleting, checked to be the same file, held across the second open, so
-/// that open cannot reach a link put in its place (S1208 SF review r2).
+/// fetched. Before that the name is pinned: opened once more without following, sharing reading
+/// only ([`FILE_SHARE_PINNED`]), and checked to be the same file with the same reparse point,
+/// read from the pin itself. While the pin is held no one can move or delete the name, or open
+/// the file to write to it, so the following open reaches that file. Afterwards it is checked to
+/// be the pinned file, and the pin to have the same reparse point still (S1208 SF review r2, r3).
+/// A pin that cannot be had (another program has the file open for writing) fails the open.
 fn open_child(dir: &File, name: &OsStr, access: u32, options: u32) -> io::Result<File> {
     let file = open_at(dir, name, access, FILE_OPEN, options | FILE_OPEN_REPARSE_POINT)?;
-    let (attributes, tag) = attribute_tag(&file)?;
+    let seen = attribute_tag(&file)?;
+    let (attributes, tag) = seen;
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
         return Ok(file);
     }
     if tag & IO_REPARSE_TAG_NAME_SURROGATE != 0 {
-        return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
+        return Err(refused());
     }
     let pin = open_at_shared(dir, name, access, FILE_OPEN, options | FILE_OPEN_REPARSE_POINT, FILE_SHARE_PINNED)?;
-    let pin = same_or_refused(&file, pin)?;
+    let pin = pinned(&file, pin, seen)?;
+    drop(file);
     let again = open_at(dir, name, access, FILE_OPEN, options)?;
-    same_or_refused(&pin, again)
+    followed(&pin, again, seen)
 }
 
 /// A folder in `dir`, never through a link or junction; a file there is [`ERROR_DIRECTORY`].
@@ -555,6 +570,9 @@ pub fn list_at(dir: &File) -> io::Result<Vec<OsString>> {
     let mut names = Vec::new();
     let mut class = FILE_FULL_DIRECTORY_RESTART_INFO;
     loop {
+        // Zeroed each time, so a record that points past what this call wrote reads as malformed
+        // (an empty name), never as a record of the batch before (S1208 SF review r3).
+        buffer.fill(0);
         if unsafe { GetFileInformationByHandleEx(dir.as_raw_handle(), class, buffer.as_mut_ptr().cast(), size) } == 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(ERROR_NO_MORE_FILES) {

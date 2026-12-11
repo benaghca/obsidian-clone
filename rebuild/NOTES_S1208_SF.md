@@ -457,7 +457,106 @@ runs on Linux only in tests, as in r1.
 - A program that holds the note with delete access when Grove pins a cloud placeholder makes that
   read fail instead of retrying.
 
+## Review r3 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r3.md` (static, of d9a2dc3). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the same 5 lib warnings (a first run showed a sixth, `verbatim_windows_path` used only by tests now; made `#[cfg(test)]`, rerun clean) |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the same 5 lib warnings |
+| Linux `cargo test` | 354 passed, 0 failed, 7 ignored: r2's 352 plus `recovery_keeps_an_aside_it_cannot_hold` and `a_save_that_cannot_hold_its_aside_puts_the_note_back_and_says_why`; the same 5 warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+**Blocker, startup recovery could remove an aside a surviving writer still wrote to.**
+`recover_asides` now holds the aside it claimed (`hold_aside`, as save and restore do) before it
+reads it, and keeps the hold through every comparison that can lead to its removal: the bytes are
+read through the hold, and a sealed placeholder or an aside whose bytes the note holds too is
+removed through it (`removed`), so the bytes judged are the bytes removed. An aside that cannot be
+held (Windows: a program still has it open for writing or deleting) is `Left` under its claimed
+name; that name carries this process's id, so a later Grove judges it again. To put an aside back
+the hold is let go for the move (`HeldAside::move_noreplace`; Windows refuses moves of a held file,
+Grove's own too), and taken again, with the bytes read again, when the path turned out taken; to
+keep it as a conflicted copy the hold is let go first (a move keeps whatever it holds). Linux: the
+hold is the path and cannot fail, the read is `fs::read`, the removal `fs::remove_file`, the move
+`move_noreplace`, in the same order; the bytes are not read again. Tests:
+`recovery_keeps_an_aside_it_cannot_hold` (Linux runs it, through a test-only `aside-hold` failure:
+the note holds the aside's bytes, and the aside is still kept, under its claimed name) and
+`recovery_keeps_an_aside_a_writer_still_has_open_on_windows` (Windows only, compiled, not run: a
+writer opened with std's read, write and delete sharing on the aside, the note recreated with the
+same bytes; recovery leaves the aside, and the writer's later bytes are in it). WINDOWS.md now
+describes recovery by what it keeps.
+
+**2, the no-follow retry.** A pin now shares reading only (`FILE_SHARE_PINNED`), so while it is
+held no other program can open the file to write to it, move it or delete it, and the pin cannot
+be had while one has it open for writing or deleting (that open then fails; nothing is retried
+without the pin). The reparse point is read from the pin itself and must be the one the first
+open saw, with the same file id (`pinned`), before the following open; after it, the followed
+handle must be the pinned file and the pin must still have that reparse point (`followed`). The
+path form (`open_no_follow`) now opens the folder the path is in once and opens the name relative
+to that handle (`open_child`), as the handle form does, so the folders above are resolved once;
+`hold` does the same. What sharing cannot exclude: a program that already had the file open with
+attribute-writing access only (sharing does not bind such an open) could change the reparse point
+between the pin's check and the following open; the check after it then refuses the result, but
+the following open has been made. The Windows documentation says setting a reparse point takes
+write access to the file; whether attribute access alone suffices was not tried.
+
+**3, a vault root that is no valid Unicode.** Containment builds the root's `\\?\` form from its
+own UTF-16 units (`verbatim_windows_wide`, which `verbatim_windows_path` now wraps), so a root
+with an unpaired surrogate (kept verbatim by `canonical`) compares as itself instead of failing
+`to_str`. Test: in `verbatim_windows_paths_are_the_inverse_of_plain_ones` (Linux runs it: a drive
+and a UNC path with an unpaired surrogate keep every unit and stay the prefix of a descendant).
+
+**4, the listing parser.** A next record must start on an 8-byte boundary, at or past the end of
+this record's name, and inside the buffer; an empty name is malformed. `list_at` zeroes its
+buffer before each call, so a record pointing past what the call wrote reads zeros, which is an
+empty name and so an error, never a stale record from the previous batch. Test:
+`directory_records_are_read_only_within_the_buffer` (Linux runs it: a next record inside this
+one's name, a misaligned one, an empty name, and the r2 cases).
+
+**5, hold failures reported as they are.** `fsutil::hold_refused` names a program that has the
+note open only for a Windows sharing violation (error 32), and otherwise says the note could not
+be held, with the error. Saves and restores use it (`in_use`), and a property edit's
+`replace_if_unchanged` now moves the note back and returns that error instead of reading again.
+WINDOWS.md: later writes land in the note only once it is back (otherwise in the aside the
+message names); recovery of a read-only note's aside is described as it is. A removal that fails
+during recovery on Windows (a read-only aside) is now `Left` and the scan goes on; on Linux it
+still ends the scan with the error, as before. Tests: the `aside-hold` cases in
+`a_replace_if_unchanged_keeps_every_other_version`,
+`a_restore_without_an_exchange_moves_the_note_aside_and_judges_it` and
+`a_save_that_cannot_hold_its_aside_puts_the_note_back_and_says_why` (Linux runs all three).
+
+**NIT, raw error 17.** Every `raw_os_error() == Some(17)` (`EEXIST` on Linux, a cross-device move on
+Windows) is now `cfg!(unix) && …`, in fsutil, vault and one fsutil test; `AlreadyExists` covers
+Windows.
+
+**Linux unchanged (r3).** Recovery on Linux makes the same calls in the same order (the hold is
+the path; nothing is read again); the `aside-hold` failure and `fail_step` are `#[cfg(test)]`;
+`hold_refused` gives the message the generic branch gives (Linux holds never fail outside tests);
+the raw-17 checks are unchanged on Unix; the removal-error change is `cfg!(windows)`; `win.rs` is
+Windows only; `verbatim_windows_wide` and the parser are pure functions Linux only tests.
+
+**Gaps after r3.** Those after r2, and:
+- A pin now fails while another program has the file open for writing, so a cloud placeholder
+  that a sync client is writing cannot be opened until it lets go.
+- An attribute-only handle opened before the pin is not excluded (see 2).
+- None of the r3 Windows behavior has run on Windows.
+
 ## Line counts
+
+Review r3 commit against d9a2dc3 (`git diff --numstat d9a2dc3 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/fsutil.rs` (tests included) | 145 | 34 |
+| `src-tauri/src/vault.rs` (tests included) | 75 | 7 |
+| `src-tauri/src/win.rs` | 65 | 47 |
+| `src-tauri/src/history.rs` (tests) | 13 | 0 |
+| `rebuild/app/WINDOWS.md` | 19 | 11 |
+| **total** | **317** | **99** |
+
+Net +218 for r3, plus this notes file.
 
 Review r2 commit against c415137 (`git diff --numstat c415137 -- rebuild/app`):
 

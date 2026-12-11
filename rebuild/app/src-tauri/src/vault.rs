@@ -260,9 +260,10 @@ fn back_from_aside(aside: &Path, full: &Path, err: &dyn std::fmt::Display) -> St
     }
 }
 
-/// Why a note set aside could not be held (Windows: another program has it open for writing).
+/// Why a note set aside could not be held, with the error itself (Windows: another program has it
+/// open for writing only when it is a sharing violation; S1208 SF review r3).
 fn in_use(err: &std::io::Error) -> String {
-    format!("the note is open in another program ({err}); nothing was written")
+    format!("{}; nothing was written", fsutil::hold_refused(err))
 }
 
 /// The identity and text of a held aside ([`fsutil::HeldAside`]), as [`read_displaced`] reads a
@@ -660,7 +661,7 @@ impl Vault {
         #[cfg(test)]
         fsutil::fire_step("restore-aside", full);
         let kept_at = |err: &dyn std::fmt::Display| format!("{err}; the note is kept at {}", aside.display());
-        let taken = |err: &std::io::Error| err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17);
+        let taken = |err: &std::io::Error| err.kind() == std::io::ErrorKind::AlreadyExists || (cfg!(unix) && err.raw_os_error() == Some(17));
         let put_back = |staged: fsutil::Staged, version: Option<DiskVersion>| {
             fsutil::discard(staged);
             match move_back(&aside, full) {
@@ -802,7 +803,7 @@ impl Vault {
                 self.saved_over(rel, &written, receipt.metadata(), None);
                 Ok(BasedWrite::Saved)
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => self.found_instead(full),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || (cfg!(unix) && err.raw_os_error() == Some(17)) => self.found_instead(full),
             Err(err) => Err(err.to_string()),
         }
     }
@@ -841,7 +842,7 @@ impl Vault {
                         self.saved_over(rel, &written, receipt.metadata(), None);
                         Ok(BasedWrite::Saved)
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => self.found_instead(full),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || (cfg!(unix) && err.raw_os_error() == Some(17)) => self.found_instead(full),
                     Err(err) => Err(err.to_string()),
                 };
             }
@@ -879,7 +880,7 @@ impl Vault {
                 return Err(kept_at(&err));
             }
         };
-        let taken = |err: &std::io::Error| err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17);
+        let taken = |err: &std::io::Error| err.kind() == std::io::ErrorKind::AlreadyExists || (cfg!(unix) && err.raw_os_error() == Some(17));
         if editor_form(&moved).as_deref() == Some(base) {
             return match fsutil::publish_staged(staged, full) {
                 Ok(receipt) => {
@@ -1076,7 +1077,7 @@ impl Vault {
         }
         let receipt = match fsutil::publish_noreplace(&full, content.as_bytes()) {
             Ok(receipt) => receipt,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(17) => {
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists || (cfg!(unix) && err.raw_os_error() == Some(17)) => {
                 return Err(format!("already exists: {rel}"));
             }
             Err(err) => return Err(err.to_string()),
@@ -2038,6 +2039,7 @@ mod tests {
             fsutil::fail_step("publish-staged", None);
             fsutil::fail_step("aside-back", None);
             fsutil::fail_step("aside-read", None);
+            fsutil::fail_step("aside-hold", None);
             fsutil::fail_claim_lookup(None);
             fsutil::crash_at(None);
         }
@@ -2347,6 +2349,72 @@ mod tests {
         fsutil::refuse_noreplace(None);
         assert_eq!(done.ok(), Some(vec![fsutil::Recovered::Left(aside.clone())]));
         assert_eq!(fs::read(&aside).ok().as_deref(), Some(&placeholder[..]), "the aside was claimed");
+    }
+
+    /// S1208 SF review r3: recovery holds the aside it claimed before it judges it. One it cannot
+    /// hold (Windows: a program that had the note open still has it open for writing) is kept
+    /// under its claimed name, even though the note holds the same bytes, and nothing is removed;
+    /// a later Grove judges it again. Run here through an injected hold failure.
+    #[test]
+    fn recovery_keeps_an_aside_it_cannot_hold() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("recover-unheld");
+        let me = fsutil::machine_tag().expect("this machine has an id");
+        let note = dir.path.join("A.md");
+        fs::write(&note, "the note\n").unwrap();
+        let aside = dir.path.join(format!(".A.md.{me}.{}.4000000000.9{}", fsutil::seal(b"grove placeholder 9 9\n"), fsutil::ASIDE_MARK));
+        fs::write(&aside, "the note\n").unwrap();
+        fsutil::fail_step("aside-hold", Some(5));
+        let done = fsutil::recover_asides(&dir.path).unwrap();
+        let [fsutil::Recovered::Left(kept)] = done.as_slice() else { panic!("{done:?}") };
+        assert_ne!(kept, &aside);
+        assert_eq!(fs::read_to_string(kept).unwrap(), "the note\n");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "the note\n");
+        assert_eq!(asides_in(&dir.path).len(), 1);
+    }
+
+    /// S1208 SF review r3 (Windows): Grove stopped after moving a note aside; the program that had
+    /// the note open still has the aside open for writing, sharing delete as most programs do, and
+    /// another sync recreated the note with the bytes the aside first held. Recovery cannot hold
+    /// the aside, so it keeps it, and what that program writes afterwards is kept. Compiled, not
+    /// run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn recovery_keeps_an_aside_a_writer_still_has_open_on_windows() {
+        use std::io::{Seek, Write};
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("recover-writer");
+        let me = fsutil::machine_tag().expect("this machine has an id");
+        let note = dir.path.join("A.md");
+        let aside = dir.path.join(format!(".A.md.{me}.{}.4000000000.10{}", fsutil::seal(b"grove placeholder 10 10\n"), fsutil::ASIDE_MARK));
+        fs::write(&aside, "the note\n").unwrap();
+        fs::write(&note, "the note\n").unwrap();
+        let mut writer = fs::OpenOptions::new().write(true).open(&aside).unwrap();
+        let done = fsutil::recover_asides(&dir.path).unwrap();
+        let [fsutil::Recovered::Left(kept)] = done.as_slice() else { panic!("{done:?}") };
+        writer.rewind().unwrap();
+        writer.set_len(0).unwrap();
+        writer.write_all(b"late\n").unwrap();
+        drop(writer);
+        assert_eq!(fs::read_to_string(kept).unwrap(), "late\n");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "the note\n");
+    }
+
+    /// S1208 SF review r3: a save whose aside cannot be held puts the note back and reports the
+    /// error itself; "open in another program" only for a Windows sharing violation.
+    #[test]
+    fn a_save_that_cannot_hold_its_aside_puts_the_note_back_and_says_why() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("save-unheld");
+        fs::write(dir.path.join("A.md"), "seen\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        fsutil::refuse_exchange(Some(22));
+        fsutil::fail_step("aside-hold", Some(5));
+        let err = based(&mut vault, "A.md", "mine\n", "seen\n").unwrap_err();
+        assert!(err.contains("could not be held") && err.contains("put back as it was"), "{err}");
+        assert!(!err.contains("open in another program"), "{err}");
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "seen\n");
+        assert!(asides_in(&dir.path).is_empty() && temps_in(&dir.path).is_empty());
     }
 
     #[test]

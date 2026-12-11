@@ -3113,6 +3113,7 @@ mod tests {
                 crate::fsutil::on_step("before-aside", None);
                 crate::fsutil::fail_step("publish-staged", None);
                 crate::fsutil::fail_step("aside-back", None);
+                crate::fsutil::fail_step("aside-hold", None);
             }
         }
         let _reset = Reset;
@@ -3209,6 +3210,18 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path.join(&asides[0])).unwrap(), "seen");
         assert!(!dir.path.join("A.md").exists());
         assert!(grove_temps(&dir.path).is_empty(), "{:?}", grove_temps(&dir.path));
+
+        // S1208 SF review r3: the aside cannot be held. Put back, with the error itself.
+        let dir = tmp_dir("fr-move-unheld");
+        let mut vault = crate::vault::Vault::open(dir.path.clone()).unwrap();
+        vault.create_note("A.md", "seen").unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        crate::fsutil::refuse_exchange(Some(95));
+        crate::fsutil::fail_step("aside-hold", Some(5));
+        let err = vault.write_note_expected("A.md", "restored", Some(version), &[], &mut |_, _| Ok(())).err().unwrap();
+        assert!(err.contains("could not be held") && err.contains("put back as it was"), "{err}");
+        assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "seen");
+        assert!(leftovers(&dir.path).is_empty(), "{:?}", leftovers(&dir.path));
     }
 
     #[test]
