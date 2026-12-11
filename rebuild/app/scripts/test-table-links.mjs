@@ -409,9 +409,11 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     await settle();
     if (wholly) {
       await press('Enter');
-      check(!(await cardText()).includes('[[Budget') && !(await cardText()).includes('[[Plan'), 'a list wholly clipped by the card took no Enter: nothing was picked from it');
+      check((await cardText()).includes('[[]]'), 'a list wholly clipped by the card took no Enter: nothing was picked from it');
     } else {
-      check(true, 'in the card the list shows in part, so it keeps its keys (the wholly clipped case is the box test above)');
+      // Shown in part, the list keeps its keys: Enter picks the highlighted note into the cell.
+      await press('Enter');
+      check(/\[\[[^\]\n]+\]\]/.test(await cardText()) && !(await cardText()).includes('[[]]'), `in the card the list shows in part, so it keeps its keys: Enter picked a note (${JSON.stringify((await cardText()).slice(-30))})`);
     }
   }
 });
