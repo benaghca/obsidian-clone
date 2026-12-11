@@ -420,6 +420,14 @@ impl crate::vault::Vault {
         if !is_note_path(path) {
             return Ok(EditResult::refused("Not a note"));
         }
+        // The note's stats before and after the read. Windows: the entry itself, relative to its
+        // held folder (S1208 SF review r6); Linux follows the path, as before.
+        let stat = |full: &std::path::Path| -> std::io::Result<fs::Metadata> {
+            #[cfg(windows)]
+            return crate::win::metadata_no_follow(full);
+            #[cfg(not(windows))]
+            fs::metadata(full)
+        };
         for _ in 0..3 {
             let (rel, full) = match fsutil::resolve_in_vault(&self.root, path) {
                 Ok(p) => p,
@@ -430,8 +438,14 @@ impl crate::vault::Vault {
                 Ok(anchor) => anchor,
                 Err(e) => return Ok(EditResult::refused(e)),
             };
-            // Atomic rename must not replace a symlink itself with a different file.
-            let md = match fs::symlink_metadata(&full) {
+            // Atomic rename must not replace a symlink itself with a different file. Windows reads
+            // every stat and the note itself relative to the held folder, never through a link
+            // (S1208 SF review r6); Linux as before.
+            #[cfg(windows)]
+            let entry = crate::win::metadata_no_follow(&full);
+            #[cfg(not(windows))]
+            let entry = fs::symlink_metadata(&full);
+            let md = match entry {
                 Ok(md) if md.is_file() => md,
                 Ok(_) => return Ok(EditResult::refused("Not a regular note file")),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -449,7 +463,11 @@ impl crate::vault::Vault {
             if md.len() > MAX_BYTES as u64 {
                 return Ok(EditResult::refused("Note exceeds 16 MB"));
             }
-            let file = match fs::File::open(&full) {
+            #[cfg(windows)]
+            let opened = crate::win::open_no_follow(&full, false);
+            #[cfg(not(windows))]
+            let opened = fs::File::open(&full);
+            let file = match opened {
                 Ok(file) => file,
                 Err(e) => return Ok(EditResult::refused(e.to_string())),
             };
@@ -473,7 +491,7 @@ impl crate::vault::Vault {
             };
             // Compare the post-read identity with the pre-read one too: a read spanning
             // an external truncate/replace is not a trustworthy snapshot.
-            let read_stamp = match fs::metadata(&full) {
+            let read_stamp = match stat(&full) {
                 Ok(md) => md,
                 Err(_) => continue,
             };
@@ -498,7 +516,7 @@ impl crate::vault::Vault {
                     f(&full);
                 }
             });
-            let final_stamp = match fs::metadata(&full) {
+            let final_stamp = match stat(&full) {
                 Ok(md) => md,
                 Err(_) => continue,
             };
@@ -872,11 +890,8 @@ mod tests {
         let dir = tmp_dir("k2-sweep");
         fs::create_dir_all(dir.path.join("nested/.grove")).unwrap();
         // A dead process's temp, in atomic_write's exact name format (u32::MAX is never a live PID).
-        let old = format!(
-            "nested/.grove/.workspace.json.{}.123{}",
-            u32::MAX,
-            fsutil::TEMP_MARK
-        );
+        // Windows names its temps with this machine too (S1208 SF review r6).
+        let old = format!("nested/.grove/{}", fsutil::dead_temp("workspace.json", 123));
         fs::write(dir.path.join(&old), "old").unwrap();
         let live = format!(".note.md.{}.123{}", std::process::id(), fsutil::TEMP_MARK);
         fs::write(dir.path.join(&live), "active").unwrap();

@@ -391,6 +391,9 @@ enum WriteOutcome {
     /// An ordinary save was written, and another writer's version that replaced the base just
     /// before it is kept as the conflicted copy `copy` (S1208 RA review r3).
     Kept { rel: String, copy: String },
+    /// A save with no base was written, and a version it had not read is kept as the conflicted
+    /// copy `copy` (Windows only; S1208 SF review r6): saved, and the copy is announced.
+    SavedCopy { rel: String, copy: String },
 }
 
 fn disk_conflict_message(version: Option<vault::DiskVersion>, text: Option<&str>) -> String {
@@ -421,10 +424,12 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
             }
         }
         let mut kept = None;
+        let mut kept_quietly = None;
         let outcome = match expected {
             None => match base {
                 None => {
                     v.write_note(&path, &content)?;
+                    kept_quietly = v.take_kept_copy();
                     vault::NoteWrite::Saved
                 }
                 Some(base) => match v.write_note_based(&path, &content, &base)? {
@@ -451,9 +456,10 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
                     None => (path.clone(), None),
                 };
                 history::submit_save(config_dir, v.root.clone(), rel.clone(), content, previous);
-                Ok(match kept {
-                    Some(copy) => WriteOutcome::Kept { rel, copy },
-                    None => WriteOutcome::Saved(rel),
+                Ok(match (kept, kept_quietly) {
+                    (Some(copy), _) => WriteOutcome::Kept { rel, copy },
+                    (None, Some(copy)) => WriteOutcome::SavedCopy { rel, copy },
+                    (None, None) => WriteOutcome::Saved(rel),
                 })
             }
             vault::NoteWrite::Conflict { preserved: Some(text), version } => {
@@ -481,6 +487,12 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
             WriteOutcome::Conflict { text: None, .. } => Err("note-changed-on-disk: couldn't preserve the file on disk".into()),
             WriteOutcome::Changed(text) => Err(format!("note-changed-since-read\n{text}")),
             // Saved; the reply names the copy so the page can say where the other version is.
+            WriteOutcome::SavedCopy { rel, copy } => {
+                emit_other_windows(&window, model::ChangeKind::Modify, rel);
+                // Every window, this one too: only Grove knows of the copy until a watcher sees it.
+                let _ = window.emit("vault-changed", model::VaultChanged { kind: model::ChangeKind::Create, paths: vec![copy] });
+                Ok(())
+            }
             WriteOutcome::Kept { rel, copy } => {
                 emit_other_windows(&window, model::ChangeKind::Modify, rel);
                 emit_other_windows(&window, model::ChangeKind::Create, copy.clone());

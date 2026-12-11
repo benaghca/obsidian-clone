@@ -786,7 +786,191 @@ Linux `cargo test` runs the same tests as r4 plus one new one, all passing.
   holds its folders, so a call from another thread would go by path, as before r5.
 - Linux keeps the unbased-save gap (blocker 3), as the brief asked.
 
+## Review r6 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r6.md` (static, of 0a26fb3). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 355 passed, 0 failed, 7 ignored; the same 362 test names as r5; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+**Blocker 1, the staged file was published and cleaned up by name.** On Windows every staged
+file is now made by `win::create_held`. It is created exclusively relative to its held folder,
+never through a link, with read, write and `DELETE` access, and shares reading only. While Grove
+has it open, no other program can write to it, rename it or delete it. `Staged` carries that
+handle, not a name. The no-replace proof, the publication and the cleanup all go through it:
+`win::rename_open` renames the open file with `FileRenameInformation` relative to the target's
+held folder, and `win::dispose` deletes it. So what is published is exactly the file Grove wrote,
+and a cleanup removes only that file. The receipt's metadata is read through the same handle, so
+it is the published file's. The same holds for `publish_noreplace` (new notes and files) and for
+the replacing write behind `atomic_write` (attachments Grove was asked to replace, settings).
+Windows has no exchange, and `publish_exchange*` now refuse before anything is staged. These cover
+saves, restores, property edits, new notes and files alike. The old file's attributes, copied to
+the new one, are read from the entry itself relative to its held folder, and `create_dir_all` runs
+only when no change holds the folder. Test (Windows only, compiled, not run):
+`a_staged_file_cannot_be_changed_before_it_is_published_or_removed_on_windows`. From the
+`before-aside` step it tries to write, rename and delete the staged temp, and all three fail; the
+note gets Grove's bytes. Then the same tries from `before-publish`, with the publication failing:
+the temp is removed, nothing else is, and the note is as it was.
+
+**Blocker 2, the move aside could replace or remove another file at the aside name.** On
+Windows, `fsutil::take_aside` now replaces `move_aside` followed by `hold_aside`. It holds the note
+first (`win::hold`: no-follow, `DELETE`, sharing reading only), then renames it through that hold,
+never replacing, to an aside name nothing has, trying the next name if one is taken. No
+placeholder is made any more, so no file at an aside name is ever replaced or removed by Grove.
+Every later step goes through the same hold: the read, putting it back
+(`HeldAside::move_noreplace`, which now renames through the hold and keeps holding on failure),
+the conflicted copy (new `HeldAside::keep`), and the removal. All callers use it: the based save,
+the restore, property edits and the save with no base. Recovery on Windows holds the aside before
+it claims it and claims it through the hold (`HeldAside::claim`), so the claimed file is the one
+judged, moved back or kept. A note that cannot be held is now left where it is, rather than moved
+and put back, and the error says "left as it was". On Linux `take_aside` is `move_aside` then
+`hold_aside`, exactly as before, and a hold that fails there is put back as before. The tests that
+inject a hold failure expect "left as it was" on Windows and "put back as it was" on Linux.
+`recovery_keeps_an_aside_it_cannot_hold` and the Windows writer test expect the aside left at its
+own name on Windows. WINDOWS.md says the hold comes first.
+
+**Blocker 3, a permanent delete could empty a moved folder and remove another at its name.**
+`win::remove_tree` now opens each folder once, relative to the folder above, without following,
+with `DELETE`, list and traverse access, sharing reading and writing but not deletion. No other
+program can move or delete it while Grove has it. Grove lists it through that handle, removes
+each child through the handle that child was opened with (folders the same way, recursively), and
+then removes the folder through the same handle. It is never opened by its name again. A link or
+junction is removed itself. A file is opened for deletion only. Test (Windows only, compiled, not
+run): `a_folder_deleted_for_good_cannot_be_moved_while_it_is_emptied_on_windows`. It uses a new
+test step, `pinned`, fired once the chosen folder is held: moving the folder fails, and the delete
+then removes it.
+
+**Should-fix 1, path reads and creations inside held changes.**
+- The staging paths no longer call `create_dir_all` for a held folder.
+- They read the old attributes through the held folder, never following (blocker 1).
+- Windows `open_note_for_save` (an ordinary save's read, and the collision read that returns the
+  editor's merge text) now opens relative to the held folder, never through a link. A link note
+  could not be held for the save anyway.
+- Property edits on Windows read the note's stats and text the same way (`win::metadata_no_follow`,
+  `win::open_no_follow`). `win::path_has` opens relative to the held folder without following.
+- The vault's exists and is-folder checks (save, editor save, new folder, rename, delete) go
+  through `fsutil::exists_here` / `is_dir_here`: on Windows the entry itself, relative to its held
+  folder; on Linux `Path::exists` / `is_dir`, as before.
+- The new folder's index refresh now runs while its folders are held.
+- The index refresh on Windows drops a path when a folder on the way is a link or junction
+  (`fsutil::through_link`). It still reads by path and can be raced, as WINDOWS.md says.
+- Recovery's existence probe reads the note's entry relative to the held folder.
+
+WINDOWS.md's "Folders are held" now names the trusted vault folder, the remaining path reads, and
+what the hold cannot stop.
+
+**Should-fix 2, the registry's spelling and the walks' continuity.**
+- The registry now compares a normalized spelling: `/` as `\`, the `\\?\` and `\\?\UNC\` prefixes
+  dropped, no trailing separator, upper case.
+- A change (create, held create, rename, rename through a handle, remove, new folder, delete) in a
+  folder that lies inside a held vault root but is not itself held is refused. It no longer falls
+  back to the path. Reads still fall back, because the index reads a moved folder's notes after a
+  rename.
+- The open-time walks no longer reopen the root for each folder. The vault folder is held once,
+  and each folder below is opened from the handle that listed it (`FolderHold::descend`) and
+  listed through its own handle (`FolderHold::children`).
+- Explicit handles are not threaded through every vault call. The normalized registry plus the
+  refusal is the guarantee, and WINDOWS.md says a folder spelled by another name (8.3, another
+  mapping) is refused.
+- Test (Windows only, compiled, not run):
+  `held_folders_are_known_by_other_spellings_and_unheld_ones_refuse_changes_on_windows`. It covers
+  mixed case, verbatim and trailing-separator spellings, refused changes in an unheld folder and in
+  an unheld subfolder of a held one, and a change in the held folder. Where `\\localhost\C$`
+  reaches the test folder, it also checks the UNC share's plain and verbatim spellings.
+
+**Should-fix 3, a byte-only change was discarded by a based save.** On Windows, when the based
+save's publication succeeds and the bytes it set aside differ from the bytes it read before the
+save (only line endings or the byte order mark changed, so they matched the base once
+normalized), the set-aside version is kept as a conflicted copy and the editor gets
+`BasedWrite::Kept`. If no copy can be made, the save still counts as done and the version stays at
+its aside name for the next open. Test (Windows only, compiled, not run):
+`a_based_save_keeps_a_version_that_differs_only_in_line_endings_on_windows`. A restore keeps its
+editor-text semantics, and WINDOWS.md now says that File recovery stores editor text (plain line
+endings, no byte order mark), not exact bytes.
+
+**Should-fix 4, a committed save could be reported as failed, and its copy was invisible.**
+`replace_keeping` now reports where it kept a version as `Kept::Copy(path)` or `Kept::Aside(path)`.
+Once the new bytes are in, it never returns an error: a copy that cannot be made leaves the
+version at its aside name (`Kept::Aside`), which the next open's recovery keeps. The vault indexes
+a copy (`note_copy`) and hands its name to the bridge once (`Vault::take_kept_copy`, Windows only;
+on Linux it is always `None`). The bridge's save with no base then replies with success and
+announces the copy to every window (`WriteOutcome::SavedCopy`). A copy made when a file took the
+path (a conflict) is indexed too. The r5 test now checks the name reaches the caller once.
+WINDOWS.md says no automatic cleanup removes conflicted copies, and that users move or delete them
+as notes.
+
+**Should-fix 5, temp ownership on shared vaults.** Windows temps are now named
+`.{name}.{machine}.{pid}.{nanos}.grove-tmp`, and the open-time sweep removes only those carrying
+this machine's tag from a dead process (`temp_machine_owner`). Another machine's temp, and an
+older temp without a machine, are left alone. `.obsidian`'s own temps (`config_io`) are
+unchanged. Aside names are now built directly, with the same result on Linux as before. Test
+(Windows only, compiled, not run): `the_sweep_leaves_temps_it_cannot_tell_are_its_own_on_windows`.
+The two sweep tests that write a dead temp now name it with `fsutil::dead_temp`, which gives
+exactly the old name on Linux.
+
+**Nit.** `an_empty_held_folder_turned_into_a_junction_does_not_redirect_on_windows` now counts
+that both conversions happened, and checks the vault afterwards. The rename either refused with
+the note still at its name, or moved the note away from its old name; either way nothing landed
+outside the vault. A refused create leaves no temp. The `Anchor`, `anchor` and `FolderHold` docs now say what the hold does not
+cover: an empty held folder can still become a junction where it stands, path reads still go by
+path, and the registry matches folders by path spelling, not identity.
+
+### Linux unchanged
+
+Every Windows change is behind `#[cfg(windows)]` or `cfg!(windows)`. Shared code changed shape
+only:
+- `take_aside` on Linux is `move_aside` then `hold_aside`, with the same error for a failed hold.
+- `HeldAside::move_noreplace` and `HeldAside::keep` are `move_noreplace` / `keep_as_copy` of the
+  same path.
+- `back_after`, `aside_back`, `move_back` and `back_from_aside` take the held aside, which on Linux
+  is that path. The same calls happen in the same order, test injections included.
+- `keep_as_copy` is the same loop, factored into `copy_names`.
+- `aside_path` builds the same name directly instead of from a temp name.
+- `exists_here`, `is_dir_here` and edit.rs's `stat` are the old `Path::exists`, `Path::is_dir` and
+  `fs::metadata`.
+- `Vault::take_kept_copy` is always `None`, so the bridge replies as before.
+- The new folder's refresh is inside the scope of an `Anchor` that holds nothing on Linux.
+
+The Linux staging, publishing, replacing, exchange, sweep, recovery and temp-name code is
+unchanged (`#[cfg(not(windows))]`). Linux `cargo test` runs the same tests as r5, all passing.
+
+### Gaps
+
+- None of the Windows tests have run on Windows; they compile for both Windows targets.
+- The search index still reads by path after a change; a path through a link or junction is
+  dropped, but the check can be raced.
+- A folder spelled by another name than the vault path (8.3 short name, another mapping) is not
+  recognized as held, and a change there is refused rather than made.
+- An empty held folder can be turned into a junction where it stands. A change through its handle
+  still lands in the folder itself, and later path reads through it are redirected.
+- A file Grove publishes can have its timestamps changed by a program that opens it for
+  attributes only (outside the sharing rules) before the receipt is used.
+- The case where `replace_keeping` cannot make any copy (`Kept::Aside`) is not covered by a test.
+  It needs all 50 copy names of one minute taken.
+- Linux keeps the unbased-save gap from r5, as the brief asked.
+
 ## Line counts
+
+Review r6 commit against 0a26fb3 (`git diff --numstat 0a26fb3 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/fsutil.rs` (tests included) | 489 | 161 |
+| `src-tauri/src/vault.rs` (tests included) | 313 | 87 |
+| `src-tauri/src/win.rs` | 213 | 107 |
+| `src-tauri/src/edit.rs` (tests included) | 25 | 10 |
+| `src-tauri/src/lib.rs` | 15 | 3 |
+| `src-tauri/src/index.rs` | 8 | 0 |
+| `src-tauri/src/history.rs` (tests) | 3 | 1 |
+| `rebuild/app/WINDOWS.md` | 63 | 34 |
+| **total** | **1129** | **403** |
+
+Net +726 for r6, plus this notes file.
 
 Review r5 commit against 8106855 (`git diff --numstat 8106855 -- rebuild/app`):
 

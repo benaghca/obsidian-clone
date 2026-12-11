@@ -3219,7 +3219,9 @@ mod tests {
         crate::fsutil::refuse_exchange(Some(95));
         crate::fsutil::fail_step("aside-hold", Some(5));
         let err = vault.write_note_expected("A.md", "restored", Some(version), &[], &mut |_, _| Ok(())).err().unwrap();
-        assert!(err.contains("could not be held") && err.contains("put back as it was"), "{err}");
+        // Windows holds before it moves: the note was never moved (S1208 SF review r6).
+        let undone = if cfg!(windows) { "left as it was" } else { "put back as it was" };
+        assert!(err.contains("could not be held") && err.contains(undone), "{err}");
         assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "seen");
         assert!(leftovers(&dir.path).is_empty(), "{:?}", leftovers(&dir.path));
     }
