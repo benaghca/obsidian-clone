@@ -6,6 +6,8 @@
 // Review r1: only a card under the column moves the board (not an empty corner of its bounds),
 // and where even the minimum zoom is too wide for the room beside the column (a 200px pane), the
 // board keeps Obsidian's framing inside the pane rather than being cut off on the left.
+// Review r2: there the board moves left as far as it can stay in the pane, which clears the column
+// when that is enough (the reviewer's case); and a group's label counts as well as the cards.
 import { withBrowser, sleep } from './browser.mjs';
 
 const BOARD = 'Notes/Week board.canvas';
@@ -25,6 +27,12 @@ const corner = { nodes: [card('high', 0, 0, 400, 200, 'High left'), card('low', 
 // A card so wide that at the 1/16 minimum zoom it is wider than a 200px pane's room beside the controls.
 const FLOOR = 'Notes/Floor.canvas';
 const floor = { nodes: [card('wide', 0, 0, 2800, 9000, 'Wide')], edges: [] };
+// The reviewer's case: at 1/16 the board is 175px wide, more than the 152px room, but a long card at
+// the top ends just under the column and the board has room to move left inside the pane.
+const REACH = 'Notes/Reach.canvas';
+const reach = { nodes: [card('top', 0, 0, 2370, 200, 'Top'), card('bottom', 2400, 8800, 400, 200, 'Bottom')], edges: [] };
+// A group just below the column whose label reaches under it; written once the pane is measured.
+const LABEL = 'Notes/Label.canvas';
 
 await withBrowser(async ({ send, run, click, move, point, check, chord, press }) => {
   const wait = async (fn, ms = 4000) => { for (let t = 0; t < ms; t += 50) { if (await fn()) return true; await sleep(50); } return false; };
@@ -33,7 +41,7 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
     for (const [p, text] of files) await api.createNote(p, text);
     await ws.vault.refreshFiles();
     await ws.open(path);
-  }, BOARD, [[BOARD, board], [CORNER, corner], [FLOOR, floor]].map(([p, b]) => [p, JSON.stringify(b, null, '\t')]));
+  }, BOARD, [[BOARD, board], [CORNER, corner], [FLOOR, floor], [REACH, reach]].map(([p, b]) => [p, JSON.stringify(b, null, '\t')]));
   check(await wait(() => run(() => document.querySelectorAll('.canvas-view .canvas-node').length === 6)), 'the board is open');
 
   // Split right from the command palette, as on SB's day.
@@ -65,9 +73,10 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
     const bw = Math.max(...ns.map(n => n.x + n.w)) - Math.min(...ns.map(n => n.x)), bh = Math.max(...ns.map(n => n.y + n.h)) - Math.min(...ns.map(n => n.y));
     const ps = Math.max(1 / 16, Math.min(1, W / (bw * 1.1), H / (bh * 1.1)));
     const plain = { scale: ps, left: v.left + (W - bw * ps) / 2, top: v.top + (H - bh * ps) / 2, right: v.left + (W + bw * ps) / 2 };
-    const left = Math.min(...cards.map(r => r.left)), top = Math.min(...cards.map(r => r.top));
-    const isPlain = Math.abs(left - plain.left) < 1 && Math.abs(top - plain.top) < 1;
-    return { width: v.width, controls: box(c), under, outside, plain, isPlain, left, scale: new DOMMatrix(getComputedStyle(view.querySelector('.canvas-world')).transform).a, transform: view.querySelector('.canvas-world').style.transform };
+    const left = Math.min(...cards.map(r => r.left)), top = Math.min(...cards.map(r => r.top)), scale = new DOMMatrix(getComputedStyle(view.querySelector('.canvas-world')).transform).a;
+    const isPlain = Math.abs(left - plain.left) < 1 && Math.abs(top - plain.top) < 1 && Math.abs(scale / ps - 1) < 1e-3;
+    const label = view.querySelector('.canvas-group-label:not(:empty)')?.getBoundingClientRect();
+    return { width: v.width, view: box(v), controls: box(c), cards, under, outside, plain, isPlain, left, top, scale, label: label && box(label), transform: view.querySelector('.canvas-world').style.transform };
   });
   const clear = async (label) => {
     const l = await layout();
@@ -112,6 +121,36 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
     await sleep(150);
   };
 
+  // Review r2: a group whose label, not the group, is level with the column. At 100% the label is
+  // 30.5px tall, 3px above the group; the group's top is put 16px below the column's bottom, so the
+  // label overlaps the column's last 17.5px and its text runs past the group's right edge.
+  const pane = await run(() => { const v = document.querySelector('.sg-right'), c = v.querySelector('.canvas-controls'); return { height: v.clientHeight, bottom: c.offsetTop + c.offsetHeight }; });
+  const tall = pane.height - 2 * (pane.bottom + 16);
+  check(tall >= 40 && tall * 1.1 <= pane.height, `the label board fits at 100% (${tall}px tall card)`);
+  await run(async (path, text) => { const { api } = await import('/src/api.ts'); await api.createNote(path, text); await ws.vault.refreshFiles(); }, LABEL, JSON.stringify({ nodes: [
+    card('left', 0, 0, 100, tall, 'Left'),
+    { id: 'group', type: 'group', x: 200, y: 0, width: 50, height: 40, label: 'Weekly review' },
+  ], edges: [] }, null, '\t'));
+  await openRight(LABEL, 2);
+  const labelled = async how => {
+    const l = await layout();
+    check(l.under.length === 0 && l.outside.length === 0, `${how}: no card is under the column and every card is inside the pane`);
+    check(l.controls.left - l.label.right >= 8, `${how}: the group's label is at least 8px clear of the controls (gap ${(l.controls.left - l.label.right).toFixed(1)}px)`);
+    return l;
+  };
+  const labelOpen = await labelled('opening the label board');
+  // Obsidian's framing has the same 100% zoom here; only the position differs.
+  const dx = labelOpen.plain.left - labelOpen.left, dy = labelOpen.plain.top - labelOpen.top;
+  check(Math.abs(labelOpen.scale - 1) < 1e-3 && labelOpen.plain.scale === 1, 'the label board is at 100%, as in Obsidian\'s framing');
+  check(labelOpen.label.right + dx > labelOpen.controls.left && labelOpen.label.top + dy < labelOpen.controls.bottom && labelOpen.label.bottom + dy > labelOpen.controls.top, 'in Obsidian\'s framing the label would be under the column');
+  check(labelOpen.cards.every(r => r.right + dx <= labelOpen.controls.left || r.top + dy >= labelOpen.controls.bottom), 'in Obsidian\'s framing no card would be under it: the label alone moves the board');
+  await wheelAt(-200, -150);
+  await click(fitButton);
+  check((await labelled('Zoom to fit on the label board')).transform === labelOpen.transform, 'Zoom to fit frames the label board as opening did');
+  await wheelAt(200, 150);
+  await fitKey();
+  check((await labelled('Shift+1 on the label board')).transform === labelOpen.transform, 'Shift+1 frames the label board as opening did');
+
   // Review r1: an empty corner of the bounds under the column keeps Obsidian's framing.
   await openRight(CORNER, 2);
   const cornerOpen = await layout();
@@ -123,7 +162,8 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
   check(cornerFit.under.length === 0 && cornerFit.isPlain && cornerFit.transform === cornerOpen.transform, 'Zoom to fit keeps that framing');
   await wheelAt(200, 150);
   await fitKey();
-  check((await layout()).transform === cornerOpen.transform, 'Shift+1 keeps that framing');
+  const cornerKey = await layout();
+  check(cornerKey.under.length === 0 && cornerKey.isPlain && cornerKey.transform === cornerOpen.transform, 'Shift+1 keeps that framing');
 
   // A narrow split: the Week board again, drag the divider to the right, then Zoom to fit.
   await openRight(BOARD, 6);
@@ -147,18 +187,33 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
   await click(fitButton);
   await clear('Zoom to fit in the narrow split');
 
-  // Review r1: the narrowest pane (200px) and a board that even at the minimum zoom is wider than
-  // the room beside the column. It cannot clear the column; it keeps Obsidian's framing, inside the pane.
+  // Review r1/r2: the narrowest pane (200px) and a board that even at the minimum zoom is wider than
+  // the room beside the column. The board cannot clear the column; it moves left until its left edge
+  // meets the pane's, which covers less than Obsidian's framing and cuts nothing off.
   await openRight(FLOOR, 1);
   await dragDivider(600);
   const tight = await layout();
   check(tight.width <= 210, `the right pane is at its minimum width (${tight.width.toFixed(0)}px)`);
-  for (const [how, act] of [['Zoom to fit', () => click(fitButton)], ['Shift+1', fitKey]]) {
+  const fits = [['Zoom to fit', () => click(fitButton)], ['Shift+1', fitKey]];
+  for (const [how, act] of fits) {
     await wheelAt(-150, -100);
     await act();
     const l = await layout();
     check(l.outside.length === 0, `${how} at the minimum zoom's limit: the card is inside the pane, not cut off on the left (outside: ${l.outside.join(', ') || 'none'})`);
-    check(l.isPlain, `${how}: the framing is Obsidian's (card left ${l.left.toFixed(1)}, expected ${l.plain.left.toFixed(1)})`);
+    check(Math.abs(l.left - l.view.left) < 1 && Math.abs(l.scale - 1 / 16) < 1e-6, `${how}: at 1/16 the card's left edge is at the pane's (card left ${l.left.toFixed(1)}, pane ${l.view.left.toFixed(1)})`);
+    check(l.cards[0].right < l.plain.right - 10, `${how}: the card reaches less far under the column than in Obsidian's framing (right ${l.cards[0].right.toFixed(1)} against ${l.plain.right.toFixed(1)})`);
+  }
+
+  // Review r2: the reviewer's case in the same 200px pane. Moving left inside the pane clears the column.
+  await openRight(REACH, 2);
+  const reachOpen = await layout();
+  check(reachOpen.plain.left + 2370 * reachOpen.plain.scale > reachOpen.controls.left, 'in Obsidian\'s framing the top card would end under the column');
+  for (const [how, act] of fits) {
+    await wheelAt(-150, -100);
+    await act();
+    const l = await clear(`${how} on the reviewer's board`);
+    const top = l.cards.find(r => r.id === 'top');
+    check(l.controls.left - top.right >= 8 && Math.abs(l.scale - 1 / 16) < 1e-6, `${how}: at 1/16 the top card is at least 8px clear of the controls (gap ${(l.controls.left - top.right).toFixed(1)}px)`);
   }
 }, { height: 900 });
 console.log('test-s1208-sg: all passed');

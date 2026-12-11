@@ -22,10 +22,11 @@ Grove keeps Obsidian's framing wherever it already clears the column. It moves t
 
 ## Change
 
-`canvas/navigation.ts` `fit()`, +19 −6 (and `view.ts` passes the cards to it, +3 −3):
+`canvas/navigation.ts` `fit()`, +33 −6 (and `view.ts` passes the cards to it, +3 −3):
 - It computes Obsidian's fit first.
-- If a card in that framing would be under the controls column, it fits the bounds into the room left of the column instead, 8px clear. Each card's fitted rectangle is tested against the column's rectangle (review r1; the first version tested the bounds' rectangle).
-- If even the minimum zoom (1/16) is too wide for that room, Obsidian's framing is kept. It is inside the pane, so nothing is cut off on the left (review r1).
+- If a card, or a group's label, in that framing would be under the controls column, it fits the bounds into the room left of the column instead, centred there and 8px clear. Each card's fitted rectangle is tested (review r1; the first version tested the bounds' rectangle), and so is each group label's (review r2).
+- If a label still reaches past that room (a label can run past its group's right edge), the board moves further left until the label is 8px clear (review r2).
+- The board never moves past the pane's left edge. If even the minimum zoom (1/16) leaves the board wider than the room, it moves left until its left edge meets the pane's. That clears the column when it can and covers less of the board when it can't. Nothing is cut off (reviews r1 and r2).
 - The same fit serves:
   - opening a board, and the first fit after a resize with no saved view;
   - the Zoom to fit button and Shift+1;
@@ -51,7 +52,15 @@ Review r1 cases (the same test, on 5e2eb4c and on r1):
 | Right half | 5e2eb4c | r1 |
 | --- | --- | --- |
 | `Corner.canvas`: cards at the top left and bottom right; only the empty top-right corner of the bounds reaches under the column | board shrunk and moved left for nothing | Obsidian's framing, unchanged, on opening, the button and Shift+1 |
-| `Floor.canvas`: one 2800×9000 card, 200px pane (the minimum), clamped at 1/16 | card moved 21.6px left: cut off on the left and still under the column | Obsidian's framing: inside the pane |
+| `Floor.canvas`: one 2800×9000 card, 200px pane (the minimum), clamped at 1/16 | card moved 21.6px left: cut off on the left and still under the column | Obsidian's framing: inside the pane (r2 changes this, below) |
+
+Review r2 cases (the same test, on e6c51ae and on r2):
+
+| Right half | e6c51ae | r2 |
+| --- | --- | --- |
+| `Label.canvas`: a 50px group 16px below the column, its label "Weekly review" running past the group's right edge into the column; no card level with the column | label 60.9px under the column | label 8px clear, on opening, the button and Shift+1 |
+| `Reach.canvas` (the reviewer's case): a 2370×200 card at the top, a 400×200 card at 2400,8800, 200px pane | top card 5px under the column (Obsidian's framing at 6.5%) | at 1/16, the board's left edge at the pane's: top card 9.9px clear, both cards inside |
+| `Floor.canvas` | Obsidian's framing at 6.5%: card right at 1270.9, the column starts at 1240 | at 1/16, left edge at the pane's: card right at 1255, still under the column (it can't clear) but less, and inside |
 
 **Real app:** the RW debug binary with this worktree's Vite, in a private headless sway at 1600×1000, on a copy of SB's vault in `/tmp/grove-s1208-sg-vault`. The shots are in `rebuild/s1208-sg-shots/`.
 - **Before (dbcbdbf):**
@@ -72,7 +81,7 @@ The session was stopped afterwards: sway, the app and Vite are down, and :1440 i
   - no card under the controls and every card inside the pane on opening, on the button, on Shift+1 and in the narrow split;
   - the fit is instant (the transform is unchanged 300 ms later);
   - the board still uses the room (a gap of 8–60px to the column);
-  - the corner and floor boards of review r1 (below).
+  - the corner and floor boards of review r1, and the label and reach boards of review r2 (below).
 - **On dbcbdbf** (`CHECK_SOFT=1`), 4 checks fail: opening, the button, Shift+1 and the narrow split each leave the image card under the controls.
 - **On this branch:** all pass. `test-canvas-navigation` still passes, including "Opening fit uses observed 10% extent padding and actual bounds". Its wide pane clears the column, so Obsidian's framing is unchanged there.
 - tsc is clean.
@@ -81,8 +90,8 @@ The session was stopped afterwards: sway, the app and Vite are down, and :1440 i
 ## Net lines
 
 Against dbcbdbf, after review r1:
-- Product: `navigation.ts` +19 −6, `view.ts` +3 −3.
-- Test: +164, and package.json +1 −1.
+- Product: `navigation.ts` +33 −6, `view.ts` +3 −3.
+- Test: +219, and package.json +1 −1.
 - Shots: six PNGs, 520 KB.
 
 ## Known gaps
@@ -90,7 +99,9 @@ Against dbcbdbf, after review r1:
 - A board narrower than the pane, framed by its height, is refit only if its bounds actually reach under the column.
 - The left half of a split keeps the view it had before the split, as Grove did before on resize (there is no refit once a view exists). Zoom to fit, or Shift+1, applies the new framing.
 - Shift+1 acts on the focused board. A wheel over the other half does not move the focus there; that is unchanged.
-- At the minimum zoom, in a pane too narrow for the board even at 1/16, a card can stay under the column (Obsidian's framing, as before SG). Clearing the column there would cut the board off on the left; see review r1.
+- At the minimum zoom, in a pane too narrow for the board even at 1/16, a card can stay under the column. The board is then against the pane's left edge, as far from the column as it can go without being cut off.
+- The fit sizes the board by its cards' bounds; a label that runs past them moves the board left but doesn't shrink it. A label wider than the room itself can't clear the column; the board stops at the pane's left edge.
+- The label's width is measured with canvas `measureText` in the board's font, rounded up, because a culled card's label is not laid out. A label with a different font (a theme's snippet) can be off by its difference.
 
 ## Review r1 fixes (FIX_SG_r1.md)
 
@@ -118,3 +129,40 @@ Against dbcbdbf, after review r1:
 - `test-canvas-navigation` passes.
 - The same test on a 5e2eb4c export fails 6 checks: corner 2, floor 4.
 - Full `npm test` (through `gheavy`): 124 of 128 commands passed; vitest 141 files, 2204 tests. The same 4 failures as before (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`), each also failing on dbcbdbf.
+
+## Review r2 fixes (FIX_SG_r2.md)
+
+**BLOCKER: the zoom floor left avoidable overlap** (`navigation.ts` `fit()`).
+- r1 kept Obsidian's framing whenever the board at the room's fit was wider than the room. In the reviewer's case, a left shift inside the pane would have cleared the column, but r1 left the top card under it.
+- Now, once a card or label is under the column, the board takes the room's fit (1/16 at the floor). It shifts left to centre in the room, or further for a label, but never past the point where its left edge meets the pane's. One formula covers every case:
+  `shift = min(max(0, (width − w·scale)/2), max((width − room)/2, reach − room))`.
+  - When the board fits the room, that is the r1/5e2eb4c reserved fit, unchanged.
+  - At the floor, it is the largest shift that keeps every card inside the pane.
+  - It is never worse than the old framing: the board is never cut off, the zoom is never larger, and it moves only away from the column.
+- Regressions, 200px split, real click on Zoom to fit and real Shift+1, each after a wheel pan:
+  - `Reach.canvas` (the reviewer's case): no card under the column, both inside, top card ≥ 8px clear at 1/16 (9.9px). On e6c51ae, 4 checks fail (top card 5px under).
+  - `Floor.canvas`: a 175px card cannot clear a 152px room. Its left edge is now at the pane's, inside, and it reaches 15.9px less far under the column than Obsidian's framing. On e6c51ae, 4 checks fail (it kept Obsidian's framing).
+
+**SHOULD-FIX: group labels count.**
+- `fit()` now also tests each group label's rectangle against the column, as `canvas.css` places it:
+  - at the group card's left edge, 3px above it (`bottom: calc(100% + 4px)` against the padding box, inside the card's 1px border);
+  - 30.5 board units tall (22.5px text, 4px padding top and bottom);
+  - its text width plus 16px;
+  - scaled up from its corner to about 14px on screen when zoomed out (the same band step as the label's `--canvas-inverse-scale`).
+- The text is measured with `measureText` in the board's font, rounded up, because a culled card's label is not laid out.
+- Edges, arrows and edge labels keep their framing, as asked.
+- Regression, real input: `Label.canvas`, written once the 468px right pane is measured. A 50px group's top is 16px below the column's bottom, so the group is clear but its label "Weekly review" overlaps the column and runs past the group's right edge. Preconditions: 100% zoom in both framings, the label under the column in Obsidian's framing, no card under it.
+  - Opening, Zoom to fit and Shift+1 each leave the label ≥ 8px clear (8.1px), with every card inside and none under.
+  - On e6c51ae, 3 checks fail: the label is 60.9px under.
+
+**NIT: unchanged framing compares the zoom.**
+- `isPlain` now also requires the world's scale to equal Obsidian's fit scale (within 0.1%).
+- The corner Shift+1 assertion checks `isPlain` and no card under on its own, not only that it matches the opening transform.
+
+**Integration note, not resolved:** `package.json` still conflicts with main e9cb453 on the `npm test` line (keep both sides' commands).
+
+**Results after r2:**
+- tsc is clean.
+- `test-s1208-sg`: 55 of 55 pass.
+- The same test on an e6c51ae export fails 11 checks: label 3, floor 4, reach 4.
+- Full `npm test` (through `gheavy`): 123 of 128 commands passed; vitest 141 files, 2204 tests. `test-canvas-navigation` passes. The same 4 failures as before (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`), each also failing on dbcbdbf, plus `test-bases-card-links` ("List embedded: a notice when the found note cannot be loaded"), the timing race noted in SC. Rerun alone, it passed.
