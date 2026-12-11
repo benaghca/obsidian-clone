@@ -357,3 +357,101 @@ r4 checks, all through gheavy (13:14–13:40, then the reruns):
   - **test-bases-card-links:** the known flake. In the test's own lookup, `scrollIntoView` reads
     null after 107 checks. Run twice on each tree, it failed once on af8dbd3 src and once on r4
     src, at the same place both times, and passed with 112 checks on the other run.
+
+## Review r5 fixes
+
+Review SB r5 of 48e34c1: FAIL, no blocker. The r4 cases are confirmed fixed. Two should-fix items
+and a test nit.
+
+- **Item 1: the scroll-key handler also caught keys typed into the editor and into fields.**
+  - The `keydown` listener sits on the note's scroller, so it also heard keys meant for the
+    editor and for inputs inside the note. For example, Home at the start of the jumped heading
+    or a space typed into the in-note find field ended the jump, though nothing moved.
+  - `onKey` in `outlineView.ts` now has two paths:
+    - **A plain scroll key on content that is only read** (Reading view): PageUp, PageDown,
+      Home, End, the up and down arrows, Space and Shift+Space. "Plain" means the target is not
+      editable and not a control (`input`, `textarea`, `select`, `button`, `a[href]`,
+      `summary`, or the button, checkbox, link and textbox roles), with no Ctrl, Alt or Meta.
+      Such a key ends the jump at once, still also at the scroll limit.
+    - **Any other key** (in the editor, in a field such as find, on a control, or with a
+      modifier) ends the jump only if the note's scroller moved within the two frames after
+      it. What the key does to the caret is left to the caret rule.
+  - So Home at the heading start, or a key that types into find, keeps the jump. Shift+Arrow or
+    Ctrl+Home move the caret, so the caret rule ends it.
+  - The in-note find selects the nearest match as you type. A query that matches moves the
+    caret, and the caret rule ends the jump; the key itself does not.
+- **Item 2: `scrollbarHit` only knew a right or bottom gutter.** It moves to its own module,
+  `shell/scrollbar.ts`:
+  - **`scrollbarAt(geometry, x, y)`** is a pure function with a vitest file of 7 cases.
+  - **`scrollbarHit(el, e)`** reads the geometry from the element and its computed style.
+  - **Borders:** the border widths come from the computed style, and a point on a border is
+    never a scrollbar.
+  - **A reserved scrollbar** (classic, or a `scrollbar-gutter`): its width is the offset size
+    beyond the client size and both borders. It is on the left when `clientLeft` is larger than
+    the left border (right-to-left), otherwise on the right; a horizontal one is at the bottom.
+  - **An overlay scrollbar** reserves no space. When an axis can scroll and nothing is reserved,
+    the scrollbar is taken as a 16px strip at the inline end (the left when right-to-left) and
+    at the bottom. 16px is the widest platform overlay bar: Windows' expanded one; macOS's is
+    15px. `scrollbar-width: none` means no scrollbar.
+  - **Not scrollable:** a scrollbar only counts while its axis can scroll, so an empty stable
+    gutter in a short note is treated as padding again. A press there puts the caret beside
+    the line, as before r4.
+  - **The app's own path is unchanged.** On Linux, `.view-content` has a 12px right gutter
+    (`scrollbar-gutter: stable`, styled `::-webkit-scrollbar`) and no border, so the first
+    branch applies there exactly as before.
+  - **Why overlay is unlikely in this app:** a styled `::-webkit-scrollbar` turns overlay
+    scrollbars off in Chromium (WebView2) and WebKit, so the overlay branch is a guard.
+- **Nit: tests stand on their own.** Each case after the Reading-view one starts its own jump
+  through a helper (`jumpLast`): a click on "Last words" in the outline, then the note set to its
+  end.
+
+Tests in `scripts/test-s1208-sb.mjs`, now 91 checks. New in r5:
+- **Live Preview, Home:** the caret at the heading start, then a real Home. Neither the caret
+  nor the view moves, and "Last words" stays marked.
+- **Find:** Ctrl+F, a jump, a real click into the find field, then real keys `z`, `q` and Space.
+  - The field reads "zq ", and the query matches nothing, so find selects nothing.
+  - Neither the caret nor the view moves, and "Last words" stays marked.
+- **Padding beside another line:** a real click 8px into the pane beside "A short last section."
+  puts the caret at that line's start, and the jump ends.
+  - The padding-beside-the-heading case now picks the heading line. The first line containing
+    "Last words" is the Penultimate paragraph with its link.
+- **`scrollbarHit` on real elements:** a 4px-bordered scroller with a stable gutter, and a
+  right-to-left one with a left border.
+  - The right gutter is a scrollbar; its padding, both borders and the left padding are not.
+  - The left scrollbar is one; its border and the right padding are not.
+  - With `scrollbar-width: none`, the edge is padding.
+  - On 48e34c1 the page check uses that tree's `scrollbarHit` from `dom.ts`, so the old helper
+    is tested on the same elements.
+- **`src/shell/scrollbar.test.ts`:**
+  - the pane's gutter;
+  - borders;
+  - a left reserved bar;
+  - overlay bars (left-to-right and right-to-left);
+  - no bar where an axis cannot scroll, or with bars hidden;
+  - horizontal bars;
+  - points outside the element.
+
+Results by tree (the new files taken out for the old ones):
+
+| Tree | Checks failing | Which |
+|------|----------------|-------|
+| r5 | 0 of 91 | none |
+| 48e34c1 | 4 | Home at the heading start; the space typed into find; the old helper counting the right border as a scrollbar; the old helper missing the left scrollbar (`{"rightBorder":true,…,"rtlGutter":false}`) |
+| af8dbd3 | 4 | the r4 cases (Reading-view keys, padding, scrollbar caret), and no `scrollbarHit` at all |
+
+Real app (dev-URL build on WebKitGTK), private headless sway, real clicks, drags and keys:
+- **Live Preview**, outline "Last words":
+  - Home keeps "Last words" marked (i-01);
+  - Ctrl+F keeps it marked (i-02);
+  - typing "zq " into the find field keeps it marked, with 0 of 0 matches (i-03).
+- **Reading view**, outline "Last words": PageUp, then PageDown back down, ends it; the top edge
+  is marked (i-05, i-06).
+- **Live Preview again**, a scrollbar drag away and back: Section 40 is marked, and the caret
+  stays on the heading (i-07, i-08).
+
+r5 checks, all through gheavy (18:23–18:50):
+- tsc passed; test-s1208-sb, test-r27o and test-link-subpaths passed.
+- 126 of the 128 `test`/`posttest` commands passed, vitest included (with `scrollbar.test.ts`)
+  and test-bases-card-links.
+- test-r27a and test-r27g failed with the same assertions as on b02b993, so they were already
+  failing.

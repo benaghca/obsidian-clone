@@ -17,8 +17,9 @@ import type { EditorView } from "@codemirror/view";
 import { frontmatterField } from "../editor/frontmatter";
 import { type Heading, headingsFromTree, outlineDepths } from "../editor/outline";
 import type { Workspace } from "../workspace";
-import { h, iconButton, scrollbarHit } from "./dom";
+import { h, iconButton } from "./dom";
 import { autoScrollGlyph, icon } from "./icons";
+import { scrollbarHit } from "./scrollbar";
 import { afterPaint, type SideView } from "./sideView";
 
 const IDLE_MS = 300;
@@ -171,10 +172,11 @@ export function createOutlineView(ws: Workspace): SideView {
   /**
    * The last heading jumped to (outline click or heading link) while the outline is shown, as long as that jump
    * stands: its editor and the heading's position. It ends when the caret leaves the heading (any selection
-   * change), when the user scrolls the note themselves (wheel, touch, a scroll key, a scrollbar drag or click; the
-   * first three also at the scroll limit), when the pane shows another note, and when the outline is hidden. A
-   * scroll the user did not make (CodeMirror keeping its place as line heights settle) does not end it, and nor
-   * does a press on the note's side padding that scrolls nothing.
+   * change), when the user scrolls the note themselves (wheel, touch, a scroll key in Reading view, all three
+   * also at the scroll limit; any other key that moves the viewport; a scrollbar drag or click), when the pane
+   * shows another note, and when the outline is hidden. A scroll the user did not make (CodeMirror keeping its
+   * place as line heights settle) does not end it, and nor does a key that moves nothing or a press on the note's
+   * side padding.
    */
   let jumped: { view: EditorView; pos: number } | null = null;
 
@@ -241,10 +243,29 @@ export function createOutlineView(ws: Workspace): SideView {
     if (scroller && e.target === scroller && scrollbarHit(scroller, e)) endJump();
   }
 
-  /** Keys that scroll the view (also in Reading view, where the caret does not move). */
+  /** Keys that scroll a view that is only read (Reading view), even where the caret does not move. */
   const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "]);
+  /** Where a key is the field's or the control's: typing, a selection or a caret move, or pressing it. */
+  const KEY_TAKERS = "input, textarea, select, button, a[href], summary, [role=button], [role=checkbox], [role=link], [role=textbox]";
+
+  /**
+   * A key in the note. A plain scroll key on content that is only read (Reading view) is the user scrolling, and
+   * ends the jump at once, at the scroll limit too. Any other key (in the editor, a field such as find, on a
+   * control, or with a modifier) ends it only if the note's viewport moved with it; what it does to the caret
+   * is the caret rule's, so a key that moves nothing (Home at the heading's start) keeps the jump.
+   */
   function onKey(e: KeyboardEvent) {
-    if (!e.isComposing && SCROLL_KEYS.has(e.key)) endJump();
+    const s = scroller;
+    if (!jumped || !s || e.isComposing) return;
+    const target = e.target as HTMLElement;
+    const read = !target.isContentEditable && !target.closest(KEY_TAKERS);
+    const plain = !e.ctrlKey && !e.altKey && !e.metaKey && (!e.shiftKey || e.key === " ");
+    if (read && plain && SCROLL_KEYS.has(e.key)) return endJump();
+    const held = jumped, top = s.scrollTop;
+    // The key's own scroll lands within the frame after it; measure after that.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (jumped === held && scroller === s && Math.abs(s.scrollTop - top) > 1) endJump();
+    }));
   }
 
   query.addEventListener("input", paint);

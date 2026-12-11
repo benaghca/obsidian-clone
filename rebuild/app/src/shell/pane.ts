@@ -22,11 +22,12 @@ import { fileName, noteName, parentDir } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
 import { type Group, type Tab, tabTitle, type ViewType } from "../tabs";
 import type { Workspace } from "../workspace";
-import { dragPointer, fieldError, h, iconButton, scrollbarHit } from "./dom";
+import { dragPointer, fieldError, h, iconButton } from "./dom";
 import { icon, type IconName } from "./icons";
 import { showMenu } from "./menu";
 import type { Menus } from "./menus";
 import { createBacklinksView } from "./backlinksView";
+import { scrollbarHit } from "./scrollbar";
 import type { SideView } from "./sideView";
 import { createTabStrip, type TabStrip } from "./tabStrip";
 

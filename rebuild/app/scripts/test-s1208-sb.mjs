@@ -13,7 +13,9 @@
 //   where nothing moves, scrolling while the outline is hidden, and a caret moved without the
 //   pointer or a key (review r3). A keyboard scroll that leaves the caret where it is (Reading view)
 //   and a scrollbar drag end it too; a click in the note's side padding, which scrolls nothing, and a
-//   scroll the user did not make do not (review r4).
+//   scroll the user did not make do not (review r4). In the editor or the find field, a key that moves
+//   neither the caret nor the view keeps it; a padding click beside another line moves the caret and
+//   ends it; the scrollbar test leaves borders out and finds a left-side scrollbar (review r5).
 // - Ctrl+H with the caret in the find field opens the replace row and moves the caret into it.
 // - The replace row reads like the find row: its field has the same box, and its buttons say
 //   "Replace" and "Replace all" in the normal text colour (they were lowercase in the button's
@@ -245,25 +247,79 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   check(await wait(() => run(() => ws.active.mode !== 'reading')), 'back in Live Preview');
   await sleep(300);
 
+  // A fresh jump to "Last words" from the outline, with the note at its end.
+  const jumpLast = async (when) => {
+    await clickAt(await outlineRow('Last words'));
+    await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; });
+    await sleep(200);
+    check((await edge()).marked === 'Last words', `${when}: a click on "Last words" in the outline marks it`);
+  };
+  const head = () => run(() => ws.view.state.selection.main.head);
+
+  // ---- review r5: in the editor, a key that moves nothing (Home at the heading's start) keeps the jump
+  await jumpLast('Live Preview, Home');
+  let held = { caret: await head(), top: await scrollTop() };
+  check(await run(() => document.activeElement?.closest('.cm-content')?.isContentEditable === true), 'the caret is in the editable note');
+  await press('Home');
+  await sleep(300);
+  e = await edge();
+  check(await head() === held.caret && await scrollTop() === held.top, 'Home at the start of the heading moves neither the caret nor the view');
+  check(e.marked === 'Last words', `so the jump stands: "Last words" stays marked (${e.marked})`);
+
+  // ---- review r5: typing a space into the in-note find field keeps the jump
+  await chord('f');
+  check(await wait(() => run(() => document.activeElement?.getAttribute('name') === 'search')), 'Ctrl+F opens find in the note');
+  await jumpLast('with find open');
+  await clickAt(await point('.cm-search input[name=search]'));
+  check(await run(() => document.activeElement?.getAttribute('name') === 'search' && !!ws.view.dom.closest('.view-content').contains(document.activeElement)), 'a click puts the caret in the find field, inside the note pane');
+  held = { caret: await head(), top: await scrollTop() };
+  // A query that matches nothing: find selects the nearest match as you type, and that moves the caret
+  // (the caret rule, not the key, then ends the jump). Here only the keys themselves are in play.
+  await run(() => { const f = document.activeElement; f.value = ''; f.dispatchEvent(new Event('input', { bubbles: true })); });
+  for (const [ch, code, vk] of [['z', 'KeyZ', 90], ['q', 'KeyQ', 81], [' ', 'Space', 32]]) {
+    for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: ch, code, windowsVirtualKeyCode: vk, ...(type === 'keyDown' ? { text: ch } : {}) });
+    await sleep(60);
+  }
+  await sleep(300);
+  e = await edge();
+  check(await run(() => document.activeElement?.value) === 'zq ', 'the keys, the space too, went into the find field');
+  check(await head() === held.caret && await scrollTop() === held.top, `typing it moves neither the caret nor the view (caret ${held.caret} -> ${await head()}, top ${held.top} -> ${await scrollTop()})`);
+  check(e.marked === 'Last words', `so the jump stands: "Last words" stays marked (${e.marked})`);
+  await press('Escape');
+  check(await wait(() => run(() => !document.querySelector('.cm-search'))), 'Escape closes find');
+  await sleep(200);
+
   // ---- review r4: a click in the side padding beside the heading (the scroller itself) leaves the jump
-  await clickAt(await outlineRow('Last words'));
-  check((await edge()).marked === 'Last words', 'a click on "Last words" in the outline marks it (Live Preview)');
-  const pad = await run(() => {
+  await jumpLast('Live Preview, padding');
+  const padBeside = (text) => run((text) => {
     const s = ws.view.dom.closest('.view-content');
     const r = s.getBoundingClientRect();
-    const pos = ws.view.state.selection.main.head;
-    const line = ws.view.lineBlockAt(pos);
-    const p = { x: r.x + 8, y: line.top + ws.view.documentTop + line.height / 2 };
-    return { ...p, own: document.elementFromPoint(p.x, p.y) === s, caret: pos };
-  });
+    // The last line with the text: "Last words" is also in the Penultimate paragraph's link, above the heading.
+    const line = [...document.querySelectorAll('.cm-content .cm-line')].filter((l) => l.textContent.includes(text)).pop();
+    const b = line.getBoundingClientRect();
+    const p = { x: r.x + 8, y: b.y + b.height / 2 };
+    return { ...p, own: document.elementFromPoint(p.x, p.y) === s, pos: ws.view.posAtDOM(line) };
+  }, text);
+  const pad = await padBeside('Last words');
   check(pad.own, 'the point 8px inside the note pane, beside the "Last words" heading, is its side padding (the scroller itself)');
   const padTop = await scrollTop();
+  held = { caret: await head() };
   await clickAt(pad);
   e = await edge();
-  check(await scrollTop() === padTop && await run(() => ws.view.state.selection.main.head) === pad.caret, 'the click scrolls nothing and leaves the caret on the heading');
+  check(await scrollTop() === padTop && await head() === held.caret, 'the click scrolls nothing and leaves the caret on the heading');
   check(e.marked === 'Last words', `a click in the side padding is not a scrollbar press: "Last words" stays marked (${e.marked})`);
 
-  // ---- review r4: a scroll the user did not make (a correction) keeps the jump
+  // ---- review r5: a click in the side padding beside another line moves the caret there, which ends the jump
+  await jumpLast('Live Preview, padding beside another line');
+  const other = await padBeside('A short last section.');
+  check(other.own, 'the point beside "A short last section." is the side padding too');
+  await clickAt(other);
+  e = await edge();
+  check(await head() === other.pos, `the click puts the caret at the start of that line (${await head()}, line at ${other.pos})`);
+  check(e.marked === e.above && e.marked !== 'Last words', `the caret left the heading, so the jump ended (${e.marked}, top edge in ${e.above})`);
+
+  // ---- review r4: a scroll the user did not make (a correction) keeps the jump (a fresh jump of its own)
+  await jumpLast('before the correction');
   await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop -= 40; });
   await sleep(150);
   await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; });
@@ -271,8 +327,8 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   e = await edge();
   check((await atEnd()).endsWith(':true') && e.marked === 'Last words', `a programmatic scroll away and back keeps the jump: "Last words" is still marked (${e.marked})`);
 
-
-  // ---- review r4: a drag on the scrollbar thumb ends the jump
+  // ---- review r4: a drag on the scrollbar thumb ends the jump (a fresh jump of its own)
+  await jumpLast('before the scrollbar drag');
   const thumb = await run(() => {
     const s = ws.view.dom.closest('.view-content');
     const r = s.getBoundingClientRect();
@@ -294,6 +350,49 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   await sleep(200);
   e = await edge();
   check(e.marked === e.above && e.marked !== 'Last words', `the scrollbar drag ended the jump: back at the end the top edge is marked (${e.marked}, top edge in ${e.above})`);
+
+  // ---- review r5: scrollbarHit on real elements: a border is not a scrollbar; a left-side (right-to-left) one is
+  const geometry = await run(async () => {
+    // The helper's home since r5; before that (48e34c1) it was in dom.ts, so the old one is checked too.
+    let mod;
+    try { mod = await import('/src/shell/scrollbar.ts'); } catch { mod = await import('/src/shell/dom.ts'); }
+    if (typeof mod.scrollbarHit !== 'function') return null;
+    const make = (style) => {
+      const el = document.createElement('div');
+      el.style.cssText = `position:fixed;left:40px;top:40px;width:300px;height:200px;overflow-y:auto;padding:0 32px;box-sizing:border-box;${style}`;
+      el.append(Object.assign(document.createElement('div'), { style: 'height:2000px' }));
+      document.body.append(el);
+      return el;
+    };
+    const at = (el, x, y) => mod.scrollbarHit(el, { clientX: x, clientY: y });
+    const out = {};
+    let el = make('border:4px solid red;scrollbar-gutter:stable');
+    const bar = el.offsetWidth - el.clientWidth - 8;
+    out.bar = bar;
+    out.rightBorder = at(el, 40 + 300 - 2, 140);
+    out.rightGutter = at(el, 40 + 300 - 4 - bar / 2, 140);
+    out.rightPadding = at(el, 40 + 300 - 4 - bar - 4, 140);
+    out.leftBorder = at(el, 41, 140);
+    out.leftPadding = at(el, 40 + 4 + 8, 140);
+    el.remove();
+    el = make('direction:rtl;border-left:3px solid red');
+    out.rtlBarLeft = el.clientLeft > 3;
+    out.rtlBorder = at(el, 41, 140);
+    out.rtlGutter = at(el, 40 + 3 + (el.clientLeft - 3) / 2, 140);
+    out.rtlRightPadding = at(el, 40 + 300 - 8, 140);
+    el.remove();
+    el = make('scrollbar-width:none');
+    out.hiddenEdge = at(el, 40 + 300 - 4, 140);
+    el.remove();
+    return out;
+  });
+  check(!!geometry, 'the page has a scrollbarHit helper');
+  if (geometry) {
+    check(geometry.bar > 0 && geometry.rightGutter && !geometry.rightPadding, `a ${geometry.bar}px gutter inside a 4px border is a scrollbar; the padding next to it is not`);
+    check(!geometry.rightBorder && !geometry.leftBorder && !geometry.leftPadding, 'neither border, nor the left padding, is a scrollbar');
+    check(geometry.rtlBarLeft && geometry.rtlGutter && !geometry.rtlBorder && !geometry.rtlRightPadding, `right-to-left, the scrollbar on the left is one, its border and the right padding are not (${JSON.stringify(geometry)})`);
+    check(!geometry.hiddenEdge, 'with scrollbar-width: none, the edge is padding');
+  }
 
   // ---- a short note with no scroll range: a jump to its second heading marks it
   await open('SB short.md', '# Short\n\n## One\n\nA line.\n\n## Two\n\nAnother line.\n', 300);
