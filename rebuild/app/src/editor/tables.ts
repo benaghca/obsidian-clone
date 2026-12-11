@@ -12,7 +12,7 @@ import { h } from "../shell/dom";
 import { autoConvertHTML, clipboard } from "./clipboard";
 import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
-import { cellLinkSuggest, cellMenuShown, selectedOptionShown } from "./wikilinkComplete";
+import { cellLinkSuggest, cellMenuShown, inCellMenu, selectedOptionShown } from "./wikilinkComplete";
 import { footnotePaintOf, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
 import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release } from "./render";
 
@@ -332,7 +332,9 @@ export class TableWidget extends BlockWidget {
       view.state.facet(editorHost)?.contextMenu?.(view, { x: e.clientX, y: e.clientY }, pos, false);
     });
     const outside = (e: MouseEvent) => {
-      if (inner && !dom.contains(e.target as Node) && !(e.target as Element).closest(".menu")) {
+      // The cell's [[ menu is drawn under the note's editor, outside the table, but a press on it (an option, the
+      // list's scrollbar) is the cell's own: leaving the cell here would destroy it before the pick is applied.
+      if (inner && !dom.contains(e.target as Node) && !(e.target as Element).closest(".menu") && !inCellMenu(inner, e.target as Node)) {
         queueMicrotask(() => { dismissedAt = view.state.selection.main.head; sync(); });
       }
     };

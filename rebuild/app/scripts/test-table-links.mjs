@@ -293,6 +293,18 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   const scrolled = await expectedLeft();
   check(onScreen(scrolled.t) && Math.abs(scrolled.t.left - scrolled.want) <= 12 && scrolled.at < 1000, `with the cell in the middle of the window the menu is at the brackets ${JSON.stringify(scrolled)}`);
   let followed = 0, unchangedBase = 0;
+  // A placement that leaves CodeMirror's own position alone: a resize event with no size change makes it measure and
+  // place the tooltip again (its positioned callback runs), the base `left` comes out the same string, and the anchor
+  // must still be exact. At least one such step is required.
+  {
+    const leftBefore = await run(tip => document.querySelector(tip).style.left, TIP);
+    await run(() => window.dispatchEvent(new Event('resize')));
+    await sleep(400);
+    const same = await run(tip => document.querySelector(tip).style.left, TIP) === leftBefore;
+    const got = await expectedLeft();
+    check(same && Math.abs(got.t.left - got.want) <= 1.5, `a placement that left CodeMirror's own left unchanged (${leftBefore}) keeps the anchor exact (${got.t.left} and ${got.want})`);
+    unchangedBase++;
+  }
   const baseLeft = () => run(tip => document.querySelector(tip)?.style.left ?? null, TIP);
   // The cell is in the middle of the window and the table goes on to its right: these steps keep it in sight, or take it out.
   for (const dx of [-120, 220, -150, 100, 400]) {
@@ -308,7 +320,8 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     // positioned callback could re-apply the anchor. The anchor is then checked to the pixel.
     if (await baseLeft() === baseWas) { unchangedBase++; check(Math.abs(got.t.left - got.want) <= 1.5, `with CodeMirror's own left unchanged (${baseWas}) the anchor is still exact (${got.t.left} and ${got.want})`); }
   }
-  console.log(`scroll steps where CodeMirror's own left stayed the same: ${unchangedBase} of ${followed}`);
+  console.log(`steps where CodeMirror's own left stayed the same: ${unchangedBase}`);
+  assert.ok(unchangedBase >= 1, 'at least one step placed the tooltip without CodeMirror rewriting its left');
   check(followed >= 3, `the menu followed the brackets through ${followed} sideways scrolls`);
   await press('Escape');
 
@@ -356,8 +369,11 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   check(!clip.footerOnly && clip.optionInPart && clip.optionsInside && !clip.belowBox, `a menu counts as shown only if an option shows: footer alone no, an option in part yes ${JSON.stringify(clip)}`);
   check(!clip.transformedBelow && clip.fixedPlain && clip.absBystander, `a fixed list is clipped only from a transformed ancestor out, and a box between a list and its containing block does not clip it ${JSON.stringify(clip)}`);
 
-  // A key right after the menu shows acts at once: the default 75 ms wait is off in a cell. The time from the menu
-  // appearing to the Enter keydown is recorded in the page; the attempt counts only if that was under the old 75 ms.
+  // A key right after the menu shows acts at once: the default 75 ms wait is off in a cell. The time from the menu's
+  // first option appearing in the page to the Enter keydown is recorded; an attempt counts only if both were seen and
+  // the gap was under 50 ms (CodeMirror starts its 75 ms when it builds the menu, a little before the option is in the
+  // page). The loops are bounded. With the wait restored this fails (checked once, see the notes).
+  const spin = async (fn, ms = 3000) => { const t = Date.now(); while (Date.now() - t < ms) { if (await fn()) return true; } return false; };
   let quickGap = null, quickRow = '';
   for (let attempt = 0; attempt < 5 && quickGap === null; attempt++) {
     await open(`Quick${attempt}.md`, '| A | B |\n| --- | --- |\n| x | |\n\nend\n', 250);
@@ -373,19 +389,35 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
       window.addEventListener('keydown', window.quickKey, true);
     });
     await type('[[');
-    // No pause between the menu being there and the keys.
-    while (!(await menu()).length) { /* wait for the menu */ }
-    while (!(await run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, TIP))) { /* wait for its placement */ }
+    assert.ok(await spin(async () => (await menu()).length > 0), 'the menu opened within three seconds');
+    assert.ok(await spin(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, TIP)), 'the menu was placed within three seconds');
     await press('ArrowDown');
     await press('Enter');
     const times = await run(() => { window.quickWatch.disconnect(); window.removeEventListener('keydown', window.quickKey, true); return window.quick; });
     quickRow = (await doc()).split('\n')[2];
+    if (times.open === null || times.enter === null) { console.log(`quick-key attempt ${attempt}: a time stamp was missing (${JSON.stringify(times)}), trying again`); continue; }
     const gap = times.enter - times.open;
-    if (gap < 75) quickGap = Math.round(gap);
+    if (gap < 50) quickGap = Math.round(gap);
     else console.log(`quick-key attempt ${attempt}: the keys came ${Math.round(gap)} ms after the menu appeared (machine busy), trying again`);
   }
-  assert.ok(quickGap !== null, 'the keys reached the menu within 75 ms of it appearing in one of five attempts');
+  assert.ok(quickGap !== null, 'the keys reached the menu within 50 ms of it appearing in one of five attempts');
   check(/\[\[[^\]]+\]\]/.test(quickRow) && !quickRow.includes('[[]]') && cells(quickRow).length === 2 && await inCell(), `ArrowDown and Enter ${quickGap} ms after the menu appeared (inside the old 75 ms wait) moved and picked (${quickRow})`);
+
+  // A real pointer click on a completion option picks it into its cell: the press on the list (drawn under the note's
+  // editor, outside the table) must not take the cell's editor away before the pick.
+  await open('Click.md', '| A | B |\n| --- | --- |\n| x | |\n\nend\n', 250);
+  await run(() => { ws.setMode('live'); });
+  await sleep(300);
+  await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(1, 2)));
+  await sleep(150);
+  await type('[[');
+  assert.ok(await spin(async () => (await menu()).length > 1), 'the menu opened');
+  assert.ok(await spin(() => run(tip => document.querySelector(tip).getBoundingClientRect().top > -1000, TIP)), 'the menu was placed');
+  const second = await run(tip => { const li = document.querySelectorAll(`${tip} li`)[1]; const r = li.getBoundingClientRect(); return { label: li.querySelector('.cm-completionLabel').textContent, x: r.left + r.width / 2, y: r.top + r.height / 2 }; }, TIP);
+  await click({ x: second.x, y: second.y });
+  await sleep(300);
+  const clicked = (await doc()).split('\n')[2];
+  check(clicked.includes(`[[${second.label}]]`) && cells(clicked).length === 2 && await inCell(), `a real click on the second option wrote it into its cell, the table intact, the caret in the cell (${clicked})`);
 
   // A zoomed editor (the Canvas world is scaled): the menu settles at its anchor and the page is not redrawn for ever.
   await open('Zoom.md', 'some text\n', 250);
@@ -405,7 +437,7 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await run(() => { const box = ws.view.dom.parentElement; box.style.transform = ''; box.style.transformOrigin = ''; });
 
   // The same in a Canvas card, with real clicks and keys: a table in a short text card (shorter than the table), the
-  // caret in its last row, the menu below it clipped by the card.
+  // caret in its first body row, the menu below it clipped by the card.
   const CARD = { nodes: [{ id: 't', type: 'text', x: 0, y: 0, width: 260, height: 96, text: '| A | B |\n| --- | --- |\n| x | y |\n| p | |\n' }], edges: [] };
   await open('Card.canvas', CARD, 400);
   await sleep(400);
@@ -413,64 +445,85 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await until(() => run(() => !!document.querySelector('.canvas-node.is-editing .cm-editor')), 'the card opens its editor', 5000);
   await until(() => run(() => !!document.querySelector('.canvas-node.is-editing table tbody tr:last-child')), 'the card draws its table', 5000);
   await sleep(800);
-  // The card is shorter than its table: click inside the part of the last row's cell that the card shows.
-  await click(await run(() => {
-    const cellBox = document.querySelector('.canvas-node.is-editing table tbody tr:first-child > :nth-child(2)').getBoundingClientRect();
-    const c = document.querySelector('.canvas-node.is-editing .canvas-node-content'), k = c.getBoundingClientRect(), sx = k.width / c.offsetWidth, sy = k.height / c.offsetHeight;
-    const left = Math.max(cellBox.left, k.left + c.clientLeft * sx), right = Math.min(cellBox.right, k.left + (c.clientLeft + c.clientWidth) * sx);
-    const top = Math.max(cellBox.top, k.top + c.clientTop * sy), bottom = Math.min(cellBox.bottom, k.top + (c.clientTop + c.clientHeight) * sy);
-    return { x: (left + right) / 2, y: (top + bottom) / 2 };
-  }));
-  await sleep(500);
-  const entered = await run(() => !!document.activeElement?.closest('.cm-table-cell'));
-  if (!entered) {
-    console.log('SKIPPED (not passed): the canvas-card list was not reached, the click did not put the caret in a table cell', JSON.stringify(await run(() => ({ editing: !!document.querySelector('.canvas-node.is-editing'), cells: document.querySelectorAll('.canvas-node .cm-table-cell').length, active: document.activeElement?.className?.slice(0, 40) }))));
-  } else {
-    const card = () => run(() => document.querySelector('.canvas-node.is-editing .cm-content')?.innerText ?? '');
-    const editing = () => run(() => !!document.querySelector('.canvas-node.is-editing'));
-    const optionBoxes = () => run(() => {
-      const c = document.querySelector('.canvas-node.is-editing .canvas-node-content'), k = c.getBoundingClientRect(), sy = k.height / c.offsetHeight;
-      const top = k.top + c.clientTop * sy, bottom = k.top + (c.clientTop + c.clientHeight) * sy;
-      return [...document.querySelectorAll('.cm-tooltip.cm-cell-suggest li')].map(li => { const r = li.getBoundingClientRect(); return { label: li.querySelector('.cm-completionLabel')?.textContent, shown: r.bottom > top + 1 && r.top < bottom - 1, selected: li.getAttribute('aria-selected') === 'true' }; });
-    });
-    await type('[[');
+  const card = () => run(() => document.querySelector('.canvas-node.is-editing .cm-content')?.innerText ?? '');
+  const editing = () => run(() => !!document.querySelector('.canvas-node.is-editing'));
+  const optionBoxes = () => run(() => {
+    const c = document.querySelector('.canvas-node.is-editing .canvas-node-content'), k = c.getBoundingClientRect(), sy = k.height / c.offsetHeight;
+    const top = k.top + c.clientTop * sy, bottom = k.top + (c.clientTop + c.clientHeight) * sy;
+    return [...document.querySelectorAll('.cm-tooltip.cm-cell-suggest li')].map(li => { const r = li.getBoundingClientRect(); return { label: li.querySelector('.cm-completionLabel')?.textContent, shown: r.bottom > top + 1 && r.top < bottom - 1, selected: li.getAttribute('aria-selected') === 'true' }; });
+  });
+  // Click inside the part of the first body row's second cell that the card shows; entering the cell is required.
+  const enterCardCell = async () => {
+    await click(await run(() => {
+      const cellBox = document.querySelector('.canvas-node.is-editing table tbody tr:first-child > :nth-child(2)').getBoundingClientRect();
+      const c = document.querySelector('.canvas-node.is-editing .canvas-node-content'), k = c.getBoundingClientRect(), sx = k.width / c.offsetWidth, sy = k.height / c.offsetHeight;
+      const left = Math.max(cellBox.left, k.left + c.clientLeft * sx), right = Math.min(cellBox.right, k.left + (c.clientLeft + c.clientWidth) * sx);
+      const top = Math.max(cellBox.top, k.top + c.clientTop * sy), bottom = Math.min(cellBox.bottom, k.top + (c.clientTop + c.clientHeight) * sy);
+      return { x: right - 3 > left ? right - 3 : (left + right) / 2, y: (top + bottom) / 2 };
+    }));
+    await sleep(300);
+    assert.ok(await editing() && await run(() => !!document.activeElement?.closest('.cm-table-cell')), 'a click entered the card\'s table cell (the card is still editing)');
+  };
+  const openCardMenu = async query => {
+    await type(`[[${query}`);
     await until(async () => (await menu()).length > 0, 'the menu opens in the card');
     await until(() => run(() => document.querySelector('.cm-tooltip.cm-cell-suggest').getBoundingClientRect().top > -1000), 'the card menu is placed');
-    const opts = await optionBoxes();
-    console.log('canvas card options', JSON.stringify(opts.slice(0, 5)), `${opts.filter(o => o.shown).length} of ${opts.length} shown`);
-    check(opts.some(o => o.shown) && opts.some(o => !o.shown), 'in the card the list shows in part: some options in view, the rest clipped by the card');
-
-    // Escape closes the menu first and the card stays in editing (the card's own Escape waits for the next one).
     await settle();
-    await press('Escape');
-    await until(async () => (await menu()).length === 0, 'Escape closes the menu in the card');
-    check(await editing() && await run(() => !!document.activeElement?.closest('.cm-table-cell')), 'Escape closed the menu and left the card in editing, the caret in its cell');
+  };
+  await enterCardCell();
+  await openCardMenu('');
+  const opts = await optionBoxes();
+  console.log('canvas card options', JSON.stringify(opts.slice(0, 5)), `${opts.filter(o => o.shown).length} of ${opts.length} shown`);
+  check(opts.some(o => o.shown) && opts.some(o => !o.shown), 'in the card the list shows in part: some options in view, the rest clipped by the card');
 
-    // A choice in view is inserted: the highlight moves to the next one, and Enter writes exactly that one into this cell.
-    await type('Ca');
+  // Escape: the first closes the menu, the card stays in editing with the caret in its cell.
+  await press('Escape');
+  await until(async () => (await menu()).length === 0, 'Escape closes the menu in the card');
+  check(await editing() && await run(() => !!document.activeElement?.closest('.cm-table-cell')), 'the first Escape closed the menu and left the card in editing, the caret in its cell');
+
+  // A choice in view is inserted, with Enter and with Tab: the highlight moves to another choice that shows.
+  for (const key of ['Enter', 'Tab']) {
+    await type(key === 'Enter' ? 'Ca' : '[[Ca');
     await until(async () => (await menu()).length > 1, 'the menu is back with several choices');
     await settle();
+    const before = (await optionBoxes()).find(o => o.selected);
     await press('ArrowDown');
-    const afterDown = await optionBoxes();
-    const chosen = afterDown.find(o => o.selected);
-    check(chosen && chosen.shown, `the highlight moved to a choice in view (${chosen?.label})`);
-    await press('Enter');
+    const afterBoxes = await optionBoxes(), after = afterBoxes.find(o => o.selected);
+    check(before && after && before.label !== after.label && before.shown && after.shown, `the highlight moved from ${before?.label} to ${after?.label}, both in view`);
+    const was = await card();
+    await press(key);
     const text = await card();
-    check(text.includes(`y[[${chosen.label}]]`), `Enter wrote the highlighted choice into the cell it was typed in (${JSON.stringify(text.slice(0, 60))})`);
-
-    // A choice out of view is not inserted: with it highlighted, Enter keeps its meaning in the cell.
-    await click(await run(() => { const cellBox = document.querySelector('.canvas-node.is-editing table tbody tr:first-child > :nth-child(2)').getBoundingClientRect(); return { x: cellBox.right - 3, y: cellBox.top + Math.min(cellBox.height / 2, 12) }; }));
-    await sleep(200);
-    await type('[[');
-    await until(async () => (await menu()).length > 1, 'the menu opens again in the card');
-    await until(() => run(() => document.querySelector('.cm-tooltip.cm-cell-suggest').getBoundingClientRect().top > -1000), 'the card menu is placed again');
-    let hidden = null;
-    for (let i = 0; i < 14 && !hidden; i++) { await press('ArrowDown'); hidden = (await optionBoxes()).find(o => o.selected && !o.shown); }
-    assert.ok(hidden, 'the highlight reached a choice that the card clips away');
-    const beforeEnter = await card();
-    await press('Enter');
-    const afterEnter = await card();
-    check(!afterEnter.includes(`[[${hidden.label}]]`) && afterEnter.length <= beforeEnter.length, `with the highlighted choice (${hidden.label}) out of view, Enter inserted nothing`);
+    check(text.split(`[[${after.label}]]`).length - 1 === was.split(`[[${after.label}]]`).length - 1 + 1, `${key} wrote the highlighted choice (${after.label}) once more into its cell (${JSON.stringify(text.slice(0, 60))})`);
   }
+
+  // A highlighted choice out of view is not inserted: the key keeps its meaning in the cell, and goes where it always
+  // goes. At the moment of the key another choice is in view (so the gate that saw an option was not what decided).
+  for (const [key, dest] of [['Enter', { row: 2, col: 1 }], ['Tab', { row: 2, col: 0 }]]) {
+    await enterCardCell();
+    await openCardMenu('');
+    let hidden = null, otherShown = false;
+    for (let i = 0; i < 14 && !hidden; i++) {
+      await press('ArrowDown');
+      const now = await optionBoxes();
+      const sel = now.find(o => o.selected);
+      if (sel && !sel.shown) { hidden = sel; otherShown = now.some(o => o.shown && !o.selected); }
+    }
+    assert.ok(hidden, 'the highlight reached a choice that the card clips away');
+    check(otherShown, `at the ${key}, ${hidden.label} is highlighted and out of view while another choice is in view`);
+    const before = await card();
+    await press(key);
+    const after = await card();
+    check(!after.includes(`[[${hidden.label}]]`) && after.length <= before.length, `${key} with the highlighted choice (${hidden.label}) out of view inserted nothing`);
+    check(JSON.stringify(await at()) === JSON.stringify(dest), `and ${key} went where it goes in a cell: ${JSON.stringify(dest)} (${JSON.stringify(await at())})`);
+  }
+
+  // The second Escape ends the card's editing: the first closes the menu, the next leaves.
+  await enterCardCell();
+  await openCardMenu('');
+  await press('Escape');
+  check(await editing(), 'with a menu open the first Escape left the card in editing');
+  await press('Escape');
+  await until(async () => !(await editing()), 'the second Escape ends the card editing', 3000);
+  check(true, 'the second Escape ended the card editing');
 });
 console.log('test-table-links: all passed');

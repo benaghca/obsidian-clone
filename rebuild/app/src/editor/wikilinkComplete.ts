@@ -279,11 +279,13 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
         this.watch.observe(dom, { attributes: true, attributeFilter: ["style"] });
         this.current = dom;
       }
-      // CodeMirror calls this after every placement, also when it left the tooltip's style as it was.
+      // CodeMirror calls this after every placement, also when it left the tooltip's style as it was. It runs in
+      // CodeMirror's write phase, where the layout cannot be read, so the anchor is asked for as a measure of ours
+      // (CodeMirror runs it in the same frame, before paint).
       if (!this.hooked.has(tv)) {
         this.hooked.add(tv);
         const placed = tv.positioned?.bind(tv);
-        tv.positioned = (space) => { placed?.(space); if (this.current === dom) this.fit(dom); };
+        tv.positioned = (space) => { placed?.(space); if (this.current === dom) this.request(); };
       }
       this.listen(true);
       dom.classList.toggle("cm-link-subpath", data.subpath);
@@ -386,6 +388,15 @@ export function cellMenuShown(cell: EditorView): boolean {
     const dom = tip && getTooltip(cell, tip)?.dom;
     if (!dom || !dom.classList.contains("cm-cell-suggest") || dom.style.top === "-10000px") continue;
     if (getComputedStyle(dom).visibility !== "hidden" && menuOptionShown(dom)) return true;
+  }
+  return false;
+}
+
+/** Whether `target` is inside this cell's own menu (the list, its scrollbar, its footer). */
+export function inCellMenu(cell: EditorView, target: Node): boolean {
+  for (const tip of cell.state.facet(showTooltip)) {
+    const dom = tip && getTooltip(cell, tip)?.dom;
+    if (dom?.classList.contains("cm-cell-suggest") && dom.contains(target)) return true;
   }
   return false;
 }
