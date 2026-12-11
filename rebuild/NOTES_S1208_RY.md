@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r4 (what each review changed is under "Review r1 fixes" to "Review r4 fixes").
+As of review r5 (what each review changed is under "Review r1 fixes" to "Review r5 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -56,13 +56,18 @@ As of review r4 (what each review changed is under "Review r1 fixes" to "Review 
   - The field's own digits get the same checks (13 as a month, which WebKitGTK shows as 12, or a year of two digits).
   - Chromium's `change` after each part it fills writes nothing, so a part typed wrong never leaves another date saved.
   - Leaving an unfinished or wrong entry goes back to the date saved before the typing began.
-- **A calendar choice** is an `input` event the page didn't see a key coming for. A keydown the field takes that changes its value (a digit, Backspace, Delete, Up, Down) marks the next `input` as that typing; any other trusted `input` is a choice. It is written at once (on its `change`) and ends any draft or wrong part. Events sent by script (`isTrusted` false) write nothing.
+- **A calendar choice** is an `input` event the page didn't see a key coming for.
+  - A keydown the field may take as a change marks an `input` before its keyup as that typing: a digit, a letter (AM/PM), Backspace, Delete, Up, Down, Page Up or Down, Home or End.
+  - Any other trusted `input` is a choice. It is written at once (on its `change`) and ends any draft or wrong part.
+  - With the calendar open, the page gets no keydown in either engine, so a day chosen there by keys is a choice too (see "Review r5 fixes").
+  - Events sent by script (`isTrusted` false) write nothing.
 - **Seconds:**
   - Untouched seconds are kept when another part is edited.
   - Re-entering the whole date and time to the minute (year, month, day, hour and minute all typed in this edit) sets seconds not typed to none.
   - Typing the minutes alone, or any part, keeps the seconds, and so does stepping them with an arrow.
   - Backspace on the seconds clears them to none, not to the old ones.
 - **A digit where no digit fits** (AM/PM) right after a part moved on by itself stays with that part: seconds typed 69 are 69, refused. That holds whether Grove moved on from the seconds or the field typed the 6 itself and Grove took the 9. Anywhere else it is dropped, never left to the field underneath.
+- **The last part filled early by one digit** (a 6 in 24-hour seconds) takes the next digit as its own, whether Grove or the field types it: 69 is refused, whatever the field rolls it to (WebKitGTK shows 59).
 - **A click on the field:**
   - Unfinished: Grove goes on at the first blank part.
   - Finished: the date is written, and the field takes the keys itself again.
@@ -137,9 +142,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r4:
-- **App source:** `dateTyping.ts` +338 (new), `properties.ts` +27/-4, `properties.css` +4.
-- **Tests:** `dateTyping.test.ts` +536 (new), `test-s1208-ry.mjs` +255 (new), `real-app-date.sh` +235 (new).
+Against `c6fd9f4`, after review r5:
+- **App source:** `dateTyping.ts` +349 (new), `properties.ts` +27/-4, `properties.css` +4.
+- **Tests:** `dateTyping.test.ts` +584 (new), `test-s1208-ry.mjs` +299 (new), `real-app-date.sh` +308 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -155,7 +160,8 @@ Against `c6fd9f4`, after review r4:
   - GTK's calendar sends nothing for the day it already has selected; it stays open. A native field behaves the same way.
   - So with an unfinished draft showing November 2, clicking the 2nd chooses nothing. Leaving keeps the date saved before (real app, Samepick).
   - Chromium's picker likewise sends no event for an unchanged value.
-- **The calendar's keyboard routing was only partly observed.** While WebKitGTK's calendar is open, the page got Escape's keyup but no keydown (probe, r2). So keys in the calendar don't mark typing, and its choice arrives as an `input` with nothing expected. A native edit the page saw no keydown for would also count as a choice; none was seen.
+- **A calendar choice is told from typing only by the keydown before it.** With the calendar open, the page got no keydown in either engine (r5 probes, both engines). A native edit with no keydown before it would count as a choice; none was seen.
+- **WebKitGTK's calendar barely takes the keyboard here.** Down and Return do nothing when it opens; after Tabs, Space works its month buttons. Seen with wtype's virtual keyboard in the private headless sway; not checked with a physical keyboard.
 - **Clearing every part clears the property,** as a native empty field does. One part left blank keeps the date.
 - **Digits typed natively in the last part roll within it,** as WebKitGTK's own field does. Grove takes over only once the part is full: after a 6 in the seconds no digit fits, so the 9 is Grove's and makes 69, refused.
 - **The headless Chromium test reads notes through the browser mock backend,** not files on disk: there is no disk there. The WebKitGTK script reads the files. Since r3 it tells a missing line from an empty value.
@@ -396,7 +402,75 @@ The three blockers had one cause: the first version read its own seeded and clam
   - Bare's saved value passed there too, but the field showed a blank month (above).
   - All 31 pass now. Output: `/tmp/grove-s1208-ry-app.93Q2dg` (20d7cff), `/tmp/grove-s1208-ry-app.idsZAU` (now).
 
-FULLRUN
+**Full run after r4:**
+- tsc passes. 117 of the 122 test and posttest commands pass, with `vitest run` and `test-s1208-ry.mjs` among them.
+- `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` and `test-web-embeds` fail; they also fail on main.
+- Screenshots the run rewrote were restored.
+
+**Integration (not done now, as asked):** `package.json`'s test line conflicts with main `e9cb453`.
+- Keep every command from both sides.
+- From main: `test-backlinks-burst`, `test-bases-picker-keys`, `test-bases-view-keys`, `test-rw-day`, `test-s1208-ru`, `test-s1208-sa` and `test-s1208-sd`.
+- From this branch: `test-s1208-ry`.
+
+## Review r5 fixes (Codex, 66215d1: FAIL)
+
+**Should-fix: a native AM/PM letter was taken as a calendar choice.**
+- **Fixed:** with no draft, a key left to the field marks typing on its way when the field may take it as a change.
+  - That is any printable key (digits, and the letters for AM/PM), Backspace, Delete, Up, Down, Page Up or Down, Home or End.
+  - The mark lasts until the key's keyup: the key's own `input` comes before it. So a key that changed nothing no longer leaves the mark set for a later choice.
+- **On 66215d1:** in headless Chromium, `p` on AM/PM over 08:15:37 sent `input` and `change` with no mark. It was written at once, before leaving.
+  - After 13 in the month, the same `change` also cleared the month marked wrong, so leaving wrote `T20:15:37` over the saved date.
+- **Now:** nothing is written before leaving. `p` alone writes `2026-12-02T20:15:37` on leaving. After 13 in the month, leaving keeps `2026-12-02T08:15:37`.
+- **Real app (WebKitGTK):** AmPm and AmPmBad read the note while the keyboard is still connected, then after leaving.
+  - Before leaving the note holds `08:15:37`; after leaving, `T20:15:37` and `T08:15:37`.
+  - They pass on 66215d1 too. WebKitGTK sends that `change` only when the field is left, and the note held `08:15:37` before leaving there as well.
+
+**Should-fix: keyboard use of the calendar.** Observed with real keys in both engines, using a temporary on-screen event log (not committed):
+- **Headless Chromium:** a click on the calendar button opens it.
+  - ArrowDown in it: the field shows 2026-12-09 and sends `input`. No keydown or keyup reaches the page, and nothing is written yet.
+  - Enter: the page gets Enter's keyup and `change`, and 2026-12-09 is written then. The row's Enter listener (keydown) doesn't run.
+  - The same happens after 13 typed in the month: the choice is written over the part typed wrong.
+- **WebKitGTK, real app (wtype's virtual keyboard in the private headless sway):** with the calendar open, the page got no key events at all.
+  - Down and Return straight away did nothing. The calendar stayed on the 2nd, open.
+  - After five Tabs, Down and Right did nothing. Space then worked the previous-month button.
+  - The field sent `input` and `change` twice (11/02, then 11/30), with no key. Grove wrote 2026-11-30 at once, as a choice.
+  - Return after it changed nothing more.
+- **So in both engines, a day chosen in the calendar by keys arrives as an `input` with no keydown before it.** That is how Grove tells a choice, so it is written as one, and Enter in the calendar never reaches the row's Enter listener.
+- **What the page cannot tell:** a native edit that sent `input` with no keydown before it would also count as a choice. None was seen.
+- **WebKitGTK's arrow keys never moved a day here,** so the "arrow sets the mark and the choice waits" path didn't occur. If it did, the mark would now end at the arrow's keyup.
+
+**Should-fix: 24-hour seconds typed by the field itself.**
+- **Fixed:**
+  - On the field's last part, a digit after the part filled early by one digit (a 6 in the seconds) is taken as its own, as Grove's draft already did. So 69 is 69, refused, whatever the field rolls it to.
+  - A digit the field took that sent no `input` is placed when the field is left.
+  - When nothing changed, the digit belongs to the part the field is on (if known) rather than to another part that happens to show it. Before, 69 clamped to 12 matched December's month.
+- **Real app (WebKitGTK), in an en_GB locale:** the field is 02/12/2026, 08:15:37, 24-hour, seconds last.
+  - The app is run a second time in the same script, with the locale compiled by `localedef` into the run's private directory and given by `LOCPATH`.
+  - Five Rights to the seconds, then 69: the field shows 06, then rolls the 9 to 59.
+  - Gb69 keeps `2026-12-02T08:15:37` before and after leaving (66215d1: `T08:15:59`).
+  - Gb45 writes `T08:15:45`.
+- **Headless Chromium:** `Emulation.setLocaleOverride` to en-GB changed `Intl`, but the field stayed en-US (12/02/2026, 08:15:37 AM). So there is no 24-hour field to type in there without relaunching the browser. The 24-hour check is in the real app and the unit tests.
+- **Unit test:** the caret starts on the seconds of an existing en-GB datetime. The field rolls the 9 to 09, or changes nothing and sends no `input`; both are refused. 45 is written.
+
+**Nit:** the r4 full-run line was a placeholder. It now reads as reported: tsc passes, and 117 of 122 commands pass.
+- That placeholder slipped through because the r4 commit step ran after a failed command that should have filled it in.
+
+**Tests, before and after (new tests copied onto a 66215d1 tree):**
+- **`dateTyping.test.ts` (42 tests):** 3 fail on 66215d1 (24-hour seconds from the caret, the AM/PM letter, a key that changed nothing). All 42 pass now.
+- **`test-s1208-ry.mjs` (headless Chromium, 29 checks):** four new checks, with real keys.
+  - The two AM/PM checks read the note before leaving. Both fail on 66215d1, which saved `T20:15:37` before leaving, and after 13 in the month left `T20:15:37` too.
+  - The two calendar-key checks (Down and Enter, alone and after 13 in the month) pass on 66215d1 as well. They record the routing above.
+  - All 29 pass now.
+- **`real-app-date.sh` (WebKitGTK, private headless sway, 37 cases, 44 checks with the reads before leaving):** six new cases: AmPm, AmPmBad, Calkeys, Caldraft, Gb69, Gb45.
+  - On 66215d1 only Gb69 fails (`T08:15:59` after leaving).
+  - The AM/PM and calendar-key cases pass there too, for the reasons above.
+  - All 44 checks pass now. Output: `/tmp/grove-s1208-ry-app.yrMTlr` (66215d1), `/tmp/grove-s1208-ry-app.Z140f8` (now). The on-screen event logs are in `/tmp/grove-s1208-ry-app.FUk4Vx` and `/tmp/grove-s1208-ry-app.5st3Bh`.
+
+**Full run after r5:**
+- tsc passes. 116 of the 122 test and posttest commands pass in the full chain, with `vitest run` and `test-s1208-ry.mjs` among them.
+- `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` and `test-web-embeds` fail; they also fail on main.
+- `test-drawing` ("Offset embed ln fits") failed under load, as in r1 and r3, and passed twice alone. That makes 117 of 122.
+- Screenshots the runs rewrote were restored.
 
 **Integration (not done now, as asked):** `package.json`'s test line conflicts with main `e9cb453`.
 - Keep every command from both sides.

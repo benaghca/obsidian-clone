@@ -9,6 +9,9 @@
 #   BIN=/mnt/build/cargo/grove-s1208-ry/release/grove bash scripts/real-app-date.sh
 # (With another dev server on 1420, build with TAURI_CONFIG='{"build":{"devUrl":"http://localhost:1427"}}' and set PORT=1427.)
 #
+# The last cases run the app again in an en_GB locale (24-hour), compiled with localedef into the run's
+# private directory and given by LOCPATH; nothing outside it changes.
+#
 # LOCATE=1 only opens the first note and takes a screenshot. Exits 1 if a check fails (each prints FAIL).
 set -euo pipefail
 APP=$(cd "$(dirname "$0")/.." && pwd)
@@ -60,6 +63,12 @@ note "Badpick" "due: 2026-12-02"
 note "Bare" "due: 2026-12-02"
 note "Minuteonly" "when: 2026-12-02T08:15:37"
 note "Native69" "when: 2026-12-02T08:15:37"
+note "AmPm" "when: 2026-12-02T08:15:37"
+note "AmPmBad" "when: 2026-12-02T08:15:37"
+note "Gb69" "when: 2026-12-02T08:15:37"
+note "Calkeys" "due: 2026-12-02"
+note "Caldraft" "due: 2026-12-02"
+note "Gb45" "when: 2026-12-02T08:15:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -131,6 +140,21 @@ case_() {
   echo "$name saved: $key: $(saved "$name" "$key")"
 }
 check() { [ "$(saved "$1" "${3:-due}")" = "$2" ] && pass "$1: $2" || fail "$1: expected $2, saved '$(saved "$1" "${3:-due}")'"; }
+# A case whose note is read while the field is still being typed in (the keyboard still connected).
+during() {
+  local name=$1 at=$2 keys=$3 key=$4 want=$5
+  open "$name"
+  tap $at; sleep 1.2
+  wt -k Escape; sleep 0.6
+  wt $keys -s 6000 -k Shift_L & local typing=$!
+  sleep 3.5
+  shot "$name-typed"
+  local got; got=$(saved "$name" "$key")
+  [ "$got" = "$want" ] && pass "$name before leaving: $want" || fail "$name before leaving: expected $want, saved '$got'"
+  wait $typing
+  tap $AWAY; sleep 1.2
+  shot "$name-away"
+}
 case_ Typed "$MONTH" "-d 120 11032026"; check Typed 2026-11-03
 if [ -n "${ONLY_FIRST:-}" ]; then echo "first case only; stopping"; exit $FAILED; fi
 case_ Empty "$MONTH" "-d 120 11032026"; check Empty 2026-11-03
@@ -218,6 +242,42 @@ pick_ Badpick "-d 120 13" 627 339; check Badpick 2026-12-15
 case_ Bare "$MONTH" "-k BackSpace -k Return"; check Bare 2026-12-02
 case_ Minuteonly "$MONTH" "-d 120 1202 -k Right -k Right -d 120 45" when; check Minuteonly 2026-12-02T08:45:37 when
 case_ Native69 "$MONTH" "-k Right -k Right -k Right -k Right -k Right -d 120 69" when; check Native69 2026-12-02T08:15:37 when
+# Review r5: p typed on AM/PM (six Rights from the month) is typing: nothing is written before leaving,
+# then 20:15:37; after 13 in the month, leaving keeps the date.
+during AmPm "$MONTH" "-k Right -k Right -k Right -k Right -k Right -k Right -d 120 p" when 2026-12-02T08:15:37
+check AmPm 2026-12-02T20:15:37 when
+during AmPmBad "$MONTH" "-d 120 13 -k Right -k Right -k Right -k Right -k Right -k Right -d 120 p" when 2026-12-02T08:15:37
+check AmPmBad 2026-12-02T08:15:37 when
+# The calendar driven by keys (each key its own wtype keyboard). While it is open the page gets no key
+# events. Five Tabs, then Down and Right, change nothing; Space then works its previous-month button: the
+# field gets input and change with no key (11/02, then 11/30), a choice, written at once. Return after it
+# changes nothing more. Again after 13 typed in the month (keyboard kept connected): the choice is written
+# over the part typed wrong.
+calkeys_() {
+  local name=$1 keys=$2 typing="" got k
+  open "$name"
+  if [ -n "$keys" ]; then
+    tap $MONTH; sleep 1.2
+    wt -k Escape; sleep 0.6
+    wt $keys -s 20000 -k Shift_L & typing=$!
+    sleep 2.5
+  fi
+  tap $ICON; sleep 1.5
+  for k in Tab Tab Tab Tab Tab Down Right; do wt -k $k; sleep 0.8; done
+  shot "$name-keys"
+  got=$(saved "$name" due)
+  [ "$got" = 2026-12-02 ] && pass "$name after Tabs, Down and Right: 2026-12-02" || fail "$name after Tabs, Down and Right: expected 2026-12-02, saved '$got'"
+  wt -k space; sleep 0.8
+  wt -k Return; sleep 1
+  shot "$name-chosen"
+  got=$(saved "$name" due)
+  [ "$got" = 2026-11-30 ] && pass "$name before leaving: 2026-11-30" || fail "$name before leaving: expected 2026-11-30, saved '$got'"
+  [ -z "$typing" ] || wait $typing
+  tap $AWAY; sleep 1.2
+  shot "$name-away"
+}
+calkeys_ Calkeys ""; check Calkeys 2026-11-30
+calkeys_ Caldraft "-d 120 13"; check Caldraft 2026-11-30
 # Ctrl+V of a date: the native field takes no paste; nothing changes.
 printf '2026-11-03' > "$OUT/clip.txt"
 wl-copy --foreground < "$OUT/clip.txt" & COPY=$!
@@ -231,5 +291,18 @@ tap 627 339; sleep 1
 tap $AWAY; sleep 1.2
 shot Picked-away
 check Picked 2026-12-15
+# Review r5: a 24-hour field, seconds last. The app again, in an en_GB locale compiled into this run's
+# private directory (LOCPATH): WebKitGTK lays the field out 02/12/2026, 08:15:37. Five Rights from the
+# first part to the seconds, then 69: the 6 is the field's own (06), the 9 rolls it to 59, and 69 is
+# refused; 45 is written.
+mkdir -p "$OUT/locales"
+localedef -i en_GB -f UTF-8 "$OUT/locales/en_GB.UTF-8" > "$OUT/localedef.log" 2>&1 || true
+kill "$GROVE"; wait "$GROVE" 2>/dev/null || true
+LOCPATH=$OUT/locales LC_ALL=en_GB.UTF-8 XDG_CONFIG_HOME=$XDG/config XDG_DATA_HOME=$XDG/data XDG_CACHE_HOME=$XDG/cache "$BIN" > "$OUT/app-gb.log" 2>&1 &
+GROVE=$!
+sleep "${BOOT:-25}"
+during Gb69 "$MONTH" "-k Right -k Right -k Right -k Right -k Right -d 120 69" when 2026-12-02T08:15:37
+check Gb69 2026-12-02T08:15:37 when
+case_ Gb45 "$MONTH" "-k Right -k Right -k Right -k Right -k Right -d 120 45" when; check Gb45 2026-12-02T08:15:45 when
 echo "done: $OUT"
 exit $FAILED

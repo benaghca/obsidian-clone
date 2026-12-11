@@ -242,6 +242,50 @@ await withBrowser(async ({ send, run, press, move, check }) => {
   await sleep(500);
   check((await read('RY script.md', 'due')) === '2026-12-02', `input and change sent by script write nothing (saved ${await read('RY script.md', 'due')})`);
 
+  // Review r5: a letter for AM/PM is typing, not a choice: nothing is written before leaving, and a month
+  // typed wrong before it still keeps the date. Six Rights from the month to AM/PM; p over an AM time.
+  for (const [name, before, want] of [['ampm', '', '2026-12-02T20:15:37'], ['ampm bad', '13', '2026-12-02T08:15:37']]) {
+    await open(`RY ${name}.md`, 'when: 2026-12-02T08:15:37', { when: 'datetime' });
+    at = await parts(field('datetime'));
+    await tap(at.month);
+    await type(before);
+    for (let i = 0; i < 6; i++) await press('ArrowRight');
+    await type('p');
+    await sleep(500);
+    const mid = { saved: await read(`RY ${name}.md`, 'when'), shows: await run((selector) => document.querySelector(selector).value, field('datetime')) };
+    await tap(at.away);
+    const left = await saved(`RY ${name}.md`, 'when', want);
+    check(mid.saved === '2026-12-02T08:15:37' && mid.shows.endsWith('T20:15:37') && left === want, `${before ? before + ' in the month, then ' : ''}p on AM/PM writes nothing before leaving, then ${want} (before leaving: ${JSON.stringify(mid)}, left: ${left})`);
+  }
+
+  // Review r5: the calendar driven by keys. Its button opens it; Down moves the day (input, no keydown
+  // reaches the page) and Enter takes it (keyup and change only): written then, as a choice. Again with
+  // 13 typed in the month first: the choice is written over the part typed wrong.
+  for (const [name, before] of [['calendar keys', ''], ['calendar keys bad', '13']]) {
+    await open(`RY ${name}.md`, 'due: 2026-12-02');
+    at = await parts(field('date'));
+    if (before) {
+      await tap(at.month);
+      await type(before);
+    }
+    await run((selector) => {
+      window.__ryDowns = [];
+      document.querySelector(selector).addEventListener('keydown', (e) => window.__ryDowns.push(e.key));
+    }, field('date'));
+    const icon = await run(() => { const r = document.querySelector('.cm-content .property-value[data-type="date"] .property-date-icon').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+    await tap(icon);
+    await sleep(600);
+    await press('ArrowDown');
+    await sleep(300);
+    const down = { shows: await run((selector) => document.querySelector(selector).value, field('date')), saved: await read(`RY ${name}.md`, 'due') };
+    await press('Enter');
+    await sleep(500);
+    const chosen = await read(`RY ${name}.md`, 'due');
+    const downs = await run(() => window.__ryDowns);
+    const want = before ? down.shows : '2026-12-09';
+    check(down.shows === want && down.shows !== '2026-12-02' && chosen === want && downs.length === 0, `${before ? before + ' in the month, then ' : ''}Down and Enter in the open calendar write the day chosen (after Down: ${JSON.stringify(down)}, after Enter: ${chosen}, keydowns on the field: ${JSON.stringify(downs)})`);
+  }
+
   // A value changed outside the field (here, the note's text) still shows in it.
   await open('RY outside.md', 'when: 2026-11-03T21:45');
   const outside = await run(() => {

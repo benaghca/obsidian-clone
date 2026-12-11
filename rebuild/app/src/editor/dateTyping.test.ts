@@ -125,7 +125,7 @@ function field(value: string, engine: "webkitgtk" | "chromium", { quiet = false,
 
 /**
  * A datetime-local field (en-US, with seconds): the keys this takes, and digits the field takes
- * itself, given with the value the field then shows.
+ * itself, given with the value the field then shows (and `change` with it, as Chromium sends).
  */
 function clock(value: string, today: Date, lang = "en-US") {
   const listeners: Record<string, Listener[]> = {};
@@ -142,12 +142,13 @@ function clock(value: string, today: Date, lang = "en-US") {
   const fire = (t: string, e: object = {}) => listeners[t]?.forEach((fn) => fn(e as never));
   const written: string[] = [];
   typeDates(input as unknown as HTMLInputElement, () => written.push(input.value), () => today);
-  const key = (key: string, shows?: string) => {
+  const key = (key: string, shows?: string, change = false) => {
     let prevented = false;
     fire("keydown", { key, shiftKey: false, preventDefault: () => (prevented = true) });
     if (!prevented && shows !== undefined) {
       input.value = shows;
       fire("input");
+      if (change) fire("change");
     }
     fire("keyup", { key, preventDefault: () => {} });
   };
@@ -509,6 +510,53 @@ describe("typing a date as digits", () => {
     expect(c.partial()).toBe(true);
     c.blur();
     expect([c.input.value, c.written]).toEqual(["2026-12-02T08:15:37", []]);
+  });
+
+  test("24-hour seconds typed by the field itself, caret on them from the start: 69 is refused", () => {
+    // Five Rights to the seconds (day, month, year, hour, minute, second in en-GB); the field rolls the 9
+    // into the seconds (09), or changes nothing and sends no input event.
+    for (const nine of ["2026-12-02T08:15:09", undefined]) {
+      const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15), "en-GB");
+      for (let i = 0; i < 5; i++) c.key("ArrowRight");
+      c.key("6", "2026-12-02T08:15:06", true);
+      c.key("9", nine, true);
+      expect(c.written).toEqual([]);
+      c.blur();
+      expect([nine, c.input.value, c.written]).toEqual([nine, "2026-12-02T08:15:37", []]);
+    }
+    const d = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15), "en-GB");
+    for (let i = 0; i < 5; i++) d.key("ArrowRight");
+    d.key("4", "2026-12-02T08:15:04", true);
+    d.key("5", "2026-12-02T08:15:45", true);
+    d.blur();
+    expect(d.written).toEqual(["2026-12-02T08:15:45"]);
+  });
+
+  test("a letter the field takes for AM or PM is typing: written on leaving, and a part typed wrong before it still keeps the date", () => {
+    // Six Rights to AM/PM; p over an AM time. Chromium sends input and change with it.
+    const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    for (let i = 0; i < 6; i++) c.key("ArrowRight");
+    c.key("p", "2026-12-02T20:15:37", true);
+    expect(c.written).toEqual([]);
+    c.blur();
+    expect(c.written).toEqual(["2026-12-02T20:15:37"]);
+    // 13 in the month (the field shows 12), then over to AM/PM and p: leaving keeps the date.
+    const d = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    d.key("1", "2026-01-02T08:15:37", true);
+    d.key("3", "2026-12-02T08:15:37", true);
+    for (let i = 0; i < 6; i++) d.key("ArrowRight");
+    d.key("p", "2026-12-02T20:15:37", true);
+    expect(d.written).toEqual([]);
+    d.blur();
+    expect([d.input.value, d.written]).toEqual(["2026-12-02T08:15:37", []]);
+  });
+
+  test("a key that changed nothing leaves no typing expected after its keyup: a calendar choice then is written", () => {
+    // Up the field took without a change (no input event), then a click on the 15th.
+    const f = field("2026-12-02", "webkitgtk");
+    f.press({ key: "ArrowUp" });
+    f.pick("2026-12-15");
+    expect(f.written).toEqual(["2026-12-15"]);
   });
 
   test("a digit after a last part filled early by one digit is its (24-hour seconds 69); a year starts over", () => {

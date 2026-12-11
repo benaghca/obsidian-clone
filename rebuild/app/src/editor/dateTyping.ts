@@ -102,8 +102,9 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // Parts the field took digits for that don't fit (13 as a month, which WebKitGTK shows as 12) or a year
   // of fewer than four digits: such a value isn't written. Cleared by leaving, or a calendar choice.
   const bad = new Set<Num>();
-  // A key the field takes that changes its value is on its way: the next input event is that typing.
-  // Any other input event (with no such key: the calendar takes the keys while it is open) is a choice.
+  // A key the field may take as a change (a digit, a letter for AM/PM, Backspace, Up...) is down: an
+  // input event before its keyup is that typing. Any other input event (no such key: the calendar takes
+  // the keys while it is open) is a choice.
   let expect = false;
   // The seconds were set in this edit (typed, stepped or cleared): typing the minutes keeps them.
   let secondsSet = false;
@@ -148,6 +149,9 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // Leaving (or a click on a whole draft): a whole, real date is written, typed here or by the field
   // itself; anything else goes back to the value saved before the typing began.
   const finish = () => {
+    // A digit the field took that sent no input event (it changed nothing) is placed first.
+    if (!parts && before) learn(before);
+    before = "";
     // The field's own unfinished date (a part cleared with Backspace and left blank) has no value and is
     // bad input; every part cleared is an empty value, a cleared property.
     if (parts ? !done(parts) : bad.size || (!input.value && input.validity.badInput)) input.value = saved;
@@ -159,7 +163,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     bad.clear();
     expect = false;
   };
-  // Where the field put the digit typed over `was`: the part that changed, or else the one part showing what was typed.
+  // Where the field put the digit typed over `was`: the part that changed, or else the part it is on.
   const learn = (was: string) => {
     const { h12 } = order!;
     const a = read(was, h12);
@@ -169,7 +173,9 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     const typedAs = (k: Num) => Math.min(Math.max(+typed, range(k, h12)[0]), range(k, h12)[1]);
     const changed = NUMS.filter((k) => a[k] !== b[k]);
     const shows = NUMS.filter((k) => order!.kinds.includes(k) && b[k] === typedAs(k));
-    const found = changed.length ? changed[0] : shows.length === 1 ? shows[0] : null;
+    // Nothing changed: the digit is the known part's (the field moves on only from a full part that
+    // isn't last, and Grove takes over before then), or else the one part showing it (a 4 on April).
+    const found = changed.length ? changed[0] : kind ?? (shows.length === 1 ? shows[0] : null);
     // A new part (Chromium moved on) holds only the last digit; so does one that doesn't show all of them.
     if (found && (kind ? found !== kind : b[found] !== typedAs(found))) typed = typed.slice(-1);
     kind = found ?? kind;
@@ -206,6 +212,8 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // A key this took keeps its keyup from the field too: WebKitGTK opens the calendar on Space's keyup.
   let took = "";
   input.addEventListener("keyup", (e) => {
+    // The key's own input event came before its keyup; one after it isn't that key's.
+    expect = false;
     if (e.key !== took) return;
     took = "";
     e.preventDefault();
@@ -254,12 +262,15 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       } else {
         if (digit) {
           before = input.value;
-          typed = kind && full(kind, typed, h12) ? e.key : typed + e.key;
+          // As in the draft: the last part filled early by one digit (a 6 in 24-hour seconds) takes the
+          // next digit as its own, so 69 is 69, refused, whatever the field rolls it to.
+          const early = kind && full(kind, typed, h12) && typed.length < String(range(kind, h12)[1]).length && kinds.indexOf(kind) === kinds.length - 1;
+          typed = kind && full(kind, typed, h12) && !early ? e.key : typed + e.key;
         } else if (e.key !== "Shift") {
           typed = "";
           kind = null;
         }
-        expect = digit || /^(Backspace|Delete|ArrowUp|ArrowDown)$/.test(e.key);
+        expect = e.key.length === 1 || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(e.key);
         return;
       }
     }
