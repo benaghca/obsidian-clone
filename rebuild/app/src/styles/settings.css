@@ -263,8 +263,10 @@
    way: it wraps beside them, and when that would leave it under 200px the
    controls move to their own line under it, at the right. A long
    description used to squeeze the controls narrower than their dropdown,
-   which then ran out of the card. (Hotkeys rows keep their chips beside the
-   command's name.) */
+   which then ran out of the card. Controls that still don't fit side by
+   side wrap onto lines of their own, so a field, slider or dropdown keeps
+   its width instead of giving it to its neighbours. (Hotkeys rows keep
+   their chips beside the command's name.) */
 .setting-group:not(.mod-hotkeys) > .setting-items > .setting-item {
   flex-wrap: wrap;
 }
@@ -273,6 +275,7 @@
 }
 .setting-group:not(.mod-hotkeys) > .setting-items > .setting-item > .setting-item-control {
   flex: 0 1 auto;
+  flex-wrap: wrap;
   max-width: 100%;
   margin-left: auto;
 }
