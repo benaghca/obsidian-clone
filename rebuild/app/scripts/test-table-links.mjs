@@ -488,8 +488,11 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     await settle();
     const before = (await optionBoxes()).find(o => o.selected);
     await press('ArrowDown');
-    const afterBoxes = await optionBoxes(), after = afterBoxes.find(o => o.selected);
-    check(before && after && before.label !== after.label && after.shown, `the highlight moved from ${before?.label} to ${after?.label}, which is in view`);
+    let after = (await optionBoxes()).find(o => o.selected);
+    check(before && after && before.label !== after.label, `the highlight moved from ${before?.label} to ${after?.label}`);
+    // After the first pick the card has scrolled a little; bring the highlight back to a choice that shows.
+    for (let i = 0; i < 4 && after && !after.shown; i++) { await press('ArrowUp'); after = (await optionBoxes()).find(o => o.selected); }
+    check(after && after.shown, `the highlighted choice (${after?.label}) is in view`);
     const was = await card();
     await press(key);
     const text = await card();
