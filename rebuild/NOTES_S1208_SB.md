@@ -455,3 +455,115 @@ r5 checks, all through gheavy (18:23–18:50):
   and test-bases-card-links.
 - test-r27a and test-r27g failed with the same assertions as on b02b993, so they were already
   failing.
+
+## Review r6 fixes
+
+Review SB r6 of f1c1c57: FAIL, no blocker. These r5 fixes are confirmed:
+- the settled Home-at-heading-start and find-space cases;
+- the left scrollbar and border handling;
+- the jump each check now starts on its own.
+
+There are two should-fix items and a test nit.
+
+- **Item 1: the two-frame sample credited a key with movement it did not cause.**
+  - **The problem:**
+    - r5 ended the jump when the note's scroller moved within two frames of a key. So a layout correction
+      in those frames was blamed on the key.
+    - A scroll that started later (smooth or deferred) was missed.
+  - **The fix:** there is no time window any more. `onKey` in `outlineView.ts` decides from what the key
+    means where it was pressed.
+    - **Which keys count:** PageUp, PageDown, Home, End, the up and down arrows, Space and Shift+Space,
+      with no Ctrl, Alt or Meta, while no IME composition is running. Their default action scrolls a page
+      when the focus is not in a field.
+    - **In a field** (the editor in Live Preview or Source, the inline title, find, any `input`,
+      `textarea`, `select` or editable element), the key belongs to the field. CodeMirror keeps the caret
+      in view, so a key that scrolls there also moves the caret, and the caret rule decides. A key that
+      moves nothing keeps the jump, even when a correction moves the view in the next frame.
+    - **On content that is only read** (Reading view's `.cm-content`), the key ends the jump at once. This
+      includes at the scroll limit, where nothing moves.
+    - **Anywhere else in the note** (a link or a button the focus is on), the key ends the jump, because
+      its default action still scrolls the note, however late that scroll lands. Two exceptions:
+      - an earlier handler took the key (`defaultPrevented`);
+      - Space presses the control (a button, `summary`, or the button, checkbox, switch, menu item, tab
+        and option roles).
+  - **Left out on purpose: the left and right arrows.** `.view-content` sets only `overflow-y`, so it can
+    scroll sideways when content is wide. A sideways scroll does not change which heading is on screen,
+    so it has no reason to end a jump. In the editor, those keys move the caret, and the caret rule
+    already applies.
+- **Item 2: `scrollbarHit` guessed overlay scrollbars from nothing.** `shell/scrollbar.ts`:
+  - **The overlay guess is gone.** A 16px strip at the edge used to count as a scrollbar whenever an axis
+    could scroll and nothing was reserved. Now only a reserved scrollbar counts: the offset size beyond
+    the client size and both borders. A press where an overlay bar might be drawn is padding, as before r4.
+    An overlay bar leaves no trace in the geometry: it may be hidden, and its width is not known.
+  - **A real scrollbar needs an overflow policy the user can scroll** (`auto`, `scroll` or `overlay`) as
+    well as a range. With `overflow: hidden` or `clip`, a script can still scroll the element, and a
+    `scrollbar-gutter` still reserves space, but no scrollbar is drawn there. So it is padding.
+  - The `rtl` and `hidden` fields are gone from `ScrollGeometry`, which now carries `overflowX` and
+    `overflowY`. The side comes from `clientLeft` beyond the left border, as in r5.
+  - **The app's normal path is unchanged.** `.view-content` has no border, a 12px reserved right gutter
+    (`scrollbar-gutter: stable`, styled `::-webkit-scrollbar`) and `overflow-y: auto`. So a press in that
+    gutter is a scrollbar press while the note can scroll, exactly as in r4 and r5.
+- **Nit: shared Reading-view jumps.**
+  - Shift+Space and Space each start with their own jump: a real click on "Last words" in the outline,
+    with the note at its end.
+  - Space at the bottom pins cancellation without movement: `scrollTop` stays the same, and the jump
+    ends.
+  - End was not used for that check: in Reading view, CodeMirror's End moves the caret to the line's
+    end, so the caret rule could end the jump as well.
+
+Tests in `scripts/test-s1208-sb.mjs`, now 108 checks. New in r6:
+- **Reading view:** Shift+Space and Space at the bottom, each with its own jump (see the nit).
+- **Live Preview, Home during a correction:**
+  - The setup:
+    - a jump;
+    - a capture `keydown` listener that moves the view up 40px in the next frame, like a layout
+      correction;
+    - then a real Home at the heading start.
+  - The caret does not move, and the view does.
+  - Back at the end by script, "Last words" stays marked: the key is not credited with the correction.
+- **A button in the note, PageDown with a late scroll:**
+  - The setup:
+    - a jump;
+    - a real click that focuses a button in the note;
+    - a real PageDown whose browser scroll is cancelled after the note has seen it;
+    - the scroll made by script five frames later, past the old two-frame window;
+    - then back at the end.
+  - The top edge is marked: the jump ended.
+- **The same button, Space:** the button is pressed (its counter goes up by one), and "Last words" stays
+  marked.
+- **`scrollbarHit` on real elements:**
+  - `overflow-y: hidden` with nothing reserved: a point 8px from the edge is padding.
+  - `overflow-y: hidden` with `scrollbar-gutter: stable`: the 12px gutter is not a scrollbar.
+- **`src/shell/scrollbar.test.ts`:**
+  - Overlay cases now expect padding.
+  - New cases for `overflow` `hidden`, `clip` and `visible` with a gutter, and for a horizontal bar under
+    `overflow-x: hidden`.
+
+Results by tree (the new files taken out for the old ones):
+
+| Tree | Checks failing | Which |
+|------|----------------|-------|
+| r6 | 0 of 108 | none (vitest `scrollbar.test.ts` 7 of 7, tsc clean) |
+| f1c1c57 | 5 | Space at the bottom (nothing moved, so the sample kept the jump); Home credited with the correction; PageDown with the late scroll missed; the overlay guess at 8px under `overflow: hidden`; the hidden-overflow gutter counted as a scrollbar |
+| af8dbd3 | 5 | Space at the bottom; PageDown on the button; the r4 cases (padding, scrollbar caret); no `scrollbarHit` |
+
+Real app (dev-URL build on WebKitGTK), private headless sway, real clicks, drags and keys, outline
+"Last words" on `Notes/SB jumps.md`:
+- **Live Preview:**
+  - Home at the heading start keeps "Last words" marked; the pointer was moved off the outline before
+    the check (j-04, j-05).
+  - A click in the left padding beside the heading keeps it marked (j-06).
+  - Ctrl+F and typing "zq " (0 of 0 matches) keep it marked (j-07).
+- **Reading view:**
+  - Space at the bottom does not move the view, and it ends the jump: Section 40, the top edge, is
+    marked (j-08, j-09).
+  - A fresh jump, then PageUp, ends it: Section 38 is marked (j-10).
+- **Live Preview again:** a fresh jump, then a scrollbar drag up and back down. The jump ends (Section
+  39 is marked), and the caret stays on the heading (j-11, j-12).
+
+r6 checks, all through gheavy (three trees 22:19; real app 22:47; full suite 22:50–23:18):
+- tsc passed; test-s1208-sb, test-r27o and test-link-subpaths passed.
+- 126 of the 128 `test`/`posttest` commands passed, including vitest (with `scrollbar.test.ts`) and
+  test-bases-card-links.
+- test-r27a ("status bar is a right-hand cluster") and test-r27g ("pills are 13px normal text…")
+  failed with the same assertions as on b02b993, so they were already failing.

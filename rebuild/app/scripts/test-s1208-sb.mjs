@@ -16,6 +16,9 @@
 //   scroll the user did not make do not (review r4). In the editor or the find field, a key that moves
 //   neither the caret nor the view keeps it; a padding click beside another line moves the caret and
 //   ends it; the scrollbar test leaves borders out and finds a left-side scrollbar (review r5).
+//   Each Reading-view key has its own jump; a key that moves nothing is not credited with a correction
+//   in the next frame; PageDown on a control ends the jump even if its scroll comes late; Space on a
+//   button keeps it; no overlay guess, and an overflow: hidden gutter is not a scrollbar (review r6).
 // - Ctrl+H with the caret in the find field opens the replace row and moves the caret into it.
 // - The replace row reads like the find row: its field has the same box, and its buttons say
 //   "Replace" and "Replace all" in the normal text colour (they were lowercase in the button's
@@ -233,16 +236,31 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   await run(() => grove.run('markdown:toggle-preview'));
   check(await wait(() => run(() => ws.active.mode === 'reading')), 'the note is in Reading view');
   await sleep(300);
-  await clickAt(await outlineRow('Last words'));
-  check((await edge()).marked === 'Last words', 'in Reading view, a click on "Last words" in the outline marks it');
-  const readCaret = await run(() => ws.view.state.selection.main.head);
-  const readTop = await scrollTop();
+  // Each key with a jump of its own (review r6), so each one is shown to end it.
+  const readJump = async (when) => {
+    await clickAt(await outlineRow('Last words'));
+    await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; });
+    await sleep(200);
+    check((await edge()).marked === 'Last words', `Reading view, ${when}: a click on "Last words" in the outline marks it`);
+    return { caret: await run(() => ws.view.state.selection.main.head), top: await scrollTop() };
+  };
+  const readEnded = async (what, at) => {
+    const e = await edge();
+    check(await run(() => ws.view.state.selection.main.head) === at.caret, `${what}: the caret never moved`);
+    check(e.marked === e.above && e.marked !== 'Last words', `${what} ended the jump: the top edge is marked (${e.marked}, top edge in ${e.above})`);
+  };
+  let read = await readJump('Shift+Space');
   await space(8);
-  check(await scrollTop() < readTop, `Shift+Space scrolls Reading view up (${await scrollTop()} from ${readTop})`);
-  for (let i = 0; i < 6 && !(await atEnd()).endsWith(':true'); i++) await space();
-  e = await edge();
-  check((await atEnd()).endsWith(':true') && await run(() => ws.view.state.selection.main.head) === readCaret, 'Space brings it back to the end, and the caret never moved');
-  check(e.marked === e.above && e.marked !== 'Last words', `the keyboard scroll ended the jump: the top edge is marked (${e.marked}, top edge in ${e.above})`);
+  check(await scrollTop() < read.top, `Shift+Space scrolls Reading view up (${await scrollTop()} from ${read.top})`);
+  await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; });
+  await sleep(200);
+  await readEnded('Shift+Space', read);
+  read = await readJump('Space at the bottom');
+  await space();
+  check(await scrollTop() === read.top, 'Space at the bottom scrolls nothing');
+  await readEnded('Space at the bottom', read);
+  // (End is no such case: in Reading view CodeMirror moves the caret to the line's end, so the caret rule could
+  // end the jump as well.)
   await run(() => grove.run('markdown:toggle-preview'));
   check(await wait(() => run(() => ws.active.mode !== 'reading')), 'back in Live Preview');
   await sleep(300);
@@ -265,6 +283,54 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
   e = await edge();
   check(await head() === held.caret && await scrollTop() === held.top, 'Home at the start of the heading moves neither the caret nor the view');
   check(e.marked === 'Last words', `so the jump stands: "Last words" stays marked (${e.marked})`);
+
+  // ---- review r6: Home that moves nothing, while a correction moves the view in the next frame, keeps the jump
+  await jumpLast('Live Preview, Home during a correction');
+  held = { caret: await head() };
+  await run(() => {
+    const s = ws.view.dom.closest('.view-content');
+    window.addEventListener('keydown', () => requestAnimationFrame(() => { s.scrollTop -= 40; }), { once: true, capture: true });
+  });
+  await press('Home');
+  await sleep(300);
+  check(await head() === held.caret, 'Home at the heading start leaves the caret where it was');
+  check(!(await atEnd()).endsWith(':true'), `the correction moved the view in the frame after the key (${await atEnd()})`);
+  await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; });
+  await sleep(200);
+  e = await edge();
+  check(e.marked === 'Last words', `the key is not credited with the correction: "Last words" stays marked (${e.marked})`);
+
+  // ---- review r6: PageDown on a control in the note is a keyboard scroll, even when the scroll comes late
+  await run(() => {
+    const b = Object.assign(document.createElement('button'), { textContent: 'SB probe button', id: 'sb-probe-button' });
+    b.addEventListener('click', () => { b.dataset.pressed = String(Number(b.dataset.pressed ?? 0) + 1); });
+    ws.view.dom.closest('.markdown-sizer').append(b);
+  });
+  await jumpLast('PageDown on a button');
+  await clickAt(await point('#sb-probe-button'));
+  check(await run(() => document.activeElement?.id === 'sb-probe-button'), 'a real click puts the focus on a button in the note');
+  check((await edge()).marked === 'Last words', 'focusing the button keeps "Last words" marked');
+  // The browser's own scroll is held back until well after the key (cancelled after the note has seen it, then
+  // made by script five frames later), as a deferred or smooth scroll would be.
+  await run(() => window.addEventListener('keydown', (k) => k.preventDefault(), { once: true }));
+  await press('PageDown');
+  await run(() => new Promise((done) => { let n = 0; const tick = () => (++n < 5 ? requestAnimationFrame(tick) : done()); requestAnimationFrame(tick); }));
+  await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop -= 300; });
+  await sleep(200);
+  await run(() => { const s = ws.view.dom.closest('.view-content'); s.scrollTop = s.scrollHeight; });
+  await sleep(200);
+  e = await edge();
+  check(e.marked === e.above && e.marked !== 'Last words', `PageDown on the button ended the jump although its scroll came late (${e.marked}, top edge in ${e.above})`);
+  // Space presses a button rather than scrolling: that keeps a jump.
+  await jumpLast('Space on a button');
+  await clickAt(await point('#sb-probe-button'));
+  const pressed = await run(() => Number(document.getElementById('sb-probe-button').dataset.pressed ?? 0));
+  await press(' ');
+  await sleep(300);
+  e = await edge();
+  check(await run(() => Number(document.getElementById('sb-probe-button').dataset.pressed ?? 0)) === pressed + 1, 'Space presses the button');
+  check(e.marked === 'Last words', `Space on a button is not a scroll: "Last words" stays marked (${e.marked})`);
+  await run(() => document.getElementById('sb-probe-button').remove());
 
   // ---- review r5: typing a space into the in-note find field keeps the jump
   await chord('f');
@@ -384,6 +450,15 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
     el = make('scrollbar-width:none');
     out.hiddenEdge = at(el, 40 + 300 - 4, 140);
     el.remove();
+    // Nothing reserved and a range only a script can use: the edge is padding (no overlay guess).
+    el = make('overflow-y:hidden');
+    out.hiddenOverflowEdge = at(el, 40 + 300 - 8, 140);
+    el.remove();
+    // A stable gutter on a scroller the user cannot scroll is empty space.
+    el = make('overflow-y:hidden;scrollbar-gutter:stable');
+    out.hiddenGutterWidth = el.offsetWidth - el.clientWidth;
+    out.hiddenGutter = at(el, 40 + 300 - out.hiddenGutterWidth / 2, 140);
+    el.remove();
     return out;
   });
   check(!!geometry, 'the page has a scrollbarHit helper');
@@ -392,6 +467,8 @@ await withBrowser(async ({ send, run, press, chord, click, move, point, check, o
     check(!geometry.rightBorder && !geometry.leftBorder && !geometry.leftPadding, 'neither border, nor the left padding, is a scrollbar');
     check(geometry.rtlBarLeft && geometry.rtlGutter && !geometry.rtlBorder && !geometry.rtlRightPadding, `right-to-left, the scrollbar on the left is one, its border and the right padding are not (${JSON.stringify(geometry)})`);
     check(!geometry.hiddenEdge, 'with scrollbar-width: none, the edge is padding');
+    check(!geometry.hiddenOverflowEdge, 'with overflow: hidden and nothing reserved, a point 8px from the edge is padding');
+    check(geometry.hiddenGutterWidth > 0 && !geometry.hiddenGutter, `with overflow: hidden, a ${geometry.hiddenGutterWidth}px stable gutter is not a scrollbar`);
   }
 
   // ---- a short note with no scroll range: a jump to its second heading marks it

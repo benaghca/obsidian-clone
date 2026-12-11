@@ -172,11 +172,11 @@ export function createOutlineView(ws: Workspace): SideView {
   /**
    * The last heading jumped to (outline click or heading link) while the outline is shown, as long as that jump
    * stands: its editor and the heading's position. It ends when the caret leaves the heading (any selection
-   * change), when the user scrolls the note themselves (wheel, touch, a scroll key in Reading view, all three
-   * also at the scroll limit; any other key that moves the viewport; a scrollbar drag or click), when the pane
-   * shows another note, and when the outline is hidden. A scroll the user did not make (CodeMirror keeping its
-   * place as line heights settle) does not end it, and nor does a key that moves nothing or a press on the note's
-   * side padding.
+   * change), when the user scrolls the note themselves (wheel, touch, a scroll key outside the editor and fields,
+   * all three also at the scroll limit; a scrollbar drag or click), when the pane shows another note, and when
+   * the outline is hidden. A scroll the user did not make (CodeMirror keeping its place as line heights settle)
+   * does not end it, and nor does a key the editor or a field takes without moving the caret, or a press on the
+   * note's side padding.
    */
   let jumped: { view: EditorView; pos: number } | null = null;
 
@@ -243,29 +243,36 @@ export function createOutlineView(ws: Workspace): SideView {
     if (scroller && e.target === scroller && scrollbarHit(scroller, e)) endJump();
   }
 
-  /** Keys that scroll a view that is only read (Reading view), even where the caret does not move. */
+  /** Keys whose default action scrolls the page when the focus is not in a field: what a reader uses to scroll. */
   const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "]);
-  /** Where a key is the field's or the control's: typing, a selection or a caret move, or pressing it. */
-  const KEY_TAKERS = "input, textarea, select, button, a[href], summary, [role=button], [role=checkbox], [role=link], [role=textbox]";
+  /** Fields: they take these keys for typing, a caret move or a selection of their own. */
+  const FIELDS = "input, textarea, select, [contenteditable]:not([contenteditable=false])";
+  /** Controls that Space presses instead of scrolling. */
+  const PRESSED_BY_SPACE = "button, summary, [role=button], [role=checkbox], [role=switch], [role=menuitem], [role=tab], [role=option]";
 
   /**
-   * A key in the note. A plain scroll key on content that is only read (Reading view) is the user scrolling, and
-   * ends the jump at once, at the scroll limit too. Any other key (in the editor, a field such as find, on a
-   * control, or with a modifier) ends it only if the note's viewport moved with it; what it does to the caret
-   * is the caret rule's, so a key that moves nothing (Home at the heading's start) keeps the jump.
+   * A key in the note ends the jump when it is a keyboard scroll, judged by what the key means where it was
+   * pressed, not by whether something moved afterwards (a layout correction can move the view at any time, and
+   * a smooth scroll can start late):
+   * - in the editor (Live Preview, Source), the inline title or a field such as find, the key is the field's:
+   *   CodeMirror keeps the caret in view, so a key that scrolls there moves the caret, and the caret rule
+   *   decides; a key that moves nothing (Home at the heading's start, typing in find) keeps the jump;
+   * - on the note's content that is only read (Reading view), a plain scroll key ends the jump at once, also
+   *   at the scroll limit where nothing moves (CodeMirror or the browser does the scrolling);
+   * - elsewhere in the note (a link or a button the focus is on), a plain scroll key whose default action is
+   *   still to come scrolls the note, so it ends the jump too, unless a handler took it or Space presses the
+   *   control.
+   * Keys with Ctrl, Alt or Meta, Shift other than Shift+Space, and a modifier pressed alone never end it here.
    */
   function onKey(e: KeyboardEvent) {
-    const s = scroller;
-    if (!jumped || !s || e.isComposing) return;
-    const target = e.target as HTMLElement;
-    const read = !target.isContentEditable && !target.closest(KEY_TAKERS);
+    if (!jumped || e.isComposing) return;
     const plain = !e.ctrlKey && !e.altKey && !e.metaKey && (!e.shiftKey || e.key === " ");
-    if (read && plain && SCROLL_KEYS.has(e.key)) return endJump();
-    const held = jumped, top = s.scrollTop;
-    // The key's own scroll lands within the frame after it; measure after that.
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      if (jumped === held && scroller === s && Math.abs(s.scrollTop - top) > 1) endJump();
-    }));
+    if (!plain || !SCROLL_KEYS.has(e.key)) return;
+    const target = e.target as HTMLElement;
+    if (target.closest(FIELDS)) return;
+    if (target.closest(".cm-content")) return endJump();
+    if (e.defaultPrevented || (e.key === " " && target.closest(PRESSED_BY_SPACE))) return;
+    endJump();
   }
 
   query.addEventListener("input", paint);
