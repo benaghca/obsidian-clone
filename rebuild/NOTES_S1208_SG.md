@@ -22,11 +22,14 @@ Grove keeps Obsidian's framing wherever it already clears the column. It moves t
 
 ## Change
 
-`canvas/navigation.ts` `fit()`, +33 −6 (and `view.ts` passes the cards to it, +3 −3):
+`canvas/navigation.ts` `fit()`, +47 −6 (and `view.ts` passes the cards to it, +3 −3):
 - It computes Obsidian's fit first.
 - If a card, or a group's label, in that framing would be under the controls column, it fits the bounds into the room left of the column instead, centred there and 8px clear. Each card's fitted rectangle is tested (review r1; the first version tested the bounds' rectangle), and so is each group label's (review r2).
 - If a label still reaches past that room (a label can run past its group's right edge), the board moves further left until the label is 8px clear (review r2).
 - The board never moves past the pane's left edge. If even the minimum zoom (1/16) leaves the board wider than the room, it moves left until its left edge meets the pane's. That clears the column when it can and covers less of the board when it can't. Nothing is cut off (reviews r1 and r2).
+- It never moves a card or label from the strip right of the column (between the column and the pane's edge) under the column. The shift stops where the first such item would reach the column (review r3).
+- Each candidate framing is scored by the area the column covers. A candidate is taken only if it covers nothing that Obsidian's framing left clear, and covers less in total than Obsidian's framing. Otherwise Obsidian's framing stays (review r3).
+- Only an item whose rectangle actually intersects the column (both horizontal edges and both vertical edges) moves the board. An item already clear on the right does not (review r3).
 - The same fit serves:
   - opening a board, and the first fit after a resize with no saved view;
   - the Zoom to fit button and Shift+1;
@@ -90,8 +93,8 @@ The session was stopped afterwards: sway, the app and Vite are down, and :1440 i
 ## Net lines
 
 Against dbcbdbf, after review r1:
-- Product: `navigation.ts` +33 −6, `view.ts` +3 −3.
-- Test: +219, and package.json +1 −1.
+- Product: `navigation.ts` +47 −6, `view.ts` +3 −3.
+- Test: +252, and package.json +1 −1.
 - Shots: six PNGs, 520 KB.
 
 ## Known gaps
@@ -99,7 +102,8 @@ Against dbcbdbf, after review r1:
 - A board narrower than the pane, framed by its height, is refit only if its bounds actually reach under the column.
 - The left half of a split keeps the view it had before the split, as Grove did before on resize (there is no refit once a view exists). Zoom to fit, or Shift+1, applies the new framing.
 - Shift+1 acts on the focused board. A wheel over the other half does not move the focus there; that is unchanged.
-- At the minimum zoom, in a pane too narrow for the board even at 1/16, a card can stay under the column. The board is then against the pane's left edge, as far from the column as it can go without being cut off.
+- At the minimum zoom, in a pane too narrow for the board even at 1/16, a card can stay under the column. The board is then against the pane's left edge, or as far left as the strip right of the column allows, without being cut off.
+- The fit tries two shifts and keeps whichever of those and Obsidian's framing covers least without covering anything new. The first shift clears the column, capped at the pane's left edge. The second is the first, capped where the strip's nearest item would reach the column. The fit doesn't search every shift in between, so it may miss a slightly better one, but it is never worse than Obsidian's framing.
 - The fit sizes the board by its cards' bounds; a label that runs past them moves the board left but doesn't shrink it. A label wider than the room itself can't clear the column; the board stops at the pane's left edge.
 - The label's width is measured with canvas `measureText` in the board's font, rounded up, because a culled card's label is not laid out. A label with a different font (a theme's snippet) can be off by its difference.
 
@@ -166,3 +170,34 @@ Against dbcbdbf, after review r1:
 - `test-s1208-sg`: 55 of 55 pass.
 - The same test on an e6c51ae export fails 11 checks: label 3, floor 4, reach 4.
 - Full `npm test` (through `gheavy`): 123 of 128 commands passed; vitest 141 files, 2204 tests. `test-canvas-navigation` passes. The same 4 failures as before (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`), each also failing on dbcbdbf, plus `test-bases-card-links` ("List embedded: a notice when the found note cannot be loaded"), the timing race noted in SC. Rerun alone, it passed.
+
+## Review r3 fixes (FIX_SG_r3.md)
+
+**BLOCKER: the largest left shift could newly cover a card** (`navigation.ts` `fit()`).
+- In r2, the shift was chosen from right edges alone. In the reviewer's case, a 5px shift clears `near`, but it moves `strip` from the strip right of the column (x 193–195, the column ends at 192) under the column.
+- Now `fit()` builds every card's and group label's rectangle at a zoom, in one order at every zoom. It measures how much of each rectangle the column covers, intersecting both horizontal edges and both vertical edges.
+- Once something is under the column in Obsidian's framing, it tries two shifts at the room's fit:
+  - `most`: centred in the room, or further left for a label, capped at the pane's left edge (the r2 shift). Only items whose left edge is left of the column's right edge count for the reach.
+  - `safe`: `most`, capped where the nearest item level with the column in the strip right of it would reach the column.
+- A candidate is taken only if no item it covers was clear in Obsidian's framing, and the total area it covers is less than Obsidian's. Otherwise Obsidian's framing stays. So the fit never covers anything new, never cuts the board off on the left (the cap), and is never worse than the old framing.
+- The reviewer's case: `most` (5px) would cover `strip` and is rejected. `safe` (1px) keeps `strip` clear and covers 4px of `near` instead of 5px, so it is taken. `near` cannot clear without covering `strip`.
+- Regression `Side.canvas` (the reviewer's three cards), in the 200px split, with a real click on Zoom to fit and a real Shift+1, each after a wheel pan:
+  - preconditions in Obsidian's framing: 1/16, only `near` under the column, `strip` level with the column and right of it;
+  - after each fit: `strip` is not under the column and still right of it, only `near` can be under, every card is inside, and `near` reaches less far under than in Obsidian's framing (right 1244 against 1245);
+  - on 66baebc, 4 checks fail (`strip` under the column).
+
+**SHOULD-FIX: the first test intersects both horizontal edges.**
+- The trigger is the covered area in Obsidian's framing, so an item clear on the right of the column (or on its left) no longer moves the board.
+- The reach for the room's fit counts only items not already right of the column.
+- Regression `Strip.canvas` (the reviewer's board without `near`): Zoom to fit and Shift+1 keep Obsidian's framing (`isPlain`, zoom included), with nothing under the column. On 66baebc, 2 checks fail (the board moved and `strip` went under the column).
+
+**NIT:** the test's header now describes r1, r2 and r3 as they are. At the floor the board moves left until its left edge meets the pane's (Floor), and nothing in the strip moves under the column (Side, Strip).
+
+**Integration note, not resolved:** `package.json` still conflicts with main e9cb453 on the `npm test` line (keep both sides' commands).
+
+**Results after r3:**
+- tsc is clean.
+- `test-s1208-sg`: 65 of 65 pass.
+- `test-canvas-navigation` passes.
+- The same test on a 66baebc export fails 6 checks: Side 4, Strip 2.
+- Full `npm test` (through `gheavy`): 124 of 128 commands passed; vitest 141 files, 2204 tests. `test-canvas-navigation` passes. The same 4 failures as before (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`), each also failing on dbcbdbf. The scratch runner was rebuilt after a reboot cleared /tmp, and its first pass ran vitest without npm's `node_modules/.bin` on the PATH ("vitest: command not found"). vitest was then run alone (`npx vitest run`) and passed.

@@ -146,8 +146,10 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
   const schedule = () => { frame ||= requestAnimationFrame(draw); };
   // Obsidian's fit: the bounds with 5% room on each side of the pane. Where that puts a card or a
   // group's label under the controls column (a split, a narrow pane), the bounds fit the room left
-  // of it instead, 8px clear of it. Where even the minimum zoom leaves the board wider than that
-  // room, it moves left only as far as its left edge stays in the pane: never cut off.
+  // of it instead, 8px clear of it. A board too wide for that room even at the minimum zoom moves
+  // left only as far as its left edge stays in the pane, and only as far as nothing in the strip
+  // right of the column moves under it. A framing is taken only if it newly covers nothing and
+  // covers less than Obsidian's.
   function fit(next = bounds, max = 1, boxes = cards) {
     if (held || !next || !width || !height) return;
     stopGlide();
@@ -155,23 +157,35 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
     const w = Math.max(1, next.right - next.left), h = Math.max(1, next.bottom - next.top), cx = (next.left + next.right) / 2, cy = (next.top + next.bottom) / 2;
     const fitIn = (room: number) => clamp(Math.min(max, room / (w * 1.1), height / (h * 1.1)));
     let scale = fitIn(width), shift = 0, family = "";
-    const room = controls.offsetLeft - 8, top = controls.offsetTop, bottom = top + controls.offsetHeight;
+    const left = controls.offsetLeft, right = left + controls.offsetWidth, room = left - 8, top = controls.offsetTop, bottom = top + controls.offsetHeight;
     const textWidth = (text: string) => { measure ??= document.createElement("canvas").getContext("2d"); if (!measure) return 0; measure.font = `600 22.5px ${family ||= getComputedStyle(world).fontFamily}`; return Math.ceil(measure.measureText(text).width); };
-    // The right edges, on screen before any shift, of what is level with the column at a zoom: the
-    // cards, and the group labels above them (canvas.css: 22.5px text padded 4px 8px, from the card's
-    // left edge to 3px above it, inside its 1px border, growing from that corner to stay about 14px
-    // on screen when zoomed out).
-    const beside = (scale: number) => {
+    // The cards and group labels on screen at a zoom, before any shift, in one order at every zoom.
+    // A label as canvas.css places it: 22.5px text padded 4px 8px, from the card's left edge to 3px
+    // above it, inside its 1px border, growing from that corner to stay about 14px on screen when
+    // zoomed out.
+    const rects = (scale: number) => {
       const X = (x: number) => width / 2 + (x - cx) * scale, Y = (y: number) => height / 2 + (y - cy) * scale, grow = scale * Math.max(1, 2 ** (-zoomBand(scale) / 4) * 14 / 22.5);
       return boxes.flatMap(b => [
-        ...Y(b.y) < bottom && Y(b.y + b.height) > top ? [X(b.x + b.width)] : [],
-        ...b.type === "group" && b.label && Y(b.y - 3) - 30.5 * grow < bottom && Y(b.y - 3) > top ? [X(b.x) + (textWidth(b.label) + 16) * grow] : [],
+        { left: X(b.x), right: X(b.x + b.width), top: Y(b.y), bottom: Y(b.y + b.height) },
+        ...b.type === "group" && b.label ? [{ left: X(b.x), right: X(b.x) + (textWidth(b.label) + 16) * grow, top: Y(b.y - 3) - 30.5 * grow, bottom: Y(b.y - 3) }] : [],
       ]);
     };
-    if (controls.offsetWidth && room > width / 2 && Math.max(...beside(scale)) > controls.offsetLeft) {
-      scale = fitIn(room);
-      // Centred in the room, or further left where a label reaches past it; at most to the pane's left edge.
-      shift = Math.min(Math.max(0, (width - w * scale) / 2), Math.max((width - room) / 2, Math.max(...beside(scale)) - room)) / scale;
+    type Rect = ReturnType<typeof rects>[number];
+    const level = (r: Rect) => r.top < bottom && r.bottom > top;
+    // How much of a rectangle the column covers once the board moves px to the left.
+    const under = (r: Rect, px: number) => Math.max(0, Math.min(r.right - px, right) - Math.max(r.left - px, left)) * Math.max(0, Math.min(r.bottom, bottom) - Math.max(r.top, top));
+    const plain = rects(scale).map(r => under(r, 0)), sum = (areas: number[]) => areas.reduce((a, b) => a + b, 0);
+    if (controls.offsetWidth && room > width / 2 && sum(plain)) {
+      const fitted = fitIn(room), at = rects(fitted), moved = at.filter(level);
+      // Centred in the room, or further left where a label reaches past it; at most to the pane's
+      // left edge. Then at most as far as the first thing in the strip right of the column can go.
+      const most = Math.min(Math.max(0, (width - w * fitted) / 2), Math.max((width - room) / 2, ...moved.filter(r => r.left < right).map(r => r.right - room)));
+      const safe = Math.min(most, ...moved.filter(r => r.left >= right).map(r => r.left - right));
+      let least = sum(plain);
+      for (const px of [most, safe]) {
+        const areas = at.map(r => under(r, px));
+        if (sum(areas) < least && areas.every((area, i) => !area || plain[i])) { least = sum(areas); scale = fitted; shift = px / fitted; }
+      }
     }
     state = { path, cx: cx + shift, cy, scale };
     draw();

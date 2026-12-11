@@ -3,11 +3,13 @@
 // top-right image card under the zoom and undo buttons at the pane's right edge. Opening, the Zoom
 // to fit button and Shift+1 now fit the board into the room left of the controls column when the
 // cards would reach under it; a narrow split too. The fit stays instant (no glide).
-// Review r1: only a card under the column moves the board (not an empty corner of its bounds),
-// and where even the minimum zoom is too wide for the room beside the column (a 200px pane), the
-// board keeps Obsidian's framing inside the pane rather than being cut off on the left.
-// Review r2: there the board moves left as far as it can stay in the pane, which clears the column
-// when that is enough (the reviewer's case); and a group's label counts as well as the cards.
+// Review r1: only a card under the column moves the board (not an empty corner of its bounds).
+// Review r2: a group's label counts as well as the cards. Where even the minimum zoom leaves the
+// board wider than the room beside the column (a 200px pane), the board moves left only as far as
+// its left edge stays in the pane: that clears the column when it can (Reach) and otherwise covers
+// less than Obsidian's framing, cutting nothing off (Floor).
+// Review r3: a card in the strip right of the column never moves under it (Side), and a card that
+// is already clear there does not move the board at all (Strip).
 import { withBrowser, sleep } from './browser.mjs';
 
 const BOARD = 'Notes/Week board.canvas';
@@ -33,6 +35,10 @@ const REACH = 'Notes/Reach.canvas';
 const reach = { nodes: [card('top', 0, 0, 2370, 200, 'Top'), card('bottom', 2400, 8800, 400, 200, 'Bottom')], edges: [] };
 // A group just below the column whose label reaches under it; written once the pane is measured.
 const LABEL = 'Notes/Label.canvas';
+// The reviewer's r3 case: at 1/16 in a 200px pane, 'near' ends 5px under the column and 'strip' sits
+// in the 8px strip right of it. Strip is the same board without 'near': nothing is under the column.
+const SIDE = 'Notes/Side.canvas', STRIP = 'Notes/Strip.canvas';
+const near = card('near', 2400, 160, 160, 200, 'Near'), strip = card('strip', 3008, 160, 32, 200, 'Strip'), low = card('low', 0, 12600, 400, 200, 'Low');
 
 await withBrowser(async ({ send, run, click, move, point, check, chord, press }) => {
   const wait = async (fn, ms = 4000) => { for (let t = 0; t < ms; t += 50) { if (await fn()) return true; await sleep(50); } return false; };
@@ -41,7 +47,7 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
     for (const [p, text] of files) await api.createNote(p, text);
     await ws.vault.refreshFiles();
     await ws.open(path);
-  }, BOARD, [[BOARD, board], [CORNER, corner], [FLOOR, floor], [REACH, reach]].map(([p, b]) => [p, JSON.stringify(b, null, '\t')]));
+  }, BOARD, [[BOARD, board], [CORNER, corner], [FLOOR, floor], [REACH, reach], [SIDE, { nodes: [near, strip, low], edges: [] }], [STRIP, { nodes: [strip, low], edges: [] }]].map(([p, b]) => [p, JSON.stringify(b, null, '\t')]));
   check(await wait(() => run(() => document.querySelectorAll('.canvas-view .canvas-node').length === 6)), 'the board is open');
 
   // Split right from the command palette, as on SB's day.
@@ -73,10 +79,13 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
     const bw = Math.max(...ns.map(n => n.x + n.w)) - Math.min(...ns.map(n => n.x)), bh = Math.max(...ns.map(n => n.y + n.h)) - Math.min(...ns.map(n => n.y));
     const ps = Math.max(1 / 16, Math.min(1, W / (bw * 1.1), H / (bh * 1.1)));
     const plain = { scale: ps, left: v.left + (W - bw * ps) / 2, top: v.top + (H - bh * ps) / 2, right: v.left + (W + bw * ps) / 2 };
+    const minX = Math.min(...ns.map(n => n.x)), minY = Math.min(...ns.map(n => n.y));
+    const plainCards = ns.map((n, i) => ({ id: cards[i].id, left: plain.left + (n.x - minX) * ps, right: plain.left + (n.x + n.w - minX) * ps, top: plain.top + (n.y - minY) * ps, bottom: plain.top + (n.y + n.h - minY) * ps }));
+    const plainUnder = plainCards.filter(r => r.right > c.left && r.left < c.right && r.bottom > c.top && r.top < c.bottom).map(r => r.id);
     const left = Math.min(...cards.map(r => r.left)), top = Math.min(...cards.map(r => r.top)), scale = new DOMMatrix(getComputedStyle(view.querySelector('.canvas-world')).transform).a;
     const isPlain = Math.abs(left - plain.left) < 1 && Math.abs(top - plain.top) < 1 && Math.abs(scale / ps - 1) < 1e-3;
     const label = view.querySelector('.canvas-group-label:not(:empty)')?.getBoundingClientRect();
-    return { width: v.width, view: box(v), controls: box(c), cards, under, outside, plain, isPlain, left, top, scale, label: label && box(label), transform: view.querySelector('.canvas-world').style.transform };
+    return { width: v.width, view: box(v), controls: box(c), cards, plainCards, plainUnder, under, outside, plain, isPlain, left, top, scale, label: label && box(label), transform: view.querySelector('.canvas-world').style.transform };
   });
   const clear = async (label) => {
     const l = await layout();
@@ -214,6 +223,30 @@ await withBrowser(async ({ send, run, click, move, point, check, chord, press })
     const l = await clear(`${how} on the reviewer's board`);
     const top = l.cards.find(r => r.id === 'top');
     check(l.controls.left - top.right >= 8 && Math.abs(l.scale - 1 / 16) < 1e-6, `${how}: at 1/16 the top card is at least 8px clear of the controls (gap ${(l.controls.left - top.right).toFixed(1)}px)`);
+  }
+
+  // Review r3, the reviewer's case in the same 200px pane: moving left far enough to clear 'near'
+  // would put 'strip' under the column. The board moves only as far as 'strip' stays clear of it.
+  await openRight(SIDE, 3);
+  const side = await layout();
+  const sidePlain = id => side.plainCards.find(r => r.id === id);
+  check(side.plain.scale === 1 / 16 && side.plainUnder.join() === 'near' && sidePlain('strip').left >= side.controls.right && sidePlain('strip').top < side.controls.bottom && sidePlain('strip').bottom > side.controls.top, `in Obsidian's framing at 1/16 'near' is under the column and 'strip' is level with it, clear on its right (under: ${side.plainUnder.join(', ') || 'none'})`);
+  for (const [how, act] of fits) {
+    await wheelAt(-150, -100);
+    await act();
+    const l = await layout(), at = id => l.cards.find(r => r.id === id);
+    check(!l.under.includes('strip') && l.under.every(id => id === 'near') && l.outside.length === 0, `${how} on the side board: 'strip' is not moved under the column and every card is inside (under: ${l.under.join(', ') || 'none'})`);
+    check(at('near').right < sidePlain('near').right - 0.5 && at('strip').left >= l.controls.right, `${how}: 'near' is less under the column than in Obsidian's framing (right ${at('near').right.toFixed(1)} against ${sidePlain('near').right.toFixed(1)}), 'strip' still right of it`);
+  }
+  // Without 'near', nothing is under the column: Obsidian's framing stays.
+  await openRight(STRIP, 2);
+  const stripOpen = await layout();
+  check(stripOpen.plainUnder.length === 0 && stripOpen.plainCards.find(r => r.id === 'strip').left >= stripOpen.controls.right, 'in Obsidian\'s framing the strip board has nothing under the column');
+  for (const [how, act] of fits) {
+    await wheelAt(-150, -100);
+    await act();
+    const l = await layout();
+    check(l.isPlain && l.under.length === 0 && l.outside.length === 0, `${how} on the strip board: the framing is Obsidian's and nothing is under the column (under: ${l.under.join(', ') || 'none'})`);
   }
 }, { height: 900 });
 console.log('test-s1208-sg: all passed');
