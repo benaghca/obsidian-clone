@@ -15,6 +15,10 @@
 // - A nonbreaking space typed on a quote line is text: Enter keeps it and continues the quote (the
 //   first fix cleared the line; CodeMirror's command trimmed it on c8158f5).
 // - Two empty quote lines in a row with indented marks (` >`) end the quote; CodeMirror went on.
+// Review r2:
+// - Two carets (a Ctrl+click adds the second): Enter keeps the nonbreaking space at the caret that
+//   is not the main one too.
+// - `- [` U+00A0 `] text`, Enter: a plain `- ` bullet, not a task box.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
@@ -140,6 +144,29 @@ await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   await type('\u00a0>');
   await enter();
   check(await at() === '> a\n> \u00a0\n> \u00a0>\n> |', `a ">" after a nonbreaking space is text too: kept (${JSON.stringify(await at())})`);
+
+  // A box with a nonbreaking space in it is no task: Enter continues a plain bullet.
+  await start('SE Box.md');
+  await type('- [\u00a0');
+  await press('End');
+  await type(' text');
+  check(await at() === '- [\u00a0] text|', `typed a bullet with a nonbreaking space in brackets (${JSON.stringify(await at())})`);
+  await enter();
+  check(await at() === '- [\u00a0] text\n- |', `Enter continues it with a plain "- ", no task box (${JSON.stringify(await at())})`);
+
+  // Two carets: the second added with Ctrl+click on the line with the nonbreaking space.
+  await start('SE Carets.md', '> a\n> \u00a0\n\n> b');
+  const coords = pos => run(pos => { const c = ws.view.coordsAtPos(pos, -1); return { x: Math.round(c.right), y: Math.round((c.top + c.bottom) / 2) }; }, pos);
+  await click(await coords(12)); await sleep(100);
+  const p = await coords(7);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...p, modifiers: 2 });
+  for (const t of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type: t, ...p, button: 'left', clickCount: 1, modifiers: 2 });
+  await sleep(150);
+  const carets = await run(() => ws.view.state.selection.ranges.map(r => r.head));
+  check(JSON.stringify(carets.slice().sort((a, b) => a - b)) === '[7,12]', `Ctrl+click adds a caret after the nonbreaking space (${JSON.stringify(carets)})`);
+  await enter();
+  check(await run(() => ws.view.state.doc.toString()) === '> a\n> \u00a0\n> \n\n> b\n> ', `Enter continues both quotes and keeps the nonbreaking space (${JSON.stringify(await run(() => ws.view.state.doc.toString()))})`);
+  check(await saved() === '> a\n> \u00a0\n> \n\n> b\n> ', 'the file keeps it too');
 
   // Two empty quote lines in a row with indented marks.
   await start('SE Indented.md', '> text\n >\n > ');

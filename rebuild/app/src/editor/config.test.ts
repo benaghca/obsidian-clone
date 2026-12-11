@@ -1,6 +1,6 @@
 import { deleteBracketPair } from "@codemirror/autocomplete";
 import { syntaxTree } from "@codemirror/language";
-import { EditorState, type TransactionSpec } from "@codemirror/state";
+import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { afterEach, expect, test } from "vitest";
 import { APP, defaults } from "../settings/schema";
@@ -134,9 +134,34 @@ test("Enter on an empty quote line leaves the quote, or one level of it, at once
   expect(enter("> a\n> b\u00a0")).toBe("> a\n> b\u00a0\n> |");
   expect(enter("- \u00a0")).toBe("- \u00a0\n- |");
   expect(enter("> a\n>\n> \u00a0")).toBe("> a\n>\n> \u00a0\n> |");
+  // The copy CodeMirror reads makes no Markdown of them: a box with one in it is no task (r2).
+  expect(enter("- [\u00a0] text")).toBe("- [\u00a0] text\n- |");
+  // The other spaces JavaScript calls blank and Markdown does not, the same way (r2).
+  for (const odd of ["\u2007", "\u202f", "\u3000", "\ufeff"]) {
+    expect(enter(`> a\n> ${odd}`)).toBe(`> a\n> ${odd}\n> |`);
+    expect(enter(`> a\n> b${odd}`)).toBe(`> a\n> b${odd}\n> |`);
+    expect(enter(`- ${odd}`)).toBe(`- ${odd}\n- |`);
+  }
   // Not a quote, or not at its end: CodeMirror's command or a plain newline.
   expect(enter("```\n> \n```", 6)).toBe(null);
   expect(enter("> a\n> ", 4)).toBe(null);
   expect(enter("> a\n> b")).toBe("> a\n> b\n> |");
   expect(enter("- a\n- ")).toBe("- a\n|");
+});
+
+test("Enter with several carets keeps a nonbreaking space at every one of them (S1208 SE r2)", () => {
+  // Each caret's line is read by CodeMirror: the copy it reads covers them all, not just the main one's.
+  const enter = (doc: string, carets: number[]) => {
+    let state = EditorState.create({
+      doc, selection: EditorSelection.create(carets.map((c) => EditorSelection.cursor(c)), carets.length - 1),
+      extensions: [EditorState.allowMultipleSelections.of(true), markdownSyntax, configExtensions()],
+    });
+    const view = { get state() { return state; }, dispatch(...specs: TransactionSpec[]) { state = state.update(...specs).state; } } as unknown as EditorView;
+    expect(state.facet(keymap).flat().some((b) => b.key === "Enter" && !!b.run?.(view))).toBe(true);
+    return { doc: state.doc.toString(), carets: state.selection.ranges.map((r) => r.head) };
+  };
+  const doc = "> a\n> \u00a0\n\n> b";
+  expect(enter(doc, [7, 12])).toEqual({ doc: "> a\n> \u00a0\n> \n\n> b\n> ", carets: [10, 18] });
+  expect(enter("> a\n> \u00a0\n\n> b\u00a0", [7, 13])).toEqual({ doc: "> a\n> \u00a0\n> \n\n> b\u00a0\n> ", carets: [10, 19] });
+  expect(enter("> \u00a0\n- \u00a0", [3, 7])).toEqual({ doc: "> \u00a0\n> \n- \u00a0\n- ", carets: [6, 13] });
 });

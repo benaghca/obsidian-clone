@@ -79,16 +79,24 @@ const leaveQuote = (view: EditorView) => {
   return true;
 };
 // CodeMirror reads blank with JavaScript's \s, which takes a nonbreaking space and the
-// like, text to Markdown: it would trim one before the caret, or take its line for an
-// empty quote line or list item and clear it. On those lines it is asked about a copy
-// where they are letters (the same length, so its edit applies to the real text).
-const ODD_SPACE = /[^\S \t\r\n]/g;
+// like (U+00A0, U+2007, U+202F...), text to Markdown: it would trim one before a caret,
+// or take its line for an empty quote line or list item and clear it. When such a
+// character is on a line it reads (each caret's line and the one above), it is asked
+// about a copy where they are "a": the same length, so its edit applies to the real
+// text, and a letter that no Markdown mark or task box is made of. The copy is one
+// change over those lines, so the note's fields update as for a typed letter.
+const ODD_SPACE = /[^\S \t\r\n]/;
+const ODD_SPACES = /[^\S \t\r\n]/g;
 const continueMarkupKeepingText = (view: EditorView) => {
-  const { state } = view, line = state.doc.lineAt(state.selection.main.head);
-  const from = line.number > 1 ? state.doc.line(line.number - 1).from : line.from;
-  const odd = [...state.sliceDoc(from, line.to).matchAll(ODD_SPACE)];
-  if (!odd.length) return continueMarkup(view);
-  const copy = state.update({ changes: odd.map((m) => ({ from: from + m.index, to: from + m.index + m[0].length, insert: "x".repeat(m[0].length) })), filter: false }).state;
+  const { state } = view, { doc } = state;
+  let from = doc.length, to = -1;
+  for (const range of state.selection.ranges) {
+    const line = doc.lineAt(range.head), above = line.number > 1 ? doc.line(line.number - 1) : line;
+    if (ODD_SPACE.test(doc.sliceString(above.from, line.to))) [from, to] = [Math.min(from, above.from), Math.max(to, line.to)];
+  }
+  if (to < 0) return continueMarkup(view);
+  const insert = doc.sliceString(from, to).replace(ODD_SPACES, "a");
+  const copy = state.update({ changes: { from, to, insert }, selection: state.selection, filter: false }).state;
   let made: Transaction | null = null;
   if (!continueMarkup({ state: copy, dispatch: (tr: Transaction) => { made = tr; } }) || !made) return false;
   const { changes, selection } = made as Transaction;
