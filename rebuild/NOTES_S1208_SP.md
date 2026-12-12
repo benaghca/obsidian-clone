@@ -171,3 +171,88 @@ Worth watching in the next real-app day.
   - `scripts/rw-day/session.sh` +3
   - `scripts/rw-day/in.sh` +3
   - `scripts/test-s1208-sp.mjs` +53 −5
+
+## Review r2 fixes
+
+Codex review r2 of 5faf2975 gave FAIL with one blocker, two should-fix items and a nit. All four are fixed.
+
+### Blocker: the PDF check needs no pdftotext
+
+- **New reader.** `scripts/pdf-text.mjs` is a small plain-Node reader (only `node:zlib`) for the text a PDF shows:
+  - It inflates the Flate streams and reads each font's ToUnicode CMap (bfchar and bfrange).
+  - It follows the `Tf` font changes through the page resources and decodes the `Tj`/`TJ` strings.
+  - `squash()` applies NFKC (Cairo writes "ff" as the ligature ﬀ) and removes whitespace, so text is compared without the spacing between strings.
+- **Tried by hand** on both real-app PDFs (WebKit/Cairo): it reads the whole note, the footnote included.
+- **In the test:**
+  - `test-s1208-sp.mjs` uses it instead of `pdftotext`; nothing outside the repo is called now.
+  - A reader error becomes a failed check, not a thrown error, so the later SP checks always run.
+- **Negative control.** The same check is run on a second PDF, printed with the note's lines hidden (`visibility: hidden` on `.print-target .cm-content`). That PDF must be one page and must not hold the paragraphs. So the content check is shown to fail on an empty page.
+
+### Should-fix 1: focus follows the note the user clicked while waiting
+
+- **Retry target.** When a refusal reopens the prompt, `ask()` records what has focus at that moment, if it is not the body. That is the note the user clicked while the request ran. Otherwise it keeps the earlier target.
+- **Fallback.** `openPrompt` takes `fallbackFocus`, passed on by `openFolderPrompt`. On close, if the element focus would go back to is gone or hidden (no client rects), focus goes to the fallback instead of the body. A prompt opened from the body still returns to the body. For Manage vaults, the fallback is the active pane's note editor when the active tab is a note.
+- **Test, with real clicks and keys:**
+  - Notes A and B are side by side, through the command palette's Split right and Ctrl+O.
+  - Caret in A, then Manage vaults → Create on the current vault's path (the request is held), then Enter.
+  - While it is pending, a click into B; then the request is released.
+  - The prompt comes back; Escape, then `zq`. B reads `beta linezq` and A is untouched.
+
+### Should-fix 2: the first-Create misrouting
+
+- **What the code says.**
+  - The whole path is synchronous: menu row `click` → `activate` → `closeMenu` → `showManage` → `showMenu`, then `click` → `ask` → `openFolderPrompt` → `openPrompt`, which mounts and focuses its input (`setQuery`) in the same call.
+  - While a menu is open, its window keydown handler takes every key.
+  - So the only way a key reaches the note is for the note to hold focus when no menu and no prompt has it.
+- **What r1 changed.** r1's `mousedown` preventDefault on the vault name kept the note focused from the press through to the prompt. On 3f02350f the press moved focus to the body, so any stray key was lost rather than written.
+- **Cause.** I could not reproduce the miss, so I cannot name its exact cause. The note-edit risk itself came from this round's change, so it is removed:
+  - The vault name no longer prevents the default press. Focus leaves the note as on 3f02350f.
+  - Its `mousedown` records `document.activeElement` (still the note at that moment), and Manage vaults' prompts give focus back to that.
+  - So Escape still returns to the note, and an early key can never edit it.
+- **Test.**
+  - After the press on the vault name, the note does not have the keyboard.
+  - Keys typed at once after choosing Create are in the prompt (`xk`), and the note's text is unchanged.
+- **First-use real-app checks** (private headless sway, the app relaunched before each try, a scratch note `Inbox/First use probe.md`):
+  1. Three tries: caret at the end of the note, then the vault name → Manage vaults... → Create new vault..., then the path typed with no pause after the click.
+     - Each time the prompt held the whole path (r2-first-1..3) and the file was unchanged.
+     - Escape then `K` put the K at the note's caret, and Backspace removed it each time.
+  2. The first miss's setup: caret inside a `[[Sourdough]]` link, typing at once.
+     - The prompt held `/tmp/grove-s1208-sp-nope/L2` (r2-link-prompt2), and the note was unchanged.
+     - After Escape the caret was back inside the link: a `Q` landed in `[[SourdoughQ]]` and was removed.
+  3. Keys typed right after pressing the vault name (`zz`, with the menu open): the note was unchanged.
+
+  One earlier try clicked the link itself and opened Sourdough instead. Sourdough's file was checked against the pristine copy: unchanged. The scratch note was deleted with Delete current file.
+
+### Nit
+
+The competing-modal check now asserts that the one modal open is Settings (`.modal.mod-settings[aria-label=Settings]`, and only one `.modal-container`). It also asserts that the notice can be seen: it has a size, it is inside the viewport, it is visible and opaque, and `elementFromPoint` at its centre is the notice. The notice layer (z-index 150) is above Settings (50).
+
+### Results (gated, one at a time; sources restored before the commit)
+
+- **Fixed tree:**
+  - `tsc --noEmit` passes.
+  - `test-s1208-sp.mjs` passes all 24 checks.
+  - `test-s1208-si.mjs` passes.
+- **Full suite:** all 136 `pretest`/`test`/`posttest` commands, split as in r1. The runner now gives each command npm's `node_modules/.bin` on PATH.
+  - 132 passed. vitest and test-bases-card-links passed this time.
+  - 4 failed, and these are only the four known on main: test-r27a, test-r27g, test-canvas-notes, test-math.
+- **PDF checks on Chromium's own PDF:**
+  - The note PDF reads through to "…Paragraph 12 of a note that fills most of one page."
+  - The PDF with the lines hidden is 1 page, and its text is only the title ("Fills a page").
+- **On 3f02350f's sources** (six source files swapped in, then put back by the script): `test-s1208-sp.mjs` fails 9 of 24 checks:
+  - recents after the restart
+  - the PDF page count, and the blank-page control's page count, both 2 pages
+  - both Escape-focus checks
+  - the four Manage vaults retry checks
+
+  The new A-then-B and early-key checks pass there. On 3f02350f a refusal never reopens a prompt, and the press on the vault name already moved focus off the note.
+
+### Net change for r2
+
+- **Source:**
+  - `src/shell/vaultSwitcher.ts` +21 −12
+  - `src/shell/prompt.ts` +7 −1
+  - `src/shell/folderPrompt.ts` +3
+- **Scripts:**
+  - new `scripts/pdf-text.mjs` (112 lines)
+  - `scripts/test-s1208-sp.mjs` (blank-page control, A-then-B, early keys, the Settings and notice checks)

@@ -47,6 +47,8 @@ export interface FolderPromptOptions {
   dismiss?(): void;
   /** Where focus goes back to on close (a prompt opened again after a refusal keeps the first one's). */
   returnFocus?: HTMLElement | null;
+  /** Focus on close when that element is gone or hidden by then. */
+  fallbackFocus?(): HTMLElement | null;
 }
 
 /** One chooser per window at a time (the backend refuses a second one across windows too). */
@@ -62,6 +64,7 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
   let problem = opts.problem ?? "";
   openPrompt<{ path: string; exact: boolean }>({
     returnFocus: opts.returnFocus,
+    fallbackFocus: opts.fallbackFocus,
     placeholder: opts.placeholder,
     instructions: hints(opts.enter),
     emptyText: opts.emptyText ?? "Type a folder path, or Browse",

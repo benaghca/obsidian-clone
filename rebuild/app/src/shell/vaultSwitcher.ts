@@ -17,16 +17,20 @@ import { addRecent, readRecents, rememberVault, type VaultRef } from "./recentVa
 
 export function mountVaultSwitcher(ws: Workspace) {
   const name = h("div", { class: "workspace-drawer-vault-name" });
+  // What had the keyboard when the vault name was pressed (S1208 SP review r2). The press itself
+  // moves focus off the note as before, so a key typed before a prompt takes focus never reaches
+  // the note; Escape on Manage vaults' prompt gives the keyboard back to this element.
+  let pressedFrom: HTMLElement | null = null;
   const button = h(
     "div",
     {
       class: "vault-switcher",
       role: "button",
       "aria-label": "Manage vaults",
-      onclick: (e: MouseEvent) => openMenu(ws, button, e),
-      // The press leaves the keyboard where it was (as a menu row does), so Escape on Manage
-      // vaults' prompt gives it back to the note (S1208 SP review r1).
-      onmousedown: (e: MouseEvent) => e.preventDefault(),
+      onmousedown: () => {
+        pressedFrom = document.activeElement as HTMLElement | null;
+      },
+      onclick: (e: MouseEvent) => openMenu(ws, button, e, pressedFrom),
     },
     icon("chevrons-up-down", 16),
     name,
@@ -44,7 +48,7 @@ function current(ws: Workspace): VaultRef {
   return { path: ws.vault.path, name: ws.vault.name };
 }
 
-function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent) {
+function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent, pressedFrom: HTMLElement | null) {
   const here = current(ws);
   const recents = here.path ? addRecent(readRecents(), here) : readRecents();
   const items: MenuItems = [
@@ -57,21 +61,25 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent) {
       },
     })),
     SEPARATOR,
-    { title: "Manage vaults...", icon: "vault", action: () => showManage(ws, anchor) },
+    { title: "Manage vaults...", icon: "vault", action: () => showManage(ws, anchor, pressedFrom) },
   ];
   showMenu(items, anchor, { point: { x: event.clientX, y: event.clientY } });
 }
 
 /** Open and create: the folder prompt, typed or browsed. The chooser starts beside the current vault. */
-function showManage(ws: Workspace, anchor: HTMLElement) {
+function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement | null) {
   const start = parentFolder(ws.vault.path);
   // A path the backend refuses (S1208 SP): the prompt comes back with that path, as typed or
-  // browsed, and the reason under it, so a typo is fixed in place instead of typed again. It gives
-  // focus back where the first prompt would have (the first prompt's input is gone by then), and if
-  // it cannot open (another modal is up) the reason is a notice instead (S1208 SP review r1).
-  let back: HTMLElement | null = null;
+  // browsed, and the reason under it, so a typo is fixed in place instead of typed again. If it
+  // cannot open (another modal is up) the reason is a notice instead (S1208 SP review r1).
+  // Escape gives focus back to what had it when the vault name was pressed, or to what the user
+  // focused while the request ran (a click into another note: review r2). The first prompt's input
+  // is gone by the retry, so a page with nothing focused keeps the earlier target. If that target
+  // is gone or hidden by the time of Escape, the active pane's note gets the keyboard.
+  let back: HTMLElement | null = pressedFrom && pressedFrom !== document.body ? pressedFrom : null;
   const ask = (create: boolean, query?: string, exact?: boolean, problem?: string): boolean => {
-    if (problem === undefined) back = document.activeElement as HTMLElement | null;
+    const now = document.activeElement as HTMLElement | null;
+    if (now && now !== document.body) back = now;
     return openFolderPrompt({
       ...(create
         ? { placeholder: "Folder for the new vault", enter: "to create", mode: "create" as const, title: "Choose where to create the vault" }
@@ -81,6 +89,7 @@ function showManage(ws: Workspace, anchor: HTMLElement) {
       exact,
       problem,
       returnFocus: back,
+      fallbackFocus: () => (ws.active.path && !ws.active.type ? ws.view.contentDOM : null),
       choose: (path, exact) =>
         void useVault(ws, path, create, create ? false : exact, (why) => {
           if (!ask(create, path, exact, why)) notice([why]);

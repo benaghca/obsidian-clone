@@ -24,6 +24,8 @@ export interface PromptOptions<T> {
   restoreFocusOnChoose?: boolean;
   /** Where focus goes back to on close, if still in the page (default: what had it when the prompt opened). */
   returnFocus?: HTMLElement | null;
+  /** Focus on close when the element it would go back to is gone or hidden by then (not when it was the page itself). */
+  fallbackFocus?(): HTMLElement | null;
   /** The text the input starts with (empty by default). */
   query?: string;
   /** A control beside the input (the vault path prompts' Browse button). Tab reaches it from the input. */
@@ -169,7 +171,11 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
     openCount--;
     overlay.remove();
     // preventScroll: focusing a long note's content would scroll its top into view.
-    if (restore) restoreFocus?.focus({ preventScroll: true });
+    if (restore) {
+      const shown = (el: HTMLElement | null) => !!el && el.isConnected && el.getClientRects().length > 0;
+      const lost = !!restoreFocus && restoreFocus !== document.body && !shown(restoreFocus);
+      (lost ? opts.fallbackFocus?.() : restoreFocus)?.focus({ preventScroll: true });
+    }
     if (!chosen) opts.onDismiss?.();
   }
 
