@@ -388,6 +388,9 @@ fn a_unicode_link_to_a_folder_that_is_not_unicode_is_not_opened_or_created_in() 
     let odd = root.join(std::ffi::OsStr::from_bytes(b"Odd\xff"));
     fs::create_dir_all(&odd).unwrap();
     std::os::unix::fs::symlink(&odd, root.join("Link")).unwrap();
+    // A dead Grove temp file, which an open would sweep: refused first, it must stay (review r8).
+    let temp = odd.join(format!(".Note.md.99999999.1{}", crate::fsutil::TEMP_MARK));
+    fs::write(&temp, "left by a crash").unwrap();
     let cfg = root.join("cfg");
     let (watch_tx, _watch_rx) = mpsc::channel();
     let app = smoke_commands(mock_builder())
@@ -409,6 +412,7 @@ fn a_unicode_link_to_a_folder_that_is_not_unicode_is_not_opened_or_created_in() 
     let err = try_invoke(&window, "create_vault", serde_json::json!({ "path": format!("{link}/New") })).expect_err("nothing is created through the link");
     assert!(err.to_string().contains("not valid Unicode"), "{err}");
     assert!(!odd.join("New").exists(), "a refused create leaves no folder behind");
+    assert!(temp.is_file(), "the refused open swept nothing in the folder it did not open");
     assert!(!cfg.join("config.json").exists(), "nothing was remembered");
     assert!(crate::lock(&app.state::<AppState>().inner).vault.is_none(), "nothing was installed");
 

@@ -223,14 +223,9 @@ fn write_vault<T: Send + 'static>(state: &AppState, ticket: WriteTicket, f: impl
 fn install_vault(state: &AppState, ticket: WriteTicket, prepare: impl FnOnce() -> Result<std::path::PathBuf, String> + Send + 'static) -> Reply<Result<VaultInfo, String>> {
     let (inner, watch_tx) = (Arc::clone(&state.inner), state.watch_tx.clone());
     ticket.submit(move || {
-        // One resolution, checked, and that one is what gets installed and named.
-        let root = unicode_root(&prepare()?)?;
-        let mut opened = vault::Vault::open(root.clone())?;
-        // Vault::open (vault.rs) resolves the path again; a link changed in between is refused
-        // here, before the root is remembered, named or installed.
-        if opened.root != root {
-            return Err(format!("the folder changed while it was being opened: {}", root.display()));
-        }
+        // Vault::open resolves the path once and refuses a root that is not valid Unicode before
+        // it sweeps, recovers or scans; that resolution is the root installed and named here.
+        let mut opened = vault::Vault::open(prepare()?)?;
         opened.index.set_defer_links(true);
         let (info, root) = (VaultInfo::from_path(&opened.root), opened.root.clone());
         let config_dir = read(&inner).config_dir.clone();
@@ -286,10 +281,9 @@ fn win32_drops_a_trailing_dot_or_space(path: &str) -> bool {
     names.any(|name| name != "." && name != ".." && (name.ends_with('.') || name.ends_with(' ')))
 }
 
-/// The folder's real path (canonical), which the backend names as text (`VaultInfo`,
-/// config.json), so it must be that text exactly. A folder whose real path is not valid Unicode
-/// (for example a Unicode link to such a folder) would be named with replacement characters, and
-/// reopening that name could find another folder: it is refused.
+/// A folder's real path (canonical), refused if it is not valid Unicode: the backend names vault
+/// roots as text (`VaultInfo`, config.json), and a lossy name could find another folder. Create
+/// checks the new folder's parent with it; `Vault::open` checks the root the same way.
 fn unicode_root(raw: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let root = raw.canonicalize().map_err(|e| e.to_string())?;
     if root.to_str().is_none() {
@@ -301,15 +295,27 @@ fn unicode_root(raw: &std::path::Path) -> Result<std::path::PathBuf, String> {
 /// A new empty vault folder, then the same remember-and-watch path as `open_vault`.
 #[tauri::command(async)]
 fn create_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String) -> Reply<Result<VaultInfo, String>> {
-    install_vault(&state, ticket, move || {
-        // The new folder's parent is checked the same way before the folder is made, so a
-        // refusal leaves no empty folder behind (the name itself is text, so it is Unicode).
-        let raw = fsutil::expand_user(path.trim());
-        if let Some(parent) = raw.parent().filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir()) {
-            unicode_root(parent)?;
-        }
-        fsutil::create_vault_dir(&path)
-    })
+    install_vault(&state, ticket, move || new_vault_dir(&path))
+}
+
+/// Make the new vault folder inside its parent's real path, checked (`unicode_root`) first, so a
+/// refusal leaves no folder behind and the folder is made where the check looked, not through the
+/// typed spelling again. The name itself came as text, so it is Unicode.
+fn new_vault_dir(path: &str) -> Result<std::path::PathBuf, String> {
+    let raw = fsutil::expand_user(path.trim());
+    if path.trim().is_empty() || raw.as_os_str().is_empty() {
+        return Err("empty path".into());
+    }
+    let parent = raw.parent().filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir());
+    let (Some(parent), Some(name)) = (parent, raw.file_name()) else {
+        return Err(format!("parent is not a folder: {}", raw.display()));
+    };
+    let target = unicode_root(parent)?.join(name);
+    if target.symlink_metadata().is_ok() {
+        return Err(format!("already exists: {}", raw.display()));
+    }
+    std::fs::create_dir(&target).map_err(|err| err.to_string())?;
+    Ok(target)
 }
 
 #[tauri::command(async)]
@@ -989,6 +995,26 @@ mod tests {
     /// A Unicode link to a folder whose name is not Unicode would be named (canonically, as text)
     /// with replacement characters, which could name another folder; it is refused. Linux only:
     /// its file names are bytes.
+    /// Review r8: Create makes the folder in the parent's checked real path, not through the
+    /// typed spelling again. Under /tmp/grove-s1208-si-unit-create-*.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_is_created_through_a_link_is_made_in_the_checked_parent() {
+        let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-create-{}", std::process::id()));
+        let real = root.join("Real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("Alias")).unwrap();
+        let made = super::new_vault_dir(&format!("{}/Alias/New", root.display())).unwrap();
+        assert_eq!(made, real.join("New"));
+        assert!(real.join("New").is_dir());
+        let err = super::new_vault_dir(&format!("{}/Alias/New", root.display())).unwrap_err();
+        assert!(err.starts_with("already exists"), "{err}");
+        let err = super::new_vault_dir(&format!("{}/Missing/New", root.display())).unwrap_err();
+        assert!(err.starts_with("parent is not a folder"), "{err}");
+        assert_eq!(super::new_vault_dir("  "), Err("empty path".to_string()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_root_that_is_not_unicode_is_refused_before_it_is_installed() {
@@ -1004,6 +1030,10 @@ mod tests {
         assert!(super::unicode_root(&odd).is_err());
         assert_eq!(super::unicode_root(&lossy), Ok(lossy.clone()));
         assert_eq!(super::unicode_root(&root), Ok(root.clone()));
+        // The open itself refuses it on its one resolution (review r8), and opens the U+FFFD folder.
+        let err = crate::vault::Vault::open(root.join("Link")).err().expect("the link must not open");
+        assert!(err.contains("not valid Unicode"), "{err}");
+        assert_eq!(crate::vault::Vault::open(lossy.clone()).map(|vault| vault.root), Ok(lossy.clone()));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -168,9 +168,8 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 - **Rust:**
   - `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
   - `cargo test --lib -- tests::every folder_dialog tests::open_vault tests::a_windows_name
-    tests::a_root_that smoke`: 18 passed and 1 ignored after review r7 (r7 added the smoke test
-    of a non-Unicode root through open and create). After review r6: 17; after r5: 16; after
-    r4: 15. That is 11 without the 4 smoke tests; r4 split the `open_vault`
+    tests::a_root_that smoke`: 19 passed and 1 ignored after review r8 (r8 added the test of
+    Create through a link). After review r7: 18; after r6: 17; after r5: 16; after r4: 15. That is 11 without the 4 smoke tests; r4 split the `open_vault`
     path test in two. After review r3 it was 10 passed and 1 ignored. r3 dropped r2's Windows stand-in tests and its synthetic GLib test,
     and added the `open_vault` path test and the ignored GTK test (run by
     `scripts/real-gtk-chooser.sh` in a private headless sway). These include
@@ -197,17 +196,17 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 
 ## Net line change
 
-Against c4f2f6d, after review r7 (notes and brief left out): +2173 −73, net **+2100**. After r6
-it was net +1841, after r5 net +1649, after r4 net +1475, after r3 net +1341, after r2 net
-+1224, after r1 net +969, and before r1 net +745.
-- App code: net +413. That is folderPrompt.ts 224, prompt.ts +52, vault.ts +42, prompt.css 36,
+Against c4f2f6d, after review r8 (notes and brief left out): +2228 −72, net **+2156**. After r7
+it was net +2100, after r6 net +1841, after r5 net +1649, after r4 net +1475, after r3 net
++1341, after r2 net +1224, after r1 net +969, and before r1 net +745.
+- App code: net +421. That is folderPrompt.ts 228, prompt.ts +52, vault.ts +42, prompt.css 40,
   vaultWrite.ts +23, vaultSwitcher.ts +12, api.ts +10, vaultSwitch.ts +6, main.ts +4 and
   recentVaults.ts +4. The mock is +34.
-- Rust and config: net +567. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +144,
-  write_dispatch.rs +1, Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1. The generated
-  permission file is +11.
-- Tests and scripts: +1075. That is test-s1208-si.mjs 410, real-app-browse.sh 142,
-  real-gtk-chooser.sh 46, smoke.rs +53, and vitest 424: vaultless.test.ts 125,
+- Rust and config: net +601. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +174,
+  vault.rs +6, write_dispatch.rs +1, Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1.
+  The generated permission file is +11.
+- Tests and scripts: +1090. That is test-s1208-si.mjs 418, real-app-browse.sh 142,
+  real-gtk-chooser.sh 46, smoke.rs +57, and vitest 424: vaultless.test.ts 125,
   vault.firstLaunch.test.ts 112, folderPrompt.test.ts 97, vaultSwitcher.openers.test.ts 34,
   saveBarrier.test.ts +29 and recentVaults.test.ts +27.
 
@@ -1122,3 +1121,75 @@ Gate jobs r13a and r13b, one at a time; logs are in /tmp/grove-s1208-si-out.
   - The 4 that fail on main.
   - `vitest run`, at that control test; it passed after the fix in r13b.
   - test-bases-card-links, the known flake. It passed in r13b.
+
+## Review r8 fixes
+
+FIX_SI_r8 / REVIEW_SI_r8.md, against 2ad2b671.
+
+### Should-fix 1: the Unicode check is part of the open, before recovery
+
+- **Problem:** r7 resolved and checked the root in `install_vault`, then `Vault::open` resolved it
+  again. If the path or an ancestor was swapped for a link in between, the open swept temp files
+  and recovered set-aside notes in the second target. It also scanned that target before the
+  comparison refused it.
+- **Fix, in vault.rs (round SF's file, one check):** `Vault::open` refuses a canonical root that
+  is not valid Unicode right after its own `canonicalize`, before `sweep_temps`,
+  `recover_asides` and `Index::scan`.
+  - That one resolution is then used for the sweep, recovery, scan and installation.
+  - `install_vault` no longer resolves or compares anything of its own. r7's "the folder changed
+    while it was being opened" refusal is gone.
+  - Linux behavior is otherwise the same: every Unicode root opens as before. On Windows,
+    `to_str` fails only for unpaired surrogates, which the backend could not name either.
+- **Tests:**
+  - lib.rs `a_root_that_is_not_unicode_is_refused_before_it_is_installed`: `Vault::open` itself
+    refuses the Unicode link to `Odd\xff` and opens the U+FFFD folder.
+  - smoke.rs (real IPC): a dead Grove temp file in the non-Unicode folder survives the refused
+    opens, so nothing was swept.
+- **Left:** a path swapped after this one resolution still affects the later file operations, as
+  it does for every vault path. Closing that would need directory handles throughout vault.rs
+  and fsutil.rs.
+
+### Should-fix 2: Create makes the folder in the checked parent
+
+- `create_vault` now uses `new_vault_dir` (lib.rs) instead of `fsutil::create_vault_dir`. It
+  resolves the parent once with `unicode_root` and makes `<checked parent>/<name>`, so mkdir
+  never looks up the typed spelling again.
+- The refusals keep the old messages: "empty path", "parent is not a folder: …" and "already
+  exists: …". "Already exists" also covers a dangling link with that name.
+- `fsutil::create_vault_dir` (round SF's) is left as it is and is used only by its own tests now.
+- **Test:** lib.rs `a_root_that_is_created_through_a_link_is_made_in_the_checked_parent`.
+  - Create through `Alias/New` makes `Real/New` and returns that path.
+  - The refusals: already exists, missing parent, and an empty path.
+  - The smoke test's stable non-Unicode alias is still refused with no folder left behind.
+
+### Nit: the retry reason wraps
+
+- The folder prompt marks its reason `folder-prompt-problem`. prompt.css lets that note wrap
+  (`white-space: normal; overflow-wrap: anywhere`), instead of the one-line ellipsis rule other
+  notes keep.
+- The doc comments on `askFirstVault` and `problem` no longer describe a notice over the prompt.
+- **Test** (test-s1208-si.mjs): the whole reason is in view inside the prompt's results, with no
+  horizontal overflow, at the test's 1280 px width. A control run with the wrap rule removed
+  fails that check.
+
+### Results after the fixes
+
+Gate jobs r14a and r14b, one at a time; logs are in /tmp/grove-s1208-si-out.
+- `cargo build --offline` (Linux, debug): 0 errors and 6 dead-code warnings. The new one is
+  `fsutil::create_vault_dir`, which Create no longer calls. It is round SF's file, so I left the
+  function in place for SF to keep or remove.
+- `cargo test --lib -- tests::every folder_dialog tests::open_vault tests::a_windows_name
+  tests::a_root_that smoke`: 19 passed, 1 ignored (the GTK test, unchanged).
+- Windows: folder_dialog.rs checks with 0 errors in the scratch crate. The whole crate gives the
+  same 24 errors as main, none in the files changed here.
+- tsc: clean. vitest: 146 files, 2235 tests passed.
+- test-s1208-si.mjs: 68 PASS. The new check is the whole reason in view.
+  - The control run, with the wrap rule removed from prompt.css, stopped at that check, then the
+    rule was restored.
+- Real app (`scripts/real-app-browse.sh`, private headless sway): 8 PASS, 0 FAIL
+  (/tmp/grove-s1208-si-app.iC3uck).
+- Full suite (131 commands, one by one, r14a): 5 failed.
+  - The 4 that fail on main.
+  - `npm run test:fixes` (test-round19-fixes.mjs), in the shared browser start ("scratch mock
+    vault loaded") before any of its own checks. It passed 3 of 3 right after (r14b, 92 PASS
+    each), so it was a one-off.

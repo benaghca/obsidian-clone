@@ -28,8 +28,8 @@ export interface FolderPromptOptions {
   /** `query` is a path the system chose (offered again after it failed): kept exactly until an edit. */
   exact?: boolean;
   /**
-   * Why the last answer could not be opened. Shown under its row, inside the prompt (a notice
-   * could sit over Browse), until the path changes.
+   * Why the last answer could not be opened. Shown under its row, inside the prompt and wrapped
+   * to fit (a notice could sit over Browse), until the path changes.
    */
   problem?: string;
   /** The folder the chooser starts in, if it exists. */
@@ -68,7 +68,11 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
       const path = query.trim();
       return path ? [{ path, exact: false }] : [];
     },
-    render: ({ path }, row) => suggestionText(row, path, [], problem),
+    render: ({ path }, row) => {
+      suggestionText(row, path, [], problem);
+      // The reason holds a path and what to do: it wraps, all of it in view (review r8).
+      if (problem) row.querySelector(".suggestion-note")?.classList.add("folder-prompt-problem");
+    },
     choose: ({ path, exact }) => opts.choose(path, exact),
     onDismiss: opts.dismiss,
     onEdit: () => {
@@ -123,7 +127,7 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
  * The first launch's "Vault folder to open": the folder prompt, starting from `suggested`.
  * The path chosen, or null when it is dismissed or confirmed empty (the app then opens with
  * no vault, as Cancel or an empty OK on the old prompt did). `problem`: why the last answer
- * could not be opened, shown as a notice over the prompt.
+ * could not be opened, shown under the prompt's row (a notice only if another modal stops the prompt).
  */
 export function askFirstVault(suggested: string, problem?: string, exact = false): Promise<{ path: string; exact: boolean } | null> {
   return new Promise((resolve) => {

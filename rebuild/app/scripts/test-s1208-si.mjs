@@ -42,6 +42,13 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
       clear: clear && !clear.hidden ? box(clear) : null,
       row: document.querySelector('.prompt .suggestion-item.is-selected .suggestion-title')?.textContent ?? null,
       note: document.querySelector('.prompt .suggestion-item.is-selected .suggestion-note')?.textContent ?? null,
+      noteFits: (() => {
+        const note = document.querySelector('.prompt .suggestion-item.is-selected .suggestion-note');
+        const results = document.querySelector('.prompt .prompt-results');
+        if (!note || !results) return null;
+        const [n, r] = [note.getBoundingClientRect(), results.getBoundingClientRect()];
+        return note.scrollWidth <= note.clientWidth && n.left >= r.left && n.right <= r.right && n.bottom <= r.bottom && n.height > 0;
+      })(),
       focused: document.activeElement === browse ? 'browse' : document.activeElement === input ? 'input' : document.activeElement?.className ?? '',
       animations: document.getAnimations().length,
       animation: [document.querySelector('.modal-container'), document.querySelector('.prompt')].map((el) => el ? getComputedStyle(el).animationName : 'gone').join(','),
@@ -365,6 +372,7 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   await press('Enter');
   sp = await waitFor((x) => x.open && why.test(x.note ?? ''), 'retry lf asked');
   check(sp.open && sp.row === `${RT}/Line\nGone` && why.test(sp.note ?? '') && !/Could not open that folder/.test(sp.notice), `a gone browsed folder is asked for again, still exact, the reason under its row and not in a notice (${JSON.stringify({ row: sp.row, note: sp.note, notice: sp.notice })})`);
+  check(sp.noteFits === true, `the whole reason is in view, wrapped inside the prompt (${JSON.stringify({ fits: sp.noteFits, note: sp.note })})`);
   await press('Enter');
   sp = await waitFor((x) => x.open && x.row === `${RT}/Line\nGone` && why.test(x.note ?? ''), 'retry lf again');
   check(sp.open && sp.row === `${RT}/Line\nGone` && (await retry()) === 'pending' && sp.vault === here && !/Could not open that folder/.test(sp.notice), `a second untouched Enter stays exact, opens nothing and stacks no notice (${JSON.stringify({ row: sp.row, retry: await retry(), notice: sp.notice })})`);

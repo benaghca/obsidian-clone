@@ -121,6 +121,10 @@
 .suggestion-note {
   white-space: nowrap;
 }
+.suggestion-note.folder-prompt-problem {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .suggestion-aux {
   display: flex;
   flex: none;
