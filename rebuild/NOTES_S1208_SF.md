@@ -2311,7 +2311,163 @@ Linux `cargo test` runs the same 363 tests as r13, all passing.
 - Unresolved leftovers are counted and logged, but not shown in the UI, which would need a
   frontend change this backend-only round does not make.
 
+## Review r15 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r15.md` (static, of 7a6949ad). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 357 passed, 0 failed, 7 ignored; r14's 363 test names plus the one new Linux test (364); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+Following the brief ("prefer simpler rules over more record machinery"), this round removes a
+mechanism rather than patching it. **Two rules replace r14's recovery marker:**
+- **A name for framed bodies.** Windows writes its framed pending body to `pending.frame`
+  (`PENDING`). `pending.snap` on Windows is always an earlier build's raw text, never parsed as a
+  header.
+- **Unproven means moved whole.** A body no header proves (raw, damaged, or an earlier build's) is
+  moved through its hold to a numbered snapshot as of when it is found (`keep_whole`). It is never
+  copied, and never rewritten with a marker. A retry therefore finds nothing left to move.
+
+This removes `RECOVERED`, `keep_found`, `keep_copy`, `ensure_copy`, `keep_superseded`,
+`prove_found` and `newest_held`'s use as a copy finder. One helper takes their place,
+`copy_since(dir, content, at)`: the copy of a *proven* capture's text, under that capture, unless a
+snapshot numbered `at` or later already holds exactly that text (checked through a hold).
+
+**Blocker 1, framed asides published with their header.**
+- `keep_old_body` now handles a framed aside (`.pending.frame.old…`). It holds the aside and
+  parses it.
+- A valid frame gives its text only to `copy_since` under its capture. The aside is disposed only
+  after that succeeds. If disposal fails, the aside is logged and left, and the next pass finds
+  the copy instead of making another.
+- **Damaged-frame policy:** a frame whose header does not check out is moved whole, as found, to a
+  snapshot as of the pass. Some of its bytes may be note text, so nothing is dropped, and a
+  preview or restore shows the header line. On Windows `read` allows `DEFAULT_MAX_NOTE_BYTES +
+  HEADER_MAX` for such a file, so the header cannot make it unreadable.
+- A raw `.pending.snap.old…` aside (earlier builds) is still moved whole, as before.
+
+Test (Windows only, compiled, not run): `a_framed_aside_gives_only_its_text_to_a_snapshot_on_windows`.
+It plants a valid framed aside and a damaged one, then runs two passes. It checks:
+- the actual `read()` of the snapshot under the capture returns the text, with no header;
+- there is exactly one such snapshot after the second pass;
+- the damaged one is kept whole;
+- both asides are gone.
+
+**Blocker 2, Windows frames reaching Linux.** Windows bodies now live in `pending.frame`, which no
+Linux build reads as text. Linux takes one in at the pending boundary (`import_frame`):
+- during expiry, in the folder that has one;
+- during a merge, from the source into the destination (`merge_file`, before anything else).
+
+Linux reuses the frame parser (`header_of`, `parse_body`, `seal`, `Found`, `Times`, `BODY_MAGIC`,
+`HEADER_MAX` are no longer Windows-only).
+- A proven frame becomes a snapshot of its text under its capture.
+- An unproven one is kept whole as of now, as Windows would keep it.
+- Then the file is removed.
+
+Native Linux histories never contain `pending.frame`, so Linux recording, merging, promotion and
+expiry of `pending.snap` are unchanged. Snapshot text is never rewritten. The only extra work for a
+native Linux history is one `classify` per folder in expiry.
+
+Test (Linux, run): `a_windows_pending_body_is_taken_in_as_its_text_on_linux`. Two histories each
+carry a Windows frame. A merge of one into the other, then maintenance, leave:
+- each frame's text readable under its capture;
+- no `pending.frame` left behind;
+- no file in the merged history starting with the frame's magic;
+- the source history removed.
+
+**Blocker 3, legacy text that looks like a frame.** The discriminator is the file name. Windows
+never parses `pending.snap`. The sweep (`sweep_found`) moves an earlier build's `pending.snap`
+whole to a numbered snapshot, and the budget counts one it could not move as a `Leftover` (never
+removed). A merge first sweeps the destination (`merge_moving`), so only framed bodies meet there.
+
+Test (Windows only, compiled, not run):
+`a_raw_pending_body_that_looks_framed_is_kept_whole_on_windows`. A raw `pending.snap` whose text is
+a complete, valid frame of an expired capture survives maintenance. It is kept whole as of the
+pass, and `read` returns exactly its bytes.
+
+**Blocker 4, a second decision after a failed removal.**
+- **Snapshot expiry:** the result of hold, mark check and dispose is gathered first. Every
+  outcome that is not a removal declines the entry, an unexpected hold error or a failed dispose
+  included, and the error is only then returned.
+- **Pending expiry** (`expire_pending`): the same pattern.
+- **`remove_charge`:** a failed dispose, a failed `clear_pending_held`, and a hold error outside
+  the filtered set now decline before the error goes up.
+- **Promotion:** the expired branch of `promote_one` checks `declined(folder, PENDING, key)`
+  before removing, and declines on failure. Its other branch publishes a copy and never removes
+  without one.
+
+Test (Windows only, compiled, not run):
+`a_snapshot_whose_removal_failed_stays_for_the_call_on_windows`. An expired snapshot is read-only,
+so its disposal fails. After the first expiry it is made writable and moved to another expired
+number. The second expiry and a one-entry budget both leave it.
+
+**Should-fix 1, two copies on a merge's first attempt.** `prove_found` and `ensure_copy` are gone.
+The different-text branch makes or finds one copy through `copy_since` and holds it in `guards`
+once. There is no header copy number left to update.
+
+**Should-fix 2, one marker for two meanings.** The marker is gone, so a body's header now carries
+only its capture times. Recovery-copy identity is the snapshot's content from the capture on,
+checked through a hold (`copy_since`), not a number in the header. Retention rule: a proven
+capture expires by its own header. Its earlier copy, if any, is an ordinary snapshot with its own
+number and age.
+
+Tests (Windows only, compiled, not run):
+- `a_merge_retry_finds_or_remakes_the_displaced_copy_on_windows`: a merge stopped after the
+  displaced copy (`merge-replace`), with the copy renumbered or removed before the retry, ends
+  with exactly one copy.
+- The existing different-body merge retry test now uses a proven destination body, so it runs the
+  copy branch. It checks the copy is under the capture (`now - 799`) for all three fault points.
+- The promotion retry test uses a proven body and a newer, different snapshot in between. It
+  checks one copy under the capture.
+
+**Should-fix 3, pending removal on unsupported volumes.** `expire_pending` and `promote_one`'s
+expired branch remove a pending body only when `win::version_mark` works on it (NTFS, ReFS). On
+FAT32, exFAT and shares without change times an expired pending body waits, as snapshots already
+did. Budget pruning already required a version mark (`stamp_of`). WINDOWS.md states it.
+
+**Should-fix 4, recording size.** `record_locked` checks the decoded text of a proven body against
+`policy.max_note_bytes`, as well as the file against `body_cap`, before keeping or replacing it.
+Promotion's existing text check is unchanged.
+
+**Nit.** The comments on `record_locked`, the pruning loop, `remove_charge` and the Windows
+`expire_tree` now speak of headers, not records. The merge's comment on earlier-build records was
+updated too.
+
+### Linux unchanged
+
+- Native Linux histories behave as before: recording, merging, promotion and expiry of
+  `pending.snap` and numbered snapshots are untouched. Every earlier Linux test passes under its
+  old name.
+- The one addition is the import of a Windows `pending.frame` (Blocker 2). It is reached only
+  when such a file is present, and costs one `classify` per folder in expiry. It has one new
+  Linux test.
+- The frame parser is now compiled on Linux too (shared, unchanged).
+
+### Gaps
+
+- The Windows tests are compiled, not run: there is no Windows machine here.
+- r14's own format (a frame inside `pending.snap`) never shipped. A history r14 wrote would have
+  its framed `pending.snap` kept whole as of the pass, header included, by the Blocker 3 rule.
+- `copy_since` matches by content. A snapshot from the capture on that holds the same text for
+  another reason stands in for the copy. That keeps the text, but not under the capture's own
+  number.
+- `keep_whole` gives up after 1000 taken numbers in a row and returns an error, as
+  `keep_old_body` did.
+
 ## Line counts
+
+Review r15 commit against 7a6949ad (`git diff --numstat 7a6949ad -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 45 | 24 |
+| `src-tauri/src/history.rs` (tests included) | 500 | 258 |
+| **total** | **545** | **282** |
+
+Net +263 for r15 (five new tests; the recovery marker removed), plus this notes file.
 
 Review r14 commit against fe90715a (`git diff --numstat fe90715a -- rebuild/app`):
 

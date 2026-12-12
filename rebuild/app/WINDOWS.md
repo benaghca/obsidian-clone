@@ -263,33 +263,46 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     conflicted copy unless it stored it. The restored file stays held until the version set
     aside is dealt with.
   - *Pending versions and their headers.* A pending version keeps its capture and due times in a
-    header at the start of its own file. The header also holds the length and a checksum of the
+    header at the start of its own file, `pending.frame`, a name only this format uses. Earlier
+    builds wrote text alone to `pending.snap`. That file is never read as a header, even when its
+    text looks like one. The header also holds the length and a checksum of the
     text that follows, and goes in with the text in one step. A version is judged by age only
     when its header is whole and the text after it has that length and checksum. Nothing beside
     the file is consulted, so nothing beside it can go stale or name another version, and no
     timing between writes matters. The claim is about bytes and nothing more: whatever holds
     exactly these bytes holds this capture's text and times. A copy of the file, or the file put
     back or rewritten back to them, is that capture again and expires as it would have. Text
-    written there without the header (by another program, an earlier Grove build, or a rewrite of
-    any kind) is unproven. So is a file with a damaged header. The checksum is not cryptographic,
-    so a file built to match it can pass. An unproven version is never removed or given an old
-    number. It is kept as a snapshot under the time it is first found. Its file is then rewritten
-    with a header that marks it as kept and names that snapshot, so a retry reuses that very
-    snapshot (checked to still hold the text) instead of making another. The `pending.of`,
-    `pending.at` and `pending.due` records of earlier builds are no longer read: their versions
-    are unproven once, and kept as found. Such a record another program holds open is logged and
-    left, and nothing waits on it.
+    written there without the header (by another program, or a rewrite of any kind) is unproven.
+    So is a file with a damaged header, and every earlier build's `pending.snap`. The checksum is
+    not cryptographic, so a file built to match it can pass. An unproven version is never removed
+    or given an old number. Its file is moved, whole and as found, to a numbered snapshot under
+    the time it is first found. Because it is moved and not copied, a retry finds nothing to move
+    again. Nothing of it is dropped. A damaged header stays as the first line of that snapshot,
+    and a preview or restore shows it, since some of it may be the note's text. The `pending.of`,
+    `pending.at` and `pending.due` records of earlier builds are no longer read. Such a record
+    another program holds open is logged and left, and nothing waits on it.
+  - *Histories copied between Windows and Linux.* Linux builds never read `pending.frame` as text.
+    A history copied over from Windows, or merged into one on Linux, has its `pending.frame`
+    taken in as a numbered snapshot of its text under the capture its header proves. The header
+    is never part of that snapshot. A file whose header Linux cannot prove is kept whole, as of
+    then, as Windows keeps one. Linux pending versions are text in `pending.snap`. A Windows
+    build keeps those whole, as found.
   - *Recording.* A save's recording holds the note's pending version from before it decides
     anything until it is replaced or removed through that hold. A held version its header does
-    not prove is kept as a snapshot first. One too large to keep is left, and the recording stops
-    and says so. When the newest snapshot already holds the text, that snapshot stays held until
+    not prove is moved to a snapshot first. One too large to keep is left, and the recording stops
+    and says so. That covers a file over the limit by more than a header, and also text over the
+    limit once its header is taken off. When the newest snapshot already holds the text, that snapshot stays held until
     the pending version is gone. A new pending version, header and text in one file, replaces
     exactly the one held, or goes in only while there is none. The old one waits at a temporary
     name of its own until the new one is in, and goes back if it cannot go in. The remembered
     total is adjusted as soon as a version is removed. It is let go when the old version cannot
     be removed from its temporary name, or when a version is kept as found.
-  - *Leftovers.* After a crash, such a leftover is kept as a numbered snapshot under the time it
-    is found (its file time may be a sync program's). That happens at the next recording, restore
+  - *Leftovers.* After a crash, a leftover whose header proves its capture gives its text,
+    without the header, to a snapshot under that capture. A snapshot from then on that already
+    holds the text stands in, so a pass after one that could not remove the leftover makes no
+    second copy. The leftover is removed only once that snapshot is in. A raw leftover, or one
+    with a damaged header, is moved whole to a numbered snapshot under the time it is found
+    (its file time may be a sync program's). That happens at the next recording, restore
     or rename of that note's history, and at every listing or maintenance pass. It covers this
     process's own leftovers and those of a process that is gone, whatever PC tag they carry. One
     owned by another running process here, or one that cannot be held or moved, stays where it
@@ -301,17 +314,22 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     stages.
   - *Promotion and expiry.* Promotion holds the pending version before it reads anything. It
     publishes the version under the capture its header proves, or removes it when the header
-    proves it is past the retention. One no header proves is kept as a snapshot as of then
-    (while recording is off it waits). One larger than the size limit is never published; it
+    proves it is past the retention. One no header proves is moved to a snapshot as of then
+    (while recording is off it waits). A snapshot from the capture on that already holds the text
+    stands in for the copy, so a promotion stopped after its copy and run again makes no second
+    one. One larger than the size limit is never published; it
     waits. That is not a promise to keep it: retention and the budget still remove it when its
     header proves its capture, as any proven capture, and a merge leaves it in the old history.
     Expiry reads the age from the header through an open that shares everything. It then holds
     the version only while it is the one listed, and removes it only when its whole header still
-    proves it. An expired numbered snapshot is removed only through a hold that keeps writers out, and only while its version
+    proves it. Neither expiry nor promotion removes a pending version on a drive whose change
+    times File recovery cannot use (FAT32, exFAT, some network shares): there nothing is removed
+    automatically, and an expired one simply waits. An expired numbered snapshot is removed only through a hold that keeps writers out, and only while its version
     mark (its change time) is the one the listing gave. That catches a snapshot rewritten in a
     later tick of the drive's clock, even with its last-written time put back. It cannot catch a
-    rewrite within the same tick. Whatever stops a removal (a change, the file gone or busy) leaves
-    that file for the rest of the maintenance call. It is tracked by its name and by the file's
+    rewrite within the same tick. Whatever stops a removal (a change, the file gone or busy, an
+    error from the hold, or the removal itself failing) leaves that file for the rest of the
+    maintenance call, recorded before any error goes up. It is tracked by its name and by the file's
     identity, so moving it to another number does not get it judged again: neither the second
     expiry pruning runs nor the budget removes it then. The next maintenance call judges it
     afresh, by the number in its name. A version or snapshot another program has open is left for
@@ -328,11 +346,14 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     cannot be held is left. Files are compared and copied byte for byte. Snapshots whose number
     the new history does not have move first, keeping their numbers; colliding ones then take the
     next free numbers. The pending version merged is the one the old folder's listing saw (one
-    that arrived since stays there). Its header moves with it, so its times do. With none at the new name it moves in only
-    while the name is free. Otherwise each version its header does not prove is first kept as a
-    snapshot as of then and marked as kept, so a retry reuses that copy. With the same text, the
-    later of the two captures is kept. With another version there, that one is kept as a snapshot
-    under its capture first, then replaced by the old folder's, byte for byte. A pending version
+    that arrived since stays there). Its header moves with it, so its times do. Each version its
+    header does not prove is first moved to a snapshot of the new history as of then. With none
+    left at the new name, the old folder's moves in only while the name is free. With the same
+    text, the later of the two captures is kept. With another version there, that one is kept as
+    a snapshot under its capture first, then replaced by the old folder's, byte for byte. A
+    snapshot from that capture on that already holds its text stands in for the copy, whatever
+    its number, so a merge that stopped part way and runs again makes one copy, or makes it again
+    if it was removed meanwhile. A pending version
     too large to read stays in the old history. The old folder's earlier-build records are
     removed only after its pending version is gone, so a merge that stops part way can run again.
     The old folder is removed only once empty, so a file put there meanwhile, or one that is not
