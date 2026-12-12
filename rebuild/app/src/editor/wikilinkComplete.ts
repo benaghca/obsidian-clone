@@ -237,6 +237,9 @@ export function menuRoom(paneWidth: number, scale: number): number {
   return Math.max(1, Math.floor(paneWidth / scale) - 8);
 }
 
+/** Which editor's menu set a pane's width cap: a table cell's editor and the note's share the pane, and only the owner takes the cap off. */
+const roomOwner = new WeakMap<HTMLElement, object>();
+
 /** The pane the editor sits in (it clips what overflows): the menu is kept inside it, and as narrow as it needs. */
 function paneOf(view: EditorView): HTMLElement | null {
   const pane = view.dom.closest<HTMLElement>(".workspace-leaf");
@@ -285,7 +288,7 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
   /** The menu closed (or was replaced): its listeners and its watch go with it. */
   private release() {
     // The pane's width cap belongs to the link menu: with the menu gone, other completion lists are not held to it.
-    this.roomPane?.style.removeProperty("--link-menu-room");
+    if (this.roomPane && roomOwner.get(this.roomPane) === this) { this.roomPane.style.removeProperty("--link-menu-room"); roomOwner.delete(this.roomPane); }
     this.roomPane = null;
     this.listen(false);
     this.watch.disconnect();
@@ -315,6 +318,7 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
   private writeRoom(room: { pane: HTMLElement; value: string } | null) {
     if (!room) return;
     this.roomPane = room.pane;
+    roomOwner.set(room.pane, this);
     if (room.pane.style.getPropertyValue("--link-menu-room") !== room.value) room.pane.style.setProperty("--link-menu-room", room.value);
   }
   private apply(tip: HTMLElement, shift: number) {

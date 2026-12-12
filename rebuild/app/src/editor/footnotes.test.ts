@@ -4,7 +4,7 @@ import { Decoration, EditorView, type ViewUpdate } from "@codemirror/view";
 import { expect, test } from "vitest";
 import { blocks } from "./blocks";
 import { calloutBody } from "./callouts";
-import { footnoteBackPos, splitClusters, footnoteDecorations, footnoteInScope, footnoteJump, footnotePaintFor, footnotesField, readingBackOrdinals, withCalloutFootnotes, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
+import { footnoteBackPos, scan, splitClusters, footnoteDecorations, footnoteInScope, footnoteJump, footnotePaintFor, footnotesField, readingBackOrdinals, withCalloutFootnotes, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
 import { advanceFootnotes, footnoteScans, scanFootnotes, type FootnoteIndex } from "./footnotes";
 import { LivePreview } from "./livePreview";
 import { embedChain, paintLines, readingMode, type Painted } from "./render";
@@ -682,9 +682,16 @@ test("a marker keeps whole characters, and in a script that breaks between any t
 });
 
 test("a marker's range starts and ends on whole user-visible characters, also at the caps", () => {
+  // Each case is run with Intl.Segmenter and with the fallback, which must agree.
   const keep = (text: string) => {
     const full = `${text}\n\n[^a]: x\n`;
-    return widgets(editor(full, full.length - 2).lp.decorations, full.length).filter((w) => w.class === "cm-footnote-keep").map((w) => full.slice(w.from, w.to));
+    const run = (native: boolean) => {
+      scan.native = native;
+      try { return widgets(editor(full, full.length - 2).lp.decorations, full.length).filter((w) => w.class === "cm-footnote-keep").map((w) => full.slice(w.from, w.to)); } finally { scan.native = true; }
+    };
+    const out = run(true);
+    expect(run(false), "the fallback agrees with Intl.Segmenter").toEqual(out);
+    return out;
   };
   // A Thai base with its tone mark is one character: the range does not start between them.
   expect(keep("ก้[^a]")).toEqual(["ก้[^a]"]);
@@ -706,6 +713,10 @@ test("a marker's range starts and ends on whole user-visible characters, also at
   expect(keep(`${"中".repeat(401)}[^a]`)).toEqual(["中[^a]"]);
   expect(keep(`${"x".repeat(500)}[^a]`)).toEqual([`${"x".repeat(24)}[^a]`]);
   expect(keep(`${flag.repeat(150)}🇺[^a]`)).toEqual([]);
+  // A window that starts inside a flag, or after a joiner: what its start looks like is not used (here from the "x" on).
+  expect(keep(`${flag.repeat(150)}x[^a]`)).toEqual(["x[^a]"]);
+  expect(keep(`${"👩\u200d".repeat(150)}👩[^a]`)).toEqual([]);
+  expect(keep(`${"👩\u200d".repeat(150)}x[^a]`)).toEqual(["x[^a]"]);
   // A space and the mark after it are one character: the range does not start between them.
   expect(keep("a \u0301[^a]")).toEqual([]);
   // A skin tone stays with its emoji.

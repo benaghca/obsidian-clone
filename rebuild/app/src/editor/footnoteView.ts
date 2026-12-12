@@ -462,7 +462,8 @@ const BREAKS_ANYWHERE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p
 const keepTogether = Decoration.mark({ class: "cm-footnote-keep", inclusiveEnd: true });
 
 const graphemes = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
-const REGIONAL = /^\p{Regional_Indicator}+$/u;
+/** Whether the scan uses `Intl.Segmenter` (the tests turn it off to check the fallback). */
+export const scan = { native: true };
 /** User-visible characters of a run: a base with its marks, a joined emoji, a flag (regional indicators pair up from the
  *  start of the run), a pair. Without `Intl.Segmenter` (or with `native` false, for the tests), marks, joiners, skin
  *  tones, variation selectors and emoji tags stay with the character before them. */
@@ -481,19 +482,21 @@ export function splitClusters(text: string, native = true): string[] {
  *  (the widget's buffers leave a break opportunity on both sides of it). Capped: a long unbroken token may still break.
  *  The range is made of whole user-visible characters, and where a script breaks between any two of them only the one
  *  beside the marker belongs to it: the rest of the run can still wrap. The 400 units before the marker are segmented
- *  whole, so a space and its marks stay together. When the window starts mid-line, what its start could have changed is
- *  not used: the first character (it may have lost its base) and a run of flag halves at the start (they pair up from the
- *  run's true start, which is out of sight). The rest is exact, so a long unspaced line still keeps its last characters. */
+ *  whole, so a space and its marks stay together. When the window starts mid-line, how its start is split depends on text
+ *  out of sight (the other half of a flag, the joiner before a pictograph, a base before a mark), so it is used only from
+ *  the first character that starts a cluster whatever came before it: an ASCII character, or one of a script that
+ *  breaks between any two (Han and the like). A long unspaced line of those keeps its last characters; a window of
+ *  flags or joined emoji alone keeps none. */
 function wordAround(doc: Text, from: number, to: number): { from: number; to: number } | null {
   const line = doc.lineAt(from);
   const lo = Math.max(line.from, from - 400);
-  const before = splitClusters(doc.sliceString(lo, from));
+  const before = splitClusters(doc.sliceString(lo, from), scan.native);
   if (lo > line.from) {
-    let skip = 1;
-    if (REGIONAL.test(before[0] ?? "")) { skip = before.findIndex((c) => !REGIONAL.test(c)); if (skip < 0) skip = before.length; }
-    before.splice(0, skip);
+    const sure = (c: string) => /^[\s\x21-\x7e]/.test(c) || (BREAKS_ANYWHERE.test(String.fromCodePoint(c.codePointAt(0)!)) && !/^\p{M}/u.test(c));
+    const k = before.findIndex(sure);
+    before.splice(0, k < 0 ? before.length : k);
   }
-  const after = splitClusters(doc.sliceString(to, Math.min(line.to, to + 100)));
+  const after = splitClusters(doc.sliceString(to, Math.min(line.to, to + 100)), scan.native);
   // The window can cut a cluster at its far end: that one is not used.
   if (to + 100 < line.to) after.pop();
   let start = before.length, behind = 0, end = 0;

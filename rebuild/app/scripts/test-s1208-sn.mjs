@@ -216,12 +216,12 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
       const tip = document.querySelector('.cm-tooltip.cm-link-suggest'), leaf = tip.closest('.workspace-leaf').getBoundingClientRect(), t = tip.getBoundingClientRect();
       return {
         l: Math.round(t.left), r: Math.round(t.right), leafL: Math.round(leaf.left), leafR: Math.round(leaf.right), over: tip.scrollWidth - tip.clientWidth,
-        empty: !!tip.querySelector('li.is-empty'), headings: [...tip.querySelectorAll('li.mod-link-heading:not(.is-empty) .cm-completionLabel')].map(e => e.textContent),
+        empty: !!tip.querySelector('li.is-empty'), emptyLabel: tip.querySelector('li.is-empty .cm-completionLabel')?.textContent ?? null, headings: [...tip.querySelectorAll('li.mod-link-heading:not(.is-empty) .cm-completionLabel')].map(e => e.textContent),
         accept: getComputedStyle(tip, '::after').content,
       };
     });
     console.log(label, JSON.stringify(at));
-    if (path.endsWith('NoHeads.md')) check(at.empty && at.headings.length === 0, `${label}: the menu is the muted Heading row (${JSON.stringify(at.headings)})`);
+    if (path.endsWith('NoHeads.md')) check(at.empty && at.emptyLabel === 'Heading' && at.headings.length === 0, `${label}: the menu is the muted "Heading" row (${JSON.stringify(at.emptyLabel)}, ${JSON.stringify(at.headings)})`);
     else check(!at.empty && at.headings.join() === 'One,Two', `${label}: the menu lists its headings (${at.headings.join()})`);
     check(at.accept.includes('to accept'), `${label}: the accept hint is generated (${at.accept})`);
     check(at.l >= at.leafL - 1 && at.r <= at.leafR + 1 && at.over <= 1, `${label}: the menu lies inside its pane and its content does not run past it (${at.l}-${at.r} in ${at.leafL}-${at.leafR}, ${at.over}px over)`);
@@ -238,13 +238,13 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   await type('[[Gro');
   check(await wait(() => run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest li'))), 'a link menu opens in the 150px pane');
   const cap = () => run(() => getComputedStyle(ws.view.dom.closest('.workspace-leaf')).getPropertyValue('--link-menu-room'));
-  check((await cap()).trim() !== '', `the pane carries the link menu's width cap while it is open (${await cap()})`);
+  check((await cap()).trim() === '142px', `the pane carries the link menu's 142px width cap while it is open (${await cap()})`);
   await press('Escape');
+  check(await wait(async () => (await cap()).trim() === ''), 'the cap is gone as soon as the menu is dismissed, with the query text still in the note');
   await press('End');
   for (let i = 0; i < 7; i++) await press('Backspace');
   await sleep(300);
-  check((await cap()).trim() === '', 'the cap is gone once the link query has ended');
-  await run(() => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
+    await run(() => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
   await sleep(300);
   await endOfNote();
   await type(' $\\fr');
