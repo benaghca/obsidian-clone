@@ -328,6 +328,22 @@ export const api = {
   allowPdfBlob: (url: string) => call<void>("allow_pdf_blob", { url }),
   /** Drop one PDF blob registration. Call this after clearing the iframe `src`. */
   releasePdfBlob: (url: string) => call<void>("release_pdf_blob", { url }),
+  /**
+   * Export to PDF's print dialog, offering `<name>.pdf`. The Linux app opens WebKitGTK's dialog
+   * on "Print to File" itself and resolves once it is cancelled or the file is written. Elsewhere
+   * `window.print()` (it returns when its dialog closes), with the note name as the page title,
+   * which Chromium and WebView2 offer as the file name.
+   */
+  printPdf: async (name: string) => {
+    if (isTauri && (await call<boolean>("print_pdf", { name }))) return;
+    const title = document.title;
+    document.title = name;
+    try {
+      window.print();
+    } finally {
+      document.title = title;
+    }
+  },
   /** "Open in new window": the note in a window of its own (the browser preview only logs; `?note=` shows that window). */
   openNoteWindow: async (path: string) => {
     // Percent-encoded in full: the backend accepts nothing else in the URL.
