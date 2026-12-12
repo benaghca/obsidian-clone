@@ -114,3 +114,37 @@ at 54ms against a 50ms ceiling; "Six on-screen link cards load a frame") and pas
 round on the same code: `test-r27r`, `test-r27t`, `test-links-embeds-edge-browser`, `test-reading`,
 `test-reading-blocks`, `test-math-typing`, `test-s1208-sg`, `test-canvas-editing`, `test-canvas-board-menu`. With
 1ff8e674's sources swapped in, the Han, 150px-pane and unit tests fail. Net since 1ff8e674: `git diff --numstat 1ff8e674`.
+
+## Review r2 fixes
+
+Review (Codex, `e1d70a41`): FAIL with no blocker, two should-fixes, one nit.
+
+- **Footnote range starts inside a visible character.** `wordAround` (footnoteView.ts) now works on grapheme clusters
+  (`Intl.Segmenter`; without it, marks and joiners stay with the character before them) instead of code points, and the
+  script decision (Han, Thai, …) is made on the whole cluster: a Thai base with its tone mark is one cluster, so the
+  range no longer starts between them, and a combining sequence or a joined emoji is never cut at the 24/12 caps. The
+  scan windows are 200/100 UTF-16 units and drop a cluster the window may have cut. Tests (`footnotes.test.ts`): `ก้`,
+  `e` + U+0301 (also 30 of them: exactly 24 kept), 60 emoji pairs (exactly 24 kept, past the old 96-unit cutoff), joined
+  family emoji (12, and 30: exactly 24 kept), with the marker's tail kept whole. On e1d70a41 the Thai case gives
+  `้[^a]` (the base outside).
+- **Footer clipping at a tiny room.** The footer's and the "↵ to accept" line's horizontal padding is
+  `min(12px, room / 8)` (still 12px from a room of 96px up), and both, and each hint, may break inside a word
+  (`overflow-wrap: anywhere`). Browser test: panes of 56, 52, 48 and 44px (the room a 150px pane has at about 3x to 4x
+  zoom; a Canvas card zoomed in) are each held to "the menu lies inside its pane and every part of the hint is inside the
+  menu"; a pane this narrow may leave no room for a menu, so every width that opens one is checked and at least one
+  must. The earlier 70px width did not tell old from new (the menu opened and the text fit either way) and was dropped;
+  40px opens no menu on either version. The 150px case stays. RZ's table-cell menu shares the footer rule:
+  `test-table-links.mjs` passes.
+- **Nit: when the room is measured.** The condition is now `bracketQuery(update.startState) == null`: the read happens
+  when a bracket query begins (an empty `[[` is a query), no longer again for the first typed character, and the comment
+  says so. While the query goes on, `request()` measures in the measure phase as before.
+
+(One work-in-progress commit of this round caught the gate's swapped-in old sources by mistake and the next commit
+restored them; the final tree is `git diff e1d70a41` as stated above.)
+
+Checks through gheavy on the final tree: `tsc --noEmit`, `test-s1208-sn`, `test-table-links`, `test-r27c`, `test-round22b`,
+`test-r27r`, `test-r27t`, `test-links-embeds-edge-browser`, `test-reading`, `test-s1208-sg`, `test-canvas-cards`,
+`test-canvas-board-menu` pass; `vitest run` passes (2,233 tests) after one run failed on a timing ceiling (a 5,000-element
+drawing parse at 25.004ms against 25ms). With e1d70a41's sources swapped in, the four tiny-pane cases and the new
+grapheme test fail. Real app (private sway): a Thai paragraph with a marker after a base-and-tone-mark letter drew the
+marker after the whole letter in Reading view.
