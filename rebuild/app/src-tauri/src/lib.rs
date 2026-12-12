@@ -227,11 +227,9 @@ fn install_vault(state: &AppState, ticket: WriteTicket, made: bool, prepare: imp
         // Vault::open resolves the path once and refuses a root that is not valid Unicode before
         // it sweeps, recovers or scans; that resolution is the root installed and named here.
         let path = prepare()?;
-        let mut opened = vault::Vault::open(path.clone())?;
-        // Review r9: a new folder replaced between its making and this open is not installed.
-        if made && opened.root != path {
-            return Err(format!("the new folder {} changed before it was opened; nothing was opened", path.display()));
-        }
+        // Review r10: a new folder replaced between its making and this open is refused on the
+        // open's own resolution, before it sweeps or recovers anything in the replacement.
+        let mut opened = vault::Vault::open_expecting(path.clone(), made.then_some(path.as_path()))?;
         opened.index.set_defer_links(true);
         let (info, root) = (VaultInfo::from_path(&opened.root), opened.root.clone());
         let config_dir = read(&inner).config_dir.clone();
@@ -304,14 +302,20 @@ fn create_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String) -
     install_vault(&state, ticket, true, move || new_vault_dir(&path))
 }
 
-/// Make the new vault folder inside its parent's real path, checked (`unicode_root`) first, so a
-/// refusal leaves no folder behind and the folder is made where the check looked, not through the
-/// typed spelling again. The name itself came as text, so it is Unicode. Returns the folder's
-/// real path, confirmed to be in the checked parent.
+/// Make the new vault folder inside its parent's real path, checked (`unicode_root`) first: a
+/// refusal of the path or its parent comes before mkdir and leaves no folder behind, and the
+/// folder is made where the check looked, not through the typed spelling again. The name itself
+/// came as text, so it is Unicode. Returns the folder's real path, confirmed after mkdir to be in
+/// the checked parent (`made_in`; a refusal there can leave the folder it made).
 fn new_vault_dir(path: &str) -> Result<std::path::PathBuf, String> {
     let raw = fsutil::expand_user(path.trim());
     if path.trim().is_empty() || raw.as_os_str().is_empty() {
         return Err("empty path".into());
+    }
+    // Review r10: `New/.` names no new folder (mkdir refuses it), but `Path` drops a last `.`,
+    // which would make `New`. A trailing separator (`New/`) is ordinary and kept.
+    if ends_in_dot(&raw) {
+        return Err(format!("not a folder name: the path ends in \".\": {}", raw.display()));
     }
     let parent = raw.parent().filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir());
     let (Some(parent), Some(name)) = (parent, raw.file_name()) else {
@@ -331,6 +335,13 @@ fn new_vault_dir(path: &str) -> Result<std::path::PathBuf, String> {
     made_in(&checked, &target)
 }
 
+/// The path's last part, written out, is `.` (`New/.`, `New/./`), which `Path::components` drops.
+fn ends_in_dot(path: &std::path::Path) -> bool {
+    let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let text = path.to_string_lossy();
+    text.trim_end_matches(seps).rsplit(seps).next() == Some(".")
+}
+
 /// `name` is one ordinary folder name standing alone: no separator, no drive or UNC prefix, not
 /// `.` or `..`, so joining it to a parent can only make a child of that parent.
 fn one_folder_name(name: &std::ffi::OsStr) -> bool {
@@ -342,9 +353,17 @@ fn one_folder_name(name: &std::ffi::OsStr) -> bool {
 /// the parent was replaced (by a link elsewhere) between the check and the mkdir, the folder is
 /// refused: it is left where it was made, empty, and named so the user can find it.
 fn made_in(checked: &std::path::Path, target: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let made = target.canonicalize().map_err(|e| e.to_string())?;
+    // Review r10: where the path resolves now is all that is known; a link swapped in after the
+    // mkdir can point at a folder that was already there.
+    let made = target.canonicalize().map_err(|e| {
+        format!("{} was made but cannot be found again ({e}); a folder may have been left there; nothing was opened", target.display())
+    })?;
     if made.parent() != Some(checked) || made.file_name() != target.file_name() {
-        return Err(format!("the folder changed while it was being created; Grove made the empty folder {} and opened nothing", made.display()));
+        return Err(format!(
+            "the folder changed while it was being created: {} now resolves to {}; a folder may have been left at either; nothing was opened",
+            target.display(),
+            made.display()
+        ));
     }
     Ok(made)
 }
@@ -1062,6 +1081,50 @@ mod tests {
         let err = super::made_in(&checked, &checked.join("New")).unwrap_err();
         assert!(err.contains("changed while it was being created") && err.contains("Other/New"), "{err}");
         assert!(other.join("New").is_dir(), "the empty folder is left where it was made");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Review r10: Create's new folder, already a link to an existing vault when it is opened, is
+    /// refused through the real `install_vault` before the open sweeps a dead temp file or
+    /// recovers a set-aside note in that vault; nothing is installed or remembered. The control
+    /// opens the same vault plainly and does both, so the fixtures are ones the open acts on.
+    /// Under /tmp/grove-s1208-si-unit-swapped-*.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_folder_swapped_for_a_link_is_refused_before_its_target_is_touched() {
+        use crate::fsutil::{machine_tag, seal, ASIDE_MARK, TEMP_MARK};
+        let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-swapped-{}", std::process::id()));
+        let (parent, existing) = (root.join("Parent"), root.join("Existing"));
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir_all(&existing).unwrap();
+        let temp = existing.join(format!(".Note.md.99999999.1{TEMP_MARK}"));
+        let aside = existing.join(format!(".Note.md.{}.{}.99999999.1{ASIDE_MARK}", machine_tag().unwrap_or("unknown"), seal(b"a placeholder")));
+        let fixtures = || {
+            std::fs::write(&temp, "left by a crash").unwrap();
+            std::fs::write(&aside, "the note, set aside").unwrap();
+        };
+        fixtures();
+        // The folder Create made, by its real path, then swapped for a link to the existing vault.
+        let made = super::unicode_root(&parent).unwrap().join("New");
+        std::os::unix::fs::symlink(&existing, &made).unwrap();
+
+        let (watch_tx, _rx) = std::sync::mpsc::channel();
+        let inner = std::sync::Arc::new(std::sync::RwLock::new(super::Inner { config_dir: root.join(".cfg"), vault: None }));
+        let state = super::AppState { inner, write_queue: super::WriteQueue::default(), watch_tx, search_gen: super::search_scan::SearchSlots::default() };
+        let path = made.clone();
+        let result = tauri::async_runtime::block_on(super::install_vault(&state, state.write_queue.take_ingress(0), true, move || Ok(path)));
+        let err = result.err().expect("the swapped folder must not open");
+        assert!(err.contains("now resolves to") && err.contains("Existing"), "{err}");
+        assert!(temp.is_file(), "no temp file was swept in the replacement");
+        assert!(aside.is_file() && !existing.join("Note.md").exists(), "no set-aside note was recovered in the replacement");
+        assert!(crate::lock(&state.inner).vault.is_none(), "nothing was installed");
+        assert!(!root.join(".cfg").join("config.json").exists(), "nothing was remembered");
+
+        // The control: a plain open of that vault sweeps the temp file and puts the note back.
+        let opened = crate::vault::Vault::open(existing.clone()).unwrap();
+        assert!(!temp.exists(), "the control open sweeps the dead temp file");
+        assert_eq!(std::fs::read_to_string(existing.join("Note.md")).ok().as_deref(), Some("the note, set aside"), "the control open recovers the note");
+        drop(opened);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

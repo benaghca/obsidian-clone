@@ -168,8 +168,10 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 - **Rust:**
   - `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
   - `cargo test --lib -- tests::every folder_dialog tests::open_vault tests::a_windows_name
-    tests::a_root_that tests::a_new_folder smoke`: 22 passed and 1 ignored after review r9 (r9
-    added the folder-name, moved-parent and Create-through-a-link tests). After review r8: 19;
+    tests::a_root_that tests::a_new_folder smoke queue_exit`: 29 passed and 1 ignored after
+    review r10. That is r9's 22, r10's swapped-link test, and the 6 queue_exit tests now in the
+    filter. After review r9: 22 (r9 added the folder-name, moved-parent and Create-through-a-link
+    tests); after review r8: 19;
     after r7: 18; after r6: 17; after r5: 16; after r4: 15. That is 11 without the 4 smoke tests; r4 split the `open_vault`
     path test in two. After review r3 it was 10 passed and 1 ignored. r3 dropped r2's Windows stand-in tests and its synthetic GLib test,
     and added the `open_vault` path test and the ignored GTK test (run by
@@ -197,18 +199,19 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 
 ## Net line change
 
-Against c4f2f6d, after review r9 (notes and brief left out): +2307 −79, net **+2228**. After r8
-it was net +2156, after r7 net +2100, after r6 net +1841, after r5 net +1649, after r4 net +1475,
-after r3 net +1341, after r2 net +1224, after r1 net +969, and before r1 net +745.
-- App code: net +421. That is folderPrompt.ts 228, prompt.ts +52, vault.ts +42, prompt.css 40,
-  vaultWrite.ts +23, vaultSwitcher.ts +12, api.ts +10, vaultSwitch.ts +6, main.ts +4 and
+Against c4f2f6d, after review r10 (notes and brief left out): +2417 −79, net **+2338**. After r9
+it was net +2228, after r8 net +2156, after r7 net +2100, after r6 net +1841, after r5 net +1649,
+after r4 net +1475, after r3 net +1341, after r2 net +1224, after r1 net +969, and before r1 net
++745.
+- App code: net +430. That is folderPrompt.ts 228, prompt.ts +52, vault.ts +42, prompt.css 40,
+  vaultWrite.ts +23, vaultSwitcher.ts +21, api.ts +10, vaultSwitch.ts +6, main.ts +4 and
   recentVaults.ts +4. The mock is +34.
-- Rust and config: net +673. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +246,
-  vault.rs +6, write_dispatch.rs +1, Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1.
+- Rust and config: net +745. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +309,
+  vault.rs +15, write_dispatch.rs +1, Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1.
   The generated permission file is +11.
-- Tests and scripts: +1090. That is test-s1208-si.mjs 418, real-app-browse.sh 142,
-  real-gtk-chooser.sh 46, smoke.rs +57, and vitest 424: vaultless.test.ts 125,
-  vault.firstLaunch.test.ts 112, folderPrompt.test.ts 97, vaultSwitcher.openers.test.ts 34,
+- Tests and scripts: +1119. That is test-s1208-si.mjs 427, real-app-browse.sh 142,
+  real-gtk-chooser.sh 46, smoke.rs +67, and vitest 424: vaultless.test.ts 125,
+  vault.firstLaunch.test.ts 112, folderPrompt.test.ts 97, vaultSwitcher.openers.test.ts 44,
   saveBarrier.test.ts +29 and recentVaults.test.ts +27.
 
 ## Known gaps
@@ -1303,3 +1306,84 @@ Gate jobs r15a, r15b and r15c, one at a time; logs are in /tmp/grove-s1208-si-ou
   - `vitest run` (the sort-timing test above).
   - test-math-typing and test-bases-card-links. Both passed when run again in r15b (64 and 112
     PASS).
+
+## Review r10 fixes
+
+FIX_SI_r10 / REVIEW_SI_r10.md, against e95b96ec.
+
+### Blocker: a swapped new folder is refused before its target is touched
+
+- **Problem:** r9 compared Create's opened root with the folder it made only after `Vault::open`
+  returned. By then, if the new folder had become a link to an existing vault, the open had already
+  swept dead temp files and recovered set-aside notes in that vault.
+- **Fix, in vault.rs (round SF's file):** a new `Vault::open_expecting(root, expect)`. `open(root)`
+  is now `open_expecting(root, None)`, so every other caller and ordinary Open behave as before.
+  - With `expect`, the open refuses a root whose one resolution is not `expect`. The check sits
+    right after the Unicode check, before `sweep_temps`, `recover_asides` and the scan: "the new
+    folder <made> now resolves to <where>; nothing was opened".
+  - `install_vault` passes `expect` only for Create, as the real path `made_in` returned. r9's
+    comparison after the open is gone.
+  - No extra resolution and no directory handles. A swap after this one resolution is still the
+    remaining race described under Review r9 fixes.
+- **Test:** lib.rs `a_new_folder_swapped_for_a_link_is_refused_before_its_target_is_touched`,
+  through the real `install_vault` with `made = true`.
+  - The made folder is already a link to `Existing`. `Existing` holds a dead Grove temp file and a
+    set-aside note: this machine's tag, a seal that is not its bytes, and a dead pid.
+  - The open is refused, naming `Existing`. Both files survive, `Note.md` is not restored, and
+    nothing is installed or remembered.
+  - The control opens `Existing` plainly: the temp is swept and `Note.md` comes back. So these
+    are fixtures the open does act on.
+
+### Should-fix: Manage vaults says why a switch was refused
+
+- `useVault`'s notice is now `switchProblem(message, err)` (vaultSwitcher.ts): "Could not create
+  vault: <the backend's reason>." Only "Could not create vault." remains when there is no reason
+  (the pending-save refusals pass none).
+- `made_in` now says only where the path resolves, since a link swapped in after mkdir can point
+  at a folder that was already there:
+  - "the folder changed while it was being created: <requested> now resolves to <where>; a folder
+    may have been left at either; nothing was opened".
+  - If the path cannot be resolved after mkdir: "<requested> was made but cannot be found again
+    (<error>); a folder may have been left there; nothing was opened".
+- **Tests:**
+  - vaultSwitcher.openers.test.ts covers `switchProblem`.
+  - test-s1208-si.mjs uses real keys: after creating `Fresh SI`, Manage vaults → Create new
+    vault..., the same path typed, Enter. The notice reads "Could not create vault: already
+    exists: /tmp/grove-s1208-si-place2/Fresh SI." and the vault stays.
+  - The resolves-to messages cannot be reached in the browser mock. Their text is checked in the
+    Rust tests (`made_in`, and the swapped-link test above).
+
+### Should-fix: a path ending in `.` makes nothing
+
+- `Path` drops a last `.`, so r9 turned `/parent/New/.` into parent `/parent` and name `New`, and
+  made `New`. A direct mkdir of that path fails.
+- `ends_in_dot` looks at the path as written, with trailing separators removed: `/` on all
+  systems, plus `\` on Windows. If the last part is `.`, Create refuses before anything else: "not
+  a folder name: the path ends in ".": …".
+  - `New/` is still the ordinary `New`.
+  - `New/./` is refused as well, since a direct mkdir of it fails too.
+- **Test:** smoke.rs, through the real `create_vault`. `<plain>/New/.` and `<plain>/New/./` are
+  refused and make nothing. `<plain>/New/` makes `New`.
+
+### Nit
+
+- The comment on `new_vault_dir` now says that a refusal before mkdir (the path or its parent)
+  leaves no folder behind. A refusal by `made_in` after mkdir can leave the folder it made.
+
+### Results after the fixes
+
+Gate job r16a, one job; logs are in /tmp/grove-s1208-si-out/r16a.
+- `cargo build --offline` (Linux, debug): 0 errors and 6 dead-code warnings, the same as after r9.
+- `cargo test --lib -- tests::every folder_dialog tests::open_vault tests::a_windows_name
+  tests::a_root_that tests::a_new_folder smoke queue_exit`: 29 passed, 1 ignored (the GTK test).
+  - That includes the swapped-link test, and the smoke test with its `.` cases.
+- Windows: folder_dialog.rs and `one_folder_name` compile in their scratch crates, with 0
+  errors. The whole crate gives the same 24 errors as main, none in the files changed here.
+- tsc: clean.
+- vitest:
+  - The five SI files: 40 passed.
+  - Full run: 146 files, 2236 tests passed. The Bases sort-timing test passed this time.
+- test-s1208-si.mjs: 70 PASS. That includes "a refused Create shows why, and the vault stays".
+- Real app (`scripts/real-app-browse.sh`, private headless sway): 8 PASS, 0 FAIL
+  (/tmp/grove-s1208-si-app.7B9iOD).
+- Full suite (131 commands, one by one): 4 failed, the 4 that fail on main.

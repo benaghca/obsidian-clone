@@ -79,6 +79,13 @@ function showManage(ws: Workspace, anchor: HTMLElement) {
   );
 }
 
+/** What a refused switch tells the user: `message`, then the backend's reason if there is one. */
+export function switchProblem(message: string, err?: unknown): string {
+  const reason = err === undefined || err === null ? "" : String(err instanceof Error ? err.message : err).trim();
+  if (!reason) return `${message}.`;
+  return `${message}: ${reason}${/[.!?]$/.test(reason) ? "" : "."}`;
+}
+
 /** `exact`: open `path` as given (browsed or recent), never a trimmed sibling. */
 async function useVault(ws: Workspace, path: string, create: boolean, exact: boolean) {
   await commitVaultSwitch(path, create, {
@@ -86,10 +93,12 @@ async function useVault(ws: Workspace, path: string, create: boolean, exact: boo
     dirty: () => savesPending(ws.editors),
     vault: () => ws.vault.path ?? "",
     reload: () => location.reload(),
-    // The switch did not happen: say why where the user can see it (S1208 RA review r10).
+    // The switch did not happen: say why where the user can see it (S1208 RA review r10), with
+    // the backend's reason when it gave one (S1208 SI review r10: for a refused Create it says
+    // where the path now resolves and what may have been left there).
     warn: (message, err) => {
       console.warn(message, err ?? "");
-      notice([`${message}.`]);
+      notice([switchProblem(message, err)]);
     },
     ...vaultOpeners(exact),
   });

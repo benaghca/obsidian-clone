@@ -239,6 +239,15 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   check(s.value === '/tmp/grove-s1208-si-place2/Fresh SI', `a second Browse keeps the name and changes the place (${s.value})`);
   await press('Enter');
   check(await waitVault('Fresh SI'), 'Enter creates and opens the vault at the picked place');
+  // Review r10: a refused Create says the backend's reason, not only "Could not create vault".
+  await openManage('Create new vault...');
+  s = await state();
+  check(s.open && s.value === '', `"Create new vault..." starts empty (${JSON.stringify(s.value)})`);
+  await typeKeys('/tmp/grove-s1208-si-place2/Fresh SI');
+  await press('Enter');
+  s = await waitFor((x) => x.notice.includes('Could not create vault'), 'create refused with reason');
+  check(s.notice.includes('Could not create vault: already exists: /tmp/grove-s1208-si-place2/Fresh SI.') && s.vault === 'Fresh SI', `a refused Create shows why, and the vault stays (${JSON.stringify({ notice: s.notice, vault: s.vault })})`);
+  await waitFor((x) => !x.notice, 'create notice gone', 200);
 
   // ----- Open the picked folder for real (the window reloads into it) -----
   await openManage('Open another vault...');

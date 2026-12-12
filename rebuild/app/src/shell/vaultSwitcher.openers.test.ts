@@ -2,7 +2,7 @@
 // provenance. The rollback reopens the backend's root exactly, even when the request was typed.
 import { beforeEach, expect, test, vi } from "vitest";
 import { api } from "../api";
-import { vaultOpeners } from "./vaultSwitcher";
+import { switchProblem, vaultOpeners } from "./vaultSwitcher";
 
 vi.mock("../api", () => ({
   isTauri: false,
@@ -31,4 +31,14 @@ test("a browsed request is exact, and so is its rollback; create is create", asy
   await open("/tmp/grove-s1208-si-b/New", true);
   expect(vi.mocked(api.openVault).mock.calls).toEqual([["/tmp/grove-s1208-si-b/Vault ", true], ["/tmp/grove-s1208-si-b/Old ", true]]);
   expect(api.createVault).toHaveBeenCalledWith("/tmp/grove-s1208-si-b/New");
+});
+
+// S1208 SI review r10: a refused switch says the backend's reason.
+test("a refused switch's notice carries the backend's reason when there is one", () => {
+  expect(switchProblem("Could not create vault", "already exists: /tmp/x")).toBe("Could not create vault: already exists: /tmp/x.");
+  expect(switchProblem("Could not create vault", new Error("the folder changed while it was being created: /a now resolves to /b; a folder may have been left at either; nothing was opened")))
+    .toBe("Could not create vault: the folder changed while it was being created: /a now resolves to /b; a folder may have been left at either; nothing was opened.");
+  expect(switchProblem("Could not open vault", "not a folder: /gone.")).toBe("Could not open vault: not a folder: /gone.");
+  expect(switchProblem("Could not open vault while a save is still pending")).toBe("Could not open vault while a save is still pending.");
+  expect(switchProblem("Could not open vault", "  ")).toBe("Could not open vault.");
 });

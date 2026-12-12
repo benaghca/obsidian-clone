@@ -421,6 +421,16 @@ fn a_unicode_link_to_a_folder_that_is_not_unicode_is_not_opened_or_created_in() 
     fs::create_dir_all(&plain).unwrap();
     invoke(&window, "open_vault", serde_json::json!({ "path": plain.to_str().unwrap(), "exact": true }));
     assert!(cfg.join("config.json").is_file());
+
+    // Review r10, through the real create command: a path that ends in `.` makes nothing (Path
+    // would drop the `.` and make `New`); a trailing separator is an ordinary name.
+    for dotted in [format!("{}/New/.", plain.display()), format!("{}/New/./", plain.display())] {
+        let err = try_invoke(&window, "create_vault", serde_json::json!({ "path": dotted })).expect_err("a path ending in . makes nothing");
+        assert!(err.to_string().contains("ends in"), "{err}");
+    }
+    assert!(!plain.join("New").exists(), "no New was made for New/.");
+    invoke(&window, "create_vault", serde_json::json!({ "path": format!("{}/New/", plain.display()) }));
+    assert!(plain.join("New").is_dir(), "New/ makes New");
     drop(window);
     drop(app);
     fs::remove_dir_all(&root).unwrap();
