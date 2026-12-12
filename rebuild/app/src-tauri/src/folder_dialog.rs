@@ -90,7 +90,7 @@ impl Drop for InFlight {
 fn path_text(path: std::path::PathBuf) -> Result<String, String> {
     path.into_os_string()
         .into_string()
-        .map_err(|_| "folder chooser: the chosen folder's name is not valid Unicode; type its path instead".to_string())
+        .map_err(|_| "folder chooser: the chosen folder's name is not valid Unicode, so Grove cannot open it".to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -227,7 +227,7 @@ fn windows_pick(owner: isize, title: &str, start: Option<&str>) -> Result<Option
             }
             let item = dialog.GetResult().map_err(fail)?;
             let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(fail)?;
-            let path = name.to_string().map_err(|_| "folder chooser: the chosen folder's name is not valid Unicode; type its path instead".to_string());
+            let path = name.to_string().map_err(|_| "folder chooser: the chosen folder's name is not valid Unicode, so Grove cannot open it".to_string());
             CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
             path.map(Some)
         })();

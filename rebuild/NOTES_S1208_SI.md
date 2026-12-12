@@ -168,8 +168,9 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 - **Rust:**
   - `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
   - `cargo test --lib -- tests::every folder_dialog tests::open_vault tests::a_windows_name
-    tests::a_root_that smoke`: 17 passed and 1 ignored after review r6 (r6 added the Unicode-root
-    test). After review r5: 16 passed and 1 ignored; after review r4: 15. That is 11 without the 4 smoke tests; r4 split the `open_vault`
+    tests::a_root_that smoke`: 18 passed and 1 ignored after review r7 (r7 added the smoke test
+    of a non-Unicode root through open and create). After review r6: 17; after r5: 16; after
+    r4: 15. That is 11 without the 4 smoke tests; r4 split the `open_vault`
     path test in two. After review r3 it was 10 passed and 1 ignored. r3 dropped r2's Windows stand-in tests and its synthetic GLib test,
     and added the `open_vault` path test and the ignored GTK test (run by
     `scripts/real-gtk-chooser.sh` in a private headless sway). These include
@@ -196,18 +197,19 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 
 ## Net line change
 
-Against c4f2f6d, after review r6 (notes and brief left out): +1906 −65, net **+1841**. After r5
-it was net +1649, after r4 net +1475, after r3 net +1341, after r2 net +1224, after r1 net +969,
-and before r1 net +745.
-- App code: net +367. That is folderPrompt.ts 204, prompt.ts +52, vault.ts +42, prompt.css 36,
-  vaultSwitcher.ts +12, api.ts +10, vaultSwitch.ts +6, recentVaults.ts +4 and main.ts +1. The
-  mock is +34.
-- Rust and config: net +554. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +131,
+Against c4f2f6d, after review r7 (notes and brief left out): +2173 −73, net **+2100**. After r6
+it was net +1841, after r5 net +1649, after r4 net +1475, after r3 net +1341, after r2 net
++1224, after r1 net +969, and before r1 net +745.
+- App code: net +413. That is folderPrompt.ts 224, prompt.ts +52, vault.ts +42, prompt.css 36,
+  vaultWrite.ts +23, vaultSwitcher.ts +12, api.ts +10, vaultSwitch.ts +6, main.ts +4 and
+  recentVaults.ts +4. The mock is +34.
+- Rust and config: net +567. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +144,
   write_dispatch.rs +1, Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1. The generated
   permission file is +11.
-- Tests and scripts: +875. That is test-s1208-si.mjs 394, real-app-browse.sh 142,
-  real-gtk-chooser.sh 46, and vitest 293: vault.firstLaunch.test.ts 112, folderPrompt.test.ts 91,
-  vaultSwitcher.openers.test.ts 34, saveBarrier.test.ts +29 and recentVaults.test.ts +27.
+- Tests and scripts: +1075. That is test-s1208-si.mjs 410, real-app-browse.sh 142,
+  real-gtk-chooser.sh 46, smoke.rs +53, and vitest 424: vaultless.test.ts 125,
+  vault.firstLaunch.test.ts 112, folderPrompt.test.ts 97, vaultSwitcher.openers.test.ts 34,
+  saveBarrier.test.ts +29 and recentVaults.test.ts +27.
 
 ## Known gaps
 
@@ -240,7 +242,8 @@ and before r1 net +745.
   refused (review r6). Grove names its root as text, and such a root's text would name another
   folder.
 - **A first launch dismissed with no vault** starts an empty window (review r6). The rest of
-  startup is not covered by a real-app run (see Review r6 fixes).
+  startup is not covered by a real-app run (see Review r6 fixes). Settings changed there apply to
+  that window only and are not saved (review r7); a notice says so at the first change.
 - **macOS and other systems have no chooser and no in-app folder browser.** Browse shows a notice
   saying to type the path. That is enough for Grove's systems, Linux and Windows (FIX_SI_r1 put an
   in-app browser out of scope).
@@ -996,3 +999,126 @@ Gate jobs r12a–r12c, one at a time; logs are in /tmp/grove-s1208-si-out.
   - test-bases-card-links, the known flake, at check 87 again.
   - test-math-typing ("the first command, \frac, is picked"). It passed 3 of 3 on this branch and
     3 of 3 on c4f2f6d right after (r12b), so it was a one-off. r6 changes nothing it touches.
+
+## Review r7 fixes
+
+FIX_SI_r7 / REVIEW_SI_r7.md, against 25555800.
+
+### Blocker: settings changed with no vault no longer stop the first vault
+
+- **Problem:** in a window with no vault, the backend refuses every vault-scoped read and write
+  ("no vault open"). A changed setting (a hotkey, say) was kept as a failed save and retried.
+  Open and Create both need every save done first, so the switch was refused with the
+  pending-save notice for the rest of the session.
+  - The same edit could also have been handed off or retried into the vault opened next.
+  - In a window with no vault, settings read failures leave the store in Obsidian mode. An
+    Obsidian-shared key (`app.json`'s `showLineNumber`) therefore went to the durable `.obsidian`
+    record, kept in localStorage under the vault "". That did not block the switch, but it left
+    the record behind.
+  - A `.grove`-only file (`file-recovery.json`, and `hotkeys.json` as the review found) kept a
+    failed save, and that is what blocked the switch.
+- **Fix: explicit in-memory settings for a window with no vault.**
+  - main.ts calls `keepSettingsInMemory(tell)` (vaultWrite.ts) when a Tauri window starts with no
+    vault. From then on, the write layer that the settings store uses never sends, retries,
+    records or hands off a settings change:
+    - `writeVaultConfig` answers "sent".
+    - `stageObsidianEdits` records nothing.
+    - `commitObsidianLane` answers ok.
+  - The store sees each change as saved. It keeps the value in memory and applies it to the
+    window, and nothing is left pending, so the switch's flush succeeds.
+  - Nothing can reach the vault opened next: the mode lasts for the page, and opening a vault
+    reloads it.
+  - **Not silent:** the first change shows "No vault is open, so this setting applies to this
+    window only and is not saved. Settings are kept in a vault: open or create one from the vault
+    menu at the bottom of the sidebar."
+  - The settings store and UI (round SH's files) are unchanged. The mode lives in the write layer
+    they already call.
+- **Why not the alternatives:**
+  - Writing the change into the next vault would overwrite that vault's own settings file.
+  - Making settings read-only would need changes in round SH's settings UI. The one shared gate
+    (`editsFrozen`) also stops every command and hotkey.
+- **Tests** (src/vaultless.test.ts: the real settings store, write layer and vault switch,
+  against a backend that refuses vault reads and writes until it has a vault):
+  - In-memory mode, then an Obsidian-shared key, a `.grove`-only file and a hotkey changed, then
+    Open: the switch succeeds and reloads. The notice is said once. `write_config` is never called, before or after the open.
+    The value stays in memory, and nothing in storage holds the change.
+  - The same with Create.
+  - The control: a `.grove`-only change without the in-memory mode refuses the switch with
+    "Could not open vault...". That is the reported blocker.
+    - My first version of this control changed only an Obsidian-shared key. That switch went
+      through, for the reason above, so the test was wrong. It now changes `file-recovery.json`.
+- Not covered by a real-app run, for the same reason as r6's vaultless start.
+
+### Should-fix 1: the retry's reason is inside the prompt, under its row
+
+- **Problem:** each failed Enter added a 6 s notice above the prompt. The notices piled up over
+  Browse, so a click meant for Browse dismissed one.
+- **Fix:** the folder prompt takes `problem` and shows it as its row's note, the same muted line
+  other prompts use for a folder.
+  - It is cleared by any edit or a successful Browse, and a cancelled Browse keeps it.
+  - `askFirstVault` uses it and raises no notice. Only a prompt blocked by another modal still
+    gives the reason as a notice (r6's nit).
+- **Test** (test-s1208-si.mjs, real clicks and keys, the real loop):
+  - After a gone `Line\nGone`, the reason is under the row and in no notice, and a second Enter
+    adds none.
+  - Then Browse, clicked at once while the reason shows, picks `.../Picked`, and the reason goes.
+    Enter opens it.
+  - The trailing-space round and Escape round are as before. The wait for notices to clear is
+    gone.
+
+### Should-fix 2: one resolution, checked, is the one installed
+
+- `install_vault` resolves the path once (`unicode_root`: canonical, and refused if not valid
+  Unicode). It passes that path to `Vault::open`.
+- `Vault::open` (vault.rs, round SF's) resolves it again. If a link changed in between and the
+  result differs, the open is refused before the root is remembered, named or installed: "the
+  folder changed while it was being opened".
+- `Vault::open`'s own startup recovery has already run in that case. Running the check inside it
+  would need vault.rs, which is round SF's.
+- **Create** checks the new folder's real parent the same way before `create_vault_dir` makes the
+  folder, so a Unicode link to a non-Unicode parent is refused with nothing left behind. A link
+  swapped between that check and the mkdir is still possible, and is the same narrow race as
+  above.
+- **Tests:**
+  - smoke.rs `a_unicode_link_to_a_folder_that_is_not_unicode_is_not_opened_or_created_in` uses
+    the real IPC commands. `create_vault` was added to the smoke command list for it.
+    - `open_vault` refuses the link, exact and typed.
+    - `create_vault` refuses `<link>/New`, and no `New` appears in the real folder.
+    - config.json is not written and no vault is installed.
+    - A Unicode folder beside it opens.
+  - The direct `unicode_root` test is kept: a U+FFFD folder and the parent pass.
+
+### Nit: a refused Browse says why
+
+- `chooserProblem` turns the backend's refusal into a short cause:
+  - A non-Unicode name: "That folder's name is not valid Unicode, so Grove cannot open it.
+    Rename it, or choose another folder." The backend's text no longer says to type the path,
+    which cannot work for such a name.
+  - A chooser already open in another window: "A folder chooser is already open in another Grove
+    window. Finish with that one first."
+  - Anything else keeps "Could not open the folder chooser. Type the folder path instead."
+- Test: folderPrompt.test.ts.
+
+### Results after the fixes
+
+Gate jobs r13a and r13b, one at a time; logs are in /tmp/grove-s1208-si-out.
+- `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
+- `cargo test --lib -- tests::every folder_dialog tests::open_vault tests::a_windows_name
+  tests::a_root_that smoke`: 18 passed, 1 ignored (the GTK test, unchanged). That includes the
+  new smoke test through the real `open_vault` and `create_vault`.
+- Windows: folder_dialog.rs checks with 0 errors in the scratch crate. The whole crate gives the
+  same 24 errors as main, none in folder_dialog.rs, lib.rs, smoke.rs or write_dispatch.rs.
+- tsc: clean.
+- vitest:
+  - In r13a, the new control test failed: it changed only an Obsidian-shared key, which does not
+    block (see the blocker).
+  - With the control changing a `.grove`-only file, r13b gave vaultless.test.ts 3 passed. The
+    full run gave 146 files, 2235 tests passed (4 new and 1 new file).
+- test-s1208-si.mjs: 67 PASS (65 before; the retry block now checks the in-prompt reason and an
+  immediate Browse, and has an Escape round).
+- Real app (`scripts/real-app-browse.sh`, private headless sway): 8 PASS, 0 FAIL
+  (/tmp/grove-s1208-si-app.xjNrhn).
+- Full suite (131 commands, one by one, r13a): 6 failed.
+  - The 4 that fail on main.
+  - `vitest run`, at that control test; it passed after the fix in r13b.
+  - test-bases-card-links, the known flake. It passed in r13b.

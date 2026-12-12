@@ -27,6 +27,11 @@ export interface FolderPromptOptions {
   query?: string;
   /** `query` is a path the system chose (offered again after it failed): kept exactly until an edit. */
   exact?: boolean;
+  /**
+   * Why the last answer could not be opened. Shown under its row, inside the prompt (a notice
+   * could sit over Browse), until the path changes.
+   */
+  problem?: string;
   /** The folder the chooser starts in, if it exists. */
   start?: string;
   /** Enter on an empty path answers "" (the first launch: start with no vault). Otherwise it does nothing. */
@@ -52,6 +57,7 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
   // exactly (a name may end in a space or hold a line break the one-line input cannot show).
   // Any edit by the user drops it, and the path is then the typed text, trimmed as always.
   let browsed: string | null = opts.exact && opts.query ? opts.query : null;
+  let problem = opts.problem ?? "";
   openPrompt<{ path: string; exact: boolean }>({
     placeholder: opts.placeholder,
     instructions: hints(opts.enter),
@@ -62,11 +68,12 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
       const path = query.trim();
       return path ? [{ path, exact: false }] : [];
     },
-    render: ({ path }, row) => suggestionText(row, path, []),
+    render: ({ path }, row) => suggestionText(row, path, [], problem),
     choose: ({ path, exact }) => opts.choose(path, exact),
     onDismiss: opts.dismiss,
     onEdit: () => {
       browsed = null;
+      problem = "";
     },
     onKey: (e, _selected, query, close) => {
       if (!opts.emptyEnter || e.key !== "Enter" || e.isComposing || browsed !== null || query.trim()) return false;
@@ -92,12 +99,13 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
                   notice([refused]);
                 } else {
                   browsed = opts.mode === "create" ? inFolder(picked, prompt.query()) : picked;
+                  problem = "";
                   prompt.setQuery(browsed);
                 }
               }
             } catch (err) {
               console.warn("Could not open the folder chooser", err);
-              if (prompt.isOpen()) notice(["Could not open the folder chooser. Type the folder path instead."]);
+              if (prompt.isOpen()) notice([chooserProblem(err)]);
             } finally {
               picking = false;
               // Cancel and errors too: typing goes on in the path, which is unchanged.
@@ -126,16 +134,28 @@ export function askFirstVault(suggested: string, problem?: string, exact = false
       title: "Open vault folder",
       query: suggested,
       exact,
+      problem,
       emptyEnter: true,
       emptyText: "Type a folder path, or Browse. Enter with no path starts without a vault.",
       // Typed paths arrive trimmed, browsed ones exactly as chosen; "" is an empty Enter.
       choose: (path, exact) => resolve(path ? { path, exact } : null),
       dismiss: () => resolve(null),
     });
-    // Shown or not (another modal is up), the reason the last folder failed is still said.
-    if (problem) notice([problem]);
-    if (!shown) resolve(null);
+    // The reason is under the row; if another modal stops the prompt, it is still said.
+    if (!shown) {
+      if (problem) notice([problem]);
+      resolve(null);
+    }
   });
+}
+
+/** What to tell the user when Browse failed: the backend's cause where it says one. */
+export function chooserProblem(err: unknown): string {
+  const reason = String(err instanceof Error ? err.message : err);
+  // A name Grove cannot hold as text: typing it would not work either.
+  if (/not valid Unicode/.test(reason)) return "That folder's name is not valid Unicode, so Grove cannot open it. Rename it, or choose another folder.";
+  if (/already open/.test(reason)) return "A folder chooser is already open in another Grove window. Finish with that one first.";
+  return "Could not open the folder chooser. Type the folder path instead.";
 }
 
 /**

@@ -223,9 +223,14 @@ fn write_vault<T: Send + 'static>(state: &AppState, ticket: WriteTicket, f: impl
 fn install_vault(state: &AppState, ticket: WriteTicket, prepare: impl FnOnce() -> Result<std::path::PathBuf, String> + Send + 'static) -> Reply<Result<VaultInfo, String>> {
     let (inner, watch_tx) = (Arc::clone(&state.inner), state.watch_tx.clone());
     ticket.submit(move || {
-        let raw = prepare()?;
-        root_named_exactly(&raw)?;
-        let mut opened = vault::Vault::open(raw)?;
+        // One resolution, checked, and that one is what gets installed and named.
+        let root = unicode_root(&prepare()?)?;
+        let mut opened = vault::Vault::open(root.clone())?;
+        // Vault::open (vault.rs) resolves the path again; a link changed in between is refused
+        // here, before the root is remembered, named or installed.
+        if opened.root != root {
+            return Err(format!("the folder changed while it was being opened: {}", root.display()));
+        }
         opened.index.set_defer_links(true);
         let (info, root) = (VaultInfo::from_path(&opened.root), opened.root.clone());
         let config_dir = read(&inner).config_dir.clone();
@@ -281,22 +286,30 @@ fn win32_drops_a_trailing_dot_or_space(path: &str) -> bool {
     names.any(|name| name != "." && name != ".." && (name.ends_with('.') || name.ends_with(' ')))
 }
 
-/// The vault's root as the backend will name it (canonical, `VaultInfo` and config.json hold it as
-/// text) must be that text exactly. A folder whose real path is not valid Unicode (for example a
-/// Unicode link to such a folder) would be named with replacement characters, and reopening that
-/// name could find another folder. It is refused before anything is installed.
-fn root_named_exactly(raw: &std::path::Path) -> Result<(), String> {
+/// The folder's real path (canonical), which the backend names as text (`VaultInfo`,
+/// config.json), so it must be that text exactly. A folder whose real path is not valid Unicode
+/// (for example a Unicode link to such a folder) would be named with replacement characters, and
+/// reopening that name could find another folder: it is refused.
+fn unicode_root(raw: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let root = raw.canonicalize().map_err(|e| e.to_string())?;
     if root.to_str().is_none() {
         return Err(format!("Grove cannot open a folder whose path is not valid Unicode: {}", root.display()));
     }
-    Ok(())
+    Ok(root)
 }
 
 /// A new empty vault folder, then the same remember-and-watch path as `open_vault`.
 #[tauri::command(async)]
 fn create_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String) -> Reply<Result<VaultInfo, String>> {
-    install_vault(&state, ticket, move || fsutil::create_vault_dir(&path))
+    install_vault(&state, ticket, move || {
+        // The new folder's parent is checked the same way before the folder is made, so a
+        // refusal leaves no empty folder behind (the name itself is text, so it is Unicode).
+        let raw = fsutil::expand_user(path.trim());
+        if let Some(parent) = raw.parent().filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir()) {
+            unicode_root(parent)?;
+        }
+        fsutil::create_vault_dir(&path)
+    })
 }
 
 #[tauri::command(async)]
@@ -929,7 +942,7 @@ fn search_embedded<R: tauri::Runtime>(
 fn smoke_commands(
     builder: tauri::Builder<tauri::test::MockRuntime>,
 ) -> tauri::Builder<tauri::test::MockRuntime> {
-    builder.invoke_handler(wrap_handler(tauri::generate_handler![open_vault, write_note, rename_path, preserve_snapshot, clear_file_recovery]))
+    builder.invoke_handler(wrap_handler(tauri::generate_handler![open_vault, create_vault, write_note, rename_path, preserve_snapshot, clear_file_recovery]))
 }
 
 #[cfg(test)]
@@ -986,11 +999,11 @@ mod tests {
         std::fs::create_dir_all(&odd).unwrap();
         std::fs::create_dir_all(&lossy).unwrap();
         std::os::unix::fs::symlink(&odd, root.join("Link")).unwrap();
-        let err = super::root_named_exactly(&root.join("Link")).unwrap_err();
+        let err = super::unicode_root(&root.join("Link")).unwrap_err();
         assert!(err.contains("not valid Unicode"), "{err}");
-        assert!(super::root_named_exactly(&odd).is_err());
-        assert!(super::root_named_exactly(&lossy).is_ok());
-        assert!(super::root_named_exactly(&root).is_ok());
+        assert!(super::unicode_root(&odd).is_err());
+        assert_eq!(super::unicode_root(&lossy), Ok(lossy.clone()));
+        assert_eq!(super::unicode_root(&root), Ok(root.clone()));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

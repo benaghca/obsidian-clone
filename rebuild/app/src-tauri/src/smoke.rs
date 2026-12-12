@@ -21,7 +21,17 @@ fn invoke(
     cmd: &str,
     body: serde_json::Value,
 ) {
-    let result = get_ipc_response(
+    if let Err(err) = try_invoke(window, cmd, body) {
+        panic!("{cmd} failed: {err}");
+    }
+}
+
+fn try_invoke(
+    window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+    cmd: &str,
+    body: serde_json::Value,
+) -> Result<tauri::ipc::InvokeResponseBody, serde_json::Value> {
+    get_ipc_response(
         window,
         tauri::webview::InvokeRequest {
             cmd: cmd.into(),
@@ -32,10 +42,7 @@ fn invoke(
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
         },
-    );
-    if let Err(err) = result {
-        panic!("{cmd} failed: {err}");
-    }
+    )
 }
 
 /// Save, rename, and a watcher flush, through the real commands, with no window.
@@ -367,4 +374,50 @@ fn file_recovery_clear_and_preserve_run_through_ipc() {
         page.snapshots.len()
     );
     assert_eq!(fs::read_to_string(vault_dir.join("Note.md")).unwrap(), "first version\n", "Preserve does not change the note");
+}
+
+/// S1208 SI review r7: through the real open and create commands. A Unicode link to a folder whose
+/// name is not Unicode is refused by both, before anything is installed or remembered, and the
+/// refused create leaves no new folder behind in the real parent. Linux only (byte file names);
+/// under /tmp/grove-s1208-si-unit-smoke-*.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_unicode_link_to_a_folder_that_is_not_unicode_is_not_opened_or_created_in() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-smoke-{}", std::process::id()));
+    let odd = root.join(std::ffi::OsStr::from_bytes(b"Odd\xff"));
+    fs::create_dir_all(&odd).unwrap();
+    std::os::unix::fs::symlink(&odd, root.join("Link")).unwrap();
+    let cfg = root.join("cfg");
+    let (watch_tx, _watch_rx) = mpsc::channel();
+    let app = smoke_commands(mock_builder())
+        .manage(AppState {
+            inner: Arc::new(RwLock::new(Inner { config_dir: cfg.clone(), vault: None })),
+            write_queue: WriteQueue::default(),
+            watch_tx,
+            search_gen: crate::search_scan::SearchSlots::default(),
+        })
+        .build(mock_context(noop_assets()))
+        .expect("mock app");
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().expect("window");
+    let link = root.join("Link").to_str().unwrap().to_string();
+
+    for body in [serde_json::json!({ "path": link, "exact": true }), serde_json::json!({ "path": link })] {
+        let err = try_invoke(&window, "open_vault", body).expect_err("the link must not open");
+        assert!(err.to_string().contains("not valid Unicode"), "{err}");
+    }
+    let err = try_invoke(&window, "create_vault", serde_json::json!({ "path": format!("{link}/New") })).expect_err("nothing is created through the link");
+    assert!(err.to_string().contains("not valid Unicode"), "{err}");
+    assert!(!odd.join("New").exists(), "a refused create leaves no folder behind");
+    assert!(!cfg.join("config.json").exists(), "nothing was remembered");
+    assert!(crate::lock(&app.state::<AppState>().inner).vault.is_none(), "nothing was installed");
+
+    // The control: a Unicode folder beside it opens through the same command.
+    let plain = root.join("Plain");
+    fs::create_dir_all(&plain).unwrap();
+    invoke(&window, "open_vault", serde_json::json!({ "path": plain.to_str().unwrap(), "exact": true }));
+    assert!(cfg.join("config.json").is_file());
+    drop(window);
+    drop(app);
+    fs::remove_dir_all(&root).unwrap();
 }

@@ -40,7 +40,7 @@ import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveD
 import { installPathBarrier } from "./pathBarrier";
 import { installVaultSwitch, savesPending } from "./vaultSwitch";
 import { onPageRegainsDisk, pageOwnsDisk, setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
-import { discardHandoff, replayHandoff, retargetHandoff, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
+import { discardHandoff, keepSettingsInMemory, replayHandoff, retargetHandoff, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
 import { linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
 import { noteBacklinks, VaultMoved } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
@@ -643,6 +643,9 @@ if (ws.vault.path) {
   setBackendRoot(ws.vault.path);
   setPageVault(ws.vault.path);
   rememberVault({ path: ws.vault.path, name: ws.vault.name });
+} else if (isTauri) {
+  // No vault (the first launch was dismissed): settings live in this window's memory only.
+  keepSettingsInMemory(() => notice(["No vault is open, so this setting applies to this window only and is not saved. Settings are kept in a vault: open or create one from the vault menu at the bottom of the sidebar."]));
 }
 await replayHandoff();
 // The vault's own settings (its .grove folder) before the first note shows.

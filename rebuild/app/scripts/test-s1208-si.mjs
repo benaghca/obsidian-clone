@@ -41,6 +41,7 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
       button: box(browse),
       clear: clear && !clear.hidden ? box(clear) : null,
       row: document.querySelector('.prompt .suggestion-item.is-selected .suggestion-title')?.textContent ?? null,
+      note: document.querySelector('.prompt .suggestion-item.is-selected .suggestion-note')?.textContent ?? null,
       focused: document.activeElement === browse ? 'browse' : document.activeElement === input ? 'input' : document.activeElement?.className ?? '',
       animations: document.getAnimations().length,
       animation: [document.querySelector('.modal-container'), document.querySelector('.prompt')].map((el) => el ? getComputedStyle(el).animationName : 'gone').join(','),
@@ -353,25 +354,29 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   }, `${RT}/suggested`);
   const gone = (path) => run(async (path) => (await import('/src/mock/backend.ts')).mockRemoveFolder(path), path);
   const here = (await state()).vault;
-  // A name with a line break, gone before Enter: offered again exactly, twice, then Escape.
+  const why = /^Could not open that folder \(not a folder/;
+  // A name with a line break, gone before Enter: offered again exactly, the reason under its row
+  // (no notice over Browse); a second Enter stays exact; then Browse, clicked at once, picks another.
   await startRetry();
   await arm(`${RT}/Line\nGone`);
   await click('.prompt-browse-button');
   await waitFor((x) => x.row === `${RT}/Line\nGone`, 'retry lf filled');
   await gone(`${RT}/Line\nGone`);
   await press('Enter');
-  sp = await waitFor((x) => x.open && x.notice.includes('Could not open that folder'), 'retry lf asked');
-  check(sp.open && sp.row === `${RT}/Line\nGone` && /Could not open that folder \(not a folder/.test(sp.notice), `a gone browsed folder is asked for again, still exact, with the reason (${JSON.stringify({ value: sp.value, row: sp.row })})`);
+  sp = await waitFor((x) => x.open && why.test(x.note ?? ''), 'retry lf asked');
+  check(sp.open && sp.row === `${RT}/Line\nGone` && why.test(sp.note ?? '') && !/Could not open that folder/.test(sp.notice), `a gone browsed folder is asked for again, still exact, the reason under its row and not in a notice (${JSON.stringify({ row: sp.row, note: sp.note, notice: sp.notice })})`);
   await press('Enter');
-  sp = await waitFor((x) => x.open && x.row === `${RT}/Line\nGone`, 'retry lf again');
-  check(sp.open && sp.row === `${RT}/Line\nGone` && (await retry()) === 'pending' && sp.vault === here, `a second untouched Enter stays exact and opens nothing (${JSON.stringify({ row: sp.row, retry: await retry() })})`);
-  await press('Escape');
+  sp = await waitFor((x) => x.open && x.row === `${RT}/Line\nGone` && why.test(x.note ?? ''), 'retry lf again');
+  check(sp.open && sp.row === `${RT}/Line\nGone` && (await retry()) === 'pending' && sp.vault === here && !/Could not open that folder/.test(sp.notice), `a second untouched Enter stays exact, opens nothing and stacks no notice (${JSON.stringify({ row: sp.row, retry: await retry(), notice: sp.notice })})`);
+  await arm(`${RT}/Picked`);
+  await click('.prompt-browse-button');
+  sp = await waitFor((x) => x.value === `${RT}/Picked`, 'retry picked');
+  check(sp.value === `${RT}/Picked` && sp.row === `${RT}/Picked` && sp.note === null, `a real click on Browse with the reason showing picks another folder, and the reason goes (${JSON.stringify({ value: sp.value, note: sp.note })})`);
+  await press('Enter');
   await sleep(100);
-  check((await retry()) === null && !(await state()).open, `Escape then starts with no vault (${JSON.stringify(await retry())})`);
+  check((await retry())?.path === `${RT}/Picked`, `Enter opens the folder picked from the failed prompt (${JSON.stringify(await retry())})`);
   // A trailing space, gone before Enter, with the sibling there: two untouched Enters stay
-  // exact; Backspace and a typed space make it typed, and only then the sibling opens.
-  // First the last round's notices go (they sit over the top right, where Browse is).
-  await waitFor((x) => !x.notice, 'notices gone', 200);
+  // exact; Backspace and a typed space make it typed (the reason goes), and only then the sibling opens.
   await startRetry();
   await arm(`${RT}/Vault `);
   await click('.prompt-browse-button');
@@ -379,16 +384,27 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   check(sp.value === `${RT}/Vault `, `Browse fills the retry round's path (${JSON.stringify(sp.value)})`);
   await gone(`${RT}/Vault `);
   await press('Enter');
-  await waitFor((x) => x.open && x.row === `${RT}/Vault ` && x.notice.includes('Could not open that folder'), 'retry space asked');
+  await waitFor((x) => x.open && x.row === `${RT}/Vault ` && why.test(x.note ?? ''), 'retry space asked');
   await press('Enter');
-  sp = await waitFor((x) => x.open && x.row === `${RT}/Vault `, 'retry space again');
+  sp = await waitFor((x) => x.open && x.row === `${RT}/Vault ` && why.test(x.note ?? ''), 'retry space again');
   check(sp.open && sp.value === `${RT}/Vault ` && sp.row === `${RT}/Vault ` && (await retry()) === 'pending', `two untouched Enters on a gone "Vault " never open its sibling "Vault" (${JSON.stringify({ row: sp.row, retry: await retry() })})`);
   await press('Backspace');
   await typeKeys(' ');
   sp = await state();
-  check(sp.row === `${RT}/Vault`, `an edit in the retry makes the path typed and trimmed (${JSON.stringify(sp.row)})`);
+  check(sp.row === `${RT}/Vault` && sp.note === null, `an edit in the retry makes the path typed and trimmed, and the reason goes (${JSON.stringify({ row: sp.row, note: sp.note })})`);
   await press('Enter');
   await sleep(100);
   const opened = await retry();
   check(opened?.path === `${RT}/Vault`, `only then does Enter open the typed sibling (${JSON.stringify(opened)})`);
+  // Gone again, then Escape: no vault.
+  await startRetry();
+  await arm(`${RT}/Gone`);
+  await click('.prompt-browse-button');
+  await waitFor((x) => x.value === `${RT}/Gone`, 'retry gone filled');
+  await gone(`${RT}/Gone`);
+  await press('Enter');
+  await waitFor((x) => x.open && why.test(x.note ?? ''), 'retry gone asked');
+  await press('Escape');
+  await sleep(100);
+  check((await retry()) === null && !(await state()).open, `Escape on the retry starts with no vault (${JSON.stringify(await retry())})`);
 });

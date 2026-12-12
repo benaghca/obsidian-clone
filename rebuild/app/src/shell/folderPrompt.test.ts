@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { createParentProblem, inFolder as inFolderOn, parentFolder as parentFolderOn, windowsDropsATrailingDotOrSpace } from "./folderPrompt";
+import { chooserProblem, createParentProblem, inFolder as inFolderOn, parentFolder as parentFolderOn, windowsDropsATrailingDotOrSpace } from "./folderPrompt";
 
 // Each path is read by the rules of the system it belongs to: Windows paths as on Windows,
 // the rest as on Linux.
@@ -88,4 +88,10 @@ it("the Windows rule reads folder names only: not a UNC host or share, not a ver
   expect(windowsDropsATrailingDotOrSpace("\\\\?\\C:\\Users\\me\\Vault ")).toBe(false);
   expect(windowsDropsATrailingDotOrSpace("C:\\Users\\me\\..\\me\\.\\.hidden vault")).toBe(false);
   expect(windowsDropsATrailingDotOrSpace("C:/Users/me/Vault.")).toBe(true);
+});
+
+it("a refused Browse says the backend's cause where it gives one (S1208 SI review r7)", () => {
+  expect(chooserProblem("folder chooser: the chosen folder's name is not valid Unicode, so Grove cannot open it")).toMatch(/not valid Unicode.*Rename it/);
+  expect(chooserProblem("a folder chooser is already open")).toMatch(/already open in another Grove window/);
+  expect(chooserProblem(new Error("no folder chooser on this system: type the folder path"))).toBe("Could not open the folder chooser. Type the folder path instead.");
 });
