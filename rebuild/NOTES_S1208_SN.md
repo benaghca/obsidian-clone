@@ -302,3 +302,38 @@ restart the scan now chooses no mark over a boundary that might fall inside a gr
 Checks through gheavy on the final tree: `tsc --noEmit`, `vitest run`, `test-s1208-sn`, `test-table-links`,
 `test-canvas-cards`, `test-canvas-editing`, `test-canvas-board-menu`, `test-r27c`, `test-round22b`, `test-math-typing` pass.
 With 1fc8d348's footnoteView.ts the footnote vitest fails (the mark-run case). No real-app session this round.
+
+## Review r8 fixes
+
+Review (Codex, `5e906de8`): FAIL with no blocker, four should-fixes, one nit. Each round found a narrower Unicode case of the
+same boundary rules, so the scan was rebuilt on one rule instead of another list.
+
+- **One proved boundary replaces the context walk, the flag filter and the fallback's rules.** `wordAround` (footnoteView.ts)
+  reads the 400 units before the marker from a boundary it can prove. At the line's start that is trivial. When the window
+  begins mid-line it is the first place in it where `breaksBetween(a, b)` holds: `a` is a letter, number, punctuation, symbol
+  or space that is not a mark, joiner, variation selector, skin tone, tag, conjoining jamo, Prepend letter (U+0D4E, or a
+  supplementary letter that is not Han) and `b` is a letter, number, punctuation, symbol or space that does not continue a
+  cluster (not a mark or `Grapheme_Extend`, not a skin tone, not Thai/Lao sara am or a jamo), and not two flag halves. Nothing
+  before that place is looked at, so no flag, joined emoji, conjunct or base-with-marks can be cut by where the window happens
+  to start; a window with no such place (flags, joined emoji or marks alone) gives no mark on the near side. Ordinary text, in
+  any script, restarts after its first letter and keeps its last 24 characters; a long unspaced run of Han, Cyrillic, accented
+  Latin or ASCII does too. This removes the 128-unit walk (and its 2048 overshoot) altogether, so the nit is moot.
+  Exact-range cases at the cap (all in `footnotes.test.ts`): the supplementary variation selector case (`👩 + 300 × U+E0100 +
+  U+0301 U+200D 👩 + 23 × x` keeps the letters), the 2,500-mark cluster before `abc` + letters (keeps `bc` + the letters: the
+  `a` after a mark is not a proved restart, so `bc`), a decorated flag half with U+0301 or U+FF9E (alone: no mark; before `abc`:
+  `bc`), and the earlier flag, chain, Prepend and script cases. The 150- and 452-unit joined chains now give no mark (r7 kept them
+  whole from line-start context; with 452 > 400 units there is no proved boundary).
+- **The fallback never splits what native keeps together.** Without `Intl.Segmenter` it breaks only where `breaksBetween` proves
+  a break, so its clusters can be longer than the real ones and are never shorter. Every exact-range case runs both ways: the
+  fallback marks the same places, its mark holds the native one, and starts on a boundary `Intl.Segmenter` agrees with. A corpus
+  test (spacing marks before a joiner, ZWNJ in a conjunct, an independent vowel after a virama, Prepend letters, jamo, sara am,
+  halfwidth voiced marks, flags, tags, …) checks that every fallback break is a native break, and that they agree where nothing
+  is in doubt. The cases the review named: `👩 U+0903 U+200D 👩`, `क् U+200C ष`, `क्अ`, `U+110BD a` are exact ranges.
+- **Each menu carries its own cap.** The pane's cap still sizes a menu's first frame (before the menu exists to measure); from
+  its first measure on, the menu sets `--link-menu-room` on its own tooltip, so two menus on one pane at different scales each
+  keep the size they measured, not the last writer's. (The pane map and the observer rule from r6 and r7 stay for the first
+  frame and the cleanup.) No browser case for two overlapping menus; the single-menu cases pass.
+
+Checks through gheavy on the final tree: `tsc --noEmit`, `vitest run`, `test-s1208-sn`, `test-table-links`, `test-canvas-cards`,
+`test-canvas-editing`, `test-canvas-board-menu`, `test-r27c`, `test-round22b`, `test-math-typing`, `test-reading` pass. No
+real-app session this round (the scan and which tooltip holds the cap).
