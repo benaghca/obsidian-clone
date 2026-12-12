@@ -97,22 +97,23 @@ test("edge metadata inserts native keys without moving unknown fields, and remov
   expect(cleared).toEqual({ future: 42, id: "e", fromNode: "a", toNode: "b", toEnd: "none", tail: true });
 });
 
-test("a moved file's cards follow it; text links, other cards, unknown keys and order stay (S1208 SK)", () => {
-  const source = JSON.stringify({ future: 1, nodes: [
-    { id: "a", type: "file", file: "People/Ada.md", subpath: "#Bio", x: 0, y: 0, width: 10, height: 10, extra: true },
-    { id: "b", type: "file", file: "People/Ada.md.png", x: 0, y: 0, width: 10, height: 10 },
-    { id: "c", type: "text", text: "[[People/Ada]]", x: 0, y: 0, width: 10, height: 10 },
-    { id: "d", type: "file", file: "Peoplex/Ada.md", x: 0, y: 0, width: 10, height: 10 },
-  ], edges: [{ id: "e", fromNode: "a", toNode: "c" }] });
-  const under = (path: string) => path === "People/Ada.md";
-  const next = retargetFileCards(source, under, () => "Team/Ada.md")!;
-  const board = JSON.parse(next);
-  expect(board.nodes.map((n: { file?: string }) => n.file)).toEqual(["Team/Ada.md", "People/Ada.md.png", undefined, "Peoplex/Ada.md"]);
-  expect(board.nodes[0]).toEqual({ id: "a", type: "file", file: "Team/Ada.md", subpath: "#Bio", x: 0, y: 0, width: 10, height: 10, extra: true });
-  expect(board.nodes[2].text).toBe("[[People/Ada]]");
-  expect(Object.keys(board)).toEqual(["future", "nodes", "edges"]);
-  expect(next.startsWith('{\n\t"future":1,\n\t"nodes":[\n\t\t{"id":"a"')).toBe(true);
-  expect(retargetFileCards(source, () => false, (p) => p)).toBeNull();
-  expect(retargetFileCards("{not json", under, (p) => p)).toBeNull();
-  expect(retargetFileCards("{}", under, (p) => p)).toBeNull();
+test("a moved file's cards follow it; every other byte of the board stays (S1208 SK)", () => {
+  // Unknown numbers past 2^53, integer-like keys, odd spacing and escapes: a parse and format
+  // would round, reorder or respace them.
+  const source = String.raw`{"9":1,"nodes":[
+  {"id":"a","type":"file","file":"People/Ada.md","subpath":"#Bio","x":0,"y":0,"width":10,"height":10,"big":9007199254740993},
+  { "id" : "b", "type":"file", "file":"People/Ada.md.png","x":0,"y":0,"width":10,"height":10},
+  {"id":"c","type":"text","text":"[[People/Ada]] \"People/Ada.md\"","file":"People/Ada.md","x":0,"y":0,"width":10,"height":10},
+  {"id":"d","type":"file","file":"Peoplex/Ada.md","x":0,"y":0,"width":10,"height":10},
+  {"id":"e","type":"file","file":"People\/Ada.md","x":0,"y":0,"width":10,"height":10,"2":"two","1":"one"}
+ ],"edges":[{"id":"e1","fromNode":"a","toNode":"c","label":"People/Ada.md"}],"future":1.50}`;
+  const next = retargetFileCards(source, "People/Ada.md", "Team/Ada.md")!;
+  expect(next).toBe(source.replace('"file":"People/Ada.md","subpath"', '"file":"Team/Ada.md","subpath"').replace('"file":"People\\/Ada.md"', '"file":"Team/Ada.md"'));
+  // A folder moves every card under it, and only those.
+  const folder = JSON.parse(retargetFileCards(source, "People", "Team")!);
+  expect(folder.nodes.map((n: { file?: string }) => n.file)).toEqual(["Team/Ada.md", "Team/Ada.md.png", "People/Ada.md", "Peoplex/Ada.md", "Team/Ada.md"]);
+  expect(retargetFileCards(source, "Nobody.md", "Somebody.md")).toBeNull();
+  expect(retargetFileCards('{"nodes":[{"type":"file","file":"People/Ada.md"}', "People/Ada.md", "X.md")).toBeNull();
+  expect(retargetFileCards('["People/Ada.md"]', "People/Ada.md", "X.md")).toBeNull();
+  expect(retargetFileCards('{"other":[{"type":"file","file":"People/Ada.md"}]}', "People/Ada.md", "X.md")).toBeNull();
 });

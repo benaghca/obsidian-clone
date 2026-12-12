@@ -3,14 +3,16 @@
 // rename retargets it instead of leaving a retry on the old path.
 
 import { createOwnedSaves, type OwnedHandle, type OwnedHooks } from "../ownedSave";
-import { retargetFileCards } from "./document";
 
 interface PendingCanvas {
   readonly path: string;
   /** Write the waiting edit now, if any. */
   save(): Promise<void>;
-  /** Point the board's file cards at moved files, as an edit. False while it is still loading. */
-  retarget?(under: (path: string) => boolean, swap: (path: string) => string): boolean;
+  /**
+   * Point the view's board and its undo and redo at moved files. `wrote`: the text a move just
+   * wrote to disk; a clean view that does not show it reads the board again.
+   */
+  retarget?(change: (text: string) => string | null, wrote: string | null): void;
 }
 
 const open = new Set<PendingCanvas>();
@@ -57,14 +59,24 @@ export function canvasesPending(which: (path: string) => boolean = () => true): 
 }
 
 /**
- * Point a board's file cards at moved files where this page holds the board: in its open
- * views (as an edit, saved as usual) or in its unsaved text. False when the board is only on
- * disk and has to be read and written there.
+ * A move changes a board this page holds: its unsaved text, once (false when there is none),
+ * then each open view's own board and history. No view edits the shared text for it, so a
+ * sibling split's older copy cannot replace another's unsaved edit (S1208 SK review r1).
  */
-export function retargetHeldCanvas(path: string, under: (path: string) => boolean, swap: (path: string) => string): boolean {
-  let held = false;
-  for (const canvas of open) if (canvas.path === path && canvas.retarget?.(under, swap)) held = true;
-  return held || owned.rewrite(path, (text) => retargetFileCards(text, under, swap));
+export function retargetHeldCanvas(path: string, change: (text: string) => string | null): boolean {
+  if (!owned.rewrite(path, change)) return false;
+  retargetCanvasViews(path, change, null);
+  return true;
+}
+
+/** Point every open view of `path` at moved files; see PendingCanvas.retarget. */
+export function retargetCanvasViews(path: string, change: (text: string) => string | null, wrote: string | null): void {
+  for (const canvas of [...open]) if (canvas.path === path) canvas.retarget?.(change, wrote);
+}
+
+/** Tell the vault about a write of `path` as the board's own: open views do not drop or reload. */
+export function echoCanvas(path: string, notify: () => void): void {
+  owned.echo(path, notify);
 }
 
 /** Dirty canvas text a vault reload has to keep. */

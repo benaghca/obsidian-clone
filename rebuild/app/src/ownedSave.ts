@@ -67,8 +67,10 @@ export interface OwnedSaves {
   discard(under: (path: string) => boolean): void;
   pending(which?: (path: string) => boolean): boolean;
   snapshot(): { path: string; text: string; gen: number }[];
-  /** Change the unsaved text of a path no view holds (null: no change). False when there is none. */
+  /** Change a path's unsaved text in place (null: no change). False when it has none. */
   rewrite(path: string, change: (text: string) => string | null): boolean;
+  /** Run `notify` as this path's own echo: its views neither drop nor reload for it. */
+  echo(path: string, notify: () => void): void;
 }
 
 function editorHook(owner: Owner): ViewHooks | null {
@@ -218,10 +220,17 @@ export function createOwnedSaves(delay: number): OwnedSaves {
 
     rewrite(path, change) {
       const owner = owners.get(path);
-      if (!owner || owner.dropped || !owner.disk.dirty || owner.stack.length) return false;
+      if (!owner || owner.dropped || !owner.disk.dirty) return false;
       const next = change(owner.slot.text);
       if (next !== null) owner.slot.text = next;
       return true;
+    },
+
+    echo(path, notify) {
+      const owner = owners.get(path);
+      if (!owner || owner.dropped || owner.echoing) { notify(); return; }
+      owner.echoing = true;
+      try { notify(); } finally { owner.echoing = false; }
     },
 
     snapshot() {

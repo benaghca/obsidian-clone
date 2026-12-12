@@ -5,16 +5,18 @@
 //
 //   node scripts/sb-day-vault.mjs /tmp/grove-s1208-<round>-<name> [today=YYYY-MM-DD]
 //
-// <dir> is replaced and must sit under /tmp/grove-s1208-<round>-* (SK's day uses it too).
+// <dir> is replaced. It must be SB's or SK's scratch, /tmp/grove-s1208-sb-* or
+// /tmp/grove-s1208-sk-*, directly in /tmp and not a symlink: other rounds' scratch is theirs.
 
 import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const dir = resolve(process.argv[2] ?? "");
-if (!/^\/tmp\/grove-s1208-[a-z0-9]+-[^/]+$/.test(dir)) {
-  console.error("usage: node scripts/sb-day-vault.mjs /tmp/grove-s1208-<round>-<name> [YYYY-MM-DD]");
+if (!/^\/tmp\/grove-s1208-(sb|sk)-[A-Za-z0-9._-]+$/.test(dir) || (existsSync(dir) && !lstatSync(dir).isDirectory())) {
+  console.error("usage: node scripts/sb-day-vault.mjs /tmp/grove-s1208-{sb,sk}-<name> [YYYY-MM-DD] (a directory, not a symlink)");
   process.exit(1);
 }
 const today = process.argv[3] ?? "2026-12-08";

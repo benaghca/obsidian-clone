@@ -23,7 +23,7 @@ import type { Workspace } from "../workspace";
 import { canvasReadOnly } from "./controls";
 import { canvasCards, editTextCard } from "./cards";
 import { canvasNavigation } from "./navigation";
-import { editCanvas, retargetFileCards } from "./document";
+import { editCanvas } from "./document";
 import { canvasEditing } from "./editing";
 import { opensWithName, spaceCardBody } from "./spacing";
 import { groupBackground } from "./groups";
@@ -68,8 +68,12 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   const host = ws.editors.viewOf(group).state.facet(editorHost)!;
   const world = h("div", { class: "canvas-world" });
   const el = h("div", { class: "view-content canvas-view", "aria-label": "Canvas", tabindex: "0" }, world);
-  let gone = false, generation = 0, loading = 0, source = "", loaded = false;
+  let gone = false, generation = 0, loading = 0, source = "";
   let undo: string[] = [], redo: string[] = [];
+  // Files moved while this view was open (S1208 SK). An undo or redo step takes them when it
+  // reaches a board text; one that already has a move is left as it is by it.
+  const moves: ((text: string) => string | null)[] = [];
+  const follow = (text: string | undefined) => text === undefined ? text : moves.reduce((t, change) => change(t) ?? t, text);
   let stopText: ((paint?: boolean) => void) | undefined;
   let selectAfterDraw: string | undefined, editAfterDraw: string | undefined, building = false, cancelAutoEdit = 0;
   const owned = attachCanvas(path, {
@@ -99,8 +103,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     if (canvasReadOnly.has(el)) return;
     stopText?.();
     const from = forward ? redo : undo, to = forward ? undo : redo;
-    let next = from.pop();
-    while (next === source) next = from.pop();
+    let next = follow(from.pop());
+    while (next === source) next = follow(from.pop());
     if (next === undefined) return;
     to.push(source); changed(next, true); el.focus({ preventScroll: true });
   }
@@ -154,15 +158,13 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   async function load() {
     if (owned.dirty) {
       source = owned.text(); undo = []; redo = [];
-      loaded = true;
       draw();
       return;
     }
     const mine = ++loading;
-    let text: string, read = true;
-    try { text = await api.readNote(owned.path()); } catch { text = ""; read = false; }
+    let text: string;
+    try { text = await api.readNote(owned.path()); } catch { text = ""; }
     if (gone || mine !== loading || owned.dirty) return;
-    loaded = read;
     if (text === source && world.childElementCount) return;
     owned.drop();
     source = text; undo = []; redo = [];
@@ -636,17 +638,21 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   const flush = () => { void save(); };
   window.addEventListener("beforeunload", flush);
   // A file or folder moved: the board's file cards follow it, undo and redo included (S1208 SK).
+  // The shared unsaved text and the disk are changed once, by the move (fileOps); this view only
+  // follows in its own model, so it never edits for the move.
   const untrack = trackCanvas({
     get path() { return owned.path(); },
     save: async () => { await save(); },
-    retarget(under, swap) {
-      if (!loaded) return false;
-      const move = (text: string) => retargetFileCards(text, under, swap) ?? text;
-      undo = undo.map(move);
-      redo = redo.map(move);
-      const next = retargetFileCards(source, under, swap);
-      if (next !== null) changed(next, true);
-      return true;
+    retarget(change, wrote) {
+      const next = change(source);
+      moves.push(change);
+      if (next !== null) {
+        source = next;
+        navigation.updateHistory(undo.some(text => text !== source), redo.some(text => text !== source));
+        void draw();
+      }
+      // A clean view that was still reading, or had not taken a change on disk yet, reads again.
+      if (wrote !== null && !owned.dirty && source !== wrote) void load();
     },
   });
   const unwatch = ws.vault.onModified(changedPath => {

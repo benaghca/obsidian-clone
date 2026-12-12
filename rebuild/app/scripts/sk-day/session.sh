@@ -56,11 +56,13 @@ up)
   ;;
 app)
   priv
-  VAULT=${2:-/tmp/grove-s1208-sk-vault}
-  case "$VAULT" in /tmp/grove-s1208-sk-*) ;; *) echo "vault must be under /tmp/grove-s1208-sk-"; exit 1;; esac
+  # The vault the app opens is the real path, checked here every time: a directory of mine
+  # directly in /tmp named grove-s1208-sk-*, reached through no symlink or "..".
+  VAULT=$(realpath -e -- "${2:-/tmp/grove-s1208-sk-vault}" 2>/dev/null) || { echo "no such vault"; exit 1; }
+  [[ "$VAULT" =~ ^/tmp/grove-s1208-sk-[A-Za-z0-9._-]+$ && -d "$VAULT" && -O "$VAULT" && ! -L "$VAULT" ]] || { echo "vault must be a directory of mine at /tmp/grove-s1208-sk-*"; exit 1; }
   [ -f "$RUN/app.pid" ] && kill "$(cat "$RUN/app.pid")" 2>/dev/null && sleep 1 || true
-  [ -f "$HOME2/config/com.benaghca.grove/config.json" ] || printf '{"vault":"%s"}' "$VAULT" > "$HOME2/config/com.benaghca.grove/config.json"
-  [ -n "${2:-}" ] && printf '{"vault":"%s"}' "$VAULT" > "$HOME2/config/com.benaghca.grove/config.json"
+  # Written each launch, so a saved choice from an earlier run is never reused unchecked.
+  printf '{"vault":"%s"}' "$VAULT" > "$HOME2/config/com.benaghca.grove/config.json"
   XDG_CONFIG_HOME=$HOME2/config XDG_DATA_HOME=$HOME2/data XDG_CACHE_HOME=$HOME2/cache \
     setsid "$BIN" >> "$RUN/app.log" 2>&1 &
   echo $! > "$RUN/app.pid"

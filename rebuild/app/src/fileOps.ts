@@ -5,7 +5,7 @@
 
 import { api, type FileEntry } from "./api";
 import { retargetFileCards } from "./canvas/document";
-import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, retargetHeldCanvas, saveCanvases, snapshotCanvases } from "./canvas/pending";
+import { discardCanvases, echoCanvas, holdCanvases, releaseCanvases, retargetCanvases, retargetCanvasViews, retargetHeldCanvas, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { trackWork } from "./editGate";
 import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
@@ -317,12 +317,15 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     now(() => retargetDrawings(under, swap));
     now(() => retargetHandoff(vault, under, swap));
     now(() => releaseSaves(ws, under));
+    // Boards follow in the order the moves landed, once the file list has this one (S1208 SK).
+    let listed!: () => void;
+    now(() => queueBoards(ws, from, to, vault, new Promise<void>((resolve) => { listed = resolve; })));
     await step(async () => {
       await flushHandoff();
       await flushSaves(ws, (p) => isUnder(p, to));
     });
     await step(() => ws.followMove(swap, epoch));
-    await step(() => retargetBoards(ws, under, swap, vault));
+    listed?.();
     // Asks first; the link updates the user accepts are tracked on their own (links/update.ts).
     await step(() => fileSettings.renamed(from, to, before, sources));
     return true;
@@ -332,35 +335,71 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
   }
 }
 
+let boardQueue: Promise<void> = Promise.resolve();
+
 /**
  * Point every board's file cards at a moved file or folder, as Obsidian does (S1208 SK): a
- * card left on the old path only says "File not found". A board this page holds changes as an
- * edit and saves as usual. Any other board is read and written back; a write that finds the
- * board changed since it was read reads it again.
+ * card left on the old path only says "File not found". The moves' updates run one after
+ * another, in the order the moves landed, so a quick second rename sees the first one's boards.
+ * A later move and a closing window wait for them. The rename itself does not.
  */
-async function retargetBoards(ws: Workspace, under: (path: string) => boolean, swap: (path: string) => string, vault: string) {
+function queueBoards(ws: Workspace, from: string, to: string, vault: string, listed: Promise<void>) {
+  const untrack = trackWork(`the boards that show “${fileName(to)}”`);
+  const run = boardQueue
+    .then(() => listed)
+    .then(() => retargetBoards(ws, from, to, vault))
+    .catch((err) => console.warn("Could not point the boards' file cards at the new path", err))
+    .finally(untrack);
+  boardQueue = run;
+  void track(writing, run);
+}
+
+async function retargetBoards(ws: Workspace, from: string, to: string, vault: string) {
+  const change = (text: string) => retargetFileCards(text, from, to);
   const boards = ws.vault.fileRefs().map((f) => f.path).filter((path) => /\.canvas$/i.test(path));
   const failed: string[] = [];
-  await Promise.all(boards.map(async (path) => {
-    if (retargetHeldCanvas(path, under, swap)) return;
-    for (let tries = 0; tries < 3; tries++) {
-      if (staleRoot(vault)) return;
-      let text: string;
-      try { text = await api.readNote(path); } catch { return; }
-      const next = retargetFileCards(text, under, swap);
-      if (next === null) return;
-      try {
-        await track(writing, writeVaultNote(path, next, () => ws.vault.written(path), undefined, vault, undefined, undefined, undefined, text));
-        return;
-      } catch (err) {
-        if (keptOtherVersion(err) !== null) return;
-        if (changedSinceRead(err) === null) break;
-      }
+  let next = 0;
+  // A few reads at a time: a vault with many boards does not flood the backend.
+  const worker = async () => {
+    while (next < boards.length) {
+      const path = boards[next++];
+      if (!(await retargetBoard(ws, path, change, vault))) failed.push(path);
     }
-    failed.push(path);
-  }));
+  };
+  await Promise.all(Array.from({ length: Math.min(4, boards.length) }, worker));
   // The move itself succeeded; such a board shows "File not found" on its card, as before.
   if (failed.length) console.warn(`Could not point the file cards of ${failed.join(", ")} at the new path`);
+}
+
+/**
+ * Unsaved text this page holds is the board's newest version: it is changed once, and saves as
+ * usual. Otherwise the board on disk is read and written back only over the text that was read;
+ * a board changed meanwhile is read again. False when it could not be written.
+ */
+async function retargetBoard(ws: Workspace, path: string, change: (text: string) => string | null, vault: string): Promise<boolean> {
+  if (retargetHeldCanvas(path, change)) return true;
+  for (let tries = 0; tries < 3; tries++) {
+    if (staleRoot(vault)) return true;
+    let text: string;
+    try { text = await api.readNote(path); } catch { return true; }
+    const next = change(text);
+    if (next === null) return true;
+    // Once the bytes land: an edit made in the board meanwhile takes the move too, open views
+    // follow in their own models, and the vault is told as the board's own write, so no view
+    // drops that edit or reloads for it.
+    const landed = () => echoCanvas(path, () => {
+      if (!retargetHeldCanvas(path, change)) retargetCanvasViews(path, change, next);
+      ws.vault.written(path);
+    });
+    try {
+      await writeVaultNote(path, next, landed, undefined, vault, undefined, undefined, undefined, text);
+      return true;
+    } catch (err) {
+      if (keptOtherVersion(err) !== null) return true;
+      if (changedSinceRead(err) === null) return false;
+    }
+  }
+  return false;
 }
 
 function holdSaves(ws: Workspace, under: (path: string) => boolean) {

@@ -40,7 +40,13 @@ export function probe(client = new URL('./probe-client.js', import.meta.url)) {
         if (url === '/__sh/ask' && req.method === 'POST') {
           const q = await body(req);
           const id = ++seq;
-          const timer = setTimeout(() => { pending.delete(id); json(res, { error: 'no answer in 20s' }); }, 20000);
+          // An expired question is forgotten: still queued, it would reach a page that comes back later.
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            const at = queue.findIndex((x) => x.id === id);
+            if (at >= 0) queue.splice(at, 1);
+            json(res, { error: 'no answer in 20s' });
+          }, 20000);
           pending.set(id, (r) => { clearTimeout(timer); json(res, r); });
           queue.push({ id, op: q.op, args: q.args ?? [] });
           hand();

@@ -1,3 +1,4 @@
+import { isUnder, movedPath } from "../paths";
 import type { CanvasEdge, CanvasNode } from "./model";
 
 // Keep raw records separate from the tolerant rendering projection. Only the
@@ -49,21 +50,67 @@ export function editCanvas(source: string, changed: CanvasNode[], deleted = new 
   return format(data);
 }
 /**
- * After a file or folder moved (`under` says whether a path moved, `swap` gives its new
- * path), point the board's file cards at the new paths, as Obsidian does. Null when no
- * card points at a moved file or the text is not a board. Other records are kept as they are.
+ * After `from` (a file or a folder) moved to `to`, point the board's file cards at the new
+ * paths, as Obsidian does (S1208 SK). Only the matched `file` strings are replaced: every other
+ * byte of the board stays as it was. Null when no card moved or the text is not a board.
  */
-export function retargetFileCards(source: string, under: (path: string) => boolean, swap: (path: string) => string): string | null {
-  let data;
-  try { data = JSON.parse(source); } catch { return null; }
-  if (!data || typeof data !== "object" || !Array.isArray(data.nodes)) return null;
-  let moved = false;
-  for (const n of data.nodes) {
-    if (n?.type !== "file" || typeof n.file !== "string" || !under(n.file)) continue;
-    n.file = swap(n.file);
+export function retargetFileCards(source: string, from: string, to: string): string | null {
+  // Most boards and most undo snapshots never mention the path: skip them without a parse. A
+  // board that escapes "/" or writes \u escapes can spell the path differently, so it is read.
+  if (!source.includes(JSON.stringify(from).slice(0, -1)) && !/\\[u/]/.test(source)) return null;
+  let cards: FileCard[];
+  try { cards = fileCards(source); } catch { return null; }
+  let out = source, moved = false;
+  for (const card of cards.reverse()) {
+    if (!isUnder(card.path, from)) continue;
+    out = out.slice(0, card.start) + JSON.stringify(movedPath(card.path, from, to)) + out.slice(card.end);
     moved = true;
   }
-  return moved ? format(data) : null;
+  return moved ? out : null;
+}
+
+interface FileCard { path: string; start: number; end: number }
+
+/** Where the `file` string of each file card in the top-level `nodes` array is in `text`. */
+function fileCards(text: string): FileCard[] {
+  const data = JSON.parse(text); // a broken board throws here, so the walk below sees valid JSON
+  if (!data || typeof data !== "object" || Array.isArray(data)) return [];
+  const cards: FileCard[] = [];
+  let i = 0;
+  const space = () => { while (i < text.length && " \t\n\r".includes(text[i])) i++; };
+  const string = () => { const start = i++; while (text[i] !== '"') i += text[i] === "\\" ? 2 : 1; i++; return start; };
+  // role: what the value is: the board, its nodes array, one node, or anything else.
+  const value = (role: "board" | "nodes" | "node" | "other"): void => {
+    space();
+    const c = text[i];
+    if (c === "{") {
+      i++;
+      let type: unknown, file: FileCard | null = null;
+      for (space(); text[i] !== "}"; space()) {
+        if (text[i] === ",") { i++; space(); }
+        const keyStart = string();
+        const key = JSON.parse(text.slice(keyStart, i)) as string;
+        space(); i++; space();
+        const at = i;
+        value(role === "board" && key === "nodes" ? "nodes" : "other");
+        if (role !== "node" || text[at] !== '"') continue;
+        if (key === "type") type = JSON.parse(text.slice(at, i));
+        else if (key === "file") file = { path: JSON.parse(text.slice(at, i)) as string, start: at, end: i };
+      }
+      i++;
+      if (role === "node" && type === "file" && file) cards.push(file);
+    } else if (c === "[") {
+      i++;
+      for (space(); text[i] !== "]"; space()) {
+        if (text[i] === ",") { i++; continue; }
+        value(role === "nodes" ? "node" : "other");
+      }
+      i++;
+    } else if (c === '"') string();
+    else while (i < text.length && !",}] \t\n\r".includes(text[i])) i++;
+  };
+  value("board");
+  return cards;
 }
 // Obsidian's tab-indented JSON: flat records on one line, nested records
 // expanded, compact scalar arrays, and no trailing newline.
