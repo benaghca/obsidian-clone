@@ -91,6 +91,9 @@ note "Twoclick" "when: 2026-12-02T08:15:37"
 note "Twobadpage" "when: 2026-12-02T08:13:37"
 note "Dayclick" "when: 2026-12-02T08:01:37"
 note "Twoclick4" "when: 2026-12-02T08:15:37"
+note "Spread" "when: 2026-12-02T08:15:37"
+note "Earlyyear" "when: 0001-12-02T08:15:37"
+note "Gbdayclick" "when: 2026-12-02T08:01:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -144,7 +147,7 @@ pointer move 1000 700; sleep 0.5
 shot typed-open
 if [ -n "${LOCATE:-}" ]; then echo "located; stopping"; exit 0; fi
 # The field's parts (MM/DD/YYYY here) on the first property row, and a place in the body to click away to.
-MONTH="636 212" DAY="658 212" YEAR="690 212" MINUTE="745 212" ICON="615 212" AWAY="900 500"
+MONTH="636 212" DAY="658 212" YEAR="690 212" HOUR="723 212" MINUTE="745 212" ICON="615 212" AWAY="900 500"
 # One case: open the note, click a part, Escape for the calendar, then the keys (one wtype keyboard,
 # kept connected while the shot is taken), then a click away; the saved value is read from disk.
 case_() {
@@ -383,6 +386,25 @@ wait $typing
 tap $AWAY; sleep 1.2
 shot Twoclick4-away
 check Twoclick4 2026-01-05T08:15:37 when
+# Review r16: the year cleared from a part not known (a click at the month's left edge, which Grove doesn't
+# place; Right, Right), then a click and a digit in each of month, day, hour and minute while the year is
+# blank (Escape after each click), then a click on the year and 2027. One keyboard: each tap is about a
+# second before its Escape. 2027-01-02T03:04:37, written on leaving.
+open Spread
+tap 628 212; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -k Right -k Right -k BackSpace -s 2000 -k Escape -d 120 1 -s 2000 -k Escape -d 120 2 -s 2000 -k Escape -d 120 3 -s 2000 -k Escape -d 120 4 -s 2000 -k Escape -d 120 2027 -s 6000 -k Shift_L & typing=$!
+sleep 0.8
+for at in "$MONTH" "$DAY" "$HOUR" "$MINUTE" "$YEAR"; do tap $at; sleep 1.8; done
+shot Spread-typed
+mid Spread "before leaving" 2026-12-02T08:15:37 when
+wait $typing
+tap $AWAY; sleep 1.2
+shot Spread-away
+check Spread 2027-01-02T03:04:37 when
+# Review r16: a year before 1000. The field draws 0001 (Intl writes 1), so Grove measures nothing and the
+# click on the hour isn't placed; 11 typed there is the hour's.
+case_ Earlyyear "$HOUR" "-d 120 11" when; check Earlyyear 0001-12-02T11:15:37 when
 # The calendar driven by keys (each key its own wtype keyboard). While it is open the page gets no key
 # events. Five Tabs, then Down and Right, change nothing; Space then works its previous-month button: the
 # field gets input and change with no key (11/02, then 11/30), a choice, written at once. Return after it
@@ -556,5 +578,19 @@ wait $typing
 tap $AWAY; sleep 1.2
 shot Gbclick-away
 check Gbclick 2026-12-02T08:15:37 when
+# Review r16: Dayclick in this layout (the day first): the day begun with 0, a click on the day again,
+# Escape, Backspace, 1. December 1, written on leaving.
+open Gbdayclick
+tap $MONTH; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -k BackSpace -d 120 0 -s 3000 -k Escape -s 600 -k BackSpace -d 120 1 -s 6000 -k Shift_L & typing=$!
+sleep 1.5
+tap $MONTH; sleep 3
+shot Gbdayclick-typed
+mid Gbdayclick "before leaving" 2026-12-02T08:01:37 when
+wait $typing
+tap $AWAY; sleep 1.2
+shot Gbdayclick-away
+check Gbdayclick 2026-12-01T08:01:37 when
 echo "done: $OUT"
 exit $FAILED

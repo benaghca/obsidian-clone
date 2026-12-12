@@ -1099,6 +1099,54 @@ describe("typing a date as digits", () => {
       c.blur();
       expect(c.written).toEqual(["2026-01-05T08:15:37"]);
     });
+    // Review r16: the year cleared with the field's part not known (reached by Tab), then a click and a
+    // digit in each of month, day, hour and minute, then a click and 2027 in the year: every replay state
+    // that fits so far is carried to the end, so the whole edit is written.
+    test("the year cleared, a click and a digit in four other parts, then 2027 in the year: written", () => {
+      const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+      c.key("Backspace", "", true);
+      for (const digit of "1234") {
+        c.click();
+        c.key("Escape");
+        c.key(digit, "", true);
+      }
+      c.click();
+      c.key("Escape");
+      c.key("2", "0002-01-02T03:04:37", true);
+      c.key("0", "0020-01-02T03:04:37", true);
+      c.key("2", "0202-01-02T03:04:37", true);
+      expect(c.partial()).toBe(true);
+      c.key("7", "2027-01-02T03:04:37", true);
+      expect(c.partial()).toBe(false);
+      c.blur();
+      expect(c.written).toEqual(["2027-01-02T03:04:37"]);
+    });
+    // The work a key costs is bounded (40000 ways looked at; past that the replay gives up: every part
+    // wrong, leaving goes back). The year cleared, then clicks each with a digit (on AM/PM, which takes
+    // none), then 2027 in the year: worked out and written, no key taking more than a few milliseconds.
+    for (const [pairs, kept] of [[12, true], [40, true]] as const) {
+      test(`${pairs} clicks with a digit while the field has no value, then the year: each key quick, ${kept ? "written" : "not written"}`, () => {
+        const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+        c.key("Backspace", "", true);
+        let slowest = 0;
+        const timed = (fn: () => void) => {
+          const start = performance.now();
+          fn();
+          slowest = Math.max(slowest, performance.now() - start);
+        };
+        for (let i = 0; i < pairs; i++) {
+          timed(() => c.click());
+          timed(() => c.key(String(i % 10), "", false));
+        }
+        timed(() => c.click());
+        for (const [digit, shows] of [["2", "0002"], ["0", "0020"], ["2", "0202"], ["7", "2027"]]) timed(() => c.key(digit, `${shows}-12-02T08:15:37`, true));
+        console.log(`${pairs} clicks with a digit, then the year: slowest key ${slowest.toFixed(1)}ms`);
+        expect(slowest).toBeLessThan(100);
+        expect(c.partial()).toBe(!kept);
+        c.blur();
+        expect(c.written).toEqual(kept ? ["2027-12-02T08:15:37"] : []);
+      });
+    }
     test("a full month, Right (the field may have moved on by itself), the day cleared, 05: written", () => {
       const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
       c.click();
