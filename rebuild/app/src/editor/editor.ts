@@ -20,6 +20,7 @@ import { type EditorHost, editorHost } from "./host";
 import { livePreview } from "./livePreview";
 import { propertiesBlock } from "./properties";
 import { readingMode } from "./render";
+import { readingPaging } from "./readingPage";
 import { sourceMode } from "./sourceMode";
 import { markdownSyntax } from "./syntax";
 import { tableKeys, tableUpdates } from "./tables";
@@ -77,6 +78,7 @@ export const VIEW_MODES: Record<ViewMode, Extension> = {
     blocks,
     propertiesBlock,
     readingMode.of(true),
+    readingPaging,
     tableUpdates,
     EditorView.editable.of(false),
     EditorView.contentAttributes.of({ tabindex: "0" }),
