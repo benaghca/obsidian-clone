@@ -465,14 +465,14 @@ const graphemes = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.
 /** Whether the scan uses `Intl.Segmenter` (the tests turn it off to check the fallback). */
 export const scan = { native: true };
 /** User-visible characters of a run: a base with its marks, a joined emoji, a flag (regional indicators pair up from the
- *  start of the run), a pair. Without `Intl.Segmenter` (or with `native` false, for the tests), marks, joiners, skin
+ *  start of the run), a pair. Without `Intl.Segmenter` (or with `native` false, for the tests), marks, joiners (and the pictograph they join), skin
  *  tones, variation selectors and emoji tags stay with the character before them. */
 export function splitClusters(text: string, native = true): string[] {
   if (graphemes && native) return Array.from(graphemes.segment(text), (part) => part.segment);
   const out: string[] = [];
   for (const ch of text) {
     const last = out[out.length - 1];
-    if (last && (/^[\p{M}\p{Emoji_Modifier}\u200d\ufe0f\u{E0020}-\u{E007F}]/u.test(ch) || last.endsWith("\u200d") || (/^\p{Regional_Indicator}$/u.test(ch) && /^\p{Regional_Indicator}$/u.test(last)))) out[out.length - 1] += ch;
+    if (last && (/^[\p{M}\p{Emoji_Modifier}\u200d\ufe0f\u{E0020}-\u{E007F}]/u.test(ch) || (last.endsWith("\u200d") && /^\p{Extended_Pictographic}/u.test(ch)) || (/^\p{Regional_Indicator}$/u.test(ch) && /^\p{Regional_Indicator}$/u.test(last)))) out[out.length - 1] += ch;
     else out.push(ch);
   }
   return out;
