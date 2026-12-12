@@ -243,9 +243,12 @@ The competing-modal check now asserts that the one modal open is Settings (`.mod
   - recents after the restart
   - the PDF page count, and the blank-page control's page count, both 2 pages
   - both Escape-focus checks
-  - the four Manage vaults retry checks
+  - the four Manage vaults retry checks: the original three, plus the A-then-B block's "the refusal asks again"
 
-  The new A-then-B and early-key checks pass there. On 3f02350f a refusal never reopens a prompt, and the press on the vault name already moved focus off the note.
+  The A-then-B block's other checks pass there, and so does the early-key check (clarified in review r3):
+  - "notes A and B are side by side" and "the Create request is pending" are setup checks.
+  - The final typing check ("the keys go to note B") passes trivially: with no prompt reopened, B keeps the focus the click gave it.
+  - The early-key check passes because on 3f02350f the press on the vault name already moved focus off the note.
 
 ### Net change for r2
 
@@ -256,3 +259,100 @@ The competing-modal check now asserts that the one modal open is Settings (`.mod
 - **Scripts:**
   - new `scripts/pdf-text.mjs` (112 lines)
   - `scripts/test-s1208-sp.mjs` (blank-page control, A-then-B, early keys, the Settings and notice checks)
+
+## Review r3 fixes
+
+Codex review r3 of 40c36684 gave FAIL with two blockers, two should-fix items and a nit. All five are fixed.
+
+### Blocker 1: an unreadable PDF no longer stops the vault checks
+
+- **Deferred results.** The PDF part of `test-s1208-sp.mjs` now puts its results in a list instead of calling `check` at once. A reader error, a rejected `Page.printToPDF` and a failed content check each become an entry in that list. The list is reported with `check` only at the very end, after every vault and focus check has run.
+- **Cleanup.** The export and the print run inside `try … finally`. `finally` removes the blank-control element, releases the held print (`window.__release`) and resets the emulated media, so a failure part-way leaves no print state behind. "The print state is cleared after the export" is still checked.
+- **Dumps.** With `SP_PDF_DUMP=<dir>` set, the test writes each PDF it reads to `<dir>/note.pdf` and `<dir>/blank.pdf`, so a reader failure can be looked at by hand.
+
+### Blocker 2: a malformed PDF cannot hang the reader, and nothing unreadable is dropped silently
+
+`scripts/pdf-text.mjs` is rewritten. Anything it cannot read for certain throws a `PdfError` naming the object, instead of being guessed at or skipped:
+- **Every object needs its `endobj`.** The scanner always moves past the object it just read, so it always makes progress. A file cut inside an object fails with "object N has no endobj".
+- **Lengths.** `/Length` is read as a whole token: `/Length 123` directly, or `/Length 123 0 R` as a reference. References are resolved after all objects are read, so `123 0 R` is no longer read as 12. A length that runs past the end of the file, or one not followed by `endstream`, fails.
+- **Filters.** Only an unfiltered stream or `FlateDecode` is accepted. A stream that does not inflate fails, where before it was replaced by an empty stream. Object streams (`/Type /ObjStm`) fail as unsupported.
+- **Fonts.** A ToUnicode CMap must have a single code width. A code with no Unicode mapping fails.
+- **Self-checks.** The test builds small PDFs by hand and runs the reader on them first. Each broken case must fail within 2 s, and all of them fail in 0–2 ms:
+  - a `/Length` past the end of the file
+  - a file cut inside an object
+  - a Flate stream that does not inflate
+  - an unmapped code
+  - an object stream
+
+### Should-fix 1: the negative control proves the reader works, and only drawn text counts
+
+- **What the reader counts.** It reads only what each page draws:
+  - Each `/Type /Page` is read through its own `/Contents` (a reference or an array) and its own `/Resources`. Inherited resources are rejected as unsupported.
+  - Fonts come from those resources. A `Tf` naming a font not in them fails.
+  - Form XObjects count only when the page draws them with `Do`, read with the form's own resources, nested at most 8 deep.
+  - Text in rendering mode 3 or 7 (invisible) is skipped. `q`/`Q` save and restore that state.
+- **Self-checks of this:**
+  - a page's plain text is read ("Hello")
+  - invisible text is not counted
+  - a form the page never draws is not counted
+  - a form drawn with `Do` is counted
+  - a multi-digit indirect `/Length` reads the whole stream
+- **The control.** The blank-control PDF must pass all of these:
+  - it reads with no error
+  - it is one page
+  - it holds the title ("Fills a page") as a positive marker
+  - it holds neither the first nor the last paragraph
+
+  A reader that fails, or reads nothing, therefore fails the control.
+
+### Should-fix 2: a return target removed before the retry still falls back to the active note
+
+- **Cause.** `openPrompt` used to swap an explicit `returnFocus` that had left the page for `document.activeElement`. If A's editor was removed while Create was pending, that was the body. The close handler then treated the prompt as opened from the page, so Escape left focus nowhere.
+- **Target kept.** `src/shell/prompt.ts` now keeps an explicit `returnFocus` as given, even if it is detached. "Opened from the page" means only that no target was given and the body had focus.
+- **`focusInto` on close.** It focuses an element only if it is connected, has client rects and has computed `visibility: visible`, then confirms that focus actually landed there. The target is tried first. If it cannot take focus, the fallback is tried through the same test, so a hidden or detached fallback is never "focused" either.
+- **Regression case, with real clicks and keys:**
+  - Caret in note A (alone in its pane), Manage vaults → Create on the current vault's path (held), Enter.
+  - A's tab is closed with its close button, which removes A's editor. Then a click on the vault name and Escape, which leave the body focused with B's pane active.
+  - The request is released and the prompt asks again. Escape, then `rm`: B reads `beta linezqrm`.
+- **`visibility: hidden`, checked directly on `openPrompt`:**
+  - a target hidden this way hands Escape's focus to the fallback
+  - a hidden fallback is not focused either
+  - a prompt opened with nothing focused stays on the body
+- `vaultSwitcher.ts` and `folderPrompt.ts` needed no change: they already carry the detached target and pass the fallback.
+
+### Nit
+
+The r2 report of which new checks pass on 3f02350f is spelled out above (end of "Review r2 fixes"). The test's comment on the A-then-B block now says why the setup checks, the final typing check and the early-key check pass there too.
+
+### Results for r3
+
+All runs went through gheavy, one at a time.
+- **Fixed tree:**
+  - `tsc --noEmit` passes.
+  - `test-s1208-sp.mjs` passes all 42 checks: the 39 from the first r3 run, plus the three `visibility: hidden` checks added after it.
+  - `test-s1208-si.mjs` passes.
+- **The deferral, shown by accident.** In one run the dump folder for `SP_PDF_DUMP` did not exist, so writing the PDF threw. The PDF part then failed, as one deferred result reported at the end, and the other 37 checks all ran and passed. The dump now creates its folder, and a failed dump only logs a line.
+- **Reader on real PDFs:**
+  - Chromium's (Skia) PDFs of the note and of the blank control read with no unsupported content.
+  - The real-app WebKit/Cairo PDFs read too: the fixed one, and the earlier two-page one, whose page 2 reads as empty.
+- **Full suite:** all 136 `pretest`/`test`/`posttest` commands, run with the r3 tree before the three `visibility: hidden` checks were added.
+  - 131 passed.
+  - test-r27a, test-r27g, test-canvas-notes and test-math failed; these four are known on main.
+  - test-bases-card-links failed once on its timed "a notice when the found note cannot be loaded" wait, the same flake as in r1. Rerun alone, it passed.
+- **On 3f02350f's sources** (six source files swapped in, then put back by the script): `test-s1208-sp.mjs` fails 12 of 42 checks:
+  - recents after the restart
+  - both Escape-focus checks
+  - the three retry checks of the original flow
+  - "the refusal asks again" in the A-then-B block, and again in the removed-target block
+  - the removed-target block's "Escape gives the keyboard to the active note, B"
+  - the `visibility: hidden` target check
+  - the PDF page count, and the blank control (2 pages there)
+
+  The other two `openPrompt` checks pass there too: base never focuses a hidden fallback, and a prompt opened from the body stays there.
+
+### Net change for r3
+
+- **Source:** `src/shell/prompt.ts` +21 −7.
+- **Scripts:**
+  - `scripts/pdf-text.mjs` rewritten (214 lines)
+  - `scripts/test-s1208-sp.mjs`: deferred PDF results and cleanup, the reader fixtures, the removed-target case and the `openPrompt` focus checks

@@ -9,8 +9,37 @@
 // 3. Export to PDF prints a note that fills most of a page on one page: the editor's 50vh of
 //    scroll-past-end space is not printed. Export's print state is held open and Chromium prints
 //    it (Page.printToPDF); before, the PDF had a blank second page.
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { pdfText, squash } from './pdf-text.mjs';
 import { withBrowser, sleep } from './browser.mjs';
+
+/**
+ * A small PDF for the reader's own checks (review r3): one page drawing `content` with a Type1 font
+ * whose ToUnicode maps the printable ASCII codes, plus the variations the checks name.
+ */
+function fixturePdf({ content = 'BT /F1 12 Tf (Hello) Tj ET', unusedForm, drawnForm, indirectLength, lengthPastEnd, truncate, badFlate, objStm } = {}) {
+  const parts = ['%PDF-1.4\n'];
+  const obj = (id, body) => parts.push(`${id} 0 obj\n${body}\nendobj\n`);
+  const stream = (id, data, extra = '') => obj(id, `<< /Length ${Buffer.byteLength(data, 'latin1')}${extra} >>\nstream\n${data}\nendstream`);
+  const forms = unusedForm || drawnForm ? ' /XObject << /Fm1 7 0 R >>' : '';
+  obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+  obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+  obj(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 5 0 R >>${forms} >> /Contents 4 0 R >>`);
+  const page = drawnForm ? `${content} /Fm1 Do` : content;
+  if (indirectLength) {
+    obj(4, `<< /Length ${indirectLength} 0 R >>\nstream\n${page}\nendstream`);
+    obj(indirectLength, String(Buffer.byteLength(page, 'latin1')));
+  } else if (lengthPastEnd) obj(4, `<< /Length 99999 >>\nstream\n${page}\nendstream`);
+  else if (badFlate) obj(4, `<< /Length 12 /Filter /FlateDecode >>\nstream\nnot deflated\nendstream`);
+  else stream(4, page);
+  obj(5, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>');
+  stream(6, '/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfrange\n<20> <7E> <0020>\nendbfrange\nendcmap\nend\nend');
+  if (forms) stream(7, 'BT /F1 12 Tf (Form) Tj ET', ' /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /Font << /F1 5 0 R >> >>');
+  if (objStm) stream(8, '9 0 << /Ghost true >>', ' /Type /ObjStm /N 1 /First 4');
+  parts.push('trailer\n<< /Root 1 0 R >>\n%%EOF\n');
+  const pdf = parts.join('');
+  return Buffer.from(truncate ? pdf.slice(0, pdf.indexOf('stream\n') + 9) : pdf, 'latin1');
+}
 
 await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check }) => {
   const type = async (text) => {
@@ -53,46 +82,70 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check
   check(after[0] === picks[1].name && after[1] === picks[0].name, `after the restart the empty switcher still lists them, most recent first (${JSON.stringify(after)})`);
 
   // ----- 3. Export to PDF has no blank last page -----
+  // The PDF checks are recorded here and reported at the end, after the vault checks, so a PDF the
+  // reader cannot read never stops the checks that do not depend on it (S1208 SP review r3).
+  const pdfResults = [];
+  const later = (ok, message) => pdfResults.push([!!ok, message]);
+  // The reader itself, on small PDFs built here: it must read what a page draws, skip what it does
+  // not draw, and refuse (never hang on) a stream or mapping it cannot read.
+  const tryRead = (bytes) => { try { return { text: squash(pdfText(bytes).pages.join('\n')) }; } catch (err) { return { error: err.message }; } };
+  later(tryRead(fixturePdf({})).text === 'Hello', 'the PDF reader reads a page\'s text (Hello)');
+  later(tryRead(fixturePdf({ content: 'BT /F1 12 Tf (Hello) Tj 3 Tr (Ghost) Tj 0 Tr (!) Tj ET' })).text === 'Hello!', 'text drawn in rendering mode 3 (invisible) is not counted');
+  later(tryRead(fixturePdf({ unusedForm: true })).text === 'Hello', 'text in a form the page never draws is not counted');
+  later(tryRead(fixturePdf({ drawnForm: true })).text === 'HelloForm', 'text in a form the page draws with Do is counted');
+  later(tryRead(fixturePdf({ indirectLength: 123 })).text === 'Hello', 'a /Length given as a multi-digit indirect object (123 0 R) reads the whole stream');
+  for (const [broken, what] of [[{ lengthPastEnd: true }, '/Length past the end of the file'], [{ truncate: true }, 'a file cut inside an object'], [{ badFlate: true }, 'a Flate stream that does not inflate'], [{ content: 'BT /F1 12 Tf <01> Tj ET' }, 'a code its font cannot map'], [{ objStm: true }, 'an object stream']]) {
+    const started = Date.now();
+    const read = tryRead(fixturePdf(broken));
+    later(read.error && Date.now() - started < 2000, `the PDF reader refuses ${what} at once (${JSON.stringify(read)})`);
+  }
+
   // Twelve short paragraphs: about 620px, well inside a Letter page (about 980px inside the
   // margins), so 50vh more spills onto a second page. The check below says how tall the note is.
   const body = Array.from({ length: 12 }, (_, i) => `Paragraph ${i + 1} of a note that fills most of one page.`).join('\n\n');
   await open('SP/Fills a page.md', `# Fills a page\n\n${body}\n`, 400);
-  await run(async () => {
-    const { api } = await import('/src/api.ts');
-    window.__printed = new Promise((resolve) => { api.printPdf = () => new Promise((release) => { window.__release = release; resolve(true); }); });
-    const { commands } = await import('/src/commands.ts');
-    commands.run('workspace:export-pdf');
-    await window.__printed;
-  });
-  await send('Emulation.setEmulatedMedia', { media: 'print' });
-  await sleep(200);
-  const page = await run(() => {
-    const content = document.querySelector('.print-target .cm-content');
-    const last = [...document.querySelectorAll('.print-target .cm-line')].at(-1);
-    return { printing: document.body.classList.contains('is-printing'), pad: content && getComputedStyle(content).paddingBottom, text: last?.getBoundingClientRect().bottom ?? 0, doc: document.documentElement.scrollHeight };
-  });
-  // The PDF Chromium prints, its page count, and the text it shows (scripts/pdf-text.mjs, plain
-  // Node: S1208 SP review r2): an empty or cut page must not pass for the note (review r1).
-  const printPdf = async () => {
-    const bytes = Buffer.from((await send('Page.printToPDF', { printBackground: true })).data, 'base64');
-    let text = '';
-    try { text = squash(pdfText(bytes)); } catch (err) { text = `(unreadable: ${err.message})`; }
-    return { pages: (bytes.toString('latin1').match(/\/Type\s*\/Page[^s]/g) || []).length, text };
-  };
-  const { pages, text: printed } = await printPdf();
-  // The same check must fail on an empty page: the note's lines hidden, the page printed again.
-  await run(() => document.head.append(Object.assign(document.createElement('style'), { id: 'sp-blank', textContent: '.print-target .cm-content { visibility: hidden !important; }' })));
-  const blank = await printPdf();
-  await run(() => document.getElementById('sp-blank')?.remove());
-  await send('Emulation.setEmulatedMedia', { media: '' });
-  await run(() => window.__release());
-  await sleep(200);
-  check(page.text < 900, `the note itself fits on one page (${page.text}px)`);
-  const holdsNote = (text) => text.includes(squash('Paragraph 1 of a note')) && text.includes(squash('Paragraph 12 of a note that fills most of one page.'));
-  check(printed.includes(squash('Fills a page')) && holdsNote(printed), `the PDF holds the note, its last paragraph included (${JSON.stringify(printed.slice(-120))})`);
-  check(blank.pages === 1 && !holdsNote(blank.text), `the same check fails on a one-page PDF with the note's lines hidden (${blank.pages} pages, ${JSON.stringify(blank.text.slice(-120))})`);
-  check(page.printing && pages === 1, `a note filling most of a page exports to one page (${pages} pages; ${JSON.stringify(page)})`);
-  check(await run(() => !document.body.classList.contains('is-printing') && !document.querySelector('.print-target')), 'the print state is cleared after the export');
+  let page = {}, printed = { pages: 0, error: 'not printed' }, blank = { pages: 0, error: 'not printed' };
+  try {
+    await run(async () => {
+      const { api } = await import('/src/api.ts');
+      window.__printed = new Promise((resolve) => { api.printPdf = () => new Promise((release) => { window.__release = release; resolve(true); }); });
+      const { commands } = await import('/src/commands.ts');
+      commands.run('workspace:export-pdf');
+      await window.__printed;
+    });
+    await send('Emulation.setEmulatedMedia', { media: 'print' });
+    await sleep(200);
+    page = await run(() => {
+      const content = document.querySelector('.print-target .cm-content');
+      const last = [...document.querySelectorAll('.print-target .cm-line')].at(-1);
+      return { printing: document.body.classList.contains('is-printing'), pad: content && getComputedStyle(content).paddingBottom, text: last?.getBoundingClientRect().bottom ?? 0, doc: document.documentElement.scrollHeight };
+    });
+    // The PDF Chromium prints: its pages and the text each draws (scripts/pdf-text.mjs, plain Node).
+    const printPdf = async (name) => {
+      let bytes;
+      try { bytes = Buffer.from((await send('Page.printToPDF', { printBackground: true })).data, 'base64'); } catch (err) { return { pages: 0, error: `printToPDF failed: ${err.message}` }; }
+      const dump = process.env.SP_PDF_DUMP;
+      if (dump) try { mkdirSync(dump, { recursive: true }); writeFileSync(`${dump}/${name}.pdf`, bytes); } catch (err) { console.log(`(could not keep ${name}.pdf: ${err.message})`); }
+      try { const read = pdfText(bytes); return { pages: read.pages.length, text: read.pages.map(squash) }; } catch (err) { return { pages: 0, error: err.message }; }
+    };
+    printed = await printPdf('note');
+    // The same check must fail on an empty page: the note's lines hidden, the page printed again.
+    await run(() => document.head.append(Object.assign(document.createElement('style'), { id: 'sp-blank', textContent: '.print-target .cm-content { visibility: hidden !important; }' })));
+    blank = await printPdf('blank');
+  } catch (err) {
+    later(false, `Export to PDF ran to the print (${err.message})`);
+  } finally {
+    // Whatever happened above, the export is let go and the page is back to normal.
+    await run(() => { document.getElementById('sp-blank')?.remove(); window.__release?.(); window.__release = null; }).catch(() => {});
+    await send('Emulation.setEmulatedMedia', { media: '' }).catch(() => {});
+    await sleep(200);
+  }
+  const title = squash('Fills a page'), first = squash('Paragraph 1 of a note'), last = squash('Paragraph 12 of a note that fills most of one page.');
+  later(page.text < 900, `the note itself fits on one page (${page.text}px)`);
+  later(!printed.error && printed.text[0].includes(title) && printed.text[0].includes(first) && printed.text[0].includes(last), `the PDF's page holds the note, its last paragraph included (${JSON.stringify(printed.error ?? printed.text[0].slice(-120))})`);
+  later(!blank.error && blank.pages === 1 && blank.text[0].includes(title) && !blank.text[0].includes(first) && !blank.text[0].includes(last), `the same check fails on a one-page PDF with the note's lines hidden, which the reader does read (its title) (${JSON.stringify(blank.error ?? { pages: blank.pages, text: blank.text })})`);
+  later(page.printing && printed.pages === 1, `a note filling most of a page exports to one page (${printed.pages} pages; ${JSON.stringify(page)})`);
+  later(await run(() => !document.body.classList.contains('is-printing') && !document.querySelector('.print-target')), 'the print state is cleared after the export');
 
   // ----- 2. Manage vaults asks again after a refused path -----
   const prompt = () => run(() => ({
@@ -155,7 +208,8 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check
 
   // Review r2: Create from note A; while the request runs, a click into note B in the other pane.
   // Escape on the prompt asked again gives the keyboard to B (where the user put it), and typing
-  // edits B, not A.
+  // edits B, not A. On 3f02350f the "asks again" check fails (a refusal is only a notice there),
+  // while the typing check passes trivially: B keeps the focus the click gave it.
   await run(async () => {
     const { api } = await import('/src/api.ts');
     await api.createNote('SP/Note A.md', 'alpha line\n');
@@ -195,7 +249,79 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check
   await sleep(200);
   const typed = await docs();
   check(typed.b.includes('beta linezq') && !typed.a.includes('zq'), `after Escape the keys go to note B, the one clicked while waiting, and note A is untouched (${JSON.stringify(typed)})`);
+
+  // Review r3: the note the prompt would give focus back to is gone by the time the refusal comes
+  // back, and the page has nothing focused. Create from A; while it runs, A's tab is closed with its
+  // close button (its pane and editor go: B's pane takes focus), then a click on the vault name and
+  // Escape leave focus on the page. Escape on the prompt asked again must give the keyboard to the
+  // active note, B, not leave it on the page (where the next keys would go nowhere).
+  await click(paneA);
+  const leftTabs = await run(() => ws.groups().find((g) => g.active.path === 'SP/Note A.md')?.tabs.length ?? 0);
+  check(leftTabs === 1, `note A's pane has only A's tab, so closing it removes A's editor (${leftTabs})`);
+  await openCreate();
+  await type(here.path);
+  await press('Enter');
+  for (let i = 0; i < 60 && !(await evaluate('!!window.__releaseCreate')); i++) await sleep(50);
+  const closeA = await run(() => {
+    const header = [...document.querySelectorAll('.workspace-tab-header')].find((el) => el.textContent.includes('Note A'));
+    const button = header?.querySelector('.workspace-tab-header-inner-close-button');
+    if (!button) return null;
+    const r = button.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  });
+  check(!!closeA, 'note A\'s tab has a close button');
+  if (closeA) await click(closeA);
+  await sleep(200);
+  await click('.vault-switcher');
+  await press('Escape');
+  await sleep(100);
+  const waiting = await run(() => ({
+    body: document.activeElement === document.body,
+    aGone: ![...document.querySelectorAll('.cm-content')].some((el) => el.textContent.includes('alpha line')),
+    pending: !!window.__releaseCreate,
+    active: ws.active.path,
+  }));
+  check(waiting.body && waiting.aGone && waiting.pending && waiting.active === 'SP/Note B.md', `while Create is pending, A's editor is gone, B's pane is active and nothing has focus (${JSON.stringify(waiting)})`);
+  await run(() => window.__releaseCreate());
+  p = await until((x) => x.open && (x.note ?? '').includes('Could not create vault'), 'asked again after A was closed');
+  check(p.open, `the refusal asks again after A's pane closed (${JSON.stringify(p)})`);
+  await press('Escape');
+  await until((x) => !x.open, 'closed');
+  const focusB = await run(() => ({ inB: !!document.activeElement?.closest('.cm-editor')?.textContent.includes('beta line'), body: document.activeElement === document.body }));
+  await type('rm');
+  await sleep(200);
+  const typedB = await docs();
+  check(focusB.inB && !focusB.body && typedB.b.includes('rm'), `Escape gives the keyboard to the active note, B, when A's editor is gone, and typing edits B (${JSON.stringify({ ...focusB, b: typedB.b })})`);
   await run(async () => { const { api } = await import('/src/api.ts'); api.createVault = window.__createVault; window.__releaseCreate = null; });
+
+  // Review r3: the prompt's own rules for where Escape sends focus. A target hidden with
+  // `visibility: hidden` keeps its boxes but cannot take focus, so the fallback stands in; a hidden
+  // fallback is not used either; a prompt opened from the page itself (nothing focused) is not
+  // given the fallback.
+  const escapeTo = async (setup) => {
+    await run(async (setup) => {
+      const { openPrompt } = await import('/src/shell/prompt.ts');
+      for (const id of ['sp-target', 'sp-fallback']) document.getElementById(id)?.remove();
+      const make = (id, hidden) => { const el = document.createElement('input'); el.id = id; if (hidden) el.style.visibility = 'hidden'; document.body.append(el); return el; };
+      const target = make('sp-target', setup.targetHidden), fallback = make('sp-fallback', setup.fallbackHidden);
+      if (setup.fromBody) (document.activeElement)?.blur?.();
+      openPrompt({ placeholder: 'sp focus', instructions: [], items: () => [], render() {}, choose() {}, emptyText: '', ...(setup.fromBody ? {} : { returnFocus: target }), fallbackFocus: () => fallback });
+    }, setup);
+    await press('Escape');
+    await sleep(50);
+    return run(() => {
+      const id = document.activeElement?.id || (document.activeElement === document.body ? 'body' : document.activeElement?.className || '?');
+      for (const x of ['sp-target', 'sp-fallback']) document.getElementById(x)?.remove();
+      return id;
+    });
+  };
+  const hiddenTarget = await escapeTo({ targetHidden: true });
+  check(hiddenTarget === 'sp-fallback', `Escape skips a return target hidden with visibility: hidden and focuses the fallback (${hiddenTarget})`);
+  const bothHidden = await escapeTo({ targetHidden: true, fallbackHidden: true });
+  check(bothHidden !== 'sp-target' && bothHidden !== 'sp-fallback', `a hidden fallback is not focused either (${bothHidden})`);
+  const fromBody = await escapeTo({ fromBody: true });
+  check(fromBody === 'body', `a prompt opened with nothing focused does not hand focus to the fallback on Escape (${fromBody})`);
+  await run(() => ws.view.focus());
 
   // Review r1: when another modal is up by the time the refusal comes back, the reason is a notice.
   await run(async () => {
@@ -238,4 +364,7 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check
   let made = '';
   for (let i = 0; i < 120 && made !== `${here.name} two`; i++) { await sleep(100); try { made = await run(() => document.querySelector('.workspace-drawer-vault-name')?.textContent ?? ''); } catch {} }
   check(made === `${here.name} two`, `Enter then creates and opens the fixed path (${JSON.stringify(made)})`);
+
+  // The PDF checks, recorded above (review r3: after the vault checks, which do not depend on them).
+  for (const [ok, message] of pdfResults) check(ok, message);
 });
