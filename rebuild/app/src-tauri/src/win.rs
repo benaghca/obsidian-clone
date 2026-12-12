@@ -289,7 +289,7 @@ pub fn page_file_id(file: &File) -> io::Result<(u64, u64)> {
 /// review r7): its volume and file id, 128 bits where the file system gives them (`FileIdInfo`;
 /// ReFS ids do not fit 64 bits), else the 64-bit index. `wide` says which; identities read the two
 /// ways never match.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Key {
     wide: bool,
     volume: u64,
@@ -370,11 +370,17 @@ fn class_unsupported(err: &io::Error) -> bool {
 /// whose ids do not fit 64 bits (its 64-bit index need not be unique). A volume whose file system
 /// cannot be named is not trusted either.
 fn narrow_ids_safe(file: &File) -> bool {
+    fs_name(file).is_some_and(|name| !name.eq_ignore_ascii_case("ReFS"))
+}
+
+/// The name of the file system of the volume `file` is on (`NTFS`, `ReFS`, `FAT32`, …), or `None`
+/// when it cannot be read or is empty.
+fn fs_name(file: &File) -> Option<String> {
     let mut name = [0u16; 64];
     let null = std::ptr::null_mut();
     let named = unsafe { GetVolumeInformationByHandleW(file.as_raw_handle(), null, 0, null.cast(), null.cast(), null.cast(), name.as_mut_ptr(), name.len() as u32) } != 0;
     let len = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
-    named && len > 0 && !String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("ReFS")
+    (named && len > 0).then(|| String::from_utf16_lossy(&name[..len]))
 }
 
 /// The identity of the file or folder `file` is open on ([`Key`]); a drive or share that reports
@@ -475,6 +481,24 @@ pub fn change_time(file: &File) -> io::Result<i64> {
         return Err(io::Error::last_os_error());
     }
     Ok(info.change)
+}
+
+/// The version mark of the open file `file` (S1208 SF review r13): its `ChangeTime`, which NTFS
+/// and ReFS move on every write and attribute change, kept in step with the directory entry once
+/// the writing handle is closed. Only there, and only a real time (above zero): on any other file
+/// system (FAT, exFAT, a share that names another, or none), or for a placeholder, this is an
+/// `Unsupported` error, and File recovery then treats the file as one whose version it cannot
+/// check (a pending body unproven, a snapshot never removed automatically). A time is not a
+/// generation counter: two writes within one clock tick of each other can give the same mark.
+pub fn version_mark(file: &File) -> io::Result<i64> {
+    let trusted = fs_name(file).is_some_and(|name| name.eq_ignore_ascii_case("NTFS") || name.eq_ignore_ascii_case("ReFS"));
+    if !trusted {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "this drive gives no change times File recovery can check"));
+    }
+    match change_time(file)? {
+        change if change > 0 => Ok(change),
+        _ => Err(io::Error::new(io::ErrorKind::Unsupported, "this drive gave no change time")),
+    }
 }
 
 pub fn identity(file: &File) -> io::Result<Identity> {

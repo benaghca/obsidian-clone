@@ -2029,7 +2029,168 @@ Linux `cargo test` runs the same 363 tests as r11, all passing.
 - Raw (pre-r9) histories with a part starting with `~~` or `~.` still list under the decoded
   name.
 
+## Review r13 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r13.md` (static, of 7a70a309). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 356 passed, 0 failed, 7 ignored; the same 363 test names as r12; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+As asked, there is one provenance rule, with one per-call rule for removals.
+
+1. **A pending record matches only an unchanged file.** `pending.of` is now
+   `"{at} {due} {len} {seal} {file identity} {version mark}"`.
+   - The version mark is the file's `ChangeTime` (new `win::version_mark`). It is trusted only
+     on NTFS and ReFS, and only when it is above zero. Any other file system, an unnamed one,
+     or a placeholder gives `Unsupported`.
+   - `bound_times` needs all four to match. `bind_pending` reads the identity and the mark
+     through a handle that has not written the file.
+   - The new `bind_published` closes the handle that published a body, so its close can no
+     longer move the mark. It then holds the file again, checks the identity and bytes, and
+     binds through that hold.
+   - Where marks are unsupported, `bind_pending` writes no record (it removes any), so every
+     pending body there is unproven.
+2. **One removal decision per entry per maintenance call.** A `Pass` guard in `scan_locked`
+   keeps a set (`DECLINED`, keyed by folder identity and name) of entries a removal left because
+   they changed since they were listed or counted. That covers expiry's mark or identity
+   mismatch, an unproven expired pending body, and pruning's stamp mismatch. No later step in the
+   same call removes them; the next call judges them afresh.
+
+**Blocker 1, same-file replay.**
+- A→B→A in place moves the change time, so the old record no longer matches. Expiry leaves the
+  body, promotion keeps it as a snapshot dated the pass, and a recording keeps a copy before
+  superseding it.
+- A reused file id would also need the old change time.
+- Recording removes the old record before it reuses the slot, so nothing names a body there
+  between publish and bind.
+- A merge that moves a body binds again from the held file after the move.
+- Drives with no usable change times have no proven pending bodies.
+
+Test (Windows only, compiled, not run):
+`a_body_rewritten_in_place_back_to_its_recorded_bytes_is_unproven_on_windows`. It covers the same
+file rewritten A→B→A, checked to keep its identity, with a 50 ms pause so the clock moves. It
+asserts a snapshot dated the pass, through both maintenance and a superseding recording.
+
+**Blocker 2, reconsidered in the same call.**
+- Expiry declines a numbered snapshot whose mark no longer matches the listing, or whose identity
+  changed (`hold_file_at` → `Other`).
+- The second expiry pass, which pruning runs, skips declined names, and so does `remove_charge`.
+
+The r12 fixture is split into two tests:
+- `a_same_size_rewrite_with_its_old_time_is_never_removed_on_windows`: pruning only, now through
+  `rewrite_in_place`.
+- New `a_snapshot_left_as_changed_stays_for_the_whole_maintenance_on_windows`: the target is the
+  only expired file in its history, so the one-shot `expiry-snap-listed` step is its own (the test
+  asserts the step fired). A `max_entries: 1` budget would otherwise pick it first. The target
+  survives the whole call. A control in a separate history shows an untouched expired snapshot
+  is still removed.
+
+**Should-fix 1, unusable change times.**
+- Zero, a negative value, or a drive other than NTFS/ReFS gives no mark. Then `stamp_of` is
+  `None`, expiry's comparison fails, and nothing there is removed automatically.
+- A stable mismatch between the listing's change time and the handle's leaves that file
+  unremoved forever. `WINDOWS.md` says so, and that the history can then stay over budget.
+
+**Should-fix 2, repeated recovery copies.** An unproven body kept as a snapshot is then bound to
+that time with due `RECOVERED` (0) (`keep_found`).
+- A retry finds the same body proven as of when it was first found, and `keep_copy` reuses that
+  copy, since it is no older.
+- Promotion orders it: copy, bind, clock, clear.
+- A merge's displaced destination is bound the same way. Its record stays until the replacement
+  is in, because it names the old file and its mark and so cannot match the new body.
+- Recording and merge (`keep_superseded`) also give a proven recovered body its copy again when
+  it has none.
+
+Tests (Windows only, compiled, not run):
+- `a_different_body_merge_stopped_part_way_keeps_one_copy_on_windows`: a different-body merge
+  faulted after the destination is written (`history-dispose`), and during source record cleanup
+  (new `history-records` step). Each is retried with a maintenance pass in between. Each ends
+  with one copy of the displaced body, the source gone, and the source's body at the new name.
+- `a_promotion_stopped_part_way_keeps_one_copy_on_windows`: an unproven promotion faulted before
+  the clock (new `promote-clock` step), then run again, leaves one snapshot dated the first time
+  it was found.
+
+**Should-fix 3, sidecars stopping the walk.**
+- `pending_record` treats a record that cannot be read as none (logged), so the body is
+  unproven and kept.
+- A note or folder whose promotion or expiry fails is logged and left, and the rest of the walk
+  and the pruning go on (`promote_all`, the new `expire_pending`, and `expire_tree`'s folders).
+
+**Should-fix 4, leftovers and noncanonical names.**
+- `account_tree` charges each `.pending.snap.old*` leftover as `ChargeKind::Leftover`: counted
+  toward the budget, never removed by it.
+- Listing renames a snapshot under a noncanonical name to `{id}.snap` (new `canonical_names`,
+  through a hold on the listed file), or to the next free number above it. So `01000.snap` lists
+  and reads. One that cannot be renamed is logged.
+- New test `a_snapshot_under_another_name_for_its_number_lists_and_reads_on_windows`.
+- Reporting unresolved storage in the UI would need a frontend change, which this backend-only
+  round does not make. See Gaps.
+
+**Should-fix 5, stale ledger after a partial clear.** Recording's clears go through the new
+`clear_counted`, which adjusts the known total as soon as the body is disposed, before the
+records are removed.
+
+**Should-fix 6, oversized pending bodies.**
+- Merge checks both bodies' sizes before reading. A body over the hard cap leaves the source with
+  the old folder, instead of stopping the merge.
+- Retention and the budget still remove a proven body over a custom cap, like any proven capture.
+  `WINDOWS.md` and the code comment now say so instead of "never cleared".
+
+**Should-fix 7, documentation.** `WINDOWS.md` now:
+- says exactly what a record match shows: identity, change time, length and checksum;
+- says that two writes in one clock tick can share a change time;
+- says that FAT, exFAT and similar drives have no proven pending bodies and no automatic
+  removal;
+- separates one expiry check from the whole maintenance call;
+- covers budget effects on recovered snapshots and leftovers;
+- spells out the oversized-body behavior;
+- says how noncanonical names are renamed, and that an unrenamable one stays unlisted.
+
+**Nit.** `bound_times`' comment now says a match shows that the record was written for this file
+and nothing has written to it since, as far as change times tell, and no more.
+
+### Linux unchanged
+
+- Every change is behind `#[cfg(windows)]`, including the new `ChargeKind::Leftover` variant, so
+  the Linux pruning match is untouched.
+- `win.rs` is Windows only.
+
+Linux `cargo test` runs the same 363 tests as r12, all passing.
+
+### Gaps
+
+- None of the Windows tests have run on Windows; they compile for both Windows targets. The new
+  ones rely on NTFS for the temp folder, and on a 50 ms pause for the change time to move.
+- A change time is not a generation counter. Two writes in one clock tick (as little as ~1 ms,
+  up to ~16 ms) can share one, so a rewrite back to the same bytes right after a capture could
+  still match.
+- On FAT, exFAT and other drives without trusted change times, File recovery removes nothing
+  automatically, so the history grows without bound there. A retry after a failed bind there can
+  also keep one more copy.
+- Unresolved leftovers count toward the budget and are logged, but the UI does not report them,
+  and File recovery cannot restore them. Getting one back means taking the file from the history
+  folder by hand.
+- A binding is best effort. If writing `pending.of` fails after a recovery copy, a retry keeps one
+  more copy, never fewer.
+- A file whose listing and handle report different change times is never removed automatically.
+
 ## Line counts
+
+Review r13 commit against 7a70a309 (`git diff --numstat 7a70a309 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/history.rs` (tests included) | 540 | 136 |
+| `src-tauri/src/win.rs` | 26 | 2 |
+| `rebuild/app/WINDOWS.md` | 71 | 44 |
+| **total** | **637** | **182** |
+
+Net +455 for r13, plus this notes file.
 
 Review r12 commit against f389d4a1 (`git diff --numstat f389d4a1 -- rebuild/app`):
 
