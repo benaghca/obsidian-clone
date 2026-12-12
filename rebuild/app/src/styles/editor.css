@@ -331,7 +331,9 @@
   color: var(--text-muted);
 }
 .cm-link-suggest-footer {
-  padding: 8px 12px;
+  /* 12px at any real width; in a pane so small that the room is a few dozen pixels the padding gives way to the text */
+  padding: 8px min(12px, calc(var(--link-menu-room, 96px) / 8));
+  overflow-wrap: anywhere;
   border-top: 1px solid var(--background-modifier-border);
   font-size: var(--font-ui-smaller);
   line-height: 15.6px;
@@ -341,6 +343,7 @@
 .cm-link-suggest-footer > span {
   display: inline-block;
   max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .cm-link-suggest-footer b {
   font-weight: 600;
@@ -653,7 +656,8 @@ sup.cm-footnote-ref a.cm-footnote {
   content: "↵ to accept";
   display: block;
   box-sizing: border-box;
-  padding: 8px 12px;
+  padding: 8px min(12px, calc(var(--link-menu-room, 96px) / 8));
+  overflow-wrap: anywhere;
   border-top: 1px solid var(--background-modifier-border);
   font-size: var(--font-ui-smaller);
   line-height: 15.6px;

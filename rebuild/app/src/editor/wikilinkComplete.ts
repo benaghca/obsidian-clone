@@ -379,8 +379,9 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
       });
     }
     if (query == null) { this.release(); return; }
-    // Measured when a menu opens (the pane may have changed since); a menu that stays open re-measures in request().
-    if (!bracketQuery(update.startState)) this.writeRoom(this.measureRoom());
+    // Measured when a bracket query begins (no query before this update: `== null`, an empty query is a query), as the pane
+    // may have changed since; while the query goes on, request() re-measures in the measure phase.
+    if (bracketQuery(update.startState) == null) this.writeRoom(this.measureRoom());
     this.request();
   }
 });

@@ -461,26 +461,43 @@ const defLabel = Decoration.mark({ class: "cm-footnote-def" });
 const BREAKS_ANYWHERE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 const keepTogether = Decoration.mark({ class: "cm-footnote-keep", inclusiveEnd: true });
 
+const graphemes = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+/** User-visible characters: a base with its marks, a joined emoji, a pair. Without `Intl.Segmenter`, marks and joiners
+ *  stay with the character before them. */
+function clusters(text: string): string[] {
+  if (graphemes) return Array.from(graphemes.segment(text), (part) => part.segment);
+  const out: string[] = [];
+  for (const ch of text) {
+    if (out.length && (/^[\p{M}\u200d\ufe0f]/u.test(ch) || out[out.length - 1].endsWith("\u200d"))) out[out.length - 1] += ch;
+    else out.push(ch);
+  }
+  return out;
+}
+
 /** The word before a marker and the punctuation right after it, so a line never breaks between them and the number
- *  (the widget's buffers leave a break opportunity on both sides of it). Capped: a long unbroken token may still break. */
+ *  (the widget's buffers leave a break opportunity on both sides of it). Capped: a long unbroken token may still break.
+ *  The range is made of whole user-visible characters, and where a script breaks between any two of them only the one
+ *  beside the marker belongs to it: the rest of the run can still wrap. */
 function wordAround(doc: Text, from: number, to: number): { from: number; to: number } | null {
   const line = doc.lineAt(from);
-  const before = doc.sliceString(Math.max(line.from, from - 96), from), after = doc.sliceString(to, Math.min(line.to, to + 48));
-  let start = before.length, end = 0;
-  // Whole characters (a surrogate pair is one). Where a script breaks between any two characters, only the one beside
-  // the marker belongs to it: the rest of the run can still wrap.
+  const before = clusters(doc.sliceString(Math.max(line.from, from - 200), from)), after = clusters(doc.sliceString(to, Math.min(line.to, to + 100)));
+  // The window can cut a cluster at its far end: that one is not used.
+  if (from - 200 > line.from) before.shift();
+  if (to + 100 < line.to) after.pop();
+  let start = before.length, behind = 0, end = 0;
   for (let n = 0; start > 0 && n < 24; n++) {
-    const unit = start > 1 && /[\uDC00-\uDFFF]/.test(before[start - 1]) && /[\uD800-\uDBFF]/.test(before[start - 2]) ? 2 : 1, ch = before.slice(start - unit, start);
-    if (/\s/.test(ch) || (BREAKS_ANYWHERE.test(ch) && n > 0)) break;
-    start -= unit;
-    if (BREAKS_ANYWHERE.test(ch)) break;
+    const c = before[start - 1], breaks = BREAKS_ANYWHERE.test(c);
+    if (/^\s/.test(c) || (breaks && n > 0)) break;
+    start--;
+    behind += c.length;
+    if (breaks) break;
   }
   for (let n = 0; end < after.length && n < 12; n++) {
-    const unit = /[\uD800-\uDBFF]/.test(after[end]) && /[\uDC00-\uDFFF]/.test(after[end + 1] ?? "") ? 2 : 1, ch = after.slice(end, end + unit);
-    if (/\s/.test(ch) || BREAKS_ANYWHERE.test(ch)) break;
-    end += unit;
+    if (/^\s/.test(after[end]) || BREAKS_ANYWHERE.test(after[end])) break;
+    end++;
   }
-  return start < before.length || end ? { from: from - (before.length - start), to: to + end } : null;
+  const ahead = after.slice(0, end).join("").length;
+  return behind || ahead ? { from: from - behind, to: to + ahead } : null;
 }
 const defHide = Decoration.replace({ block: true });
 
