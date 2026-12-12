@@ -7,7 +7,7 @@ Read the shared rules first: ~/workspaces/remote/bc-share/grove-1208/briefs/_com
 Worktree: /mnt/build/grove-s1208-sl, branch rebuild/s1208-sl from local main 2855d318. rebuild/app/node_modules is linked to the shared install; do not install anything.
 
 ## Why
-Today, Friday Dec 11, 2026, is the day Grove has to be usable day to day and feel better than Obsidian. SK's fifth real-app day on main 3d6e758 (rebuild/S1208_SK_FINDINGS.md, section "Not fixed: steps for another builder", items 4-7) left four daily-use rough spots that nobody owns.
+Today, Friday Dec 11, 2026, is the day Grove has to be usable day to day and feel better than Obsidian. SK's fifth real-app day on main 3d6e758 (in /mnt/build/grove-s1208-sk/rebuild/S1208_SK_FINDINGS.md, not yet on main; read it there and do not change that worktree; section "Not fixed: steps for another builder", items 4-7) left four daily-use rough spots that nobody owns.
 
 ## Direction (yours to design)
 1. SK finding 5: Page Down / Page Up in Reading view do not page. On 3d6e758 the view does not move; with SK's Reading-view focus fix it moves about 400px, and Page Up brings it back only partway. Obsidian pages by a screen. Make both keys page the Reading view by about a screen, predictably and smoothly, without breaking Source or Live Preview paging, caret movement, or scrolling feel.
