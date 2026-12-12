@@ -275,3 +275,30 @@ Checks through gheavy on the final tree: `tsc --noEmit`, `vitest run`; on the tr
 `test-s1208-sn`, `test-table-links`, `test-reading`, `test-math-typing`, `test-r27c`, `test-round22b`, `test-canvas-cards`
 pass (one `vitest run` before that edit failed on a 10,000-row sort at 51ms against a 50ms ceiling and on the chain test
 whose expectation this round corrected). No real-app session this round (the scan and which editor owns the cap).
+
+## Review r7 fixes
+
+Review (Codex, `1fc8d348`): FAIL with no blocker, four should-fixes, one nit. Where a bounded context cannot prove a safe
+restart the scan now chooses no mark over a boundary that might fall inside a grapheme.
+
+- **Context that starts inside a run of marks.** `wordAround` (footnoteView.ts) goes back in steps of 128 units (to 2048 at
+  most) while the segmented context starts with a mark, joiner, variation selector, skin tone or tag, i.e. inside a cluster.
+  If it never reaches a base it uses no near side. `"👩" + 500 × U+0301 + U+200D 👩 + 23 × "x"` now keeps the whole emoji and
+  the letters (r6 started the mark at the second pictograph).
+- **Decorated flag halves.** A segment that is regional indicators followed by marks counts as a flag half still: the
+  filter at the window's start skips it as well. `🇺🇸×150 + U+0301` keeps no mark, and `🇺🇸×150 + U+0301 + "abc"` keeps `abc`.
+- **The fallback follows the native rules at the cap.** Any Extend character (not just VS16 and modifiers) may sit between a
+  pictograph and its joiner; a virama joins only a letter of the same Indic script (`क्a`: the Latin `a` is its own
+  character, so the cap keeps `a` + 23 letters); a stack of Prepend characters joins what follows. The exact-range cases for
+  all three run with both segmentation paths and must agree.
+- **Two menus on one pane.** The observer on a menu's ancestors now compares each element's style without the width cap:
+  a cap write (by this menu or another on the same pane) is not a move, so two menus at different scales no longer
+  remeasure for each other's write and the shared property cannot alternate. A canvas pan, a resize or any other style
+  change still counts. No browser case for two overlapping menus (none can be driven in the real flows); the single-menu
+  cases, including the canvas pan test, are unchanged and pass.
+- **Nit: the 452-unit chain.** Asserted as well: `"👩‍"×150 + "👩"` and `"👩‍"×150 + "x"` keep the whole chain (its start is
+  in the line-start context), next to the 250-repetition cases that reject a chain starting outside it.
+
+Checks through gheavy on the final tree: `tsc --noEmit`, `vitest run`, `test-s1208-sn`, `test-table-links`,
+`test-canvas-cards`, `test-canvas-editing`, `test-canvas-board-menu`, `test-r27c`, `test-round22b`, `test-math-typing` pass.
+With 1fc8d348's footnoteView.ts the footnote vitest fails (the mark-run case). No real-app session this round.
