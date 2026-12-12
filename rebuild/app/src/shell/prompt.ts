@@ -22,6 +22,23 @@ export interface PromptOptions<T> {
   className?: string;
   /** Give focus back to where it was before running the choice (commands act on the editor). */
   restoreFocusOnChoose?: boolean;
+  /** The text the input starts with (empty by default). */
+  query?: string;
+  /** A control beside the input (the vault path prompts' Browse button). Tab reaches it from the input. */
+  accessory?(prompt: PromptAccess): HTMLElement;
+  /** Closed without a choice: Escape, a click outside, or the accessory closing it. */
+  onDismiss?(): void;
+  /** The user changed the text (typed, pasted, deleted or cleared it), before `items` runs. */
+  onEdit?(): void;
+}
+
+/** What an accessory may do with the prompt it sits in. */
+export interface PromptAccess {
+  query(): string;
+  setQuery(query: string): void;
+  /** Put the keyboard back in the input, its text and selection as they were. */
+  focus(): void;
+  isOpen(): boolean;
 }
 
 /** The usual footer: navigate, what Enter does, dismiss. */
@@ -62,14 +79,17 @@ let openCount = 0;
 /** Whether a prompt is open (hotkeys and menus leave the keyboard to it). */
 export const isPromptOpen = () => openCount > 0;
 
+/** Whether a modal is up (a prompt opened now would not show). */
+export const isModalOpen = () => !!document.querySelector(".modal-container:not(.is-closing)");
+
 export function openPrompt<T>(opts: PromptOptions<T>) {
-  if (document.querySelector(".modal-container:not(.is-closing)")) return;
+  if (isModalOpen()) return;
   const restoreFocus = document.activeElement as HTMLElement | null;
 
   const input = h("input", { class: "prompt-input", placeholder: opts.placeholder, spellcheck: "false", "aria-label": opts.placeholder });
   const clear = h(
     "div",
-    { class: "search-input-clear-button", "aria-label": "Clear search", onclick: () => setQuery("") },
+    { class: "search-input-clear-button", "aria-label": "Clear search", onclick: () => { opts.onEdit?.(); setQuery(""); } },
     icon("circle-x", 16),
   );
   const results = h("div", { class: "prompt-results" });
@@ -91,6 +111,7 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
   let items: T[] = [];
   let selected = 0;
   let closed = false;
+  let chosen = false;
 
   function render() {
     results.replaceChildren(
@@ -135,6 +156,7 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
   function choose(i: number, e: KeyboardEvent | MouseEvent) {
     const item = items[i];
     if (item === undefined) return;
+    chosen = true;
     close(!!opts.restoreFocusOnChoose);
     opts.choose(item, e);
   }
@@ -146,9 +168,39 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
     overlay.remove();
     // preventScroll: focusing a long note's content would scroll its top into view.
     if (restore) restoreFocus?.focus({ preventScroll: true });
+    if (!chosen) opts.onDismiss?.();
   }
 
-  input.addEventListener("input", () => update());
+  if (opts.accessory) {
+    const container = input.parentElement!;
+    container.classList.add("has-accessory");
+    const accessory = opts.accessory({ query: () => input.value, setQuery: (q) => setQuery(q), focus: () => input.focus(), isOpen: () => !closed });
+    container.append(accessory);
+    container.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") {
+        // The keyboard stays in the prompt, as in a dialog: Tab and Shift+Tab go between the
+        // input and the control, never to the app underneath (Escape then still closes it).
+        e.preventDefault();
+        e.stopPropagation();
+        (e.target === input ? accessory : input).focus();
+      } else if (e.key === "Escape" && e.target !== input) {
+        // Escape from the control (the input handles its own keys below).
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      }
+    });
+    // A press elsewhere in the prompt (its rows, its footer) leaves the keyboard where it was,
+    // so it never drops to the page underneath. A row still chooses on click.
+    container.parentElement!.addEventListener("mousedown", (e) => {
+      if (e.target !== input && !accessory.contains(e.target as Node)) e.preventDefault();
+    });
+  }
+
+  input.addEventListener("input", () => {
+    opts.onEdit?.();
+    update();
+  });
   input.addEventListener("keydown", (e) => {
     if (opts.onKey?.(e, items[selected], input.value, close, setQuery)) {
       // handled by the caller
@@ -167,7 +219,7 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
 
   openCount++;
   document.body.append(overlay);
-  setQuery("");
+  setQuery(opts.query ?? "");
 }
 
 /**

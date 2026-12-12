@@ -190,10 +190,20 @@ async function openExternal(url: string): Promise<void> {
 }
 
 export const api = {
-  openVault: (path: string) => call<VaultInfo>("open_vault", { path }),
+  /**
+   * A typed path is trimmed by the backend. `exact` (a folder the system's chooser answered, or a
+   * path the backend gave back) opens that folder as given, or fails: never a trimmed sibling.
+   */
+  openVault: (path: string, exact = false) => call<VaultInfo>("open_vault", exact ? { path, exact } : { path }),
   /** A new empty folder (its parent must exist). Opens it, like `openVault`. */
   createVault: (path: string) => call<VaultInfo>("create_vault", { path }),
   lastVault: () => call<VaultInfo | null>("last_vault"),
+  /**
+   * The system's own folder chooser (GTK's on Linux, the Windows shell's on Windows), over the
+   * window. The chosen folder's absolute path, or null when it was cancelled. Starts in `start`
+   * if that folder exists.
+   */
+  pickFolder: (title: string, start?: string) => call<string | null>("pick_folder", start ? { title, start } : { title }),
   listFiles: () => call<FileEntry[]>("list_files"),
   readNote: (path: string, vault?: string) => call<string>("read_note", vault !== undefined ? { path, vault } : { path }),
   /** Image, audio, video, or PDF bytes (at most 20 MB), for an embed or a file view. */

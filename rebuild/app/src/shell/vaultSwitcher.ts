@@ -1,8 +1,8 @@
 // The vault name at the bottom of the left sidebar. A click opens the recent
 // vaults and "Manage vaults...". That item opens the same open/create choices.
-// There is no native folder dialog: the path is typed into the same instant
-// prompt the rest of the app uses, then the existing open_vault command (or
-// create_vault for a new folder). The window reloads so every view follows
+// The path is typed into the shared folder prompt, or picked with its Browse
+// button (the system's folder chooser), then the existing open_vault command
+// (or create_vault for a new folder). The window reloads so every view follows
 // the new vault.
 
 import { api } from "../api";
@@ -12,7 +12,7 @@ import { h } from "./dom";
 import { icon } from "./icons";
 import { type MenuItems, SEPARATOR, showMenu } from "./menu";
 import { notice } from "./notice";
-import { hints, openPrompt, suggestionText } from "./prompt";
+import { openFolderPrompt, parentFolder } from "./folderPrompt";
 import { addRecent, readRecents, rememberVault, type VaultRef } from "./recentVaults";
 
 export function mountVaultSwitcher(ws: Workspace) {
@@ -49,7 +49,8 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent) {
       title: vault.name,
       checked: vault.path === here.path,
       action: () => {
-        if (vault.path !== here.path) void useVault(ws, vault.path, false);
+        // A recent vault's path is the one the backend gave back: open exactly that folder.
+        if (vault.path !== here.path) void useVault(ws, vault.path, false, true);
       },
     })),
     SEPARATOR,
@@ -58,47 +59,67 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent) {
   showMenu(items, anchor, { point: { x: event.clientX, y: event.clientY } });
 }
 
-/** Open and create, the same path prompt the rest of the app uses. */
+/** Open and create: the folder prompt, typed or browsed. The chooser starts beside the current vault. */
 function showManage(ws: Workspace, anchor: HTMLElement) {
+  const start = parentFolder(ws.vault.path);
   showMenu(
     [
-      { title: "Open another vault...", action: () => askPath("Folder to open", "to open", (path) => void useVault(ws, path, false)) },
-      { title: "Create new vault...", action: () => askPath("Folder for the new vault", "to create", (path) => void useVault(ws, path, true)) },
+      {
+        title: "Open another vault...",
+        action: () =>
+          openFolderPrompt({ placeholder: "Folder to open", enter: "to open", mode: "open", title: "Open vault folder", start, choose: (path, exact) => void useVault(ws, path, false, exact) }),
+      },
+      {
+        title: "Create new vault...",
+        action: () =>
+          openFolderPrompt({ placeholder: "Folder for the new vault", enter: "to create", mode: "create", title: "Choose where to create the vault", start, choose: (path) => void useVault(ws, path, true, false) }),
+      },
     ],
     anchor,
   );
 }
 
-/** A path prompt. Enter on the typed path runs `go`. Nothing animates. */
-function askPath(placeholder: string, enter: string, go: (path: string) => void) {
-  openPrompt<string>({
-    placeholder,
-    instructions: hints(enter),
-    emptyText: "Type a folder path",
-    items: (query) => {
-      const path = query.trim();
-      return path ? [path] : [];
-    },
-    render: (path, row) => suggestionText(row, path, []),
-    choose: (path) => go(path),
-  });
+/** What a refused switch tells the user: `message`, then the backend's reason if there is one. */
+export function switchProblem(message: string, err?: unknown): string {
+  const reason = err === undefined || err === null ? "" : String(err instanceof Error ? err.message : err).trim();
+  if (!reason) return `${message}.`;
+  return `${message}: ${reason}${/[.!?]$/.test(reason) ? "" : "."}`;
 }
 
-async function useVault(ws: Workspace, path: string, create: boolean) {
+/** `exact`: open `path` as given (browsed or recent), never a trimmed sibling. */
+async function useVault(ws: Workspace, path: string, create: boolean, exact: boolean) {
   await commitVaultSwitch(path, create, {
     flushNotes: () => ws.editors.flush(),
     dirty: () => savesPending(ws.editors),
     vault: () => ws.vault.path ?? "",
     reload: () => location.reload(),
-    // The switch did not happen: say why where the user can see it (S1208 RA review r10).
+    // The switch did not happen: say why where the user can see it (S1208 RA review r10), with
+    // the backend's reason when it gave one (S1208 SI review r10: for a refused Create it says
+    // where the path now resolves and what may have been left there).
     warn: (message, err) => {
       console.warn(message, err ?? "");
-      notice([`${message}.`]);
+      notice([switchProblem(message, err)]);
     },
-    open: async (folder, creating) => {
-      const info = creating ? await api.createVault(folder) : await api.openVault(folder);
+    ...vaultOpeners(exact),
+  });
+}
+
+/**
+ * How a switch reaches the backend. `open` is the request: created, or opened exactly or
+ * trimmed as the prompt said. `restore` puts the old vault back after a rejected switch: the
+ * backend's own path, always exactly, whatever the request was.
+ */
+export function vaultOpeners(exact: boolean) {
+  return {
+    open: async (folder: string, creating: boolean) => {
+      const info = creating ? await api.createVault(folder) : await api.openVault(folder, exact);
       rememberVault(info);
       return info;
     },
-  });
+    restore: async (folder: string) => {
+      const info = await api.openVault(folder, true);
+      rememberVault(info);
+      return info;
+    },
+  };
 }
