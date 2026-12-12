@@ -262,34 +262,32 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     that fails because another file took the note's name keeps the version it set aside as a
     conflicted copy unless it stored it. The restored file stays held until the version set
     aside is dealt with.
-  - *Pending versions and their records.* A pending version's capture and due times are kept in
-    one record (`pending.of`) written once the version is in place. The record holds the file's
-    identity, its version mark (its change time, read once the handle that wrote it is closed),
-    and the length and a checksum of its bytes. A version is judged by age only when the record
-    matches it on all four. That match is all the evidence there is: the record was written for
-    this file, and, as far as the drive's change times tell, nothing has written to it since.
-    Any rewrite moves the change time, even one back to the very same bytes, so a record put
-    back from earlier, a new file with the same bytes, and a reused file id all fail to match.
-    Two writes within one tick of the drive's clock can share a change time. The checksum is not
-    cryptographic. Only NTFS and ReFS give change times File recovery trusts, and only real ones
-    (above zero). On any other drive (FAT, exFAT, or a share that names another file system)
-    pending versions are never proven, and nothing there is removed automatically (see Pruning).
-    Unproven versions are put there by another program, left by a stop between a version and its
-    record, recorded by an earlier build, or changed since. They are never removed or given an
-    old number. Each is kept as a snapshot under the time it is first found, and its record then
-    names it as kept as of that time, so a retry finds the same copy rather than making another.
-    An existing snapshot with the same bytes stands in for the copy only when it is no older. A
-    record another program holds open, or that cannot be read, counts as none: that version is
-    kept as found, and the rest of the pass goes on.
+  - *Pending versions and their headers.* A pending version keeps its capture and due times in a
+    header at the start of its own file. The header also holds the length and a checksum of the
+    text that follows, and goes in with the text in one step. A version is judged by age only
+    when its header is whole and the text after it has that length and checksum. Nothing beside
+    the file is consulted, so nothing beside it can go stale or name another version, and no
+    timing between writes matters. The claim is about bytes and nothing more: whatever holds
+    exactly these bytes holds this capture's text and times. A copy of the file, or the file put
+    back or rewritten back to them, is that capture again and expires as it would have. Text
+    written there without the header (by another program, an earlier Grove build, or a rewrite of
+    any kind) is unproven. So is a file with a damaged header. The checksum is not cryptographic,
+    so a file built to match it can pass. An unproven version is never removed or given an old
+    number. It is kept as a snapshot under the time it is first found. Its file is then rewritten
+    with a header that marks it as kept and names that snapshot, so a retry reuses that very
+    snapshot (checked to still hold the text) instead of making another. The `pending.of`,
+    `pending.at` and `pending.due` records of earlier builds are no longer read: their versions
+    are unproven once, and kept as found. Such a record another program holds open is logged and
+    left, and nothing waits on it.
   - *Recording.* A save's recording holds the note's pending version from before it decides
-    anything until it is replaced or removed through that hold. A held version no record names is
-    kept as a snapshot first. One too large to keep is left, and the recording stops and says so.
-    When the newest snapshot already holds the text, that snapshot stays held until the pending
-    version is gone. The old version's record goes before its slot is reused. A new pending
-    version replaces exactly the one held, or goes in only while there is none, and its record
-    follows it. The old one waits at a temporary name of its own until the new one is in, and goes
-    back if it cannot go in. The remembered total is adjusted as soon as a version is removed,
-    before its record is.
+    anything until it is replaced or removed through that hold. A held version its header does
+    not prove is kept as a snapshot first. One too large to keep is left, and the recording stops
+    and says so. When the newest snapshot already holds the text, that snapshot stays held until
+    the pending version is gone. A new pending version, header and text in one file, replaces
+    exactly the one held, or goes in only while there is none. The old one waits at a temporary
+    name of its own until the new one is in, and goes back if it cannot go in. The remembered
+    total is adjusted as soon as a version is removed. It is let go when the old version cannot
+    be removed from its temporary name, or when a version is kept as found.
   - *Leftovers.* After a crash, such a leftover is kept as a numbered snapshot under the time it
     is found (its file time may be a sync program's). That happens at the next recording, restore
     or rename of that note's history, and at every listing or maintenance pass. It covers this
@@ -302,16 +300,19 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     retention is up. The sweep removes other temporary files only under the names File recovery
     stages.
   - *Promotion and expiry.* Promotion holds the pending version before it reads anything. It
-    publishes the version under the capture its record proves, or removes it when the record
-    proves it is past the retention. One no record names is kept as a snapshot as of then (while
-    recording is off it waits). One larger than the size limit is never published; it waits. That
-    is not a promise to keep it: retention and the budget still remove it when its record proves
-    its capture, as any proven capture, and a merge leaves it in the old history. Expiry reads
-    the age from the record without opening the version. It then holds the version only while it
-    is the one listed, and removes it only when the record matches it. An expired numbered
-    snapshot is removed only through a hold that keeps writers out, and only while its version
-    mark is the one the listing gave. A snapshot changed since it was listed, even with its
-    last-written time put back, is left for the rest of that maintenance call: neither the second
+    publishes the version under the capture its header proves, or removes it when the header
+    proves it is past the retention. One no header proves is kept as a snapshot as of then
+    (while recording is off it waits). One larger than the size limit is never published; it
+    waits. That is not a promise to keep it: retention and the budget still remove it when its
+    header proves its capture, as any proven capture, and a merge leaves it in the old history.
+    Expiry reads the age from the header through an open that shares everything. It then holds
+    the version only while it is the one listed, and removes it only when its whole header still
+    proves it. An expired numbered snapshot is removed only through a hold that keeps writers out, and only while its version
+    mark (its change time) is the one the listing gave. That catches a snapshot rewritten in a
+    later tick of the drive's clock, even with its last-written time put back. It cannot catch a
+    rewrite within the same tick. Whatever stops a removal (a change, the file gone or busy) leaves
+    that file for the rest of the maintenance call. It is tracked by its name and by the file's
+    identity, so moving it to another number does not get it judged again: neither the second
     expiry pruning runs nor the budget removes it then. The next maintenance call judges it
     afresh, by the number in its name. A version or snapshot another program has open is left for
     a later pass. A note or folder whose expiry or promotion fails is logged and left, and the
@@ -327,22 +328,20 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     cannot be held is left. Files are compared and copied byte for byte. Snapshots whose number
     the new history does not have move first, keeping their numbers; colliding ones then take the
     next free numbers. The pending version merged is the one the old folder's listing saw (one
-    that arrived since stays there), and the record left at the new name always names the version
-    there, or there is none. With none at the new name it moves in only while the name is free,
-    then its record follows it. With the same bytes there, the later of two proven captures is
-    kept; if either has no record, the record goes and the one copy is kept as of when it is next
-    found.
-    With another version there, that one is kept as a snapshot first (under its proven capture,
-    or as found, as above, so a retry reuses that copy), and its record stays until the new version
-    is in; it names the old file and cannot match the new one. A pending version too large to read
-    stays in the old history. The old folder's records are removed only after its pending version
-    is gone, so a merge that stops part way can run again. The old folder is removed only once empty, so a file put there
-    meanwhile, or one that is not File recovery's, stays with it.
+    that arrived since stays there). Its header moves with it, so its times do. With none at the new name it moves in only
+    while the name is free. Otherwise each version its header does not prove is first kept as a
+    snapshot as of then and marked as kept, so a retry reuses that copy. With the same text, the
+    later of the two captures is kept. With another version there, that one is kept as a snapshot
+    under its capture first, then replaced by the old folder's, byte for byte. A pending version
+    too large to read stays in the old history. The old folder's earlier-build records are
+    removed only after its pending version is gone, so a merge that stops part way can run again.
+    The old folder is removed only once empty, so a file put there meanwhile, or one that is not
+    File recovery's, stays with it.
   - *Pruning* counts each file's size through an open checked to be the file listed, and its
     change time from the listing. It goes through the oldest first, and removes each one it
     chooses only through a hold that keeps writers out. The file must still be the one counted,
-    with the size and version mark counted. A pending version also needs a record that matches
-    it, with the capture it was sorted by. One it has to leave stays counted, and the next one is
+    with the size and version mark counted. A pending version also needs a whole header with
+    the capture it was sorted by. One it has to leave stays counted, and the next one is
     tried instead. That covers a protected, busy, changed or unproven file, a leftover, and one
     expiry left as changed earlier in the same call. On a drive whose change times File recovery
     cannot use, nothing is ever removed this way, and the history grows past its budget. The total it remembers is let go
@@ -351,9 +350,8 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     chose; otherwise the next pass counts again.
   - Its temporary files carry this PC's tag and process, and only this PC's whose process is gone
     are cleaned up. Clearing File recovery removes everything below its folder, each entry checked
-    to be the one listed. Still by name: its small records (`clock`, `pending.of`), which are
-    replaced and removed by name; `pending.at` and `pending.due` from earlier builds are no longer
-    read, and go with their pending version.
+    to be the one listed. Still by name: its `clock`, which is replaced and removed by name, and
+    the earlier builds' records, which go with their pending version.
   - *Names starting with `~`.* A note whose name starts with `~` has its history kept under the
     encoded name File recovery reads (`~~A.md` for `~A.md`). One an earlier Windows build wrote
     under the raw name is moved there the next time that note's history is read, written or moved,
@@ -364,7 +362,8 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     A snapshot under a name that is not its number's own (`01000.snap`, which a merge keeps) is
     renamed to `1000.snap`, or to the next free number when that is taken. Listing then shows
     only encoded histories, and only snapshots under the name a read opens, so each listed number
-    reads the version listed. One that could not be renamed (busy) stays on disk, unlisted,
+    reads the version listed. The renaming happens in the walk that lists the rows, not in a
+    walk of its own. One that could not be renamed (busy) stays on disk, unlisted,
     until it can be. A
     raw history that could not be moved (a file in it busy) is not listed until it can be; one
     with a part starting with `~~` or `~.` cannot be told from an encoded one, and lists under

@@ -296,26 +296,6 @@ pub struct Key {
     id: u128,
 }
 
-impl Key {
-    /// A text form of this identity, which [`Key::parse`] reads back (S1208 SF review r12: a pending
-    /// record names the file it was written for).
-    pub fn text(&self) -> String {
-        format!("{}{:x}.{:x}", if self.wide { 'w' } else { 'n' }, self.volume, self.id)
-    }
-
-    /// The identity [`Key::text`] wrote; `None` for anything else.
-    pub fn parse(text: &str) -> Option<Key> {
-        let wide = match text.as_bytes().first()? {
-            b'w' => true,
-            b'n' => false,
-            _ => return None,
-        };
-        let (volume, id) = text[1..].split_once('.')?;
-        let key = Key { wide, volume: u64::from_str_radix(volume, 16).ok()?, id: u128::from_str_radix(id, 16).ok()? };
-        usable_id(wide, key.id).then_some(key)
-    }
-}
-
 /// Whether `id` can tell one entry from another (S1208 SF review r8): 0 and all ones are what file
 /// systems and redirectors without real file ids report, for every entry alike.
 fn usable_id(wide: bool, id: u128) -> bool {
@@ -483,13 +463,14 @@ pub fn change_time(file: &File) -> io::Result<i64> {
     Ok(info.change)
 }
 
-/// The version mark of the open file `file` (S1208 SF review r13): its `ChangeTime`, which NTFS
-/// and ReFS move on every write and attribute change, kept in step with the directory entry once
-/// the writing handle is closed. Only there, and only a real time (above zero): on any other file
-/// system (FAT, exFAT, a share that names another, or none), or for a placeholder, this is an
-/// `Unsupported` error, and File recovery then treats the file as one whose version it cannot
-/// check (a pending body unproven, a snapshot never removed automatically). A time is not a
-/// generation counter: two writes within one clock tick of each other can give the same mark.
+/// The version mark of the open file `file` (S1208 SF review r13, r14): its `ChangeTime`, which
+/// NTFS and ReFS set to the current time on a write or attribute change. It is a time, not a
+/// generation counter: writes within one tick of the drive's clock can leave it as it was, so a
+/// match shows only that nothing changed the file in a later tick. Used only where that is all a
+/// check needs (File recovery's removal of a snapshot it listed). Only on NTFS and ReFS, and only
+/// a real time (above zero): on any other file system (FAT, exFAT, a share that names another, or
+/// none), or for a placeholder, this is an `Unsupported` error, and nothing there is removed
+/// automatically.
 pub fn version_mark(file: &File) -> io::Result<i64> {
     let trusted = fs_name(file).is_some_and(|name| name.eq_ignore_ascii_case("NTFS") || name.eq_ignore_ascii_case("ReFS"));
     if !trusted {
@@ -1160,6 +1141,24 @@ pub fn listed_meta(dir: &File, listed: &Listed) -> io::Result<Option<std::fs::Me
         return Ok(None);
     }
     Ok(Some(file.metadata()?))
+}
+
+/// The first `max` bytes of the file `listed` in `dir`, read through an open that shares
+/// everything (so it never gets in another program's way, and no program's sharing but a refusal
+/// of reading stops it) and is checked to be the entry listed (S1208 SF review r14: a first look at
+/// a pending body's header). `None`: not there, not a file, or not the entry listed.
+pub fn peek_listed(dir: &File, listed: &Listed, max: usize) -> io::Result<Option<Vec<u8>>> {
+    let file = match open_at(dir, &listed.name, GENERIC_READ, FILE_OPEN, FILE_OPEN_REPARSE_POINT) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !matches!(kind_of_open(&file)?, ChildKind::File) || !is_listed(&file, listed)? {
+        return Ok(None);
+    }
+    let mut head = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(&file, max as u64), &mut head)?;
+    Ok(Some(head))
 }
 
 /// The folder `name` in `dir`, held as [`hold_folders`] holds one ([`FILE_SHARE_FOLDER`]: no

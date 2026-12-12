@@ -2179,7 +2179,150 @@ Linux `cargo test` runs the same 363 tests as r12, all passing.
   more copy, never fewer.
 - A file whose listing and handle report different change times is never removed automatically.
 
+## Review r14 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r14.md` (static, of fe90715a). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 356 passed, 0 failed, 7 ignored; the same 363 test names as r13; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+As the brief preferred, this round takes a simpler rule rather than adding checks to the record.
+**On Windows a pending body carries its own capture times.** There is no record beside it, and
+nothing to bind.
+
+The new format (`body_bytes`) is a header followed by the text:
+`"\0grove-pending 1 {at} {due} {len} {seal}\n"`.
+- `parse_body` accepts the times only when the header is whole and the text after it has that
+  length and checksum.
+- Anything else (text without a header, an earlier build's body, a damaged header) is unproven,
+  and its text is all of its bytes.
+
+This removes everything r11–r13 built to tie a separate record to its body:
+- `pending.of`, `record_line`, `bind_pending`, `bind_published`, `pending_record` and
+  `bound_times`, plus the identity and version-mark comparison for pending bodies;
+- `win::Key::text` and `Key::parse`.
+
+The decision rests on the body's own bytes: whatever holds exactly these bytes holds this
+capture's text and times.
+
+**Blocker 1, shared tick and publication gap.**
+- **Shared tick:** no time is compared any more. A→B→A with the bare text loses the header and
+  is unproven. A rewrite back to the exact original bytes, header included, is that capture's
+  bytes again, so expiring it removes nothing newer than its header says.
+- **Publication gap:** gone. The header and text go in together as one staged file, so there is
+  no separate bind step for another program to race.
+- **Earlier builds:** their bodies and records are unproven once, and kept as found. Records
+  from earlier builds are no longer read; one that can't be removed is logged and left
+  (`remove_records`, now best effort).
+
+Tests (Windows only, compiled, not run):
+- `a_body_rewritten_in_place_back_to_its_text_is_unproven_on_windows`: the same file is rewritten
+  A→B→A with no pause, so within one clock tick, through both maintenance and a superseding
+  recording, and is kept as a snapshot dated the pass.
+- `a_pending_body_is_judged_by_its_own_bytes_on_windows` replaces the r12 replay test. The bare
+  text in a new file, and an earlier capture's text over a later body, are kept. The earlier
+  capture's whole file put back expires as that capture.
+
+**Blocker 2, a declined file renamed within the call.**
+- `DECLINED` now holds both the slot (folder identity and name) and the file's own identity
+  (`Declined { slots, files }`).
+- Anything that stops a removal now declines the entry: a change, or the file gone, busy or not
+  a file. That covers expiry of snapshots and pending bodies, and pruning (`remove_charge`).
+- `declined(folder, name, file)` matches either set, so a file moved to another number, before
+  or after expiry held it, gets no new decision in the same call.
+
+Test (Windows only, compiled, not run):
+`a_declined_snapshot_moved_to_another_number_stays_for_the_call_on_windows`. It has two cases:
+- rewritten when listed, then moved to another expired number once expiry let go (new
+  `expiry-passed` step);
+- moved away before expiry could hold it.
+
+In both, a one-entry budget would otherwise pick the file first, and it survives the call.
+
+**Should-fix 1, recovery copies per retry.**
+- `keep_found` copies the unproven text (`keep_copy`). It then rewrites the body, only as the
+  held body, with a header marking it kept (`due` `RECOVERED`) and naming that copy's number.
+- A retry calls `ensure_copy`, which holds that very snapshot and checks it still holds the
+  text, whatever newer snapshots exist. It makes a new copy only if that one is gone or changed.
+- Merges mark both sides this way (`prove_found`) before deciding.
+
+Tests (Windows only, compiled, not run):
+- The promotion retry test now adds a different, newer snapshot between attempts, and still ends
+  with the one copy.
+- The different-body merge test gains a fault before the destination is replaced (new
+  `merge-replace` step), so the original destination body stays in place. That case runs before
+  the existing `history-dispose` and `history-records` cases, each retried with a maintenance
+  pass in between, and each ending with one copy of the displaced body.
+
+**Should-fix 2, orphan records stopping the scan.** On Windows, `drop_obsolete_meta` logs and
+leaves an entry or folder it cannot clean, and goes on. The Linux branch is unchanged. Records
+are no longer read anywhere, so a busy one blocks nothing.
+
+**Should-fix 3, an aside left by a failed disposal.** `replace_held` now returns whether the old
+body stayed at its temporary name. When it did, recording lets the known total go instead of
+adjusting it.
+
+**Should-fix 4, an extra walk while rows load.**
+- The separate `canonical_names` walk is gone. The listing walk (`collect_marked`) renames a
+  noncanonical snapshot (`canonical_name`) when it meets one and lists it under its new number.
+- Accounting and expiry read a pending body's age from its header through a fully shared open
+  (`win::peek_listed`, at most about 150 bytes) instead of a separate record file.
+- The per-file volume query (`version_mark`) now runs only where a numbered snapshot is about to
+  be removed.
+
+Native latency is not measured. That needs Windows, and this round has none (see Gaps).
+
+**Nit.**
+- The comments on `seal`, `version_mark` and the expiry comparison now state the actual check
+  and its limit: a change time catches a rewrite in a later tick, not one within the same tick.
+- The `WINDOWS.md` pending, recording, promotion and expiry, merge and pruning text is rewritten
+  for the header. It drops "any rewrite moves the change time", and says a declined file is
+  tracked across renames.
+
+### Linux unchanged
+
+- Every production change is Windows-only: the header, the merge, promotion, expiry, accounting,
+  `win.rs`, and the `cfg(windows)` branch in `drop_obsolete_meta`, whose Linux branch is
+  unchanged.
+- Shared tests read pending bodies through `read_pending`, which is `fs::read_to_string` on
+  Linux.
+
+Linux `cargo test` runs the same 363 tests as r13, all passing.
+
+### Gaps
+
+- None of the Windows tests have run on Windows; they compile for both Windows targets. Native
+  latency of listing with File recovery open is unmeasured.
+- The header's checksum is FNV-1a, not cryptographic. A file built to carry a matching header for
+  other text passes. Copying an expired capture's whole file back into the slot expires it as
+  that capture (by design: its bytes are that capture's).
+- Numbered snapshot removal still compares change times. A rewrite within the same clock tick as
+  the listing can pass that check. Drives without trusted change times still never remove
+  snapshots automatically.
+- If marking a body as kept fails (the replacement fails), a retry keeps one more copy, never
+  fewer.
+- The first maintenance after this build keeps each pending body an earlier Windows build left
+  as one snapshot dated that pass.
+- Unresolved leftovers are counted and logged, but not shown in the UI, which would need a
+  frontend change this backend-only round does not make.
+
 ## Line counts
+
+Review r14 commit against fe90715a (`git diff --numstat fe90715a -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/history.rs` (tests included) | 522 | 430 |
+| `src-tauri/src/win.rs` | 26 | 27 |
+| `rebuild/app/WINDOWS.md` | 53 | 54 |
+| **total** | **601** | **511** |
+
+Net +90 for r14 (the pending record machinery removed), plus this notes file.
 
 Review r13 commit against 7a70a309 (`git diff --numstat 7a70a309 -- rebuild/app`):
 
