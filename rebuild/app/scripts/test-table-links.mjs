@@ -446,7 +446,7 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await sleep(700);
   check((await menu()).length === 0 && await run(() => !document.querySelector('.cm-tooltip.cm-cell-suggest li')), 'inside a code span in a cell, [[Bud (a note and an alias) opens no menu');
   await press('Enter');
-  check(!/\[\[Bud/.test(await codeRow(2)) && (await codeRow(2)).includes('`more[[Bud'), `and Enter replaced nothing (${await codeRow(2)})`);
+  check(!/\[\[Budget Plan/.test(await codeRow(2)) && (await codeRow(2)).includes('`more[[Bud'), `and Enter replaced nothing (${await codeRow(2)})`);
   // Another cell, plain text: the menu opens as usual.
   await clickCell(3, 2);
   await sleep(150);
