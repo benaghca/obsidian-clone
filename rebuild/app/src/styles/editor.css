@@ -252,7 +252,7 @@
   overflow: hidden;
 }
 .cm-editor .cm-tooltip.cm-link-suggest > ul {
-  min-width: min(250px, var(--link-menu-room, 250px));
+  min-width: min(250px, calc(var(--link-menu-room, 250px) - 2px)); /* less the menu's own border */
   max-height: 300px;
   padding: 6.5px 4px;
   margin: 0;
