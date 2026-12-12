@@ -397,6 +397,10 @@ pub(crate) struct DirRecord {
     /// The reparse tag; meaningful only when `attributes` marks a reparse point.
     pub tag: u32,
     pub id: u128,
+    /// Its `ChangeTime` as listed (S1208 SF review r12), which File recovery compares with the
+    /// one read through its hold before it removes the file.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub change: i64,
 }
 
 /// The records in one buffer of `FILE_ID_EXTD_DIR_INFO` (`wide`) or `FILE_ID_BOTH_DIR_INFO`
@@ -404,7 +408,7 @@ pub(crate) struct DirRecord {
 /// review r7). The same checks as [`full_dir_names`]. Plain byte parsing, so Linux tests it.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn dir_records(bytes: &[u8], wide: bool) -> io::Result<Vec<DirRecord>> {
-    // Both: NextEntryOffset at 0, FileAttributes at 56, FileNameLength at 60.
+    // Both: NextEntryOffset at 0, ChangeTime at 32, FileAttributes at 56, FileNameLength at 60.
     // FILE_ID_EXTD_DIR_INFO: ReparsePointTag at 68, FileId (16 bytes) at 72, FileName at 88.
     // FILE_ID_BOTH_DIR_INFO: EaSize (a reparse point's tag) at 64, FileId (8 bytes) at 96,
     // FileName at 104.
@@ -430,11 +434,14 @@ pub(crate) fn dir_records(bytes: &[u8], wide: bool) -> io::Result<Vec<DirRecord>
         }
         let mut id = [0u8; 16];
         id[..id_len].copy_from_slice(&bytes[at + id_at..at + id_at + id_len]);
+        let mut change = [0u8; 8];
+        change.copy_from_slice(&bytes[at + 32..at + 40]);
         records.push(DirRecord {
             name: bytes[at + name_at..end].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect(),
             attributes: u32_at(at + ATTRIBUTES)?,
             tag: u32_at(at + tag_at)?,
             id: u128::from_le_bytes(id),
+            change: i64::from_le_bytes(change),
         });
         if next == 0 {
             return Ok(records);

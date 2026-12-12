@@ -4167,64 +4167,92 @@ mod tests {
         assert!(asides_in(&dir.path).is_empty());
     }
 
-    /// S1208 SF review r11 (Windows): a restore whose version on disk was on the approved list but not
-    /// the expected one, and that cannot store it in File recovery now, still restores, and keeps
-    /// that version as a conflicted copy instead of letting it go on the list's word. Compiled, not
-    /// run, on Linux.
+    /// Tests (S1208 SF review r12): a restore of `A.md` (read as `old`) whose note another writer
+    /// replaces with an approved version only once the restore has started (at `before-aside`, past
+    /// the version check), with File recovery storing (`stores`) or refusing it, and, when `taken`,
+    /// a third version put at the path while it is empty. The outcome, the number of times the
+    /// approved version was offered, the note's text, and the conflicted copies' texts.
+    #[cfg(windows)]
+    fn approved_restore(label: &str, stores: bool, taken: bool) -> (NoteWrite, usize, String, Vec<String>) {
+        let dir = tmp_dir(label);
+        let note = dir.path.join("A.md");
+        fs::write(&note, "old\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        fsutil::on_step("before-aside", Some(Box::new(|path| fs::write(path, "approved text\n").unwrap())));
+        if taken {
+            let planted = note.clone();
+            fsutil::on_step("aside-held", Some(Box::new(move |_| fs::write(&planted, "a third version\n").unwrap())));
+        }
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&calls);
+        let mut preserve = move |_: &str, text: &str| -> Result<(), String> {
+            assert_eq!(text, "approved text\n");
+            counted.set(counted.get() + 1);
+            if stores { Ok(()) } else { Err("full".into()) }
+        };
+        let written = vault.write_note_expected("A.md", "restored\n", Some(version), &["approved text\n".into()], &mut preserve).unwrap();
+        fsutil::on_step("before-aside", None);
+        fsutil::on_step("aside-held", None);
+        let copies = fs::read_dir(&dir.path).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("conflicted copy")).map(|p| fs::read_to_string(p).unwrap()).collect();
+        (written, calls.get(), fs::read_to_string(&note).unwrap(), copies)
+    }
+
+    /// S1208 SF review r11, r12 (Windows): a restore whose note became an approved version (not the
+    /// expected one) after it started, and that cannot store that version in File recovery now,
+    /// still restores, and keeps that version as a conflicted copy instead of letting it go on the
+    /// list's word. Compiled, not run, on Linux.
     #[cfg(windows)]
     #[test]
     fn a_restore_keeps_an_approved_version_it_could_not_store_on_windows() {
         let _hooks = SaveHooks;
-        let dir = tmp_dir("restore-approved-ok");
-        let note = dir.path.join("A.md");
-        fs::write(&note, "old\n").unwrap();
-        let mut vault = Vault::open(dir.path.clone()).unwrap();
-        let version = vault.note_version("A.md").unwrap().unwrap();
-        fs::write(&note, "approved text\n").unwrap();
-        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counted = std::rc::Rc::clone(&calls);
-        let mut refuse = move |_: &str, _: &str| -> Result<(), String> {
-            counted.set(counted.get() + 1);
-            Err("full".into())
-        };
-        let written = vault.write_note_expected("A.md", "restored\n", Some(version), &["approved text\n".into()], &mut refuse).unwrap();
+        let (written, calls, note, copies) = approved_restore("restore-approved-ok", false, false);
         assert!(matches!(written, NoteWrite::Saved));
-        assert_eq!(calls.get(), 1, "the version set aside was not offered to File recovery");
-        assert_eq!(fs::read_to_string(&note).unwrap(), "restored\n");
-        let copies: Vec<_> = fs::read_dir(&dir.path).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("conflicted copy")).collect();
-        assert_eq!(copies.len(), 1, "{copies:?}");
-        assert_eq!(fs::read_to_string(&copies[0]).unwrap(), "approved text\n");
+        assert_eq!(calls, 1, "the version set aside was not offered to File recovery");
+        assert_eq!(note, "restored\n");
+        assert_eq!(copies, vec!["approved text\n".to_string()]);
     }
 
-    /// S1208 SF review r10 (Windows): a restore whose version on disk was on the approved list (not
-    /// the expected one) and whose publish then fails because another file took the path keeps that
-    /// version when it cannot store it in File recovery, instead of letting it go on the strength of
-    /// the list. Compiled, not run, on Linux.
+    /// S1208 SF review r12 (Windows): the same restore, File recovery storing the approved version:
+    /// it is let go only after that, while the restored note is held (it cannot be written to or
+    /// removed when the version set aside is released), and no copy is left. Compiled, not run, on
+    /// Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_restore_stores_an_approved_version_and_holds_the_restored_note_on_windows() {
+        let _hooks = SaveHooks;
+        let tried = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::clone(&tried);
+        fsutil::on_step(
+            "restore-retire",
+            Some(Box::new(move |path| {
+                assert_eq!(fs::read_to_string(path).unwrap(), "restored\n");
+                assert!(fs::OpenOptions::new().write(true).open(path).is_err(), "the restored note was written to");
+                assert!(fs::remove_file(path).is_err(), "the restored note was removed");
+                seen.set(true);
+            })),
+        );
+        let (written, calls, note, copies) = approved_restore("restore-approved-stored", true, false);
+        assert!(matches!(written, NoteWrite::Saved));
+        assert!(tried.get());
+        assert_eq!(calls, 1);
+        assert_eq!(note, "restored\n");
+        assert!(copies.is_empty(), "{copies:?}");
+    }
+
+    /// S1208 SF review r10, r12 (Windows): a restore whose note became an approved version after it
+    /// started and whose publish then fails because another file took the path keeps that version
+    /// when it cannot store it in File recovery, instead of letting it go on the list's word.
+    /// Compiled, not run, on Linux.
     #[cfg(windows)]
     #[test]
     fn a_failed_restore_keeps_an_approved_version_it_could_not_store_on_windows() {
         let _hooks = SaveHooks;
-        let dir = tmp_dir("restore-approved");
-        let note = dir.path.join("A.md");
-        fs::write(&note, "old\n").unwrap();
-        let mut vault = Vault::open(dir.path.clone()).unwrap();
-        let version = vault.note_version("A.md").unwrap().unwrap();
-        fs::write(&note, "approved text\n").unwrap();
-        let planted = note.clone();
-        fsutil::on_step("aside-held", Some(Box::new(move |_| fs::write(&planted, "a third version\n").unwrap())));
-        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counted = std::rc::Rc::clone(&calls);
-        let mut refuse = move |_: &str, _: &str| -> Result<(), String> {
-            counted.set(counted.get() + 1);
-            Err("full".into())
-        };
-        let written = vault.write_note_expected("A.md", "restored\n", Some(version), &["approved text\n".into()], &mut refuse).unwrap();
+        let (written, calls, note, copies) = approved_restore("restore-approved", false, true);
         assert!(matches!(written, NoteWrite::Conflict { .. }));
-        assert_eq!(calls.get(), 1, "the version set aside was not offered to File recovery");
-        assert_eq!(fs::read_to_string(&note).unwrap(), "a third version\n");
-        let copies: Vec<_> = fs::read_dir(&dir.path).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("conflicted copy")).collect();
-        assert_eq!(copies.len(), 1, "{copies:?}");
-        assert_eq!(fs::read_to_string(&copies[0]).unwrap(), "approved text\n");
+        assert_eq!(calls, 1, "the version set aside was not offered to File recovery");
+        assert_eq!(note, "a third version\n");
+        assert_eq!(copies, vec!["approved text\n".to_string()]);
     }
 
     /// S1208 SF review r9 (Windows): when the new attachment cannot be put in after the old one was

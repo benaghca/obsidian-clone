@@ -296,6 +296,26 @@ pub struct Key {
     id: u128,
 }
 
+impl Key {
+    /// A text form of this identity, which [`Key::parse`] reads back (S1208 SF review r12: a pending
+    /// record names the file it was written for).
+    pub fn text(&self) -> String {
+        format!("{}{:x}.{:x}", if self.wide { 'w' } else { 'n' }, self.volume, self.id)
+    }
+
+    /// The identity [`Key::text`] wrote; `None` for anything else.
+    pub fn parse(text: &str) -> Option<Key> {
+        let wide = match text.as_bytes().first()? {
+            b'w' => true,
+            b'n' => false,
+            _ => return None,
+        };
+        let (volume, id) = text[1..].split_once('.')?;
+        let key = Key { wide, volume: u64::from_str_radix(volume, 16).ok()?, id: u128::from_str_radix(id, 16).ok()? };
+        usable_id(wide, key.id).then_some(key)
+    }
+}
+
 /// Whether `id` can tell one entry from another (S1208 SF review r8): 0 and all ones are what file
 /// systems and redirectors without real file ids report, for every entry alike.
 fn usable_id(wide: bool, id: u128) -> bool {
@@ -443,6 +463,19 @@ pub fn machine_guid() -> Option<String> {
 /// An open file's volume, file index and change time (`ChangeTime`, the `ctime` of Windows: any
 /// write or attribute change moves it, also one that puts the modified time back).
 pub type Identity = (u64, u64, i64);
+
+/// The `ChangeTime` of the open file `file` (S1208 SF review r12): any write or attribute change
+/// moves it, also one that puts the last-written time back, so File recovery removes a file only
+/// while it is the one it judged, unchanged since it was listed.
+pub fn change_time(file: &File) -> io::Result<i64> {
+    let mut info = BasicInfo { creation: 0, access: 0, write: 0, change: 0, attributes: 0 };
+    let size = std::mem::size_of::<BasicInfo>() as u32;
+    let out = (&mut info as *mut BasicInfo).cast::<c_void>();
+    if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FILE_BASIC_INFO, out, size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.change)
+}
 
 pub fn identity(file: &File) -> io::Result<Identity> {
     let (volume, index) = file_id(file)?;
@@ -1386,6 +1419,7 @@ pub struct Listed {
     attributes: u32,
     tag: u32,
     key: Key,
+    change: i64,
 }
 
 impl Listed {
@@ -1397,6 +1431,11 @@ impl Listed {
     /// Its identity as listed ([`remove_file_keyed`] checks a later open against it).
     pub fn key(&self) -> Key {
         self.key
+    }
+
+    /// Its `ChangeTime` as listed (S1208 SF review r12; [`change_time`] reads it through a handle).
+    pub fn change(&self) -> i64 {
+        self.change
     }
 }
 
@@ -1449,6 +1488,7 @@ fn list_records(dir: &File, wide: bool) -> io::Result<Vec<Listed>> {
                     attributes: record.attributes,
                     tag: record.tag,
                     key: Key { wide, volume, id: record.id },
+                    change: record.change,
                 });
             }
         }

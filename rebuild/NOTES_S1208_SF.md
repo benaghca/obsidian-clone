@@ -1862,7 +1862,187 @@ Linux `cargo test` runs the same 363 tests as r10, all passing.
 - A reader that does not share deletion still blocks the pending hold, attachment replacement and
   permanent delete of that file.
 
+## Review r12 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r12.md` (static, of f389d4a1). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 356 passed, 0 failed, 7 ignored; the same 363 test names as r11; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+As the brief asked, Windows File recovery now follows two simple rules.
+
+1. **A record proves only the file it names.** `pending.of` is now
+   `"{at} {due} {len} {seal} {file identity}"`.
+   - `bind_pending` takes the open body and writes its `win::file_key`, as text through the new
+     `Key::text`/`Key::parse`.
+   - `bound_times(dir, bytes, body)` accepts the record only when it names that very handle's
+     identity (`has_key`; an unreadable identity counts as no match), with that length and seal.
+   - An r11 record, which names no file, proves nothing.
+2. **Unproven input is kept as of when it is found.**
+   - Its snapshot is dated now.
+   - An existing snapshot with the same bytes may stand in only when it is no older than that
+     date. `newest_held(dir, cutoff)` is called with that date.
+   - Promotion dedupes against a snapshot only when it is no older than the capture it
+     publishes.
+
+Removals by pruning and expiry now also check the file's `ChangeTime`, which fails closed.
+
+**Blocker 1, stale records and identical bytes.** A new file with the same bytes, and a record
+replayed from an earlier capture, name another file identity. The body is unproven and is kept as
+a snapshot dated the maintenance pass. This also covers a recording that stopped after publishing
+a body while an older matching record was still there. Test (Windows only, compiled, not run):
+`a_record_proves_only_the_file_it_was_written_for_on_windows`. It covers identical bytes in a new
+file, and an earlier record put back over a later body rewritten to its bytes.
+
+**Blocker 2, merge pairings.** `merge_pending`:
+- **Equal bytes:** with both bodies proven, the destination keeps the later capture, bound to its
+  own file. With either unproven, the destination's records are removed (new `remove_records`).
+  The one copy left is then unproven and is kept as of when it is found, never under the other
+  side's older capture.
+- **Different bytes:** the displaced destination body is kept as a snapshot under its proven
+  capture, or now. The destination's records are removed before the replacement, and the
+  source's proven record is bound to the new file. A record that names the source's bytes can
+  never become the new body's, because it names another file.
+
+Tests (Windows only, compiled, not run):
+- `a_pending_merge_never_ages_an_unproven_body_on_windows` covers three pairings: an expired
+  proven source over an unproven destination, the reverse, and an unproven source over a
+  destination whose record names the source's bytes. After the relocations and one maintenance
+  pass with a one-day retention, each body survives.
+- The r11 test `a_pending_merge_keeps_the_destination_capture_it_cannot_improve_on_windows` keeps
+  its both-proven case. Its stale-source case now expects no record and a snapshot dated the pass.
+
+**Blocker 3, folding into an expired snapshot.**
+- `keep_unproven` reuses the newest snapshot only when its number is no older than now.
+- Promotion and the merge's displaced-body snapshot use their capture as the cutoff.
+
+Test (Windows only, compiled, not run):
+`an_unproven_body_is_never_folded_into_an_expired_snapshot_on_windows`. An unproven `Q` sits beside
+an identical, expired `Q` snapshot, and is found once by recording and once by promotion. Both
+leave a `Q` snapshot numbered from now.
+
+**Blocker 4, in-place rewrites.**
+- `DirRecord` and `win::Listed` now carry the listing's `ChangeTime` (offset 32 in both record
+  classes). `win::change_time` reads it through a handle.
+- Pruning's `Charge::stamp` is (size, listed change time), and `stamp_of` fails closed (`None`
+  matches nothing).
+- Expiry of a numbered snapshot now holds the file with `hold_file_at`, which keeps writers out
+  and checks it is the file listed. It removes the file only when the held change time equals
+  the listed one.
+
+A same-size rewrite with its last-written time put back moves the change time, so it is left by
+both. Test (Windows only, compiled, not run):
+`a_same_size_rewrite_with_its_old_time_is_never_removed_on_windows`. It covers pruning (rewritten
+at `prune-chosen`) and expiry (rewritten at the new `expiry-snap-listed` step), and checks that an
+untouched expired snapshot is still removed.
+
+**Should-fix 1, approved-restore fixtures.**
+- The new test helper `approved_restore` writes the approved version at `before-aside`, after
+  the version check, so the fixtures reach the aside branches.
+- `a_restore_keeps_an_approved_version_it_could_not_store_on_windows`: `preserve` fails and the
+  publish succeeds. The restore is `Saved` and the approved text is kept in one copy.
+- `a_failed_restore_keeps_an_approved_version_it_could_not_store_on_windows`: `preserve` fails and
+  the publish is taken. The restore is a `Conflict`, with one copy.
+- New `a_restore_stores_an_approved_version_and_holds_the_restored_note_on_windows`: `preserve`
+  succeeds. At `restore-retire` the restored note cannot be opened for writing or removed, and
+  no copy is left.
+
+**Should-fix 2, partial merge retry.** `merge_moving` has a test-only injected failure,
+`history-dispose`, after the destination is written and before the source is disposed. The new
+test `a_pending_merge_stopped_part_way_runs_again_on_windows` faults and then retries two cases:
+an equal-bytes merge, and a move into a history with no pending body. Both end with the source
+gone, the destination's record unchanged (or the moved one), and the body kept by maintenance.
+Same-size rewrites with the old mtime: see Blocker 4.
+
+**Should-fix 3, budget selection.** Windows `prune_notes` now walks the charges oldest first and
+tries each over-budget removal as it chooses it (`remove_charge`). One that is left (protected,
+busy, changed, or a pending body no record names) stays counted, the next one is tried, and the
+total is not remembered.
+
+**Should-fix 4, leftovers.**
+- `sweep_found` now recovers any `.pending.snap.old*` (`old_body_owner`, `is_old_body`) unless it
+  belongs to another live process on this PC. That includes this process's own (File recovery
+  works under one lock, so none is in flight during a sweep), dead processes', another PC's, and
+  ones whose tag cannot be read.
+- Every leftover left behind is logged with its size on each pass (`left_behind`). Nothing
+  removes one.
+- Other temps are removed only under names `stage_bytes` actually stages (`is_staged_name`:
+  `{digits}.snap`, `pending.snap`, `pending.of`, `pending.at`, `pending.due`, `clock`). The r11
+  test's `.clock.old` temp now stays.
+
+**Should-fix 5, ledger.** `forget_ledger` now runs before anything changes in each of these:
+- `preserve_guarded`;
+- Windows `relocate_locked`;
+- `adopt_legacy`, when a raw history exists;
+- the targeted sweep, before a leftover becomes a snapshot.
+
+**Should-fix 6, legacy listing.**
+- Windows `scan_locked` first adopts every raw history it finds (`legacy_notes`, deepest
+  first, best effort).
+- It then publishes only encoded rows, and only snapshots named exactly `{id}.snap`.
+- `read`'s adoption is best effort, so a busy unrelated raw file no longer makes a listed
+  encoded snapshot unreadable.
+
+**Should-fix 7, documentation.** `WINDOWS.md`'s File recovery section now:
+- states exactly what a record proves;
+- says when an existing copy may stand in for a recovered body;
+- says recovered snapshots are subject to the size budget;
+- says which leftovers stay, and that they are logged;
+- says a busy or unreadable `pending.of` still fails that pass, unlike a busy snapshot;
+- covers the change-time check and how legacy listing works.
+
+**Should-fix 8, oversized pending bodies.** Promotion checks the held body's size before reading
+it. One larger than the policy's or the hard cap waits, never cleared, and never stops the
+listing. Recording stops with an error rather than replace or clear such a body.
+
+**Nit.** `bound_times`' doc names its evidence: the record was written for this file identity
+with this length and seal, and its times are the ones written with it.
+
+### Linux unchanged
+
+- Every production change is behind `#[cfg(windows)]` with one exception: `fsutil::DirRecord`
+  gains a `change` field that `dir_records` parses. It is plain byte parsing that Linux compiles,
+  but nothing on Linux reads the field (`allow(dead_code)` there).
+- The vault test fixtures changed are Windows only.
+
+Linux `cargo test` runs the same 363 tests as r11, all passing.
+
+### Gaps
+
+- None of the Windows tests have run on Windows; they compile for both Windows targets.
+- File identities on FAT volumes come from the entry's position (`file_key`'s 64-bit fallback), so
+  there a new file in the same slot could carry the same identity.
+- The seal is FNV-1a: a deliberate in-place rewrite to other bytes of the same length and seal
+  passes.
+- Change times are compared between the listing and the hold. If a file system's directory
+  listing reported a stale change time for a closed file, that file would be left (never
+  removed) until a listing agrees.
+- Leftovers of another live process here (including a reused PID) stay and are logged on every
+  pass. There is still no global bound on leftovers, and no command to recover or discard them.
+- A busy or unreadable `pending.of` stops that maintenance pass.
+- An oversized pending body blocks recording for that note until it is moved or removed by hand.
+- Raw (pre-r9) histories with a part starting with `~~` or `~.` still list under the decoded
+  name.
+
 ## Line counts
+
+Review r12 commit against f389d4a1 (`git diff --numstat f389d4a1 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/history.rs` (tests included) | 546 | 189 |
+| `src-tauri/src/vault.rs` (tests included) | 74 | 46 |
+| `src-tauri/src/win.rs` | 40 | 0 |
+| `src-tauri/src/fsutil.rs` | 8 | 1 |
+| `rebuild/app/WINDOWS.md` | 56 | 36 |
+| **total** | **724** | **272** |
+
+Net +452 for r12, plus this notes file.
 
 Review r11 commit against f796b389 (`git diff --numstat f796b389 -- rebuild/app`):
 
