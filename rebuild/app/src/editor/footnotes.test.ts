@@ -663,3 +663,11 @@ test("typing at the end of a note full of callouts and tables stays cheap", () =
   footnoteDecorations(tr.state, view, [{ from: tr.state.doc.length - 4, to: tr.state.doc.length }], [], true);
   expect(performance.now() - drew).toBeLessThan(40);
 });
+
+test("a marker is kept with its word: the word before it and the punctuation after it share one no-wrap mark", () => {
+  const text = "Some words over months, not days.[^a], and more.[^a]\n\nLone [^a]\n\n[^a]: The source.\n";
+  const kept = (caret: number) => widgets(editor(text, caret).lp.decorations, text.length).filter((w) => w.class === "cm-footnote-keep").map((w) => text.slice(w.from, w.to));
+  expect(kept(text.length - 3)).toEqual(["days.[^a],", "more.[^a]"]);
+  // The marker the caret is on shows its source, and is not drawn: no mark for it. A marker with no word beside it has none.
+  expect(kept(text.indexOf("[^a]") + 2)).toEqual(["more.[^a]"]);
+});

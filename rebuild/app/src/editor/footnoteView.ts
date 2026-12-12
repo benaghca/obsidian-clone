@@ -8,7 +8,7 @@
 // frame so a nested [^id] keeps the note's number.
 
 import { syntaxTree } from "@codemirror/language";
-import { EditorState, StateField, type Range } from "@codemirror/state";
+import { EditorState, StateField, type Range, type Text } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
 import { h } from "../shell/dom";
 import {
@@ -458,6 +458,16 @@ function goBack(view: EditorView, n: number, ordinal: number, scope: ParentNode 
 
 const formatting = Decoration.mark({ class: "cm-formatting" });
 const defLabel = Decoration.mark({ class: "cm-footnote-def" });
+const keepTogether = Decoration.mark({ class: "cm-footnote-keep", inclusiveEnd: true });
+
+/** The word before a marker and the punctuation right after it, so a line never breaks between them and the number
+ *  (the widget's buffers leave a break opportunity on both sides of it). Capped: a long unbroken token may still break. */
+function wordAround(doc: Text, from: number, to: number): { from: number; to: number } | null {
+  const line = doc.lineAt(from);
+  const word = /\S*$/.exec(doc.sliceString(Math.max(line.from, from - 24), from))![0].length;
+  const tail = /^\S*/.exec(doc.sliceString(to, Math.min(line.to, to + 12)))![0].length;
+  return word || tail ? { from: from - word, to: to + tail } : null;
+}
 const defHide = Decoration.replace({ block: true });
 
 class FootnoteRefWidget extends WidgetType {
@@ -701,7 +711,11 @@ export function footnoteDecorations(
       const note = noteByNumber(index, ref.n);
       if (!note) continue;
       if (!active && reveal(ref.from, ref.to)) out.push(formatting.range(ref.from, ref.to));
-      else out.push(Decoration.replace({ widget: new FootnoteRefWidget(ref.n, ref.ordinal, { body: note.body, index, note }, sig, embedded) }).range(ref.from, ref.to));
+      else {
+        const keep = wordAround(state.doc, ref.from, ref.to);
+        if (keep) out.push(keepTogether.range(keep.from, keep.to));
+        out.push(Decoration.replace({ widget: new FootnoteRefWidget(ref.n, ref.ordinal, { body: note.body, index, note }, sig, embedded) }).range(ref.from, ref.to));
+      }
     }
   }
   if (dim) {

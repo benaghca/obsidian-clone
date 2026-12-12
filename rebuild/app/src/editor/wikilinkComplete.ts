@@ -194,10 +194,12 @@ function linkFooter(): HTMLElement {
   footer.className = "cm-link-suggest-footer";
   const parts: [string, string][] = [["#", "to link heading"], ["^", "to link blocks"], ["|", "to change display text"]];
   parts.forEach(([key, rest], i) => {
-    if (i) footer.append(document.createTextNode("   "));
+    if (i) footer.append(document.createTextNode(" "));
+    const hint = document.createElement("span");
     const mark = document.createElement("b");
     mark.textContent = `Type ${key}`;
-    footer.append(mark, document.createTextNode(` ${rest}`));
+    hint.append(mark, document.createTextNode(` ${rest}`));
+    footer.append(hint);
   });
   return footer;
 }
@@ -224,10 +226,16 @@ function currentNoteHeadings(state: EditorState): boolean {
  * pixels) with `applied` of shift already on it; `scale` is window pixels per CSS pixel (a zoomed Canvas), so the
  * base position under the shift comes out in the same unit it is measured in.
  */
-export function menuShift(rectLeft: number, rectWidth: number, applied: number, scale: number, anchor: number, windowWidth: number): number {
+export function menuShift(rectLeft: number, rectWidth: number, applied: number, scale: number, anchor: number, windowWidth: number, minLeft = 0): number {
   const base = rectLeft - applied * scale;
-  const left = Math.max(0, Math.min(anchor, windowWidth - rectWidth - 2));
+  const left = Math.max(minLeft, Math.min(anchor, windowWidth - rectWidth - 2));
   return (left - base) / scale;
+}
+
+/** The pane the editor sits in (it clips what overflows): the menu is kept inside it, and as narrow as it needs. */
+function paneOf(view: EditorView): HTMLElement | null {
+  const pane = view.dom.closest<HTMLElement>(".workspace-leaf");
+  return pane && pane.getBoundingClientRect().width ? pane : null;
 }
 
 /**
@@ -285,7 +293,18 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     if (!coords) return null;
     const rect = tip.getBoundingClientRect();
     const scale = tip.offsetWidth ? rect.width / tip.offsetWidth : 1;
-    return menuShift(rect.left, rect.width, this.applied.get(tip) ?? 0, scale || 1, coords.left, document.documentElement.clientWidth);
+    const pane = paneOf(view)?.getBoundingClientRect();
+    return menuShift(rect.left, rect.width, this.applied.get(tip) ?? 0, scale || 1, coords.left, Math.min(document.documentElement.clientWidth, pane?.right ?? Infinity), pane?.left ?? 0);
+  }
+  /** The pane's width, for the menu's `max-width` (editor.css): in a narrow split the menu fits, and its hint wraps. */
+  private measureRoom(): { pane: HTMLElement; value: string } | null {
+    const pane = paneOf(this.view), dom = this.view.dom;
+    if (!pane) return null;
+    const scale = dom.offsetWidth ? dom.getBoundingClientRect().width / dom.offsetWidth : 1;
+    return { pane, value: `${Math.max(160, Math.floor(pane.getBoundingClientRect().width / (scale || 1)) - 8)}px` };
+  }
+  private writeRoom(room: { pane: HTMLElement; value: string } | null) {
+    if (room && room.pane.style.getPropertyValue("--link-menu-room") !== room.value) room.pane.style.setProperty("--link-menu-room", room.value);
   }
   private apply(tip: HTMLElement, shift: number) {
     // Rounded, so that measuring the box it just moved gives the same number back (the watch would not settle).
@@ -307,11 +326,12 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
       const tip = this.tip();
       const open = bracketQuery(view.state);
       if (!tip || open == null) return null;
-      return { tip, subpath: /[#^]/.test(open), dx: this.shift(tip.dom), retried };
+      return { tip, subpath: /[#^]/.test(open), dx: this.shift(tip.dom), room: this.measureRoom(), retried };
     };
     const write = (data: ReturnType<typeof read>) => {
       if (!data) { this.release(); return; }
       const { dom, view: tv } = data.tip;
+      this.writeRoom(data.room);
       if (this.current !== dom) {
         // A new tooltip: watched and hooked, the old one forgotten.
         this.watch.disconnect();
@@ -354,6 +374,7 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
       });
     }
     if (query == null) { this.release(); return; }
+    this.writeRoom(this.measureRoom());
     this.request();
   }
 });

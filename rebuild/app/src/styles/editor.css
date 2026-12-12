@@ -248,7 +248,7 @@
 }
 .cm-editor .cm-tooltip.cm-link-suggest {
   width: max-content;
-  max-width: min(480px, calc(100vw - 16px));
+  max-width: min(480px, calc(100vw - 16px), var(--link-menu-room, 480px));
   overflow: hidden;
 }
 .cm-editor .cm-tooltip.cm-link-suggest > ul {
@@ -335,6 +335,9 @@
   font-size: var(--font-ui-smaller);
   line-height: 15.6px;
   color: var(--text-muted);
+}
+/* Each hint stays whole; in a narrow pane they wrap onto lines of their own. */
+.cm-link-suggest-footer > span {
   white-space: nowrap;
 }
 .cm-link-suggest-footer b {
@@ -531,6 +534,9 @@
 /* Footnotes. The number is the citation order; the label stays in the note. */
 sup.cm-footnote-ref {
   line-height: 0;
+}
+.cm-footnote-keep {
+  white-space: nowrap;
 }
 sup.cm-footnote-ref a.cm-footnote {
   color: var(--text-accent);

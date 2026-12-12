@@ -47,7 +47,7 @@ await withBrowser(async ({ send, run, click, move, point, press, chord, check })
       if (!footer) return false;
       const s = getComputedStyle(footer);
       const text = footer.textContent ?? '';
-      return s.whiteSpace === 'nowrap' && footer.scrollWidth <= popup.clientWidth + 1
+      return footer.offsetHeight < 3 * parseFloat(s.lineHeight) && footer.scrollWidth <= popup.clientWidth + 1
         && text.includes('to link heading') && text.includes('to link blocks') && text.includes('to change display text');
     }), `${mode}: the complete heading/block/display-text hint fits on one line`);
     await send('Input.insertText', { text: 'photo.png' }); await sleep(150);

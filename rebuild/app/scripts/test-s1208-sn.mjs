@@ -8,7 +8,8 @@ import { withBrowser, sleep } from './browser.mjs';
 
 const NOTE = 'Notes/Compost.md';
 const PARA = 'Compost keeps nutrients in the loop, and the pile breaks down slowly over months, not days.[^1] #work and a few more words to fill the line.';
-const SOURCE = `# Why it matters\n\n${PARA}\n\nA second paragraph.\n\n[^1]: A note about time.\n`;
+const FILLER = Array.from({ length: 60 }, (_, i) => `Filler line ${i + 1}.`).join('\n\n');
+const SOURCE = `# Why it matters\n\n${PARA}\n\n${FILLER}\n\n[^1]: A note about time.\n`;
 const HINT = 'Notes/Callout.md';
 
 await withBrowser(async ({ send, run, click, move, point, check, press, open }) => {
@@ -20,7 +21,7 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   const sweep = mode => run(async (mode, para) => {
     ws.setMode(mode);
     await new Promise(r => setTimeout(r, 300));
-    const box = ws.view.dom.closest('.workspace-leaf-content') ?? ws.view.dom.parentElement;
+    const box = ws.view.dom;
     const refAt = ws.view.state.doc.toString().indexOf('[^1]');
     const out = [];
     for (let w = 300; w <= 520; w += 5) {
@@ -42,41 +43,63 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
     console.log(mode, 'widths', rows.length, 'marker apart from its word at', bad.map(r => r.w).join(','));
     check(rows.length > 40 && bad.length === 0, `${mode}: the marker is on the line of the character before it at every pane width (${bad.length} of ${rows.length} apart)`);
   }
-  await run(() => ws.setMode('live'));
+  // The marker still works. Hover previews need Reading view (or Ctrl), as before.
+  await run(() => ws.setMode('reading'));
   await sleep(300);
-  // The marker still works: hover shows the footnote, a click scrolls to the note's text.
   const ref = await point('sup.cm-footnote-ref a');
   await move(ref);
   check(await wait(() => run(() => !!document.querySelector('.hover-popover.cm-footnote-preview'))), 'hovering the marker shows the footnote popover');
   await move({ x: 5, y: 500 });
   await click(ref);
-  await sleep(200);
-  check(await run(() => ws.view.state.doc.toString().includes('[^1]: A note about time.') && !!document.querySelector('sup.cm-footnote-ref a')), 'a click on the marker still goes through (the note is unchanged)');
+  const scrolled = () => run(() => { for (let el = ws.view.dom; el; el = el.parentElement) if (el.scrollTop > 200) return true; return false; });
+  check(await wait(scrolled), 'a click on the marker scrolls to the footnote');
+  await run(() => ws.setMode('live'));
+  await sleep(300);
 
   // ---- 2. The [[ menu's hint in a narrow split.
   await open('Notes/Grove launch.md', 'Launch plan.\n', 100);
   await open(HINT, '> [!note] Call\n> ', 300);
-  await run(() => { ws.setMode('live'); ws.split(ws.active, 'right'); });
-  await sleep(500);
-  // The left pane holds the callout note, narrow after the split.
-  await run(() => { document.querySelector('.workspace-split.mod-vertical')?.querySelectorAll('.workspace-tabs'); });
-  const info = await run(() => ({ tabs: document.querySelectorAll('.workspace-tabs').length, w: Math.round(ws.view.dom.getBoundingClientRect().width), left: Math.round(ws.view.dom.getBoundingClientRect().left) }));
-  console.log('split', JSON.stringify(info));
-  await click(await run(() => { const r = ws.view.dom.querySelector('.cm-line:last-child').getBoundingClientRect(); return { x: r.right - 4, y: r.top + r.height / 2 }; }));
-  await press('End');
-  await type('![[Grove la');
-  check(await wait(() => run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest li'))), 'the menu is open in the narrow pane');
-  await sleep(300);
+  await run(() => { ws.setMode('live'); });
+  const endOfNote = async () => {
+    await click(await run(() => { const r = ws.view.dom.querySelector('.cm-line:last-child').getBoundingClientRect(); return { x: r.right - 4, y: r.top + r.height / 2 }; }));
+    await press('End');
+  };
   const hint = () => run(() => {
     const tip = document.querySelector('.cm-tooltip.cm-link-suggest'), foot = tip.querySelector('.cm-link-suggest-footer');
-    const t = tip.getBoundingClientRect(), f = foot.getBoundingClientRect();
+    const leaf = tip.closest('.workspace-leaf').getBoundingClientRect(), t = tip.getBoundingClientRect(), f = foot.getBoundingClientRect();
     const range = document.createRange();
     range.selectNodeContents(foot);
     const rects = [...range.getClientRects()].map(r => ({ l: Math.round(r.left), r: Math.round(r.right) }));
-    return { tip: { l: Math.round(t.left), r: Math.round(t.right), w: Math.round(t.width) }, foot: { w: Math.round(f.width), h: Math.round(f.height), sw: foot.scrollWidth, cw: foot.clientWidth }, rects, text: foot.textContent, lines: Math.round(f.height / 15.6) };
+    const cs = getComputedStyle(tip);
+    return {
+      leaf: { l: Math.round(leaf.left), r: Math.round(leaf.right) }, tip: { l: Math.round(t.left), r: Math.round(t.right), w: Math.round(t.width) },
+      lines: Math.round((f.height - 17) / 15.6), rects, instant: cs.transitionDuration === '0s' && cs.animationName === 'none', text: foot.textContent,
+    };
   });
-  console.log('hint', JSON.stringify(await hint()));
-  const h = await hint();
-  check(h.foot.sw <= h.foot.cw + 1 && h.rects.every(p => p.l >= h.tip.l - 1 && p.r <= h.tip.r + 1), `every part of the hint lies inside the menu (${JSON.stringify(h.foot)})`);
+  const open2 = async label => {
+    await endOfNote();
+    await type('![[Grove la');
+    check(await wait(() => run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest li'))), `${label}: the menu is open`);
+    await sleep(300);
+    return hint();
+  };
+  // A normal width: one line, and the menu as wide as before.
+  const wide = await open2('in a single pane');
+  console.log('wide', JSON.stringify(wide));
+  check(wide.lines === 1 && wide.tip.w <= 481 && wide.rects.every(p => p.l >= wide.tip.l && p.r <= wide.tip.r) && wide.instant, `at a normal width the hint is one line inside the menu (${wide.lines} line, ${wide.tip.w}px wide)`);
+  check(/Type # to link heading\s+Type \^ to link blocks\s+Type \| to change display text/.test(wide.text), `and it reads as before (${wide.text})`);
+  await press('Escape');
+  // Split right in a narrow window: the pane is narrower than the hint.
+  await send('Emulation.setDeviceMetricsOverride', { width: 760, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await open('Notes/Callout 2.md', '> [!note] Call\n> ', 300);
+  await run(() => { ws.setMode('live'); ws.split(ws.active, 'right'); });
+  await sleep(600);
+  await run(() => { ws.view.dispatch({ selection: { anchor: ws.view.state.doc.length } }); });
+  const narrow = await open2('in a narrow split');
+  console.log('narrow', JSON.stringify(narrow));
+  check(narrow.tip.l >= narrow.leaf.l - 1 && narrow.tip.r <= narrow.leaf.r + 1, `the menu lies inside its pane (${narrow.tip.l}-${narrow.tip.r} in ${narrow.leaf.l}-${narrow.leaf.r})`);
+  check(narrow.lines >= 2 && narrow.rects.every(p => p.l >= narrow.tip.l - 1 && p.r <= narrow.tip.r + 1), `every part of the hint is inside the menu, on ${narrow.lines} lines`);
+  check(narrow.instant, 'the menu has no transition or animation');
+  await press('Escape');
 });
 console.log('test-s1208-sn: all passed');
