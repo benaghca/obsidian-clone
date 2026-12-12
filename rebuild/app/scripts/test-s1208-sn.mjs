@@ -24,7 +24,7 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
     const box = ws.view.dom;
     const refAt = ws.view.state.doc.toString().indexOf('[^1]');
     const out = [];
-    for (let w = 300; w <= 520; w += 5) {
+    for (let w = 300; w <= 520; w += 2) {
       box.style.width = `${w}px`;
       ws.view.requestMeasure();
       await new Promise(r => setTimeout(r, 60));
@@ -41,18 +41,21 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
     const rows = await sweep(mode);
     const bad = rows.filter(r => r.apart || r.error);
     console.log(mode, 'widths', rows.length, 'marker apart from its word at', bad.map(r => r.w).join(','));
-    check(rows.length > 40 && bad.length === 0, `${mode}: the marker is on the line of the character before it at every pane width (${bad.length} of ${rows.length} apart)`);
+    check(rows.length > 100 && bad.length === 0, `${mode}: the marker is on the line of the character before it at every pane width (${bad.length} of ${rows.length} apart)`);
   }
-  // The marker still works. Hover previews need Reading view (or Ctrl), as before.
-  await run(() => ws.setMode('reading'));
+  // The marker still works: Ctrl+hover shows the footnote (Live Preview needs the modifier, as before), and a click in
+  // Reading view scrolls to it.
+  await run(() => ws.setMode('live'));
   await sleep(300);
   const ref = await point('sup.cm-footnote-ref a');
-  await move(ref);
-  check(await wait(() => run(() => !!document.querySelector('.hover-popover.cm-footnote-preview'))), 'hovering the marker shows the footnote popover');
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...ref, modifiers: 2 });
+  check(await wait(() => run(() => !!document.querySelector('.hover-popover.cm-footnote-preview'))), 'hovering the marker with Ctrl shows the footnote popover');
   await move({ x: 5, y: 500 });
-  await click(ref);
+  await run(() => ws.setMode('reading'));
+  await sleep(300);
+  await click(await point('sup.cm-footnote-ref a'));
   const scrolled = () => run(() => { for (let el = ws.view.dom; el; el = el.parentElement) if (el.scrollTop > 200) return true; return false; });
-  check(await wait(scrolled), 'a click on the marker scrolls to the footnote');
+  check(await wait(scrolled), 'a click on the marker in Reading view scrolls to the footnote');
   await run(() => ws.setMode('live'));
   await sleep(300);
 
