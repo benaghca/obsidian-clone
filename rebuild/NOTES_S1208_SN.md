@@ -181,3 +181,36 @@ Checks through gheavy on the final tree: `test-s1208-sn`, `test-table-links`, `t
 `test-math-typing` pass; the rest of the usual set (`tsc --noEmit`, `vitest run`, `test-r27r`, `test-reading`,
 `test-canvas-cards`) passed on the tree one CSS line earlier. With ae07fde9's footnoteView.ts and editor.css swapped in,
 the flag test and both 56px heading cases fail (the empty-heading menu was 552-646 in a pane 552-608).
+
+## Review r4 fixes
+
+Review (Codex, `9f331147`): FAIL with no blocker, three should-fixes, two nits.
+
+- **Long unspaced lines lost the footnote mark, and the whitespace cut split a space from its mark.** r3 read the word
+  from the last space inside a 400-unit window and dropped the whole near side when the window held none. `wordAround`
+  now segments the whole 400-unit window (so a space and its combining mark are one cluster, and the whitespace test runs
+  on whole clusters) and, when the window starts mid-line, drops only what its start could have changed: the first
+  cluster (it may have lost its base) and a run of flag halves at the start (they pair from the run's true start, out of
+  sight). The rest is exact, so a long run keeps its last characters. Tests (`footnotes.test.ts`): 401 Han characters keep
+  the last one with the marker (r3: nothing); 500 ASCII characters keep 24; 600 characters then three flags and a single
+  indicator keep 20 + the flags; a window of nothing but flag halves keeps none; `"a \u0301[^a]"` keeps none (the space-led
+  cluster ends the scan, as in ae07fde9).
+- **Stale width cap on the pane.** The link menu's `--link-menu-room` stayed on the pane after the menu closed, and TeX
+  completion (same `cm-link-suggest` class, no bracket query) was held to it. The plugin now removes the property from the
+  pane in `release()` (query ended, menu gone, editor destroyed), and `.cm-math-suggest` has its own `max-width` and list
+  minimum in editor.css so the cap never applies to it. Browser test: open a link menu in a 150px pane (the pane carries
+  the cap), end the query (the cap is gone), widen the pane, type `$\fr`: the TeX list opens uncapped (max-width over 400px).
+  On 9f331147 the cap stays.
+- **Nit: heading test.** Each fixture's expected row is asserted: the muted "Heading" row and no heading rows for a note with
+  no headings; "One" and "Two" as heading rows, not the muted row, for a note with headings; and the generated "↵ to accept"
+  line (`::after` content) in both.
+- **Nit: the fallback and the cutoff test.** `splitClusters(text, native)` is exported and `footnotes.test.ts` runs it with
+  and without `Intl.Segmenter`: flag pairs and a lone half, skin tones, a variation selector, a joined family, and an
+  emoji tag sequence (the fallback now keeps tag characters with their base). The cutoff test no longer expects a short
+  flag suffix to lose its mark (see the first item).
+
+Checks through gheavy on the final tree: `tsc --noEmit`, `vitest run`, `test-s1208-sn`, `test-table-links`, `test-r27c`,
+`test-round22b`, `test-r27r`, `test-reading`, `test-math-typing`, `test-canvas-cards`, `test-s1208-sg` pass. With 9f331147's
+footnoteView.ts, wikilinkComplete.ts and editor.css swapped in, the footnote vitest, both 56px heading cases and the stale-cap
+checks fail. Real app (private sway): a link menu opened in a 200px pane, the query ended, the pane dragged wide, `$\fr`
+typed: the TeX list opened at its own 250px width.
