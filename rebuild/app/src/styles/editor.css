@@ -651,6 +651,7 @@ sup.cm-footnote-ref a.cm-footnote {
 .cm-editor .cm-tooltip.cm-link-suggest:has(> ul > li.is-empty) > ul {
   min-width: 0;
   width: max-content;
+  max-width: 100%;
 }
 .cm-editor .cm-tooltip.cm-link-suggest:has(.mod-link-heading, .mod-link-block)::after {
   content: "↵ to accept";
