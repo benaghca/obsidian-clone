@@ -7,6 +7,7 @@
 
 import { Text } from "@codemirror/state";
 import { api, type DiskVersion, type FileEntry } from "./api";
+import { applyFileMoves, filePathMoves } from "./canvas/document";
 import { conflictCopyStem, merge3 } from "./editor/merge3";
 import { normalizeLineBreaks } from "./editor/minimalChange";
 import { retryDelay } from "./fileSave";
@@ -1191,6 +1192,17 @@ export function setConflictCopier(fn: ConflictCopier | null): void {
   conflictCopier = fn ?? plainCopier;
 }
 
+type BoardCopier = (path: string, text: string) => true | Promise<boolean>;
+let boardCopier: BoardCopier | null = null;
+
+/**
+ * Where a replayed board that meets a newer board on disk is kept (S1208 SK review r4): as its
+ * own conflicted copy (fileOps.keepCanvasCopy). True, or a promise of true, once it is kept.
+ */
+export function setBoardCopier(fn: BoardCopier | null): void {
+  boardCopier = fn;
+}
+
 export function keepConflictCopy(path: string, text: string): Promise<string> {
   return conflictCopier(path, text);
 }
@@ -1211,6 +1223,16 @@ export async function writeOverBase(path: string, text: string, base: string): P
       if (keptOtherVersion(err) !== null) return;
       const found = changedSinceRead(err);
       if (found === null || tries >= 4) throw err;
+      // A board is JSON, not lines (S1208 SK review r4): a newer board that only moved file
+      // cards takes this board's text on the new paths; any other is kept, and this board is
+      // kept as a conflicted copy beside it. Until that copy is kept, the record replays again.
+      if (/\.canvas$/i.test(path)) {
+        const moved = filePathMoves(editorForm(base), found);
+        if (moved) { text = applyFileMoves(text, moved) ?? text; base = found; continue; }
+        if (!boardCopier) throw err;
+        if (await boardCopier(path, text) !== true) throw err;
+        return;
+      }
       // Compared and merged in editor form (no BOM, "\n" breaks), as the backend compares; it
       // writes the note's own line breaks and BOM back.
       const local = editorForm(text);
@@ -1265,12 +1287,23 @@ export async function writeVaultConfig(name: string, text: string, source = sour
 }
 
 export function queueVaultCreate(kind: "note" | "folder", path: string, content = "", source = sourceVault()): Promise<FileEntry> {
-  return new Promise((resolve) => {
-    const job: StructHandoff = { vault: source, kind, path, content, key: "", seq: ++createSeq, resolve };
+  return journalVaultCreate(kind, path, content, source).landed;
+}
+
+/**
+ * As `queueVaultCreate`, and whether this create's own record is in the write journal now
+ * (S1208 SK review r4): when storage refused it, only `landed` keeps it, so a caller that must
+ * not lose the content waits for that.
+ */
+export function journalVaultCreate(kind: "note" | "folder", path: string, content = "", source = sourceVault()): { journaled: boolean; landed: Promise<FileEntry> } {
+  let job!: StructHandoff;
+  const landed = new Promise<FileEntry>((resolve) => {
+    job = { vault: source, kind, path, content, key: "", seq: ++createSeq, resolve };
     job.key = ownKey("s", createId(job));
     structural.push(job);
     persistOwn();
   });
+  return { journaled: owned.has(job), landed };
 }
 
 /** Attachment or export bytes. The captured `source` is checked again at submission. */

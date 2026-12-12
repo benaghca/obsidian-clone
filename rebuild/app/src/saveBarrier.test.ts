@@ -38,6 +38,7 @@ vi.mock("./api", () => ({
     deletePath: vi.fn(),
     renamePath: vi.fn(),
     linkSources: vi.fn(),
+    createNote: vi.fn(),
   },
 }));
 
@@ -382,6 +383,25 @@ test("a board's conflicted copy is in the write journal before the call returns 
   keepCanvasCopy(ws, "Week.canvas", '{"nodes":[{"id":"mine"}]}');
   expect([...handoffDisk.values()].some((value) => value.includes('{\\"nodes\\":[{\\"id\\":\\"mine\\"}]}') && value.includes("Week (conflicted copy"))).toBe(true);
   unsealWrites();
+});
+
+test("a board's conflicted copy that storage refuses is not reported kept until its create lands (S1208 SK review r4)", async () => {
+  const ws = { vault: { isFolder: () => false, files: [{ path: "Week.canvas" }], notes: [], fileEpoch: () => 0, refreshFiles: async () => {} } } as unknown as Workspace;
+  // Storage is full: no record can be journaled.
+  vi.stubGlobal("localStorage", { ...localStorage, setItem: () => { throw new Error("QuotaExceededError"); }, getItem: (key: string) => handoffDisk.get(key) ?? null, removeItem: (key: string) => { handoffDisk.delete(key); }, key: (i: number) => [...handoffDisk.keys()][i] ?? null, get length() { return handoffDisk.size; } });
+  let land = (_entry: unknown) => {};
+  vi.mocked(api.createNote).mockImplementation(() => new Promise((resolve) => { land = resolve; }) as never);
+  vi.mocked(notice).mockClear();
+  const kept = keepCanvasCopy(ws, "Week.canvas", '{"nodes":[{"id":"mine"}]}');
+  expect(kept).not.toBe(true);
+  expect(notice).not.toHaveBeenCalled();
+  let settled: boolean | undefined;
+  void (kept as Promise<boolean>).then((ok) => { settled = ok; });
+  await vi.waitFor(() => expect(api.createNote).toHaveBeenCalled());
+  expect(settled).toBeUndefined();
+  land({ path: vi.mocked(api.createNote).mock.calls[0][0], name: "copy", is_dir: false, mtime_ms: 0, ctime_ms: 0, size: 1 });
+  await vi.waitFor(() => expect(settled).toBe(true));
+  expect(notice).toHaveBeenCalledTimes(1);
 });
 
 test("a peer that took a hold is released when the hold could not be sent to every window (S1208 SK review r3)", async () => {

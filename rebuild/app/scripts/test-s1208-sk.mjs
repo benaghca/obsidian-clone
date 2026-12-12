@@ -387,10 +387,13 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
     // What the other writer does, as data (the page's policy runs no code from strings). Another
     // Grove window updates a board after a move as this one does, changing only the path's bytes.
     if (edit.file) text = (await import('/src/canvas/document.ts')).retargetFileCards(text, edit.file[0], edit.file[1]) ?? text;
-    if (edit.width || edit.add) {
+    if (edit.width || edit.add || edit.text || edit.label || edit.remove) {
       const board = JSON.parse(text);
       if (edit.width) board.nodes.find((n) => n.id === edit.width[0]).width = edit.width[1];
       if (edit.add) board.nodes.push(edit.add);
+      if (edit.text) board.nodes.find((n) => n.id === edit.text[0]).text = edit.text[1];
+      if (edit.label) board.nodes.find((n) => n.id === edit.label[0]).label = edit.label[1];
+      if (edit.remove) { board.nodes = board.nodes.filter((n) => n.id !== edit.remove); board.edges = board.edges.filter((e) => e.fromNode !== edit.remove && e.toNode !== edit.remove); }
       text = JSON.stringify(board, null, '\t');
     }
     await api.writeNote(B3, text);
@@ -572,6 +575,68 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
     `after the update, Ctrl+Z still has the history, on the new path (w.x ${await wX()}, ${(await card(B4, 'p'))?.file})`);
   await chord('w');
   await until(() => run((B4) => !ws.groups().some((g) => g.tabs.some((t) => t.viewFile === B4)), B4));
+
+  // 2f f. Review r4: another writer changes or removes the very card or label being edited.
+  await run((B3) => ws.open(B3), B3);
+  await until(() => shownCard('f').then((t) => t.length > 0));
+  await sleep(600);
+  const wordsText = async () => (await card(B3, 'words'))?.text;
+  // Nothing typed yet: the editor closes and the board shows the other writer's text; keys after
+  // that change nothing on disk.
+  await double('.canvas-node[data-node-id="words"]');
+  check(await until(inEditor), 'double-click edits the text card again');
+  await outside3({ text: ['words', 'peer two'] });
+  check(await until(async () => !(await inEditor()), 80), 'the editor closes when the other writer changes its card\'s text');
+  await send('Input.insertText', { text: 'zz' });
+  await sleep(700);
+  check((await wordsText()) === 'peer two' && (await copies3()).length === 0, `keys after that do not reach the card, and nothing was copied (${await wordsText()})`);
+  // Typed and saved, then the other writer changes the same text: the other text stays on the
+  // board, and what the user had is kept as a conflicted copy.
+  await double('.canvas-node[data-node-id="words"]');
+  await until(inEditor);
+  await press('End');
+  await send('Input.insertText', { text: ' mine' });
+  check(await until(async () => (await wordsText()) === 'peer two mine', 80), 'the typed text is saved');
+  await outside3({ text: ['words', 'peer edit'] });
+  check(await until(async () => !(await inEditor()), 80), 'the editor closes when the other writer replaces the text it edits');
+  await send('Input.insertText', { text: ' after' });
+  await sleep(700);
+  await until(async () => (await copies3()).length === 1, 80);
+  kept3f = await copies3();
+  check((await wordsText()) === 'peer edit' && kept3f.length === 1 && kept3f[0].board.nodes.find((n) => n.id === 'words')?.text === 'peer two mine',
+    `the other writer's text stays, and the user's is kept as a conflicted copy (${await wordsText()}; ${kept3f.map((c) => JSON.stringify(c.board.nodes.find((n) => n.id === 'words')?.text)).join(', ')})`);
+  await dropCopies3();
+  // A group label typed but not committed, and the other writer renames the group.
+  await double('.canvas-group-label');
+  check(await until(inEditor), 'double-click edits the group label again');
+  await chord('a');
+  await type('Team C');
+  await outside3({ label: ['g', 'Peer team'] });
+  check(await until(async () => !(await inEditor()), 80), 'the label editor closes when the other writer renames the group');
+  await until(async () => (await copies3()).length === 1, 80);
+  kept3f = await copies3();
+  check((await card(B3, 'g'))?.label === 'Peer team' && kept3f.length === 1 && kept3f[0].board.nodes.find((n) => n.id === 'g')?.label === 'Team C',
+    `the other writer's label stays, and the typed one is kept as a conflicted copy (${(await card(B3, 'g'))?.label}; ${kept3f.map((c) => c.board.nodes.find((n) => n.id === 'g')?.label).join(', ')})`);
+  await dropCopies3();
+  // Typed and saved, then the other writer deletes the card: the card stays deleted, and the
+  // user's card is kept, with its text, in a conflicted copy.
+  await double('.canvas-node[data-node-id="words"]');
+  await until(inEditor);
+  await press('End');
+  await send('Input.insertText', { text: ' kept' });
+  check(await until(async () => (await wordsText()) === 'peer edit kept', 80), 'the text typed before the delete is saved');
+  await outside3({ remove: 'words' });
+  check(await until(async () => !(await inEditor()), 80), 'the editor closes when the other writer deletes its card');
+  await send('Input.insertText', { text: ' lost?' });
+  await sleep(700);
+  await until(async () => (await copies3()).length === 1, 80);
+  kept3f = await copies3();
+  check(!(await card(B3, 'words')) && kept3f.length === 1 && kept3f[0].board.nodes.find((n) => n.id === 'words')?.text === 'peer edit kept',
+    `the card stays deleted, and the user's card is kept in a conflicted copy (${kept3f.map((c) => JSON.stringify(c.board.nodes.find((n) => n.id === 'words')?.text)).join(', ')})`);
+  await dropCopies3();
+  await click('.canvas-view');
+  await chord('w');
+  await until(() => run((B3) => !ws.groups().some((g) => g.tabs.some((t) => t.viewFile === B3)), B3));
 
   // 2d. Many boards and two quick renames: every board ends on the second name, and the rename
   // itself does not wait for them.

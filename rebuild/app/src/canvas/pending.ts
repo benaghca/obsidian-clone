@@ -3,6 +3,8 @@
 // rename retargets it instead of leaving a retry on the old path.
 
 import { createOwnedSaves, type OwnedHandle, type OwnedHooks } from "../ownedSave";
+import { api } from "../api";
+import { pageOwnsDisk } from "../vaultRoot";
 import { applyFileMoves, filePathMoves } from "./document";
 
 interface PendingCanvas {
@@ -11,8 +13,11 @@ interface PendingCanvas {
   save(): Promise<void>;
   /** A file moved: the view's board, undo and redo take it now (every open view hears it). */
   move?(change: (text: string) => string | null): void;
-  /** Another writer changed the board on disk to `text`, in more than file-card paths: show it. */
-  replace?(text: string): void;
+  /**
+   * Another writer changed the board on disk to `text`, in more than file-card paths: show it.
+   * `before` is the disk text the page had before, to tell what that writer changed.
+   */
+  replace?(text: string, before: string | null): void;
 }
 
 const open = new Set<PendingCanvas>();
@@ -22,10 +27,15 @@ const owned = createOwnedSaves(300, { conflict: (path, disk) => boardChanged(pat
 /** A board's text as the backend compares it: no byte order mark, "\n" line breaks. */
 const plain = (text: string) => text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 
-let keepCopy: ((path: string, text: string) => void) | null = null;
+type KeepCopy = (path: string, text: string) => true | Promise<boolean>;
+let keepCopy: KeepCopy | null = null;
+/** Unsaved text whose conflicted copy landed after its record could not be journaled. */
+const kept = new Map<string, string>();
+/** Boards whose conflicted copy is being created and is not kept yet. */
+const keeping = new Set<string>();
 
 /** Where unsaved text that a newer board on disk replaces is kept (fileOps.keepCanvasCopy). */
-export function useCanvasCopies(keep: (path: string, text: string) => void): void {
+export function useCanvasCopies(keep: KeepCopy): void {
   keepCopy = keep;
 }
 
@@ -34,31 +44,50 @@ export function useCanvasCopies(keep: (path: string, text: string) => void): voi
  * window, another program, or this window's update after a move. It is compared with the disk
  * text this page's unsaved text and views were based on.
  * - Equal: nothing to do.
- * - Only file cards moved (a rename's update of the board, from any window, in either order
- *   with the rename's own news): the unsaved text and every open view take those moves. True:
- *   the unsaved text stays, and saves over the new disk text.
- * - Anything else: views show the disk. Unsaved text is kept first as a conflicted copy, in the
- *   write journal in the same turn, so neither a later keystroke nor a close loses it. False.
+ * - Only file cards moved, every card on a moved path (a rename's update of the board, from any
+ *   window, in either order with the rename's own news): the unsaved text and every open view
+ *   take those moves. True: the unsaved text stays, and saves over the new disk text.
+ * - Anything else: views show the disk (false). Unsaved text is kept first as a conflicted copy.
+ *   It is dropped, and the base moves to the new board, only once the copy is kept (review r4):
+ *   its record is in the write journal, or, when storage refused that, its create has landed.
+ *   Until then this throws, so a save fails and is tried again later, and nothing is dropped.
  */
 export function boardChanged(path: string, disk: string): boolean {
   const base = owned.base(path);
   if (base !== null && plain(base) === plain(disk)) return true;
+  // This page's own write, seen before it is acknowledged (review r4): the base moves on the ack.
+  const sending = owned.sending(path);
+  if (sending !== null && plain(sending) === plain(disk)) return true;
   const moved = base === null ? null : filePathMoves(plain(base), plain(disk));
-  owned.setBase(path, disk);
   if (moved) {
+    owned.setBase(path, disk);
     const change = (text: string) => applyFileMoves(text, moved);
     owned.rewrite(path, change);
     for (const canvas of [...open]) if (canvas.path === path) canvas.move?.(change);
     return true;
   }
   const held = owned.held(path);
-  if (held !== null) {
+  if (held !== null && kept.get(path) !== held) {
     // Nowhere to keep it (no view has opened in this page): it stays unsaved, and a save retries.
     if (!keepCopy) throw new Error(`No place to keep the unsaved edits of ${path}`);
-    keepCopy(path, held);
-    owned.drop(path);
+    if (keeping.has(path)) throw new Error(`The unsaved edits of ${path} are still being kept`);
+    const done = keepCopy(path, held);
+    if (done !== true) {
+      keeping.add(path);
+      void done.then((ok) => {
+        keeping.delete(path);
+        if (!ok) return;
+        kept.set(path, held);
+        // The copy is kept now: settle with the board on disk as it is by then.
+        void api.readNote(path).then((text) => { if (pageOwnsDisk()) boardChanged(path, text); }).catch((err) => console.warn(err));
+      });
+      throw new Error(`The unsaved edits of ${path} are not kept yet`);
+    }
   }
-  for (const canvas of [...open]) if (canvas.path === path) canvas.replace?.(disk);
+  kept.delete(path);
+  if (held !== null) owned.drop(path);
+  owned.setBase(path, disk);
+  for (const canvas of [...open]) if (canvas.path === path) canvas.replace?.(disk, base);
   return false;
 }
 
@@ -113,7 +142,7 @@ export function moveOpenCanvases(change: (text: string) => string | null): void 
 }
 
 /** Dirty canvas text a vault reload has to keep. */
-export function snapshotCanvases(): { path: string; text: string; gen: number }[] {
+export function snapshotCanvases(): { path: string; text: string; gen: number; base?: string }[] {
   return owned.snapshot();
 }
 

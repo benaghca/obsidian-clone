@@ -32,6 +32,10 @@ interface Owner {
   echoing: boolean;
   /** Checked saves: the text on disk the unsaved text is based on; null when not known. */
   base: string | null;
+  /** How many of this path's writes have landed: a read begun before one may be older than it. */
+  published: number;
+  /** The text a write of this path is sending now, or null. */
+  sending: string | null;
 }
 
 /**
@@ -70,6 +74,8 @@ export interface OwnedHandle {
   readonly echoing: boolean;
   /** Checked saves: the view read this text from disk while it had nothing unsaved. */
   setBase(text: string): void;
+  /** How many of this path's writes have landed (S1208 SK review r4). */
+  readonly published: number;
 }
 
 export interface OwnedSaves {
@@ -80,7 +86,7 @@ export interface OwnedSaves {
   retarget(under: (path: string) => boolean, swap: (path: string) => string): void;
   discard(under: (path: string) => boolean): void;
   pending(which?: (path: string) => boolean): boolean;
-  snapshot(): { path: string; text: string; gen: number }[];
+  snapshot(): { path: string; text: string; gen: number; base?: string }[];
   /** Change a path's unsaved text in place (null: no change). False when it has none. */
   rewrite(path: string, change: (text: string) => string | null): boolean;
   /** Checked saves: the disk text the path's owner is based on, and setting it. */
@@ -90,6 +96,8 @@ export interface OwnedSaves {
   drop(path: string): void;
   /** The path's unsaved text, or null. */
   held(path: string): string | null;
+  /** The text a write of the path is sending now, or null (S1208 SK review r4). */
+  sending(path: string): string | null;
 }
 
 function editorHook(owner: Owner): ViewHooks | null {
@@ -114,6 +122,8 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
       gen: 0,
       echoing: false,
       base: null,
+      published: 0,
+      sending: null,
     };
     owner.disk = fileSave({
       delay,
@@ -130,8 +140,10 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
           const base = checked ? owner.base : null;
           let status: "queued" | "sent";
           try {
+            owner.sending = text;
             status = await writeVaultNote(slot.path, text, undefined, undefined, source, undefined, undefined, undefined, base ?? undefined);
           } catch (err) {
+            owner.sending = null;
             // Ours landed; the backend kept the version it displaced as a conflicted copy.
             if (base !== null && keptOtherVersion(err) !== null) status = "sent";
             else {
@@ -143,10 +155,12 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
               continue;
             }
           }
+          owner.sending = null;
           if (status !== "sent") throw new Error("sealed");
           break;
         }
         if (checked) owner.base = text;
+        owner.published++;
         owner.echoing = true;
         try {
           // Clean siblings take the saved model. A newer dirty sibling keeps its own.
@@ -211,6 +225,7 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
         get dirty() { return owner.disk.dirty; },
         get echoing() { return owner.echoing; },
         setBase(text) { if (!owner.disk.dirty) owner.base = text; },
+        get published() { return owner.published; },
       };
     },
 
@@ -281,16 +296,23 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
       if (owner && !owner.dropped) owner.disk.drop();
     },
 
+    sending(path) {
+      const owner = owners.get(path);
+      return owner && !owner.dropped ? owner.sending : null;
+    },
+
     held(path) {
       const owner = owners.get(path);
       return owner && !owner.dropped && owner.disk.dirty ? owner.slot.text : null;
     },
 
     snapshot() {
-      const out: { path: string; text: string; gen: number }[] = [];
+      const out: { path: string; text: string; gen: number; base?: string }[] = [];
       for (const owner of owners.values()) {
         if (owner.dropped || !owner.disk.dirty) continue;
-        out.push({ path: owner.slot.path, text: owner.slot.text, gen: owner.gen });
+        // A checked save hands off its base with it (S1208 SK review r4), so a replay after a
+        // quit or a vault switch is checked against the same board.
+        out.push({ path: owner.slot.path, text: owner.slot.text, gen: owner.gen, ...(checked && owner.base !== null ? { base: owner.base } : {}) });
       }
       return out;
     },

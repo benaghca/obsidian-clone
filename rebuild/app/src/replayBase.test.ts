@@ -142,3 +142,39 @@ test("a replay the backend wrote beside another writer's copy is acknowledged, n
   expect(disk.get("A.md")).toBe("a typed\nb\nc");
   expect(vi.mocked(api.writeNote)).toHaveBeenCalledTimes(1);
 });
+
+// S1208 SK review r4: a board handed off at a quit or a vault switch is replayed as a board.
+const board = (file: string, ...texts: string[]) => JSON.stringify({ nodes: [{ id: "f", type: "file", file }, ...texts.map((text, i) => ({ id: `t${i}`, type: "text", text }))], edges: [] }, null, "\t");
+
+test("a board handed off with its base is kept as a copy, not written over a newer board (S1208 SK review r4)", async () => {
+  disk.set("B.canvas", board("A.md", "first"));
+  setDirtyCapture(() => [{ path: "B.canvas", text: board("A.md", "first", "mine"), gen: 1, base: board("A.md", "first") }]);
+  sealWrites();
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  // Another window saves the board while this one is away.
+  disk.set("B.canvas", board("A.md", "first", "theirs"));
+  unsealWrites();
+  // @ts-expect-error Vite query instance: a new page reading the stored queue
+  const next = (await import("./vaultWrite.ts?window=replay-board")) as VaultModule;
+  const kept: [string, string][] = [];
+  next.setBoardCopier?.((path, text) => { kept.push([path, text]); return true; });
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disk.get("B.canvas")).toBe(board("A.md", "first", "theirs"));
+  expect(kept).toEqual([["B.canvas", board("A.md", "first", "mine")]]);
+});
+
+test("a handed-off board meets a board that only moved file cards: it is written on the new paths (S1208 SK review r4)", async () => {
+  disk.set("C.canvas", board("A.md", "first"));
+  setDirtyCapture(() => [{ path: "C.canvas", text: board("A.md", "first", "mine"), gen: 1, base: board("A.md", "first") }]);
+  sealWrites();
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  disk.set("C.canvas", board("B.md", "first"));
+  unsealWrites();
+  // @ts-expect-error Vite query instance: a new page reading the stored queue
+  const next = (await import("./vaultWrite.ts?window=replay-board-moved")) as VaultModule;
+  const kept: string[] = [];
+  next.setBoardCopier?.((path) => { kept.push(path); return true; });
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disk.get("C.canvas")).toBe(board("B.md", "first", "mine"));
+  expect(kept).toEqual([]);
+});

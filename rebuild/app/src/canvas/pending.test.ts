@@ -5,9 +5,10 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "../api";
 import { resetHandoffForTests } from "../vaultWrite";
 import { retargetFileCards } from "./document";
-import { attachCanvas, boardChanged, discardCanvases, moveOpenCanvases, trackCanvas, useCanvasCopies } from "./pending";
+import { attachCanvas, boardChanged, discardCanvases, moveOpenCanvases, snapshotCanvases, trackCanvas, useCanvasCopies } from "./pending";
 
 vi.mock("../api", () => ({ isTauri: false, api: { readNote: vi.fn(), writeNote: vi.fn() } }));
+vi.mock("../vaultRoot", async (load) => ({ ...(await load<object>()), pageOwnsDisk: () => true }));
 
 const disk = new Map<string, string>();
 const plain = (text: string) => text.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
@@ -19,7 +20,7 @@ let untrack = () => {};
 beforeEach(() => {
   disk.clear();
   copies = [];
-  useCanvasCopies((path, text) => { copies.push([path, text]); });
+  useCanvasCopies((path, text) => { copies.push([path, text]); return true; });
   const stored = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => stored.get(key) ?? null,
@@ -68,7 +69,7 @@ test("a save made on an older board than the one on disk is kept as a copy, not 
   expect(disk.get("A.canvas")).toBe(board("first", "saved elsewhere"));
   expect(copies).toEqual([["A.canvas", board("first", "mine")]]);
   expect(owned.dirty).toBe(false);
-  expect(view.replace).toHaveBeenCalledWith(board("first", "saved elsewhere"));
+  expect(view.replace).toHaveBeenCalledWith(board("first", "saved elsewhere"), board("first"));
 });
 
 test("a board on disk that only moved file cards keeps the unsaved edit and saves it over that board", async () => {
@@ -111,4 +112,54 @@ test("a move changes unsaved text and every open view in one turn", () => {
   moveOpenCanvases((text) => retargetFileCards(text, "Old.md", "New.md"));
   expect(owned.text()).toBe(moved(board("first", "mine")));
   expect(view.move).toHaveBeenCalledTimes(1);
+});
+
+test("unsaved text is not dropped, nor its base moved, until its conflicted copy is kept (review r4)", async () => {
+  disk.set("E.canvas", board("first"));
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => disk.get(path)!);
+  const { view, owned } = open("E.canvas");
+  // Storage refuses the copy's record: the copy is kept only once its create lands.
+  let land = (_ok: boolean) => {};
+  useCanvasCopies((path, text) => { copies.push([path, text]); return new Promise<boolean>((resolve) => { land = resolve; }); });
+  owned.setText(board("first", "mine"));
+  owned.touch();
+  disk.set("E.canvas", board("other"));
+  expect(() => boardChanged("E.canvas", board("other"))).toThrow(/not kept yet/);
+  expect(owned.dirty).toBe(true);
+  expect(owned.text()).toBe(board("first", "mine"));
+  expect(view.replace).not.toHaveBeenCalled();
+  // A save meanwhile is refused (its base is still the first board) and stays unsaved.
+  await owned.flush().catch(() => {});
+  expect(disk.get("E.canvas")).toBe(board("other"));
+  expect(owned.dirty).toBe(true);
+  expect(copies).toHaveLength(1);
+  land(true);
+  await vi.waitFor(() => expect(owned.dirty).toBe(false));
+  expect(view.replace).toHaveBeenCalledWith(board("other"), board("first"));
+  expect(copies).toHaveLength(1);
+});
+
+test("a change event that shows this page's own write in flight is not a change (review r4)", async () => {
+  disk.set("F.canvas", board("first"));
+  const { view, owned } = open("F.canvas");
+  let landed = () => {};
+  vi.mocked(api.writeNote).mockImplementationOnce((path: string, text: string) => new Promise<void>((resolve) => { disk.set(path, text); landed = resolve; }));
+  owned.setText(board("first", "mine"));
+  owned.touch();
+  void owned.flush();
+  await vi.waitFor(() => expect(disk.get("F.canvas")).toBe(board("first", "mine")));
+  owned.setText(board("first", "mine", "more"));
+  owned.touch();
+  expect(boardChanged("F.canvas", board("first", "mine"))).toBe(true);
+  expect(copies).toEqual([]);
+  expect(view.replace).not.toHaveBeenCalled();
+  landed();
+});
+
+test("a board handed off at a quit or a vault switch carries its base (review r4)", () => {
+  disk.set("G.canvas", board("first"));
+  const { owned } = open("G.canvas");
+  owned.setText(board("first", "mine"));
+  owned.touch();
+  expect(snapshotCanvases()).toEqual([expect.objectContaining({ path: "G.canvas", text: board("first", "mine"), base: board("first") })]);
 });

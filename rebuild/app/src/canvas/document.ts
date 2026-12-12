@@ -51,6 +51,19 @@ export function editCanvas(source: string, changed: CanvasNode[], deleted = new 
   return format(data);
 }
 /**
+ * The edge changes whose ends are cards of `source` or of `added` (S1208 SK review r4): a new edge
+ * or a reconnect to a card another writer deleted during the gesture is left out, not saved
+ * dangling. Changes that name no end pass.
+ */
+export function edgesWithEnds<T extends Partial<CanvasEdge>>(source: string, edges: T[], added: readonly { id: string }[] = []): T[] {
+  let nodes: unknown;
+  try { nodes = JSON.parse(source)?.nodes; } catch { return edges; }
+  const ids = new Set<string>(added.map((n) => n.id));
+  if (Array.isArray(nodes)) for (const n of nodes) if (n && typeof n.id === "string") ids.add(n.id);
+  return edges.filter((edge) => (!("fromNode" in edge) || ids.has(edge.fromNode!)) && (!("toNode" in edge) || ids.has(edge.toNode!)));
+}
+
+/**
  * After `from` (a file or a folder) moved to `to`, point the board's file cards at the new
  * paths, as Obsidian does (S1208 SK). Only the matched `file` strings are replaced: every other
  * byte of the board stays as it was. Null when no card moved or the text is not a board.
@@ -97,6 +110,9 @@ export function filePathMoves(before: string, after: string): Map<string, string
     moves.set(from, to);
   }
   for (const to of moves.values()) if (moves.has(to)) return null;
+  // A move moves every card on its path (S1208 SK review r4): a change that left another card on
+  // a path it moved is a change to those cards, not a move, so it is not read as one.
+  for (let k = 0; k < a.length; k++) if ((moves.get(a[k].path) ?? a[k].path) !== b[k].path) return null;
   return moves;
 }
 

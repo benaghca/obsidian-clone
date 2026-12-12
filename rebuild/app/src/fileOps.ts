@@ -12,7 +12,7 @@ import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, sourceVault } from "./vaultRoot";
-import { changedSinceRead, discardHandoff, isDiskConflict, keptOtherVersion, flushHandoff, queueVaultCopy, queueVaultCreate, retargetHandoff, writeOverBase, writeVaultNote } from "./vaultWrite";
+import { changedSinceRead, discardHandoff, isDiskConflict, keptOtherVersion, flushHandoff, journalVaultCreate, queueVaultCopy, queueVaultCreate, retargetHandoff, writeOverBase, writeVaultNote } from "./vaultWrite";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
@@ -90,19 +90,26 @@ const boardCopies = new Set<string>();
 
 /**
  * Unsaved board text that a newer board on disk replaces, kept as a new board next to it (S1208 SK
- * review r3). It goes into the write journal now, in the same turn, so it is kept even if the
- * window closes before the create lands; the explorer shows it once it does.
+ * review r3). True when the copy's record is in the write journal now, in the same turn, so it is
+ * kept even if the window closes before the create lands. When storage refused the record (review
+ * r4), the promise says when the create landed (true) instead; until then nothing is kept but the
+ * caller's own text, which it must not drop.
  */
-export function keepCanvasCopy(ws: Workspace, path: string, text: string, source = sourceVault()): void {
+export function keepCanvasCopy(ws: Workspace, path: string, text: string, source = sourceVault()): true | Promise<boolean> {
   const slash = path.lastIndexOf("/"), dot = path.lastIndexOf(".");
   const ext = dot > slash ? path.slice(dot) : "";
   const name = freeName(ws, conflictCopyStem(path, new Date()), ext, false, boardCopies);
   boardCopies.add(name.toLowerCase());
   const epoch = ws.vault?.fileEpoch?.() ?? 0;
-  const created = queueVaultCreate("note", name, text, source);
+  const { journaled, landed } = journalVaultCreate("note", name, text, source);
   void flushHandoff();
-  void created.then((entry) => publish(ws, entry, epoch)).catch((err) => console.warn(`Could not show the conflicted copy ${name}`, err));
-  notice([`“${fileName(path)}” changed elsewhere while it had unsaved edits. They are kept in “${fileName(name)}”.`]);
+  const told = () => notice([`“${fileName(path)}” changed elsewhere while you were editing it. Your version is kept in “${fileName(name)}”.`]);
+  const shown = landed.then((entry) => {
+    void publish(ws, entry, epoch).catch((err) => console.warn(`Could not show the conflicted copy ${name}`, err));
+    return true;
+  }, (err) => { console.warn(`Could not keep the conflicted copy ${name}`, err); return false; });
+  if (journaled) { told(); return true; }
+  return shown.then((ok) => { if (ok) told(); return ok; });
 }
 
 async function makeFolder(path: string, source = sourceVault()): Promise<FileEntry> {

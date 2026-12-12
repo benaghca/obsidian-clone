@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { applyFileMoves, editCanvas, filePathMoves, retargetFileCards } from "./document";
+import { applyFileMoves, editCanvas, edgesWithEnds, filePathMoves, retargetFileCards } from "./document";
 import { readCanvas } from "./model";
 
 test("color edits preserve record order and unknown fields; default removes only color", () => {
@@ -129,6 +129,8 @@ test("a change that only moves file cards is told apart from any other change (S
   expect(filePathMoves(before, before.replace('"file":"Old.md","x"', '"file":"A.md","x"').replace('"file":"Old.md"}', '"file":"B.md"}'))).toBeNull();
   expect(filePathMoves(before, before.replace('"Old.md"', '"Pic.png"').replace('"Pic.png"}', '"Other.png"}'))).toBeNull();
   expect(filePathMoves(before, "not a board")).toBeNull();
+  // Review r4: one card of two on a path changed, the other left: a change to that card, not a move.
+  expect(filePathMoves(before, before.replace('"file":"Old.md","x"', '"file":"New.md","x"'))).toBeNull();
   // The moves are applied to other text by path: an unsaved card added on the old path moves too.
   const mine = before.replace('"edges":[]', '"edges":[],"x":1').replace(']', ',{"id":"d","type":"file","file":"Old.md"}]');
   expect(JSON.parse(applyFileMoves(mine, new Map([["Old.md", "New.md"]]))!).nodes.map((n: { file: string }) => n.file)).toEqual(["New.md", "Pic.png", "New.md", "New.md"]);
@@ -140,4 +142,16 @@ test("a partial change patches only the fields it names (S1208 SK review r3)", (
   const next = JSON.parse(editCanvas(source, [{ id: "t", text: "new" } as never], undefined, [], [{ id: "e", label: "edited" } as never, { id: "gone", label: "x" } as never]));
   expect(next.nodes[0]).toEqual({ id: "t", type: "text", text: "new", x: 1, y: 2, width: 500, height: 90, color: "3" });
   expect(next.edges).toEqual([{ id: "e", fromNode: "t", toNode: "t", label: "edited" }]);
+});
+
+test("a new edge or a reconnect to a card deleted meanwhile is not saved (S1208 SK review r4)", () => {
+  const source = JSON.stringify({ nodes: [{ id: "a", type: "text", text: "" }, { id: "b", type: "text", text: "" }], edges: [{ id: "e", fromNode: "a", toNode: "b" }] });
+  const kept = edgesWithEnds(source, [
+    { id: "new", fromNode: "a", toNode: "gone" },
+    { id: "e", toNode: "gone" },
+    { id: "ok", fromNode: "b", toNode: "a" },
+    { id: "label", label: "x" },
+    { id: "toAdded", fromNode: "a", toNode: "c" },
+  ], [{ id: "c" }]);
+  expect(kept.map((e) => e.id)).toEqual(["ok", "label", "toAdded"]);
 });
