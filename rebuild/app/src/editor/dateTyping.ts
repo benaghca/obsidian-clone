@@ -156,6 +156,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     before = "";
     for (const k in digitsOf) delete digitsOf[k as Num];
     secondsSet = false;
+    trail = null;
     // Greyed while a part keeps the date from being written (left so by a draft handed over, or 13 typed).
     input.classList.toggle("is-partial", bad.size > 0);
   };
@@ -178,8 +179,6 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       save();
     }
     bad.clear();
-    runs = [];
-    gap = null;
     reset();
     marks.clear();
   };
@@ -204,71 +203,87 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     // The field is on the part it changed.
     if (mine.length === 1 && mine[0] !== "dayPeriod") kind = mine[0];
   };
-  // Digits the field took while it had no value (another part still blank), in a part not known (after a
-  // click, or a full part the field may have moved on from): each run of them, typed with no other key
-  // between, is looked for in the value once the field has one, while the run goes on (the field may show
-  // a value again at its first digit). `run`: the last key added to the last run. `gap`: the last whole
-  // value before them, the parts wrong then, and the part the field is on after them, if that is known.
-  let runs: string[] = [];
-  let run = false;
-  let gap: { from: string; bad: Set<Kind>; on: [Num, string] | null } | null = null;
-  // Each run fits the value from some part on, as the field takes digits (a full part moving on to the
-  // next); a run ending in a lone 0 the field shows as its part's least (day 01) has begun that part. Every
-  // way the runs could have gone in (a place each, a later run over an earlier) that sets each part that
-  // changed is tried: a part is right if it is set right (a year with four digits) in every way, and wrong
-  // if it is set wrong in any, or changed with no way at all. A run that fits nowhere (13 shown as 12)
-  // leaves every part wrong. Otherwise a part stays as it was before the digits.
-  const recheck = () => {
+  // Keys pressed while the part the field is on isn't known (after a click, or a key it can't follow), with
+  // no draft: `from` is the last whole value then, `bad` the parts wrong then, `blank` whether the field has
+  // had no value since (a part cleared). Ended when the part is known again.
+  let trail: { from: string; bad: Set<Kind>; keys: string[]; blank: boolean } | null = null;
+  // The field has a value again after having none: the keys are played over `from` as the field would take
+  // them, from each part it might have been on, moving on after a full part (Chromium) or not (WebKitGTK).
+  // A way that shows the value the field shows is one the keys may have gone; in it a part typed is right
+  // if what was typed fits (a year with four digits; 13 shown as 12, or a lone 0 shown as 01, doesn't), a
+  // part stepped is right, a part not reached keeps what it had. A part is wrong if it is wrong in any way,
+  // right if right in one; with no way at all, every part is wrong. The part the field is on is known again
+  // when every way ends on the same one.
+  const settle = () => {
     const { kinds, h12 } = order!;
-    const a = read(gap!.from, h12);
+    const t = trail!;
+    const a = read(t.from, h12);
     const b = read(input.value, h12)!;
-    const fit = (r: string, i: number): [Num, string][] | null => {
-      const k = kinds[i];
-      if (!k || k === "dayPeriod") return null;
-      const low = range(k, h12)[0];
-      for (let w = 1; w <= Math.min(r.length, String(range(k, h12)[1]).length); w++) {
-        const d = r.slice(0, w);
-        if (+d !== b[k] && !(w === r.length && +d < low && b[k] === low)) continue;
-        if (w === r.length) return [[k, d]];
-        const rest = full(k, d, h12) ? fit(r.slice(w), i + 1) : null;
-        if (rest) return [[k, d], ...rest];
+    const last = kinds.length - 1;
+    const ways: { is: Map<Kind, "right" | "wrong">; on: Kind; cur: string }[] = [];
+    for (const advance of [false, true])
+      for (let from = 0; from <= last; from++) {
+        let at = from;
+        let cur = "";
+        const set = new Map<Kind, string>();
+        for (const key of t.keys) {
+          const k = kinds[at];
+          const by = key === "ArrowRight" || key === "Tab" || (SEPARATOR.test(key) && cur) ? 1 : key === "ArrowLeft" || key === "BackTab" ? -1 : 0;
+          if (/^\d$/.test(key)) {
+            if (k === "dayPeriod") continue;
+            cur += key;
+            set.set(k, cur);
+            if (advance && full(k, cur, h12) && at < last) {
+              at++;
+              cur = "";
+            }
+            continue;
+          }
+          cur = "";
+          if (by) at = Math.min(Math.max(at + by, 0), last);
+          else if (key === "Backspace" || key === "Delete") set.set(k, "");
+          else if (/^(ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(key)) set.set(k, "step");
+          else if (/^[ap]$/i.test(key) && k === "dayPeriod") set.set(k, key.toLowerCase());
+        }
+        const is = new Map<Kind, "right" | "wrong">();
+        const shows = kinds.every((k) => {
+          const got = set.get(k);
+          if (got === undefined) return !!a && (k === "dayPeriod" ? a.pm === b.pm : a[k] === b[k]);
+          if (got === "") return false;
+          if (got !== "step") {
+            if (k === "dayPeriod") {
+              if ((got === "p") !== b.pm) return false;
+            } else {
+              const [low, high] = range(k, h12);
+              const width = String(high).length;
+              if (Math.min(Math.max(+got.slice(-width), low), high) !== b[k]) return false;
+              if (!fits(k, +got) || got.length > width || (k === "year" && got.length < 4)) return is.set(k, "wrong");
+            }
+          }
+          return is.set(k, "right");
+        });
+        if (shows) ways.push({ is, on: kinds[at], cur });
       }
-      return null;
-    };
-    const places = runs.map((r) => kinds.map((_, i) => fit(r, i)).filter((f): f is [Num, string][] => f !== null));
     bad.clear();
-    for (const k of gap!.bad) bad.add(k);
-    gap!.on = null;
-    if (places.some((f) => !f.length) || places.reduce((n, f) => n * f.length, 1) > 4096) {
-      for (const k of kinds) bad.add(k);
-      return;
+    for (const k of t.bad) bad.add(k);
+    if (!ways.length) for (const k of kinds) bad.add(k);
+    for (const k of kinds) {
+      const is = ways.map((w) => w.is.get(k));
+      if (is.includes("wrong")) bad.add(k);
+      else if (is.includes("right")) bad.delete(k);
     }
-    const nums = NUMS.filter((k) => kinds.includes(k));
-    const moved = nums.filter((k) => !a || a[k] !== b[k]);
-    const ways: { set: Map<Num, string>; end: [Num, string] }[] = [];
-    const go = (i: number, set: Map<Num, string>, end: [Num, string] | null) => {
-      if (i === places.length) {
-        if (end && moved.every((k) => set.has(k))) ways.push({ set, end });
-        return;
-      }
-      for (const place of places[i]) go(i + 1, new Map([...set, ...place]), place[place.length - 1]);
-    };
-    go(0, new Map(), null);
-    const right = (k: Num, d: string) => fits(k, +d) && (k !== "year" || d.length >= 4);
-    for (const k of nums) {
-      const is = ways.map(({ set }) => (set.has(k) ? (right(k, set.get(k)!) ? "right" : "wrong") : "kept"));
-      if (is.includes("wrong") || (!ways.length && moved.includes(k))) bad.add(k);
-      else if (is.length && is.every((x) => x === "right")) bad.delete(k);
+    const on = ways[0]?.on;
+    if (on && on !== "dayPeriod" && ways.every((w) => w.on === on && w.cur === ways[0].cur)) {
+      kind = on;
+      typed = ways[0].cur;
+      trail = null;
     }
-    if (a && kinds.includes("dayPeriod") && a.pm !== b.pm && !letter) bad.add("dayPeriod");
-    if (ways.length && new Set(ways.map(({ end }) => end.join())).size === 1) gap!.on = ways[0].end;
   };
-  // The run is over and the field has a value: the digits are settled, and the field is on the part they
-  // ended in, if that is known.
-  const close = () => {
-    if (gap?.on) [kind, typed] = gap.on;
-    runs = [];
-    gap = null;
+  // A key the field takes while its part isn't known.
+  const follow = (key: string) => {
+    trail ??= { from: seen, bad: new Set(bad), keys: [], blank: false };
+    trail.keys.push(key);
+    if (!input.value) trail.blank = true;
   };
   // Where the field put the digit typed over `was`: the part it is on, if known and that part changed (or
   // nothing did); else the one part that changed, or else the one part showing it.
@@ -286,7 +301,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
         s[kind] = typedAs(kind);
         seen = write(s, s, time, h12);
       }
-    } else if (gap) return recheck();
+    } else if (trail?.blank) return settle();
     else if (a) {
       const changed = NUMS.filter((k) => a[k] !== b[k]);
       const shows = NUMS.filter((k) => order!.kinds.includes(k) && b[k] === typedAs(k));
@@ -300,6 +315,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       // A new part (Chromium moved on) holds only the last digit; so does one that doesn't show all of them.
       if (found && (kind ? found !== kind : b[found] !== typedAs(found))) typed = typed.slice(-1);
       kind = found ?? kind;
+      if (kind) trail = null;
     }
     if (!kind) return;
     // What was typed, not what the field made of it: 13 for a month, or a year still short of four digits.
@@ -317,21 +333,17 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     if (e.isTrusted === false || !picked) return;
     picked = false;
     bad.clear();
-    runs = [];
-    gap = null;
     reset();
     save();
   });
   input.addEventListener("mousedown", () => {
     marks.clear();
-    run = false;
     // A click moves the native part, which this can't see. A digit the field took that sent no input
     // event is placed first, so a part it made wrong stays wrong. A draft that isn't whole goes on at its
     // first wrong part; a whole one stays in the field, unsaved, and the field takes the keys again:
     // leaving writes it (or what is typed over it), or goes back to the value saved before.
     if (!parts) {
       if (before) learn(before);
-      if (gap && FORM.test(input.value)) close();
       return reset();
     }
     const i = wrong(parts);
@@ -358,6 +370,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     if (e.isTrusted === false) return;
     const was = seen;
     if (FORM.test(input.value)) seen = input.value;
+    else if (trail) trail.blank = true;
     picked = !marks.size;
     if (picked) return;
     if (parts) return handOff(was);
@@ -371,7 +384,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       // or else the one part that changed. A letter that makes the field whole set AM/PM, even to what it
       // was before it was cleared. After digits typed in a part not known, they are checked first.
       const moved = changed(was);
-      if (gap && FORM.test(input.value)) recheck();
+      if (trail?.blank && FORM.test(input.value)) settle();
       else for (const k of moved) if (kind ? k === kind : moved.length === 1) bad.delete(k);
       if (letter && FORM.test(input.value)) bad.delete("dayPeriod");
     }
@@ -389,14 +402,12 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     order ??= partOrder(time, time && +input.step < 60, input.lang);
     const { kinds, h12 } = order;
     const digit = /^\d$/.test(e.key);
-    if (!digit && e.key !== "Shift") run = false;
     if (!parts) {
       // The last digit sent no input event (its part already showed it): place it now.
       if (before) {
         learn(before);
         before = "";
       }
-      if (!digit && e.key !== "Shift" && gap && FORM.test(input.value)) close();
       if (digit && !input.value && !held) {
         // Empty: nothing tells which part the field is on, so typing starts at the first part.
         parts = { year: null, month: null, day: null, hour: null, minute: null, second: null, pm: null };
@@ -425,17 +436,13 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
           }
           // A part cleared, the field has no value: the digit is placed against the last one it had.
           before = input.value || seen;
-          if (!kind && (!input.value || gap)) {
-            gap ??= { from: before, bad: new Set(bad), on: null };
-            if (run) runs[runs.length - 1] += e.key;
-            else runs.push(e.key);
-            run = true;
-          } else run = false;
+          if (!kind) follow(e.key);
           // As in the draft: the last part filled early by one digit (a 6 in 24-hour seconds) takes the
           // next digit as its own, so 69 is 69, refused, whatever the field rolls it to.
           const early = kind && full(kind, typed, h12) && typed.length < String(range(kind, h12)[1]).length && kinds.indexOf(kind) === kinds.length - 1;
           typed = kind && full(kind, typed, h12) && !early ? e.key : typed + e.key;
         } else if (e.key !== "Shift") {
+          if (!kind) follow(e.key === "Tab" && e.shiftKey ? "BackTab" : e.key);
           // A full part may have moved the field on by itself (Chromium): its part isn't known then.
           if (kind && full(kind, typed, h12) && kinds.indexOf(kind) < kinds.length - 1) kind = null;
           typed = "";

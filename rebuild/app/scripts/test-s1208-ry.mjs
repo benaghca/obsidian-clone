@@ -338,7 +338,8 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
   // Review r12: on December 5, click the day and type 1 (the field is on the day), Right, Backspace (the
   // year cleared: no value), Left, 05 in the day. Chromium moves on to the year by itself, and with no value
   // Grove doesn't take over: the next digits are the field's. 2 there is a short year (0002): greyed, and
-  // leaving goes back, writing nothing. 2027 there is written once, on leaving. Every write is counted.
+  // leaving goes back, writing nothing. 2027 there is written once, on leaving. Every write is counted, before
+  // the click away (none) and after it.
   for (const [name, year, want] of [['gap short', '2', '2026-12-05'], ['gap year', '2027', '2027-12-05']]) {
     const path = `RY ${name}.md`;
     await open(path, 'due: 2026-12-05');
@@ -361,14 +362,14 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     await type('05');
     await type(year);
     await sleep(500);
-    const mid = await run((selector) => { const i = document.querySelector(selector); return { shows: i.value, greyed: i.classList.contains('is-partial') }; }, field('date'));
+    const mid = await run((selector) => { const i = document.querySelector(selector); return { shows: i.value, greyed: i.classList.contains('is-partial'), writes: window.__ryWrites.slice() }; }, field('date'));
     await tap(at.away);
     const left = await saved(path, 'due', want);
     await sleep(500);
     const after = { saved: left, shows: await run((selector) => document.querySelector(selector).value, field('date')), writes: await run(() => window.__ryWrites) };
     await run(() => import('/src/api.ts').then(({ api }) => { api.writeNote = window.__ryWrite; }));
     const short = year.length < 4;
-    check(blank === '' && mid.shows === `${year.padStart(4, '0')}-12-05` && mid.greyed === short && after.saved === want && after.shows === want && JSON.stringify(after.writes) === JSON.stringify(short ? [] : [want]),
+    check(blank === '' && mid.shows === `${year.padStart(4, '0')}-12-05` && mid.greyed === short && mid.writes.length === 0 && after.saved === want && after.shows === want && JSON.stringify(after.writes) === JSON.stringify(short ? [] : [want]),
       `1 in the day of 2026-12-05, Right, Backspace, Left, 05, then ${year} in the year the field moved to: ${short ? 'greyed, nothing written, leaving goes back' : `one write, ${want}, on leaving`} (blank: '${blank}', typed: ${JSON.stringify(mid)}, after: ${JSON.stringify(after)})`);
   }
 

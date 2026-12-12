@@ -82,6 +82,9 @@ note "Recleared" "when: 2026-12-02T08:15:37"
 note "Twocleared" "when: 2026-12-02T08:15:37"
 note "Twobad" "when: 2026-12-02T08:15:37"
 note "Navcleared" "when: 2026-12-02T08:15:37"
+note "Twobad13" "when: 2026-12-02T08:13:37"
+note "Twofixed" "when: 2026-12-02T08:15:37"
+note "Twostep" "when: 2026-12-02T08:15:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -285,6 +288,21 @@ check Twobad 2026-12-02T08:15:37 when
 # field's part isn't known (Chromium moves on by itself, WebKitGTK doesn't), and 05 is found as the day.
 during Navcleared "$MONTH" "-d 120 11 -k Right -k BackSpace -d 120 05" when 2026-12-02T08:15:37
 check Navcleared 2026-11-05T08:15:37 when
+# Review r13: Twobad with the minutes at 13. The keys can't have gone in the minutes (the day changed, the
+# seconds didn't), so 13 is the month's, shown as 12: greyed, and the note is never written (its file's
+# time is the same after leaving).
+stamp() { date -r "$VAULT/$1.md" +%s%N; }
+before13=$(stamp Twobad13)
+during Twobad13 "$MONTH" "-k BackSpace -k Right -k BackSpace -k Left -d 120 13 -k Right -d 120 05" when 2026-12-02T08:13:37
+check Twobad13 2026-12-02T08:13:37 when
+[ "$(stamp Twobad13)" = "$before13" ] && pass "Twobad13: not written" || fail "Twobad13: the note was written"
+# Review r13: 1 in the month, Backspace, 2 (the day still blank), Right, 05: the 1 was taken back. February 5.
+during Twofixed "$MONTH" "-k BackSpace -k Right -k BackSpace -k Left -d 120 1 -k BackSpace -d 120 2 -k Right -d 120 05" when 2026-12-02T08:15:37
+check Twofixed 2026-02-05T08:15:37 when
+# Review r13: 1 in the month, Right, Up in the blank day (the field picks its day): a step sets its part.
+during Twostep "$MONTH" "-k BackSpace -k Right -k BackSpace -k Left -d 120 1 -k Right -k Up" when 2026-12-02T08:15:37
+got=$(saved Twostep when)
+[[ $got == 2026-01-[0-3][0-9]T08:15:37 ]] && pass "Twostep: $got" || fail "Twostep: expected 2026-01-..T08:15:37, saved '$got'"
 # The calendar driven by keys (each key its own wtype keyboard). While it is open the page gets no key
 # events. Five Tabs, then Down and Right, change nothing; Space then works its previous-month button: the
 # field gets input and change with no key (11/02, then 11/30), a choice, written at once. Return after it

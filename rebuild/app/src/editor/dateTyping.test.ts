@@ -892,14 +892,15 @@ describe("typing a date as digits", () => {
       c.blur();
       expect(c.written).toEqual(["2026-12-05T08:05:37"]);
     });
-    test("after a click the part isn't known: 5 shows in the day and the minutes, so the day stays wrong", () => {
+    test("after a click the part isn't known: 5 set again in the day or the minutes, either way nothing is wrong: written", () => {
+      // The keys went in the day (set again, right) or the minutes (the day kept, as the draft showed it).
       const c = handed();
       c.click();
       c.key("Backspace", "", true);
       c.key("5", "2026-12-05T08:05:37", true);
-      expect(c.partial()).toBe(true);
+      expect(c.partial()).toBe(false);
       c.blur();
-      expect([c.input.value, c.written]).toEqual(["2026-10-05T08:05:37", []]);
+      expect(c.written).toEqual(["2026-12-05T08:05:37"]);
     });
     test("the day and the month cleared, 1 in the month, Right, 05 in the day: each digit is its own part's", () => {
       // The 1 goes in while the day is still blank (no value); the day's 05 then gives the field its
@@ -944,8 +945,8 @@ describe("typing a date as digits", () => {
     // typed while the field has no value. Each run of digits is looked for in the value the field ends with.
     // As in WebKitGTK (real app, r12 probe): the month's digits leave it blank, the day's 0 makes the field
     // whole again with the day shown as 01.
-    const cleared = (month: string, day: [string, string][]) => {
-      const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+    const cleared = (month: string, day: [string, string][], value = "2026-12-02T08:15:37") => {
+      const c = clock(value, new Date(2026, 11, 10, 8, 15));
       c.click();
       c.key("Backspace", "", true);
       c.key("ArrowRight");
@@ -985,6 +986,43 @@ describe("typing a date as digits", () => {
       expect(c.partial()).toBe(true);
       c.blur();
       expect([c.input.value, c.written]).toEqual(["2026-12-02T08:15:37", []]);
+    });
+    test("13 and 05 with the minutes at 13: 13 can't have gone in the minutes, so the month is wrong and leaving goes back", () => {
+      const c = cleared("13", [["0", "2026-12-01T08:13:37"], ["5", "2026-12-05T08:13:37"]], "2026-12-02T08:13:37");
+      expect(c.partial()).toBe(true);
+      c.blur();
+      expect([c.input.value, c.written]).toEqual(["2026-12-02T08:13:37", []]);
+    });
+    test("1 in the month, Backspace, 2, Right, 05 (the day still blank): the 1 was taken back, written as February 5", () => {
+      const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+      c.click();
+      c.key("Backspace", "", true);
+      c.key("ArrowRight");
+      c.key("Backspace", "", true);
+      c.key("ArrowLeft");
+      c.key("1", "", true);
+      c.key("Backspace", "", true);
+      c.key("2", "", true);
+      c.key("ArrowRight");
+      c.key("0", "2026-02-01T08:15:37", true);
+      c.key("5", "2026-02-05T08:15:37", true);
+      expect(c.partial()).toBe(false);
+      c.blur();
+      expect(c.written).toEqual(["2026-02-05T08:15:37"]);
+    });
+    test("1 in the month, Right, Up in the blank day (the field sets it to 1): a step sets its part, written as January 1", () => {
+      const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+      c.click();
+      c.key("Backspace", "", true);
+      c.key("ArrowRight");
+      c.key("Backspace", "", true);
+      c.key("ArrowLeft");
+      c.key("1", "", true);
+      c.key("ArrowRight");
+      c.key("ArrowUp", "2026-01-01T08:15:37", true);
+      expect(c.partial()).toBe(false);
+      c.blur();
+      expect(c.written).toEqual(["2026-01-01T08:15:37"]);
     });
     test("a full month, Right (the field may have moved on by itself), the day cleared, 05: written", () => {
       const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
