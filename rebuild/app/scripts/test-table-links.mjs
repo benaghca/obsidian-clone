@@ -423,6 +423,14 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   // A literal wikilink inside a code span in a cell is text, not a link to complete: no menu opens, and Enter does not
   // replace it. Typed in the note names ([[We) and in the alias ([[Bud matches the note Budget Plan and its alias Bud,
   // so only both guards leave the menu empty). The cell's own editor has no Markdown tree: its text is parsed.
+  // A note and an alias whose names hold a backtick: a closing backtick typed at the query's caret still matches them, so
+  // only a result that is checked again ends the list (a name without one stops matching, and the list empties anyway).
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('Tick`note.md', 'Tick.\n');
+    await api.createNote('Plans.md', '---\naliases:\n  - "Quo`ka"\n---\nPlans.\n');
+    await ws.vault.refreshFiles();
+  });
   await open('Code.md', '| A | B |\n| --- | --- |\n| `code` | |\n| `more` | |\n| y | |\n| `draft | |\n| `draft2 | |\n| `late | |\n\nend\n', 250);
   await run(() => { ws.setMode('live'); });
   await sleep(300);
@@ -459,7 +467,7 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   // A menu that is open when typing closes the code span: the brackets are in code now, and the list must go.
   // The cell starts with an unmatched backtick (a literal one: no code yet), the menu opens, the closing backtick is typed
   // at the query's caret.
-  for (const [n, query, option] of [[4, 'We', 'Welcome'], [5, 'Bud', 'Bud']]) {
+  for (const [n, query, option] of [[4, 'Tick', 'Tick`note'], [5, 'Quo', 'Quo`ka']]) {
     await clickCell(n, 1);
     await sleep(150);
     await press('End');
@@ -470,7 +478,7 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     await sleep(400);
     check((await menu()).length === 0 && await run(() => !document.querySelector('.cm-tooltip.cm-cell-suggest li')), `typing the closing backtick put [[${query} in code: the open menu is gone`);
     await press('Enter');
-    check(!/\[\[(Welcome|Budget Plan)/.test(await codeRow(n)) && (await codeRow(n)).includes(`[[${query}`), `and Enter did not rewrite the literal (${await codeRow(n)})`);
+    check(!/\[\[(Tick`note|Plans)/.test(await codeRow(n)) && (await codeRow(n)).includes(`[[${query}`), `and Enter did not rewrite the literal (${await codeRow(n)})`);
   }
   // Typing that is replayed while the alias source is still working: the answer arrives for a query now in code.
   await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); const index = propertyIndex(ws); window.realNotes = index.notes; window.aliasState = { started: 0 }; index.notes = function () { window.aliasState.started++; return new Promise(resolve => { window.aliasRelease = () => resolve(window.realNotes.call(this)); }); }; });
@@ -478,20 +486,25 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     await clickCell(6, 1);
     await sleep(150);
     await press('End');
-    await type(' [[Bud');
-    await until(async () => (await menu()).includes('Budget Plan'), 'with the aliases pending the note names show');
+    await type(' [[Quo');
+    await sleep(400);
+    check(await run(() => window.aliasState.started >= 1 && !document.querySelector('.cm-tooltip.cm-cell-suggest li')), 'the alias query was started, and no list shows yet');
     await type('`');
     await sleep(300);
-    const held = await run(() => ({ started: window.aliasState.started, list: !!document.querySelector('.cm-tooltip.cm-cell-suggest li') }));
-    check(held.started >= 1 && !held.list, `the alias query is still unanswered and the menu is gone after the closing backtick (${JSON.stringify(held)})`);
     await run(() => window.aliasRelease());
     await sleep(500);
     check(await run(() => !document.querySelector('.cm-tooltip.cm-cell-suggest li')), 'the late alias answer for a query now in code opened no menu');
     await press('Enter');
-    check(!/\[\[Budget Plan/.test(await codeRow(6)), `and Enter did not rewrite the literal (${await codeRow(6)})`);
+    check(!/\[\[(Tick`note|Plans)/.test(await codeRow(6)), `and Enter did not rewrite the literal (${await codeRow(6)})`);
   } finally {
     await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); if (window.realNotes) propertyIndex(ws).notes = window.realNotes; if (window.aliasRelease) window.aliasRelease(); });
   }
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.deletePath('Tick`note.md', true);
+    await api.deletePath('Plans.md', true);
+    await ws.vault.refreshFiles();
+  });
 
   // A zoomed editor (the Canvas world is scaled): the menu settles at its anchor and the page is not redrawn for ever.
   await open('Zoom.md', 'some text\n', 250);
