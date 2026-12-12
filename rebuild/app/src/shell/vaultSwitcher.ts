@@ -24,6 +24,9 @@ export function mountVaultSwitcher(ws: Workspace) {
       role: "button",
       "aria-label": "Manage vaults",
       onclick: (e: MouseEvent) => openMenu(ws, button, e),
+      // The press leaves the keyboard where it was (as a menu row does), so Escape on Manage
+      // vaults' prompt gives it back to the note (S1208 SP review r1).
+      onmousedown: (e: MouseEvent) => e.preventDefault(),
     },
     icon("chevrons-up-down", 16),
     name,
@@ -63,9 +66,13 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent) {
 function showManage(ws: Workspace, anchor: HTMLElement) {
   const start = parentFolder(ws.vault.path);
   // A path the backend refuses (S1208 SP): the prompt comes back with that path, as typed or
-  // browsed, and the reason under it, so a typo is fixed in place instead of typed again.
-  const ask = (create: boolean, query?: string, exact?: boolean, problem?: string) =>
-    openFolderPrompt({
+  // browsed, and the reason under it, so a typo is fixed in place instead of typed again. It gives
+  // focus back where the first prompt would have (the first prompt's input is gone by then), and if
+  // it cannot open (another modal is up) the reason is a notice instead (S1208 SP review r1).
+  let back: HTMLElement | null = null;
+  const ask = (create: boolean, query?: string, exact?: boolean, problem?: string): boolean => {
+    if (problem === undefined) back = document.activeElement as HTMLElement | null;
+    return openFolderPrompt({
       ...(create
         ? { placeholder: "Folder for the new vault", enter: "to create", mode: "create" as const, title: "Choose where to create the vault" }
         : { placeholder: "Folder to open", enter: "to open", mode: "open" as const, title: "Open vault folder" }),
@@ -73,8 +80,13 @@ function showManage(ws: Workspace, anchor: HTMLElement) {
       query,
       exact,
       problem,
-      choose: (path, exact) => void useVault(ws, path, create, create ? false : exact, (why) => ask(create, path, exact, why)),
+      returnFocus: back,
+      choose: (path, exact) =>
+        void useVault(ws, path, create, create ? false : exact, (why) => {
+          if (!ask(create, path, exact, why)) notice([why]);
+        }),
     });
+  };
   showMenu(
     [
       { title: "Open another vault...", action: () => ask(false) },

@@ -15,6 +15,9 @@
 set -euo pipefail
 APP=$(cd "$(dirname "$0")/../.." && pwd)
 R=${ROUND:-rw}
+# Only lowercase letters and digits (as sb-day-vault.mjs checks): a slash or ".." must never move
+# a path below out of /tmp/grove-s1208-<round>-* (S1208 SP review r1).
+[[ $R =~ ^[a-z0-9]+$ ]] || { echo "ROUND must be lowercase letters and digits, got: $R" >&2; exit 2; }
 RUN=/tmp/grove-s1208-$R-run HOME2=/tmp/grove-s1208-$R-home
 PORT=${PORT:-1440}
 BIN=${BIN:-/mnt/build/cargo/grove-s1208-$R/debug/grove}

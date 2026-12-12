@@ -22,6 +22,8 @@ export interface PromptOptions<T> {
   className?: string;
   /** Give focus back to where it was before running the choice (commands act on the editor). */
   restoreFocusOnChoose?: boolean;
+  /** Where focus goes back to on close, if still in the page (default: what had it when the prompt opened). */
+  returnFocus?: HTMLElement | null;
   /** The text the input starts with (empty by default). */
   query?: string;
   /** A control beside the input (the vault path prompts' Browse button). Tab reaches it from the input. */
@@ -84,7 +86,7 @@ export const isModalOpen = () => !!document.querySelector(".modal-container:not(
 
 export function openPrompt<T>(opts: PromptOptions<T>) {
   if (isModalOpen()) return;
-  const restoreFocus = document.activeElement as HTMLElement | null;
+  const restoreFocus = opts.returnFocus?.isConnected ? opts.returnFocus : (document.activeElement as HTMLElement | null);
 
   const input = h("input", { class: "prompt-input", placeholder: opts.placeholder, spellcheck: "false", "aria-label": opts.placeholder });
   const clear = h(

@@ -9,6 +9,7 @@
 // 3. Export to PDF prints a note that fills most of a page on one page: the editor's 50vh of
 //    scroll-past-end space is not printed. Export's print state is held open and Chromium prints
 //    it (Page.printToPDF); before, the PDF had a blank second page.
+import { execFileSync } from 'node:child_process';
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check }) => {
@@ -71,11 +72,16 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check
     return { printing: document.body.classList.contains('is-printing'), pad: content && getComputedStyle(content).paddingBottom, text: last?.getBoundingClientRect().bottom ?? 0, doc: document.documentElement.scrollHeight };
   });
   const pdf = await send('Page.printToPDF', { printBackground: true });
-  const pages = (Buffer.from(pdf.data, 'base64').toString('latin1').match(/\/Type\s*\/Page[^s]/g) || []).length;
+  const bytes = Buffer.from(pdf.data, 'base64');
+  const pages = (bytes.toString('latin1').match(/\/Type\s*\/Page[^s]/g) || []).length;
+  // The note's text as the PDF holds it (poppler's pdftotext, stdin to stdout): an empty or cut
+  // page must not pass for the note (S1208 SP review r1).
+  const printed = execFileSync('pdftotext', ['-layout', '-', '-'], { input: bytes }).toString().replace(/\s+/g, ' ');
   await send('Emulation.setEmulatedMedia', { media: '' });
   await run(() => window.__release());
   await sleep(200);
   check(page.text < 900, `the note itself fits on one page (${page.text}px)`);
+  check(printed.includes('Fills a page') && printed.includes('Paragraph 1 of a note') && printed.includes('Paragraph 12 of a note that fills most of one page.'), `the PDF holds the note, its last paragraph included (${JSON.stringify(printed.slice(-160))})`);
   check(page.printing && pages === 1, `a note filling most of a page exports to one page (${pages} pages; ${JSON.stringify(page)})`);
   check(await run(() => !document.body.classList.contains('is-printing') && !document.querySelector('.print-target')), 'the print state is cleared after the export');
 
@@ -103,12 +109,54 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check
     await click(at);
   };
   const here = await run(() => ({ path: ws.vault.path, name: ws.vault.name }));
-  await click('.vault-switcher');
-  await pick('Manage vaults...');
-  await pick('Create new vault...');
+  const inNote = () => run(() => !!document.activeElement?.closest('.cm-editor') && document.activeElement !== document.body);
+  const openCreate = async () => {
+    await click('.vault-switcher');
+    await pick('Manage vaults...');
+    await pick('Create new vault...');
+  };
+
+  // Review r1: Escape gives the keyboard back to the note, with or without a refused path between.
+  await click('.cm-content');
+  check(await inNote(), 'the caret is in the note before Manage vaults');
+  await openCreate();
+  await press('Escape');
+  await until((x) => !x.open, 'create closed');
+  check(await inNote(), 'Escape on Manage vaults\' prompt gives the keyboard back to the note');
+  await openCreate();
   await type(here.path);
   await press('Enter');
-  let p = await until((x) => x.open && (x.note ?? '').includes('Could not create vault'), 'refused create asked again');
+  let p = await until((x) => x.open && (x.note ?? '').includes('Could not create vault'), 'refused, asked again');
+  await press('Escape');
+  p = await until((x) => !x.open, 'retry closed');
+  check(!p.open && await inNote(), `Escape on the prompt asked again after a refusal gives the keyboard back to the note too (${JSON.stringify(await run(() => document.activeElement?.className ?? null))})`);
+
+  // Review r1: when another modal is up by the time the refusal comes back, the reason is a notice.
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const create = api.createVault;
+    window.__createVault = create;
+    api.createVault = async (path) => { await new Promise((resolve) => { window.__releaseCreate = resolve; }); return create(path); };
+  });
+  await openCreate();
+  await type(here.path);
+  await press('Enter');
+  for (let i = 0; i < 60 && !(await evaluate('!!window.__releaseCreate')); i++) await sleep(50);
+  await chord(',');
+  for (let i = 0; i < 60 && !(await evaluate('!!document.querySelector(".modal-container")')); i++) await sleep(50);
+  check(await evaluate('!!document.querySelector(".modal-container")'), 'Settings is open while the Create is still pending');
+  await run(() => window.__releaseCreate());
+  p = await until((x) => x.notice.includes('Could not create vault'), 'refusal as a notice');
+  check(p.notice.includes(`Could not create vault: already exists: ${here.path}.`) && !p.open && p.vault === here.name, `with Settings up, the refusal is a notice instead of a prompt that cannot open (${JSON.stringify(p)})`);
+  await run(async () => { const { api } = await import('/src/api.ts'); api.createVault = window.__createVault; window.__releaseCreate = null; });
+  await press('Escape');
+  for (let i = 0; i < 60 && (await evaluate('!!document.querySelector(".modal-container")')); i++) await sleep(50);
+  for (let i = 0; i < 160 && (await prompt()).notice; i++) await sleep(50);
+
+  await openCreate();
+  await type(here.path);
+  await press('Enter');
+  p = await until((x) => x.open && (x.note ?? '').includes('Could not create vault'), 'refused create asked again');
   check(p.open && p.value === here.path && p.note === `Could not create vault: already exists: ${here.path}.` && !p.notice && p.vault === here.name, `a refused Create asks again with the same path and why, and no notice (${JSON.stringify(p)})`);
   await type(' two');
   p = await prompt();

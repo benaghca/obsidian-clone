@@ -7,6 +7,9 @@
 # Input lines are vinput.py commands (move, click, dbl, drag, scroll, type, key, delay, sleep).
 set -euo pipefail
 R=${ROUND:-rw}
+# Only lowercase letters and digits (as sb-day-vault.mjs checks): a slash or ".." must never move
+# a path below out of /tmp/grove-s1208-<round>-* (S1208 SP review r1).
+[[ $R =~ ^[a-z0-9]+$ ]] || { echo "ROUND must be lowercase letters and digits, got: $R" >&2; exit 2; }
 RUN=/tmp/grove-s1208-$R-run SHOTS=/tmp/grove-s1208-$R-shots
 unset DISPLAY WAYLAND_SOCKET
 export XDG_RUNTIME_DIR=$RUN

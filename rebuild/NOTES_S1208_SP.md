@@ -96,3 +96,78 @@ Windows-only paths were not reachable here. Date properties (RY) and the open SO
   - the SI test update
   - the `ROUND=` session scripts and the day-vault path check
   - one `package.json` entry
+
+## Review r1 fixes
+
+Codex review r1 of 51a9fef6 gave FAIL with two blockers and three should-fix items. All five are fixed.
+
+### Blockers
+
+1. **`ROUND` is checked before any path uses it.**
+   - `scripts/rw-day/session.sh` and `in.sh` refuse any `ROUND` that is not lowercase letters and digits (`^[a-z0-9]+$`, the same rule as `sb-day-vault.mjs`). They exit with code 2 before any path is built.
+   - An empty or unset `ROUND` is still `rw`.
+   - Tried by hand: `../x`, `a/b`, `SP` and `x y` are refused by both scripts (`session.sh down` included). `sp` and the default go on.
+2. **Full `npm test`, run through the gate.**
+   - Every command of `pretest`, `test` and `posttest` (136) was run one after another in one gate slot. A small runner (/tmp/grove-s1208-sp-out/suite.mjs) splits the `&&` chain, so a failure does not stop the rest.
+   - 130 passed and 6 failed:
+     - the four known on main: test-r27a, test-r27g, test-canvas-notes, test-math
+     - `vitest run`: my runner's fault, not the code. It ran each command with plain `bash -c`, without npm's `node_modules/.bin` on PATH ("vitest: command not found"). `npx vitest run` alone, through the gate: 148 files, 2253 tests passed.
+     - test-bases-card-links: a timed wait for a notice ("List embedded: a notice when the found note cannot be loaded") after about 50 earlier checks had passed. Rerun once alone through the gate, it passed. Main's merge 776407b records the same flake ("rerun passed after one flaky run").
+   - So there are no new failures.
+
+### Should-fix
+
+1. **A refusal never vanishes.**
+   - `ask()` in `vaultSwitcher.ts` returns whether the prompt opened. When it cannot open because another modal is up, the retry callback shows the reason as a notice instead.
+   - Test: `api.createVault` is held, Settings is opened with Ctrl+, and the refusal is released. The notice "Could not create vault: already exists: …" must show, and no prompt.
+2. **Escape after a refusal gives the keyboard back to the note.**
+   - `openPrompt` takes `returnFocus` (default: the element focused when it opened), and `openFolderPrompt` passes it on.
+   - `showManage` records the element focused when the first prompt opens, and every prompt reopened after a refusal returns focus there, not to the body left behind when the first prompt closed.
+   - The vault name's press no longer takes focus (`mousedown` preventDefault, as menu rows already do). Before, a click on it moved focus to the body, so "return focus" could never reach the note even without a refusal.
+   - Test, with real clicks and keys:
+     - caret in the note → Manage vaults → Create → Escape: focus is back in the note
+     - again with a refused path between: focus is back in the note
+3. **The PDF check reads the PDF.** Besides the 1-page count, the test pipes the PDF through `pdftotext - -` (poppler, stdin to stdout, no files). The text must hold the note's title, its first paragraph and its last ("Paragraph 12 of a note that fills most of one page.").
+
+### Results (gated, one at a time)
+
+- **Fixed tree:**
+  - `tsc --noEmit` passes.
+  - `test-s1208-sp.mjs` passes all 17 checks.
+  - `test-s1208-si.mjs` passes.
+  - vitest passes 2253 of 2253.
+  - The full suite is as above.
+- **On 3f02350f's sources** (all six changed source files swapped in, then put back by the script): `test-s1208-sp.mjs` fails 7 of its 17 checks:
+  - recents after the restart
+  - the PDF page count (2 pages, 500px padding)
+  - both Escape-focus checks
+  - the three Manage vaults retry checks
+
+  The notice-fallback check passes there, because 3f02350f always showed a notice.
+
+### Real-app re-check (private headless sway, real clicks and keys)
+
+1. In a scratch note (`Inbox/Focus probe.md`, body "body"), click at the end of the text.
+2. Click the vault name, Manage vaults..., then Create new vault....
+3. Type `/tmp/grove-s1208-sp-nope/Again` and press Enter. The prompt comes back with "Could not create vault: parent is not a folder: …" (r1-08).
+4. Press Escape and type `XY`. The note reads `bodyXY`, with the caret after it (r1-09).
+
+The scratch note was then deleted with Delete current file (it went to `.trash`).
+
+**One miss seen once:** on the first Create of the session, the typed path went into the note at its caret instead of the prompt (the prompt then showed empty). I put the note back exactly with Ctrl+Z (checked against the pristine copy).
+- The same flow did not repeat it in four more tries: three typed paths plus the refusal run above all landed in the prompt.
+- I could not find a cause. The prompt code is not loaded lazily, and nothing in the menu hands focus back.
+- What the fix changed: with the vault name keeping focus, a key typed before the prompt takes focus now reaches the note. Before, it went to the body and was lost. This matches the other prompts that open from menus, such as file menu → Rename.
+
+Worth watching in the next real-app day.
+
+### Net change for r1
+
+- **Source:**
+  - `src/shell/vaultSwitcher.ts` +16 −4
+  - `src/shell/prompt.ts` +3 −1
+  - `src/shell/folderPrompt.ts` +3
+- **Scripts:**
+  - `scripts/rw-day/session.sh` +3
+  - `scripts/rw-day/in.sh` +3
+  - `scripts/test-s1208-sp.mjs` +53 −5
