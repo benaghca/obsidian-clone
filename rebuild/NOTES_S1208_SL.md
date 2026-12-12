@@ -144,3 +144,80 @@ In `rebuild/app`, 7 files:
 - **Home / End in Reading view** still go through CodeMirror's caret motion and were not part of this round. Ctrl+Home and Ctrl+End were not checked either.
 - **A note opened straight into Reading view starts 76px down.** That is SK fix 2, in SK's open round (`noteEditors.ts`), and I did not touch it.
 - **Not built:** S2 waits on the owner. Nothing in SK, SI, RY, SF or RZ files was changed.
+
+## Review r1 fixes
+
+Review: `REVIEW_SL_r1.md` (FAIL: no blocker, 3 should-fix, 2 nits). All 5 items are done.
+
+### Should-fix 1: a glide could scroll the next note in the same pane
+
+- **Cause:** the glide's frames were keyed by the pane's scroller, which outlives the note. A same-pane tab switch swaps the editor's state and restores the incoming note's scroll position, and the next frame then wrote the first note's position over it. A Page Down in the second note also started from the first note's target. A mode switch or closing the pane left the frames running.
+- **Fix (`readingPage.ts`):** the glide now belongs to a `ViewPlugin`, which exists only while Reading view's extensions are in the state.
+  - These all destroy the plugin and stop the glide:
+    - a new note in the pane (`setState`);
+    - leaving Reading view (the mode compartment is reconfigured);
+    - closing the pane (the view is destroyed).
+  - A `wheel`, `pointerdown` (which covers the scrollbar) or `touchstart` on the scroller stops the glide too, so the frame loop no longer fights the user.
+  - Held-key repeats still page on from the last target.
+  - I first tried stopping when `scrollTop` differs from the last value written. That also stopped on CodeMirror's own small corrections while it measures lines: Page Down stopped short of the end (6380 of 9870). The input events are the precise signal, so I kept those.
+- **Real app** (private headless sway, SJ binary, 722px view): note A at 0 and note B at 1500, one pane, both in Reading view. Page Down in A, then Ctrl+Tab straight after (one `wtype` call):
+
+| | B after the switch | B's own Page Down |
+|---|---|---|
+| 102f558 (r0) | **682** (A's glide wrote over it) | — |
+| r1 | **1500**, 3 out of 3 | 2182 (+682), 3 out of 3 |
+
+  - Page Down then Ctrl+E (to Live Preview) at once: the glide stopped at once (A at 65px, mode live).
+
+### Should-fix 2: search Escape during IME composition
+
+- **Fix (`searchView.ts`):** the guard now uses `composing(e)` from `shell/menu.ts` (`isComposing` or key code 229). It used `isComposing` alone.
+
+### Should-fix 3: reference links whose text starts with a caret
+
+- **Fix (`livePreview.ts`):** the guard now skips only a whole node that is exactly `[^label]`, where the label has no spaces or `]` and there is no URL.
+  - `[^see docs][manual]` keeps its link styling; it has a LinkLabel and a space.
+  - Inline links with a URL and images never reach the check.
+
+### Nits: test additions to `test-s1208-sl.mjs`
+
+17 checks become 31.
+- **Paging:**
+  - the scroll passes through intermediate positions (7 positions on the way to 882);
+  - Page Down held through CDP auto-repeat (5 keydowns, then one keyup) pages 5 times;
+  - a wheel turned during the glide stops it;
+  - a same-pane tab switch mid-glide leaves the incoming note at its own scroll position (1500) after the animation window. The check also asserts that the glide was in flight at the switch.
+  - a Page Down right after the switch pages from that note's own position.
+- **Search:**
+  - Escape with key code 229 keeps focus in the field;
+  - the clear button also empties the results and leaves focus in the field.
+- **Backlinks:** four quick note/base switches end on the base's two linked mentions. Then opening a note shows that note's own "No backlinks found."
+- **Footnotes:**
+  - `[^see docs][manual]` is a link;
+  - a callout with an unresolved `[^zz]` shows it as text;
+  - "Edit this block" goes from opacity 0 to 1 on a real hover over the callout, and a real click on it puts the caret in the callout's source;
+  - a click on the section embed puts the caret in its `![[…]]` line;
+  - the note's text is unchanged.
+
+**On 102f558's three files, 5 checks fail:**
+- the wheel check;
+- the tab switch: the incoming note is at 882, the first note's target, not 1500;
+- Page Down after the switch: 1764 instead of 2382;
+- IME Escape: focus moved to the note;
+- the reference link: no `cm-link`.
+
+### r1 test results
+
+All commands went through the gate, one at a time:
+- tsc 0;
+- vitest `src/editor` 28 files / 288 tests;
+- test-s1208-sl 31/31.
+
+**Full run:** 131/135 exit 0.
+- vitest: 143 files / 2223 tests.
+- The 4 failures are only test-r27a, test-r27g, test-canvas-notes and test-math, the ones known on main.
+- Shots were restored.
+
+**Net r1 change since 607b0fc7:**
+- code: `readingPage.ts` +61/−33, `livePreview.ts` ±3, `searchView.ts` ±2;
+- tests: `test-s1208-sl.mjs` +113/−2.

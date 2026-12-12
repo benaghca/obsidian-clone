@@ -114,17 +114,27 @@ await withBrowser(async ({ run, send, press, click, check, open }) => {
   await sleep(200);
   await run(() => ws.activate(window.__slA));
   await sleep(300);
-  await click('.cm-content .cm-line:nth-child(3)');
   await run(() => (ws.view.dom.closest('.view-content').scrollTop = 0));
+  await settled();
+  await click('.cm-content .cm-line:nth-child(3)');
   const a0 = await settled();
   await key('PageDown', 34);
-  await run(() => ws.activate(window.__slB));
+  // Switched while the glide is still on its way (it takes 120ms): it has started, not ended.
+  const mid = await run(() => { const top = Math.round(ws.view.dom.closest('.view-content').scrollTop); ws.activate(window.__slB); return top; });
   await sleep(500);
   const b = await run(() => ({ path: ws.active.path, top: Math.round(ws.view.dom.closest('.view-content').scrollTop) }));
-  check(a0.top === 0 && b.path === 'SL Long B.md' && Math.abs(b.top - 1500) <= 2, `switching tabs in the pane mid-glide: the other note stays where it was (${JSON.stringify(b)}, want 1500)`);
+  check(a0.top === 0 && mid < page - 20 && b.path === 'SL Long B.md' && Math.abs(b.top - 1500) <= 2, `switching tabs in the pane mid-glide: the other note stays where it was (${JSON.stringify({ ...b, mid })}, want 1500)`);
+  // Page Down in the first note, the second note shown, and Page Down there at once: it pages from
+  // its own position, not from the first note's glide target.
+  await run(() => ws.activate(window.__slA));
+  await sleep(300);
+  await run(() => (ws.view.dom.closest('.view-content').scrollTop = 0));
+  await settled();
+  await key('PageDown', 34);
+  await run(() => ws.activate(window.__slB));
   await key('PageDown', 34);
   const b2 = await settled();
-  check(Math.abs(b2.top - Math.min(1500 + page, b2.max)) <= 3, `its own Page Down pages from there, not from the first note's target (${b2.top}px, want ${Math.round(1500 + page)})`);
+  check(Math.abs(b2.top - Math.min(1500 + page, b2.max)) <= 3, `Page Down right after the switch pages from the other note's own place, not the first note's target (${b2.top}px, want ${Math.round(1500 + page)})`);
   await run(() => { ws.closeTab(window.__slB); ws.activate(window.__slA); });
   await sleep(300);
 
@@ -217,7 +227,7 @@ await withBrowser(async ({ run, send, press, click, check, open }) => {
   await run(async () => {
     const { api } = await import('/src/api.ts');
     await api.createNote('SL Source.md', '# SL Source\n\n## Why it matters\n\nOwnership moves values.[^0] Plain [brackets] stay.\n\n## Later\n\nMore text.\n\n[^0]: Defined outside the section.\n');
-    await api.createNote('SL Digest.md', 'Intro line.\n\n![[SL Source#Why it matters]]\n\nOwn note.[^1] See [^see docs][manual].\n\n> [!note] Callout\n> Cites [^zz] here.\n\nEnd.\n\n[manual]: https://example.com/\n[^1]: A resolved footnote.\n');
+    await api.createNote('SL Digest.md', 'Intro line.\n\n![[SL Source#Why it matters]]\n\nOwn note.[^1]\n\nSee [^see docs][manual].\n\n> [!note] Callout\n> Cites [^zz] here.\n\nEnd.\n\n[manual]: https://example.com/\n[^1]: A resolved footnote.\n');
     await ws.vault.refreshFiles();
     await ws.vault.refreshLinks();
     await ws.open('SL Digest.md');
