@@ -23,7 +23,7 @@ import type { Workspace } from "../workspace";
 import { canvasReadOnly } from "./controls";
 import { canvasCards, editTextCard } from "./cards";
 import { canvasNavigation } from "./navigation";
-import { editCanvas } from "./document";
+import { editCanvas, retargetFileCards } from "./document";
 import { canvasEditing } from "./editing";
 import { opensWithName, spaceCardBody } from "./spacing";
 import { groupBackground } from "./groups";
@@ -36,7 +36,7 @@ import { canvasWork } from "./work";
 import { canvasBodies } from "./bodies";
 import { linkFrameBody } from "./linkFrame";
 import { canvasEdges } from "./edges";
-import { attachCanvas } from "./pending";
+import { attachCanvas, trackCanvas } from "./pending";
 
 const NS = "http://www.w3.org/2000/svg";
 function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>, ...children: SVGElement[]) {
@@ -68,7 +68,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   const host = ws.editors.viewOf(group).state.facet(editorHost)!;
   const world = h("div", { class: "canvas-world" });
   const el = h("div", { class: "view-content canvas-view", "aria-label": "Canvas", tabindex: "0" }, world);
-  let gone = false, generation = 0, loading = 0, source = "";
+  let gone = false, generation = 0, loading = 0, source = "", loaded = false;
   let undo: string[] = [], redo: string[] = [];
   let stopText: ((paint?: boolean) => void) | undefined;
   let selectAfterDraw: string | undefined, editAfterDraw: string | undefined, building = false, cancelAutoEdit = 0;
@@ -154,13 +154,15 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   async function load() {
     if (owned.dirty) {
       source = owned.text(); undo = []; redo = [];
+      loaded = true;
       draw();
       return;
     }
     const mine = ++loading;
-    let text: string;
-    try { text = await api.readNote(owned.path()); } catch { text = ""; }
+    let text: string, read = true;
+    try { text = await api.readNote(owned.path()); } catch { text = ""; read = false; }
     if (gone || mine !== loading || owned.dirty) return;
+    loaded = read;
     if (text === source && world.childElementCount) return;
     owned.drop();
     source = text; undo = []; redo = [];
@@ -633,9 +635,23 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   }, true);
   const flush = () => { void save(); };
   window.addEventListener("beforeunload", flush);
+  // A file or folder moved: the board's file cards follow it, undo and redo included (S1208 SK).
+  const untrack = trackCanvas({
+    get path() { return owned.path(); },
+    save: async () => { await save(); },
+    retarget(under, swap) {
+      if (!loaded) return false;
+      const move = (text: string) => retargetFileCards(text, under, swap) ?? text;
+      undo = undo.map(move);
+      redo = redo.map(move);
+      const next = retargetFileCards(source, under, swap);
+      if (next !== null) changed(next, true);
+      return true;
+    },
+  });
   const unwatch = ws.vault.onModified(changedPath => {
     deliverForeignChange(changedPath === owned.path(), owned.echoing, () => owned.drop(), () => { void load(); });
   });
   void load();
-  return { el, dispose() { gone = true; presentation.dispose(); unregisterPresentation(); flush(); owned.detach(); window.removeEventListener("beforeunload", flush); navigation.dispose(); cardActions.dispose(); unwatch(); stopEmbeds(); clear(); el.remove(); } };
+  return { el, dispose() { gone = true; untrack(); presentation.dispose(); unregisterPresentation(); flush(); owned.detach(); window.removeEventListener("beforeunload", flush); navigation.dispose(); cardActions.dispose(); unwatch(); stopEmbeds(); clear(); el.remove(); } };
 }

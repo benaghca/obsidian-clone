@@ -3,11 +3,14 @@
 // rename retargets it instead of leaving a retry on the old path.
 
 import { createOwnedSaves, type OwnedHandle, type OwnedHooks } from "../ownedSave";
+import { retargetFileCards } from "./document";
 
 interface PendingCanvas {
   readonly path: string;
   /** Write the waiting edit now, if any. */
   save(): Promise<void>;
+  /** Point the board's file cards at moved files, as an edit. False while it is still loading. */
+  retarget?(under: (path: string) => boolean, swap: (path: string) => string): boolean;
 }
 
 const open = new Set<PendingCanvas>();
@@ -51,6 +54,17 @@ export function discardCanvases(under: (path: string) => boolean): void {
 
 export function canvasesPending(which: (path: string) => boolean = () => true): boolean {
   return owned.pending(which);
+}
+
+/**
+ * Point a board's file cards at moved files where this page holds the board: in its open
+ * views (as an edit, saved as usual) or in its unsaved text. False when the board is only on
+ * disk and has to be read and written there.
+ */
+export function retargetHeldCanvas(path: string, under: (path: string) => boolean, swap: (path: string) => string): boolean {
+  let held = false;
+  for (const canvas of open) if (canvas.path === path && canvas.retarget?.(under, swap)) held = true;
+  return held || owned.rewrite(path, (text) => retargetFileCards(text, under, swap));
 }
 
 /** Dirty canvas text a vault reload has to keep. */

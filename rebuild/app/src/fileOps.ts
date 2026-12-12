@@ -4,7 +4,8 @@
 // (Workspace.followMove, Workspace.forget).
 
 import { api, type FileEntry } from "./api";
-import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
+import { retargetFileCards } from "./canvas/document";
+import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, retargetHeldCanvas, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { trackWork } from "./editGate";
 import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
@@ -321,6 +322,7 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
       await flushSaves(ws, (p) => isUnder(p, to));
     });
     await step(() => ws.followMove(swap, epoch));
+    await step(() => retargetBoards(ws, under, swap, vault));
     // Asks first; the link updates the user accepts are tracked on their own (links/update.ts).
     await step(() => fileSettings.renamed(from, to, before, sources));
     return true;
@@ -328,6 +330,37 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     if (!moved) releaseSaves(ws, under);
     throw err;
   }
+}
+
+/**
+ * Point every board's file cards at a moved file or folder, as Obsidian does (S1208 SK): a
+ * card left on the old path only says "File not found". A board this page holds changes as an
+ * edit and saves as usual. Any other board is read and written back; a write that finds the
+ * board changed since it was read reads it again.
+ */
+async function retargetBoards(ws: Workspace, under: (path: string) => boolean, swap: (path: string) => string, vault: string) {
+  const boards = ws.vault.fileRefs().map((f) => f.path).filter((path) => /\.canvas$/i.test(path));
+  const failed: string[] = [];
+  await Promise.all(boards.map(async (path) => {
+    if (retargetHeldCanvas(path, under, swap)) return;
+    for (let tries = 0; tries < 3; tries++) {
+      if (staleRoot(vault)) return;
+      let text: string;
+      try { text = await api.readNote(path); } catch { return; }
+      const next = retargetFileCards(text, under, swap);
+      if (next === null) return;
+      try {
+        await track(writing, writeVaultNote(path, next, () => ws.vault.written(path), undefined, vault, undefined, undefined, undefined, text));
+        return;
+      } catch (err) {
+        if (keptOtherVersion(err) !== null) return;
+        if (changedSinceRead(err) === null) break;
+      }
+    }
+    failed.push(path);
+  }));
+  // The move itself succeeded; such a board shows "File not found" on its card, as before.
+  if (failed.length) console.warn(`Could not point the file cards of ${failed.join(", ")} at the new path`);
 }
 
 function holdSaves(ws: Workspace, under: (path: string) => boolean) {

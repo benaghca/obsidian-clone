@@ -48,6 +48,23 @@ export function editCanvas(source: string, changed: CanvasNode[], deleted = new 
   }
   return format(data);
 }
+/**
+ * After a file or folder moved (`under` says whether a path moved, `swap` gives its new
+ * path), point the board's file cards at the new paths, as Obsidian does. Null when no
+ * card points at a moved file or the text is not a board. Other records are kept as they are.
+ */
+export function retargetFileCards(source: string, under: (path: string) => boolean, swap: (path: string) => string): string | null {
+  let data;
+  try { data = JSON.parse(source); } catch { return null; }
+  if (!data || typeof data !== "object" || !Array.isArray(data.nodes)) return null;
+  let moved = false;
+  for (const n of data.nodes) {
+    if (n?.type !== "file" || typeof n.file !== "string" || !under(n.file)) continue;
+    n.file = swap(n.file);
+    moved = true;
+  }
+  return moved ? format(data) : null;
+}
 // Obsidian's tab-indented JSON: flat records on one line, nested records
 // expanded, compact scalar arrays, and no trailing newline.
 function format(value: unknown, depth = 0, key = ""): string {

@@ -67,6 +67,8 @@ export interface OwnedSaves {
   discard(under: (path: string) => boolean): void;
   pending(which?: (path: string) => boolean): boolean;
   snapshot(): { path: string; text: string; gen: number }[];
+  /** Change the unsaved text of a path no view holds (null: no change). False when there is none. */
+  rewrite(path: string, change: (text: string) => string | null): boolean;
 }
 
 function editorHook(owner: Owner): ViewHooks | null {
@@ -212,6 +214,14 @@ export function createOwnedSaves(delay: number): OwnedSaves {
 
     pending(which = () => true) {
       return [...owners.values()].some((owner) => !owner.dropped && which(owner.slot.path) && owner.disk.dirty);
+    },
+
+    rewrite(path, change) {
+      const owner = owners.get(path);
+      if (!owner || owner.dropped || !owner.disk.dirty || owner.stack.length) return false;
+      const next = change(owner.slot.text);
+      if (next !== null) owner.slot.text = next;
+      return true;
     },
 
     snapshot() {

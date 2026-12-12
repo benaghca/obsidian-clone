@@ -3,9 +3,9 @@
 // fourth real-app day covered: Notes/Weekly digest.md, with embeds of a whole note and of a
 // section, a folded callout with a nested one, inline and block math, and footnotes.
 //
-//   node scripts/sb-day-vault.mjs /tmp/grove-s1208-sb-<name> [today=YYYY-MM-DD]
+//   node scripts/sb-day-vault.mjs /tmp/grove-s1208-<round>-<name> [today=YYYY-MM-DD]
 //
-// <dir> is replaced and must sit under /tmp/grove-s1208-sb-*.
+// <dir> is replaced and must sit under /tmp/grove-s1208-<round>-* (SK's day uses it too).
 
 import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
@@ -13,8 +13,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const dir = resolve(process.argv[2] ?? "");
-if (!/^\/tmp\/grove-s1208-sb-[^/]+$/.test(dir)) {
-  console.error("usage: node scripts/sb-day-vault.mjs /tmp/grove-s1208-sb-<name> [YYYY-MM-DD]");
+if (!/^\/tmp\/grove-s1208-[a-z0-9]+-[^/]+$/.test(dir)) {
+  console.error("usage: node scripts/sb-day-vault.mjs /tmp/grove-s1208-<round>-<name> [YYYY-MM-DD]");
   process.exit(1);
 }
 const today = process.argv[3] ?? "2026-12-08";
