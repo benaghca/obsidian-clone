@@ -421,7 +421,7 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
 
   // A literal wikilink inside a code span in a cell is text, not a link to complete: no menu opens, and Enter does not
   // replace it. (The cell's own editor has no Markdown tree; the note's is used.)
-  await open('Code.md', '| A | B |\n| --- | --- |\n| `code` | |\n\nend\n', 250);
+  await open('Code.md', '| A | B |\n| --- | --- |\n| `code` | |\n| y | |\n\nend\n', 250);
   await run(() => { ws.setMode('live'); });
   await sleep(300);
   await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(1, 1)));
@@ -434,8 +434,8 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await press('Enter');
   const codeRow = (await doc()).split('\n')[2];
   check(!/\[\[Welcome/.test(codeRow) && codeRow.includes('`code[[We'), `and Enter replaced nothing in the code span (${codeRow})`);
-  // The same cell, outside the span: the menu opens as usual.
-  await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(1, 2)));
+  // Another cell, after Enter took the caret to the cell below (the cell's editor is reused): the menu opens as usual.
+  await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(2, 2)));
   await sleep(150);
   await type('[[We');
   await until(async () => (await menu()).length > 0, 'outside the code span the menu opens');

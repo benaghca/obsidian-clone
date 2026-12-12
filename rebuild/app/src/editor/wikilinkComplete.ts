@@ -98,16 +98,25 @@ async function subpathSource(ctx: CompletionContext, from: number, target: strin
   options.forEach((option, i) => option.sortText = String(i).padStart(8, "0"));
   return { from: queryFrom, options, validFor: document.current ? undefined : /^[^[\]|#^\n]*$/ };
 }
-/** The note a table cell's editor belongs to: the cell itself has no Markdown tree, so code is looked up in the note. */
-const cellNote = Facet.define<EditorView, EditorView | null>({ combine: (values) => values[0] ?? null });
+/** The note a table cell's editor belongs to, and where the cell's text starts in it (null while unknown). The cell
+ *  itself has no Markdown tree, so code is looked up in the note. */
+const cellNote = Facet.define<{ note: EditorView; start: () => number | null }, { note: EditorView; start: () => number | null } | null>({ combine: (values) => values[0] ?? null });
 
-/** Whether the `[[` starting at `from` (the caret is at `pos`) lies in code: a code block, an inline code span, HTML. */
-function inCode(state: EditorState, from: number, pos: number): boolean {
-  const note = state.facet(cellNote);
-  const tree = syntaxTree(note ? note.state : state);
-  const at = note ? note.state.selection.main.head - (pos - from) : from;
-  for (let node: SyntaxNode | null = tree.resolveInner(at, 1); node; node = node.parent)
-    if (["FencedCode", "CodeBlock", "InlineCode", "HTMLBlock"].includes(node.name)) return true;
+/** Whether the `[[` starting at `from` lies in code: a code block, an inline code span, HTML. */
+function inCode(state: EditorState, from: number): boolean {
+  const cell = state.facet(cellNote);
+  let tree = syntaxTree(state), at = from;
+  if (cell) {
+    // The cell's offset in the note, not the note's caret: the caret may not have caught up when a source runs.
+    const start = cell.start();
+    if (start == null) return false;
+    tree = syntaxTree(cell.note.state);
+    at = Math.min(start + from, cell.note.state.doc.length);
+  }
+  try {
+    for (let node: SyntaxNode | null = tree.resolveInner(at, 1); node; node = node.parent)
+      if (["FencedCode", "CodeBlock", "InlineCode", "HTMLBlock"].includes(node.name)) return true;
+  } catch { /* a position the tree does not have: not code */ }
   return false;
 }
 
@@ -116,7 +125,7 @@ function wikilinkSource(ctx: CompletionContext): CompletionResult | Promise<Comp
   if (!before || ctx.state.readOnly) return null;
   const host = ctx.state.facet(editorHost);
   if (!host) return null;
-  if (inCode(ctx.state, before.from, ctx.pos)) return null;
+  if (inCode(ctx.state, before.from)) return null;
   const subpath = /^(.*?)(#\^?|\^)([^#^]*)$/.exec(before.text.slice(2));
   if (subpath) return subpathSource(ctx, before.from, subpath[1], subpath[2].includes("^"), before.from + 2 + subpath[1].length + subpath[2].length);
   if (/[#^]/.test(before.text)) return null;
@@ -129,7 +138,7 @@ function wikilinkSource(ctx: CompletionContext): CompletionResult | Promise<Comp
 /** Frontmatter aliases. A separate source so note names stay synchronous. */
 function aliasSource(ctx: CompletionContext): Promise<CompletionResult | null> | null {
   const before = ctx.matchBefore(/\[\[[^[\]|\n]*$/);
-  if (!before || ctx.state.readOnly || /[#^]/.test(before.text) || inCode(ctx.state, before.from, ctx.pos)) return null;
+  if (!before || ctx.state.readOnly || /[#^]/.test(before.text) || inCode(ctx.state, before.from)) return null;
   const host = ctx.state.facet(editorHost);
   if (!host?.linkAliases) return null;
   return host.linkAliases().then((aliases) => {
@@ -443,7 +452,7 @@ export function selectedOptionShown(cell: EditorView): boolean {
  * made from the note, not from the cell, and nothing else of the note's host is lent to the cell. A `|` in
  * a chosen link is escaped by the cell itself (tables.ts `cellTransaction`).
  */
-export function cellLinkSuggest(note: EditorView): Extension {
+export function cellLinkSuggest(note: EditorView, start: () => number | null): Extension {
   const host = note.state.facet(editorHost);
   if (!host) return [];
   const linkHost: EditorHost = {
@@ -455,5 +464,5 @@ export function cellLinkSuggest(note: EditorView): Extension {
     linkDocument: host.linkDocument && ((target) => host.linkDocument!(target, note)),
     insertBlockId: host.insertBlockId && ((target, change) => host.insertBlockId!(target, change, note)),
   };
-  return [editorHost.of(linkHost), cellNote.of(note), linkCompletion(true), tooltips({ parent: note.dom })];
+  return [editorHost.of(linkHost), cellNote.of({ note, start }), linkCompletion(true), tooltips({ parent: note.dom })];
 }

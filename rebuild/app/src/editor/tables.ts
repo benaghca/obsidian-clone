@@ -246,7 +246,7 @@ export class TableWidget extends BlockWidget {
               return true;
             } })),
             pairingExtensions(),
-            cellLinkSuggest(view),
+            cellLinkSuggest(view, () => (range ? range.from : null)),
             keymap.of(defaultKeymap.filter((binding) => binding.key !== "Alt-ArrowUp" && binding.key !== "Alt-ArrowDown" && binding.key !== "Mod-Enter")),
           ] }),
           dispatchTransactions(trs, cellView) {
