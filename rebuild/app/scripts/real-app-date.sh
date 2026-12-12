@@ -88,6 +88,9 @@ note "Twostep" "when: 2026-12-02T08:15:37"
 note "Dayminute" "when: 2026-12-02T08:01:37"
 note "Dayrepair" "when: 2026-12-02T08:01:37"
 note "Twoclick" "when: 2026-12-02T08:15:37"
+note "Twobadpage" "when: 2026-12-02T08:13:37"
+note "Dayclick" "when: 2026-12-02T08:01:37"
+note "Twoclick4" "when: 2026-12-02T08:15:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -141,7 +144,7 @@ pointer move 1000 700; sleep 0.5
 shot typed-open
 if [ -n "${LOCATE:-}" ]; then echo "located; stopping"; exit 0; fi
 # The field's parts (MM/DD/YYYY here) on the first property row, and a place in the body to click away to.
-MONTH="636 212" DAY="658 212" YEAR="690 212" MINUTE="748 212" ICON="615 212" AWAY="900 500"
+MONTH="636 212" DAY="658 212" YEAR="690 212" MINUTE="745 212" ICON="615 212" AWAY="900 500"
 # One case: open the note, click a part, Escape for the calendar, then the keys (one wtype keyboard,
 # kept connected while the shot is taken), then a click away; the saved value is read from disk.
 case_() {
@@ -342,6 +345,44 @@ wait $typing
 tap $AWAY; sleep 1.2
 shot Twoclick-away
 check Twoclick 2026-01-05T08:15:37 when
+# Review r15: Twobad13 with Page Up on the month after 13 (WebKitGTK ignores it): the month is still 13,
+# shown as 12. Greyed, and the note is never written.
+before_bp=$(stamp Twobadpage)
+during Twobadpage "$MONTH" "-k BackSpace -k Right -k BackSpace -k Left -d 120 13 -k Page_Up -k Right -d 120 05" when 2026-12-02T08:13:37
+check Twobadpage 2026-12-02T08:13:37 when
+[ "$(stamp Twobadpage)" = "$before_bp" ] && pass "Twobadpage: not written" || fail "Twobadpage: the note was written"
+# Review r15: Dayminute with the day clicked again in place of the minutes. The click is told by where it
+# lands (on the day, measured in the field's font), so Backspace and 1 set the day: December 1.
+open Dayclick
+tap $DAY; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -k BackSpace -d 120 0 -s 3000 -k Escape -s 600 -k BackSpace -d 120 1 -s 6000 -k Shift_L & typing=$!
+sleep 1.5
+shot Dayclick-begun
+tap $DAY; sleep 3
+shot Dayclick-typed
+mid Dayclick "before leaving" 2026-12-02T08:01:37 when
+wait $typing
+tap $AWAY; sleep 1.2
+shot Dayclick-away
+check Dayclick 2026-12-01T08:01:37 when
+# Review r15: Twoclick with four clicks on the blank day (Escape after each) before 05. January 5.
+open Twoclick4
+tap $MONTH; sleep 1.2
+wt -k Escape; sleep 0.6
+# One keyboard throughout: each of the four clicks (about 1.6s, 2.6s, 3.6s, 4.6s in) is followed by an Escape
+# in the same key stream (2.5s, 3.5s, 4.5s, 5.5s), then 05.
+wt -k BackSpace -k Right -k BackSpace -k Left -d 120 1 -s 2000 -k Escape -s 1000 -k Escape -s 1000 -k Escape -s 1000 -k Escape -s 600 -d 120 05 -s 6000 -k Shift_L & typing=$!
+sleep 1.2
+for i in 1 2 3 4; do tap $DAY; sleep 0.6; done
+shot Twoclick4-clicked
+sleep 3
+shot Twoclick4-typed
+mid Twoclick4 "before leaving" 2026-12-02T08:15:37 when
+wait $typing
+tap $AWAY; sleep 1.2
+shot Twoclick4-away
+check Twoclick4 2026-01-05T08:15:37 when
 # The calendar driven by keys (each key its own wtype keyboard). While it is open the page gets no key
 # events. Five Tabs, then Down and Right, change nothing; Space then works its previous-month button: the
 # field gets input and change with no key (11/02, then 11/30), a choice, written at once. Return after it

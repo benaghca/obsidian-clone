@@ -194,6 +194,24 @@
 /* "/", "," and ":" inside the value are faint. The numbers stay the normal text colour. */
 .property-date .property-input::-webkit-datetime-edit-text {
   color: var(--text-faint);
+  padding: 0;
+}
+/* Each part 1px either side, nothing around them (Chromium's own spacing, set so WebKitGTK draws the
+   same): dateTyping.ts measures where each part is drawn to tell which one a click is on. */
+.property-date .property-input::-webkit-datetime-edit,
+.property-date .property-input::-webkit-datetime-edit-fields-wrapper {
+  padding-left: 0;
+  padding-right: 0;
+}
+.property-date .property-input::-webkit-datetime-edit-year-field,
+.property-date .property-input::-webkit-datetime-edit-month-field,
+.property-date .property-input::-webkit-datetime-edit-day-field,
+.property-date .property-input::-webkit-datetime-edit-hour-field,
+.property-date .property-input::-webkit-datetime-edit-minute-field,
+.property-date .property-input::-webkit-datetime-edit-second-field,
+.property-date .property-input::-webkit-datetime-edit-ampm-field {
+  padding-left: 1px;
+  padding-right: 1px;
 }
 .cm-content .property-value[data-type="date"] .property-date .property-input {
   width: 116px;

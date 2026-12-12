@@ -36,19 +36,50 @@ export const full = (kind: Num, digits: string, h12: boolean) => {
 };
 const days = (year: number, month: number) => new Date(Date.UTC(year, month, 0)).getUTCDate();
 
-/** The field's parts in the order this locale shows them, and whether its hours are 1-12. */
-export function partOrder(time: boolean, seconds: boolean, lang?: string): { kinds: Kind[]; h12: boolean } {
-  const format = new Intl.DateTimeFormat(lang || undefined, {
+const fieldFormat = (time: boolean, seconds: boolean, lang?: string) =>
+  new Intl.DateTimeFormat(lang || undefined, {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
     ...(time ? { hour: "2-digit", minute: "2-digit", ...(seconds ? { second: "2-digit" } : {}) } : {}),
   });
+
+/** The field's parts in the order this locale shows them, and whether its hours are 1-12. */
+export function partOrder(time: boolean, seconds: boolean, lang?: string): { kinds: Kind[]; h12: boolean } {
+  const format = fieldFormat(time, seconds, lang);
   const kinds = format
     .formatToParts(new Date(2026, 10, 3, 21, 45, 30))
     .map((p) => p.type)
     .filter((t): t is Kind => t === "dayPeriod" || (NUMS as string[]).includes(t));
   return { kinds, h12: !!format.resolvedOptions().hour12 };
+}
+
+/**
+ * Where each part of the field's whole value is drawn, left to right on screen: the value as this locale
+ * writes it, measured in the field's font from the left of its content box, each part with the 1px either
+ * side properties.css gives it (both engines draw the parts there, in that font). Null with no whole value (a blank part is drawn as the engine likes) or no layout.
+ */
+export function partSpans(input: HTMLInputElement, seconds: boolean): { type: Kind; left: number; right: number }[] | null {
+  const m = FORM.exec(input.value);
+  if (!m || typeof input.getBoundingClientRect !== "function" || typeof getComputedStyle !== "function") return null;
+  const context = document.createElement("canvas").getContext("2d");
+  if (!context) return null;
+  const style = getComputedStyle(input);
+  context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  const time = input.type === "datetime-local";
+  const date = new Date(2000, 0, 1, +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0));
+  date.setFullYear(+m[1], +m[2] - 1, +m[3]);
+  let x = input.getBoundingClientRect().left + (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.paddingLeft) || 0);
+  const spans: { type: Kind; left: number; right: number }[] = [];
+  // Each part is drawn with 1px either side, the text between with none (properties.css).
+  for (const p of fieldFormat(time, seconds, input.lang).formatToParts(date)) {
+    const width = context.measureText(p.value).width;
+    if (p.type === "dayPeriod" || (NUMS as string[]).includes(p.type)) {
+      spans.push({ type: p.type as Kind, left: x + 1, right: x + 1 + width });
+      x += width + 2;
+    } else x += width;
+  }
+  return spans;
 }
 
 function read(value: string, h12: boolean): Parts | null {
@@ -85,9 +116,9 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   let order: ReturnType<typeof partOrder> | null = null;
   // parts: what this fills (null while the field moves itself); at: the part it is on; typed: the
   // digits typed into the current part; kind: the part the field itself is on, once known (learned from a
-  // digit, or the part it changed when a draft is handed to it; kept by Backspace, Delete, a step or a
-  // letter, moved by Left, Right and Tab, lost on a click, any other key, or a digit after a full part
-  // while the field has no value).
+  // digit, a click well inside a part of a whole value, or the part it changed when a draft is handed to
+  // it; kept by Backspace, Delete, a step, a letter or Escape, moved by Left, Right and Tab, lost on any
+  // other click or key, or a digit after a full part while the field has no value).
   let parts: Parts | null = null;
   let at = 0;
   let typed = "";
@@ -214,47 +245,50 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // part stepped is right, a part not reached keeps what it had. A part is wrong if it is wrong in any way,
   // right if right in every way; one that some way leaves as it was stays as it was (wrong, if it was). With
   // no way at all, every part is wrong. A click while the field had no value is one more key: from it the
-  // field may be on any part. The part the field is on is known again when every way ends on the same one.
+  // field may be on any part. A step may have been ignored (WebKitGTK and Page Up): both are tried. The
+  // part the field is on is known again when every way ends on the same one.
   const settle = () => {
     const { kinds, h12 } = order!;
     const t = trail!;
     const a = read(t.from, h12);
     const b = read(input.value, h12)!;
     const last = kinds.length - 1;
-    const ends: { set: Map<Kind, string>; at: number; cur: string }[] = [];
-    const play = (i: number, at: number, cur: string, set: Map<Kind, string>, advance: boolean) => {
-      for (; i < t.keys.length; i++) {
-        const key = t.keys[i];
+    // Every state the field may be in after each key, alike ones once: the part it is on, the digits typed
+    // into it, and what each part reached was set to ("" blank, "step").
+    type State = { at: number; cur: string; set: Map<Kind, string>; advance: boolean };
+    let states: State[] = [];
+    for (const advance of [false, true]) for (let from = 0; from <= last; from++) states.push({ at: from, cur: "", set: new Map(), advance });
+    for (const key of t.keys) {
+      const next = new Map<string, State>();
+      const add = (st: State) => next.set(`${+st.advance} ${st.at} ${st.cur} ${[...st.set].sort().join()}`, st);
+      for (const st of states) {
+        const k = kinds[st.at];
+        const to = (at: number, cur = "") => ({ ...st, at, cur });
+        const setTo = (v: string, cur = "") => ({ ...st, cur, set: new Map(st.set).set(k, v) });
+        const by = key === "ArrowRight" || key === "Tab" || (SEPARATOR.test(key) && st.cur) ? 1 : key === "ArrowLeft" || key === "BackTab" ? -1 : 0;
         // A click while the field had no value: the part it is on is any of them.
-        if (key === "click") {
-          for (let to = 0; to <= last; to++) play(i + 1, to, "", new Map(set), advance);
-          return;
-        }
-        const k = kinds[at];
-        const by = key === "ArrowRight" || key === "Tab" || (SEPARATOR.test(key) && cur) ? 1 : key === "ArrowLeft" || key === "BackTab" ? -1 : 0;
-        if (/^\d$/.test(key)) {
-          if (k === "dayPeriod") continue;
-          cur += key;
-          set.set(k, cur);
-          if (advance && full(k, cur, h12) && at < last) {
-            at++;
-            cur = "";
+        if (key === "click") for (let at = 0; at <= last; at++) add(to(at));
+        else if (/^\d$/.test(key)) {
+          if (k === "dayPeriod") add(st);
+          else {
+            const typedIn = setTo(st.cur + key, st.cur + key);
+            add(st.advance && full(k, typedIn.cur, h12) && st.at < last ? { ...typedIn, at: st.at + 1, cur: "" } : typedIn);
           }
-          continue;
-        }
-        cur = "";
-        if (by) at = Math.min(Math.max(at + by, 0), last);
-        else if (key === "Backspace" || key === "Delete") set.set(k, "");
-        else if (/^(ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(key)) set.set(k, "step");
-        else if (/^[ap]$/i.test(key) && k === "dayPeriod") set.set(k, key.toLowerCase());
+        } else if (by) add(to(Math.min(Math.max(st.at + by, 0), last)));
+        else if (key === "Backspace" || key === "Delete") add(setTo(""));
+        else if (/^(ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(key)) {
+          // A step sets its part, or the field ignored it (WebKitGTK and Page Up): both are tried.
+          add(setTo("step"));
+          add(to(st.at));
+        } else if (/^[ap]$/i.test(key) && k === "dayPeriod") add(setTo(key.toLowerCase()));
+        else add(to(st.at));
       }
-      ends.push({ set, at, cur });
-    };
-    // More than three clicks while the field had no value are too many ways to try: no way, every part wrong.
-    if (t.keys.filter((k) => k === "click").length <= 3)
-      for (const advance of [false, true]) for (let from = 0; from <= last; from++) play(0, from, "", new Map(), advance);
+      states = [...next.values()];
+      // Too many to try (a long trail of clicks and digits): no way, every part wrong.
+      if (states.length > 5000) states = [];
+    }
     const ways: { is: Map<Kind, "right" | "wrong">; on: Kind; cur: string }[] = [];
-    for (const { set, at, cur } of ends) {
+    for (const { set, at, cur } of states) {
       const is = new Map<Kind, "right" | "wrong">();
       const shows = kinds.every((k) => {
         const got = set.get(k);
@@ -346,7 +380,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     reset();
     save();
   });
-  input.addEventListener("mousedown", () => {
+  input.addEventListener("mousedown", (e) => {
     marks.clear();
     // A click moves the native part, which this can't see. A digit the field took that sent no input
     // event is placed first, so a part it made wrong stays wrong. A draft that isn't whole goes on at its
@@ -356,8 +390,12 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       if (before) learn(before);
       // While the field has no value, the keys typed so far still count: the click is one more of them.
       const kept = input.value ? null : trail;
+      // With a whole value, the part clicked is told by where the click is, when it is well inside one.
+      order ??= partOrder(time, time && +input.step < 60, input.lang);
+      const hit = kept ? undefined : partSpans(input, time && +input.step < 60)?.find((p) => e.clientX > p.left + 2 && e.clientX < p.right - 2)?.type;
       reset();
       if (kept) (trail = kept).keys.push("click");
+      else if (hit && hit !== "dayPeriod") kind = hit;
       return;
     }
     const i = wrong(parts);
@@ -460,10 +498,11 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
           // A full part may have moved the field on by itself (Chromium): its part isn't known then.
           if (kind && full(kind, typed, h12) && kinds.indexOf(kind) < kinds.length - 1) kind = null;
           typed = "";
-          // The field's part moves with Left, Right and Tab; Backspace, Delete, a step or a letter keep it.
+          // The field's part moves with Left, Right and Tab; Backspace, Delete, a step, a letter or Escape (the
+          // calendar a click opened, closed) keep it.
           const by = e.key === "ArrowRight" || (e.key === "Tab" && !e.shiftKey) ? 1 : e.key === "ArrowLeft" || e.key === "Tab" ? -1 : 0;
           const to: Kind | undefined = kind ? kinds[Math.min(Math.max(kinds.indexOf(kind) + by, 0), kinds.length - 1)] : undefined;
-          if (by || !(letter || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown)$/.test(e.key))) kind = by && to && to !== "dayPeriod" ? to : null;
+          if (by || !(letter || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown|Escape)$/.test(e.key))) kind = by && to && to !== "dayPeriod" ? to : null;
         }
         return;
       }

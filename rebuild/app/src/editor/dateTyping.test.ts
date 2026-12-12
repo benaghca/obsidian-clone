@@ -1064,6 +1064,41 @@ describe("typing a date as digits", () => {
       c.blur();
       expect(c.written).toEqual(["2026-01-05T08:15:37"]);
     });
+    test("13 in the cleared month, Page Up the field ignores (WebKitGTK), Right, 05, the minutes at 13: still wrong, nothing written", () => {
+      const c = clock("2026-12-02T08:13:37", new Date(2026, 11, 10, 8, 15));
+      c.click();
+      c.key("Backspace", "", true);
+      c.key("ArrowRight");
+      c.key("Backspace", "", true);
+      c.key("ArrowLeft");
+      c.key("1", "", true);
+      c.key("3", "", true);
+      c.key("PageUp");
+      c.key("ArrowRight");
+      c.key("0", "2026-12-01T08:13:37", true);
+      c.key("5", "2026-12-05T08:13:37", true);
+      expect(c.partial()).toBe(true);
+      c.blur();
+      expect([c.input.value, c.written]).toEqual(["2026-12-02T08:13:37", []]);
+    });
+    test("1 in the month, four clicks while the day is blank, 05: written as January 5", () => {
+      const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+      c.click();
+      c.key("Backspace", "", true);
+      c.key("ArrowRight");
+      c.key("Backspace", "", true);
+      c.key("ArrowLeft");
+      c.key("1", "", true);
+      for (let i = 0; i < 4; i++) {
+        c.click();
+        c.key("Escape");
+      }
+      c.key("0", "2026-01-01T08:15:37", true);
+      c.key("5", "2026-01-05T08:15:37", true);
+      expect(c.partial()).toBe(false);
+      c.blur();
+      expect(c.written).toEqual(["2026-01-05T08:15:37"]);
+    });
     test("a full month, Right (the field may have moved on by itself), the day cleared, 05: written", () => {
       const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
       c.click();
