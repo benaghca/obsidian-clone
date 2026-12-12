@@ -168,8 +168,9 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 - **Rust:**
   - `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
   - `cargo test --lib -- tests::every folder_dialog tests::open_vault tests::a_windows_name
-    tests::a_root_that smoke`: 19 passed and 1 ignored after review r8 (r8 added the test of
-    Create through a link). After review r7: 18; after r6: 17; after r5: 16; after r4: 15. That is 11 without the 4 smoke tests; r4 split the `open_vault`
+    tests::a_root_that tests::a_new_folder smoke`: 22 passed and 1 ignored after review r9 (r9
+    added the folder-name, moved-parent and Create-through-a-link tests). After review r8: 19;
+    after r7: 18; after r6: 17; after r5: 16; after r4: 15. That is 11 without the 4 smoke tests; r4 split the `open_vault`
     path test in two. After review r3 it was 10 passed and 1 ignored. r3 dropped r2's Windows stand-in tests and its synthetic GLib test,
     and added the `open_vault` path test and the ignored GTK test (run by
     `scripts/real-gtk-chooser.sh` in a private headless sway). These include
@@ -196,13 +197,13 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 
 ## Net line change
 
-Against c4f2f6d, after review r8 (notes and brief left out): +2228 −72, net **+2156**. After r7
-it was net +2100, after r6 net +1841, after r5 net +1649, after r4 net +1475, after r3 net
-+1341, after r2 net +1224, after r1 net +969, and before r1 net +745.
+Against c4f2f6d, after review r9 (notes and brief left out): +2307 −79, net **+2228**. After r8
+it was net +2156, after r7 net +2100, after r6 net +1841, after r5 net +1649, after r4 net +1475,
+after r3 net +1341, after r2 net +1224, after r1 net +969, and before r1 net +745.
 - App code: net +421. That is folderPrompt.ts 228, prompt.ts +52, vault.ts +42, prompt.css 40,
   vaultWrite.ts +23, vaultSwitcher.ts +12, api.ts +10, vaultSwitch.ts +6, main.ts +4 and
   recentVaults.ts +4. The mock is +34.
-- Rust and config: net +601. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +174,
+- Rust and config: net +673. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +246,
   vault.rs +6, write_dispatch.rs +1, Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1.
   The generated permission file is +11.
 - Tests and scripts: +1090. That is test-s1208-si.mjs 418, real-app-browse.sh 142,
@@ -1193,3 +1194,112 @@ Gate jobs r14a and r14b, one at a time; logs are in /tmp/grove-s1208-si-out.
   - `npm run test:fixes` (test-round19-fixes.mjs), in the shared browser start ("scratch mock
     vault loaded") before any of its own checks. It passed 3 of 3 right after (r14b, 92 PASS
     each), so it was a one-off.
+
+## Review r9 fixes
+
+FIX_SI_r9 / REVIEW_SI_r9.md, against 08b6aad7.
+
+### Blocker: Create joins only a single folder name to the checked parent
+
+- **Problem:** r8 joined the new folder's last part to the checked parent. On Windows the last
+  part of `C:\Vaults\D:New` is `D:New`, and `PathBuf::join` with a drive-prefixed path replaces
+  the parent. Create could then make, and install, a folder relative to the current directory on
+  D:.
+- **Fix:** `one_folder_name` (lib.rs) accepts the name only if, parsed on its own, it is exactly
+  one `Component::Normal` equal to itself. It refuses:
+  - a separator;
+  - a drive or UNC prefix (`D:New`, `D:`, `\\server\share`, `\\?\C:\New`);
+  - a root (`\New`);
+  - `.`, `..` and the empty name.
+- The check runs on every platform, before the parent is resolved or anything is made. The
+  refusal is "not a folder name: D:New". On Linux, `D:New` is an ordinary name and is still
+  accepted.
+- **Test:** lib.rs `a_new_folder_name_is_one_name_on_its_own`. Its `#[cfg(windows)]` cases hold
+  the drive-relative and prefixed names.
+  - It runs on Linux.
+  - For Windows, the function and test are copied into a scratch crate
+    (/tmp/grove-s1208-si-wincheck-name, by /tmp/grove-s1208-si-out/extract-name.py), which
+    passes `cargo check --tests --target x86_64-pc-windows-msvc`.
+  - It is compiled for Windows, not run: there is no Windows linker here, and I installed none.
+  - That `D:New` is a prefixed path on Windows is std's documented `Path` parsing.
+
+### Should-fix: a replaced parent or new folder is refused before it is installed
+
+- **Create, after mkdir:** `made_in` resolves the folder just made and requires its real parent to
+  be the checked parent, under the same name. Otherwise Create is refused: "the folder changed
+  while it was being created; Grove made the empty folder <where it really is> and opened
+  nothing".
+  - The folder is left where it was made, empty, and named in the message. Deleting it would go
+    through the path again, and a second replacement could point that delete at a folder of the
+    user's.
+- **Create, before install:** `install_vault` takes `made`. For Create, the root `Vault::open`
+  resolves must be the folder's real path from `made_in`. Otherwise nothing is remembered or
+  installed: "the new folder … changed before it was opened".
+  - Open passes `made = false`: it has only one resolution, the one inside `Vault::open`, so
+    there is nothing to compare it with.
+- **Test:** lib.rs `a_root_that_moved_while_it_was_created_is_refused` does the race in sequence.
+  - It checks `Here`, replaces `Here` with a link to `Other`, then makes `New` through the checked
+    path.
+  - `made_in` refuses it, names `Other/New`, and leaves the folder there.
+  - A parent that stayed is accepted.
+  - The `made` check before install is not covered by a test: it needs a replacement between
+    two lines of one function.
+- Normal behavior is unchanged: the existing create and open tests pass as before.
+- **What remains, and why:** these are path checks after the fact. A parent or vault replaced
+  between a check and the file operation after it still has that operation run in the
+  replacement.
+  - For Create: between `made_in` and `Vault::open`, the open's sweep and recovery can run in the
+    replacement before the `made` check refuses it. They do nothing in a fresh empty folder, but
+    a replacement could hold Grove temp files or set-aside notes.
+  - For Open: after `Vault::open`'s one resolution, the sweep, recovery and scan can run in a
+    replacement of that canonical path or an ancestor.
+  - A full guarantee needs every one of those operations anchored to a directory handle opened
+    once (openat-style). That means rewriting `sweep_temps`, `recover_asides`, `Index::scan` and
+    the note I/O in fsutil.rs and vault.rs, which are round SF's files, and the Windows
+    equivalents. It is not small or safe here.
+  - A link swapped into the canonical path needs someone who can already write to the folders
+    concerned, and it happens in the moments while the vault is being opened.
+
+### Nit
+
+- `fsutil::create_vault_dir` is now used only by its own tests. That is the sixth dead-code
+  warning. It is round SF's file, so I left the function in place, and it is not deleted here.
+  SF can remove it, or point its tests at `new_vault_dir`.
+- The doc comment about a Unicode link to a non-Unicode folder is back on
+  `a_root_that_is_not_unicode_is_refused_before_it_is_installed`.
+- `install_vault` gained the `made` argument, so its two callers in src/tests/queue_exit.rs
+  pass `false`. That is the only change there.
+
+### Results after the fixes
+
+Gate jobs r15a, r15b and r15c, one at a time; logs are in /tmp/grove-s1208-si-out.
+- `cargo build --offline` (Linux, debug): 0 errors and 6 dead-code warnings, as after r8 (see the
+  nit).
+- `cargo test --lib`:
+  - In r15a, the test build failed because I missed the two `install_vault` callers in
+    queue_exit.rs.
+  - Once fixed (r15b), `tests::every folder_dialog tests::open_vault tests::a_windows_name
+    tests::a_root_that tests::a_new_folder smoke` gave 22 passed and 1 ignored (the GTK test),
+    and `queue_exit` gave 6 passed.
+- Windows:
+  - folder_dialog.rs: 0 errors in its scratch crate.
+  - `one_folder_name` and its test: `cargo check --tests` for x86_64-pc-windows-msvc passes in
+    /tmp/grove-s1208-si-wincheck-name. That is compiled, not run (no Windows linker here).
+  - The whole crate gives the same 24 errors as main, none in the files changed here.
+- tsc: clean.
+- vitest:
+  - Full run (r15a and r15b): 2234 of 2235 passed. Both times the failure was
+    `src/bases/edge.test.ts > sorts 10,000 rows inside the 50ms ceiling` (54.6 ms in r15a). It is
+    a timing ceiling in Bases code that this round does not touch.
+  - Run alone, 3 times, it passed every time (r15c, the branch tree).
+  - My base comparison was not made: the c4f2f6d export at /tmp/grove-s1208-si-old is gone, so
+    its 3 runs also ran in the branch tree, and passed.
+  - The four new-file runs (vaultless, firstLaunch, folderPrompt, saveBarrier): 37 passed.
+- test-s1208-si.mjs: 68 PASS.
+- Real app (`scripts/real-app-browse.sh`, private headless sway): 8 PASS, 0 FAIL
+  (/tmp/grove-s1208-si-app.venf3a).
+- Full suite (131 commands, one by one, r15a): 7 failed.
+  - The 4 that fail on main.
+  - `vitest run` (the sort-timing test above).
+  - test-math-typing and test-bases-card-links. Both passed when run again in r15b (64 and 112
+    PASS).

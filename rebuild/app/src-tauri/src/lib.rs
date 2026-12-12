@@ -219,13 +219,19 @@ fn write_vault<T: Send + 'static>(state: &AppState, ticket: WriteTicket, f: impl
     ticket.submit(move || f(write_lock(&inner).vault.as_mut().ok_or("no vault open")?))
 }
 
-/// Remember `raw`, watch it, and hand back its name. Shared by open and create.
-fn install_vault(state: &AppState, ticket: WriteTicket, prepare: impl FnOnce() -> Result<std::path::PathBuf, String> + Send + 'static) -> Reply<Result<VaultInfo, String>> {
+/// Remember `raw`, watch it, and hand back its name. Shared by open and create. `made`: `prepare`
+/// returns the real path of a folder it just made (Create), and only that folder may be installed.
+fn install_vault(state: &AppState, ticket: WriteTicket, made: bool, prepare: impl FnOnce() -> Result<std::path::PathBuf, String> + Send + 'static) -> Reply<Result<VaultInfo, String>> {
     let (inner, watch_tx) = (Arc::clone(&state.inner), state.watch_tx.clone());
     ticket.submit(move || {
         // Vault::open resolves the path once and refuses a root that is not valid Unicode before
         // it sweeps, recovers or scans; that resolution is the root installed and named here.
-        let mut opened = vault::Vault::open(prepare()?)?;
+        let path = prepare()?;
+        let mut opened = vault::Vault::open(path.clone())?;
+        // Review r9: a new folder replaced between its making and this open is not installed.
+        if made && opened.root != path {
+            return Err(format!("the new folder {} changed before it was opened; nothing was opened", path.display()));
+        }
         opened.index.set_defer_links(true);
         let (info, root) = (VaultInfo::from_path(&opened.root), opened.root.clone());
         let config_dir = read(&inner).config_dir.clone();
@@ -249,7 +255,7 @@ fn emit_other_windows<R: tauri::Runtime>(window: &tauri::Window<R>, kind: model:
 
 #[tauri::command(async)]
 fn open_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String, exact: Option<bool>) -> Reply<Result<VaultInfo, String>> {
-    install_vault(&state, ticket, move || vault_folder(&path, exact.unwrap_or(false)))
+    install_vault(&state, ticket, false, move || vault_folder(&path, exact.unwrap_or(false)))
 }
 
 /// The folder `open_vault` opens. A typed path is trimmed and `~` expanded, as always. An
@@ -295,12 +301,13 @@ fn unicode_root(raw: &std::path::Path) -> Result<std::path::PathBuf, String> {
 /// A new empty vault folder, then the same remember-and-watch path as `open_vault`.
 #[tauri::command(async)]
 fn create_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String) -> Reply<Result<VaultInfo, String>> {
-    install_vault(&state, ticket, move || new_vault_dir(&path))
+    install_vault(&state, ticket, true, move || new_vault_dir(&path))
 }
 
 /// Make the new vault folder inside its parent's real path, checked (`unicode_root`) first, so a
 /// refusal leaves no folder behind and the folder is made where the check looked, not through the
-/// typed spelling again. The name itself came as text, so it is Unicode.
+/// typed spelling again. The name itself came as text, so it is Unicode. Returns the folder's
+/// real path, confirmed to be in the checked parent.
 fn new_vault_dir(path: &str) -> Result<std::path::PathBuf, String> {
     let raw = fsutil::expand_user(path.trim());
     if path.trim().is_empty() || raw.as_os_str().is_empty() {
@@ -310,12 +317,36 @@ fn new_vault_dir(path: &str) -> Result<std::path::PathBuf, String> {
     let (Some(parent), Some(name)) = (parent, raw.file_name()) else {
         return Err(format!("parent is not a folder: {}", raw.display()));
     };
-    let target = unicode_root(parent)?.join(name);
+    // Review r9: joined on its own, a name such as Windows' `D:New` (the last part of
+    // `C:\Vaults\D:New`) would replace the checked parent.
+    if !one_folder_name(name) {
+        return Err(format!("not a folder name: {}", name.to_string_lossy()));
+    }
+    let checked = unicode_root(parent)?;
+    let target = checked.join(name);
     if target.symlink_metadata().is_ok() {
         return Err(format!("already exists: {}", raw.display()));
     }
     std::fs::create_dir(&target).map_err(|err| err.to_string())?;
-    Ok(target)
+    made_in(&checked, &target)
+}
+
+/// `name` is one ordinary folder name standing alone: no separator, no drive or UNC prefix, not
+/// `.` or `..`, so joining it to a parent can only make a child of that parent.
+fn one_folder_name(name: &std::ffi::OsStr) -> bool {
+    let mut parts = std::path::Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(part)), None) if part == name)
+}
+
+/// The folder just made at `target`, by its real path, if that is still a child of `checked`. If
+/// the parent was replaced (by a link elsewhere) between the check and the mkdir, the folder is
+/// refused: it is left where it was made, empty, and named so the user can find it.
+fn made_in(checked: &std::path::Path, target: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let made = target.canonicalize().map_err(|e| e.to_string())?;
+    if made.parent() != Some(checked) || made.file_name() != target.file_name() {
+        return Err(format!("the folder changed while it was being created; Grove made the empty folder {} and opened nothing", made.display()));
+    }
+    Ok(made)
 }
 
 #[tauri::command(async)]
@@ -992,9 +1023,6 @@ mod tests {
         assert!(drops(r"\\server.example.com.\share\Vault "));
     }
 
-    /// A Unicode link to a folder whose name is not Unicode would be named (canonically, as text)
-    /// with replacement characters, which could name another folder; it is refused. Linux only:
-    /// its file names are bytes.
     /// Review r8: Create makes the folder in the parent's checked real path, not through the
     /// typed spelling again. Under /tmp/grove-s1208-si-unit-create-*.
     #[cfg(unix)]
@@ -1015,6 +1043,50 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Review r9: a parent replaced by a link between the check and the mkdir (done here in
+    /// sequence) puts the folder elsewhere; it is refused, and left there. A parent that stayed is
+    /// accepted. Under /tmp/grove-s1208-si-unit-moved-*.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_moved_while_it_was_created_is_refused() {
+        let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-moved-{}", std::process::id()));
+        let (here, other) = (root.join("Here"), root.join("Other"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let checked = super::unicode_root(&here).unwrap();
+        std::fs::create_dir(checked.join("Stayed")).unwrap();
+        assert_eq!(super::made_in(&checked, &checked.join("Stayed")), Ok(checked.join("Stayed")));
+        std::fs::rename(&here, root.join("Gone")).unwrap();
+        std::os::unix::fs::symlink(&other, &here).unwrap();
+        std::fs::create_dir(checked.join("New")).unwrap();
+        let err = super::made_in(&checked, &checked.join("New")).unwrap_err();
+        assert!(err.contains("changed while it was being created") && err.contains("Other/New"), "{err}");
+        assert!(other.join("New").is_dir(), "the empty folder is left where it was made");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Review r9: only a single ordinary name is joined to the checked parent.
+    #[test]
+    fn a_new_folder_name_is_one_name_on_its_own() {
+        use std::ffi::OsStr;
+        assert!(super::one_folder_name(OsStr::new("New")));
+        assert!(super::one_folder_name(OsStr::new("New vault.d")));
+        for bad in ["", ".", "..", "a/b", "/New"] {
+            assert!(!super::one_folder_name(OsStr::new(bad)), "{bad:?}");
+        }
+        // A drive-relative or prefixed name replaces the parent when joined on Windows.
+        #[cfg(windows)]
+        for bad in ["D:New", "D:", r"a\b", r"\\server\share", r"\\?\C:\New", r"\New"] {
+            assert!(!super::one_folder_name(OsStr::new(bad)), "{bad:?}");
+        }
+        // On Linux `D:New` is an ordinary name.
+        #[cfg(target_os = "linux")]
+        assert!(super::one_folder_name(OsStr::new("D:New")));
+    }
+
+    /// A Unicode link to a folder whose name is not Unicode would be named (canonically, as text)
+    /// with replacement characters, which could name another folder; it is refused. Linux only:
+    /// its file names are bytes.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_root_that_is_not_unicode_is_refused_before_it_is_installed() {
@@ -1187,7 +1259,7 @@ mod tests {
         let inner = std::sync::Arc::new(std::sync::RwLock::new(super::Inner { config_dir: root.join(".cfg"), vault: None }));
         let state = super::AppState { inner, write_queue: super::WriteQueue::default(), watch_tx, search_gen: super::search_scan::SearchSlots::default() };
         let r = root.to_path_buf();
-        tauri::async_runtime::block_on(super::install_vault(&state, state.write_queue.take_ingress(0), move || Ok(r))).unwrap();
+        tauri::async_runtime::block_on(super::install_vault(&state, state.write_queue.take_ingress(0), false, move || Ok(r))).unwrap();
         state
     }
     pub(crate) fn sync_write<T: Send + 'static>(state: &super::AppState, f: impl FnOnce(&mut crate::vault::Vault) -> Result<T, String> + Send + 'static) -> Result<T, String> {
@@ -1261,7 +1333,7 @@ mod tests {
         state.write_queue.reserve_ingress(100);
         let (st0, root) = (Arc::clone(&state), dir.path.clone());
         let slow = tauri::async_runtime::spawn(async move {
-            super::install_vault(&st0, st0.write_queue.take_ingress(100), move || { started_tx.send(()).unwrap(); release_rx.recv_timeout(Duration::from_secs(2)).unwrap(); Ok(root) }).await
+            super::install_vault(&st0, st0.write_queue.take_ingress(100), false, move || { started_tx.send(()).unwrap(); release_rx.recv_timeout(Duration::from_secs(2)).unwrap(); Ok(root) }).await
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8) * 2;
