@@ -680,3 +680,22 @@ test("a marker keeps whole characters, and in a script that breaks between any t
   const han = "中文[^a]\n\n[^a]: x\n";
   expect(widgets(editor(han, han.length - 2).lp.decorations, han.length).filter((w) => w.class === "cm-footnote-keep").map((w) => han.slice(w.from, w.to))).toEqual(["文[^a]"]);
 });
+
+test("a marker's range starts and ends on whole user-visible characters, also at the caps", () => {
+  const keep = (text: string) => {
+    const full = `${text}\n\n[^a]: x\n`;
+    return widgets(editor(full, full.length - 2).lp.decorations, full.length).filter((w) => w.class === "cm-footnote-keep").map((w) => full.slice(w.from, w.to));
+  };
+  // A Thai base with its tone mark is one character: the range does not start between them.
+  expect(keep("ก้[^a]")).toEqual(["ก้[^a]"]);
+  // A combining mark stays with its letter, also at the 24-character cap.
+  expect(keep("e\u0301[^a]")).toEqual(["e\u0301[^a]"]);
+  expect(keep(`${"e\u0301".repeat(30)}[^a]`)).toEqual([`${"e\u0301".repeat(24)}[^a]`]);
+  // Pairs and joined emoji past the old 96-unit cutoff: the range holds whole ones only.
+  const pairs = keep(`${"😀".repeat(60)}[^a]`)[0];
+  expect(pairs).toBe(`${"😀".repeat(24)}[^a]`);
+  const family = "👨\u200d👩\u200d👧";
+  expect(keep(`${family.repeat(12)}[^a]${family}`)).toEqual([`${family.repeat(12)}[^a]${family}`]);
+  const kept = keep(`${family.repeat(30)}[^a]`)[0];
+  expect(kept).toBe(`${family.repeat(24)}[^a]`);
+});

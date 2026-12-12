@@ -165,8 +165,8 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   await press('Escape');
   // A pane narrower than the menu's old 160px floor: the menu is as wide as the room there is, and a hint wider than that
   // wraps inside. (The same room in a scaled editor is the unit test in menuShift.test.ts.)
-  const tiny = async (label, setup, undo) => {
-    await run(setup);
+  const tiny = async (label, width) => {
+    await run(w => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = `${w}px`; }, width);
     await sleep(300);
     await run(() => { ws.view.dispatch({ selection: { anchor: ws.view.state.doc.length } }); });
     const at = await open2(label);
@@ -174,8 +174,10 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
     check(at.tip.l >= at.leaf.l - 1 && at.tip.r <= at.leaf.r + 1, `${label}: the menu lies inside its pane (${at.tip.l}-${at.tip.r} in ${at.leaf.l}-${at.leaf.r})`);
     check(at.rects.every(p => p.l >= at.tip.l - 1 && p.r <= at.tip.r + 1), `${label}: every part of the hint is inside the menu, on ${at.lines} lines`);
     await press('Escape');
-    await run(undo);
+    await run(() => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
   };
-  await tiny('in a 150px pane', () => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = '150px'; }, () => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
+  await tiny('in a 150px pane', 150);
+  // A room of a few dozen pixels (what a 150px pane gives at 4x): the footer's padding gives way and long words break.
+  await tiny('in a 70px pane', 70);
 });
 console.log('test-s1208-sn: all passed');
