@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { inFolder as inFolderOn, parentFolder as parentFolderOn } from "./folderPrompt";
+import { createParentProblem, inFolder as inFolderOn, parentFolder as parentFolderOn, windowsDropsATrailingDotOrSpace } from "./folderPrompt";
 
 // Each path is read by the rules of the system it belongs to: Windows paths as on Windows,
 // the rest as on Linux.
@@ -66,4 +66,26 @@ it("goes by the system Grove runs on, not the look of the path", () => {
   expect(inFolderOn("/tmp", "C:\\Old\\Work", false)).toBe("/tmp/C:\\Old\\Work");
   // A relative path on Windows has no root to start from.
   expect(parentFolderOn("Notes\\Vault", true)).toBeUndefined();
+});
+
+it("Create refuses a browsed parent the path field or Win32 would change (S1208 SI review r6)", () => {
+  expect(createParentProblem("/tmp/grove-s1208-si-c/Line\nBreak", false)).toMatch(/line break/);
+  expect(createParentProblem("/tmp/grove-s1208-si-c/Car\rReturn", false)).toMatch(/line break/);
+  // On Linux a trailing space or dot is just part of the name.
+  expect(createParentProblem("/tmp/grove-s1208-si-c/Odd ", false)).toBeNull();
+  expect(createParentProblem("/tmp/grove-s1208-si-c/Odd.", false)).toBeNull();
+  expect(createParentProblem("C:\\Users\\me\\Odd ", true)).toMatch(/dot or a space on Windows/);
+  expect(createParentProblem("C:\\Users\\Odd.\\Notes", true)).toMatch(/dot or a space on Windows/);
+  expect(createParentProblem("C:\\Users\\me\\Notes", true)).toBeNull();
+  expect(createParentProblem("C:\\", true)).toBeNull();
+  expect(createParentProblem("\\\\server\\share", true)).toBeNull();
+});
+
+it("the Windows rule reads folder names only: not a UNC host or share, not a verbatim path", () => {
+  expect(windowsDropsATrailingDotOrSpace("\\\\server.example.com.\\share\\Vault")).toBe(false);
+  expect(windowsDropsATrailingDotOrSpace("\\\\server.example.com.\\share")).toBe(false);
+  expect(windowsDropsATrailingDotOrSpace("\\\\server.example.com.\\share\\Vault ")).toBe(true);
+  expect(windowsDropsATrailingDotOrSpace("\\\\?\\C:\\Users\\me\\Vault ")).toBe(false);
+  expect(windowsDropsATrailingDotOrSpace("C:\\Users\\me\\..\\me\\.\\.hidden vault")).toBe(false);
+  expect(windowsDropsATrailingDotOrSpace("C:/Users/me/Vault.")).toBe(true);
 });

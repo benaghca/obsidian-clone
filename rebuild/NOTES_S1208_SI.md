@@ -168,8 +168,8 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 - **Rust:**
   - `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
   - `cargo test --lib -- tests::every folder_dialog tests::open_vault tests::a_windows_name
-    smoke`: 16 passed and 1 ignored after review r5 (r5 added the Windows name test). After
-    review r4: 15 passed and 1 ignored. That is 11 without the 4 smoke tests; r4 split the `open_vault`
+    tests::a_root_that smoke`: 17 passed and 1 ignored after review r6 (r6 added the Unicode-root
+    test). After review r5: 16 passed and 1 ignored; after review r4: 15. That is 11 without the 4 smoke tests; r4 split the `open_vault`
     path test in two. After review r3 it was 10 passed and 1 ignored. r3 dropped r2's Windows stand-in tests and its synthetic GLib test,
     and added the `open_vault` path test and the ignored GTK test (run by
     `scripts/real-gtk-chooser.sh` in a private headless sway). These include
@@ -196,17 +196,17 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 
 ## Net line change
 
-Against c4f2f6d, after review r5 (notes and brief left out): +1712 −63, net **+1649**. After r4
-it was net +1475, after r3 net +1341, after r2 net +1224, after r1 net +969, and before r1
-net +745.
-- App code: net +317. That is folderPrompt.ts 176, prompt.ts +52, prompt.css 36, vault.ts +20,
+Against c4f2f6d, after review r6 (notes and brief left out): +1906 −65, net **+1841**. After r5
+it was net +1649, after r4 net +1475, after r3 net +1341, after r2 net +1224, after r1 net +969,
+and before r1 net +745.
+- App code: net +367. That is folderPrompt.ts 204, prompt.ts +52, vault.ts +42, prompt.css 36,
   vaultSwitcher.ts +12, api.ts +10, vaultSwitch.ts +6, recentVaults.ts +4 and main.ts +1. The
   mock is +34.
-- Rust and config: net +507. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +84,
+- Rust and config: net +554. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +131,
   write_dispatch.rs +1, Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1. The generated
   permission file is +11.
-- Tests and scripts: +780. That is test-s1208-si.mjs 338, real-app-browse.sh 142,
-  real-gtk-chooser.sh 46, and vitest 254: vault.firstLaunch.test.ts 95, folderPrompt.test.ts 69,
+- Tests and scripts: +875. That is test-s1208-si.mjs 394, real-app-browse.sh 142,
+  real-gtk-chooser.sh 46, and vitest 293: vault.firstLaunch.test.ts 112, folderPrompt.test.ts 91,
   vaultSwitcher.openers.test.ts 34, saveBarrier.test.ts +29 and recentVaults.test.ts +27.
 
 ## Known gaps
@@ -233,8 +233,14 @@ net +745.
   the trim. A parent whose name holds a line break cannot be held by the one-line field, so
   since review r5 Create refuses it with a notice. Open still opens such a folder when the
   Browse result is untouched.
-- **Windows exact paths** refuse any name ending in a dot or a space (review r5). Grove cannot
-  open such a folder on Windows; its sibling is never opened in its place.
+- **Windows exact paths** refuse any folder name ending in a dot or a space (review r5), and so
+  does Create for a browsed parent (review r6). Grove cannot open or create in such a folder on
+  Windows; its sibling is never used in its place.
+- **A vault root that is not valid Unicode** (reached, for example, through a Unicode link) is
+  refused (review r6). Grove names its root as text, and such a root's text would name another
+  folder.
+- **A first launch dismissed with no vault** starts an empty window (review r6). The rest of
+  startup is not covered by a real-app run (see Review r6 fixes).
 - **macOS and other systems have no chooser and no in-app folder browser.** Browse shows a notice
   saying to type the path. That is enough for Grove's systems, Linux and Windows (FIX_SI_r1 put an
   in-app browser out of scope).
@@ -872,3 +878,121 @@ time.
 - Full suite (131 commands, one by one): 127 passed. The 4 failures are the ones that fail on
   main: test-r27a (its status-bar check), test-r27g, test-canvas-notes and test-math.
   test-bases-card-links passed in this run.
+
+## Review r6 fixes
+
+FIX_SI_r6 / REVIEW_SI_r6.md, against 2918fda5.
+
+### Blocker: the first-launch retry keeps a failed browsed path exact
+
+- **Problem:** after an exact open failed (for example a browsed `Vault ` removed before Enter),
+  the retry put the path back as plain text. A second, untouched Enter sent it typed, so the
+  trimmed sibling `Vault` could open. A line break was lost the same way.
+- **Fix:**
+  - The retry loop is now `openFirstVault(asked, askFolder)` in vault.ts, used by `Vault.open`.
+    It asks again with `askFolder(path, problem, exact)`.
+  - `askFirstVault(suggested, problem, exact)` passes `exact` to the folder prompt. Its new
+    option `exact` marks the starting text as a path the system chose, so it is kept as the
+    Browse answer.
+  - Every untouched Enter re-sends it exactly. Only a deliberate edit (typing, delete, paste,
+    clear: r4's `onEdit`) makes the path typed.
+- **Test** (test-s1208-si.mjs; the real prompt and the real loop over the mock's `open_vault`,
+  with real keys):
+  - Browse to `.../Line\nGone`, mark it gone, Enter. The prompt comes back with the reason and
+    the row still holds the line break.
+  - A second Enter: asked again, nothing opened. Escape: no vault.
+  - Then `.../Vault `, gone: two untouched Enters open nothing. Backspace and a typed space make
+    it typed, and only then does Enter open the sibling `.../Vault`.
+- vault.firstLaunch.test.ts now also checks that the retry is asked with `exact: true`.
+
+### Should-fix 1: a first launch with no vault starts empty
+
+- **Problem:** dismissing the question left no vault in the backend. `Vault.open` still called
+  `refreshFiles`, whose real `list_files` rejects with "no vault open", so the rest of startup
+  never ran. That was already true for Cancel before SI.
+- **Fix:** in Tauri, with no vault, `Vault.open` returns after the question: nothing is listed
+  or watched. The rest of startup (main.ts after `vault.open`) then runs with an empty path. I
+  read each step:
+  - `settings.load` catches each failed read and uses defaults.
+  - `importForeignSettings` returns, since the settings are not fresh after failed reads.
+  - `restoreLayout` finds nothing saved for an empty path and no `Welcome` note.
+  - `openDailyOnStartup` returns, since there is no vault path.
+  - Manage vaults then opens or creates one, and the window reloads into it.
+- **Tests** (vault.firstLaunch.test.ts), using the backend's own "no vault open" rejection for
+  `list_files`, the link index and the change listener:
+  - A dismissed first launch resolves with no vault. Nothing is listed or watched.
+  - The dismissed retry test now rejects `list_files` the same way.
+- **Not covered:** a real-app run of the whole vaultless startup. The real-app script's checks
+  are pixels and config.json, and an empty window looks the same whether startup finished or
+  not. I chose not to add a test-only startup marker.
+
+### Should-fix 2: the Windows rule for Create parents, and folder names only
+
+- **Create:** a browsed parent is refused on Windows when a folder name in it ends in a dot or a
+  space, as Open's exact path is. `create_vault` gets the path typed, and that is fsutil.rs,
+  round SF's file, so the check is in the prompt.
+  - `createParentProblem(picked, windows)` holds both Create refusals (r5's line break, and now
+    this one), with a notice for each.
+  - `windowsDropsATrailingDotOrSpace` is the twin of lib.rs `win32_drops_a_trailing_dot_or_space`.
+- **Folder names only:** both versions now skip a UNC path's host and share, which are its root.
+  `\\server.example.com.\share\Vault` (a fully qualified host) is accepted, and drive roots and
+  UNC share roots still work. A verbatim `\\?\` path is still exempt.
+- **Tests:**
+  - Rust `a_windows_name_ending_in_a_dot_or_space_is_seen`: the host-dot cases.
+  - folderPrompt.test.ts:
+    - `createParentProblem` on Linux: a line feed or carriage return is refused, and a trailing
+      space or dot is kept.
+    - `createParentProblem` on Windows: a dot or space name is refused, and ordinary paths,
+      `C:\` and a share root pass.
+    - The UNC host, verbatim, `.` and `..` cases.
+  - This runs on Linux; the Windows wiring is the `onWindows` default.
+
+### Should-fix 3: a vault root must be named exactly by its text
+
+- **Problem:** the backend names its root as text (`VaultInfo`, config.json), from the canonical
+  path, lossily. A Unicode link to a folder whose name is not Unicode became a
+  replacement-character spelling. If a folder existed under that spelling, an exact restore or
+  reopen would find it and report success.
+- **Fix:** `install_vault` (open and create) first checks `root_named_exactly`, in lib.rs. The
+  canonical path must be valid Unicode, or the open is refused before anything is installed:
+  "Grove cannot open a folder whose path is not valid Unicode".
+  - Before this, such a vault opened under a lossy name. A path typed in the app is Unicode, so
+    only a link could reach one.
+  - For Create, `create_vault_dir` (fsutil.rs, round SF's) runs first, so a refused create can
+    leave its new empty folder behind.
+- **Test:** `a_root_that_is_not_unicode_is_refused_before_it_is_installed`, Linux only, under
+  /tmp/grove-s1208-si-unit-lossy-*:
+  - A folder named with byte `0xff`, a sibling named with U+FFFD, and a Unicode link to the
+    first.
+  - The link and the folder are refused. The U+FFFD folder and the parent are accepted.
+
+### Nit: a blocked retry still says why
+
+`askFirstVault` shows the failure notice even when another modal stops the prompt from showing.
+The answer is then null (no vault), as before.
+
+### Results after the fixes
+
+Gate jobs r12a–r12c, one at a time; logs are in /tmp/grove-s1208-si-out.
+- `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
+- `cargo test --lib -- tests::every folder_dialog tests::open_vault tests::a_windows_name
+  tests::a_root_that smoke`: 17 passed, 1 ignored (the GTK test, unchanged).
+- Windows: folder_dialog.rs checks with 0 errors in the scratch crate. The whole crate gives the
+  same 24 errors as main, none in folder_dialog.rs, lib.rs or write_dispatch.rs.
+- tsc: clean.
+- vitest: vault.firstLaunch.test.ts and folderPrompt.test.ts gave 15 passed. The full run gave
+  145 files, 2231 tests passed (3 new).
+- test-s1208-si.mjs: 65 PASS (58 before, plus 7 r6 checks).
+  - The first r6 run failed at the second retry round: its Browse click landed on the first
+    round's notices, which sit over the top right for 6 s.
+  - The test now waits for notices to go, as a user would, and checks that Browse filled the
+    path before going on.
+- Real app (`scripts/real-app-browse.sh`, private headless sway): 8 PASS, 0 FAIL
+  (/tmp/grove-s1208-si-app.bRnxaG). This build has the Unicode-root guard, which an ordinary
+  folder passes. The first try waited, because another session's Vite server held port 1420.
+- Full suite (131 commands, one by one, r12a): 7 failed.
+  - The 4 that fail on main.
+  - test-s1208-si, at the notice overlap above; it passed after the fix.
+  - test-bases-card-links, the known flake, at check 87 again.
+  - test-math-typing ("the first command, \frac, is picked"). It passed 3 of 3 on this branch and
+    3 of 3 on c4f2f6d right after (r12b), so it was a one-off. r6 changes nothing it touches.

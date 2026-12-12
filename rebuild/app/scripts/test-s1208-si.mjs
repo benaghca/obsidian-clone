@@ -335,4 +335,60 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   check(sp.value === `${SIB}/Plain /New Vault` && sp.row === `${SIB}/Plain /New Vault`, `the name typed after a browsed parent follows it, the parent's trailing space kept (${JSON.stringify({ value: sp.value, row: sp.row })})`);
   await press('Enter');
   check(await waitVault('New Vault') && (await vaultPath()) === `${SIB}/Plain /New Vault`, `Enter creates the vault inside the browsed parent (${JSON.stringify(await vaultPath())})`);
+
+  // ----- Review r6: the first-launch retry keeps a failed browsed path exact -----
+  // The real prompt and the real retry loop (openFirstVault) over the mock's open_vault: Browse,
+  // the folder is gone before Enter, and every untouched Enter after that stays exact, so the
+  // trimmed sibling is never opened. Only an edit makes the path typed.
+  const RT = '/tmp/grove-s1208-si-retry';
+  const retry = () => run(() => window.__siRetry);
+  const startRetry = () => run(async (suggested) => {
+    const { openFirstVault } = await import('/src/vault.ts');
+    const { askFirstVault } = await import('/src/shell/folderPrompt.ts');
+    window.__siRetry = 'pending';
+    askFirstVault(suggested).then((asked) => openFirstVault(asked, askFirstVault)).then(
+      (info) => { window.__siRetry = info; },
+      (err) => { window.__siRetry = `threw ${err}`; },
+    );
+  }, `${RT}/suggested`);
+  const gone = (path) => run(async (path) => (await import('/src/mock/backend.ts')).mockRemoveFolder(path), path);
+  const here = (await state()).vault;
+  // A name with a line break, gone before Enter: offered again exactly, twice, then Escape.
+  await startRetry();
+  await arm(`${RT}/Line\nGone`);
+  await click('.prompt-browse-button');
+  await waitFor((x) => x.row === `${RT}/Line\nGone`, 'retry lf filled');
+  await gone(`${RT}/Line\nGone`);
+  await press('Enter');
+  sp = await waitFor((x) => x.open && x.notice.includes('Could not open that folder'), 'retry lf asked');
+  check(sp.open && sp.row === `${RT}/Line\nGone` && /Could not open that folder \(not a folder/.test(sp.notice), `a gone browsed folder is asked for again, still exact, with the reason (${JSON.stringify({ value: sp.value, row: sp.row })})`);
+  await press('Enter');
+  sp = await waitFor((x) => x.open && x.row === `${RT}/Line\nGone`, 'retry lf again');
+  check(sp.open && sp.row === `${RT}/Line\nGone` && (await retry()) === 'pending' && sp.vault === here, `a second untouched Enter stays exact and opens nothing (${JSON.stringify({ row: sp.row, retry: await retry() })})`);
+  await press('Escape');
+  await sleep(100);
+  check((await retry()) === null && !(await state()).open, `Escape then starts with no vault (${JSON.stringify(await retry())})`);
+  // A trailing space, gone before Enter, with the sibling there: two untouched Enters stay
+  // exact; Backspace and a typed space make it typed, and only then the sibling opens.
+  // First the last round's notices go (they sit over the top right, where Browse is).
+  await waitFor((x) => !x.notice, 'notices gone', 200);
+  await startRetry();
+  await arm(`${RT}/Vault `);
+  await click('.prompt-browse-button');
+  sp = await waitFor((x) => x.value === `${RT}/Vault `, 'retry space filled');
+  check(sp.value === `${RT}/Vault `, `Browse fills the retry round's path (${JSON.stringify(sp.value)})`);
+  await gone(`${RT}/Vault `);
+  await press('Enter');
+  await waitFor((x) => x.open && x.row === `${RT}/Vault ` && x.notice.includes('Could not open that folder'), 'retry space asked');
+  await press('Enter');
+  sp = await waitFor((x) => x.open && x.row === `${RT}/Vault `, 'retry space again');
+  check(sp.open && sp.value === `${RT}/Vault ` && sp.row === `${RT}/Vault ` && (await retry()) === 'pending', `two untouched Enters on a gone "Vault " never open its sibling "Vault" (${JSON.stringify({ row: sp.row, retry: await retry() })})`);
+  await press('Backspace');
+  await typeKeys(' ');
+  sp = await state();
+  check(sp.row === `${RT}/Vault`, `an edit in the retry makes the path typed and trimmed (${JSON.stringify(sp.row)})`);
+  await press('Enter');
+  await sleep(100);
+  const opened = await retry();
+  check(opened?.path === `${RT}/Vault`, `only then does Enter open the typed sibling (${JSON.stringify(opened)})`);
 });

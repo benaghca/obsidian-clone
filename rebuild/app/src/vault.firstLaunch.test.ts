@@ -80,11 +80,15 @@ it("asks again with the reason when the chosen folder cannot be opened, then ope
   expect(ask).toHaveBeenCalledTimes(2);
   expect(ask.mock.calls[1][0]).toBe("/tmp/grove-s1208-si-first/Gone");
   expect(ask.mock.calls[1][1]).toContain("not a folder: /tmp/grove-s1208-si-first/Gone");
+  // Offered again exactly: an untouched Enter cannot become the trimmed sibling.
+  expect(ask.mock.calls[1][2]).toBe(true);
   expect(vault.path).toBe("/tmp/grove-s1208-si-first/Other");
 });
 
 it("starts with no vault when the retry is dismissed, without throwing", async () => {
   vi.mocked(api.lastVault).mockResolvedValue(null);
+  // The backend's own answer with no vault installed.
+  vi.mocked(api.listFiles).mockRejectedValue("no vault open");
   vi.mocked(api.openVault).mockRejectedValue("not a folder: /tmp/grove-s1208-si-first/Gone");
   const ask = vi.fn().mockResolvedValueOnce({ path: "/tmp/grove-s1208-si-first/Gone", exact: true }).mockResolvedValueOnce(null);
   const vault = new Vault(() => {}, async () => {});
@@ -92,4 +96,17 @@ it("starts with no vault when the retry is dismissed, without throwing", async (
   expect(ask).toHaveBeenCalledTimes(2);
   expect(api.openVault).toHaveBeenCalledTimes(1);
   expect(vault.path).toBe("");
+});
+
+it("a first launch dismissed with no vault starts empty: nothing listed or watched", async () => {
+  vi.mocked(api.lastVault).mockResolvedValue(null);
+  vi.mocked(api.listFiles).mockRejectedValue("no vault open");
+  vi.mocked(api.linkIndex).mockRejectedValue("no vault open");
+  vi.mocked(api.onVaultChanged).mockRejectedValue("no vault open");
+  const vault = new Vault(() => {}, async () => {});
+  await expect(vault.open(false, async () => null)).resolves.toBeUndefined();
+  expect(api.listFiles).not.toHaveBeenCalled();
+  expect(api.onVaultChanged).not.toHaveBeenCalled();
+  expect(vault.path).toBe("");
+  expect(vault.files).toEqual([]);
 });

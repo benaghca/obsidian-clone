@@ -223,7 +223,9 @@ fn write_vault<T: Send + 'static>(state: &AppState, ticket: WriteTicket, f: impl
 fn install_vault(state: &AppState, ticket: WriteTicket, prepare: impl FnOnce() -> Result<std::path::PathBuf, String> + Send + 'static) -> Reply<Result<VaultInfo, String>> {
     let (inner, watch_tx) = (Arc::clone(&state.inner), state.watch_tx.clone());
     ticket.submit(move || {
-        let mut opened = vault::Vault::open(prepare()?)?;
+        let raw = prepare()?;
+        root_named_exactly(&raw)?;
+        let mut opened = vault::Vault::open(raw)?;
         opened.index.set_defer_links(true);
         let (info, root) = (VaultInfo::from_path(&opened.root), opened.root.clone());
         let config_dir = read(&inner).config_dir.clone();
@@ -263,12 +265,32 @@ fn vault_folder(path: &str, exact: bool) -> Result<std::path::PathBuf, String> {
     Ok(raw)
 }
 
-/// Ordinary Windows paths (not `\\?\`) lose a trailing dot or space from each name: `C:\x\Vault `
-/// names `C:\x\Vault`. The shell's chooser answers ordinary paths, so an exact path with such a
-/// name could open its sibling; on Windows it is refused instead.
+/// Ordinary Windows paths (not `\\?\`) lose a trailing dot or space from each folder name:
+/// `C:\x\Vault ` names `C:\x\Vault`. The shell's chooser answers ordinary paths, so an exact path
+/// with such a name could open its sibling; on Windows it is refused instead. A UNC host and
+/// share are the root, not folder names (`\\host.example.com.\share` is a fully qualified host).
 fn win32_drops_a_trailing_dot_or_space(path: &str) -> bool {
-    !path.starts_with(r"\\?\")
-        && path.split(['\\', '/']).any(|name| name != "." && name != ".." && (name.ends_with('.') || name.ends_with(' ')))
+    if path.starts_with(r"\\?\") {
+        return false;
+    }
+    let mut names = path.split(['\\', '/']).filter(|name| !name.is_empty());
+    if path.starts_with(r"\\") || path.starts_with("//") {
+        names.next();
+        names.next();
+    }
+    names.any(|name| name != "." && name != ".." && (name.ends_with('.') || name.ends_with(' ')))
+}
+
+/// The vault's root as the backend will name it (canonical, `VaultInfo` and config.json hold it as
+/// text) must be that text exactly. A folder whose real path is not valid Unicode (for example a
+/// Unicode link to such a folder) would be named with replacement characters, and reopening that
+/// name could find another folder. It is refused before anything is installed.
+fn root_named_exactly(raw: &std::path::Path) -> Result<(), String> {
+    let root = raw.canonicalize().map_err(|e| e.to_string())?;
+    if root.to_str().is_none() {
+        return Err(format!("Grove cannot open a folder whose path is not valid Unicode: {}", root.display()));
+    }
+    Ok(())
 }
 
 /// A new empty vault folder, then the same remember-and-watch path as `open_vault`.
@@ -945,6 +967,31 @@ mod tests {
         assert!(!drops(r"C:\Users\me\..\me\.\Vault"));
         assert!(!drops(r"\\?\C:\Users\me\Vault "));
         assert!(!drops(r"C:\"));
+        // The UNC host and share are the root: a fully qualified host ends in a dot.
+        assert!(!drops(r"\\server.example.com.\share\Vault"));
+        assert!(!drops(r"\\server.example.com.\share"));
+        assert!(drops(r"\\server.example.com.\share\Vault "));
+    }
+
+    /// A Unicode link to a folder whose name is not Unicode would be named (canonically, as text)
+    /// with replacement characters, which could name another folder; it is refused. Linux only:
+    /// its file names are bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_that_is_not_unicode_is_refused_before_it_is_installed() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-lossy-{}", std::process::id()));
+        let odd = root.join(std::ffi::OsStr::from_bytes(b"Odd\xff"));
+        let lossy = root.join("Odd\u{fffd}");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::create_dir_all(&lossy).unwrap();
+        std::os::unix::fs::symlink(&odd, root.join("Link")).unwrap();
+        let err = super::root_named_exactly(&root.join("Link")).unwrap_err();
+        assert!(err.contains("not valid Unicode"), "{err}");
+        assert!(super::root_named_exactly(&odd).is_err());
+        assert!(super::root_named_exactly(&lossy).is_ok());
+        assert!(super::root_named_exactly(&root).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// `Vault ` and `Vault` are two folders on Linux (ordinary Windows paths drop a trailing

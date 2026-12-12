@@ -25,6 +25,8 @@ export interface FolderPromptOptions {
   title: string;
   /** The text the path starts with. */
   query?: string;
+  /** `query` is a path the system chose (offered again after it failed): kept exactly until an edit. */
+  exact?: boolean;
   /** The folder the chooser starts in, if it exists. */
   start?: string;
   /** Enter on an empty path answers "" (the first launch: start with no vault). Otherwise it does nothing. */
@@ -49,7 +51,7 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
   // What Browse last answered, kept apart from the input's text: the folder the system chose,
   // exactly (a name may end in a space or hold a line break the one-line input cannot show).
   // Any edit by the user drops it, and the path is then the typed text, trimmed as always.
-  let browsed: string | null = null;
+  let browsed: string | null = opts.exact && opts.query ? opts.query : null;
   openPrompt<{ path: string; exact: boolean }>({
     placeholder: opts.placeholder,
     instructions: hints(opts.enter),
@@ -85,10 +87,9 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
             try {
               const picked = await api.pickFolder(opts.title, opts.start);
               if (picked && prompt.isOpen()) {
-                if (opts.mode === "create" && /[\r\n]/.test(picked)) {
-                  // The new vault's name is typed after the parent, and any edit makes the path the
-                  // field's text, which cannot hold a line break: it would name another folder.
-                  notice(["That folder's name has a line break, which the path field cannot hold. Choose another folder, or rename it first."]);
+                const refused = opts.mode === "create" ? createParentProblem(picked) : null;
+                if (refused) {
+                  notice([refused]);
                 } else {
                   browsed = opts.mode === "create" ? inFolder(picked, prompt.query()) : picked;
                   prompt.setQuery(browsed);
@@ -116,7 +117,7 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
  * no vault, as Cancel or an empty OK on the old prompt did). `problem`: why the last answer
  * could not be opened, shown as a notice over the prompt.
  */
-export function askFirstVault(suggested: string, problem?: string): Promise<{ path: string; exact: boolean } | null> {
+export function askFirstVault(suggested: string, problem?: string, exact = false): Promise<{ path: string; exact: boolean } | null> {
   return new Promise((resolve) => {
     const shown = openFolderPrompt({
       placeholder: "Vault folder to open",
@@ -124,15 +125,42 @@ export function askFirstVault(suggested: string, problem?: string): Promise<{ pa
       mode: "open",
       title: "Open vault folder",
       query: suggested,
+      exact,
       emptyEnter: true,
       emptyText: "Type a folder path, or Browse. Enter with no path starts without a vault.",
       // Typed paths arrive trimmed, browsed ones exactly as chosen; "" is an empty Enter.
       choose: (path, exact) => resolve(path ? { path, exact } : null),
       dismiss: () => resolve(null),
     });
+    // Shown or not (another modal is up), the reason the last folder failed is still said.
+    if (problem) notice([problem]);
     if (!shown) resolve(null);
-    else if (problem) notice([problem]);
   });
+}
+
+/**
+ * Why Create refuses a browsed parent, or null. The vault's name is typed after the parent, and
+ * any edit makes the path the field's text, so the parent must survive as text and as a path:
+ * - a line feed or carriage return is dropped by the one-line field, naming another folder;
+ * - on Windows a folder name ending in a dot or a space is resolved by Win32 to the name without
+ *   it (its sibling), as `open_vault` refuses for an exact path.
+ */
+export function createParentProblem(picked: string, windows = onWindows): string | null {
+  if (/[\r\n]/.test(picked)) return "That folder's name has a line break, which the path field cannot hold. Choose another folder, or rename it first.";
+  if (windows && windowsDropsATrailingDotOrSpace(picked)) return "Grove cannot create a vault in a folder whose name ends in a dot or a space on Windows. Choose another folder, or rename it first.";
+  return null;
+}
+
+/**
+ * Whether Win32 would drop a trailing dot or space from a folder name in this ordinary path
+ * (the twin of lib.rs `win32_drops_a_trailing_dot_or_space`). A `\\?\` path keeps names as
+ * written; a UNC host and share are the root, not folder names; `.` and `..` are not names.
+ */
+export function windowsDropsATrailingDotOrSpace(path: string): boolean {
+  if (path.startsWith("\\\\?\\")) return false;
+  const names = path.split(/[\\/]/).filter(Boolean);
+  if (/^[\\/]{2}/.test(path)) names.splice(0, 2);
+  return names.some((name) => name !== "." && name !== ".." && /[. ]$/.test(name));
 }
 
 /**
