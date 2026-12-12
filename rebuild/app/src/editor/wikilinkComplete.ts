@@ -368,6 +368,9 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
       if (!data) { this.release(); return; }
       const { dom, view: tv } = data.tip;
       this.writeRoom(data.room);
+      // The pane's cap sized the menu's first frame; from here the menu carries its own, so two menus on one pane (at different
+      // scales) each keep the size they measured and not the last writer's.
+      if (data.room && dom.style.getPropertyValue("--link-menu-room") !== data.room.value) dom.style.setProperty("--link-menu-room", data.room.value);
       if (this.current !== dom) {
         // A new tooltip: watched and hooked, the old one forgotten.
         this.watch.disconnect();

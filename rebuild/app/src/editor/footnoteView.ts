@@ -464,42 +464,28 @@ const keepTogether = Decoration.mark({ class: "cm-footnote-keep", inclusiveEnd: 
 const graphemes = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
 /** Whether the scan uses `Intl.Segmenter` (the tests turn it off to check the fallback). */
 export const scan = { native: true };
-const EXTEND = "\\p{M}\\u200c\\u200d\\ufe0f\\p{Emoji_Modifier}\\u{E0020}-\\u{E007F}";
-/** Flag halves, with whatever marks they carry: how they pair up depends on where their run starts. */
-const REGIONAL = new RegExp(`^\\p{Regional_Indicator}+[${EXTEND}]*$`, "u");
-const STARTS_EXTENDED = new RegExp(`^[${EXTEND}]`, "u");
-const PICTOGRAPH_JOINER = new RegExp(`\\p{Extended_Pictographic}[${EXTEND.replace("\\u200d", "")}]*\\u200d$`, "u");
-const VIRAMA = /[\u094d\u09cd\u0a4d\u0acd\u0b4d\u0bcd\u0c4d\u0ccd\u0d4d\u0dca][\u200c\u200d]?$/;
-const INDIC = ["Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil", "Telugu", "Kannada", "Malayalam", "Sinhala"].map((name) => new RegExp(`^\\p{Script=${name}}`, "u"));
-const PREPENDS = /^[\u0600-\u0605\u06dd\u070f\u0890\u0891\u08e2]+$/;
-/** Hangul conjoining: whether `next` continues a syllable that ends in `prev` (leading, vowel, trailing jamo; LV and LVT blocks). */
-function hangulJoins(prev: number, next: number): boolean {
-  const lead = (c: number) => (c >= 0x1100 && c <= 0x115f) || (c >= 0xa960 && c <= 0xa97c);
-  const vowel = (c: number) => (c >= 0x1160 && c <= 0x11a7) || (c >= 0xd7b0 && c <= 0xd7c6);
-  const trail = (c: number) => (c >= 0x11a8 && c <= 0x11ff) || (c >= 0xd7cb && c <= 0xd7fb);
-  const syllable = prev >= 0xac00 && prev <= 0xd7a3, lv = syllable && (prev - 0xac00) % 28 === 0;
-  if (lead(prev)) return lead(next) || vowel(next) || (next >= 0xac00 && next <= 0xd7a3);
-  if (vowel(prev)) return vowel(next) || trail(next);
-  if (trail(prev)) return trail(next);
-  return syllable && (lv ? vowel(next) || trail(next) : trail(next));
+
+/** Characters that never start a cluster of their own after a base: marks, joiners, variation selectors, skin tones, tags,
+ *  and the letters that act as spacing marks (Thai and Lao sara am, halfwidth voiced marks) or conjoining jamo. */
+const CONTINUES = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u0e33\u0eb3\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/u;
+/** Whether the text breaks between two adjacent code points whatever comes before or after them. Only the plain cases are
+ *  proved: a base (a letter, number, punctuation, symbol or space, not a Prepend letter or a conjoining jamo) followed by
+ *  a letter, number, punctuation, symbol or space that does not continue a cluster; two flag halves never. */
+function breaksBetween(a: string, b: string): boolean {
+  const ca = a.codePointAt(0)!;
+  if (!/[\p{L}\p{N}\p{P}\p{S}\s]/u.test(a) || CONTINUES.test(a) || ca === 0xd4e || (ca >= 0x10000 && /\p{L}/u.test(a) && !/\p{Script=Han}/u.test(a))) return false;
+  if (!/[\p{L}\p{N}\p{P}\p{S}\s]/u.test(b) || CONTINUES.test(b)) return false;
+  return !(/\p{Regional_Indicator}/u.test(a) && /\p{Regional_Indicator}/u.test(b));
 }
-/** User-visible characters of a run: a base with its marks, a joined emoji, a flag (regional indicators pair up from the
- *  start of the run), a conjunct, a Hangul syllable, a pair. Without `Intl.Segmenter` (or with `native` false, for the
- *  tests) the same joins are made by hand: a Prepend character joins what follows, marks, skin tones, variation selectors and emoji tags stay with the character
- *  before them; a joiner joins a pictograph after a pictograph, and a letter after a virama; flag halves pair up. */
+/** User-visible characters of a run that starts on a boundary. `Intl.Segmenter` where there is one. Without it (or with
+ *  `native` false, for the tests) a break is made only where `breaksBetween` proves it: clusters can be longer than the real
+ *  ones, never split one. */
 export function splitClusters(text: string, native = true): string[] {
   if (graphemes && native) return Array.from(graphemes.segment(text), (part) => part.segment);
   const out: string[] = [];
   for (const ch of text) {
     const last = out[out.length - 1];
-    const joins = !!last && (
-      STARTS_EXTENDED.test(ch)
-      || (/^\p{Extended_Pictographic}/u.test(ch) && PICTOGRAPH_JOINER.test(last))
-      || (/^\p{L}/u.test(ch) && VIRAMA.test(last) && INDIC.some((script) => script.test(ch) && script.test(last)))
-      || (/^\p{Regional_Indicator}$/u.test(ch) && /^\p{Regional_Indicator}$/u.test(last))
-      || PREPENDS.test(last)
-      || hangulJoins([...last].pop()!.codePointAt(0)!, ch.codePointAt(0)!));
-    if (joins) out[out.length - 1] += ch;
+    if (last && !breaksBetween([...last].pop()!, ch)) out[out.length - 1] += ch;
     else out.push(ch);
   }
   return out;
@@ -508,29 +494,21 @@ export function splitClusters(text: string, native = true): string[] {
 /** The word before a marker and the punctuation right after it, so a line never breaks between them and the number
  *  (the widget's buffers leave a break opportunity on both sides of it). Capped: a long unbroken token may still break.
  *  The range is made of whole user-visible characters, and where a script breaks between any two of them only the one
- *  beside the marker belongs to it: the rest of the run can still wrap. The 400 units before the marker are segmented
- *  whole, so a space and its marks stay together. When the window starts mid-line, a cluster may really begin before it
- *  (a base before a mark, a Prepend character, the first half of a flag): 64 units of earlier context are segmented too,
- *  and every cluster that starts before the window is dropped, as is a run of flag halves at the start (they pair up from
- *  the run's true start, which can be anywhere). Every cluster left starts where it does with the context it needs, so
- *  ordinary letters of any script keep their last characters. */
+ *  beside the marker belongs to it: the rest of the run can still wrap. The text is segmented from a boundary that is
+ *  proved: the line's start, or, when the 400 units before the marker begin mid-line, the first place in them where
+ *  `breaksBetween` holds (so a flag, a joined emoji or a base with marks is never cut by where the window happens to start).
+ *  A window with no such place (flags, joined emoji or marks alone) gives no mark on the near side. */
 function wordAround(doc: Text, from: number, to: number): { from: number; to: number } | null {
   const line = doc.lineAt(from);
   const lo = Math.max(line.from, from - 400);
-  let context = Math.max(line.from, lo - 64), before = splitClusters(doc.sliceString(context, from), scan.native);
-  // A context that starts inside a run of marks and joiners may split what follows (a joined emoji after a long run of
-  // marks): go back to a base, within 2048 units, or give up on the near side.
-  while (context > line.from && STARTS_EXTENDED.test(before[0] ?? "") && from - context <= 2048) {
-    context = Math.max(line.from, context - 128);
-    before = splitClusters(doc.sliceString(context, from), scan.native);
+  let text = doc.sliceString(lo, from);
+  if (lo > line.from) {
+    const points = Array.from(text);
+    let at = -1, units = 0;
+    for (let i = 1; i < points.length && at < 0; i++) { units += points[i - 1].length; if (breaksBetween(points[i - 1], points[i])) at = units; }
+    text = at < 0 ? "" : text.slice(at);
   }
-  if (context > line.from && STARTS_EXTENDED.test(before[0] ?? "")) before = [];
-  else if (context > line.from) {
-    let at = context, i = 0;
-    while (i < before.length && at < lo) at += before[i++].length;
-    before = before.slice(i);
-    if (REGIONAL.test(before[0] ?? "")) { const k = before.findIndex((c) => !REGIONAL.test(c)); before = k < 0 ? [] : before.slice(k); }
-  }
+  const before = splitClusters(text, scan.native);
   const after = splitClusters(doc.sliceString(to, Math.min(line.to, to + 100)), scan.native);
   // The window can cut a cluster at its far end: that one is not used.
   if (to + 100 < line.to) after.pop();
