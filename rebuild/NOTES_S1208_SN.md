@@ -214,3 +214,34 @@ Checks through gheavy on the final tree: `tsc --noEmit`, `vitest run`, `test-s12
 footnoteView.ts, wikilinkComplete.ts and editor.css swapped in, the footnote vitest, both 56px heading cases and the stale-cap
 checks fail. Real app (private sway): a link menu opened in a 200px pane, the query ended, the pane dragged wide, `$\fr`
 typed: the TeX list opened at its own 250px width.
+
+## Review r5 fixes
+
+Review (Codex, `1592ae06`): FAIL with no blocker, one should-fix, three nits.
+
+- **The lookback could still start inside a flag or a joined emoji.** A window that starts on the second half of a flag
+  (or after a joiner) segments as if the half were whole, and dropping only the first cluster kept that error. The scan
+  (footnoteView.ts) now uses the 400-unit window only from the first cluster that starts a cluster whatever came before it:
+  an ASCII character (space included) or a character of a script that breaks between any two (Han and the like). Anything
+  before that, being split on out-of-sight context, is left out; a window of flags or joined emoji alone keeps nothing.
+  A long run of Han or ASCII still keeps its last characters. Tests (`footnotes.test.ts`): 150 flags then `x` keep
+  `x[^a]` (r4: a mark starting on a flag's second half); 150 `👩‍` then `👩` keep none; 150 `👩‍` then `x` keep `x[^a]`. Every
+  exact-range case in that test now runs twice, with `Intl.Segmenter` and with the fallback (`scan.native`, a test switch),
+  and the two must agree.
+- **Nit: the empty heading label.** The test reads the label and requires "Heading" itself.
+- **Nit: the stale-cap test.** It asserts the cap is exactly `142px` while the menu is open, and that it is gone right after
+  Escape with the query text still in the note (the measure that finds no tooltip releases it), not only after the text is
+  deleted.
+- **Nit: cap ownership.** A pane's cap now has an owner (`roomOwner`, a WeakMap on the pane): only the editor whose menu
+  set it takes it off, so a table cell's editor and the note's editor cannot remove each other's cap; the owner rewrites it
+  with every measure while its menu is open.
+
+Running every exact-range case with the fallback as well found that it joined any character after a joiner (so
+"👩‍x" became one character); it now joins only a pictograph (`Extended_Pictographic`), as `Intl.Segmenter` does. The browser
+check for the 142px cap waits for it (it is written again by the next measure if one measure released it first).
+
+Checks through gheavy on the final tree: `tsc --noEmit`, `vitest run`, `test-s1208-sn`, `test-table-links`, `test-r27c`,
+`test-round22b`, `test-reading`, `test-math-typing`, `test-canvas-cards` pass. With 1592ae06's footnoteView.ts and
+wikilinkComplete.ts swapped in, the browser test is unchanged (the owner rule and the scan are not visible there); the new
+exact-range cases are the vitest that fails on 1592ae06 (its flag-and-joiner cases). No real-app session this round: the
+changes are the scan's internals and which editor removes the cap.
