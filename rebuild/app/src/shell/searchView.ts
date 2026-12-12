@@ -236,6 +236,14 @@ export function createSearchView(ws: Workspace): { el: HTMLElement; search(query
     void run();
   }
   input.addEventListener("input", () => void run());
+  // Escape leaves the field for the note and keeps the query and its results, so a search is not
+  // lost by a stray key (<input type="search"> clears itself on Escape). The clear button clears.
+  input.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.isComposing || e.defaultPrevented || document.querySelector(".menu")) return;
+    e.preventDefault();
+    if (ws.active.path) ws.view.focus();
+    else input.blur();
+  });
 
   const el = h(
     "div",

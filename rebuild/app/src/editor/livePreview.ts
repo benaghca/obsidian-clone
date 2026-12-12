@@ -389,6 +389,10 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const textFrom = marks[0].to;
     const textTo = marks[1].from;
     const href = url ? markdownURL(doc.sliceString(url.from, url.to)) : undefined;
+    // `[^label]` with no URL is a footnote reference, never a link. A resolved one is drawn by the
+    // footnotes; one with no definition here (a section embed's, defined outside the section) is
+    // text, as Obsidian shows it.
+    if (!url && doc.sliceString(textFrom, textFrom + 1) === "^") return;
     if (!url || touches(node.from, node.to)) {
       for (const m of marks) mark("cm-formatting cm-formatting-link", m.from, m.to);
       mark("cm-link", textFrom, textTo, href);
