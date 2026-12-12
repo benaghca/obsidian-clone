@@ -245,9 +245,11 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   check(s.open && s.value === '', `"Create new vault..." starts empty (${JSON.stringify(s.value)})`);
   await typeKeys('/tmp/grove-s1208-si-place2/Fresh SI');
   await press('Enter');
-  s = await waitFor((x) => x.notice.includes('Could not create vault'), 'create refused with reason');
-  check(s.notice.includes('Could not create vault: already exists: /tmp/grove-s1208-si-place2/Fresh SI.') && s.vault === 'Fresh SI', `a refused Create shows why, and the vault stays (${JSON.stringify({ notice: s.notice, vault: s.vault })})`);
-  await waitFor((x) => !x.notice, 'create notice gone', 200);
+  // S1208 SP: the prompt comes back with the path and the reason under it (it was a notice).
+  s = await waitFor((x) => x.open && (x.note ?? '').includes('Could not create vault'), 'create refused with reason');
+  check(s.open && s.value === '/tmp/grove-s1208-si-place2/Fresh SI' && s.note === 'Could not create vault: already exists: /tmp/grove-s1208-si-place2/Fresh SI.' && !s.notice && s.vault === 'Fresh SI', `a refused Create asks again with the path and why, and the vault stays (${JSON.stringify({ value: s.value, note: s.note, notice: s.notice, vault: s.vault })})`);
+  await press('Escape');
+  await waitFor((x) => !x.open, 'create prompt closed');
 
   // ----- Open the picked folder for real (the window reloads into it) -----
   await openManage('Open another vault...');
@@ -316,15 +318,21 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   await pick('Sib ');
   check(await waitVault('Sib ') && (await vaultPath()) === `${SIB}/Sib `, `a click on the recent "Sib " switches back to it exactly (${JSON.stringify(await vaultPath())})`);
 
-  // A browsed folder that is gone by Enter is refused with a notice; nothing else opens.
+  // A browsed folder that is gone by Enter is refused; the prompt asks again with the reason (S1208
+  // SP: it was a notice), still exact; nothing else opens.
   await openManage('Open another vault...');
   await arm(`${SIB}/Gone `);
   await click('.prompt-browse-button');
   await waitFor((x) => x.value === `${SIB}/Gone `, 'gone filled');
   await run(async (path) => (await import('/src/mock/backend.ts')).mockRemoveFolder(path), `${SIB}/Gone `);
   await press('Enter');
-  sp = await waitFor((x) => x.notice.includes('Could not open vault'), 'refused');
-  check(/Could not open vault/.test(sp.notice) && !sp.open && sp.vault === 'Sib ' && (await vaultPath()) === `${SIB}/Sib `, `a browsed folder removed before Enter is refused with a notice and the vault stays (${JSON.stringify({ notice: sp.notice, vault: sp.vault })})`);
+  sp = await waitFor((x) => x.open && /Could not open vault/.test(x.note ?? ''), 'refused');
+  check(sp.open && sp.row === `${SIB}/Gone ` && !/Could not open vault/.test(sp.notice) && sp.vault === 'Sib ' && (await vaultPath()) === `${SIB}/Sib `, `a browsed folder removed before Enter is asked for again, exactly, with why under it, and the vault stays (${JSON.stringify({ row: sp.row, note: sp.note, notice: sp.notice, vault: sp.vault })})`);
+  await press('Enter');
+  sp = await waitFor((x) => x.open && /Could not open vault/.test(x.note ?? ''), 'refused again');
+  check(sp.open && sp.row === `${SIB}/Gone ` && (await vaultPath()) === `${SIB}/Sib `, `an untouched second Enter stays exact and opens nothing (${JSON.stringify({ row: sp.row, path: await vaultPath() })})`);
+  await press('Escape');
+  await waitFor((x) => !x.open, 'gone prompt closed');
 
   // A folder name with a line break: the one-line field cannot show it, but Enter opens it.
   await openManage('Open another vault...');

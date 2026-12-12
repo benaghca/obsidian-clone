@@ -62,18 +62,23 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent) {
 /** Open and create: the folder prompt, typed or browsed. The chooser starts beside the current vault. */
 function showManage(ws: Workspace, anchor: HTMLElement) {
   const start = parentFolder(ws.vault.path);
+  // A path the backend refuses (S1208 SP): the prompt comes back with that path, as typed or
+  // browsed, and the reason under it, so a typo is fixed in place instead of typed again.
+  const ask = (create: boolean, query?: string, exact?: boolean, problem?: string) =>
+    openFolderPrompt({
+      ...(create
+        ? { placeholder: "Folder for the new vault", enter: "to create", mode: "create" as const, title: "Choose where to create the vault" }
+        : { placeholder: "Folder to open", enter: "to open", mode: "open" as const, title: "Open vault folder" }),
+      start,
+      query,
+      exact,
+      problem,
+      choose: (path, exact) => void useVault(ws, path, create, create ? false : exact, (why) => ask(create, path, exact, why)),
+    });
   showMenu(
     [
-      {
-        title: "Open another vault...",
-        action: () =>
-          openFolderPrompt({ placeholder: "Folder to open", enter: "to open", mode: "open", title: "Open vault folder", start, choose: (path, exact) => void useVault(ws, path, false, exact) }),
-      },
-      {
-        title: "Create new vault...",
-        action: () =>
-          openFolderPrompt({ placeholder: "Folder for the new vault", enter: "to create", mode: "create", title: "Choose where to create the vault", start, choose: (path) => void useVault(ws, path, true, false) }),
-      },
+      { title: "Open another vault...", action: () => ask(false) },
+      { title: "Create new vault...", action: () => ask(true) },
     ],
     anchor,
   );
@@ -86,8 +91,15 @@ export function switchProblem(message: string, err?: unknown): string {
   return `${message}: ${reason}${/[.!?]$/.test(reason) ? "" : "."}`;
 }
 
-/** `exact`: open `path` as given (browsed or recent), never a trimmed sibling. */
-async function useVault(ws: Workspace, path: string, create: boolean, exact: boolean) {
+/**
+ * `exact`: open `path` as given (browsed or recent), never a trimmed sibling. `again`: when the
+ * backend refuses the path, it is called with the reason after the switch has given up (the
+ * folder prompt asks again), and no notice is shown for that refusal.
+ */
+async function useVault(ws: Workspace, path: string, create: boolean, exact: boolean, again?: (problem: string) => void) {
+  const openers = vaultOpeners(exact);
+  let refusal: { err: unknown } | null = null;
+  let retry = "";
   await commitVaultSwitch(path, create, {
     flushNotes: () => ws.editors.flush(),
     dirty: () => savesPending(ws.editors),
@@ -98,10 +110,21 @@ async function useVault(ws: Workspace, path: string, create: boolean, exact: boo
     // where the path now resolves and what may have been left there).
     warn: (message, err) => {
       console.warn(message, err ?? "");
-      notice([switchProblem(message, err)]);
+      const problem = switchProblem(message, err);
+      if (again && refusal && err === refusal.err) retry = problem;
+      else notice([problem]);
     },
-    ...vaultOpeners(exact),
+    ...openers,
+    open: async (folder, creating) => {
+      try {
+        return await openers.open(folder, creating);
+      } catch (err) {
+        refusal = { err };
+        throw err;
+      }
+    },
   });
+  if (retry) again?.(retry);
 }
 
 /**

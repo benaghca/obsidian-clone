@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# S1208 RW: a long-lived private session for walking a day in the real app.
+# S1208 RW: a long-lived private session for walking a day in the real app. ROUND=<name> (default
+# rw) puts every path below under /tmp/grove-s1208-<name>-* instead (S1208 SP: ROUND=sp).
 #
 #   bash scripts/rw-day/session.sh up            # private headless sway, Vite on $PORT, input driver
 #   bash scripts/rw-day/session.sh app [VAULT]   # (re)start the app on VAULT (default /tmp/grove-s1208-rw-vault)
@@ -13,9 +14,10 @@
 # DISPLAY unset. Drive it with scripts/rw-day/in.sh.
 set -euo pipefail
 APP=$(cd "$(dirname "$0")/../.." && pwd)
-RUN=/tmp/grove-s1208-rw-run HOME2=/tmp/grove-s1208-rw-home
+R=${ROUND:-rw}
+RUN=/tmp/grove-s1208-$R-run HOME2=/tmp/grove-s1208-$R-home
 PORT=${PORT:-1440}
-BIN=${BIN:-/mnt/build/cargo/grove-s1208-rw/debug/grove}
+BIN=${BIN:-/mnt/build/cargo/grove-s1208-$R/debug/grove}
 W=1600 H=1000
 envf=$RUN/env
 
@@ -25,7 +27,7 @@ priv() {
   # shellcheck disable=SC1090
   . "$envf"
   export WAYLAND_DISPLAY=$SOCK
-  case "$WAYLAND_DISPLAY" in /tmp/grove-s1208-rw-run/wayland-*) ;; *) echo "not the private socket: $WAYLAND_DISPLAY"; exit 1;; esac
+  case "$WAYLAND_DISPLAY" in "$RUN"/wayland-*) ;; *) echo "not the private socket: $WAYLAND_DISPLAY"; exit 1;; esac
 }
 
 case "${1:-}" in
@@ -56,12 +58,13 @@ up)
   ;;
 app)
   priv
-  VAULT=${2:-/tmp/grove-s1208-rw-vault}
-  case "$VAULT" in /tmp/grove-s1208-rw-*) ;; *) echo "vault must be under /tmp/grove-s1208-rw-"; exit 1;; esac
+  VAULT=${2:-/tmp/grove-s1208-$R-vault}
+  case "$VAULT" in /tmp/grove-s1208-"$R"-*) ;; *) echo "vault must be under /tmp/grove-s1208-$R-"; exit 1;; esac
   [ -f "$RUN/app.pid" ] && kill "$(cat "$RUN/app.pid")" 2>/dev/null && sleep 1 || true
   [ -f "$HOME2/config/com.benaghca.grove/config.json" ] || printf '{"vault":"%s"}' "$VAULT" > "$HOME2/config/com.benaghca.grove/config.json"
   [ -n "${2:-}" ] && printf '{"vault":"%s"}' "$VAULT" > "$HOME2/config/com.benaghca.grove/config.json"
-  XDG_CONFIG_HOME=$HOME2/config XDG_DATA_HOME=$HOME2/data XDG_CACHE_HOME=$HOME2/cache \
+  # HOME too (S1208 SP): the print dialog's ~/<note>.pdf and any other ~ write stay in scratch.
+  HOME=$HOME2 XDG_CONFIG_HOME=$HOME2/config XDG_DATA_HOME=$HOME2/data XDG_CACHE_HOME=$HOME2/cache \
     setsid "$BIN" >> "$RUN/app.log" 2>&1 &
   echo $! > "$RUN/app.pid"
   echo "app pid $(cat "$RUN/app.pid")"

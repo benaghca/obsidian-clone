@@ -153,6 +153,10 @@ body {
   .is-printing .print-target .properties {
     display: none !important;
   }
+  /* The editor's scroll-past-end space (50vh) is not part of the note: printed, it made a blank last page (S1208 SP). */
+  .is-printing .print-target .cm-content {
+    padding-bottom: 0 !important;
+  }
 }
 
 /* Shared label clipping; each view supplies its wrapping policy. */
