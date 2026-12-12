@@ -316,8 +316,9 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     const got = await expectedLeft();
     check(onScreen(got.t) && Math.abs(got.t.left - got.want) <= 12, `scrolled sideways by ${dx} with the menu open, it stays on screen and at the brackets ${JSON.stringify(got)}`);
     followed++;
-    // A step after which CodeMirror's own `left` is the same string: its placement wrote nothing new, so only its
-    // positioned callback could re-apply the anchor. The anchor is then checked to the pixel.
+    // A step after which CodeMirror's own `left` is the same string: its placement wrote no new left, so the anchor must
+    // have been kept (or re-applied, by the plugin's scroll measure or the positioned callback; this does not say
+    // which, and a changed top or other style could also be what moved). The anchor is then checked to the pixel.
     if (await baseLeft() === baseWas) { unchangedBase++; check(Math.abs(got.t.left - got.want) <= 1.5, `with CodeMirror's own left unchanged (${baseWas}) the anchor is still exact (${got.t.left} and ${got.want})`); }
   }
   console.log(`steps where CodeMirror's own left stayed the same: ${unchangedBase}`);
@@ -420,11 +421,14 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   check(clicked.includes(`[[${second.label}]]`) && cells(clicked).length === 2 && await inCell(), `a real click on the second option wrote it into its cell, the table intact, the caret in the cell (${clicked})`);
 
   // A literal wikilink inside a code span in a cell is text, not a link to complete: no menu opens, and Enter does not
-  // replace it. (The cell's own editor has no Markdown tree; the note's is used.)
-  await open('Code.md', '| A | B |\n| --- | --- |\n| `code` | |\n| y | |\n\nend\n', 250);
+  // replace it. Typed in the note names ([[We) and in the alias ([[Bud matches the note Budget Plan and its alias Bud,
+  // so only both guards leave the menu empty). The cell's own editor has no Markdown tree: its text is parsed.
+  await open('Code.md', '| A | B |\n| --- | --- |\n| `code` | |\n| `more` | |\n| y | |\n| `draft | |\n| `draft2 | |\n| `late | |\n\nend\n', 250);
   await run(() => { ws.setMode('live'); });
   await sleep(300);
-  await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(1, 1)));
+  const clickCell = (r, c) => run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(r, c)).then(click);
+  const codeRow = async n => (await doc()).split('\n')[n + 1];
+  await clickCell(1, 1);
   await sleep(150);
   await press('End');
   await press('ArrowLeft');
@@ -432,16 +436,62 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await sleep(700);
   check((await menu()).length === 0 && await run(() => !document.querySelector('.cm-tooltip.cm-cell-suggest li')), 'inside a code span in a cell, [[We opens no menu');
   await press('Enter');
-  const codeRow = (await doc()).split('\n')[2];
-  check(!/\[\[Welcome/.test(codeRow) && codeRow.includes('`code[[We'), `and Enter replaced nothing in the code span (${codeRow})`);
-  // Another cell, after Enter took the caret to the cell below (the cell's editor is reused): the menu opens as usual.
-  await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(2, 2)));
+  check(!/\[\[Welcome/.test(await codeRow(1)) && (await codeRow(1)).includes('`code[[We'), `and Enter replaced nothing in the code span (${await codeRow(1)})`);
+  // Another cell (the click switches the cell's editor): the alias path, in a second code span.
+  await clickCell(2, 1);
+  await sleep(150);
+  await press('End');
+  await press('ArrowLeft');
+  await type('[[Bud');
+  await sleep(700);
+  check((await menu()).length === 0 && await run(() => !document.querySelector('.cm-tooltip.cm-cell-suggest li')), 'inside a code span in a cell, [[Bud (a note and an alias) opens no menu');
+  await press('Enter');
+  check(!/\[\[Bud/.test(await codeRow(2)) && (await codeRow(2)).includes('`more[[Bud'), `and Enter replaced nothing (${await codeRow(2)})`);
+  // Another cell, plain text: the menu opens as usual.
+  await clickCell(3, 2);
   await sleep(150);
   await type('[[We');
   await until(async () => (await menu()).length > 0, 'outside the code span the menu opens');
   check(true, 'outside a code span in the same table the menu opens as usual');
   await press('Escape');
   await press('Escape');
+
+  // A menu that is open when typing closes the code span: the brackets are in code now, and the list must go.
+  // The cell starts with an unmatched backtick (a literal one: no code yet), the menu opens, the closing backtick is typed
+  // at the query's caret.
+  for (const [n, query, option] of [[4, 'We', 'Welcome'], [5, 'Bud', 'Bud']]) {
+    await clickCell(n, 1);
+    await sleep(150);
+    await press('End');
+    await type(` [[${query}`);
+    await until(async () => (await menu()).includes(option), `with an unmatched backtick before it, [[${query} opens a menu with ${option}`);
+    await settle();
+    await type('`');
+    await sleep(400);
+    check((await menu()).length === 0 && await run(() => !document.querySelector('.cm-tooltip.cm-cell-suggest li')), `typing the closing backtick put [[${query} in code: the open menu is gone`);
+    await press('Enter');
+    check(!/\[\[(Welcome|Budget Plan)/.test(await codeRow(n)) && (await codeRow(n)).includes(`[[${query}`), `and Enter did not rewrite the literal (${await codeRow(n)})`);
+  }
+  // Typing that is replayed while the alias source is still working: the answer arrives for a query now in code.
+  await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); const index = propertyIndex(ws); window.realNotes = index.notes; window.aliasState = { started: 0 }; index.notes = function () { window.aliasState.started++; return new Promise(resolve => { window.aliasRelease = () => resolve(window.realNotes.call(this)); }); }; });
+  try {
+    await clickCell(6, 1);
+    await sleep(150);
+    await press('End');
+    await type(' [[Bud');
+    await until(async () => (await menu()).includes('Budget Plan'), 'with the aliases pending the note names show');
+    await type('`');
+    await sleep(300);
+    const held = await run(() => ({ started: window.aliasState.started, list: !!document.querySelector('.cm-tooltip.cm-cell-suggest li') }));
+    check(held.started >= 1 && !held.list, `the alias query is still unanswered and the menu is gone after the closing backtick (${JSON.stringify(held)})`);
+    await run(() => window.aliasRelease());
+    await sleep(500);
+    check(await run(() => !document.querySelector('.cm-tooltip.cm-cell-suggest li')), 'the late alias answer for a query now in code opened no menu');
+    await press('Enter');
+    check(!/\[\[Budget Plan/.test(await codeRow(6)), `and Enter did not rewrite the literal (${await codeRow(6)})`);
+  } finally {
+    await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); if (window.realNotes) propertyIndex(ws).notes = window.realNotes; if (window.aliasRelease) window.aliasRelease(); });
+  }
 
   // A zoomed editor (the Canvas world is scaled): the menu settles at its anchor and the page is not redrawn for ever.
   await open('Zoom.md', 'some text\n', 250);

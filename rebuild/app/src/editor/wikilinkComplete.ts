@@ -5,6 +5,7 @@ import { isolateHistory } from "@codemirror/commands";
 import { ChangeSet, type ChangeSpec, type EditorState, type Extension, Facet, type Text } from "@codemirror/state";
 import { getTooltip, showTooltip, tooltips, ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode, Tree } from "@lezer/common";
+import { parser as markdownParser } from "@lezer/markdown";
 import { parentDir } from "../paths";
 import { frontmatterField } from "./frontmatter";
 import { type EditorHost, editorHost } from "./host";
@@ -96,28 +97,26 @@ async function subpathSource(ctx: CompletionContext, from: number, target: strin
   // A note with no headings still offers the muted placeholder Obsidian shows.
   if (!blocks && !options.length) options.push({ label: "Heading", type: "heading is-empty", apply() {} });
   options.forEach((option, i) => option.sortText = String(i).padStart(8, "0"));
-  return { from: queryFrom, options, validFor: document.current ? undefined : /^[^[\]|#^\n]*$/ };
+  return { from: queryFrom, options, validFor: document.current ? undefined : queryValid };
 }
-/** The note a table cell's editor belongs to, and where the cell's text starts in it (null while unknown). The cell
- *  itself has no Markdown tree, so code is looked up in the note. */
-const cellNote = Facet.define<{ note: EditorView; start: () => number | null }, { note: EditorView; start: () => number | null } | null>({ combine: (values) => values[0] ?? null });
+/** True in a table cell's editor, which has no Markdown tree of its own. */
+const inCell = Facet.define<boolean, boolean>({ combine: (values) => values.some(Boolean) });
 
-/** Whether the `[[` starting at `from` lies in code: a code block, an inline code span, HTML. */
+/** Whether the `[[` starting at `from` lies in code: a code block, an inline code span, HTML. A cell's text is parsed
+ *  here, as it is now: a code span cannot leave its cell, and the note's tree only has the cell's edits later. */
 function inCode(state: EditorState, from: number): boolean {
-  const cell = state.facet(cellNote);
-  let tree = syntaxTree(state), at = from;
-  if (cell) {
-    // The cell's offset in the note, not the note's caret: the caret may not have caught up when a source runs.
-    const start = cell.start();
-    if (start == null) return false;
-    tree = syntaxTree(cell.note.state);
-    at = Math.min(start + from, cell.note.state.doc.length);
-  }
-  try {
-    for (let node: SyntaxNode | null = tree.resolveInner(at, 1); node; node = node.parent)
-      if (["FencedCode", "CodeBlock", "InlineCode", "HTMLBlock"].includes(node.name)) return true;
-  } catch { /* a position the tree does not have: not code */ }
+  const cell = state.facet(inCell);
+  const tree = cell ? markdownParser.parse(state.doc.toString()) : syntaxTree(state);
+  for (let node: SyntaxNode | null = tree.resolveInner(from, 1); node; node = node.parent)
+    if (cell ? node.name === "InlineCode" : ["FencedCode", "CodeBlock", "InlineCode", "HTMLBlock"].includes(node.name)) return true;
   return false;
+}
+/** A result stays valid while the query is plain text and its `[[` is not in code: typing the closing backtick of a
+ *  span that began before the `[[` puts it in code, and the list must go (CodeMirror would reuse it otherwise). */
+function queryValid(text: string, from: number, _to: number, state: EditorState): boolean {
+  if (!/^[^[\]|#^\n]*$/.test(text)) return false;
+  const line = state.doc.lineAt(from);
+  return !inCode(state, line.from + Math.max(0, line.text.lastIndexOf("[[", from - line.from)));
 }
 
 function wikilinkSource(ctx: CompletionContext): CompletionResult | Promise<CompletionResult | null> | null {
@@ -133,7 +132,7 @@ function wikilinkSource(ctx: CompletionContext): CompletionResult | Promise<Comp
     label: note.name, detail: !note.name.includes("/") && parentDir(note.path) ? `${parentDir(note.path)}/` : undefined,
     sortText: String(index).padStart(8, "0"), apply: applyLink, type: "note", path: note.path,
   }));
-  return { from: before.from + 2, options, validFor: /^[^[\]|#^\n]*$/ };
+  return { from: before.from + 2, options, validFor: queryValid };
 }
 /** Frontmatter aliases. A separate source so note names stay synchronous. */
 function aliasSource(ctx: CompletionContext): Promise<CompletionResult | null> | null {
@@ -152,7 +151,7 @@ function aliasSource(ctx: CompletionContext): Promise<CompletionResult | null> |
         insertLink(view, from - 2, to, host.formatLink(item.path, view, item.alias));
       },
     }));
-    return { from: before.from + 2, options, validFor: /^[^[\]|#^\n]*$/ };
+    return { from: before.from + 2, options, validFor: queryValid };
   }).catch(() => null);
 }
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -452,7 +451,7 @@ export function selectedOptionShown(cell: EditorView): boolean {
  * made from the note, not from the cell, and nothing else of the note's host is lent to the cell. A `|` in
  * a chosen link is escaped by the cell itself (tables.ts `cellTransaction`).
  */
-export function cellLinkSuggest(note: EditorView, start: () => number | null): Extension {
+export function cellLinkSuggest(note: EditorView): Extension {
   const host = note.state.facet(editorHost);
   if (!host) return [];
   const linkHost: EditorHost = {
@@ -464,5 +463,5 @@ export function cellLinkSuggest(note: EditorView, start: () => number | null): E
     linkDocument: host.linkDocument && ((target) => host.linkDocument!(target, note)),
     insertBlockId: host.insertBlockId && ((target, change) => host.insertBlockId!(target, change, note)),
   };
-  return [editorHost.of(linkHost), cellNote.of({ note, start }), linkCompletion(true), tooltips({ parent: note.dom })];
+  return [editorHost.of(linkHost), inCell.of(true), linkCompletion(true), tooltips({ parent: note.dom })];
 }
