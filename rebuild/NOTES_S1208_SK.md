@@ -63,6 +63,20 @@ Feel was unchanged by the fixes. For the measured typing, menus, switching and s
 - **Day harness:** +285 / −11 (`scripts/sk-day/`, `probe.mjs`, `sb-day-vault.mjs`, `package.json`).
 - **Docs:** this file and the findings.
 
+## Full `npm test`
+Run once through the gate on aa70d541, with this worktree's `node_modules` linked from `grove-s1208-ob` as set up. `npm test` stops at the first failure, so I ran the steps after it in order, carrying on past failures.
+- **Passed.**
+  - vitest: 143 files, 2227 tests.
+  - node `--test`, feel, and every browser step except the four below. 4,826 PASS lines in all, `test-s1208-sk.mjs` included.
+- **Four steps fail, the same way, with this round's source put back to 3d6e758,** so this round didn't cause them:
+  - `test-r27a.mjs`: "status bar is a right-hand cluster".
+  - `test-r27g.mjs`: "pills are 13px normal text, padded 8px 12px, with the icon and label on the left".
+  - `test-canvas-notes.mjs`: the page throws "Failed to resolve module specifier \"@codemirror/state\"".
+  - `test-math.mjs`: "KaTeX fonts are loaded from the app itself".
+
+  The last two look like the dev server's dependency setup with the linked `node_modules`, like the first-load KaTeX failure in the findings. The first two are layout checks. I left them for whoever owns those files, and they are also logged in the findings.
+- The tracked screenshots were restored with `git checkout -- rebuild/round*-shots`.
+
 ## Known gaps
 - Text-card `[[links]]` on a board are not updated on a move (see above).
 - A board view still loading when the move happens isn't counted as holding the board. Its file on disk is rewritten, and the view may still show the text it read before the move until it is reopened.

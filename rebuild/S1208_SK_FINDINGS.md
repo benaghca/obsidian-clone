@@ -53,6 +53,13 @@
    - Steps: Ctrl+Shift+F, type `habit` (168 results), press Escape. The field and results are empty.
 7. **The Backlinks pane shows empty "Linked mentions" and "Unlinked mentions" headings, with no counts, while a base is active** (low). It is the same family as SB finding 8, where a canvas shows "No file is open."
 8. **Dev server only: a formula stays as source for the whole session if KaTeX's first load fails.** This happened while Vite was discovering and optimising the dependency. `loadMath` remembers the failure. A restart fixes it, and a built app bundles KaTeX, so users don't see it. Noted for anyone reading a day-pass screenshot with raw `$$` source.
+9. **Four `npm test` steps fail on 3d6e758's source too, in this worktree** (test harness). The details are in `NOTES_S1208_SK.md`:
+   - `test-r27a` (status bar position);
+   - `test-r27g` (pill style);
+   - `test-canvas-notes` (bare `@codemirror/state` import not resolved);
+   - `test-math` (KaTeX fonts).
+
+   To reproduce, run `node scripts/test-r27a.mjs` (and the others) here.
 
 ## Checked and fine
 
