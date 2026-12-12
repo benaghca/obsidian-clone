@@ -43,29 +43,14 @@ export function mockCopiedClipboardImage(): Uint8Array | null {
  */
 let mockFolderPick: (() => string | null | Promise<string | null>) | null = null;
 /**
- * Folders `pick_folder` answered. They exist, so `open_vault` keeps them exactly, as the Rust
- * command does for a folder that exists. Kept for the tab (a vault switch reloads the page and
- * reopens the vault), as a real folder stays on disk.
+ * Folders the mock treats as gone (a test renames or removes a picked folder before Enter).
+ * An exact `open_vault` of one fails, as the Rust command does; a typed path is not checked.
  */
-const PICKED_KEY = "grove-mock-picked-folders";
-const mockPickedFolders = {
-  list: (): string[] => {
-    try {
-      const saved = JSON.parse(sessionStorage.getItem(PICKED_KEY) ?? "[]");
-      return Array.isArray(saved) ? saved.filter((p): p is string => typeof p === "string") : [];
-    } catch {
-      return [];
-    }
-  },
-  has: (path: string) => mockPickedFolders.list().includes(path),
-  add: (path: string) => {
-    try {
-      sessionStorage.setItem(PICKED_KEY, JSON.stringify([...new Set([...mockPickedFolders.list(), path])]));
-    } catch {
-      // not remembered
-    }
-  },
-};
+const mockGoneFolders = new Set<string>();
+/** Make `path` a folder that no longer exists, for an exact `open_vault`. */
+export function mockRemoveFolder(path: string): void {
+  mockGoneFolders.add(path);
+}
 /** Each `pick_folder` call's arguments, for browser tests. */
 export const mockFolderPicks: { title: string; start?: string }[] = [];
 
@@ -177,10 +162,9 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     try {
       const saved = JSON.parse(sessionStorage.getItem(OPEN_KEY) ?? "null") as { path?: unknown; name?: unknown } | null;
       if (!saved || typeof saved.path !== "string" || !saved.path.trim()) return null;
-      // A picked folder is kept exactly, as open_vault kept it.
-      const exact = mockPickedFolders.has(saved.path);
-      const path = exact ? saved.path : saved.path.trim();
-      const name = typeof saved.name === "string" && saved.name.trim() ? (exact ? saved.name : saved.name.trim()) : folderName(path);
+      // Kept exactly as open_vault stored it (a folder name may end in a space).
+      const path = saved.path;
+      const name = typeof saved.name === "string" && saved.name.trim() ? saved.name : folderName(path);
       return { path, name };
     } catch {
       return null;
@@ -546,14 +530,16 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
   }
 
   const commands: Record<string, (a: any) => unknown> = {
-    open_vault: ({ path }) => persistVault(String(path ?? ""), mockPickedFolders.has(String(path))),
+    // As the Rust command: a typed path is trimmed; an exact one is that folder or an error.
+    open_vault: ({ path, exact }) => {
+      const asked = String(path ?? "");
+      if (exact === true && mockGoneFolders.has(asked)) throw new Error(`not a folder: ${asked}`);
+      return persistVault(asked, exact === true);
+    },
     pick_folder: ({ title, start }) => {
       mockFolderPicks.push(start ? { title: String(title), start: String(start) } : { title: String(title) });
       if (!mockFolderPick) throw new Error("no folder dialog in the browser mock");
-      return Promise.resolve(mockFolderPick()).then((picked) => {
-        if (picked) mockPickedFolders.add(picked);
-        return picked;
-      });
+      return Promise.resolve(mockFolderPick());
     },
     // A new folder name only. The parent and "already exists" checks that
     // touch the disk live in the Rust command; here a path is refused when it

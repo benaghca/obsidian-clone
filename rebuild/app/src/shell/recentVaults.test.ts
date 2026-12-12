@@ -1,5 +1,5 @@
-import { expect, test } from "vitest";
-import { addRecent, type VaultRef } from "./recentVaults";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { addRecent, readRecents, rememberVault, type VaultRef } from "./recentVaults";
 
 const vault = (path: string, name = path): VaultRef => ({ path, name });
 
@@ -23,5 +23,32 @@ test("the list stops at the cap and drops an empty path", () => {
 test("a blank name falls back to the folder name", () => {
   expect(addRecent([], { path: "/tmp/scratch/Fresh Vault", name: "  " })).toEqual([
     { path: "/tmp/scratch/Fresh Vault", name: "Fresh Vault" },
+  ]);
+});
+
+test("paths are kept exactly: a folder ending in a space and its trimmed sibling stay two vaults", () => {
+  const both = addRecent([vault("/tmp/grove-s1208-si-r/Vault", "Vault")], vault("/tmp/grove-s1208-si-r/Vault ", "Vault "));
+  expect(both).toEqual([
+    { path: "/tmp/grove-s1208-si-r/Vault ", name: "Vault " },
+    { path: "/tmp/grove-s1208-si-r/Vault", name: "Vault" },
+  ]);
+  expect(addRecent(both, vault("/tmp/grove-s1208-si-r/Vault", "Vault")).map((v) => v.path)).toEqual([
+    "/tmp/grove-s1208-si-r/Vault",
+    "/tmp/grove-s1208-si-r/Vault ",
+  ]);
+});
+
+beforeEach(() => {
+  const saved = new Map<string, string>();
+  vi.stubGlobal("localStorage", { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => saved.set(k, v) });
+});
+afterEach(() => vi.unstubAllGlobals());
+
+test("a remembered path ending in a space reads back exactly", () => {
+  rememberVault(vault("/tmp/grove-s1208-si-r/Vault", "Vault"));
+  rememberVault(vault("/tmp/grove-s1208-si-r/Vault ", "Vault "));
+  expect(readRecents()).toEqual([
+    { path: "/tmp/grove-s1208-si-r/Vault ", name: "Vault " },
+    { path: "/tmp/grove-s1208-si-r/Vault", name: "Vault" },
   ]);
 });

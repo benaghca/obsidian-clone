@@ -49,7 +49,8 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent) {
       title: vault.name,
       checked: vault.path === here.path,
       action: () => {
-        if (vault.path !== here.path) void useVault(ws, vault.path, false);
+        // A recent vault's path is the one the backend gave back: open exactly that folder.
+        if (vault.path !== here.path) void useVault(ws, vault.path, false, true);
       },
     })),
     SEPARATOR,
@@ -66,19 +67,20 @@ function showManage(ws: Workspace, anchor: HTMLElement) {
       {
         title: "Open another vault...",
         action: () =>
-          openFolderPrompt({ placeholder: "Folder to open", enter: "to open", mode: "open", title: "Open vault folder", start, choose: (path) => void useVault(ws, path, false) }),
+          openFolderPrompt({ placeholder: "Folder to open", enter: "to open", mode: "open", title: "Open vault folder", start, choose: (path, exact) => void useVault(ws, path, false, exact) }),
       },
       {
         title: "Create new vault...",
         action: () =>
-          openFolderPrompt({ placeholder: "Folder for the new vault", enter: "to create", mode: "create", title: "Choose where to create the vault", start, choose: (path) => void useVault(ws, path, true) }),
+          openFolderPrompt({ placeholder: "Folder for the new vault", enter: "to create", mode: "create", title: "Choose where to create the vault", start, choose: (path) => void useVault(ws, path, true, false) }),
       },
     ],
     anchor,
   );
 }
 
-async function useVault(ws: Workspace, path: string, create: boolean) {
+/** `exact`: open `path` as given (browsed or recent), never a trimmed sibling. */
+async function useVault(ws: Workspace, path: string, create: boolean, exact: boolean) {
   await commitVaultSwitch(path, create, {
     flushNotes: () => ws.editors.flush(),
     dirty: () => savesPending(ws.editors),
@@ -90,7 +92,8 @@ async function useVault(ws: Workspace, path: string, create: boolean) {
       notice([`${message}.`]);
     },
     open: async (folder, creating) => {
-      const info = creating ? await api.createVault(folder) : await api.openVault(folder);
+      // Going back to the old vault (the switch failed) reopens the backend's own path, exactly.
+      const info = creating ? await api.createVault(folder) : await api.openVault(folder, folder === path ? exact : true);
       rememberVault(info);
       return info;
     },

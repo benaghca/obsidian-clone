@@ -246,16 +246,17 @@ fn emit_other_windows<R: tauri::Runtime>(window: &tauri::Window<R>, kind: model:
 }
 
 #[tauri::command(async)]
-fn open_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String) -> Reply<Result<VaultInfo, String>> {
-    install_vault(&state, ticket, move || vault_folder(&path))
+fn open_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String, exact: Option<bool>) -> Reply<Result<VaultInfo, String>> {
+    install_vault(&state, ticket, move || vault_folder(&path, exact.unwrap_or(false)))
 }
 
-/// The folder `open_vault` opens: the path exactly as given when that is a folder (a folder
-/// chosen with Browse may end in a space), otherwise the trimmed path, as typed paths always were.
-fn vault_folder(path: &str) -> Result<std::path::PathBuf, String> {
-    let exact = fsutil::expand_user(path);
-    let raw = if exact.is_dir() { exact } else { fsutil::expand_user(path.trim()) };
-    if !raw.is_dir() { return Err(format!("not a folder: {}", raw.display())); }
+/// The folder `open_vault` opens. A typed path is trimmed and `~` expanded, as always. An
+/// `exact` path (one the system's chooser answered, or one the backend gave back: the last or a
+/// recent vault) is that folder or nothing: a name may end in a space, and if the folder is gone
+/// it is refused, never swapped for a trimmed sibling.
+fn vault_folder(path: &str, exact: bool) -> Result<std::path::PathBuf, String> {
+    let raw = if exact { std::path::PathBuf::from(path) } else { fsutil::expand_user(path.trim()) };
+    if !raw.is_dir() || (exact && !raw.is_absolute()) { return Err(format!("not a folder: {}", raw.display())); }
     Ok(raw)
 }
 
@@ -900,24 +901,46 @@ fn smoke_commands(
 
 #[cfg(test)]
 mod tests {
-    /// A folder chosen with Browse whose name ends in a space opens as itself, not as its
-    /// trimmed sibling; a typed path with stray spaces still opens the trimmed folder.
+    /// A typed path is trimmed. An exact one (browsed, or given back by the backend) is used as
+    /// given, and refused when it is not an absolute path to a folder.
     #[test]
-    fn open_vault_keeps_an_exact_folder_and_trims_a_typed_path() {
+    fn open_vault_trims_a_typed_path_and_refuses_a_missing_exact_one() {
+        let tmp = if cfg!(windows) { std::env::temp_dir() } else { std::path::PathBuf::from("/tmp") };
+        let root = tmp.join(format!("grove-s1208-si-unit-typed-{}", std::process::id()));
+        let only = root.join("Only");
+        std::fs::create_dir_all(&only).unwrap();
+        let text = only.to_str().unwrap().to_string();
+        assert_eq!(super::vault_folder(&format!("  {text}  "), false), Ok(only.clone()));
+        assert_eq!(super::vault_folder(&text, true), Ok(only.clone()));
+        // An exact path is that folder or nothing: not relative, not a file.
+        assert!(super::vault_folder("Only", true).unwrap_err().contains("not a folder"));
+        std::fs::write(root.join("note.md"), "").unwrap();
+        assert!(super::vault_folder(root.join("note.md").to_str().unwrap(), true).unwrap_err().contains("not a folder"));
+        assert!(super::vault_folder("  ", false).unwrap_err().contains("not a folder"));
+        assert!(super::vault_folder("", true).unwrap_err().contains("not a folder"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `Vault ` and `Vault` are two folders on Linux (ordinary Windows paths drop a trailing
+    /// space, so this fixture is Linux only). A browsed `Vault ` opens itself, and once it is
+    /// gone it is refused instead of opening its sibling; typed, it is trimmed to `Vault`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_vault_never_swaps_a_browsed_folder_for_its_trimmed_sibling() {
         let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-{}", std::process::id()));
         let spaced = root.join("Vault ");
         let plain = root.join("Vault");
-        let only = root.join("Only");
-        for dir in [&spaced, &plain, &only] {
+        for dir in [&spaced, &plain] {
             std::fs::create_dir_all(dir).unwrap();
         }
         let text = |p: &std::path::Path| p.to_str().unwrap().to_string();
-        assert_eq!(super::vault_folder(&text(&spaced)), Ok(spaced.clone()));
-        assert_eq!(super::vault_folder(&text(&plain)), Ok(plain.clone()));
-        assert_eq!(super::vault_folder(&format!("  {}  ", text(&only))), Ok(only.clone()));
-        assert_eq!(super::vault_folder(&format!("{} ", text(&only))), Ok(only.clone()));
-        assert!(super::vault_folder(&text(&root.join("Missing "))).unwrap_err().contains("not a folder"));
-        assert!(super::vault_folder("  ").unwrap_err().contains("not a folder"));
+        assert_eq!(super::vault_folder(&text(&spaced), true), Ok(spaced.clone()));
+        assert_eq!(super::vault_folder(&text(&plain), true), Ok(plain.clone()));
+        assert_eq!(super::vault_folder(&text(&spaced), false), Ok(plain.clone()));
+        assert!(super::vault_folder(&format!("{} ", text(&spaced)), true).is_err(), "an exact path is not trimmed");
+        std::fs::rename(&spaced, root.join("Renamed")).unwrap();
+        let err = super::vault_folder(&text(&spaced), true).unwrap_err();
+        assert!(err.contains("not a folder") && err.ends_with("Vault "), "{err}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

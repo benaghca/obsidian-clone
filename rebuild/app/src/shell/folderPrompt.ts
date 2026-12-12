@@ -31,7 +31,11 @@ export interface FolderPromptOptions {
   emptyEnter?: boolean;
   /** Shown under an empty path. */
   emptyText?: string;
-  choose(path: string): void;
+  /**
+   * `exact`: the path is what Browse put there, untouched since, so it is the chosen folder
+   * exactly (open it as given, or fail). Otherwise it was typed or edited, and is trimmed.
+   */
+  choose(path: string, exact: boolean): void;
   /** Closed without a path (Escape or a click outside). */
   dismiss?(): void;
 }
@@ -42,26 +46,30 @@ let picking = false;
 /** False if another modal is already open (nothing is shown then). */
 export function openFolderPrompt(opts: FolderPromptOptions): boolean {
   if (isModalOpen()) return false;
-  // What Browse last put in the path. A typed path is trimmed, as always; this one is the
-  // folder the system chose and is kept exactly, so a name that ends in a space still opens
-  // that folder and not a sibling.
+  // What Browse last answered, kept apart from the input's text: the folder the system chose,
+  // exactly (a name may end in a space or hold a line break the one-line input cannot show).
+  // Any edit by the user drops it, and the path is then the typed text, trimmed as always.
   let browsed: string | null = null;
-  openPrompt<string>({
+  openPrompt<{ path: string; exact: boolean }>({
     placeholder: opts.placeholder,
     instructions: hints(opts.enter),
     emptyText: opts.emptyText ?? "Type a folder path, or Browse",
     query: opts.query,
     items: (query) => {
-      const path = query === browsed ? query : query.trim();
-      return path ? [path] : [];
+      if (browsed !== null) return [{ path: browsed, exact: true }];
+      const path = query.trim();
+      return path ? [{ path, exact: false }] : [];
     },
-    render: (path, row) => suggestionText(row, path, []),
-    choose: (path) => opts.choose(path),
+    render: ({ path }, row) => suggestionText(row, path, []),
+    choose: ({ path, exact }) => opts.choose(path, exact),
     onDismiss: opts.dismiss,
+    onEdit: () => {
+      browsed = null;
+    },
     onKey: (e, _selected, query, close) => {
-      if (!opts.emptyEnter || e.key !== "Enter" || e.isComposing || query.trim()) return false;
+      if (!opts.emptyEnter || e.key !== "Enter" || e.isComposing || browsed !== null || query.trim()) return false;
       close();
-      opts.choose("");
+      opts.choose("", false);
       return true;
     },
     accessory: (prompt) =>
@@ -101,7 +109,7 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
  * The path chosen, or null when it is dismissed or confirmed empty (the app then opens with
  * no vault, as Cancel or an empty OK on the old prompt did).
  */
-export function askFirstVault(suggested: string): Promise<string | null> {
+export function askFirstVault(suggested: string): Promise<{ path: string; exact: boolean } | null> {
   return new Promise((resolve) => {
     const shown = openFolderPrompt({
       placeholder: "Vault folder to open",
@@ -112,7 +120,7 @@ export function askFirstVault(suggested: string): Promise<string | null> {
       emptyEnter: true,
       emptyText: "Type a folder path, or Browse. Enter with no path starts without a vault.",
       // Typed paths arrive trimmed, browsed ones exactly as chosen; "" is an empty Enter.
-      choose: (path) => resolve(path || null),
+      choose: (path, exact) => resolve(path ? { path, exact } : null),
       dismiss: () => resolve(null),
     });
     if (!shown) resolve(null);

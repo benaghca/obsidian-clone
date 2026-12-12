@@ -304,9 +304,17 @@ export class Vault {
   /**
    * Open the last vault; a note's own window (`reuse`) joins the one the backend already has open.
    * With no last vault (the first launch) `askFolder` asks for one, starting from the suggested
-   * path; null leaves the app without a vault. The app passes its folder prompt (with Browse).
+   * path; null leaves the app without a vault. The app passes its folder prompt (with Browse),
+   * which says whether its path is a browsed folder to open exactly. The last vault is a path
+   * the backend gave back, so it is opened exactly too.
    */
-  async open(reuse = false, askFolder: (suggested: string) => Promise<string | null> | string | null = (suggested) => window.prompt("Vault folder to open", suggested)) {
+  async open(
+    reuse = false,
+    askFolder: (suggested: string) => Promise<{ path: string; exact: boolean } | null> = async (suggested) => {
+      const path = window.prompt("Vault folder to open", suggested);
+      return path ? { path, exact: false } : null;
+    },
+  ) {
     this.abandon();
     this.suspended = false;
     this.stopChanges?.();
@@ -315,8 +323,8 @@ export class Vault {
     const last = await api.lastVault();
     let info = last;
     if (isTauri && !(reuse && last)) {
-      const path = last?.path ?? (await askFolder("/home/chris/workspaces/remote/grove-test-vault"));
-      info = path ? await api.openVault(path) : null;
+      const asked = last ? { path: last.path, exact: true } : await askFolder("/home/chris/workspaces/remote/grove-test-vault");
+      info = asked?.path ? await api.openVault(asked.path, asked.exact) : null;
     }
     if (listen !== this.listenEpoch) return;
     if (info) {

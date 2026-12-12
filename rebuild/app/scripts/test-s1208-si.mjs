@@ -194,7 +194,8 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   const firstPick = (await picks())[0];
   check(firstPick?.title === 'Open vault folder' && firstPick.start === undefined, `the first launch chooser has no vault to start beside (${JSON.stringify(firstPick)})`);
   await press('Enter');
-  check(await firstAnswer() === '/tmp/grove-s1208-si-first', 'Enter on the picked path answers the first launch with it');
+  const first = await firstAnswer();
+  check(first?.path === '/tmp/grove-s1208-si-first' && first.exact === true, `Enter on the picked path answers the first launch with it, to open exactly (${JSON.stringify(first)})`);
   await askFirst();
   await press('Escape');
   check(await firstAnswer() === null, 'Escape answers the first launch with no folder (as Cancel on the old prompt did)');
@@ -261,4 +262,59 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   check(sp.row === '/tmp/grove-s1208-si-typed/Typed C', `a typed path's row is trimmed, as before (${JSON.stringify(sp.row)})`);
   await press('Enter');
   check(await waitVault('Typed C'), 'a typed path with trailing spaces opens the trimmed folder, as before');
+
+  // ----- Review r4: a browsed folder stays itself; an edit makes it typed -----
+  const SIB = '/tmp/grove-s1208-si-sib';
+  const vaultPath = () => run(() => window.ws.vault.path);
+  const menuRows = () => run(() => [...document.querySelectorAll('.menu-item')].map((el) => ({ title: el.querySelector('.menu-item-title')?.textContent ?? '', checked: el.classList.contains('is-checked') })));
+  // Browse to `Sib `, then Backspace and a typed space: the same text, but typed now, so trimmed.
+  await openManage('Open another vault...');
+  await arm(`${SIB}/Sib `);
+  await click('.prompt-browse-button');
+  await waitFor((x) => x.value === `${SIB}/Sib `, 'sibling filled');
+  await press('Backspace');
+  await typeKeys(' ');
+  sp = await state();
+  check(sp.value === `${SIB}/Sib ` && sp.row === `${SIB}/Sib`, `an edit after Browse makes the path typed: the same padded text, trimmed (${JSON.stringify({ value: sp.value, row: sp.row })})`);
+  await press('Enter');
+  check(await waitVault('Sib') && (await vaultPath()) === `${SIB}/Sib`, `Enter then opens the trimmed folder, as for any typed path (${await vaultPath()})`);
+
+  // Browse to `Sib ` and Enter, untouched: that folder, exactly.
+  await openManage('Open another vault...');
+  await arm(`${SIB}/Sib `);
+  await click('.prompt-browse-button');
+  await waitFor((x) => x.value === `${SIB}/Sib `, 'sibling refilled');
+  await press('Enter');
+  check(await waitVault('Sib ') && (await vaultPath()) === `${SIB}/Sib `, `an untouched Browse opens its folder exactly beside its trimmed sibling (${JSON.stringify(await vaultPath())})`);
+
+  // The recent list keeps the two apart: switch away to `Sib` and back to `Sib `.
+  await click('.vault-switcher');
+  let rows = (await menuRows()).filter((r) => r.title === 'Sib ' || r.title === 'Sib');
+  check(rows.length === 2 && rows.find((r) => r.title === 'Sib ')?.checked && !rows.find((r) => r.title === 'Sib')?.checked, `the recent vaults list both siblings, the open one checked (${JSON.stringify(rows)})`);
+  await pick('Sib');
+  check(await waitVault('Sib') && (await vaultPath()) === `${SIB}/Sib`, `a click on the recent "Sib" switches to it (${JSON.stringify(await vaultPath())})`);
+  await click('.vault-switcher');
+  rows = (await menuRows()).filter((r) => r.title === 'Sib ' || r.title === 'Sib');
+  check(rows.length === 2 && rows.find((r) => r.title === 'Sib')?.checked && !rows.find((r) => r.title === 'Sib ')?.checked, `after switching, "Sib" is checked and "Sib " is not (${JSON.stringify(rows)})`);
+  await pick('Sib ');
+  check(await waitVault('Sib ') && (await vaultPath()) === `${SIB}/Sib `, `a click on the recent "Sib " switches back to it exactly (${JSON.stringify(await vaultPath())})`);
+
+  // A browsed folder that is gone by Enter is refused with a notice; nothing else opens.
+  await openManage('Open another vault...');
+  await arm(`${SIB}/Gone `);
+  await click('.prompt-browse-button');
+  await waitFor((x) => x.value === `${SIB}/Gone `, 'gone filled');
+  await run(async (path) => (await import('/src/mock/backend.ts')).mockRemoveFolder(path), `${SIB}/Gone `);
+  await press('Enter');
+  sp = await waitFor((x) => x.notice.includes('Could not open vault'), 'refused');
+  check(/Could not open vault/.test(sp.notice) && !sp.open && sp.vault === 'Sib ' && (await vaultPath()) === `${SIB}/Sib `, `a browsed folder removed before Enter is refused with a notice and the vault stays (${JSON.stringify({ notice: sp.notice, vault: sp.vault })})`);
+
+  // A folder name with a line break: the one-line field cannot show it, but Enter opens it.
+  await openManage('Open another vault...');
+  await arm(`${SIB}/Line\nBreak`);
+  await click('.prompt-browse-button');
+  sp = await waitFor((x) => x.row === `${SIB}/Line\nBreak`, 'line break filled');
+  check(sp.row === `${SIB}/Line\nBreak` && sp.value !== sp.row, `a browsed name with a line break is kept in the row though the field drops it (${JSON.stringify({ value: sp.value, row: sp.row })})`);
+  await press('Enter');
+  check(await waitVault('Line\nBreak') && (await vaultPath()) === `${SIB}/Line\nBreak`, `Enter opens the browsed folder with the line break (${JSON.stringify(await vaultPath())})`);
 });

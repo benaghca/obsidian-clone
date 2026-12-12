@@ -28,6 +28,8 @@ export interface PromptOptions<T> {
   accessory?(prompt: PromptAccess): HTMLElement;
   /** Closed without a choice: Escape, a click outside, or the accessory closing it. */
   onDismiss?(): void;
+  /** The user changed the text (typed, pasted, deleted or cleared it), before `items` runs. */
+  onEdit?(): void;
 }
 
 /** What an accessory may do with the prompt it sits in. */
@@ -87,7 +89,7 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
   const input = h("input", { class: "prompt-input", placeholder: opts.placeholder, spellcheck: "false", "aria-label": opts.placeholder });
   const clear = h(
     "div",
-    { class: "search-input-clear-button", "aria-label": "Clear search", onclick: () => setQuery("") },
+    { class: "search-input-clear-button", "aria-label": "Clear search", onclick: () => { opts.onEdit?.(); setQuery(""); } },
     icon("circle-x", 16),
   );
   const results = h("div", { class: "prompt-results" });
@@ -195,7 +197,10 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
     });
   }
 
-  input.addEventListener("input", () => update());
+  input.addEventListener("input", () => {
+    opts.onEdit?.();
+    update();
+  });
   input.addEventListener("keydown", (e) => {
     if (opts.onKey?.(e, items[selected], input.value, close, setQuery)) {
       // handled by the caller

@@ -167,8 +167,9 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
       typed in those runs did not exist, so they opened nothing.
 - **Rust:**
   - `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
-  - `cargo test --lib -- tests::every folder_dialog tests::open_vault_keeps`: 10 passed and 1
-    ignored after review r3. r3 dropped r2's Windows stand-in tests and its synthetic GLib test,
+  - `cargo test --lib -- tests::every folder_dialog tests::open_vault smoke`: 15 passed and 1
+    ignored after review r4. That is 11 without the 4 smoke tests; r4 split the `open_vault`
+    path test in two. After review r3 it was 10 passed and 1 ignored. r3 dropped r2's Windows stand-in tests and its synthetic GLib test,
     and added the `open_vault` path test and the ignored GTK test (run by
     `scripts/real-gtk-chooser.sh` in a private headless sway). These include
     `every_command_is_in_build_manifest_and_default_capability`, which covers `pick_folder` in
@@ -194,14 +195,17 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 
 ## Net line change
 
-Against c4f2f6d, after review r3 (notes and brief left out): +1383 −42, net **+1341**. After r2
-it was net +1224, after r1 net +969, and before r1 net +745.
-- App code: net +246. That is folderPrompt.ts 160, prompt.ts +47, prompt.css 36, api.ts 6,
-  vault.ts +2, main.ts +1, and vaultSwitcher.ts −6 (the old `askPath` is gone). The mock is +48.
-- Rust and config: net +457. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +35,
-  Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1. The generated permission file is +11.
-- Tests and scripts: +579. That is test-s1208-si.mjs 264, real-app-browse.sh 142,
-  real-gtk-chooser.sh 46, and two vitest files 127.
+Against c4f2f6d, after review r4 (notes and brief left out): +1534 −59, net **+1475**. After r3
+it was net +1341, after r2 net +1224, after r1 net +969, and before r1 net +745.
+- App code: net +278. That is folderPrompt.ts 168, prompt.ts +52, prompt.css 36, api.ts +10,
+  vault.ts +10, recentVaults.ts +4, main.ts +1, and vaultSwitcher.ts −3 (the old `askPath` is
+  gone). The mock is +34.
+- Rust and config: net +481. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +58,
+  write_dispatch.rs +1, Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1. The generated
+  permission file is +11.
+- Tests and scripts: +671. That is test-s1208-si.mjs 320, real-app-browse.sh 142,
+  real-gtk-chooser.sh 46, and vitest 163 (folderPrompt.test.ts 69, vault.firstLaunch.test.ts 67,
+  recentVaults.test.ts +27).
 
 ## Known gaps
 
@@ -222,6 +226,10 @@ it was net +1224, after r1 net +969, and before r1 net +745.
 - **Create + Browse picks the parent, not the vault folder itself.** This matches `create_vault`
   (a new folder name in an existing parent). A folder made with the chooser's "New folder" button
   already exists, so it is opened with Open rather than Create.
+- **Create + Browse, then an edit:** any edit makes the path typed (review r4), so it is the
+  field's text, trimmed. A browsed parent that ends in a space is inside the path and survives
+  the trim. A parent whose name holds a line break does not: the one-line field cannot hold one.
+  Open has no such gap, since an untouched Browse result is sent exactly.
 - **macOS and other systems have no chooser and no in-app folder browser.** Browse shows a notice
   saying to type the path. That is enough for Grove's systems, Linux and Windows (FIX_SI_r1 put an
   in-app browser out of scope).
@@ -586,3 +594,139 @@ All runs went through gheavy, one job at a time. Logs are in /tmp/grove-s1208-si
     `scrollTo` finds no element. The other branch failure was a "List embedded" notice check.
     Over this round it passed 4 times and failed 4 times on this branch. This round changes no
     Bases code; it changes the mock only for folders that `pick_folder` answered.
+
+## Review r4 fixes
+
+FIX_SI_r4 / REVIEW_SI_r4.md, against 38609b28. The main-thread Windows design is kept.
+
+### Blocker 2 and should-fix 2: where a path came from travels with it
+
+- **Problems:**
+  - The prompt told a browsed path from a typed one by comparing text. Typing the same padded
+    text after Browse still counted as browsed. A browsed name with a line break was changed by
+    the one-line input before the comparison.
+  - `open_vault` tried the exact path, then quietly fell back to the trimmed one. If the browsed
+    `Vault ` was renamed or removed before Enter, its sibling `Vault` opened instead.
+- **Front end (folderPrompt.ts, prompt.ts):**
+  - The prompt keeps Browse's answer apart from the input's text. The row and Enter use that
+    answer, exactly, until the user edits. `openPrompt` has a new `onEdit` hook, called on every
+    `input` event and on the clear button, before the rows are rebuilt. The folder prompt drops
+    the Browse answer there. A Browse that fills the field calls `setQuery`, which is not an
+    edit. The path is then typed and trimmed, as always.
+  - `choose(path, exact)` says which it is. `askFirstVault` answers `{ path, exact }`.
+  - No other prompt sets `onEdit`, so they are unchanged.
+- **Backend (lib.rs, write_dispatch.rs):**
+  - `open_vault` takes an optional `exact` flag. Without it nothing changes: the path is trimmed
+    and `~` expanded.
+  - With `exact`, the path must be an absolute path to a folder, as given. Otherwise it is
+    refused with "not a folder: ...". There is no fallback, so it can never open a sibling.
+  - `api.openVault(path, exact)` sends `exact` only when it is true.
+- **Who sends `exact`:**
+  - Open with an untouched Browse result.
+  - A recent vault (see blocker 1).
+  - The last vault at startup: the backend gave that path back, so it is no longer trimmed on the
+    way back in.
+  - The switch's own rollback, which reopens the vault it left (`restoreRoot` passes the
+    backend's path).
+  - Create is unchanged: `create_vault` keeps its trim, which is in fsutil.rs, round SF's file.
+    The browsed parent is inside the path, so the trim does not reach it.
+- **A refused exact open** goes through the switch's existing failure path. The notice says
+  "Could not open vault.", the prompt is closed, and the vault stays as it was.
+
+### Blocker 1: recent vaults keep the backend's path
+
+- `addRecent` and `readRecents` no longer trim paths or names. A blank path is still dropped,
+  and a blank name still falls back to the folder name.
+- `Vault ` and `Vault` are two entries now. The one open is checked, and a click opens its own
+  path with `exact`.
+- Paths saved by the earlier code were always trimmed, so nothing already stored changes.
+
+### Should-fix 1: Windows, other windows while the chooser is open
+
+The design stays modal on the main thread, because the owner and slot guarantees come from it.
+r2's chooser thread could not be cancelled safely, and a cross-thread owner also joins the two
+threads' input queues. Checked in the locked sources:
+- **Command replies keep flowing.** Tauri's IPC is a custom protocol. WebView2 raises
+  `WebResourceRequested` through the message loop, which the chooser's modal loop pumps.
+  - Tauri's handler (tauri 2.12.4 `ipc/protocol.rs`) calls `on_message` right there. Async
+    commands run on the async runtime.
+  - The reply goes through wry 0.57.0's `RequestAsyncResponder`, inline on the main thread or
+    via `dispatch_handler` from any other thread (webview2/mod.rs).
+  - `dispatch_handler` posts `Wry::ExecMsg` to the webview's own subclassed window. The modal
+    loop dispatches that too, so it does not pass through tao.
+  - So another window's commands, file reads and saves included, are answered while the
+    chooser is open. Its web content, typing and scrolling keep running too.
+- **What waits:** Tauri work sent through tao's event loop proxy from other threads. That is
+  `send_user_message` in tauri-runtime-wry 2.12.2, used for `emit` and `eval` and native window
+  operations. Close requests and other tao window events from other windows wait as well.
+  - tao 0.37.1's runner sees its handler is busy and queues these events in
+    `event_buffer`. It runs them in order once `Show` returns (`dispatch_buffered_events`).
+  - So, for example, a vault-change event emitted to another window arrives when the chooser
+    closes, and closing another Grove window takes effect then. Nothing is dropped.
+- **Bounded:** the wait lasts exactly as long as the chooser is open. That is one user action,
+  at most one chooser in the process (the slot), and it does not depend on any timer or other
+  window. I judged that acceptable for a modal system dialog, rather than give up the owner and
+  slot guarantees r3 established.
+- Not run on Windows (none here). This is source reading, not a measurement.
+
+### Nit: the sibling Rust fixture is Linux only
+
+- `open_vault_never_swaps_a_browsed_folder_for_its_trimmed_sibling` is `#[cfg(target_os =
+  "linux")]`. Under /tmp/grove-s1208-si-unit-*, `Vault ` and `Vault` are both present.
+  - Exact `Vault ` and exact `Vault` each open themselves, and typed `Vault ` opens `Vault`.
+  - An exact path is not trimmed.
+  - After `Vault ` is renamed, an exact open of it is refused ("not a folder: .../Vault ")
+    instead of opening `Vault`.
+- `open_vault_trims_a_typed_path_and_refuses_a_missing_exact_one` runs everywhere. On Windows
+  it uses the temp dir, and it has no trailing-space pair. It covers a padded typed path, and an
+  exact path that is relative, a file, or blank.
+
+### Tests added
+
+- test-s1208-si.mjs, with real clicks and keys:
+  - Browse to `.../Sib `, then Backspace and a typed space. The text is the same, but the row is
+    the trimmed `.../Sib`, and Enter opens `Sib`.
+  - An untouched Browse to `.../Sib ` opens `Sib ` exactly, beside `Sib`.
+  - The switcher lists both, the open one checked. A click on `Sib` switches there and its check
+    moves. A click on `Sib ` switches back to exactly that path.
+  - Browse to `.../Gone `, the mock then treats it as removed (`mockRemoveFolder`), and Enter
+    gives "Could not open vault." The prompt closes and `Sib ` stays open.
+  - Browse to a name with a line break: the field cannot show it, but the row and Enter keep it,
+    and that folder opens.
+- The mock's `open_vault` follows the Rust command: it trims unless `exact`, and an exact path
+  marked removed fails. The picked-folder set from r3 is gone, and the saved vault is read back
+  as stored.
+- vitest:
+  - recentVaults.test.ts: siblings stay two entries, and they read back exactly.
+  - vault.firstLaunch.test.ts: a browsed answer is opened with `exact`, and the last vault is
+    opened exactly, trailing space and all.
+
+### Results after the fixes
+
+All runs but one went through gheavy, one job at a time. Logs are in
+/tmp/grove-s1208-si-out (r10a–r10d). The exception is one `tsc --noEmit` that I ran directly
+by mistake, before r10a. It was clean, and r10a's tsc in the gate was clean too.
+- `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
+- `cargo test --lib -- tests::every folder_dialog tests::open_vault smoke`: 15 passed, 1 ignored
+  (the GTK test, unchanged in r4).
+  - The first run failed in the new sibling test: my own wrong assertion (`Vault` plus a space
+    is the `Vault ` folder). The assertion was fixed to `Vault ` plus a space, and the rerun
+    passed.
+  - The smoke tests drive `open_vault` through IPC with no `exact`, and pass unchanged.
+- Windows: folder_dialog.rs checks with 0 errors in the scratch crate. The whole crate gives the
+  same 24 errors as main, none in folder_dialog.rs, lib.rs or write_dispatch.rs.
+- tsc: clean. vitest: 144 files, 2223 tests passed (3 new).
+- test-s1208-si.mjs: 55 PASS (45 before, plus the 10 r4 checks).
+  - The first run stopped at the old first-launch check, which still expected a plain string.
+    It now expects `{ path, exact: true }`.
+- Real app (`scripts/real-app-browse.sh`, private headless sway): 8 PASS, 0 FAIL
+  (/tmp/grove-s1208-si-app.vK0EtC). Its Enter now opens the browsed folder with `exact`.
+  - The first try did not start: port 1420 was taken by another session's Vite server, which I
+    left alone. The job waited for the port to be free, then ran.
+- Full suite (131 commands, one by one, r10a): 6 failed.
+  - The 4 that fail on main (test-r27a, test-r27g, test-canvas-notes, test-math).
+  - test-s1208-si, at the first-launch check above; it passed after the fix.
+  - test-bases-card-links, whose flake is known. Its two failures this round stopped at check 87
+    ("List embedded: a notice when the found note cannot be loaded"). In 4 more runs each,
+    c4f2f6d failed 3 times (twice at that same check, once at the `scrollTo` step), and this
+    branch passed all 4.

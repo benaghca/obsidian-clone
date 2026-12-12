@@ -32,13 +32,21 @@ afterEach(() => {
 
 it("asks through the given prompt on the first launch and opens the folder it answers", async () => {
   vi.mocked(api.lastVault).mockResolvedValue(null);
-  const ask = vi.fn(async () => "/tmp/grove-s1208-si-first/Picked");
+  const ask = vi.fn(async () => ({ path: "/tmp/grove-s1208-si-first/Picked", exact: false }));
   const vault = new Vault(() => {}, async () => {});
   await vault.open(false, ask);
   expect(ask).toHaveBeenCalledTimes(1);
   expect(ask.mock.calls[0]).toEqual(["/home/chris/workspaces/remote/grove-test-vault"]);
-  expect(api.openVault).toHaveBeenCalledWith("/tmp/grove-s1208-si-first/Picked");
+  expect(api.openVault).toHaveBeenCalledWith("/tmp/grove-s1208-si-first/Picked", false);
   expect(vault.path).toBe("/tmp/grove-s1208-si-first/Picked");
+});
+
+it("opens a browsed first-launch folder exactly, a trailing space and all", async () => {
+  vi.mocked(api.lastVault).mockResolvedValue(null);
+  const vault = new Vault(() => {}, async () => {});
+  await vault.open(false, async () => ({ path: "/tmp/grove-s1208-si-first/Vault ", exact: true }));
+  expect(api.openVault).toHaveBeenCalledWith("/tmp/grove-s1208-si-first/Vault ", true);
+  expect(vault.path).toBe("/tmp/grove-s1208-si-first/Vault ");
 });
 
 it("opens no vault when the first-launch prompt is dismissed", async () => {
@@ -49,10 +57,11 @@ it("opens no vault when the first-launch prompt is dismissed", async () => {
 });
 
 it("does not ask when there is a last vault", async () => {
-  vi.mocked(api.lastVault).mockResolvedValue({ path: "/tmp/grove-s1208-si-last", name: "grove-s1208-si-last" });
-  const ask = vi.fn(async () => "/elsewhere");
+  vi.mocked(api.lastVault).mockResolvedValue({ path: "/tmp/grove-s1208-si-last ", name: "grove-s1208-si-last " });
+  const ask = vi.fn(async () => ({ path: "/elsewhere", exact: false }));
   const vault = new Vault(() => {}, async () => {});
   await vault.open(false, ask);
   expect(ask).not.toHaveBeenCalled();
-  expect(api.openVault).toHaveBeenCalledWith("/tmp/grove-s1208-si-last");
+  // The backend's own path, so exactly that folder (not a trimmed sibling).
+  expect(api.openVault).toHaveBeenCalledWith("/tmp/grove-s1208-si-last ", true);
 });
