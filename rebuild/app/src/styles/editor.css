@@ -252,6 +252,7 @@
   overflow: hidden;
 }
 .cm-editor .cm-tooltip.cm-link-suggest > ul {
+  min-width: min(250px, var(--link-menu-room, 250px));
   max-height: 300px;
   padding: 6.5px 4px;
   margin: 0;
@@ -336,9 +337,10 @@
   line-height: 15.6px;
   color: var(--text-muted);
 }
-/* Each hint stays whole; in a narrow pane they wrap onto lines of their own. */
+/* Each hint stays whole; in a narrow pane they wrap onto lines of their own, and one wider than the menu wraps inside. */
 .cm-link-suggest-footer > span {
-  white-space: nowrap;
+  display: inline-block;
+  max-width: 100%;
 }
 .cm-link-suggest-footer b {
   font-weight: 600;

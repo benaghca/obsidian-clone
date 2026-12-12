@@ -301,7 +301,7 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     const pane = paneOf(this.view), dom = this.view.dom;
     if (!pane) return null;
     const scale = dom.offsetWidth ? dom.getBoundingClientRect().width / dom.offsetWidth : 1;
-    return { pane, value: `${Math.max(160, Math.floor(pane.getBoundingClientRect().width / (scale || 1)) - 8)}px` };
+    return { pane, value: `${Math.max(1, Math.floor(pane.getBoundingClientRect().width / (scale || 1)) - 8)}px` };
   }
   private writeRoom(room: { pane: HTMLElement; value: string } | null) {
     if (room && room.pane.style.getPropertyValue("--link-menu-room") !== room.value) room.pane.style.setProperty("--link-menu-room", room.value);
@@ -374,7 +374,8 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
       });
     }
     if (query == null) { this.release(); return; }
-    this.writeRoom(this.measureRoom());
+    // Measured when a menu opens (the pane may have changed since); a menu that stays open re-measures in request().
+    if (!bracketQuery(update.startState)) this.writeRoom(this.measureRoom());
     this.request();
   }
 });

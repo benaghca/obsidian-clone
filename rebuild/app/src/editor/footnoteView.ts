@@ -458,15 +458,29 @@ function goBack(view: EditorView, n: number, ordinal: number, scope: ParentNode 
 
 const formatting = Decoration.mark({ class: "cm-formatting" });
 const defLabel = Decoration.mark({ class: "cm-footnote-def" });
+const BREAKS_ANYWHERE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 const keepTogether = Decoration.mark({ class: "cm-footnote-keep", inclusiveEnd: true });
 
 /** The word before a marker and the punctuation right after it, so a line never breaks between them and the number
  *  (the widget's buffers leave a break opportunity on both sides of it). Capped: a long unbroken token may still break. */
 function wordAround(doc: Text, from: number, to: number): { from: number; to: number } | null {
   const line = doc.lineAt(from);
-  const word = /\S*$/.exec(doc.sliceString(Math.max(line.from, from - 24), from))![0].length;
-  const tail = /^\S*/.exec(doc.sliceString(to, Math.min(line.to, to + 12)))![0].length;
-  return word || tail ? { from: from - word, to: to + tail } : null;
+  const before = doc.sliceString(Math.max(line.from, from - 96), from), after = doc.sliceString(to, Math.min(line.to, to + 48));
+  let start = before.length, end = 0;
+  // Whole characters (a surrogate pair is one). Where a script breaks between any two characters, only the one beside
+  // the marker belongs to it: the rest of the run can still wrap.
+  for (let n = 0; start > 0 && n < 24; n++) {
+    const unit = start > 1 && /[\uDC00-\uDFFF]/.test(before[start - 1]) && /[\uD800-\uDBFF]/.test(before[start - 2]) ? 2 : 1, ch = before.slice(start - unit, start);
+    if (/\s/.test(ch) || (BREAKS_ANYWHERE.test(ch) && n > 0)) break;
+    start -= unit;
+    if (BREAKS_ANYWHERE.test(ch)) break;
+  }
+  for (let n = 0; end < after.length && n < 12; n++) {
+    const unit = /[\uD800-\uDBFF]/.test(after[end]) && /[\uDC00-\uDFFF]/.test(after[end + 1] ?? "") ? 2 : 1, ch = after.slice(end, end + unit);
+    if (/\s/.test(ch) || BREAKS_ANYWHERE.test(ch)) break;
+    end += unit;
+  }
+  return start < before.length || end ? { from: from - (before.length - start), to: to + end } : null;
 }
 const defHide = Decoration.replace({ block: true });
 

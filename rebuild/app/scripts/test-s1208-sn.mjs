@@ -69,6 +69,31 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   await run(() => ws.setMode('live'));
   await sleep(300);
 
+  // A run of Han characters has a break between any two: only the character beside the marker stays with it, so the
+  // line still wraps and nothing runs past the editor. An emoji beside the marker is kept whole.
+  const HAN = '这是一个很长的中文句子用来检查标记的换行行为这是一个很长的中文句子用来检查标记的换行行为这里是结尾。';
+  await open('Notes/Han.md', `# 汉字\n\n${HAN}[^1]后面还有更多的汉字内容继续写下去直到行尾结束了吧。\n\n[^1]: 脚注。\n`, 300);
+  for (const mode of ['live', 'reading']) {
+    const rows = await run(async mode => {
+      ws.setMode(mode);
+      await new Promise(r => setTimeout(r, 300));
+      const box = ws.view.dom, out = [];
+      for (let w = 200; w <= 420; w += 4) {
+        box.style.width = `${w}px`;
+        ws.view.requestMeasure();
+        await new Promise(r => setTimeout(r, 60));
+        const keep = ws.view.dom.querySelector('.cm-footnote-keep'), sup = ws.view.dom.querySelector('sup.cm-footnote-ref');
+        const content = ws.view.contentDOM.getBoundingClientRect(), k = keep.getBoundingClientRect(), before = ws.view.coordsAtPos(ws.view.state.doc.toString().indexOf('[^1]') - 1);
+        out.push({ w, over: k.right > content.right + 1, apart: Math.abs(sup.getBoundingClientRect().top - before.top) > 14, chars: keep.textContent.length });
+      }
+      box.style.width = '';
+      return out;
+    }, mode);
+    const over = rows.filter(r => r.over), apart = rows.filter(r => r.apart);
+    check(over.length === 0 && apart.length === 0 && rows.every(r => r.chars <= 8), `${mode}: in Han text the marker stays on its character's line and nothing runs past the editor (${over.length} over, ${apart.length} apart, at most ${Math.max(...rows.map(r => r.chars))} characters kept)`);
+  }
+  await run(() => ws.setMode('live'));
+
   // ---- 2. The [[ menu's hint in a narrow split.
   await open('Notes/Grove launch.md', 'Launch plan.\n', 100);
   await open(HINT, '> [!note] Call\n> ', 300);
@@ -89,9 +114,33 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
       lines: Math.round((f.height - 17) / 15.6), rects, instant: cs.transitionDuration === '0s' && cs.animationName === 'none', text: foot.textContent,
     };
   });
+  // The menu's first frames, from the key that opens it: when it first shows, and whether it is already where it stays.
+  const timed = async label => {
+    await type('![');
+    await sleep(100);
+    await run(() => {
+      const rec = window.menuFrames = { key: 0, frames: [] };
+      const loop = () => {
+        const tip = document.querySelector('.cm-tooltip.cm-link-suggest');
+        if (tip?.querySelector('li')) { const r = tip.getBoundingClientRect(); rec.frames.push({ t: performance.now(), l: r.left, top: r.top, w: r.width, h: r.height }); }
+        if (performance.now() - rec.key < 600 || !rec.key) requestAnimationFrame(loop);
+      };
+      document.addEventListener('keydown', () => { rec.key = performance.now(); }, { capture: true, once: true });
+      requestAnimationFrame(loop);
+    });
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: '[', text: '[' });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: '[' });
+    await sleep(700);
+    const rec = await run(() => window.menuFrames);
+    const shown = rec.frames.filter(f => f.top > -1000);
+    const first = shown[0], last = shown[shown.length - 1];
+    check(!!first && first.t - rec.key < 250, `${label}: the menu shows ${first ? Math.round(first.t - rec.key) : 'never'} ms after its key`);
+    check(!!first && ['l', 'top', 'w', 'h'].every(k => Math.abs(first[k] - last[k]) <= 1), `${label}: it is drawn where it stays in the first frame it shows (${JSON.stringify(first)} then ${JSON.stringify(last)})`);
+    await type('Grove la');
+  };
   const open2 = async label => {
     await endOfNote();
-    await type('![[Grove la');
+    await timed(label);
     check(await wait(() => run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest li'))), `${label}: the menu is open`);
     await sleep(300);
     return hint();
@@ -114,5 +163,20 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   check(narrow.lines >= 2 && narrow.rects.every(p => p.l >= narrow.tip.l - 1 && p.r <= narrow.tip.r + 1), `every part of the hint is inside the menu, on ${narrow.lines} lines`);
   check(narrow.instant, 'the menu has no transition or animation');
   await press('Escape');
+  // A pane narrower than the menu's old 160px floor, and an editor scaled 2x in a pane of 300px (a Canvas card zoomed in):
+  // the menu is as wide as the room there is, and a hint wider than that wraps inside.
+  const tiny = async (label, setup, undo) => {
+    await run(setup);
+    await sleep(300);
+    await run(() => { ws.view.dispatch({ selection: { anchor: ws.view.state.doc.length } }); });
+    const at = await open2(label);
+    console.log(label, JSON.stringify(at));
+    check(at.tip.l >= at.leaf.l - 1 && at.tip.r <= at.leaf.r + 1, `${label}: the menu lies inside its pane (${at.tip.l}-${at.tip.r} in ${at.leaf.l}-${at.leaf.r})`);
+    check(at.rects.every(p => p.l >= at.tip.l - 1 && p.r <= at.tip.r + 1), `${label}: every part of the hint is inside the menu, on ${at.lines} lines`);
+    await press('Escape');
+    await run(undo);
+  };
+  await tiny('in a 150px pane', () => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = '150px'; }, () => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
+  await tiny('at 2x in a 300px pane', () => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = '300px'; const box = ws.view.dom.parentElement; box.style.transformOrigin = '0 0'; box.style.transform = 'scale(2)'; }, () => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; ws.view.dom.parentElement.style.transform = ''; });
 });
 console.log('test-s1208-sn: all passed');

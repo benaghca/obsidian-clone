@@ -671,3 +671,12 @@ test("a marker is kept with its word: the word before it and the punctuation aft
   // The marker the caret is on shows its source, and is not drawn: no mark for it. A marker with no word beside it has none.
   expect(kept(text.indexOf("[^a]") + 2)).toEqual(["more.[^a]"]);
 });
+
+test("a marker keeps whole characters, and in a script that breaks between any two only the one beside it", () => {
+  const text = "中文中文。[^a]中文 and 😀😀[^a]😀😀 end\n\n[^a]: The source.\n";
+  const kept = widgets(editor(text, text.length - 3).lp.decorations, text.length).filter((w) => w.class === "cm-footnote-keep").map((w) => text.slice(w.from, w.to));
+  expect(kept).toEqual(["。[^a]", "😀😀[^a]😀😀"]);
+  expect(kept.every((k) => [...k].join("") === k && !/[\uDC00-\uDFFF]/.test(k[0]) && !/[\uD800-\uDBFF]/.test(k[k.length - 1]))).toBe(true);
+  const han = "中文[^a]\n\n[^a]: x\n";
+  expect(widgets(editor(han, han.length - 2).lp.decorations, han.length).filter((w) => w.class === "cm-footnote-keep").map((w) => han.slice(w.from, w.to))).toEqual(["文[^a]"]);
+});
