@@ -1088,6 +1088,12 @@ pub fn dispose_if_empty(dir: &File) -> io::Result<bool> {
 /// listed (attributes only, which no sharing mode refuses; S1208 SF review r9: a budget never pairs
 /// one file's identity with another's size). `None`: it is gone, not a file, or another entry now.
 pub fn listed_len(dir: &File, listed: &Listed) -> io::Result<Option<u64>> {
+    Ok(listed_meta(dir, listed)?.map(|md| md.len()))
+}
+
+/// [`listed_len`] with the rest of the file's metadata (S1208 SF review r11: pruning checks the
+/// size and last-written time again before it removes the file).
+pub fn listed_meta(dir: &File, listed: &Listed) -> io::Result<Option<std::fs::Metadata>> {
     let file = match open_at(dir, &listed.name, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1096,7 +1102,7 @@ pub fn listed_len(dir: &File, listed: &Listed) -> io::Result<Option<u64>> {
     if !matches!(kind_of_open(&file)?, ChildKind::File) || !is_listed(&file, listed)? {
         return Ok(None);
     }
-    Ok(Some(file.metadata()?.len()))
+    Ok(Some(file.metadata()?))
 }
 
 /// The folder `name` in `dir`, held as [`hold_folders`] holds one ([`FILE_SHARE_FOLDER`]: no

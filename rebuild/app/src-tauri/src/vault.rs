@@ -653,9 +653,12 @@ impl Vault {
     /// r1). The note is moved aside, which takes exactly the file that was at the path, and that
     /// file is judged as the exchange judges the one it displaced:
     /// - It may go (the expected version, a text the editor holds, or one `preserve` stored): the
-    ///   restored bytes are published only while the path is free, then the aside is removed. A
-    ///   file created at the path meanwhile stays and the restore is a conflict; a set-aside
-    ///   expected version is stored first, or kept as a conflicted copy if that fails.
+    ///   restored bytes are published only while the path is free, then the aside is removed while
+    ///   the restored file is still held. A version the editor holds but that was not expected is
+    ///   stored again first (S1208 SF review r11: the copy the page stored earlier may be gone),
+    ///   and kept as a conflicted copy when that fails. A file created at the path meanwhile stays
+    ///   and the restore is a conflict; a set-aside expected or approved version is stored first,
+    ///   or kept as a conflicted copy if that fails.
     /// - Otherwise it is moved back while the path is free, else kept as a conflicted copy.
     ///
     /// The path is empty between the moves. If Grove stops there, the aside keeps the note and
@@ -720,28 +723,40 @@ impl Vault {
         let seen = version == expected && norm.as_deref() == Some(seen_norm);
         let approved_hit = norm.as_deref().is_some_and(|text| approved.iter().any(|item| item == text));
         // Whether this call stored the version set aside (S1208 SF review r10: on Windows the bridge's
-        // `preserve` keeps what it stored protected until this returns), as opposed to letting it go
-        // on the strength of `seen` or `approved`.
-        let stored_now = !(seen || approved_hit) && body.as_deref().is_some_and(|text| preserve(rel, text).is_ok());
+        // `preserve` keeps what it stored protected until this returns). An approved version that
+        // was not expected is stored too (review r11): the approval does not say a copy is still
+        // there. Only an expected version goes on the strength of `seen`. Linux, which comes here only
+        // when an exchange is refused (tests), keeps trusting an approved version as before.
+        let trust_approved = !cfg!(windows) && approved_hit;
+        let stored_now = !seen && !trust_approved && body.as_deref().is_some_and(|text| preserve(rel, text).is_ok());
         if !(seen || approved_hit || stored_now) {
             return put_back(staged, held, Some(version));
         }
-        match fsutil::publish_staged(staged, full) {
-            Ok(receipt) => {
-                #[cfg(test)]
-                fsutil::fire_step("restore-retire", full);
-                fsutil::retire(held);
+        match fsutil::publish_staged_kept(staged, full) {
+            Ok((receipt, published)) => {
+                // The restored file stays held until the version set aside is dealt with (S1208 SF
+                // review r11). An approved version this call could not store is kept as a copy.
+                if seen || stored_now || trust_approved {
+                    #[cfg(test)]
+                    fsutil::fire_step("restore-retire", full);
+                    fsutil::retire(held);
+                } else {
+                    held.keep(full).map_err(|err| kept_at(&err))?;
+                }
+                drop(published);
                 let md = receipt.metadata();
                 self.index.upsert_note(&self.root, rel, written, Stamp::of(md));
                 self.record_own(rel, md);
-                self.recovery_previous = Some((rel.to_string(), Some(existing)));
+                // The version actually set aside is the save's previous text (S1208 SF review r11).
+                self.recovery_previous = Some((rel.to_string(), Some(body.clone().unwrap_or(existing))));
                 Ok(NoteWrite::Saved)
             }
             // The restore failed: the version set aside is let go only when this call stored it, now
             // or above, so that a protected copy holds it (S1208 SF review r10); an expected or
             // approved version alone is not proof that it is anywhere else, and is kept as a copy.
+            // Only an expected (or, on Linux, approved) version has not been offered yet.
             Err(err) if taken(&err) => {
-                let stored = stored_now || body.as_deref().is_some_and(|text| preserve(rel, text).is_ok());
+                let stored = stored_now || ((seen || trust_approved) && body.as_deref().is_some_and(|text| preserve(rel, text).is_ok()));
                 if stored {
                     #[cfg(test)]
                     fsutil::fire_step("restore-retire", full);
@@ -4150,6 +4165,35 @@ mod tests {
         assert!(retired.get());
         assert_eq!(fs::read(&target).unwrap(), b"newer");
         assert!(asides_in(&dir.path).is_empty());
+    }
+
+    /// S1208 SF review r11 (Windows): a restore whose version on disk was on the approved list but not
+    /// the expected one, and that cannot store it in File recovery now, still restores, and keeps
+    /// that version as a conflicted copy instead of letting it go on the list's word. Compiled, not
+    /// run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_restore_keeps_an_approved_version_it_could_not_store_on_windows() {
+        let _hooks = SaveHooks;
+        let dir = tmp_dir("restore-approved-ok");
+        let note = dir.path.join("A.md");
+        fs::write(&note, "old\n").unwrap();
+        let mut vault = Vault::open(dir.path.clone()).unwrap();
+        let version = vault.note_version("A.md").unwrap().unwrap();
+        fs::write(&note, "approved text\n").unwrap();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&calls);
+        let mut refuse = move |_: &str, _: &str| -> Result<(), String> {
+            counted.set(counted.get() + 1);
+            Err("full".into())
+        };
+        let written = vault.write_note_expected("A.md", "restored\n", Some(version), &["approved text\n".into()], &mut refuse).unwrap();
+        assert!(matches!(written, NoteWrite::Saved));
+        assert_eq!(calls.get(), 1, "the version set aside was not offered to File recovery");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "restored\n");
+        let copies: Vec<_> = fs::read_dir(&dir.path).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("conflicted copy")).collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(fs::read_to_string(&copies[0]).unwrap(), "approved text\n");
     }
 
     /// S1208 SF review r10 (Windows): a restore whose version on disk was on the approved list (not

@@ -255,48 +255,65 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     to it, move it or delete it), so is every folder from the drive down to it, and File
     recovery's own pruning and expiry, on any thread, leave it even past the size budget. While
     that lasts, moving that note's history or clearing File recovery fails rather than wait. A
-    restore that fails because another file took the note's name lets the version it set aside
-    go only when it stored that version itself, under that protection; a version it was told it
-    may replace (the one it expected, or one the editor holds) is otherwise kept as a conflicted
-    copy.
+    restore lets the version it set aside go only when it is the version it expected, or when it
+    stored that version itself, under that protection. A version the editor holds but that was
+    not the one expected is stored again first (a copy stored earlier may be gone): if that
+    fails, the restore still goes ahead and that version is kept as a conflicted copy. A restore
+    that fails because another file took the note's name keeps the version it set aside as a
+    conflicted copy unless it stored it. The restored file stays held until the version set
+    aside is dealt with.
+  - *Pending versions and their records.* A pending version's capture and due times are kept in
+    one record (`pending.of`) together with the pending version's length and a checksum of its
+    bytes, written only once that version is in. Nothing judges a pending version by age unless
+    its record was written for exactly the bytes Grove holds: one put there by another program,
+    one left by a stop between a version and its record, and one an earlier build recorded are
+    never removed or given an old number, but kept as a snapshot under the time they are found
+    (and kept for the whole retention from then). The checksum is not cryptographic: a program
+    that writes a version with the same length and checksum on purpose can still pass.
   - *Recording.* A save's recording holds the note's pending version from before it decides
-    anything until it is replaced or removed through that hold. When the newest snapshot already
-    holds the text, that snapshot stays held until the pending version is gone. A new pending
-    version replaces exactly the one held, or goes in only while there is none; its time records
-    are written first, so a stop in between never leaves a new version with older times. The old
-    one waits at a temporary name until the new one is in, and goes back if it cannot go in.
-    After a crash, a later recording, restore or rename of that note's history (not a listing)
-    keeps such a leftover as a numbered snapshot once its process is gone; it is never removed,
-    and one that cannot be moved stays where it is.
-  - *Promotion and expiry.* A pending version's age comes from its time records, which Grove
-    writes before the version they belong to and reads again while it holds that version.
-    Promotion holds the version before it reads anything; one whose capture cannot be told is kept
-    as a snapshot rather than removed. Expiry reads the age without opening the version, then holds
-    it only while it is the version listed, and reads the age again through the hold: a version
-    put there in between (by another Grove or another program) stays. A version or snapshot
-    another program has open is left for a later pass, and listing File recovery goes on. The
-    records themselves are still written by name, so a program that rewrites them can make a
-    version look older than it is.
+    anything until it is replaced or removed through that hold. A held version its record does
+    not prove is kept as a snapshot first. When the newest snapshot already holds the text, that
+    snapshot stays held until the pending version is gone. A new pending version replaces exactly
+    the one held, or goes in only while there is none, and its record follows it. The old one
+    waits at a temporary name of its own until the new one is in, and goes back if it cannot go
+    in. After a crash, such a leftover is kept as a numbered snapshot under the time it is found
+    (its file time may be a sync program's) once its process is gone: at the next recording,
+    restore or rename of that note's history, and at every listing or maintenance pass. It is
+    never removed; one that cannot be held or moved stays, is logged, and is tried again on the
+    next pass. Only that exact temporary name is taken for one.
+  - *Promotion and expiry.* Promotion holds the pending version before it reads anything, and
+    publishes it under the capture its record proves, or removes it when the record proves it is
+    past the retention; one no record proves is kept as a snapshot as of then (while recording
+    is off it waits). Expiry reads the age from the record without opening the version, then holds
+    it only while it is the version listed, and removes it only when the record proves it. A
+    version or snapshot another program has open is left for a later pass, and listing File
+    recovery goes on (sizes are read through attribute-only opens, which no sharing refuses).
   - *Moving a note's history* after a rename moves the folder through a handle held from when it
     was found, or, when the new name already has a history, merges it file by file: each file is
     held while it is read and merged, and removed through that hold only once every file is done,
-    while the copy in the new history that keeps its text (the matching file, or the snapshot just
-    written) is held too, so neither can be replaced or removed in between; a file whose copy
-    cannot be held is left. The pending version merged is the one the old folder's listing saw
-    (one that arrived since stays there), and it goes with its own time records: they are copied
-    first, the version then moved or merged (a different one at the new name is kept as a snapshot
-    first), and the old records removed last, so a merge that stops part way can run again. Time
-    records with no pending version go. The old folder is removed only once empty, so a file put
-    there meanwhile, or one that is not File recovery's, stays with it.
-  - *Pruning* removes a snapshot or pending version only while the folder and the file are the
-    ones it counted, by identity, and counts each file's size through an open checked to be the
-    file listed. The total it remembers is let go before it removes anything, and kept only when
-    it counted every entry it listed and made every removal it chose; otherwise the next pass
-    counts again.
+    while the copy in the new history that keeps its bytes (the matching file, or the snapshot
+    just written) is held too, so neither can be replaced or removed in between; a file whose copy
+    cannot be held is left. Files are compared and copied byte for byte. Snapshots whose number
+    the new history does not have move first, keeping their numbers; colliding ones then take the
+    next free numbers. The pending version merged is the one the old folder's listing saw (one
+    that arrived since stays there). With none at the new name it moves in only while the name is
+    free, then its record follows it; with the same bytes there, the new name keeps the later
+    capture its records prove; with another version there, that one is kept as a snapshot first.
+    The old folder's records are removed only after its pending version is gone, so a merge that
+    stops part way can run again. The old folder is removed only once empty, so a file put there
+    meanwhile, or one that is not File recovery's, stays with it.
+  - *Pruning* counts each file's size and last-written time through an open checked to be the
+    file listed, and removes a snapshot or pending version only through a hold that keeps writers
+    out, and only while it is still the file counted, with the size and time counted (a pending
+    version also needs its record to prove the capture it was sorted by). The total it remembers
+    is let go before maintenance, expiry, promotion or a recovery changes anything, and kept only
+    when the pruning walk counted every entry it listed and made every removal it chose;
+    otherwise the next pass counts again.
   - Its temporary files carry this PC's tag and process, and only this PC's whose process is gone
     are cleaned up. Clearing File recovery removes everything below its folder, each entry checked
-    to be the one listed. Still by name: its small time records (`clock`, `pending.at`,
-    `pending.due`), which are replaced and removed by name.
+    to be the one listed. Still by name: its small records (`clock`, `pending.of`), which are
+    replaced and removed by name; `pending.at` and `pending.due` from earlier builds are no longer
+    read, and go with their pending version.
   - *Names starting with `~`.* A note whose name starts with `~` has its history kept under the
     encoded name File recovery reads (`~~A.md` for `~A.md`). One an earlier Windows build wrote
     under the raw name is moved there the next time that note's history is read, written or moved,
@@ -304,7 +321,8 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     told from another note's encoded one): a raw history with such a part anywhere in its path is
     left, and lists under the name its parts decode to. Until a raw history is moved, a snapshot
     number it shares with the encoded one is listed once, as the encoded one's, which is what
-    reading that number returns.
+    reading that number returns; the raw one's other numbers keep their numbers when it is moved,
+    and the shared ones take new numbers.
 - **Settings files** (`.grove` and new `.obsidian` files) are staged the same way: a temporary
   file created only while its name is free, held, and put in or removed through its handle, so a
   temporary file Grove did not make is never removed. A `.grove` settings file is Grove's own and

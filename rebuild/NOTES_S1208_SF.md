@@ -1664,7 +1664,218 @@ Windows only, except `queue_exit`'s one changed unwrap.
 - A reader that does not share deletion still blocks the pending hold, attachment replacement and
   permanent delete of that file.
 
+## Review r11 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r11.md` (static, of f796b389). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 356 passed, 0 failed, 7 ignored; the same 363 test names as r10; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed since 07e9249 |
+
+The common cause of Blockers 1, 2 and 4 was that a pending body's times were not tied to that
+body. On Windows a pending body's capture and due times now live in one record, `pending.of`:
+`"{at} {due} {len} {fnv1a-64:016x}"`, written by `bind_pending` only after the body it describes
+is in place.
+
+`bound_times(dir, bytes)` returns the times only when the record's length and seal match the
+bytes read through Grove's hold on the body. Everything that judges a pending body by age uses
+it. A body with no matching record is "unproven":
+- it may be another program's;
+- it may be left by a stop between a body and its record;
+- it may come from a pre-r11 build, whose `pending.at` and `pending.due` are no longer read.
+
+An unproven body is never removed and never given a record's number. It is kept as a snapshot
+under the current time. Windows no longer writes `pending.at`/`pending.due`; they are removed with
+their body (`PENDING_RECORDS`). FNV-1a is not cryptographic: it detects substitution and stale
+records, not a deliberate forgery of the same length and seal (gap).
+
+**Blocker 1, age authorised deleting the wrong body.**
+- Expiry prefilters on the record without opening the body. It then holds the listed body,
+  reads it through the hold, and removes it only when `bound_times` proves it past the cutoff.
+  A body substituted before or after the listing, keeping the old record, is left, on every
+  pass.
+- Promotion holds the body, then takes its times only from `bound_times`. A proven body follows
+  the old rules: wait until due, remove when past retention, otherwise publish under its proven
+  capture. An unproven body is published as a snapshot dated now (or left if larger than the note
+  limit).
+- The due-minus-interval fallback (`pending_captured`) is now Linux-only.
+- A writer that loses the no-replace publish never writes a record, because the record follows
+  the body.
+
+Tests (Windows only, compiled, not run):
+- `a_pending_body_put_in_place_of_an_expired_one_is_kept_on_windows`: only the body is
+  replaced, before maintenance lists anything.
+- The r10 expiry fixture's final assertion now checks the body is never deleted: it is kept as
+  a snapshot dated that maintenance, and stays through a second pass.
+
+**Blocker 2, partial merges.** `merge_pending` now binds a record only to the body actually
+committed, and compares bytes:
+- **No body at the destination:** the destination's stray records are removed, the body is
+  renamed in no-replace, and its record is bound after. If a competing body wins the name, the
+  source is left whole.
+- **Same bytes:** the destination keeps the later proven capture. An older source never
+  overwrites it.
+- **Different bytes:** the destination body is kept as a snapshot first (under its proven
+  capture, or now), then replaced with the source body, then the source record is bound.
+- The source's records are removed by `merge_moving` only after the source body is disposed,
+  and only while the source has no pending body (`remove_pending_records`).
+
+A retry after any stop therefore sees, at worst, an unproven body, which is kept.
+`copy_pending_time` is Linux-only. Test (Windows only, compiled, not run):
+`a_pending_merge_keeps_the_destination_capture_it_cannot_improve_on_windows`. It covers an older
+equal source, and a source whose record is stale (written for other bytes). Both times the
+destination's record is unchanged, and maintenance keeps the body.
+
+**Blocker 3, recovery used the file time.** `keep_old_body` now numbers the recovered body from
+`now_ms()`, so it is kept for the whole retention from when it was found. The id search starts
+there (a test step, `old-body-id`, names the first candidate). The r10 test now checks the id is
+at least the start time, and a new test covers the rest:
+`a_recovered_pending_body_is_kept_for_the_whole_retention_on_windows`.
+- A leftover aged 30 days with a one-day retention survives the same call's pruning.
+- With its first number occupied, it takes the next and both stay.
+- A `.clock.old` dead temp is removed as an ordinary temp, not taken for history.
+
+**Blocker 4, duplicate recording.** Windows `record_locked` reads the held pending body. If its
+record does not prove it, `keep_unproven` keeps it as a snapshot first (or holds the newest
+snapshot if that already has those bytes) before any branch reuses or clears the slot. This
+covers the duplicate, due and interval branches. A proven body is this note's own earlier capture
+and is superseded as on Linux. Test (Windows only, compiled, not run):
+`a_duplicate_recording_keeps_a_pending_body_it_did_not_record_on_windows`.
+- A body substituted in place becomes a snapshot. As the newest snapshot it makes the save a
+  pending version rather than a duplicate.
+- A body Grove recorded itself is still dropped.
+
+**Blocker 5, a successful restore trusted the approval.** In `restore_moving_aside` on Windows,
+`stored_now` is now attempted for every version that was not the expected one, approved or not.
+On a successful publish:
+- the aside is retired only if it was the expected version or this call stored it;
+- an approved version that could not be stored is kept as a conflicted copy (`held.keep`).
+
+The publish uses the new `fsutil::publish_staged_kept`, which returns the held handle on Windows,
+and that handle is dropped only after the aside is retired or kept. `recovery_previous` is now
+the body actually set aside, so the queued save's previous text is that body. On a taken
+publish, only an expected version gets its first `preserve` there (no second call for an
+approved one). Test (Windows only, compiled, not run):
+`a_restore_keeps_an_approved_version_it_could_not_store_on_windows`. Result: `Saved`, one
+`preserve` call, the restored text in place, and the approved text in exactly one conflicted
+copy.
+
+**Blocker 6, pruning acted on a stale file.**
+- Windows `account_tree` records each charge's size and last-written time (`Charge::stamp`)
+  through the new `win::listed_meta` (attributes-only, checked against the listing).
+- A pending body is sorted by its record's capture. One with no record sorts as newest
+  (`u64::MAX`).
+- Removal holds the file with `hold_file_at`, which shares reading only, so writers are
+  excluded. It then requires the same identity and the same stamp. A pending body also needs
+  `bound_times` to prove the capture it was sorted by. Anything else is skipped, and the total
+  is forgotten.
+- The numbered removal no longer uses `remove_file_keyed`'s write-sharing open.
+
+Test (Windows only, compiled, not run):
+`pruning_leaves_a_snapshot_rewritten_after_it_was_counted_on_windows`. At the new `prune-chosen`
+step the counted snapshot is rewritten in place, and it survives.
+
+**Should-fix 1, fixtures.** Covered by the tests above: the second-pass expiry assertion,
+substitution before the first listing, stale records after a partial merge, and a recovered body
+with an old file time.
+
+Shared tests that planted a pending body by hand now use `plant_pending`, which writes the same
+`pending.snap`/`pending.at`/`pending.due` as before, and on Windows also the binding record. One
+merge test checks `pending.of` on Windows instead of `pending.at`/`pending.due` (its Linux
+assertions are unchanged under `cfg(not(windows))`). The r10 merge-times test now checks
+`pending.of`.
+
+**Should-fix 2, leftovers outside housekeeping.**
+- Every Windows maintenance or listing walk now runs the sweep in each folder it visits
+  (`sweep_found` in `expire_tree`), so leftovers are retried there too.
+- One that cannot be held or moved is logged (`eprintln!`) and stays.
+- Only the exact stem `pending.snap.old` (r9 and r10 names) or `pending.snap.old-{n}` is
+  recovered (`is_old_body`).
+- `replace_held` now names each aside with a per-call counter, so a leftover never blocks the
+  next replacement in that process.
+
+**Should-fix 3, busy numbered files in listing.** Windows `collect_marked` walks `list_ids_at`
+and reads sizes through `listed_len` (attributes-only). `file_len` is now Linux-only.
+
+**Should-fix 4, ledger order.**
+- Windows `scan_locked` calls `forget_ledger` before expiry, promotion and recoveries; pruning's
+  full walk makes the total known again.
+- Recording's due branch counts the new snapshot right after it is published.
+- Sweeps from recording, preserve and relocation forget the total when they recover a body
+  (`sweep_tmps(dir, root)`).
+
+`adopt_legacy` and Windows `relocate_in` take the history root for this.
+
+**Should-fix 5, legacy ids.** `merge_moving` now moves every snapshot whose number the
+destination lacks before any colliding one. A collider's fresh number can then never be a number
+another raw snapshot still had, and an advertised raw id reads the same version after adoption.
+
+**Should-fix 6, lossy merge.** Numbered and pending merges now compare and copy exact bytes:
+- `read_held_bytes` reads from the start through the hold;
+- `write_snap_held` takes bytes;
+- `newest_held` returns bytes.
+
+**Nit.** The doc comment of `restore_moving_aside` now describes expected and approved versions
+on both the success and failed-publish paths.
+
+### Linux unchanged
+
+Every production change is behind `#[cfg(windows)]` or is a Linux no-op:
+- history:
+  - `pending_captured`, `copy_pending_time` and `file_len` only gain `#[cfg(not(windows))]`;
+  - `drop_obsolete_meta`'s list is the same on Linux;
+  - `relocate_locked` calls the same Linux `relocate_in`.
+- fsutil: `publish_staged_kept` on Linux is `publish_staged` with `None`.
+- vault: `restore_moving_aside` runs on Linux only in tests (the refused-exchange path).
+  - `trust_approved` (`!cfg!(windows) && approved_hit`) keeps Linux's rule there: an approved
+    version is not stored again and is retired. The first run of the Linux suite showed this was
+    needed: `a_restore_without_an_exchange_moves_the_note_aside_and_judges_it` asserts "a text
+    the editor already holds is not stored again".
+  - The published handle is `None` on Linux.
+  - `recovery_previous` is now the set-aside body (on Linux too, for that test-only path).
+
+Tests:
+- `plant_pending` writes the same files on Linux.
+- The one shared merge test keeps its Linux assertions.
+
+Linux `cargo test` runs the same 363 tests as r10, all passing.
+
+### Gaps
+
+- None of the Windows tests have run on Windows; they compile for both Windows targets.
+- `pending.of` binds times by length and a 64-bit FNV-1a seal, not a cryptographic hash, and is
+  written by name.
+- Pending bodies from earlier builds (no `pending.of`) are kept as snapshots dated when they are
+  first judged, instead of keeping their recorded age.
+- While recording is off, an unproven pending body is neither promoted nor expired; it waits.
+- A leftover body that stays busy, carries another PC's tag, or belongs to a reused PID stays
+  hidden, and is only logged. There is no global bound on such leftovers.
+- `clock`, `pending.of` and the shared temps are still written and removed by name, and a busy
+  `pending.of` makes that maintenance pass fail.
+- A same-size rewrite that also restores the counted last-written time before pruning holds the
+  file can still pass the stamp check.
+- Raw (pre-r9 Windows) histories with a part starting with `~~` or `~.` are still left.
+- A reader that does not share deletion still blocks the pending hold, attachment replacement and
+  permanent delete of that file.
+
 ## Line counts
+
+Review r11 commit against f796b389 (`git diff --numstat f796b389 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `src-tauri/src/history.rs` (tests included) | 602 | 197 |
+| `src-tauri/src/vault.rs` (tests included) | 57 | 13 |
+| `src-tauri/src/fsutil.rs` | 11 | 0 |
+| `src-tauri/src/win.rs` | 7 | 1 |
+| `rebuild/app/WINDOWS.md` | 55 | 37 |
+| **total** | **732** | **248** |
+
+Net +484 for r11, plus this notes file.
 
 Review r10 commit against c423279 (`git diff --numstat c423279 -- rebuild/app`):
 

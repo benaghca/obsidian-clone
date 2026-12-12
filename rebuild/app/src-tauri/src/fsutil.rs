@@ -938,6 +938,17 @@ pub fn publish_staged(staged: Staged, path: &Path) -> io::Result<WriteReceipt> {
     publish_staged_held(staged, path).map(|(receipt, _)| receipt)
 }
 
+/// [`publish_staged`], with the published file's handle on Windows, still held (no other program
+/// can write to it, move it or delete it while it is open; S1208 SF review r11), for a caller that
+/// lets an earlier version go on the strength of this one being in. Elsewhere `None`: the file is
+/// published as [`publish_staged`] publishes it.
+pub fn publish_staged_kept(staged: Staged, path: &Path) -> io::Result<(WriteReceipt, Option<fs::File>)> {
+    #[cfg(windows)]
+    return publish_staged_held(staged, path).map(|(receipt, file)| (receipt, Some(file)));
+    #[cfg(not(windows))]
+    publish_staged(staged, path).map(|receipt| (receipt, None))
+}
+
 /// Windows [`publish_staged`], which also returns the published file's handle, still held (no other
 /// program can write to it, move it or delete it while it is open; S1208 SF review r10).
 #[cfg(windows)]
