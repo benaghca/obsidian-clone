@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { editCanvas, retargetFileCards } from "./document";
+import { applyFileMoves, editCanvas, filePathMoves, retargetFileCards } from "./document";
 import { readCanvas } from "./model";
 
 test("color edits preserve record order and unknown fields; default removes only color", () => {
@@ -116,4 +116,28 @@ test("a moved file's cards follow it; every other byte of the board stays (S1208
   expect(retargetFileCards('{"nodes":[{"type":"file","file":"People/Ada.md"}', "People/Ada.md", "X.md")).toBeNull();
   expect(retargetFileCards('["People/Ada.md"]', "People/Ada.md", "X.md")).toBeNull();
   expect(retargetFileCards('{"other":[{"type":"file","file":"People/Ada.md"}]}', "People/Ada.md", "X.md")).toBeNull();
+});
+
+test("a change that only moves file cards is told apart from any other change (S1208 SK review r3)", () => {
+  const before = '{"nodes":[{"id":"a","type":"file","file":"Old.md","x":0},{"id":"b","type":"file","file":"Pic.png"},{"id":"c","type":"file","file":"Old.md"}],"edges":[]}';
+  const moved = before.replaceAll('"Old.md"', '"New.md"');
+  expect([...filePathMoves(before, moved)!]).toEqual([["Old.md", "New.md"]]);
+  expect(filePathMoves(before, before)!.size).toBe(0);
+  // Any other byte, an added card, one path going two ways, or a chain is not only a move.
+  expect(filePathMoves(before, moved.replace('"x":0', '"x":5'))).toBeNull();
+  expect(filePathMoves(before, moved.replace('"edges":[]', '"edges":[{"id":"e"}]'))).toBeNull();
+  expect(filePathMoves(before, before.replace('"file":"Old.md","x"', '"file":"A.md","x"').replace('"file":"Old.md"}', '"file":"B.md"}'))).toBeNull();
+  expect(filePathMoves(before, before.replace('"Old.md"', '"Pic.png"').replace('"Pic.png"}', '"Other.png"}'))).toBeNull();
+  expect(filePathMoves(before, "not a board")).toBeNull();
+  // The moves are applied to other text by path: an unsaved card added on the old path moves too.
+  const mine = before.replace('"edges":[]', '"edges":[],"x":1').replace(']', ',{"id":"d","type":"file","file":"Old.md"}]');
+  expect(JSON.parse(applyFileMoves(mine, new Map([["Old.md", "New.md"]]))!).nodes.map((n: { file: string }) => n.file)).toEqual(["New.md", "Pic.png", "New.md", "New.md"]);
+  expect(applyFileMoves(moved, new Map([["Old.md", "New.md"]]))).toBeNull();
+});
+
+test("a partial change patches only the fields it names (S1208 SK review r3)", () => {
+  const source = JSON.stringify({ nodes: [{ id: "t", type: "text", text: "old", x: 1, y: 2, width: 500, height: 90, color: "3" }], edges: [{ id: "e", fromNode: "t", toNode: "t", label: "keep" }] });
+  const next = JSON.parse(editCanvas(source, [{ id: "t", text: "new" } as never], undefined, [], [{ id: "e", label: "edited" } as never, { id: "gone", label: "x" } as never]));
+  expect(next.nodes[0]).toEqual({ id: "t", type: "text", text: "new", x: 1, y: 2, width: 500, height: 90, color: "3" });
+  expect(next.edges).toEqual([{ id: "e", fromNode: "t", toNode: "t", label: "edited" }]);
 });

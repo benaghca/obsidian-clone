@@ -11,7 +11,8 @@ export function editCanvas(source: string, changed: CanvasNode[], deleted = new 
   if (Array.isArray(data.nodes)) data.nodes = data.nodes.filter((n: CanvasNode | null) => !n || !deleted.has(n.id)).map((n: CanvasNode | null) => {
     const next = n && changes.get(n.id);
     if (next) {
-      for (const key of ["x", "y", "width", "height"] as const) if (n[key] !== next[key]) n[key] = next[key];
+      // Only the fields a change names are patched: a card's other fields stay as the board has them.
+      for (const key of ["x", "y", "width", "height"] as const) if (key in next && n[key] !== next[key]) n[key] = next[key];
       if ("color" in next && n.color !== next.color) { if (next.color === undefined) delete n.color; else n.color = next.color; }
       if (typeof next.text === "string" && n.text !== next.text) n.text = next.text;
       if (n.type === "group") for (const key of ["background", "backgroundStyle"] as const) if (key in next) { if (next[key]) n[key] = next[key]; else delete n[key]; }
@@ -30,7 +31,7 @@ export function editCanvas(source: string, changed: CanvasNode[], deleted = new 
     if (!Array.isArray(data.edges)) data.edges = [];
     for (const edge of edges) {
       const index = data.edges.findIndex((e: CanvasEdge | null) => e?.id === edge.id);
-      if (index < 0) { data.edges.push(edge); continue; }
+      if (index < 0) { if (edge.fromNode && edge.toNode) data.edges.push(edge); continue; } // a patch of an edge deleted meanwhile is dropped
       let old = data.edges[index];
       const keys = ["fromNode", "fromSide", "toNode", "toSide", "fromEnd", "toEnd", "color", "label"] as const;
       for (const key of keys) if (key in edge) {
@@ -70,6 +71,49 @@ export function retargetFileCards(source: string, from: string, to: string): str
 }
 
 interface FileCard { path: string; start: number; end: number }
+
+/**
+ * The moves of file cards (old path to new path) that turn `before` into `after`, when that is all
+ * that differs between them: every other byte is the same. Empty when they are equal. Null when
+ * anything else differs, when one path goes two ways, or when a new path is also an old one
+ * (S1208 SK review r3).
+ */
+export function filePathMoves(before: string, after: string): Map<string, string> | null {
+  if (before === after) return new Map();
+  let a: FileCard[], b: FileCard[];
+  try { a = fileCards(before); b = fileCards(after); } catch { return null; }
+  if (a.length !== b.length) return null;
+  const blank = (text: string, cards: FileCard[]) => {
+    let out = "", at = 0;
+    for (const card of cards) { out += text.slice(at, card.start) + '""'; at = card.end; }
+    return out + text.slice(at);
+  };
+  if (blank(before, a) !== blank(after, b)) return null;
+  const moves = new Map<string, string>();
+  for (let k = 0; k < a.length; k++) {
+    const from = a[k].path, to = b[k].path;
+    if (from === to) continue;
+    if (moves.has(from) && moves.get(from) !== to) return null;
+    moves.set(from, to);
+  }
+  for (const to of moves.values()) if (moves.has(to)) return null;
+  return moves;
+}
+
+/** `text` with each file card on a path in `moves` put on its new path; null when none is. */
+export function applyFileMoves(text: string, moves: ReadonlyMap<string, string>): string | null {
+  if (!moves.size) return null;
+  let cards: FileCard[];
+  try { cards = fileCards(text); } catch { return null; }
+  let out = text, moved = false;
+  for (const card of cards.reverse()) {
+    const to = moves.get(card.path);
+    if (to === undefined) continue;
+    out = out.slice(0, card.start) + JSON.stringify(to) + out.slice(card.end);
+    moved = true;
+  }
+  return moved ? out : null;
+}
 
 /** Where the `file` string of each file card in the top-level `nodes` array is in `text`. */
 function fileCards(text: string): FileCard[] {

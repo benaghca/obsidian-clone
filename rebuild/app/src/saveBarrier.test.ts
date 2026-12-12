@@ -6,17 +6,18 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "./api";
 import { discardCanvases } from "./canvas/pending";
 import { attachDrawing, discardDrawings } from "./drawing/pending";
-import { deleteFile, renameFile, updateNoteText } from "./fileOps";
+import { deleteFile, keepCanvasCopy, renameFile, updateNoteText } from "./fileOps";
 import { trackWork } from "./editGate";
 import { updateLinks } from "./links/update";
 import { NoteEditors } from "./noteEditors";
-import { installPathBarrier, usePathPeers } from "./pathBarrier";
+import { coordinatePaths, installPathBarrier, usePathPeers } from "./pathBarrier";
 import { sealWrites, unsealWrites, writesSealed } from "./saveSeal";
 import { type EventBus } from "./vaultSwitch";
 import { resetBackendRootForTests } from "./vaultRoot";
 import { resetHoldsForTests } from "./holdDrain";
 import { resetHandoffForTests } from "./vaultWrite";
 import { settings } from "./settings/store";
+import { notice } from "./shell/notice";
 import {
   commitVaultSwitch,
   createVaultCoordinator,
@@ -26,6 +27,7 @@ import {
 } from "./vaultSwitch";
 import type { Workspace } from "./workspace";
 
+vi.mock("./shell/notice", () => ({ notice: vi.fn() }));
 vi.mock("./api", () => ({
   isTauri: false,
   api: {
@@ -374,50 +376,42 @@ test("a pop-out's unsent edit is flushed before this window renames the file", a
   expect(renamed).toBeGreaterThan(wrote);
 });
 
-test("a rename saves another window's pending edit of a board showing the file before the board follows (S1208 SK review r2)", async () => {
-  // The board is not under the renamed path, so the rename's own hold does not cover it. Before,
-  // this window wrote the board over the disk text, and the other window then dropped its edit
-  // when told the board changed. Now the other window saves it first, and the move is applied to
-  // the board with that edit in it, written only over the version that was read.
-  const bus = localSaveBus();
-  const BOARD = "Boards/Week.canvas";
-  const disk = new Map<string, { text: string; v: number }>();
-  const put = (path: string, text: string) => disk.set(path, { text, v: (disk.get(path)?.v ?? 0) + 1 });
-  put(BOARD, '{"nodes":[{"id":"a","type":"file","file":"Old.md"}],"edges":[]}');
-  let pending: string | null = '{"nodes":[{"id":"a","type":"file","file":"Old.md"},{"id":"b","type":"text","text":"from the peer"}],"edges":[]}';
-  const order: string[] = [];
+test("a board's conflicted copy is in the write journal before the call returns (S1208 SK review r3)", () => {
+  const ws = { vault: { isFolder: () => false, files: [{ path: "Week.canvas" }], notes: [], fileEpoch: () => 0 } } as unknown as Workspace;
+  sealWrites(); // the backend can't take it now: it must still be kept
+  keepCanvasCopy(ws, "Week.canvas", '{"nodes":[{"id":"mine"}]}');
+  expect([...handoffDisk.values()].some((value) => value.includes('{\\"nodes\\":[{\\"id\\":\\"mine\\"}]}') && value.includes("Week (conflicted copy"))).toBe(true);
+  unsealWrites();
+});
+
+test("a peer that took a hold is released when the hold could not be sent to every window (S1208 SK review r3)", async () => {
+  const inner = localSaveBus();
+  const bus: EventBus = {
+    listen: (event, handler) => inner.listen(event, handler),
+    // The hold reaches the peer, then the send fails (another window could not be reached).
+    emit: async (event, payload) => { await inner.emit(event, payload); if (event === "grove-path-hold") throw new Error("send failed"); },
+  };
+  const released = vi.fn();
+  await installPathBarrier({ hold() {}, release: released, flush: async () => true, retarget() {}, discard() {} }, { bus, self: "note-1" });
+  usePathPeers({ bus, others: ["note-1", "note-2"], self: "main" });
+  const run = vi.fn(async () => true);
+  expect(await coordinatePaths("A.md", "B.md", run)).toBe(false);
+  expect(run).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(released).toHaveBeenCalled());
+});
+
+test("a peer that took a hold still hears it ended when acks can't be heard (S1208 SK review r3)", async () => {
+  const inner = localSaveBus();
+  const bus: EventBus = {
+    listen: (event, handler) => event === "grove-path-done-ack" ? Promise.reject(new Error("no listener")) : inner.listen(event, handler),
+    emit: (event, payload) => inner.emit(event, payload),
+  };
+  const released = vi.fn(), retargeted = vi.fn();
+  await installPathBarrier({ hold() {}, release: released, flush: async () => true, retarget: retargeted, discard() {} }, { bus, self: "note-1" });
   usePathPeers({ bus, others: ["note-1"], self: "main" });
-  await installPathBarrier({
-    hold() {},
-    release() {},
-    flush: async (under) => {
-      if (under(BOARD) && pending !== null) { order.push("peer saves its edit"); put(BOARD, pending); pending = null; }
-      return true;
-    },
-    retarget() {},
-    discard() {},
-    cards: (path, from, to) => { order.push(`peer moves the cards of ${path}: ${from} to ${to}`); },
-  }, { bus, self: "note-1" });
-  vi.mocked(api.readNote).mockImplementation(async (path: string) => disk.get(path)?.text ?? "");
-  vi.mocked(api.noteVersion).mockImplementation(async (_vault: string, path: string) => {
-    const at = disk.get(path);
-    return at ? { version: { mtime_ms: at.v, size: at.text.length, dev: 1, ino: 1 }, text: at.text } : null;
-  });
-  vi.mocked(api.writeNote).mockImplementation(async (path: string, text: string, expected?: { mtime_ms: number }) => {
-    if (path !== BOARD) return;
-    if (expected && expected.mtime_ms !== disk.get(path)?.v) throw new Error("note-changed-on-disk");
-    order.push("board follows the move");
-    put(path, text);
-  });
-  const ws = {
-    ...renameWs(editors(), "Old.md"),
-    vault: { isFolder: () => false, files: [{ path: "Old.md" }, { path: BOARD }], notes: [], fileRefs: () => [{ path: "New.md" }, { path: BOARD }], written() {} },
-  } as unknown as Workspace;
-  await renameFile(ws, "Old.md", "New");
-  await vi.waitFor(() => expect(order).toContain("board follows the move"));
-  expect(order).toEqual([`peer moves the cards of ${BOARD}: Old.md to New.md`, "peer saves its edit", "board follows the move"]);
-  const board = JSON.parse(disk.get(BOARD)!.text) as { nodes: { file?: string; text?: string }[] };
-  expect(board.nodes.map((n) => n.file ?? n.text)).toEqual(["New.md", "from the peer"]);
+  expect(await coordinatePaths("A.md", "B.md", async () => true)).toBe(true);
+  expect(retargeted).toHaveBeenCalledTimes(1);
+  expect(released).toHaveBeenCalledTimes(1);
 });
 
 test("a board saved or deleted elsewhere just before the move's write keeps that version (S1208 SK review r2)", async () => {
@@ -462,6 +456,25 @@ test("a board saved or deleted elsewhere just before the move's write keeps that
   expect(JSON.parse(disk.get(SAVED)!.text).nodes.map((n: { file?: string; text?: string }) => n.file ?? n.text)).toEqual(["New.md", "saved elsewhere"]);
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(disk.has(GONE)).toBe(false);
+});
+
+test("a board too large to update is reported, not counted as updated (S1208 SK review r3)", async () => {
+  usePathPeers({ bus: localSaveBus(), others: [], self: "main" });
+  const BIG = "Boards/Big.canvas";
+  const big = JSON.stringify({ nodes: [{ id: "a", type: "file", file: "Old.md" }], edges: [] });
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => path === BIG ? big : "");
+  // Over note_version's limit: a version, no text.
+  vi.mocked(api.noteVersion).mockImplementation(async () => ({ version: { mtime_ms: 1, size: 2 << 20, dev: 1, ino: 1 }, text: null }) as never);
+  vi.mocked(api.writeNote).mockResolvedValue(undefined);
+  vi.mocked(notice).mockClear();
+  const ws = {
+    ...renameWs(editors(), "Old.md"),
+    vault: { isFolder: () => false, files: [{ path: "Old.md" }], notes: [], fileRefs: () => [{ path: "New.md" }, { path: BIG }], written() {} },
+  } as unknown as Workspace;
+  await renameFile(ws, "Old.md", "New");
+  await vi.waitFor(() => expect(notice).toHaveBeenCalled());
+  expect(vi.mocked(notice).mock.calls[0][0].join(" ")).toContain("Big.canvas (too large to update)");
+  expect(vi.mocked(api.writeNote).mock.calls.some(([path]) => path === BIG)).toBe(false);
 });
 
 test("a vault switch waits for an accepted link update that is between its writes", async () => {

@@ -4,8 +4,8 @@ import { markdownLanguage } from "@codemirror/lang-markdown";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { api } from "../api";
-import { deliverForeignChange } from "../vaultRoot";
-import { pathHeld } from "../holdDrain";
+import { pageOwnsDisk } from "../vaultRoot";
+import { keepCanvasCopy } from "../fileOps";
 import { editsFrozen } from "../editGate";
 import { commands } from "../commands";
 import { IMAGE_EXT, embedPart } from "../editor/embeds";
@@ -37,7 +37,7 @@ import { canvasWork } from "./work";
 import { canvasBodies } from "./bodies";
 import { linkFrameBody } from "./linkFrame";
 import { canvasEdges } from "./edges";
-import { attachCanvas, plainText, trackCanvas } from "./pending";
+import { attachCanvas, boardChanged, trackCanvas, useCanvasCopies } from "./pending";
 
 const NS = "http://www.w3.org/2000/svg";
 function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>, ...children: SVGElement[]) {
@@ -66,26 +66,44 @@ function withoutBlockIds(text: string) {
   });
 }
 export function createCanvasView(ws: Workspace, path: string, group: Group, tab: Tab) {
+  useCanvasCopies((file, text) => keepCanvasCopy(ws, file, text));
   const host = ws.editors.viewOf(group).state.facet(editorHost)!;
   const world = h("div", { class: "canvas-world" });
   const el = h("div", { class: "view-content canvas-view", "aria-label": "Canvas", tabindex: "0" }, world);
   let gone = false, generation = 0, loading = 0, source = "";
-  // The board on disk as this page last read or wrote it, with any move it has taken since; null
-  // when not known. A held edit is kept for a change on disk that is exactly this (S1208 SK r2).
-  let disk: string | null = null;
-  let undo: string[] = [], redo: string[] = [];
+  // Files moved while this view was open. Each undo or redo step records how many it has already
+  // seen, and takes only the later ones when it is used (S1208 SK review r2, r3).
+  const moves: ((text: string) => string | null)[] = [];
+  interface Step { text: string; seen: number }
+  const step = (text = source): Step => ({ text, seen: moves.length });
+  const stepText = (item: Step) => moves.slice(item.seen).reduce((text, change) => change(text) ?? text, item.text);
+  let undo: Step[] = [], redo: Step[] = [];
+  // Each card and edge as the last draw showed it or this view last committed it. An edit saves only
+  // the fields it changed since, so a newer board under an open editor or a gesture keeps its other
+  // fields (S1208 SK review r3).
+  let drawnNodes = new Map<string, CanvasNode>(), drawnEdges = new Map<string, CanvasEdge>();
+  const patch = <T extends { id: string }>(item: T, drawn: Map<string, T>): T => {
+    const was = drawn.get(item.id);
+    if (!was) { drawn.set(item.id, structuredClone(item)); return item; }
+    const out: Record<string, unknown> = { id: item.id };
+    for (const [key, value] of Object.entries(item)) if (key !== "id" && JSON.stringify(value) !== JSON.stringify((was as Record<string, unknown>)[key])) out[key] = value;
+    for (const key of Object.keys(was)) if (!(key in item)) out[key] = undefined;
+    // What this view now holds for it: a later commit that sets a field back is still a change.
+    drawn.set(item.id, structuredClone(item));
+    return out as T;
+  };
+  const nodePatch = (node: CanvasNode) => patch(node, drawnNodes), edgePatch = (edge: CanvasEdge) => patch(edge, drawnEdges);
   let stopText: ((paint?: boolean) => void) | undefined;
   let selectAfterDraw: string | undefined, editAfterDraw: string | undefined, building = false, cancelAutoEdit = 0;
   const owned = attachCanvas(path, {
-    onWrote: (text) => { disk = text; ws.vault.written(owned.path()); },
+    onWrote: () => { ws.vault.written(owned.path()); },
     // A sibling pane adopts the saved board. It does not drop, and it does not become dirty.
     adopt: (text) => {
-      disk = text;
       if (text === source) return;
       source = text;
       undo = [];
       redo = [];
-      void draw();
+      redraw();
     },
   });
   function save() { return owned.flush(); }
@@ -95,7 +113,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     // back to what was accepted, as it would after a refused change (S1208 RA review r8).
     if (editsFrozen()) { void draw(); return; }
     source = next;
-    navigation.updateHistory(undo.some(text => text !== source), redo.some(text => text !== source));
+    historyButtons();
     owned.setText(next);
     owned.touch();
     if (redraw) draw();
@@ -104,10 +122,10 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     if (canvasReadOnly.has(el)) return;
     stopText?.();
     const from = forward ? redo : undo, to = forward ? undo : redo;
-    let next = from.pop();
-    while (next === source) next = from.pop();
+    let item = from.pop(), next = item && stepText(item);
+    while (item && next === source) { item = from.pop(); next = item && stepText(item); }
     if (next === undefined) return;
-    to.push(source); changed(next, true); el.focus({ preventScroll: true });
+    to.push(step()); changed(next, true); el.focus({ preventScroll: true });
   }
   let refreshFrames = () => {};
   const stopEmbeds = settings.on((file, key) => {
@@ -125,7 +143,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     stopText?.();
     const nodes = Array.isArray(node) ? node : [node];
     if (!nodes.length) return;
-    undo.push(source); redo = [];
+    undo.push(step()); redo = [];
     selectAfterDraw = nodes[0].id; editAfterDraw = nodes.length === 1 && nodes[0].type === "text" && !nodes[0].text ? nodes[0].id : undefined;
     changed(editCanvas(source, [], undefined, nodes, edge ? [edge] : []), true);
     if (!(nodes.length === 1 && nodes[0].type === "text" && !nodes[0].text)) el.focus({ preventScroll: true });
@@ -150,8 +168,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   });
   const unregisterPresentation = registerPresentation(el, () => presentation.start());
   const openBoardMenu = (x: number, y: number) => cardActions.boardMenu(x, y, {
-    undo: undo.some(text => text !== source),
-    redo: redo.some(text => text !== source),
+    undo: undo.some(item => item.text !== source),
+    redo: redo.some(item => item.text !== source),
     apply: history,
   }, () => draw());
   const openCreateMenu = (box: { x: number; y: number; width: number; height: number }, at: { x: number; y: number }) =>
@@ -166,7 +184,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     let text: string;
     try { text = await api.readNote(owned.path()); } catch { text = ""; }
     if (gone || mine !== loading || owned.dirty) return;
-    disk = text;
+    owned.setBase(text);
     if (text === source && world.childElementCount) return;
     owned.drop();
     source = text; undo = []; redo = [];
@@ -179,6 +197,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     selectAfterDraw = editAfterDraw = undefined;
     let startEditor: (() => void) | undefined;
     const { nodes, edges } = readCanvas(source);
+    drawnNodes = new Map(nodes.map(n => [n.id, structuredClone(n)]));
+    drawnEdges = new Map(edges.map(e => [e.id, structuredClone(e)]));
     const bounds = boundsOf();
     const work = canvasWork(), bodies = canvasBodies(nodes, work, () => navigation.snapshot());
     refreshFrames = () => { if (!gone && mine === generation) bodies.recheck(); };
@@ -267,7 +287,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
           stopText?.(); card.classList.add("is-editing");
           stopText = editCanvasLabel(label, (value, save) => {
             stopText = undefined; card.classList.remove("is-editing");
-            if (save && value !== node.label) { node.label = value; undo.push(source); redo = []; changed(editCanvas(source, [node])); }
+            if (save && value !== node.label) { node.label = value; undo.push(step()); redo = []; changed(editCanvas(source, [nodePatch(node)])); }
             if (save) { label.textContent = node.label ?? ""; refresh?.(); }
           });
         };
@@ -516,8 +536,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
           if (painted) { release(painted); painted = undefined; }
           let checkpoint = false;
           stopText = editTextCard(card, content, node.text ?? "", cardHost, text => {
-            if (!checkpoint) { undo.push(source); redo = []; checkpoint = true; }
-            node.text = text; changed(editCanvas(source, [node]));
+            if (!checkpoint) { undo.push(step()); redo = []; checkpoint = true; }
+            node.text = text; changed(editCanvas(source, [nodePatch(node)]));
           }, repaint => { stopText = undefined; title.textContent = canvasTitle(node); if (repaint) paint(node.text ?? ""); });
         };
         edits.set(node.id, edit);
@@ -585,9 +605,9 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
       bodies.changed(changed); edgeDrawing.changed(ids);
       navigation.loaded(boundsOf(), nodes);
     }, (nodes, deleted, changedEdges, deletedEdges, added = []) => {
-      const next = editCanvas(source, nodes, deleted, added, changedEdges, deletedEdges);
+      const next = editCanvas(source, nodes.map(nodePatch), deleted, added, changedEdges?.map(edgePatch), deletedEdges);
       if (next === source) return;
-      undo.push(source); redo = [];
+      undo.push(step()); redo = [];
       if (nodes.length) edgeDrawing.settle();
       for (const edge of changedEdges ?? []) {
         const existing = edges.find(item => item.id === edge.id);
@@ -610,8 +630,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
         stopText = undefined;
         if (save) {
           if (value !== item.label) {
-            item.label = value; undo.push(source); redo = [];
-            changed(editCanvas(source, [], undefined, [], [item]));
+            item.label = value; undo.push(step()); redo = [];
+            changed(editCanvas(source, [], undefined, [], [edgePatch(item)]));
           }
           edgeDrawing.update(item); refresh();
         }
@@ -628,7 +648,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     if (cancelAutoEdit !== mine) startEditor?.();
     function boundsOf() { return nodes.length ? { left: Math.min(...nodes.map(n => n.x)), top: Math.min(...nodes.map(n => n.y)), right: Math.max(...nodes.map(n => n.x + n.width)), bottom: Math.max(...nodes.map(n => n.y + n.height)) } : { left: 0, top: 0, right: 0, bottom: 0 }; }
     navigation.loaded(bounds, nodes);
-    navigation.updateHistory(undo.some(text => text !== source), redo.some(text => text !== source));
+    navigation.updateHistory(undo.some(item => item.text !== source), redo.some(item => item.text !== source));
   }
   // Large-board construction yields, but Escape/board Undo must not disappear
   // into that interval. A new empty card's editor is installed before yielding.
@@ -640,55 +660,49 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   const flush = () => { void save(); };
   window.addEventListener("beforeunload", flush);
   // A file or folder moved: the board's file cards follow it, undo and redo included (S1208 SK).
-  // The shared unsaved text and the disk are changed once, by the move (fileOps); this view only
-  // follows in its own model, so it never edits for the move. Under an open card editor or a
-  // pointer gesture the model changes at once and the board is redrawn once it ends: an edit made
-  // meanwhile is applied to the moved board, as `editCanvas` never writes a card's file.
+  // The shared unsaved text is changed once, by the move (pending.ts); this view only follows in
+  // its own model, in the same turn, so it never edits for the move. Under an open card editor or
+  // a pointer gesture the model changes at once and the board is redrawn once it ends: an edit
+  // made meanwhile saves only its own fields onto the moved board.
   let pointing = false, redrawLater = false;
   const busy = () => pointing || !!stopText;
-  const redraw = () => { if (busy()) redrawLater = true; else void draw(); };
+  function redraw() { if (busy()) redrawLater = true; else void draw(); }
   const idle = new AbortController();
   const settle = () => queueMicrotask(() => { if (redrawLater && !busy() && !gone) { redrawLater = false; void draw(); } });
   el.addEventListener("pointerdown", () => { pointing = true; }, { capture: true, signal: idle.signal });
   for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => { pointing = false; settle(); }, { capture: true, signal: idle.signal });
   for (const type of ["keyup", "focusout"]) el.addEventListener(type, settle, { capture: true, signal: idle.signal });
-  const historyButtons = () => navigation.updateHistory(undo.some(text => text !== source), redo.some(text => text !== source));
+  function historyButtons() { navigation.updateHistory(undo.some(item => item.text !== source), redo.some(item => item.text !== source)); }
+  // The board and its steps take a move now; a step taken later already has it.
+  const follow = (change: (text: string) => string | null) => {
+    moves.push(change);
+    const next = change(source);
+    if (next === null || next === source) return;
+    source = next;
+    historyButtons();
+    redraw();
+  };
   const untrack = trackCanvas({
     get path() { return owned.path(); },
     save: async () => { await save(); },
-    // Every snapshot taken so far predates the move; one taken later already has it.
-    moved(change) {
-      undo = undo.map((text) => change(text) ?? text);
-      redo = redo.map((text) => change(text) ?? text);
-    },
-    retarget(change, wrote) {
-      disk = wrote ?? (disk === null ? null : change(disk) ?? disk);
-      let next = change(source);
-      // A clean view that does not show what the move wrote takes it, as after a change on disk.
-      if (wrote !== null && !owned.dirty && (next ?? source) !== wrote) { next = wrote; undo = []; redo = []; }
-      if (next === null || next === source) return;
-      source = next;
-      historyButtons();
-      redraw();
-    },
-    base: () => disk,
-    reload() { if (gone) return; owned.drop(); void load(); },
-    show(text) {
-      if (owned.dirty) return;
-      disk = text;
+    move: follow,
+    replace(text) {
       if (text === source) return;
       source = text; undo = []; redo = [];
       historyButtons();
       redraw();
     },
   });
+  // Another writer changed the board: read it and compare (pending.ts boardChanged). A board that
+  // can't be read now keeps what this view has.
+  let checking = 0;
   const unwatch = ws.vault.onModified(changedPath => {
-    const foreign = () => deliverForeignChange(changedPath === owned.path(), owned.echoing, () => owned.drop(), () => { void load(); });
-    // Another window pointed this board at a moved file while its saves were held here, and this
-    // page took the same move first: when the disk is exactly that board, the unsaved edit stays.
-    const expected = disk;
-    if (changedPath !== owned.path() || !owned.dirty || owned.echoing || expected === null || !pathHeld(changedPath)) { foreign(); return; }
-    void api.readNote(changedPath).then((text) => { if (plainText(text) !== plainText(expected) && !gone) foreign(); }, () => { if (!gone) foreign(); });
+    if (changedPath !== owned.path() || owned.echoing || !pageOwnsDisk()) return;
+    const mine = ++checking;
+    void api.readNote(changedPath).then((text) => {
+      if (gone || mine !== checking || owned.path() !== changedPath || !pageOwnsDisk()) return;
+      try { boardChanged(changedPath, text); } catch (err) { console.warn(err); }
+    }, () => {});
   });
   void load();
   return { el, dispose() { gone = true; untrack(); idle.abort(); presentation.dispose(); unregisterPresentation(); flush(); owned.detach(); window.removeEventListener("beforeunload", flush); navigation.dispose(); cardActions.dispose(); unwatch(); stopEmbeds(); clear(); el.remove(); } };

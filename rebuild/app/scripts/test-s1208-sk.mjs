@@ -214,17 +214,18 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
     { id: 'extra', type: 'text', text: 'Extra', x: 400, y: 300, width: 200, height: 80 },
   ], edges: [] }, null, '\t'));
   // The next read (note_version) or version-checked write of the board waits until let go.
-  const gate = (what) => run((B2, what) => import('/src/api.ts').then(({ api }) => {
+  const gate = (what, board = B2) => run((B2, what) => import('/src/api.ts').then(({ api }) => {
     const name = what === 'read' ? 'noteVersion' : 'writeNote';
     const orig = api[name];
     window.__skAsked = 0;
     const gate = new Promise((resolve) => { window.__skOpen = () => { api[name] = orig; resolve(); }; });
     api[name] = async (...args) => {
-      const hit = what === 'read' ? args[1] === B2 : args[0] === B2 && (args[2] || args[5] !== undefined);
+      // The board update's write names the version it read; the user's own saves name a base (args[5]).
+      const hit = what === 'read' ? args[1] === B2 : args[0] === B2 && !!args[2];
       if (hit && !window.__skAsked++) await gate;
       return orig.apply(api, args);
     };
-  }), B2, what);
+  }), board, what);
   const asked = () => until(() => run(() => window.__skAsked > 0), 100);
   const letGo = () => run(() => window.__skOpen());
   // Another program saves the board; this page is not told yet (the open board is now stale).
@@ -285,21 +286,26 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
   check(await until(() => shownCard('late').then((t) => t.includes('Saved elsewhere'))), 'the open board shows the other program\'s card');
   await run((paths) => import('/src/api.ts').then(async ({ api }) => { for (const path of paths) await api.deletePath(path); await ws.vault.refreshFiles(); }), kept.map((c) => c.path));
 
-  // iii. Another program saved a card again, and the write is held while the user drags a card.
-  // The board showed the version just read before it was written, so the drag is on it: the
-  // board on disk keeps the other program's card, the drag and the new path.
+  // iii. Another program saved a card again, and the write is held while the user drags a card on
+  // the open board, which has not heard of that save. The board on disk keeps the other program's
+  // card and takes the new path; the drag, made on the older board, is kept as a conflicted copy
+  // (review r3: a canvas save replaces only the board it was based on).
   await elsewhere('later', 'Saved elsewhere again');
   const wordsX = (await card(B2, 'words')).x;
   await gate('write');
   await rename('SK2/Pin 3.md', 'Pin 4');
   check(await asked(), 'the third move\'s write of the board is held');
-  check(await until(() => shownCard('later').then((t) => t.includes('again'))), 'before the board is written, the open board shows the version that was read');
   await drag('words');
   await sleep(100);
   await letGo();
-  check(await until(async () => { const b = await cards(B2); return b?.nodes?.[0]?.file === 'SK2/Pin 4.md' && b.nodes.some((n) => n.id === 'later') && b.nodes[1].x !== wordsX; }, 80),
-    `write held, drag meanwhile: the board keeps the other program's card, the drag and the new path (${await ids()}; words.x ${(await card(B2, 'words'))?.x} was ${wordsX}; ${(await card(B2, 'pin'))?.file})`);
-  check((await copies()).length === 0, 'no conflicted copy for a drag on the version that was read');
+  check(await until(async () => { const b = await cards(B2); return b?.nodes?.[0]?.file === 'SK2/Pin 4.md' && b.nodes.some((n) => n.id === 'later') && b.nodes[1].x === wordsX; }, 80),
+    `write held, drag on an older board: the board keeps the other program's card and takes the new path (${await ids()}; words.x ${(await card(B2, 'words'))?.x} was ${wordsX}; ${(await card(B2, 'pin'))?.file})`);
+  await until(async () => (await copies()).length === 1, 80);
+  const kept3 = await copies();
+  check(kept3.length === 1 && kept3[0].board.nodes.find((n) => n.id === 'words')?.x !== wordsX && kept3[0].board.nodes[0].file === 'SK2/Pin 4.md',
+    `the drag is kept as a conflicted copy, on the new path (${kept3.map((c) => `${c.path}: words.x ${c.board.nodes.find((n) => n.id === 'words')?.x}, ${c.board.nodes[0].file}`).join('; ')})`);
+  check(await until(() => shownCard('later').then((t) => t.includes('again'))), 'the open board shows the other program\'s second card');
+  await run((paths) => import('/src/api.ts').then(async ({ api }) => { for (const path of paths) await api.deletePath(path); await ws.vault.refreshFiles(); }), kept3.map((c) => c.path));
 
   // iv. Typing in a text card while the move's write of the board is slow: the card editor stays
   // open and every key lands in it (the board is redrawn once the editor closes).
@@ -357,6 +363,215 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
     `undo leaves the new card on the old name and the renamed one on its new name (${(await card(B2, again.id))?.file}, ${(await card(B2, 'pin'))?.file})`);
   await chord('w');
   await until(() => run((B2) => !ws.groups().some((g) => g.tabs.some((t) => t.viewFile === B2)), B2));
+
+  // 2f. Review r3: another writer changes an open board while the user is editing it. Its own board.
+  const B3 = 'SK3 board.canvas';
+  const b3 = { nodes: [
+    { id: 'g', type: 'group', label: 'Team A', x: -40, y: -60, width: 760, height: 520 },
+    { id: 'f', type: 'file', file: 'SK3/Card.md', x: 0, y: 0, width: 300, height: 200 },
+    { id: 'words', type: 'text', text: 'Some words', x: 0, y: 300, width: 260, height: 80 },
+  ], edges: [] };
+  await run(async (B3, text) => {
+    const { api } = await import('/src/api.ts');
+    await api.createFolder('SK3');
+    await api.createNote('SK3/Card.md', '# Card\n\nOn the card.\n');
+    await api.createNote(B3, text);
+    await ws.vault.refreshFiles();
+    await ws.open(B3);
+  }, B3, JSON.stringify(b3, null, '\t'));
+  check(await until(() => shownCard('f').then((t) => t.includes('On the card'))), 'the third board shows its note card');
+  // Another program's save, and the change event the app gets for it.
+  const outside3 = (edit) => run(async (B3, edit) => {
+    const { api } = await import('/src/api.ts');
+    let text = await api.readNote(B3);
+    // What the other writer does, as data (the page's policy runs no code from strings). Another
+    // Grove window updates a board after a move as this one does, changing only the path's bytes.
+    if (edit.file) text = (await import('/src/canvas/document.ts')).retargetFileCards(text, edit.file[0], edit.file[1]) ?? text;
+    if (edit.width || edit.add) {
+      const board = JSON.parse(text);
+      if (edit.width) board.nodes.find((n) => n.id === edit.width[0]).width = edit.width[1];
+      if (edit.add) board.nodes.push(edit.add);
+      text = JSON.stringify(board, null, '\t');
+    }
+    await api.writeNote(B3, text);
+    ws.vault.written(B3);
+  }, B3, edit);
+  const hold3 = () => run((B3) => import('/src/canvas/pending.ts').then((m) => { window.__skHold3 = (p) => p === B3; m.holdCanvases(window.__skHold3); }), B3);
+  const release3 = () => run(() => import('/src/canvas/pending.ts').then((m) => m.releaseCanvases(window.__skHold3)));
+  const copies3 = () => run((B3) => import('/src/api.ts').then(async ({ api }) => {
+    await ws.vault.refreshFiles();
+    const found = ws.vault.files.filter((f) => f.path !== B3 && f.path.startsWith('SK3 board (conflicted copy')).map((f) => f.path);
+    return Promise.all(found.map(async (path) => ({ path, board: JSON.parse(await api.readNote(path)) })));
+  }), B3);
+  const dropCopies3 = async () => run((paths) => import('/src/api.ts').then(async ({ api }) => { for (const path of paths) await api.deletePath(path); await ws.vault.refreshFiles(); }), (await copies3()).map((c) => c.path));
+  const inEditor = () => run(() => !!document.activeElement?.closest('.canvas-node.is-editing, .canvas-group-label.is-editing'));
+
+  // a. A text card is open for editing while another program resizes it. The next keys save only
+  // the text: the card keeps the new size.
+  await double('.canvas-node[data-node-id="words"]');
+  check(await until(inEditor), 'double-click edits the text card');
+  await press('End');
+  await outside3({ width: ['words', 520] });
+  await sleep(300);
+  check(await inEditor(), 'the editor stays open when the board changes on disk');
+  await send('Input.insertText', { text: ' more' });
+  await press('Escape');
+  check(await until(async () => { const w = await card(B3, 'words'); return w?.text === 'Some words more' && w.width === 520; }, 80),
+    `the typed text is saved and the other program's size is kept (${JSON.stringify(await card(B3, 'words'))})`);
+
+  // b. A group label is being typed while the board has an unsaved drag and another program saves
+  // the board. The drag is kept as a conflicted copy; the label, still being typed, lands on the
+  // board from disk when Enter commits it.
+  await hold3();
+  await drag('words', 0, 60);
+  await sleep(150);
+  await double('.canvas-group-label');
+  check(await until(inEditor), 'double-click edits the group label');
+  await chord('a');
+  await type('Team B');
+  await outside3({ add: { id: 'ext', type: 'text', text: 'Outside card', x: 400, y: 0, width: 200, height: 80 } });
+  await sleep(300);
+  check(await inEditor(), 'the label editor stays open through the change on disk');
+  await press('Enter');
+  await release3();
+  check(await until(async () => { const b = await cards(B3); return b?.nodes?.some((n) => n.id === 'ext') && b.nodes.find((n) => n.id === 'g')?.label === 'Team B'; }, 80),
+    `the label typed during the change is saved onto the board from disk (${JSON.stringify((await cards(B3))?.nodes?.map((n) => n.label ?? n.id))})`);
+  let kept3f = await copies3();
+  check(kept3f.length === 1 && kept3f[0].board.nodes.find((n) => n.id === 'words').y !== 300 && !kept3f[0].board.nodes.some((n) => n.id === 'ext'),
+    `the unsaved drag is kept as a conflicted copy (${kept3f.map((c) => `${c.path}: words.y ${c.board.nodes.find((n) => n.id === 'words').y}`).join('; ')})`);
+  check((await card(B3, 'words')).y === 300, 'the board from disk does not have the drag made on the older board');
+  await dropCopies3();
+
+  // c. Typing goes on while the conflicted copy's create is held, then the tab closes while the
+  // next one's create is held. Nothing typed is lost, and no older text is saved later.
+  const holdCreate = () => run(() => import('/src/api.ts').then(({ api }) => {
+    const orig = api.createNote;
+    window.__skCreates = 0;
+    const gate = new Promise((resolve) => { window.__skCreated = () => { api.createNote = orig; resolve(); }; });
+    api.createNote = async (...args) => { window.__skCreates++; await gate; return orig.apply(api, args); };
+  }));
+  await holdCreate();
+  await hold3();
+  await double('.canvas-node[data-node-id="words"]');
+  await until(inEditor);
+  await press('End');
+  await send('Input.insertText', { text: ' one' });
+  await outside3({ add: { id: 'ext2', type: 'text', text: 'Second outside card', x: 400, y: 120, width: 200, height: 80 } });
+  check(await until(() => run(() => window.__skCreates > 0)), 'the conflicted copy is being created, and its create is held');
+  await send('Input.insertText', { text: ' two' });
+  await press('Escape');
+  await release3();
+  check(await until(async () => { const b = await cards(B3); return b?.nodes?.some((n) => n.id === 'ext2') && b.nodes.find((n) => n.id === 'words')?.text === 'Some words more one two'; }, 80),
+    `typing during the copy's create is saved onto the board from disk (${JSON.stringify(await card(B3, 'words'))?.slice(0, 90)})`);
+  await run(() => window.__skCreated());
+  kept3f = [];
+  await until(async () => (kept3f = await copies3()).length === 1, 80);
+  check(kept3f.length === 1 && kept3f[0].board.nodes.find((n) => n.id === 'words')?.text === 'Some words more one' && !kept3f[0].board.nodes.some((n) => n.id === 'ext2'),
+    `the copy holds what was typed before the change (${kept3f.map((c) => JSON.stringify(c.board.nodes.find((n) => n.id === 'words')?.text)).join('; ')})`);
+  await dropCopies3();
+  await holdCreate();
+  await hold3();
+  await drag('words', 0, 60);
+  await sleep(150);
+  await outside3({ add: { id: 'ext3', type: 'text', text: 'Third outside card', x: 400, y: 240, width: 200, height: 80 } });
+  await until(() => run(() => window.__skCreates > 0));
+  await click('.canvas-view');
+  await chord('w');
+  check(await until(() => run((B3) => !ws.groups().some((g) => g.tabs.some((t) => t.viewFile === B3)), B3)), 'the board\'s tab closes while the copy\'s create is held');
+  await release3();
+  const afterClose = await read(B3);
+  await run(() => window.__skCreated());
+  kept3f = [];
+  await until(async () => (kept3f = await copies3()).length === 1, 80);
+  await sleep(800);
+  check(kept3f.length === 1 && kept3f[0].board.nodes.find((n) => n.id === 'words').y !== (await card(B3, 'words')).y && (await read(B3)) === afterClose && (await cards(B3)).nodes.some((n) => n.id === 'ext3'),
+    `after the close the copy holds the drag, and no older text was saved over the board (${kept3f.map((c) => c.path).join(', ')})`);
+  await dropCopies3();
+
+  // d. Another window's side of a rename, in this page: the rename's news (followBoardMove, as
+  // main.ts's moved hook) and that window's update of the board on disk, in either order, with an
+  // unsaved drag made before. Then the same with a disk board that also changed otherwise.
+  await run((B3) => ws.open(B3), B3);
+  await until(() => shownCard('f').then((t) => t.length > 0));
+  await sleep(600);
+  const drawnX = () => run(() => document.querySelector('.canvas-node[data-node-id="words"]')?.style.left);
+  const news = (from, to) => run((from, to) => import('/src/fileOps.ts').then((m) => m.followBoardMove(from, to)), from, to);
+  const otherWindowWrites = (from, to, add) => outside3({ file: [from, to], add });
+  const wordsAt = async () => (await card(B3, 'words')).x;
+  for (const [order, from, to] of [['news first', 'SK3/Card.md', 'SK3/Card 2.md'], ['disk first', 'SK3/Card 2.md', 'SK3/Card 3.md']]) {
+    const before = await wordsAt();
+    await hold3();
+    await drag('words', 40, 0);
+    await sleep(150);
+    if (order === 'news first') { await news(from, to); await otherWindowWrites(from, to); }
+    else { await otherWindowWrites(from, to); await sleep(200); await news(from, to); }
+    await sleep(300);
+    await release3();
+    check(await until(async () => (await card(B3, 'f'))?.file === to && (await wordsAt()) !== before, 80),
+      `another window's rename, ${order}: the unsaved drag is kept and the card is on ${to} (words.x ${await wordsAt()} was ${before}, drawn at ${await drawnX()}; ${(await card(B3, 'f'))?.file}; ${(await copies3()).length} copies)`);
+    check((await copies3()).length === 0, `${order}: no conflicted copy`);
+  }
+  const before4 = await wordsAt();
+  await hold3();
+  await drag('words', 40, 0);
+  await sleep(150);
+  await otherWindowWrites('SK3/Card 3.md', 'SK3/Card 4.md', { id: 'ext4', type: 'text', text: 'Changed too', x: 400, y: 360, width: 200, height: 80 });
+  await sleep(200);
+  await news('SK3/Card 3.md', 'SK3/Card 4.md');
+  await release3();
+  await until(async () => (await copies3()).length === 1, 80);
+  kept3f = await copies3();
+  check((await card(B3, 'f'))?.file === 'SK3/Card 4.md' && (await cards(B3)).nodes.some((n) => n.id === 'ext4') && (await wordsAt()) === before4
+    && kept3f.length === 1 && kept3f[0].board.nodes.find((n) => n.id === 'words').x !== before4,
+    `a board on disk that also changed otherwise: the board shows it, and the drag is kept as a conflicted copy (${kept3f.map((c) => c.path).join(', ')})`);
+  await dropCopies3();
+  await click('.canvas-view');
+  await chord('w');
+  await until(() => run((B3) => !ws.groups().some((g) => g.tabs.some((t) => t.viewFile === B3)), B3));
+
+  // e. A CRLF board: Ctrl+Z while the board's update waits keeps undo and redo on the new path,
+  // and after the update the history is still there.
+  const B4 = 'SK4 board.canvas';
+  await run(async (B4, text) => {
+    const { api } = await import('/src/api.ts');
+    await api.createFolder('SK4');
+    await api.createNote('SK4/Pin.md', '# Pin four\n');
+    await api.createNote(B4, text);
+    await ws.vault.refreshFiles();
+    await ws.open(B4);
+  }, B4, JSON.stringify({ nodes: [
+    { id: 'p', type: 'file', file: 'SK4/Pin.md', x: 0, y: 0, width: 300, height: 200 },
+    { id: 'w', type: 'text', text: 'CRLF words', x: 0, y: 300, width: 260, height: 80 },
+  ], edges: [] }, null, '\t').replace(/\n/g, '\r\n'));
+  check(await until(() => shownCard('p').then((t) => t.includes('Pin four'))), 'the CRLF board shows its note card');
+  const wX = async () => (await card(B4, 'w')).x;
+  await drag('w');
+  check(await until(async () => (await wX()) !== 0, 80), 'a drag on the CRLF board is saved');
+  const dragged = await wX();
+  if (!(await run((sel) => !!document.querySelector(sel), row('SK4/Pin.md')))) await click(row('SK4'));
+  await until(() => run((sel) => !!document.querySelector(sel), row('SK4/Pin.md')));
+  await gate('read', B4);
+  await rename('SK4/Pin.md', 'Pin 2');
+  check(await asked(), 'the CRLF board\'s read is held');
+  const blank4 = await run(() => { const v = document.querySelector('.canvas-view').getBoundingClientRect(); return { x: v.x + 30, y: v.y + v.height - 60 }; });
+  await click(blank4);
+  await chord('z');
+  await sleep(200);
+  await letGo();
+  check(await until(async () => (await wX()) === 0 && (await card(B4, 'p'))?.file === 'SK4/Pin 2.md', 80),
+    `Ctrl+Z while the update waits takes back the drag; the card is on the new path (w.x ${await wX()}, ${(await card(B4, 'p'))?.file})`);
+  await click(blank4);
+  await chord('y');
+  check(await until(async () => (await wX()) === dragged, 80) && (await card(B4, 'p'))?.file === 'SK4/Pin 2.md',
+    `Ctrl+Y redoes it on the new path, not the old one (w.x ${await wX()}, ${(await card(B4, 'p'))?.file})`);
+  await rename('SK4/Pin 2.md', 'Pin 3');
+  check(await until(async () => (await card(B4, 'p'))?.file === 'SK4/Pin 3.md', 80), 'a second rename moves the CRLF board\'s card');
+  await click(blank4);
+  await chord('z');
+  check(await until(async () => (await wX()) === 0, 80) && (await card(B4, 'p'))?.file === 'SK4/Pin 3.md',
+    `after the update, Ctrl+Z still has the history, on the new path (w.x ${await wX()}, ${(await card(B4, 'p'))?.file})`);
+  await chord('w');
+  await until(() => run((B4) => !ws.groups().some((g) => g.tabs.some((t) => t.viewFile === B4)), B4));
 
   // 2d. Many boards and two quick renames: every board ends on the second name, and the rename
   // itself does not wait for them.

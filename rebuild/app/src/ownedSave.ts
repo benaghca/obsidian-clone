@@ -7,7 +7,7 @@ import { fileSave, type FileSave } from "./fileSave";
 import { drainAllows, pathHeld, popPathHold, pushPathHold } from "./holdDrain";
 import { writesSealed } from "./saveSeal";
 import { sourceVault } from "./vaultRoot";
-import { writeVaultNote } from "./vaultWrite";
+import { changedSinceRead, keptOtherVersion, writeVaultNote } from "./vaultWrite";
 
 interface ViewHooks {
   begin: ((text: string) => void) | null;
@@ -30,6 +30,18 @@ interface Owner {
   /** Generation of the last edit on this path. */
   gen: number;
   echoing: boolean;
+  /** Checked saves: the text on disk the unsaved text is based on; null when not known. */
+  base: string | null;
+}
+
+/**
+ * Saves that replace only the text they were based on (S1208 SK review r3, canvases). A write
+ * names the owner's base; the backend refuses it when the file holds other text, and `conflict`
+ * is given that text. It returns the text to write over it instead, or null when there is nothing
+ * to write (it kept the unsaved text elsewhere and dropped it). It may set the base.
+ */
+export interface CheckedSaves {
+  conflict(path: string, disk: string, text: string): string | null;
 }
 
 export interface OwnedHooks {
@@ -56,6 +68,8 @@ export interface OwnedHandle {
   readonly dirty: boolean;
   /** True while this path's write is telling the vault, so a sibling does not drop a newer edit. */
   readonly echoing: boolean;
+  /** Checked saves: the view read this text from disk while it had nothing unsaved. */
+  setBase(text: string): void;
 }
 
 export interface OwnedSaves {
@@ -69,8 +83,13 @@ export interface OwnedSaves {
   snapshot(): { path: string; text: string; gen: number }[];
   /** Change a path's unsaved text in place (null: no change). False when it has none. */
   rewrite(path: string, change: (text: string) => string | null): boolean;
-  /** Run `notify` as this path's own echo: its views neither drop nor reload for it. */
-  echo(path: string, notify: () => void): void;
+  /** Checked saves: the disk text the path's owner is based on, and setting it. */
+  base(path: string): string | null;
+  setBase(path: string, text: string): void;
+  /** Forget a path's unsaved text (it was kept elsewhere). */
+  drop(path: string): void;
+  /** The path's unsaved text, or null. */
+  held(path: string): string | null;
 }
 
 function editorHook(owner: Owner): ViewHooks | null {
@@ -80,7 +99,7 @@ function editorHook(owner: Owner): ViewHooks | null {
   return owner.stack.at(-1) ?? null;
 }
 
-export function createOwnedSaves(delay: number): OwnedSaves {
+export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSaves {
   const owners = new Map<string, Owner>();
   const holds: Array<(path: string) => boolean> = [];
 
@@ -94,6 +113,7 @@ export function createOwnedSaves(delay: number): OwnedSaves {
       editor: null,
       gen: 0,
       echoing: false,
+      base: null,
     };
     owner.disk = fileSave({
       delay,
@@ -106,8 +126,27 @@ export function createOwnedSaves(delay: number): OwnedSaves {
         const hook = editorHook(owner);
         const writerGen = hook?.gen ?? 0;
         hook?.begin?.(text);
-        const status = await writeVaultNote(slot.path, text, undefined, undefined, source);
-        if (status !== "sent") throw new Error("sealed");
+        for (let tries = 0; ; tries++) {
+          const base = checked ? owner.base : null;
+          let status: "queued" | "sent";
+          try {
+            status = await writeVaultNote(slot.path, text, undefined, undefined, source, undefined, undefined, undefined, base ?? undefined);
+          } catch (err) {
+            // Ours landed; the backend kept the version it displaced as a conflicted copy.
+            if (base !== null && keptOtherVersion(err) !== null) status = "sent";
+            else {
+              const disk = base === null ? null : changedSinceRead(err);
+              if (disk === null || tries >= 2 || !checked) throw err;
+              const next = checked.conflict(slot.path, disk, text);
+              if (next === null) return;
+              text = next;
+              continue;
+            }
+          }
+          if (status !== "sent") throw new Error("sealed");
+          break;
+        }
+        if (checked) owner.base = text;
         owner.echoing = true;
         try {
           // Clean siblings take the saved model. A newer dirty sibling keeps its own.
@@ -171,6 +210,7 @@ export function createOwnedSaves(delay: number): OwnedSaves {
         },
         get dirty() { return owner.disk.dirty; },
         get echoing() { return owner.echoing; },
+        setBase(text) { if (!owner.disk.dirty) owner.base = text; },
       };
     },
 
@@ -226,11 +266,24 @@ export function createOwnedSaves(delay: number): OwnedSaves {
       return true;
     },
 
-    echo(path, notify) {
+    base(path) {
       const owner = owners.get(path);
-      if (!owner || owner.dropped || owner.echoing) { notify(); return; }
-      owner.echoing = true;
-      try { notify(); } finally { owner.echoing = false; }
+      return owner && !owner.dropped ? owner.base : null;
+    },
+
+    setBase(path, text) {
+      const owner = owners.get(path);
+      if (owner && !owner.dropped) owner.base = text;
+    },
+
+    drop(path) {
+      const owner = owners.get(path);
+      if (owner && !owner.dropped) owner.disk.drop();
+    },
+
+    held(path) {
+      const owner = owners.get(path);
+      return owner && !owner.dropped && owner.disk.dirty ? owner.slot.text : null;
     },
 
     snapshot() {

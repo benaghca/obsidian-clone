@@ -3,31 +3,64 @@
 // rename retargets it instead of leaving a retry on the old path.
 
 import { createOwnedSaves, type OwnedHandle, type OwnedHooks } from "../ownedSave";
+import { applyFileMoves, filePathMoves } from "./document";
 
 interface PendingCanvas {
   readonly path: string;
   /** Write the waiting edit now, if any. */
   save(): Promise<void>;
-  /** A file moved: the view's undo and redo snapshots take the move (every open view hears it). */
-  moved?(change: (text: string) => string | null): void;
-  /** The board took a move: the view's own board follows. `wrote`: the text the move wrote to disk. */
-  retarget?(change: (text: string) => string | null, wrote: string | null): void;
-  /** A clean view shows `text`, the board as just read from disk. */
-  show?(text: string): void;
-  /** The board on disk that the view's model is based on; null when not known. */
-  base?(): string | null;
-  /** Forget the unsaved edit and show the board on disk, as after a change by another program. */
-  reload?(): void;
+  /** A file moved: the view's board, undo and redo take it now (every open view hears it). */
+  move?(change: (text: string) => string | null): void;
+  /** Another writer changed the board on disk to `text`, in more than file-card paths: show it. */
+  replace?(text: string): void;
 }
 
 const open = new Set<PendingCanvas>();
-
-/** A board's text as an editor holds it: no byte order mark, "\n" line breaks (as note_version reads it). */
-export function plainText(text: string): string {
-  return text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-}
 const inflight = new Set<{ path: string; work: Promise<void> }>();
-const owned = createOwnedSaves(300);
+const owned = createOwnedSaves(300, { conflict: (path, disk) => boardChanged(path, disk) ? owned.held(path) : null });
+
+/** A board's text as the backend compares it: no byte order mark, "\n" line breaks. */
+const plain = (text: string) => text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+
+let keepCopy: ((path: string, text: string) => void) | null = null;
+
+/** Where unsaved text that a newer board on disk replaces is kept (fileOps.keepCanvasCopy). */
+export function useCanvasCopies(keep: (path: string, text: string) => void): void {
+  keepCopy = keep;
+}
+
+/**
+ * Another writer changed the board at `path` on disk to `disk` (S1208 SK review r3): another
+ * window, another program, or this window's update after a move. It is compared with the disk
+ * text this page's unsaved text and views were based on.
+ * - Equal: nothing to do.
+ * - Only file cards moved (a rename's update of the board, from any window, in either order
+ *   with the rename's own news): the unsaved text and every open view take those moves. True:
+ *   the unsaved text stays, and saves over the new disk text.
+ * - Anything else: views show the disk. Unsaved text is kept first as a conflicted copy, in the
+ *   write journal in the same turn, so neither a later keystroke nor a close loses it. False.
+ */
+export function boardChanged(path: string, disk: string): boolean {
+  const base = owned.base(path);
+  if (base !== null && plain(base) === plain(disk)) return true;
+  const moved = base === null ? null : filePathMoves(plain(base), plain(disk));
+  owned.setBase(path, disk);
+  if (moved) {
+    const change = (text: string) => applyFileMoves(text, moved);
+    owned.rewrite(path, change);
+    for (const canvas of [...open]) if (canvas.path === path) canvas.move?.(change);
+    return true;
+  }
+  const held = owned.held(path);
+  if (held !== null) {
+    // Nowhere to keep it (no view has opened in this page): it stays unsaved, and a save retries.
+    if (!keepCopy) throw new Error(`No place to keep the unsaved edits of ${path}`);
+    keepCopy(path, held);
+    owned.drop(path);
+  }
+  for (const canvas of [...open]) if (canvas.path === path) canvas.replace?.(disk);
+  return false;
+}
 
 /** Track an open canvas tab until the returned function is called. */
 export function trackCanvas(canvas: PendingCanvas): () => void {
@@ -69,55 +102,14 @@ export function canvasesPending(which: (path: string) => boolean = () => true): 
 }
 
 /**
- * A move changes a board this page holds: its unsaved text, once (false when there is none),
- * then each open view's own board and history. No view edits the shared text for it, so a
- * sibling split's older copy cannot replace another's unsaved edit (S1208 SK review r1).
+ * A file moved (S1208 SK review r3). In one turn, with no await: the unsaved text this page holds
+ * for each board takes it once, then every open view's board, undo and redo. No view edits the
+ * shared text for it, so a sibling split's older copy cannot replace another's unsaved edit. The
+ * unsaved text then saves as the user's own edit always does; nothing here writes a file.
  */
-export function retargetHeldCanvas(path: string, change: (text: string) => string | null): boolean {
-  if (!owned.rewrite(path, change)) return false;
-  retargetCanvasViews(path, change, null);
-  return true;
-}
-
-/** Point every open view of `path` at moved files; see PendingCanvas.retarget. */
-export function retargetCanvasViews(path: string, change: (text: string) => string | null, wrote: string | null): void {
-  for (const canvas of [...open]) if (canvas.path === path) canvas.retarget?.(change, wrote);
-}
-
-/** Every open view's history takes a move, whether or not its board shows the moved file now. */
-export function moveCanvasHistory(change: (text: string) => string | null): void {
-  for (const canvas of [...open]) canvas.moved?.(change);
-}
-
-/** Clean views of `path` show `text`, the board as just read from disk. */
-export function showCanvasText(path: string, text: string): void {
-  for (const canvas of [...open]) if (canvas.path === path) canvas.show?.(text);
-}
-
-/** The disk text the open views of `path` are based on: undefined with no view, null when unknown. */
-export function canvasBase(path: string): string | null | undefined {
-  let found: string | null | undefined;
-  for (const canvas of open) if (canvas.path === path) {
-    const base = canvas.base?.() ?? null;
-    if (found === undefined) found = base;
-    else if (found !== base) return null;
-  }
-  return found;
-}
-
-/** The unsaved text this page holds for `path`, if any. */
-export function heldCanvasText(path: string): string | null {
-  return owned.snapshot().find((item) => item.path === path)?.text ?? null;
-}
-
-/** Every open view of `path` forgets its unsaved edit and shows the board on disk. */
-export function reloadCanvasViews(path: string): void {
-  for (const canvas of [...open]) if (canvas.path === path) canvas.reload?.();
-}
-
-/** Tell the vault about a write of `path` as the board's own: open views do not drop or reload. */
-export function echoCanvas(path: string, notify: () => void): void {
-  owned.echo(path, notify);
+export function moveOpenCanvases(change: (text: string) => string | null): void {
+  for (const { path } of owned.snapshot()) owned.rewrite(path, change);
+  for (const canvas of [...open]) canvas.move?.(change);
 }
 
 /** Dirty canvas text a vault reload has to keep. */

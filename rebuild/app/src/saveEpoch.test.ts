@@ -511,7 +511,8 @@ test("a late vault callback does not replace a page that still belongs to the ol
   expect(owned.text()).toBe("kept-canvas");
   expect(notes.doc("Same.md")?.toString()).toBe("kept-note");
   expect(api.readNote).toHaveBeenCalledTimes(reads);
-  expect(canvasViewSource).toContain("deliverForeignChange");
+  // The canvas view compares the board instead of dropping (S1208 SK review r3), with the same guard.
+  expect(canvasViewSource).toContain("owned.echoing || !pageOwnsDisk()");
   expect(drawingViewSource).toContain("deliverForeignChange");
 });
 

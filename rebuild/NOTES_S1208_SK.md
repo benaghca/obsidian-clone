@@ -11,7 +11,53 @@ Branch `rebuild/s1208-sk` from main 3d6e758. Brief: `S1208_SK_TASK.md`. The rank
   - `scripts/sh-real/probe.mjs` changes: it reads its client on each request; a closed long-poll is dropped (a reopened page used to have its first question swallowed); and a question no page answers times out after 20s instead of hanging. A question that times out is also taken off the queue, so a page that comes back later never runs it (review r1).
 - **Vault.** Made with `node scripts/sb-day-vault.mjs /tmp/grove-s1208-sk-vault 2026-12-11`. Its path guard accepts SB's and SK's scratch only (`/tmp/grove-s1208-{sb,sk}-*`, directly in `/tmp`, not a symlink), since it replaces the directory it is given (review r1).
 
+## Review r3 fixes (`FIX_SK_r3.md`)
+r2's holds, peer flushes and hold-drain permit are gone. The board update after a move now rests on four rules, all in the page; the vault Rust is unchanged.
+- **At the move, in one turn** (`fileOps.ts` `followBoardMove`, `canvas/pending.ts` `moveOpenCanvases`). Every open view's board and every unsaved canvas text in this page take the move. It runs in `relocateHeld`'s `now` in the window that renamed, and in every other window from main.ts's `moved` hook. Undo and redo take it lazily: each step records how many moves it has seen and applies the rest when used (`view.ts` `Step`).
+- **The scan writes only over the version it read** (`retargetBoard`). It writes with `expected` and nothing else: no holds, drains or peer requests. A board changed since is read again (three tries). A board deleted since is not created. A board too large for `note_version` is reported, not counted as done.
+- **A canvas save replaces only the board it was based on** (`ownedSave.ts` `CheckedSaves`, used only by canvases). Each board's owner keeps the disk text its unsaved text is based on and writes with it as `base`. The backend refuses a save when the file holds other text. A refused save, and a change event in any view, go to one handler (`pending.ts` `boardChanged`):
+  - equal (compared without BOM or CR): nothing happens;
+  - only file-card paths differ (`document.ts` `filePathMoves`): the unsaved text and every open view take those moves, and the save goes on over the new disk text;
+  - anything else: the unsaved text is put in the write journal as a conflicted copy in the same turn (`keepCanvasCopy`), then dropped, and every view shows the disk.
+- **An edit saves only the fields it changed** (`view.ts` `nodePatch`/`edgePatch`, `document.ts` `editCanvas`). Each card and edge is compared with what the view last drew or committed for it. A newer board that arrived under an open editor or a gesture keeps its other fields. Every refresh path waits while an editor is open or a pointer is down. A conflict no longer reloads with `clear`, so an open label editor is never stopped by one.
+
+1. **Typing during conflict-copy creation** (blocker 1).
+   - The copy is journaled synchronously before the owner is dropped. What is typed next lands on the board from disk, under its own generation, and saves with that base.
+   - Nothing older stays queued: the owner is dropped before the create is sent, and closing the tab detaches a clean owner.
+   - Regressions: SK test 2f c (typing on while the copy's create is held; closing the tab while the next copy's create is held), and `pending.test.ts` "typing after a conflict…".
+2. **The peer flush** (blocker 2).
+   - It is removed. No window asks another to write, so one window's flush can't overwrite a newer board, and dirty peers can't overwrite one another. Each peer's own save is checked against its own base.
+   - The window that renamed moves its unsaved text before the scan starts, so the foreign modify of its own scan write is a path-only change to it.
+   - Regressions: SK test 2f d runs the real owner and the real change listener, not a hook. `pending.test.ts` "a save made on an older board…" covers a save on an older base.
+3. **An edit after the peer ACK** (blocker 3).
+   - There is no ACK or DONE in the board update now. Another window's side is the rename's news and the changed board, in either order. Neither path drops dirty text without first keeping it.
+   - A differing disk base gives a conflicted copy. A failed read keeps everything.
+   - Regressions: SK test 2f d (news first, disk first, and a disk board that also changed otherwise).
+4. **Dirty boards and the hold-drain permit** (blocker 4).
+   - `beginHoldDrain` is no longer used here, so no writer is authorized during the scan.
+   - Every canvas save names its base. A save on a matching base can still land after a later external write only inside the backend's own exchange (the vault-Rust limit stated in r2).
+   - An unknown base: a view that has not read the board writes without one, as before. Every opened view sets it on load.
+   - A board deleted while it has a pending edit is recreated by that edit's save, the same as a note. The edit is the user's own; the scan never recreates a board.
+5. **Deferred redraws** (blocker 5). As above: field patches, an edge patch for an edge deleted meanwhile is dropped, and refresh paths are deferred. Regressions:
+   - SK 2f a: another program resizes a card under its open editor, and the typed text and the new size are both kept.
+   - SK 2f b: a group label typed during a change on disk lands on the disk board, and the label editor stays open.
+   - `document.test.ts` "a partial change patches only the fields it names".
+6. **Large boards** (should-fix 6). `retargetBoard` returns "too large" when `note_version` has no text. The rename then shows a notice naming the boards still on the old path, marked "(too large to update)", and logs them. `vault.rs` is unchanged.
+7. **Undo during the scan; CRLF; long history** (should-fix 7).
+   - Undo and redo apply the moves they haven't seen when used, so an undo during the scan is already on the new path.
+   - A change event compares the board without BOM or CR, so a CRLF board no longer looks changed and loses its history.
+   - The move costs one entry per view, not a pass over the history.
+   - Regression: SK 2f e, on a CRLF board: Ctrl+Z while the scan's read is held, Ctrl+Y, a second rename, then Ctrl+Z again.
+8. **Hold cleanup** (should-fix 8).
+   - `askHold` ends its hold when the HOLD send rejects after partial delivery, and `coordinatePaths` catches that and finishes with DONE.
+   - `finishPeers` still sends DONE when it can't listen for acks: once at once, twice more after the backoff.
+   - Regressions: `saveBarrier.test.ts` "a peer that took a hold is released when the hold could not be sent to every window" (two peers, one reachable) and "…still hears it ended when acks can't be heard".
+9. **Nit.** The `fileOps.ts` comments and this file now state the write guarantees as the page gives them, with the backend's exchange as the stated limit.
+10. **Scripted clicks.** `scripts/sk-day/in.sh` refuses any `move`, `click` or `dbl` without an on-screen x y (1600×1000), and any `drag` without four numbers. A lookup that found nothing never reaches vinput.
+
 ## Review r2 fixes (`FIX_SK_r2.md`)
+*Replaced in r3:* the holds, the peer flush (`cards` hook), `beginHoldDrain`, `OwnedSaves.echo` and the eager history pass described here are gone; see "Review r3 fixes". r2's version-checked write stays.
+
 The board update after a move now works in one way (`fileOps.ts` `retargetBoard`/`writeBoard`). For each board that shows the moved file:
 - other windows are asked to hold the board, and the hold carries the move;
 - this window holds its own saves of the board;
@@ -73,17 +119,17 @@ Nothing in the vault Rust changed (round SF owns it).
 8. **Expired probe questions.** Fixed: they are dropped from the queue.
 
 ## What changed
-1. **Moving a file updates the boards that show it** (`src/fileOps.ts`, `src/canvas/document.ts`, `src/canvas/pending.ts`, `src/canvas/view.ts`, `src/ownedSave.ts`, and in r2 `src/pathBarrier.ts`, `src/main.ts`). This describes the code after review r2; "Review r2 fixes" above says what r2 changed.
+1. **Moving a file updates the boards that show it** (`src/fileOps.ts`, `src/canvas/document.ts`, `src/canvas/pending.ts`, `src/canvas/view.ts`, `src/ownedSave.ts`, and in r2 `src/pathBarrier.ts`, `src/main.ts`). This describes the code after review r3; the review sections above say what each round changed.
    - Before, a rename or move rewrote Markdown links, but each board kept the old path on its file card, which said "File not found: …". Obsidian updates a board's file cards when a file moves inside the app.
    - **Only the path's bytes change.** `retargetFileCards(text, from, to)` finds the `file` string of each file card in the board's top-level `nodes`. It replaces only those strings under the moved path, so every other byte stays as it was: unknown numbers past 2^53, integer-like keys, spacing, escapes, edges and text cards. Text that can't mention the path is skipped without a parse.
    - **In move order, beside the rename.** At the moment a move lands, `relocateHeld` queues its board update behind any earlier move's. The update starts once the file list has the move, and runs alongside the link-update step, so the rename doesn't wait for it. A later rename and a closing window do wait for it: it is in `writing` and tracked as work.
-   - **Every board.** At most four boards are looked at a time; one that can't mention the path ends there. For each of the rest:
-     - Other windows are asked to hold it, with the move. They apply it to their own unsaved text and views of the board and save it first. This window holds its own saves of it, and reads it with its disk version.
-     - **Unsaved text this page holds** takes the move once (`OwnedSaves.rewrite`) and saves as usual, if it was made on the board now on disk. If it was made on an older board, it is kept as a conflicted copy and the view shows the disk.
-     - **Otherwise the disk.** Clean views are shown the version read. The board is written only over that disk version (`expected`). A board saved or deleted since is never replaced or recreated; it is read again, up to three tries. When the bytes land, an edit made in the board meanwhile takes the move as well. The vault is told as the board's own write (`OwnedSaves.echo`), so no open view drops that edit or reloads for it.
-   - **Open views follow in their own models.** Each view of the board (`trackCanvas`, which existed but had no caller) updates its own text. It never edits for the move, so a split holding an older copy can't replace another split's unsaved edit. A clean view that doesn't show what was written takes it. The redraw waits while a card editor is open or a pointer is down.
-   - **Undo and redo.** Every open view's snapshots take each move when it lands, whether or not its board shows the file now. Later snapshots are left alone.
-   - A board that still can't be updated is logged, and the rename still succeeds. The file moved; only the card is stale, as before.
+   - **Every board.** At most four boards are looked at a time; one that can't mention the path ends there. Each of the rest is read with its disk version (`note_version`) and written over that version only (`expected`).
+     - A board saved since is read again, up to three tries. A board deleted since is not created again.
+     - **Limit.** The check is the backend's: a save that lands inside its version-checked exchange goes to file recovery (vault Rust, see r2 item 3).
+     - The scan never touches unsaved text. That took the move already, at the move, in every window.
+   - **Open views and unsaved text follow at the move** (`followBoardMove`), in one turn, in this window and in every other one (main.ts's `moved` hook). A view's undo and redo steps take the move when used.
+   - **Saves are checked.** A canvas save names the disk text it is based on, and the backend refuses it if the board holds other text. A board that changed only in file-card paths is merged into the unsaved text. Any other change keeps the unsaved text as a conflicted copy, journaled in the same turn, and the views show the disk. The same handler runs for a change event in any view. The redraw waits while a card editor is open or a pointer is down, and an edit saves only the fields it changed.
+   - A board that still can't be updated, or is too large to read with its version, is named in a notice and logged, and the rename still succeeds. The file moved; only the card is stale, as before.
    - Text-card `[[links]]` are not touched. Obsidian's forum (thread 49222) reports that its link updater historically didn't cover them either, so that is left as a known gap.
 2. **A note opened in Reading view starts at its top** (`src/noteEditors.ts`).
    - Before, every note opened while its tab was in Reading view landed 76px down: "Properties" was at the top edge and the inline title above it, out of sight. This happened from the quick switcher, the explorer or a link.
@@ -104,15 +150,30 @@ Nothing in the vault Rust changed (round SF owns it).
     - **2e: replies held while the user works** (review r2). Its own note `SK2/Pin.md` and board `SK2 board.canvas`. The page wraps `api.noteVersion` or the board's version-checked `api.writeNote` so that the next call waits until the test lets it go.
       - i. The read is held while a card is dragged. The drag and the new path must be on disk, with no conflicted copy.
       - ii. Another writer saves a card the open board hasn't heard of, then the read is held while a card is dragged. The other writer's card and the new path must be on disk, and the drag kept as one conflicted copy, also on the new path. The board must show the other writer's card.
-      - iii. Another writer saves a card again, then the write is held. The board must show the version read before it is written. Then a card is dragged. The board on disk must have both cards, the drag and the new path, with no conflicted copy.
+      - iii. Another writer saves a card again, then the write is held, and a card is dragged on the open board, which hasn't heard of that save. The board on disk must keep the other writer's card and take the new path. The drag, made on the older board, must be kept as one conflicted copy, on the new path (r3: a save replaces only the board it was based on).
       - iv. The user types in a text card while the write is held, and keeps typing after it lands. The same editor element must stay focused with every key in it, and the text and the new path must be on disk.
       - v. A file card is deleted and saved, then its note is renamed, then Ctrl+Z. The card must come back on the new path.
       - vi. After a rename, a note is made again at the old name, added with the board's add-note button and dragged, then Ctrl+Z. The new card must keep the old name, and the renamed card its new one.
+    - **2f: another writer changes an open board while the user works** (review r3). Its own board `SK3 board.canvas`, with a group, a file card and a text card. "Another writer" writes the file and fires the vault's change event, as the backend's watcher does.
+      - a. A text card is open for editing while the other writer resizes it. The editor must stay open, and the typed text and the new width must both be saved.
+      - b. A drag is unsaved and the group label is being typed when the other writer adds a card. The label editor must stay open, and the label must land on the board from disk. The drag must be kept as a conflicted copy, and the board from disk must not have it.
+      - c. Typing goes on while the conflicted copy's create is held: what is typed after the change must be saved onto the board from disk, and the copy must hold only what was typed before. Then the tab is closed with Ctrl+W while the next copy's create is held: the copy must hold the drag, and nothing older may be saved over the board afterwards.
+      - d. Another window's side of a rename, with an unsaved drag: the rename's news (`followBoardMove`) and that window's update of the board, in either order. The drag must be kept on the new path with no conflicted copy. With a board that also changed otherwise, the board must show it and the drag must be kept as a conflicted copy.
+      - e. A CRLF board: a drag, then Ctrl+Z while the scan's read is held. The drag must be taken back on the new path. Then Ctrl+Y must redo it on the new path, a second rename must move the card, and Ctrl+Z must still have the history.
     - **2d: many boards** (items 3 and 4). There are 150 boards of 41 cards each, 15 of which show the note. The note is renamed twice in a row through the explorer, as fast as the menu allows. All 15 must end on the second name, a board without the card must keep its bytes, and the time to each rename and the longest frame gap are recorded. Following one move in a 46 KB board text is also timed.
 - `src/canvas/document.test.ts`: `retargetFileCards` gives exactly the input with only the matched paths replaced. The input has a number past 2^53, integer-like keys, odd spacing, an escaped `\/` path, a text card with a `file` key, and an edge label with the path. A folder move moves every card under it and only those (not `People/Ada.md.png` or `Peoplex/…`). Broken or non-board text returns null.
-- `src/saveBarrier.test.ts` (review r2):
-  - **Another window.** It has an unsaved edit of a board outside the renamed path. The rename hands it the move with the board's hold, the edit is saved first, and the board ends with both the edit and the new path.
-  - **Save or delete at the write.** In the mock, another writer saves one board, and deletes another, inside the version-checked write. The saved board keeps the other writer's card and takes the move when read again. The deleted board is not created again.
+- `src/canvas/pending.test.ts` (review r3, new): with the real store and a mock backend that refuses a save on another base.
+  - A save on an older board is kept as a copy, not written over it.
+  - A board that only moved file cards keeps the unsaved edit, which saves over it.
+  - After a conflict, typing goes on the board from disk, and a close leaves no older snapshot queued.
+  - A move changes unsaved text and every open view in one turn.
+- `src/canvas/document.test.ts` (review r3): `filePathMoves` tells a paths-only change from any other, and `applyFileMoves` applies one. `editCanvas` patches only the fields named, and drops a patch of an edge deleted meanwhile.
+- `src/saveBarrier.test.ts`:
+  - r3: a conflicted copy is in the write journal before the call returns, even with writes sealed.
+  - r3: a peer is released when the HOLD send fails after reaching it (two peers, one reachable), and still gets DONE when acks can't be heard.
+  - r3: a board too large for `note_version` is named in the notice as "(too large to update)", and is not written.
+  - r2's "another window" test is removed with the peer flush.
+  - **Save or delete at the write** (r2). In the mock, another writer saves one board, and deletes another, inside the version-checked write. The saved board keeps the other writer's card and takes the move when read again. The deleted board is not created again.
 - `src/windowPermissions.test.ts`: each Tauri window call the frontend makes (set title, minimize, toggle maximize, fullscreen, drag regions) has its permission in the capability file.
 
 ## Checks that each test fails on the old code
@@ -133,6 +194,17 @@ All runs went through the gate, one at a time.
   - **`saveBarrier.test.ts`, the two r2 tests, on fe405e79's files.** Both fail.
     - The other window was never asked, so the order was only `["board follows the move"]`.
     - After the save at the write, the board stayed on `Old.md`.
+  - **The round-3 head under review, cf86c09d** (review r3). `canvas/{view,pending,document}.ts`, `fileOps.ts`, `ownedSave.ts`, `pathBarrier.ts` and `main.ts` were taken with `git show cf86c09d:…`, then restored. With `CHECK_SOFT=1`, 15 checks fail:
+    - 2e iii: no conflicted copy; the drag on the older board was written over the other writer's save.
+    - 2f a: the editor closed when the board changed on disk, and the typed text was lost (`"Some words"`).
+    - 2f b: the label editor closed, the typed label was lost (`Team A`), and there was no conflicted copy.
+    - 2f c: no copy was made, and the typing was lost.
+    - 2f d: both orders lost the unsaved drag (`words.x 0`), and so did the board that also changed otherwise (no copy).
+    - 2f e: Ctrl+Y redid onto the old path (`SK4/Pin.md`), and the next rename's check fails after it.
+    - 85 checks pass there, including every check before 2e iii.
+  - **The r3 unit tests on cf86c09d's files.** All fail.
+    - On a wrong result: "a partial change patches only the fields it names" (the old `editCanvas` copies every geometry field from the node it is given, so a patch naming only the text loses `x`, `y`, `width` and `height`), both path-barrier tests (the HOLD send's error and the ack listener's error escape, with no DONE sent), and "a board too large to update" (no notice).
+    - Only because the function they call is new in r3: the `filePathMoves`, `pending.test.ts` and journal tests. What they cover is checked against cf86c09d in the browser runs above (2e iii, 2f).
   - **3d6e758.**
     - The first Reading-view open is scrolled 76px, with its title at −44px.
     - The two-split, undo, redo, change-from-elsewhere, folder-rename and 150-board checks fail, because no card follows a move.
@@ -141,6 +213,9 @@ All runs went through the gate, one at a time.
 - **`windowPermissions.test.ts`.** It passes now. With 3d6e758's capability file it fails: 2 of its 6 tests.
 - **Type check, unit tests and related browser tests.**
   - `tsc --noEmit` exits 0.
+  - Review r3: vitest 389 pass in `src/canvas`, `src/drawing`, `saveBarrier`, `fileOps`, `saveLoss`, `saveEpoch`, `saveBoundary` and `windowPermissions`. `saveEpoch`'s source check now looks for the canvas view's vault guard (`owned.echoing || !pageOwnsDisk()`), since the view compares the board instead of calling `deliverForeignChange`.
+  - Review r3: `test-s1208-sk` 100 PASS lines. The canvas tests pass: `test-canvas-groups` (with `-polish`), `-board-menu`, `-cards`, `-edges`, `-create`, `-controls` and `-drops`, plus `test-obsidian-vault`, `test-drawing-commands`, `test-r22-bugs` and `test-explorer-drag` (82, 61, 48, 54, 72, 46, 65, 32, 49, 26 and 65 PASS lines).
+  - Review r3: one run of `test-canvas-polish` found a bug in my first field-patch version. Choosing "Cover" sets a group's style back to its value at the last draw, so a patch against that draw left the change out. The snapshot now also records what the view last committed. The rerun passes.
   - Review r2: vitest 96 pass in `src/canvas`, `saveBarrier`, `fileOps` and `pathBarrier`.
   - Review r2: the same ten browser tests pass, plus `test-canvas-drops` (61, 48, 46, 72, 54, 65, 32, 49, 26 and 65 PASS lines).
   - vitest: 163 tests pass, covering `src/canvas`, `windowPermissions`, `fileOps`, `saveLoss` (the `trackCanvas` tests), `saveEpoch` and `saveBarrier`.
@@ -179,14 +254,22 @@ Feel was unchanged by the fixes. For the measured typing, menus, switching and s
 - The mixed board came back all CRLF (22 CRLF, 0 LF). That is the limit stated in r2 item 5.
 - Not done in the real app this time: the same rename with the board open. The explorer row of the board was off screen in this vault, and the scripted run stopped. The open-board path is covered by 2a, 2b and 2e in the browser and was seen in the real app in r1 (`d22`, `e3`). The session was stopped and nothing of this round was left running.
 
+**Review r3, in the real app.** Not rerun this round. The page's new paths are covered by 2e and 2f in the browser, and the gate's queue ran long. The scripted-click guard (`in.sh`) was checked against a scratch copy with an unreachable socket. An empty position, an off-screen one and a short drag are all refused before anything is sent, and nothing reached the input fifo.
+
 ## Net line change
-Against main 3d6e758, after review r2:
-- **Product code:** +376 / −14, net +362 (`fileOps.ts` +135, `canvas/pending.ts` +67, `canvas/document.ts` +64, `canvas/view.ts` +54, `ownedSave.ts` +19, `noteEditors.ts` +11, `pathBarrier.ts` +9, `main.ts` +2, `capabilities/default.json` +1).
-- **Tests:** +554 / −1.
-- **Day harness:** +294 / −10.
+Against main 3d6e758, after review r3:
+- **Product code:** +489 / −41, net +448 (`fileOps.ts` +112, `canvas/document.ts` +108, `canvas/view.ts` +68, `ownedSave.ts` +72, `canvas/pending.ts` +59, `pathBarrier.ts` +16, `noteEditors.ts` +11, `main.ts` +1, `capabilities/default.json` +1).
+- **Tests:** +925 / −5 (`package.json`'s test script included).
+- **Day harness:** +307 / −10.
 - **Docs:** this file and the findings.
+- Against r2's cf86c09d: product code +325 / −239. r2's holds, peer flush, drain permit, echo and eager history pass were replaced.
 
 ## Full `npm test`
+Review r3: run through the gate on this commit's tree, each step on its own as before.
+- **vitest:** 2238 of 2238 pass, including the r3 too-large test (also run alone on the fix: pass; on cf86c09d's files: fails, no notice).
+- **Browser and node steps:** 4,905 PASS lines, `test-s1208-sk.mjs` included. Every step passes except the same four known ones (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`), failing on the same checks as below.
+- The tracked screenshots were restored with `git checkout -- rebuild/round*-shots`.
+
 Review r2: run through the gate on this commit's tree, with this worktree's `node_modules` linked from `grove-s1208-ob` as set up. Every step of the `test` script ran in order, carrying on past a failure, since `npm test` itself stops at the first one.
 - **vitest:** 2229 of 2229 pass.
 - **Browser and node steps:** 4,877 PASS lines, `test-s1208-sk.mjs` included. Every step passes except the same four as in r1, which also fail on 3d6e758's source (checked in r0):
@@ -201,12 +284,12 @@ Review r2: run through the gate on this commit's tree, with this worktree's `nod
 
 ## Known gaps
 - Text-card `[[links]]` on a board are not updated on a move (see above).
-- A board that keeps changing during three read-and-write tries is logged and left on the old path.
 - Review r2 limits (vault Rust, not changed): a save that lands inside the backend's version-checked exchange goes to file recovery; a board with mixed line endings comes back all CRLF.
-- Review r2: another window keeps an edit made during the board's hold only when the board on disk is exactly what it already has, moved. Any other change on disk is handled as before (the edit is dropped and the board reloaded). This relies on the backend's change event reaching it before the hold's release; it was not run with two real windows.
-- Review r2: an edit made on an older board than the one on disk is kept as a conflicted copy, not merged.
-- Review r2: undo and redo now take a move up front. A view with 200 snapshots that all mention the moved file costs about 105ms once (r1's measurement). Snapshots that don't mention it are skipped by a string check, about 0.015ms each.
-- A board whose read fails is skipped silently, as an unreadable board was before.
+- Review r3: an unsaved edit is merged with a newer board on disk only when that board differs in file-card paths alone. Any other difference, including another program reformatting the file, keeps the edit as a conflicted copy, not merged.
+- Review r3: another window's side was run in one page, with the real store, views and change listener, and the rename's news called as main.ts's hook calls it. It was not run with two real windows.
+- Review r3: in another window, if the board on disk also changed otherwise and arrives before the rename's news, the conflicted copy keeps the old path on its file card. The scan ran before the copy existed.
+- Review r3: a save whose base the page doesn't know (no view of the board has read it in this page) is written without a check, as before. Every view sets the base when it loads.
+- A board whose first read fails (deleted, or unreadable) is skipped without a notice, as before. One that is too large, or whose versioned read or write fails, or that keeps changing through three tries, is named in a notice after the rename.
 - After a move, the board menu's Undo and Redo can be enabled for a step that only differs by the moved path. Such a step is skipped when used.
 - The ordering of two quick renames (item 3) is made by the queue. Its gap never opened in headless Chromium, so the test checks the outcome, not the race.
 - Reading-view keyboard paging, Escape in the search field, the Backlinks headings while a base is active, and SB finding 4 are logged in the findings, not fixed.

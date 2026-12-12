@@ -18,6 +18,19 @@ if [ "${1:-}" = shot ]; then
   if [ -n "${3:-}" ]; then grim -g "$3" "$SHOTS/$2.png"; else grim "$SHOTS/$2.png"; fi
   echo "$SHOTS/$2.png"; exit 0
 fi
+# A pointer command names an on-screen position. One without (a lookup that found nothing) used
+# to reach the input driver, which crashed on it and left the caller waiting (review r3).
+for l in "$@"; do
+  read -r -a w <<< "$l"
+  case "${w[0]:-}" in
+    move|click|dbl)
+      if ! [[ "${w[1]:-}" =~ ^[0-9]+$ && "${w[2]:-}" =~ ^[0-9]+$ ]] || [ "${w[1]}" -ge 1600 ] || [ "${w[2]}" -ge 1000 ]; then
+        echo "refused: '$l' needs an on-screen x y (1600x1000)"; exit 2
+      fi;;
+    drag)
+      for v in "${w[1]:-}" "${w[2]:-}" "${w[3]:-}" "${w[4]:-}"; do [[ "$v" =~ ^[0-9]+$ ]] || { echo "refused: '$l' needs x1 y1 x2 y2"; exit 2; }; done;;
+  esac
+done
 m=$RUN/mark.$$
 rm -f "$m"
 { for l in "$@"; do printf '%s\n' "$l"; done; printf 'mark %s\n' "$m"; } > "$RUN/in.fifo"

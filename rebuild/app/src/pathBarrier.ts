@@ -29,13 +29,10 @@ export interface PathOps {
   moved?(from: string, to: string, swap: (path: string) => string, epoch?: number): Promise<void> | void;
   /** Workspace tabs and history after a delete. Ack waits until this settles. */
   removed?(under: (path: string) => boolean, epoch?: number): Promise<void> | void;
-  /** A board at `path` is about to show `from`'s files at `to`: its held text and views follow first. */
-  cards?(path: string, from: string, to: string): void;
 }
 
 interface PathBody {
   id?: string;
-  cards?: { from?: string; to?: string };
   from?: string;
   label?: string;
   ok?: boolean;
@@ -108,12 +105,22 @@ async function finishPeers(io: SwitchIo, id: string, ok: boolean, to: string | n
   }
   const pending = new Set(io.others);
   let wake = () => {};
-  const unlisten = await io.bus.listen(DONE_ACK, (payload) => {
-    const body = bodyOf(payload);
-    if (body.id !== id || !body.label || !pending.has(body.label)) return;
-    pending.delete(body.label);
-    wake();
-  });
+  let unlisten: () => void;
+  try {
+    unlisten = await io.bus.listen(DONE_ACK, (payload) => {
+      const body = bodyOf(payload);
+      if (body.id !== id || !body.label || !pending.has(body.label)) return;
+      pending.delete(body.label);
+      wake();
+    });
+  } catch {
+    // No ack can be heard: a peer that took the hold still gets DONE, now and twice more later
+    // (a repeat is acked and ignored), so it is not left held (S1208 SK review r3).
+    const send = async () => { try { await io.bus.emit(DONE, { id, from: io.self, ok, to }); } catch { /* sent again below */ } };
+    await send();
+    void (async () => { for (let attempt = 0; attempt < 2; attempt++) { await sleep(retryDelay(attempt)); await send(); } })();
+    return;
+  }
   const finished = (async () => {
     let attempt = 0;
     while (pending.size) {
@@ -136,7 +143,7 @@ async function finishPeers(io: SwitchIo, id: string, ok: boolean, to: string | n
   else void finished.finally(() => unlisten());
 }
 
-function askHold(io: SwitchIo, id: string, path: string, cards?: { from: string; to: string }): Promise<boolean> {
+function askHold(io: SwitchIo, id: string, path: string): Promise<boolean> {
   if (!io.others.length) return Promise.resolve(true);
   const pending = new Set(io.others);
   let settled = false;
@@ -160,17 +167,16 @@ function askHold(io: SwitchIo, id: string, path: string, cards?: { from: string;
   }).then((unlisten) => {
     stop = unlisten;
     timer = timerHost().setTimeout(() => finish(false), PEER_WAIT_MS);
-    return io.bus.emit(HOLD, { id, from: io.self, path, ...(cards ? { cards } : {}) }).then(() => done);
+    // A failed send may have reached some peers: the caller still tells them it is over.
+    return io.bus.emit(HOLD, { id, from: io.self, path }).then(() => done, (err) => { finish(false); throw err; });
   });
 }
 
 /**
  * Other windows flush `from` and hold it. Then `run` renames or deletes.
- * `to` null is a delete. False means a peer was still saving: `run` did not start. `cards`: the
- * board at `from` is about to show a moved file's cards at their new path, and peers apply that
- * to their own held text and views before they save it (S1208 SK review r2).
+ * `to` null is a delete. False means a peer was still saving: `run` did not start.
  */
-export async function coordinatePaths(from: string, to: string | null, run: () => Promise<boolean>, cards?: { from: string; to: string }): Promise<boolean> {
+export async function coordinatePaths(from: string, to: string | null, run: () => Promise<boolean>): Promise<boolean> {
   const io = await currentPeers();
   if (io === "local" || (io !== null && io.others.length === 0)) return run();
   if (!io) {
@@ -178,7 +184,12 @@ export async function coordinatePaths(from: string, to: string | null, run: () =
     return false;
   }
   const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  const agreed = await askHold(io, id, from, cards);
+  let agreed = false;
+  try {
+    agreed = await askHold(io, id, from);
+  } catch (err) {
+    console.warn("Could not ask the other windows to hold the path", err);
+  }
   if (!agreed) {
     console.warn(to === null ? "Could not delete while a window is still saving" : "Could not rename while a window is still saving");
     await finishPeers(io, id, false, to);
@@ -219,10 +230,6 @@ export async function installPathBarrier(ops: PathOps, io?: Pick<SwitchIo, "bus"
     held.get(body.id)?.untrack();
     held.set(body.id, { under, from, epoch: ops.epoch?.(), untrack: trackWork(`“${fileName(from)}”, which another window is moving or deleting`) });
     ops.hold(under);
-    const cards = body.cards;
-    if (typeof cards?.from === "string" && typeof cards.to === "string") {
-      try { ops.cards?.(from, cards.from, cards.to); } catch (err) { console.warn("Could not move a board's file cards", err); }
-    }
     void (async () => {
       let ok = false;
       const endDrain = beginHoldDrain(under);
