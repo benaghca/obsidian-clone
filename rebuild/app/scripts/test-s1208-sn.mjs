@@ -181,6 +181,7 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   // text and long words break. A pane this narrow may leave no room for a menu at all; every width that opens one is held
   // to the same rule, and at least one must.
   let opened = 0;
+  const openedAt = new Set();
   for (const width of [56, 52, 48, 44]) {
     await run(w => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = `${w}px`; }, width);
     await sleep(300);
@@ -191,6 +192,7 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
       await sleep(300);
       const at = await hint();
       opened++;
+      openedAt.add(width);
       console.log(`${width}px`, JSON.stringify(at));
       check(at.tip.l >= at.leaf.l - 1 && at.tip.r <= at.leaf.r + 1 && at.rects.every(p => p.l >= at.tip.l - 1 && p.r <= at.tip.r + 1), `in a ${width}px pane: the menu lies inside its pane and every part of the hint is inside the menu (${at.tip.w}px wide, ${at.lines} lines)`);
     }
@@ -198,5 +200,26 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
     await run(() => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
   }
   check(opened >= 1, `a menu opened in ${opened} of the tiny panes`);
+  check(openedAt.has(56), `a menu opened in the 56px pane, which it does on both revisions (it opened in: ${[...openedAt].join(', ')})`);
+  // The same pane with the heading menus: a note with no headings shows the muted "Heading" row, a note with headings
+  // shows the "to accept" line. Neither may be wider than the pane.
+  await run(() => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = '56px'; });
+  for (const [path, text, label] of [['Notes/NoHeads.md', 'plain\n', 'a note with no headings'], ['Notes/Heads.md', '# One\n\n## Two\n\ntext\n', 'a note with headings']]) {
+    await open(path, text, 300);
+    await run(() => { ws.setMode('live'); const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = '56px'; });
+    await sleep(300);
+    await endOfNote();
+    await type('[[#');
+    check(await wait(() => run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest li'))), `in a 56px pane, [[# in ${label} opens a menu`);
+    await sleep(300);
+    const at = await run(() => {
+      const tip = document.querySelector('.cm-tooltip.cm-link-suggest'), leaf = tip.closest('.workspace-leaf').getBoundingClientRect(), t = tip.getBoundingClientRect();
+      return { l: Math.round(t.left), r: Math.round(t.right), leafL: Math.round(leaf.left), leafR: Math.round(leaf.right), over: tip.scrollWidth - tip.clientWidth, empty: !!tip.querySelector('li.is-empty') };
+    });
+    console.log(label, JSON.stringify(at));
+    check(at.l >= at.leafL - 1 && at.r <= at.leafR + 1 && at.over <= 1, `${label}: the menu lies inside its pane and its content does not run past it (${at.l}-${at.r} in ${at.leafL}-${at.leafR}, ${at.over}px over)`);
+    await press('Escape');
+  }
+  await run(() => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
 });
 console.log('test-s1208-sn: all passed');

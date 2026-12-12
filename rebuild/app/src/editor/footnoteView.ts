@@ -462,13 +462,15 @@ const BREAKS_ANYWHERE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p
 const keepTogether = Decoration.mark({ class: "cm-footnote-keep", inclusiveEnd: true });
 
 const graphemes = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
-/** User-visible characters: a base with its marks, a joined emoji, a pair. Without `Intl.Segmenter`, marks and joiners
+/** User-visible characters of a run that starts on a character boundary: a base with its marks, a joined emoji, a flag
+ *  (regional indicators pair up from the start of the run), a pair. Without `Intl.Segmenter`, marks, joiners and skin tones
  *  stay with the character before them. */
 function clusters(text: string): string[] {
   if (graphemes) return Array.from(graphemes.segment(text), (part) => part.segment);
   const out: string[] = [];
   for (const ch of text) {
-    if (out.length && (/^[\p{M}\u200d\ufe0f]/u.test(ch) || out[out.length - 1].endsWith("\u200d"))) out[out.length - 1] += ch;
+    const last = out[out.length - 1];
+    if (last && (/^[\p{M}\p{Emoji_Modifier}\u200d\ufe0f]/u.test(ch) || last.endsWith("\u200d") || (/^\p{Regional_Indicator}$/u.test(ch) && /^\p{Regional_Indicator}$/u.test(last)))) out[out.length - 1] += ch;
     else out.push(ch);
   }
   return out;
@@ -477,12 +479,15 @@ function clusters(text: string): string[] {
 /** The word before a marker and the punctuation right after it, so a line never breaks between them and the number
  *  (the widget's buffers leave a break opportunity on both sides of it). Capped: a long unbroken token may still break.
  *  The range is made of whole user-visible characters, and where a script breaks between any two of them only the one
- *  beside the marker belongs to it: the rest of the run can still wrap. */
+ *  beside the marker belongs to it: the rest of the run can still wrap. Characters are told apart from the start of the
+ *  word (a space or the line's start), where a boundary is certain: a flag's two halves cannot be told from a window cut in
+ *  the middle of a run. A word too long to reach its start gets no mark on its near side. */
 function wordAround(doc: Text, from: number, to: number): { from: number; to: number } | null {
   const line = doc.lineAt(from);
-  const before = clusters(doc.sliceString(Math.max(line.from, from - 200), from)), after = clusters(doc.sliceString(to, Math.min(line.to, to + 100)));
+  const lo = Math.max(line.from, from - 400), raw = doc.sliceString(lo, from), at = raw.search(/\S*$/);
+  const before = at > 0 || lo === line.from ? clusters(raw.slice(at)) : [];
+  const after = clusters(doc.sliceString(to, Math.min(line.to, to + 100)));
   // The window can cut a cluster at its far end: that one is not used.
-  if (from - 200 > line.from) before.shift();
   if (to + 100 < line.to) after.pop();
   let start = before.length, behind = 0, end = 0;
   for (let n = 0; start > 0 && n < 24; n++) {

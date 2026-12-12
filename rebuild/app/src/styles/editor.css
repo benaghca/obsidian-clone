@@ -646,7 +646,7 @@ sup.cm-footnote-ref a.cm-footnote {
 }
 /* CodeMirror's autocomplete list is at least 250px. The empty heading row is not. */
 .cm-editor .cm-tooltip.cm-link-suggest:has(> ul > li.is-empty) {
-  min-width: 94px;
+  min-width: min(94px, var(--link-menu-room, 94px));
 }
 .cm-editor .cm-tooltip.cm-link-suggest:has(> ul > li.is-empty) > ul {
   min-width: 0;

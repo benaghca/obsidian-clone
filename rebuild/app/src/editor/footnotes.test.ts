@@ -696,6 +696,14 @@ test("a marker's range starts and ends on whole user-visible characters, also at
   expect(pairs).toBe(`${"😀".repeat(24)}[^a]`);
   const family = "👨\u200d👩\u200d👧";
   expect(keep(`${family.repeat(12)}[^a]${family}`)).toEqual([`${family.repeat(12)}[^a]${family}`]);
+  // A run of flags that crosses the old 200-unit window, odd in length: a flag is never cut between its halves.
+  const flag = "🇺🇸";
+  expect(keep(`${"x".repeat(150)}${flag.repeat(50)}🇺[^a]`)).toEqual([`${flag.repeat(23)}🇺[^a]`]);
+  expect(keep(`ab ${flag.repeat(50)}🇺[^a]`)).toEqual([`${flag.repeat(23)}🇺[^a]`]);
+  // A word too long to reach its start: no mark on the near side rather than a guess.
+  expect(keep(`${"x".repeat(600)}${flag.repeat(3)}🇺[^a]`)).toEqual([]);
+  // A skin tone stays with its emoji.
+  expect(keep(`👍🏽[^a]`)).toEqual(["👍🏽[^a]"]);
   const kept = keep(`${family.repeat(30)}[^a]`)[0];
   expect(kept).toBe(`${family.repeat(24)}[^a]`);
 });
