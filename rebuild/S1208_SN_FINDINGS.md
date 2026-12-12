@@ -146,6 +146,13 @@ rows pick as usual.
 - Canvas: a new canvas, a text card by double-click, a note dragged in from the explorer.
 - Graph view of 286 notes drew and was usable. Settings opened from the gear; General, Editor and
   the others listed.
+- Quick switcher (Ctrl+O): "hiring lo" ranks Hiring loop first with its folder under it and the key hints
+  in the footer; Enter opened it. A query that matches nothing ("Zzq plan") + Shift+Enter made
+  Inbox/Zzq plan.md and opened it.
+- Moving a note: dragging Grove launch from the explorer onto the Inbox folder moved the file on
+  disk (Notes → Inbox). `[[Grove launch]]` in the daily note and `![[Grove launch]]` and
+  `![[Grove launch#Plan]]` in Weekly digest are written by shortest name, so none changed, and the embeds
+  still drew the note with its tasks and image.
 - Lists: Enter continues a bullet, Tab nests it, Enter on an empty nested bullet outdents it.
 
 ## Not the SN items (left alone)

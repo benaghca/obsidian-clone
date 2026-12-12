@@ -62,8 +62,9 @@ the layout.
 `tsc --noEmit` clean; `vitest run` passes; each of the 120 commands of `npm test` run one by one on
 the final tree: all pass except the four known on main (test-r27a, test-r27g, test-canvas-notes,
 test-math), with the same assertions as before. test-round18 ("Reading embedded H1 follows the
-Reading heading size and padding"), outside that list, fails the same way on c676adb8's sources
-(SB logged it on b02b993) and was not touched. The counter-checks ran with c676adb8's version of
+Reading heading size and padding") is not in the `npm test` list and was not part of that run: it
+was a separate check, and it fails the same way on c676adb8's sources (SB logged it on b02b993), so it is not a
+fifth failure of the run. It was not touched. The counter-checks ran with c676adb8's version of
 each changed source swapped in through the gate, and the tree was restored after each.
 
 ## Net lines since c676adb8 (`git diff --numstat`)
@@ -77,3 +78,39 @@ footnotes.test.ts +8, obsidianStore.test.ts +6, r27c and round22b ±1 each, pack
 - `[[` in a new Canvas text card is clipped to the card (needs RZ's card rules revisited).
 - A pane under about 300px wraps wider than itself.
 - A long row in a narrow `[[` menu ends at the menu's edge without an ellipsis.
+
+## Review r1 fixes
+
+Review (Codex, `1ff8e674`): FAIL with no blocker, three should-fixes, one nit.
+
+- **Footnote mark can overflow breakable text, and split a surrogate pair.** `wordAround` (footnoteView.ts) now
+  walks whole characters (a surrogate pair is one) and, in a script that breaks between any two characters (Han,
+  Hiragana, Katakana, Thai, Lao, Khmer, Myanmar), keeps only the character beside the marker with it: the rest of the
+  run can still wrap. Caps stay (24 before, 12 after). Tests: `footnotes.test.ts` (`。[^a]`, `文[^a]`, an emoji pair
+  kept whole); `test-s1208-sn.mjs` sweeps a Han paragraph from 200 to 420px in Live Preview and Reading view and
+  requires that the marker is on its character's line, that the kept span never runs past the editor, and that at
+  most 8 characters are kept. On 1ff8e674 up to 37 characters were kept in each view. Real app: a 300px and a 200px
+  pane drew the Han paragraph wrapping at every character with the marker after "。".
+- **Menu width floor.** The 160px floor is gone: `menuRoom(paneWidth, scale)` is the pane's width in CSS pixels
+  less 8 (at least 1), also for a zoomed card. The autocomplete list's own 250px minimum is now
+  `min(250px, room)`, and a hint is an inline block that is as wide as its text up to the menu's width and wraps inside
+  when it is wider. Tests: a 150px pane (menu 142px, 5 hint lines, inside the pane; on 1ff8e674 it was 552-712 in a
+  pane 552-702 and the hint ran out), and `menuShift.test.ts` for `menuRoom` (150px, a 300px pane at 2x, 5px). A
+  browser scenario with a scaled editor in a narrow pane was tried and dropped: the editor never opened a menu there
+  on either version, which says nothing about the fix. RZ's table-cell menu: `test-table-links.mjs` passes.
+- **Opening time.** The room is measured when a menu opens (the query went from none to some), not on every update;
+  while it stays open the existing measure phase re-measures it. `test-s1208-sn.mjs` now records the menu's frames
+  from the key that opens it: it first shows 45 ms (single pane), 52 ms (narrow split) and 46 ms (150px pane) after
+  the key, and in the first frame it shows it is already at its final left, top, width and height (within 1px).
+- **Record of the day.** Quick switcher and moving a note were done in the private real-app session with real keys
+  and clicks and are in the findings file: Ctrl+O ranks and opens Hiring loop, Shift+Enter on "Zzq plan" creates
+  Inbox/Zzq plan.md; dragging Grove launch onto Inbox moves the file, and its links and embeds (written by name)
+  need no change and still draw.
+- **Nit.** The test-round18 sentence above now says it is outside the `npm test` list.
+
+Checks through gheavy on the final tree: `tsc --noEmit`, `test-s1208-sn`, `test-table-links`, `test-r27c`,
+`test-round22b` pass; `vitest run` and `test-canvas-cards` each failed once on timing under load (a 10,000-row sort
+at 54ms against a 50ms ceiling; "Six on-screen link cards load a frame") and passed on a rerun alone. Earlier in the
+round on the same code: `test-r27r`, `test-r27t`, `test-links-embeds-edge-browser`, `test-reading`,
+`test-reading-blocks`, `test-math-typing`, `test-s1208-sg`, `test-canvas-editing`, `test-canvas-board-menu`. With
+1ff8e674's sources swapped in, the Han, 150px-pane and unit tests fail. Net since 1ff8e674: `git diff --numstat 1ff8e674`.
