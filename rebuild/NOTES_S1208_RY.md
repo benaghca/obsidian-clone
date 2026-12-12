@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r11 (what each review changed is under "Review r1 fixes" to "Review r11 fixes").
+As of review r12 (what each review changed is under "Review r1 fixes" to "Review r12 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -75,7 +75,7 @@ As of review r11 (what each review changed is under "Review r1 fixes" to "Review
   - Unfinished: Grove goes on at the first blank part.
   - Finished: the draft stays in the field, unsaved, and the field takes the keys itself again. Leaving writes it, or what was typed over it. A part then cleared or typed wrong goes back to the date saved before. A calendar choice is written at once.
 - **A change the field makes itself during a draft** (a key the draft leaves to it, such as Page Up where the field steps a part) hands the draft to the field, as a click does. The part it changed is the field's own; any other part the draft had blank or wrong (a day past its month's end among them) stays wrong, greyed, until set again. The field's own step or AM/PM letter on that part sets it, and so do its digits, or a new draft's. A part cleared in the field and set again is told against the last whole value it held; an AM/PM letter that makes it whole sets AM/PM. A part wrong when a new draft starts (AM/PM shown from the clock, say) stays wrong in it and through a second handoff; a click on that draft goes on at it. WebKitGTK's field does nothing with Page Up here.
-- **The part the field is on** is followed where it can be: learned from a digit, or the part the field changed at a handoff; kept by Backspace, Delete, a step or a letter; moved by Left, Right and Tab. A click, any other key, or a part filled (Chromium may move on by itself) loses it. A digit, step or letter is credited to that part; when it isn't known, to the one part that changed, or the one part showing a digit that changed nothing. Digits typed while the field has no value (another part blank) count for the part it is on; in a part not known, they can't be checked, and every part is wrong until set again.
+- **The part the field is on** is followed where it can be: learned from a digit, or the part the field changed at a handoff; kept by Backspace, Delete, a step or a letter; moved by Left, Right and Tab. A click, any other key, or a part filled (Chromium may move on by itself) loses it, as does a digit after a full part while the field has no value (there is nothing to take over). A digit, step or letter is credited to that part; when it isn't known, to the one part that changed, or the one part showing a digit that changed nothing. Digits typed while the field has no value (another part blank) count for the part it is on. In a part not known, each run of them (digits with no other key between) is looked for in the value once the field has one, and again at each digit while the run goes on. Every way the runs could have gone into the parts is tried: a part is right only if every way sets it right (a year with four digits; a lone 0 shown as 01 has only begun its part), and wrong if any way sets it wrong or it changed with no way to set it. A run found nowhere (13 shown as 12) leaves every part wrong.
 - **The note goes while its date has focus** (Ctrl+Tab or anything else that shows another note in the pane, or Ctrl+W closing a split's last tab): the field is left first, so what was typed is written to that note, or dropped if unfinished. The same for File properties when another pane becomes active, and for any date field when the page itself goes (the browser's `beforeunload`, before its last flush). A field taken off the page any other way writes nothing: its row was replaced because the property changed under it (undo, the file changed on disk).
 - **Keys left to the field:** Ctrl, Alt and Meta chords, Enter and Escape. In WebKitGTK the first digits of a part still go through the field itself, as before.
 - **An empty field** has no value to read a part from, so typing starts at its first part. Leaving it unfinished saves nothing.
@@ -148,9 +148,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r11:
-- **App source:** `dateTyping.ts` +451 (new), `properties.ts` +44/-4, `properties.css` +4, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +3/-1.
-- **Tests:** `dateTyping.test.ts` +1088 (new), `test-s1208-ry.mjs` +371 (new), `real-app-date.sh` +451 (new).
+Against `c6fd9f4`, after review r12:
+- **App source:** `dateTyping.ts` +523 (new), `properties.ts` +44/-4, `properties.css` +4, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +3/-1.
+- **Tests:** `dateTyping.test.ts` +1169 (new), `test-s1208-ry.mjs` +408 (new), `real-app-date.sh` +462 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -181,7 +181,12 @@ Against `c6fd9f4`, after review r11:
 - **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked.
 - **A part left wrong by a draft handed to the field is set only by a change.** The field shows a blank part filled in (AM from the clock, say). Pressing the AM/PM it already shows changes nothing and sends nothing, so the part stays wrong and leaving goes back to the date saved before; the other letter, Up or a click on it then a letter does set it. This needs a draft with a blank part and then a change the field makes itself, which WebKitGTK's didn't for Page Up.
 - **A part cleared in the field and typed again to the very digits it had** is the part the field is on, when that is known (Right to it after a handoff, say). After a click it isn't: the one part showing those digits takes them, and when two parts show them (5 in the day and in the minutes) the part stays wrong and leaving goes back. An AM/PM letter needs no such guess: only AM/PM takes a letter.
-- **Digits typed while the field has no value, in a part not known,** leave every part wrong, so leaving goes back (real app, Twocleared). It takes a click, two parts cleared and digits into one of them before the other is filled; a part being filled may be 13 shown as 12, which nothing could check. In WebKitGTK, Right after a full part counts as not known too, since Chromium's field may have moved on by itself.
+- **Digits typed while the field has no value, in a part not known,** are checked by where they show in the value the field ends with, not by the part they went into (that isn't known). So:
+  - A run that fits more than one place sets no part that didn't change (5 typed on a day and minutes both 5: the day stays wrong after a handoff, as above). Runs that could have gone in either of two changed parts leave both wrong (1 then 0 on January 1: either part may be only begun).
+  - A run counts as found wherever a part shows it, even by chance (13 typed in a December month, shown as 12, with the minutes at 13). A part changed only by such a clamp is still wrong, as no way sets it; one the clamp left as it was keeps its old value, so nothing new is written for it.
+  - More than 4096 ways (many runs, each fitting many parts) are not tried: every part is wrong.
+  - A run found nowhere leaves every part wrong, so leaving goes back.
+  - In WebKitGTK, Right after a full part counts as not known too, since Chromium's field may have moved on by itself.
 - **End in a datetime field moves the keyboard into the note's body** (WebKitGTK, seen in r10 on e8236b3 and c80bc25; review r11 judged it to predate RY, not checked here on pre-RY code). Keys after it move the caret and type there. Not part of this round; left as found.
 - **A browser reload or close with a date focused** leaves the field and starts the last flush, but the browser doesn't wait for an asynchronous save, as for any other edit. The desktop close (`freezeForClose`) waits.
 - **A Bases cell's date field taken off the page** (the base redrawn while it has focus) writes nothing, like the Properties rows. Not seen.
@@ -778,6 +783,63 @@ The three blockers had one cause: the first version read its own seeded and clam
 - **`real-app-date.sh` (WebKitGTK, private headless sway, 47 cases, 73 checks):** all pass on both trees: `/tmp/grove-s1208-ry-app.ZyL8YT` (c80bc25), `/tmp/grove-s1208-ry-app.KwdDH6` (now).
 
 **Full run after r11:** tsc passes. 117 of the 122 test and posttest commands pass, `vitest run` and `test-s1208-ry.mjs` among them.
+- `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` and `test-web-embeds` fail; they also fail on main.
+- Screenshots the run rewrote were restored.
+
+**Integration (not done now, as asked):** `package.json`'s test line conflicts with main `c4f2f6d`. Keep every test command from both sides, as listed under "Review r6 fixes".
+
+## Review r12 fixes (Codex, 73cad76: FAIL)
+
+**Blocker: a short year could escape the check after the field moved on by itself.**
+- **The path (Chromium, December 5):** 1 in the day, Right, Backspace on the year (no value), Left, 05 in the day. Chromium moves on to the year. On the next digit, 2, Grove tried to take over, found no value to read, and gave up without placing the digit. The field showed 0002-12-05, and leaving wrote it.
+- **Fixed:** with no value to take over, the digit goes to the field in a part not known. It is checked like the other digits typed while the field has no value (below): 2 fits only the year, as a year of one digit, so the year is wrong.
+- **Chromium (real keys, every write to the note counted):**
+  - 2 then: the field shows 0002-12-05 greyed. Leaving goes back to 2026-12-05 with no write.
+  - 2027 then: one write, 2027-12-05, on leaving.
+  - On 73cad76 both fail. With 2, 0002-12-05 is written. With 2027, the year stays wrong and leaving goes back.
+  - This is also the browser check of the field's own movement the nit asked for: Right, Left and a full day moving on to the year are Chromium's, and the value it shows is read back.
+
+**Should-fix: a click followed by a valid repair went back.**
+- **The cause:** r11 marked every part wrong after digits typed into a part not known while the field had no value.
+- **Fixed:** what is kept now is the digits themselves.
+  - Each run of digits (no other key between) is kept until the field has a value. Then it is looked for in that value, as the field takes digits: from some part on, a full part moving on to the next.
+  - Every way the runs could have gone in is tried: one place each, a later run over an earlier, each part that changed set by some run.
+  - A part is right only if every way sets it right. It is wrong if any way sets it wrong, or if it changed and no way sets it. A year needs four digits, and a lone 0 that the field shows as 01 has only begun its part.
+  - A run found nowhere leaves every part wrong, so leaving goes back. This is how 13 shown as 12 is refused.
+  - A part no run touched keeps what it had before the digits.
+- **The check runs again at each digit while the run goes on.** In the real app WebKitGTK shows a value again at a day's first 0 (01). The r12 probe showed this: an on-screen log of the field's events, in a scratch copy of the app only. Until the 5 arrives, the 1 and the 0 could each be the month or the day.
+- **After a full part and Right (or Tab),** the part is unknown. That covers the review's keyboard path, and a valid day typed there now saves.
+- **Unit (`dateTyping.test.ts`):**
+  - After a click, month and day cleared, then 1 and 05: written as January 5. The same with no input for the 0: written too.
+  - The same with 1 and 02: written as January 2. This is the review's regression.
+  - 1 and 0 only: greyed, leaving goes back.
+  - 13 and 05, shown as December 5: greyed, leaving goes back.
+  - A full month (11), Right, the day cleared, 05: written as November 5.
+  - After a handoff, a click, then 7 in the day (one part changed): written. This is the click-unknown valid save the nit asked to keep.
+  - The fixtures now show the day's 0 as 01, as WebKitGTK does, where the r11 versions left the field empty.
+
+**Nit: fixtures that feed the tracker with Right.** Those stay. Alongside them are now:
+- an explicit click case that saves (above);
+- the Chromium check of real movement across a full part (blocker above);
+- the real-app cases below.
+
+**Real app (WebKitGTK, private headless sway):**
+- **Twocleared:** now expects January 5 written on leaving, after nothing written before.
+- **Twobad (new):** the same keys with 13 in the month. Greyed, nothing written, and leaving keeps December 2.
+- **Navcleared (new):** 11 in the month, Right, Backspace on the day, 05. Nothing before leaving, then November 5.
+- **On 73cad76:** Twocleared fails (it went back), Twobad passes, and Navcleared passes. Navcleared passed there because WebKitGTK gives the field its value back at the 0 (no run was kept then). The r12 code needed the "begun" rule for it: before it, Navcleared and Twocleared both went back (first r12 run, `/tmp/grove-s1208-ry-app.qmmrHk`).
+
+**Tests, before and after:**
+- **`dateTyping.test.ts` (72 tests):** all pass now.
+  - 5 fail on 73cad76: January 5, January 5 with no input for the 0, January 2, and both short-year cases.
+  - 7 fail on c80bc25: the four r11 tests still in the file (the r11 unknown-part test is replaced by the ones above), plus January 5, January 2, and 13 and 05.
+- **`test-s1208-ry.mjs` (headless Chromium, 34 checks):** all pass now. On 73cad76 the two new checks fail.
+- **`real-app-date.sh` (WebKitGTK, 49 cases, 77 checks):**
+  - All pass now: `/tmp/grove-s1208-ry-app.Dm1nuE`.
+  - On 73cad76, Twocleared fails: `/tmp/grove-s1208-ry-app.pwMSCF`.
+
+**Full run after r12:** tsc passes. 116 of the 122 test and posttest commands pass in the chain, `vitest run` and `test-s1208-ry.mjs` among them.
+- `test-bases-card-links` failed under load: its own `scrollIntoView` found no element yet. It passed alone, all 10 checks. That makes 117 of 122.
 - `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` and `test-web-embeds` fail; they also fail on main.
 - Screenshots the run rewrote were restored.
 

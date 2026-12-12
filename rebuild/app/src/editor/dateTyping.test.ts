@@ -80,6 +80,9 @@ function field(value: string, engine: "webkitgtk" | "chromium", { quiet = false,
     } else if (key === "ArrowRight" || key === "Tab" || (key === "/" && buffer)) {
       part = Math.min(part + 1, 2);
       buffer = "";
+    } else if (key === "ArrowLeft") {
+      part = Math.max(part - 1, 0);
+      buffer = "";
     }
   };
   const press = (e: object) => {
@@ -929,22 +932,100 @@ describe("typing a date as digits", () => {
       c.blur();
       expect([c.input.value, c.written]).toEqual(["2026-10-05T08:05:37", []]);
     });
-    test("digits typed while the field has no value, in a part not known (after a click), leave every part wrong", () => {
-      // A date with nothing wrong: click, the month and the day cleared, 1 and 05 typed. Which part took the
-      // 1 isn't known (it might be 13 shown as 12), so leaving goes back.
+    test("after a click the part isn't known, and a digit that changes one part sets it", () => {
+      const c = handed();
+      c.click();
+      c.key("7", "2026-12-07T08:05:37", true);
+      expect(c.partial()).toBe(false);
+      c.blur();
+      expect(c.written).toEqual(["2026-12-07T08:05:37"]);
+    });
+    // A date with nothing wrong: click (the part isn't known), the month and the day cleared, then digits
+    // typed while the field has no value. Each run of digits is looked for in the value the field ends with.
+    // As in WebKitGTK (real app, r12 probe): the month's digits leave it blank, the day's 0 makes the field
+    // whole again with the day shown as 01.
+    const cleared = (month: string, day: [string, string][]) => {
       const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
       c.click();
       c.key("Backspace", "", true);
       c.key("ArrowRight");
       c.key("Backspace", "", true);
       c.key("ArrowLeft");
-      c.key("1", "", true);
+      for (const d of month) c.key(d, "", true);
       c.key("ArrowRight");
-      c.key("0", "", true);
-      c.key("5", "2026-01-05T08:15:37", true);
+      for (const [d, shows] of day) c.key(d, shows, true);
+      return c;
+    };
+    test("after a click, the month and the day cleared, then 1 and 05: written as January 5", () => {
+      const c = cleared("1", [["0", "2026-01-01T08:15:37"], ["5", "2026-01-05T08:15:37"]]);
+      expect(c.partial()).toBe(false);
+      c.blur();
+      expect(c.written).toEqual(["2026-01-05T08:15:37"]);
+    });
+    test("after 1 and 0 the day is begun, not set: leaving then goes back", () => {
+      const c = cleared("1", [["0", "2026-01-01T08:15:37"]]);
       expect(c.partial()).toBe(true);
       c.blur();
       expect([c.input.value, c.written]).toEqual(["2026-12-02T08:15:37", []]);
+    });
+    test("the same with 1 and 02 (the day as it was): written as January 2", () => {
+      const c = cleared("1", [["0", "2026-01-01T08:15:37"], ["2", "2026-01-02T08:15:37"]]);
+      expect(c.partial()).toBe(false);
+      c.blur();
+      expect(c.written).toEqual(["2026-01-02T08:15:37"]);
+    });
+    test("the same with 1 and 05, the value back only at the 5 (no input for the 0): written as January 5", () => {
+      const c = cleared("1", [["0", ""], ["5", "2026-01-05T08:15:37"]]);
+      expect(c.partial()).toBe(false);
+      c.blur();
+      expect(c.written).toEqual(["2026-01-05T08:15:37"]);
+    });
+    test("the same with 13 and 05, the month shown as 12: 13 is nowhere in the value, so leaving goes back", () => {
+      const c = cleared("13", [["0", "2026-12-01T08:15:37"], ["5", "2026-12-05T08:15:37"]]);
+      expect(c.partial()).toBe(true);
+      c.blur();
+      expect([c.input.value, c.written]).toEqual(["2026-12-02T08:15:37", []]);
+    });
+    test("a full month, Right (the field may have moved on by itself), the day cleared, 05: written", () => {
+      const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+      c.click();
+      c.key("1", "2026-01-02T08:15:37", true);
+      c.key("1", "2026-11-02T08:15:37", true);
+      c.key("ArrowRight");
+      c.key("Backspace", "", true);
+      c.key("0", "2026-11-01T08:15:37", true);
+      c.key("5", "2026-11-05T08:15:37", true);
+      expect(c.partial()).toBe(false);
+      c.blur();
+      expect(c.written).toEqual(["2026-11-05T08:15:37"]);
+    });
+  });
+
+  describe("a full part typed while the field has no value (Chromium moves on to the next part)", () => {
+    // December 5: 1 in the day (the field is on the day), Right, the year cleared, Left, 05 in the day.
+    // The field has no value to take over, and Chromium moves on to the year.
+    const typedOn = () => {
+      const f = field("2026-12-05", "chromium");
+      f.click(1);
+      f.type("1");
+      f.keys(["ArrowRight", "Backspace", "ArrowLeft"]);
+      f.type("05");
+      expect(f.input.value).toBe("");
+      return f;
+    };
+    test("2 then, in the year: a short year, greyed, and leaving goes back", () => {
+      const f = typedOn();
+      f.type("2");
+      expect([f.input.value, f.partial()]).toEqual(["0002-12-05", true]);
+      f.blur();
+      expect([f.input.value, f.written]).toEqual(["2026-12-05", []]);
+    });
+    test("2027 then: written once, on leaving", () => {
+      const f = typedOn();
+      f.type("2027");
+      expect([f.input.value, f.partial(), f.written]).toEqual(["2027-12-05", false, []]);
+      f.blur();
+      expect(f.written).toEqual(["2027-12-05"]);
     });
   });
 

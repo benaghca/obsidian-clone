@@ -80,6 +80,8 @@ note "SplitA" "due: 2026-12-02"
 note "SplitB" "due: 2026-10-01"
 note "Recleared" "when: 2026-12-02T08:15:37"
 note "Twocleared" "when: 2026-12-02T08:15:37"
+note "Twobad" "when: 2026-12-02T08:15:37"
+note "Navcleared" "when: 2026-12-02T08:15:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -269,11 +271,20 @@ check AmPmShift 2026-12-02T20:15:37 when
 # on leaving.
 during Recleared "$MONTH" "-k Right -k Right -k Right -k Right -k Right -k Right -k BackSpace -d 120 p" when 2026-12-02T08:15:37
 check Recleared 2026-12-02T20:15:37 when
-# Review r11: after the click on the month, Backspace, Right, Backspace (the month and the day blank, no
-# value), Left, 1, Right, 05. The click hides which part the field is on, and the 1 went in while the field
-# had no value, so what it set can't be checked: every part is wrong (greyed), and leaving goes back.
+# Review r11, r12: after the click on the month, Backspace, Right, Backspace (the month and the day blank, no
+# value), Left, 1, Right, 05. The click hides which part the field is on, so the digits are looked for in
+# the value once the field has one. WebKitGTK shows a value again at the 0 (01/01: 1 and 0 could be either
+# part, both wrong for now); at the 5, 1 can only be the month and 05 the day. Nothing is written before
+# leaving, then January 5. With 13 in the month instead (shown as 12), 13 is nowhere in the value: greyed,
+# and leaving goes back.
 during Twocleared "$MONTH" "-k BackSpace -k Right -k BackSpace -k Left -d 120 1 -k Right -d 120 05" when 2026-12-02T08:15:37
-check Twocleared 2026-12-02T08:15:37 when
+check Twocleared 2026-01-05T08:15:37 when
+during Twobad "$MONTH" "-k BackSpace -k Right -k BackSpace -k Left -d 120 13 -k Right -d 120 05" when 2026-12-02T08:15:37
+check Twobad 2026-12-02T08:15:37 when
+# Review r12: 11 in the month (full), Right, Backspace on the day (no value), 05. After a full part the
+# field's part isn't known (Chromium moves on by itself, WebKitGTK doesn't), and 05 is found as the day.
+during Navcleared "$MONTH" "-d 120 11 -k Right -k BackSpace -d 120 05" when 2026-12-02T08:15:37
+check Navcleared 2026-11-05T08:15:37 when
 # The calendar driven by keys (each key its own wtype keyboard). While it is open the page gets no key
 # events. Five Tabs, then Down and Right, change nothing; Space then works its previous-month button: the
 # field gets input and change with no key (11/02, then 11/30), a choice, written at once. Return after it

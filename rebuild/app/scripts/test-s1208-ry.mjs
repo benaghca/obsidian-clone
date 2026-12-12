@@ -335,6 +335,43 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
   await sleep(150);
   check(outside >= 0 && (await run((selector) => document.querySelector(selector).value, field('datetime'))).startsWith('2025-01-09T10:00'), 'a value written elsewhere still shows in the field');
 
+  // Review r12: on December 5, click the day and type 1 (the field is on the day), Right, Backspace (the
+  // year cleared: no value), Left, 05 in the day. Chromium moves on to the year by itself, and with no value
+  // Grove doesn't take over: the next digits are the field's. 2 there is a short year (0002): greyed, and
+  // leaving goes back, writing nothing. 2027 there is written once, on leaving. Every write is counted.
+  for (const [name, year, want] of [['gap short', '2', '2026-12-05'], ['gap year', '2027', '2027-12-05']]) {
+    const path = `RY ${name}.md`;
+    await open(path, 'due: 2026-12-05');
+    at = await parts(field('date'));
+    await sleep(1500);
+    await run((path) => import('/src/api.ts').then(({ api }) => {
+      window.__ryWrite ??= api.writeNote;
+      window.__ryWrites = [];
+      api.writeNote = (p, content, ...rest) => {
+        if (p === path) window.__ryWrites.push(content.match(/^due:(.*)$/m)?.[1].trim() ?? null);
+        return window.__ryWrite(p, content, ...rest);
+      };
+    }), path);
+    await tap(at.day);
+    await type('1');
+    await press('ArrowRight');
+    await press('Backspace');
+    const blank = await run((selector) => document.querySelector(selector).value, field('date'));
+    await press('ArrowLeft');
+    await type('05');
+    await type(year);
+    await sleep(500);
+    const mid = await run((selector) => { const i = document.querySelector(selector); return { shows: i.value, greyed: i.classList.contains('is-partial') }; }, field('date'));
+    await tap(at.away);
+    const left = await saved(path, 'due', want);
+    await sleep(500);
+    const after = { saved: left, shows: await run((selector) => document.querySelector(selector).value, field('date')), writes: await run(() => window.__ryWrites) };
+    await run(() => import('/src/api.ts').then(({ api }) => { api.writeNote = window.__ryWrite; }));
+    const short = year.length < 4;
+    check(blank === '' && mid.shows === `${year.padStart(4, '0')}-12-05` && mid.greyed === short && after.saved === want && after.shows === want && JSON.stringify(after.writes) === JSON.stringify(short ? [] : [want]),
+      `1 in the day of 2026-12-05, Right, Backspace, Left, 05, then ${year} in the year the field moved to: ${short ? 'greyed, nothing written, leaving goes back' : `one write, ${want}, on leaving`} (blank: '${blank}', typed: ${JSON.stringify(mid)}, after: ${JSON.stringify(after)})`);
+  }
+
   // Review r10: the page reloaded (the browser's own reload, so its beforeunload) with 15 typed into a
   // date's day, the field still focused: the date goes to the note's write before the page is gone. The
   // browser mock keeps notes in memory only, so every note write is recorded in sessionStorage as it is
