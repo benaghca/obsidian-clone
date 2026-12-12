@@ -5,6 +5,7 @@ import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { api } from "../api";
 import { deliverForeignChange } from "../vaultRoot";
+import { pathHeld } from "../holdDrain";
 import { editsFrozen } from "../editGate";
 import { commands } from "../commands";
 import { IMAGE_EXT, embedPart } from "../editor/embeds";
@@ -36,7 +37,7 @@ import { canvasWork } from "./work";
 import { canvasBodies } from "./bodies";
 import { linkFrameBody } from "./linkFrame";
 import { canvasEdges } from "./edges";
-import { attachCanvas, trackCanvas } from "./pending";
+import { attachCanvas, plainText, trackCanvas } from "./pending";
 
 const NS = "http://www.w3.org/2000/svg";
 function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>, ...children: SVGElement[]) {
@@ -69,17 +70,17 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   const world = h("div", { class: "canvas-world" });
   const el = h("div", { class: "view-content canvas-view", "aria-label": "Canvas", tabindex: "0" }, world);
   let gone = false, generation = 0, loading = 0, source = "";
+  // The board on disk as this page last read or wrote it, with any move it has taken since; null
+  // when not known. A held edit is kept for a change on disk that is exactly this (S1208 SK r2).
+  let disk: string | null = null;
   let undo: string[] = [], redo: string[] = [];
-  // Files moved while this view was open (S1208 SK). An undo or redo step takes them when it
-  // reaches a board text; one that already has a move is left as it is by it.
-  const moves: ((text: string) => string | null)[] = [];
-  const follow = (text: string | undefined) => text === undefined ? text : moves.reduce((t, change) => change(t) ?? t, text);
   let stopText: ((paint?: boolean) => void) | undefined;
   let selectAfterDraw: string | undefined, editAfterDraw: string | undefined, building = false, cancelAutoEdit = 0;
   const owned = attachCanvas(path, {
-    onWrote: () => { ws.vault.written(owned.path()); },
+    onWrote: (text) => { disk = text; ws.vault.written(owned.path()); },
     // A sibling pane adopts the saved board. It does not drop, and it does not become dirty.
     adopt: (text) => {
+      disk = text;
       if (text === source) return;
       source = text;
       undo = [];
@@ -103,8 +104,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     if (canvasReadOnly.has(el)) return;
     stopText?.();
     const from = forward ? redo : undo, to = forward ? undo : redo;
-    let next = follow(from.pop());
-    while (next === source) next = follow(from.pop());
+    let next = from.pop();
+    while (next === source) next = from.pop();
     if (next === undefined) return;
     to.push(source); changed(next, true); el.focus({ preventScroll: true });
   }
@@ -165,6 +166,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     let text: string;
     try { text = await api.readNote(owned.path()); } catch { text = ""; }
     if (gone || mine !== loading || owned.dirty) return;
+    disk = text;
     if (text === source && world.childElementCount) return;
     owned.drop();
     source = text; undo = []; redo = [];
@@ -639,25 +641,55 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   window.addEventListener("beforeunload", flush);
   // A file or folder moved: the board's file cards follow it, undo and redo included (S1208 SK).
   // The shared unsaved text and the disk are changed once, by the move (fileOps); this view only
-  // follows in its own model, so it never edits for the move.
+  // follows in its own model, so it never edits for the move. Under an open card editor or a
+  // pointer gesture the model changes at once and the board is redrawn once it ends: an edit made
+  // meanwhile is applied to the moved board, as `editCanvas` never writes a card's file.
+  let pointing = false, redrawLater = false;
+  const busy = () => pointing || !!stopText;
+  const redraw = () => { if (busy()) redrawLater = true; else void draw(); };
+  const idle = new AbortController();
+  const settle = () => queueMicrotask(() => { if (redrawLater && !busy() && !gone) { redrawLater = false; void draw(); } });
+  el.addEventListener("pointerdown", () => { pointing = true; }, { capture: true, signal: idle.signal });
+  for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => { pointing = false; settle(); }, { capture: true, signal: idle.signal });
+  for (const type of ["keyup", "focusout"]) el.addEventListener(type, settle, { capture: true, signal: idle.signal });
+  const historyButtons = () => navigation.updateHistory(undo.some(text => text !== source), redo.some(text => text !== source));
   const untrack = trackCanvas({
     get path() { return owned.path(); },
     save: async () => { await save(); },
+    // Every snapshot taken so far predates the move; one taken later already has it.
+    moved(change) {
+      undo = undo.map((text) => change(text) ?? text);
+      redo = redo.map((text) => change(text) ?? text);
+    },
     retarget(change, wrote) {
-      const next = change(source);
-      moves.push(change);
-      if (next !== null) {
-        source = next;
-        navigation.updateHistory(undo.some(text => text !== source), redo.some(text => text !== source));
-        void draw();
-      }
-      // A clean view that was still reading, or had not taken a change on disk yet, reads again.
-      if (wrote !== null && !owned.dirty && source !== wrote) void load();
+      disk = wrote ?? (disk === null ? null : change(disk) ?? disk);
+      let next = change(source);
+      // A clean view that does not show what the move wrote takes it, as after a change on disk.
+      if (wrote !== null && !owned.dirty && (next ?? source) !== wrote) { next = wrote; undo = []; redo = []; }
+      if (next === null || next === source) return;
+      source = next;
+      historyButtons();
+      redraw();
+    },
+    base: () => disk,
+    reload() { if (gone) return; owned.drop(); void load(); },
+    show(text) {
+      if (owned.dirty) return;
+      disk = text;
+      if (text === source) return;
+      source = text; undo = []; redo = [];
+      historyButtons();
+      redraw();
     },
   });
   const unwatch = ws.vault.onModified(changedPath => {
-    deliverForeignChange(changedPath === owned.path(), owned.echoing, () => owned.drop(), () => { void load(); });
+    const foreign = () => deliverForeignChange(changedPath === owned.path(), owned.echoing, () => owned.drop(), () => { void load(); });
+    // Another window pointed this board at a moved file while its saves were held here, and this
+    // page took the same move first: when the disk is exactly that board, the unsaved edit stays.
+    const expected = disk;
+    if (changedPath !== owned.path() || !owned.dirty || owned.echoing || expected === null || !pathHeld(changedPath)) { foreign(); return; }
+    void api.readNote(changedPath).then((text) => { if (plainText(text) !== plainText(expected) && !gone) foreign(); }, () => { if (!gone) foreign(); });
   });
   void load();
-  return { el, dispose() { gone = true; untrack(); presentation.dispose(); unregisterPresentation(); flush(); owned.detach(); window.removeEventListener("beforeunload", flush); navigation.dispose(); cardActions.dispose(); unwatch(); stopEmbeds(); clear(); el.remove(); } };
+  return { el, dispose() { gone = true; untrack(); idle.abort(); presentation.dispose(); unregisterPresentation(); flush(); owned.detach(); window.removeEventListener("beforeunload", flush); navigation.dispose(); cardActions.dispose(); unwatch(); stopEmbeds(); clear(); el.remove(); } };
 }

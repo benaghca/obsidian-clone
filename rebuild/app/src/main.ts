@@ -33,7 +33,7 @@ import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { refreshPropertyTypes } from "./editor/properties";
-import { fileSettings, keepConflictCopy, newNote } from "./fileOps";
+import { fileSettings, followBoardMove, followCardHistory, keepConflictCopy, newNote } from "./fileOps";
 import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
@@ -624,12 +624,14 @@ if (isTauri) {
       discardHandoff(sourceVault(), under);
     },
     epoch: () => ws.vault.fileEpoch(),
-    async moved(_from, _to, swap, epoch) {
+    async moved(from, to, swap, epoch) {
+      followCardHistory(from, to);
       await ws.followMove(swap, epoch);
     },
     async removed(under, epoch) {
       await ws.forget(under, epoch);
     },
+    cards: followBoardMove,
   }).catch((err) => console.error("Could not coordinate renames", err));
 }
 window.addEventListener("beforeunload", () => {

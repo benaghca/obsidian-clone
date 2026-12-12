@@ -30,6 +30,7 @@ vi.mock("./api", () => ({
   isTauri: false,
   api: {
     readNote: vi.fn(),
+    noteVersion: vi.fn(),
     writeNote: vi.fn(),
     writeConfig: vi.fn(),
     deletePath: vi.fn(),
@@ -371,6 +372,96 @@ test("a pop-out's unsent edit is flushed before this window renames the file", a
   const renamed = order.indexOf("rename");
   expect(wrote).toBeGreaterThanOrEqual(0);
   expect(renamed).toBeGreaterThan(wrote);
+});
+
+test("a rename saves another window's pending edit of a board showing the file before the board follows (S1208 SK review r2)", async () => {
+  // The board is not under the renamed path, so the rename's own hold does not cover it. Before,
+  // this window wrote the board over the disk text, and the other window then dropped its edit
+  // when told the board changed. Now the other window saves it first, and the move is applied to
+  // the board with that edit in it, written only over the version that was read.
+  const bus = localSaveBus();
+  const BOARD = "Boards/Week.canvas";
+  const disk = new Map<string, { text: string; v: number }>();
+  const put = (path: string, text: string) => disk.set(path, { text, v: (disk.get(path)?.v ?? 0) + 1 });
+  put(BOARD, '{"nodes":[{"id":"a","type":"file","file":"Old.md"}],"edges":[]}');
+  let pending: string | null = '{"nodes":[{"id":"a","type":"file","file":"Old.md"},{"id":"b","type":"text","text":"from the peer"}],"edges":[]}';
+  const order: string[] = [];
+  usePathPeers({ bus, others: ["note-1"], self: "main" });
+  await installPathBarrier({
+    hold() {},
+    release() {},
+    flush: async (under) => {
+      if (under(BOARD) && pending !== null) { order.push("peer saves its edit"); put(BOARD, pending); pending = null; }
+      return true;
+    },
+    retarget() {},
+    discard() {},
+    cards: (path, from, to) => { order.push(`peer moves the cards of ${path}: ${from} to ${to}`); },
+  }, { bus, self: "note-1" });
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => disk.get(path)?.text ?? "");
+  vi.mocked(api.noteVersion).mockImplementation(async (_vault: string, path: string) => {
+    const at = disk.get(path);
+    return at ? { version: { mtime_ms: at.v, size: at.text.length, dev: 1, ino: 1 }, text: at.text } : null;
+  });
+  vi.mocked(api.writeNote).mockImplementation(async (path: string, text: string, expected?: { mtime_ms: number }) => {
+    if (path !== BOARD) return;
+    if (expected && expected.mtime_ms !== disk.get(path)?.v) throw new Error("note-changed-on-disk");
+    order.push("board follows the move");
+    put(path, text);
+  });
+  const ws = {
+    ...renameWs(editors(), "Old.md"),
+    vault: { isFolder: () => false, files: [{ path: "Old.md" }, { path: BOARD }], notes: [], fileRefs: () => [{ path: "New.md" }, { path: BOARD }], written() {} },
+  } as unknown as Workspace;
+  await renameFile(ws, "Old.md", "New");
+  await vi.waitFor(() => expect(order).toContain("board follows the move"));
+  expect(order).toEqual([`peer moves the cards of ${BOARD}: Old.md to New.md`, "peer saves its edit", "board follows the move"]);
+  const board = JSON.parse(disk.get(BOARD)!.text) as { nodes: { file?: string; text?: string }[] };
+  expect(board.nodes.map((n) => n.file ?? n.text)).toEqual(["New.md", "from the peer"]);
+});
+
+test("a board saved or deleted elsewhere just before the move's write keeps that version (S1208 SK review r2)", async () => {
+  // At the instant of the write, another writer saves the board (it gains a card) or deletes it.
+  // The write is only over the version read, so the newer board stays at its path and takes the
+  // move when read again, and a deleted board is not created again.
+  usePathPeers({ bus: localSaveBus(), others: [], self: "main" });
+  const SAVED = "Boards/Saved.canvas", GONE = "Boards/Gone.canvas";
+  const disk = new Map<string, { text: string; v: number }>();
+  const put = (path: string, text: string) => disk.set(path, { text, v: (disk.get(path)?.v ?? 0) + 1 });
+  const board = (...cards: string[]) => JSON.stringify({ nodes: [{ id: "a", type: "file", file: "Old.md" }, ...cards.map((text, i) => ({ id: `t${i}`, type: "text", text }))], edges: [] });
+  put(SAVED, board());
+  put(GONE, board());
+  const first = new Set<string>();
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => {
+    const at = disk.get(path);
+    if (!at) throw new Error("not found");
+    return at.text;
+  });
+  vi.mocked(api.noteVersion).mockImplementation(async (_vault: string, path: string) => {
+    const at = disk.get(path);
+    return at ? { version: { mtime_ms: at.v, size: at.text.length, dev: 1, ino: 1 }, text: at.text } : null;
+  });
+  vi.mocked(api.writeNote).mockImplementation(async (path: string, text: string, expected?: { mtime_ms: number }) => {
+    if (!path.endsWith(".canvas")) return;
+    if (!first.has(path)) {
+      first.add(path);
+      if (path === SAVED) put(SAVED, board("saved elsewhere"));
+      else disk.delete(GONE);
+    }
+    const at = disk.get(path);
+    if (!at) throw new Error("note-changed-on-disk: couldn't preserve the file on disk");
+    if (!expected || expected.mtime_ms !== at.v) throw new Error("note-changed-on-disk");
+    put(path, text);
+  });
+  const ws = {
+    ...renameWs(editors(), "Old.md"),
+    vault: { isFolder: () => false, files: [{ path: "Old.md" }], notes: [], fileRefs: () => [{ path: "New.md" }, { path: SAVED }, { path: GONE }], written() {} },
+  } as unknown as Workspace;
+  await renameFile(ws, "Old.md", "New");
+  await vi.waitFor(() => expect(JSON.parse(disk.get(SAVED)!.text).nodes[0].file).toBe("New.md"));
+  expect(JSON.parse(disk.get(SAVED)!.text).nodes.map((n: { file?: string; text?: string }) => n.file ?? n.text)).toEqual(["New.md", "saved elsewhere"]);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(disk.has(GONE)).toBe(false);
 });
 
 test("a vault switch waits for an accepted link update that is between its writes", async () => {

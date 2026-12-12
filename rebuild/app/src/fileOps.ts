@@ -5,13 +5,13 @@
 
 import { api, type FileEntry } from "./api";
 import { retargetFileCards } from "./canvas/document";
-import { discardCanvases, echoCanvas, holdCanvases, releaseCanvases, retargetCanvases, retargetCanvasViews, retargetHeldCanvas, saveCanvases, snapshotCanvases } from "./canvas/pending";
+import { canvasBase, discardCanvases, echoCanvas, heldCanvasText, holdCanvases, moveCanvasHistory, plainText, releaseCanvases, reloadCanvasViews, retargetCanvases, retargetCanvasViews, retargetHeldCanvas, saveCanvases, showCanvasText, snapshotCanvases } from "./canvas/pending";
 import { trackWork } from "./editGate";
 import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, sourceVault } from "./vaultRoot";
-import { changedSinceRead, discardHandoff, keptOtherVersion, flushHandoff, queueVaultCopy, queueVaultCreate, retargetHandoff, writeOverBase, writeVaultNote } from "./vaultWrite";
+import { changedSinceRead, discardHandoff, isDiskConflict, keptOtherVersion, flushHandoff, queueVaultCopy, queueVaultCreate, retargetHandoff, writeOverBase, writeVaultNote } from "./vaultWrite";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
@@ -338,6 +338,23 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
 let boardQueue: Promise<void> = Promise.resolve();
 
 /**
+ * Another window is about to point the board at `path` at a moved file (the hold it asked for
+ * carries the move). Its unsaved text and open views here take the move first, so an edit saved or
+ * made while held is on the moved board, and the moved board on disk is not a change to drop it
+ * for. Every open view's undo and redo takes it too (S1208 SK review r2).
+ */
+export function followBoardMove(path: string, from: string, to: string): void {
+  const change = (text: string) => retargetFileCards(text, from, to);
+  followCardHistory(from, to);
+  if (!retargetHeldCanvas(path, change)) retargetCanvasViews(path, change, null);
+}
+
+/** Every open view's undo and redo takes a move made in this window or another. */
+export function followCardHistory(from: string, to: string): void {
+  moveCanvasHistory((text) => retargetFileCards(text, from, to));
+}
+
+/**
  * Point every board's file cards at a moved file or folder, as Obsidian does (S1208 SK): a
  * card left on the old path only says "File not found". The moves' updates run one after
  * another, in the order the moves landed, so a quick second rename sees the first one's boards.
@@ -356,6 +373,9 @@ function queueBoards(ws: Workspace, from: string, to: string, vault: string, lis
 
 async function retargetBoards(ws: Workspace, from: string, to: string, vault: string) {
   const change = (text: string) => retargetFileCards(text, from, to);
+  // Open views' undo and redo take the move whether or not their board shows the file now: a
+  // deleted card that an undo brings back must come back on the new path (S1208 SK review r2).
+  moveCanvasHistory(change);
   const boards = ws.vault.fileRefs().map((f) => f.path).filter((path) => /\.canvas$/i.test(path));
   const failed: string[] = [];
   let next = 0;
@@ -363,7 +383,9 @@ async function retargetBoards(ws: Workspace, from: string, to: string, vault: st
   const worker = async () => {
     while (next < boards.length) {
       const path = boards[next++];
-      if (!(await retargetBoard(ws, path, change, vault))) failed.push(path);
+      let ok = false;
+      try { ok = await retargetBoard(ws, path, change, vault, { from, to }); } catch (err) { console.warn(err); }
+      if (!ok) failed.push(path);
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, boards.length) }, worker));
@@ -372,34 +394,75 @@ async function retargetBoards(ws: Workspace, from: string, to: string, vault: st
 }
 
 /**
- * Unsaved text this page holds is the board's newest version: it is changed once, and saves as
- * usual. Otherwise the board on disk is read and written back only over the text that was read;
- * a board changed meanwhile is read again. False when it could not be written.
+ * One board follows a move (S1208 SK review r2). Other windows take the move into their own
+ * unsaved text and views of it, save that, and hold the board; this window holds its own saves of
+ * it. Then: unsaved text made on the board on disk takes the move and saves as usual; the board on
+ * disk is replaced only while it still is the version that was read, so one changed or deleted
+ * meanwhile is never replaced or recreated (it is read again). False when it could not be written.
  */
-async function retargetBoard(ws: Workspace, path: string, change: (text: string) => string | null, vault: string): Promise<boolean> {
-  if (retargetHeldCanvas(path, change)) return true;
+async function retargetBoard(ws: Workspace, path: string, change: (text: string) => string | null, vault: string, cards: { from: string; to: string }): Promise<boolean> {
   for (let tries = 0; tries < 3; tries++) {
     if (staleRoot(vault)) return true;
-    let text: string;
-    try { text = await api.readNote(path); } catch { return true; }
-    const next = change(text);
-    if (next === null) return true;
-    // Once the bytes land: an edit made in the board meanwhile takes the move too, open views
-    // follow in their own models, and the vault is told as the board's own write, so no view
-    // drops that edit or reloads for it.
+    // A cheap look first: most boards never show the moved file, and need no other window.
+    if (heldCanvasText(path) === null) {
+      let text: string;
+      try { text = await api.readNote(path); } catch { return true; }
+      if (change(text) === null) return true;
+    }
+    let result: "done" | "again" | "failed" = "again";
+    await coordinatePaths(path, path, async () => {
+      result = await writeBoard(ws, path, change, vault);
+      return false; // the other windows only release the board: nothing of theirs moved
+    }, cards);
+    if (result !== "again") return result === "done";
+  }
+  return false;
+}
+
+async function writeBoard(ws: Workspace, path: string, change: (text: string) => string | null, vault: string): Promise<"done" | "again" | "failed"> {
+  const mine = (p: string) => p === path;
+  holdCanvases(mine);
+  try {
+    let disk;
+    try { disk = await api.noteVersion(vault, path); } catch { return "done"; }
+    if (!disk || disk.text === null) { retargetHeldCanvas(path, change); return "done"; } // gone, too large, or not text
+    const read = disk.text;
+    const held = heldCanvasText(path);
+    if (held !== null) {
+      // An unsaved edit made on the board that is on disk takes the move and saves as usual.
+      const base = canvasBase(path);
+      if (base === undefined || base === null || plainText(base) === read) { retargetHeldCanvas(path, change); return "done"; }
+      // One made on an older board than the one on disk (another program saved it, and this
+      // page has not heard yet) would replace that save: it is kept as a conflicted copy, and the
+      // board shows what is on disk, then takes the move (S1208 SK review r2).
+      try { await keepConflictCopy(ws, path, change(held) ?? held); } catch { return "failed"; }
+      reloadCanvasViews(path);
+      return "again";
+    }
+    const next = change(read);
+    if (next === null) return "done";
+    // Clean views here show the version just read, so an edit made from now on is based on it.
+    showCanvasText(path, read);
+    // Once the bytes land: an edit made meanwhile takes the move as well, open views follow in
+    // their own models, and the vault is told as the board's own write, so no view drops that
+    // edit or reloads for it.
     const landed = () => echoCanvas(path, () => {
       if (!retargetHeldCanvas(path, change)) retargetCanvasViews(path, change, next);
       ws.vault.written(path);
     });
+    // The hold above is for other writers: this write goes through it, as a rename's own flush does.
+    const endDrain = beginHoldDrain(mine);
     try {
-      await writeVaultNote(path, next, landed, undefined, vault, undefined, undefined, undefined, text);
-      return true;
+      await writeVaultNote(path, next, landed, undefined, vault, disk.version);
+      return "done";
     } catch (err) {
-      if (keptOtherVersion(err) !== null) return true;
-      if (changedSinceRead(err) === null) return false;
+      return isDiskConflict(err) ? "again" : "failed";
+    } finally {
+      endDrain();
     }
+  } finally {
+    releaseCanvases(mine);
   }
-  return false;
 }
 
 function holdSaves(ws: Workspace, under: (path: string) => boolean) {

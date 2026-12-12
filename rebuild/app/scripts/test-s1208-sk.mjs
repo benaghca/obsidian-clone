@@ -19,7 +19,7 @@ import { withBrowser, sleep } from './browser.mjs';
 // navigator.userAgent of the real app (WebKitGTK), read in the S1208 SK day.
 const WEBKITGTK_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15';
 
-await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
+await withBrowser(async ({ send, run, key, press, chord, click, double, check }) => {
   const until = async (test, tries = 60) => { for (let i = 0; i < tries; i++) { if (await test()) return true; await sleep(50); } return false; };
   const type = async (text) => {
     for (const c of text) {
@@ -198,6 +198,165 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   check(after.nodes[1].file === 'Attachments/diagram.png' && after.nodes[2].grove === 'kept' && after.nodes.some((n) => n.id === 'outside'), 'the other cards are untouched');
   check(before.replace('"file": "SK moved/Ref third.md"', '"file": "SK/Ref third.md"') === JSON.stringify(outside, null, '\t').replace('SK/Ref renamed.md', 'SK/Ref third.md'),
     'only the file path changed: every other byte of the board is as the other program wrote it');
+
+  // 2e. The disk's reply held while the user works on the open board (S1208 SK review r2). Its own
+  // note and board, so 2d's names stay as they were.
+  const B2 = 'SK2 board.canvas';
+  await run(async (B2, text) => {
+    const { api } = await import('/src/api.ts');
+    await api.createFolder('SK2');
+    await api.createNote('SK2/Pin.md', '# Pin\n\nPinned.\n');
+    await api.createNote(B2, text);
+    await ws.vault.refreshFiles();
+  }, B2, JSON.stringify({ nodes: [
+    { id: 'pin', type: 'file', file: 'SK2/Pin.md', x: 0, y: 0, width: 300, height: 200 },
+    { id: 'words', type: 'text', text: 'Plain words', x: 0, y: 300, width: 260, height: 80 },
+    { id: 'extra', type: 'text', text: 'Extra', x: 400, y: 300, width: 200, height: 80 },
+  ], edges: [] }, null, '\t'));
+  // The next read (note_version) or version-checked write of the board waits until let go.
+  const gate = (what) => run((B2, what) => import('/src/api.ts').then(({ api }) => {
+    const name = what === 'read' ? 'noteVersion' : 'writeNote';
+    const orig = api[name];
+    window.__skAsked = 0;
+    const gate = new Promise((resolve) => { window.__skOpen = () => { api[name] = orig; resolve(); }; });
+    api[name] = async (...args) => {
+      const hit = what === 'read' ? args[1] === B2 : args[0] === B2 && (args[2] || args[5] !== undefined);
+      if (hit && !window.__skAsked++) await gate;
+      return orig.apply(api, args);
+    };
+  }), B2, what);
+  const asked = () => until(() => run(() => window.__skAsked > 0), 100);
+  const letGo = () => run(() => window.__skOpen());
+  // Another program saves the board; this page is not told yet (the open board is now stale).
+  const elsewhere = (id, text) => run(async (B2, id, text) => {
+    const { api } = await import('/src/api.ts');
+    const board = JSON.parse(await api.readNote(B2));
+    board.nodes.push({ id, type: 'text', text, x: 700, y: 0, width: 200, height: 80 });
+    await api.writeNote(B2, JSON.stringify(board, null, '\t'));
+  }, B2, id, text);
+  const drag = async (id, dx = 80, dy = 40) => {
+    const at = await center(`.canvas-node[data-node-id="${id}"]`, 0);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', buttons: 1, clickCount: 1 });
+    for (let i = 1; i <= 8; i++) {
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x + i * dx / 8, y: at.y + i * dy / 8, button: 'left', buttons: 1 });
+      await sleep(16);
+    }
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x + dx, y: at.y + dy, button: 'left', buttons: 0, clickCount: 1 });
+  };
+  const copies = () => run((B2) => import('/src/api.ts').then(async ({ api }) => {
+    await ws.vault.refreshFiles();
+    const found = ws.vault.files.filter((f) => f.path !== B2 && f.path.startsWith('SK2 board (conflicted copy')).map((f) => f.path);
+    return Promise.all(found.map(async (path) => ({ path, board: JSON.parse(await api.readNote(path)) })));
+  }), B2);
+  const ids = async () => (await cards(B2))?.nodes?.map((n) => n.id).join(',');
+  if (!(await run((sel) => !!document.querySelector(sel), row('SK2/Pin.md')))) await click(row('SK2'));
+  await until(() => run((sel) => !!document.querySelector(sel), row('SK2/Pin.md')));
+  await run((B2) => ws.open(B2), B2);
+  check(await until(() => shownCard('pin').then((t) => t.includes('Pinned'))), 'the second board shows its note card');
+
+  // i. The board's read held while the user drags a card on the board as it is on disk: the
+  // drag stays, and the board takes the new path.
+  await gate('read');
+  await rename('SK2/Pin.md', 'Pin 2');
+  check(await asked(), 'the move asked the disk for the board, and the reply is held');
+  await drag('words');
+  await sleep(100);
+  await letGo();
+  check(await until(async () => { const b = await cards(B2); return b?.nodes?.[0]?.file === 'SK2/Pin 2.md' && b.nodes[1].x !== 0; }, 80),
+    `read held, drag meanwhile: the board has the new path and the drag (${JSON.stringify(await card(B2, 'pin'))?.slice(0, 50)}, words.x ${(await card(B2, 'words'))?.x})`);
+  check((await copies()).length === 0, 'no conflicted copy for an edit made on the board as it is on disk');
+
+  // ii. Another program saved a card the open board has not heard of, and the user drags a card
+  // on that older board while the read is held. The other program's card stays on the board on
+  // disk; the user's drag is kept as a conflicted copy, on the new path too.
+  await elsewhere('late', 'Saved elsewhere');
+  await gate('read');
+  await rename('SK2/Pin 2.md', 'Pin 3');
+  check(await asked(), 'the second move\'s read is held');
+  await drag('extra');
+  await sleep(100);
+  await letGo();
+  check(await until(async () => { const b = await cards(B2); return b?.nodes?.[0]?.file === 'SK2/Pin 3.md' && b.nodes.some((n) => n.id === 'late'); }, 80),
+    `read held, drag on an older board: the other program's card stays on disk, on the new path (${await ids()}; ${(await card(B2, 'pin'))?.file})`);
+  const kept = await copies();
+  check(kept.length === 1 && kept[0].board.nodes.find((n) => n.id === 'extra')?.x !== 400 && kept[0].board.nodes[0].file === 'SK2/Pin 3.md' && !kept[0].board.nodes.some((n) => n.id === 'late'),
+    `the drag on the older board is kept as a conflicted copy, on the new path (${kept.map((c) => `${c.path}: extra.x ${c.board.nodes.find((n) => n.id === 'extra')?.x}, ${c.board.nodes[0].file}`).join('; ')})`);
+  check(await until(() => shownCard('late').then((t) => t.includes('Saved elsewhere'))), 'the open board shows the other program\'s card');
+  await run((paths) => import('/src/api.ts').then(async ({ api }) => { for (const path of paths) await api.deletePath(path); await ws.vault.refreshFiles(); }), kept.map((c) => c.path));
+
+  // iii. Another program saved a card again, and the write is held while the user drags a card.
+  // The board showed the version just read before it was written, so the drag is on it: the
+  // board on disk keeps the other program's card, the drag and the new path.
+  await elsewhere('later', 'Saved elsewhere again');
+  const wordsX = (await card(B2, 'words')).x;
+  await gate('write');
+  await rename('SK2/Pin 3.md', 'Pin 4');
+  check(await asked(), 'the third move\'s write of the board is held');
+  check(await until(() => shownCard('later').then((t) => t.includes('again'))), 'before the board is written, the open board shows the version that was read');
+  await drag('words');
+  await sleep(100);
+  await letGo();
+  check(await until(async () => { const b = await cards(B2); return b?.nodes?.[0]?.file === 'SK2/Pin 4.md' && b.nodes.some((n) => n.id === 'later') && b.nodes[1].x !== wordsX; }, 80),
+    `write held, drag meanwhile: the board keeps the other program's card, the drag and the new path (${await ids()}; words.x ${(await card(B2, 'words'))?.x} was ${wordsX}; ${(await card(B2, 'pin'))?.file})`);
+  check((await copies()).length === 0, 'no conflicted copy for a drag on the version that was read');
+
+  // iv. Typing in a text card while the move's write of the board is slow: the card editor stays
+  // open and every key lands in it (the board is redrawn once the editor closes).
+  await double('.canvas-node[data-node-id="words"]');
+  check(await until(() => run(() => !!document.activeElement?.closest('.canvas-node[data-node-id="words"]'))), 'double-click edits the text card');
+  await run(() => { window.__skEditor = document.activeElement; });
+  await press('End');
+  await send('Input.insertText', { text: ' one' });
+  // The card saves as it is typed; the board is clean again when the move reads it.
+  check(await until(async () => (await card(B2, 'words'))?.text === 'Plain words one' && !(await run(() => import('/src/canvas/pending.ts').then((m) => m.canvasesPending()))), 80), `the typing is saved (${JSON.stringify((await card(B2, 'words'))?.text)})`);
+  await gate('write');
+  await run(() => import('/src/fileOps.ts').then((m) => { void m.renameFile(ws, 'SK2/Pin 4.md', 'Pin 5'); }));
+  check(await asked(), 'the fourth move\'s write is held while the card is being edited');
+  await send('Input.insertText', { text: ' two' });
+  await letGo();
+  await until(() => card(B2, 'pin').then((n) => n?.file === 'SK2/Pin 5.md'), 80);
+  await sleep(200);
+  await send('Input.insertText', { text: ' three' });
+  const editing = await run(() => ({ same: document.activeElement === window.__skEditor && window.__skEditor.isConnected, text: document.activeElement?.closest('.canvas-node')?.textContent ?? '' }));
+  check(editing.same && editing.text.includes('Plain words one two three'), `the card editor stayed open through the move, with every key in it (${JSON.stringify(editing)})`);
+  await press('Escape');
+  check(await until(async () => { const b = await cards(B2); return b?.nodes?.[1]?.text === 'Plain words one two three' && b.nodes[0].file === 'SK2/Pin 5.md'; }, 80),
+    `the typed text and the new path are both saved (${JSON.stringify((await card(B2, 'words'))?.text)}, ${(await card(B2, 'pin'))?.file})`);
+
+  // v. Undo after a card was deleted and saved, then its note renamed: the card comes back on
+  // the new path (the board on disk had nothing to change, and the history still heard the move).
+  const blank2 = async () => run(() => { const v = document.querySelector('.canvas-view').getBoundingClientRect(); return { x: v.x + 30, y: v.y + v.height - 60 }; });
+  await click('.canvas-node[data-node-id="pin"]');
+  await press('Delete');
+  check(await until(async () => !(await cards(B2))?.nodes?.some((n) => n.id === 'pin'), 80), 'the note card is deleted and saved');
+  await rename('SK2/Pin 5.md', 'Pin 6');
+  check(await until(() => read('SK2/Pin 6.md').then((t) => t !== null)), 'the note is renamed');
+  await click(await blank2());
+  await chord('z');
+  check(await until(() => card(B2, 'pin').then((n) => n?.file === 'SK2/Pin 6.md'), 80),
+    `Ctrl+Z brings the deleted card back on the new path (${JSON.stringify(await card(B2, 'pin'))?.slice(0, 60)})`);
+
+  // vi. A note made again at the old name and added after the rename keeps that name through undo.
+  await rename('SK2/Pin 6.md', 'Pin 7');
+  check(await until(() => card(B2, 'pin').then((n) => n?.file === 'SK2/Pin 7.md'), 80), 'the card follows the next rename');
+  await run(() => import('/src/api.ts').then(async ({ api }) => { await api.createNote('SK2/Pin 6.md', '# Pin 6 again\n'); await ws.vault.refreshFiles(); }));
+  await click('.canvas-card-menu [aria-label="Drag to add note from vault"]');
+  check(await until(() => run(() => !!document.querySelector('.prompt'))), 'the board\'s add-note button opens the picker');
+  await send('Input.insertText', { text: 'Pin 6' });
+  await sleep(250);
+  await press('Enter');
+  check(await until(async () => (await cards(B2))?.nodes?.some((n) => n.type === 'file' && n.file === 'SK2/Pin 6.md'), 80), 'a card for the new note at the old name is added and saved');
+  const again = (await cards(B2)).nodes.find((n) => n.file === 'SK2/Pin 6.md');
+  await drag(again.id, 60, 0);
+  check(await until(async () => (await card(B2, again.id))?.x !== again.x, 80), 'that card is dragged and saved');
+  await click(await blank2());
+  await chord('z');
+  check(await until(async () => (await card(B2, again.id))?.x === again.x, 80), 'Ctrl+Z takes back the drag');
+  check((await card(B2, again.id))?.file === 'SK2/Pin 6.md' && (await card(B2, 'pin'))?.file === 'SK2/Pin 7.md',
+    `undo leaves the new card on the old name and the renamed one on its new name (${(await card(B2, again.id))?.file}, ${(await card(B2, 'pin'))?.file})`);
+  await chord('w');
+  await until(() => run((B2) => !ws.groups().some((g) => g.tabs.some((t) => t.viewFile === B2)), B2));
 
   // 2d. Many boards and two quick renames: every board ends on the second name, and the rename
   // itself does not wait for them.
