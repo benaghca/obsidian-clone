@@ -2457,7 +2457,170 @@ updated too.
 - `keep_whole` gives up after 1000 taken numbers in a row and returns an error, as
   `keep_old_body` did.
 
+## Review r16 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r16.md` (static, of 6ff112a3). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 360 passed, 0 failed, 7 ignored; r15's 364 test names plus the three new Linux tests (367); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (damaged files never reach the frontend) |
+
+One new rule carries most of this round. **A file kept whole that holds no usable note text is a
+damaged file (`{number}.damaged`, `DAMAGED`), never a snapshot.** That covers:
+- a framed body or framed aside whose header does not prove it;
+- anything too large to read;
+- anything that is not text.
+
+A damaged file is never listed, read, previewed or restored. Nothing removes it automatically,
+Windows counts it toward the budget, and it is retrieved byte for byte from the note's history
+folder, as leftovers already were. Raw bodies from earlier builds are plain note text. They are
+still kept as snapshots when they are text within the limit.
+
+**Blocker 1, damaged frames in Restore; the read allowance.**
+- Windows: `keep_whole(dir, body, from, ext)` moves through the hold to `{id}{ext}`. Every framed
+  slot that is unproven (recording, both sides of a merge, promotion) uses `DAMAGED`. So does a
+  framed aside that is unproven or unreadable (`keep_old_body`).
+- A raw aside or raw `pending.snap` goes through `whole_ext`: `.snap` when it is valid UTF-8
+  within `DEFAULT_MAX_NOTE_BYTES`, otherwise `DAMAGED`.
+- Recording no longer stops on an unproven framed body over the note limit. It is moved to a
+  damaged file. A proven one over the limit still stops the recording, as before.
+- **The read allowance is gone, deliberately, rather than extended to `read_file_opt`.** Every
+  numbered snapshot is now note text within the limit, so nothing needs the allowance. Ordinary
+  Restore can only receive a usable payload. An oversized numbered file can no longer come out of
+  this path to block `newest_held` or a colliding merge.
+- No page change: the frontend never sees a damaged file, so the frontend checks were not rerun.
+
+Tests (Windows only, compiled, not run):
+- `a_framed_aside_gives_only_its_text_to_a_snapshot_on_windows` now checks the damaged aside. It
+  is a damaged file holding exactly its bytes, `read` of its number fails, no snapshot holds it,
+  and the history rows (`texts`) don't show it.
+- Seven earlier tests that put raw text in the framed slot now expect a damaged file instead of
+  a snapshot:
+  - `a_pending_body_is_judged_by_its_own_bytes_on_windows`
+  - `a_body_rewritten_in_place_back_to_its_text_is_unproven_on_windows`
+  - `a_pending_merge_never_ages_an_unproven_body_on_windows`
+  - `an_unproven_body_is_never_folded_into_an_expired_snapshot_on_windows`
+  - `a_pending_body_put_in_place_of_an_expired_one_is_kept_on_windows`
+  - `a_pending_body_merges_with_its_own_times_on_windows`
+  - `a_pending_merge_keeps_the_destination_capture_it_cannot_improve_on_windows`
+- `a_duplicate_recording_keeps_a_pending_body_it_did_not_record_on_windows` now expects the
+  displaced body as a damaged file. The save then duplicates the newest snapshot and clears the
+  slot. Its second half checks that a body it recorded itself is superseded and not kept.
+
+**Blocker 2, a Linux match that expires in the same pass; claiming before reading.** The Linux
+importer is now `import_entry`, called from expiry (`import_windows`, per folder) and from
+`merge_file`. In order:
+- It **claims** the file first, renaming it (`rename_noreplace`, never over a file) to a
+  set-aside name of this process: `.pending.frame.old-{n}.{pid}.{tag}.tmp`. A file synced into
+  the old name meanwhile stays for a later pass. A claim the import stops on is itself an aside,
+  so the next pass takes it in again.
+- It reads **raw capped bytes** from the claim (see SF1).
+- A proven capture counts as already kept only if a snapshot **numbered at or after the
+  capture** holds exactly its text (`holds_since`). The review's 1000/2000 case therefore
+  publishes 2000, and the same pass expires only 1000.
+- It **publishes without clobbering**: `publish_snap` stages the file and renames it in with
+  `rename_noreplace`, stepping to the next number on EEXIST. Only then is the claim removed.
+
+`Dir::rename_noreplace_to` (the same renameat2/linkat code, across two folders) is the only new
+primitive.
+
+Test (Linux, run): `a_windows_capture_is_never_matched_to_an_expiring_snapshot_on_linux`. It sets
+up `1000.snap` X and a frame for X captured at 2000, with the cutoff at 1500. After maintenance,
+1000 is gone, the frame is gone, and `read(2000)` is X.
+
+**Blocker 3, Linux deleting copied crash asides.** `old_body_owner` and `is_old_body` are shared
+now, and `windows_entry` names the Windows-only files: `pending.frame`, frame and snap asides,
+and damaged files.
+- **Save sweep:** Linux `sweep_tmps` (save, preserve) skips them.
+- **Merge:** `merge_file` sends them to `import_entry` before anything else. Asides are taken in,
+  and damaged files move with the history (`move_free`, never over a file), so clearing the
+  source loses nothing.
+- **Expiry:** takes in asides as well as the slot.
+
+Test (Linux, run): `windows_asides_survive_a_save_and_a_merge_on_linux`. It has two parts.
+- A save sweeps temporary files and then runs maintenance. A framed aside and a raw aside are
+  kept through the sweep and taken in by that maintenance. The framed one reads back as its text
+  under its capture, and the raw one becomes a snapshot. Before this round the sweep deleted
+  both.
+- Fresh asides are then merged straight into an existing history. Both arrive the same way, the
+  earlier imports move with the history, and the old folder is gone. No file starts with the
+  frame's magic.
+
+**Should-fix 1, Linux size and bytes.**
+- The importer reads raw bytes capped at `DEFAULT_MAX_NOTE_BYTES + HEADER_MAX`, with no lossy
+  decoding, and applies the payload limit after parsing.
+- A full-size Windows capture is taken in.
+- A file that is malformed, not UTF-8, or larger than the cap is moved whole to a damaged file.
+  Its bytes are never rewritten.
+- An import error in expiry is logged and the walk goes on, so unrelated histories are not
+  blocked.
+
+Test (Linux, run): `windows_bodies_at_the_limit_or_damaged_are_kept_as_they_are_on_linux`. It
+covers three histories:
+- a 1 MiB payload, which reads back whole;
+- a bad-seal frame carrying non-UTF-8 bytes, kept as a damaged file byte for byte;
+- a file over the cap, kept the same way.
+
+Neither damaged case leaves a snapshot behind, and maintenance succeeds.
+
+**Should-fix 2, a held copy hidden from the pending merge.**
+- `copy_since(dir, content, at, held)` lists the folder and looks at snapshots numbered from the
+  capture on. One this merge already holds (`guards`, matched by file identity) is checked
+  through that hold and reused through `try_clone`, so it is never held a second time.
+- Only a snapshot of the same size is read, which keeps the scan cheap for history rows.
+
+Test (Windows only, compiled, not run): `a_merge_reuses_a_copy_it_already_holds_on_windows`. Both
+folders have `{now-500}.snap` holding the destination's pending text, and the source's pending
+text differs. After the merge there is exactly one snapshot of that text, at `now - 500`.
+
+**Should-fix 3, a nested merge stranding a raw body.** `merge_moving` now sweeps the source
+folder as well as the destination. Every merged folder, nested ones included, comes through
+there under its hold. An earlier build's `pending.snap` becomes a snapshot that then moves with
+the rest. Damaged files in a merged folder also move (`keep_whole` into the destination).
+
+Test (Windows only, compiled, not run): `a_nested_merge_keeps_an_earlier_raw_pending_body_on_windows`.
+`F` is renamed onto `G`, and both have `n.md` histories. `F/n.md` has a raw `pending.snap`. It
+ends as one snapshot in `G/n.md`, and `F` is gone.
+
+**Nit.** The magic's comment now says that only a framed name is ever parsed, and that note text
+may start with those bytes. The promotion and aside comments name `pending.frame` and its asides.
+
+### Linux unchanged
+
+- Native Linux histories behave as before. Recording, merging, promotion and expiry of
+  `pending.snap` and numbered snapshots are untouched.
+- Every earlier Linux test passes under its old name; three Linux tests are new. `snapshots_holding` and `damaged_holding`
+  are now shared test helpers.
+- What is new on Linux applies only to files a Windows build writes. The save sweep keeps them,
+  expiry and merge take them in, and `Dir::rename_noreplace` now delegates to
+  `rename_noreplace_to`.
+
+### Gaps
+
+- The Windows tests are compiled, not run.
+- No UI shows damaged files. Getting one back is by hand, from the history folder, as with
+  leftovers. A page action would be a frontend change this round does not make.
+- Linux does not count damaged files or Windows asides toward its budget. They only arrive in
+  histories copied from Windows, and they are never removed.
+- On Linux, a raw (earlier-build) aside whose import stops after publishing and before removing
+  its claim is published again on the next pass, under a new number. That keeps more, never
+  less. A framed one finds its copy by `holds_since` and is not published twice.
+
 ## Line counts
+
+Review r16 commit against 6ff112a3 (`git diff --numstat 6ff112a3 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 31 | 14 |
+| `src-tauri/src/history.rs` (tests included) | 434 | 113 |
+| **total** | **465** | **127** |
+
+Net +338 for r16 (five new tests; damaged files kept apart from snapshots), plus this notes file.
 
 Review r15 commit against 7a6949ad (`git diff --numstat 7a6949ad -- rebuild/app`):
 
