@@ -212,65 +212,75 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // A way that shows the value the field shows is one the keys may have gone; in it a part typed is right
   // if what was typed fits (a year with four digits; 13 shown as 12, or a lone 0 shown as 01, doesn't), a
   // part stepped is right, a part not reached keeps what it had. A part is wrong if it is wrong in any way,
-  // right if right in one; with no way at all, every part is wrong. The part the field is on is known again
-  // when every way ends on the same one.
+  // right if right in every way; one that some way leaves as it was stays as it was (wrong, if it was). With
+  // no way at all, every part is wrong. A click while the field had no value is one more key: from it the
+  // field may be on any part. The part the field is on is known again when every way ends on the same one.
   const settle = () => {
     const { kinds, h12 } = order!;
     const t = trail!;
     const a = read(t.from, h12);
     const b = read(input.value, h12)!;
     const last = kinds.length - 1;
-    const ways: { is: Map<Kind, "right" | "wrong">; on: Kind; cur: string }[] = [];
-    for (const advance of [false, true])
-      for (let from = 0; from <= last; from++) {
-        let at = from;
-        let cur = "";
-        const set = new Map<Kind, string>();
-        for (const key of t.keys) {
-          const k = kinds[at];
-          const by = key === "ArrowRight" || key === "Tab" || (SEPARATOR.test(key) && cur) ? 1 : key === "ArrowLeft" || key === "BackTab" ? -1 : 0;
-          if (/^\d$/.test(key)) {
-            if (k === "dayPeriod") continue;
-            cur += key;
-            set.set(k, cur);
-            if (advance && full(k, cur, h12) && at < last) {
-              at++;
-              cur = "";
-            }
-            continue;
-          }
-          cur = "";
-          if (by) at = Math.min(Math.max(at + by, 0), last);
-          else if (key === "Backspace" || key === "Delete") set.set(k, "");
-          else if (/^(ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(key)) set.set(k, "step");
-          else if (/^[ap]$/i.test(key) && k === "dayPeriod") set.set(k, key.toLowerCase());
+    const ends: { set: Map<Kind, string>; at: number; cur: string }[] = [];
+    const play = (i: number, at: number, cur: string, set: Map<Kind, string>, advance: boolean) => {
+      for (; i < t.keys.length; i++) {
+        const key = t.keys[i];
+        // A click while the field had no value: the part it is on is any of them.
+        if (key === "click") {
+          for (let to = 0; to <= last; to++) play(i + 1, to, "", new Map(set), advance);
+          return;
         }
-        const is = new Map<Kind, "right" | "wrong">();
-        const shows = kinds.every((k) => {
-          const got = set.get(k);
-          if (got === undefined) return !!a && (k === "dayPeriod" ? a.pm === b.pm : a[k] === b[k]);
-          if (got === "") return false;
-          if (got !== "step") {
-            if (k === "dayPeriod") {
-              if ((got === "p") !== b.pm) return false;
-            } else {
-              const [low, high] = range(k, h12);
-              const width = String(high).length;
-              if (Math.min(Math.max(+got.slice(-width), low), high) !== b[k]) return false;
-              if (!fits(k, +got) || got.length > width || (k === "year" && got.length < 4)) return is.set(k, "wrong");
-            }
+        const k = kinds[at];
+        const by = key === "ArrowRight" || key === "Tab" || (SEPARATOR.test(key) && cur) ? 1 : key === "ArrowLeft" || key === "BackTab" ? -1 : 0;
+        if (/^\d$/.test(key)) {
+          if (k === "dayPeriod") continue;
+          cur += key;
+          set.set(k, cur);
+          if (advance && full(k, cur, h12) && at < last) {
+            at++;
+            cur = "";
           }
-          return is.set(k, "right");
-        });
-        if (shows) ways.push({ is, on: kinds[at], cur });
+          continue;
+        }
+        cur = "";
+        if (by) at = Math.min(Math.max(at + by, 0), last);
+        else if (key === "Backspace" || key === "Delete") set.set(k, "");
+        else if (/^(ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(key)) set.set(k, "step");
+        else if (/^[ap]$/i.test(key) && k === "dayPeriod") set.set(k, key.toLowerCase());
       }
+      ends.push({ set, at, cur });
+    };
+    // More than three clicks while the field had no value are too many ways to try: no way, every part wrong.
+    if (t.keys.filter((k) => k === "click").length <= 3)
+      for (const advance of [false, true]) for (let from = 0; from <= last; from++) play(0, from, "", new Map(), advance);
+    const ways: { is: Map<Kind, "right" | "wrong">; on: Kind; cur: string }[] = [];
+    for (const { set, at, cur } of ends) {
+      const is = new Map<Kind, "right" | "wrong">();
+      const shows = kinds.every((k) => {
+        const got = set.get(k);
+        if (got === undefined) return !!a && (k === "dayPeriod" ? a.pm === b.pm : a[k] === b[k]);
+        if (got === "") return false;
+        if (got !== "step") {
+          if (k === "dayPeriod") {
+            if ((got === "p") !== b.pm) return false;
+          } else {
+            const [low, high] = range(k, h12);
+            const width = String(high).length;
+            if (Math.min(Math.max(+got.slice(-width), low), high) !== b[k]) return false;
+            if (!fits(k, +got) || got.length > width || (k === "year" && got.length < 4)) return is.set(k, "wrong");
+          }
+        }
+        return is.set(k, "right");
+      });
+      if (shows) ways.push({ is, on: kinds[at], cur });
+    }
     bad.clear();
     for (const k of t.bad) bad.add(k);
     if (!ways.length) for (const k of kinds) bad.add(k);
     for (const k of kinds) {
       const is = ways.map((w) => w.is.get(k));
       if (is.includes("wrong")) bad.add(k);
-      else if (is.includes("right")) bad.delete(k);
+      else if (is.length && is.every((x) => x === "right")) bad.delete(k);
     }
     const on = ways[0]?.on;
     if (on && on !== "dayPeriod" && ways.every((w) => w.on === on && w.cur === ways[0].cur)) {
@@ -344,7 +354,11 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     // leaving writes it (or what is typed over it), or goes back to the value saved before.
     if (!parts) {
       if (before) learn(before);
-      return reset();
+      // While the field has no value, the keys typed so far still count: the click is one more of them.
+      const kept = input.value ? null : trail;
+      reset();
+      if (kept) (trail = kept).keys.push("click");
+      return;
     }
     const i = wrong(parts);
     if (i >= 0) {

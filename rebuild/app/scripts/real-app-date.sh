@@ -85,6 +85,9 @@ note "Navcleared" "when: 2026-12-02T08:15:37"
 note "Twobad13" "when: 2026-12-02T08:13:37"
 note "Twofixed" "when: 2026-12-02T08:15:37"
 note "Twostep" "when: 2026-12-02T08:15:37"
+note "Dayminute" "when: 2026-12-02T08:01:37"
+note "Dayrepair" "when: 2026-12-02T08:01:37"
+note "Twoclick" "when: 2026-12-02T08:15:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -138,7 +141,7 @@ pointer move 1000 700; sleep 0.5
 shot typed-open
 if [ -n "${LOCATE:-}" ]; then echo "located; stopping"; exit 0; fi
 # The field's parts (MM/DD/YYYY here) on the first property row, and a place in the body to click away to.
-MONTH="636 212" DAY="658 212" YEAR="690 212" ICON="615 212" AWAY="900 500"
+MONTH="636 212" DAY="658 212" YEAR="690 212" MINUTE="748 212" ICON="615 212" AWAY="900 500"
 # One case: open the note, click a part, Escape for the calendar, then the keys (one wtype keyboard,
 # kept connected while the shot is taken), then a click away; the saved value is read from disk.
 case_() {
@@ -301,8 +304,44 @@ during Twofixed "$MONTH" "-k BackSpace -k Right -k BackSpace -k Left -d 120 1 -k
 check Twofixed 2026-02-05T08:15:37 when
 # Review r13: 1 in the month, Right, Up in the blank day (the field picks its day): a step sets its part.
 during Twostep "$MONTH" "-k BackSpace -k Right -k BackSpace -k Left -d 120 1 -k Right -k Up" when 2026-12-02T08:15:37
-got=$(saved Twostep when)
-[[ $got == 2026-01-[0-3][0-9]T08:15:37 ]] && pass "Twostep: $got" || fail "Twostep: expected 2026-01-..T08:15:37, saved '$got'"
+check Twostep 2026-01-01T08:15:37 when
+# Review r14: on 08:01, the day cleared and a lone 0 typed (shown 01: the day begun, wrong), then a click on
+# the minutes (one keyboard throughout, so the field isn't left), Escape, Backspace, 1. The minutes come
+# back as 01, as they were, and the day shows 01 either way: the 1 may have gone in the minutes, so the day
+# stays wrong. Nothing written before or on leaving (the file's time is the same).
+before_dm=$(stamp Dayminute)
+open Dayminute
+tap $DAY; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -k BackSpace -d 120 0 -s 3000 -k Escape -s 600 -k BackSpace -d 120 1 -s 6000 -k Shift_L & typing=$!
+sleep 1.5
+shot Dayminute-begun
+tap $MINUTE; sleep 3
+shot Dayminute-typed
+mid Dayminute "before leaving" 2026-12-02T08:01:37 when
+wait $typing
+tap $AWAY; sleep 1.2
+shot Dayminute-away
+check Dayminute 2026-12-02T08:01:37 when
+[ "$(stamp Dayminute)" = "$before_dm" ] && pass "Dayminute: not written" || fail "Dayminute: the note was written"
+# The same with no click: Backspace and 1 go in the day the field is still on. December 1.
+during Dayrepair "$DAY" "-k BackSpace -d 120 0 -k BackSpace -d 120 1" when 2026-12-02T08:01:37
+check Dayrepair 2026-12-01T08:01:37 when
+# Review r14: Twocleared with a click on the day (still blank) in place of Right: the 1 typed in the month
+# still counts. January 5.
+open Twoclick
+tap $MONTH; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -k BackSpace -k Right -k BackSpace -k Left -d 120 1 -s 3000 -k Escape -s 600 -d 120 05 -s 6000 -k Shift_L & typing=$!
+sleep 1.5
+shot Twoclick-month
+tap $DAY; sleep 3
+shot Twoclick-typed
+mid Twoclick "before leaving" 2026-12-02T08:15:37 when
+wait $typing
+tap $AWAY; sleep 1.2
+shot Twoclick-away
+check Twoclick 2026-01-05T08:15:37 when
 # The calendar driven by keys (each key its own wtype keyboard). While it is open the page gets no key
 # events. Five Tabs, then Down and Right, change nothing; Space then works its previous-month button: the
 # field gets input and change with no key (11/02, then 11/30), a choice, written at once. Return after it
