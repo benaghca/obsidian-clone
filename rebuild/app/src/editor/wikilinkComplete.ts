@@ -232,6 +232,11 @@ export function menuShift(rectLeft: number, rectWidth: number, applied: number, 
   return (left - base) / scale;
 }
 
+/** The menu's room in CSS pixels: the pane's width, drawn `scale` times larger in a zoomed Canvas card, less a margin. */
+export function menuRoom(paneWidth: number, scale: number): number {
+  return Math.max(1, Math.floor(paneWidth / scale) - 8);
+}
+
 /** The pane the editor sits in (it clips what overflows): the menu is kept inside it, and as narrow as it needs. */
 function paneOf(view: EditorView): HTMLElement | null {
   const pane = view.dom.closest<HTMLElement>(".workspace-leaf");
@@ -301,7 +306,7 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     const pane = paneOf(this.view), dom = this.view.dom;
     if (!pane) return null;
     const scale = dom.offsetWidth ? dom.getBoundingClientRect().width / dom.offsetWidth : 1;
-    return { pane, value: `${Math.max(1, Math.floor(pane.getBoundingClientRect().width / (scale || 1)) - 8)}px` };
+    return { pane, value: `${menuRoom(pane.getBoundingClientRect().width, scale || 1)}px` };
   }
   private writeRoom(room: { pane: HTMLElement; value: string } | null) {
     if (room && room.pane.style.getPropertyValue("--link-menu-room") !== room.value) room.pane.style.setProperty("--link-menu-room", room.value);

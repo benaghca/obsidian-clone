@@ -163,8 +163,8 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   check(narrow.lines >= 2 && narrow.rects.every(p => p.l >= narrow.tip.l - 1 && p.r <= narrow.tip.r + 1), `every part of the hint is inside the menu, on ${narrow.lines} lines`);
   check(narrow.instant, 'the menu has no transition or animation');
   await press('Escape');
-  // A pane narrower than the menu's old 160px floor, and an editor 150px wide scaled 2x in a pane of 300px (a Canvas card zoomed in):
-  // the menu is as wide as the room there is, and a hint wider than that wraps inside.
+  // A pane narrower than the menu's old 160px floor: the menu is as wide as the room there is, and a hint wider than that
+  // wraps inside. (The same room in a scaled editor is the unit test in menuShift.test.ts.)
   const tiny = async (label, setup, undo) => {
     await run(setup);
     await sleep(300);
@@ -177,6 +177,5 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
     await run(undo);
   };
   await tiny('in a 150px pane', () => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = '150px'; }, () => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
-  await tiny('at 2x in a 300px pane', () => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = '300px'; const box = ws.view.dom.parentElement; box.style.transformOrigin = '0 0'; box.style.transform = 'scale(2)'; box.style.width = '150px'; }, () => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; const box = ws.view.dom.parentElement; box.style.transform = ''; box.style.width = ''; });
 });
 console.log('test-s1208-sn: all passed');
