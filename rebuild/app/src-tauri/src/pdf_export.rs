@@ -3,7 +3,7 @@
 //! `window.print()` opened it on the system's default printer, and "Print to File" there named
 //! the file `output.pdf` in the process's current folder.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The file name offered for a note: its name with `.pdf`. A slash or NUL (which a file name
 /// cannot hold) becomes `-`; an empty name is "Untitled".
@@ -20,7 +20,7 @@ pub fn default_dir(documents: Option<PathBuf>, home: PathBuf) -> PathBuf {
 /// The `output-uri` print setting for `name` in `dir`, percent-encoded as GTK's file printer
 /// reads it.
 #[cfg(target_os = "linux")]
-pub fn output_uri(dir: &Path, name: &str) -> Result<String, String> {
+pub fn output_uri(dir: &std::path::Path, name: &str) -> Result<String, String> {
     gtk::glib::filename_to_uri(dir.join(pdf_file_name(name)), None).map(|u| u.to_string()).map_err(|e| e.to_string())
 }
 
@@ -28,7 +28,7 @@ pub fn output_uri(dir: &Path, name: &str) -> Result<String, String> {
 #[cfg(target_os = "linux")]
 pub fn chosen_dir(uri: &str) -> Option<PathBuf> {
     let (path, _) = gtk::glib::filename_from_uri(uri).ok()?;
-    path.parent().filter(|d| d.is_dir()).map(Path::to_path_buf)
+    path.parent().filter(|d| d.is_dir()).map(std::path::Path::to_path_buf)
 }
 
 #[cfg(target_os = "linux")]
