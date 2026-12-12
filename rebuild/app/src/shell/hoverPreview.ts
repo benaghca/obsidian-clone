@@ -21,6 +21,11 @@ import { resolveLink } from "../links/internal";
 import type { Workspace } from "../workspace";
 import { h } from "./dom";
 
+
+/** The editor an element belongs to. CodeMirror's own lookup only knows the editor's lines, marks and widgets, not the
+ *  elements inside a widget (a footnote marker's link), so it starts from the editor's root. */
+const editorOf = (el: Element) => EditorView.findFromDOM(el.closest<HTMLElement>(".cm-editor") ?? (el as HTMLElement));
+
 export function installHoverPreviews(ws: Workspace) {
   type Layer = { key: string; popup: HTMLElement; origin: string | null; source: EditorView; dispose: () => void };
   const layers: Layer[] = [];
@@ -199,7 +204,7 @@ export function installHoverPreviews(ws: Workspace) {
     const inside = layerOf(el);
     const parent = layers[inside] as Layer | undefined;
     const depth = inside + 1;
-    const view = parent ? null : EditorView.findFromDOM(el);
+    const view = parent ? null : editorOf(el);
     const allowed = modified || !!view?.state.facet(readingMode);
     if (!allowed && layers.length <= depth) return leave(depth);
     const fnEl = el.closest<HTMLElement>("[data-fn]");
@@ -298,7 +303,7 @@ export function installHoverPreviews(ws: Workspace) {
     if (layerOf(el) >= 0) return true;
     const node = el as HTMLElement;
     if (node.closest("[data-href], [data-preview-path], [data-embed-href], [data-fn]")) return true;
-    const view = EditorView.findFromDOM(node);
+    const view = editorOf(node);
     if (!view) return false;
     const pos = view.posAtCoords({ x: pointerX, y: pointerY });
     const found = pos === null ? null : linkAt(view.state, pos);
