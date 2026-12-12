@@ -540,6 +540,9 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   // of the edge. The card is moved right with the same kind of write the canvas makes, the menu opened (clamped), and
   // the card moved back in.
   const shiftWorld = dx => run(dx => { const w = document.querySelector('.canvas-world'); const m = new DOMMatrix(getComputedStyle(w).transform); w.style.transform = new DOMMatrix([m.a, m.b, m.c, m.d, m.e + dx, m.f]).toString(); }, dx);
+  // A fresh card (the one above holds long links now, and a brackets pair at a wrap point has no single anchor).
+  await open('Pan.canvas', CARD, 400);
+  await sleep(500);
   await double(await point('.canvas-node'));
   await until(() => run(() => !!document.querySelector('.canvas-node.is-editing table tbody tr:last-child')), 'the card is editing again', 5000);
   await sleep(500);
