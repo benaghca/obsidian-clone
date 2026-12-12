@@ -2,7 +2,7 @@
 // undo history); panes swap states with view.setState, which is instant.
 
 import { acceptCompletion, completionKeymap } from "@codemirror/autocomplete";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, insertNewlineAndIndent } from "@codemirror/commands";
 import { getSearchQuery, search, searchKeymap, searchPanelOpen } from "@codemirror/search";
 import { Compartment, EditorSelection, EditorState, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, type KeyBinding, keymap, layer, RectangleMarker, ViewPlugin } from "@codemirror/view";
@@ -11,7 +11,7 @@ import { icon } from "../shell/icons";
 import { blocks } from "./blocks";
 import { clipboard } from "./clipboard";
 import { codeHighlight } from "./codeHighlight";
-import { configExtensions } from "./config";
+import { configExtensions, keepingOddSpaces } from "./config";
 import { type Counts, countsField } from "./counts";
 import { type PdfGate, pdfStartGate } from "./embeds";
 import { indentList, markdownHome } from "./format";
@@ -20,6 +20,7 @@ import { type EditorHost, editorHost } from "./host";
 import { livePreview } from "./livePreview";
 import { propertiesBlock } from "./properties";
 import { readingMode } from "./render";
+import { readingPaging } from "./readingPage";
 import { sourceMode } from "./sourceMode";
 import { markdownSyntax } from "./syntax";
 import { tableKeys, tableUpdates } from "./tables";
@@ -77,6 +78,7 @@ export const VIEW_MODES: Record<ViewMode, Extension> = {
     blocks,
     propertiesBlock,
     readingMode.of(true),
+    readingPaging,
     tableUpdates,
     EditorView.editable.of(false),
     EditorView.contentAttributes.of({ tabindex: "0" }),
@@ -230,13 +232,17 @@ interface NoteStateOptions {
   gate?: PdfGate;
 }
 
-/** CodeMirror's defaults, minus the chords Obsidian leaves alone: Alt+Up/Down does not move a line, and Ctrl+Enter does nothing off a link. */
+/**
+ * CodeMirror's defaults, minus the chords Obsidian leaves alone: Alt+Up/Down does not move a line, and Ctrl+Enter does nothing off a link.
+ * Its Enter keeps a nonbreaking space next to the caret (S1208 SE r4): it would delete it with the blanks there.
+ */
 const quiet = new Set(["Alt-ArrowUp", "Alt-ArrowDown", "Mod-Enter"]);
+const enter = keepingOddSpaces(insertNewlineAndIndent);
 export const noteKeymap: readonly KeyBinding[] = [
   { key: "Mod-Enter", run: () => true },
   { key: "Alt-ArrowUp", run: () => true },
   { key: "Alt-ArrowDown", run: () => true },
-  ...defaultKeymap.filter((binding) => !quiet.has(binding.key ?? "")),
+  ...defaultKeymap.filter((binding) => !quiet.has(binding.key ?? "")).map((b) => (b.run === insertNewlineAndIndent ? { ...b, run: enter, shift: enter } : b)),
 ];
 
 export function createNoteState({ doc, host, extensions = [], history: withHistory = true, selection, counts, gate }: NoteStateOptions): EditorState {

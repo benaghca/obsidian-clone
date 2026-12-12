@@ -51,6 +51,7 @@ fn main() {
             "allow_pdf_blob",
             "release_pdf_blob",
             "pick_folder",
+            "print_pdf",
         ]),
     ))
     .expect("failed to run tauri-build");
