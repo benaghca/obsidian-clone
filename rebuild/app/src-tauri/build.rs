@@ -50,6 +50,7 @@ fn main() {
             "preserve_snapshot",
             "allow_pdf_blob",
             "release_pdf_blob",
+            "print_pdf",
         ]),
     ))
     .expect("failed to run tauri-build");

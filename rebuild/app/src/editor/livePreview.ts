@@ -578,21 +578,8 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   }
 
   decos.push(...footnoteDecorations(state, view, ranges, sel, reading, state.field(tableSource, false) ?? null));
-  // The caret at the end (or start) of a line: if a block-level embed is drawn there, the widget
-  // buffer between it and the caret keeps its box on this line (blocks.css hides it elsewhere, so
-  // that no empty line shows beside the embed). Without it the caret has no place there, and the
-  // browser puts the selection at the note's start, where typed keys would then go.
-  for (const r of sel) {
-    if (r.from !== r.to) continue;
-    const line = doc.lineAt(r.to);
-    if (line.from === line.to) continue;
-    if (r.to === line.to) decos.push(caretAfter.range(line.from));
-    else if (r.to === line.from) decos.push(caretBefore.range(line.from));
-  }
   return decos;
 }
-const caretAfter = Decoration.line({ class: "cm-caret-after" });
-const caretBefore = Decoration.line({ class: "cm-caret-before" });
 
 
 // Rendered text (callout bodies, table cells, embedded notes) looks like Reading view.
@@ -783,4 +770,47 @@ const readingGaps = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
-export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];
+/**
+ * The caret beside a block-level embed (a note, PDF, web page, ...). blocks.css hides the widget
+ * buffers next to such an embed, so that no empty line shows beside it; that leaves the caret no
+ * place there, and the browser moves it (Chromium to the note's start), where typed keys would go.
+ * So the embed just before the caret gets `is-caret-after` and the one just after it
+ * `is-caret-before`, and the buffer between it and the caret keeps its box. The class goes on the
+ * widget's own element, which CodeMirror leaves alone: a line decoration would draw the embed
+ * again (reloading a PDF or web page) each time the caret came to or left its line's edge. It runs
+ * only where the caret is shown, in the focused Live Preview editor (`revealAround`): a selection
+ * left beside an embed when the focus moves away, or in Reading view, opens no room there. It runs
+ * where CodeMirror reads the content's attributes (it adds none), each update before the caret is
+ * put in the DOM, as WebKitGTK moves a caret it is given where nothing has a box at once (Chromium
+ * only after a key press); and again after each redraw, as a viewport change found by measuring
+ * reads the attributes before it draws (the embed drawn again then gets its class before the caret).
+ */
+const besideCaret = new WeakMap<EditorView, HTMLElement[]>();
+function markCaretEmbeds(view: EditorView) {
+  const marked = besideCaret.get(view) ?? [];
+  for (const el of marked) el.classList.remove("is-caret-after", "is-caret-before");
+  marked.length = 0;
+  besideCaret.set(view, marked);
+  const decos = view.plugin(livePreviewPlugin)?.decorations;
+  if (!decos) return;
+  for (const r of revealAround(view)) {
+    if (!r.empty) continue;
+    const sides: [number, string][] = [];
+    decos.between(r.head, r.head, (from, to, d) => {
+      if (from < to && d.spec.widget) sides.push([from, to === r.head ? "is-caret-after" : from === r.head ? "is-caret-before" : ""]);
+    });
+    if (!sides.some(([, cls]) => cls)) continue;
+    const at = view.domAtPos(r.head).node;
+    const line = (at instanceof Element ? at : at.parentElement)?.closest(".cm-line");
+    for (const el of line?.querySelectorAll<HTMLElement>(":scope > .block-embed, :scope > .cm-reading-text > .block-embed") ?? []) {
+      const side = sides.find(([from]) => from === view.posAtDOM(el));
+      if (side?.[1]) { el.classList.add(side[1]); marked.push(el); }
+    }
+  }
+}
+const caretEmbeds = [
+  EditorView.contentAttributes.of((view) => (markCaretEmbeds(view), null)),
+  ViewPlugin.define(() => ({ docViewUpdate: markCaretEmbeds })),
+];
+
+export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, caretEmbeds, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];

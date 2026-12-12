@@ -39,10 +39,10 @@ import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveC
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
 import { installVaultSwitch, savesPending } from "./vaultSwitch";
-import { setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
+import { onPageRegainsDisk, pageOwnsDisk, setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
 import { discardHandoff, replayHandoff, retargetHandoff, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
 import { linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
-import { noteBacklinks } from "./links/backlinks";
+import { noteBacklinks, VaultMoved } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
 import { existingDailyNote } from "./settings/dateFormat";
 import { excluder } from "./settings/exclude";
@@ -279,15 +279,24 @@ function renderCounts() {
   statusBar.hidden = !path || [backlinks, propertyCount, editorStatus, wordCount].every((el) => el.hidden);
 }
 let backlinkRequest = 0;
+let countAgain = 0;
+// A switch that rolls back leaves the page on this vault: read the count again.
+onPageRegainsDisk(() => void renderBacklinks());
 async function renderBacklinks() {
   const mine = ++backlinkRequest;
   const path = ws.active.path;
   if (!path) return;
   const mentions = await noteBacklinks(ws)(path).catch((err) => {
+    // A vault switch is under way: keep the count. A rollback asks again (below);
+    // if the page already owns its vault again, ask again now.
+    if (err instanceof VaultMoved) {
+      if (pageOwnsDisk()) countAgain ||= window.setTimeout(() => { countAgain = 0; void renderBacklinks(); }, 0);
+      return null;
+    }
     console.warn("Could not read backlink count", err);
     return [];
   });
-  if (mine === backlinkRequest && ws.active.path === path) backlinkCount.textContent = plural(mentions.length, "backlink");
+  if (mentions && mine === backlinkRequest && ws.active.path === path) backlinkCount.textContent = plural(mentions.length, "backlink");
 }
 ws.on((change) => {
   // Links to notes that were just created (or deleted) are drawn again.
@@ -670,8 +679,11 @@ async function restoreLayout() {
   rightSidebar.select(layout.rightView);
   docks.setCollapsed("right", !layout.rightOpen, false);
   sidebar.setSortOrder(layout.fileSort);
+  // Nothing saved: Welcome.md if the vault has one, or else an empty tab, as Obsidian opens a vault
+  // the first time (its first note in sorted order would be an arbitrary pick).
   if (!(await ws.restoreLayout(loadWorkspace(ws.vault.path)))) {
-    await ws.open(ws.resolve("Welcome") ?? ws.vault.notes[0]?.path ?? "");
+    const welcome = ws.resolve("Welcome");
+    if (welcome) await ws.open(welcome);
   }
   restored = true;
 }

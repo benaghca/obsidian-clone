@@ -8,6 +8,8 @@ import { canvasViewports } from "./viewports";
 import { clampZoom, glideAt, glideMs, retarget, zoomAround, type Glide } from "./zoomGlide";
 
 interface Bounds { left: number; top: number; right: number; bottom: number }
+type Box = Pick<CanvasNode, "x" | "y" | "width" | "height"> & Partial<Pick<CanvasNode, "type" | "label">>;
+let measure: CanvasRenderingContext2D | null | undefined;
 export { canvasViewports };
 const clamp = clampZoom;
 
@@ -47,7 +49,7 @@ export interface CanvasViewport { x: number; y: number; width: number; height: n
 export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, path: string, history: (forward: boolean) => void, refresh: () => void, onPresent?: () => void) {
   let state = canvasViewports.get(tab);
   if (state?.path !== path) state = undefined;
-  let bounds: Bounds | null = null, width = 0, height = 0, frame = 0, drawn = "", settle = 0, gesture = false, flushBand = false, wheelPan = false;
+  let bounds: Bounds | null = null, cards: readonly Box[] = [], width = 0, height = 0, frame = 0, drawn = "", settle = 0, gesture = false, flushBand = false, wheelPan = false;
   let rect: DOMRect | undefined, menu: HTMLElement | undefined, styled: HTMLElement | undefined;
   let space = false, dragging = false, suppressClick = false, titles = false;
   let held = false, gliding = false, glideGen = 0, glideResize = false;
@@ -142,12 +144,60 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
     el.style.backgroundPosition = `${x}px ${y}px`;
   }
   const schedule = () => { frame ||= requestAnimationFrame(draw); };
-  function fit(next = bounds, max = 1) {
+  // Obsidian's fit: the bounds with 5% room on each side of the pane. Where that puts a card or a
+  // group's label under the controls column (a split, a narrow pane), the bounds fit the room left
+  // of it instead, 8px clear of it. Where that room is too narrow (the minimum zoom), the board moves
+  // left by the shift that leaves least under the column, never past the pane's left edge. A
+  // framing is taken only if it newly covers nothing and covers less than Obsidian's.
+  function fit(next = bounds, max = 1, boxes = cards) {
     if (held || !next || !width || !height) return;
     stopGlide();
     gesture = false; flushBand = true;
-    state = { path, cx: (next.left + next.right) / 2, cy: (next.top + next.bottom) / 2,
-      scale: clamp(Math.min(max, width / (Math.max(1, next.right - next.left) * 1.1), height / (Math.max(1, next.bottom - next.top) * 1.1))) };
+    const w = Math.max(1, next.right - next.left), h = Math.max(1, next.bottom - next.top), cx = (next.left + next.right) / 2, cy = (next.top + next.bottom) / 2;
+    const fitIn = (room: number) => clamp(Math.min(max, room / (w * 1.1), height / (h * 1.1)));
+    let scale = fitIn(width), shift = 0, family = "";
+    // The column in the pane's own coordinates, unrounded like the transform (a split's pane can be
+    // 200.25px wide; offsetLeft would round it).
+    const pane = el.getBoundingClientRect(), column = controls.getBoundingClientRect();
+    const left = column.left - pane.left - el.clientLeft, right = left + column.width, room = left - 8, top = column.top - pane.top - el.clientTop, bottom = top + column.height;
+    // Rendered label text: nowrap collapses runs of white space (not no-break spaces, which render)
+    // and drops the collapsed space at both ends. Text widths are laid out in 1/64px units.
+    const textWidth = (text: string) => { measure ??= document.createElement("canvas").getContext("2d"); if (!measure) return 0; measure.font = `600 22.5px ${family ||= getComputedStyle(world).fontFamily}`; return Math.ceil(measure.measureText(text.replace(/[\t\n\f\r ]+/g, " ").replace(/^ | $/g, "")).width * 64) / 64; };
+    // The cards and group labels on screen at a zoom, before any shift, in one order at every zoom.
+    // A label as canvas.css places it: 22.5px text padded 4px 8px, from the card's left edge to 3px
+    // above it, inside its 1px border, growing from that corner to stay about 14px on screen when
+    // zoomed out.
+    const rects = (scale: number) => {
+      const X = (x: number) => width / 2 + (x - cx) * scale, Y = (y: number) => height / 2 + (y - cy) * scale, grow = scale * Math.max(1, 2 ** (-zoomBand(scale) / 4) * 14 / 22.5);
+      return boxes.flatMap(b => [
+        { left: X(b.x), right: X(b.x + b.width), top: Y(b.y), bottom: Y(b.y + b.height) },
+        ...b.type === "group" && b.label ? [{ left: X(b.x), right: X(b.x) + (textWidth(b.label) + 16) * grow, top: Y(b.y - 3) - 30.5 * grow, bottom: Y(b.y - 3) }] : [],
+      ]);
+    };
+    type Rect = ReturnType<typeof rects>[number];
+    // How much of a rectangle the column covers once the board moves px to the left (edges that
+    // only touch cover nothing).
+    const span = (from: number, to: number) => to - from > 1e-6 ? to - from : 0;
+    const under = (r: Rect, px: number) => span(Math.max(r.left - px, left), Math.min(r.right - px, right)) * span(Math.max(r.top, top), Math.min(r.bottom, bottom));
+    const plain = rects(scale).map(r => under(r, 0)), sum = (areas: number[]) => areas.reduce((a, b) => a + b, 0);
+    if (column.width && room > width / 2 && sum(plain)) {
+      const fitted = fitIn(room), at = rects(fitted), cap = Math.max(0, (width - w * fitted) / 2);
+      // What the column can reach as the board moves left by up to cap: the only things to score.
+      const near = at.flatMap((r, i) => r.top < bottom && r.bottom > top && r.right > left && r.left - cap < right ? [i] : []);
+      // First the board centred in the room, or further left where a label reaches past it, at most
+      // to the pane's left edge. Then, as the cover only changes slope where an edge meets the
+      // column's, each shift that puts one there, and both ends: no shift and the cap. Once one
+      // covers nothing, none can do better.
+      const most = Math.min(cap, Math.max((width - room) / 2, ...near.filter(i => at[i].left < right).map(i => at[i].right - room)));
+      const shifts = new Set([most, ...near.flatMap(i => [at[i].right - room, at[i].right - left, at[i].right - right, at[i].left - left, at[i].left - right]), 0, cap].filter(px => px >= 0 && px <= cap));
+      let least = sum(plain);
+      for (const px of shifts) {
+        if (!least) break;
+        const areas = near.map(i => under(at[i], px));
+        if (sum(areas) < least && near.every((i, k) => !areas[k] || plain[i])) { least = sum(areas); scale = fitted; shift = px / fitted; }
+      }
+    }
+    state = { path, cx: cx + shift, cy, scale };
     draw();
   }
   function zoom(scale: number, x = width / 2, y = height / 2) {
@@ -322,14 +372,15 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
   return {
     snapshot,
     watch(onChange: () => void, onPause: () => void) { changed = onChange; pause = onPause; },
-    zoomTo(nodes: Pick<CanvasNode, "x" | "y" | "width" | "height">[]) { if (nodes.length) fit({ left: Math.min(...nodes.map(n => n.x)), top: Math.min(...nodes.map(n => n.y)), right: Math.max(...nodes.map(n => n.x + n.width)), bottom: Math.max(...nodes.map(n => n.y + n.height)) }, 2); },
+    zoomTo(nodes: Box[]) { if (nodes.length) fit({ left: Math.min(...nodes.map(n => n.x)), top: Math.min(...nodes.map(n => n.y)), right: Math.max(...nodes.map(n => n.x + n.width)), bottom: Math.max(...nodes.map(n => n.y + n.height)) }, 2, nodes); },
     updateHistory(back: boolean, forward: boolean) {
       for (const [button, enabled] of [[undo, back], [redo, forward]] as const) {
         const disabled = !enabled || canvasReadOnly.has(el);
         button.classList.toggle("is-disabled", disabled); button.setAttribute("aria-disabled", String(disabled)); button.tabIndex = disabled ? -1 : 0;
       }
     },
-    loaded(next: Bounds) { bounds = next; if (!state) fit(); else draw(); },
+    /** The board's bounds and its cards (the fit keeps them clear of the controls). */
+    loaded(next: Bounds, boxes: readonly Box[]) { bounds = next; cards = boxes; if (!state) fit(); else draw(); },
     camera() { return state && width && height ? { cx: state.cx, cy: state.cy, scale: state.scale, width, height } : undefined; },
     reflow() { width = el.clientWidth; height = el.clientHeight; rect = undefined; },
     jump(next: Camera) {

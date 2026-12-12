@@ -1,6 +1,6 @@
 import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
-import { closeMenu, closeMenuChild, showMenu, showMenuChild } from "../shell/menu";
+import { closeMenu, closeMenuChild, composing, showMenu, showMenuChild } from "../shell/menu";
 import { menuInputEscape } from "./menuInput";
 import { expression } from "./expression";
 import { changeFilter, comparison, conjunctions, countFilters, filterExpression, group, isGroup, literal, type Comparison } from "./filters";
@@ -29,11 +29,18 @@ export function filterMenu(host: Host, at: HTMLElement) {
       };
       const propertyPicker=(target:HTMLElement, selected:string, choose:(key:string)=>void)=>{
         if(pickerAt===target&&document.querySelector('.bases-filter-picker')){closeMenuChild();pickerAt=undefined;return;}pickerAt=target;
-        const search=h("input",{type:"search",placeholder:"Search...","aria-label":"Filter property search"});
+        const search=h("input",{type:"search",placeholder:"Search...","aria-label":"Filter property search","data-menu-keys":""});
         const box=h("div",{class:"bases-search",onclick:(e:MouseEvent)=>e.stopPropagation()},icon("search",14),search);
         const keys=["file",...host.keys().filter(key=>key.startsWith("file.")),...host.keys().filter(key=>!key.startsWith("file."))].filter((key,i,all)=>all.indexOf(key)===i&&/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(key));
-        const show=()=>{showMenuChild([{title:"Search properties",content:box},...keys.filter(key=>host.label(key).toLowerCase().includes(search.value.toLowerCase())).map(key=>({title:host.label(key),icon:kind(key),hotkey:key==="file"?undefined:key,checked:key===selected,action:()=>choose(key)}))],target,"bases-filter-picker");search.focus();};
-        search.addEventListener("input",()=>show());show();
+        // The keys start on the chosen property; while searching, on the first match. Accepting the
+        // chosen property again (Enter right away) keeps the filter as it is, operator and value, and
+        // closes only the picker: the Filter menu keeps its scroll, and its property button the focus.
+        const show=()=>{const shown=keys.filter(key=>host.label(key).toLowerCase().includes(search.value.toLowerCase()));const start=search.value?0:shown.indexOf(selected);
+          showMenuChild([{title:"Search properties",content:box},...shown.map(key=>({title:host.label(key),icon:kind(key),hotkey:key==="file"?undefined:key,checked:key===selected,keepsParent:key===selected,action:key===selected?()=>{pickerAt=undefined;target.focus({preventScroll:true});}:()=>choose(key)}))],target,"bases-filter-picker",start<0||!shown.length?undefined:start+1);search.focus();};
+        // Redrawing remounts the field, which would break an input method's composition:
+        // filter on committed text only (compositionend, or an input outside composition).
+        let query="";const filter=()=>{if(search.value!==query){query=search.value;show();}};
+        search.addEventListener("input",e=>{if(!(e as InputEvent).isComposing)filter();});search.addEventListener("compositionend",filter);show();
       };
       function render(value: Yaml | undefined, path: number[], depth = 0): HTMLElement {
         const {op,children}=group(value), box=h("div",{class:"bases-filter-group","data-depth":String(depth)});
@@ -60,7 +67,7 @@ export function filterMenu(host: Host, at: HTMLElement) {
           if(!parsed || advanced.has(id)) {
             input=h("input",{type:"text","aria-label":"Filter expression",value:child});row.append(input);
             const commit=()=>{if(input.value!==child)save(input.value);};
-            input.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commit();}else if(e.key==="Escape")input.value=child;});input.addEventListener("blur",commit);
+            input.addEventListener("keydown",e=>{if(composing(e))return;if(e.key==="Enter"){e.preventDefault();commit();}else if(e.key==="Escape")input.value=child;});input.addEventListener("blur",commit);
           } else {
             const type=host.type(parsed.property), numeric=type==="number", bool=type==="checkbox";
             const replace=(next:Comparison)=>{
@@ -75,7 +82,7 @@ export function filterMenu(host: Host, at: HTMLElement) {
             if(display.startsWith('"'))display=JSON.parse(display);else if(display.startsWith("'"))display=display.slice(1,-1).replace(/\\(['\\])/g,"$1");
             input=h("input",{type:numeric?"number":"text","aria-label":"Filter value",value:display,placeholder:"Empty"});
             const commit=()=>{if(input.value===display || draftId && !input.value)return;try{const text=filterExpression({...parsed,value:literal(input.value,type)});if(text!==child)save(text);}catch(e){inputError(input.value,e);}};
-            input.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commit();}else if(e.key==="Escape")input.value=display;});input.addEventListener("blur",()=>{if(input.value!==display)commit();});
+            input.addEventListener("keydown",e=>{if(composing(e))return;if(e.key==="Enter"){e.preventDefault();commit();}else if(e.key==="Escape")input.value=display;});input.addEventListener("blur",()=>{if(input.value!==display)commit();});
             row.append(property,operator);
             if(!["isEmpty","notEmpty"].includes(parsed.operator))row.append(input);
             if(parsed.property==="file" && parsed.operator==="hasTag" && display){const clear=button("Clear value","x",()=>{input.value="";input.focus();});clear.className="bases-filter-icon";row.append(clear);}

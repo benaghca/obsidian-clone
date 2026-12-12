@@ -2,7 +2,7 @@
 // undo history); panes swap states with view.setState, which is instant.
 
 import { acceptCompletion, completionKeymap } from "@codemirror/autocomplete";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, insertNewlineAndIndent } from "@codemirror/commands";
 import { getSearchQuery, search, searchKeymap, searchPanelOpen } from "@codemirror/search";
 import { Compartment, EditorSelection, EditorState, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, type KeyBinding, keymap, layer, RectangleMarker, ViewPlugin } from "@codemirror/view";
@@ -11,7 +11,7 @@ import { icon } from "../shell/icons";
 import { blocks } from "./blocks";
 import { clipboard } from "./clipboard";
 import { codeHighlight } from "./codeHighlight";
-import { configExtensions } from "./config";
+import { configExtensions, keepingOddSpaces } from "./config";
 import { type Counts, countsField } from "./counts";
 import { type PdfGate, pdfStartGate } from "./embeds";
 import { indentList, markdownHome } from "./format";
@@ -166,9 +166,15 @@ function styleSearchPanel(panel: HTMLElement, field: HTMLInputElement) {
   const row = h("div", { class: "cm-search-row" }, replace && toggle,
     h("div", { class: "cm-search-input" }, field, count),
     button("prev", "Previous match", "arrow-up"), button("next", "Next match", "arrow-down"), ...options, button("close", "Close find", "x"));
-  const replacement = replace && h("div", { class: "cm-search-replace cm-search-row" }, replace,
-    panel.querySelector<HTMLButtonElement>("button[name=replace]")!,
-    panel.querySelector<HTMLButtonElement>("button[name=replaceAll]")!);
+  // The replace field gets the find field's box; its buttons read "Replace" and "Replace all".
+  const textButton = (name: string, label: string) => {
+    const el = panel.querySelector<HTMLButtonElement>(`button[name=${name}]`)!;
+    el.className = "cm-search-text-button";
+    el.textContent = label;
+    return el;
+  };
+  const replacement = replace && h("div", { class: "cm-search-replace cm-search-row" }, h("div", { class: "cm-search-input" }, replace),
+    textButton("replace", "Replace"), textButton("replaceAll", "Replace all"));
   panel.replaceChildren(row, ...(replacement ? [replacement] : []));
   if (focused) { field.focus(); field.setSelectionRange(...selection); }
 }
@@ -224,13 +230,17 @@ interface NoteStateOptions {
   gate?: PdfGate;
 }
 
-/** CodeMirror's defaults, minus the chords Obsidian leaves alone: Alt+Up/Down does not move a line, and Ctrl+Enter does nothing off a link. */
+/**
+ * CodeMirror's defaults, minus the chords Obsidian leaves alone: Alt+Up/Down does not move a line, and Ctrl+Enter does nothing off a link.
+ * Its Enter keeps a nonbreaking space next to the caret (S1208 SE r4): it would delete it with the blanks there.
+ */
 const quiet = new Set(["Alt-ArrowUp", "Alt-ArrowDown", "Mod-Enter"]);
+const enter = keepingOddSpaces(insertNewlineAndIndent);
 export const noteKeymap: readonly KeyBinding[] = [
   { key: "Mod-Enter", run: () => true },
   { key: "Alt-ArrowUp", run: () => true },
   { key: "Alt-ArrowDown", run: () => true },
-  ...defaultKeymap.filter((binding) => !quiet.has(binding.key ?? "")),
+  ...defaultKeymap.filter((binding) => !quiet.has(binding.key ?? "")).map((b) => (b.run === insertNewlineAndIndent ? { ...b, run: enter, shift: enter } : b)),
 ];
 
 export function createNoteState({ doc, host, extensions = [], history: withHistory = true, selection, counts, gate }: NoteStateOptions): EditorState {
