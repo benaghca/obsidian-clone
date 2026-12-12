@@ -132,6 +132,14 @@
 .property-value .property-input {
   font-size: inherit;
 }
+/* A narrow note (a split, a small window): a value that would get under 120px beside its name
+   goes below it, the row's full width, so a tag or a date is not squeezed into pieces. */
+.cm-content .property {
+  flex-wrap: wrap;
+}
+.cm-content .property-value {
+  flex: 1 1 120px;
+}
 /* A date and a datetime both have a calendar on the left. The native glyph is invisible and its click target covers that icon.
    In a note the date field is 116px. Chromium's content minimum is wider, and that extra
    width is what pushed the daily-note link right. File properties stays content-sized, so

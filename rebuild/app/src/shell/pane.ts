@@ -681,7 +681,8 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       // A focused title is a draft of the note this pane was showing. A new
       // path has its own name: keeping the draft would select the previous
       // name and rename the new note onto it.
-      if (path && (pathChanged || document.activeElement !== title) && !title.hasAttribute("aria-invalid")) title.textContent = noteName(path);
+      // The same name again is left alone: setting it moves a focused title's caret to its start.
+      if (path && (pathChanged || document.activeElement !== title) && !title.hasAttribute("aria-invalid") && title.textContent !== noteName(path)) title.textContent = noteName(path);
       // The editor may have moved here from another group (a tab dragged out).
       const dom = ws.editors.viewOf(group).dom;
       if (dom.parentElement !== sizer) sizer.insertBefore(dom, backlinksBox);
@@ -795,22 +796,30 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       getSelection()?.addRange(range);
     }
 
-    let renaming = false;
-    async function commitTitle() {
-      const path = group.active.path;
-      if (!path || renaming) return false;
-      renaming = true;
-      try {
-        await renameFile(ws, path, title.textContent ?? "");
-        const name = group.active.path ? noteName(group.active.path) : "";
-        // The same text again would drop a selection a newer rename just made.
-        if (title.textContent !== name) title.textContent = name;
-        fieldError(title, "");
-        return true;
-      } catch (err) {
-        if (group.active.path === path) fieldError(title, String(err instanceof Error ? err.message : err), cancelTitle);
-        return false;
-      } finally { renaming = false; }
+    // Renames run one after another, each with the name as it was when asked for, and only for the
+    // tab it was typed for. A blur (the window losing focus, an input method's window, another
+    // keyboard) starts one while the title is still focused, and Enter must not wait for it.
+    let committing: Promise<unknown> = Promise.resolve();
+    function commitTitle(text = title.textContent ?? "") {
+      const tab = group.active;
+      const run = committing.then(async () => {
+        const path = tab.path;
+        if (!path || group.active !== tab) return false;
+        try {
+          await renameFile(ws, path, text);
+          const name = tab.path ? noteName(tab.path) : "";
+          // A title still being typed in keeps its draft. The same text again would drop a
+          // selection a newer rename just made.
+          if (document.activeElement !== title && title.textContent !== name) title.textContent = name;
+          fieldError(title, "");
+          return true;
+        } catch (err) {
+          if (group.active === tab) fieldError(title, String(err instanceof Error ? err.message : err), cancelTitle);
+          return false;
+        }
+      });
+      committing = run;
+      return run;
     }
 
     function cancelTitle() {
@@ -823,12 +832,14 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       const view = ws.editors.viewOf(group);
       if (e.key === "Enter" || e.key === "ArrowDown") {
         e.preventDefault();
-        void commitTitle().then((ok) => {
-          if (!ok) return;
-          title.blur();
-          view.focus();
-          view.dispatch({ selection: { anchor: 0 } });
-        });
+        // A name that can't be used keeps the caret here to fix it (the rename shows why).
+        const path = group.active.path, text = title.textContent ?? "";
+        if (!path || renameError(ws, path, text, true)) return void commitTitle(text);
+        // The body takes the next key at once; the blur renames meanwhile. Waiting for the rename
+        // left the caret in the title, where the next keys went into the name.
+        title.blur();
+        view.focus();
+        view.dispatch({ selection: { anchor: 0 } });
       } else if (e.key === "Escape") {
         cancelTitle();
       }
