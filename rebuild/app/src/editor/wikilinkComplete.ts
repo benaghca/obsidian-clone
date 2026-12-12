@@ -5,12 +5,12 @@ import { isolateHistory } from "@codemirror/commands";
 import { ChangeSet, type ChangeSpec, type EditorState, type Extension, Facet, type Text } from "@codemirror/state";
 import { getTooltip, showTooltip, tooltips, ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode, Tree } from "@lezer/common";
-import { parser as markdownParser } from "@lezer/markdown";
 import { parentDir } from "../paths";
 import { frontmatterField } from "./frontmatter";
 import { type EditorHost, editorHost } from "./host";
 import { latexSource, mathSuggestAt } from "./mathHelp";
 import { headingLabel, headingTarget } from "./headings";
+import { markdownSyntax } from "./syntax";
 import { headingsFromTree, plainText } from "./outline";
 
 function insertLink(view: EditorView, from: number, to: number, link: string, blockId: ChangeSpec = []) {
@@ -100,14 +100,28 @@ async function subpathSource(ctx: CompletionContext, from: number, target: strin
   return { from: queryFrom, options, validFor: document.current ? undefined : queryValid };
 }
 /** True in a table cell's editor, which has no Markdown tree of its own. */
-const inCell = Facet.define<boolean, boolean>({ combine: (values) => values.some(Boolean) });
+export const inCell = Facet.define<boolean, boolean>({ combine: (values) => values.some(Boolean) });
 
-/** Whether the `[[` starting at `from` lies in code: a code block, an inline code span, HTML. A cell's text is parsed
- *  here, as it is now: a code span cannot leave its cell, and the note's tree only has the cell's edits later. */
-function inCode(state: EditorState, from: number): boolean {
+const CELL_ROW = "| a |\n| - |\n| ";
+const cellTrees = new WeakMap<Text, Tree | null>();
+/** A cell's text parsed as a table cell of the notes' own grammar (wikilinks, inline HTML and all), as it is now: the
+ *  note's tree only has the cell's edits later. Null while the text holds no backtick, which is all a span needs. */
+export function cellTree(doc: Text): Tree | null {
+  let tree = cellTrees.get(doc);
+  if (tree === undefined) {
+    tree = doc.toString().includes("`") ? markdownSyntax.language.parser.parse(`${CELL_ROW}${doc.toString().replaceAll("\n", " ")} |`) : null;
+    cellTrees.set(doc, tree);
+  }
+  return tree;
+}
+
+/** Whether the `[[` starting at `from` lies in code: a code block, an inline code span, HTML. In a cell only a span can
+ *  hold it: a code span cannot leave its cell. */
+export function inCode(state: EditorState, from: number): boolean {
   const cell = state.facet(inCell);
-  const tree = cell ? markdownParser.parse(state.doc.toString()) : syntaxTree(state);
-  for (let node: SyntaxNode | null = tree.resolveInner(from, 1); node; node = node.parent)
+  const tree = cell ? cellTree(state.doc) : syntaxTree(state);
+  if (!tree) return false;
+  for (let node: SyntaxNode | null = tree.resolveInner(cell ? CELL_ROW.length + from : from, 1); node; node = node.parent)
     if (cell ? node.name === "InlineCode" : ["FencedCode", "CodeBlock", "InlineCode", "HTMLBlock"].includes(node.name)) return true;
   return false;
 }

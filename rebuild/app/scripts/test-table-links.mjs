@@ -431,7 +431,7 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     await api.createNote('Plans.md', '---\naliases:\n  - "Quo`ka"\n---\nPlans.\n');
     await ws.vault.refreshFiles();
   });
-  await open('Code.md', '| A | B |\n| --- | --- |\n| `code` | |\n| `more` | |\n| y | |\n| `draft | |\n| `draft2 | |\n| `late | |\n\nend\n', 250);
+  await open('Code.md', '| A | B |\n| --- | --- |\n| `code` | |\n| `more` | |\n| y | |\n| `draft | |\n| `draft2 | |\n| `late | |\n| <div> `span` | |\n| <div> `html | |\n| [[Tick`note]] | |\n| [[Budget Plan\\|Bu`d]] | |\n\nend\n', 250);
   await run(() => { ws.setMode('live'); });
   await sleep(300);
   const clickCell = (r, c) => run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(r, c)).then(click);
@@ -455,6 +455,16 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   check((await menu()).length === 0 && await run(() => !document.querySelector('.cm-tooltip.cm-cell-suggest li')), 'inside a code span in a cell, [[Bud (a note and an alias) opens no menu');
   await press('Enter');
   check(!/\[\[Budget Plan/.test(await codeRow(2)) && (await codeRow(2)).includes('`more[[Bud'), `and Enter replaced nothing (${await codeRow(2)})`);
+  // A span after an HTML tag at the start of the cell is still a span (the note reads the tag as inline HTML).
+  await clickCell(7, 1);
+  await sleep(150);
+  await press('End');
+  await press('ArrowLeft');
+  await type('[[We');
+  await sleep(700);
+  check((await menu()).length === 0 && await run(() => !document.querySelector('.cm-tooltip.cm-cell-suggest li')), 'inside a code span that follows an HTML tag in the cell, [[We opens no menu');
+  await press('Enter');
+  check(!/\[\[Welcome/.test(await codeRow(7)) && (await codeRow(7)).includes('`span[[We'), `and Enter replaced nothing (${await codeRow(7)})`);
   // Another cell, plain text: the menu opens as usual.
   await clickCell(3, 2);
   await sleep(150);
@@ -467,7 +477,7 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   // A menu that is open when typing closes the code span: the brackets are in code now, and the list must go.
   // The cell starts with an unmatched backtick (a literal one: no code yet), the menu opens, the closing backtick is typed
   // at the query's caret.
-  for (const [n, query, option] of [[4, 'Tick', 'Tick`note'], [5, 'Quo', 'Quo`ka']]) {
+  for (const [n, query, option] of [[4, 'Tick', 'Tick`note'], [5, 'Quo', 'Quo`ka'], [8, 'Tick', 'Tick`note']]) {
     await clickCell(n, 1);
     await sleep(150);
     await press('End');
@@ -480,8 +490,23 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     await press('Enter');
     check(!/\[\[(Tick`note|Plans)/.test(await codeRow(n)) && (await codeRow(n)).includes(`[[${query}`), `and Enter did not rewrite the literal (${await codeRow(n)})`);
   }
+  // An earlier link in the cell holds a backtick (in its target, or in its display text after an escaped pipe): it is one
+  // node, so the backtick typed in a new query ([[Quo`ka is an alias) pairs with nothing and the menu stays.
+  for (const n of [9, 10]) {
+    await clickCell(n, 1);
+    await sleep(150);
+    await press('End');
+    await type(' [[Quo');
+    await until(async () => (await menu()).includes('Quo`ka'), `after an earlier link with a backtick, [[Quo opens the alias menu (row ${n})`);
+    await settle();
+    await type('`');
+    await sleep(500);
+    check((await menu()).includes('Quo`ka'), `a backtick typed in the query is not a code span: the alias menu stays (row ${n})`);
+    await press('Enter');
+    check((await codeRow(n)).includes('[[Plans\\|Quo`ka]]'), `and Enter picked the alias (${await codeRow(n)})`);
+  }
   // Typing that is replayed while the alias source is still working: the answer arrives for a query now in code.
-  await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); const index = propertyIndex(ws); window.realNotes = index.notes; window.aliasState = { started: 0 }; index.notes = function () { window.aliasState.started++; return new Promise(resolve => { window.aliasRelease = () => resolve(window.realNotes.call(this)); }); }; });
+  await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); const index = propertyIndex(ws); window.realNotes = index.notes; window.aliasState = { started: 0 }; window.aliasHeld = []; index.notes = function () { window.aliasState.started++; return new Promise(resolve => { window.aliasHeld.push(() => resolve(window.realNotes.call(this))); }); }; });
   try {
     await clickCell(6, 1);
     await sleep(150);
@@ -491,13 +516,13 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     check(await run(() => window.aliasState.started >= 1 && !document.querySelector('.cm-tooltip.cm-cell-suggest li')), 'the alias query was started, and no list shows yet');
     await type('`');
     await sleep(300);
-    await run(() => window.aliasRelease());
+    await run(() => { for (const release of window.aliasHeld.splice(0)) release(); });
     await sleep(500);
     check(await run(() => !document.querySelector('.cm-tooltip.cm-cell-suggest li')), 'the late alias answer for a query now in code opened no menu');
     await press('Enter');
     check(!/\[\[(Tick`note|Plans)/.test(await codeRow(6)), `and Enter did not rewrite the literal (${await codeRow(6)})`);
   } finally {
-    await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); if (window.realNotes) propertyIndex(ws).notes = window.realNotes; if (window.aliasRelease) window.aliasRelease(); });
+    await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); if (window.realNotes) propertyIndex(ws).notes = window.realNotes; for (const release of (window.aliasHeld ?? []).splice(0)) release(); });
   }
   await run(async () => {
     const { api } = await import('/src/api.ts');
