@@ -13,7 +13,7 @@ import { NoteEditors } from "./noteEditors";
 import { installPathBarrier, usePathPeers } from "./pathBarrier";
 import { sealWrites, unsealWrites, writesSealed } from "./saveSeal";
 import { type EventBus } from "./vaultSwitch";
-import { resetBackendRootForTests } from "./vaultRoot";
+import { backendRoot, resetBackendRootForTests } from "./vaultRoot";
 import { resetHoldsForTests } from "./holdDrain";
 import { resetHandoffForTests } from "./vaultWrite";
 import { settings } from "./settings/store";
@@ -125,6 +125,35 @@ test("an edit typed after the new vault starts opening is written back to the ol
   expect(writes.some((w) => w.text === "late" && w.root === "/vault-a")).toBe(true);
   expect(writes.some((w) => w.root === "/vault-b")).toBe(false);
   expect(writesSealed()).toBe(false);
+});
+
+// S1208 SI review r5: the root ends in U+0085, which JS trim keeps and Rust trim drops. A typed
+// request with the same text opens the trimmed sibling; the rollback must still put back the
+// exact root, through restore, not through the request's typed open.
+test("a rolled-back switch restores the exact old root even when the request has the same text", async () => {
+  vi.useFakeTimers();
+  const old = "/tmp/grove-s1208-si-root\u0085";
+  const notes = editors();
+  await notes.load("Note.md");
+  const open = vi.fn(async (_path: string) => {
+    // The backend trimmed the typed text and installed the sibling; then an edit forces a rollback.
+    notes.change("Note.md", { changes: { from: 0, to: 3, insert: "late" } });
+    return { path: "/tmp/grove-s1208-si-root", name: "sibling" };
+  });
+  const restore = vi.fn(async (path: string) => ({ path, name: "root" }));
+  await expect(commitVaultSwitch(old, false, {
+    flushNotes: () => notes.flush(),
+    dirty: () => notes.hasUnsaved(),
+    vault: () => old,
+    open,
+    restore,
+    reload: vi.fn(),
+  })).resolves.toBe(false);
+  expect(open).toHaveBeenCalledTimes(1);
+  expect(open).toHaveBeenCalledWith(old, false);
+  expect(restore).toHaveBeenCalledTimes(1);
+  expect(restore).toHaveBeenCalledWith(old);
+  expect(backendRoot()).toBe(old);
 });
 
 test("a pop-out edit after its ack is written to the old vault", async () => {

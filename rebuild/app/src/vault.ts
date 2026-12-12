@@ -306,11 +306,12 @@ export class Vault {
    * With no last vault (the first launch) `askFolder` asks for one, starting from the suggested
    * path; null leaves the app without a vault. The app passes its folder prompt (with Browse),
    * which says whether its path is a browsed folder to open exactly. The last vault is a path
-   * the backend gave back, so it is opened exactly too.
+   * the backend gave back, so it is opened exactly too. A folder that cannot be opened (gone
+   * since Browse, or not a folder) asks again with the reason, until one opens or it is dismissed.
    */
   async open(
     reuse = false,
-    askFolder: (suggested: string) => Promise<{ path: string; exact: boolean } | null> = async (suggested) => {
+    askFolder: (suggested: string, problem?: string) => Promise<{ path: string; exact: boolean } | null> = async (suggested) => {
       const path = window.prompt("Vault folder to open", suggested);
       return path ? { path, exact: false } : null;
     },
@@ -323,8 +324,17 @@ export class Vault {
     const last = await api.lastVault();
     let info = last;
     if (isTauri && !(reuse && last)) {
-      const asked = last ? { path: last.path, exact: true } : await askFolder("/home/chris/workspaces/remote/grove-test-vault");
-      info = asked?.path ? await api.openVault(asked.path, asked.exact) : null;
+      let asked = last ? { path: last.path, exact: true } : await askFolder("/home/chris/workspaces/remote/grove-test-vault");
+      info = null;
+      while (asked?.path) {
+        try {
+          info = await api.openVault(asked.path, asked.exact);
+          break;
+        } catch (err) {
+          console.warn("Could not open the vault folder", err);
+          asked = await askFolder(asked.path, `Could not open that folder (${err instanceof Error ? err.message : String(err)}). Choose another, or press Escape to start without a vault.`);
+        }
+      }
     }
     if (listen !== this.listenEpoch) return;
     if (info) {

@@ -85,8 +85,14 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
             try {
               const picked = await api.pickFolder(opts.title, opts.start);
               if (picked && prompt.isOpen()) {
-                browsed = opts.mode === "create" ? inFolder(picked, prompt.query()) : picked;
-                prompt.setQuery(browsed);
+                if (opts.mode === "create" && /[\r\n]/.test(picked)) {
+                  // The new vault's name is typed after the parent, and any edit makes the path the
+                  // field's text, which cannot hold a line break: it would name another folder.
+                  notice(["That folder's name has a line break, which the path field cannot hold. Choose another folder, or rename it first."]);
+                } else {
+                  browsed = opts.mode === "create" ? inFolder(picked, prompt.query()) : picked;
+                  prompt.setQuery(browsed);
+                }
               }
             } catch (err) {
               console.warn("Could not open the folder chooser", err);
@@ -107,9 +113,10 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
 /**
  * The first launch's "Vault folder to open": the folder prompt, starting from `suggested`.
  * The path chosen, or null when it is dismissed or confirmed empty (the app then opens with
- * no vault, as Cancel or an empty OK on the old prompt did).
+ * no vault, as Cancel or an empty OK on the old prompt did). `problem`: why the last answer
+ * could not be opened, shown as a notice over the prompt.
  */
-export function askFirstVault(suggested: string): Promise<{ path: string; exact: boolean } | null> {
+export function askFirstVault(suggested: string, problem?: string): Promise<{ path: string; exact: boolean } | null> {
   return new Promise((resolve) => {
     const shown = openFolderPrompt({
       placeholder: "Vault folder to open",
@@ -124,6 +131,7 @@ export function askFirstVault(suggested: string): Promise<{ path: string; exact:
       dismiss: () => resolve(null),
     });
     if (!shown) resolve(null);
+    else if (problem) notice([problem]);
   });
 }
 

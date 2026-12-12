@@ -45,6 +45,12 @@ export interface SaveBarrier {
 
 export interface VaultSwitchDeps extends SaveBarrier {
   open(path: string, create: boolean): Promise<{ path: string; name: string }>;
+  /**
+   * Put the backend's own root (`vault()`) back after a rejected switch: that exact folder, never
+   * the request's normalization (its text can equal the root's and still have meant another).
+   * Without it, `open(root, false)`.
+   */
+  restore?(path: string): Promise<{ path: string; name: string }>;
   /** Backend root before open, so a rejected switch can put that vault back. */
   vault?: () => string;
 }
@@ -170,7 +176,7 @@ async function emitReload(io: SwitchIo, id: string, vault: string): Promise<void
 async function restoreRoot(deps: VaultSwitchDeps, oldRoot: string): Promise<boolean> {
   if (!oldRoot) return false;
   try {
-    const info = await deps.open(oldRoot, false);
+    const info = await (deps.restore ? deps.restore(oldRoot) : deps.open(oldRoot, false));
     setBackendRoot(info.path || oldRoot);
     return true;
   } catch {

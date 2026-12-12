@@ -255,9 +255,20 @@ fn open_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String, exa
 /// recent vault) is that folder or nothing: a name may end in a space, and if the folder is gone
 /// it is refused, never swapped for a trimmed sibling.
 fn vault_folder(path: &str, exact: bool) -> Result<std::path::PathBuf, String> {
+    if exact && cfg!(windows) && win32_drops_a_trailing_dot_or_space(path) {
+        return Err(format!("Grove cannot open a folder whose name ends in a dot or a space on Windows: {path}"));
+    }
     let raw = if exact { std::path::PathBuf::from(path) } else { fsutil::expand_user(path.trim()) };
     if !raw.is_dir() || (exact && !raw.is_absolute()) { return Err(format!("not a folder: {}", raw.display())); }
     Ok(raw)
+}
+
+/// Ordinary Windows paths (not `\\?\`) lose a trailing dot or space from each name: `C:\x\Vault `
+/// names `C:\x\Vault`. The shell's chooser answers ordinary paths, so an exact path with such a
+/// name could open its sibling; on Windows it is refused instead.
+fn win32_drops_a_trailing_dot_or_space(path: &str) -> bool {
+    !path.starts_with(r"\\?\")
+        && path.split(['\\', '/']).any(|name| name != "." && name != ".." && (name.ends_with('.') || name.ends_with(' ')))
 }
 
 /// A new empty vault folder, then the same remember-and-watch path as `open_vault`.
@@ -919,6 +930,21 @@ mod tests {
         assert!(super::vault_folder("  ", false).unwrap_err().contains("not a folder"));
         assert!(super::vault_folder("", true).unwrap_err().contains("not a folder"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The Windows rule `open_vault` applies to exact paths, checked here on any system.
+    #[test]
+    fn a_windows_name_ending_in_a_dot_or_space_is_seen() {
+        let drops = super::win32_drops_a_trailing_dot_or_space;
+        assert!(drops(r"C:\Users\me\Vault "));
+        assert!(drops(r"C:\Users\me\Vault."));
+        assert!(drops(r"C:\Users\Odd \Vault"));
+        assert!(drops(r"\\server\share\Vault."));
+        assert!(!drops(r"C:\Users\me\Vault"));
+        assert!(!drops(r"C:\Users\me\.hidden vault"));
+        assert!(!drops(r"C:\Users\me\..\me\.\Vault"));
+        assert!(!drops(r"\\?\C:\Users\me\Vault "));
+        assert!(!drops(r"C:\"));
     }
 
     /// `Vault ` and `Vault` are two folders on Linux (ordinary Windows paths drop a trailing

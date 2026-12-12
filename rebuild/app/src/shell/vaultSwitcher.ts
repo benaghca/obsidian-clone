@@ -91,11 +91,26 @@ async function useVault(ws: Workspace, path: string, create: boolean, exact: boo
       console.warn(message, err ?? "");
       notice([`${message}.`]);
     },
-    open: async (folder, creating) => {
-      // Going back to the old vault (the switch failed) reopens the backend's own path, exactly.
-      const info = creating ? await api.createVault(folder) : await api.openVault(folder, folder === path ? exact : true);
+    ...vaultOpeners(exact),
+  });
+}
+
+/**
+ * How a switch reaches the backend. `open` is the request: created, or opened exactly or
+ * trimmed as the prompt said. `restore` puts the old vault back after a rejected switch: the
+ * backend's own path, always exactly, whatever the request was.
+ */
+export function vaultOpeners(exact: boolean) {
+  return {
+    open: async (folder: string, creating: boolean) => {
+      const info = creating ? await api.createVault(folder) : await api.openVault(folder, exact);
       rememberVault(info);
       return info;
     },
-  });
+    restore: async (folder: string) => {
+      const info = await api.openVault(folder, true);
+      rememberVault(info);
+      return info;
+    },
+  };
 }

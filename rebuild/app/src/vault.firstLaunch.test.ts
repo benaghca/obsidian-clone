@@ -65,3 +65,31 @@ it("does not ask when there is a last vault", async () => {
   // The backend's own path, so exactly that folder (not a trimmed sibling).
   expect(api.openVault).toHaveBeenCalledWith("/tmp/grove-s1208-si-last ", true);
 });
+
+it("asks again with the reason when the chosen folder cannot be opened, then opens the next answer", async () => {
+  vi.mocked(api.lastVault).mockResolvedValue(null);
+  vi.mocked(api.openVault).mockImplementation(async (path) => {
+    if (path === "/tmp/grove-s1208-si-first/Gone") throw "not a folder: /tmp/grove-s1208-si-first/Gone";
+    return { path, name: path.split("/").pop()! };
+  });
+  const ask = vi.fn()
+    .mockResolvedValueOnce({ path: "/tmp/grove-s1208-si-first/Gone", exact: true })
+    .mockResolvedValueOnce({ path: "/tmp/grove-s1208-si-first/Other", exact: true });
+  const vault = new Vault(() => {}, async () => {});
+  await vault.open(false, ask);
+  expect(ask).toHaveBeenCalledTimes(2);
+  expect(ask.mock.calls[1][0]).toBe("/tmp/grove-s1208-si-first/Gone");
+  expect(ask.mock.calls[1][1]).toContain("not a folder: /tmp/grove-s1208-si-first/Gone");
+  expect(vault.path).toBe("/tmp/grove-s1208-si-first/Other");
+});
+
+it("starts with no vault when the retry is dismissed, without throwing", async () => {
+  vi.mocked(api.lastVault).mockResolvedValue(null);
+  vi.mocked(api.openVault).mockRejectedValue("not a folder: /tmp/grove-s1208-si-first/Gone");
+  const ask = vi.fn().mockResolvedValueOnce({ path: "/tmp/grove-s1208-si-first/Gone", exact: true }).mockResolvedValueOnce(null);
+  const vault = new Vault(() => {}, async () => {});
+  await expect(vault.open(false, ask)).resolves.toBeUndefined();
+  expect(ask).toHaveBeenCalledTimes(2);
+  expect(api.openVault).toHaveBeenCalledTimes(1);
+  expect(vault.path).toBe("");
+});

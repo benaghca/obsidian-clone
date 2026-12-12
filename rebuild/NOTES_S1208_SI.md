@@ -167,8 +167,9 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
       typed in those runs did not exist, so they opened nothing.
 - **Rust:**
   - `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
-  - `cargo test --lib -- tests::every folder_dialog tests::open_vault smoke`: 15 passed and 1
-    ignored after review r4. That is 11 without the 4 smoke tests; r4 split the `open_vault`
+  - `cargo test --lib -- tests::every folder_dialog tests::open_vault tests::a_windows_name
+    smoke`: 16 passed and 1 ignored after review r5 (r5 added the Windows name test). After
+    review r4: 15 passed and 1 ignored. That is 11 without the 4 smoke tests; r4 split the `open_vault`
     path test in two. After review r3 it was 10 passed and 1 ignored. r3 dropped r2's Windows stand-in tests and its synthetic GLib test,
     and added the `open_vault` path test and the ignored GTK test (run by
     `scripts/real-gtk-chooser.sh` in a private headless sway). These include
@@ -195,17 +196,18 @@ All builds and tests ran through gheavy, one job at a time. Logs are in /tmp/gro
 
 ## Net line change
 
-Against c4f2f6d, after review r4 (notes and brief left out): +1534 −59, net **+1475**. After r3
-it was net +1341, after r2 net +1224, after r1 net +969, and before r1 net +745.
-- App code: net +278. That is folderPrompt.ts 168, prompt.ts +52, prompt.css 36, api.ts +10,
-  vault.ts +10, recentVaults.ts +4, main.ts +1, and vaultSwitcher.ts −3 (the old `askPath` is
-  gone). The mock is +34.
-- Rust and config: net +481. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +58,
+Against c4f2f6d, after review r5 (notes and brief left out): +1712 −63, net **+1649**. After r4
+it was net +1475, after r3 net +1341, after r2 net +1224, after r1 net +969, and before r1
+net +745.
+- App code: net +317. That is folderPrompt.ts 176, prompt.ts +52, prompt.css 36, vault.ts +20,
+  vaultSwitcher.ts +12, api.ts +10, vaultSwitch.ts +6, recentVaults.ts +4 and main.ts +1. The
+  mock is +34.
+- Rust and config: net +507. That is folder_dialog.rs 413 (169 of them its tests), lib.rs +84,
   write_dispatch.rs +1, Cargo.toml 6, build.rs 1, capability +1 and Cargo.lock 1. The generated
   permission file is +11.
-- Tests and scripts: +671. That is test-s1208-si.mjs 320, real-app-browse.sh 142,
-  real-gtk-chooser.sh 46, and vitest 163 (folderPrompt.test.ts 69, vault.firstLaunch.test.ts 67,
-  recentVaults.test.ts +27).
+- Tests and scripts: +780. That is test-s1208-si.mjs 338, real-app-browse.sh 142,
+  real-gtk-chooser.sh 46, and vitest 254: vault.firstLaunch.test.ts 95, folderPrompt.test.ts 69,
+  vaultSwitcher.openers.test.ts 34, saveBarrier.test.ts +29 and recentVaults.test.ts +27.
 
 ## Known gaps
 
@@ -228,8 +230,11 @@ it was net +1341, after r2 net +1224, after r1 net +969, and before r1 net +745.
   already exists, so it is opened with Open rather than Create.
 - **Create + Browse, then an edit:** any edit makes the path typed (review r4), so it is the
   field's text, trimmed. A browsed parent that ends in a space is inside the path and survives
-  the trim. A parent whose name holds a line break does not: the one-line field cannot hold one.
-  Open has no such gap, since an untouched Browse result is sent exactly.
+  the trim. A parent whose name holds a line break cannot be held by the one-line field, so
+  since review r5 Create refuses it with a notice. Open still opens such a folder when the
+  Browse result is untouched.
+- **Windows exact paths** refuse any name ending in a dot or a space (review r5). Grove cannot
+  open such a folder on Windows; its sibling is never opened in its place.
 - **macOS and other systems have no chooser and no in-app folder browser.** Browse shows a notice
   saying to type the path. That is enough for Grove's systems, Linux and Windows (FIX_SI_r1 put an
   in-app browser out of scope).
@@ -643,6 +648,8 @@ FIX_SI_r4 / REVIEW_SI_r4.md, against 38609b28. The main-thread Windows design is
 
 ### Should-fix 1: Windows, other windows while the chooser is open
 
+(Qualified in review r5, below: the limits of this explanation.)
+
 The design stays modal on the main thread, because the owner and slot guarantees come from it.
 r2's chooser thread could not be cancelled safely, and a cross-thread owner also joins the two
 threads' input queues. Checked in the locked sources:
@@ -730,3 +737,138 @@ by mistake, before r10a. It was clean, and r10a's tsc in the gate was clean too.
     ("List embedded: a notice when the found note cannot be loaded"). In 4 more runs each,
     c4f2f6d failed 3 times (twice at that same check, once at the `scrollTo` step), and this
     branch passed all 4.
+
+## Review r5 fixes
+
+FIX_SI_r5 / REVIEW_SI_r5.md, against b4721760.
+
+### Blocker 1: Create refuses a browsed parent the field cannot hold
+
+- **Problem:** in Create, the name is typed after the browsed parent, and typing makes the path
+  the field's text (r4). The one-line field had already dropped a line break from the parent.
+  `Line\nBreak` became `LineBreak`, so the new vault could be made in that sibling.
+- **Fix (the smaller of the two the review offered):** in Create, Browse refuses a folder whose
+  path holds a line feed or a carriage return. Those are the characters a one-line input strips.
+  - It refuses before anything is put in the field, with a notice: "That folder's name has a
+    line break, which the path field cannot hold. Choose another folder, or rename it first."
+  - The path stays as it was, and the keyboard is back in it.
+- Keeping the native parent apart while the name is edited would need a mapping between the
+  shown and the real prefix, and rules for edits inside the parent. A refusal is explicit and
+  cannot pick a wrong folder.
+- Open is unchanged: an untouched Browse result is sent exactly (r4), and nothing is typed after
+  it.
+
+### Blocker 2: the rollback has its own exact restore
+
+- **Problem:** the switcher's adapter worked out whether it was restoring by comparing
+  `folder === path`. A root ending in U+0085 (JavaScript's trim keeps it, Rust's drops it) could
+  be opened by Browse, then asked for again as typed text. Rust then trimmed the forward open to
+  the sibling. The rollback's string equalled the request's, so it went out typed too and could
+  "restore" the sibling.
+- **Fix:**
+  - `VaultSwitchDeps` has an optional `restore(path)`. `restoreRoot` calls it for the old root
+    (`vault()`, a path the backend gave back), and otherwise falls back to `open(root, false)` as
+    before.
+  - The switcher's adapters now live in `vaultOpeners(exact)`. `open` sends the request's own
+    `exact`, and `restore` always sends `exact: true`. Nothing compares strings any more.
+- **Tests:**
+  - saveBarrier.test.ts: a switch whose request text equals the root (`...root\u0085`). The
+    forward open answers the trimmed sibling, and a late edit forces the rollback. `restore` is
+    called once with the exact root, `open` once, and `backendRoot()` ends as the exact root.
+  - vaultSwitcher.openers.test.ts: a typed request then its restore send `[root, false]` then
+    `[root, true]`. A browsed request and its restore are both exact. Create still calls
+    `create_vault`.
+
+### Should-fix 1: first launch asks again when the folder cannot be opened
+
+- `Vault.open` now loops. If `open_vault` rejects the answer (for example a browsed folder
+  removed before Enter, or a typed path that is not a folder), it asks again.
+  - The suggested path is the one that failed. A notice gives the reason: "Could not open that
+    folder (not a folder: ...). Choose another, or press Escape to start without a vault."
+  - Escape or an empty Enter then starts with no vault, as before. Nothing escapes the startup
+    await any more.
+- The last vault at startup goes through the same loop: a last vault that fails now asks
+  instead of stopping startup.
+- `askFirstVault(suggested, problem)` shows `problem` as a notice over the prompt.
+- **Tests** (vault.firstLaunch.test.ts):
+  - A rejected first answer asks again, with the failed path and the error text, then opens the
+    second answer.
+  - A rejected answer followed by a dismissal resolves with no vault, without throwing.
+
+### Should-fix 2: the Windows notes, qualified
+
+r4's explanation holds for ordinary command replies over Tauri's custom-protocol IPC. Its limits:
+- **IPC fallback:** Tauri falls back to `postMessage` IPC when the custom protocol fails
+  (tauri's `scripts/ipc-protocol.js`). Replies then arrive by webview evaluation (`responder_eval`
+  in `ipc/protocol.rs`). From a worker thread that goes through tao's proxy, so those replies wait
+  for the chooser to close.
+- **Commands that need the UI thread:** any command that has to run something on the main thread
+  (a window operation, `run_on_main_thread`) waits too.
+- **Grove's own peer handshakes** (vault switch, path barrier) are Tauri events with timeouts.
+  For example, CONFIRM_ACK is answered by an event to the window whose chooser is open.
+  - That event waits in tao's buffer, so the peer's operation can time out and report a failure,
+    even though the event is delivered later.
+- **How long:** as long as the user leaves the chooser open. There is no upper bound in Grove.
+- **Not established:** nothing here was run on Windows, and in particular not with two windows.
+  The owner and slot reasons for keeping the modal design stand, and the review accepts them.
+
+### Should-fix 3: what exact mode means on Windows
+
+- **What the shell gives:** the chooser's answer is `IShellItem::GetDisplayName(SIGDN_FILESYSPATH)`.
+  That is an ordinary file-system path, with a drive or a UNC share and no `\\?\` prefix.
+- **What Windows then does:** for such paths, Win32 removes a trailing dot or space from each
+  name. A folder named `Vault ` or `Vault.`, which only `\\?\` paths can make, would resolve to
+  `Vault`.
+- **What exact mode guarantees now:** on Windows, an exact path with any name ending in a dot or
+  a space is refused: "Grove cannot open a folder whose name ends in a dot or a space on Windows".
+  - A verbatim `\\?\` path is exempt, since its names are kept as written.
+  - Otherwise exact means as `PathBuf` gives it: absolute, a folder, and no trim or `~`. Grove
+    does not try to preserve such names, so it never opens the sibling in their place.
+  - Win32's other rules (`.` and `..`, device names) still apply. The chooser does not answer
+    those.
+- `win32_drops_a_trailing_dot_or_space` is a plain function, applied only under
+  `cfg!(windows)`, so its test runs on Linux (`a_windows_name_ending_in_a_dot_or_space_is_seen`).
+  It covers drive and UNC paths, a parent ending in a space, dot-folders, `.` and `..`, a
+  verbatim path and a root.
+- Typed paths on Windows are unchanged.
+
+### Nit: the mock's limits
+
+The browser test's mock checks how paths are carried, not the file system:
+- An exact relative or file-like path succeeds in the mock. The Rust tests are what show real
+  directory checks.
+- Its removal set (`mockRemoveFolder`) is in memory, so it does not last across a reload.
+- Its folders "exist" without disk checks, so siblings are simply two strings.
+- The Rust fixture under /tmp/grove-s1208-si-unit-* is the evidence for a spaced folder that is
+  gone while its sibling is present.
+
+### Tests added in r5
+
+- test-s1208-si.mjs, with real clicks and keys:
+  - Create + Browse to `.../Line\nBreak` gives the notice, and the path stays empty and focused.
+  - Then Browse first to `.../Plain `, type `New Vault` after the separator Browse added, and
+    Enter. That creates and opens `.../Plain /New Vault`, inside the browsed parent, its trailing
+    space kept.
+- Rust `a_windows_name_ending_in_a_dot_or_space_is_seen`.
+- vitest: the rollback test in saveBarrier.test.ts, vaultSwitcher.openers.test.ts (2 tests),
+  and 2 first-launch retry tests.
+
+### Results after the fixes
+
+One gate job (r11a), logs in /tmp/grove-s1208-si-out/r11a. Every step ran inside it, one at a
+time.
+- `cargo build --offline` (Linux, debug): 0 errors. The same 5 dead-code warnings as main.
+- `cargo test --lib -- tests::every folder_dialog tests::open_vault tests::a_windows_name smoke`:
+  16 passed, 1 ignored (the GTK test, unchanged).
+- Windows: folder_dialog.rs checks with 0 errors in the scratch crate. The whole crate gives the
+  same 24 errors as main, none in folder_dialog.rs, lib.rs or write_dispatch.rs.
+  - The new `cfg!(windows)` branch is in lib.rs, so it is type-checked there. It cannot run.
+- tsc: clean.
+- vitest: the four touched files gave 31 passed. The full run (in the suite) gave 145 files,
+  2228 tests passed: 5 new, and 1 new file.
+- test-s1208-si.mjs: 58 PASS (55 before, plus the 3 r5 Create checks).
+- Real app (`scripts/real-app-browse.sh`, private headless sway): 8 PASS, 0 FAIL
+  (/tmp/grove-s1208-si-app.pRf8VB).
+- Full suite (131 commands, one by one): 127 passed. The 4 failures are the ones that fail on
+  main: test-r27a (its status-bar check), test-r27g, test-canvas-notes and test-math.
+  test-bases-card-links passed in this run.

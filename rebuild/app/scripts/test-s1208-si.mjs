@@ -317,4 +317,22 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   check(sp.row === `${SIB}/Line\nBreak` && sp.value !== sp.row, `a browsed name with a line break is kept in the row though the field drops it (${JSON.stringify({ value: sp.value, row: sp.row })})`);
   await press('Enter');
   check(await waitVault('Line\nBreak') && (await vaultPath()) === `${SIB}/Line\nBreak`, `Enter opens the browsed folder with the line break (${JSON.stringify(await vaultPath())})`);
+
+  // ----- Review r5: Create, Browse first, then the name typed after it -----
+  // A parent with a line break is refused: the name typed after it would make the path the
+  // field's text, which has lost the line break and names the sibling `LineBreak`.
+  await openManage('Create new vault...');
+  await arm(`${SIB}/Line\nBreak`);
+  await click('.prompt-browse-button');
+  sp = await waitFor((x) => x.notice.includes('line break'), 'create refused');
+  check(sp.open && sp.value === '' && /line break/.test(sp.notice) && sp.focused === 'input', `Create refuses a browsed parent with a line break, the path untouched (${JSON.stringify({ value: sp.value, notice: sp.notice })})`);
+  // An ordinary parent, browsed first, then the name typed after the separator Browse added.
+  await arm(`${SIB}/Plain `);
+  await click('.prompt-browse-button');
+  await waitFor((x) => x.value === `${SIB}/Plain /`, 'create parent filled');
+  await typeKeys('New Vault');
+  sp = await state();
+  check(sp.value === `${SIB}/Plain /New Vault` && sp.row === `${SIB}/Plain /New Vault`, `the name typed after a browsed parent follows it, the parent's trailing space kept (${JSON.stringify({ value: sp.value, row: sp.row })})`);
+  await press('Enter');
+  check(await waitVault('New Vault') && (await vaultPath()) === `${SIB}/Plain /New Vault`, `Enter creates the vault inside the browsed parent (${JSON.stringify(await vaultPath())})`);
 });
