@@ -274,13 +274,16 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     back or rewritten back to them, is that capture again and expires as it would have. Text
     written there without the header (by another program, or a rewrite of any kind) is unproven.
     So is a file with a damaged header, and every earlier build's `pending.snap`. The checksum is
-    not cryptographic, so a file built to match it can pass. An unproven version is never removed
-    or given an old number. Its file is moved, whole and byte for byte, to `{number}.damaged` in
-    the note's history folder, numbered from the time it is first found. Because it is moved and
-    not copied, a retry finds nothing to move again. A damaged file is never a snapshot. It is not
-    listed, previewed or restored, so its bytes never reach a note, and nothing removes it
-    automatically. It counts toward the size budget. Getting it back means taking the file from
-    the history folder by hand. An earlier build's `pending.snap` is plain note text and is kept as
+    not cryptographic, so a file built to match it can pass. One test decides whether a version
+    can be published, everywhere File recovery finds one: its header proves it, and its text is
+    UTF-8 within 1 MiB. A version that fails it is never removed or given an old number. That
+    includes a file too large to read. Its file is moved, whole and byte for byte, to
+    `{number}.damaged` in the note's history folder, numbered from the time it is first found, and
+    the log says so. Because it is moved and not copied, a retry finds nothing to move again. A
+    read that fails is not a reason: the file stays where it is for the next pass. A damaged file
+    is never a snapshot. It is not listed, previewed or restored, so its bytes never reach a note,
+    and nothing removes it automatically. Getting it back is by hand, as described under *Finding
+    a note's history by hand*. An earlier build's `pending.snap` is plain note text and is kept as
     a snapshot when it is text within the note limit. Otherwise it too becomes a damaged file. The `pending.of`,
     `pending.at` and `pending.due` records of earlier builds are no longer read. Such a record
     another program holds open is logged and left, and nothing waits on it.
@@ -288,22 +291,27 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     A history copied over from Windows, or merged into one on Linux, has its `pending.frame`
     taken in as a numbered snapshot of its text under the capture its header proves. The header
     is never part of that snapshot. A Windows pending version that was set aside
-    (`.pending.frame.old….tmp`) is taken in the same way. A Linux save never sweeps one away, and
-    a merge never leaves one behind with the old folder. Each file is first renamed to a name of
-    the Linux process, never over another file. A file put at the old name meanwhile stays for a
-    later pass, and a file the import stops on stays under that name for the next pass to take in.
-    An existing snapshot counts as the copy only when it is numbered at or after the capture and
-    holds exactly that text, so a copy never expires sooner than the capture would have. New
-    snapshots never replace a file. A file whose header Linux cannot prove, or one that is too
-    large or not text, is moved whole to a damaged file, as Windows keeps one. A merge moves
-    damaged files with the history. None of this stops a listing or a maintenance pass: a file the
-    import cannot handle is logged and left. Linux pending versions are text in `pending.snap`. A
-    Windows build keeps those as snapshots when they are text, otherwise as damaged files.
+    (`.pending.frame.old….tmp`) is taken in the same way. A Linux save never sweeps one away. Each
+    file is first renamed to a name of the Linux process, never over another file. A file put at
+    the old name meanwhile stays for a later pass. A file the import stops on, a read that fails
+    included, stays under that name for the next pass to take in. An existing snapshot counts as
+    the copy only when it is numbered at or after the capture and holds exactly that text, so a
+    copy never expires sooner than the capture would have. The folder is flushed to disk before
+    the claimed file goes. An earlier Windows build's raw set-aside version has no capture time,
+    so its own file is moved to a fresh snapshot numbered from when it is found. It is never
+    matched to an older snapshot, and a retry has nothing left to publish twice. New snapshots
+    never replace a file. A file that fails the test above is moved whole to a damaged file, as
+    Windows keeps one. A merge moves damaged files with the history. A merge on Linux removes only
+    the files it listed and moved, each only while it is still the file it listed. A file that
+    arrives after its listing, or one put at a name it just handled, stays in the old folder,
+    which is then kept, and that folder's own maintenance later takes in any Windows files there.
+    None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
+    logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those
+    as snapshots when they are text, otherwise as damaged files.
   - *Recording.* A save's recording holds the note's pending version from before it decides
-    anything until it is replaced or removed through that hold. A held version its header does
-    not prove is moved to a snapshot first. One too large to keep is left, and the recording stops
-    and says so. That covers a file over the limit by more than a header, and also text over the
-    limit once its header is taken off. When the newest snapshot already holds the text, that snapshot stays held until
+    anything until it is replaced or removed through that hold. A held version that fails the test
+    above, however large, is moved to a damaged file first, and the recording goes on. When the
+    newest snapshot already holds the text, that snapshot stays held until
     the pending version is gone. A new pending version, header and text in one file, replaces
     exactly the one held, or goes in only while there is none. The old one waits at a temporary
     name of its own until the new one is in, and goes back if it cannot go in. The remembered
@@ -319,20 +327,19 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     or rename of that note's history, and at every listing or maintenance pass. It covers this
     process's own leftovers and those of a process that is gone, whatever PC tag they carry. One
     owned by another running process here, or one that cannot be held or moved, stays where it
-    is. It is logged with its size on every pass, and it counts toward the size budget, so other
-    history can be pruned to make room. Nothing removes it, and File recovery does not list it:
-    getting it back means taking the file from the history folder by hand. Recovered snapshots
+    is. It is logged with its size on every pass. Nothing removes it, and File recovery does not
+    list it: getting it back is by hand. Recovered snapshots
     count toward the size budget like any other, so the budget can remove them before the
     retention is up. The sweep removes other temporary files only under the names File recovery
     stages.
   - *Promotion and expiry.* Promotion holds the pending version before it reads anything. It
     publishes the version under the capture its header proves, or removes it when the header
-    proves it is past the retention. One no header proves is moved to a snapshot as of then
-    (while recording is off it waits). A snapshot from the capture on that already holds the text
-    stands in for the copy, so a promotion stopped after its copy and run again makes no second
-    one. One larger than the size limit is never published; it
-    waits. That is not a promise to keep it: retention and the budget still remove it when its
-    header proves its capture, as any proven capture, and a merge leaves it in the old history.
+    proves it is past the retention. One that fails the test above, however large, is moved to a
+    damaged file (while recording is off it waits). A snapshot from the capture on that already
+    holds the text stands in for the copy, so a promotion stopped after its copy and run again
+    makes no second one. One that passes, but is larger than this vault's own size limit, is never
+    published; it waits. That is not a promise to keep it: retention and the budget still remove
+    it, as any proven capture.
     Expiry reads the age from the header through an open that shares everything. It then holds
     the version only while it is the one listed, and removes it only when its whole header still
     proves it. Neither expiry nor promotion removes a pending version on a drive whose change
@@ -370,8 +377,9 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     came from the old folder, is checked through that hold, so it is not copied a second time.
     Each merged folder, nested ones included, is swept first. An earlier build's raw
     `pending.snap` there is kept as a snapshot and moves with the rest, never staying under the old
-    name. Damaged files move too, under their number or the next free one. A pending version
-    too large to read stays in the old history. The old folder's earlier-build records are
+    name. Damaged files move too, under their number or the next free one. A pending version on
+    either side that fails the test above, however large, is moved to a damaged file of the new
+    history, and the other side merges as if alone. The old folder's earlier-build records are
     removed only after its pending version is gone, so a merge that stops part way can run again.
     The old folder is removed only once empty, so a file put there meanwhile, or one that is not
     File recovery's, stays with it.
@@ -380,8 +388,13 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     chooses only through a hold that keeps writers out. The file must still be the one counted,
     with the size and version mark counted. A pending version also needs a whole header with
     the capture it was sorted by. One it has to leave stays counted, and the next one is
-    tried instead. That covers a protected, busy, changed or unproven file, a leftover, a damaged
-    file, and one expiry left as changed earlier in the same call. On a drive whose change times File recovery
+    tried instead. That covers a protected, busy, changed or unproven file, and one expiry left as
+    changed earlier in the same call. Files kept apart from the snapshots are left out of the
+    budget altogether, on Windows and Linux. That means damaged files, set-aside versions not yet
+    taken back, an earlier build's raw `pending.snap` not yet moved, and on Linux a Windows
+    version not yet taken in. They never push snapshots out, and nothing removes them. Their count
+    and space are logged, with the history folder, on every maintenance that finds any, so their
+    growth is visible. Removing them is up to you. On a drive whose change times File recovery
     cannot use, nothing is ever removed this way, and the history grows past its budget. The total it remembers is let go
     before maintenance, a restore's snapshot, a rename's merge or a recovery changes anything, and
     kept only when the pruning walk counted every entry it listed and made every removal it
@@ -390,6 +403,28 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     are cleaned up. Clearing File recovery removes everything below its folder, each entry checked
     to be the one listed. Still by name: its `clock`, which is replaced and removed by name, and
     the earlier builds' records, which go with their pending version.
+  - *Finding a note's history by hand.* Grove's settings folder is
+    `%APPDATA%\com.benaghca.grove` on Windows, and `$XDG_CONFIG_HOME/com.benaghca.grove` (usually
+    `~/.config/com.benaghca.grove`) on Linux. File recovery keeps each vault's history in its
+    `file-recovery` folder, under a folder named for the vault. That name is the vault folder's
+    own name, with every character other than a letter, a digit, `-` or `_` as `_`, cut to 40
+    characters, then `-` and 16 hex digits. With several vaults of one name, the right one holds
+    the vault's notes' names below `notes`. Below that, `notes` mirrors the vault: each folder and
+    note keeps its own name, except that a name starting with `~` or `.` gets a `~` in front. A
+    note's history folder is named after the note itself, `.md` included. It holds:
+    - its snapshots, `{number}.snap`, each the note's whole text, where the number is milliseconds
+      since 1970;
+    - `pending.frame` (Windows) or `pending.snap` (Linux) for the version waiting to be published;
+    - any damaged files, `{number}.damaged`, and set-aside versions, `.pending.….tmp`.
+
+    The log names each damaged file as it is made, and maintenance logs their total. To take the
+    text out of one, open a copy in an editor that keeps bytes as they are:
+    - if it starts with a NUL byte and `grove-pending 1 `, it has a header. The header is that
+      first line, up to and including the first newline, and the text is everything after it.
+      The header's fourth field is the text's length in bytes, which may itself be damaged.
+    - otherwise the whole file is the text.
+
+    Save what you take out as a note, then remove the damaged file. It is never removed for you.
   - *Names starting with `~`.* A note whose name starts with `~` has its history kept under the
     encoded name File recovery reads (`~~A.md` for `~A.md`). One an earlier Windows build wrote
     under the raw name is moved there the next time that note's history is read, written or moved,

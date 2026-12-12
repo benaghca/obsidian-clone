@@ -2610,7 +2610,162 @@ may start with those bytes. The promotion and aside comments name `pending.frame
   its claim is published again on the next pass, under a new number. That keeps more, never
   less. A framed one finds its copy by `holds_since` and is not published twice.
 
+## Review r17 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r17.md` (static, of f550893e). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 364 passed, 0 failed, 7 ignored; r16's 367 test names plus the four new tests that build on Linux (371; the two new Windows tests compile in both Windows checks); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+Three simple rules carry this round:
+- **One test before publishing** (`usable`). A header that proves the body, and UTF-8 text within
+  `DEFAULT_MAX_NOTE_BYTES`. It is applied everywhere a framed body is found: the Windows slot in
+  recording, merge and promotion; Windows framed asides; and Linux import.
+- **A failed read is never damage** (`read_frame`, `whole_ext`). Only a file larger than any body
+  File recovery writes, or whose bytes fail the test, is moved whole to a damaged file. A read
+  error leaves the file for the next pass.
+- **Files kept apart stay out of the budget.** That covers damaged files, asides and unmoved raw
+  bodies (`ChargeKind::Leftover`, now on Linux too). They are never removed and never push
+  snapshots out. Their count and bytes are logged with the history folder on every maintenance
+  (`report_apart`), and each damaged file is logged as it is made (`damaged_logged`).
+
+**Blocker 1, a raw aside matched to an expiring snapshot (Linux).** A raw aside has no capture
+time, so `import_entry` now moves its own file (the claim) to a fresh snapshot numbered from now
+(`move_free(…, ".snap")`). There is no match against existing snapshots and no copy. It lasts the
+whole retention from when it was found, and a retry finds nothing left to publish. That also
+fixes should-fix 4 for raw asides.
+
+Test (Linux, run): `a_raw_aside_is_never_matched_to_an_expiring_snapshot_on_linux`. It sets up
+`1000.snap` holding X and a raw aside holding X, with the cutoff at 1500. Afterwards 1000 is gone
+and exactly one snapshot of X is numbered from the pass.
+
+**Blocker 2, a Linux merge deleting late arrivals.**
+- `merge_dirs` no longer ends in `clear_contents`. Each file the listing saw is merged, then
+  removed only while it is still the file listed (`file_ino`: device and inode).
+- Windows files are removed by `import_entry` itself, which removes only what it claimed and
+  took in.
+- A merged subfolder and the source folder are removed only when empty (`remove_if_empty`), so
+  anything that arrived after the listing stays with them.
+- An import error inside a merge is logged and the merge goes on.
+- The link fallback of `rename_noreplace_to` unlinks `from` only while it is still the file just
+  linked.
+
+Test (Linux, run): `a_merge_leaves_what_arrived_after_its_listing_on_linux`. Through two new test
+steps (`merge-listed`, `import-claimed`), three files arrive mid-merge: a different capture at
+the name just claimed, a snapshot, and an aside. The claimed capture reaches the destination and
+all three late files stay in the old folder. The old folder's next maintenance takes the Windows
+ones in there.
+
+**Blocker 3, a transient read failure taken for damage.**
+- Linux: after the claim, a failed open or read returns an error. The claim stays as an aside, is
+  logged, and is taken in on the next pass.
+- Windows: `keep_old_body` leaves a framed or raw aside whose read fails (`read_frame`, and
+  `whole_ext`, which now returns `Result`).
+
+A test step (`frame-read`) injects one read failure.
+
+Tests:
+- Linux, run: `a_failed_read_of_a_windows_body_is_retried_not_damaged_on_linux`. The body is
+  taken in on the next walk, and no damaged file or claim is left.
+- Windows only, compiled, not run: `a_failed_read_of_an_aside_is_retried_not_damaged_on_windows`.
+
+**Should-fix 1, one usability check on Windows.**
+- Recording, both sides of a merge, promotion, and framed asides all go through `read_frame` and
+  `usable`.
+- An active body too large to read is moved whole to a damaged file in each place, instead of
+  stopping the recording, staying behind in a merge, blocking the other side, or waiting in
+  promotion.
+- A frame whose checksum is valid but whose text is not UTF-8, or is over the cap, is damaged and
+  never published.
+- `body_cap` and the recording's "too large to keep" error are gone.
+- A usable capture over the vault's own, lower limit still waits in promotion, as before.
+
+Test (Windows only, compiled, not run):
+`a_body_that_is_not_usable_is_damaged_wherever_it_is_found_on_windows`. It covers four cases:
+- promotion of an oversized slot;
+- a recording over an oversized slot, which goes on;
+- a merge onto an oversized destination, whose source body moves in;
+- a checksum-valid aside over non-UTF-8 bytes.
+
+Each ends as exactly one damaged file, with no snapshot.
+
+**Should-fix 2, header damage and how to get text back.** WINDOWS.md has a new item, *Finding a
+note's history by hand*. It gives:
+- the settings folder on each platform;
+- how the `file-recovery/<vault>-<16 hex>` name is formed;
+- how `notes` mirrors the vault, and the `~` prefix;
+- what a note's history folder holds;
+- how to take the text out of a damaged file: everything after the first newline when it starts
+  with the header magic, otherwise the whole file.
+
+The log names each damaged file as it is made, and maintenance logs their total and the history
+folder. I added no Restore UI.
+
+**Should-fix 3, unbounded growth.** Files kept apart are counted on both platforms, are left out of
+the budget so they cannot evict snapshots, and are reported on every maintenance. WINDOWS.md
+explains how to find and remove them.
+
+Test (shared, run on Linux): `files_kept_apart_never_push_snapshots_out_of_the_budget`. A damaged
+file larger than the whole budget does not evict the note's snapshot, and it stays.
+
+**Should-fix 4, stable publication on Linux.**
+- Raw asides: fixed by the move (Blocker 1).
+- Framed imports: the destination folder is synced (`Dir::sync`) before the claim is removed. The
+  `holds_since` match is still separate from the claim's removal (see Gaps).
+
+**Should-fix 5, fixtures.**
+- `a_pending_merge_never_ages_an_unproven_body_on_windows` now asserts, per case, exactly one
+  damaged file of the destination's text. It also asserts no snapshot of it, its absence from the
+  history rows, and that the source folder is gone.
+- The supersession check in `a_duplicate_recording_keeps_a_pending_body_it_did_not_record_on_windows`
+  also asserts that `p2` was not made a damaged file.
+- `expiry_leaves_a_pending_body_put_in_after_its_age_was_read_on_windows` still expected a
+  snapshot from a raw slot body, which r16 missed. It now expects one damaged file across two
+  passes, and no snapshot.
+
+**Nit.** These comments now say that damaged bodies are kept as damaged files, not snapshots:
+- the `merge_pending` doc;
+- the account comment for headerless bodies;
+- the Windows `sweep_tmps` and `sweep_found` docs;
+- the recording and promotion comments;
+- five fixture comments.
+
+### Linux unchanged
+
+- Native Linux histories record, promote and expire exactly as before.
+- **Merging changed for every Linux history.** The source is no longer cleared wholesale: listed
+  files are removed only while unchanged, symlinks and other non-files as before, and the folder
+  only once empty. For a quiet history the result is the same as before. Every earlier merge test
+  passes.
+- Windows-only files are now counted (kept apart), logged, and never removed.
+- Every earlier Linux test passes under its old name; four Linux tests are new.
+
+### Gaps
+
+- The Windows tests are compiled, not run.
+- On Linux, nothing can hold a file the way Windows does. A framed import checks its copy by name
+  and then removes its claim, so another process that rewrites that copy in between is not seen.
+  The same holds for the inode check before removing a merged file.
+- Files kept apart grow only with damage or interrupted imports. They are logged, but nothing
+  limits them, and removing them is by hand.
+- No UI shows damaged files.
+
 ## Line counts
+
+Review r17 commit against f550893e (`git diff --numstat f550893e -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 70 | 35 |
+| `src-tauri/src/history.rs` (tests included) | 422 | 124 |
+| **total** | **492** | **159** |
+
+Net +333 for r17 (six new tests; one usability rule, merges retire only what they moved), plus this notes file.
 
 Review r16 commit against 6ff112a3 (`git diff --numstat 6ff112a3 -- rebuild/app`):
 
