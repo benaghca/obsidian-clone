@@ -2755,7 +2755,163 @@ file larger than the whole budget does not evict the note's snapshot, and it sta
   limits them, and removing them is by hand.
 - No UI shows damaged files.
 
+## Review r18 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r18.md` (static, of 4695f012). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 368 passed, 0 failed, 7 ignored; r17's 371 test names plus the four new Linux tests (375; the two new Windows tests compile in both Windows checks); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+Three simple rules carry this round:
+- **A Linux merge moves, never copies and removes.** Each snapshot moves into the new history,
+  to its number or the next free one (`move_free`). The new history's own pending version moves,
+  unread, to a snapshot under its capture, and the old one's pending version moves in
+  (`merge_pending_body`). Nothing is removed for having been copied, so a rewrite in place or a
+  replacement during the merge can no longer lose a version. The only files a merge removes are
+  the time records `clock`, `pending.at` and `pending.due`, which hold no note text.
+- **Linux removes a name only through `drop_name`.** The file at the name is first renamed in one
+  step to a name of the call's own. Only the renamed file is judged against the identity expected
+  (device and inode, `ident_at`) and removed. Anything else goes back through a link, which never
+  replaces, or stays as `.{name}.kept-…` and is logged. That serves the time records in a merge,
+  an import's claim, and the hard-link fallback of `rename_noreplace_to`.
+- **One usability test before anything destructive** (`usable`). Expiry and the budget on Windows
+  now apply it too. A body that fails is moved whole to a damaged file and never removed. A body
+  whose read fails is renamed, unread, to an aside (`set_aside`), which every sweep retries.
+
+**Blocker 1, a Linux merge deleting a replacement or a rewrite.** `merge_file` no longer copies.
+- A snapshot moves through `move_free`. It never lands on a taken number, and both folders are
+  flushed.
+- The pending version moves through `merge_pending_body`. The old folder's times are copied
+  first, so a stop in between leaves its version with its times in the old folder.
+- The time records are retired through `drop_name`, each only while it is the file listed. The
+  pending times go only once the old folder has no pending version.
+- Unknown files stay where they are.
+- A file that fails to merge is logged and the walk goes on; the first error is returned at the
+  end.
+- The hard-link fallback now retires `from` through `drop_name`, so there is no check-then-unlink
+  gap.
+- `file_ino`, which opened the file and dropped the handle, is replaced by `ident_at`, an `O_PATH`
+  open of any kind of entry that is never followed.
+
+Test (Linux, run): `a_merge_never_removes_a_snapshot_rewritten_or_put_back_while_it_moves_on_linux`.
+A colliding `1000.snap` is opened for writing at the listing. Right after it moves, the test
+rewrites it in place through that handle and puts a new file at its old name. The new history
+keeps its own `1000.snap`, the moved file holds the rewrite, and the file put back stays in the
+old folder.
+
+**Blocker 2, a framed Linux import retiring its only good copy.**
+- The match is by bytes now (`find_since`, replacing `holds_since` and its lossy reader).
+- `publish_snap` returns the file it published, still open.
+- After the folder is flushed, the claim goes only while that snapshot is still the file at its
+  name and its bytes, read again through the open file, are exactly the capture's text. Even
+  then it goes only through `drop_name` against the claim file read, which stays open until then.
+- Otherwise the import returns an error, so the claim stays and is logged, and the next pass
+  publishes afresh.
+
+Tests (Linux, run):
+- `a_windows_capture_is_retired_only_while_its_copy_holds_it_on_linux`: the matching `2000.snap`
+  is rewritten between the check and the retirement (test step `import-kept`). The claim is kept,
+  and the second expiry of the same maintenance call publishes `x` as `2001.snap`. No claim is
+  left and `2000.snap` keeps the rewrite.
+- `a_capture_is_never_matched_to_a_snapshot_that_only_reads_alike_on_linux`: a snapshot of
+  `a\xff\n` is not taken as the copy of a capture of `a\u{FFFD}\n`.
+
+**Should-fix 1, Windows expiry and budget bypassing the test.**
+- `expire_pending` reads the held body with `read_frame`. A usable, expired body is removed as
+  before. One that fails the test goes to `keep_whole(…, DAMAGED)`. A read error leaves it.
+- `remove_charge` for a pending version does the same. A body that fails the test leaves the
+  budget by moving to a damaged file (`Ok(true)`), never by removal.
+
+Test (Windows, compiled): `an_expired_body_that_is_not_usable_is_damaged_not_removed_on_windows`.
+Two expired active frames, one with non-UTF-8 text and one 1 byte over 1 MiB, each end as
+exactly one damaged file under a tight budget.
+
+**Should-fix 2, raw moves without durable completion, and duplicates on a fallback retry.**
+- `move_free` flushes both folders after a move (`flush`, which tolerates EINVAL and ENOTSUP).
+  When the number it tries is already this very file, it retires only the source name.
+- `import_entry` retires a claim whose file has another link (`nlink > 1`) by name only. That is
+  the state a fallback move stopped between link and unlink leaves behind.
+
+Test (Linux, run): `an_interrupted_move_is_finished_not_published_twice_on_linux`. A raw aside is
+hard-linked to `{now}.snap`. After maintenance the aside is gone, the text is in exactly that
+one snapshot, and no dot-file is left.
+
+**Should-fix 3, active slots that cannot be read.**
+- Windows recording sets an unreadable body aside (`set_aside`, `.pending.frame.old-{n}.{pid}.{PC}.tmp`)
+  and goes on.
+- A Windows merge sets an unreadable source or destination body aside in the destination, and the
+  rest of the merge goes on.
+- Windows accounting keeps a pending version that no header proves, or that is larger than
+  `DEFAULT_MAX_NOTE_BYTES + HEADER_MAX`, apart from the budget (`Leftover`). It can never be
+  removed for the budget, so it can no longer push snapshots out in its place.
+- On Linux, a merge no longer reads either pending version at all.
+- A Linux folder that refuses to flush no longer strands a claim.
+
+Test (Windows, compiled): `a_body_that_cannot_be_read_is_set_aside_and_the_recording_goes_on_on_windows`.
+A read failure is injected during a recording. The new body is in place, and the next
+maintenance takes the set-aside one in as a snapshot under its capture, with no `.tmp` left.
+
+**Should-fix 4, growth of files kept apart.** `report_apart` now takes the history's size limit.
+When the files kept apart exceed it, every pass logs a warning to clear them by hand; their bytes
+are still kept. WINDOWS.md gains a *Files kept apart* item. It says they have no limit of their
+own (one file per failure, as large as the file it came from), that they are never removed, and
+how to manage them.
+
+**Should-fix 5, manual recovery gaps.**
+- `damaged_logged` takes the full path. `path_in` gives it: `/proc/self/fd` on Linux, and the new
+  `crate::win::final_path` (`GetFinalPathNameByHandleW`, kernel32, no crate) on Windows. A
+  set-aside body is logged with its path too.
+- WINDOWS.md explains what to do with a damaged prefix: look at the start in a hex editor (a
+  header is at most 128 bytes and ends at the first `0A`), and check that no NUL or header
+  fragment is left in what is kept.
+
+**Nit.** WINDOWS.md now lists the header's fields and calls the length the field right after the
+due time.
+
+### Linux unchanged
+
+- Native Linux recording, promotion, expiry and pruning are untouched, and every earlier Linux
+  test passes under its old name.
+- A merge on Linux now moves files instead of copying them and clearing the old folder.
+  - A colliding snapshot gets the next free number as before.
+  - The new history's own pending version always becomes a snapshot, even when the newest
+    snapshot or the incoming version holds the same text. That can leave one identical extra
+    snapshot.
+  - Unknown files and anything that fails stay in the old folder, which is then kept.
+
+### Gaps
+
+- On Windows, the two new tests compile in both checks but were not run.
+- A merge of two histories that already share identical snapshots under the same number keeps
+  both copies (the second at the next free number), rather than risk removing one.
+- An in-place rewrite of a time record (`clock`, `pending.at`, `pending.due`) during a Linux merge
+  can lose that time value. It holds no note text.
+- `drop_name` stopped between its rename and its unlink leaves `.{name}.kept-…`, which nothing
+  removes. It is either another link to a file kept elsewhere or a file kept whole.
+- A Linux framed import whose matching snapshot keeps changing keeps its claim (logged) until a
+  pass finds the copy stable.
+- A Windows active body whose header can be peeked but whose whole read keeps failing stays
+  counted in the budget until a read succeeds.
+- Files kept apart still have no automatic bound, by design. The warning and the documentation
+  are the remedy.
+
 ## Line counts
+
+Review r18 commit against 4695f012 (`git diff --numstat 4695f012 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 51 | 15 |
+| `src-tauri/src/history.rs` (tests included) | 493 | 158 |
+| `src-tauri/src/win.rs` | 19 | 0 |
+| **total** | **563** | **173** |
+
+Net +390 for r18 (six new tests; Linux merges move instead of copy-and-remove, names retired only through a claim), plus this notes file.
 
 Review r17 commit against f550893e (`git diff --numstat f550893e -- rebuild/app`):
 

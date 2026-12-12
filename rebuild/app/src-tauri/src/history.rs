@@ -784,15 +784,19 @@ fn record_locked(
     };
     // A pending body that is not a usable capture of this note's (S1208 SF review r11, r14, r15,
     // r17: no header proves it, or it is too large or not text) is moved, whole and as found, to a
-    // damaged file before anything reuses its slot ([`keep_whole`]); nothing about it stops the
-    // recording. A usable one is an earlier capture this recording supersedes, as on Linux.
+    // damaged file before anything reuses its slot ([`keep_whole`]); one that cannot be read is set
+    // aside unread for the sweep to try again ([`set_aside`]; review r18). Nothing about it stops
+    // the recording. A usable one is an earlier capture this recording supersedes, as on Linux.
     if let Some(file) = body.take() {
-        match read_frame(&file)? {
-            Some(found) if usable(&found).is_some() => body = Some(file),
-            _ => {
+        match read_frame(&file) {
+            Ok(Some(found)) if usable(&found).is_some() => body = Some(file),
+            found => {
                 forget_ledger(&store.history_root);
                 pending_before = None;
-                keep_whole(&note, file, now, DAMAGED)?;
+                match found {
+                    Err(_) => set_aside(&note, &file)?,
+                    Ok(_) => keep_whole(&note, file, now, DAMAGED)?,
+                }
             }
         }
     }
@@ -1162,7 +1166,7 @@ fn merge_held(src: &Dir, dst: &Dir, listed: &crate::win::Listed) -> Result<Optio
 ///   older that already holds it ([`copy_since`], so a retry makes no second copy), and the body
 ///   replaced, only as the body read ([`replace_held`]), by the source's bytes.
 ///
-/// One too large to read stays with the old folder. The source body is left for the caller to
+/// One that cannot be read is set aside unread in `dst` ([`set_aside`]; review r18). The source body is left for the caller to
 /// remove ([`merge_moving`]) while the body or snapshot in `dst` that keeps its text is held
 /// (`guards`). `true`: the source's earlier-build records are no body's once that is done, for the
 /// caller to remove then ([`remove_pending_records`]).
@@ -1180,19 +1184,31 @@ fn merge_pending(src: &Dir, dst: &Dir, listed: Option<&crate::win::Listed>, merg
     let now = now_ms();
     // The same test as everywhere (S1208 SF review r17, [`usable`]): one that fails it, however
     // large, is moved whole to a damaged file of `dst`, and the other side merges as if alone.
-    let Some((src_found, s)) = read_frame(&body)?.and_then(|found| usable(&found).map(|times| (found, times))) else {
+    // One that cannot be read is set aside unread in `dst` (S1208 SF review r18, [`set_aside`]), for
+    // the sweep there to try again; it stops nothing else.
+    let src_found = match read_frame(&body) {
+        Ok(found) => found,
+        Err(_) => {
+            set_aside(dst, &body)?;
+            return Ok(true);
+        }
+    };
+    let Some((src_found, s)) = src_found.and_then(|found| usable(&found).map(|times| (found, times))) else {
         keep_whole(dst, body, now, DAMAGED)?;
         return Ok(true);
     };
     let mut dst_body = take_pending(dst)?;
     let mut dst_found = None;
     if let Some(file) = dst_body.take() {
-        match read_frame(&file)?.and_then(|found| usable(&found).map(|times| (times, found.content))) {
-            Some(found) => {
-                dst_found = Some(found);
-                dst_body = Some(file);
-            }
-            None => keep_whole(dst, file, now, DAMAGED)?,
+        match read_frame(&file) {
+            Ok(found) => match found.and_then(|found| usable(&found).map(|times| (times, found.content))) {
+                Some(found) => {
+                    dst_found = Some(found);
+                    dst_body = Some(file);
+                }
+                None => keep_whole(dst, file, now, DAMAGED)?,
+            },
+            Err(_) => set_aside(dst, &file)?,
         }
     }
     let (Some(dst_body), Some((d, dst_content))) = (dst_body, dst_found) else {
@@ -1422,7 +1438,7 @@ fn keep_whole(dir: &Dir, body: File, from: u64, ext: &str) -> Result<(), String>
         match crate::win::rename_handle(&body, &dir.file, OsStr::new(&format!("{id}{ext}")), false) {
             Ok(()) => {
                 if ext == DAMAGED {
-                    damaged_logged(&format!("{id}{ext}"));
+                    damaged_logged(&path_in(dir, &format!("{id}{ext}")));
                 }
                 return Ok(());
             }
@@ -1433,21 +1449,61 @@ fn keep_whole(dir: &Dir, body: File, from: u64, ext: &str) -> Result<(), String>
     Err("no free snapshot number".into())
 }
 
-/// S1208 SF review r17: the space taken by files kept apart from the snapshots ([`ChargeKind::Leftover`])
-/// under `root`, logged with every maintenance that finds any, so it can be found and dealt with by
-/// hand. Nothing removes them, and the budget does not count them.
-fn report_apart(root: &Path, apart: &[Charge]) {
+/// S1208 SF review r17, r18: the space taken by files kept apart from the snapshots
+/// ([`ChargeKind::Leftover`]) under `root`, logged with every maintenance that finds any, so it can
+/// be found and dealt with by hand. Nothing removes them, and the budget does not count them. When
+/// they take more than the history's own limit (`limit`), the log says so, every pass, as a
+/// warning to clear them by hand (WINDOWS.md, "Files kept apart"); their bytes are still kept.
+fn report_apart(root: &Path, apart: &[Charge], limit: u64) {
     if apart.is_empty() {
         return;
     }
     let bytes = apart.iter().fold(0u64, |sum, charge| sum.saturating_add(charge.bytes));
     eprintln!("file recovery: {} damaged or set-aside files ({bytes} bytes) are kept apart from the snapshots under {}", apart.len(), root.display());
+    if bytes > limit {
+        eprintln!("file recovery: warning: the files kept apart under {} take more than the history limit ({limit} bytes); nothing removes them, so look through them and delete them by hand", root.display());
+    }
 }
 
-/// S1208 SF review r17: a file with no usable note text was kept, byte for byte, as `name` in its
-/// note's history folder; said where, so it can be found.
-fn damaged_logged(name: &str) {
-    eprintln!("file recovery: a pending version with no usable note text is kept, byte for byte, as {name} in its note's history folder");
+/// S1208 SF review r17, r18: a file with no usable note text was kept, byte for byte, at `path`
+/// (its full path where the system gives one, [`path_in`]); said where, so it can be found.
+fn damaged_logged(path: &str) {
+    eprintln!("file recovery: a pending version with no usable note text is kept, byte for byte, at {path}");
+}
+
+/// S1208 SF review r18: the entry `name` of `dir` as a full path for a log line: the path the
+/// system gives for the open folder, or `name` alone when it gives none.
+fn path_in(dir: &Dir, name: &str) -> String {
+    #[cfg(not(windows))]
+    let folder = fs::read_link(format!("/proc/self/fd/{}", dir.raw())).ok();
+    #[cfg(windows)]
+    let folder = crate::win::final_path(&dir.file).ok();
+    match folder {
+        Some(folder) => folder.join(name).display().to_string(),
+        None => name.to_string(),
+    }
+}
+
+/// Windows (S1208 SF review r18): a pending body that could not be read, held as `body`, moved
+/// unread through that hold to a set-aside name of this process's in `dir`
+/// (`.pending.frame.old-{n}.{pid}.{PC}.tmp`), which every sweep tries again ([`keep_old_body`]), so
+/// its slot is free and nothing else waits on it.
+#[cfg(windows)]
+fn set_aside(dir: &Dir, body: &File) -> Result<(), String> {
+    let tag = crate::fsutil::machine_tag().unwrap_or("unknown");
+    let mut n = now_ms();
+    for _ in 0..1000 {
+        let name = format!(".{PENDING}.old-{n}.{}.{tag}.tmp", std::process::id());
+        match crate::win::rename_handle(body, &dir.file, OsStr::new(&name), false) {
+            Ok(()) => {
+                eprintln!("file recovery: a pending version that could not be read is kept at {} for a later pass", path_in(dir, &name));
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => n = n.saturating_add(1),
+            Err(err) => return Err(map_io(err)),
+        }
+    }
+    Err("no free name to set a pending version aside".into())
 }
 
 /// Windows (S1208 SF review r16, r17): what an earlier build's raw pending body (or its set-aside
@@ -1918,7 +1974,7 @@ fn prune_notes(notes: &Dir, now: u64, policy: &Policy, history_root: &Path) -> R
     let mut charges = Vec::new();
     account_tree(notes, "", &mut charges)?;
     let (apart, mut charges): (Vec<_>, Vec<_>) = charges.into_iter().partition(|charge| charge.kind == ChargeKind::Leftover);
-    report_apart(history_root, &apart);
+    report_apart(history_root, &apart, policy.max_total_bytes);
     charges.sort_by_key(|charge| charge.id);
     let mut total: u64 = charges.iter().map(|charge| charge.bytes.saturating_add(policy.entry_overhead)).sum();
     let mut count = charges.len();
@@ -1965,7 +2021,7 @@ fn prune_notes(notes: &Dir, now: u64, policy: &Policy, history_root: &Path) -> R
     let mut complete = true;
     account_tree(notes, "", &mut charges, &mut complete)?;
     let (apart, mut charges): (Vec<_>, Vec<_>) = charges.into_iter().partition(|charge| charge.kind == ChargeKind::Leftover);
-    report_apart(history_root, &apart);
+    report_apart(history_root, &apart, policy.max_total_bytes);
     charges.sort_by_key(|charge| charge.id);
     let mut total: u64 = charges.iter().map(|charge| charge.bytes.saturating_add(policy.entry_overhead)).sum();
     let mut count = charges.len();
@@ -2043,7 +2099,23 @@ fn remove_charge(notes: &Dir, charge: &Charge) -> Result<bool, String> {
     }
     match charge.kind {
         ChargeKind::Pending => {
-            let proven = read_body(&held).ok().and_then(|found| found.times).is_some_and(|times| times.at == charge.id);
+            // The same test as publication (S1208 SF review r18, [`usable`]): one that fails it
+            // leaves the budget by moving whole to a damaged file, never by removal; one that
+            // cannot be read is left.
+            let found = match read_frame(&held) {
+                Ok(found) => found,
+                Err(_) => return left(),
+            };
+            let proven = match found.as_ref().and_then(usable) {
+                Some(times) => times.at == charge.id,
+                None => {
+                    if let Err(err) = keep_whole(&dir, held, now_ms(), DAMAGED) {
+                        let _ = left();
+                        return Err(err);
+                    }
+                    return Ok(true);
+                }
+            };
             if !proven {
                 return left();
             }
@@ -2196,10 +2268,14 @@ fn import_windows(dir: &Dir) {
 /// - It is claimed first: renamed, never over another file, to a set-aside name of this process,
 ///   so a file put at its name meanwhile stays for a later pass, and one this stops on stays under
 ///   a name the next pass takes in again.
+/// - A claim whose file has another name already is a move that stopped after its link (S1208 SF
+///   review r18): only the claim's name goes.
 /// - A framed one (`pending.frame` or set aside from it) that is [`usable`] gives its text, never
 ///   its header, to a snapshot under the capture, unless a snapshot numbered from the capture on
-///   already holds it (so it lasts as long as the capture would). Published without replacing any
-///   file, the folder synced, then the claim is removed.
+///   already holds exactly those bytes (so it lasts as long as the capture would). Published
+///   without replacing any file and the folder flushed; the claim goes ([`drop_name`]) only while
+///   that snapshot is still the file at its name holding those bytes (review r18), otherwise it
+///   stays for the next pass.
 /// - A raw one set aside by an earlier Windows build, when it is note text within the limit, is
 ///   itself moved to a snapshot numbered from now (S1208 SF review r17).
 /// - Anything else (a header that does not prove it, too large, not text) is moved whole, byte for
@@ -2230,19 +2306,34 @@ fn import_entry(dir: &Dir, name: &OsStr, into: &Dir) -> Result<(), String> {
     // A read that fails leaves the claim for a later pass (S1208 SF review r17); only a file that
     // is too large, or whose bytes are not a usable body, is damaged.
     let file = dir.open_file(&claim).map_err(map_io)?;
+    let mine = ident(&file).map_err(map_io)?;
+    // A file that has another name already is one an earlier move left at both, stopped after its
+    // link (S1208 SF review r18): only this name goes, and nothing is published twice.
+    if file.metadata().map_err(|e| e.to_string())?.nlink() > 1 {
+        drop(file);
+        return drop_name(dir, &claim, mine).map(|_| ()).map_err(map_io);
+    }
     if framed {
-        let Some((times, text)) = read_frame(&file)?.and_then(|found| usable(&found).map(|times| (times, found.content))) else {
+        let Some((times, content)) = read_frame(&file)?.and_then(|found| usable(&found).map(|times| (times, found.content))) else {
             drop(file);
             return move_free(dir, &claim, into, now, DAMAGED);
         };
-        drop(file);
-        let text = String::from_utf8(text).map_err(|e| e.to_string())?;
-        if !holds_since(into, times.at, &text)? {
-            publish_snap(into, times.at, &text)?;
+        let (name, kept) = match find_since(into, times.at, &content)? {
+            Some(found) => found,
+            None => publish_snap(into, times.at, &content)?,
+        };
+        // The copy is on disk, and is still that file at its name holding exactly these bytes,
+        // before the claim goes (S1208 SF review r18); the claim goes only while it is the file
+        // read ([`drop_name`]). Otherwise it stays for a later pass.
+        flush(into)?;
+        #[cfg(test)]
+        crate::fsutil::fire_step("import-kept", Path::new(&name));
+        if ident_at(into, &name) != ident(&kept).ok() || read_held_capped(&kept, DEFAULT_MAX_NOTE_BYTES)? != content {
+            return Err("the snapshot that keeps its text changed before the pending version could go; it stays".into());
         }
-        // The copy is on disk before the claim goes.
-        into.sync().map_err(map_io)?;
-        return dir.remove_file(&claim).map_err(map_io);
+        drop(file);
+        drop_name(dir, &claim, mine).map_err(map_io)?;
+        return flush(dir);
     }
     // A raw one (S1208 SF review r17) has no capture time: its own file is moved, whole, to a
     // fresh snapshot numbered from now, never matched to an older one, so it lasts the whole
@@ -2253,34 +2344,40 @@ fn import_entry(dir: &Dir, name: &OsStr, into: &Dir) -> Result<(), String> {
     move_free(dir, &claim, into, now, if text { ".snap" } else { DAMAGED })
 }
 
-/// Linux (S1208 SF review r16): whether a snapshot of `dir` numbered `at` or later holds `text`.
+/// Linux (S1208 SF review r16, r18): a snapshot of `dir` numbered `at` or later that holds exactly
+/// `content` (compared as bytes), its name and the file, open.
 #[cfg(not(windows))]
-fn holds_since(dir: &Dir, at: u64, text: &str) -> Result<bool, String> {
+fn find_since(dir: &Dir, at: u64, content: &[u8]) -> Result<Option<(std::ffi::OsString, File)>, String> {
     for id in snap_ids(dir)?.into_iter().rev().take_while(|id| *id >= at) {
-        if read_file_opt(dir, &format!("{id}.snap")).ok().flatten().as_deref() == Some(text) {
-            return Ok(true);
+        let name = std::ffi::OsString::from(format!("{id}.snap"));
+        let Ok(file) = dir.open_file(&name) else { continue };
+        if file.metadata().is_ok_and(|md| md.len() == content.len() as u64) && read_held_capped(&file, DEFAULT_MAX_NOTE_BYTES).ok().as_deref() == Some(content) {
+            return Ok(Some((name, file)));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
-/// Linux (S1208 SF review r16): `text` as a snapshot of `dir` at the first free number from `at`,
-/// staged and then renamed in without replacing any file there.
+/// Linux (S1208 SF review r16, r18): `content` as a snapshot of `dir` at the first free number
+/// from `at`, staged and then renamed in without replacing any file there; its name and the file,
+/// open.
 #[cfg(not(windows))]
-fn publish_snap(dir: &Dir, at: u64, text: &str) -> Result<u64, String> {
+fn publish_snap(dir: &Dir, at: u64, content: &[u8]) -> Result<(std::ffi::OsString, File), String> {
     let tmp = std::ffi::OsString::from(format!(".import.{}.tmp", std::process::id()));
     let _ = dir.remove_file(&tmp);
     let mut file = dir.create_new(&tmp).map_err(map_io)?;
-    let staged = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+    let staged = file.write_all(content).and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = staged {
         let _ = dir.remove_file(&tmp);
         return Err(err.to_string());
     }
+    let held = dir.open_file(&tmp).map_err(map_io)?;
     let mut id = at;
     loop {
-        match dir.rename_noreplace(&tmp, OsStr::new(&format!("{id}.snap"))) {
-            Ok(()) => return Ok(id),
+        let name = std::ffi::OsString::from(format!("{id}.snap"));
+        match dir.rename_noreplace(&tmp, &name) {
+            Ok(()) => return Ok((name, held)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists && id < u64::MAX => id += 1,
             Err(err) => {
                 let _ = dir.remove_file(&tmp);
@@ -2290,20 +2387,30 @@ fn publish_snap(dir: &Dir, at: u64, text: &str) -> Result<u64, String> {
     }
 }
 
-/// Linux (S1208 SF review r16): the file `name` of `dir` moved to the first free `{id}{ext}` from
-/// `from` in `to`, never over another file.
+/// Linux (S1208 SF review r16, r18): the file `name` of `dir` moved to the first free `{id}{ext}`
+/// from `from` in `to`, never over another file, and both folders flushed. A taken number that is
+/// already this very file (an earlier move stopped after its link) ends it: only `name` goes.
 #[cfg(not(windows))]
 fn move_free(dir: &Dir, name: &OsStr, to: &Dir, from: u64, ext: &str) -> Result<(), String> {
     let mut id = from;
     loop {
-        match dir.rename_noreplace_to(name, to, OsStr::new(&format!("{id}{ext}"))) {
+        let target = format!("{id}{ext}");
+        match dir.rename_noreplace_to(name, to, OsStr::new(&target)) {
             Ok(()) => {
                 if ext == DAMAGED {
-                    damaged_logged(&format!("{id}{ext}"));
+                    damaged_logged(&path_in(to, &target));
                 }
-                return Ok(());
+                flush(to)?;
+                return flush(dir);
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && id < u64::MAX => id += 1,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && id < u64::MAX => {
+                let here = ident_at(dir, name);
+                if here.is_some() && ident_at(to, OsStr::new(&target)) == here {
+                    drop_name(dir, name, here.unwrap_or_default()).map_err(map_io)?;
+                    return flush(dir);
+                }
+                id += 1;
+            }
             Err(err) => return Err(map_io(err)),
         }
     }
@@ -2430,11 +2537,15 @@ fn expire_pending(dir: &Dir, listing: &[crate::win::Listed], folder: crate::win:
         Ok(body) => {
             #[cfg(test)]
             crate::fsutil::fire_step("expiry-held", Path::new(""));
-            let proven = read_body(&body).ok().and_then(|found| found.times).is_some_and(|times| times.at < cutoff);
-            if proven && crate::win::version_mark(&body).is_ok() {
-                clear_pending_held(dir, Some(body)).map(|()| true)
-            } else {
-                Ok(false)
+            // The same test as publication (S1208 SF review r18, [`usable`]): one that fails it is
+            // moved whole to a damaged file, never removed; one that cannot be read is left.
+            match read_frame(&body) {
+                Ok(found) => match found.as_ref().and_then(usable) {
+                    Some(times) if times.at < cutoff && crate::win::version_mark(&body).is_ok() => clear_pending_held(dir, Some(body)).map(|()| true),
+                    Some(_) => Ok(false),
+                    None => keep_whole(dir, body, now_ms(), DAMAGED).map(|()| true),
+                },
+                Err(_) => Ok(false),
             }
         }
         Err(err) if err.kind() == io::ErrorKind::Other || is_missing(&err) || busy(&err) || err.kind() == io::ErrorKind::InvalidInput => Ok(false),
@@ -2512,13 +2623,15 @@ fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>, complete: &mut bool
         }
     }
     if let Some((md, key, change)) = pending {
+        // A body no header proves, or larger than any body File recovery writes, is kept apart
+        // (S1208 SF review r18): it is never removed for the budget, so it must not push snapshots
+        // out in its place; promotion moves it whole to a damaged file.
+        let apart = pending_id.is_none() || md.len() > DEFAULT_MAX_NOTE_BYTES + HEADER_MAX;
         out.push(Charge {
             rel: rel.to_string(),
-            // A body with no header counts as the newest: none can be removed for the budget, and
-            // promotion moves it whole to a damaged file.
-            id: pending_id.unwrap_or(u64::MAX),
+            id: if apart { u64::MAX } else { pending_id.unwrap_or(u64::MAX) },
             bytes: md.len(),
-            kind: ChargeKind::Pending,
+            kind: if apart { ChargeKind::Leftover } else { ChargeKind::Pending },
             keys: (folder, key),
             stamp: (md.len(), change),
         });
@@ -3192,101 +3305,74 @@ fn file_len(dir: &Dir, name: &OsStr) -> Result<Option<u64>, String> {
     }
 }
 
+/// Linux: one file of `src`'s history merged into `dst`'s (S1208 SF review r18: by moving it,
+/// never by copying it and then removing it, so no file is ever removed for having been copied):
+/// - a numbered snapshot moves to its number in `dst`, or to the first free one after it;
+/// - the pending body moves in through [`merge_pending_body`];
+/// - a Windows file ([`windows_entry`]) is taken in by [`import_entry`];
+/// - the time records (`clock`, `pending.at`, `pending.due`) hold no note text: [`merge_dirs`]
+///   merges and retires them;
+/// - anything else stays where it is.
 #[cfg(not(windows))]
 fn merge_file(src: &Dir, dst: &Dir, name: &OsStr) -> Result<(), String> {
     let label = name.to_string_lossy();
-    let snap_id = label.strip_suffix(".snap").and_then(|id| id.parse::<u64>().ok());
-    let pending = label == "pending.snap";
-    let meta = label == "clock" || label == "pending.due" || label == "pending.at";
-    // A Windows pending body, set-aside body or damaged file in a copied history (S1208 SF review
-    // r15, r16) is taken into the destination, never merged as text or left to be cleared.
     if windows_entry(&label) {
         return import_entry(src, name, dst);
     }
-    if snap_id.is_none() && !pending && !meta {
-        return Ok(());
+    if label == "pending.snap" {
+        return merge_pending_body(src, dst);
     }
-    match dst.classify(name) {
-        Err(err) if is_missing(&err) => {
-            // The rename removes the source only once the destination has the file.
-            rename_at(src, name, dst, name).map_err(map_io)?;
-            Ok(())
-        }
-        Err(err) => Err(map_io(err)),
-        Ok(Kind::Symlink) | Ok(Kind::Other) => Err("file recovery refused to follow a symlink".into()),
-        Ok(Kind::Dir) => Err("snapshot destination is not a file".into()),
-        Ok(Kind::File) if label == "clock" => {
-            let src_clock = read_clock_file(src, "clock")?;
-            let dst_clock = read_clock_file(dst, "clock")?;
-            let merged = match (src_clock, dst_clock) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, dst_only) => dst_only,
-            };
-            if let Some(value) = merged {
-                if dst_clock != Some(value) {
-                    write_clock(dst, value)?;
-                }
-            }
-            Ok(())
-        }
-        Ok(Kind::File) if label == "pending.at" || label == "pending.due" => Ok(()),
-        Ok(Kind::File) if pending => {
-            let src_text = read_file(src, "pending.snap")?;
-            let dst_text = read_file(dst, "pending.snap")?;
-            if src_text != dst_text {
-                // The destination pending may belong to a deleted note. Keep it
-                // as a snapshot, then the note being renamed owns the pending slot.
-                if newest_text(dst)?.as_deref() != Some(dst_text.as_str()) {
-                    let at = pending_captured(dst, 0)?.unwrap_or_else(now_ms);
-                    write_text_snap(dst, at, &dst_text)?;
-                }
-                write_bytes(dst, "pending.snap", src_text.as_bytes())?;
-            }
-            copy_pending_time(src, dst, "pending.at")?;
-            copy_pending_time(src, dst, "pending.due")?;
-            Ok(())
-        }
-        Ok(Kind::File) => {
-            let id = snap_id.ok_or_else(|| "snapshot path is not a file".to_string())?;
-            let src_name = format!("{id}.snap");
-            let src_text = read_file(src, &src_name)?;
-            let dst_text = read_file(dst, &src_name)?;
-            if src_text != dst_text {
-                // A fresh id when the timestamps collide. The source file stays
-                // until this merge returns and the caller clears it.
-                write_text_snap(dst, id, &src_text)?;
-            }
-            Ok(())
-        }
+    match label.strip_suffix(".snap").and_then(|id| id.parse::<u64>().ok()) {
+        Some(id) => move_free(src, name, dst, id, ".snap"),
+        None => Ok(()),
     }
 }
 
-/// Linux (S1208 SF review r17): the device and inode of the file `name` in `dir`, if it is one.
+/// Linux (S1208 SF review r18): `src`'s pending body moved into `dst`. `dst`'s own body, if it has
+/// one, is first moved, unread, to a snapshot under its capture (it may belong to a deleted note;
+/// the note being renamed owns the slot). The source's times go in before its body, so a stop in
+/// between leaves the body with its times in `src`. A body put in `dst`'s slot meanwhile stays, and
+/// so does the source's.
 #[cfg(not(windows))]
-fn file_ino(dir: &Dir, name: &OsStr) -> Option<(u64, u64)> {
-    let md = dir.open_file(name).ok()?.metadata().ok()?;
-    Some((md.dev(), md.ino()))
+fn merge_pending_body(src: &Dir, dst: &Dir) -> Result<(), String> {
+    let slot = OsStr::new("pending.snap");
+    if dst.classify(slot).ok() == Some(Kind::File) {
+        let at = pending_captured(dst, 0)?.unwrap_or_else(now_ms);
+        move_free(dst, slot, dst, at, ".snap")?;
+    }
+    copy_pending_time(src, dst, "pending.at")?;
+    copy_pending_time(src, dst, "pending.due")?;
+    match src.rename_noreplace_to(slot, dst, slot) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err("a pending version arrived where it was going; it stays".into()),
+        Err(err) => return Err(map_io(err)),
+    }
+    flush(dst)?;
+    flush(src)
 }
 
-/// Linux: `src`'s history merged into `dst`'s. Each file the listing saw is merged and then, only
-/// while it is still the file listed (S1208 SF review r17: by inode), removed; a file that arrived
-/// after the listing, or a replacement at a name it handled, stays, and so does the folder then.
-/// Windows files ([`windows_entry`]) are taken in by [`import_entry`], which removes what it took;
-/// one it cannot take in is logged and left. A merged subfolder goes only once empty.
+/// Linux: `src`'s history merged into `dst`'s (S1208 SF review r17, r18). Each note-text file the
+/// listing saw is moved in ([`merge_file`]), so nothing is left to remove for it; one put at its
+/// name meanwhile is a new file, which stays. A failure is logged and the rest go on; the first one
+/// is returned at the end. The time records (`clock` taken as the later of the two) are retired
+/// with [`drop_name`], only while each is the file read, and `pending.at` and `pending.due` only
+/// once the pending body is no longer in `src`. A symlink is retired while it is still one. A
+/// merged subfolder goes only once empty.
 #[cfg(not(windows))]
 fn merge_dirs(src: &Dir, dst: &Dir) -> Result<(), String> {
     let names = src.entries().map_err(map_io)?;
     #[cfg(test)]
     crate::fsutil::fire_step("merge-listed", Path::new(""));
-    let mut retire = Vec::new();
+    let mut first: Option<String> = None;
+    let mut records = Vec::new();
+    let mut links = Vec::new();
     for name in names {
-        let label = name.to_string_lossy();
+        let label = name.to_string_lossy().into_owned();
         if skip_walk(&label) {
             continue;
         }
         match src.classify(&name).map_err(map_io)? {
-            Kind::Symlink | Kind::Other => retire.push((name, None)),
+            Kind::Symlink | Kind::Other => links.push(name),
             Kind::Dir => match dst.classify(&name) {
                 Err(err) if is_missing(&err) => {
                     rename_at(src, &name, dst, &name).map_err(map_io)?;
@@ -3305,35 +3391,123 @@ fn merge_dirs(src: &Dir, dst: &Dir) -> Result<(), String> {
                 Ok(_) => return Err("snapshot destination is not a directory".into()),
                 Err(err) => return Err(map_io(err)),
             },
-            Kind::File if windows_entry(&label) => {
-                if let Err(err) = merge_file(src, dst, &name) {
-                    eprintln!("file recovery: a pending version copied from Windows stays at {label} ({err})");
+            Kind::File if matches!(label.as_str(), "clock" | "pending.at" | "pending.due") => {
+                let Some(held) = ident_at(src, &name) else { continue };
+                if label == "clock" {
+                    if let Err(err) = merge_clock(src, dst) {
+                        eprintln!("file recovery: a history's clock stays at {label} ({err})");
+                        first.get_or_insert(err);
+                        continue;
+                    }
                 }
+                records.push((name, held));
             }
             Kind::File => {
-                let listed = file_ino(src, &name);
-                merge_file(src, dst, &name)?;
-                if listed.is_some() {
-                    retire.push((name, listed));
+                if let Err(err) = merge_file(src, dst, &name) {
+                    eprintln!("file recovery: a version stays in the earlier history at {label} ({err})");
+                    if !windows_entry(&label) {
+                        first.get_or_insert(err);
+                    }
                 }
+                #[cfg(test)]
+                crate::fsutil::fire_step("merge-moved", Path::new(&label));
             }
         }
     }
-    for (name, listed) in retire {
-        match listed {
-            Some(listed) => {
-                if file_ino(src, &name) == Some(listed) {
-                    src.unlink(&name, false).map_err(map_io)?;
-                }
-            }
-            None => {
-                if matches!(src.classify(&name), Ok(Kind::Symlink) | Ok(Kind::Other)) {
-                    src.unlink(&name, false).map_err(map_io)?;
-                }
-            }
+    let body_left = src.classify(OsStr::new("pending.snap")).ok() == Some(Kind::File);
+    for (name, held) in records {
+        if name != "clock" && body_left {
+            continue;
+        }
+        drop_name(src, &name, held).map_err(map_io)?;
+    }
+    for name in links {
+        if matches!(src.classify(&name), Ok(Kind::Symlink) | Ok(Kind::Other)) {
+            src.unlink(&name, false).map_err(map_io)?;
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
+/// Linux: `dst`'s clock set to the later of the two clocks.
+#[cfg(not(windows))]
+fn merge_clock(src: &Dir, dst: &Dir) -> Result<(), String> {
+    let src_clock = read_clock_file(src, "clock")?;
+    let dst_clock = read_clock_file(dst, "clock")?;
+    let merged = match (src_clock, dst_clock) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, dst_only) => dst_only,
+    };
+    if let Some(value) = merged {
+        if dst_clock != Some(value) {
+            write_clock(dst, value)?;
         }
     }
     Ok(())
+}
+
+/// Linux (S1208 SF review r18): the device and inode of the entry `name` of `dir` as it is now (any
+/// kind, never followed); `None` when there is none.
+#[cfg(not(windows))]
+fn ident_at(dir: &Dir, name: &OsStr) -> Option<(u64, u64)> {
+    let fd = dir.open_at(name, O_PATH | O_NOFOLLOW | O_CLOEXEC).ok()?;
+    ident(&unsafe { File::from_raw_fd(fd) }).ok()
+}
+
+/// Linux (S1208 SF review r18): `dir`'s entries flushed to disk. A filesystem that cannot flush a
+/// folder (EINVAL, ENOTSUP) is no reason to stop or to retry forever.
+#[cfg(not(windows))]
+fn flush(dir: &Dir) -> Result<(), String> {
+    match dir.sync() {
+        Ok(()) => Ok(()),
+        Err(err) if matches!(err.raw_os_error(), Some(22) | Some(95)) => Ok(()),
+        Err(err) => Err(map_io(err)),
+    }
+}
+
+/// Linux (S1208 SF review r18): the name `name` of `dir` removed only while it is the file `held`
+/// (device, inode). Whatever is at `name` is first taken, in one step, to a name of this call's own,
+/// so the file judged is the file removed, never one put at `name` after the check. One that is not
+/// `held` goes back (a link, which never replaces), or, when `name` was taken meanwhile, stays under
+/// that name (`.{name}.kept-…`), logged. `Ok(false)`: nothing removed.
+#[cfg(not(windows))]
+fn drop_name(dir: &Dir, name: &OsStr, held: (u64, u64)) -> io::Result<bool> {
+    static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base = name.to_string_lossy().trim_start_matches('.').to_string();
+    let mine = loop {
+        let n = DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mine = std::ffi::OsString::from(format!(".{base}.kept-{}.{}.{n}", now_ms(), std::process::id()));
+        let (a, b) = (c_name(name)?, c_name(&mine)?);
+        if unsafe { renameat2(dir.raw(), a.as_ptr(), dir.raw(), b.as_ptr(), RENAME_NOREPLACE) } == 0 {
+            break mine;
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(2) => return Ok(false),
+            Some(17) => continue,
+            // No RENAME_NOREPLACE here: the name is this call's own, checked free.
+            Some(22) | Some(38) | Some(95) if matches!(dir.classify(&mine), Err(ref err) if is_missing(err)) => {
+                match rename_at(dir, name, dir, &mine) {
+                    Ok(()) => break mine,
+                    Err(err) if is_missing(&err) => return Ok(false),
+                    Err(err) => return Err(err),
+                }
+            }
+            _ => return Err(err),
+        }
+    };
+    if ident_at(dir, &mine) == Some(held) {
+        dir.unlink(&mine, false)?;
+        return Ok(true);
+    }
+    let (a, b) = (c_name(&mine)?, c_name(name)?);
+    if unsafe { linkat(dir.raw(), a.as_ptr(), dir.raw(), b.as_ptr(), 0) } == 0 {
+        dir.unlink(&mine, false)?;
+    } else {
+        eprintln!("file recovery: a file put at {} while it was being retired is kept as {}", base, mine.to_string_lossy());
+    }
+    Ok(false)
 }
 
 /// Linux (S1208 SF review r17): remove the folder `name` of `dir` only when it is empty.
@@ -3741,7 +3915,7 @@ impl Dir {
 
     /// Rename `from` to `to` in this folder only if `to` doesn't exist (EEXIST otherwise), in one
     /// step. A filesystem without RENAME_NOREPLACE gets a hard link (which also never replaces)
-    /// and an unlink of `from`.
+    /// and then `from` retired through [`drop_name`].
     pub(crate) fn rename_noreplace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
         self.rename_noreplace_to(from, self, to)
     }
@@ -3759,10 +3933,12 @@ impl Dir {
         if unsafe { linkat(self.raw(), a.as_ptr(), to_dir.raw(), b.as_ptr(), 0) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        // `from` goes only while it is still the file just linked (S1208 SF review r17): one put at
-        // its name in between stays.
-        if file_ino(self, from) == file_ino(to_dir, to) && file_ino(self, from).is_some() {
-            self.unlink(from, false)?;
+        // `from` goes only while it is the file just linked, judged after it is taken from its
+        // name ([`drop_name`]; S1208 SF review r18): one put there in between stays. A stop before
+        // that leaves both names on one file, which the next move of it finds ([`move_free`],
+        // [`import_entry`]) and retires without publishing it twice.
+        if let Some(linked) = ident_at(to_dir, to) {
+            drop_name(self, from, linked)?;
         }
         Ok(())
     }
@@ -6982,5 +7158,164 @@ mod tests {
         assert!(!aside.exists(), "{:?}", files_under(&hist.path));
         assert_eq!(snapshots_holding(&folder, "kept\n"), vec![now - 1000]);
         assert!(fs::read_dir(&folder).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().ends_with(DAMAGED)));
+    }
+
+    /// S1208 SF review r18 (Linux): a merge moves a colliding snapshot, never copies it and then
+    /// removes it. A rewrite in place through a handle opened before the move lands in the moved
+    /// file, and a file put at the old name after the move stays there.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_merge_never_removes_a_snapshot_rewritten_or_put_back_while_it_moves_on_linux() {
+        let vault = tmp_dir("fr-movesnap-v");
+        let hist = tmp_dir("fr-movesnap-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        preserve(&store, "A.md", "a1\n", 1000, &fast()).unwrap();
+        preserve(&store, "B.md", "b1\n", 1000, &fast()).unwrap();
+        let (src, dst) = (hist.path.join("notes").join("A.md"), hist.path.join("notes").join("B.md"));
+        let writer = std::rc::Rc::new(std::cell::RefCell::new(None::<File>));
+        let (held, at) = (std::rc::Rc::clone(&writer), src.join("1000.snap"));
+        crate::fsutil::on_step("merge-listed", Some(Box::new(move |_| *held.borrow_mut() = Some(fs::OpenOptions::new().write(true).open(&at).unwrap()))));
+        let (held, at, fired) = (std::rc::Rc::clone(&writer), src.join("1000.snap"), std::rc::Rc::new(std::cell::Cell::new(false)));
+        let seen = std::rc::Rc::clone(&fired);
+        crate::fsutil::on_step(
+            "merge-moved",
+            Some(Box::new(move |_| {
+                let mut file = held.borrow_mut().take().unwrap();
+                file.set_len(0).unwrap();
+                file.write_all(b"rewritten\n").unwrap();
+                fs::write(&at, "put back\n").unwrap();
+                seen.set(true);
+            })),
+        );
+        relocate(&store, "A.md", "B.md").unwrap();
+        crate::fsutil::on_step("merge-listed", None);
+        crate::fsutil::on_step("merge-moved", None);
+        assert!(fired.get());
+        assert_eq!(snapshots_holding(&dst, "b1\n"), vec![1000], "{:?}", files_under(&hist.path));
+        assert_eq!(snapshots_holding(&dst, "rewritten\n").len(), 1, "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(src.join("1000.snap")).unwrap(), "put back\n");
+    }
+
+    /// S1208 SF review r18 (Linux): a Windows capture's claim goes only while the snapshot that keeps
+    /// its text still holds exactly that text. One rewritten before the claim could go keeps the
+    /// claim for the next pass, which publishes the text afresh.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_windows_capture_is_retired_only_while_its_copy_holds_it_on_linux() {
+        let vault = tmp_dir("fr-retire-v");
+        let hist = tmp_dir("fr-retire-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let folder = hist.path.join("notes").join("A.md");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("2000.snap"), "x\n").unwrap();
+        fs::write(folder.join("pending.frame"), frame(2000, b"x\n")).unwrap();
+        let (at, fired) = (folder.join("2000.snap"), std::rc::Rc::new(std::cell::Cell::new(false)));
+        let seen = std::rc::Rc::clone(&fired);
+        crate::fsutil::on_step(
+            "import-kept",
+            Some(Box::new(move |_| {
+                fs::write(&at, "changed\n").unwrap();
+                seen.set(true);
+            })),
+        );
+        // The pass that finds the copy changed keeps the claim; the next pass (maintenance runs
+        // expiry twice) publishes the text afresh, at the next free number.
+        maintain(&store, 3000, &fast()).unwrap();
+        crate::fsutil::on_step("import-kept", None);
+        assert!(fired.get());
+        let claims = fs::read_dir(&folder).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with('.')).count();
+        assert_eq!(claims, 0, "{:?}", files_under(&hist.path));
+        assert_eq!(snapshots_holding(&folder, "x\n"), vec![2001], "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(folder.join("2000.snap")).unwrap(), "changed\n");
+    }
+
+    /// S1208 SF review r18 (Linux): a capture is matched to a snapshot by its bytes: one whose bytes
+    /// are not text, which would read alike with a replacement character, is not its copy.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_capture_is_never_matched_to_a_snapshot_that_only_reads_alike_on_linux() {
+        let vault = tmp_dir("fr-bytes-v");
+        let hist = tmp_dir("fr-bytes-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let folder = hist.path.join("notes").join("A.md");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("2000.snap"), b"a\xff\n").unwrap();
+        fs::write(folder.join("pending.frame"), frame(2000, "a\u{FFFD}\n".as_bytes())).unwrap();
+        maintain(&store, 3000, &fast()).unwrap();
+        assert_eq!(snapshots_holding(&folder, "a\u{FFFD}\n").len(), 1, "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read(folder.join("2000.snap")).unwrap(), b"a\xff\n");
+        assert!(!folder.join("pending.frame").exists());
+    }
+
+    /// S1208 SF review r18 (Linux): a move that stopped after its link (both names on one file, as
+    /// the fallback for a filesystem without RENAME_NOREPLACE can leave) is finished on the next
+    /// pass by retiring the leftover name: the text is not published a second time.
+    #[cfg(not(windows))]
+    #[test]
+    fn an_interrupted_move_is_finished_not_published_twice_on_linux() {
+        let vault = tmp_dir("fr-link-v");
+        let hist = tmp_dir("fr-link-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let folder = hist.path.join("notes").join("A.md");
+        fs::create_dir_all(&folder).unwrap();
+        let now = now_ms();
+        let aside = folder.join(".pending.snap.old.4243.w0123456789abcdef.tmp");
+        fs::write(&aside, "x\n").unwrap();
+        fs::hard_link(&aside, folder.join(format!("{now}.snap"))).unwrap();
+        maintain(&store, now, &fast()).unwrap();
+        assert!(!aside.exists(), "{:?}", files_under(&hist.path));
+        assert_eq!(snapshots_holding(&folder, "x\n"), vec![now], "{:?}", files_under(&hist.path));
+        assert!(fs::read_dir(&folder).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().starts_with('.')), "{:?}", files_under(&hist.path));
+    }
+
+    /// S1208 SF review r18 (Windows): expiry and the budget apply the same test as publication
+    /// ([`usable`]): an expired active frame whose text is not UTF-8, and one just over the size
+    /// limit, are moved whole to damaged files, never removed. Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn an_expired_body_that_is_not_usable_is_damaged_not_removed_on_windows() {
+        let vault = tmp_dir("fr-expbad-v");
+        let hist = tmp_dir("fr-expbad-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let day = 24 * 60 * 60 * 1000;
+        let now = now_ms();
+        let policy = Policy { retention_ms: day, interval_ms: 100 * day, max_total_bytes: 2 * DEFAULT_ENTRY_OVERHEAD, ..fast() };
+        let notes = hist.path.join("notes");
+        let old = Times { at: now - 2 * day, due: now - 2 * day };
+        let bad = body_bytes(old, b"\xff\xfe");
+        let big = body_bytes(old, &vec![b'y'; (DEFAULT_MAX_NOTE_BYTES + 1) as usize]);
+        for (note, bytes) in [("A.md", &bad), ("B.md", &big)] {
+            fs::create_dir_all(notes.join(note)).unwrap();
+            fs::write(notes.join(note).join(SLOT), bytes).unwrap();
+        }
+        maintain(&store, now, &policy).unwrap();
+        for (note, bytes) in [("A.md", &bad), ("B.md", &big)] {
+            assert_eq!(damaged_holding(&notes.join(note), bytes).len(), 1, "{note}: {:?}", files_under(&hist.path));
+            assert!(!notes.join(note).join(SLOT).exists());
+        }
+    }
+
+    /// S1208 SF review r18 (Windows): a pending body whose read fails is set aside unread, and the
+    /// recording goes on; the next maintenance takes the set-aside body in under its capture.
+    /// Compiled, not run, on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_body_that_cannot_be_read_is_set_aside_and_the_recording_goes_on_on_windows() {
+        let vault = tmp_dir("fr-recfail-v");
+        let hist = tmp_dir("fr-recfail-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let day = 24 * 60 * 60 * 1000;
+        let now = now_ms();
+        let policy = Policy { retention_ms: 365 * day, interval_ms: 100 * day, ..fast() };
+        let folder = hist.path.join("notes").join("B.md");
+        record(&store, "B.md", Some("b0"), "b1", now - 2000, &policy).unwrap();
+        record(&store, "B.md", Some("b1"), "b2", now - 1000, &policy).unwrap();
+        crate::fsutil::fail_step("frame-read", Some(5));
+        record(&store, "B.md", Some("b2"), "b3", now - 500, &policy).unwrap();
+        crate::fsutil::fail_step("frame-read", None);
+        assert_eq!(read_pending(&folder.join(SLOT)).unwrap(), "b3");
+        maintain(&store, now, &policy).unwrap();
+        assert_eq!(snapshots_holding(&folder, "b2"), vec![now - 1000], "{:?}", files_under(&hist.path));
+        assert!(fs::read_dir(&folder).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().ends_with(".tmp")), "{:?}", files_under(&hist.path));
     }
 }

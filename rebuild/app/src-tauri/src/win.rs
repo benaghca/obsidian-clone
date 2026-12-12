@@ -204,6 +204,7 @@ extern "system" {
         fs_name_size: u32,
     ) -> i32;
     fn ReOpenFile(file: *mut c_void, access: u32, share: u32, flags: u32) -> *mut c_void;
+    fn GetFinalPathNameByHandleW(file: *mut c_void, path: *mut u16, size: u32, flags: u32) -> u32;
 }
 
 #[link(name = "advapi32")]
@@ -228,6 +229,24 @@ extern "system" {
     ) -> i32;
     fn NtSetInformationFile(handle: Handle, io: *mut IoStatusBlock, info: *const c_void, length: u32, class: u32) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
+}
+
+/// The path the system gives for the open file or folder `file` (`GetFinalPathNameByHandleW`),
+/// for a log line (S1208 SF review r18); the `\\?\` prefix is dropped when the rest is a drive path.
+pub fn final_path(file: &File) -> io::Result<PathBuf> {
+    let mut buf = vec![0u16; 1024];
+    loop {
+        let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n < buf.len() {
+            let text = String::from_utf16_lossy(&buf[..n]);
+            let plain = text.strip_prefix(r"\\?\").filter(|rest| rest.as_bytes().get(1) == Some(&b':')).map(str::to_string);
+            return Ok(PathBuf::from(plain.unwrap_or(text)));
+        }
+        buf.resize(n + 1, 0);
+    }
 }
 
 /// Move `from` to `to` only while nothing is at `to` (`MoveFileExW` without
