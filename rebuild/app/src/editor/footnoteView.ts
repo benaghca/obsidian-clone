@@ -462,15 +462,16 @@ const BREAKS_ANYWHERE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p
 const keepTogether = Decoration.mark({ class: "cm-footnote-keep", inclusiveEnd: true });
 
 const graphemes = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
-/** User-visible characters of a run that starts on a character boundary: a base with its marks, a joined emoji, a flag
- *  (regional indicators pair up from the start of the run), a pair. Without `Intl.Segmenter`, marks, joiners and skin tones
- *  stay with the character before them. */
-function clusters(text: string): string[] {
-  if (graphemes) return Array.from(graphemes.segment(text), (part) => part.segment);
+const REGIONAL = /^\p{Regional_Indicator}+$/u;
+/** User-visible characters of a run: a base with its marks, a joined emoji, a flag (regional indicators pair up from the
+ *  start of the run), a pair. Without `Intl.Segmenter` (or with `native` false, for the tests), marks, joiners, skin
+ *  tones, variation selectors and emoji tags stay with the character before them. */
+export function splitClusters(text: string, native = true): string[] {
+  if (graphemes && native) return Array.from(graphemes.segment(text), (part) => part.segment);
   const out: string[] = [];
   for (const ch of text) {
     const last = out[out.length - 1];
-    if (last && (/^[\p{M}\p{Emoji_Modifier}\u200d\ufe0f]/u.test(ch) || last.endsWith("\u200d") || (/^\p{Regional_Indicator}$/u.test(ch) && /^\p{Regional_Indicator}$/u.test(last)))) out[out.length - 1] += ch;
+    if (last && (/^[\p{M}\p{Emoji_Modifier}\u200d\ufe0f\u{E0020}-\u{E007F}]/u.test(ch) || last.endsWith("\u200d") || (/^\p{Regional_Indicator}$/u.test(ch) && /^\p{Regional_Indicator}$/u.test(last)))) out[out.length - 1] += ch;
     else out.push(ch);
   }
   return out;
@@ -479,14 +480,20 @@ function clusters(text: string): string[] {
 /** The word before a marker and the punctuation right after it, so a line never breaks between them and the number
  *  (the widget's buffers leave a break opportunity on both sides of it). Capped: a long unbroken token may still break.
  *  The range is made of whole user-visible characters, and where a script breaks between any two of them only the one
- *  beside the marker belongs to it: the rest of the run can still wrap. Characters are told apart from the start of the
- *  word (a space or the line's start), where a boundary is certain: a flag's two halves cannot be told from a window cut in
- *  the middle of a run. A word too long to reach its start gets no mark on its near side. */
+ *  beside the marker belongs to it: the rest of the run can still wrap. The 400 units before the marker are segmented
+ *  whole, so a space and its marks stay together. When the window starts mid-line, what its start could have changed is
+ *  not used: the first character (it may have lost its base) and a run of flag halves at the start (they pair up from the
+ *  run's true start, which is out of sight). The rest is exact, so a long unspaced line still keeps its last characters. */
 function wordAround(doc: Text, from: number, to: number): { from: number; to: number } | null {
   const line = doc.lineAt(from);
-  const lo = Math.max(line.from, from - 400), raw = doc.sliceString(lo, from), at = raw.search(/\S*$/);
-  const before = at > 0 || lo === line.from ? clusters(raw.slice(at)) : [];
-  const after = clusters(doc.sliceString(to, Math.min(line.to, to + 100)));
+  const lo = Math.max(line.from, from - 400);
+  const before = splitClusters(doc.sliceString(lo, from));
+  if (lo > line.from) {
+    let skip = 1;
+    if (REGIONAL.test(before[0] ?? "")) { skip = before.findIndex((c) => !REGIONAL.test(c)); if (skip < 0) skip = before.length; }
+    before.splice(0, skip);
+  }
+  const after = splitClusters(doc.sliceString(to, Math.min(line.to, to + 100)));
   // The window can cut a cluster at its far end: that one is not used.
   if (to + 100 < line.to) after.pop();
   let start = before.length, behind = 0, end = 0;

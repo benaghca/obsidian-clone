@@ -214,12 +214,43 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
     await sleep(300);
     const at = await run(() => {
       const tip = document.querySelector('.cm-tooltip.cm-link-suggest'), leaf = tip.closest('.workspace-leaf').getBoundingClientRect(), t = tip.getBoundingClientRect();
-      return { l: Math.round(t.left), r: Math.round(t.right), leafL: Math.round(leaf.left), leafR: Math.round(leaf.right), over: tip.scrollWidth - tip.clientWidth, empty: !!tip.querySelector('li.is-empty') };
+      return {
+        l: Math.round(t.left), r: Math.round(t.right), leafL: Math.round(leaf.left), leafR: Math.round(leaf.right), over: tip.scrollWidth - tip.clientWidth,
+        empty: !!tip.querySelector('li.is-empty'), headings: [...tip.querySelectorAll('li.mod-link-heading:not(.is-empty) .cm-completionLabel')].map(e => e.textContent),
+        accept: getComputedStyle(tip, '::after').content,
+      };
     });
     console.log(label, JSON.stringify(at));
+    if (path.endsWith('NoHeads.md')) check(at.empty && at.headings.length === 0, `${label}: the menu is the muted Heading row (${JSON.stringify(at.headings)})`);
+    else check(!at.empty && at.headings.join() === 'One,Two', `${label}: the menu lists its headings (${at.headings.join()})`);
+    check(at.accept.includes('to accept'), `${label}: the accept hint is generated (${at.accept})`);
     check(at.l >= at.leafL - 1 && at.r <= at.leafR + 1 && at.over <= 1, `${label}: the menu lies inside its pane and its content does not run past it (${at.l}-${at.r} in ${at.leafL}-${at.leafR}, ${at.over}px over)`);
     await press('Escape');
   }
   await run(() => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
+
+  // The pane's width cap belongs to the link menu: open one in a 150px pane, end it, widen the pane, then open TeX completion
+  // (the same menu class, no bracket query): it is not held to the old cap.
+  await open('Notes/Math.md', 'x\n', 300);
+  await run(() => { ws.setMode('live'); const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = '150px'; });
+  await sleep(300);
+  await endOfNote();
+  await type('[[Gro');
+  check(await wait(() => run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest li'))), 'a link menu opens in the 150px pane');
+  const cap = () => run(() => getComputedStyle(ws.view.dom.closest('.workspace-leaf')).getPropertyValue('--link-menu-room'));
+  check((await cap()).trim() !== '', `the pane carries the link menu's width cap while it is open (${await cap()})`);
+  await press('Escape');
+  await press('End');
+  for (let i = 0; i < 7; i++) await press('Backspace');
+  await sleep(300);
+  check((await cap()).trim() === '', 'the cap is gone once the link query has ended');
+  await run(() => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
+  await sleep(300);
+  await endOfNote();
+  await type(' $\\fr');
+  check(await wait(() => run(() => !!document.querySelector('.cm-tooltip.cm-math-suggest li'))), 'TeX completion opens in the widened pane');
+  const tex = await run(() => { const tip = document.querySelector('.cm-tooltip.cm-math-suggest'); return { w: Math.round(tip.getBoundingClientRect().width), max: getComputedStyle(tip).maxWidth }; });
+  check(tex.w > 150 && parseFloat(tex.max) >= 400, `and its list is not held to the old cap (${tex.w}px wide, max-width ${tex.max})`);
+  await press('Escape');
 });
 console.log('test-s1208-sn: all passed');

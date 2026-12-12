@@ -258,6 +258,13 @@
   margin: 0;
   font-family: var(--font-interface);
 }
+/* The TeX list is not the link menu: it keeps its own size whatever the pane. */
+.cm-editor .cm-tooltip.cm-link-suggest.cm-math-suggest {
+  max-width: min(480px, calc(100vw - 16px));
+}
+.cm-editor .cm-tooltip.cm-link-suggest.cm-math-suggest > ul {
+  min-width: 250px;
+}
 .cm-editor .cm-tooltip.cm-link-suggest > ul > li {
   padding: 6px 12px;
   border-radius: var(--radius-s);

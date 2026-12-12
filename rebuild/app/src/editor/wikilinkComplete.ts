@@ -255,6 +255,7 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
   private primed = "";
   private listening = false;
   private current: HTMLElement | null = null;
+  private roomPane: HTMLElement | null = null;
   private readonly applied = new WeakMap<HTMLElement, number>();
   private readonly hooked = new WeakSet<object>();
   private readonly watch = new MutationObserver(() => { const tip = this.tip(); if (tip) this.fit(tip.dom); });
@@ -283,6 +284,9 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
   }
   /** The menu closed (or was replaced): its listeners and its watch go with it. */
   private release() {
+    // The pane's width cap belongs to the link menu: with the menu gone, other completion lists are not held to it.
+    this.roomPane?.style.removeProperty("--link-menu-room");
+    this.roomPane = null;
     this.listen(false);
     this.watch.disconnect();
     this.current = null;
@@ -309,7 +313,9 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     return { pane, value: `${menuRoom(pane.getBoundingClientRect().width, scale || 1)}px` };
   }
   private writeRoom(room: { pane: HTMLElement; value: string } | null) {
-    if (room && room.pane.style.getPropertyValue("--link-menu-room") !== room.value) room.pane.style.setProperty("--link-menu-room", room.value);
+    if (!room) return;
+    this.roomPane = room.pane;
+    if (room.pane.style.getPropertyValue("--link-menu-room") !== room.value) room.pane.style.setProperty("--link-menu-room", room.value);
   }
   private apply(tip: HTMLElement, shift: number) {
     // Rounded, so that measuring the box it just moved gives the same number back (the watch would not settle).

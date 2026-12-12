@@ -4,7 +4,7 @@ import { Decoration, EditorView, type ViewUpdate } from "@codemirror/view";
 import { expect, test } from "vitest";
 import { blocks } from "./blocks";
 import { calloutBody } from "./callouts";
-import { footnoteBackPos, footnoteDecorations, footnoteInScope, footnoteJump, footnotePaintFor, footnotesField, readingBackOrdinals, withCalloutFootnotes, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
+import { footnoteBackPos, splitClusters, footnoteDecorations, footnoteInScope, footnoteJump, footnotePaintFor, footnotesField, readingBackOrdinals, withCalloutFootnotes, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
 import { advanceFootnotes, footnoteScans, scanFootnotes, type FootnoteIndex } from "./footnotes";
 import { LivePreview } from "./livePreview";
 import { embedChain, paintLines, readingMode, type Painted } from "./render";
@@ -700,10 +700,26 @@ test("a marker's range starts and ends on whole user-visible characters, also at
   const flag = "🇺🇸";
   expect(keep(`${"x".repeat(150)}${flag.repeat(50)}🇺[^a]`)).toEqual([`${flag.repeat(23)}🇺[^a]`]);
   expect(keep(`ab ${flag.repeat(50)}🇺[^a]`)).toEqual([`${flag.repeat(23)}🇺[^a]`]);
-  // A word too long to reach its start: no mark on the near side rather than a guess.
-  expect(keep(`${"x".repeat(600)}${flag.repeat(3)}🇺[^a]`)).toEqual([]);
+  // A line longer than the 400-unit window: what the window's start could have changed is not used, the rest is. A
+  // long unspaced run keeps its last characters (also in Han and ASCII); a window of nothing but flag halves keeps none.
+  expect(keep(`${"x".repeat(600)}${flag.repeat(3)}🇺[^a]`)).toEqual([`${"x".repeat(20)}${flag.repeat(3)}🇺[^a]`]);
+  expect(keep(`${"中".repeat(401)}[^a]`)).toEqual(["中[^a]"]);
+  expect(keep(`${"x".repeat(500)}[^a]`)).toEqual([`${"x".repeat(24)}[^a]`]);
+  expect(keep(`${flag.repeat(150)}🇺[^a]`)).toEqual([]);
+  // A space and the mark after it are one character: the range does not start between them.
+  expect(keep("a \u0301[^a]")).toEqual([]);
   // A skin tone stays with its emoji.
   expect(keep(`👍🏽[^a]`)).toEqual(["👍🏽[^a]"]);
   const kept = keep(`${family.repeat(30)}[^a]`)[0];
   expect(kept).toBe(`${family.repeat(24)}[^a]`);
+});
+
+test("without Intl.Segmenter marks, skin tones, variation selectors, tags and flag halves stay with their character", () => {
+  const tagged = "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+  for (const native of [true, false]) {
+    expect(splitClusters("🇺🇸🇺🇸🇺", native), `${native}`).toEqual(["🇺🇸", "🇺🇸", "🇺"]);
+    expect(splitClusters("👍🏽e\u0301❤\ufe0f", native), `${native}`).toEqual(["👍🏽", "e\u0301", "❤\ufe0f"]);
+    expect(splitClusters(`${tagged}x`, native), `${native}`).toEqual([tagged, "x"]);
+    expect(splitClusters("👨\u200d👩\u200d👧!", native), `${native}`).toEqual(["👨\u200d👩\u200d👧", "!"]);
+  }
 });
