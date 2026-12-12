@@ -302,7 +302,7 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     await sleep(400);
     const same = await run(tip => document.querySelector(tip).style.left, TIP) === leftBefore;
     const got = await expectedLeft();
-    check(same && Math.abs(got.t.left - got.want) <= 1.5, `a placement that left CodeMirror's own left unchanged (${leftBefore}) keeps the anchor exact (${got.t.left} and ${got.want})`);
+    check(same && Math.abs(got.t.left - got.want) <= 1.5, `geometry check: after a placement that left CodeMirror's own left unchanged (${leftBefore}) the anchor is still exact (${got.t.left} and ${got.want}); this does not tell which path applied it`);
     unchangedBase++;
   }
   const baseLeft = () => run(tip => document.querySelector(tip)?.style.left ?? null, TIP);
@@ -418,6 +418,30 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await sleep(300);
   const clicked = (await doc()).split('\n')[2];
   check(clicked.includes(`[[${second.label}]]`) && cells(clicked).length === 2 && await inCell(), `a real click on the second option wrote it into its cell, the table intact, the caret in the cell (${clicked})`);
+
+  // A literal wikilink inside a code span in a cell is text, not a link to complete: no menu opens, and Enter does not
+  // replace it. (The cell's own editor has no Markdown tree; the note's is used.)
+  await open('Code.md', '| A | B |\n| --- | --- |\n| `code` | |\n\nend\n', 250);
+  await run(() => { ws.setMode('live'); });
+  await sleep(300);
+  await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(1, 1)));
+  await sleep(150);
+  await press('End');
+  await press('ArrowLeft');
+  await type('[[We');
+  await sleep(700);
+  check((await menu()).length === 0 && await run(() => !document.querySelector('.cm-tooltip.cm-cell-suggest li')), 'inside a code span in a cell, [[We opens no menu');
+  await press('Enter');
+  const codeRow = (await doc()).split('\n')[2];
+  check(!/\[\[Welcome/.test(codeRow) && codeRow.includes('`code[[We'), `and Enter replaced nothing in the code span (${codeRow})`);
+  // The same cell, outside the span: the menu opens as usual.
+  await click(await run(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.right - 3, y: r.top + r.height / 2 }; }, cell(1, 2)));
+  await sleep(150);
+  await type('[[We');
+  await until(async () => (await menu()).length > 0, 'outside the code span the menu opens');
+  check(true, 'outside a code span in the same table the menu opens as usual');
+  await press('Escape');
+  await press('Escape');
 
   // A zoomed editor (the Canvas world is scaled): the menu settles at its anchor and the page is not redrawn for ever.
   await open('Zoom.md', 'some text\n', 250);
@@ -575,11 +599,12 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await until(() => run(() => !document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest')), 'the first Escape closes the plain card\'s menu');
   check(await editing(), 'in a plain card a visible menu takes the first Escape: the card stays in editing');
   // The aliases are asked for slowly and the query matches no note name: the status is pending, no list exists.
-  await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); const index = propertyIndex(ws); window.realNotes = index.notes; index.notes = function () { return new Promise(resolve => setTimeout(() => resolve(window.realNotes.call(this)), 8000)); }; });
+  await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); const index = propertyIndex(ws); window.realNotes = index.notes; window.aliasState = { started: 0, done: false }; index.notes = function () { window.aliasState.started++; return new Promise(resolve => setTimeout(() => { window.aliasState.done = true; resolve(window.realNotes.call(this)); }, 8000)); }; });
   try {
     await type(' [[Zq');
     await sleep(400);
-    check(await run(() => !document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest li')), 'the alias query is pending and no list shows');
+    const pendingNow = await run(() => ({ ...window.aliasState, list: !!document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest li') }));
+    check(pendingNow.started >= 1 && !pendingNow.done && !pendingNow.list, `the alias query was started and has not answered, and no list shows (${JSON.stringify(pendingNow)})`);
     await press('Escape');
     await until(async () => !(await editing()), 'the first Escape ends the plain card while its query is pending', 3000);
     check(true, 'with no list on screen the first Escape ended the card (it did not stop at the pending query)');
