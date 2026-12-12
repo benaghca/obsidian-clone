@@ -178,6 +178,6 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   };
   await tiny('in a 150px pane', 150);
   // A room of a few dozen pixels (what a 150px pane gives at 4x): the footer's padding gives way and long words break.
-  await tiny('in a 70px pane', 70);
+  await tiny('in a 40px pane', 40);
 });
 console.log('test-s1208-sn: all passed');
