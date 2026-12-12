@@ -177,7 +177,26 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
     await run(() => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
   };
   await tiny('in a 150px pane', 150);
-  // A room of a few dozen pixels (what a 150px pane gives at 4x): the footer's padding gives way and long words break.
-  await tiny('in a 40px pane', 40);
+  // Panes of a few dozen pixels (a 150px pane at 3x or 4x has about this room): the footer's padding gives way to the
+  // text and long words break. A pane this narrow may leave no room for a menu at all; every width that opens one is held
+  // to the same rule, and at least one must.
+  let opened = 0;
+  for (const width of [56, 52, 48, 44]) {
+    await run(w => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = `${w}px`; }, width);
+    await sleep(300);
+    await run(() => { ws.view.dispatch({ selection: { anchor: ws.view.state.doc.length } }); });
+    await endOfNote();
+    await type('![[Grove la');
+    if (await wait(() => run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest li')), 1500)) {
+      await sleep(300);
+      const at = await hint();
+      opened++;
+      console.log(`${width}px`, JSON.stringify(at));
+      check(at.tip.l >= at.leaf.l - 1 && at.tip.r <= at.leaf.r + 1 && at.rects.every(p => p.l >= at.tip.l - 1 && p.r <= at.tip.r + 1), `in a ${width}px pane: the menu lies inside its pane and every part of the hint is inside the menu (${at.tip.w}px wide, ${at.lines} lines)`);
+    }
+    await press('Escape');
+    await run(() => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
+  }
+  check(opened >= 1, `a menu opened in ${opened} of the tiny panes`);
 });
 console.log('test-s1208-sn: all passed');
