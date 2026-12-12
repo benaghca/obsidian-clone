@@ -715,8 +715,9 @@ test("a marker's range starts and ends on whole user-visible characters, also at
   expect(keep(`${flag.repeat(150)}🇺[^a]`)).toEqual([]);
   // A window that starts inside a flag, or after a joiner: what its start looks like is not used (here from the "x" on).
   expect(keep(`${flag.repeat(150)}x[^a]`)).toEqual(["x[^a]"]);
-  expect(keep(`${"👩\u200d".repeat(150)}👩[^a]`)).toEqual([]);
-  expect(keep(`${"👩\u200d".repeat(150)}x[^a]`)).toEqual(["x[^a]"]);
+  // (a chain longer than the window; a short one is one exact cluster from the line start and is kept whole)
+  expect(keep(`${"👩\u200d".repeat(250)}👩[^a]`)).toEqual([]);
+  expect(keep(`${"👩\u200d".repeat(250)}x[^a]`)).toEqual(["x[^a]"]);
   // A cluster that begins before the window (a Prepend character before the base, 399 marks after it): not used.
   expect(keep(`${"y".repeat(100)}\u0600a${"\u0301".repeat(399)}[^a]`)).toEqual([]);
   // Letters of any script keep a suffix, precomposed or not; a Devanagari conjunct is one character at the cap.
