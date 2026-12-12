@@ -148,3 +148,36 @@ Checks through gheavy on the final tree: `tsc --noEmit`, `test-s1208-sn`, `test-
 drawing parse at 25.004ms against 25ms). With e1d70a41's sources swapped in, the four tiny-pane cases and the new
 grapheme test fail. Real app (private sway): a Thai paragraph with a marker after a base-and-tone-mark letter drew the
 marker after the whole letter in Reading view.
+
+## Review r3 fixes
+
+Review (Codex, `ae07fde9`): FAIL with no blocker, two should-fixes, one nit.
+
+- **Footnote scan can start inside a flag.** A window cut in the middle of a run of regional indicators changes how they
+  pair up, and dropping the first segment kept that shift. `wordAround` (footnoteView.ts) now reads the word before the
+  marker from its start (the last space or the line's start, looking back at most 400 units), where a character boundary
+  is certain, and segments from there. A word too long to reach its start gets no mark on its near side (a guess could cut
+  a flag); the far side's window starts at the marker and was never in doubt. The fallback without `Intl.Segmenter` now
+  pairs regional indicators from the start of the run and keeps skin tones and variation selectors with their emoji.
+  Tests (`footnotes.test.ts`): 50 flags and one single indicator before the marker, behind 150 characters (past the old
+  200-unit window) and behind a space: exactly the last 24 characters, a single indicator and 23 whole flags; 600
+  characters before three flags: no mark; a skin-toned emoji kept whole. The flag case fails on ae07fde9.
+- **Empty heading menu wider than a tiny pane.** `.cm-link-suggest:has(> ul > li.is-empty)` had `min-width: 94px`, which
+  beats the room-based `max-width`; it is now `min(94px, room)`. Normal-width menus are unchanged (the room is at least
+  94px there). Browser test: in a 56px pane `[[#` in a note with no headings (the muted "Heading" row) and in a note with
+  headings (the "↵ to accept" line) must open a menu inside the pane whose content does not run past it
+  (`scrollWidth - clientWidth`, which covers the generated accept line). On ae07fde9 the empty-heading menu was 94px wide.
+- **Nit: the tiny-width sweep.** It now requires a menu at 56px, a width that opens one on both revisions (it did in
+  the e1d70a41 run), and keeps the sweep of 52, 48 and 44px for what else opens. The heading and accept-line check above
+  is the horizontal-bounds check for the generated hint. A scaled (transformed) editor still has no browser case here:
+  the earlier attempt never opened a menu on either revision, so the scale arithmetic stays covered by `menuRoom`'s unit
+  test and the unscaled tiny panes exercise the same CSS.
+
+Two more CSS lines came out of the new test: the empty heading list may now be narrower than its text
+(`max-width: 100%`; its row is clipped inside the menu), and the ordinary list's minimum is `room - 2px`, because the
+menu's own 1px borders left a 2px overflow in the headings menu at a 56px pane. Both only matter where the room is tiny.
+
+Checks through gheavy on the final tree: `test-s1208-sn`, `test-table-links`, `test-r27c`, `test-round22b`,
+`test-math-typing` pass; the rest of the usual set (`tsc --noEmit`, `vitest run`, `test-r27r`, `test-reading`,
+`test-canvas-cards`) passed on the tree one CSS line earlier. With ae07fde9's footnoteView.ts and editor.css swapped in,
+the flag test and both 56px heading cases fail (the empty-heading menu was 552-646 in a pane 552-608).
