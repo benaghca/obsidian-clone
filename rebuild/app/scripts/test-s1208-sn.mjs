@@ -238,7 +238,7 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   await type('[[Gro');
   check(await wait(() => run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest li'))), 'a link menu opens in the 150px pane');
   const cap = () => run(() => getComputedStyle(ws.view.dom.closest('.workspace-leaf')).getPropertyValue('--link-menu-room'));
-  check((await cap()).trim() === '142px', `the pane carries the link menu's 142px width cap while it is open (${await cap()})`);
+  check(await wait(async () => (await cap()).trim() === '142px'), `the pane carries the link menu's 142px width cap while it is open (${await cap()})`);
   await press('Escape');
   check(await wait(async () => (await cap()).trim() === ''), 'the cap is gone as soon as the menu is dismissed, with the query text still in the note');
   await press('End');
