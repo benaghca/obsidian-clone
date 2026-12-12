@@ -464,8 +464,14 @@ const keepTogether = Decoration.mark({ class: "cm-footnote-keep", inclusiveEnd: 
 const graphemes = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
 /** Whether the scan uses `Intl.Segmenter` (the tests turn it off to check the fallback). */
 export const scan = { native: true };
-const REGIONAL = /^\p{Regional_Indicator}+$/u;
+const EXTEND = "\\p{M}\\u200c\\u200d\\ufe0f\\p{Emoji_Modifier}\\u{E0020}-\\u{E007F}";
+/** Flag halves, with whatever marks they carry: how they pair up depends on where their run starts. */
+const REGIONAL = new RegExp(`^\\p{Regional_Indicator}+[${EXTEND}]*$`, "u");
+const STARTS_EXTENDED = new RegExp(`^[${EXTEND}]`, "u");
+const PICTOGRAPH_JOINER = new RegExp(`\\p{Extended_Pictographic}[${EXTEND.replace("\\u200d", "")}]*\\u200d$`, "u");
 const VIRAMA = /[\u094d\u09cd\u0a4d\u0acd\u0b4d\u0bcd\u0c4d\u0ccd\u0d4d\u0dca][\u200c\u200d]?$/;
+const INDIC = ["Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil", "Telugu", "Kannada", "Malayalam", "Sinhala"].map((name) => new RegExp(`^\\p{Script=${name}}`, "u"));
+const PREPENDS = /^[\u0600-\u0605\u06dd\u070f\u0890\u0891\u08e2]+$/;
 /** Hangul conjoining: whether `next` continues a syllable that ends in `prev` (leading, vowel, trailing jamo; LV and LVT blocks). */
 function hangulJoins(prev: number, next: number): boolean {
   const lead = (c: number) => (c >= 0x1100 && c <= 0x115f) || (c >= 0xa960 && c <= 0xa97c);
@@ -487,11 +493,11 @@ export function splitClusters(text: string, native = true): string[] {
   for (const ch of text) {
     const last = out[out.length - 1];
     const joins = !!last && (
-      /^[\p{M}\p{Emoji_Modifier}\u200c\u200d\ufe0f\u{E0020}-\u{E007F}]/u.test(ch)
-      || (/^\p{Extended_Pictographic}/u.test(ch) && /\p{Extended_Pictographic}[\ufe0f\p{Emoji_Modifier}]*\u200d$/u.test(last))
-      || (/^\p{L}/u.test(ch) && VIRAMA.test(last))
+      STARTS_EXTENDED.test(ch)
+      || (/^\p{Extended_Pictographic}/u.test(ch) && PICTOGRAPH_JOINER.test(last))
+      || (/^\p{L}/u.test(ch) && VIRAMA.test(last) && INDIC.some((script) => script.test(ch) && script.test(last)))
       || (/^\p{Regional_Indicator}$/u.test(ch) && /^\p{Regional_Indicator}$/u.test(last))
-      || /^[\u0600-\u0605\u06dd\u070f\u0890\u0891\u08e2]$/.test(last)
+      || PREPENDS.test(last)
       || hangulJoins([...last].pop()!.codePointAt(0)!, ch.codePointAt(0)!));
     if (joins) out[out.length - 1] += ch;
     else out.push(ch);
@@ -510,9 +516,16 @@ export function splitClusters(text: string, native = true): string[] {
  *  ordinary letters of any script keep their last characters. */
 function wordAround(doc: Text, from: number, to: number): { from: number; to: number } | null {
   const line = doc.lineAt(from);
-  const lo = Math.max(line.from, from - 400), context = Math.max(line.from, lo - 64);
-  let before = splitClusters(doc.sliceString(context, from), scan.native);
-  if (context > line.from) {
+  const lo = Math.max(line.from, from - 400);
+  let context = Math.max(line.from, lo - 64), before = splitClusters(doc.sliceString(context, from), scan.native);
+  // A context that starts inside a run of marks and joiners may split what follows (a joined emoji after a long run of
+  // marks): go back to a base, within 2048 units, or give up on the near side.
+  while (context > line.from && STARTS_EXTENDED.test(before[0] ?? "") && from - context <= 2048) {
+    context = Math.max(line.from, context - 128);
+    before = splitClusters(doc.sliceString(context, from), scan.native);
+  }
+  if (context > line.from && STARTS_EXTENDED.test(before[0] ?? "")) before = [];
+  else if (context > line.from) {
     let at = context, i = 0;
     while (i < before.length && at < lo) at += before[i++].length;
     before = before.slice(i);

@@ -718,6 +718,21 @@ test("a marker's range starts and ends on whole user-visible characters, also at
   // (a chain longer than the window; a short one is one exact cluster from the line start and is kept whole)
   expect(keep(`${"👩\u200d".repeat(250)}👩[^a]`)).toEqual([]);
   expect(keep(`${"👩\u200d".repeat(250)}x[^a]`)).toEqual(["x[^a]"]);
+  // The same chain at 452 units: its start is in the context, so it is one exact cluster and kept whole (with the "x" too).
+  expect(keep(`${"👩\u200d".repeat(150)}👩[^a]`)).toEqual([`${"👩\u200d".repeat(150)}👩[^a]`]);
+  expect(keep(`${"👩\u200d".repeat(150)}x[^a]`)).toEqual([`${"👩\u200d".repeat(150)}x[^a]`]);
+  // A context that starts inside a long run of marks: the joined emoji after it is one character with the base before the
+  // marks, so the mark covers all of it (the base is found by going back).
+  const marked = `👩${"\u0301".repeat(500)}\u200d👩${"x".repeat(23)}[^a]`;
+  expect(keep(marked)).toEqual([marked]);
+  // A decorated flag half at the end of a run of flags, alone or before an ordinary suffix: pairing is not known, so not used.
+  expect(keep(`${flag.repeat(150)}\u0301[^a]`)).toEqual([]);
+  expect(keep(`${flag.repeat(150)}\u0301abc[^a]`)).toEqual(["abc[^a]"]);
+  // Where the fallback and Intl.Segmenter had differed at the cap: other Extend characters before a joiner, a virama before a
+  // letter of another script, a stack of Prepend characters.
+  expect(keep(`👩\u0301\u200d👩${"x".repeat(23)}[^a]`)).toEqual([`👩\u0301\u200d👩${"x".repeat(23)}[^a]`]);
+  expect(keep(`क्a${"x".repeat(23)}[^a]`)).toEqual([`a${"x".repeat(23)}[^a]`]);
+  expect(keep(`\u0600\u0600a${"x".repeat(23)}[^a]`)).toEqual([`\u0600\u0600a${"x".repeat(23)}[^a]`]);
   // A cluster that begins before the window (a Prepend character before the base, 399 marks after it): not used.
   expect(keep(`${"y".repeat(100)}\u0600a${"\u0301".repeat(399)}[^a]`)).toEqual([]);
   // Letters of any script keep a suffix, precomposed or not; a Devanagari conjunct is one character at the cap.

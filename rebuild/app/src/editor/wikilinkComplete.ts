@@ -266,7 +266,18 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
   private readonly moved = () => { if (this.tip()) this.request(); };
   // A pan or zoom of a Canvas moves the world with a `transform` on an ancestor: no scroll, no resize, and the tooltip's
   // own style is untouched. While a menu is open the anchor is recomputed when an ancestor's style changes.
-  private readonly ancestry = new MutationObserver(() => this.moved());
+  // A write of a menu's width cap on the pane is not a move: with two menus on one pane each would remeasure for the other's
+  // write and the shared cap could alternate for ever. The style without the cap is compared, per element.
+  private readonly styles = new WeakMap<HTMLElement, string>();
+  private readonly ancestry = new MutationObserver((records) => {
+    const stripped = (el: HTMLElement) => el.style.cssText.replace(/--link-menu-room:[^;]*;?\s*/g, "");
+    let moved = false;
+    for (const record of records) {
+      const el = record.target as HTMLElement, now = stripped(el);
+      if (this.styles.get(el) !== now) { this.styles.set(el, now); moved = true; }
+    }
+    if (moved) this.moved();
+  });
   constructor(readonly view: EditorView) {}
   destroy() { this.release(); }
   /** The menu's tooltip, by the same lookup the cell's key gate uses: this editor's own, not a class match in the DOM. */
@@ -284,7 +295,7 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     window[act]("scroll", this.moved, true);
     window[act]("resize", this.moved);
     this.ancestry.disconnect();
-    if (on) for (let el = this.view.dom.parentElement; el && el !== document.documentElement; el = el.parentElement) this.ancestry.observe(el, { attributes: true, attributeFilter: ["style"] });
+    if (on) for (let el = this.view.dom.parentElement; el && el !== document.documentElement; el = el.parentElement) { this.styles.set(el, el.style.cssText.replace(/--link-menu-room:[^;]*;?\s*/g, "")); this.ancestry.observe(el, { attributes: true, attributeFilter: ["style"] }); }
   }
   /** The menu closed (or was replaced): its listeners and its watch go with it. */
   private release() {
