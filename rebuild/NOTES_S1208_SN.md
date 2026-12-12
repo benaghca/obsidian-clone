@@ -245,3 +245,33 @@ Checks through gheavy on the final tree: `tsc --noEmit`, `vitest run`, `test-s12
 wikilinkComplete.ts swapped in, the browser test is unchanged (the owner rule and the scan are not visible there); the new
 exact-range cases are the vitest that fails on 1592ae06 (its flag-and-joiner cases). No real-app session this round: the
 changes are the scan's internals and which editor removes the cap.
+
+## Review r6 fixes
+
+Review (Codex, `592ce2dd`): FAIL with no blocker, three should-fixes, one nit. The reviewer asked for a general rule instead
+of another allowlist, so the "sure starter" test of r5 is gone.
+
+- **A general rule for the window start.** When the 400-unit window starts mid-line, `wordAround` (footnoteView.ts) now
+  segments 64 more units before it and drops every cluster that starts before the window (the cluster that contains the
+  window's start, whatever it is: a base before marks, a Prepend character, a joined chain), plus a run of flag halves at the
+  start (they pair up from the run's true start, which can be anywhere). Every cluster left starts where it does with the
+  context it needs, in any script. Where the line's start is within that context nothing is dropped. This fixes the
+  Prepend case (`"y"×100 + "\u0600a" + 399 × U+0301`: no mark rather than a boundary inside the cluster) and brings back the
+  suffix for ordinary letters of every script (`я`×401 and precomposed `é`×401 keep their last 24, as 1592ae06 did; r5 kept
+  none).
+- **The fallback joins like `Intl.Segmenter`.** A joiner joins a pictograph after a pictograph (`a‍👩` is two characters,
+  as native) and a letter after a virama (a Devanagari conjunct is one character, so the 24-character cap cannot cut it); a
+  Prepend character joins what follows; conjoining Hangul jamo make a syllable (leading, vowel, trailing, and the LV and
+  LVT blocks). Tests: `splitClusters` cases for all of these run with and without `Intl.Segmenter`, and every exact-range
+  case runs both ways and must agree. A joined chain longer than the window gives no mark (a shorter one is a single exact
+  cluster from the line start and is kept whole; the earlier test of that was moved to a chain of 250 so it still tests the
+  cut). With 592ce2dd's footnoteView.ts the footnote vitest fails (the Prepend, `я` and the fallback joins).
+- **Nit: cap handback.** A pane's width caps are kept per editor (a map on the pane): a menu that ends gives the pane the cap
+  of another that is still open, and only removes it when none is; the latest writer's value is the one on the pane, so two
+  editors at different scales no longer remove each other's. No browser case for two overlapping menus (the table-cell
+  handoff does not overlap in the real flows I could drive); the single-menu cases are unchanged.
+
+Checks through gheavy on the final tree: `tsc --noEmit`, `vitest run`; on the tree one test-only edit earlier
+`test-s1208-sn`, `test-table-links`, `test-reading`, `test-math-typing`, `test-r27c`, `test-round22b`, `test-canvas-cards`
+pass (one `vitest run` before that edit failed on a 10,000-row sort at 51ms against a 50ms ceiling and on the chain test
+whose expectation this round corrected). No real-app session this round (the scan and which editor owns the cap).
