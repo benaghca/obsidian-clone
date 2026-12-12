@@ -574,17 +574,17 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await press('Escape');
   await until(() => run(() => !document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest')), 'the first Escape closes the plain card\'s menu');
   check(await editing(), 'in a plain card a visible menu takes the first Escape: the card stays in editing');
-  // Another note's headings are asked for from its editor state, which is slow here: the query is pending, no list.
-  await run(() => { window.realLoad = ws.editors.load; ws.editors.load = async function (...a) { await new Promise(r => setTimeout(r, 5000)); return window.realLoad.apply(this, a); }; });
+  // The aliases are asked for slowly and the query matches no note name: the status is pending, no list exists.
+  await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); const index = propertyIndex(ws); window.realNotes = index.notes; index.notes = function () { return new Promise(resolve => setTimeout(() => resolve(window.realNotes.call(this)), 8000)); }; });
   try {
-    await type(' [[Welcome#');
+    await type(' [[Zq');
     await sleep(400);
-    check(await run(() => !document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest li')), 'the heading query is pending and no list shows');
+    check(await run(() => !document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest li')), 'the alias query is pending and no list shows');
     await press('Escape');
     await until(async () => !(await editing()), 'the first Escape ends the plain card while its query is pending', 3000);
     check(true, 'with no list on screen the first Escape ended the card (it did not stop at the pending query)');
   } finally {
-    await run(() => { ws.editors.load = window.realLoad; });
+    await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); if (window.realNotes) propertyIndex(ws).notes = window.realNotes; });
   }
 });
 console.log('test-table-links: all passed');
