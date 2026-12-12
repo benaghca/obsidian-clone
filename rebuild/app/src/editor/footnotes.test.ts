@@ -717,6 +717,12 @@ test("a marker's range starts and ends on whole user-visible characters, also at
   expect(keep(`${flag.repeat(150)}x[^a]`)).toEqual(["x[^a]"]);
   expect(keep(`${"👩\u200d".repeat(150)}👩[^a]`)).toEqual([]);
   expect(keep(`${"👩\u200d".repeat(150)}x[^a]`)).toEqual(["x[^a]"]);
+  // A cluster that begins before the window (a Prepend character before the base, 399 marks after it): not used.
+  expect(keep(`${"y".repeat(100)}\u0600a${"\u0301".repeat(399)}[^a]`)).toEqual([]);
+  // Letters of any script keep a suffix, precomposed or not; a Devanagari conjunct is one character at the cap.
+  expect(keep(`${"я".repeat(401)}[^a]`)).toEqual([`${"я".repeat(24)}[^a]`]);
+  expect(keep(`${"é".repeat(401)}[^a]`)).toEqual([`${"é".repeat(24)}[^a]`]);
+  expect(keep(`क्\u200dष${"x".repeat(23)}[^a]`)).toEqual([`क्\u200dष${"x".repeat(23)}[^a]`]);
   // A space and the mark after it are one character: the range does not start between them.
   expect(keep("a \u0301[^a]")).toEqual([]);
   // A skin tone stays with its emoji.
@@ -732,5 +738,12 @@ test("without Intl.Segmenter marks, skin tones, variation selectors, tags and fl
     expect(splitClusters("👍🏽e\u0301❤\ufe0f", native), `${native}`).toEqual(["👍🏽", "e\u0301", "❤\ufe0f"]);
     expect(splitClusters(`${tagged}x`, native), `${native}`).toEqual([tagged, "x"]);
     expect(splitClusters("👨\u200d👩\u200d👧!", native), `${native}`).toEqual(["👨\u200d👩\u200d👧", "!"]);
+    // A joiner joins a pictograph after a pictograph and a letter after a virama, nothing else.
+    expect(splitClusters("a\u200d👩", native), `${native}`).toEqual(["a\u200d", "👩"]);
+    expect(splitClusters("क्\u200dषx", native), `${native}`).toEqual(["क्\u200dष", "x"]);
+    // Conjoining Hangul jamo make a syllable.
+    expect(splitClusters("\u1112\u1161\u11abx", native), `${native}`).toEqual(["\u1112\u1161\u11ab", "x"]);
+    expect(splitClusters("\u1100\u1161\u1100\u1161", native), `${native}`).toEqual(["\u1100\u1161", "\u1100\u1161"]);
+    expect(splitClusters("\u0600a", native), `${native}`).toEqual(["\u0600a"]);
   }
 });
