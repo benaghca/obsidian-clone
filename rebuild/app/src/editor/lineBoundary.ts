@@ -103,13 +103,19 @@ function embedLineAhead(view: EditorView, range: SelectionRange, forward: boolea
 }
 
 /**
- * When CodeMirror's move would jump over the whole of an embed's line: that line, and the horizontal
- * goal to land at, in pixels from the content's left edge, as CodeMirror's arrows keep it (so a short
- * line passed on the way does not lose it). Null when CodeMirror's answer stands.
+ * When CodeMirror's move would jump over the whole of an embed's line, or land in its drawing: that
+ * line, and the horizontal goal to land at, in pixels from the content's left edge, as CodeMirror's
+ * arrows keep it (so a short line passed on the way does not lose it). Null when CodeMirror's answer
+ * stands.
  */
 function embedStep(view: EditorView, range: SelectionRange, moved: SelectionRange, forward: boolean): { next: Line; goal: number } | null {
   const ahead = embedLineAhead(view, range, forward);
-  if (!ahead || (forward ? moved.head <= ahead.next.to : moved.head >= ahead.next.from)) return null;
+  if (!ahead) return null;
+  // While no range touches the line, the embed is drawn in its place: a position CodeMirror finds in
+  // the drawing (its end, from a goal at the right edge) says nothing about where the source will be.
+  const { next } = ahead;
+  const shown = view.state.selection.ranges.some((r) => r.from <= next.to && r.to >= next.from);
+  if (shown && (forward ? moved.head <= next.to : moved.head >= next.from)) return null;
   let goal = moved.goalColumn ?? range.goalColumn;
   if (goal == null) {
     const at = view.coordsAtPos(range.head, range.assoc || 1);
@@ -119,20 +125,25 @@ function embedStep(view: EditorView, range: SelectionRange, moved: SelectionRang
 }
 
 /**
- * The position on an embed's line, now showing as source, nearest the goal: on its first visual row
- * for ArrowDown, its last for ArrowUp. Measured on the text itself (the height map is not measured
- * again until the next frame), keeping the goal for the next arrow.
+ * The caret on an embed's line, now showing as source, nearest the goal: on its first visual row for
+ * ArrowDown, its last for ArrowUp. Each position is measured on both of its sides, since at a wrap
+ * point or a change of text direction the two sides are drawn in different places (the end of one row
+ * and the start of the next); the caret keeps the side that won, and the goal for the next arrow.
+ * `coordsAtPos` measures the drawn text itself, so the source just shown is measured as it now stands.
  */
 function landAt(view: EditorView, { next, goal }: { next: Line; goal: number }, forward: boolean): SelectionRange {
   const x = view.contentDOM.getBoundingClientRect().left + goal;
   const row = view.coordsAtPos(forward ? next.from : next.to, forward ? 1 : -1);
-  let best = forward ? next.from : next.to, distance = Infinity;
+  let best = forward ? next.from : next.to, assoc: -1 | 1 = forward ? 1 : -1, distance = Infinity;
   for (let pos = next.from; row && pos <= next.to; pos = pos < next.to ? next.from + findClusterBreak(next.text, pos - next.from) : pos + 1) {
-    const at = view.coordsAtPos(pos, pos === next.to ? -1 : 1);
-    if (!at || Math.abs((at.top + at.bottom) / 2 - (row.top + row.bottom) / 2) > (row.bottom - row.top) / 2) continue;
-    if (Math.abs(at.left - x) < distance) { distance = Math.abs(at.left - x); best = pos; }
+    // Side 1 first: where both sides are drawn alike, the caret keeps the usual affinity.
+    for (const side of [1, -1] as const) {
+      const at = view.coordsAtPos(pos, side);
+      if (!at || Math.abs((at.top + at.bottom) / 2 - (row.top + row.bottom) / 2) > (row.bottom - row.top) / 2) continue;
+      if (Math.abs(at.left - x) < distance) { distance = Math.abs(at.left - x); best = pos; assoc = side; }
+    }
   }
-  return EditorSelection.cursor(best, 0, undefined, goal);
+  return EditorSelection.cursor(best, assoc, undefined, goal);
 }
 
 function lineStep(forward: boolean, extend: boolean) {
@@ -168,11 +179,12 @@ function lineStep(forward: boolean, extend: boolean) {
     // landing stays put. One key, one step back in the selection history.
     for (let round = 0; round < 3; round++) {
       const landed = moves.map((move) => move.step && landAt(view, move.step, forward));
-      const settled = landed.every((head, i) => !head || head.head === heads[i]!.head);
+      const settled = round === 2 || landed.every((head, i) => !head || (head.head === heads[i]!.head && head.assoc === heads[i]!.assoc));
       heads = landed;
       view.dispatch({
         selection: select(moves.map((move, i) => heads[i] ? place(move, heads[i]) : move.range)),
-        scrollIntoView: true,
+        // Only the final landing is scrolled to, not the steps on the way.
+        scrollIntoView: settled,
         userEvent: "select",
         annotations: Transaction.addToHistory.of(false),
       });

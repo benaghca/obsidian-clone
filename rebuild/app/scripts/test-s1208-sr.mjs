@@ -7,7 +7,8 @@
 //    Only the range the embed throws off changes (review r1): selections, several cursors, folds,
 //    wrapped lines and Markdown Home move as before. The arrow lands at the caret's horizontal goal,
 //    in pixels, as CodeMirror's own arrows aim (reviews r2 and r3), and blocks.ts keeps its own entry
-//    into tables, math and callouts exactly where that entry acts (reviews r2 and r3).
+//    into tables, math and callouts exactly where that entry acts (reviews r2 and r3). At a wrap
+//    point the caret keeps the side it was measured on (review r4).
 // 2. In Reading view, a link that scrolls under a still pointer (PageDown with the pointer resting
 //    over the note) opened its page preview, because the engine sends a move at the same spot after
 //    a scroll. Only a real move opens one now.
@@ -72,21 +73,26 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
     got = await state();
     check(got === text.slice(0, start) + '[' + text.slice(start, end) + ']' + text.slice(end), `Shift+End from its start selects exactly the line (${JSON.stringify(got)})`);
   }
-  // The caret's left edge, and where the main caret now is against a left edge `x`: `best` is the
-  // position on the caret's visual row nearest `x` (measured on the drawn text, independently of the
-  // keymap). An arrow aims at that horizontal goal, in pixels, as CodeMirror's arrows do (review r3).
+  // The caret's left edge, and where the main caret now is against a left edge `x`, measured on the
+  // drawn text independently of the keymap. The entry row is found from the line itself (its first
+  // visual row, or its last for ArrowUp), not from the caret. `nearest`: no caret position on that row,
+  // on either side of each offset, is nearer `x` (at a wrap point the two sides are on different rows).
+  // `onRow`: the caret, drawn with its own affinity, is on that row. An arrow aims at that horizontal
+  // goal, in pixels, as CodeMirror's arrows do (reviews r3 and r4).
   const caretX = () => run(() => { const h = ws.view.state.selection.main; return ws.view.coordsAtPos(h.head, h.assoc || 1).left; });
-  const landing = (x) => run((x) => {
-    const v = ws.view, head = v.state.selection.main.head, line = v.state.doc.lineAt(head);
-    const at = (p) => v.coordsAtPos(p, p === line.to ? -1 : 1), row = at(head);
-    let best = null, gap = Infinity;
-    for (let p = line.from; p <= line.to; p++) {
-      const c = at(p);
-      if (!c || Math.abs(c.top - row.top) > 2) continue;
-      if (Math.abs(c.left - x) < gap) { gap = Math.abs(c.left - x); best = p; }
+  const landing = (x, last = false) => run((x, last) => {
+    const v = ws.view, { head, assoc } = v.state.selection.main, line = v.state.doc.lineAt(head);
+    const row = last ? v.coordsAtPos(line.to, -1) : v.coordsAtPos(line.from, 1);
+    const onRowOf = (c) => !!c && Math.abs((c.top + c.bottom) / 2 - (row.top + row.bottom) / 2) < (row.bottom - row.top) / 2;
+    let gap = Infinity;
+    for (let p = line.from; p <= line.to; p++) for (const side of [1, -1]) {
+      const c = v.coordsAtPos(p, side);
+      if (onRowOf(c)) gap = Math.min(gap, Math.abs(c.left - x));
     }
-    return { head, best, line: [line.from, line.to], off: Math.round(at(head).left - x) };
-  }, x);
+    const caret = v.coordsAtPos(head, assoc || 1);
+    const rows = Math.round((v.coordsAtPos(line.to, -1).bottom - v.coordsAtPos(line.from, 1).top) / (row.bottom - row.top));
+    return { head, assoc, line: [line.from, line.to], rows, onRow: onRowOf(caret), nearest: Math.abs(caret.left - x) - gap < 0.5, off: Math.round(caret.left - x) };
+  }, x, last);
   // ArrowDown from the line above stops on the embed's line (its source shows); the next one goes on.
   await reset('intro\n![[Other]]\nafter', 2);
   const introX = await caretX();
@@ -96,7 +102,7 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   const sourceShown = await run(() => [...document.querySelectorAll('.cm-content .cm-line')].some((l) => l.textContent.includes('![[Other]]')));
   await press('ArrowDown');
   const below = await state();
-  check(onEmbedAt.line[0] === 6 && onEmbedAt.head === onEmbedAt.best && sourceShown && below.startsWith('intro\n![[Other]]\n') && below.includes('|'), `ArrowDown from the line above an embed stops on the embed's line, below the caret, with its source shown, and the next ArrowDown goes on (${JSON.stringify({ onEmbed, onEmbedAt, sourceShown, below })})`);
+  check(onEmbedAt.line[0] === 6 && onEmbedAt.nearest && onEmbedAt.onRow && sourceShown && below.startsWith('intro\n![[Other]]\n') && below.includes('|'), `ArrowDown from the line above an embed stops on the embed's line, below the caret, with its source shown, and the next ArrowDown goes on (${JSON.stringify({ onEmbed, onEmbedAt, sourceShown, below })})`);
   // An ordinary line is left to CodeMirror, as before.
   const plainText = 'intro\n![[Other]]\nafter line';
   await reset(plainText, plainText.indexOf('after') + 2);
@@ -209,7 +215,7 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   await reset(paraDoc, 0); await select([[lastRow + 2, lastRow + 2]]);
   await press('ArrowDown', 8);
   const rowExtend = await ranges();
-  check(lastRow > 0 && fromRow.length === 1 && rowAt.line[0] === paraEmbed && rowAt.head === rowAt.best && rowAt.head < paraEmbed + 6 && rowShown && same(rowExtend[0].slice(0, 2), [lastRow + 2, rowAt.head]),
+  check(lastRow > 0 && fromRow.length === 1 && rowAt.line[0] === paraEmbed && rowAt.nearest && rowAt.onRow && rowAt.head < paraEmbed + 6 && rowShown && same(rowExtend[0].slice(0, 2), [lastRow + 2, rowAt.head]),
     `ArrowDown from two characters into a wrapped paragraph's last row lands below the caret on the embed's source (counting from that row, not the line's start), and Shift+ArrowDown extends to the same place (${JSON.stringify({ lastRow, fromRow, rowAt, rowShown, rowExtend })})`);
 
   // The main caret above a drawn table, another caret above a standalone embed: the table is entered
@@ -240,7 +246,7 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   await reset(shortDoc, 9);
   await press('ArrowDown', 8); await press('ArrowDown', 8);
   const shortExtend = await ranges();
-  check(onShort === shortDoc.indexOf('\nx') + 2 && pastShort.line[0] === shortEmbed && pastShort.head === pastShort.best && pastShort.head > shortEmbed + 1
+  check(onShort === shortDoc.indexOf('\nx') + 2 && pastShort.line[0] === shortEmbed && pastShort.nearest && pastShort.onRow && pastShort.head > shortEmbed + 1
     && typedPast === shortDoc.slice(0, pastShort.head) + 'Z|' + shortDoc.slice(pastShort.head) && same(shortExtend.map((r) => r.slice(0, 2)), [[9, pastShort.head]]),
     `ArrowDown twice from nine characters into a long line, past a one-character line, lands on the embed's source below the first caret, not one character in; typing lands there, and Shift+ArrowDown twice extends to it (${JSON.stringify({ onShort, pastShort, typedPast, shortExtend })})`);
 
@@ -249,8 +255,29 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   const wideX = await caretX();
   await press('ArrowDown');
   const wideAt = await landing(wideX);
-  check(wideAt.line[0] === 11 && wideAt.head === wideAt.best && wideAt.head > 11 + 4,
+  check(wideAt.line[0] === 11 && wideAt.nearest && wideAt.onRow && wideAt.head > 11 + 4,
     `ArrowDown from four wide letters in lands below them on the embed's narrower source, past its fourth character (${JSON.stringify(wideAt)})`);
+
+  // An embed whose source wraps (a long alias), with the goal at the editor's right edge: the nearest
+  // caret is the end of the source's first row, the wrap offset on its earlier side. Typing and
+  // Shift+ArrowDown use that offset, and the caret is drawn at the end of the first row (review r4).
+  const alias = Array.from({ length: 30 }, (_, i) => `alias${i}`).join(' ');
+  const wrapEmbedDoc = `short\n![[Other|${alias}]]\nafter`;
+  const wrapEmbedFrom = 6;
+  const rightGoal = await run(() => ws.view.contentDOM.getBoundingClientRect().width - 1);
+  await reset(wrapEmbedDoc, 0); await select([[3, 3, 0, rightGoal]]);
+  const rightX = await run((goal) => ws.view.contentDOM.getBoundingClientRect().left + goal, rightGoal);
+  await press('ArrowDown');
+  const edgeAt = await landing(rightX);
+  const edgeEnd = await run(() => { const { head } = ws.view.state.selection.main; return ws.view.coordsAtPos(head, 1).top > ws.view.coordsAtPos(head, -1).top; });
+  await type('Z');
+  const edgeTyped = await run(() => ws.view.state.doc.toString());
+  await reset(wrapEmbedDoc, 0); await select([[3, 3, 0, rightGoal]]);
+  await press('ArrowDown', 8);
+  const edgeExtend = await ranges();
+  check(edgeAt.line[0] === wrapEmbedFrom && edgeAt.rows > 1 && edgeAt.onRow && edgeAt.nearest && edgeEnd && edgeAt.assoc === -1
+    && edgeTyped === wrapEmbedDoc.slice(0, edgeAt.head) + 'Z' + wrapEmbedDoc.slice(edgeAt.head) && same(edgeExtend.map((r) => r.slice(0, 2)), [[3, edgeAt.head]]),
+    `ArrowDown with the goal at the right edge onto an embed whose source wraps lands at the end of its first row (the wrap offset, drawn there), and typing and Shift+ArrowDown use that offset (${JSON.stringify({ edgeAt, edgeEnd, edgeTyped: edgeTyped.slice(edgeAt.head - 8, edgeAt.head + 9), edgeExtend })})`);
 
   // Where blocks.ts's entry does not act (it takes only a plain arrow from an empty main caret), the
   // caret above the embed is still repaired, and the range above the table moves as CodeMirror moves it.

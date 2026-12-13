@@ -6,16 +6,16 @@ Round SR: an eighth working day in the real app, built from merged main b07b4f32
 
 | File | Change |
 | --- | --- |
-| `src/editor/lineBoundary.ts` (new, 190 lines after review r3) | A Live Preview keymap at high precedence. It handles Home, End and ArrowUp/ArrowDown, each with its Shift form. Each key keeps CodeMirror's own move unless that move goes wrong around a drawn embed (fixes 1 and 4). |
+| `src/editor/lineBoundary.ts` (new, 202 lines after review r4) | A Live Preview keymap at high precedence. It handles Home, End and ArrowUp/ArrowDown, each with its Shift form. Each key keeps CodeMirror's own move unless that move goes wrong around a drawn embed (fixes 1 and 4). |
 | `src/editor/blocks.ts` (+12 −4, review r2) | The check for an arrow stepping into a drawn table, math block or callout is exported as `blockAhead`; `enter` behaves as before. |
 | `src/editor/livePreview.ts` (+15, review r2) | `noteEmbedDrawnOn`: whether Live Preview draws a note or base embed in a range, read from its own decorations. |
 | `src/editor/editor.ts` (+2 −1) | Adds `lineBoundaryKeys` to the Live Preview extensions, next to `tableKeys`. |
 | `src/shell/hoverPreview.ts` (+15 −2) | Two changes. The preview-cancelling keydown listener moved from the document to the window, still in the capture phase (fix 2). A pointer move after a scroll, at the same spot, with the same buttons and no Ctrl, starts no preview (fix 3). |
 | `src/shell/hoverPreview.test.ts` (+16 −6) | The unit tests' mock window now receives events: it is an `EventTarget`, and a keydown reaches it before the mock document, as in a page. Before, it only counted listeners, so the moved listener never heard Escape there (two tests failed in the first full run). |
-| `scripts/test-s1208-sr.mjs` (new, 349 lines after review r3) | The regression test, added to `npm test` after test-s1208-sp. |
+| `scripts/test-s1208-sr.mjs` (new, 376 lines after review r4) | The regression test, added to `npm test` after test-s1208-sp. |
 | `package.json` (1 line) | Adds the test to `npm test`. |
 
-**Net line change:** +272 −10 in `rebuild/app` at 0d20dc00, net +262; app source +98 −3. After review r1: +398 −10 against b07b4f32, net +388; app source +140 −3; the rest is tests. Docs are not counted. There are no new packages, no Rust changes and no format changes: notes, canvases and bases are written exactly as before.
+**Net line change:** +272 −10 in `rebuild/app` at 0d20dc00, net +262; app source +98 −3. After review r1: +398 −10 against b07b4f32, net +388; app source +140 −3. After review r4: +639 −14 against b07b4f32, net +625; app source (without unit tests) +246 −7; the rest is tests. Docs are not counted. There are no new packages, no Rust changes and no format changes: notes, canvases and bases are written exactly as before.
 
 ### Fix 1: Home and End around a drawn embed (broken daily flow)
 
@@ -225,7 +225,7 @@ Review r3 (`FIX_SR_r3.md`, Codex on 6fbd9c59) found no blocker, two should-fix i
 - **The arrow lands at CodeMirror's horizontal goal, in pixels** (should-fix 1).
   - Before: the landing counted characters and tab stops from the caret's row start. After a short line, that lost the goal CodeMirror keeps. From nine characters into a long line, past a one-character line, it landed one character into `![[Other]]`. In Grove's proportional body font, a row of wide or narrow letters also landed at a different horizontal place.
   - Now `embedStep` takes the goal CodeMirror's own vertical move uses (`goalColumn`, in pixels from the content's left edge), and `landAt` picks the position on the embed line's shown source nearest that goal. It uses the first visual row for ArrowDown and the last for ArrowUp, and keeps the goal for the next arrow.
-  - The source is not laid out until the caret is on its line, and what it shows depends on where the caret is (a wikilink's brackets show only while the caret touches the link, which starts after the `!`). So the caret goes onto the line first, then lands. The landing is measured again until it stays put, at most three times. Measurement reads the drawn text with `coordsAtPos`; the height map is not measured again until the next frame.
+  - The source is not laid out until the caret is on its line, and what it shows depends on where the caret is (a wikilink's brackets show only while the caret touches the link, which starts after the `!`). So the caret goes onto the line first, then lands. The landing is measured again until it stays put, at most three times. Measurement reads the drawn text with `coordsAtPos`, which measures the source just shown as it now stands.
   - The provisional step enters the selection history as an ordinary arrow; the landing steps are `addToHistory: false`. One key is one step back.
   - The right-to-left fallback from r2 is gone: a pixel goal needs no column count.
 - **Stand aside only where `blocks.ts` acts** (should-fix 2).
@@ -259,3 +259,40 @@ Done in the private sway, on this tree, with real keys, in `/tmp/grove-s1208-sr-
 - Caret after `a long pl` (g2), ArrowDown twice, `Q`: `![[SourdoQugh]]`, below the starting caret (g3).
 - The same start, Shift+ArrowDown twice (g4), `W`: `a long plWugh]]`. The selection ended at the same place.
 - Both were undone; the note is unchanged.
+
+## Review r4 fixes
+
+Review r4 (`FIX_SR_r4.md`, Codex on 6ea24698) found no blocker, one should-fix item and two nits. All are fixed.
+
+### Changes
+
+- **Both sides of each position are measured** (should-fix 1).
+  - Before: `landAt` measured each offset on side 1 only. At a wrap point that side is the start of the next row, so the end of the first row (the same offset on side −1) was never a candidate. With the goal at the right edge, the caret landed one character early, before the row's last space. The other visual edge at a change of text direction was missed the same way.
+  - Now each offset is measured on both sides. Side 1 is tried first, so where both are drawn alike the caret keeps the usual affinity. The caret keeps the side that won as its `assoc`, so it is drawn, and the next key resolves it, on the row that was measured. The settle loop compares the side as well as the offset.
+  - Found while adding the check: with the goal at the right edge, CodeMirror's own move from the line above does not jump past a drawn embed. It lands at the end of the drawing (`next.to`), which `embedStep` took as a valid answer, so the repair never ran. The caret then sat at the end of the source's last row. Now, while no range touches the embed's line (so it is drawn in the line's place), any answer is repaired. A position inside the drawing says nothing about where the source will be. When the line already shows its source, only a jump past it is repaired, as before.
+- **Scroll only to the final landing** (nit). The provisional step and any retry no longer request scrolling; only the settled landing does.
+- **Comments** (nit). The comments and notes no longer say the height map waits for the next frame: `coordsAtPos` measures the source just shown as it now stands.
+- **Notes** (nit). The size paragraph at the top now gives the totals after review r4.
+- **Line count:** `lineBoundary.ts` is 202 lines.
+
+### Tests after review r4
+
+All runs went through gheavy, one at a time.
+
+- **`tsc --noEmit`:** passes.
+- **`scripts/test-s1208-sr.mjs`:** passes 24 of 24.
+  - The landing helper measures every offset on both sides. It finds the entry row from the destination line itself (its first visual row), not from the caret. It reports whether the caret, drawn with its own affinity, is on that row (`onRow`), and whether any position on that row is nearer the goal (`nearest`). Every landing check uses both.
+  - New: an embed with a 30-word alias that wraps to three rows, and a caret with its goal at the editor's right edge. ArrowDown lands at offset 101, the wrap offset after `alias11 `, on side −1, drawn at the end of the first row. Typing goes in there, and Shift+ArrowDown extends to it.
+- **With 6ea24698's `lineBoundary.ts` swapped in:** the new check fails. The caret lands at the line's end (246, the last row), because the move into the drawing was not repaired.
+- **With only the landing search put back to one side** (this tree otherwise): the new check fails, and only that one. The caret lands at 100, before the space, on side 1, as the review described.
+- **With b07b4f32's `editor.ts` and `hoverPreview.ts`:** 13 fail.
+- The script put every swapped file back.
+- **The full split suite:** 138 commands, 4 failed. They are the four known on main: test-r27a, test-r27g, test-canvas-notes and test-math. vitest passed this time, along with every editor test (test-embed-typing, test-reading-blocks, test-editing-feel, test-table-links).
+
+### Real-app check after review r4
+
+Done in the private sway, on this tree, with real keys, in `/tmp/grove-s1208-sr-vault/Inbox/Edge check.md`: a paragraph that wraps once, `![[Sourdough|alias0 … alias29]]`, then another line.
+
+- On the paragraph's second row, End then ArrowDown, then `Q`: `alias5 Qalias6`. That is the wrap offset at the end of the source's first row, not before its space (e2).
+- The same start with Shift+ArrowDown: the selection ran to the end of the source's first row, `alias5 ` (e3).
+- Both were undone; the note is byte-for-byte unchanged.
