@@ -1,10 +1,10 @@
 import { history, redo, undo } from "@codemirror/commands";
 import { ensureSyntaxTree } from "@codemirror/language";
-import { EditorState } from "@codemirror/state";
+import { EditorState, Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { describe, expect, it } from "vitest";
 import { markdownSyntax } from "./syntax";
-import { cellBelow, cellTransaction, editTable, editTableSource, formatTable, nextCell, parseTable, previousCell, type TableOp, tableAt, tableOps, tableSource } from "./tables";
+import { cellBelow, cellTransaction, editTable, editTableSource, formatTable, nextCell, padChanges, parseTable, previousCell, type TableOp, tableAt, tableOps, tableSource } from "./tables";
 
 // The table and the results below are what Obsidian 1.14.4 wrote (observed).
 const SOURCE = "| Name | Value | Note |\n| --- | :---: | ---: |\n| alpha | 1 | first |\n| beta longer | 22 | second |";
@@ -191,4 +191,40 @@ it("table source editing is explicit, survives edits, and ends outside that tabl
   expect(state.field(tableSource)).toBe(from + 7);
   state = state.update({ selection: { anchor: 0 } }).state;
   expect(state.field(tableSource)).toBeNull();
+});
+
+describe("padChanges (S1208 SS: a cell left by Escape or a click re-pads the source)", () => {
+  const typed = "| Task       | Owner |\n| ---------- | ----- |\n| Ship notes | Ada   |\n| Ops           |       |";
+  const padded = formatTable(parseTable(typed));
+
+  it("turns the table into its padded form by changing only the padding", () => {
+    const changes = padChanges(10, typed, padded)!;
+    expect(changes.length).toBeGreaterThan(0);
+    const doc = EditorState.create({ doc: "x".repeat(10) + typed }).update({ changes }).state.doc.toString();
+    expect(doc.slice(10)).toBe(padded);
+    // Every change is spaces or dashes: the typed text is never rewritten.
+    for (const c of changes) expect(/^[ -]*$/.test(c.insert) && /^[ -]*$/.test(("x".repeat(10) + typed).slice(c.from, c.to))).toBe(true);
+  });
+
+  it("keeps undo history pointing at the typing when the padding stays out of it", () => {
+    const start = "| Task       | Owner |\n| ---------- | ----- |\n| Ship notes | Ada   |\n|            |       |";
+    let state = EditorState.create({ doc: start, extensions: [history()] });
+    const at = start.lastIndexOf("|            |") + 2;
+    state = state.update({ changes: { from: at, insert: "Ops" }, userEvent: "input.type" }).state;
+    const changes = padChanges(0, state.doc.toString(), formatTable(parseTable(state.doc.toString())))!;
+    state = state.update({ changes, annotations: Transaction.addToHistory.of(false) }).state;
+    expect(state.doc.toString()).toBe(formatTable(parseTable(state.doc.toString())));
+    const run = (cmd: typeof undo) => { let next = state; cmd({ state, dispatch: (tr) => { next = tr.state; } }); state = next; };
+    run(undo);
+    expect(state.doc.toString()).not.toContain("Ops");
+    expect(state.doc.toString()).toContain("Ship notes | Ada");
+    run(redo);
+    expect(state.doc.toString()).toContain("| Ops ");
+  });
+
+  it("does nothing for a table whose shape would change", () => {
+    expect(padChanges(0, "| a |\n| --- |\n| b |", "| a | b |\n| --- | --- |\n| b |   |")).toBeNull();
+    expect(padChanges(0, "| a |\n| --- |", "| a |\n| --- |\n| b |")).toBeNull();
+    expect(padChanges(0, padded, padded)).toEqual([]);
+  });
 });

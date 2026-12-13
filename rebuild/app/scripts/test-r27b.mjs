@@ -199,7 +199,8 @@ await withBrowser(async ({ send, run, press, point, move, click, fill, check }) 
   check(await doc() === folderBefore && await has('Sel/A.md') && await has('Sel'), 'dropping a folder on a note does nothing');
 
   for (const path of ['Sel/A.md', 'Sel/B.md', 'Sel/C.md']) await clickAt(await at(path), 1);
-  end = await begin('Sel/A.md', await spot().then((places) => places.second));
+  // On the "Planning" line: the image drop above split "Milestones", and its drawn image takes no drop (S1208 SS).
+  end = await begin('Sel/A.md', await spot().then((places) => places.first));
   const many = await run(() => ({ anchor: ws.view.state.selection.main.anchor, text: ws.view.state.doc.toString(), selected: [...document.querySelectorAll('.nav-files .tree-item-self.is-selected')].map((el) => el.dataset.path) }));
   await release(end);
   const afterMany = await doc();

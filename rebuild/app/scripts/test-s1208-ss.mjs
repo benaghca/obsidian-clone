@@ -1,0 +1,278 @@
+// S1208 SS: fixes from the sixth real-app day (rebuild/S1208_SS_FINDINGS.md).
+//
+// 1. An undo that takes a table away while one of its cells has the keyboard, or a redo
+//    that takes the caret out of the cell, left focus on the page: Ctrl+Shift+Z and the
+//    arrows reached nothing. Focus goes back to the note, so the redo works.
+// 2. A board drawn while the quick switcher is open (Ctrl+O right after "New canvas")
+//    took the keyboard from the switcher: the typed name went to the board. The board
+//    takes the keyboard once the switcher is gone.
+// 3. A board's file card kept a deleted note's text, even on a board opened afterwards.
+//    It says the file could not be found, and shows the note again once it is back.
+// 4. "Delete current file", "Move current file to another folder", "Reveal current file"
+//    and both "Copy current file path" commands are offered on a board, as in Obsidian.
+//    A deleted board's tab reads "New tab", without the board icon.
+// 5. A file dropped from the explorer onto an embed drawn in a note inserted its link
+//    in front of the embed, on its line. Obsidian takes no drop there; nor does this.
+//    (An image embed: a note embed draws its own editor, where no drop was taken already.)
+// 6. A base table's columns start wide enough for the first screenful of rows' text,
+//    up to 320px, instead of header-sized with names and links cut short.
+// 7. A table cell left by Escape or a click re-pads the table's source, as Tab does;
+//    Ctrl+Z still undoes the typing.
+import { withBrowser, sleep } from './browser.mjs';
+
+await withBrowser(async ({ send, run, key, press, chord, click, point, move, check }) => {
+  const until = async (test, tries = 60) => { for (let i = 0; i < tries; i++) { if (await test()) return true; await sleep(50); } return false; };
+  const type = async (text) => {
+    for (const c of text) {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: c, text: c, unmodifiedText: c });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: c });
+    }
+  };
+  const redo = async () => {
+    await key('Control', 2); await key('Shift', 10);
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Z', code: 'KeyZ', modifiers: 10, windowsVirtualKeyCode: 90 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Z', code: 'KeyZ', modifiers: 10, windowsVirtualKeyCode: 90 });
+    await key('Shift', 2, 'keyUp'); await key('Control', 0, 'keyUp');
+  };
+  const palette = async (name) => {
+    await chord('p');
+    await sleep(150);
+    await type(name);
+    await sleep(250);
+    await press('Enter');
+    await sleep(300);
+  };
+  const doc = () => run(() => ws.view.state.doc.toString());
+  const focus = () => run(() => { const el = document.activeElement; return el === document.body || !el ? 'body' : el === ws.view.contentDOM ? 'note' : el.closest('.cm-table-cell') ? 'cell' : el.className || el.tagName; });
+  const readFile = (path) => run(async (path) => { const { api } = await import('/src/api.ts'); try { return await api.readNote(path); } catch { return null; } }, path);
+
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createFolder('SS');
+    await api.createNote('SS/Table.md', '');
+    await api.createNote('SS/Card note.md', '# Card note\n\nKept on the board.\n');
+    await api.createNote('SS/pic.png', 'png 240x160 #3366cc');
+    await api.createNote('SS/Embeds.md', '# Embeds\n\nA line of text.\n\n![[pic.png]]\n\nAfter the embed.\n');
+    await ws.vault.refreshFiles();
+  });
+
+  // --- 1. Undo or redo past a table keeps the keyboard in the note ---
+  await run(() => ws.open('SS/Table.md'));
+  await until(() => run(() => ws.active.path === 'SS/Table.md'));
+  await sleep(300);
+  await click('.cm-content');
+  await palette('Insert table');
+  check(await until(async () => /^\| +\| +\|/.test(await doc())), `"Insert table" adds a table (${JSON.stringify(await doc())})`);
+  await type('A');
+  await press('Tab');
+  await type('B');
+  await sleep(150);
+  check((await doc()).startsWith('| A'), `typing fills the cells (${JSON.stringify(await doc())})`);
+  for (let i = 0; i < 3; i++) { await chord('z'); await sleep(150); }
+  check(await doc() === '', `three Ctrl+Z take the table away (${JSON.stringify(await doc())})`);
+  check(await until(async () => await focus() === 'note', 10), `the note keeps the keyboard once the table is gone (focus: ${await focus()})`);
+  await redo();
+  await sleep(150);
+  check((await doc()).startsWith('| ') && (await doc()).includes('| --- |'), `Ctrl+Shift+Z brings the table back (${JSON.stringify(await doc())})`);
+  await redo(); await sleep(150);
+  await redo(); await sleep(150);
+  check((await doc()).startsWith('| A') && (await doc()).includes('B'), `two more Ctrl+Shift+Z bring the typing back (${JSON.stringify(await doc())})`);
+  check(await until(async () => ['note', 'cell'].includes(await focus()), 10), `the keyboard is still in the note after the redos (focus: ${await focus()})`);
+
+  // --- 7. Leaving a cell re-pads the table; Ctrl+Z still undoes the typing ---
+  await chord('a'); await press('Backspace');
+  await palette('Insert table');
+  await type('Task'); await press('Tab'); await type('Owner'); await press('Tab');
+  await type('Ship notes'); await press('Tab'); await type('Ada'); await press('Tab');
+  await type('Ops');
+  await sleep(150);
+  const typed = await doc();
+  await press('Escape');
+  await sleep(200);
+  const left = (await doc()).trimEnd();
+  const rows = left.split('\n');
+  const aligned = rows.length === 4 && rows.every((row) => row.length === rows[0].length);
+  check(aligned, `Escape from a cell leaves the source aligned (${JSON.stringify(left)}; before Escape ${JSON.stringify(typed)})`);
+  check(rows[3]?.startsWith('| Ops ') && rows[2]?.includes('Ship notes') && rows[2]?.includes('Ada'), `the cells keep their text (${JSON.stringify(rows)})`);
+  // Ctrl+Z steps back through the typing (how many steps depends on how keys were grouped); the re-pad
+  // is not a step of its own, so no Ctrl+Z only changes the padding.
+  let steps = 0, padOnly = false;
+  while ((await doc()).includes('Ops') && steps < 6) {
+    const was = await doc();
+    await chord('z'); await sleep(150); steps++;
+    const now = await doc();
+    if (now.replace(/[ -]+/g, ' ') === was.replace(/[ -]+/g, ' ')) padOnly = true;
+  }
+  const undone = await doc();
+  check(!undone.includes('Ops') && undone.includes('Ship notes') && !padOnly, `Ctrl+Z undoes the typing, never only the padding (${steps} steps: ${JSON.stringify(undone)})`);
+  for (let i = 0; i < steps; i++) { await redo(); await sleep(150); }
+  check((await doc()).includes('Ops') && (await doc()).includes('Ada'), `Ctrl+Shift+Z brings the typing back (${JSON.stringify(await doc())})`);
+  // A click below the table leaves the cell too.
+  const cellAt = await run(() => { const r = [...document.querySelectorAll('.cm-table-widget td')].pop().getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  await click(cellAt);
+  await sleep(150);
+  await type('Ops lead person');
+  await sleep(150);
+  const below = await run(() => { const r = document.querySelector('.cm-table-widget').getBoundingClientRect(); return { x: r.x + 40, y: r.bottom + 40 }; });
+  await click(below);
+  await sleep(250);
+  const clicked = (await doc()).trimEnd().split('\n');
+  check(clicked.length === 4 && clicked.every((row) => row.length === clicked[0].length) && clicked[3].includes('Ops lead person'), `a click out of the cell leaves the source aligned (${JSON.stringify(clicked)})`);
+  // A table written by hand, clicked into and left as it was, keeps its source: only an edit re-pads.
+  const HAND = '| Habit | Days |\n|---|---|\n| Running | 12 |\n';
+  await run((text) => ws.view.dispatch({ changes: { from: 0, to: ws.view.state.doc.length, insert: text }, selection: { anchor: text.length } }), HAND);
+  await sleep(200);
+  const handCell = await run(() => { const td = [...document.querySelectorAll('.cm-table-widget td')].find((td) => td.textContent.trim() === '12'); const r = td.getBoundingClientRect(); return { x: r.x + r.width - 6, y: r.y + r.height / 2 }; });
+  await click(handCell);
+  await sleep(150);
+  await press('Escape');
+  await sleep(200);
+  // (Leaving forward from a table that ends the note adds the blank line under it, as before.)
+  check((await doc()).startsWith(HAND), `a cell left as it was keeps a hand-written table as written (${JSON.stringify(await doc())})`);
+
+  // --- 2. A board drawn under the open quick switcher leaves it the keyboard ---
+  const BOARD = 'SS/Board.canvas';
+  const board = { nodes: [
+    { id: 'card', type: 'file', file: 'SS/Card note.md', x: 0, y: 0, width: 320, height: 200 },
+    { id: 'words', type: 'text', text: 'Plain words', x: 0, y: 260, width: 260, height: 80 },
+  ], edges: [] };
+  await run(async (BOARD, text) => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote(BOARD, text);
+    await ws.vault.refreshFiles();
+  }, BOARD, JSON.stringify(board, null, '\t'));
+  await chord('t');
+  await sleep(200);
+  await chord('o');
+  check(await until(() => run(() => document.activeElement?.matches('.prompt-input'))), 'Ctrl+O opens the quick switcher');
+  await run((BOARD) => { void ws.open(BOARD); }, BOARD);
+  check(await until(() => run(() => !!document.querySelector('.workspace-tabs.mod-active .canvas-view .canvas-node'))), 'the board is drawn under the switcher');
+  await sleep(200);
+  check(await run(() => document.activeElement?.matches('.prompt-input')), `the switcher keeps the keyboard while the board is drawn (${await run(() => document.activeElement?.className)})`);
+  await type('Card');
+  await sleep(200);
+  check(await run(() => document.querySelector('.prompt-input')?.value === 'Card'), `the typed name goes to the switcher (${JSON.stringify(await run(() => document.querySelector('.prompt-input')?.value))})`);
+  await press('Escape');
+  check(await until(() => run(() => !!document.activeElement?.closest('.canvas-view'))), `Escape gives the board the keyboard (${await run(() => document.activeElement?.className)})`);
+
+  // --- 3. A deleted note's file card says it could not be found ---
+  const cardText = () => run(() => document.querySelector('.workspace-tabs.mod-active .canvas-node[data-node-id="card"]')?.textContent.replace(/\s+/g, ' ').trim() ?? '');
+  check(await until(async () => (await cardText()).includes('Kept on the board')), `the file card shows its note (${await cardText()})`);
+  const saved = await readFile('SS/Card note.md');
+  await run(async () => { const { deleteFile } = await import('/src/fileOps.ts'); await deleteFile(ws, 'SS/Card note.md', { confirmed: true }); });
+  check(await until(async () => (await cardText()).includes('File not found')), `the card of the deleted note says the file is not found (${await cardText()})`);
+  await chord('w');
+  await sleep(200);
+  await run((BOARD) => ws.open(BOARD), BOARD);
+  await sleep(300);
+  check(await until(async () => (await cardText()).includes('File not found')), `the board opened again still says so (${await cardText()})`);
+  await run(async (text) => { const { api } = await import('/src/api.ts'); await api.createNote('SS/Card note.md', text); await ws.vault.refreshFiles(); }, saved);
+  check(await until(async () => (await cardText()).includes('Kept on the board'), 100), `the card shows the note again once it is back (${await cardText()})`);
+
+  // --- 4. The file commands on a board ---
+  await chord('p');
+  await sleep(150);
+  await type('current file');
+  await sleep(250);
+  const offered = await run(() => [...document.querySelectorAll('.suggestion-item')].map((el) => el.textContent.trim()));
+  for (const name of ['Delete current file', 'Move current file to another folder', 'Files: Reveal current file in navigation', 'Copy current file path from vault folder', 'Copy current file path from system root']) {
+    check(offered.some((item) => item.startsWith(name)), `the palette offers "${name}" on a board (${offered.join(' | ')})`);
+  }
+  await press('Escape');
+  await sleep(150);
+  await palette('Move current file to another folder');
+  await type('/');
+  await sleep(200);
+  await press('Enter');
+  check(await until(() => run(() => ws.vault.files.some((f) => f.path === 'Board.canvas'))), 'the move command moves the board to the vault root');
+  check(await run(() => ws.active.viewFile === 'Board.canvas'), `the tab follows the moved board (${await run(() => ws.active.viewFile)})`);
+  await palette('Delete current file');
+  // The scratch vault asks first (Settings → Files and links); the dialog's Delete confirms.
+  if (await until(() => run(() => !!document.querySelector('.modal-container .modal-button-container button:last-child')), 20)) {
+    await click('.modal-container .modal-button-container button:last-child');
+  }
+  check(await until(() => run(() => !ws.vault.files.some((f) => f.path === 'Board.canvas'))), 'the delete command deletes the board');
+  const header = () => run(() => { const tab = document.querySelector('.workspace-tabs.mod-active .workspace-tab-header.is-active'); return { title: tab?.textContent.trim(), icon: !!tab?.querySelector('.workspace-tab-header-inner-icon svg') }; });
+  check(await until(async () => (await header()).title === 'New tab'), `the deleted board's tab reads "New tab" (${JSON.stringify(await header())})`);
+  check(!(await header()).icon, `the deleted board's tab has no board icon (${JSON.stringify(await header())})`);
+
+  // --- 5. A file dropped on a drawn embed is not glued onto its line ---
+  await run(() => ws.open('SS/Embeds.md'));
+  await until(() => run(() => ws.active.path === 'SS/Embeds.md'));
+  check(await until(() => run(() => (document.querySelector('.workspace-tabs.mod-active .cm-content .internal-embed img')?.getBoundingClientRect().height ?? 0) > 100)), 'the note draws its image embed');
+  await sleep(300);
+  await run(() => document.querySelector('.nav-files .tree-item-self[data-path="SS"] .collapse-icon.is-collapsed') && document.querySelector('.nav-files .tree-item-self[data-path="SS"]').click());
+  await sleep(250);
+  const rowSel = '.nav-files .tree-item-self[data-path="SS/Table.md"]';
+  await run((sel) => document.querySelector(sel)?.scrollIntoView({ block: 'center' }), rowSel);
+  await sleep(100);
+  const dragTo = async (end) => {
+    const start = await point(rowSel);
+    await move(start);
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...start, button: 'left', clickCount: 1 });
+    for (let i = 1; i <= 10; i++) {
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: start.x + (end.x - start.x) * i / 10, y: start.y + (end.y - start.y) * i / 10, button: 'left', buttons: 1 });
+      await sleep(20);
+    }
+    await sleep(60);
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...end, button: 'left', clickCount: 1 });
+    await sleep(250);
+  };
+  const before = await doc();
+  const embed = await run(() => { const r = document.querySelector('.workspace-tabs.mod-active .cm-content .internal-embed').getBoundingClientRect(); return { top: { x: r.x + r.width / 2, y: r.y + r.height / 4 }, bottom: { x: r.x + r.width / 2, y: r.y + r.height * 3 / 4 } }; });
+  await dragTo(embed.top);
+  await dragTo(embed.bottom);
+  check(await doc() === before, `a file dropped on the drawn embed inserts nothing (${JSON.stringify(await doc())})`);
+  check(await run(() => ws.vault.files.some((f) => f.path === 'SS/Table.md')), 'and the dragged file is not moved');
+  const text = await run(() => { const line = [...document.querySelectorAll('.workspace-tabs.mod-active .cm-line')].find((el) => el.textContent === 'A line of text.'); const r = line.getBoundingClientRect(); return { x: r.x + 60, y: r.y + r.height / 2 }; });
+  await dragTo(text);
+  check((await doc()).includes('[[Table]]') && /\n!\[\[pic\.png\]\]\n/.test(await doc()), `a drop on a line of text still inserts the link (${JSON.stringify(await doc())})`);
+
+  // --- 6. A base's columns fit the first rows' text, up to 320px ---
+  const names = ['Quarterly planning review', 'Garden shed rebuild', 'Hiring loop for platform', 'A very long project name that runs on and on past any sensible column width'];
+  await run(async (names) => {
+    const { api } = await import('/src/api.ts');
+    await api.createFolder('SSBase');
+    for (const [i, name] of names.entries()) await api.createNote(`SSBase/${name}.md`, `---\nowner: "[[Person ${i}]]"\nnote: short\n---\n`);
+    await api.createNote('SSBase/Projects.base', 'filters: \'file.inFolder("SSBase")\'\nviews:\n  - type: table\n    name: All\n    order:\n      - file.name\n      - owner\n      - note\n');
+    await ws.vault.refreshFiles();
+    await ws.open('SSBase/Projects.base');
+  }, names);
+  check(await until(() => run(() => document.querySelector('.bases-view .bases-count span')?.textContent === '4 results'), 100), 'the base shows its rows');
+  await sleep(300);
+  // A cell is drawn whole when no box in it is narrower than what it holds (an ellipsis cuts it otherwise).
+  const whole = (property) => run((property) => [...document.querySelectorAll(`.bases-view td[data-property="${property}"]`)].map((td) => {
+    const range = document.createRange(); range.selectNodeContents(td);
+    const cut = [td, ...td.querySelectorAll('*')].some((el) => el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1);
+    return { text: td.textContent.trim(), width: Math.round(td.getBoundingClientRect().width), text_px: Math.round(range.getBoundingClientRect().width), cut };
+  }), property);
+  const cells = await whole('file.name');
+  const fits = cells.filter((c) => c.text.length < 40);
+  check(fits.length === 3 && fits.every((c) => !c.cut && c.text_px <= c.width), `file names under the cap are drawn whole (${JSON.stringify(cells)})`);
+  const nameWidth = await run(() => Math.round(document.querySelector('.bases-view th[data-property="file.name"]').getBoundingClientRect().width));
+  check(nameWidth <= 321, `the long name does not widen the column past 320px (${nameWidth}px)`);
+  const owners = await whole('owner');
+  check(owners.length === 4 && owners.every((o) => !o.cut && o.text_px <= o.width), `owner links are drawn whole (${JSON.stringify(owners)})`);
+
+  // Opening a large base stays quick: the first screenful is measured, not every row.
+  const rowsN = 3000;
+  await run(async (n) => {
+    const { api } = await import('/src/api.ts');
+    await api.createFolder('SSLarge');
+    for (let i = 0; i < n; i++) await api.createNote(`SSLarge/Item ${String(i).padStart(4, '0')} with a longer name.md`, `---\nt: row ${i} text\n---\n`);
+    await api.createNote('SSLarge.base', 'filters: \'file.inFolder("SSLarge")\'\nviews:\n  - type: table\n    name: Large\n    order:\n      - file.name\n      - t\n');
+    await ws.vault.refreshFiles();
+  }, rowsN);
+  const opened = await run(async (n) => {
+    const start = performance.now();
+    void ws.open('SSLarge.base');
+    for (let i = 0; i < 400; i++) {
+      if (document.querySelector('.bases-view .bases-count span')?.textContent === `${n} results` && document.querySelector('.bases-view td[data-property="t"]')) return performance.now() - start;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return -1;
+  }, rowsN);
+  check(opened > 0 && opened < 3000, `a ${rowsN}-row base opens and paints in ${opened.toFixed(0)}ms`);
+  const large = await whole('file.name');
+  check(large.length > 0 && large.every((c) => !c.cut && c.text_px <= c.width), `its name column fits the first rows (${JSON.stringify(large.slice(0, 2))})`);
+});
