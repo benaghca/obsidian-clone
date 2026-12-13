@@ -3049,7 +3049,169 @@ the frames are kept by design.
 - Windows merge still leaves a source body it cannot hold in the old folder (preserved, not
   merged).
 
+## Review r20 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r20.md` (static, of d7349001). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 376 passed, 0 failed, 7 ignored; r19's 379 test names, with one rewritten under its name, plus the four new Linux tests (383; the new Windows test compiles in both Windows checks); two of main's pending-merge tests check Linux's new outcome under `cfg(not(windows))`; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Blocker 1: a pending merge could give an old capture time to a fresh body (Linux)
+
+`merge_pending_body` no longer puts the incoming body into the destination's pending slot. A
+body and its times are separate files on Linux, and no move takes them in together. Any check of
+the slot, followed by writes of the times, leaves a window in which another writer's body can get
+the wrong times. Leaving a body in the slot with no times has the same problem, through orphaned
+records. The incoming body is now published instead. It is moved whole (`move_free`) to a
+snapshot of the destination, numbered from its own capture, or from now when that cannot be read.
+When the newest snapshot already holds its text, it goes to a kept file instead. The destination's
+slot and its times are never written by a merge. The destination's own body is still moved out
+to a snapshot first, as on main (to a kept file when the newest snapshot holds its text). Its
+times are still retired only by identity. `copy_pending_time` is no longer used by merges.
+
+Difference from main, stated plainly: on main the incoming body stayed pending, so it was
+published at its due time, or replaced by the next save within the interval. Here it is listed
+at once, as a snapshot under its own capture.
+
+`copy_pending_time` had no other user, so it is removed. Two of main's tests pinned the old outcome
+and now check it per platform, unchanged on Windows. On Linux they check that the incoming text is
+listed as a snapshot and that the slot is empty:
+- `renaming_onto_existing_history_keeps_colliding_snapshots_and_both_pendings`;
+- `merging_pending_keeps_the_newer_capture_time`, which on Linux checks the snapshot is numbered by
+  the incoming capture and survives maintenance.
+
+Tests (Linux, run):
+- `a_pending_merge_never_gives_its_times_to_another_body_on_linux` (rewritten). A fresh body and
+  fresh times are put in the destination's slot right after the incoming body moves. They keep
+  their own times, the incoming text is a snapshot at its capture, and the fresh body is promoted
+  under its own time, not expired.
+- `an_incoming_pending_body_is_never_judged_by_orphaned_times_on_linux`. The destination starts
+  with orphaned `pending.at`/`pending.due` (a stopped clear) and no body. At the point where a
+  merge could stop after the move, the slot is still empty. The incoming text survives an expiry
+  pass that the orphaned time would have failed.
+
+### Should-fix 1: the fallback could overwrite a kept file (Linux)
+
+The check-then-rename fallback is gone. `Dir::rename_noreplace_to` (any file, either folder) and
+`to_kept` now fail on a filesystem without RENAME_NOREPLACE (EINVAL, ENOSYS, ENOTSUP), with an
+`Unsupported` error that says the file stays where it is. Nothing is linked, renamed or removed,
+so there are no unflushed directory syncs to ignore either. Import claims use the strict call too,
+since a sync program can write `pending.frame`. `Dir::rename_noreplace`, same folder, is back to
+main's link-then-unlink fallback. It is documented as only for a name no other program writes, and
+its only users are the import's own temp (`publish_snap`) and the settings writer's temps
+(`config_io`, unchanged, now back to main's behavior). The renameat2 call goes through one helper
+(`noreplace_at`) with a per-thread test switch (`refuse_noreplace_here`).
+
+On such filesystems a Linux merge leaves the colliding files and Windows files in the old folder,
+each logged with its path, and a Windows version is not taken in on Linux. WINDOWS.md says so.
+
+Test (Linux, run): `without_noreplace_a_merge_leaves_its_files_where_they_are_on_linux`. With the
+switch on, a merge fails and leaves the old snapshot and a Windows frame under their own names,
+both whole. The destination's snapshot is unchanged, and no kept file is made.
+
+### Should-fix 2: a body without times was first in line for the budget (Linux)
+
+- `promote_one`: a pending body with no due time that can be read (missing or unreadable) is
+  published now, numbered now, instead of waiting forever. The retention check cannot take it.
+- `pending_captured`: a capture time that cannot be read counts as none, falling back to the due
+  time.
+- `expire_tree`: a body whose times cannot be read is not expired.
+- `account_tree`: the pending charge is sorted by `pending_captured`, and by `u64::MAX` (last,
+  never first) when there is none.
+- `promote_all`: a note whose promotion fails is logged and left, and the pass goes on, as on
+  Windows.
+
+Together with the merge change, no path now leaves a body judged by times it did not come with.
+
+Difference from main: main left such a body pending and counted it as id 0.
+
+Test (Linux, run): `a_pending_body_without_times_is_published_not_pruned_first_on_linux`. A
+bare `pending.snap` beside two dated snapshots, with `max_entries: 2`. The body becomes a
+snapshot numbered now, and the budget takes the oldest dated snapshot instead.
+
+### Should-fix 3: Windows errors and unproven frames
+
+- `peek_times` (budget order and expiry's first look) reads the whole body through the sharing
+  open and requires `usable`, not just a header. A frame whose header reads but whose text does
+  not prove it is kept apart from the budget from the start, so it can no longer sort after good
+  snapshots and have them pruned first. Expiry also never takes such a frame as expired. It
+  already had to pass `usable` before removal.
+- Windows `account_tree`: a size that cannot be read (`listed_meta` error), for any entry, is
+  logged and left uncounted. The walk is marked incomplete and does not stop.
+- Windows `record_locked`: a body that is held but cannot be set aside or moved to a damaged file
+  is left. The recording is published as a snapshot, the same path as a hold failure, through one
+  closure (`publish_now`).
+- Windows `merge_pending`: a destination body that cannot be held now returns "left" (the old
+  folder keeps the source body), as a source hold failure did. It no longer propagates (the
+  review's line 1222).
+
+Test (Windows, compiled, not run): `an_unproven_frame_never_pushes_good_snapshots_out_on_windows`.
+The test helper `frame` is now shared.
+
+### Should-fix 4: kept files stranded under the old name
+
+- `merge_dirs` makes one more pass over the old folder after the main loop. Any kept or damaged
+  file that was not in the first listing (made during the merge) is carried in through
+  `merge_file`. One that still cannot move is logged with its full path. Other late arrivals,
+  such as a Windows file a sync program delivers mid-merge, still stay for the old folder's own
+  maintenance, as r18's `a_merge_leaves_what_arrived_after_its_listing_on_linux` checks.
+- Every "stays in the earlier history" log line now uses `path_in`.
+- A time record that cannot be retired is logged with its path and no longer aborts the merge.
+- With the fallback gone (should-fix 1), a merge no longer creates kept files in the old folder
+  at all.
+- WINDOWS.md says that anything left in the old folder is logged with its path, and that getting
+  it back may mean opening the old note's history folder.
+
+Test (Linux, run): `a_kept_file_made_during_a_merge_is_carried_in_on_linux`. A kept file is
+written into the old folder right after the merge lists it. It ends up in the new history, and
+the old folder is removed.
+
+### Accumulation
+
+Kept files are not bounded. I considered removing a kept file once it matched a snapshot byte
+for byte, but such a removal is again a check followed by an unlink, which the brief rules out
+when safety cannot be proven. WINDOWS.md (*Files kept apart*) now says plainly that:
+- nothing bounds their growth;
+- each Windows version taken in on Linux leaves one, about the size of the note;
+- they never push snapshots out, but they do use disk space;
+- the log reports them every pass and warns past the history limit;
+- deleting them by hand is the user's job.
+
+### Nits
+
+- Windows `keep_whole` logs kept files with their path (`kept_logged`, no longer Linux-only).
+- The maintenance total now reads "damaged, set-aside or kept files".
+- Patch size: r19's commit was +616/−165 in all: app +457/−165 (`history.rs` +396/−136,
+  `WINDOWS.md` +61/−29), plus notes +159. The r20 table below gives the app diff, and the notes
+  file is counted separately.
+
+### Not changed, stated plainly
+
+- Linux `record_locked` is as on main. It writes `pending.snap`, then `pending.due`, then
+  `pending.at`, so a crash between those writes can pair a new body with an earlier body's
+  times. Only merges were in scope, and they no longer write pending times.
+- A Linux merge on a filesystem without RENAME_NOREPLACE moves no colliding file. Main renamed
+  or copied them there. This is the "leave the original name" rule the review asked for.
+- Windows `merge_pending`'s `set_aside` and `keep_whole` failures on the source side still fail
+  that note's merge. Its files stay in the old folder.
+- On Windows, the new test compiles in both checks but was not run.
+
 ## Line counts
+
+Review r20 commit against d7349001 (`git diff --numstat d7349001 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 47 | 23 |
+| `src-tauri/src/history.rs` (tests included) | 312 | 143 |
+| **total** | **359** | **166** |
+
+Net +193 for r20 (five new tests, one rewritten; incoming pending versions published, no replacing fallback), plus this notes file.
 
 Review r19 commit against 24dc3238 (`git diff --numstat 24dc3238 -- rebuild/app`):
 
