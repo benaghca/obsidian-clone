@@ -11,6 +11,41 @@ Branch `rebuild/s1208-sk` from main 3d6e758. Brief: `S1208_SK_TASK.md`. The rank
   - `scripts/sh-real/probe.mjs` changes: it reads its client on each request; a closed long-poll is dropped (a reopened page used to have its first question swallowed); and a question no page answers times out after 20s instead of hanging. A question that times out is also taken off the queue, so a page that comes back later never runs it (review r1).
 - **Vault.** Made with `node scripts/sb-day-vault.mjs /tmp/grove-s1208-sk-vault 2026-12-11`. Its path guard accepts SB's and SK's scratch only (`/tmp/grove-s1208-{sb,sk}-*`, directly in `/tmp`, not a symlink), since it replaces the directory it is given (review r1).
 
+## Review r9 fixes (`FIX_SK_r9.md`)
+The vault Rust is unchanged.
+
+1. **Two windows' drawing edits, one lost before the guarded replay** (blocker). Two pages' records of one drawing, with different text, now count as independent edits in `vaultWrite.ts` `ancestry`, as two pages' records of a board without a base already did. A drawing's saves carry no base, so nothing says which one is later.
+   - The same rule now applies in all three places: a page storing its record doesn't remove the other page's record (`releaseLosers`), and neither does the next start (`takeNote`, `rememberNote`). The record that isn't replayed is kept aside as a conflicted copy (`keepAside`).
+   - The replayed one meets the drawing on disk as in r8: if that drawing has other text, it stays, and the record goes into a copy too.
+   - One page's records of a drawing, and a markdown note's records, still go by generation, as before.
+   - Regressions (`replayBase.test.ts`): two windows hand off different edits of `F.excalidraw` while a third program saved a newer one, in both orders:
+     - "… the later one stored over the other's record, both survive beside a newer drawing": the second window has the higher generation and stores its record while the first's is there;
+     - "… that both reach the next start both survive beside a newer drawing": the first has the higher generation.
+
+     The newer drawing stays on disk, both windows' drawings are kept in `.excalidraw` copies, and a restart makes no more copies.
+
+**Checks, review r9** (all through the gate, one at a time):
+- **New code:**
+  - tsc 0.
+  - vitest 426 of 426 in the related files.
+  - `test-s1208-sk` 162 PASS lines.
+- **Old code:** on 5fc89d8e's page files (`git show`, then restored), both r9 tests fail, each keeping only one window's drawing (`["drawing right"]`, `["drawing left"]`).
+- **Real app:** the run in the private headless sway, with real pointer and keys, passed every step as in r8:
+  - hover-only connection points;
+  - the drag saved `w → b`;
+  - another program's card was shown;
+  - both copies were kept after the outside replace and delete;
+  - the open-board rename moved the cards.
+
+  Five keys painted at a median of 5ms, at most 14ms. No sway, app or Vite of the session was left.
+- **Full `npm test`:**
+  - vitest 2267 of 2267;
+  - 4,967 PASS lines in the browser and node steps;
+  - only the same four known failures (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`).
+
+  The tracked screenshots were restored.
+- **Size:** the change is 2 product lines in `vaultWrite.ts` (the rule and its comment) and 44 test lines.
+
 ## Review r8 fixes (`FIX_SK_r8.md`)
 The vault Rust is unchanged.
 

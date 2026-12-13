@@ -431,3 +431,47 @@ test("a drawing's record whose edit was dropped before a later save is kept as a
   expect(disk.get("E.excalidraw")).toBe("drawing later");
   expect(kept).toEqual(["drawing mine"]);
 });
+
+// S1208 SK review r9: two windows hand off different edits of one drawing (no base) while a third
+// program saved a newer one. Neither window's record may retire the other's by its generation,
+// whether the later one is stored with the earlier one there or both reach the next start.
+async function twoDrawings(load: { second: () => Promise<unknown>; next: () => Promise<unknown> }, genFirst: number, genSecond: number) {
+  disk.set("F.excalidraw", "drawing first");
+  sealWrites();
+  setDirtyCapture(() => [{ path: "F.excalidraw", text: "drawing left", gen: genFirst }]);
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  setDirtyCapture(() => []);
+  const second = (await load.second()) as VaultModule;
+  second.setDirtyCapture(() => [{ path: "F.excalidraw", text: "drawing right", gen: genSecond }]);
+  expect(second.preserveAccepted("/vault-a")).toBe(true);
+  disk.set("F.excalidraw", "drawing newer");
+  unsealWrites();
+  const next = (await load.next()) as VaultModule;
+  const kept: string[] = [];
+  next.setBoardCopier?.((_path, text) => { kept.push(text); return true; });
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disk.get("F.excalidraw")).toBe("drawing newer");
+  expect([...kept, ...copies().map((path) => disk.get(path))].sort()).toEqual(["drawing left", "drawing right"]);
+  expect(copies().every((path) => path.endsWith(".excalidraw"))).toBe(true);
+  // A restart finds nothing left to keep again.
+  expect(await next.flushHandoff()).toBe(true);
+  expect([...kept, ...copies()]).toHaveLength(2);
+}
+
+test("two windows' different edits of one drawing, the later one stored over the other's record, both survive beside a newer drawing (S1208 SK review r9)", async () => {
+  await twoDrawings({
+    // @ts-expect-error Vite query instance: the second window
+    second: () => import("./vaultWrite.ts?window=drawings-later-second"),
+    // @ts-expect-error Vite query instance: the next start
+    next: () => import("./vaultWrite.ts?window=drawings-later-next"),
+  }, 1, 3);
+});
+
+test("two windows' different edits of one drawing that both reach the next start both survive beside a newer drawing (S1208 SK review r9)", async () => {
+  await twoDrawings({
+    // @ts-expect-error Vite query instance: the second window
+    second: () => import("./vaultWrite.ts?window=drawings-older-second"),
+    // @ts-expect-error Vite query instance: the next start
+    next: () => import("./vaultWrite.ts?window=drawings-older-next"),
+  }, 3, 1);
+});

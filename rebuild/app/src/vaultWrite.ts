@@ -902,7 +902,8 @@ function persistOwn(): boolean {
  * one page's count, so between two pages only a base says it: the record written over the
  * other's text follows it ("a" or "b"). Two pages' records with bases, neither written over the
  * other, are independent edits ("both"), and so are two pages' records of a board where either
- * has no base (one from before S1208 SK): neither may go unseen. Null: one page's records, or two
+ * has no base (one from before S1208 SK), or of a drawing (review r9: its saves carry no base):
+ * neither may go unseen. Null: one page's records, or two
  * notes with no base to tell by; the generation decides, as before.
  */
 type Ancestry = "a" | "b" | "both" | null;
@@ -917,7 +918,7 @@ function ancestry(a: { text?: unknown; base?: unknown; path?: unknown }, b: { te
   if (typeof b.base === "string" && form(b.base) === ta) return "b";
   if (typeof a.base === "string" && form(a.base) === tb) return "a";
   if (typeof a.base === "string" && typeof b.base === "string") return "both";
-  return typeof a.path === "string" && /\.canvas$/i.test(a.path) ? "both" : null;
+  return typeof a.path === "string" && /\.(canvas|excalidraw)$/i.test(a.path) ? "both" : null;
 }
 
 /** True when record `a` may retire record `b` of the same file: it follows it, by base or generation. */
