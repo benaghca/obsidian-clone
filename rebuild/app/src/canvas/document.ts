@@ -29,10 +29,14 @@ export function editCanvas(source: string, changed: CanvasNode[], deleted = new 
   }
   if (edges.length) {
     if (!Array.isArray(data.edges)) data.edges = [];
+    const cards = cardIds(data);
     for (const edge of edges) {
       const index = data.edges.findIndex((e: CanvasEdge | null) => e?.id === edge.id);
-      if (index < 0) { if (edge.fromNode && edge.toNode) data.edges.push(edge); continue; } // a patch of an edge deleted meanwhile is dropped
+      if (index < 0) { if (edge.fromNode && edge.toNode && endsOn(cards, edge.fromNode, edge.toNode)) data.edges.push(edge); continue; } // a patch of an edge deleted meanwhile is dropped
       let old = data.edges[index];
+      // A reconnect is checked with both of its ends as they will be.
+      const from = "fromNode" in edge ? edge.fromNode : old?.fromNode, to = "toNode" in edge ? edge.toNode : old?.toNode;
+      if ((from !== old?.fromNode || to !== old?.toNode) && !endsOn(cards, from, to)) continue;
       const keys = ["fromNode", "fromSide", "toNode", "toSide", "fromEnd", "toEnd", "color", "label"] as const;
       for (const key of keys) if (key in edge) {
         const value = edge[key];
@@ -50,24 +54,85 @@ export function editCanvas(source: string, changed: CanvasNode[], deleted = new 
   }
   return format(data);
 }
-/**
- * The edge changes whose ends are cards of `source` or of `added` (S1208 SK review r4): a new edge
- * or a reconnect to a card another writer deleted during the gesture is left out, not saved
- * dangling. Changes that name no end pass.
- */
-export function edgesWithEnds<T extends Partial<CanvasEdge>>(source: string, edges: T[], added: readonly { id: string }[] = []): T[] {
-  let nodes: unknown;
-  try { nodes = JSON.parse(source)?.nodes; } catch { return edges; }
-  const ids = new Set<string>(added.map((n) => n.id));
-  if (Array.isArray(nodes)) for (const n of nodes) if (n && typeof n.id === "string") ids.add(n.id);
-  return edges.filter((edge) => (!("fromNode" in edge) || ids.has(edge.fromNode!)) && (!("toNode" in edge) || ids.has(edge.toNode!)));
+/** The ids of a board's cards, or null for a board with no card list (nothing to check against). */
+function cardIds(data: { [key: string]: unknown }): Set<string> | null {
+  if (!Array.isArray(data.nodes)) return null;
+  return new Set(data.nodes.flatMap((n: { id?: unknown } | null) => n && typeof n.id === "string" ? [n.id] : []));
 }
 
 /**
- * After `from` (a file or a folder) moved to `to`, point the board's file cards at the new
- * paths, as Obsidian does (S1208 SK). Only the matched `file` strings are replaced: every other
- * byte of the board stays as it was. Null when no card moved or the text is not a board.
+ * True when both ends of `edge` are cards of the board (S1208 SK review r4, r5): a new edge, a
+ * drag-to-create's edge or a reconnect to a card another writer deleted meanwhile is not saved
+ * dangling. Every edge an edit adds or reconnects passes here, in `editCanvas` and `rebaseCanvas`.
  */
+function endsOn(cards: Set<string> | null, from: unknown, to: unknown): boolean {
+  return !cards || typeof from === "string" && typeof to === "string" && cards.has(from) && cards.has(to);
+}
+
+type Rec = Record<string, unknown> & { id?: unknown };
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const recs = (list: unknown): Rec[] => Array.isArray(list) ? list : [];
+const byId = (list: unknown) => new Map(recs(list).flatMap((r) => r && typeof r.id === "string" ? [[r.id, r] as const] : []));
+
+/**
+ * One view's edit, the change from `before` to `after`, made on `onto` instead (S1208 SK review
+ * r5): the board as this page holds it now, which another split of the same board may have
+ * changed since that view drew. Cards and edges the edit added, removed or changed are applied by
+ * id, and only the fields it changed; a z-order change reorders the cards it moved. The rest
+ * stays as `onto` has it. An edge whose card is gone is dropped, as `editCanvas` does.
+ */
+export function rebaseCanvas(before: string, after: string, onto: string): string {
+  let b: Rec, a: Rec, o: Rec;
+  try { b = JSON.parse(before); a = JSON.parse(after); o = JSON.parse(onto); } catch { return after; }
+  if (![a, b, o].every((x) => x && typeof x === "object" && !Array.isArray(x))) return after;
+  for (const key of Object.keys(a)) if (key !== "nodes" && key !== "edges" && !same(a[key], b[key])) o[key] = a[key];
+  for (const key of Object.keys(b)) if (key !== "nodes" && key !== "edges" && !(key in a)) delete o[key];
+  const removed = new Set<string>();
+  for (const list of ["nodes", "edges"] as const) {
+    if (!(list in a) && !(list in o)) continue;
+    const was = byId(b[list]), now = byId(a[list]), mine = recs(a[list]);
+    for (const id of was.keys()) if (!now.has(id) && list === "nodes") removed.add(id);
+    let out = recs(o[list]).filter((r) => !(r && typeof r.id === "string" && was.has(r.id) && !now.has(r.id)));
+    out = out.map((r) => {
+      const x = r && typeof r.id === "string" ? was.get(r.id) : undefined, y = x && now.get(r.id as string);
+      if (!x || !y || same(x, y)) return r;
+      const next: Rec = {};
+      for (const [k, v] of Object.entries(y)) if (!same(x[k], v)) next[k] = v; else if (k in r) next[k] = r[k];
+      for (const [k, v] of Object.entries(r)) if (!(k in next) && !(k in x)) next[k] = v;
+      return next;
+    });
+    // The records the edit reordered take its order, in the places they hold.
+    const moved = (ids: unknown[]) => ids.filter((id) => typeof id === "string" && was.has(id) && now.has(id));
+    const order = moved(mine.map((r) => r?.id));
+    if (!same(moved(recs(b[list]).map((r) => r?.id)), order)) {
+      const at = new Map(out.map((r, i) => [r?.id, i]));
+      const slots = order.map((id) => at.get(id)).filter((i): i is number => i !== undefined).sort((x, y) => x - y);
+      const recsOf = order.filter((id) => at.has(id)).map((id) => out[at.get(id)!]);
+      slots.forEach((slot, i) => { out[slot] = recsOf[i]; });
+    }
+    // New records go after the one before them in the edit, else first.
+    mine.forEach((r, i) => {
+      if (!r || typeof r.id !== "string" || was.has(r.id) || out.some((q) => q?.id === r.id)) return;
+      let at = 0;
+      for (let k = i - 1; k >= 0; k--) { const j = out.findIndex((q) => q && q.id === mine[k]?.id); if (j >= 0) { at = j + 1; break; } }
+      out.splice(at, 0, r);
+    });
+    o[list] = out;
+  }
+  const cards = cardIds(o);
+  if (Array.isArray(o.edges)) {
+    const was = byId(b.edges), now = byId(a.edges);
+    o.edges = recs(o.edges).filter((e) => {
+      if (!e) return true;
+      if (removed.has(e.fromNode as string) || removed.has(e.toNode as string)) return false;
+      const x = typeof e.id === "string" ? was.get(e.id) : undefined, y = typeof e.id === "string" ? now.get(e.id) : undefined;
+      const touched = y && (!x || !same(x.fromNode, y.fromNode) || !same(x.toNode, y.toNode));
+      return !touched || endsOn(cards, e.fromNode, e.toNode);
+    });
+  }
+  return format(o);
+}
+
 export function retargetFileCards(source: string, from: string, to: string): string | null {
   // Most boards and most undo snapshots never mention the path: skip them without a parse. A
   // board that escapes "/" or writes \u escapes can spell the path differently, so it is read.
@@ -83,16 +148,20 @@ export function retargetFileCards(source: string, from: string, to: string): str
   return moved ? out : null;
 }
 
-interface FileCard { path: string; start: number; end: number }
+interface FileCard { path: string; start: number; end: number; id: string | null }
+
+/** File-card moves read from a board's change: old path to new path, and the cards that moved. */
+export interface FileMoves { paths: Map<string, string>; cards: Set<string> }
 
 /**
  * The moves of file cards (old path to new path) that turn `before` into `after`, when that is all
  * that differs between them: every other byte is the same. Empty when they are equal. Null when
  * anything else differs, when one path goes two ways, or when a new path is also an old one
- * (S1208 SK review r3).
+ * (S1208 SK review r3). Only the cards that moved are named (review r5): no rename was heard, so
+ * another card on the old path, one the user added since, keeps the file the user chose.
  */
-export function filePathMoves(before: string, after: string): Map<string, string> | null {
-  if (before === after) return new Map();
+export function filePathMoves(before: string, after: string): FileMoves | null {
+  if (before === after) return { paths: new Map(), cards: new Set() };
   let a: FileCard[], b: FileCard[];
   try { a = fileCards(before); b = fileCards(after); } catch { return null; }
   if (a.length !== b.length) return null;
@@ -102,29 +171,32 @@ export function filePathMoves(before: string, after: string): Map<string, string
     return out + text.slice(at);
   };
   if (blank(before, a) !== blank(after, b)) return null;
-  const moves = new Map<string, string>();
+  const moves = new Map<string, string>(), cards = new Set<string>();
   for (let k = 0; k < a.length; k++) {
     const from = a[k].path, to = b[k].path;
     if (from === to) continue;
     if (moves.has(from) && moves.get(from) !== to) return null;
+    // A card with no id can't be told from another on its path: not read as a move.
+    if (a[k].id === null || a[k].id !== b[k].id) return null;
     moves.set(from, to);
+    cards.add(a[k].id!);
   }
   for (const to of moves.values()) if (moves.has(to)) return null;
   // A move moves every card on its path (S1208 SK review r4): a change that left another card on
   // a path it moved is a change to those cards, not a move, so it is not read as one.
   for (let k = 0; k < a.length; k++) if ((moves.get(a[k].path) ?? a[k].path) !== b[k].path) return null;
-  return moves;
+  return { paths: moves, cards };
 }
 
-/** `text` with each file card on a path in `moves` put on its new path; null when none is. */
-export function applyFileMoves(text: string, moves: ReadonlyMap<string, string>): string | null {
-  if (!moves.size) return null;
+/** `text` with each card `moves` names, still on its old path, put on its new path; null when none is. */
+export function applyFileMoves(text: string, moves: FileMoves): string | null {
+  if (!moves.paths.size) return null;
   let cards: FileCard[];
   try { cards = fileCards(text); } catch { return null; }
   let out = text, moved = false;
   for (const card of cards.reverse()) {
-    const to = moves.get(card.path);
-    if (to === undefined) continue;
+    const to = moves.paths.get(card.path);
+    if (to === undefined || card.id === null || !moves.cards.has(card.id)) continue;
     out = out.slice(0, card.start) + JSON.stringify(to) + out.slice(card.end);
     moved = true;
   }
@@ -145,7 +217,7 @@ function fileCards(text: string): FileCard[] {
     const c = text[i];
     if (c === "{") {
       i++;
-      let type: unknown, file: FileCard | null = null;
+      let type: unknown, id: string | null = null, file: FileCard | null = null;
       for (space(); text[i] !== "}"; space()) {
         if (text[i] === ",") { i++; space(); }
         const keyStart = string();
@@ -155,10 +227,11 @@ function fileCards(text: string): FileCard[] {
         value(role === "board" && key === "nodes" ? "nodes" : "other");
         if (role !== "node" || text[at] !== '"') continue;
         if (key === "type") type = JSON.parse(text.slice(at, i));
-        else if (key === "file") file = { path: JSON.parse(text.slice(at, i)) as string, start: at, end: i };
+        else if (key === "id") id = JSON.parse(text.slice(at, i)) as string;
+        else if (key === "file") file = { path: JSON.parse(text.slice(at, i)) as string, start: at, end: i, id: null };
       }
       i++;
-      if (role === "node" && type === "file" && file) cards.push(file);
+      if (role === "node" && type === "file" && file) cards.push({ ...file, id });
     } else if (c === "[") {
       i++;
       for (space(); text[i] !== "]"; space()) {

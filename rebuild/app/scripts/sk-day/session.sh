@@ -28,6 +28,13 @@ priv() {
   case "$WAYLAND_DISPLAY" in /tmp/grove-s1208-sk-run/wayland-*) ;; *) echo "not the private socket: $WAYLAND_DISPLAY"; exit 1;; esac
 }
 
+# This worktree's probe server, by pid: its command line and its working directory.
+vites() { for p in $(pgrep -f -- "--config scripts/sk-day/probe.config.mjs --port $PORT" || true); do [ "$(readlink "/proc/$p/cwd")" = "$APP" ] && echo "$p"; done; return 0; }
+
+# Nothing started here keeps the build gate's lock (fd 9 of heavy): a server left running after
+# its run would hold every queued job (S1208 SK review r5).
+exec 9>&-
+
 case "${1:-}" in
 up)
   [ -e "$envf" ] && { echo "already up ($envf)"; exit 1; }
@@ -52,6 +59,8 @@ up)
   (cd "$APP" && setsid node node_modules/vite/bin/vite.js --config scripts/sk-day/probe.config.mjs --port "$PORT" --strictPort > "$RUN/vite.log" 2>&1 &
    echo $! > "$RUN/vite.pid")
   for _ in $(seq 150); do curl -s -o /dev/null "http://localhost:$PORT/" && break; sleep 0.2; done
+  # setsid may fork, so $! can be a pid that already exited: keep the server's own pid.
+  vp=$(vites | head -1); [ -n "$vp" ] && echo "$vp" > "$RUN/vite.pid"
   echo "up: $SOCK, vite :$PORT"
   ;;
 app)
@@ -79,6 +88,7 @@ kill-app)
   ;;
 down)
   for p in app vinput vite sway; do [ -f "$RUN/$p.pid" ] && kill "$(cat "$RUN/$p.pid")" 2>/dev/null || true; done
+  for p in $(vites); do kill "$p" 2>/dev/null || true; done
   sleep 1; rm -f "$envf" "$RUN"/*.pid "$RUN/in.fifo"
   echo down
   ;;

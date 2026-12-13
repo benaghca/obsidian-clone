@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "../api";
 import { resetHandoffForTests } from "../vaultWrite";
 import { retargetFileCards } from "./document";
-import { attachCanvas, boardChanged, discardCanvases, moveOpenCanvases, snapshotCanvases, trackCanvas, useCanvasCopies } from "./pending";
+import { attachCanvas, boardChanged, checkBoard, discardCanvases, moveOpenCanvases, snapshotCanvases, trackCanvas, useCanvasCopies } from "./pending";
 
 vi.mock("../api", () => ({ isTauri: false, api: { readNote: vi.fn(), writeNote: vi.fn() } }));
 vi.mock("../vaultRoot", async (load) => ({ ...(await load<object>()), pageOwnsDisk: () => true }));
@@ -136,6 +136,32 @@ test("unsaved text is not dropped, nor its base moved, until its conflicted copy
   land(true);
   await vi.waitFor(() => expect(owned.dirty).toBe(false));
   expect(view.replace).toHaveBeenCalledWith(board("other"), board("first"));
+  expect(copies).toHaveLength(1);
+});
+
+test("the read after a kept copy is not taken once a newer read of the board overtook it (review r5)", async () => {
+  disk.set("H.canvas", board("first"));
+  const { view, owned } = open("H.canvas");
+  let land = (_ok: boolean) => {};
+  useCanvasCopies((path, text) => { copies.push([path, text]); return new Promise<boolean>((resolve) => { land = resolve; }); });
+  owned.setText(board("first", "mine"));
+  owned.touch();
+  expect(() => boardChanged("H.canvas", board("other"))).toThrow(/not kept yet/);
+  // The read the kept copy starts is slow, and answers with the board as it was then.
+  let answer = (_text: string) => {}, asked = false;
+  vi.mocked(api.readNote).mockImplementationOnce(() => { asked = true; return new Promise<string>((resolve) => { answer = resolve; }); });
+  land(true);
+  await vi.waitFor(() => expect(asked).toBe(true));
+  // Another change event, read at once, shows a newer board first.
+  disk.set("H.canvas", board("third"));
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => disk.get(path)!);
+  if (checkBoard) checkBoard("H.canvas");
+  else boardChanged("H.canvas", board("third"));
+  await vi.waitFor(() => expect(view.replace).toHaveBeenCalledWith(board("third"), board("first")));
+  answer(board("other"));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(view.replace).toHaveBeenCalledTimes(1);
+  expect(owned.dirty).toBe(false);
   expect(copies).toHaveLength(1);
 });
 

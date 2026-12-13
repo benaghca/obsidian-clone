@@ -897,6 +897,22 @@ function persistOwn(): boolean {
 }
 
 /** Drop an older per-item copy of a note this page just committed. */
+/**
+ * Two records of one file whose texts were each written over their own base, neither over the
+ * other's text (S1208 SK review r5): independent edits from two pages. A generation is local to
+ * its page, so it can't say which one includes the other; neither may retire the other unseen.
+ */
+function independentEdits(a: { text?: unknown; base?: unknown }, b: { text?: unknown; base?: unknown }, keyA: string, keyB: string): boolean {
+  // One page's records of a file follow one another; only two pages' records can be independent.
+  const page = (key: string) => key.slice(HANDOFF_PREFIX.length).split(".")[0];
+  if (!keyA.startsWith(HANDOFF_PREFIX) || !keyB.startsWith(HANDOFF_PREFIX) || page(keyA) === page(keyB)) return false;
+  if (typeof a.text !== "string" || typeof b.text !== "string" || typeof a.base !== "string" || typeof b.base !== "string") return false;
+  // Runs while the stored queue loads, before this module's later constants exist.
+  const form = (text: string) => normalizeLineBreaks(text.startsWith("\uFEFF") ? text.slice(1) : text);
+  const ta = form(a.text), tb = form(b.text);
+  return ta !== tb && form(a.base) !== tb && form(b.base) !== ta;
+}
+
 function releaseLosers(): boolean {
   const mine = [...notes.values()].filter((note) => note.key.startsWith(STORE + "."));
   if (!mine.length) return true;
@@ -908,9 +924,9 @@ function releaseLosers(): boolean {
     if (itemKind(key) === "n") {
       const raw = disk.getItem(key);
       if (!raw) continue;
-      let other: { vault?: string; path?: string; gen?: number };
-      try { other = JSON.parse(raw) as { vault?: string; path?: string; gen?: number }; } catch { continue; }
-      const hit = mine.find((note) => note.vault === other.vault && note.path === other.path && note.gen >= (other.gen ?? 0));
+      let other: { vault?: string; path?: string; gen?: number; text?: string; base?: string };
+      try { other = JSON.parse(raw) as { vault?: string; path?: string; gen?: number; text?: string; base?: string }; } catch { continue; }
+      const hit = mine.find((note) => note.vault === other.vault && note.path === other.path && note.gen >= (other.gen ?? 0) && !independentEdits(note, other, note.key, key));
       if (!hit || disk.getItem(key) !== raw) continue;
       // A record that still names a move's source stays (review r19, r20): the newer note's record
       // names it instead, so no load replays it or its source, and it goes once they are gone.
@@ -930,7 +946,7 @@ function releaseLosers(): boolean {
     if (itemKind(key)) continue;
     stripLegacy(key, (body) => ({
       ...body,
-      notes: (body.notes ?? []).filter((note) => !mine.some((ours) => ours.vault === note.vault && ours.path === note.path && ours.gen >= (note.gen ?? 0))),
+      notes: (body.notes ?? []).filter((note) => !mine.some((ours) => ours.vault === note.vault && ours.path === note.path && ours.gen >= (note.gen ?? 0) && !independentEdits(ours, note, ours.key, key))),
     }));
   }
   return ok;
@@ -971,8 +987,11 @@ function stringList(value: unknown): string[] | undefined {
 function rememberNote(saved: NoteHandoff, write = true): void {
   const id = noteKey(saved.vault, saved.path);
   const prev = notes.get(id);
-  if (prev && prev.gen > saved.gen) return;
   const key = ownKey("n", id);
+  // A record of another page that this one loaded is not older or newer by its generation: when
+  // the two are independent edits, it is kept as a copy (S1208 SK review r5).
+  if (prev && independentEdits(prev, saved, prev.key, key)) keepAside(prev, owned.get(prev));
+  else if (prev && prev.gen > saved.gen) return;
   notes.set(id, { ...saved, key, notify: saved.notify ?? prev?.notify });
   if (write) persistOwn();
 }
@@ -1003,6 +1022,23 @@ export function preserveAccepted(vault: string): boolean {
   return persistOwn();
 }
 
+/**
+ * Independent edits of one file from two pages (S1208 SK review r5): the one that replays is
+ * written over its base, and `loser` is kept as a conflicted copy, created through the journal.
+ * The copy's record names `loser`'s record, so that one is removed once the copy's record is
+ * stored (or its create lands), and a load before that still finds and keeps it.
+ */
+function keepAside(loser: NoteHandoff, raw?: string): void {
+  const slash = loser.path.lastIndexOf("/"), dot = loser.path.lastIndexOf(".");
+  const job: StructHandoff = { vault: loser.vault, kind: "note", path: `${conflictCopyStem(loser.path, new Date())}${dot > slash ? loser.path.slice(dot) : ""}`, content: loser.text, key: "", seq: ++createSeq };
+  job.key = ownKey("s", createId(job));
+  structural.push(job);
+  const move: Move | null = itemKind(loser.key)
+    ? (raw !== undefined ? { key: loser.key, raw } : null)
+    : { key: loser.key, note: { vault: loser.vault, path: loser.path, gen: loser.gen } };
+  if (move) keyMoves.set(job.key, [move]);
+}
+
 function takeNote(key: string, note: { vault?: string; path?: string; text?: string; gen?: number; expected?: unknown; approved?: unknown; base?: unknown } | undefined, raw?: string): void {
   if (!note || typeof note.vault !== "string" || typeof note.path !== "string" || typeof note.text !== "string") return;
   const id = noteKey(note.vault, note.path);
@@ -1030,11 +1066,16 @@ function takeNote(key: string, note: { vault?: string; path?: string; text?: str
     const id = JSON.stringify(loser);
     keyMoves.set(winner.key, [...(keyMoves.get(winner.key) ?? []).filter((move) => JSON.stringify(move) !== id), loser]);
   };
+  // Independent edits from two pages: the newer generation replays, the other is kept aside.
   if (prev && prev.gen > next.gen) {
-    mark(prev, record(next, raw));
+    if (independentEdits(prev, next, prev.key, next.key)) keepAside(next, raw);
+    else mark(prev, record(next, raw));
     return;
   }
-  if (prev) mark(next, record(prev, owned.get(prev)));
+  if (prev) {
+    if (independentEdits(prev, next, prev.key, next.key)) keepAside(prev, owned.get(prev));
+    else mark(next, record(prev, owned.get(prev)));
+  }
   notes.set(id, next);
 }
 

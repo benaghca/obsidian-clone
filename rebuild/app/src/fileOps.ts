@@ -103,13 +103,20 @@ export function keepCanvasCopy(ws: Workspace, path: string, text: string, source
   const epoch = ws.vault?.fileEpoch?.() ?? 0;
   const { journaled, landed } = journalVaultCreate("note", name, text, source);
   void flushHandoff();
-  const told = () => notice([`“${fileName(path)}” changed elsewhere while you were editing it. Your version is kept in “${fileName(name)}”.`]);
+  // The notice names the file the copy landed in: a create that met a file of that name lands
+  // under the next free one (S1208 SK review r5). A journaled copy that has not landed yet is
+  // named as reserved; its replay creates it.
+  const told = (copy: string) => notice([`“${fileName(path)}” changed elsewhere while you were editing it. Your version is kept in “${fileName(copy)}”.`]);
   const shown = landed.then((entry) => {
+    told(entry.path);
     void publish(ws, entry, epoch).catch((err) => console.warn(`Could not show the conflicted copy ${name}`, err));
     return true;
-  }, (err) => { console.warn(`Could not keep the conflicted copy ${name}`, err); return false; });
-  if (journaled) { told(); return true; }
-  return shown.then((ok) => { if (ok) told(); return ok; });
+  }, (err) => {
+    console.warn(`Could not keep the conflicted copy ${name}`, err);
+    if (journaled) told(name);
+    return false;
+  });
+  return journaled ? true : shown;
 }
 
 async function makeFolder(path: string, source = sourceVault()): Promise<FileEntry> {

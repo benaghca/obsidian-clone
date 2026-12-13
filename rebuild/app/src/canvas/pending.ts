@@ -79,7 +79,7 @@ export function boardChanged(path: string, disk: string): boolean {
         if (!ok) return;
         kept.set(path, held);
         // The copy is kept now: settle with the board on disk as it is by then.
-        void api.readNote(path).then((text) => { if (pageOwnsDisk()) boardChanged(path, text); }).catch((err) => console.warn(err));
+        checkBoard(path);
       });
       throw new Error(`The unsaved edits of ${path} are not kept yet`);
     }
@@ -89,6 +89,23 @@ export function boardChanged(path: string, disk: string): boolean {
   owned.setBase(path, disk);
   for (const canvas of [...open]) if (canvas.path === path) canvas.replace?.(disk, base);
   return false;
+}
+
+const reads = new Map<string, number>();
+/**
+ * Read the board at `path` and compare it (boardChanged): after a change event, and once a
+ * conflicted copy is kept. Its reply is taken only while it is the latest read of that board and
+ * no save of this page landed while it was out (S1208 SK review r4, r5); such a reply may hold the
+ * board from before that save, so it is read again. A board that can't be read keeps what it has.
+ */
+export function checkBoard(path: string): void {
+  const mine = (reads.get(path) ?? 0) + 1, at = owned.published(path);
+  reads.set(path, mine);
+  void api.readNote(path).then((text) => {
+    if (reads.get(path) !== mine || !pageOwnsDisk()) return;
+    if (owned.published(path) !== at) { checkBoard(path); return; }
+    try { boardChanged(path, text); } catch (err) { console.warn(err); }
+  }, () => {});
 }
 
 /** Track an open canvas tab until the returned function is called. */
@@ -101,7 +118,7 @@ export function trackCanvas(canvas: PendingCanvas): () => void {
 export function holdCanvasWrite(path: string, work: Promise<void>): Promise<void> {
   const entry = { path, work };
   inflight.add(entry);
-  void work.finally(() => inflight.delete(entry));
+  void work.finally(() => inflight.delete(entry)).catch(() => {}); // its caller hears a failure
   return work;
 }
 

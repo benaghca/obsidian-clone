@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { applyFileMoves, editCanvas, edgesWithEnds, filePathMoves, retargetFileCards } from "./document";
+import { applyFileMoves, editCanvas, filePathMoves, rebaseCanvas, retargetFileCards } from "./document";
 import { readCanvas } from "./model";
 
 test("color edits preserve record order and unknown fields; default removes only color", () => {
@@ -37,14 +37,14 @@ test("group backgrounds patch native keys while retaining unknown values and old
 
 test("new edges use native key order and implicit default arrowheads", () => {
   const edge = { id: "0123456789abcdef", fromNode: "a", fromSide: "right", toNode: "b", toSide: "top" } as const;
-  const text = editCanvas('{"nodes":[],"edges":[],"future":[1,2]}', [], undefined, [], [edge]);
+  const text = editCanvas('{"nodes":[{"id":"a"},{"id":"b"}],"edges":[],"future":[1,2]}', [], undefined, [], [edge]);
   expect(text).toContain('\t\t{"id":"0123456789abcdef","fromNode":"a","fromSide":"right","toNode":"b","toSide":"top"}');
   expect(text.endsWith("\n")).toBe(false);
   expect(JSON.parse(text).future).toEqual([1, 2]);
 });
 
 test("reconnecting patches only endpoints, preserving metadata and key order", () => {
-  const source = '{"nodes":[],"edges":[{"future":{"keep":true},"id":"e","fromNode":"a","fromSide":"right","toNode":"b","toSide":"left","fromEnd":"arrow","toEnd":"none","label":"Keep","color":"#123abc"},null,{"id":"future","kind":"unknown"}]}';
+  const source = '{"nodes":[{"id":"a"},{"id":"b"},{"id":"c"}],"edges":[{"future":{"keep":true},"id":"e","fromNode":"a","fromSide":"right","toNode":"b","toSide":"left","fromEnd":"arrow","toEnd":"none","label":"Keep","color":"#123abc"},null,{"id":"future","kind":"unknown"}]}';
   const original = JSON.parse(source);
   const edge = { ...original.edges[0], toNode: "c", toSide: "bottom" };
   const result = JSON.parse(editCanvas(source, [], undefined, [], [edge]));
@@ -121,8 +121,9 @@ test("a moved file's cards follow it; every other byte of the board stays (S1208
 test("a change that only moves file cards is told apart from any other change (S1208 SK review r3)", () => {
   const before = '{"nodes":[{"id":"a","type":"file","file":"Old.md","x":0},{"id":"b","type":"file","file":"Pic.png"},{"id":"c","type":"file","file":"Old.md"}],"edges":[]}';
   const moved = before.replaceAll('"Old.md"', '"New.md"');
-  expect([...filePathMoves(before, moved)!]).toEqual([["Old.md", "New.md"]]);
-  expect(filePathMoves(before, before)!.size).toBe(0);
+  expect([...filePathMoves(before, moved)!.paths]).toEqual([["Old.md", "New.md"]]);
+  expect([...filePathMoves(before, moved)!.cards]).toEqual(["a", "c"]);
+  expect(filePathMoves(before, before)!.paths.size).toBe(0);
   // Any other byte, an added card, one path going two ways, or a chain is not only a move.
   expect(filePathMoves(before, moved.replace('"x":0', '"x":5'))).toBeNull();
   expect(filePathMoves(before, moved.replace('"edges":[]', '"edges":[{"id":"e"}]'))).toBeNull();
@@ -131,10 +132,17 @@ test("a change that only moves file cards is told apart from any other change (S
   expect(filePathMoves(before, "not a board")).toBeNull();
   // Review r4: one card of two on a path changed, the other left: a change to that card, not a move.
   expect(filePathMoves(before, before.replace('"file":"Old.md","x"', '"file":"New.md","x"'))).toBeNull();
-  // The moves are applied to other text by path: an unsaved card added on the old path moves too.
+  // Review r5: the moves are applied to other text by card: a card the user added on the old path
+  // since keeps it, as the file they chose. A card with no id is not read as a move.
   const mine = before.replace('"edges":[]', '"edges":[],"x":1').replace(']', ',{"id":"d","type":"file","file":"Old.md"}]');
-  expect(JSON.parse(applyFileMoves(mine, new Map([["Old.md", "New.md"]]))!).nodes.map((n: { file: string }) => n.file)).toEqual(["New.md", "Pic.png", "New.md", "New.md"]);
-  expect(applyFileMoves(moved, new Map([["Old.md", "New.md"]]))).toBeNull();
+  const moves = filePathMoves(before, moved)!;
+  expect(JSON.parse(applyFileMoves(mine, moves)!).nodes.map((n: { file: string }) => n.file)).toEqual(["New.md", "Pic.png", "New.md", "Old.md"]);
+  expect(applyFileMoves(moved, moves)).toBeNull();
+  const one = '{"nodes":[{"id":"a","type":"file","file":"A.md"}],"edges":[]}';
+  const theirs = filePathMoves(one, one.replace('"A.md"', '"B.md"'))!;
+  const added = one.replace(']', ',{"id":"n","type":"file","file":"A.md"}]');
+  expect(JSON.parse(applyFileMoves(added, theirs)!).nodes.map((n: { file: string }) => n.file)).toEqual(["B.md", "A.md"]);
+  expect(filePathMoves('{"nodes":[{"type":"file","file":"A.md"}]}', '{"nodes":[{"type":"file","file":"B.md"}]}')).toBeNull();
 });
 
 test("a partial change patches only the fields it names (S1208 SK review r3)", () => {
@@ -144,14 +152,40 @@ test("a partial change patches only the fields it names (S1208 SK review r3)", (
   expect(next.edges).toEqual([{ id: "e", fromNode: "t", toNode: "t", label: "edited" }]);
 });
 
-test("a new edge or a reconnect to a card deleted meanwhile is not saved (S1208 SK review r4)", () => {
-  const source = JSON.stringify({ nodes: [{ id: "a", type: "text", text: "" }, { id: "b", type: "text", text: "" }], edges: [{ id: "e", fromNode: "a", toNode: "b" }] });
-  const kept = edgesWithEnds(source, [
-    { id: "new", fromNode: "a", toNode: "gone" },
-    { id: "e", toNode: "gone" },
+test("a new edge, a drag-to-create's edge or a reconnect to a card deleted meanwhile is not saved (S1208 SK review r4, r5)", () => {
+  const source = JSON.stringify({ nodes: [{ id: "a", type: "text", text: "" }, { id: "b", type: "text", text: "" }], edges: [{ id: "e", fromNode: "a", toNode: "b" }, { id: "f", fromNode: "a", toNode: "b" }] });
+  const next = JSON.parse(editCanvas(source, [], undefined, [{ id: "c", type: "text", text: "" } as never], [
+    { id: "new", fromNode: "a", toNode: "gone" } as never,
+    { id: "e", toNode: "gone" } as never,
+    { id: "ok", fromNode: "b", toNode: "a" } as never,
+    { id: "f", label: "x" } as never,
+    { id: "toAdded", fromNode: "a", toNode: "c" } as never,
+    { id: "fromGone", fromNode: "gone", toNode: "c" } as never,
+  ]));
+  expect(next.edges).toEqual([
+    { id: "e", fromNode: "a", toNode: "b" },
+    { id: "f", fromNode: "a", toNode: "b", label: "x" },
     { id: "ok", fromNode: "b", toNode: "a" },
-    { id: "label", label: "x" },
     { id: "toAdded", fromNode: "a", toNode: "c" },
-  ], [{ id: "c" }]);
-  expect(kept.map((e) => e.id)).toEqual(["ok", "label", "toAdded"]);
+  ]);
+  // A reconnect of one end is checked with the other end as the board has it: gone here.
+  const broken = JSON.stringify({ nodes: [{ id: "b", type: "text", text: "" }, { id: "c", type: "text", text: "" }], edges: [{ id: "e", fromNode: "a", toNode: "b" }] });
+  expect(JSON.parse(editCanvas(broken, [], undefined, [], [{ id: "e", toNode: "c" } as never])).edges).toEqual([{ id: "e", fromNode: "a", toNode: "b" }]);
+});
+
+test("one split's edit goes on the board another split changed since, field by field (S1208 SK review r5)", () => {
+  const base = { nodes: [{ id: "l", type: "text", text: "left", x: 0, y: 0 }, { id: "r", type: "text", text: "right", x: 0, y: 0 }, { id: "g", type: "text", text: "gone" }], edges: [{ id: "e", fromNode: "l", toNode: "r" }] };
+  const before = JSON.stringify(base);
+  // The right split's unsaved edit: its card's text, a new card, and a card and its edge removed.
+  const shared = JSON.stringify({ nodes: [{ id: "l", type: "text", text: "left", x: 0, y: 0 }, { id: "r", type: "text", text: "right edited", x: 0, y: 0 }, { id: "n", type: "text", text: "new" }], edges: [] });
+  // The left split, drawn from `before`: types in its card, moves it, and connects to the removed one.
+  const after = JSON.stringify({ ...base, nodes: [{ ...base.nodes[0], text: "left typed", x: 40 }, base.nodes[1], base.nodes[2]], edges: [...base.edges, { id: "e2", fromNode: "l", toNode: "g" }] });
+  const out = JSON.parse(rebaseCanvas(before, after, shared));
+  expect(out.nodes).toEqual([{ id: "l", type: "text", text: "left typed", x: 40, y: 0 }, { id: "r", type: "text", text: "right edited", x: 0, y: 0 }, { id: "n", type: "text", text: "new" }]);
+  expect(out.edges).toEqual([]);
+  // A card added and one removed by the left split; a z-order change reorders only what it moved.
+  const added = JSON.stringify({ ...base, nodes: [base.nodes[2], base.nodes[1], base.nodes[0], { id: "m", type: "text", text: "mine" }] });
+  expect(JSON.parse(rebaseCanvas(before, added, shared)).nodes.map((n: { id: string }) => n.id)).toEqual(["r", "l", "m", "n"]);
+  const removed = JSON.stringify({ ...base, nodes: [base.nodes[1], base.nodes[2]], edges: [] });
+  expect(JSON.parse(rebaseCanvas(before, removed, shared)).nodes.map((n: { id: string }) => n.id)).toEqual(["r", "n"]);
 });

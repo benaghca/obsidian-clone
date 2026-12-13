@@ -11,6 +11,26 @@ Branch `rebuild/s1208-sk` from main 3d6e758. Brief: `S1208_SK_TASK.md`. The rank
   - `scripts/sh-real/probe.mjs` changes: it reads its client on each request; a closed long-poll is dropped (a reopened page used to have its first question swallowed); and a question no page answers times out after 20s instead of hanging. A question that times out is also taken off the queue, so a page that comes back later never runs it (review r1).
 - **Vault.** Made with `node scripts/sb-day-vault.mjs /tmp/grove-s1208-sk-vault 2026-12-11`. Its path guard accepts SB's and SK's scratch only (`/tmp/grove-s1208-{sb,sk}-*`, directly in `/tmp`, not a symlink), since it replaces the directory it is given (review r1).
 
+## Review r5 fixes (`FIX_SK_r5.md`)
+The r4 design stays. Each r5 item is closed by one rule at the point every route already passes through, not by a patch per route. The vault Rust is unchanged.
+
+1. **Two splits of one board** (blocker 1).
+   - *Edits in both splits.* The page holds one board text per file (the owner), and each split draws its own copy. An edit is still computed on the split's copy, but when the owner holds an unsaved edit from another split (`owned.dirty` and its text differs from the split's), the edit is made on the owner's text instead: `document.ts` `rebaseCanvas(before, after, onto)`. It applies, by id, the cards and edges the edit added, removed or changed, and of a changed record only the fields that changed. It reorders only the cards a z-order change moved, and drops an edge whose card is gone. The split then redraws with the result. With no other split's edit waiting, nothing changes: the edit is saved byte for byte as before.
+   - *A sibling's save landing under an open editor.* `adopt`, the sibling-save path, now runs the same check as a change from disk (`keepLostInput`, shared by `replace`, `adopt` and the rebase in `changed`). If the editor's card or field changed or is gone, its input is kept in a conflicted copy and the editor closes; later keys reach nothing. The same check runs when an edit is rebased onto another split's unsaved removal of the card. When another split changed the same field, the field keeps that split's text on the board (`withField`), and the copy keeps this editor's.
+   - Regressions: `document.test.ts` "one split's edit goes on the board another split changed since, field by field", and SK test 2f g (g1 to g3), with real pointer and keys in two splits.
+2. **Two windows' handoff records of one board** (blocker 2).
+   - A generation counts one page's edits, so it can't say whether another page's record includes this one. Two records of one file are *independent* when they are from two pages, both carry a base, and neither was written over the other's text (`vaultWrite.ts` `independentEdits`).
+   - Independent records are never retired by generation: not by `releaseLosers` (another window's record, item or legacy row), not at load (`takeNote`), and not when a page records its own snapshot over one it loaded (`rememberNote`, which dropped the page's own snapshot when a loaded record had a higher generation).
+   - The one that replays is written over its base, as in r4. The other is kept as a conflicted copy, created through the journal (`keepAside`). The copy's record names the other record, so that record is removed only once the copy's record is stored, and a load before that still finds and keeps it.
+   - Records from one page, and a record written over the other's text, still replace one another by generation, as before.
+   - Regressions: `replayBase.test.ts`, the two "two windows hand off independent edits" tests (equal generations, and the older window with the higher one), and "one window's later record of a board it wrote over still replaces its earlier one".
+3. **The read after a copy lands** (should-fix 1). Every board read that is compared with the page's board goes through one function, `pending.ts` `checkBoard`: the view's change event and the read after a delayed copy lands. Its reply is taken only while it is the latest read of that board and no save of this page landed while it was out. Otherwise it is read again or dropped. Regression: `pending.test.ts` "the read after a kept copy is not taken once a newer read of the board overtook it".
+4. **A move inferred from a board's change** (should-fix 2). `filePathMoves` now also names the cards that moved, by id, and `applyFileMoves` moves only those cards. An unconfirmed move (a board change with no rename heard) no longer moves a card the user added on the old path. A rename this page hears (`moveOpenCanvases`) still moves every card on the path, as before. A changed card with no id is not read as a move. This holds for both the live rebase and the replay. Regressions: `document.test.ts`, the move test's r5 cases.
+5. **Edge ends** (should-fix 3). The check moved from the gesture commit into `editCanvas`, which every new, reconnected and drag-to-create edge passes through. An edge is added, or a reconnect applied, only when both of its final ends are cards of the resulting board (a reconnect of one end is checked with the other end as the board has it). Boards with no card list are not checked. `rebaseCanvas` applies the same rule. When an edge is left out, the view redraws so it is not drawn. `edgesWithEnds` is gone. Regression: `document.test.ts` "a new edge, a drag-to-create's edge or a reconnect to a card deleted meanwhile is not saved".
+6. **A detached editor's later input** (from the r4 table). When a copy's record could not be journaled, the copy promise, and the second copy for keys typed while detached, are held like an unsaved write (`holdCanvasWrite`). A quit or vault-switch save waits for them, and a copy that fails makes that save fail, so the window stays open. Regression: SK test 2f g4, where storage refuses the copy's record and the create is held: the save waits, and both copies hold what was typed.
+7. **Nits.** The copy notice names the file the copy landed in, so a create moved to the next free name is named right. A self-loop's missing card is re-added once (`withInput`).
+8. **The gate.** The day harness's `session.sh` closes the build gate's lock fd before it starts anything, so a server left running can't hold the queue. The real-app script stops the session on any exit (`trap`).
+
 ## Review r4 fixes (`FIX_SK_r4.md`)
 The r3 design stays. r4 closes the routes the review found around it. The vault Rust is unchanged.
 
@@ -189,6 +209,7 @@ Nothing in the vault Rust changed (round SF owns it).
       - d. Another window's side of a rename, with an unsaved drag: the rename's news (`followBoardMove`) and that window's update of the board, in either order. The drag must be kept on the new path with no conflicted copy. With a board that also changed otherwise, the board must show it and the drag must be kept as a conflicted copy.
       - e. A CRLF board: a drag, then Ctrl+Z while the scan's read is held. The drag must be taken back on the new path. Then Ctrl+Y must redo it on the new path, a second rename must move the card, and Ctrl+Z must still have the history.
       - f (review r4). The editor's own target is changed by another writer. Nothing typed and the card's text changed: the editor closes, the board shows the other text, and later keys change nothing. Typed and saved, then the text replaced: the editor closes, the other text stays, and the user's text is in one conflicted copy. A group label typed but not committed, and the group renamed: the label editor closes, the other label stays, and the typed one is in a copy. Typed and saved, then the card deleted: the card stays deleted, and the user's card, with its text, is in a copy.
+      - g (review r5). One board in two splits, with real pointer and keys. g1: a drag in the left split and typing in the right, both unsaved while saves are held; the saved board has both, and both splits show it. g2: the right split removes a card, and the user types in it in the left split, drawn before; the editor closes, the card stays removed, and the typing is in one conflicted copy. g3: the right split removes another card, unsaved, the left split opens an editor on it, then the right split's save lands; the editor closes, later keys go nowhere, nothing is copied. g4: storage refuses the copy's record and its create is held while another program changes the card being edited; the editor stays open, detached, a save waits for the copies, and both copies hold what was typed, the later keys too.
     - **2d: many boards** (items 3 and 4). There are 150 boards of 41 cards each, 15 of which show the note. The note is renamed twice in a row through the explorer, as fast as the menu allows. All 15 must end on the second name, a board without the card must keep its bytes, and the time to each rename and the longest frame gap are recorded. Following one move in a 46 KB board text is also timed.
 - `src/canvas/document.test.ts`: `retargetFileCards` gives exactly the input with only the matched paths replaced. The input has a number past 2^53, integer-like keys, odd spacing, an escaped `\/` path, a text card with a `file` key, and an edge label with the path. A folder move moves every card under it and only those (not `People/Ada.md.png` or `Peoplex/…`). Broken or non-board text returns null.
 - `src/canvas/pending.test.ts` (review r3, new): with the real store and a mock backend that refuses a save on another base.
@@ -197,6 +218,11 @@ Nothing in the vault Rust changed (round SF owns it).
   - After a conflict, typing goes on the board from disk, and a close leaves no older snapshot queued.
   - A move changes unsaved text and every open view in one turn.
 - `src/canvas/document.test.ts` (review r3): `filePathMoves` tells a paths-only change from any other, and `applyFileMoves` applies one. `editCanvas` patches only the fields named, and drops a patch of an edge deleted meanwhile.
+- Review r5 unit tests:
+  - `canvas/document.test.ts`: `rebaseCanvas` (fields, removed and added cards, z-order, a dangling edge dropped); `editCanvas` leaves out a new edge, a drag-to-create's edge, and a reconnect whose final ends are not both cards; an inferred move names its cards, and a card the user added on the old path keeps it.
+  - `canvas/pending.test.ts`: the read after a kept copy, overtaken by a newer read, is not taken.
+  - `replayBase.test.ts`: two windows' independent handoff records of one board, with equal generations and with the older window's higher; both texts survive, one on the board and one in a single copy, and a second flush makes no second copy. A window's later record written over the other's text still replaces it.
+  - Two `document.test.ts` tests from main (e91a3d86) patched edges on a board whose card list was empty, so their edges pointed at no card. Their fixtures now list the cards the edges name; what they assert is unchanged.
 - Review r4 unit tests:
   - `canvas/document.test.ts`: one card of two on a path changed is not a move; `edgesWithEnds` leaves out a new edge or a reconnect to a missing card, and keeps one to a card added in the same commit.
   - `canvas/pending.test.ts`: a refused copy keeps the unsaved text and its base until the create lands, and a refused save meanwhile stays unsaved; this page's own write in flight is not a change; a handed-off board carries its base.
@@ -228,6 +254,19 @@ All runs went through the gate, one at a time.
   - **`saveBarrier.test.ts`, the two r2 tests, on fe405e79's files.** Both fail.
     - The other window was never asked, so the order was only `["board follows the move"]`.
     - After the save at the write, the board stayed on `Old.md`.
+  - **The round-5 head under review, ee6a7287** (review r5). The same page files, taken with `git show ee6a7287:…`, then restored.
+    - With `CHECK_SOFT=1`, 6 SK checks fail, all in 2f g, and 125 pass:
+      - g1: the saved board lost the left split's drag (`l.x 0`);
+      - g2: the editor stayed open, and no copy kept the typing;
+      - g3: the editor stayed open after the sibling's save, and the next keys went onto the removed card's drawn text (`zzOther card`);
+      - g4: the save did not wait for the copies.
+    - The r5 unit tests, on a wrong result:
+      - the inferred move had no cards to name (`paths` not iterable);
+      - the drag-to-create's and the one-end reconnect's dangling edges were saved;
+      - `rebaseCanvas` is new;
+      - the overtaken read was taken, and the view was replaced twice;
+      - in both two-window cases, one of the two texts was gone.
+    - "one window's later record … still replaces its earlier one" passes on ee6a7287 too. It guards the old behaviour that should stay.
   - **The round-4 head under review, f76c3b65** (review r4). The same page files plus `vaultWrite.ts` were taken with `git show f76c3b65:…`, then restored.
     - With `CHECK_SOFT=1`, 10 SK checks fail, all in 2f f: the editor stayed open under each change, so later keys went onto the card (`"zzSome words more one two"`, then `"… mine after"`), and no copy kept the typed text or label. 102 checks pass, every check before 2f f among them.
     - The r4 unit tests, on a wrong result:
@@ -258,6 +297,7 @@ All runs went through the gate, one at a time.
 - **`windowPermissions.test.ts`.** It passes now. With 3d6e758's capability file it fails: 2 of its 6 tests.
 - **Type check, unit tests and related browser tests.**
   - `tsc --noEmit` exits 0.
+  - Review r5: vitest 409 of 409 in the same files plus every test file that hands off notes. `test-s1208-sk` 131 PASS lines. In its first r5 run, one g2 check read the board before the held save landed; the check now waits for the save, and the rerun passed. The same eleven related browser tests pass, with the same PASS counts as r4.
   - Review r4: vitest 402 pass in the same files plus `replayBase.test.ts`. `test-s1208-sk` 112 PASS lines. The same eleven related browser tests pass (82, 61, 48, 54, 72, 46, 65, 32, 49, 26 and 65 PASS lines). `test-drawing-commands` exited once with an unsettled await and no output, then passed 49 of 49 alone.
   - Review r4: one run's `test-canvas-cards` and `test-canvas-groups` failed because I edited page files while that job ran. Vite reloaded the test page, and the mock vault went with it. Rerun with the tree untouched, both pass.
   - Review r3: vitest 389 pass in `src/canvas`, `src/drawing`, `saveBarrier`, `fileOps`, `saveLoss`, `saveEpoch`, `saveBoundary` and `windowPermissions`. `saveEpoch`'s source check now looks for the canvas view's vault guard (`owned.echoing || !pageOwnsDisk()`), since the view compares the board instead of calling `deliverForeignChange`.
@@ -301,6 +341,10 @@ Feel was unchanged by the fixes. For the measured typing, menus, switching and s
 - The mixed board came back all CRLF (22 CRLF, 0 LF). That is the limit stated in r2 item 5.
 - Not done in the real app this time: the same rename with the board open. The explorer row of the board was off screen in this vault, and the scripted run stopped. The open-board path is covered by 2a, 2b and 2e in the browser and was seen in the real app in r1 (`d22`, `e3`). The session was stopped and nothing of this round was left running.
 
+**Review r5, in the real app.** The same run as r4's, on this tree, in the private headless sway, with real pointer and keys, and every click target looked up first. It passed every step. Connection points showed only on hover (0, then 1), and the drag from one saved `w → b`. The open board showed another program's new card. When the other program replaced the text being typed, the editor closed, the other text stayed, and "Words real" went into a copy. When it deleted the card being typed in, the card stayed deleted, and a copy kept "Second here". Each notice named its copy. The rename with the board open moved the board's card and both copies' cards to `R4/Target 2.md`. Five typed keys painted at a median of 10ms, at most 16ms, with no frame gap over 50ms.
+- The two-split cases (2f g) run in the browser suite, not in the real app: they need the board's saves held between two gestures, and the real app has no hook for that.
+- In the r5 run before this one, the session's Vite was still running after the run. `session.sh` kept the pid `$!` gave, which `setsid` may not be, and the leftover check did not match Vite's command line. That Vite, mine, did not hold the gate's lock; I stopped it by its pid. Earlier runs may have left one the same way. `session.sh` now keeps the server's own pid, stops it by pid and working directory on `down`, and closes the gate's lock fd before it starts anything. The rerun left nothing running.
+
 **Review r4, in the real app** (private headless sway, the r1 debug build since no Rust changed, page from this worktree's Vite, vault `/tmp/grove-s1208-sk-r4vault`). Real pointer and keys through vinput; "another program" is a Python script editing the board file, so the change comes through the backend's real watcher. Every click target was looked up first, and a target not found was logged and skipped. In the first run the board was opened with the quick switcher, which doesn't list it; every later step was skipped and nothing empty was sent. The run below opens it from the explorer.
 - **Hover-only control.** The text card's connection points are not shown (0) until the pointer is over the card (1). A drag from the right point to the other card saved the edge `w → b` on disk.
 - **Board open, another program adds a card.** The open, clean board showed the new card. The card on disk and the edge were kept.
@@ -313,14 +357,19 @@ Feel was unchanged by the fixes. For the measured typing, menus, switching and s
 **Review r3, in the real app.** Not rerun that round. The page's new paths are covered by 2e and 2f in the browser, and the gate's queue ran long. The scripted-click guard (`in.sh`) was checked against a scratch copy with an unreachable socket. An empty position, an off-screen one and a short drag are all refused before anything is sent, and nothing reached the input fifo.
 
 ## Net line change
-Against main 3d6e758, after review r4:
-- **Product code:** +676 / −50, net +626 (`canvas/view.ts` +138, `canvas/document.ts` +124, `fileOps.ts` +119, `ownedSave.ts` +94, `canvas/pending.ts` +88, `vaultWrite.ts` +33, `pathBarrier.ts` +16, `noteEditors.ts` +11, `main.ts` +2, `capabilities/default.json` +1).
-- **Tests:** +1,111 / −5 (`package.json`'s test script included).
-- **Day harness:** +307 / −10.
+Against main 3d6e758, after review r5:
+- **Product code:** +868 / −63, net +805 (`canvas/view.ts` +172, `canvas/document.ts` +197, `fileOps.ts` +126, `ownedSave.ts` +101, `canvas/pending.ts` +105, `vaultWrite.ts` +74, `pathBarrier.ts` +16, `noteEditors.ts` +11, `main.ts` +2, `capabilities/default.json` +1).
+- **Tests:** +1,376 / −7 (`package.json`'s test script included).
+- **Day harness:** +317 / −10.
 - **Docs:** this file and the findings.
-- Against r3's f76c3b65: product code +215 / −37.
+- Against r4's ee6a7287: product code +247 / −68, tests +280 / −17, harness +10.
 
 ## Full `npm test`
+Review r5: run through the gate on this tree, each step on its own.
+- **vitest:** 2250 of 2250 pass.
+- **Browser and node steps:** 4,936 PASS lines, `test-s1208-sk.mjs` included. Every step passes except the same four known ones (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`).
+- The tracked screenshots were restored with `git checkout -- rebuild/round*-shots`.
+
 Review r4: run through the gate on this tree, each step on its own.
 - **vitest:** 2245 of 2245 pass.
 - **Browser and node steps:** 4,917 PASS lines, `test-s1208-sk.mjs` included. Every step passes except the same four known ones (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`).
@@ -350,6 +399,10 @@ Review r2: run through the gate on this commit's tree, with this worktree's `nod
 - Review r3: another window's side was run in one page, with the real store, views and change listener, and the rename's news called as main.ts's hook calls it. It was not run with two real windows.
 - Review r3: in another window, if the board on disk also changed otherwise and arrives before the rename's news, the conflicted copy keeps the old path on its file card. The scan ran before the copy existed.
 - Review r3: a save whose base the page doesn't know (no view of the board has read it in this page) is written without a check, as before. Every view sets the base when it loads. Since r4 the base is handed off with the unsaved text at a quit or a vault switch, and the replay checks it the same way.
+- Review r5: two splits' edits of the same field of one card, both unsaved: the later edit's field wins on the board. When an editor is open on it, the other split's text stays and the editor's input goes into a copy.
+- Review r5: an edit made in one split on a card another split removed, unsaved, is dropped with the card (the removal was the later act), except an open editor's input, which is kept in a copy.
+- Review r5: two windows' independent handoff records make one conflicted copy. Which one lands on the board is the higher generation, which says nothing about which edit was later.
+- Review r5: a card with no `id` that changes path is not read as a move: the board is kept as a conflicted copy instead.
 - Review r4: an editor whose card or field another writer changed closes once its input is kept. With unsaved board text and a conflict on the same field, that makes two copies: one of the board's unsaved text, one of the editor's input.
 - Review r4: a drag or resize of a card another writer deleted during the gesture is not saved. The card stays deleted, and the gesture is not kept in a copy.
 - Review r4: when storage refuses a copy's record, the copy lives only in memory until its create lands. Closing the window in that time loses the copy, but the unsaved text stays in the page's own journal entry until then.

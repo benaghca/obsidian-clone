@@ -178,3 +178,61 @@ test("a handed-off board meets a board that only moved file cards: it is written
   expect(disk.get("C.canvas")).toBe(board("B.md", "first", "mine"));
   expect(kept).toEqual([]);
 });
+
+// S1208 SK review r5: two windows hand off independent edits of one board. A record's generation
+// is its own page's count, so neither may retire the other; the startup replay writes one over
+// its base and keeps the other as a conflicted copy.
+async function twoWindows(load: { second: () => Promise<unknown>; next: () => Promise<unknown> }, genFirst: number, genSecond: number) {
+  disk.set("D.canvas", board("A.md", "first"));
+  sealWrites();
+  setDirtyCapture(() => [{ path: "D.canvas", text: board("A.md", "first", "left"), gen: genFirst, base: board("A.md", "first") }]);
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  const second = (await load.second()) as VaultModule;
+  second.setDirtyCapture(() => [{ path: "D.canvas", text: board("A.md", "first", "right"), gen: genSecond, base: board("A.md", "first") }]);
+  expect(second.preserveAccepted("/vault-a")).toBe(true);
+  unsealWrites();
+  const next = (await load.next()) as VaultModule;
+  next.setBoardCopier?.(async () => false);
+  expect(await next.flushHandoff()).toBe(true);
+  const texts = [disk.get("D.canvas"), ...copies().map((path) => disk.get(path))].sort();
+  expect(texts).toEqual([board("A.md", "first", "left"), board("A.md", "first", "right")]);
+  expect(copies()).toHaveLength(1);
+  expect(await next.flushHandoff()).toBe(true);
+  expect(copies()).toHaveLength(1);
+}
+
+test("two windows hand off independent edits of one board: the later one does not retire the other (S1208 SK review r5)", async () => {
+  await twoWindows({
+    // @ts-expect-error Vite query instance: the second window
+    second: () => import("./vaultWrite.ts?window=independent-equal-second"),
+    // @ts-expect-error Vite query instance: the next start
+    next: () => import("./vaultWrite.ts?window=independent-equal-next"),
+  }, 1, 1);
+});
+
+test("two independent handoff records of one board both reach the next start: one is written, the other kept as a copy (S1208 SK review r5)", async () => {
+  await twoWindows({
+    // @ts-expect-error Vite query instance: the second window
+    second: () => import("./vaultWrite.ts?window=independent-older-second"),
+    // @ts-expect-error Vite query instance: the next start
+    next: () => import("./vaultWrite.ts?window=independent-older-next"),
+  }, 3, 1);
+});
+
+test("one window's later record of a board it wrote over still replaces its earlier one", async () => {
+  disk.set("E.canvas", board("A.md", "first"));
+  sealWrites();
+  setDirtyCapture(() => [{ path: "E.canvas", text: board("A.md", "first", "one"), gen: 1, base: board("A.md", "first") }]);
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  // @ts-expect-error Vite query instance: a second window that saw the first window's text
+  const second = (await import("./vaultWrite.ts?window=follow-second")) as VaultModule;
+  second.setDirtyCapture(() => [{ path: "E.canvas", text: board("A.md", "first", "one two"), gen: 2, base: board("A.md", "first", "one") }]);
+  expect(second.preserveAccepted("/vault-a")).toBe(true);
+  unsealWrites();
+  disk.set("E.canvas", board("A.md", "first", "one"));
+  // @ts-expect-error Vite query instance: the next start
+  const next = (await import("./vaultWrite.ts?window=follow-next")) as VaultModule;
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disk.get("E.canvas")).toBe(board("A.md", "first", "one two"));
+  expect(copies()).toEqual([]);
+});

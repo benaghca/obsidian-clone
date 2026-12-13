@@ -98,6 +98,8 @@ export interface OwnedSaves {
   held(path: string): string | null;
   /** The text a write of the path is sending now, or null (S1208 SK review r4). */
   sending(path: string): string | null;
+  /** How many of this page's saves of the board at `path` have landed (S1208 SK review r5). */
+  published(path: string): number;
 }
 
 function editorHook(owner: Owner): ViewHooks | null {
@@ -299,6 +301,11 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
     sending(path) {
       const owner = owners.get(path);
       return owner && !owner.dropped ? owner.sending : null;
+    },
+
+    published(path) {
+      const owner = owners.get(path);
+      return owner && !owner.dropped ? owner.published : 0;
     },
 
     held(path) {

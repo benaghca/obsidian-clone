@@ -638,6 +638,151 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
   await chord('w');
   await until(() => run((B3) => !ws.groups().some((g) => g.tabs.some((t) => t.viewFile === B3)), B3));
 
+  // 2f g. Review r5: one board in two splits. Edits in both splits before either is saved, a card
+  // typed into in one split after the other removed it, and the other split's save landing while
+  // an editor is open on a card it removed.
+  const B5 = 'SK5 board.canvas';
+  await run(async (B5, text) => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote(B5, text);
+    await ws.vault.refreshFiles();
+    await ws.open(B5);
+  }, B5, JSON.stringify({ nodes: [
+    { id: 'l', type: 'text', text: 'Left card', x: 0, y: 0, width: 240, height: 80 },
+    { id: 'r', type: 'text', text: 'Right card', x: 0, y: 160, width: 240, height: 80 },
+    { id: 'x', type: 'text', text: 'Shared card', x: 0, y: 320, width: 240, height: 80 },
+    { id: 'y', type: 'text', text: 'Other card', x: 0, y: 480, width: 240, height: 80 },
+  ], edges: [] }, null, '\t'));
+  const views5 = () => run((B5) => ws.groups().filter((g) => g.active.viewFile === B5).length, B5);
+  const at5 = (id, nth) => center(`.canvas-node[data-node-id="${id}"]`, nth);
+  const shown5 = (id) => run((id) => [...document.querySelectorAll('.canvas-view')].filter((v) => v.getBoundingClientRect().width > 0)
+    .sort((a, b) => a.getBoundingClientRect().x - b.getBoundingClientRect().x)
+    .map((v) => v.querySelector(`.canvas-node[data-node-id="${id}"]`)?.textContent.replace(/\s+/g, ' ').trim() ?? null), id);
+  const blank5 = (nth) => run((nth) => { const v = [...document.querySelectorAll('.canvas-view')].filter((el) => el.getBoundingClientRect().width > 0).sort((a, b) => a.getBoundingClientRect().x - b.getBoundingClientRect().x)[nth].getBoundingClientRect(); return { x: v.x + v.width - 40, y: v.y + v.height - 60 }; }, nth);
+  const hold5 = () => run((B5) => import('/src/canvas/pending.ts').then((m) => { window.__skHold5 = (p) => p === B5; m.holdCanvases(window.__skHold5); }), B5);
+  const release5 = () => run(() => import('/src/canvas/pending.ts').then((m) => m.releaseCanvases(window.__skHold5)));
+  const copies5 = () => run(() => import('/src/api.ts').then(async ({ api }) => {
+    await ws.vault.refreshFiles();
+    const found = ws.vault.files.filter((f) => f.path.startsWith('SK5 board (conflicted copy')).map((f) => f.path);
+    return Promise.all(found.map(async (path) => ({ path, board: JSON.parse(await api.readNote(path)) })));
+  }));
+  const pending5 = () => run(() => import('/src/canvas/pending.ts').then((m) => m.canvasesPending()));
+  check(await until(async () => !!(await at5('x', 0))), 'the fifth board is open');
+  await palette('Split right');
+  check(await until(async () => (await views5()) === 2 && !!(await at5('r', 1))), `the fifth board is in two splits (${await views5()})`);
+  await sleep(500);
+  // g1. A drag in the left split and typing in the right one, while saves are held.
+  await hold5();
+  const lFrom = await at5('l', 0);
+  if (lFrom) {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...lFrom });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...lFrom, button: 'left', buttons: 1, clickCount: 1 });
+    for (let i = 1; i <= 8; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: lFrom.x + i * 10, y: lFrom.y + i * 2, button: 'left', buttons: 1 }); await sleep(16); }
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: lFrom.x + 80, y: lFrom.y + 16, button: 'left', buttons: 0, clickCount: 1 });
+  } else check(false, 'the left card is on screen to drag');
+  await sleep(300);
+  const rAt = await at5('r', 1);
+  check(!!rAt, 'the right split shows its card to edit');
+  if (rAt) await double(rAt);
+  check(await until(inEditor), 'double-click edits a card in the right split');
+  await press('End');
+  await send('Input.insertText', { text: ' typed' });
+  await sleep(200);
+  await click(await blank5(1));
+  await sleep(300);
+  check(await pending5() && (await card(B5, 'l'))?.x === 0, `both edits are unsaved while saves are held (pending ${await pending5()})`);
+  await release5();
+  check(await until(async () => { const b = await cards(B5); return b?.nodes?.find((n) => n.id === 'l')?.x !== 0 && b?.nodes?.find((n) => n.id === 'r')?.text === 'Right card typed'; }, 80),
+    `two splits: the saved board has the left split's drag and the right split's typing (l.x ${(await card(B5, 'l'))?.x}, r ${JSON.stringify((await card(B5, 'r'))?.text)})`);
+  check(await until(async () => (await shown5('r')).every((t) => t?.includes('Right card typed')), 80), `both splits show the typed text (${JSON.stringify(await shown5('r'))})`);
+  // g2. The right split removes a card; the left one, drawn before that, has it, and the user
+  // types in it there. The typing is kept in a conflicted copy, and the card stays removed.
+  await hold5();
+  const xRight = await at5('x', 1);
+  if (xRight) { await click(xRight); await press('Backspace'); }
+  await sleep(300);
+  check((await shown5('x'))[1] === null && (await shown5('x'))[0] !== null, `the right split removed the card; the left one, not saved to, still shows it (${JSON.stringify(await shown5('x'))})`);
+  const xLeft = await at5('x', 0);
+  if (xLeft) await double(xLeft);
+  check(await until(inEditor), 'double-click edits that card in the left split');
+  await press('End');
+  await send('Input.insertText', { text: ' typed' });
+  check(await until(async () => !(await inEditor()), 80), 'the editor closes: the other split removed its card');
+  await send('Input.insertText', { text: ' more' });
+  await sleep(300);
+  await release5();
+  await until(async () => (await copies5()).length === 1, 80);
+  await until(async () => !(await pending5()) && !(await card(B5, 'x')), 80);
+  let kept5 = await copies5();
+  check(!(await card(B5, 'x')) && (await card(B5, 'r'))?.text === 'Right card typed' && kept5.length === 1 && kept5[0].board.nodes.find((n) => n.id === 'x')?.text === 'Shared card typed',
+    `the card stays removed, the board keeps the earlier edits, and the typing is kept in a conflicted copy (${kept5.map((c) => JSON.stringify(c.board.nodes.find((n) => n.id === 'x')?.text)).join(', ')})`);
+  await run((paths) => import('/src/api.ts').then(async ({ api }) => { for (const path of paths) await api.deletePath(path); await ws.vault.refreshFiles(); }), kept5.map((c) => c.path));
+  // g3. The right split removes another card, unsaved; the left split opens an editor on it; then
+  // the right split's save lands. The editor closes, and later keys go nowhere.
+  await sleep(400);
+  await hold5();
+  const yRight = await at5('y', 1);
+  if (yRight) { await click(yRight); await press('Backspace'); }
+  await sleep(300);
+  const yLeft = await at5('y', 0);
+  check(!!yLeft && (await shown5('y'))[1] === null, `the left split still shows the card the right one removed (${JSON.stringify(await shown5('y'))})`);
+  if (yLeft) await double(yLeft);
+  check(await until(inEditor), 'double-click edits it in the left split');
+  await release5();
+  check(await until(async () => !(await inEditor()), 80), 'the other split\'s save lands: the editor on the card it removed closes');
+  await send('Input.insertText', { text: 'zz' });
+  await sleep(700);
+  kept5 = await copies5();
+  check(!(await card(B5, 'y')) && (await shown5('y')).every((t) => t === null) && kept5.length === 0,
+    `the card stays removed in both splits, and nothing typed was copied (${JSON.stringify(await shown5('y'))}, ${kept5.length} copies)`);
+  await click(await blank5(1));
+  await chord('w');
+  await until(async () => (await views5()) === 1);
+  // g4. Storage refuses the conflicted copy's record, and its create is held: the editor stays
+  // open, detached from the board. Keys typed then are kept too, and a quit's save waits for them.
+  await run(() => {
+    window.__skSetItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (String(key).startsWith('grove.saveHandoff.') && String(value).includes('conflicted copy')) throw new DOMException('full', 'QuotaExceededError');
+      return window.__skSetItem.call(this, key, value);
+    };
+  });
+  await holdCreate();
+  const lAt4 = await at5('l', 0);
+  if (lAt4) await double(lAt4);
+  check(await until(inEditor), 'double-click edits the left card');
+  await press('End');
+  await send('Input.insertText', { text: ' four' });
+  await until(async () => (await card(B5, 'l'))?.text === 'Left card four', 80);
+  await run(async (B5) => {
+    const { api } = await import('/src/api.ts');
+    const board = JSON.parse(await api.readNote(B5));
+    board.nodes.find((n) => n.id === 'l').text = 'Peer left';
+    await api.writeNote(B5, JSON.stringify(board, null, '\t'));
+    ws.vault.written(B5);
+  }, B5);
+  check(await until(() => run(() => window.__skCreates > 0), 80), 'the copy is being created, and its create is held');
+  check(await inEditor(), 'with its record refused, the editor stays open until the copy lands');
+  await send('Input.insertText', { text: ' later' });
+  await press('Escape');
+  await sleep(300);
+  await run(() => { window.__skSaved = 'waiting'; import('/src/canvas/pending.ts').then((m) => m.saveCanvases()).then((ok) => { window.__skSaved = ok; }, () => { window.__skSaved = 'failed'; }); });
+  await sleep(500);
+  const waited = await run(() => window.__skSaved);
+  await run(() => window.__skCreated());
+  await until(() => run(() => window.__skSaved !== 'waiting'), 80);
+  const saved4 = await run(() => window.__skSaved);
+  await run(() => { Storage.prototype.setItem = window.__skSetItem; });
+  await until(async () => (await copies5()).length === 2, 80);
+  kept5 = await copies5();
+  const texts4 = kept5.map((c) => c.board.nodes.find((n) => n.id === 'l')?.text).sort();
+  check(waited === 'waiting' && saved4 === true && (await card(B5, 'l'))?.text === 'Peer left' && JSON.stringify(texts4) === JSON.stringify(['Left card four', 'Left card four later']),
+    `the save waits for the copies (${waited}, then ${saved4}); the board keeps the other text, and the copies hold what was typed, the later keys too (${JSON.stringify(texts4)})`);
+  await run((paths) => import('/src/api.ts').then(async ({ api }) => { for (const path of paths) await api.deletePath(path); await ws.vault.refreshFiles(); }), kept5.map((c) => c.path));
+  await click(await blank5(0));
+  await chord('w');
+  await until(async () => (await views5()) === 0);
+
   // 2d. Many boards and two quick renames: every board ends on the second name, and the rename
   // itself does not wait for them.
   const N = 150;
