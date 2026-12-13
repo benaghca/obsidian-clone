@@ -2900,7 +2900,166 @@ due time.
 - Files kept apart still have no automatic bound, by design. The warning and the documentation
   are the remedy.
 
+## Review r19 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r19.md` (static, of 24dc3238). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 372 passed, 0 failed, 7 ignored; r18's 375 test names, with the r18 retirement test replaced by `a_windows_capture_is_kept_whole_after_it_is_taken_in_on_linux`, plus the four new Linux tests (379; the new Windows test compiles in both Windows checks); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+The fix brief asks that a file be kept under a recoverable name whenever removing it cannot be
+proven safe. That is the one rule of this round:
+- **Kept files** (`KEPT = ".kept"`, `{n}.kept`). Linux now removes, after a check, only the time
+  records `clock`, `pending.at` and `pending.due`, which hold no note text.
+- Everything Linux retired by name in r18 is now moved to a kept file instead:
+  - an import's claim;
+  - the old name in the hard-link fallback;
+  - the second name of a file a stopped move left on both sides;
+  - a duplicate of a snapshot in a merge.
+- Kept files are:
+  - never listed, read, restored or removed automatically;
+  - kept apart from the budget and counted with the damaged files (`Leftover`, `report_apart`,
+    on both platforms);
+  - carried along by merges on both platforms;
+  - logged with their path (`kept_logged`);
+  - covered by the recovery instructions in WINDOWS.md.
+- The checks of r18 that could not be made race-free are gone: the late re-read before
+  retirement, the `nlink` shortcut, and `drop_name` for anything but records.
+
+**Blocker 1, a framed Linux import deleting the only capture.** After its text is published,
+or found byte for byte in a snapshot from the capture on, and the folder is flushed, the claim is
+moved whole to `{capture}.kept` of the history it went into (`move_free(…, KEPT)`). Nothing in
+the import unlinks. A snapshot or claim rewritten at any point leaves the original frame
+recoverable.
+
+Test (Linux, run): `a_windows_capture_is_kept_whole_after_it_is_taken_in_on_linux` (replaces the
+r18 retirement test). The matching snapshot is rewritten right after the import publishes (test
+step `import-published`). The frame survives byte for byte as one kept file, and a second
+maintenance takes nothing in again.
+
+**Blocker 2, pending times given to another body (Linux merge).** `merge_pending_body` treats a
+body and its times as one decision:
+- The identities of the destination's times are noted before its body moves out.
+- After the move those times are retired with `drop_name` against those identities, so times put
+  there meanwhile with another body stay.
+- The incoming body goes in only while the slot is free.
+- The incoming times are written only when the body now in the slot is the one just moved
+  (`ident_at`), never before.
+- An unreadable destination time no longer stops the move: the body is numbered now.
+
+Test (Linux, run): `a_pending_merge_never_gives_its_times_to_another_body_on_linux`.
+- A fresh body and times arrive, by rename, right after the destination's old body moves out
+  (test step `merge-body-out`).
+- The merge fails cleanly. The fresh body keeps its own times, the incoming body stays in the old
+  folder with its own, and the old destination body is a snapshot under its capture.
+- A maintenance pass with the incoming capture past retention publishes the fresh body under its
+  own capture.
+
+**Blocker 3, any second link taken as a completed publication.**
+- The `nlink > 1` shortcut in `import_entry` is gone; a framed body with a hard-linked backup is
+  taken in like any other.
+- A raw claim goes to a kept file instead of a snapshot only when its file is one of the
+  destination's own snapshots, checked by name and identity.
+- In `move_free`, a target that is already this very file sends the source to a kept file of the
+  destination. Nothing is removed in either case.
+- The fallback of `rename_noreplace_to` links, flushes the destination, renames the old name to a
+  kept file (`to_kept`), then flushes the source. It no longer unlinks.
+
+Tests (Linux, run):
+- `a_frame_with_another_link_is_still_taken_in_on_linux`: the frame is published under its
+  capture, and the backup outside the history is untouched.
+- `an_interrupted_move_is_finished_not_published_twice_on_linux` (updated): the leftover name is
+  now a kept file, the same file, and the text is in exactly one snapshot.
+
+**Should-fix 1, kept files hidden from recovery.**
+- `drop_name` now renames to a kept name (`to_kept`, `{n}.kept`). A replacement it cannot put back
+  stays there, logged with its full path; a stop after the rename leaves an ordinary kept file.
+- Kept files are counted (Linux and Windows `account_tree`), carried by merges (Linux
+  `merge_file`, Windows `merge_moving`), and documented under *Files kept apart* and *Finding a
+  note's history by hand*. The documentation says a kept file can hold raw text, a framed body
+  (read like a damaged file) or a time record.
+
+Test (shared, run on Linux): `files_kept_apart_never_push_snapshots_out_of_the_budget` now also
+holds a 64 KiB kept file.
+
+**Should-fix 2, check-then-unlink of symlinks in a merge.** A symlink or other entry that is not
+a file or folder is now left in the old folder, which is then kept. Nothing in a Linux merge
+unlinks by name except the time records through `drop_name`.
+
+**Should-fix 3, persistent failures blocking work.**
+- Windows recording: a pending body that cannot be held (busy, refused) is left, and the version is
+  published as a snapshot at once.
+- Windows pruning: a pending version it has to leave is taken out of the total, so it never makes
+  pruning remove a snapshot in its place.
+- Linux accounting reads the sizes of files kept apart through an `O_PATH` open (`entry_len`), so
+  an unreadable one stops nothing.
+- A Linux merge logs a subfolder or entry that fails (`merge_child`, `classify`) and goes on with
+  its siblings; the first error is returned at the end.
+- An unreadable destination time no longer stops the pending move (Blocker 2).
+
+Tests:
+- Linux, run: `an_unreadable_file_kept_apart_stops_no_maintenance_on_linux` (a mode-000 damaged
+  file).
+- Windows, compiled: `a_pending_body_that_cannot_be_held_does_not_stop_a_recording_on_windows`
+  (the slot opened with no sharing).
+
+**Should-fix 4, native Linux merges diverging from main.**
+- A snapshot that both histories hold byte for byte under the same number is listed once again,
+  as on main. Main removed the second copy; it now becomes a kept file outside the list and the
+  budget, so it can no longer push distinct text out.
+- The destination's own pending version becomes a snapshot only when neither the newest snapshot
+  nor the incoming version already holds its text, as on main. Otherwise it is a kept file.
+- What still differs from main is stated plainly here and in WINDOWS.md. Main removed those
+  duplicates, and copied snapshots before removing the old folder; this branch moves files and
+  keeps the duplicates as kept files.
+
+Test (Linux, run): `an_identical_snapshot_is_listed_once_after_a_merge_on_linux`.
+
+**Nit.** WINDOWS.md now says exactly where flushes happen: file moves in both folders; a whole
+subfolder moved with a plain rename, not flushed, as on main. It also says the log falls back to
+the bare file name when the system gives no folder path.
+
+Two older Linux tests (`a_windows_pending_body_is_taken_in_as_its_text_on_linux`,
+`windows_asides_survive_a_save_and_a_merge_on_linux`) asserted that no file in the folder starts
+with a frame header. They now check only snapshots for that, and that a kept frame exists, since
+the frames are kept by design.
+
+### Linux unchanged
+
+- Native recording, promotion, expiry and pruning are untouched.
+- Native merges list the same snapshots as on main, including the identical-duplicate and
+  pending cases above. They differ only in what they keep on disk: files main removed are now kept
+  files outside the list and the budget, and symlinks stay in the old folder.
+
+### Gaps
+
+- On Windows, the new test compiles in both checks but was not run.
+- Kept files accumulate where main removed files; most commonly, every Windows frame taken in on
+  Linux leaves one. They are counted, warned about past the history limit, and documented, but
+  never removed.
+- A Linux merge stopped after the incoming body moves in but before its times are written leaves
+  a body with no times. It never expires, and the budget can still remove it as the oldest.
+- A time record rewritten in place (same inode) during a merge can still be removed. Records hold
+  no note text.
+- Windows merge still leaves a source body it cannot hold in the old folder (preserved, not
+  merged).
+
 ## Line counts
+
+Review r19 commit against 24dc3238 (`git diff --numstat 24dc3238 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 61 | 29 |
+| `src-tauri/src/history.rs` (tests included) | 396 | 136 |
+| **total** | **457** | **165** |
+
+Net +292 for r19 (five new tests and one replaced; kept files instead of unproven removals), plus this notes file.
 
 Review r18 commit against 4695f012 (`git diff --numstat 4695f012 -- rebuild/app`):
 

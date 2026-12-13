@@ -296,30 +296,47 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     the old name meanwhile stays for a later pass. A file the import stops on, a read that fails
     included, stays under that name for the next pass to take in. An existing snapshot counts as
     the copy only when it is numbered at or after the capture and holds exactly those bytes, so a
-    copy never expires sooner than the capture would have. The folder is flushed to disk, and the
-    claimed file goes only while that snapshot is still the same file at its name, holding exactly
-    those bytes, and the claim is still the file read. Otherwise the claim stays, and the next pass
-    publishes the text afresh. A filesystem that refuses to flush a folder does not stop this.
+    copy never expires sooner than the capture would have. The folder is flushed to disk. The
+    claimed file is then never removed: no check Linux can make proves that the snapshot and the
+    claim stay as read until a removal. It is moved whole to a kept file, `{capture}.kept`, of the
+    history it was taken into (*Files kept apart*). A filesystem that refuses to flush a folder
+    does not stop this. Another name the same file has elsewhere (a hard-linked backup) changes
+    nothing: it is taken in like any other.
     An earlier Windows build's raw set-aside version has no capture time,
     so its own file is moved to a fresh snapshot numbered from when it is found. It is never
-    matched to an older snapshot, and a retry has nothing left to publish twice. New snapshots
+    matched to an older snapshot, and a retry has nothing left to publish twice. When its file is
+    already one of the history's snapshots, it goes to a kept file instead. New snapshots
     never replace a file. A file that fails the test above is moved whole to a damaged file, as
     Windows keeps one. A merge moves damaged files with the history.
   - *Merging on Linux.* A merge on Linux moves each snapshot into the new history, to its number
     or the next free one. It never copies a snapshot and then removes it, so a file rewritten or
-    replaced while the merge runs is never lost. The new history's own pending version is first
-    moved to a snapshot under its capture, then the old one's times are copied and its pending
-    version moved in, never over a file. The only files a merge removes are the time records
-    (`clock`, `pending.at`, `pending.due`). Each goes only while it is still the file read, and the
-    pending times only once the pending version has left the old folder. Before any removal by
-    name, Linux first renames the file aside in one step and checks the renamed file, so it
-    never removes a file put there after the check. One that is not the file judged goes back. A
-    file that arrives after the listing, or one put at a name just moved, stays in the old folder,
-    which is then kept. That folder's own maintenance later takes in any Windows files there.
-    Every move is flushed in both folders. On a filesystem without an atomic rename that never
-    replaces, a move is a link followed by that removal. A move stopped between the two leaves
-    one file under both names, and the next pass finishes it without publishing it twice. A file
-    that fails is logged and the rest go on.
+    replaced while the merge runs is never lost. As on main, a snapshot the new history already
+    holds byte for byte under the same number is not listed twice. On main it was removed. Here it
+    is kept whole as a kept file instead, outside the list and the budget.
+    The new history's own pending version is first moved to a snapshot under its capture. As on
+    main, it is not listed twice when the newest snapshot or the incoming version already holds
+    exactly its text: it then goes to a kept file. Its times are retired next, each only while it
+    is the file that was there with that version, so times put there meanwhile with another
+    version stay. The old folder's pending version then moves in only while the slot is free.
+    Its times are written only once it is in, never over another version's. A version that got
+    there first stays, and the old one stays in the old folder with its own times.
+    The only files a merge removes are the time records (`clock`, `pending.at`, `pending.due`),
+    which hold no note text. Each goes only while it is still the file read, and the pending times
+    only once the pending version has left the old folder. Before such a removal, Linux first
+    renames the record in one step to a kept name and checks the renamed file, so it never removes
+    a file put there after the check. One that is not the file judged goes back, or stays as a
+    kept file when its name was taken meanwhile; the log gives its path. A symlink or any other
+    entry that is not a file or folder is left in the old folder. A file that arrives after the
+    listing, or one put at a name just moved, stays in the old folder, which is then kept. That
+    folder's own maintenance later takes in any Windows files there.
+    A snapshot, pending version, damaged or kept file moved into the new history is flushed in
+    both folders. A whole subfolder the new history lacks is moved with a plain rename, not
+    flushed, as on main. On a filesystem without an atomic rename that never replaces, a file move
+    is a link, a flush of the new folder, then the old name renamed to a kept file, never removed.
+    That costs no space while both names are the same file. A move stopped between the link and
+    that rename leaves one file under both names. The next pass finds the new name and keeps the
+    old one as a kept file, without publishing it twice. A file or subfolder that fails is logged
+    and the rest go on.
     None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
     logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those
     as snapshots when they are text, otherwise as damaged files.
@@ -327,7 +344,9 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     anything until it is replaced or removed through that hold. A held version that fails the test
     above, however large, is moved to a damaged file first, and the recording goes on. One whose
     read fails is renamed, unread, to a set-aside name (`.pending.frame.old….tmp`). Every
-    sweep tries that file again, and the recording goes on. When the
+    sweep tries that file again, and the recording goes on. One that cannot be held at all
+    (another program has it open without sharing) is left as it is. That recording's version is
+    then published as a snapshot at once. When the
     newest snapshot already holds the text, that snapshot stays held until
     the pending version is gone. A new pending version, header and text in one file, replaces
     exactly the one held, or goes in only while there is none. The old one waits at a temporary
@@ -411,10 +430,12 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     one larger than any File recovery writes, is kept apart from the budget from the start, like
     the files below. One it has to leave stays counted, and the next one is
     tried instead. That covers a protected, busy, changed or unproven file, and one expiry left as
-    changed earlier in the same call. Files kept apart from the snapshots are left out of the
+    changed earlier in the same call. A pending version it has to leave, however, is taken out of
+    the total, so it never makes pruning remove a snapshot in its place. Files kept apart from the snapshots are left out of the
     budget altogether, on Windows and Linux. That means damaged files, set-aside versions not yet
-    taken back, an earlier build's raw `pending.snap` not yet moved, and on Linux a Windows
-    version not yet taken in. They never push snapshots out, and nothing removes them. Their count
+    taken back, an earlier build's raw `pending.snap` not yet moved, kept files, and on Linux a
+    Windows version not yet taken in. Linux reads their sizes without opening them, so one Grove
+    may not read stops nothing. They never push snapshots out, and nothing removes them. Their count
     and space are logged, with the history folder, on every maintenance that finds any, so their
     growth is visible. Removing them is up to you (*Files kept apart*). On a drive whose change times File recovery
     cannot use, nothing is ever removed this way, and the history grows past its budget. The total it remembers is let go
@@ -425,9 +446,14 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     are cleaned up. Clearing File recovery removes everything below its folder, each entry checked
     to be the one listed. Still by name: its `clock`, which is replaced and removed by name, and
     the earlier builds' records, which go with their pending version.
-  - *Files kept apart* (damaged files and set-aside versions) have no limit of their own. Each is
-    the whole file of a version that failed the test above or could not be read, so there is one
-    per failure, as large as that file. File recovery never removes one. Their number and space
+  - *Files kept apart* (damaged files, set-aside versions and kept files) have no limit of their
+    own. A damaged or set-aside file is the whole file of a version that failed the test above or
+    could not be read, so there is one per failure, as large as that file. A kept file,
+    `{number}.kept`, is a file File recovery could not prove safe to remove. On Linux that means a
+    Windows version taken in, whose text is then also a snapshot. It also means a snapshot both
+    histories of a merge held, the old name of a move stopped part way, or a file found at a time
+    record's name while that record was being retired. A merge carries kept files along, as it
+    does damaged ones. File recovery never removes one. Their number and space
     are logged on every maintenance pass. When they take more than the history's own size limit,
     each pass also logs a warning. To manage them, find them as described next, take out any text
     you want, and delete them. A set-aside version that the next pass would take in again should
@@ -444,10 +470,14 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     - its snapshots, `{number}.snap`, each the note's whole text, where the number is milliseconds
       since 1970;
     - `pending.frame` (Windows) or `pending.snap` (Linux) for the version waiting to be published;
-    - any damaged files, `{number}.damaged`, and set-aside versions, `.pending.….tmp`.
+    - any damaged files, `{number}.damaged`, kept files, `{number}.kept`, and set-aside versions,
+      `.pending.….tmp`.
 
-    The log gives each damaged file's full path as it is made, and maintenance logs their total.
-    To take the text out of one, open a copy in an editor that keeps bytes as they are:
+    The log names each damaged or kept file as it is made, with its full path when the system
+    gives the folder's path and with the bare file name otherwise. Maintenance logs their total.
+    A kept file holds what was found, as found. That may be a note's text, a Windows version with
+    its header, or a time record (a number alone), so read it the same way as a damaged file. To
+    take the text out of one, open a copy in an editor that keeps bytes as they are:
     - if it starts with a NUL byte and `grove-pending 1 `, it has a header. The header is that
       first line, up to and including the first newline, and the text is everything after it.
       The fields are `grove-pending`, the version `1`, the capture time, the due time, the
@@ -460,7 +490,9 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
       keep.
     - otherwise the whole file is the text.
 
-    Save what you take out as a note, then remove the damaged file. It is never removed for you.
+    Save what you take out as a note, then remove the damaged or kept file. It is never removed
+    for you. A kept file that holds a Windows version's header has had its text published as a
+    snapshot too, unless something changed that snapshot since, so check the note's history first.
   - *Names starting with `~`.* A note whose name starts with `~` has its history kept under the
     encoded name File recovery reads (`~~A.md` for `~A.md`). One an earlier Windows build wrote
     under the raw name is moved there the next time that note's history is read, written or moved,
