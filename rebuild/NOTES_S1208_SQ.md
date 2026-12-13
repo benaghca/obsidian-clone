@@ -580,3 +580,51 @@ All through the gate:
   - **Rerun alone through the gate:** failed once with the same symptom. Then, in one gated job, it passed 1 of 2 runs with this change and 2 of 2 with ad8cfd60's `pane.ts`.
   - I read this as the existing flake, not a regression, but I'm recording the counts as they are.
 - Screenshots the run rewrote were restored.
+
+## Review r7 fixes
+
+### Blocker: a workspace folder move re-enabled a request the watcher had made unsettled
+
+- **Cause:** a workspace move cleared the `unsettled` mark. In Sierra's burst (the note's new path removed, reported before the folder move, which matched only the old path), a later workspace mapping moved the request to that vacant path and re-enabled it. A new note made there would then be renamed.
+- **Fix (`shell/pane.ts`):** a workspace move no longer clears the mark. Once the watcher has seen the note's folder move before the workspace moved the request, the request stays unsettled. It ends at its turn, and an accepted name is told ("moved on disk").
+- **What still carries the title:** a move made in this window is mapped in `relocateHeld` after the backend reply, once the moved folder's pending saves have flushed. That is normally a few milliseconds, well before the watcher's report (100 ms quiet). The request has already followed by then, the report no longer matches its path, and it is never marked.
+
+### The trade-off
+
+- **Another window's folder move:** its watcher report here usually comes before its DONE. That now drops a waiting title with a notice, even when nothing else happened.
+- **This window's folder move:** this only happens if flushing the folder's saves outlasts the watcher's quiet period.
+- **Why accept it:** in both cases the pane can't tell a clean move from one where the new path was emptied and refilled in between. As the brief asks, I chose the safer behaviour: the user loses the name change, and is told which one, rather than risking a rename of another note.
+
+### Checks
+
+- **Tango (new):** Sierra's burst, then the workspace's folder move before the name's turn, then a new note at the new path. Result: the new note keeps its name, and "Couldn't rename "Tango" to "Tango two"…" is told.
+  - **On c11a75a3:** `SQT2/Tango two.md`, so the new note was renamed, with no notice.
+- **Romeo (new):** the other-window order, with the watcher report first and the workspace move before the name's turn. Result: nothing is renamed, the "moved on disk" notice is shown, and the tab shows `SQR2/Romeo.md`.
+  - **On c11a75a3:** `SQR2/Romeo two.md` with no notice. That was right for a clean move, but indistinguishable from Tango.
+- **Lima** now uses this window's real order: `renameFile` for the folder first, then the watcher report. It still carries the title to `SQArch/Lima two.md`, with the tab following, on both the new code and c11a75a3. Notices are now cleared before Enter (the nit).
+
+### Still open, logged for SK or the owner (unchanged)
+
+- The in-flight rename window needs file identity at the backend rename (`rename_path` with the expected file id).
+- The same applies to replacements reported only as a modify or create, or merged into the move's own batch.
+
+### Results
+
+All through the gate:
+- tsc 0.
+- `test-s1208-sq` 74/74.
+- With c11a75a3's `pane.ts` swapped in, exactly Romeo and Tango fail.
+
+**Net change:** `pane.ts` +11/−10 (the `unsettled` mark is no longer cleared, plus comments), `test-s1208-sq.mjs` +64/−5.
+
+**Real app** (private headless sway, debug build, Vite on 1447, real clicks and keys, the real watcher):
+- New note "Zulu" with a body. Then " two" and Enter, and " three" and Enter in a row, with typing after: `Inbox/Zulu two three.md`, with the typing in the body.
+- The title reads "Zulu two three", with no notice and no title error.
+- The harness was stopped afterwards.
+
+**Full run** (every `test` and `posttest` command plus tsc, through the gate): **133/137**.
+- vitest: 148 files / 2253 tests.
+- test-s1208-sq: pass.
+- test-bases-card-links: passed this time.
+- **Failures:** the four known on main (test-r27a, test-r27g, test-canvas-notes, test-math).
+- Screenshots the run rewrote were restored.

@@ -345,26 +345,26 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   const kiloList = await files(), kiloTold = await noticeText();
   check(kiloList.includes(kilo) && !kiloList.includes(dir(k0) + 'Kilo two.md') && !kiloAsked.some(([from]) => from === kilo) && /Couldn't rename/.test(kiloTold), `the running rename's own note replaced on disk: the name queued behind it is not given to the new file (asked ${JSON.stringify(kiloAsked)}, notice "${kiloTold}")`);
 
-  // Another window moves a folder (its watcher report arriving before its DONE) while a name
-  // accepted for a note in it waits: the name follows the folder.
+  // This window moves a folder (the workspace is told in the backend reply's turn, its watcher
+  // report comes after) while a name accepted for a note in it waits: the name follows the folder.
   await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQF/Lima.md', 'Lima.\n'); await ws.vault.refreshFiles(); });
   const l0 = await newTitled('Lima wait');
   await slowRenames(1500, '', l0);
   await blurTitle();
   await run(async () => { const tab = ws.active; await ws.open('SQF/Lima.md'); if (ws.active !== tab) throw new Error('the tab was not reused'); });
+  await clearNotices();
   await titleEnd();
   await typeKeys(' two');
   await press('Enter');
-  await clearNotices();
   await run(async () => {
-    ws.vault.onChanged('rename', ['SQF', 'SQArch']);
     const { renameFile } = await import('/src/fileOps.ts');
     await renameFile(ws, 'SQF', 'SQArch');
+    ws.vault.onChanged('rename', ['SQF', 'SQArch']);
   });
   await sleep(2500);
   await run(() => window.__sqUnpatch());
   const lima = await files(), limaTold = await noticeText(), limaTab = await run(() => ws.active.path);
-  check(lima.includes('SQArch/Lima two.md') && !lima.some((f) => f.startsWith('SQF/')) && !limaTold && limaTab === 'SQArch/Lima two.md', `a folder moved (reported on disk first) carries the accepted name with it, and the tab shows the renamed note (${JSON.stringify(lima.filter((f) => /Lima/.test(f)))}, tab ${limaTab}, notice "${limaTold}")`);
+  check(lima.includes('SQArch/Lima two.md') && !lima.some((f) => f.startsWith('SQF/')) && !limaTold && limaTab === 'SQArch/Lima two.md', `a folder moved in this window carries the accepted name with it, and the tab shows the renamed note (${JSON.stringify(lima.filter((f) => /Lima/.test(f)))}, tab ${limaTab}, notice "${limaTold}")`);
 
   // This pane's rename followed but not yet finished (its last step held), a second name accepted
   // behind it, then the note renamed from elsewhere: that later rename stays, the first is not
@@ -590,6 +590,65 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   await run(() => window.__sqUnhold());
   const wList = await files(), reusedTold = await noticeText(), reusedTwo = w0.replace(/\.md$/, ' two.md');
   check(wList.includes(reusedTwo) && !wList.includes(w0) && !reusedTold, `a note made at the old path of a rename still finishing is judged at its own path (${JSON.stringify(wList.filter((f) => f.startsWith(w0.slice(0, -3))))}, notice "${reusedTold}")`);
+
+  // ---- Review r7.
+  // A folder moved where the watcher reports it before the workspace is told (another window's
+  // move, its DONE later), the workspace's move arriving before the waiting name's turn: the pane
+  // can't tell that the note is still the one at the new path, so nothing is renamed, and that is
+  // told. The tab shows the note at its new path.
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQR/Romeo.md', 'Romeo body.\n'); await ws.vault.refreshFiles(); });
+  const r0 = await newTitled('Romeo wait');
+  await slowRenames(1500, '', r0);
+  await clearNotices();
+  await blurTitle();
+  await run(async () => { const tab = ws.active; await ws.open('SQR/Romeo.md'); if (ws.active !== tab) throw new Error('the tab was not reused'); });
+  await titleEnd();
+  await typeKeys(' two');
+  await press('Enter');
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const { movedPath } = await import('/src/paths.ts');
+    await api.renamePath('SQR', 'SQR2');
+    ws.vault.onChanged('rename', ['SQR', 'SQR2']);
+    await ws.followMove((p) => movedPath(p, 'SQR', 'SQR2'));
+  });
+  await sleep(2500);
+  await run(() => window.__sqUnpatch());
+  const romeo = await files(), romeoTold = await noticeText(), romeoTab = await run(() => ws.active.path);
+  check(romeo.includes('SQR2/Romeo.md') && !romeo.some((f) => /Romeo two/.test(f)) && romeoTab === 'SQR2/Romeo.md' && /Couldn't rename "Romeo" to "Romeo two"\..*moved on disk/.test(romeoTold), `a folder move seen on disk before the workspace is told: the waiting name is dropped and told, and the tab follows the note (${JSON.stringify(romeo.filter((f) => /Romeo/.test(f)))}, tab ${romeoTab}, notice "${romeoTold}")`);
+
+  // Sierra's burst (the note's new path removed, reported before the folder move) and then the
+  // workspace's move of the folder before the waiting name's turn, then a new note at the new path:
+  // the new note keeps its name, and the accepted name's failure is told.
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQT/Tango.md', 'Tango.\n'); await ws.vault.refreshFiles(); });
+  const t0 = await newTitled('Tango wait');
+  await slowRenames(1500, '', t0);
+  await clearNotices();
+  await blurTitle();
+  await run(async () => { const tab = ws.active; await ws.open('SQT/Tango.md'); if (ws.active !== tab) throw new Error('the tab was not reused'); });
+  await titleEnd();
+  await typeKeys(' two');
+  await press('Enter');
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const { movedPath } = await import('/src/paths.ts');
+    await api.renamePath('SQT', 'SQT2');
+    await api.deletePath('SQT2/Tango.md', true);
+    ws.vault.onChanged('remove', ['SQT2/Tango.md']);
+    ws.vault.onChanged('rename', ['SQT', 'SQT2']);
+    await ws.followMove((p) => movedPath(p, 'SQT', 'SQT2'));
+  });
+  await sleep(300);
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('SQT2/Tango.md', 'Someone else.\n');
+    ws.vault.onChanged('create', ['SQT2/Tango.md']);
+    await ws.vault.refreshFiles();
+  });
+  await sleep(2700);
+  await run(() => window.__sqUnpatch());
+  const tango = await files(), tangoTold = await noticeText();
+  check(tango.includes('SQT2/Tango.md') && !tango.some((f) => /Tango two/.test(f)) && /Couldn't rename "Tango" to "Tango two"/.test(tangoTold), `the note's new path removed on disk before the workspace moves its folder: a new note there keeps its name, and the accepted name's failure is told (${JSON.stringify(tango.filter((f) => /Tango/.test(f)))}, notice "${tangoTold}")`);
 
   // The note renamed again from elsewhere (the file list, another pane or window) while a name
   // accepted here waits: the later rename wins, nothing renames it back.
