@@ -82,6 +82,17 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
       fieldRight: field ? Math.round(field.getBoundingClientRect().right - sizer.left) : null,
       // The table's strip reaches into the pane's side margin, never past it.
       tableOver: table ? Math.round(table.getBoundingClientRect().right - (vc.getBoundingClientRect().left + vc.clientWidth)) : null,
+      // The table is wider than its strip, and scrolling the strip to its end brings the last
+      // column's cells fully into the strip's view.
+      tableReach: table ? (() => {
+        const before = table.scrollLeft, wide = table.scrollWidth > table.clientWidth + 1;
+        table.scrollLeft = table.scrollWidth;
+        const strip = table.getBoundingClientRect(), padR = parseFloat(getComputedStyle(table).paddingRight);
+        const cells = [...table.querySelectorAll('tr')].map((tr) => tr.lastElementChild).filter(Boolean).map((c) => c.getBoundingClientRect());
+        const reached = cells.length > 0 && cells.every((c) => c.left >= strip.left - 1 && c.right <= strip.right - Math.min(padR, 0) + 1);
+        table.scrollLeft = before;
+        return { wide, reached, scrollW: table.scrollWidth, clientW: table.clientWidth };
+      })() : null,
       pills: props ? [...props.querySelectorAll('.property-pill')].map((p) => Math.round(p.getBoundingClientRect().height)) : [],
       // Whether the tags value sits beside its name (one row) or under it.
       beside: props ? (() => { const row = [...props.querySelectorAll('.property')].find((r) => r.querySelector('.property-pill')); return Math.abs(row.querySelector('.property-value').getBoundingClientRect().top - row.querySelector('.property-key').getBoundingClientRect().top) < 8; })() : null,
@@ -113,6 +124,7 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
       check(m.propsRight <= m.sizer + 1 && m.fieldRight <= m.sizer + 1, `${width}px, ${m.mode}: the Properties rows and their number field fit (${m.propsRight}px, field ${m.fieldRight}px)`);
       check(m.pills.length === 2 && m.pills.every((h) => h <= 30) && m.beside === false, `${width}px, ${m.mode}: the tags go under their name, each pill whole on one line (pill heights ${m.pills})`);
       check(m.tableOver !== null && m.tableOver <= 0, `${width}px, ${m.mode}: a wide table scrolls inside its own strip, within the pane (${m.tableOver}px past it)`);
+      check(m.tableReach?.wide && m.tableReach.reached, `${width}px, ${m.mode}: the table overflows its strip and its last column scrolls fully into view (${JSON.stringify(m.tableReach)})`);
       await toggleMode();
     }
   }
@@ -152,4 +164,69 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   await run(() => window.__sqUnpatch());
   check(/cm-content/.test(after.focus) && after.body === 'Body text', `Enter during a rename moves to the body at once: the typed line is the note's text (${JSON.stringify(after)})`);
   check(after.path === created.replace(/[^/]*$/, 'Plan title.md') && after.title === 'Plan title', `and the note is named as typed, nothing more (${after.path}, from ${created})`);
+
+  // ---- Review r1: renames from the title are bound to their note, tab and pane.
+  const typeKeys = async (text) => { for (const ch of text) { await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }); } };
+  const files = () => run(() => ws.vault.fileRefs().map((f) => f.path));
+  const slowRenames = () => run(async () => {
+    const { api } = await import('/src/api.ts');
+    const rename = api.renamePath;
+    window.__renames = [];
+    api.renamePath = (from, to) => { window.__renames.push([from, to]); return new Promise((done) => setTimeout(done, 400)).then(() => rename(from, to)); };
+    window.__sqUnpatch = () => (api.renamePath = rename);
+  });
+  const blurTitle = () => run(() => document.querySelector('.mod-active .inline-title').dispatchEvent(new FocusEvent('blur')));
+  const newTitled = async (name) => {
+    await chord('n');
+    let ok = false;
+    for (let i = 0; i < 30 && !ok; i++) { await sleep(100); ok = await run(() => document.activeElement?.classList.contains('inline-title')); }
+    await typeKeys(name);
+    return run(() => ws.active.path);
+  };
+  const dir = (path) => path.replace(/[^/]*$/, '');
+
+  // A tab reused for another note while renames are queued: the queued one is dropped, and the
+  // other note keeps its name (the queue took the tab's new path and renamed it).
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQ Other.md', 'Other note.\n'); await ws.vault.refreshFiles(); });
+  const a = await newTitled('Alpha one');
+  await slowRenames();
+  await blurTitle();
+  await typeKeys(' more');
+  await blurTitle();
+  await run(async () => { const tab = ws.active; await ws.open('SQ Other.md'); if (ws.active !== tab) throw new Error('the tab was not reused'); });
+  await sleep(1500);
+  const asked = await run(() => window.__renames);
+  await run(() => window.__sqUnpatch());
+  const reused = await files();
+  // (A blur the navigation brings later renamed it back on 0af0e34c, so the requests are checked, not only the files.)
+  check(!asked.some(([from]) => from === 'SQ Other.md') && reused.includes('SQ Other.md') && reused.includes(dir(a) + 'Alpha one.md'), `a tab reused for another note: that note is never renamed, the queued rename is dropped (renames asked: ${JSON.stringify(asked)})`);
+
+  // A rename landing while the title is typed in again keeps the newer draft and its caret.
+  const b = await newTitled('Beta');
+  await slowRenames();
+  await blurTitle();
+  await typeKeys(' gamma');
+  await sleep(900);
+  const draft = await run(() => { const t = document.querySelector('.mod-active .inline-title'), sel = getSelection(), r = sel.rangeCount ? sel.getRangeAt(0) : null; let caret = -1; if (r && r.collapsed && t.contains(r.startContainer)) { const pre = document.createRange(); pre.selectNodeContents(t); pre.setEnd(r.startContainer, r.startOffset); caret = pre.toString().length; } return { path: ws.active.path, text: t.textContent, focused: document.activeElement === t, caret, invalid: t.getAttribute('aria-invalid') }; });
+  await run(() => window.__sqUnpatch());
+  check(draft.path === dir(b) + 'Beta.md' && draft.text === 'Beta gamma' && draft.focused && draft.caret === 'Beta gamma'.length && draft.invalid !== 'true', `the rename to "Beta" lands under a newer draft: the draft and its caret stay (${JSON.stringify(draft)})`);
+  await press('Enter');
+  await sleep(500);
+  check(await run(() => ws.active.path) === dir(b) + 'Beta gamma.md', 'and Enter then names the note as the draft says');
+
+  // A split closed with a rename queued behind a slow one: nothing is renamed after it closed (the
+  // closed split kept its last tab active, still showing a note that exists).
+  await run(() => grove.run('workspace:split-vertical'));
+  await sleep(400);
+  const groupsBefore = await run(() => ws.layout.groups().length);
+  const c1 = await newTitled('Gone one');
+  await slowRenames();
+  await blurTitle();
+  const c2 = await newTitled('Gone two');
+  await blurTitle();
+  await run(() => ws.closeTabs([...ws.activeGroup.tabs]));
+  await sleep(1500);
+  await run(() => window.__sqUnpatch());
+  const closed = await files();
+  check(await run(() => ws.layout.groups().length) === groupsBefore - 1 && closed.includes(dir(c1) + 'Gone one.md') && !closed.some((f) => f.endsWith('Gone two.md')) && closed.includes(c2), `a split closed with a rename queued: no rename after it closed (${JSON.stringify(closed.filter((f) => /Gone|Untitled/.test(f)))}, from ${c1}, ${c2})`);
 });

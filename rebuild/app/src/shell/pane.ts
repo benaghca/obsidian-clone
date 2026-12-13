@@ -15,6 +15,7 @@ import { duration, easing } from "../motion";
 import type { GraphView } from "../graph/view";
 import { baseViews, canvasViews, drawingViews, graphViews, preloadKinds } from "../viewLoad";
 import { renameError, renameFile } from "../fileOps";
+import { sourceVault } from "../vaultRoot";
 import { EditorView } from "@codemirror/view";
 import { editAt, readingMode } from "../editor/render";
 import { MEDIA_PLAY_FAIL, mediaFailText } from "../media";
@@ -441,6 +442,17 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     // ----- note view -----
     const title = h("div", { class: "inline-title", contenteditable: "plaintext-only", spellcheck: "false", "aria-label": "Note title" });
     let titlePath: string | null = null;
+    // A rename asked for from the title: bound to the note and vault it was typed for. Its path
+    // follows that note's confirmed moves (the rename itself included).
+    type TitleRename = { tab: Tab; path: string; vault: string; text: string };
+    const titleRenames = new Set<TitleRename>();
+    let disposed = false;
+    const stopRenameMoves = ws.onMove((swap) => {
+      for (const r of titleRenames) r.path = swap(r.path);
+      // The note shown moved (its title's own rename, say) while its title is typed in again: it
+      // is still the same note, so the newer draft, its caret and its check stay.
+      if (titlePath && document.activeElement === title) titlePath = swap(titlePath);
+    });
     const sizer = h("div", { class: "markdown-sizer" }, title, ws.editors.viewOf(group).dom);
     const scroller = h("div", { class: "view-content" }, sizer);
 
@@ -796,26 +808,37 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       getSelection()?.addRange(range);
     }
 
-    // Renames run one after another, each with the name as it was when asked for, and only for the
-    // tab it was typed for. A blur (the window losing focus, an input method's window, another
-    // keyboard) starts one while the title is still focused, and Enter must not wait for it.
+    // Renames run one after another, each with the name as it was when asked for. A blur (the window
+    // losing focus, an input method's window, another keyboard) starts one while the title is still
+    // focused, and Enter must not wait for it. Each runs only while this pane is open, the vault is
+    // the same, and its tab is still here, active and showing its note: a tab reused for another
+    // note, closed, or left in a closed split drops it.
     let committing: Promise<unknown> = Promise.resolve();
+    const showing = (r: TitleRename) => !disposed && group.active === r.tab && r.tab.path === r.path;
     function commitTitle(text = title.textContent ?? "") {
       const tab = group.active;
+      if (!tab.path) return Promise.resolve(false);
+      const r: TitleRename = { tab, path: tab.path, vault: sourceVault(), text };
+      titleRenames.add(r);
       const run = committing.then(async () => {
-        const path = tab.path;
-        if (!path || group.active !== tab) return false;
+        if (!showing(r) || ws.layout.groupOf(tab) !== group || sourceVault() !== r.vault) return false;
         try {
-          await renameFile(ws, path, text);
-          const name = tab.path ? noteName(tab.path) : "";
-          // A title still being typed in keeps its draft. The same text again would drop a
+          await renameFile(ws, r.path, text);
+          if (!showing(r)) return false;
+          // Only the draft that asked for this rename takes its result: a title being typed in
+          // again keeps its newer text, caret and check. The same text again would drop a
           // selection a newer rename just made.
-          if (document.activeElement !== title && title.textContent !== name) title.textContent = name;
-          fieldError(title, "");
+          const name = noteName(r.path);
+          if (document.activeElement !== title) {
+            if (title.textContent !== name) title.textContent = name;
+            fieldError(title, "");
+          } else if (title.textContent === text) fieldError(title, "");
           return true;
         } catch (err) {
-          if (group.active === tab) fieldError(title, String(err instanceof Error ? err.message : err), cancelTitle);
+          if (showing(r) && title.textContent === text) fieldError(title, String(err instanceof Error ? err.message : err), cancelTitle);
           return false;
+        } finally {
+          titleRenames.delete(r);
         }
       });
       committing = run;
@@ -883,6 +906,9 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       holdColumn,
       focusTitle,
       dispose() {
+        disposed = true;
+        stopRenameMoves();
+        titleRenames.clear();
         fieldError(title, "");
         hold?.cancel();
         backlinks?.setActive(false);

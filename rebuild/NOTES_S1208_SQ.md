@@ -167,3 +167,58 @@ In `rebuild/app`:
 - **The `>`, `[` and `]` characters** are still accepted in a file name (SO's note). That check is in `fileOps.ts` (`renameError`), which is SK's open file.
 - **test-bases-card-links is intermittent on main:** its `scrollTo` helper can run before the card is drawn. Steps: run `node scripts/test-bases-card-links.mjs` a few times on 3f02350f.
 - **Not built:** S2 waits on the owner. Nothing in SK, RY, SF, SN, SO or SP files was changed. The rename's own code in `fileOps.ts` is untouched; only its caller in `pane.ts` changed.
+
+## Review r1 fixes
+
+The Codex review of 0af0e34c (`REVIEW_SQ_r1.md`) failed the round on the title queue. All findings are fixed in `shell/pane.ts` (+37/−11), each with a check in `scripts/test-s1208-sq.mjs` (+77).
+
+### Blocker: a queued title could rename a different note
+
+- **Cause:** a queued request kept only the tab. Opening another note reuses the tab object (`workspace.ts` sets `tab.path`), so the request read the new note's path and renamed it.
+- **Fix:** each request is now bound to the note's path and the vault (`sourceVault()`) it was typed for.
+  - Its path follows that note's confirmed moves, through `ws.onMove`, so a rename queued behind the note's own rename still applies.
+  - It runs only while its tab is active, in this pane, and still showing that path. A tab that moved on to another note drops it.
+- **Check:** delay renames 400ms, blur the title ("Alpha one"), type " more", blur again, then open `SQ Other.md` in the same tab. The test asserts the tab was reused, and that no rename was asked for `SQ Other.md`.
+  - **On 0af0e34c:** `SQ Other.md → Alpha one more.md` was asked for. A later blur then renamed it back, which is why the check reads the requests, not only the files.
+
+### Should-fix 1: a finished rename erased a newer draft
+
+- **Cause:** when the note's rename landed, the pane saw a new path and replaced the focused title's text with the old name. It also cleared the draft's check and put the caret at the start.
+- **Fix:**
+  - While the title is focused, the pane's record of the shown path follows the note's moves, so the same note's rename is not a new path. The draft, its caret and its check stay.
+  - A rename's result is applied only to the draft that asked for it. An unfocused title takes the new name; a focused one keeps a newer draft, and its error is shown only if the text is still what was asked for.
+- **Check:** rename to "Beta" held 400ms, then " gamma" typed in the still-focused title. After the rename lands, the note is `Beta.md`, the title still reads `Beta gamma` with the caret at its end, and nothing is flagged. Enter then names it `Beta gamma.md`.
+  - **On 0af0e34c:** `Beta`, caret 0.
+
+### Should-fix 2: a queued rename outlived a closed split
+
+- **Cause:** a closed split's group keeps its last tab as `active`, and disposing the pane left the queue running.
+- **Fix:**
+  - Disposing the pane marks it closed, stops its move listener and drops its pending requests.
+  - A request also checks, before it starts, that its tab is still in this pane's group (`ws.layout.groupOf(tab) === group`).
+  - Late results after closing change nothing on screen.
+- **Check:** split, then in the new split's tab name a note "Gone one", with its rename held. Ctrl+N gives a second note, named "Gone two" and blurred. Close the split's tabs.
+  - **Result:** the split is gone, "Gone one.md" exists, and the second note keeps its `Untitled 1.md` name.
+  - **On 0af0e34c:** "Gone two.md".
+
+### Nit: the table check
+
+At 270 and 220px in both modes, the test now also checks that the table is wider than its strip, and that scrolling the strip to its end shows every row's last cell inside it.
+
+### Checks
+
+All through the gate, one at a time:
+- tsc 0.
+- `test-s1208-sq` 51/51.
+- With 0af0e34c's `pane.ts` swapped in, it fails exactly the four new title checks (reused tab, draft, Enter after it, closed split).
+
+**Real app** (private headless sway, debug build, Vite on 1447, real keys and clicks):
+- SO's sequence (Week board, Split right, a click in the left pane, Ctrl+N, `> [!note] Call` Enter `Bring the plan.` …) still gives `Inbox/> [!note] Call.md` with the body as typed.
+- Ctrl+N, then "Second" and " take" typed as separate bursts, then Ctrl+O to `Sourdough` at once while the rename runs: the new note is `Inbox/Second take.md`, and `Notes/Sourdough.md` keeps its name.
+
+**Full run** (every `test` and `posttest` command plus tsc, through the gate): **132/137** exit 0.
+- vitest: 148 files / 2253 tests.
+- test-s1208-sq and test-bases-kanban-move: pass.
+- **Failures:**
+  - Known on main: test-r27a, test-r27g, test-canvas-notes and test-math.
+  - test-bases-card-links: intermittent. It fails on 3f02350f too, as noted above.
