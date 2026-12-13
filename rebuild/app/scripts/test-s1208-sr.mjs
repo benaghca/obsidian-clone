@@ -8,7 +8,9 @@
 //    wrapped lines and Markdown Home move as before. The arrow lands at the caret's horizontal goal,
 //    in pixels, as CodeMirror's own arrows aim (reviews r2 and r3), and blocks.ts keeps its own entry
 //    into tables, math and callouts exactly where that entry acts (reviews r2 and r3). At a wrap
-//    point the caret keeps the side it was measured on (review r4).
+//    point the caret keeps the side it was measured on (review r4). A move CodeMirror makes to visible
+//    text beside an embed is kept; only a skip past its line or a landing in its drawing is repaired
+//    (review r5).
 // 2. In Reading view, a link that scrolls under a still pointer (PageDown with the pointer resting
 //    over the note) opened its page preview, because the engine sends a move at the same spot after
 //    a scroll. Only a real move opens one now.
@@ -278,6 +280,43 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   check(edgeAt.line[0] === wrapEmbedFrom && edgeAt.rows > 1 && edgeAt.onRow && edgeAt.nearest && edgeEnd && edgeAt.assoc === -1
     && edgeTyped === wrapEmbedDoc.slice(0, edgeAt.head) + 'Z' + wrapEmbedDoc.slice(edgeAt.head) && same(edgeExtend.map((r) => r.slice(0, 2)), [[3, edgeAt.head]]),
     `ArrowDown with the goal at the right edge onto an embed whose source wraps lands at the end of its first row (the wrap offset, drawn there), and typing and Shift+ArrowDown use that offset (${JSON.stringify({ edgeAt, edgeEnd, edgeTyped: edgeTyped.slice(edgeAt.head - 8, edgeAt.head + 9), edgeExtend })})`);
+
+  // Guards (review r5): a move CodeMirror makes to visible text is kept, even beside an embed nobody
+  // is on. From the first visual row of a wrapped paragraph above an embed, ArrowDown and
+  // Shift+ArrowDown go to its second row; from the last row of one below an embed, ArrowUp goes to the
+  // row above; and from a line above "text before ![[Other]]", ArrowDown lands in that text. Each is
+  // compared with CodeMirror's own move for the caret, measured in the page before the key.
+  const native = (head, forward) => run((head, forward) => {
+    const ES = ws.view.state.selection.constructor;
+    return ws.view.moveVertically(ES.cursor(head), forward).head;
+  }, head, forward);
+  await reset(paraDoc, 2);
+  const rowDownNative = await native(2, true);
+  await press('ArrowDown');
+  const rowDown = (await ranges())[0];
+  await reset(paraDoc, 2);
+  await press('ArrowDown', 8);
+  const rowDownExtend = (await ranges())[0];
+  const upDoc = `![[Other]]\n${para}\nafter`;
+  const upPara = upDoc.indexOf('word0');
+  await reset(upDoc, upPara);
+  const upLastRow = await run((from) => {
+    const ES = ws.view.state.selection.constructor, line = ws.view.state.doc.lineAt(from);
+    return ws.view.moveToLineBoundary(ES.cursor(line.to, -1), false).head;
+  }, upPara);
+  await select([[upLastRow + 2, upLastRow + 2]]);
+  const rowUpNative = await native(upLastRow + 2, false);
+  await press('ArrowUp');
+  const rowUp = (await ranges())[0];
+  const besideDoc = 'intro line here\ntext before ![[Other]]\nafter';
+  await reset(besideDoc, 3);
+  const besideNative = await native(3, true);
+  await press('ArrowDown');
+  const beside = (await ranges())[0];
+  check(rowDownNative > 2 && rowDownNative < para.length && rowDown[1] === rowDownNative && same(rowDownExtend.slice(0, 2), [2, rowDownNative])
+    && rowUpNative > upPara && rowUpNative < upLastRow && rowUp[1] === rowUpNative
+    && besideNative > 16 && besideNative < besideDoc.indexOf('!') && beside[1] === besideNative,
+    `beside an embed no caret is on, ArrowDown from a wrapped paragraph's first row goes to its second row (Shift too), ArrowUp from its last row goes to the row above, and ArrowDown onto "text before" text lands in that text, as CodeMirror moves them (${JSON.stringify({ rowDownNative, rowDown, rowDownExtend, upLastRow, rowUpNative, rowUp, besideNative, beside })})`);
 
   // Where blocks.ts's entry does not act (it takes only a plain arrow from an empty main caret), the
   // caret above the embed is still repaired, and the range above the table moves as CodeMirror moves it.

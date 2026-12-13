@@ -25,7 +25,7 @@ import { EditorSelection, findClusterBreak, type Line, Prec, type SelectionRange
 import { type EditorView, keymap } from "@codemirror/view";
 import { blockAhead } from "./blocks";
 import { markdownHome } from "./format";
-import { noteEmbedDrawnOn } from "./livePreview";
+import { noteEmbedDrawnOn, noteEmbedsReplacing } from "./livePreview";
 
 /** `moveByLineBoundary` from @codemirror/commands, which its Home and End run for each range. */
 function nativeBoundary(view: EditorView, start: SelectionRange, forward: boolean): SelectionRange {
@@ -111,11 +111,16 @@ function embedLineAhead(view: EditorView, range: SelectionRange, forward: boolea
 function embedStep(view: EditorView, range: SelectionRange, moved: SelectionRange, forward: boolean): { next: Line; goal: number } | null {
   const ahead = embedLineAhead(view, range, forward);
   if (!ahead) return null;
-  // While no range touches the line, the embed is drawn in its place: a position CodeMirror finds in
-  // the drawing (its end, from a goal at the right edge) says nothing about where the source will be.
   const { next } = ahead;
-  const shown = view.state.selection.ranges.some((r) => r.from <= next.to && r.to >= next.from);
-  if (shown && (forward ? moved.head <= next.to : moved.head >= next.from)) return null;
+  const h = moved.head;
+  // CodeMirror's move skipped the whole line...
+  const skipped = forward ? h > next.to : h < next.from;
+  // ...or landed in the embed's drawing, which stands in place of its source until the caret is on the
+  // line: a position there (its end, from a goal at the right edge) says nothing about where the source
+  // will be. An edge of the drawing that touches text beside it is a place in that text, and stands.
+  const inDrawing = !skipped && noteEmbedsReplacing(view, next.from, next.to)
+    .some((span) => span.from <= h && h <= span.to && (h > span.from || span.from === next.from) && (h < span.to || span.to === next.to));
+  if (!skipped && !inDrawing) return null;
   let goal = moved.goalColumn ?? range.goalColumn;
   if (goal == null) {
     const at = view.coordsAtPos(range.head, range.assoc || 1);

@@ -6,16 +6,16 @@ Round SR: an eighth working day in the real app, built from merged main b07b4f32
 
 | File | Change |
 | --- | --- |
-| `src/editor/lineBoundary.ts` (new, 202 lines after review r4) | A Live Preview keymap at high precedence. It handles Home, End and ArrowUp/ArrowDown, each with its Shift form. Each key keeps CodeMirror's own move unless that move goes wrong around a drawn embed (fixes 1 and 4). |
+| `src/editor/lineBoundary.ts` (new, 207 lines after review r5) | A Live Preview keymap at high precedence. It handles Home, End and ArrowUp/ArrowDown, each with its Shift form. Each key keeps CodeMirror's own move unless that move goes wrong around a drawn embed (fixes 1 and 4). |
 | `src/editor/blocks.ts` (+12 −4, review r2) | The check for an arrow stepping into a drawn table, math block or callout is exported as `blockAhead`; `enter` behaves as before. |
-| `src/editor/livePreview.ts` (+15, review r2) | `noteEmbedDrawnOn`: whether Live Preview draws a note or base embed in a range, read from its own decorations. |
+| `src/editor/livePreview.ts` (+25, reviews r2 and r5) | `noteEmbedDrawnOn`: whether Live Preview draws a note or base embed in a range, read from its own decorations. `noteEmbedsReplacing`: the spans whose source such a drawing replaces. |
 | `src/editor/editor.ts` (+2 −1) | Adds `lineBoundaryKeys` to the Live Preview extensions, next to `tableKeys`. |
 | `src/shell/hoverPreview.ts` (+15 −2) | Two changes. The preview-cancelling keydown listener moved from the document to the window, still in the capture phase (fix 2). A pointer move after a scroll, at the same spot, with the same buttons and no Ctrl, starts no preview (fix 3). |
 | `src/shell/hoverPreview.test.ts` (+16 −6) | The unit tests' mock window now receives events: it is an `EventTarget`, and a keydown reaches it before the mock document, as in a page. Before, it only counted listeners, so the moved listener never heard Escape there (two tests failed in the first full run). |
-| `scripts/test-s1208-sr.mjs` (new, 376 lines after review r4) | The regression test, added to `npm test` after test-s1208-sp. |
+| `scripts/test-s1208-sr.mjs` (new, 415 lines after review r5) | The regression test, added to `npm test` after test-s1208-sp. |
 | `package.json` (1 line) | Adds the test to `npm test`. |
 
-**Net line change:** +272 −10 in `rebuild/app` at 0d20dc00, net +262; app source +98 −3. After review r1: +398 −10 against b07b4f32, net +388; app source +140 −3. After review r4: +639 −14 against b07b4f32, net +625; app source (without unit tests) +246 −7; the rest is tests. Docs are not counted. There are no new packages, no Rust changes and no format changes: notes, canvases and bases are written exactly as before.
+**Net line change:** +272 −10 in `rebuild/app` at 0d20dc00, net +262; app source +98 −3. After review r1: +398 −10 against b07b4f32, net +388; app source +140 −3. After review r5: +693 −14 against b07b4f32, net +679; app source (without unit tests) +261 −7; the rest is tests. Docs are not counted. There are no new packages, no Rust changes and no format changes: notes, canvases and bases are written exactly as before.
 
 ### Fix 1: Home and End around a drawn embed (broken daily flow)
 
@@ -27,13 +27,13 @@ As changed in review r1 (see "Review r1 fixes" below), `lineBoundary(forward, ex
 
 ### Fix 4: ArrowUp and ArrowDown over an embed's line (rough spot)
 
-`lineStep(forward, extend)` changes the move only when all of these hold:
+`lineStep(forward, extend)` changes the move only when all of these hold (the final rule, after review r5):
 
-- the adjacent line holds an embed (`![[…]]` or `![…](…)`)
+- Live Preview draws a note or base embed on the adjacent line (`noteEmbedDrawnOn`, read from its decorations)
 - that line is not folded
-- `view.moveVertically` would land past it
+- `view.moveVertically` would either land past that line, or land inside the embed's drawing: within the span its drawing replaces, but not at an edge of that span where visible text on the line begins or ends
 
-The caret then goes to the adjacent line, at the same column or its end, keeping CodeMirror's goal column. Since review r1, a plain arrow on a selection collapses it to its edge (CodeMirror's `rangeEnd`), Shift extends from the anchor as `selectByLine` does, and every range the rule does not change gets CodeMirror's own result. This mirrors `blocks.ts`'s `enter()` for tables, math and callouts, which only covers `blocksField` widgets, not embeds.
+Any other move CodeMirror makes stands, including a move to the next visual row of a wrapped paragraph beside the embed, and onto visible text on the embed's line. The caret then goes to the adjacent line and lands at the position on the shown source nearest CodeMirror's horizontal goal in pixels, keeping that goal (reviews r3 and r4). Since review r1, a plain arrow on a selection collapses it to its edge (CodeMirror's `rangeEnd`), Shift extends from the anchor as `selectByLine` does, and every range the rule does not change gets CodeMirror's own result. This mirrors `blocks.ts`'s `enter()` for tables, math and callouts, which only covers `blocksField` widgets, not embeds.
 
 ### Fix 2: an app shortcut over a link (rough spot)
 
@@ -106,7 +106,7 @@ All runs went through `gheavy`, one at a time.
 
 - **Ctrl alone over a still pointer** was not re-checked in the real app. The input helper (`vinput.py`) cannot press a modifier on its own, and any Ctrl combo also sends a key, which closes the preview by design. The headless test covers it, and it passes on both trees.
 - **Fix 3 relies on the engine's scroll event coming before its synthetic move.** That holds in WebKitGTK here (pd1–pd6) and in Chromium (the test). If a scroll came after its move, that one preview could still open.
-- **Fix 4 acts only where Live Preview draws a note or base embed** in the adjacent line's place (`noteEmbedDrawnOn`, since review r2), and only when CodeMirror's move would skip the whole line. Images and media, and an embed inside a longer line of text, were not skipped in the first place (probe: "text before embed"), so they are left alone.
+- **Fix 4 acts only where Live Preview draws a note or base embed** on the adjacent line (`noteEmbedDrawnOn`, since review r2), and only when CodeMirror's move would skip that whole line or land inside the embed's drawing (since review r5). Images and media are left alone. A move onto visible text, such as "text before" an embed on the same line, stands.
 - **Fix 4 lands in two steps** (since review r3). The embed's source is not laid out until the caret is on its line, so the caret goes there first, then lands at the goal measured on the shown source. Both are selection-only transactions, and only the first enters the selection history.
 - **Obsidian:** run offline for review r1 (see below). The lazy-list item and the canvas delete command were not compared there.
 - **Logged, not fixed** (steps are in the findings):
@@ -296,3 +296,39 @@ Done in the private sway, on this tree, with real keys, in `/tmp/grove-s1208-sr-
 - On the paragraph's second row, End then ArrowDown, then `Q`: `alias5 Qalias6`. That is the wrap offset at the end of the source's first row, not before its space (e2).
 - The same start with Shift+ArrowDown: the selection ran to the end of the source's first row, `alias5 ` (e3).
 - Both were undone; the note is byte-for-byte unchanged.
+
+## Review r5 fixes
+
+Review r5 (`FIX_SR_r5.md`, Codex on 202fd88a) found no blocker, one should-fix item and one nit. Both are fixed.
+
+### Changes
+
+- **CodeMirror's valid moves beside an embed stand again** (should-fix 1).
+  - Before: r4 repaired any move while no range touched the embed's line. That discarded CodeMirror's move from a wrapped paragraph's first row to its second row when an embed sat on the next line. The caret jumped into the embed, and Shift+ArrowDown selected the rest of the paragraph. ArrowUp from the last row of a paragraph below an embed did the same. It also treated the whole line as the drawing, so a move onto "text before" an embed could be rerouted.
+  - Now `embedStep` repairs only two cases. The first is the skip past the line (the directional check from before r4). The second is a landing inside the embed's drawing. That means within a span the drawing replaces, from the new `noteEmbedsReplacing` in `livePreview.ts` (Live Preview's own replace decorations for note and base embeds). An edge of that span where visible text on the line begins or ends is a place in that text, and stands. Every other move CodeMirror makes stands.
+  - The r4 right-edge case is still repaired: CodeMirror lands at the end of a standalone embed's drawing, which is inside its span.
+- **Summaries** (nit): fix 4 in the notes (the rule and "Known gaps") and in the findings now give the final rule.
+- **Line count:** `lineBoundary.ts` is 207 lines; `livePreview.ts` gained 10 more.
+
+### Tests after review r5
+
+All runs went through gheavy, one at a time. No commit was made while a job had old sources swapped in.
+
+- **`tsc --noEmit`:** passes.
+- **`scripts/test-s1208-sr.mjs`:** passes 25 of 25.
+  - New guard check, beside an embed no caret is on. Each case is compared with CodeMirror's own `moveVertically` for the caret, measured in the page before the key:
+    - ArrowDown from two characters into a wrapped paragraph's first row goes to its second row (83), and Shift+ArrowDown extends to the same place.
+    - ArrowUp from two characters into the last row of a wrapped paragraph below an embed goes to the row above (171).
+    - ArrowDown from `int|ro line here` onto `text before ![[Other]]` lands in that text (19).
+  - The right-edge, short-line, wide-letter, wrapped-row and table checks still pass.
+- **With 202fd88a's `lineBoundary.ts` swapped in:** the guard check fails, and only it. ArrowDown jumped into the embed (274) and ArrowUp into the embed above (4). The "text before" case already landed at 19 there, so that part guards the rule but did not fail before.
+- **With b07b4f32's `editor.ts` and `hoverPreview.ts`:** fails as before. The script put every swapped file back.
+- **The full split suite:** 138 commands, 4 failed. They are the four known on main: test-r27a, test-r27g, test-canvas-notes and test-math. vitest and every editor test passed.
+
+### Real-app check after review r5
+
+Done in the private sway, on this tree, with real keys.
+
+- In `Inbox/Wrap check.md` (a 40-word paragraph, then `![[Sourdough]]`): from two characters into the paragraph's first row, ArrowDown then `Q` gave `woQrd7`, on the paragraph's second row, not in the embed. Shift+ArrowDown from the second row extended to the third row (f2).
+- In `Inbox/Edge check.md` the r4 case still holds: End on the paragraph's second row, ArrowDown, `Q` gave `alias5 Qalias6`.
+- Every letter was removed again; both notes are unchanged.

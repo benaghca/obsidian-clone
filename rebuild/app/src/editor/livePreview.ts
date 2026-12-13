@@ -693,6 +693,16 @@ export function noteEmbedDrawnOn(view: EditorView, from: number, to: number): bo
   return found;
 }
 
+/** The spans in `from`–`to` whose source a note or base embed's drawing replaces (the caret is not on their lines). */
+export function noteEmbedsReplacing(view: EditorView, from: number, to: number): { from: number; to: number }[] {
+  const spans: { from: number; to: number }[] = [];
+  view.plugin(livePreviewPlugin)?.decorations.between(from, to, (start, end, deco) => {
+    const widget = deco.spec.widget;
+    if (end > start && (widget instanceof NoteEmbedWidget || widget instanceof BaseWidget)) spans.push({ from: start, to: end });
+  });
+  return spans;
+}
+
 /**
  * A double-click selects the word its first click put the caret in. That
  * click may have revealed markup (a bold word's `**`) and moved the word

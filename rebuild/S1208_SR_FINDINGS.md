@@ -73,8 +73,8 @@ The caret skipped the embed's line and went to `after line`: `Q` landed in `afte
 
 - **Cause:** CodeMirror moves vertically by measuring too. The drawn embed replaces the whole line, so there is no text on that line to land on, and the move goes on to the next line below it.
 - **Fix:** in the same keymap (`src/editor/lineBoundary.ts`), ArrowDown and ArrowUp (and their Shift forms) stop on the next line when all of these hold:
-  - CodeMirror's own move from a caret (or from an extending selection's head) would jump over that whole line;
-  - Live Preview draws a note or base embed in that line's place (since review r2, read from its decorations, not matched in the text: images and media stay drawn under the caret and are left to CodeMirror);
+  - CodeMirror's own move from a caret (or from an extending selection's head) would jump over that whole line, or land inside the embed's drawing (within the span the drawing replaces, not at an edge where visible text begins; review r5). Any other move it makes stands, such as to the next row of a wrapped paragraph or onto text beside the embed;
+  - Live Preview draws a note or base embed on that line (since review r2, read from its decorations, not matched in the text: images and media stay drawn under the caret and are left to CodeMirror);
   - it is not folded.
 
   The caret lands where CodeMirror's own arrow aims: its horizontal goal in pixels, which a short line passed on the way does not lose, at the nearest position on the embed's shown source (or the line's end). It keeps that goal for the next arrow, and the source shows (review r3). This is what `src/editor/blocks.ts` already does for tables, math blocks and callouts.
