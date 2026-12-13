@@ -1,14 +1,26 @@
-// The text a PDF's pages draw, read with plain Node (zlib), for tests that check a generated PDF
-// holds a note (S1208 SP review r2: no Poppler or other tool needed). It reads only what Chromium
-// (Skia) and Cairo write for a plain note, and refuses anything else with an error rather than
-// guess (review r3):
-// - objects in the file body (no object streams), Flate or unfiltered streams, every stream
+// The text a PDF's pages paint, read with plain Node (zlib), for tests that check a generated PDF
+// holds a note (S1208 SP review r2: no Poppler or other tool needed). It is deliberately narrow:
+// it reads what Chromium (Skia) and WebKit (Cairo) write when Grove exports a note, and throws a
+// PdfError naming the object for anything outside that, rather than guess (reviews r3 and r4).
+// Run it through `pdfTextInChild`, which reads in a child process killed after a deadline, so no
+// parser bug can stall a test.
+//
+// The subset:
+// - file: objects in the file body (no object streams); streams unfiltered or FlateDecode, each
 //   bounded by a valid /Length (direct, or an indirect object holding the number);
-// - each page's /Contents, drawn with the page's own /Resources, and form XObjects it draws
-//   with `Do` (with the form's resources);
-// - fonts with a ToUnicode CMap; a code with no mapping is an error;
-// - text in Tj, TJ, ' and " strings, except in rendering modes 3 and 7 (drawn invisibly).
+// - pages: each /Type /Page, drawn from its /Contents (a stream, an array of streams, or a
+//   reference to such an array) with its own /Resources; /MediaBox its own or its parent's;
+// - fonts: a ToUnicode CMap with one code width of 1 or 2 bytes; a code with no mapping fails;
+// - content: the text operators, q/Q, cm, colour and graphics-state operators, marked content,
+//   path building and painting, and clipping to rectangles (`re` then W or W*). Comments are
+//   skipped and literal strings decoded in full (escapes, octal, nesting). XObjects (`Do`), inline
+//   images, shadings, Type 3 glyph operators and anything unknown fail as unsupported;
+// - painting: a Tj, TJ, ' or " string counts only if the point where it starts lies inside the
+//   current clip (the page's MediaBox, narrowed by each rectangle clip), and not in rendering
+//   modes 3 or 7 (invisible). Glyph widths are not read, so a string is placed by its start.
 // Spacing between strings is not rebuilt: compare with `squash`.
+import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
 
 /** Text with ligatures spelled out and every run of whitespace removed: what PDF text is compared by. */
@@ -84,46 +96,116 @@ function decodeStream({ id, dict, raw }) {
   }
 }
 
+
 /** A ToUnicode CMap: code (lowercase hex) to text, and the code width in hex digits. */
 function readCMap(id, cmap) {
-  const map = new Map();
   const widths = new Set();
-  const hexText = (hex) => {
-    let text = '';
-    for (let i = 0; i + 4 <= hex.length; i += 4) text += String.fromCharCode(parseInt(hex.slice(i, i + 4), 16));
-    return text;
-  };
   for (const block of cmap.matchAll(/begincodespacerange([\s\S]*?)endcodespacerange/g)) {
-    for (const [, lo] of block[1].matchAll(/<([0-9a-fA-F]+)>\s*<[0-9a-fA-F]+>/g)) widths.add(lo.length);
-  }
-  for (const block of cmap.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-    for (const [, from, to] of block[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]*)>/g)) map.set(from.toLowerCase(), hexText(to));
-  }
-  for (const block of cmap.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-    for (const [, lo, hi, rest] of block[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*(\[[^\]]*\]|<[0-9a-fA-F]+>)/g)) {
-      const first = parseInt(lo, 16), last = parseInt(hi, 16);
-      if (last < first || last - first > 0xffff) fail(`ToUnicode ${id}: bad range <${lo}> <${hi}>`);
-      const list = rest.startsWith('[') ? [...rest.matchAll(/<([0-9a-fA-F]*)>/g)].map((x) => hexText(x[1])) : null;
-      const base = list ? 0 : parseInt(rest.slice(1, -1), 16);
-      for (let code = first; code <= last; code++) {
-        map.set(code.toString(16).padStart(lo.length, '0'), list ? list[code - first] ?? '' : String.fromCharCode(base + code - first));
-      }
+    for (const [, lo, hi] of block[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g)) {
+      if (lo.length !== hi.length) fail(`ToUnicode ${id}: codespace <${lo}> <${hi}> mixes widths`);
+      widths.add(lo.length);
     }
   }
   if (widths.size !== 1) fail(`ToUnicode ${id}: ${widths.size ? 'mixed code widths' : 'no codespace range'} (not supported)`);
-  return { map, width: [...widths][0] };
+  const width = [...widths][0];
+  // One or two bytes: every code and range end then fits in 16 bits, so no range can be huge.
+  if (width !== 2 && width !== 4) fail(`ToUnicode ${id}: ${width / 2}-byte codes (not supported)`);
+  const code = (hex) => {
+    if (hex.length !== width) fail(`ToUnicode ${id}: code <${hex}> is not ${width / 2} byte(s) wide`);
+    return parseInt(hex, 16);
+  };
+  const units = (hex) => {
+    if (hex.length % 4 || hex.length > 64) fail(`ToUnicode ${id}: <${hex}> is not UTF-16 text`);
+    return Array.from({ length: hex.length / 4 }, (_, i) => parseInt(hex.slice(i * 4, i * 4 + 4), 16));
+  };
+  const key = (n) => n.toString(16).padStart(width, '0');
+  const map = new Map();
+  for (const block of cmap.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
+    for (const [, from, to] of block[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]*)>/g)) map.set(key(code(from)), String.fromCharCode(...units(to)));
+  }
+  for (const block of cmap.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
+    for (const [, lo, hi, rest] of block[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*(\[[^\]]*\]|<[0-9a-fA-F]+>)/g)) {
+      const first = code(lo), last = code(hi);
+      if (last < first) fail(`ToUnicode ${id}: range <${lo}> <${hi}> runs backwards`);
+      if (rest.startsWith('[')) {
+        const list = [...rest.matchAll(/<([0-9a-fA-F]*)>/g)].map((x) => String.fromCharCode(...units(x[1])));
+        if (list.length !== last - first + 1) fail(`ToUnicode ${id}: range <${lo}> <${hi}> lists ${list.length} values`);
+        list.forEach((text, i) => map.set(key(first + i), text));
+      } else {
+        const start = units(rest.slice(1, -1));
+        const lastUnit = start.at(-1);
+        if (lastUnit === undefined || lastUnit + (last - first) > 0xffff) fail(`ToUnicode ${id}: range <${lo}> <${hi}> runs past U+FFFF`);
+        for (let n = 0; n <= last - first; n++) map.set(key(first + n), String.fromCharCode(...start.slice(0, -1), lastUnit + n));
+      }
+    }
+  }
+  return { map, width };
 }
 
+/** Content-stream tokens: numbers, names, strings (as lowercase hex bytes), [ ] << >> and operators. */
+function* tokens(src, where) {
+  const space = (c) => c === ' ' || c === '\n' || c === '\r' || c === '\t' || c === '\f' || c === '\0';
+  const delimiter = (c) => '()<>[]{}/%'.includes(c);
+  const escapes = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' };
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (space(c)) { i++; continue; }
+    if (c === '%') { while (i < src.length && src[i] !== '\n' && src[i] !== '\r') i++; continue; }
+    if (c === '(') {
+      let depth = 1, bytes = '';
+      for (i++; ; ) {
+        if (i >= src.length) fail(`${where}: unterminated string`);
+        const ch = src[i++];
+        if (ch === '\\') {
+          const e = src[i++] ?? fail(`${where}: unterminated string`);
+          if (e >= '0' && e <= '7') {
+            let octal = e;
+            while (octal.length < 3 && src[i] >= '0' && src[i] <= '7') octal += src[i++];
+            bytes += String.fromCharCode(parseInt(octal, 8) & 0xff);
+          } else if (e === '\r') { if (src[i] === '\n') i++; } else if (e !== '\n') bytes += escapes[e] ?? e;
+        } else if (ch === '(') { depth++; bytes += ch; } else if (ch === ')') { if (!--depth) break; bytes += ch; } else bytes += ch;
+      }
+      yield { string: [...bytes].map((b) => b.charCodeAt(0).toString(16).padStart(2, '0')).join('') };
+      continue;
+    }
+    if (src.startsWith('<<', i) || src.startsWith('>>', i)) { yield { op: src.slice(i, i + 2) }; i += 2; continue; }
+    if (c === '<') {
+      const end = src.indexOf('>', i);
+      const hex = end < 0 ? fail(`${where}: unterminated hex string`) : src.slice(i + 1, end).replace(/\s+/g, '');
+      if (!/^[0-9a-fA-F]*$/.test(hex)) fail(`${where}: bad hex string <${hex.slice(0, 20)}>`);
+      yield { string: (hex.length % 2 ? `${hex}0` : hex).toLowerCase() };
+      i = end + 1;
+      continue;
+    }
+    if (c === '[' || c === ']') { yield { op: c }; i++; continue; }
+    let j = i + (c === '/' ? 1 : 0);
+    while (j < src.length && !space(src[j]) && !delimiter(src[j])) j++;
+    if (j === i) fail(`${where}: unexpected "${c}"`);
+    const word = src.slice(i, j);
+    i = j;
+    if (c === '/') yield { name: word.slice(1) };
+    else if (/^[+-]?(\d+\.?\d*|\.\d+)$/.test(word)) yield { number: Number(word) };
+    else yield { op: word };
+  }
+}
+
+// Affine matrices [a b c d e f], applied to row vectors as in the PDF spec: `mul(m, n)` is m then n.
+const mul = ([a, b, c, d, e, f], [A, B, C, D, E, F]) => [a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D, e * A + f * C + E, e * B + f * D + F];
+const IDENTITY = [1, 0, 0, 1, 0, 0];
+const IGNORED = new Set(['w', 'J', 'j', 'M', 'd', 'ri', 'i', 'gs', 'g', 'G', 'rg', 'RG', 'k', 'K', 'cs', 'CS', 'sc', 'SC', 'scn', 'SCN', 'BMC', 'BDC', 'EMC', 'MP', 'DP', 'Tc', 'Tw', 'Tz']);
+const PAINT = new Set(['f', 'F', 'f*', 'S', 's', 'B', 'B*', 'b', 'b*', 'n']);
+
 /**
- * The text each page draws, in drawing order: `{ pages: string[] }`. Throws an Error naming the
- * object for anything outside what this reader supports, or for a code a font cannot map.
+ * The text each page paints, in drawing order: `{ pages: string[] }`. Throws a PdfError naming the
+ * object for anything outside the subset above, or for a code a font cannot map.
  */
 export function pdfText(pdf) {
   const objects = readObjects(pdf.toString('latin1'));
   const get = (id, what) => objects.get(id) ?? fail(`${what}: object ${id} is missing`);
   const deref = (value, what) => {
     const ref = /^\s*(\d+)\s+\d+\s+R\s*$/.exec(value);
-    return ref ? get(ref[1], what).dict : value;
+    return ref ? get(ref[1], what).dict.trim() : value;
   };
   /** The value of `/key` in `dict`: a reference, an inline << >> dictionary or an array, or null. */
   const entry = (dict, key) => {
@@ -158,44 +240,88 @@ export function pdfText(pdf) {
     }
     return fontCache.get(id);
   };
-  const literalHex = (literal) => [...literal.replace(/\\([()\\])/g, '$1')].map((c) => {
-    if (c.charCodeAt(0) > 0xff) fail('a literal string holds a character above 0xFF');
-    return c.charCodeAt(0).toString(16).padStart(2, '0');
-  }).join('');
-  const strings = (operand) => [...operand.matchAll(/<([0-9a-fA-F\s]*)>|\(((?:[^()\\]|\\.)*)\)/g)].map((s) => (s[1] !== undefined ? s[1].replace(/\s+/g, '') : literalHex(s[2])));
-  const op = /\/([^\s/<>\[\]()]+)\s+[-\d.]+\s+Tf|(\d)\s+Tr\b|\/([^\s/<>\[\]()]+)\s+Do\b|\[((?:[^\]\\]|\\.)*)\]\s*TJ|(<[0-9a-fA-F\s]*>|\((?:[^()\\]|\\.)*\))\s*(?:Tj|'|[-\d.]+\s+[-\d.]+\s*")|\bq\b|\bQ\b|\bET\b/g;
 
-  const draw = (content, resources, depth, where) => {
-    if (depth > 8) fail(`${where}: forms nested too deep`);
+  const draw = (content, resources, mediaBox, where) => {
     const fonts = named(resources, 'Font', `${where} /Font`);
-    const forms = named(resources, 'XObject', `${where} /XObject`);
-    let font = null, mode = 0, out = '';
+    let state = { ctm: IDENTITY, clip: mediaBox, font: null, mode: 0, leading: 0, rise: 0 };
     const saved = [];
-    for (const m of content.matchAll(op)) {
-      if (m[1]) font = fonts.has(m[1]) ? fontOf(fonts.get(m[1])) : fail(`${where}: font /${m[1]} is not in its resources`);
-      else if (m[2]) mode = Number(m[2]);
-      else if (m[3]) {
-        const id = forms.get(m[3]) ?? fail(`${where}: XObject /${m[3]} is not in its resources`);
-        const form = get(id, `XObject /${m[3]}`);
-        if (/\/Subtype\s*\/Form\b/.test(form.dict)) {
-          const own = entry(form.dict, 'Resources');
-          out += draw(form.stream ?? '', own ? deref(own, `form ${id} /Resources`) : resources, depth + 1, `form ${id}`);
+    let tm = IDENTITY, tlm = IDENTITY, path = [], clipping = false, out = '';
+    let operands = [];
+    const frames = []; // open [ and << while their operands are collected
+    const numbers = (op, count) => {
+      const values = operands.slice(-count);
+      if (values.length !== count || values.some((v) => typeof v !== 'number')) fail(`${where}: ${op} needs ${count} numbers`);
+      return values;
+    };
+    const last = (op, test, what) => { const v = operands.at(-1); if (v === undefined || !test(v)) fail(`${where}: ${op} needs ${what}`); return v; };
+    const isString = (v) => typeof v === 'object' && v !== null && 'string' in v;
+    const moveText = (tx, ty) => { tlm = mul([1, 0, 0, 1, tx, ty], tlm); tm = tlm; };
+    const inside = ([x, y], [x0, y0, x1, y1]) => x0 < x1 && y0 < y1 && x >= x0 - 0.01 && x <= x1 + 0.01 && y >= y0 - 0.01 && y <= y1 + 0.01;
+    const show = (strings) => {
+      if (!state.font) fail(`${where}: text before any font is set`);
+      if (state.mode === 3 || state.mode === 7) return;
+      const [, , c, d, e, f] = mul(tm, state.ctm);
+      if (!inside([c * state.rise + e, d * state.rise + f], state.clip)) return;
+      for (const hex of strings) {
+        for (let i = 0; i < hex.length; i += state.font.width) {
+          const code = hex.slice(i, i + state.font.width);
+          const text = state.font.map.get(code);
+          if (text === undefined) fail(`${where}: code <${code}> has no Unicode mapping`);
+          out += text;
         }
-      } else if (m[4] !== undefined || m[5] !== undefined) {
-        if (mode === 3 || mode === 7) continue;
-        if (!font) fail(`${where}: text before any font is set`);
-        for (const hex of strings(m[4] ?? m[5])) {
-          for (let i = 0; i < hex.length; i += font.width) {
-            const code = hex.slice(i, i + font.width).toLowerCase();
-            const text = font.map.get(code);
-            if (text === undefined) fail(`${where}: code <${code}> has no Unicode mapping`);
-            out += text;
-          }
+      }
+    };
+    for (const token of tokens(content, where)) {
+      if (!('op' in token)) { (frames.at(-1) ?? operands).push('name' in token ? { name: token.name } : 'string' in token ? token : token.number); continue; }
+      const op = token.op;
+      if (op === '[' || op === '<<') { frames.push([]); continue; }
+      if (op === ']' || op === '>>') {
+        const items = frames.pop() ?? fail(`${where}: unbalanced ${op}`);
+        (frames.at(-1) ?? operands).push(op === ']' ? { array: items } : { dict: items });
+        continue;
+      }
+      if (frames.length) fail(`${where}: operator ${op} inside [ ] or << >>`);
+      if (op === 'BT') { tm = tlm = IDENTITY; }
+      else if (op === 'ET') out += '\n';
+      else if (op === 'Tf') {
+        numbers(op, 1);
+        const name = operands.at(-2)?.name ?? fail(`${where}: Tf needs a font name`);
+        state = { ...state, font: fonts.has(name) ? fontOf(fonts.get(name)) : fail(`${where}: font /${name} is not in its resources`) };
+      } else if (op === 'Tr') state = { ...state, mode: numbers(op, 1)[0] };
+      else if (op === 'TL') state = { ...state, leading: numbers(op, 1)[0] };
+      else if (op === 'Ts') state = { ...state, rise: numbers(op, 1)[0] };
+      else if (op === 'Tm') { tm = tlm = numbers(op, 6); }
+      else if (op === 'Td') moveText(...numbers(op, 2));
+      else if (op === 'TD') { const [tx, ty] = numbers(op, 2); state = { ...state, leading: -ty }; moveText(tx, ty); }
+      else if (op === 'T*') moveText(0, -state.leading);
+      else if (op === 'Tj') show([last(op, isString, 'a string').string]);
+      else if (op === "'") { moveText(0, -state.leading); show([last(op, isString, 'a string').string]); }
+      else if (op === '"') { if (operands.slice(-3, -1).filter((v) => typeof v === 'number').length !== 2) fail(`${where}: " needs two numbers and a string`); moveText(0, -state.leading); show([last(op, isString, 'a string').string]); }
+      else if (op === 'TJ') show(last(op, (v) => !!v?.array, 'an array').array.filter(isString).map((s) => s.string));
+      else if (op === 'q') saved.push(state);
+      else if (op === 'Q') state = saved.pop() ?? fail(`${where}: Q without q`);
+      else if (op === 'cm') state = { ...state, ctm: mul(numbers(op, 6), state.ctm) };
+      else if (op === 're') path.push(numbers(op, 4));
+      else if (['m', 'l', 'c', 'v', 'y', 'h'].includes(op)) path.push(null);
+      else if (op === 'W' || op === 'W*') clipping = true;
+      else if (PAINT.has(op)) {
+        if (clipping) {
+          // Only a single rectangle is a supported clip; it is mapped to device space, where the
+          // current transform must keep it a rectangle (no rotation or skew).
+          if (path.length !== 1 || !path[0]) fail(`${where}: a clip that is not one rectangle (not supported)`);
+          const [a, b, c, d, e, f] = state.ctm;
+          if (Math.abs(b) > 1e-9 || Math.abs(c) > 1e-9) fail(`${where}: a clip under a rotated or skewed transform (not supported)`);
+          const [x, y, w, h] = path[0];
+          const xs = [x * a + e, (x + w) * a + e], ys = [y * d + f, (y + h) * d + f];
+          const [x0, y0, x1, y1] = state.clip;
+          state = { ...state, clip: [Math.max(x0, Math.min(...xs)), Math.max(y0, Math.min(...ys)), Math.min(x1, Math.max(...xs)), Math.min(y1, Math.max(...ys))] };
         }
-      } else if (m[0] === 'q') saved.push([font, mode]);
-      else if (m[0] === 'Q') [font, mode] = saved.pop() ?? [font, mode];
-      else out += '\n';
+        path = [];
+        clipping = false;
+      } else if (!IGNORED.has(op)) fail(`${where}: operator ${op} (not supported)`);
+      operands = [];
     }
+    if (frames.length) fail(`${where}: unterminated [ or <<`);
     return out;
   };
 
@@ -204,11 +330,58 @@ export function pdfText(pdf) {
     if (!/\/Type\s*\/Page(?![A-Za-z])/.test(dict)) continue;
     const resources = entry(dict, 'Resources');
     if (!resources) fail(`page ${id} has no /Resources of its own (inherited resources are not supported)`);
+    const parent = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(dict)?.[1];
+    const box = entry(dict, 'MediaBox') ?? (parent ? entry(get(parent, `page ${id} /Parent`).dict, 'MediaBox') : null) ?? fail(`page ${id} has no /MediaBox`);
+    const media = deref(box, `page ${id} /MediaBox`).replace(/[[\]]/g, ' ').trim().split(/\s+/).map(Number);
+    if (media.length !== 4 || media.some((n) => !Number.isFinite(n))) fail(`page ${id}: bad /MediaBox ${box}`);
     const contents = entry(dict, 'Contents') ?? fail(`page ${id} has no /Contents`);
-    const refs = [...deref(contents, `page ${id} /Contents`) === contents && contents.startsWith('[') ? contents.matchAll(/(\d+)\s+\d+\s+R/g) : contents.matchAll(/^(\d+)\s+\d+\s+R/g)].map((r) => r[1]);
+    // A stream, an array of streams, or a reference to an object that is such an array.
+    const list = contents.startsWith('[') ? contents : get(/^(\d+)/.exec(contents)[1], `page ${id} /Contents`).stream === null ? deref(contents, `page ${id} /Contents`) : contents;
+    if (list !== contents && !list.startsWith('[')) fail(`page ${id}: /Contents is neither a stream nor an array`);
+    const refs = [...list.matchAll(/(\d+)\s+\d+\s+R/g)].map((r) => r[1]);
     const content = refs.map((ref) => get(ref, `page ${id} /Contents`).stream ?? fail(`page ${id}: contents ${ref} is not a stream`)).join('\n');
-    pages.push(draw(content, deref(resources, `page ${id} /Resources`), 0, `page ${id}`));
+    pages.push(draw(content, deref(resources, `page ${id} /Resources`), [Math.min(media[0], media[2]), Math.min(media[1], media[3]), Math.max(media[0], media[2]), Math.max(media[1], media[3])], `page ${id}`));
   }
   if (!pages.length) fail('no pages');
   return { pages };
+}
+
+/**
+ * Run `node ...args` with `input` on stdin; kill it (SIGKILL) if it has not finished after
+ * `timeoutMs`. Resolves `{ stdout, stderr, code, timedOut }`; never rejects.
+ */
+export function runNode(args, input, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '', timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.stdin.on('error', () => {});
+    child.on('error', (err) => { clearTimeout(timer); resolve({ stdout, stderr: String(err), code: null, timedOut }); });
+    child.on('close', (code) => { clearTimeout(timer); resolve({ stdout, stderr, code, timedOut }); });
+    child.stdin.end(input);
+  });
+}
+
+/**
+ * `pdfText` in a child process with a hard deadline: resolves `{ pages }`, or rejects with an Error
+ * saying why (the reader refused the file, it did not finish in time, or the child failed).
+ */
+export async function pdfTextInChild(pdf, timeoutMs = 5000) {
+  const run = await runNode([fileURLToPath(import.meta.url)], pdf, timeoutMs);
+  if (run.timedOut) throw new Error(`the PDF reader did not finish within ${timeoutMs} ms (killed)`);
+  let result;
+  try { result = JSON.parse(run.stdout); } catch { throw new Error(`the PDF reader failed (exit ${run.code}): ${run.stderr.trim().slice(0, 300)}`); }
+  if (result.error) throw new Error(result.error);
+  return { pages: result.pages };
+}
+
+// As a program: read a PDF on stdin, print `{ pages }` or `{ error }` as JSON.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  let result;
+  try { result = pdfText(Buffer.concat(chunks)); } catch (err) { result = { error: err instanceof PdfError ? err.message : `reader error: ${err.message}` }; }
+  process.stdout.write(JSON.stringify(result));
 }

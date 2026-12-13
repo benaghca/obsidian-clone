@@ -3,7 +3,8 @@
 
 import { h } from "./dom";
 
-export function notice(lines: string[], ms = 6000): HTMLElement {
+/** `onClick`: also run when the notice is clicked (it closes either way). */
+export function notice(lines: string[], ms = 6000, onClick?: () => void): HTMLElement {
   let stack = document.querySelector<HTMLElement>(".notice-container");
   if (!stack) {
     stack = h("div", { class: "notice-container" });
@@ -15,7 +16,10 @@ export function notice(lines: string[], ms = 6000): HTMLElement {
     el.remove();
     if (!stack.childElementCount) stack.remove();
   };
-  el.addEventListener("click", close);
+  el.addEventListener("click", () => {
+    close();
+    onClick?.();
+  });
   const timer = window.setTimeout(close, ms);
   stack.append(el);
   return el;

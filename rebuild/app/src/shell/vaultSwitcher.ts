@@ -66,6 +66,9 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent, pressed
   showMenu(items, anchor, { point: { x: event.clientX, y: event.clientY } });
 }
 
+/** A key typed into a note this recently means the user is writing there: a refusal does not take the keyboard. */
+const TYPING_MS = 1500;
+
 /** Open and create: the folder prompt, typed or browsed. The chooser starts beside the current vault. */
 function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement | null) {
   const start = parentFolder(ws.vault.path);
@@ -74,8 +77,12 @@ function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement
   // cannot open (another modal is up) the reason is a notice instead (S1208 SP review r1).
   // Escape gives focus back to what had it when the vault name was pressed, or to what the user
   // focused while the request ran (a click into another note: review r2). The first prompt's input
-  // is gone by the retry, so a page with nothing focused keeps the earlier target. If that target
-  // is gone or hidden by the time of Escape, the active pane's note gets the keyboard.
+  // is gone by the retry, so a page with nothing focused keeps the earlier target, unless the
+  // active pane or note changed meanwhile: then the target is the active note (review r4). If the
+  // target is gone or hidden by the time of Escape, the active pane's note gets the keyboard.
+  // A user typing in a note when the refusal comes keeps the keyboard: the reason is a notice, and
+  // clicking it asks again (review r4).
+  const activeNote = () => (ws.active.path && !ws.active.type ? ws.view.contentDOM : null);
   let back: HTMLElement | null = pressedFrom && pressedFrom !== document.body ? pressedFrom : null;
   const ask = (create: boolean, query?: string, exact?: boolean, problem?: string): boolean => {
     const now = document.activeElement as HTMLElement | null;
@@ -89,11 +96,29 @@ function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement
       exact,
       problem,
       returnFocus: back,
-      fallbackFocus: () => (ws.active.path && !ws.active.type ? ws.view.contentDOM : null),
-      choose: (path, exact) =>
+      fallbackFocus: activeNote,
+      choose: (path, exact) => {
+        const from = { view: ws.view, path: ws.active.path };
+        let typedAt = -Infinity;
+        const onKey = (e: KeyboardEvent) => {
+          if (e.ctrlKey || e.metaKey || e.altKey || !(e.key.length === 1 || e.key === "Backspace" || e.key === "Delete" || e.key === "Enter")) return;
+          if ((e.target as Element | null)?.closest?.(".cm-editor")) typedAt = performance.now();
+        };
+        document.addEventListener("keydown", onKey, true);
         void useVault(ws, path, create, create ? false : exact, (why) => {
+          const now = document.activeElement as HTMLElement | null;
+          const idle = !now || now === document.body;
+          if (idle && (ws.view !== from.view || ws.active.path !== from.path)) back = activeNote();
+          if (!idle && now.closest(".cm-editor") && performance.now() - typedAt < TYPING_MS) {
+            back = now;
+            notice([why, "Click here to fix the path."], 12000, () => {
+              if (!ask(create, path, exact, why)) notice([why]);
+            });
+            return;
+          }
           if (!ask(create, path, exact, why)) notice([why]);
-        }),
+        }).finally(() => document.removeEventListener("keydown", onKey, true));
+      },
     });
   };
   showMenu(

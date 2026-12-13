@@ -356,3 +356,122 @@ All runs went through gheavy, one at a time.
 - **Scripts:**
   - `scripts/pdf-text.mjs` rewritten (214 lines)
   - `scripts/test-s1208-sp.mjs`: deferred PDF results and cleanup, the reader fixtures, the removed-target case and the `openPrompt` focus checks
+
+## Review r4 fixes
+
+Codex review r4 of a7b822b0 gave FAIL with one blocker, three should-fix items and a nit. All five are fixed. Following the brief, the PDF reader stays narrow: it reads the PDFs Grove's export produces (Chromium/Skia in the test, WebKit/Cairo in the app), runs in a child process with a hard deadline, and fails anything else as unsupported.
+
+### Blocker: no ToUnicode map, or any other parser bug, can hang the suite
+
+- **Bounds checked before any range is expanded.**
+  - A CMap must have one code width of 1 or 2 bytes.
+  - Every bfchar and bfrange code must have that width, so every value fits in 16 bits.
+  - A range must not run backwards, and its target must not run past U+FFFF.
+  - An array target must list exactly one value per code.
+  - Before this, equal 7-byte ends such as `<20000000000000>` parsed as 2^53. Incrementing left the value unchanged, so the loop never ended.
+- **A child process with a hard deadline.** `pdfTextInChild(bytes, 5000)` runs `scripts/pdf-text.mjs` as a program in a child `node`: the PDF goes in on stdin, and `{ pages }` or `{ error }` comes back as JSON. The child is killed with SIGKILL at the deadline, and that becomes an error ("did not finish within 5000 ms (killed)"). The test reads every PDF this way: its own fixtures and Chromium's two.
+- **Self-checks:**
+  - the runner kills a child spinning in `for (;;) {}` at its 1 s deadline (killed after 1008 ms)
+  - the huge equal-end range from the review is refused at once
+  - 7-byte codes are refused
+  - a 2-byte range running past U+FFFF is refused
+
+### Should-fix 1: a stalled print setup cannot hold up the vault checks
+
+- **Order.** The PDF phase now runs last, after every vault and focus check. Its results go in a list and are reported at the end.
+- **Every step is bounded:**
+  - opening the note: 10 s
+  - the print handshake: Export must reach the stubbed `printPdf` within 5 s, a race inside the page, and the whole call has 10 s
+  - each CDP call (`Emulation.setEmulatedMedia`, reading the print layout, hiding the note): 5 s
+  - `Page.printToPDF`: 20 s
+  - reading each PDF: the child's 5 s
+- **Guarded.** The whole phase, the fixture's opening included, sits in `try … finally`. `finally` removes the blank-control style, releases the held print, puts the original `api.printPdf` back and resets the emulated media, each bounded and allowed to fail. The final probe of the print state is bounded and guarded too.
+- **Shown with two broken copies of the test**, made by `sed` in the gated run and deleted right after:
+  - Export that never starts
+  - `Page.printToPDF` that never answers
+
+  Each ended on its own, every vault check passed, and only the PDF checks failed (figures under "Results for r4").
+
+### Should-fix 2: a narrow subset, enforced, with clipping and comments handled
+
+The subset is listed at the top of `scripts/pdf-text.mjs`. Content streams are now tokenized properly instead of matched with regexes:
+- **Comments and strings.** Comments are skipped. Literal strings are decoded in full: escapes, octal (`\110` is H), nested parentheses and line continuations.
+- **Contents.** `/Contents` may be a stream, an array of streams, or a reference to an array object.
+- **Operators.** Only an allowlist is accepted:
+  - the text operators
+  - q/Q and cm
+  - colour, graphics-state and marked-content operators
+  - path building and painting
+  - rectangle clips
+
+  Anything else fails as unsupported: `Do` (forms and images, so the form BBox question does not arise), inline images, `sh`, Type 3 glyph operators, and unknown operators.
+- **Painting.** A string counts only if the point where it starts lies inside the current clip. The clip starts as the page's MediaBox and is narrowed by each `re W n` / `re W* n`, saved and restored with q/Q. A clip that is not a single rectangle, or one set under a rotated or skewed transform, fails as unsupported. Rendering modes 3 and 7 are skipped as before.
+
+What Skia and Cairo write fits this subset. I checked their page content streams: direct /Contents, no forms, comments or octal escapes, and every clip a `re W* n` rectangle. The new reader gives exactly the same text as r3's on all four real PDFs:
+- Chromium's note PDF and blank-control PDF
+- the real app's Cairo PDFs: the earlier 2-page one, whose page 2 is empty, and the fixed 1-page one
+
+Self-checks on hand-built PDFs:
+- a comment holding `(Ghost) Tj` is skipped
+- octal escapes are decoded
+- array and indirect-array /Contents are read
+- text in an empty clip, outside a clip rectangle, or off the MediaBox is not counted
+- `Do`, a clip that is not a rectangle, and `sh` are refused at once
+
+### Should-fix 3: a delayed refusal neither returns to a stale pane nor takes the keyboard from a typing user
+
+`src/shell/vaultSwitcher.ts`, in `choose`:
+- **Stale target.** At the start of the request it records the active pane's editor and the active path. If, when the refusal comes, nothing is focused and the active pane or note has changed, the return target becomes the active note. Before, it stayed the original editor A, which is still visible and so could take focus.
+- **A user typing in a note.** While the request runs, a capture `keydown` listener notes the last text-editing key (a printable key, Backspace, Delete or Enter, without Ctrl, Alt or Meta) typed in an editor. If focus is in an editor when the refusal arrives and such a key came within the last 1.5 s, the prompt is not opened. The reason is a notice instead: "…already exists… Click here to fix the path.", which stays 12 s. Clicking it opens the prompt with the path and the reason, and Escape returns to that note. Navigation keys don't count as typing, so a click and End in another note still get the prompt back.
+- **`notice()`** takes an optional `onClick`. The notice still closes on any click.
+- **New real click/typing cases in `test-s1208-sp.mjs`:**
+  - **A still visible.** A and B side by side again. Create from A (held), click into B, then the vault name and Escape: nothing focused, B active, A on screen. Release, then the prompt asks again. Escape, then `st`: B gets it and A is unchanged.
+  - **Typing.** Create from B (held), click into A, type `ty`, release, type `pe` at once. No prompt opens, A reads `alpha linetype`, and the notice says why. Clicking the notice asks again with the same path and reason. Escape, then `d`: A reads `alpha linetyped`.
+
+### Nit
+
+The test's `release()` helper clears `window.__releaseCreate` before calling it. Each later wait for "pending" therefore sees only the request it started. All five releases use it.
+
+### Results for r4
+
+All runs went through gheavy, one at a time.
+- **Fixed tree:**
+  - `tsc --noEmit` passes.
+  - `test-s1208-sp.mjs` passes all 62 checks.
+  - `test-s1208-si.mjs` passes.
+- **Full suite:** all 136 `pretest`/`test`/`posttest` commands.
+  - 132 passed.
+  - 4 failed, and these are only the four known on main: test-r27a, test-r27g, test-canvas-notes, test-math.
+- **The two broken copies** (`CHECK_SOFT=1`, under `timeout 400`):
+  - **Export never starts.** The copy ended by itself after 32 s. 58 checks passed and 5 failed: "Export to PDF ran to the print (Export never reached the print within 5000 ms)" and the four PDF checks that need a print. Every vault and focus check passed.
+  - **`Page.printToPDF` never answers.** The copy ended by itself after 66 s. 59 checks passed and 3 failed: the two content checks ("Page.printToPDF did not finish within 20000 ms") and the page count. Every vault and focus check passed, and so did "the print state is cleared after the export".
+- **On 3f02350f's sources** (seven source files swapped in, `notice.ts` now among them, then put back by the script): `test-s1208-sp.mjs` fails 16 of 62 checks:
+  - recents after the restart
+  - both Escape-focus checks
+  - the three retry checks of the original flow
+  - "the refusal asks again" in each of the A-then-B, removed-target and A-still-visible blocks (3)
+  - the removed-target and A-still-visible typing checks
+  - the typing-notice check, and asking again from the notice
+  - the `visibility: hidden` target check
+  - the PDF page count, and the blank control (2 pages there)
+
+  The reader checks pass there too: the reader does not depend on the app.
+
+### Real-app check for r4 (private headless sway, real hover, click and typing)
+
+Run on `/tmp/grove-s1208-sp-vault`, with a snapshot taken first:
+- **Setup.** Sourdough in the left pane. A scratch note made in the right pane with "New note", typed `r4 scratch line` (its title), Enter, then `body one`.
+- **Refused Create.** Hover and click the vault name, then Manage vaults…, then Create new vault…. Typed the vault's own path and pressed Enter. The prompt came back at once with the path and "Could not create vault: already exists: /tmp/grove-s1208-sp-vault." under it.
+- **Escape returns to the note.** Escape, then ` two`: the scratch note's file read `body one two`.
+- **Keys typed straight after Enter.** The same Create again, with ` three` typed in the same input burst as Enter. The real backend refuses within milliseconds, so the prompt was back before the keys arrived, and all of ` three` went into the path field. The note still read `body one two`, and Escape closed the prompt without creating anything.
+- **Not done by hand.** The cases where the refusal lands mid-typing, or after a move to another pane, need a held request. Against the real backend they cannot be timed by hand, so they are covered by the held-request browser cases above.
+- **Cleanup.** The scratch note was deleted with "Delete current file" and is in `.trash`. A diff against the snapshot shows only that file in `.trash/Inbox`. Session stopped.
+
+### Net change for r4
+
+- **Source:**
+  - `src/shell/vaultSwitcher.ts`: the stale target and the typing guard
+  - `src/shell/notice.ts`: `onClick`
+- **Scripts:**
+  - `scripts/pdf-text.mjs`: the subset and tokenizer, the bounded CMap, `runNode` and `pdfTextInChild`, and use as a program
+  - `scripts/test-s1208-sp.mjs`: the PDF phase moved last and bounded, the reader run in the child, the new reader cases, the two r4 focus cases, and `release()`
