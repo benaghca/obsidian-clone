@@ -650,6 +650,41 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   const tango = await files(), tangoTold = await noticeText();
   check(tango.includes('SQT2/Tango.md') && !tango.some((f) => /Tango two/.test(f)) && /Couldn't rename "Tango" to "Tango two"/.test(tangoTold), `the note's new path removed on disk before the workspace moves its folder: a new note there keeps its name, and the accepted name's failure is told (${JSON.stringify(tango.filter((f) => /Tango/.test(f)))}, notice "${tangoTold}")`);
 
+  // ---- Review r8.
+  // Tango's disk changes in another order: the note's new path removed (reported), then the
+  // workspace's folder move, then the watcher's report of that move, then a new note at the new
+  // path: the new note keeps its name, and the accepted name's failure is told.
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQU/Uniform.md', 'Uniform.\n'); await ws.vault.refreshFiles(); });
+  const u0 = await newTitled('Uniform wait');
+  await slowRenames(1500, '', u0);
+  await clearNotices();
+  await blurTitle();
+  await run(async () => { const tab = ws.active; await ws.open('SQU/Uniform.md'); if (ws.active !== tab) throw new Error('the tab was not reused'); });
+  await titleEnd();
+  await typeKeys(' two');
+  await press('Enter');
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.renamePath('SQU', 'SQU2');
+    await api.deletePath('SQU2/Uniform.md', true);
+    ws.vault.onChanged('remove', ['SQU2/Uniform.md']);
+  });
+  await sleep(100);
+  await run(async () => { const { movedPath } = await import('/src/paths.ts'); await ws.followMove((p) => movedPath(p, 'SQU', 'SQU2')); });
+  await sleep(100);
+  await run(() => ws.vault.onChanged('rename', ['SQU', 'SQU2']));
+  await sleep(200);
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('SQU2/Uniform.md', 'Someone else.\n');
+    ws.vault.onChanged('create', ['SQU2/Uniform.md']);
+    await ws.vault.refreshFiles();
+  });
+  await sleep(2700);
+  await run(() => window.__sqUnpatch());
+  const uniform = await files(), uniformTold = await noticeText();
+  check(uniform.includes('SQU2/Uniform.md') && !uniform.some((f) => /Uniform two/.test(f)) && /Couldn't rename "Uniform" to "Uniform two"/.test(uniformTold), `the note's new path removed, then the workspace's folder move, then its watcher report: a new note there keeps its name, and the accepted name's failure is told (${JSON.stringify(uniform.filter((f) => /Uniform/.test(f)))}, notice "${uniformTold}")`);
+
   // The note renamed again from elsewhere (the file list, another pane or window) while a name
   // accepted here waits: the later rename wins, nothing renames it back.
   await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQ Cross.md', 'Cross.\n'); await ws.vault.refreshFiles(); });

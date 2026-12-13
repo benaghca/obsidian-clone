@@ -465,9 +465,15 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     // the workspace moved them. They stay so even once the workspace moves them: the disk may have
     // changed at the new path in between (a remove reported before the move matched only the old
     // path), so the pane can't tell that what is there is still the note. One so when its turn comes
-    // does not run, and an accepted name is told. A move made in this window reaches the workspace
-    // before its watcher report, so it is not marked.
+    // does not run, and an accepted name is told. A move made in this window usually reaches the
+    // workspace before its watcher report and is then not marked; its post-move save waits can put
+    // the report first, and then it is.
     const unsettled = new WeakSet<TitleRename>();
+    // Paths the watcher reported removed while requests wait. A move from elsewhere that the
+    // workspace then applies, carrying a request onto one of them (or under one), ends it: the
+    // note was removed at its new path before this window followed, and what is there now may be
+    // another note. Cleared when no request waits.
+    const removedOnDisk = new Set<string>();
     let latestRename: TitleRename | null = null;
     // The rename this pane is running: its request, the move it asks for (as renameFile makes it),
     // and whether that move has landed on disk (its own watcher report or the workspace's move
@@ -487,7 +493,10 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         // Any other move that renames a waiting request's note (not only a folder above it): that
         // later name wins, and this one ends as if the watcher had reported it first.
         if (!ours && r !== running?.r && fileName(next) !== fileName(r.path)) endRename(r, RENAMED);
-        else r.path = next;
+        else {
+          r.path = next;
+          if (!ours && [...removedOnDisk].some((gone) => isUnder(next, gone))) endRename(r, GONE);
+        }
       }
       // The note shown moved (its title's own rename, say) while its title is typed in again: it
       // is still the same note, so the newer draft, its caret and its check stay.
@@ -504,6 +513,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     // at its destination.
     const stopRenameDisk = ws.vault.onDiskChange((kind, paths) => {
       if (kind !== "remove" && kind !== "rename") return;
+      if (kind === "remove" && titleRenames.size) for (const gone of paths) removedOnDisk.add(gone);
       const [from, to] = paths;
       if (kind === "rename" && running && from === running.from && to === running.to) {
         running.landed = true;
@@ -940,7 +950,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         } finally {
           if (running?.r === r) running = null;
           titleRenames.delete(r);
-          queued--;
+          if (--queued === 0) removedOnDisk.clear();
           untrack?.();
         }
       });

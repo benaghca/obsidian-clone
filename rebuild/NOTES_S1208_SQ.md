@@ -628,3 +628,57 @@ All through the gate:
 - test-bases-card-links: passed this time.
 - **Failures:** the four known on main (test-r27a, test-r27g, test-canvas-notes, test-math).
 - Screenshots the run rewrote were restored.
+
+## Review r8 fixes
+
+### Blocker: a workspace follow between the two watcher reports carried a title onto a replacement
+
+- **Cause:** the order was child remove (`G/A.md`), then workspace follow (`F` → `G`), then the folder report.
+  - The remove missed the request still at `F/A.md`.
+  - The follow moved it to `G/A.md`.
+  - The folder report no longer matched its path, so it never became unsettled.
+  - A new note at `G/A.md` then got the name.
+- **Fix (`shell/pane.ts`):** while requests wait, the pane keeps the paths the watcher reported removed (`removedOnDisk`). A move from elsewhere that the workspace applies, carrying a request onto one of those paths or under one, ends the request ("deleted or replaced"). An accepted name is told.
+  - The pane's own rename mapping is exempt: a file removed at its destination before its move lands is Oscar's harmless transient.
+  - The set only ends requests, never renames one, and is cleared when the queue empties.
+- **Why not the reviewer's other idea:** remembering the folder paths a request has occupied, so a later folder report from an earlier path still marks it, would also mark a clean move made in this window (Lima: follow first, then the report). That clean case would then lose its title.
+
+### Check ("Uniform")
+
+- **Sequence:** child remove reported, then workspace follow, then the folder report, then a new note at `SQU2/Uniform.md`.
+- **Result:** the new note keeps its name, and "Couldn't rename "Uniform" to "Uniform two"…" is told.
+- **On 60243a1a:** `SQU2/Uniform two.md`, so the new note was renamed, with no notice.
+- Lima, Tango and Romeo still pass.
+
+### Remaining narrow case
+
+The child remove is kept only while a request waits. If the remove is reported before any title request exists, and a title is then typed for the note before the workspace follows the folder move, that remove is not known.
+- This needs the user to accept a title within the gap between this window's watcher seeing the note removed at its new place and the workspace follow: normally milliseconds, up to about 2 s for a slow peer DONE. It also needs a replacement made after that.
+- Keeping every remove in memory for the whole session would close it, at the cost of an unbounded record. I judged that not worth it here. A backend identity check on the rename (logged for SK or the owner) covers it fully.
+
+### Nit
+
+The `unsettled` comment now says that a move made in this window *usually* reaches the workspace before its watcher report, and that its post-move save waits can put the report first.
+
+### Results
+
+All through the gate:
+- tsc 0.
+- `test-s1208-sq` 75/75.
+- With 60243a1a's `pane.ts` swapped in, only Uniform fails.
+
+**Net change:** `pane.ts` +14/−4, `test-s1208-sq.mjs` +35.
+
+**Real app** (private headless sway, debug build, Vite on 1447, real clicks and keys, the real watcher):
+- New note "Alfa" with a body. Then " two" and Enter, and " three" and Enter in a row, with typing after: `Inbox/Alfa two three.md`, with the typing in the body.
+- The title reads "Alfa two three", with no notice and no title error.
+- The harness was stopped afterwards.
+
+**Full run** (every `test` and `posttest` command plus tsc, through the gate): **132/137**.
+- vitest: 148 files / 2253 tests.
+- test-s1208-sq: pass.
+- **Failures:**
+  - The four known on main: test-r27a, test-r27g, test-canvas-notes, test-math.
+  - test-canvas-cards, once: "Six on-screen link cards load a frame", a wait for canvas link-card web frames to load. No title rename is involved.
+- **The canvas-cards failure:** rerun through the gate, it passed 48/48 twice with this change and once with 60243a1a's `pane.ts`. I take it as a load-timing flake under the full run.
+- Screenshots the run rewrote were restored.
