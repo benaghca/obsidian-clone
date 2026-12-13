@@ -2494,15 +2494,23 @@ fn flush_after(dir: &Dir, path: &str) {
     }
 }
 
-/// Linux (S1208 SF review r25): `dir`'s pending time records removed (they hold no note text);
-/// whether none is left.
+/// Linux (S1208 SF review r25, r26): `dir`'s pending time records removed (they hold no note
+/// text); whether none is left. The due time goes first (review r26): a body left with its capture
+/// alone is still dated by that capture, while one left with its due time alone would be dated by
+/// the due time less the interval, which can be older than its capture.
 #[cfg(not(windows))]
 fn retire_records(dir: &Dir) -> bool {
-    ["pending.at", "pending.due"].iter().all(|name| match dir.classify(OsStr::new(name)) {
+    let gone = |name: &str| match dir.classify(OsStr::new(name)) {
         Ok(Kind::File) => dir.remove_file(OsStr::new(name)).is_ok(),
         Err(err) => is_missing(&err),
         Ok(_) => false,
-    })
+    };
+    if !gone("pending.due") {
+        return false;
+    }
+    #[cfg(test)]
+    crate::fsutil::fire_step("due-retired", Path::new(""));
+    gone("pending.at")
 }
 
 /// Linux (S1208 SF review r16, r18, r19, r24): the file `name` of `dir` moved to the first free
@@ -8219,6 +8227,39 @@ mod tests {
         assert_eq!(fs::read_to_string(dst.join("pending.snap")).unwrap(), "new\n");
         maintain(&store, 10_000, &Policy { retention_ms: 5000, ..fast() }).unwrap();
         assert_eq!(kept_holding(&dst, "new\n").len(), 1, "{:?}", files_under(&hist.path));
+    }
+
+    /// S1208 SF review r26 (Linux): a save inside the interval, cut off between the removal of the
+    /// slot's old time records (here the second removal fails), never leaves the old body dated
+    /// older than its capture. Its due time goes first, so it keeps its own capture (1400), and
+    /// expiry at a cutoff (1200) between the due time less the interval (1000) and that capture
+    /// leaves its text.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_save_cut_off_while_retiring_old_times_never_backdates_the_old_body_on_linux() {
+        use std::os::unix::fs::PermissionsExt;
+        let vault = tmp_dir("fr-halfretire-v");
+        let hist = tmp_dir("fr-halfretire-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let folder = hist.path.join("notes").join("A.md");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("clock"), "1000").unwrap();
+        fs::write(folder.join("pending.snap"), "old\n").unwrap();
+        fs::write(folder.join("pending.at"), "1400").unwrap();
+        fs::write(folder.join("pending.due"), "1500").unwrap();
+        let at = folder.clone();
+        crate::fsutil::on_step(
+            "due-retired",
+            Some(Box::new(move |_| fs::set_permissions(&at, fs::Permissions::from_mode(0o555)).unwrap())),
+        );
+        let policy = Policy { interval_ms: 500, ..fast() };
+        let saved = record(&store, "A.md", None, "new\n", 1450, &policy);
+        crate::fsutil::on_step("due-retired", None);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(saved.is_err(), "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(folder.join("pending.at")).unwrap(), "1400");
+        maintain(&store, 1700, &Policy { retention_ms: 500, ..policy }).unwrap();
+        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "old\n", "{:?}", files_under(&hist.path));
     }
 
     /// S1208 SF review r24 (Linux): a claim a stopped merge left, which cannot be kept whole (a

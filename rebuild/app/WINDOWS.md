@@ -383,8 +383,9 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     publishes a dated version unless a snapshot numbered from its capture on already holds its
     text; an older snapshot with the same text does not stand in, because it expires first. On
     main the newest snapshot stood in, however old it was. Before a save writes a Linux pending
-    version, it removes any time records already there, then writes the text, then its capture
-    time, then its due time. On main the due time came before the capture time, and old records
+    version, it removes any time records already there (the due time first, so a version cut off
+    there keeps its own capture rather than one worked out from its due time, which can be
+    older), then writes the text, then its capture time, then its due time. On main the due time came before the capture time, and old records
     stayed until they were replaced. A stop or a failed write part way leaves a version with no
     time, which is kept whole, or one dated by its own capture. It never leaves one that an
     earlier version's times could expire. When old records cannot be removed, that save is

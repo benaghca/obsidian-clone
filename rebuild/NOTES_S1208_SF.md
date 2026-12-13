@@ -3650,7 +3650,58 @@ logged, not returned. `flush_after` and `retire_records` have their own comments
 r25 is one rule, one helper, a reordering of two writes, and one test. The line-count table gives
 the counts.
 
+## Review r26 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r26.md` (static, of 36d1cbbe). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 393 passed, 0 failed, 7 ignored; r25's 399 test names plus the new Linux test (400); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: a cut-off retirement could backdate the old body (Linux)
+
+`retire_records` now removes `pending.due` before `pending.at`. A stop, or a failed second
+removal, then leaves the old body in one of two states:
+- with its own capture alone, which still dates it, and its due time is then taken as the capture
+  plus the interval (r22);
+- with no records at all, so it is kept whole (r22).
+
+It is never left with its due time alone. That is the state where the legacy rule takes the due
+time less the interval, and that can be older than the real capture. A test step, `due-retired`,
+sits between the two removals.
+
+The held-back fallback is unchanged: when the second removal fails, the save is published as a
+snapshot of its own. The old body keeps its capture in that case too.
+
+Test (Linux, run): `a_save_cut_off_while_retiring_old_times_never_backdates_the_old_body_on_linux`.
+This is the review's example:
+1. The slot holds "old", captured at 1400 with its due time at 1500. The clock is 1000 and the
+   interval 500.
+2. A save at 1450 is cut off after the due time is removed: the folder is made read-only at
+   `due-retired`, so removing `pending.at` and the fallback snapshot both fail.
+3. `pending.at` still says 1400.
+4. Maintenance at 1700 with a retention of 500 (cutoff 1200, which lies between the inferred
+   1000 and the real 1400) leaves "old" in the slot.
+
+### Nit: size
+
+No action. r26 is one reordering, one test step and one test.
+
 ## Line counts
+
+Review r26 commit against 36d1cbbe (`git diff --numstat 36d1cbbe -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 3 | 2 |
+| `src-tauri/src/history.rs` (tests included) | 45 | 4 |
+| **total** | **48** | **6** |
+
+Net +42 for r26 (one new Linux test; the due record retired before the capture record), plus this notes file.
 
 Review r25 commit against d2917fd4 (`git diff --numstat d2917fd4 -- rebuild/app`):
 
