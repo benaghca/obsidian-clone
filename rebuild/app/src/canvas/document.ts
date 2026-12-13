@@ -92,7 +92,10 @@ export function rebaseCanvas(before: string, after: string, onto: string): strin
     if (!(list in a) && !(list in o)) continue;
     const was = byId(b[list]), now = byId(a[list]), mine = recs(a[list]);
     for (const id of was.keys()) if (!now.has(id) && list === "nodes") removed.add(id);
-    let out = recs(o[list]).filter((r) => !(r && typeof r.id === "string" && was.has(r.id) && !now.has(r.id)));
+    // An edge the edit dropped with a card it removed is not removed by id: the board may have
+    // reconnected it, and the last filter drops it only if its ends now include that card (r7).
+    const withCard = (x: Rec | undefined) => list === "edges" && !!x && (removed.has(x.fromNode as string) || removed.has(x.toNode as string));
+    let out = recs(o[list]).filter((r) => !(r && typeof r.id === "string" && was.has(r.id) && !now.has(r.id) && !withCard(was.get(r.id))));
     // Cards first, so an edge's ends are checked against the board's cards as they end up.
     const cards = list === "edges" ? cardIds(o) : null;
     out = out.map((r) => {

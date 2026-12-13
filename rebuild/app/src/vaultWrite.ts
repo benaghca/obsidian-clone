@@ -29,7 +29,7 @@ import { drainAllows, pathHeld } from "./holdDrain";
 import { type Changes, combineChanges, decodeChanges, encodeChanges, isEmpty, noChanges, type SharedFile } from "./settings/obsidian";
 import { commitObsidian, type Committed } from "./settings/obsidianWrite";
 import { writesSealed } from "./saveSeal";
-import { backendRoot, bumpPathGen, pathGen, sourceVault } from "./vaultRoot";
+import { backendRoot, bumpPathGen, landedHolds, pathGen, sourceVault } from "./vaultRoot";
 
 const pageId = `${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
 const STORE = HANDOFF_PREFIX + pageId;
@@ -1677,8 +1677,9 @@ export async function flushHandoff(): Promise<boolean> {
     ...noteEntries.map((saved) => fly(saved.key, async () => {
       const id = noteKey(saved.vault, saved.path);
       // A path generation is this page's count: it can retire only this page's record (S1208 SK
-      // review r6). Another page's record is checked against the disk by its write.
-      if (saved.key.startsWith(STORE + ".") && pathGen(saved.path) > saved.gen) {
+      // review r6). Another page's record is checked against the disk by its write. A board's or
+      // a drawing's record is retired only by a landed save known to hold its edit (review r7).
+      if (saved.key.startsWith(STORE + ".") && (/\.(canvas|excalidraw)$/i.test(saved.path) ? landedHolds(saved.path, saved.gen) : pathGen(saved.path) > saved.gen)) {
         ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path)) }));
         return;
       }

@@ -190,7 +190,7 @@ test("a board handed off at a quit or a vault switch carries its base (review r4
   expect(snapshotCanvases()).toEqual([expect.objectContaining({ path: "G.canvas", text: board("first", "mine"), base: board("first") })]);
 });
 
-test("a board read from before this page's save landed is read again, and one a newer read overtook is not taken (review r6)", async () => {
+test("a board read from before this page's save landed is read again, and the callers of one a newer read overtook get that read's reply (review r6, r7)", async () => {
   disk.set("I.canvas", board("first"));
   const { owned } = open("I.canvas");
   const took: string[] = [];
@@ -204,14 +204,31 @@ test("a board read from before this page's save landed is read again, and one a 
   vi.mocked(api.readNote).mockImplementation(async (path: string) => disk.get(path)!);
   answer(board("first"));
   await vi.waitFor(() => expect(took).toEqual([board("first", "mine")]));
-  // A newer read overtakes a slow one: the slow reply is not taken.
+  // A newer read overtakes a slow one: the slow reply is not taken, and its caller gets the newer one.
   let late = (_text: string) => {};
-  const overtaken = vi.fn();
   vi.mocked(api.readNote).mockImplementationOnce(() => new Promise<string>((resolve) => { late = resolve; }));
-  readBoard("I.canvas", (text) => took.push(`slow ${text}`), overtaken);
+  readBoard("I.canvas", (text) => took.push(`slow ${text}`));
   readBoard("I.canvas", (text) => took.push(text));
-  await vi.waitFor(() => expect(took).toHaveLength(2));
+  await vi.waitFor(() => expect(took).toHaveLength(3));
   late(board("first"));
-  await vi.waitFor(() => expect(overtaken).toHaveBeenCalled());
-  expect(took).toEqual([board("first", "mine"), board("first", "mine")]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(took).toEqual([board("first", "mine"), `slow ${board("first", "mine")}`, board("first", "mine")]);
+});
+
+test("two splits' first reads of one board, answered in the order they were sent, both get the board (review r7)", async () => {
+  disk.set("Q.canvas", board("first"));
+  let reads = 0;
+  // The backend answers reads in order, each a moment after it was sent.
+  vi.mocked(api.readNote).mockImplementation((path: string) => new Promise<string>((resolve, reject) => {
+    if (++reads > 40) { reject(new Error("too many reads")); return; }
+    setTimeout(() => resolve(disk.get(path)!), 1);
+  }));
+  // As a view's first read did in review r6: an overtaken read reads again.
+  const shown: string[][] = [[], []];
+  const load = (split: number) => readBoard("Q.canvas", (text) => shown[split].push(text), () => load(split));
+  load(0);
+  load(1);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  expect(shown).toEqual([[board("first")], [board("first")]]);
+  expect(reads).toBeLessThanOrEqual(2);
 });

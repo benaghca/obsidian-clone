@@ -7,9 +7,10 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api, type FileEntry } from "./api";
 import { updateNoteText } from "./fileOps";
 import { NoteEditors } from "./noteEditors";
+import { createOwnedSaves } from "./ownedSave";
 import { sealWrites, unsealWrites } from "./saveSeal";
 import { bumpPathGen, resetBackendRootForTests, setBackendRoot, setPageVault } from "./vaultRoot";
-import { flushHandoff, preserveAccepted, resetHandoffForTests, setDirtyCapture, writeVaultNote } from "./vaultWrite";
+import { flushHandoff, preserveAccepted, resetHandoffForTests, setBoardCopier, setDirtyCapture, writeVaultNote } from "./vaultWrite";
 import type { Workspace } from "./workspace";
 
 vi.mock("./api", () => ({
@@ -73,6 +74,7 @@ afterEach(() => {
   resetHandoffForTests();
   resetBackendRootForTests();
   setDirtyCapture(() => []);
+  setBoardCopier(null);
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -331,4 +333,57 @@ test("a copy kept for another window's record, landed while that record can't be
   expect(await again.flushHandoff()).toBe(true);
   expect(copies()).toHaveLength(1);
   expect(disk.get("L.canvas")).toBe(board("A.md", "first", "right"));
+});
+
+/** A board's owner in this page whose first save failed, handed off as a vault switch does. */
+async function handedOffBoard(path: string) {
+  disk.set(path, board("A.md", "first"));
+  const saves = createOwnedSaves(0, { conflict: () => null });
+  const view = saves.attach(path);
+  view.setBase(board("A.md", "first"));
+  view.setText(board("A.md", "first", "mine"));
+  view.touch();
+  vi.mocked(api.writeNote).mockRejectedValueOnce(new Error("disk busy"));
+  expect(await view.flush()).toBe(false);
+  setDirtyCapture(() => saves.snapshot());
+  sealWrites();
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  unsealWrites();
+  setDirtyCapture(() => []);
+  return { saves, view };
+}
+
+test("a board's record is not retired in the page that handed it off by a path count no save of its edit reached (S1208 SK review r7)", async () => {
+  const { saves } = await handedOffBoard("M.canvas");
+  // The page's own copy of the edit goes (its tab is closed and discarded): the record is the
+  // only one. A file-card scan of the board, which carries only the board on disk, counts on.
+  saves.discard(() => true);
+  for (let i = 0; i < 3; i++) bumpPathGen("M.canvas");
+  expect(await flushHandoff()).toBe(true);
+  expect(disk.get("M.canvas")).toBe(board("A.md", "first", "mine"));
+});
+
+test("a board's record is retired by a later save of the page that holds its edit, and not by one after the edit was dropped (S1208 SK review r7)", async () => {
+  const { view } = await handedOffBoard("N.canvas");
+  view.setText(board("A.md", "first", "mine", "more"));
+  view.touch();
+  expect(await view.flush()).toBe(true);
+  // That save holds the record's edit: the record goes, with nothing written and no copy.
+  const kept: string[] = [];
+  setBoardCopier(async (_path, text) => { kept.push(text); return true; });
+  expect(await flushHandoff()).toBe(true);
+  expect(disk.get("N.canvas")).toBe(board("A.md", "first", "mine", "more"));
+  expect(kept).toEqual([]);
+  // The edit is dropped (another writer replaced the board) before a later save lands: that save
+  // does not hold it, so its record is checked against the board and kept as a copy.
+  const second = await handedOffBoard("O.canvas");
+  second.view.drop();
+  disk.set("O.canvas", board("A.md", "outside"));
+  second.view.setBase(board("A.md", "outside"));
+  second.view.setText(board("A.md", "outside", "later"));
+  second.view.touch();
+  expect(await second.view.flush()).toBe(true);
+  expect(await flushHandoff()).toBe(true);
+  expect(disk.get("O.canvas")).toBe(board("A.md", "outside", "later"));
+  expect(kept).toEqual([board("A.md", "first", "mine")]);
 });

@@ -204,11 +204,10 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
       return;
     }
     const mine = ++loading;
-    // The page's guarded read (S1208 SK review r6): a reply from before a save of this page
-    // landed, or one a newer read overtook, is not taken; the view reads again.
-    const text = await new Promise<string | null>((resolve) => readBoard(owned.path(), resolve, () => resolve(null), () => resolve("")));
+    // The page's guarded read (S1208 SK review r6, r7): it answers with the latest read of the
+    // board, read again if a save of this page landed while it was out.
+    const text = await new Promise<string>((resolve) => readBoard(owned.path(), resolve, () => resolve("")));
     if (gone || mine !== loading) return;
-    if (text === null) { void load(); return; }
     if (owned.dirty) return;
     owned.setBase(text);
     if (text === source && world.childElementCount) return;
@@ -780,11 +779,10 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     const ends = [...new Set([edge.fromNode, edge.toNode])].filter(id => !has(id)).map(id => drawnNodes.get(id)).filter((n): n is CanvasNode => !!n).map(n => structuredClone(n));
     return editCanvas(ends.length ? editCanvas(text, [], undefined, ends) : text, [], undefined, [], [{ ...structuredClone(edge), label: value }]);
   }
-  // Keep what the editor holds, then close it. Nothing typed: it just closes, and the board shows
-  // the other writer's version. When the copy can't be journaled, the editor stays open, detached,
-  // until its create lands; what is typed meanwhile is kept again when it closes.
-  // The editor closes at once (S1208 SK review r6): nothing typed later is outside the copy. A
-  // copy whose record storage refused is held like an unsaved write until its create lands.
+  // Keep what the editor holds in a copy, then close it at once (S1208 SK review r6), so nothing
+  // typed later is outside the copy. Nothing typed: it just closes, and the board shows the other
+  // writer's version. A copy whose record storage refused is held like an unsaved write until
+  // its create lands.
   function keepInput(session: Input, text: string) {
     if (session.value() === session.start) { session.stop(); return; }
     session.detached = true;

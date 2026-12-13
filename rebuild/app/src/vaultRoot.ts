@@ -159,6 +159,24 @@ export function pathGen(path: string): number {
   return gens.get(path) ?? 0;
 }
 
+/**
+ * Per board or drawing path, the edit generations this page's landed saves are known to hold
+ * (S1208 SK review r7): each span runs from the first edit of the text a save carried to the
+ * last. A path's generation counts write attempts as well, so it is no evidence of that.
+ */
+const landed = new Map<string, { from: number; to: number }[]>();
+
+export function markLanded(path: string, from: number, to: number): void {
+  const spans = (landed.get(path) ?? []).filter((span) => span.from !== from);
+  spans.push({ from, to });
+  landed.set(path, spans.slice(-8));
+}
+
+/** True when a save of this page that landed holds the edit of generation `gen` at `path`. */
+export function landedHolds(path: string, gen: number): boolean {
+  return (landed.get(path) ?? []).some((span) => span.from <= gen && gen <= span.to);
+}
+
 export function resetBackendRootForTests(): void {
   root = "";
   page = "";
@@ -166,4 +184,5 @@ export function resetBackendRootForTests(): void {
   owned = true;
   sealedBefore = sealedNow();
   gens.clear();
+  landed.clear();
 }

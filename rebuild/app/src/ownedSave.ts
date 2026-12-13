@@ -6,7 +6,7 @@
 import { fileSave, type FileSave } from "./fileSave";
 import { drainAllows, pathHeld, popPathHold, pushPathHold } from "./holdDrain";
 import { writesSealed } from "./saveSeal";
-import { sourceVault } from "./vaultRoot";
+import { bumpPathGen, markLanded, sourceVault } from "./vaultRoot";
 import { changedSinceRead, keptOtherVersion, writeVaultNote } from "./vaultWrite";
 
 interface ViewHooks {
@@ -27,8 +27,10 @@ interface Owner {
   dropped: boolean;
   /** The view that last edited. Its prepare wins over a sibling opened later. */
   editor: ViewHooks | null;
-  /** Generation of the last edit on this path. */
+  /** Generation of the last edit on this path, on the page's path clock (S1208 SK review r7). */
   gen: number;
+  /** Generation of the first edit the unsaved or saved text holds; null once it was dropped. */
+  since: number | null;
   echoing: boolean;
   /** Checked saves: the text on disk the unsaved text is based on; null when not known. */
   base: string | null;
@@ -122,6 +124,7 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
       dropped: false,
       editor: null,
       gen: 0,
+      since: null,
       echoing: false,
       base: null,
       published: 0,
@@ -136,7 +139,7 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
       write: async (text) => {
         const source = sourceVault();
         const hook = editorHook(owner);
-        const writerGen = hook?.gen ?? 0;
+        const writerGen = hook?.gen ?? 0, textGen = owner.gen, since = owner.since;
         hook?.begin?.(text);
         for (let tries = 0; ; tries++) {
           const base = checked ? owner.base : null;
@@ -162,6 +165,8 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
           break;
         }
         if (checked) owner.base = text;
+        // Evidence for the handoff: a record of an edit in this span is on disk (review r7).
+        if (since !== null && since === owner.since) markLanded(slot.path, since, textGen);
         owner.published++;
         owner.echoing = true;
         try {
@@ -205,14 +210,18 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
         gen: 0,
       };
       owner.stack.push(mine);
-      const edited = () => { mine.gen = ++owner.gen; owner.editor = mine; };
+      const edited = () => {
+        mine.gen = owner.gen = bumpPathGen(owner.slot.path);
+        owner.since ??= owner.gen;
+        owner.editor = mine;
+      };
       return {
         path: () => owner.slot.path,
         text: () => owner.slot.text,
         setText: (text) => { owner.slot.text = text; edited(); },
         touch: () => { edited(); owner.disk.touch(); },
         flush: () => flushOwner(owner),
-        drop: () => owner.disk.drop(),
+        drop: () => { owner.disk.drop(); owner.since = null; },
         detach() {
           if (owner.dropped) return;
           const at = owner.stack.lastIndexOf(mine);
@@ -295,7 +304,7 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
 
     drop(path) {
       const owner = owners.get(path);
-      if (owner && !owner.dropped) owner.disk.drop();
+      if (owner && !owner.dropped) { owner.disk.drop(); owner.since = null; }
     },
 
     sending(path) {

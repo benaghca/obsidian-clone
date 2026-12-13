@@ -91,29 +91,37 @@ export function boardChanged(path: string, disk: string): boolean {
   return false;
 }
 
-/** The latest read of each board, while one is out (its entry goes with its reply). */
-const reads = new Map<string, number>();
+interface BoardRead { token: number; waiting: { take: (text: string) => void; failed: () => void; key?: string }[] }
+/** The latest read of each board, while one is out, and everyone waiting on it. */
+const reads = new Map<string, BoardRead>();
 let readSeq = 0;
 /**
- * Read the board at `path` for this page (S1208 SK review r4, r5, r6): a view's first read, a
- * change event's, and the read once a conflicted copy is kept all go through here. `take` gets
- * the reply only while it is the latest read of that board and no save of this page landed
- * while it was out: such a reply may hold the board from before that save, so it is read again.
- * A reply a newer read overtook goes to `overtaken`; a failed read to `failed`.
+ * Read the board at `path` for this page (S1208 SK review r4 to r7): a view's first read, a
+ * change event's, and the read once a conflicted copy is kept all go through here. Every caller
+ * gets the latest read's reply: a newer read takes over the callers of the one it overtook, whose
+ * reply is not taken (review r7: two splits' first reads answered in order both get the board).
+ * A reply from before a save of this page landed may hold the board from before it, so it is
+ * read again. A failed read goes to `failed`. Callers with the same `key` are told once.
  */
-export function readBoard(path: string, take: (text: string) => void, overtaken: () => void = () => {}, failed: () => void = () => {}): void {
-  const mine = ++readSeq, at = owned.published(path);
-  reads.set(path, mine);
-  const latest = () => reads.get(path) === mine;
+export function readBoard(path: string, take: (text: string) => void, failed: () => void = () => {}, key?: string): void {
+  const waiting = (reads.get(path)?.waiting ?? []).filter((w) => key === undefined || w.key !== key);
+  const read: BoardRead = { token: 0, waiting: [...waiting, { take, failed, key }] };
+  reads.set(path, read);
+  sendRead(path, read);
+}
+
+function sendRead(path: string, read: BoardRead): void {
+  const token = read.token = ++readSeq, at = owned.published(path);
+  const latest = () => reads.get(path) === read && read.token === token;
   void api.readNote(path).then((text) => {
-    if (!latest()) { overtaken(); return; }
-    if (owned.published(path) !== at) { readBoard(path, take, overtaken, failed); return; }
+    if (!latest()) return;
+    if (owned.published(path) !== at) { sendRead(path, read); return; }
     reads.delete(path);
-    take(text);
+    for (const w of read.waiting) w.take(text);
   }, () => {
-    if (!latest()) { overtaken(); return; }
+    if (!latest()) return;
     reads.delete(path);
-    failed();
+    for (const w of read.waiting) w.failed();
   });
 }
 
@@ -122,7 +130,7 @@ export function checkBoard(path: string): void {
   readBoard(path, (text) => {
     if (!pageOwnsDisk()) return;
     try { boardChanged(path, text); } catch (err) { console.warn(err); }
-  });
+  }, undefined, "check");
 }
 
 /** Track an open canvas tab until the returned function is called. */

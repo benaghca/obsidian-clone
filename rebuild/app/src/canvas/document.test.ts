@@ -198,3 +198,19 @@ test("a split's reconnect to a card another split removed keeps the edge as it w
   expect(JSON.parse(after).edges[0].toNode).toBe("c");
   expect(JSON.parse(rebaseCanvas(before, after, shared)).edges).toEqual([edge]);
 });
+
+test("a stale split's removal of a card keeps the edge another split reconnected away from it, and an explicit edge removal still removes it (S1208 SK review r7)", () => {
+  const edge = { id: "e", fromNode: "a", toNode: "b", label: "Keep" };
+  const before = JSON.stringify({ nodes: [{ id: "a" }, { id: "b" }, { id: "c" }], edges: [edge] });
+  const shared = JSON.stringify({ nodes: [{ id: "a" }, { id: "b" }, { id: "c" }], edges: [{ ...edge, toNode: "c" }] });
+  const removeB = editCanvas(before, [], new Set(["b"]));
+  expect(JSON.parse(removeB).edges).toEqual([]);
+  const out = JSON.parse(rebaseCanvas(before, removeB, shared));
+  expect(out.nodes.map((n: { id: string }) => n.id)).toEqual(["a", "c"]);
+  expect(out.edges).toEqual([{ ...edge, toNode: "c" }]);
+  // On a board where the edge still ends on that card, it goes with the card.
+  expect(JSON.parse(rebaseCanvas(before, removeB, before)).edges).toEqual([]);
+  // An edge the split removed itself goes, wherever it ends now.
+  const removeE = editCanvas(before, [], undefined, [], [], new Set(["e"]));
+  expect(JSON.parse(rebaseCanvas(before, removeE, shared)).edges).toEqual([]);
+});

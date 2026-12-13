@@ -934,6 +934,29 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
   await settled6(async () => (await card(B6, 'a'))?.text === 'A card left');
   check((await card(B6, 'a'))?.text === 'A card left' && (await card(B6, 'b'))?.x === 0,
     `Undo in the right split takes back its drag and keeps the left split's typing (a ${JSON.stringify((await card(B6, 'a'))?.text)}, b.x ${(await card(B6, 'b'))?.x})`);
+  // h6 (review r7). The layout is put back with both splits on the board, as a restart does: both
+  // first reads go out together, and the backend answers them in the order they were sent.
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    window.__skRead = api.readNote;
+    window.__skReads = 0;
+    let last = Promise.resolve();
+    api.readNote = (...args) => {
+      window.__skReads++;
+      const reply = last.then(() => new Promise((resolve) => setTimeout(resolve, 40))).then(() => window.__skRead.apply(api, args));
+      last = reply.catch(() => {});
+      return reply;
+    };
+    await ws.restoreLayout(ws.saveLayout());
+  });
+  const both6 = async () => {
+    const shown = await run(() => [...document.querySelectorAll('.canvas-view')].filter((v) => v.getBoundingClientRect().width > 0)
+      .map((v) => v.querySelectorAll('.canvas-node[data-node-id]').length));
+    return shown.length === 2 && shown.every((n) => n > 0) ? shown : null;
+  };
+  const restored6 = await until(both6, 60);
+  const reads6 = await run(async () => { const { api } = await import('/src/api.ts'); api.readNote = window.__skRead; return window.__skReads; });
+  check(!!restored6, `both splits put back by the layout show the board, their first reads answered in order (${JSON.stringify(await both6())} cards, ${reads6} reads)`);
   await click(await blank6(1));
   await chord('w');
   await until(async () => (await views6()) === 1);
