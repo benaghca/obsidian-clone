@@ -3529,7 +3529,84 @@ text. Maintenance runs at 6000 and 8000 with a retention of 6000, and the text i
   keep. Saves are not coalesced while it is there.
 - Windows code is unchanged. The checks were rerun.
 
+## Review r24 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r24.md` (static, of ca860bf1). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 391 passed, 0 failed, 7 ignored (second run; the first failed only in the new test's own folder check, see should-fix 1); r23's 396 test names plus the two new Linux tests (398); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+This is a small follow-up, as the fix request asks. It removes more claim state than it adds.
+
+### Should-fix 1: settlement could put a claim back beside rewritten records (Linux)
+
+`settle_claim` never puts a claim back in the slot. When a merge move fails, each claim still
+there goes through `recover_claim`, which keeps it whole as a numbered kept file. It no longer
+takes the tied record identities, and `Claimed.times` is used only to retire the destination's
+records after a successful merge.
+
+The review offered two fixes: re-check the bytes before putting a claim back, or leave failed
+claims out of the slot altogether. I chose the second. A body whose merge failed is unlisted
+until it is taken out by hand, but no later record can date it.
+
+Test (Linux, run): `a_claim_whose_move_fails_is_never_put_back_beside_its_records_on_linux`.
+1. The source body is tied at 50000.
+2. At `merge-claimed`, the source records are rewritten in place to 1, and the destination folder
+   is made read-only (mode 555). The move out fails, while the source folder still allows a local
+   rename.
+3. The merge returns an error, and the source slot is empty.
+4. After maintenance at 100000 with a retention of 60000, exactly one kept file holds the text,
+   and no claim remains.
+
+A run with `--nocapture` showed where it ends up: the source folder holds the kept file. The
+destination's move is refused, and its late carry is refused too. Maintenance then removes the
+empty destination folder. The first full run failed only because the test read that removed
+folder. It now counts kept files only in folders that exist.
+
+### Should-fix 2: a claim that could not be kept blocked promotion (Linux)
+
+In `promote_one`, a failure in `recover_claim` is logged with the claim's path ("a pending version
+waits at …/pending.claim.kept") and promotion goes on with the slot. The claim and the slot are
+separate files, so neither waits on the other. `claim_pending` still stops a merge on that error.
+On such a filesystem the merge's own claim rename would fail anyway.
+
+Test (Linux, run): `a_claim_that_cannot_be_kept_never_blocks_promotion_on_linux`. No-replace
+renames are refused throughout. A stuck claim sits beside a pending body at 5000. Maintenance at
+6000 publishes the body at 5000, and the claim still holds its text.
+
+### Nit: post-rename flush errors
+
+There is a new `flush_after(dir, path)`. A flush that fails after a rename has already been made
+is logged with where the file now is ("… is in place, but its folder could not be flushed"). It
+is no longer returned as the move's failure, so no caller reports a completed move as incomplete.
+
+It is used by `move_free` (both folders), `recover_claim` (and so `settle_claim`) and
+`keep_undated`. In `keep_undated`, this also means the records are still retired, and
+`record_locked` no longer logs "could not be kept whole" for a body that was kept. The rename is
+atomic, so a crash before the flush can only leave the file at its old name.
+
+### Size
+
+r24 is the smallest round in a while. The line-count table gives the counts, including the two
+tests.
+The full round's size is noted in the review and is not reduced here.
+
 ## Line counts
+
+Review r24 commit against ca860bf1 (`git diff --numstat ca860bf1 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 9 | 7 |
+| `src-tauri/src/history.rs` (tests included) | 102 | 33 |
+| **total** | **111** | **40** |
+
+Net +71 for r24 (two new Linux tests; a failed claim is always kept whole, a stuck claim never blocks promotion, flushes after a made move only logged), plus this notes file.
 
 Review r23 commit against fb116437 (`git diff --numstat fb116437 -- rebuild/app`):
 

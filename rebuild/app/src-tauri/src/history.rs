@@ -1858,8 +1858,12 @@ fn promote_all(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
-    // A claim a stopped merge left is kept whole first (S1208 SF review r22, r23).
-    recover_claim(dir)?;
+    // A claim a stopped merge left is kept whole first (S1208 SF review r22, r23). One that cannot
+    // be moved is logged with its path and stays, and the slot beside it is promoted anyway
+    // (review r24): the two are separate files.
+    if let Err(err) = recover_claim(dir) {
+        eprintln!("file recovery: {err}");
+    }
     if dir.classify(OsStr::new("pending.snap")).ok() != Some(Kind::File) {
         return Ok(());
     }
@@ -2473,6 +2477,15 @@ fn publish_snap(dir: &Dir, at: u64, content: &[u8]) -> Result<(std::ffi::OsStrin
 /// `{id}{ext}` from `from` in `to`, never over another file, and both folders flushed. A taken
 /// number that is already this very file (an earlier move stopped after its link) is not given it
 /// a second time: `name` then goes to a [`KEPT`] file of `to`, never removed.
+/// Linux (S1208 SF review r24): `dir` flushed after a move to `path` that is already made. A
+/// failure is logged with where the file now is; it is not the move's failure.
+#[cfg(not(windows))]
+fn flush_after(dir: &Dir, path: &str) {
+    if let Err(err) = flush(dir) {
+        eprintln!("file recovery: {path} is in place, but its folder could not be flushed ({err})");
+    }
+}
+
 #[cfg(not(windows))]
 fn move_free(dir: &Dir, name: &OsStr, to: &Dir, from: u64, ext: &str) -> Result<(), String> {
     let mut id = from;
@@ -2480,13 +2493,15 @@ fn move_free(dir: &Dir, name: &OsStr, to: &Dir, from: u64, ext: &str) -> Result<
         let target = format!("{id}{ext}");
         match dir.rename_noreplace_to(name, to, OsStr::new(&target)) {
             Ok(()) => {
+                let path = path_in(to, &target);
                 if ext == DAMAGED {
-                    damaged_logged(&path_in(to, &target));
+                    damaged_logged(&path);
                 } else if ext == KEPT {
-                    kept_logged(&path_in(to, &target));
+                    kept_logged(&path);
                 }
-                flush(to)?;
-                return flush(dir);
+                flush_after(to, &path);
+                flush_after(dir, &path);
+                return Ok(());
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists && id < u64::MAX => {
                 let here = ident_at(dir, name);
@@ -3453,36 +3468,28 @@ fn recover_claim(dir: &Dir) -> Result<(), String> {
     }
     match to_kept(dir, claim) {
         Ok(Some(kept)) => {
-            kept_logged(&path_in(dir, &kept.to_string_lossy()));
-            flush(dir)
+            let path = path_in(dir, &kept.to_string_lossy());
+            kept_logged(&path);
+            flush_after(dir, &path);
+            Ok(())
         }
         Ok(None) => Ok(()),
         Err(err) => Err(format!("a pending version waits at {} ({})", path_in(dir, CLAIM), map_io(err))),
     }
 }
 
-/// Linux (S1208 SF review r23): a claim still in `dir` after a merge's move failed, settled before
-/// the error is returned, so no claim is left to be judged later: put back in the slot while its
-/// records are still the ones tied to it, otherwise kept whole. Says where it went.
+/// Linux (S1208 SF review r23, r24): a claim still in `dir` after a merge's move failed, kept whole
+/// under a numbered kept name before the error is returned, so no claim is left to be judged later.
+/// It never goes back to the slot (review r24): its records may have been rewritten since they were
+/// checked. Says where it went.
 #[cfg(not(windows))]
-fn settle_claim(dir: &Dir, times: [Option<(u64, u64)>; 2]) -> String {
-    let claim = OsStr::new(CLAIM);
-    if dir.classify(claim).ok() != Some(Kind::File) {
+fn settle_claim(dir: &Dir) -> String {
+    if dir.classify(OsStr::new(CLAIM)).ok() != Some(Kind::File) {
         return String::new();
     }
-    let tied = ["pending.at", "pending.due"].map(|name| ident_at(dir, OsStr::new(name))) == times;
-    if tied && dir.rename_noreplace_to(claim, dir, OsStr::new("pending.snap")).is_ok() {
-        let _ = flush(dir);
-        return format!("; the pending version is back at {}", path_in(dir, "pending.snap"));
-    }
-    match to_kept(dir, claim) {
-        Ok(Some(kept)) => {
-            let path = path_in(dir, &kept.to_string_lossy());
-            kept_logged(&path);
-            let _ = flush(dir);
-            format!("; the pending version is kept whole at {path}")
-        }
-        _ => format!("; the pending version waits at {}", path_in(dir, CLAIM)),
+    match recover_claim(dir) {
+        Ok(()) => "; the pending version is kept whole (logged above)".to_string(),
+        Err(err) => format!("; {err}"),
     }
 }
 
@@ -3492,8 +3499,9 @@ fn settle_claim(dir: &Dir, times: [Option<(u64, u64)>; 2]) -> String {
 fn keep_undated(dir: &Dir) -> Result<(), String> {
     let records = ["pending.at", "pending.due"].map(|name| (name, ident_at(dir, OsStr::new(name))));
     let Some(kept) = to_kept(dir, OsStr::new("pending.snap")).map_err(map_io)? else { return Ok(()) };
-    kept_logged(&path_in(dir, &kept.to_string_lossy()));
-    flush(dir)?;
+    let path = path_in(dir, &kept.to_string_lossy());
+    kept_logged(&path);
+    flush_after(dir, &path);
     for (name, held) in records {
         if let Some(held) = held {
             if let Err(err) = drop_name(dir, OsStr::new(name), held) {
@@ -3552,8 +3560,8 @@ fn claim_pending(dir: &Dir) -> Result<Option<Claimed>, String> {
 /// as the Windows import), or the older of two identical bodies, as on main where the later capture
 /// is kept. Such a copy stays whole as a [`KEPT`] file. What is listed moves first (review r22), so
 /// a body is parked only once the copy listed in its place is in. When a move fails, each claim
-/// still there is settled before the error is returned ([`settle_claim`]; review r23), and the
-/// error says where it went. `dst`'s times are retired last, and only when tied to its body.
+/// still there is kept whole before the error is returned ([`settle_claim`]; review r23, r24), and
+/// the error says where it went. `dst`'s times are retired last, and only when tied to its body.
 #[cfg(not(windows))]
 fn merge_pending_body(src: &Dir, dst: &Dir) -> Result<(), String> {
     let claim = OsStr::new(CLAIM);
@@ -3589,8 +3597,8 @@ fn merge_pending_body(src: &Dir, dst: &Dir) -> Result<(), String> {
         Ok(())
     })();
     if let Err(err) = moved {
-        let theirs_went = theirs.as_ref().map_or(String::new(), |theirs| settle_claim(dst, theirs.times));
-        let mine_went = mine_ref.map_or(String::new(), |mine| settle_claim(src, mine.times));
+        let theirs_went = if theirs.is_some() { settle_claim(dst) } else { String::new() };
+        let mine_went = if mine_ref.is_some() { settle_claim(src) } else { String::new() };
         return Err(format!("{err}{theirs_went}{mine_went}"));
     }
     if let Some(theirs) = &theirs {
@@ -8105,6 +8113,67 @@ mod tests {
         assert_eq!(kept("theirs\n"), 1, "{:?}", files_under(&hist.path));
         assert!(snapshots_holding(&dst, "fresh\n").is_empty() && snapshots_holding(&src, "fresh\n").is_empty());
         assert!(files_under(&hist.path).iter().all(|name| !name.ends_with(CLAIM)), "{:?}", files_under(&hist.path));
+    }
+
+    /// S1208 SF review r24 (Linux): a tied source claim whose move into the destination fails (the
+    /// destination refuses it; the source folder still allows a local rename) is kept whole, never
+    /// put back beside records that were rewritten in place after the check. Here they now say it
+    /// is long past retention; maintenance past that leaves the text.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_claim_whose_move_fails_is_never_put_back_beside_its_records_on_linux() {
+        use std::os::unix::fs::PermissionsExt;
+        let vault = tmp_dir("fr-failback-v");
+        let hist = tmp_dir("fr-failback-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let (src, dst) = (hist.path.join("notes").join("A.md"), hist.path.join("notes").join("B.md"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("pending.snap"), "unique\n").unwrap();
+        fs::write(src.join("pending.at"), "50000").unwrap();
+        fs::write(src.join("pending.due"), "50000").unwrap();
+        let (at, to) = (src.clone(), dst.clone());
+        crate::fsutil::on_step(
+            "merge-claimed",
+            Some(Box::new(move |_| {
+                fs::write(at.join("pending.at"), "1").unwrap();
+                fs::write(at.join("pending.due"), "1").unwrap();
+                fs::set_permissions(&to, fs::Permissions::from_mode(0o555)).unwrap();
+            })),
+        );
+        let result = relocate(&store, "A.md", "B.md");
+        crate::fsutil::on_step("merge-claimed", None);
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "{:?}", files_under(&hist.path));
+        assert!(!src.join("pending.snap").exists(), "{:?}", files_under(&hist.path));
+        let after_merge = files_under(&hist.path);
+        maintain(&store, 100_000, &Policy { retention_ms: 60_000, ..fast() }).unwrap();
+        let kept = |folder: &Path| if folder.exists() { kept_holding(folder, "unique\n").len() } else { 0 };
+        assert_eq!(kept(&src) + kept(&dst), 1, "{after_merge:?} {:?}", files_under(&hist.path));
+        assert!(files_under(&hist.path).iter().all(|name| !name.ends_with(CLAIM)), "{:?}", files_under(&hist.path));
+    }
+
+    /// S1208 SF review r24 (Linux): a claim a stopped merge left, which cannot be kept whole (a
+    /// filesystem refusing no-replace renames), never blocks promotion of a dated body in the slot
+    /// beside it: that body is published when due, and the claim stays as it is.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_claim_that_cannot_be_kept_never_blocks_promotion_on_linux() {
+        let vault = tmp_dir("fr-stuckclaim-v");
+        let hist = tmp_dir("fr-stuckclaim-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let folder = hist.path.join("notes").join("A.md");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(CLAIM), "stuck\n").unwrap();
+        fs::write(folder.join("pending.snap"), "due\n").unwrap();
+        fs::write(folder.join("pending.at"), "5000").unwrap();
+        fs::write(folder.join("pending.due"), "5000").unwrap();
+        refuse_noreplace_here(true);
+        let result = maintain(&store, 6000, &fast());
+        refuse_noreplace_here(false);
+        result.unwrap();
+        assert_eq!(snapshots_holding(&folder, "due\n"), vec![5000], "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(folder.join(CLAIM)).unwrap(), "stuck\n");
     }
 
     /// S1208 SF review r23 (Linux): a pending body nothing dates, which cannot be kept whole (a

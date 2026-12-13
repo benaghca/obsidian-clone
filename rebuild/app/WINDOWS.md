@@ -325,12 +325,13 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     pushes dated history out, and no later pass can date it by those records. The others are
     moved whole to snapshots of the new history under their capture, the new history's own
     version first, as on main. Whatever is listed moves before anything is set aside as a kept
-    file. When a move fails, each claim still there is settled before the merge reports the
-    error. It goes back to the pending slot while its records are still the ones it was tied to
-    and the slot is free; otherwise it is kept whole. The log line says where it went. A claim
-    found later was left by a stop part way, and whether it was tied did not survive the stop. So
-    the next maintenance pass keeps it whole as a numbered kept file, and a merge carries it as
-    one; neither ever puts it back beside records. The new history's times are retired last, and
+    file. When a move fails, each claim still there is kept whole as a numbered kept file before
+    the merge reports the error. It never goes back to the pending slot, because its records may
+    have been rewritten since they were checked. A claim found later was left by a stop part way,
+    and whether it was tied did not survive the stop. So the next maintenance pass keeps it whole
+    as a numbered kept file, and a merge carries it as one; neither ever puts it back beside
+    records. A claim that cannot be moved (a filesystem without a no-replace rename) is logged
+    with its path and stays. Promotion of a pending version in the slot beside it goes on. The new history's times are retired last, and
     only when they were tied to its version. A version is not listed twice,
     but only for a copy at least as recent: one a snapshot numbered from its capture on already
     holds byte for byte, or the earlier of two identical pending versions (as on main, the later
@@ -356,7 +357,8 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     may mean opening the old note's history folder. That folder's own
     maintenance later takes in any Windows files there.
     A snapshot, pending version, damaged or kept file moved into the new history is flushed in
-    both folders. A whole subfolder the new history lacks is moved with a plain rename, not
+    both folders. A flush that fails after the move is made is logged with where the file now is;
+    it does not count as a failed move. A whole subfolder the new history lacks is moved with a plain rename, not
     flushed, as on main. A filesystem without an atomic rename that never replaces (some network
     filesystems) cannot retire the old name without risking a file put at it, or at a kept name,
     in between. There the merge moves no such file: each stays under its name in the old folder,
