@@ -26,6 +26,7 @@ import type { Workspace } from "../workspace";
 import { dragPointer, fieldError, h, iconButton } from "./dom";
 import { icon, type IconName } from "./icons";
 import { showMenu } from "./menu";
+import { notice } from "./notice";
 import type { Menus } from "./menus";
 import { createBacklinksView } from "./backlinksView";
 import { scrollbarHit } from "./scrollbar";
@@ -443,15 +444,20 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     const title = h("div", { class: "inline-title", contenteditable: "plaintext-only", spellcheck: "false", "aria-label": "Note title" });
     let titlePath: string | null = null;
     // A rename asked for from the title: bound to the note and vault it was typed for. Its path
-    // follows that note's confirmed moves (the rename itself included).
-    type TitleRename = { tab: Tab; path: string; vault: string; text: string };
+    // follows that note's confirmed moves (the rename itself included); deleting the note ends it
+    // (a new note made at the same path is another note). `accepted`: asked for with Enter.
+    type TitleRename = { tab: Tab; path: string; vault: string; text: string; accepted: boolean };
     const titleRenames = new Set<TitleRename>();
+    let latestRename: TitleRename | null = null;
     let disposed = false;
     const stopRenameMoves = ws.onMove((swap) => {
       for (const r of titleRenames) r.path = swap(r.path);
       // The note shown moved (its title's own rename, say) while its title is typed in again: it
       // is still the same note, so the newer draft, its caret and its check stay.
       if (titlePath && document.activeElement === title) titlePath = swap(titlePath);
+    });
+    const stopRenameForgets = ws.onForget((under) => {
+      for (const r of titleRenames) if (under(r.path)) titleRenames.delete(r);
     });
     const sizer = h("div", { class: "markdown-sizer" }, title, ws.editors.viewOf(group).dom);
     const scroller = h("div", { class: "view-content" }, sizer);
@@ -810,24 +816,29 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
 
     // Renames run one after another, each with the name as it was when asked for. A blur (the window
     // losing focus, an input method's window, another keyboard) starts one while the title is still
-    // focused, and Enter must not wait for it. Each runs only while this pane is open, the vault is
-    // the same, and its tab is still here, active and showing its note: a tab reused for another
-    // note, closed, or left in a closed split drops it.
+    // focused, and Enter must not wait for it. Each runs only while its note exists, as the same
+    // note, in the same vault. A draft left by a blur also needs this pane open and its tab here,
+    // active and showing the note: a tab reused for another note, closed, or left in a closed split
+    // drops it. A name accepted with Enter is the user's: it is kept wherever the note is shown, and
+    // a failure is told (on the title if the note is still shown, else in a notice).
     let committing: Promise<unknown> = Promise.resolve();
     const showing = (r: TitleRename) => !disposed && group.active === r.tab && r.tab.path === r.path;
-    function commitTitle(text = title.textContent ?? "") {
+    function commitTitle(text = title.textContent ?? "", accepted = false) {
       const tab = group.active;
       if (!tab.path) return Promise.resolve(false);
-      const r: TitleRename = { tab, path: tab.path, vault: sourceVault(), text };
+      const r: TitleRename = { tab, path: tab.path, vault: sourceVault(), text, accepted };
       titleRenames.add(r);
+      latestRename = r;
       const run = committing.then(async () => {
-        if (!showing(r) || ws.layout.groupOf(tab) !== group || sourceVault() !== r.vault) return false;
+        const from = r.path;
         try {
+          if (!titleRenames.has(r) || sourceVault() !== r.vault) return false;
+          if (!accepted && (!showing(r) || ws.layout.groupOf(tab) !== group)) return false;
           await renameFile(ws, r.path, text);
-          if (!showing(r)) return false;
-          // Only the draft that asked for this rename takes its result: a title being typed in
-          // again keeps its newer text, caret and check. The same text again would drop a
-          // selection a newer rename just made.
+          // Only the latest rename asked for here sets the title: a newer one still to run keeps
+          // its draft, and a title being typed in again keeps its text, caret and check. The same
+          // text again would drop a selection a newer rename just made.
+          if (!showing(r) || latestRename !== r) return true;
           const name = noteName(r.path);
           if (document.activeElement !== title) {
             if (title.textContent !== name) title.textContent = name;
@@ -835,7 +846,12 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
           } else if (title.textContent === text) fieldError(title, "");
           return true;
         } catch (err) {
-          if (showing(r) && title.textContent === text) fieldError(title, String(err instanceof Error ? err.message : err), cancelTitle);
+          const message = String(err instanceof Error ? err.message : err);
+          // The name that failed goes back on the title with the reason, unless a newer draft is there.
+          if (showing(r) && latestRename === r && (document.activeElement !== title || title.textContent === text)) {
+            if (document.activeElement !== title) title.textContent = text;
+            fieldError(title, message, cancelTitle);
+          } else if (accepted) notice([`Couldn't rename "${noteName(from)}" to "${text.trim()}".`, message]);
           return false;
         } finally {
           titleRenames.delete(r);
@@ -858,17 +874,20 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         // A name that can't be used keeps the caret here to fix it (the rename shows why).
         const path = group.active.path, text = title.textContent ?? "";
         if (!path || renameError(ws, path, text, true)) return void commitTitle(text);
-        // The body takes the next key at once; the blur renames meanwhile. Waiting for the rename
-        // left the caret in the title, where the next keys went into the name.
+        // The body takes the next key at once; the blur renames meanwhile, as a name accepted.
+        // Waiting for the rename left the caret in the title, where the next keys went into the name.
+        enterAccepts = true;
         title.blur();
+        enterAccepts = false;
         view.focus();
         view.dispatch({ selection: { anchor: 0 } });
       } else if (e.key === "Escape") {
         cancelTitle();
       }
     });
+    let enterAccepts = false;
     title.addEventListener("blur", () => {
-      void commitTitle().then((ok) => {
+      void commitTitle(undefined, enterAccepts).then((ok) => {
         // A create or rename may have focused the title again while this commit finished.
         if (ok && document.activeElement !== title) title.classList.remove("is-renaming");
       });
@@ -907,8 +926,10 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       focusTitle,
       dispose() {
         disposed = true;
-        stopRenameMoves();
-        titleRenames.clear();
+        // Drafts left by a blur go with the pane; names accepted with Enter still run, following
+        // their notes until the queue is done.
+        for (const r of titleRenames) if (!r.accepted) titleRenames.delete(r);
+        void committing.then(() => { stopRenameMoves(); stopRenameForgets(); titleRenames.clear(); });
         fieldError(title, "");
         hold?.cancel();
         backlinks?.setActive(false);

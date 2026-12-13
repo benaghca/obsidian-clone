@@ -222,3 +222,66 @@ All through the gate, one at a time:
 - **Failures:**
   - Known on main: test-r27a, test-r27g, test-canvas-notes and test-math.
   - test-bases-card-links: intermittent. It fails on 3f02350f too, as noted above.
+
+## Review r2 fixes
+
+The Codex review of 264ac0bd (`REVIEW_SQ_r2.md`) failed the round on the title queue again.
+
+**Changes:**
+- `shell/pane.ts` +39/−18.
+- `workspace.ts` +7: a small `onForget` hook beside `onMove`, emitted from `forget()`.
+- `scripts/test-s1208-sq.mjs` +61/−5.
+
+### Blocker: a queued title could rename a new note made at a deleted note's path
+
+- **Cause:** a request knew its note only by path. Deleting a note clears its tab's path, and a new note made at the same path can reuse that tab. Every guard then passed, and the new note got the old note's title.
+- **Fix:** a note's deletion (`ws.forget`, used by Grove's own deletes and by deletes seen on disk) now ends every request for it. Something at that path later is another note.
+  - An ended request is also out of the set, so a later move of the new note can't carry it along.
+- **Check:** hold renames for 1200ms and name a new note "Xray" (its blur rename starts). In the same tab, open `SQ Same.md`, type " two" in its title and blur it. Then delete `SQ Same.md`, make a new `SQ Same.md`, and open it in the same tab, all before Xray's rename is released.
+  - **Result:** no rename is asked for `SQ Same.md`, and the new note keeps its name.
+  - **On 264ac0bd:** `SQ Same.md → SQ Same two.md` was asked for.
+
+### Should-fix 1: Enter could drop the name just accepted
+
+- **Cause:** Enter moved the caret to the body, and the blur queued the name. If the tab then went to another note before an earlier rename finished, the queued name was dropped as a stale draft.
+- **Fix:** the blur that Enter (or Down) causes queues the name as **accepted**.
+  - An accepted name runs wherever its note is now shown, as long as the note still exists as the same note in the same vault.
+  - It also runs after its pane closed; the pane's move and delete listeners stay until the queue is done.
+  - If an accepted name fails, the reason is shown on the title when the note is still shown there, or else in a notice ("Couldn't rename …").
+- **Drafts left by a plain blur still need their tab and pane**, as in r1: the reused-tab and closed-split checks are unchanged.
+- **The caret still moves to the body at once.**
+- **Check:** "Echo" with a held blur rename, then " final", a real Enter, and the tab opening `SQ Other.md` straight away.
+  - **Result:** the note is `Echo final.md`, and nothing is asked for `SQ Other.md`.
+  - **On 264ac0bd:** `Echo.md`.
+
+### Should-fix 2: an earlier success hid the latest rename's error
+
+- **Cause:** results were matched to the title by its text. An earlier rename's success set the title to its own name, and the latest rename's error then looked like it belonged to some other text.
+- **Fix:** the pane remembers the latest request it was asked for. Only the latest one sets the title. When it fails while the note is shown, its name goes back on the title with the reason, unless a newer draft is being typed there.
+- **Check:** "Delta" with a held rename, then " late" and a real Enter. The mock rename to `Delta late.md` throws "Disk full".
+  - **Result:** the caret is in the body, the note is `Delta.md`, and the title reads `Delta late`, marked invalid with "Disk full" under it.
+  - **On 264ac0bd:** the title read `Delta` with no error.
+
+### Should-fix 3: skipped requests were kept
+
+The guards are now inside the `try`, so `finally` removes every request, run or skipped.
+
+### Nit
+
+Removed the redundant `Math.min(padR, 0)` from the table check.
+
+### Checks
+
+All through the gate, one at a time:
+- tsc 0.
+- `test-s1208-sq` 54/54.
+- With 264ac0bd's `pane.ts` swapped in, exactly the three new checks fail (the deleted-and-remade note, Enter's name, and the failed latest rename).
+
+**Real app** (private headless sway, debug build, Vite on 1447, real keys and clicks):
+- SO's sequence still gives `Inbox/> [!note] Call.md`, with the body as typed.
+- Ctrl+N, then "Echo" and " final" typed as separate bursts, then Enter and Ctrl+O to `Sourdough` at once: the note is `Inbox/Echo final.md`, and `Notes/Sourdough.md` keeps its name.
+
+**Full run** (every `test` and `posttest` command plus tsc, through the gate): **133/137** exit 0.
+- vitest: 148 files / 2253 tests.
+- test-s1208-sq, test-bases-kanban-move and test-bases-card-links: pass.
+- **Failures:** the four known on main (test-r27a, test-r27g, test-canvas-notes, test-math).

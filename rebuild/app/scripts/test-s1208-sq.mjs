@@ -87,9 +87,9 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
       tableReach: table ? (() => {
         const before = table.scrollLeft, wide = table.scrollWidth > table.clientWidth + 1;
         table.scrollLeft = table.scrollWidth;
-        const strip = table.getBoundingClientRect(), padR = parseFloat(getComputedStyle(table).paddingRight);
+        const strip = table.getBoundingClientRect();
         const cells = [...table.querySelectorAll('tr')].map((tr) => tr.lastElementChild).filter(Boolean).map((c) => c.getBoundingClientRect());
-        const reached = cells.length > 0 && cells.every((c) => c.left >= strip.left - 1 && c.right <= strip.right - Math.min(padR, 0) + 1);
+        const reached = cells.length > 0 && cells.every((c) => c.left >= strip.left - 1 && c.right <= strip.right + 1);
         table.scrollLeft = before;
         return { wide, reached, scrollW: table.scrollWidth, clientW: table.clientWidth };
       })() : null,
@@ -168,13 +168,14 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   // ---- Review r1: renames from the title are bound to their note, tab and pane.
   const typeKeys = async (text) => { for (const ch of text) { await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }); } };
   const files = () => run(() => ws.vault.fileRefs().map((f) => f.path));
-  const slowRenames = () => run(async () => {
+  // Renames held `ms`; one whose target ends with `reject` fails as a disk would.
+  const slowRenames = (ms = 400, reject = '') => run(async ({ ms, reject }) => {
     const { api } = await import('/src/api.ts');
     const rename = api.renamePath;
     window.__renames = [];
-    api.renamePath = (from, to) => { window.__renames.push([from, to]); return new Promise((done) => setTimeout(done, 400)).then(() => rename(from, to)); };
+    api.renamePath = (from, to) => { window.__renames.push([from, to]); return new Promise((done) => setTimeout(done, ms)).then(() => { if (reject && to.endsWith(reject)) throw new Error('Disk full'); return rename(from, to); }); };
     window.__sqUnpatch = () => (api.renamePath = rename);
-  });
+  }, { ms, reject });
   const blurTitle = () => run(() => document.querySelector('.mod-active .inline-title').dispatchEvent(new FocusEvent('blur')));
   const newTitled = async (name) => {
     await chord('n');
@@ -213,6 +214,61 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   await press('Enter');
   await sleep(500);
   check(await run(() => ws.active.path) === dir(b) + 'Beta gamma.md', 'and Enter then names the note as the draft says');
+
+  // ---- Review r2.
+  // A name accepted with Enter is kept when the tab goes to another note while an earlier rename
+  // of the same note still runs.
+  const e1 = await newTitled('Echo');
+  await slowRenames();
+  await blurTitle();
+  await typeKeys(' final');
+  await press('Enter');
+  await run(async () => { const tab = ws.active; await ws.open('SQ Other.md'); if (ws.active !== tab) throw new Error('the tab was not reused'); });
+  await sleep(1500);
+  const echoAsked = await run(() => window.__renames);
+  await run(() => window.__sqUnpatch());
+  const echo = await files();
+  check(echo.includes(dir(e1) + 'Echo final.md') && !echo.includes(dir(e1) + 'Echo.md') && echo.includes('SQ Other.md') && !echoAsked.some(([from]) => from === 'SQ Other.md'), `Enter's name is kept after the tab moves on to another note (${JSON.stringify(echo.filter((f) => /Echo|SQ Other/.test(f)))}, asked ${JSON.stringify(echoAsked)})`);
+
+  // A note deleted and made again at the same path, in the same tab, while a draft of the first
+  // waits behind a slow rename: the new note is another note, and keeps its name.
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQ Same.md', 'First.\n'); await ws.vault.refreshFiles(); });
+  await newTitled('Xray');
+  await slowRenames(1200);
+  await blurTitle();
+  await run(async () => { const tab = ws.active; await ws.open('SQ Same.md'); if (ws.active !== tab) throw new Error('the tab was not reused'); });
+  await run(() => { const t = document.querySelector('.mod-active .inline-title'); t.focus(); const r = document.createRange(); r.selectNodeContents(t); r.collapse(false); getSelection().removeAllRanges(); getSelection().addRange(r); });
+  await typeKeys(' two');
+  await blurTitle();
+  const remade = await run(async () => {
+    const { deleteFile } = await import('/src/fileOps.ts');
+    const { api } = await import('/src/api.ts');
+    const tab = ws.active;
+    await deleteFile(ws, 'SQ Same.md', { confirmed: true });
+    await api.createNote('SQ Same.md', 'Second.\n');
+    await ws.vault.refreshFiles();
+    await ws.open('SQ Same.md');
+    return { same: ws.active === tab, path: ws.active.path, asked: window.__renames.length };
+  });
+  await sleep(3000);
+  const sameAsked = await run(() => window.__renames);
+  await run(() => window.__sqUnpatch());
+  const same = await files();
+  check(remade.same && remade.path === 'SQ Same.md' && remade.asked === 1 && same.includes('SQ Same.md') && !same.includes('SQ Same two.md') && !sameAsked.some(([from]) => from === 'SQ Same.md'), `a note made again at a deleted note's path keeps its name (${JSON.stringify(remade)}, asked ${JSON.stringify(sameAsked)})`);
+
+  // The latest name, accepted with Enter while an earlier rename runs, fails: with the caret in the
+  // body, the title shows that name and why it failed.
+  const d1 = await newTitled('Delta');
+  await slowRenames(400, 'Delta late.md');
+  await blurTitle();
+  await typeKeys(' late');
+  await press('Enter');
+  await sleep(1500);
+  const failed = await run(() => { const t = document.querySelector('.mod-active .inline-title'); return { path: ws.active.path, text: t.textContent, invalid: t.getAttribute('aria-invalid'), error: t.nextElementSibling?.classList.contains('rename-error') ? t.nextElementSibling.textContent : null, focus: document.activeElement?.className }; });
+  await run(() => window.__sqUnpatch());
+  check(failed.path === dir(d1) + 'Delta.md' && /cm-content/.test(failed.focus) && failed.text === 'Delta late' && failed.invalid === 'true' && /Disk full/.test(failed.error ?? ''), `a failed latest rename shows on the title with the body focused (${JSON.stringify(failed)})`);
+  await run(() => document.querySelector('.mod-active .inline-title').focus());
+  await press('Escape');
 
   // A split closed with a rename queued behind a slow one: nothing is renamed after it closed (the
   // closed split kept its last tab active, still showing a note that exists).
