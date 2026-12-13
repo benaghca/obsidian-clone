@@ -5,7 +5,8 @@
 //    jumped the caret near the top of the note, and the next keys were typed there. Home and End
 //    now stay on the caret's line, and ArrowDown stops on an embed's line instead of skipping it.
 //    Only the range the embed throws off changes (review r1): selections, several cursors, folds,
-//    wrapped lines and Markdown Home move as before.
+//    wrapped lines and Markdown Home move as before. The landing column counts from the caret's visual
+//    row, and blocks.ts keeps its own entry into tables, math and callouts (review r2).
 // 2. In Reading view, a link that scrolls under a still pointer (PageDown with the pointer resting
 //    over the note) opened its page preview, because the engine sends a move at the same spot after
 //    a scroll. Only a real move opens one now.
@@ -89,7 +90,9 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   // as CodeMirror (or the app's Markdown Home) moves it without the repair. "Alone" below is the same
   // range pressed with no embed range beside it, so this keymap stands aside and the key's own
   // command answers: that answer is what the range must get in the mixed selection too.
-  const ranges = () => run(() => ws.view.state.selection.ranges.map((r) => [r.anchor, r.head, r.goalColumn ?? null]));
+  // Each range as [anchor, head, goal column, wrap affinity, bidi level]: matching offsets alone could
+  // hide a difference the next key press would show (review r2).
+  const ranges = () => run(() => ws.view.state.selection.ranges.map((r) => [r.anchor, r.head, r.goalColumn ?? null, r.assoc, r.bidiLevel ?? null]));
   const select = (list) => run((list) => {
     const ES = ws.view.state.selection.constructor;
     ws.view.dispatch({ selection: ES.create(list.map(([a, h, assoc = 0, goal]) => a === h ? ES.cursor(h, assoc, undefined, goal ?? undefined) : ES.range(a, h, goal ?? undefined, undefined, assoc)), 0), userEvent: 'select' });
@@ -157,7 +160,7 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   await reset(wrapDoc, 0); await select([wrapPoint, [embedEnd, embedEnd]]);
   await press('End');
   const wrapMixed = await ranges();
-  check(wrapPoint[1] > longFrom && wrapPoint[1] < long.length && same(wrapMixed[1].slice(0, 2), [embedEnd, embedEnd]) && same(wrapMixed.slice(0, 1).map((r) => r.slice(0, 2)), wrapAlone.map((r) => r.slice(0, 2))),
+  check(wrapPoint[1] > longFrom && wrapPoint[1] < long.length && same(wrapMixed[1].slice(0, 2), [embedEnd, embedEnd]) && same(wrapMixed.slice(0, 1), wrapAlone),
     `End with a caret at an embed line's end and one at a wrapped line's first wrap point: the first stays, the second goes where End sends it alone (${JSON.stringify({ wrapPoint, wrapAlone, wrapMixed })})`);
 
   // The app's Markdown Home on a list item holding an embed: after the marker, as before.
@@ -166,6 +169,40 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   await press('Home');
   const listHome = await state();
   check(listHome === 'intro\n- |![[Other]]\nafter', `Home on a list item holding an embed goes to just after its marker, as Markdown Home does (${JSON.stringify(listHome)})`);
+
+  // ---- 1c. Review r2: the landing column is the caret's column within its visual row, and a block
+  // that blocks.ts steps into keeps its own entry.
+  const para = Array.from({ length: 40 }, (_, i) => `word${i}`).join(' ');
+  const paraDoc = `${para}\n![[Other]]\nafter`;
+  const paraEmbed = para.length + 1;
+  await reset(paraDoc, 0);
+  // Two characters into the paragraph's last visual row.
+  const lastRow = await run(() => {
+    const ES = ws.view.state.selection.constructor, line = ws.view.state.doc.line(1);
+    return ws.view.moveToLineBoundary(ES.cursor(line.to, -1), false).head;
+  });
+  await select([[lastRow + 2, lastRow + 2]]);
+  await press('ArrowDown');
+  const fromRow = await ranges();
+  const rowShown = await run(() => [...document.querySelectorAll('.cm-content .cm-line')].some((l) => l.textContent.includes('![[Other]]')));
+  await reset(paraDoc, 0); await select([[lastRow + 2, lastRow + 2]]);
+  await press('ArrowDown', 8);
+  const rowExtend = await ranges();
+  check(lastRow > 0 && fromRow.length === 1 && fromRow[0][1] === paraEmbed + 2 && rowShown && same(rowExtend[0].slice(0, 2), [lastRow + 2, paraEmbed + 2]),
+    `ArrowDown from two characters into a wrapped paragraph's last row lands two characters into the embed's source, and Shift+ArrowDown extends to the same place (${JSON.stringify({ lastRow, fromRow, rowShown, rowExtend })})`);
+
+  // The main caret above a drawn table, another caret above a standalone embed: the table is entered
+  // exactly as when its caret is alone (blocks.ts's own entry), not skipped by a raw vertical move.
+  const tableDoc = 'above table\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\nabove embed\n![[Other]]\nafter';
+  const tableCaret = 5, embedCaret = tableDoc.indexOf('above embed') + 3;
+  await reset(tableDoc, 0); await select([[tableCaret, tableCaret]]);
+  await press('ArrowDown');
+  const tableAlone = await ranges();
+  await reset(tableDoc, 0); await select([[tableCaret, tableCaret], [embedCaret, embedCaret]]);
+  await press('ArrowDown');
+  const tableMixed = await ranges();
+  check(tableAlone.length === 1 && tableAlone[0][1] === 'above table\n'.length + tableCaret && same(tableMixed, tableAlone),
+    `with the main caret above a drawn table and another above an embed, ArrowDown enters the table as it does with that caret alone (${JSON.stringify({ tableAlone, tableMixed })})`);
 
   // ---- 2. Reading view: a link scrolled under a still pointer opens no preview
   await run(async () => { await ws.open('Paging.md'); ws.setMode('reading'); });

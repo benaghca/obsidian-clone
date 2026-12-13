@@ -26,7 +26,7 @@ The caret jumped to the start of the first body line (in the daily note, the sta
 
 - **Cause:** CodeMirror finds a line's boundary by measuring: the caret's coordinates, then the position at the editor's edge at that height. With the caret on the line, the embed is drawn after the source as part of the same line, so the caret at the line's end measures as the embed, many lines tall. That measurement then maps to a position on another line. The headless test shows it on b07b4f32: End on a last-line embed typed `X` before `intro`, and Home from that line's end went to the note's start, also for an embed in the middle of a note.
 - **Fix:** `src/editor/lineBoundary.ts`, a small Live Preview keymap for Home, End, Shift+Home and Shift+End. It changes a range only when both hold:
-  - the caret's line holds an embed;
+  - Live Preview draws a note or base embed on the caret's line (read from its own decorations, so a literal `![[…]]` in code does not count; review r2);
   - CodeMirror's own answer lands outside the visible line the caret is on. A folded heading counts as one visible line, so End may still go past its fold.
 
   That range goes to the line's end, or its start (after its indentation, as CodeMirror's Home does). Every other range gets CodeMirror's own per-range result, with its wrap-point retry, or the app's Markdown Home when that applies. When no range needs the repair, the keys run exactly as before. The first version (0d20dc00) repaired any answer that left the source line, without checking for an embed; review r1 narrowed it.
@@ -74,10 +74,12 @@ The caret skipped the embed's line and went to `after line`: `Q` landed in `afte
 - **Cause:** CodeMirror moves vertically by measuring too. The drawn embed replaces the whole line, so there is no text on that line to land on, and the move goes on to the next line below it.
 - **Fix:** in the same keymap (`src/editor/lineBoundary.ts`), ArrowDown and ArrowUp (and their Shift forms) stop on the next line when all of these hold:
   - CodeMirror's own move from a caret (or from an extending selection's head) would jump over that whole line;
-  - the line holds an embed (`![[…]]` or `![…](…)`);
+  - Live Preview draws a note or base embed in that line's place (since review r2, read from its decorations, not matched in the text: images and media stay drawn under the caret and are left to CodeMirror);
   - it is not folded.
 
-  The caret lands at the same column or the line's end, keeps CodeMirror's goal column, and the source shows. This is what `src/editor/blocks.ts` already does for tables, math blocks and callouts. A plain arrow on a selection collapses it to its edge, as CodeMirror does. Every other range moves as CodeMirror moves it (review r1).
+  The caret lands at its column within its own visual row (a wrapped paragraph's last row counts from that row's start, a tab counts as its width), or the line's end. It keeps CodeMirror's goal column, and the source shows. A row with right-to-left text is left to CodeMirror. This is what `src/editor/blocks.ts` already does for tables, math blocks and callouts.
+  - A plain arrow on a selection collapses it to its edge, as CodeMirror does, and every other range moves as CodeMirror moves it (review r1).
+  - When any caret is next to a block that `blocks.ts` steps into, the arrow is left entirely to `blocks.ts` and CodeMirror, as before SR (review r2).
 - **Obsidian:** ArrowDown from the end of `first line` stopped on the embed's line at the same column, with the source shown and the embed drawn below. `Q` then gave `![[SourdouQgh]]` (oe5), the same column Grove now lands on (r5).
 - **Re-checked in the real app:** see fix 1 (r5): ArrowDown from `first line` stopped on the embed line with `![[Sourdough]]` shown.
 
@@ -129,6 +131,8 @@ The caret skipped the embed's line and went to `after line`: `Q` landed in `afte
     The switcher opens, but the new canvas takes focus right after, so the typing and Escape go nowhere. Nothing is written; the canvas stays `{}`. With a 300 ms pause, or a 1 s pause, it works. The canvas view's focus on mount (`src/canvas/view.ts`) should not take focus from an open modal.
 12. **"Delete current file" is not offered while a canvas is active** (minor).
     Steps: open a canvas, then the command palette, and type "Delete current file". The palette reports "No commands found" (c8). The command (`app:delete-file` in `src/appCommands.ts`) deletes `note()`, so it is limited to notes. Obsidian's version also deletes canvases (not re-run here). The file explorer's menu still deletes them.
+13. **ArrowDown into a drawn table from past the header row's length lands below the table** (minor; found while checking review r2; the same at b07b4f32).
+    Steps: a note with `above table`, a three-row table `| a | b |`, a blank line and `end line`. Put the caret at the end of `above table` (column 11), press ArrowDown and type `Z`. The `Z` lands on the blank line below the table, shown as a new table row. From column 3 it lands in cell `a`, as expected. `enter` in `src/editor/blocks.ts` clamps the column to the header row's source end (`| a | b |` is 9 characters), which is outside every cell. It should clamp to the last cell's content instead.
 
 ## Checked and fine
 

@@ -167,3 +167,48 @@ All runs went through gheavy, one at a time.
 - **Nearby tests:** test-embed-typing (227 checks) and test-editing-feel (16) pass.
 - **Not re-run:** the full suite. Only `lineBoundary.ts` and the SR test changed since the last full run, and `vitest` has no tests for this file.
 
+## Review r2 fixes
+
+Review r2 (`FIX_SR_r2.md`, Codex on e07d67f1) found no blocker, two should-fix items and two nits. All are fixed.
+
+### Changes
+
+- **The landing column is the visual column** (should-fix 1).
+  - Before: ArrowDown into an embed line landed at `range.head - line.from`. From a wrapped paragraph's last row this counted the earlier rows, so it clamped to the end of `![[Other]]`. Shift+ArrowDown extended too far the same way.
+  - Now `embedStep` counts the column from the start of the caret's own visual row (`moveToLineBoundary` with the caret's wrap affinity), with `countColumn` and `findColumn`, so a tab counts as its width.
+  - A caret line with right-to-left or mixed-direction text (`bidiSpans`) has no such column, so it is left to CodeMirror.
+- **Block entry runs first** (should-fix 2).
+  - `blocks.ts`'s check is now an exported `blockAhead(state, head, dir)`, and `enter` uses it unchanged.
+  - When any range's arrow would step into a drawn table, math block or callout, `lineStep` returns false before measuring. `blocks.ts` and CodeMirror then handle the key exactly as before SR.
+- **The repair follows the editor's rendering, not the text** (should-fix 2).
+  - The `EMBED` regex is gone.
+  - A new `noteEmbedDrawnOn(view, from, to)` in `livePreview.ts` reads Live Preview's own decorations for a `NoteEmbedWidget` or `BaseWidget`.
+  - Home, End and the arrows act only where one is drawn. An image in a table row, or a literal `![[…]]` in code, no longer counts.
+- **Cheap checks first** (nit).
+  - Home/End: when no range's line has a drawn embed, the key returns false before Markdown Home or any measuring.
+  - Arrows: when no range is next to a drawn embed's line, the key returns false before measuring.
+- **Line count:** `lineBoundary.ts` is 153 lines; `blocks.ts` and `livePreview.ts` gained 16 and 15 diff lines.
+
+### Tests after review r2
+
+All runs went through gheavy, one at a time.
+
+- **`tsc --noEmit`:** passes.
+- **`scripts/test-s1208-sr.mjs`:** passes 20 of 20.
+  - Range comparisons now include wrap affinity (assoc) and bidi level (nit). The wrap-point check compares the whole range.
+  - New: ArrowDown from two characters into a wrapped paragraph's last row lands two characters into the embed's source (shown), and Shift+ArrowDown extends to the same place.
+  - New: with the main caret above a drawn table and another above an embed, ArrowDown gives exactly what it gives with the table caret alone.
+- **With e07d67f1's `lineBoundary.ts` swapped in:** the two new checks fail. The wrapped row landed at 280 (the line's end) instead of 272, and the table caret skipped to the line after the table.
+- **With b07b4f32's `editor.ts` and `hoverPreview.ts`:** 10 fail.
+- **The full split suite:** 138 commands, 4 failed. They are the four known on main: test-r27a, test-r27g, test-canvas-notes and test-math (the same KaTeX-font assertion as at 0d20dc00). Every other command passed, including vitest, test-embed-typing, test-reading-blocks, test-editing-feel, test-table-links and test-s1208-sr. test-bases-card-links passed on the first run.
+- The script put every swapped file back, and the screenshots the suite rewrites were restored.
+
+### Real-app check after review r2
+
+Done in the private sway, on this tree, with real keys, in `/tmp/grove-s1208-sr-vault/Inbox/Wrap check.md`.
+
+- ArrowDown from two characters into the wrapped paragraph's last row, then `Q`: `![Q[Sourdough]]` (w3).
+- From that line, End then `Z` gave `![[Sourdough]]Z`, and Home then `Y` gave `Y![[Sourdough]]` (t4).
+- ArrowDown from column 3 of `above table`, then `Z`: the `Z` went into cell `a` (t1).
+- From the end of `above table`, the caret lands on the blank line below the table, both with SR and at b07b4f32. This is a pre-existing `blocks.ts` clamp, logged as findings item 13.
+- Every typed letter was undone; the note is unchanged.
