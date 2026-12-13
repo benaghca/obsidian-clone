@@ -160,14 +160,15 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // isn't written. Cleared by leaving, or a calendar choice.
   const bad = new Set<Kind>();
   // The keys down that the field may take as a change (a digit, a letter for AM/PM, Backspace, Up...),
-  // each by its code, once: an input event while any is down is typing. Only a key's own keyup ends its
-  // mark (another key's input or keyup doesn't); so do a click, leaving, and a key that may open the
-  // calendar. Other keys (Shift, Tab between parts, F2) leave the marks alone. Any other input event (no
-  // such key: the calendar takes the keys while it is open) is a choice.
+  // each by its code, once: an input event while any is down is typing. Left, Right and Tab too: leaving a
+  // part with a digit pending sets it (Chromium makes a lone 0 in the day 01; review r19). Only a key's own
+  // keyup ends its mark (another key's input or keyup doesn't); so do a click, leaving, and a key that may
+  // open the calendar. Other keys (Shift, F2) leave the marks alone. Any other input event (no such key:
+  // the calendar takes the keys while it is open) is a choice.
   const marks = new Set<string>();
   const keyOf = (e: KeyboardEvent) => e.code || e.key;
   const edits = (e: KeyboardEvent) =>
-    (e.key.length === 1 && e.key !== " ") || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(e.key);
+    (e.key.length === 1 && e.key !== " ") || /^(Backspace|Delete|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Tab|PageUp|PageDown|Home|End)$/.test(e.key);
   // The seconds were set in this edit (typed, stepped or cleared): typing the minutes keeps them.
   let secondsSet = false;
 
@@ -486,8 +487,9 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       const shows = NUMS.filter((k) => order!.kinds.includes(k) && b[k] === typedAs(k));
       // Nothing changed: the digit is the known part's (the field moves on only from a full part that
       // isn't last, and Grove takes over before then), or else the one part showing it (a 4 on April).
-      // A part set again to what it had, in a part not known, is the one part showing it, or none.
-      const found = kind && (changed.includes(kind) || !changed.length) ? kind : changed.length === 1 ? changed[0] : !changed.length && shows.length === 1 ? shows[0] : null;
+      // A part set again to what it had, in a part not known, is the one part showing it, or none. With
+      // AM/PM, which takes no digit, it may have gone there, so nothing changing tells nothing (review r19).
+      const found = kind && (changed.includes(kind) || !changed.length) ? kind : changed.length === 1 ? changed[0] : !changed.length && shows.length === 1 && !order!.kinds.includes("dayPeriod") ? shows[0] : null;
       // Several parts changed (across a gap with no value), none of them known to be the one typed in:
       // which took what isn't known, so each is wrong until set again.
       if (!found) for (const k of changed) bad.add(k);

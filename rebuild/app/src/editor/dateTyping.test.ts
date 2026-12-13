@@ -1207,6 +1207,46 @@ describe("typing a date as digits", () => {
         c.blur();
         expect(c.written).toEqual(["2026-01-05T08:15:37"]);
       }));
+    // Review r19: the month and day cleared, 2 in the month, a click while the day is blank, 0 (a lone 0 shown
+    // as 01: the day is wrong). Right five times to AM/PM and 1, which AM/PM ignores: nothing changes, and
+    // the day showing 1 isn't told to be right by it, whether every way was worked out or the replay ran past
+    // its budget (the keys after it start a trail of their own). Chromium shows the 01 only once Right leaves
+    // the day, in an input event while Right is down: typing, not a calendar choice.
+    test("a lone 0 in the day after a click, shown as 01 when Right leaves it: the day wrong, nothing written", () => {
+      const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+      c.click();
+      c.key("Backspace", "", true);
+      c.key("ArrowRight");
+      c.key("Backspace", "", true);
+      c.key("ArrowLeft");
+      c.key("2", "", true);
+      c.click();
+      c.key("0");
+      c.key("ArrowRight", "2026-02-01T08:15:37", true);
+      expect([c.partial(), c.written]).toEqual([true, []]);
+      for (let i = 0; i < 4; i++) c.key("ArrowRight");
+      c.key("1");
+      c.blur();
+      expect([c.input.value, c.written]).toEqual(["2026-12-02T08:15:37", []]);
+    });
+    for (const past of [false, true])
+      test(`${past ? "past the replay's budget: " : ""}a lone 0 in the day after a click, Right to AM/PM, 1 ignored there: the day still wrong, nothing written`, () =>
+        (past ? pastBudget : (fn: () => void) => fn())(() => {
+          const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+          c.click();
+          c.key("Backspace", "", true);
+          c.key("ArrowRight");
+          c.key("Backspace", "", true);
+          c.key("ArrowLeft");
+          c.key("2", "", true);
+          c.click();
+          c.key("0", "2026-02-01T08:15:37", true);
+          for (let i = 0; i < 5; i++) c.key("ArrowRight");
+          c.key("1");
+          expect(c.partial()).toBe(true);
+          c.blur();
+          expect([c.input.value, c.written]).toEqual(["2026-12-02T08:15:37", []]);
+        }));
     // Past the keys a trail keeps (set to ten here): which way they went isn't worked out, so every part is
     // wrong and leaving goes back.
     test("a trail longer than the keys kept: every part wrong, nothing written", () => {

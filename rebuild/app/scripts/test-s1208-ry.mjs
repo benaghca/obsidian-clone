@@ -403,13 +403,18 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     const spans = Object.fromEntries((await run((selector) => import('/src/editor/dateTyping.ts').then(({ partSpans }) => partSpans(document.querySelector(selector), true)), field('datetime'))).map((p) => [p.type, p]));
     const r = await rect(field('datetime'));
     const y = r.y + r.h / 2;
-    await run(() => {
+    // Review r19: leaving is also kept apart, for the date field only, and required.
+    await run((selector) => {
       window.__ryTimes = [];
+      window.__ryLeave = [];
       for (const [type, end] of [['keydown', 'keydown'], ['input', 'input'], ['mousedown', 'mousedown'], ['blur', 'focusout']]) {
         window.addEventListener(type, () => { window.__ryStart = performance.now(); }, true);
-        window.addEventListener(end, () => { window.__ryTimes?.push(performance.now() - window.__ryStart); });
+        window.addEventListener(end, (e) => {
+          window.__ryTimes?.push(performance.now() - window.__ryStart);
+          if (type === 'blur' && e.target === document.querySelector(selector)) window.__ryLeave?.push(performance.now() - window.__ryStart);
+        });
       }
-    });
+    }, field('datetime'));
     await tap({ x: spans.year.right - 1, y });
     await press('Backspace');
     const blank = await run((selector) => document.querySelector(selector).value, field('datetime'));
@@ -430,11 +435,41 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     await tap({ x: 900, y: 600 });
     await sleep(300);
     const times = await run(() => window.__ryTimes.slice().sort((a, b) => b - a));
+    const leave = await run(() => window.__ryLeave.slice());
     const after = await saved('RY hundred.md', 'when', stepped.shows);
     console.log(`a hundred clicks with 0 while the year is blank, then 2027, then Up fifty times: ${times.length} events, slowest ${times.slice(0, 5).map((t) => t.toFixed(1)).join(', ')}ms`);
-    check(blank === '' && mid.shows === '2027-12-02T08:15:37' && !mid.greyed && stepped.shows !== mid.shows && !stepped.greyed && after === stepped.shows && was?.out && typeof was.runs === 'number' && now?.runs === was.runs && times[0] < 16,
-      `the year cleared, a hundred clicks on AM/PM each with 0, then 2027, then Up fifty times: written as shown (blank: '${blank}', typed: ${JSON.stringify(mid)}, stepped: ${JSON.stringify(stepped)}, saved: ${after}), past the replay's budget with no replay during the steps (${JSON.stringify(was)} then ${JSON.stringify(now)}), every event handled within a frame, leaving too (slowest ${times[0]?.toFixed(1)}ms)`);
-    await run(() => { window.__ryTimes = null; });
+    check(blank === '' && mid.shows === '2027-12-02T08:15:37' && !mid.greyed && stepped.shows !== mid.shows && !stepped.greyed && after === stepped.shows && was?.out && typeof was.runs === 'number' && now?.runs === was.runs && times[0] < 16 && leave.length === 1 && leave[0] < 16,
+      `the year cleared, a hundred clicks on AM/PM each with 0, then 2027, then Up fifty times: written as shown (blank: '${blank}', typed: ${JSON.stringify(mid)}, stepped: ${JSON.stringify(stepped)}, saved: ${after}), past the replay's budget with no replay during the steps (${JSON.stringify(was)} then ${JSON.stringify(now)}), every event handled within a frame, leaving too (slowest ${times[0]?.toFixed(1)}ms; leaving the field ${JSON.stringify(leave.map((t) => +t.toFixed(1)))}ms)`);
+    await run(() => { window.__ryTimes = window.__ryLeave = null; });
+  }
+
+  // Review r19: the month and day cleared, 2 in the month (Chromium moves on to the day), a click on the day
+  // (not placed: the field has no value), 0 there, Right five times to AM/PM and 1, which AM/PM ignores. The
+  // day was never given a day: leaving writes nothing, whatever the field shows of it.
+  {
+    await open('RY ignored.md', 'when: 2026-12-02T08:15:37', { when: 'datetime' });
+    const spans = Object.fromEntries((await run((selector) => import('/src/editor/dateTyping.ts').then(({ partSpans }) => partSpans(document.querySelector(selector), true)), field('datetime'))).map((p) => [p.type, p]));
+    const r = await rect(field('datetime'));
+    const y = r.y + r.h / 2;
+    const state = () => run((selector) => { const i = document.querySelector(selector); return { shows: i.value, greyed: i.classList.contains('is-partial') }; }, field('datetime'));
+    await tap({ x: (spans.month.left + spans.month.right) / 2, y });
+    await press('Backspace');
+    await press('ArrowRight');
+    await press('Backspace');
+    await press('ArrowLeft');
+    await type('2');
+    await tap({ x: (spans.day.left + spans.day.right) / 2, y });
+    await type('0');
+    const zero = await state();
+    for (let i = 0; i < 5; i++) await press('ArrowRight');
+    await type('1');
+    await sleep(200);
+    const mid = await state();
+    await tap({ x: 900, y: 600 });
+    await sleep(500);
+    const left = await saved('RY ignored.md', 'when', '2026-12-02T08:15:37');
+    check(left === '2026-12-02T08:15:37',
+      `the month and day cleared, 2, a click on the blank day, 0, Right five times, 1 on AM/PM: nothing written (after 0: ${JSON.stringify(zero)}, before leaving: ${JSON.stringify(mid)}, saved: ${left})`);
   }
 
   // Review r10: the page reloaded (the browser's own reload, so its beforeunload) with 15 typed into a
