@@ -277,7 +277,7 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check
   // Review r4: the user is typing in a note when the refusal comes. The keyboard stays in the note
   // (no prompt takes it mid-word); the reason is a notice, and clicking it asks again.
   const retryNotice = (part = 'notice') => run((part) => {
-    const el = [...document.querySelectorAll('.notice')].find((n) => n.textContent.includes('Click here to fix the path.'));
+    const el = [...document.querySelectorAll('.notice')].find((n) => n.querySelector('.notice-action'));
     const target = part === 'dismiss' ? el?.querySelector('.notice-dismiss') : el;
     if (!target) return null;
     const r = target.getBoundingClientRect();
@@ -301,7 +301,7 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check
   await type('pe');
   await sleep(200);
   const typing = { ...(await prompt()), docs: await docs(), focus: await focusIn() };
-  check(!typing.open && typing.focus === 'A' && typing.docs.a === beforeType.a.replace(/\n$/, 'type\n') && typing.docs.b === beforeType.b && typing.notice.includes('Could not create vault') && typing.notice.includes('Click here to fix the path.'), `a refusal while the user types in A keeps the keyboard in A (every key lands there) and says why in a notice (${JSON.stringify(typing)})`);
+  check(!typing.open && typing.focus === 'A' && typing.docs.a === beforeType.a.replace(/\n$/, 'type\n') && typing.docs.b === beforeType.b && typing.notice.includes('Could not create vault') && typing.notice.includes('Fix the path'), `a refusal while the user types in A keeps the keyboard in A (every key lands there) and says why in a notice (${JSON.stringify(typing)})`);
   let offer = await retryNotice();
   if (offer) await click(offer);
   p = await until((x) => x.open && (x.note ?? '').includes('Could not create vault'), 'asked again from the notice');
@@ -382,6 +382,87 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check
   if (dismiss) await click(dismiss);
   await sleep(100);
   check(!!dismiss && !(await retryNotice()) && !(await prompt()).open, 'its close button dismisses it without asking again');
+
+  // Review r6: a menu still open when the refusal comes owns Escape, so the retry waits in the
+  // notice instead of mounting under it. A second deferred refusal replaces the first notice (one
+  // pending retry). The notice's button works from the keyboard (Enter), and Escape from the
+  // prompt it opens gives the keyboard back to the note the request started from.
+  const retries = () => run(() => document.querySelectorAll('.notice .notice-action').length);
+  await holdCreate(againB);
+  await click('.vault-switcher');
+  await sleep(150);
+  await release();
+  await sleep(300);
+  const withMenu = { menu: await evaluate('!!document.querySelector(".menu")'), prompt: (await prompt()).open, retries: await retries() };
+  check(withMenu.menu && !withMenu.prompt && withMenu.retries === 1, `a refusal with the vault menu still open leaves the menu up and waits in a retry notice (${JSON.stringify(withMenu)})`);
+  await press('Escape');
+  await sleep(150);
+  await holdCreate(againB);
+  await click('.vault-switcher');
+  await sleep(150);
+  await release();
+  await sleep(300);
+  const second = { menu: await evaluate('!!document.querySelector(".menu")'), retries: await retries() };
+  check(second.menu && second.retries === 1, `a second deferred refusal replaces the first notice: one retry is pending (${JSON.stringify(second)})`);
+  await press('Escape');
+  await sleep(150);
+  const menuGone = await evaluate('!document.querySelector(".menu")');
+  // The keyboard reaches the button; a real Enter (with its character, as a keyboard sends it) activates it.
+  const actionFocused = await run(() => { const b = document.querySelector('.notice .notice-action'); b?.focus(); return !!b && document.activeElement === b; });
+  for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ...(type === 'keyDown' ? { text: '\r' } : {}) });
+  p = await until((x) => x.open && (x.note ?? '').includes('Could not create vault'), 'asked again from the keyboard');
+  const before9 = await docs();
+  await press('Escape');
+  await until((x) => !x.open, 'closed');
+  await type('v');
+  await sleep(200);
+  const typed9 = await docs();
+  check(menuGone && actionFocused && p.open && p.value === here.path && (await retries()) === 0 && typed9.b === before9.b.replace(/\n$/, 'v\n') && typed9.a === before9.a, `Escape closes the menu, Enter on the notice's button asks again with the path, and Escape then gives the keyboard back to B (${JSON.stringify({ menuGone, actionFocused, open: p.open, ...typed9 })})`);
+
+  // Review r6: writing counts per note, not per pane. A's pane also has B as a tab. Type in A,
+  // switch that pane to B's tab and click into B, then the refusal comes within the typing
+  // window: B has not been written in, so the prompt comes back at once.
+  const tabIn = (name) => run((name) => {
+    const pane = [...document.querySelectorAll('.workspace-tabs')].find((g) => g.querySelector('.cm-content')?.textContent.includes('alpha line'));
+    const header = pane && [...pane.querySelectorAll('.workspace-tab-header')].find((el) => el.textContent.includes(name));
+    if (!header) return null;
+    const r = header.getBoundingClientRect();
+    return { x: r.x + Math.min(30, r.width / 2), y: r.y + r.height / 2 };
+  }, name);
+  await click(againA);
+  if (!(await tabIn('Note B'))) {
+    await run(async () => { await ws.open('SP/Note B.md', { where: 'tab' }); });
+    await sleep(300);
+    const aTab = await run(() => {
+      const header = [...document.querySelectorAll('.workspace-tabs.mod-active .workspace-tab-header, .workspace-tab-header')].find((el) => el.textContent.includes('Note A'));
+      if (!header) return null;
+      const r = header.getBoundingClientRect();
+      return { x: r.x + Math.min(30, r.width / 2), y: r.y + r.height / 2 };
+    });
+    if (aTab) await click(aTab);
+    await sleep(300);
+  }
+  const bTab = await tabIn('Note B');
+  check(!!bTab && (await run(() => ws.active.path)) === 'SP/Note A.md', `A's pane shows A and also has B as a tab (${JSON.stringify(bTab)})`);
+  await holdCreate(againA);
+  await click(againA);
+  await press('End');
+  await type('xy');
+  const bTabNow = await tabIn('Note B');
+  if (bTabNow) await click(bTabNow);
+  await sleep(200);
+  await click(againA);
+  await press('End');
+  const sameEditor = await run(() => ({ active: ws.active.path, inB: !!document.activeElement?.closest('.cm-editor')?.textContent.includes('beta line') }));
+  await release();
+  p = await until((x) => x.open && (x.note ?? '').includes('Could not create vault'), 'asked again in B, same pane');
+  const before10 = await docs();
+  await press('Escape');
+  await until((x) => !x.open, 'closed');
+  await type('u');
+  await sleep(200);
+  const typed10 = await docs();
+  check(sameEditor.active === 'SP/Note B.md' && sameEditor.inB && p.open && (await retries()) === 0 && typed10.b === before10.b.replace(/\n$/, 'u\n') && typed10.a === before10.a, `typing in A, then B's tab in the same pane: the refusal asks again at once, and Escape returns to B (${JSON.stringify({ ...sameEditor, open: p.open, ...typed10 })})`);
   await run(async () => { const { api } = await import('/src/api.ts'); api.createVault = window.__createVault; window.__releaseCreate = null; });
 
   // Review r3: the prompt's own rules for where Escape sends focus. A target hidden with
@@ -518,6 +599,8 @@ await withBrowser(async ({ send, run, evaluate, press, chord, click, open, check
       [{ content: 'BT /F1 12 Tf 50 50 Td (Hello) Tj ET /Sh1 sh' }, 'an operator outside its subset (sh)'],
       [{ gs: '/ca 0', content: '/G0 gs BT /F1 12 Tf 50 50 Td (Hello) Tj ET' }, 'text painted fully transparent (/ca 0)'],
       [{ gs: '/SMask /None', content: '/G0 gs BT /F1 12 Tf 50 50 Td (Hello) Tj ET' }, 'an ExtGState setting anything else (/SMask)'],
+      [{ gs: '/ca +0', content: '/G0 gs BT /F1 12 Tf 50 50 Td (Hello) Tj ET' }, 'text under a signed zero fill alpha (/ca +0)'],
+      [{ gs: '/ca 1 /SMask << /S /Luminosity >>', content: '/G0 gs BT /F1 12 Tf 50 50 Td (Hello) Tj ET' }, 'an ExtGState with a nested dictionary (/SMask << … >>)'],
       [{ content: 'BT /F1 12 Tf 50 50 Td [(Hel) -20 (lo)] TJ ET' }, 'TJ (glyph adjustments it does not model)'],
       [{ content: 'BT /F1 12 Tf 50 50 Td ET (Hello) Tj' }, 'Tj outside BT … ET'],
       [{ content: 'BT /F1 12 Tf 1 Tr 50 50 Td (Hello) Tj ET' }, 'rendering mode 1 (stroke)'],

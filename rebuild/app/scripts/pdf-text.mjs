@@ -13,8 +13,8 @@
 // - fonts: Type0 Identity-H fonts with /W and /DW widths, or simple fonts with /FirstChar and
 //   /Widths; a ToUnicode CMap with one code width of 1 or 2 bytes; an unmapped code fails;
 // - content (review r5: only what those exports use): text objects BT … ET holding Tf, Tm, Td, Tj
-//   and Tr 0 or 3; q/Q and cm; gs naming an ExtGState resource that sets only alpha, blend mode
-//   Normal and line style; rg/RG colours; BDC/EMC marked content; paths built with m, l, c, h and
+//   and Tr 0 or 3; q/Q and cm; gs naming an ExtGState resource whose every entry is a scalar
+//   alpha, blend mode Normal or line style (nothing else, nothing nested); rg/RG colours; BDC/EMC marked content; paths built with m, l, c, h and
 //   re, painted with f, f*, S or n; clips to one rectangle (`re` then W or W*). Comments are
 //   skipped and literal strings decoded in full. Everything else fails as unsupported: TJ, ' and
 //   ", text outside BT … ET, other text state, other rendering modes, `Do` (forms and images),
@@ -23,6 +23,9 @@
 //   widths) and counts only if that origin lies inside the current clip (the page's MediaBox,
 //   narrowed by each rectangle clip). Text must be opaque fill (mode 0 with fill alpha 1: text
 //   under any other alpha fails) or invisible (mode 3, never counted).
+// Limits: it follows drawing commands and positions, not final pixels. A glyph whose origin is
+// inside the MediaBox counts even if it is outside a /CropBox, and a later opaque fill drawn over
+// counted text does not uncount it. The export fixtures draw no such thing.
 // Spacing between strings is not rebuilt: compare with `squash`.
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -202,8 +205,29 @@ const IDENTITY = [1, 0, 0, 1, 0, 0];
 const IGNORED = new Set(['rg', 'RG', 'BDC', 'EMC']);
 const PATH = new Set(['m', 'l', 'c', 'h']);
 const PAINT = new Set(['f', 'f*', 'S', 'n']);
-/** ExtGState keys the subset accepts. Only /ca (fill alpha) matters to text, and /BM must be Normal. */
-const GS_KEYS = new Set(['Type', 'ca', 'CA', 'BM', 'LC', 'LJ', 'LW', 'ML', 'SA']);
+/** ExtGState keys the subset accepts, each with the one kind of value it may hold. */
+const GS_KEYS = { Type: '/ExtGState', ca: 'number', CA: 'number', BM: '/Normal', LC: 'number', LJ: 'number', LW: 'number', ML: 'number', SA: 'boolean' };
+const GS_ENTRY = /^\/([A-Za-z]+)\s*(\/[A-Za-z]+|[+-]?(?:\d+\.?\d*|\.\d+)|true|false)(?=[\s/>]|$)\s*/;
+
+/**
+ * Read a whole ExtGState dictionary (review r6): every entry must be one of `GS_KEYS` holding its
+ * kind of scalar, and nothing else may be left (no nested dictionary, array, string or
+ * reference). Returns its fill alpha /ca, or null if it sets none.
+ */
+function extGStateAlpha(dict, where) {
+  if (!dict.startsWith('<<') || !dict.endsWith('>>')) fail(`${where} is not a dictionary`);
+  let rest = dict.slice(2, -2).trim(), alpha = null;
+  while (rest) {
+    const m = GS_ENTRY.exec(rest) ?? fail(`${where}: entry not supported near "${rest.slice(0, 24)}"`);
+    const [, key, value] = m;
+    const kind = Object.hasOwn(GS_KEYS, key) ? GS_KEYS[key] : fail(`${where} sets /${key} (not supported)`);
+    const ok = kind === 'number' ? /^[+-]?[\d.]/.test(value) : kind === 'boolean' ? value === 'true' || value === 'false' : value === kind;
+    if (!ok) fail(`${where}: /${key} ${value} (not supported)`);
+    if (key === 'ca') alpha = Number(value);
+    rest = rest.slice(m[0].length);
+  }
+  return alpha;
+}
 
 /**
  * The text each page paints, in drawing order: `{ pages: string[] }`. Throws a PdfError naming the
@@ -340,11 +364,8 @@ export function pdfText(pdf) {
         show(s.string);
       } else if (op === 'gs') {
         const name = operands.at(-1)?.name ?? fail(`${where}: gs needs a name`);
-        const dict = get(states.get(name) ?? fail(`${where}: ExtGState /${name} is not in its resources (inline states are not supported)`), `ExtGState /${name}`).dict;
-        for (const [, key] of dict.matchAll(/\/([A-Za-z]+)\s+(?:\/[A-Za-z]+|[-\d.]+|true|false)/g)) if (!GS_KEYS.has(key)) fail(`${where}: ExtGState /${name} sets /${key} (not supported)`);
-        if (/\/BM/.test(dict) && !/\/BM\s*\/Normal\b/.test(dict)) fail(`${where}: ExtGState /${name} has a blend mode other than Normal (not supported)`);
-        const ca = numberIn(dict, 'ca');
-        if (ca !== null) state = { ...state, alpha: ca };
+        const dict = get(states.get(name) ?? fail(`${where}: ExtGState /${name} is not in its resources (inline states are not supported)`), `ExtGState /${name}`).dict.trim();
+        state = { ...state, alpha: extGStateAlpha(dict, `${where}: ExtGState /${name}`) ?? state.alpha };
       } else if (op === 'q') saved.push(state);
       else if (op === 'Q') state = saved.pop() ?? fail(`${where}: Q without q`);
       else if (op === 'cm') state = { ...state, ctm: mul(numbers(op, 6), state.ctm) };

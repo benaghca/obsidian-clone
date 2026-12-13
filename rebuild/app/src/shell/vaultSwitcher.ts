@@ -5,13 +5,14 @@
 // (or create_vault for a new folder). The window reloads so every view follows
 // the new vault.
 
+import { EditorView } from "@codemirror/view";
 import { api } from "../api";
 import { commitVaultSwitch, savesPending } from "../vaultSwitch";
 import type { Workspace } from "../workspace";
 import { h } from "./dom";
 import { icon } from "./icons";
-import { type MenuItems, SEPARATOR, showMenu } from "./menu";
-import { notice } from "./notice";
+import { isMenuOpen, type MenuItems, SEPARATOR, showMenu } from "./menu";
+import { closeNotice, notice } from "./notice";
 import { openFolderPrompt, parentFolder } from "./folderPrompt";
 import { addRecent, readRecents, rememberVault, type VaultRef } from "./recentVaults";
 
@@ -72,41 +73,44 @@ const TYPING_MS = 1500;
 const WRITING_KEYS = new Set(["Backspace", "Delete", "Enter", "Process", "Unidentified", "Dead"]);
 
 /**
- * Writing in notes while a request runs (S1208 SP review r5): per editor, the last key or input
- * there, and which editors have a composition (IME) open. `writingIn(el)` says whether the note
- * holding `el` is being written in now.
+ * Writing in notes while a request runs (S1208 SP reviews r5, r6): per note, the last key or input
+ * there, and which notes have a composition (IME) open. Keyed by the note an editor shows (`noteOf`),
+ * not the editor: a pane's one editor swaps notes when its tab changes. `writingIn(el)` says
+ * whether the note holding `el` is being written in now.
  */
-function watchWriting() {
-  const last = new WeakMap<Element, number>();
-  const composing = new Set<Element>();
-  const editorOf = (e: Event) => (e.target as Element | null)?.closest?.(".cm-editor") ?? null;
+function watchWriting(noteOf: (el: Element | null) => string | null) {
+  const last = new Map<string, number>();
+  const composing = new Set<string>();
   const stamp = (e: Event) => {
-    const editor = editorOf(e);
-    if (editor) last.set(editor, performance.now());
+    const note = noteOf(e.target as Element | null);
+    if (note) last.set(note, performance.now());
   };
   const key = (e: Event) => {
     const k = e as KeyboardEvent;
     if (!k.ctrlKey && !k.metaKey && !k.altKey && (k.isComposing || k.key.length === 1 || WRITING_KEYS.has(k.key))) stamp(e);
   };
   const compose = (open: boolean) => (e: Event) => {
-    const editor = editorOf(e);
-    if (!editor) return;
-    if (open) composing.add(editor);
-    else composing.delete(editor);
+    const note = noteOf(e.target as Element | null);
+    if (!note) return;
+    if (open) composing.add(note);
+    else composing.delete(note);
     stamp(e);
   };
   const events: [string, (e: Event) => void][] = [["keydown", key], ["beforeinput", stamp], ["compositionstart", compose(true)], ["compositionupdate", stamp], ["compositionend", compose(false)]];
   for (const [type, listener] of events) document.addEventListener(type, listener, true);
   return {
     writingIn(el: Element | null) {
-      const editor = el?.closest(".cm-editor");
-      return !!editor && (composing.has(editor) || performance.now() - (last.get(editor) ?? -Infinity) < TYPING_MS);
+      const note = noteOf(el);
+      return !!note && (composing.has(note) || performance.now() - (last.get(note) ?? -Infinity) < TYPING_MS);
     },
     stop() {
       for (const [type, listener] of events) document.removeEventListener(type, listener, true);
     },
   };
 }
+
+/** The one retry notice waiting for a click (S1208 SP review r6): a newer refusal replaces it. */
+let pendingRetry: HTMLElement | null = null;
 
 /** Open and create: the folder prompt, typed or browsed. The chooser starts beside the current vault. */
 function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement | null) {
@@ -118,16 +122,26 @@ function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement
   // is gone by the retry, so a page with nothing focused keeps the earlier target, unless the
   // active pane or note changed meanwhile: then the target is the active note (review r4). If the
   // target is gone or hidden by the time of Escape, the active pane's note gets the keyboard.
-  // When the prompt cannot come back now (the user is writing in that note, or another modal is
-  // up: reviews r1 and r4), the reason is a notice that stays until it is dismissed or a click on it
-  // opens the prompt; the target is worked out again at that click (review r5).
+  // When the prompt cannot come back now (the user is writing in that note, another modal is up,
+  // or a menu is open: reviews r1, r4, r6), the reason is a notice with a "Fix the path" button
+  // that stays until it is dismissed or opens the prompt; the target is worked out again then
+  // (review r5). Only the newest such notice is kept (review r6).
   const activeNote = () => (ws.active.path && !ws.active.type ? ws.view.contentDOM : null);
   const where = () => ({ view: ws.view, path: ws.active.path });
   let back: HTMLElement | null = pressedFrom && pressedFrom !== document.body ? pressedFrom : null;
-  /** The keyboard's way back: what has focus now, else the active note if the user moved since `from`. */
+  /** The note an element is in: the one its editor shows now. */
+  const noteOf = (el: Element | null) => {
+    const dom = el?.closest?.(".cm-editor");
+    const view = dom ? EditorView.findFromDOM(dom as HTMLElement) : null;
+    return view ? ws.editors.pathOf(view) : null;
+  };
+  /**
+   * The keyboard's way back: what has focus now (not the retry notice's own button), else the
+   * active note if the user moved since `from`.
+   */
   const retarget = (from: ReturnType<typeof where>) => {
     const now = document.activeElement as HTMLElement | null;
-    if (now && now !== document.body) back = now;
+    if (now && now !== document.body && !now.closest(".notice")) back = now;
     else if (ws.view !== from.view || ws.active.path !== from.path) back = activeNote();
   };
   const ask = (create: boolean, query?: string, exact?: boolean, problem?: string): boolean =>
@@ -143,15 +157,20 @@ function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement
       fallbackFocus: activeNote,
       choose: (path, exact) => {
         const from = where();
-        const writing = watchWriting();
+        const writing = watchWriting(noteOf);
         void useVault(ws, path, create, create ? false : exact, (why) => {
           retarget(from);
-          if (!writing.writingIn(document.activeElement) && ask(create, path, exact, why)) return;
+          // A menu still open owns Escape (review r6): the retry waits in the notice like a modal.
+          if (!isMenuOpen() && !writing.writingIn(document.activeElement) && ask(create, path, exact, why)) return;
           const at = where();
-          notice([why, "Click here to fix the path."], 0, () => {
+          if (pendingRetry) closeNotice(pendingRetry);
+          const shown = notice([why], 0, () => {
             retarget(at);
-            return ask(create, path, exact, why);
-          });
+            const opened = ask(create, path, exact, why);
+            if (opened && pendingRetry === shown) pendingRetry = null;
+            return opened;
+          }, "Fix the path");
+          pendingRetry = shown;
         }).finally(() => writing.stop());
       },
     });

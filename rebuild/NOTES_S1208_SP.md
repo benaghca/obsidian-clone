@@ -574,3 +574,79 @@ Run on `/tmp/grove-s1208-sp-vault`, with a snapshot taken first:
   - `scripts/browser.mjs`: exit promises recorded at spawn
   - `scripts/pdf-text.mjs`: text, graphics-state and operator subset narrowed, and glyph widths
   - `scripts/test-s1208-sp.mjs`: the r5 focus, composition and notice cases, the new reader cases, and the first-use wording
+
+## Review r6 fixes
+
+Codex review r6 of a8fdbd98 gave FAIL with three should-fix items and three nits. All six are addressed, and all the changes are small.
+
+### Should-fix 1: a menu still open when the refusal comes keeps Escape, and the retry waits
+
+- **Deferred like a modal.** In `src/shell/vaultSwitcher.ts` the refusal now also defers to the retry notice while a menu is open (`isMenuOpen()` from `menu.ts`), as it already did for a modal. The prompt therefore never mounts under a menu whose window capture listener would take the first Escape.
+  - The notice is clicked or activated later, after the menu is gone. A pointer press on the notice closes the menu first through its outside-press handler, which runs on pointerdown.
+- **Test (real clicks and keys):**
+  - Create from B is held, then a click on the vault name opens its menu, and the request is released.
+  - The menu stays up, no prompt opens, and one retry notice appears.
+  - Escape closes the menu. Then the notice's button and Enter: the prompt asks again with the path.
+  - Escape, then `v`: B gets it and A is unchanged.
+
+### Should-fix 2: writing is tracked per note, not per pane
+
+- **Keyed by note.** `watchWriting(noteOf)` keys its timestamps and open compositions by the note an editor shows: `EditorView.findFromDOM` on the event's `.cm-editor`, then `ws.editors.pathOf(view)`. Before, it keyed by the `.cm-editor` element. A pane has one editor that swaps notes when its tab changes, so typing in A followed by a switch to B's tab in the same pane counted as writing in B.
+- **Test (real clicks and keys), next to the split-pane case:**
+  - A's pane also has B as a tab. Create from A (held), type `xy` in A.
+  - Click B's tab header in the same pane, then click into B, all within the typing window.
+  - Release: the prompt asks again at once. Escape, then `u`: B gets it and A is unchanged.
+
+### Should-fix 3: an ExtGState is read whole, so signed or nested values cannot slip through
+
+- **`extGStateAlpha(dict, where)`.** In `scripts/pdf-text.mjs`, this replaces the key scan. It consumes the whole dictionary, entry by entry, against one scalar grammar: a name, a number with optional sign, or true/false.
+- **Each key has one allowed kind of value:**
+  - `/Type /ExtGState`
+  - the numbers `/ca`, `/CA`, `/LC`, `/LJ`, `/LW`, `/ML`
+  - `/BM /Normal`
+  - `/SA` as a boolean
+
+  Any other key, any other value, or anything left over (a nested dictionary, array, string or reference) fails. `/ca +0` is read as 0, so text under it fails as transparent.
+- **New self-checks:**
+  - `/ca +0` is refused: "text painted with fill alpha 0"
+  - `/SMask << /S /Luminosity >>` is refused: "entry not supported"
+- **Same text as before** on all four real PDFs: Chromium's note (503 characters) and blank control, and the app's two Cairo PDFs. Cairo's own state `<</CA 1 /ca 1 /LC 1 /LJ 1 /LW 2 /ML 4 /SA true /BM /Normal>>` reads.
+
+### Nits
+
+- **One pending retry, reachable from the keyboard:**
+  - `notice()` takes an action label, which becomes a real button (`.notice-action`, "Fix the path"), so Tab and Enter or Space reach the retry.
+  - `closeNotice(el)` is exported. The switcher keeps the one pending retry notice and closes it when a newer refusal is deferred.
+  - Choosing the retry from the notice's own button does not make that button the return target: `retarget` ignores focus inside a notice, so the target stays the note.
+  - The tests count `.notice-action` buttons and check that there is exactly one after a second deferred refusal. They activate the button with Enter.
+- **The reader's limits** are stated in its header. It follows drawing commands and positions, not final pixels: a glyph outside a /CropBox but inside the MediaBox counts, and a later opaque fill over counted text does not uncount it. The interpreter is not extended. The file grew by 21 lines: the full ExtGState check replacing the key scan, and the stated limits.
+- **Hover wording.** I checked it: only the private-sway real-app sections claim hover, and there the pointer was moved onto the vault name and menu items before each click. The browser test claims real clicks and keys, which is what it asserts. It sends pointer moves before clicks but asserts no hover-only state. No wording changed.
+
+### Results for r6 (every run through gheavy, one at a time)
+
+- **First gated run:**
+  - tsc passed. SI passed.
+  - The full suite ran 136 commands and 130 passed. The four known failures (test-r27a, test-r27g, test-canvas-notes, test-math) failed as usual, and two more failed:
+    - **vitest.** One timing check, `unlinked.test.ts` "is quick on a long note", took 306 ms against its 300 ms limit. Rerun alone in the gate, vitest passed all 148 files (2253 tests).
+    - **test-s1208-sp.** The new keyboard step failed: Enter on the focused "Fix the path" button did not open the prompt. The test sent Enter as a bare key-down with no character, which a browser does not treat as activating a focused button; a real keyboard sends the character. The test now sends Enter with its character, as a keyboard does, and first checks that the button has focus. The app code did not change.
+- **Rerun after that fix:**
+  - tsc passed. SP 85/85, including the r6 menu, stacking, keyboard and same-pane tab cases and the `/ca +0` and nested-dictionary reader negatives.
+- **On the 3f02350f sources of the seven swapped files:** 28 of 85 checks fail, including every r6 case. The fixed sources were restored afterwards.
+- **Not rerun for r6:** the three broken export copies (stall, nopdf, dies). r6 did not touch the export path they exercise; the r5 results stand.
+- **Reader on this run's PDFs:** Chromium's note (503 characters) and blank control read the same text as the r3 reader. So do the app's two Cairo PDFs (329+0 and 333).
+- **Afterwards:** the tracked screenshots were unchanged and the working tree held only the r6 edits.
+
+### Real-app check for r6
+
+None this round. The r6 changes are covered by real clicks and keys in the headless browser test. The r5 private-sway check of the refused Create, Escape and typing still applies, because the direct ask path is unchanged when no menu is open.
+
+### Net change for r6
+
+- `src/shell/vaultSwitcher.ts` (+46/−27):
+  - defers the retry while a menu is open
+  - tracks writing per note
+  - keeps one pending retry
+- `src/shell/notice.ts` (+11/−1): the action button and `closeNotice`
+- `src/styles/base.css` (+2): button styles
+- `scripts/pdf-text.mjs` (+30/−9): the whole-dictionary ExtGState check and the stated limits
+- `scripts/test-s1208-sp.mjs` (+85/−2): the menu, stacking and keyboard case, the same-pane tab case, and two reader negatives
