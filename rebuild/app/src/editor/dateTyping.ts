@@ -145,9 +145,12 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   let at = 0;
   let typed = "";
   let kind: Num | null = null;
-  // The field is on AM/PM, moved there from a part known (Right, Tab), and kept there as `kind` would be:
-  // a digit there changes nothing and is no other part's.
-  let amPm = false;
+  // While `kind` isn't known, the parts the field may be on, when that is narrowed down: those either side
+  // of a click not well inside one (at a part's edge, or between two), or AM/PM after a click well inside
+  // it; moved by Left, Right and Tab (from `kind` too: Right onto AM/PM), kept as `kind` would be. A digit
+  // that changes nothing is credited to the one part showing it only if the field may be on that part and
+  // not on AM/PM, which takes no digit; with nothing narrowed down, only if the field has no AM/PM.
+  let near: Kind[] | null = null;
   // The digits of the part this just moved on from by itself (a 6 fills the seconds).
   let moved = "";
   // A digit the field is taking: the value before it, until its input event (or the next key) says where it went.
@@ -210,7 +213,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     typed = "";
     moved = "";
     kind = null;
-    amPm = false;
+    near = null;
     before = "";
     for (const k in digitsOf) delete digitsOf[k as Num];
     secondsSet = false;
@@ -447,7 +450,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       if (on && on !== "dayPeriod" && live.every((g) => g.head.at === head.at && g.head.cur === head.cur)) {
         kind = on;
         typed = head.cur;
-        amPm = false;
+        near = null;
         if (live.length === conds.length) {
           trail = null;
           return;
@@ -467,7 +470,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       kind = on;
       typed = ways[0].cur;
       trail = null;
-      amPm = false;
+      near = null;
     }
   };
   // A key the field takes while its part isn't known.
@@ -501,9 +504,10 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       const shows = NUMS.filter((k) => order!.kinds.includes(k) && b[k] === typedAs(k));
       // Nothing changed: the digit is the known part's (the field moves on only from a full part that
       // isn't last, and Grove takes over before then), or else the one part showing it (a 4 on April).
-      // A part set again to what it had, in a part not known, is the one part showing it, or none. On
-      // AM/PM, known to be there, it is none: AM/PM takes no digit (review r19).
-      const found = kind && (changed.includes(kind) || !changed.length) ? kind : changed.length === 1 ? changed[0] : !changed.length && shows.length === 1 && !amPm ? shows[0] : null;
+      // A part set again to what it had, in a part not known, is the one part showing it, if the field may
+      // be on it and not on AM/PM (`near`; reviews r19 to r21), or none.
+      const one = shows.length === 1 && (near ? near.includes(shows[0]) && !near.includes("dayPeriod") : !order!.kinds.includes("dayPeriod"));
+      const found = kind && (changed.includes(kind) || !changed.length) ? kind : changed.length === 1 ? changed[0] : !changed.length && one ? shows[0] : null;
       // Several parts changed (across a gap with no value), none of them known to be the one typed in:
       // which took what isn't known, so each is wrong until set again.
       if (!found) for (const k of changed) bad.add(k);
@@ -512,7 +516,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       kind = found ?? kind;
       if (kind) {
         trail = null;
-        amPm = false;
+        near = null;
       }
     }
     if (!kind) return;
@@ -546,16 +550,16 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       const kept = input.value ? null : trail;
       // With a whole value, the part clicked is told by where the click is, when it is well inside one.
       order ??= partOrder(time, time && +input.step < 60, input.lang);
-      const hit = kept ? undefined : partSpans(input, time && +input.step < 60)?.find((p) => e.clientX > p.left + 2 && e.clientX < p.right - 2)?.type;
+      const spans = kept ? null : partSpans(input, time && +input.step < 60);
+      const x = e.clientX;
+      const hit = spans?.find((p) => x > p.left + 2 && x < p.right - 2)?.type;
       reset();
       if (kept) {
         trail = kept;
         follow("click");
-      }
-      else if (hit) {
-        if (hit === "dayPeriod") amPm = true;
-        else kind = hit;
-      }
+      } else if (hit && hit !== "dayPeriod") kind = hit;
+      // Not well inside a part: it may be on either part beside the click.
+      else if (spans && Number.isFinite(x)) near = hit ? [hit] : spans.filter((_, i) => x >= (spans[i - 1]?.right ?? -Infinity) - 2 && x <= (spans[i + 1]?.left ?? Infinity) + 2).map((p) => p.type);
       return;
     }
     const i = wrong(parts);
@@ -661,11 +665,11 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
           // The field's part moves with Left, Right and Tab; Backspace, Delete, a step, a letter or Escape (the
           // calendar a click opened, closed) keep it.
           const by = e.key === "ArrowRight" || (e.key === "Tab" && !e.shiftKey) ? 1 : e.key === "ArrowLeft" || e.key === "Tab" ? -1 : 0;
-          const from: Kind | null = kind ?? (amPm ? "dayPeriod" : null);
-          const to: Kind | undefined = from ? kinds[Math.min(Math.max(kinds.indexOf(from) + by, 0), kinds.length - 1)] : undefined;
+          const from = kind ? [kind] : near;
+          const to = from && [...new Set(from.map((k) => kinds[Math.min(Math.max(kinds.indexOf(k) + by, 0), kinds.length - 1)]))];
           if (by || !(letter || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown|Escape)$/.test(e.key))) {
-            kind = by && to && to !== "dayPeriod" ? to : null;
-            amPm = !!by && to === "dayPeriod";
+            kind = by && to?.length === 1 && to[0] !== "dayPeriod" ? (to[0] as Num) : null;
+            near = by && to && !kind ? to : null;
           }
         }
         return;

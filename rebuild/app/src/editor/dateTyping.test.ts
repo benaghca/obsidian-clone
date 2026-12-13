@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { full, partOrder, replay, typeDates } from "./dateTyping";
+import { full, partOrder, partSpans, replay, typeDates } from "./dateTyping";
 
 type Listener = (e: never) => void;
 const ORDER = ["month", "day", "year"] as const;
@@ -146,6 +146,7 @@ function clock(value: string, today: Date, lang = "en-US") {
     validity: { valid: true },
     classList: { toggle: (c: string, on: boolean) => (on ? classes.add(c) : classes.delete(c)), remove: (c: string) => classes.delete(c) },
     addEventListener: (t: string, fn: Listener) => (listeners[t] ??= []).push(fn),
+    getBoundingClientRect: () => ({ left: 0, right: 400, width: 400 }),
   };
   const fire = (t: string, e: object = {}) => listeners[t]?.forEach((fn) => fn(e as never));
   const written: string[] = [];
@@ -166,7 +167,10 @@ function clock(value: string, today: Date, lang = "en-US") {
     key,
     type: (keys: string) => [...keys].forEach((k) => key(k)),
     partial: () => classes.has("is-partial"),
-    click: () => fire("mousedown"),
+    /** A click, at `x` if given (where it lands is only told with `measured`, and no lang). */
+    click: (x?: number) => fire("mousedown", x === undefined ? {} : { clientX: x }),
+    /** Where `measured` draws a part of the value shown. */
+    span: (type: string) => partSpans(input as unknown as HTMLInputElement, true)!.find((p) => p.type === type)!,
     blur: () => fire("blur"),
     /** Events one at a time, for orderings: a key down (not let go), a key up, and the field's input and change. */
     down: (key: string, extra: object = {}) => fire("keydown", { key, shiftKey: false, ...extra, preventDefault: () => {} }),
@@ -177,6 +181,24 @@ function clock(value: string, today: Date, lang = "en-US") {
       fire("change");
     },
   };
+}
+
+/**
+ * The page as Grove measures a field's parts (partSpans): every character 8px wide, the field 400px wide
+ * with no border or padding, in the default locale (en-US here).
+ */
+function measured(fn: () => void) {
+  const g = globalThis as Record<string, unknown>;
+  const was = { document: g.document, getComputedStyle: g.getComputedStyle };
+  g.document = { createElement: () => ({ getContext: () => ({ font: "", measureText: (t: string) => ({ width: t.length * 8 }) }) }) };
+  g.getComputedStyle = () => ({ fontStyle: "", fontWeight: "", fontSize: "", fontFamily: "", width: "400px", boxSizing: "border-box", borderLeftWidth: "0", paddingLeft: "0", paddingRight: "0", borderRightWidth: "0" });
+  try {
+    expect(new Intl.DateTimeFormat().resolvedOptions().locale).toBe("en-US");
+    fn();
+  } finally {
+    for (const [k, v] of Object.entries(was)) if (v === undefined) delete g[k];
+    else g[k] = v;
+  }
 }
 
 describe("typing a date as digits", () => {
@@ -1247,33 +1269,51 @@ describe("typing a date as digits", () => {
           c.blur();
           expect([c.input.value, c.written]).toEqual(["2026-12-02T08:15:37", []]);
         }));
-    // Review r20: the same lone 0 in the day, then a click that isn't placed (the field is on the day, at its
-    // edge), Escape and 1 in the day: nothing changes, and the day, the one part showing 1, is the one typed
-    // in (the field isn't known to be on AM/PM). February 1 is written, and so it is after the 1 on AM/PM
-    // first (that one still sets nothing).
-    for (const [past, ampm] of [[false, false], [true, false], [false, true]])
-      test(`${past ? "past the replay's budget: " : ""}a lone 0 in the day after a click${ampm ? ", Right to AM/PM, 1 ignored there" : ""}, then a click, Escape and 1 in the day: written as February 1`, () =>
-        (past ? pastBudget : (fn: () => void) => fn())(() => {
-          const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
-          c.click();
-          c.key("Backspace", "", true);
-          c.key("ArrowRight");
-          c.key("Backspace", "", true);
-          c.key("ArrowLeft");
-          c.key("2", "", true);
-          c.click();
-          c.key("0", "2026-02-01T08:15:37", true);
-          if (ampm) {
-            for (let i = 0; i < 5; i++) c.key("ArrowRight");
+    // Review r20: the same lone 0 in the day, then a click 1px inside the day's left edge (on the day natively;
+    // Grove doesn't place it, so the field may be on the month or the day), Escape and 1 in the day: nothing
+    // changes, and the day, the one of those showing 1, is the one typed in. February 1 is written, and so
+    // it is after the 1 on AM/PM first (that one still sets nothing). Review r21: with Right five times
+    // before the 1 (the field may be on the seconds or AM/PM), or the click at AM/PM's left edge (the seconds
+    // or AM/PM), or a click not measured (anywhere), the 1 may be AM/PM's: the day stays wrong, nothing written.
+    const lone0 = (c: ReturnType<typeof clock>) => {
+      c.click();
+      c.key("Backspace", "", true);
+      c.key("ArrowRight");
+      c.key("Backspace", "", true);
+      c.key("ArrowLeft");
+      c.key("2", "", true);
+      c.click();
+      c.key("0", "2026-02-01T08:15:37", true);
+    };
+    for (const [past, ampm, at, rights] of [
+      [false, false, "day", 0],
+      [true, false, "day", 0],
+      [false, true, "day", 0],
+      [false, false, "day", 5],
+      [true, false, "day", 5],
+      [false, false, "dayPeriod", 0],
+      [false, false, "", 0],
+    ] as const) {
+      const fixed = at === "day" && !rights;
+      test(`${past ? "past the replay's budget: " : ""}a lone 0 in the day after a click${ampm ? ", Right to AM/PM, 1 ignored there" : ""}, then a click ${at ? `at the ${at === "day" ? "day's" : "AM/PM's"} left edge` : "not measured"}, Escape${rights ? ", Right five times" : ""} and 1: ${fixed ? "written as February 1" : "the day still wrong, nothing written"}`, () =>
+        (past ? pastBudget : (fn: () => void) => fn())(() =>
+          measured(() => {
+            const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15), "");
+            lone0(c);
+            if (ampm) {
+              for (let i = 0; i < 5; i++) c.key("ArrowRight");
+              c.key("1");
+            }
+            c.click(at ? c.span(at).left + 1 : undefined);
+            expect(c.partial()).toBe(true);
+            c.key("Escape");
+            for (let i = 0; i < rights; i++) c.key("ArrowRight");
             c.key("1");
-          }
-          c.click();
-          expect(c.partial()).toBe(true);
-          c.key("Escape");
-          c.key("1");
-          c.blur();
-          expect([c.input.value, c.written]).toEqual(["2026-02-01T08:15:37", ["2026-02-01T08:15:37"]]);
-        }));
+            c.blur();
+            expect([c.input.value, c.written]).toEqual(fixed ? ["2026-02-01T08:15:37", ["2026-02-01T08:15:37"]] : ["2026-12-02T08:15:37", []]);
+          }),
+        ));
+    }
     // Past the keys a trail keeps (set to ten here): which way they went isn't worked out, so every part is
     // wrong and leaving goes back.
     test("a trail longer than the keys kept: every part wrong, nothing written", () => {

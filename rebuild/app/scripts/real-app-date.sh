@@ -93,6 +93,7 @@ note "Dayclick" "when: 2026-12-02T08:01:37"
 note "Twoclick4" "when: 2026-12-02T08:15:37"
 note "Ignored" "when: 2026-12-02T08:15:37"
 note "Refixed" "when: 2026-12-02T08:15:37"
+note "Rerouted" "when: 2026-12-02T08:15:37"
 note "Spread" "when: 2026-12-02T08:15:37"
 note "Earlyyear" "when: 0001-12-02T08:15:37"
 note "Gbdayclick" "when: 2026-12-02T08:01:37"
@@ -427,6 +428,22 @@ wait $typing
 tap $AWAY; sleep 1.2
 shot Refixed-away
 check Refixed 2026-02-01T08:15:37 when
+# Review r21: Refixed with Right five times after the Escape: the field is on AM/PM, which ignores the 1, and
+# Grove knows only that it may be on the seconds or AM/PM. The day stays wrong: nothing is written.
+open Rerouted
+tap $MONTH; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -k BackSpace -k Right -k BackSpace -k Left -d 120 2 -s 3000 -k Escape -s 600 -d 120 0 -s 600 -k Right -k Right -k Right -k Right -k Right -s 300 -d 120 1 -s 2500 -k Escape -s 600 -k Right -k Right -k Right -k Right -k Right -s 300 -d 120 1 -s 6000 -k Shift_L & typing=$!
+sleep 1.5
+tap $DAY; sleep 3.6
+mid Rerouted "after the 1 on AM/PM" 2026-12-02T08:15:37 when
+tap 651 212; sleep 3.5
+shot Rerouted-typed
+mid Rerouted "before leaving" 2026-12-02T08:15:37 when
+wait $typing
+tap $AWAY; sleep 1.2
+shot Rerouted-away
+check Rerouted 2026-12-02T08:15:37 when
 # Review r16: the year cleared from a part not known (a click at the month's left edge, which Grove doesn't
 # place; Right, Right), then a click and a digit in each of month, day, hour and minute while the year is
 # blank (Escape after each click), then a click on the year and 2027. One keyboard: each tap is about a

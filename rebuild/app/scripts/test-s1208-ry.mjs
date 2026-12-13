@@ -448,8 +448,10 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
   // day was never given a day: before leaving the field shows February 1 greyed and the note keeps December 2
   // (review r20), and leaving writes nothing. Review r20 ("refixed"): then a click within 2px of the day's
   // left edge (on the day natively; Grove doesn't place it), Escape and 1 in the day, which changes nothing:
-  // the day is the one part showing 1, so February 1 is written on leaving.
-  for (const [name, fix, want] of [['ignored', false, '2026-12-02T08:15:37'], ['refixed', true, '2026-02-01T08:15:37']]) {
+  // the day is the one part showing 1, so February 1 is written on leaving. Review r21 ("rerouted"): the same
+  // with Right five times before that 1: the field is on AM/PM, which ignores it, and Grove knows only that
+  // it may be on the seconds or AM/PM. The day stays wrong: nothing written.
+  for (const [name, fix, rights, want] of [['ignored', false, 0, '2026-12-02T08:15:37'], ['refixed', true, 0, '2026-02-01T08:15:37'], ['rerouted', true, 5, '2026-12-02T08:15:37']]) {
     const path = `RY ${name}.md`;
     await open(path, 'when: 2026-12-02T08:15:37', { when: 'datetime' });
     const spans = Object.fromEntries((await run((selector) => import('/src/editor/dateTyping.ts').then(({ partSpans }) => partSpans(document.querySelector(selector), true)), field('datetime'))).map((p) => [p.type, p]));
@@ -473,6 +475,7 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     if (fix) {
       await tap({ x: spans.day.left + 1, y });
       await press('Escape');
+      for (let i = 0; i < rights; i++) await press('ArrowRight');
       await type('1');
       await sleep(500);
       fixed = await state();
@@ -481,7 +484,7 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     await sleep(500);
     const left = await saved(path, 'when', want);
     check(mid.shows === '2026-02-01T08:15:37' && mid.greyed && mid.saved === '2026-12-02T08:15:37' && (!fix || (fixed.shows === mid.shows && fixed.saved === mid.saved)) && left === want,
-      `the month and day cleared, 2, a click on the blank day, 0, Right five times, 1 on AM/PM: February 1 greyed and December 2 kept before leaving${fix ? '; then a click at the day\'s edge, Escape and 1 in the day' : ''}: ${want} on leaving (after 0: ${JSON.stringify(zero)}, after the 1 on AM/PM: ${JSON.stringify(mid)}${fix ? `, after the 1 in the day: ${JSON.stringify(fixed)}` : ''}, saved: ${left})`);
+      `the month and day cleared, 2, a click on the blank day, 0, Right five times, 1 on AM/PM: February 1 greyed and December 2 kept before leaving${fix ? `; then a click at the day's edge, Escape${rights ? ', Right five times' : ''} and 1${rights ? ' (on AM/PM)' : ' in the day'}` : ''}: ${want} on leaving (after 0: ${JSON.stringify(zero)}, after the 1 on AM/PM: ${JSON.stringify(mid)}${fix ? `, after the 1 in the day: ${JSON.stringify(fixed)}` : ''}, saved: ${left})`);
   }
 
   // Review r10: the page reloaded (the browser's own reload, so its beforeunload) with 15 typed into a
