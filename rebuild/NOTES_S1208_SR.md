@@ -6,11 +6,13 @@ Round SR: an eighth working day in the real app, built from merged main b07b4f32
 
 | File | Change |
 | --- | --- |
-| `src/editor/lineBoundary.ts` (new, 123 lines after review r1) | A Live Preview keymap at high precedence. It handles Home, End and ArrowUp/ArrowDown, each with its Shift form. Each key keeps CodeMirror's own move unless that move goes wrong around a drawn embed (fixes 1 and 4). |
+| `src/editor/lineBoundary.ts` (new, 190 lines after review r3) | A Live Preview keymap at high precedence. It handles Home, End and ArrowUp/ArrowDown, each with its Shift form. Each key keeps CodeMirror's own move unless that move goes wrong around a drawn embed (fixes 1 and 4). |
+| `src/editor/blocks.ts` (+12 −4, review r2) | The check for an arrow stepping into a drawn table, math block or callout is exported as `blockAhead`; `enter` behaves as before. |
+| `src/editor/livePreview.ts` (+15, review r2) | `noteEmbedDrawnOn`: whether Live Preview draws a note or base embed in a range, read from its own decorations. |
 | `src/editor/editor.ts` (+2 −1) | Adds `lineBoundaryKeys` to the Live Preview extensions, next to `tableKeys`. |
-| `src/shell/hoverPreview.ts` (+14 −3) | Two changes. The preview-cancelling keydown listener moved from the document to the window, still in the capture phase (fix 2). A pointer move after a scroll, at the same spot, with the same buttons and no Ctrl, starts no preview (fix 3). |
+| `src/shell/hoverPreview.ts` (+15 −2) | Two changes. The preview-cancelling keydown listener moved from the document to the window, still in the capture phase (fix 2). A pointer move after a scroll, at the same spot, with the same buttons and no Ctrl, starts no preview (fix 3). |
 | `src/shell/hoverPreview.test.ts` (+16 −6) | The unit tests' mock window now receives events: it is an `EventTarget`, and a keydown reaches it before the mock document, as in a page. Before, it only counted listeners, so the moved listener never heard Escape there (two tests failed in the first full run). |
-| `scripts/test-s1208-sr.mjs` (new, 241 lines after review r1) | The regression test, added to `npm test` after test-s1208-sp. |
+| `scripts/test-s1208-sr.mjs` (new, 349 lines after review r3) | The regression test, added to `npm test` after test-s1208-sp. |
 | `package.json` (1 line) | Adds the test to `npm test`. |
 
 **Net line change:** +272 −10 in `rebuild/app` at 0d20dc00, net +262; app source +98 −3. After review r1: +398 −10 against b07b4f32, net +388; app source +140 −3; the rest is tests. Docs are not counted. There are no new packages, no Rust changes and no format changes: notes, canvases and bases are written exactly as before.
@@ -104,7 +106,8 @@ All runs went through `gheavy`, one at a time.
 
 - **Ctrl alone over a still pointer** was not re-checked in the real app. The input helper (`vinput.py`) cannot press a modifier on its own, and any Ctrl combo also sends a key, which closes the preview by design. The headless test covers it, and it passes on both trees.
 - **Fix 3 relies on the engine's scroll event coming before its synthetic move.** That holds in WebKitGTK here (pd1–pd6) and in Chromium (the test). If a scroll came after its move, that one preview could still open.
-- **Fix 4 recognises embeds by text** (`![[…]]`, `![…](…)` on the adjacent line), and only when CodeMirror's move would skip the whole line. An embed inside a longer line of text was not skipped in the first place (probe: "text before embed"), so it is left alone.
+- **Fix 4 acts only where Live Preview draws a note or base embed** in the adjacent line's place (`noteEmbedDrawnOn`, since review r2), and only when CodeMirror's move would skip the whole line. Images and media, and an embed inside a longer line of text, were not skipped in the first place (probe: "text before embed"), so they are left alone.
+- **Fix 4 lands in two steps** (since review r3). The embed's source is not laid out until the caret is on its line, so the caret goes there first, then lands at the goal measured on the shown source. Both are selection-only transactions, and only the first enters the selection history.
 - **Obsidian:** run offline for review r1 (see below). The lazy-list item and the canvas delete command were not compared there.
 - **Logged, not fixed** (steps are in the findings):
   - SP item 7 (table padding after Escape or a click)
@@ -212,3 +215,47 @@ Done in the private sway, on this tree, with real keys, in `/tmp/grove-s1208-sr-
 - ArrowDown from column 3 of `above table`, then `Z`: the `Z` went into cell `a` (t1).
 - From the end of `above table`, the caret lands on the blank line below the table, both with SR and at b07b4f32. This is a pre-existing `blocks.ts` clamp, logged as findings item 13.
 - Every typed letter was undone; the note is unchanged.
+
+## Review r3 fixes
+
+Review r3 (`FIX_SR_r3.md`, Codex on 6fbd9c59) found no blocker, two should-fix items and one nit. All are fixed.
+
+### Changes
+
+- **The arrow lands at CodeMirror's horizontal goal, in pixels** (should-fix 1).
+  - Before: the landing counted characters and tab stops from the caret's row start. After a short line, that lost the goal CodeMirror keeps. From nine characters into a long line, past a one-character line, it landed one character into `![[Other]]`. In Grove's proportional body font, a row of wide or narrow letters also landed at a different horizontal place.
+  - Now `embedStep` takes the goal CodeMirror's own vertical move uses (`goalColumn`, in pixels from the content's left edge), and `landAt` picks the position on the embed line's shown source nearest that goal. It uses the first visual row for ArrowDown and the last for ArrowUp, and keeps the goal for the next arrow.
+  - The source is not laid out until the caret is on its line, and what it shows depends on where the caret is (a wikilink's brackets show only while the caret touches the link, which starts after the `!`). So the caret goes onto the line first, then lands. The landing is measured again until it stays put, at most three times. Measurement reads the drawn text with `coordsAtPos`; the height map is not measured again until the next frame.
+  - The provisional step enters the selection history as an ordinary arrow; the landing steps are `addToHistory: false`. One key is one step back.
+  - The right-to-left fallback from r2 is gone: a pixel goal needs no column count.
+- **Stand aside only where `blocks.ts` acts** (should-fix 2).
+  - `lineStep` now returns false for a block only when `blocks.ts`'s `enter` would take the key: a plain arrow, an empty main caret, and `blockAhead` for it.
+  - Shift+arrows, a nonempty main selection, and a secondary caret above a block no longer suppress the embed repair. The range above the table moves as CodeMirror moves it, as before SR.
+- **Notes** (nit): "Known gaps" no longer says fix 4 recognises embeds by text, and the change table at the top gives the final line counts.
+- **Line count:** `lineBoundary.ts` is 190 lines.
+
+### Tests after review r3
+
+All runs went through gheavy, one at a time.
+
+- **`tsc --noEmit`:** passes.
+- **`scripts/test-s1208-sr.mjs`:** passes 23 of 23.
+  - The landing checks now measure pixels. The caret must be at the position on its row nearest the starting caret's left edge, measured in the page independently of the keymap. This replaces the fixed offsets: from `in|tro` the caret now lands at `![[|Other]]`, 1 px from the goal.
+  - New: ArrowDown twice from nine characters into a long line, past a one-character line, lands on the embed's source below the first caret (1 px off), not one character in. Typing lands there, and Shift+ArrowDown twice extends to it.
+  - New: ArrowDown from four `W`s lands past the embed's fourth character, below them (1 px off).
+  - New: with a range above a drawn table that `blocks.ts` does not enter (Shift+ArrowDown; a secondary caret; a nonempty main selection), the caret above the embed still stops on its line. The table's range matches CodeMirror's move for it alone.
+  - The r2 table fixture (an empty main caret above the table) still gives exactly the table caret's own entry.
+- **With 6fbd9c59's `lineBoundary.ts` swapped in:** 5 checks fail: the three new ones, and the two landing checks now measured in pixels.
+- **With b07b4f32's `editor.ts` and `hoverPreview.ts`:** 13 fail. The script put every swapped file back.
+- **The full split suite:** 138 commands, 5 failed.
+  - Four are the four known on main: test-r27a, test-r27g, test-canvas-notes and test-math (the same KaTeX-font assertion).
+  - The fifth was vitest. One timing test, `src/shell/unlinked.test.ts` "is quick on a long note", took 303 ms against its 300 ms limit; SR does not touch that file. vitest rerun alone through gheavy: 2253 of 2253 pass.
+  - Every other command passed, including test-embed-typing, test-reading-blocks, test-editing-feel and test-table-links.
+
+### Real-app check after review r3
+
+Done in the private sway, on this tree, with real keys, in `/tmp/grove-s1208-sr-vault/Inbox/Goal check.md`: a long line, `x`, `![[Sourdough]]`, then another line.
+
+- Caret after `a long pl` (g2), ArrowDown twice, `Q`: `![[SourdoQugh]]`, below the starting caret (g3).
+- The same start, Shift+ArrowDown twice (g4), `W`: `a long plWugh]]`. The selection ended at the same place.
+- Both were undone; the note is unchanged.

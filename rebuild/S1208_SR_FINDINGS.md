@@ -77,9 +77,9 @@ The caret skipped the embed's line and went to `after line`: `Q` landed in `afte
   - Live Preview draws a note or base embed in that line's place (since review r2, read from its decorations, not matched in the text: images and media stay drawn under the caret and are left to CodeMirror);
   - it is not folded.
 
-  The caret lands at its column within its own visual row (a wrapped paragraph's last row counts from that row's start, a tab counts as its width), or the line's end. It keeps CodeMirror's goal column, and the source shows. A row with right-to-left text is left to CodeMirror. This is what `src/editor/blocks.ts` already does for tables, math blocks and callouts.
+  The caret lands where CodeMirror's own arrow aims: its horizontal goal in pixels, which a short line passed on the way does not lose, at the nearest position on the embed's shown source (or the line's end). It keeps that goal for the next arrow, and the source shows (review r3). This is what `src/editor/blocks.ts` already does for tables, math blocks and callouts.
   - A plain arrow on a selection collapses it to its edge, as CodeMirror does, and every other range moves as CodeMirror moves it (review r1).
-  - When any caret is next to a block that `blocks.ts` steps into, the arrow is left entirely to `blocks.ts` and CodeMirror, as before SR (review r2).
+  - When `blocks.ts` will step into a table, math block or callout with this key (a plain arrow from an empty main caret), the arrow is left entirely to it, as before SR (review r2). Where it does not act, the embed repair still applies (review r3).
 - **Obsidian:** ArrowDown from the end of `first line` stopped on the embed's line at the same column, with the source shown and the embed drawn below. `Q` then gave `![[SourdouQgh]]` (oe5), the same column Grove now lands on (r5).
 - **Re-checked in the real app:** see fix 1 (r5): ArrowDown from `first line` stopped on the embed line with `![[Sourdough]]` shown.
 

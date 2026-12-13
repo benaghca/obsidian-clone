@@ -10,18 +10,19 @@
 //
 // ArrowDown from the line above a drawn embed (`![[Note]]` alone on its line, drawn in its place) went
 // straight past it to the line below, so the embed's source could not be reached from above. As
-// `blocks.ts` does for tables and callouts, the arrow now stops on that line, at the caret's column
-// in its visual row (or the line's end), and its source shows.
+// `blocks.ts` does for tables and callouts, the arrow now stops on that line, and its source shows.
+// The caret lands where CodeMirror's own arrow would aim: its horizontal goal in pixels, which an
+// earlier short line does not lose, measured on the source once it shows (or the line's end).
 //
 // Only a range that the embed throws off is changed, and only where Live Preview actually draws a
 // note or base embed (`noteEmbedDrawnOn`): a literal `![[…]]` in code, or an image, is not one. Every
 // other range gets exactly what the keys do without this keymap: CodeMirror's own move for that range
 // (its wrap points, goal column and collapse of a selection), or the app's Markdown Home. When no range
-// is next to such an embed, or any range is next to a block that `blocks.ts` steps into, the key is
-// left to them entirely, before anything is measured.
+// is next to such an embed, or `blocks.ts` will step into a table, math block or callout with this key,
+// the key is left to them entirely, before anything is measured.
 import { foldedRanges } from "@codemirror/language";
-import { countColumn, EditorSelection, findColumn, Prec, type SelectionRange } from "@codemirror/state";
-import { Direction, type EditorView, keymap } from "@codemirror/view";
+import { EditorSelection, findClusterBreak, type Line, Prec, type SelectionRange, Transaction } from "@codemirror/state";
+import { type EditorView, keymap } from "@codemirror/view";
 import { blockAhead } from "./blocks";
 import { markdownHome } from "./format";
 import { noteEmbedDrawnOn } from "./livePreview";
@@ -102,46 +103,82 @@ function embedLineAhead(view: EditorView, range: SelectionRange, forward: boolea
 }
 
 /**
- * Where an arrow stops instead, when CodeMirror's move would jump over the whole of an embed's line:
- * that line, at the caret's column within its own visual row (so a wrapped paragraph's last row counts
- * from that row's start, and a tab counts as its width), keeping CodeMirror's goal column for the next
- * arrow. A row with right-to-left text has no such column, so it is left to CodeMirror.
+ * When CodeMirror's move would jump over the whole of an embed's line: that line, and the horizontal
+ * goal to land at, in pixels from the content's left edge, as CodeMirror's arrows keep it (so a short
+ * line passed on the way does not lose it). Null when CodeMirror's answer stands.
  */
-function embedStep(view: EditorView, range: SelectionRange, moved: SelectionRange, forward: boolean): SelectionRange | null {
+function embedStep(view: EditorView, range: SelectionRange, moved: SelectionRange, forward: boolean): { next: Line; goal: number } | null {
   const ahead = embedLineAhead(view, range, forward);
   if (!ahead || (forward ? moved.head <= ahead.next.to : moved.head >= ahead.next.from)) return null;
-  const spans = view.bidiSpans(ahead.line);
-  if (spans.length > 1 || spans[0]?.dir === Direction.RTL) return null;
-  const { state } = view;
-  const rowStart = Math.min(range.head, view.moveToLineBoundary(EditorSelection.cursor(range.head, range.assoc), false).head);
-  const column = countColumn(state.sliceDoc(rowStart, range.head), state.tabSize);
-  const head = ahead.next.from + findColumn(ahead.next.text, column, state.tabSize);
-  return EditorSelection.cursor(Math.min(ahead.next.to, head), 0, undefined, moved.goalColumn);
+  let goal = moved.goalColumn ?? range.goalColumn;
+  if (goal == null) {
+    const at = view.coordsAtPos(range.head, range.assoc || 1);
+    goal = at ? at.left - view.contentDOM.getBoundingClientRect().left : 0;
+  }
+  return { next: ahead.next, goal };
+}
+
+/**
+ * The position on an embed's line, now showing as source, nearest the goal: on its first visual row
+ * for ArrowDown, its last for ArrowUp. Measured on the text itself (the height map is not measured
+ * again until the next frame), keeping the goal for the next arrow.
+ */
+function landAt(view: EditorView, { next, goal }: { next: Line; goal: number }, forward: boolean): SelectionRange {
+  const x = view.contentDOM.getBoundingClientRect().left + goal;
+  const row = view.coordsAtPos(forward ? next.from : next.to, forward ? 1 : -1);
+  let best = forward ? next.from : next.to, distance = Infinity;
+  for (let pos = next.from; row && pos <= next.to; pos = pos < next.to ? next.from + findClusterBreak(next.text, pos - next.from) : pos + 1) {
+    const at = view.coordsAtPos(pos, pos === next.to ? -1 : 1);
+    if (!at || Math.abs((at.top + at.bottom) / 2 - (row.top + row.bottom) / 2) > (row.bottom - row.top) / 2) continue;
+    if (Math.abs(at.left - x) < distance) { distance = Math.abs(at.left - x); best = pos; }
+  }
+  return EditorSelection.cursor(best, 0, undefined, goal);
 }
 
 function lineStep(forward: boolean, extend: boolean) {
   return (view: EditorView) => {
     const { state } = view;
     const ranges = state.selection.ranges;
-    // Before any measuring: no caret (or extending head) next to a drawn embed's line, or any range at
-    // a block that blocks.ts steps into, and the key goes on to them unchanged.
+    // Before any measuring: no caret (or extending head) next to a drawn embed's line, and the key goes
+    // on unchanged. Nor when blocks.ts will take it: a plain arrow from an empty main caret into a drawn
+    // table, math block or callout (it acts on nothing else, so other cases keep the embed repair).
     if (!ranges.some((range) => extend ? embedLineAhead(view, facing(range, forward), forward) : range.empty && embedLineAhead(view, range, forward))) return false;
-    if (ranges.some((range) => blockAhead(state, range.head, forward ? 1 : -1))) return false;
-    return apply(view, ranges.map((range) => {
+    if (!extend && state.selection.main.empty && blockAhead(state, state.selection.main.head, forward ? 1 : -1)) return false;
+    const moves = ranges.map((range) => {
       if (extend) {
         // As @codemirror/commands' selectLineDown/Up: the head moves, the anchor stays.
         const from = facing(range, forward);
         const moved = view.moveVertically(from, forward);
-        const repair = embedStep(view, from, moved, forward);
-        return { repaired: !!repair, range: extendTo(from, repair ?? moved) };
+        return { from, step: embedStep(view, from, moved, forward), range: extendTo(from, moved) };
       }
       // As its cursorLineDown/Up: a selection collapses to its edge in the arrow's direction.
-      if (!range.empty) return { repaired: false, range: EditorSelection.cursor(forward ? range.to : range.from) };
+      if (!range.empty) return { from: null, step: null, range: EditorSelection.cursor(forward ? range.to : range.from) };
       const moved = view.moveVertically(range, forward);
-      const repair = embedStep(view, range, moved, forward);
-      if (repair) return { repaired: true, range: repair };
-      return { repaired: false, range: moved.head !== range.head ? moved : view.moveToLineBoundary(range, forward) };
-    }));
+      const step = embedStep(view, range, moved, forward);
+      return { from: null, step, range: moved.head !== range.head ? moved : view.moveToLineBoundary(range, forward) };
+    });
+    if (!moves.some((move) => move.step)) return false;
+    const place = (move: (typeof moves)[number], head: SelectionRange) => move.from ? extendTo(move.from, head) : head;
+    const select = (heads: SelectionRange[]) => EditorSelection.create(heads, state.selection.mainIndex);
+    // First the carets go onto the embeds' lines, so that their source shows and can be measured...
+    let heads = moves.map((move) => move.step && EditorSelection.cursor(forward ? move.step.next.from : move.step.next.to));
+    view.dispatch({ selection: select(moves.map((move, i) => heads[i] ? place(move, heads[i]) : move.range)), userEvent: "select" });
+    // ...then each lands at its goal there. What the line shows depends on where on it the caret is (a
+    // link's brackets show only while the caret touches the link), so it is measured again until the
+    // landing stays put. One key, one step back in the selection history.
+    for (let round = 0; round < 3; round++) {
+      const landed = moves.map((move) => move.step && landAt(view, move.step, forward));
+      const settled = landed.every((head, i) => !head || head.head === heads[i]!.head);
+      heads = landed;
+      view.dispatch({
+        selection: select(moves.map((move, i) => heads[i] ? place(move, heads[i]) : move.range)),
+        scrollIntoView: true,
+        userEvent: "select",
+        annotations: Transaction.addToHistory.of(false),
+      });
+      if (settled) break;
+    }
+    return true;
   };
 }
 

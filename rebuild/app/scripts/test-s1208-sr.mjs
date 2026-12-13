@@ -5,8 +5,9 @@
 //    jumped the caret near the top of the note, and the next keys were typed there. Home and End
 //    now stay on the caret's line, and ArrowDown stops on an embed's line instead of skipping it.
 //    Only the range the embed throws off changes (review r1): selections, several cursors, folds,
-//    wrapped lines and Markdown Home move as before. The landing column counts from the caret's visual
-//    row, and blocks.ts keeps its own entry into tables, math and callouts (review r2).
+//    wrapped lines and Markdown Home move as before. The arrow lands at the caret's horizontal goal,
+//    in pixels, as CodeMirror's own arrows aim (reviews r2 and r3), and blocks.ts keeps its own entry
+//    into tables, math and callouts exactly where that entry acts (reviews r2 and r3).
 // 2. In Reading view, a link that scrolls under a still pointer (PageDown with the pointer resting
 //    over the note) opened its page preview, because the engine sends a move at the same spot after
 //    a scroll. Only a real move opens one now.
@@ -71,14 +72,31 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
     got = await state();
     check(got === text.slice(0, start) + '[' + text.slice(start, end) + ']' + text.slice(end), `Shift+End from its start selects exactly the line (${JSON.stringify(got)})`);
   }
+  // The caret's left edge, and where the main caret now is against a left edge `x`: `best` is the
+  // position on the caret's visual row nearest `x` (measured on the drawn text, independently of the
+  // keymap). An arrow aims at that horizontal goal, in pixels, as CodeMirror's arrows do (review r3).
+  const caretX = () => run(() => { const h = ws.view.state.selection.main; return ws.view.coordsAtPos(h.head, h.assoc || 1).left; });
+  const landing = (x) => run((x) => {
+    const v = ws.view, head = v.state.selection.main.head, line = v.state.doc.lineAt(head);
+    const at = (p) => v.coordsAtPos(p, p === line.to ? -1 : 1), row = at(head);
+    let best = null, gap = Infinity;
+    for (let p = line.from; p <= line.to; p++) {
+      const c = at(p);
+      if (!c || Math.abs(c.top - row.top) > 2) continue;
+      if (Math.abs(c.left - x) < gap) { gap = Math.abs(c.left - x); best = p; }
+    }
+    return { head, best, line: [line.from, line.to], off: Math.round(at(head).left - x) };
+  }, x);
   // ArrowDown from the line above stops on the embed's line (its source shows); the next one goes on.
   await reset('intro\n![[Other]]\nafter', 2);
+  const introX = await caretX();
   await press('ArrowDown');
+  const onEmbedAt = await landing(introX);
   const onEmbed = await state();
   const sourceShown = await run(() => [...document.querySelectorAll('.cm-content .cm-line')].some((l) => l.textContent.includes('![[Other]]')));
   await press('ArrowDown');
   const below = await state();
-  check(onEmbed === 'intro\n![|[Other]]\nafter' && sourceShown && below.startsWith('intro\n![[Other]]\n') && below.includes('|'), `ArrowDown from the line above an embed stops on the embed's line with its source shown, and the next ArrowDown goes on (${JSON.stringify({ onEmbed, sourceShown, below })})`);
+  check(onEmbedAt.line[0] === 6 && onEmbedAt.head === onEmbedAt.best && sourceShown && below.startsWith('intro\n![[Other]]\n') && below.includes('|'), `ArrowDown from the line above an embed stops on the embed's line, below the caret, with its source shown, and the next ArrowDown goes on (${JSON.stringify({ onEmbed, onEmbedAt, sourceShown, below })})`);
   // An ordinary line is left to CodeMirror, as before.
   const plainText = 'intro\n![[Other]]\nafter line';
   await reset(plainText, plainText.indexOf('after') + 2);
@@ -109,13 +127,14 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   let got1 = await ranges();
   check(same(got1.map((r) => r.slice(0, 2)), [[2, 2]]), `ArrowDown with "in" of intro selected collapses to the selection's end, not into the embed (${JSON.stringify(got1)})`);
 
-  // Shift+ArrowDown extends onto the embed's line, then on to the next line.
+  // Shift+ArrowDown extends onto the embed's line, to where ArrowDown from the same caret lands (part 1),
+  // then on to the next line.
   await reset(doc3, 2);
   await press('ArrowDown', 8);
   const ext1 = await ranges();
   await press('ArrowDown', 8);
   const ext2 = await ranges();
-  check(ext1.length === 1 && same(ext1[0].slice(0, 2), [2, embedFrom + 2]) && ext2[0][0] === 2 && ext2[0][1] >= afterFrom && ext2[0][1] <= afterFrom + 5,
+  check(ext1.length === 1 && same(ext1[0].slice(0, 2), [2, onEmbedAt.head]) && ext2[0][0] === 2 && ext2[0][1] >= afterFrom && ext2[0][1] <= afterFrom + 5,
     `Shift+ArrowDown from intro extends onto the embed's line, then to the next line, the anchor staying put (${JSON.stringify({ ext1, ext2 })})`);
 
   // Mixed: an empty caret above the embed, a selection on an ordinary line, and an empty caret on an
@@ -127,7 +146,7 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   await reset(doc3, 0); await select([[2, 2], ...others]);
   await press('ArrowDown');
   const mixed = await ranges();
-  check(same(mixed[0].slice(0, 2), [embedFrom + 2, embedFrom + 2]) && same(mixed.slice(1), alone),
+  check(same(mixed[0].slice(0, 2), [onEmbedAt.head, onEmbedAt.head]) && same(mixed.slice(1), alone),
     `with several cursors, ArrowDown stops only the caret above the embed on its line; a selection on an ordinary line collapses and a plain caret moves as they do alone (${JSON.stringify({ mixed, alone })})`);
 
   // A folded heading: its visible line runs past the fold's placeholder, and End goes there, as
@@ -182,14 +201,16 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
     return ws.view.moveToLineBoundary(ES.cursor(line.to, -1), false).head;
   });
   await select([[lastRow + 2, lastRow + 2]]);
+  const rowX = await caretX();
   await press('ArrowDown');
   const fromRow = await ranges();
+  const rowAt = await landing(rowX);
   const rowShown = await run(() => [...document.querySelectorAll('.cm-content .cm-line')].some((l) => l.textContent.includes('![[Other]]')));
   await reset(paraDoc, 0); await select([[lastRow + 2, lastRow + 2]]);
   await press('ArrowDown', 8);
   const rowExtend = await ranges();
-  check(lastRow > 0 && fromRow.length === 1 && fromRow[0][1] === paraEmbed + 2 && rowShown && same(rowExtend[0].slice(0, 2), [lastRow + 2, paraEmbed + 2]),
-    `ArrowDown from two characters into a wrapped paragraph's last row lands two characters into the embed's source, and Shift+ArrowDown extends to the same place (${JSON.stringify({ lastRow, fromRow, rowShown, rowExtend })})`);
+  check(lastRow > 0 && fromRow.length === 1 && rowAt.line[0] === paraEmbed && rowAt.head === rowAt.best && rowAt.head < paraEmbed + 6 && rowShown && same(rowExtend[0].slice(0, 2), [lastRow + 2, rowAt.head]),
+    `ArrowDown from two characters into a wrapped paragraph's last row lands below the caret on the embed's source (counting from that row, not the line's start), and Shift+ArrowDown extends to the same place (${JSON.stringify({ lastRow, fromRow, rowAt, rowShown, rowExtend })})`);
 
   // The main caret above a drawn table, another caret above a standalone embed: the table is entered
   // exactly as when its caret is alone (blocks.ts's own entry), not skipped by a raw vertical move.
@@ -203,6 +224,56 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   const tableMixed = await ranges();
   check(tableAlone.length === 1 && tableAlone[0][1] === 'above table\n'.length + tableCaret && same(tableMixed, tableAlone),
     `with the main caret above a drawn table and another above an embed, ArrowDown enters the table as it does with that caret alone (${JSON.stringify({ tableAlone, tableMixed })})`);
+
+  // ---- 1d. Review r3: the arrow keeps CodeMirror's horizontal goal past a short line, and in pixels
+  // (the body font is proportional); and blocks.ts stands in only where its entry acts.
+  const shortDoc = 'a long plain line of text\nx\n![[Other]]\nmore plain text after';
+  const shortEmbed = shortDoc.indexOf('!');
+  await reset(shortDoc, 9);
+  const longX = await caretX();
+  await press('ArrowDown');
+  const onShort = (await ranges())[0][1];
+  await press('ArrowDown');
+  const pastShort = await landing(longX);
+  await type('Z');
+  const typedPast = await state();
+  await reset(shortDoc, 9);
+  await press('ArrowDown', 8); await press('ArrowDown', 8);
+  const shortExtend = await ranges();
+  check(onShort === shortDoc.indexOf('\nx') + 2 && pastShort.line[0] === shortEmbed && pastShort.head === pastShort.best && pastShort.head > shortEmbed + 1
+    && typedPast === shortDoc.slice(0, pastShort.head) + 'Z|' + shortDoc.slice(pastShort.head) && same(shortExtend.map((r) => r.slice(0, 2)), [[9, pastShort.head]]),
+    `ArrowDown twice from nine characters into a long line, past a one-character line, lands on the embed's source below the first caret, not one character in; typing lands there, and Shift+ArrowDown twice extends to it (${JSON.stringify({ onShort, pastShort, typedPast, shortExtend })})`);
+
+  const wideDoc = 'WWWWWWWWWW\n![[Other]]\nafter';
+  await reset(wideDoc, 4);
+  const wideX = await caretX();
+  await press('ArrowDown');
+  const wideAt = await landing(wideX);
+  check(wideAt.line[0] === 11 && wideAt.head === wideAt.best && wideAt.head > 11 + 4,
+    `ArrowDown from four wide letters in lands below them on the embed's narrower source, past its fourth character (${JSON.stringify(wideAt)})`);
+
+  // Where blocks.ts's entry does not act (it takes only a plain arrow from an empty main caret), the
+  // caret above the embed is still repaired, and the range above the table moves as CodeMirror moves it.
+  const embedLine = [tableDoc.indexOf('![['), tableDoc.indexOf(']]\nafter') + 2];
+  const onEmbedLine = (r) => r[1] >= embedLine[0] && r[1] <= embedLine[1];
+  const nativeDown = (head) => run((head) => ws.view.moveVertically(ws.view.state.selection.constructor.cursor(head), true).head, head);
+  await reset(tableDoc, 0); await select([[tableCaret, tableCaret]]);
+  await press('ArrowDown', 8);
+  const tableShiftAlone = await ranges();
+  await reset(tableDoc, 0); await select([[tableCaret, tableCaret], [embedCaret, embedCaret]]);
+  await press('ArrowDown', 8);
+  const tableShiftMixed = await ranges();
+  await reset(tableDoc, 0); await select([[embedCaret, embedCaret], [tableCaret, tableCaret]]);
+  const tableNative = await nativeDown(tableCaret);
+  await press('ArrowDown');
+  const embedMain = await ranges();
+  await reset(tableDoc, 0); await select([[3, tableCaret], [embedCaret, embedCaret]]);
+  await press('ArrowDown');
+  const tableSelMain = await ranges();
+  check(tableShiftMixed.length === 2 && same(tableShiftMixed[0], tableShiftAlone[0]) && tableShiftMixed[1][0] === embedCaret && onEmbedLine(tableShiftMixed[1])
+    && embedMain.length === 2 && embedMain[0][1] === tableNative && onEmbedLine(embedMain[1])
+    && tableSelMain.length === 2 && same(tableSelMain[0].slice(0, 2), [tableCaret, tableCaret]) && onEmbedLine(tableSelMain[1]),
+    `with a range above a drawn table that blocks.ts does not enter (Shift+ArrowDown; a secondary caret; a selection), the caret above the embed still stops on its line, and the table's range moves as CodeMirror moves it (${JSON.stringify({ tableShiftAlone, tableShiftMixed, tableNative, embedMain, tableSelMain })})`);
 
   // ---- 2. Reading view: a link scrolled under a still pointer opens no preview
   await run(async () => { await ws.open('Paging.md'); ws.setMode('reading'); });
