@@ -3596,7 +3596,71 @@ r24 is the smallest round in a while. The line-count table gives the counts, inc
 tests.
 The full round's size is noted in the review and is not reduced here.
 
+## Review r25 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r25.md` (static, of d2917fd4). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 392 passed, 0 failed, 7 ignored; r24's 398 test names plus the new Linux test (399); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: old destination times could date a later save (Linux)
+
+The fix is in `record_locked` (Linux), on the path that writes a pending version:
+
+1. Before the body is written, the new `retire_records` removes any `pending.at` and
+   `pending.due` already there. They hold no note text, and main removes them by name too.
+2. The body is written, then `pending.at`, then `pending.due`. Main wrote the due time before the
+   capture.
+
+So a stop or a failed write part way always leaves one of these:
+- a body with no records: nothing dates it, so the next maintenance pass or save keeps it whole
+  (r22);
+- a body with only its own capture: the due time is then taken as the capture plus the interval
+  (r22).
+
+It can no longer pair a body with an earlier body's times. This covers the failed-merge case in
+the review and also main's own split-write window.
+
+When old records cannot be removed, the save is published as a snapshot at once, and the slot and
+the records stay as they are. This is the `held_back` path from r23.
+
+Test (Linux, run): `old_pending_times_never_date_a_later_save_cut_off_after_its_body_on_linux`.
+This is the review's sequence:
+1. A merge's destination moves fail: the destination folder is made read-only at
+   `merge-claimed`.
+2. Maintenance keeps the destination's claim whole, and its snapshot (900) survives. The old
+   times (1000) stay beside it.
+3. With a recent clock, the next save inside the interval is cut off after its body. The folder
+   is made read-only at a new test step, `pending-body-written`, so the record writes fail.
+4. Maintenance at 10000 with a retention of 5000 keeps the new text in a kept file. Before this
+   fix, the old capture of 1000 would have expired it.
+
+### Nit: helper documentation
+
+The numbered no-replace description is back on `move_free`. It now says a flush that fails is
+logged, not returned. `flush_after` and `retire_records` have their own comments.
+
+### Size
+
+r25 is one rule, one helper, a reordering of two writes, and one test. The line-count table gives
+the counts.
+
 ## Line counts
+
+Review r25 commit against d2917fd4 (`git diff --numstat d2917fd4 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 8 | 2 |
+| `src-tauri/src/history.rs` (tests included) | 74 | 6 |
+| **total** | **82** | **8** |
+
+Net +74 for r25 (one new Linux test; old pending times retired before a pending body is written, capture written before due), plus this notes file.
 
 Review r24 commit against ca860bf1 (`git diff --numstat ca860bf1 -- rebuild/app`):
 

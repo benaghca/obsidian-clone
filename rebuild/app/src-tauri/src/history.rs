@@ -729,7 +729,17 @@ fn record_locked(
         return Ok(());
     }
     let clock = read_clock(&note)?;
-    let due = held_back || clock.is_none_or(|stamp| now.saturating_sub(stamp) >= policy.interval_ms);
+    let mut due = held_back || clock.is_none_or(|stamp| now.saturating_sub(stamp) >= policy.interval_ms);
+    // Old time records are retired before a pending body is written (S1208 SF review r25), and the
+    // new capture goes in before its due time: a stop or a failed write in between leaves a body
+    // nothing dates, which is kept whole, or one its own capture dates, never one an earlier
+    // body's records date. When they cannot be retired, this save is a snapshot of its own, and
+    // the slot and the records stay as they are.
+    if !due && !retire_records(&note) {
+        eprintln!("file recovery: old pending times stay at {}; this save is kept as a snapshot", path_in(&note, ""));
+        held_back = true;
+        due = true;
+    }
     if due {
         write_text_snap(&note, now, &new)?;
         write_clock(&note, now)?;
@@ -745,8 +755,10 @@ fn record_locked(
         let pending_before = counted_len(&store.history_root, &note, "pending.snap");
         let at = clock.unwrap_or(now).saturating_add(policy.interval_ms);
         write_bytes(&note, "pending.snap", new.as_bytes())?;
-        write_bytes(&note, "pending.due", at.to_string().as_bytes())?;
+        #[cfg(test)]
+        crate::fsutil::fire_step("pending-body-written", Path::new(""));
         write_bytes(&note, "pending.at", now.to_string().as_bytes())?;
+        write_bytes(&note, "pending.due", at.to_string().as_bytes())?;
         adjust_known(&store.history_root, pending_before, Some(new.len() as u64));
     }
     Ok(())
@@ -2473,10 +2485,6 @@ fn publish_snap(dir: &Dir, at: u64, content: &[u8]) -> Result<(std::ffi::OsStrin
     }
 }
 
-/// Linux (S1208 SF review r16, r18, r19): the file `name` of `dir` moved to the first free
-/// `{id}{ext}` from `from` in `to`, never over another file, and both folders flushed. A taken
-/// number that is already this very file (an earlier move stopped after its link) is not given it
-/// a second time: `name` then goes to a [`KEPT`] file of `to`, never removed.
 /// Linux (S1208 SF review r24): `dir` flushed after a move to `path` that is already made. A
 /// failure is logged with where the file now is; it is not the move's failure.
 #[cfg(not(windows))]
@@ -2486,6 +2494,22 @@ fn flush_after(dir: &Dir, path: &str) {
     }
 }
 
+/// Linux (S1208 SF review r25): `dir`'s pending time records removed (they hold no note text);
+/// whether none is left.
+#[cfg(not(windows))]
+fn retire_records(dir: &Dir) -> bool {
+    ["pending.at", "pending.due"].iter().all(|name| match dir.classify(OsStr::new(name)) {
+        Ok(Kind::File) => dir.remove_file(OsStr::new(name)).is_ok(),
+        Err(err) => is_missing(&err),
+        Ok(_) => false,
+    })
+}
+
+/// Linux (S1208 SF review r16, r18, r19, r24): the file `name` of `dir` moved to the first free
+/// `{id}{ext}` from `from` in `to`, never over another file, and then both folders flushed; a
+/// flush that fails is logged, not returned ([`flush_after`]). A taken number that is already this
+/// very file (an earlier move stopped after its link) is not given it a second time: `name` then
+/// goes to a [`KEPT`] file of `to`, never removed.
 #[cfg(not(windows))]
 fn move_free(dir: &Dir, name: &OsStr, to: &Dir, from: u64, ext: &str) -> Result<(), String> {
     let mut id = from;
@@ -8151,6 +8175,50 @@ mod tests {
         let kept = |folder: &Path| if folder.exists() { kept_holding(folder, "unique\n").len() } else { 0 };
         assert_eq!(kept(&src) + kept(&dst), 1, "{after_merge:?} {:?}", files_under(&hist.path));
         assert!(files_under(&hist.path).iter().all(|name| !name.ends_with(CLAIM)), "{:?}", files_under(&hist.path));
+    }
+
+    /// S1208 SF review r25 (Linux): a merge whose destination moves fail leaves the destination's
+    /// old pending times behind; maintenance keeps its claim whole, and a snapshot there survives.
+    /// The next save inside the interval is cut off after its body is written (here its records
+    /// cannot be written). The old times were retired before that body went in, so nothing dates
+    /// it: maintenance past the old capture's retention keeps the new text whole.
+    #[cfg(not(windows))]
+    #[test]
+    fn old_pending_times_never_date_a_later_save_cut_off_after_its_body_on_linux() {
+        use std::os::unix::fs::PermissionsExt;
+        let vault = tmp_dir("fr-oldtimes-v");
+        let hist = tmp_dir("fr-oldtimes-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let (src, dst) = (hist.path.join("notes").join("A.md"), hist.path.join("notes").join("B.md"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("pending.snap"), "mine\n").unwrap();
+        fs::write(src.join("pending.at"), "1500").unwrap();
+        fs::write(src.join("pending.due"), "1500").unwrap();
+        fs::write(dst.join("900.snap"), "snap\n").unwrap();
+        fs::write(dst.join("pending.snap"), "theirs\n").unwrap();
+        fs::write(dst.join("pending.at"), "1000").unwrap();
+        fs::write(dst.join("pending.due"), "1000").unwrap();
+        let lock = |folder: &Path, mode: u32| fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        let to = dst.clone();
+        crate::fsutil::on_step("merge-claimed", Some(Box::new(move |_| lock(&to, 0o555))));
+        let merged = relocate(&store, "A.md", "B.md");
+        crate::fsutil::on_step("merge-claimed", None);
+        lock(&dst, 0o755);
+        assert!(merged.is_err(), "{:?}", files_under(&hist.path));
+        maintain(&store, 2000, &fast()).unwrap();
+        assert_eq!(kept_holding(&dst, "theirs\n").len(), 1, "{:?}", files_under(&hist.path));
+        assert_eq!(snapshots_holding(&dst, "snap\n"), vec![900], "{:?}", files_under(&hist.path));
+        fs::write(dst.join("clock"), "2500").unwrap();
+        let to = dst.clone();
+        crate::fsutil::on_step("pending-body-written", Some(Box::new(move |_| lock(&to, 0o555))));
+        let saved = record(&store, "B.md", None, "new\n", 3000, &Policy { interval_ms: 1_000_000, ..fast() });
+        crate::fsutil::on_step("pending-body-written", None);
+        lock(&dst, 0o755);
+        assert!(saved.is_err(), "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(dst.join("pending.snap")).unwrap(), "new\n");
+        maintain(&store, 10_000, &Policy { retention_ms: 5000, ..fast() }).unwrap();
+        assert_eq!(kept_holding(&dst, "new\n").len(), 1, "{:?}", files_under(&hist.path));
     }
 
     /// S1208 SF review r24 (Linux): a claim a stopped merge left, which cannot be kept whole (a
