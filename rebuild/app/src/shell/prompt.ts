@@ -22,6 +22,16 @@ export interface PromptOptions<T> {
   className?: string;
   /** Give focus back to where it was before running the choice (commands act on the editor). */
   restoreFocusOnChoose?: boolean;
+  /**
+   * Where focus goes back to on close (default: what had it when the prompt opened). Given, it is
+   * kept even if it has left the page by the time the prompt opens, so `fallbackFocus` can stand in.
+   */
+  returnFocus?: HTMLElement | null;
+  /**
+   * Focus on close when the element focus would go back to cannot take it any more (gone, hidden,
+   * or refused): never when the prompt was opened from the page itself (the body, or nothing).
+   */
+  fallbackFocus?(): HTMLElement | null;
   /** The text the input starts with (empty by default). */
   query?: string;
   /** A control beside the input (the vault path prompts' Browse button). Tab reaches it from the input. */
@@ -84,7 +94,7 @@ export const isModalOpen = () => !!document.querySelector(".modal-container:not(
 
 export function openPrompt<T>(opts: PromptOptions<T>) {
   if (isModalOpen()) return;
-  const restoreFocus = document.activeElement as HTMLElement | null;
+  const restoreFocus = opts.returnFocus !== undefined ? opts.returnFocus : (document.activeElement as HTMLElement | null);
 
   const input = h("input", { class: "prompt-input", placeholder: opts.placeholder, spellcheck: "false", "aria-label": opts.placeholder });
   const clear = h(
@@ -161,13 +171,25 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
     opts.choose(item, e);
   }
 
+  /** Focus `el` if it is in the page and drawn, and say whether it now has focus. */
+  function focusInto(el: HTMLElement): boolean {
+    if (!el.isConnected || !el.getClientRects().length || getComputedStyle(el).visibility !== "visible") return false;
+    el.focus({ preventScroll: true });
+    return el === document.activeElement || el.contains(document.activeElement);
+  }
+
   function close(restore = true) {
     if (closed) return;
     closed = true;
     openCount--;
     overlay.remove();
     // preventScroll: focusing a long note's content would scroll its top into view.
-    if (restore) restoreFocus?.focus({ preventScroll: true });
+    // A target that was the page itself stays so; one that cannot take focus now hands over to the
+    // fallback, which must take it too (S1208 SP review r3).
+    if (restore && restoreFocus && restoreFocus !== document.body && !focusInto(restoreFocus)) {
+      const fallback = opts.fallbackFocus?.();
+      if (fallback) focusInto(fallback);
+    }
     if (!chosen) opts.onDismiss?.();
   }
 
