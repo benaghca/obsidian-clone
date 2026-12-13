@@ -359,3 +359,75 @@ All through the gate, one at a time:
 - test-s1208-sq: pass.
 - **Failures:** the four known on main (test-r27a, test-r27g, test-canvas-notes, test-math).
 - Screenshots the run rewrote were restored.
+
+## Review r4 fixes
+
+The r3 rules guessed at watcher reports from paths: a 16-entry cache of recent moves, and "any event on the path ends the request". Each guess opened a new race. r4 swaps them for two simpler rules, both in `shell/pane.ts`:
+
+- **Provenance of the running rename.** The pane records the move it asked for (`running = {from, to}`). A workspace move counts as its own only when it maps `from` to exactly that `to`, and that is recorded once (`moved`). The same flag decides success afterwards. The move cache (`knownMoves`) and the old "ours = changes the running path" test are gone.
+- **What a watcher report means.** Only a **remove** of the note (or a folder above it), or a **rename of the note itself** (its file name changes), ends a request. A modify or a create never does, and neither does a move that keeps the file name (a folder move); the workspace's move hook follows those. The running rename's exact echo (`from` → `to`) is skipped, and nothing else is. While it runs, a report on its destination counts for the requests still at its source.
+
+### Blocker 1: a replacement inherited a queued name though the watcher reported it
+
+- **Cause:** every report that fit the running rename's predicted pair was skipped as an echo, including the remove and create of a replacement at its destination.
+- **Fix:** only the exact rename report `[from, to]` of the running move is skipped. A remove at the running rename's destination ends the requests waiting behind it.
+- **Check ("Kilo"):** the backend moves `Untitled` → `Kilo` at once, and the rest of the rename is held 1.2 s. With "Kilo two" accepted behind it, `Kilo.md` is removed and made again (remove and create reported). Result: the new `Kilo.md` stays, no rename from it is asked for, and a notice tells of the dropped name.
+  - **On f12b61b5:** `Kilo.md` → `Kilo two.md` was asked for, and the replacement was renamed.
+
+### Blocker 2: the mutation can reach a replacement before the watcher reports it
+
+- **Narrowed here:** a request that waited behind another rename now waits a further 400 ms (`WATCH_REPORT_MS`, the watcher's burst limit in `watch.rs`) before it starts. A replacement made while it waited has been reported by then.
+  - The cost is 400 ms per queued rename, only when a second name is accepted before the first finishes. A lone rename starts at once.
+- **What remains:** a replacement made inside the running `renameFile` itself (between its flush, link lookup, peer hold and `api.renamePath`), or within 400 ms of the next request starting, can still be renamed.
+  - Closing that needs the backend to check file identity at the rename: `rename_path` taking the expected file id (vault.rs keeps ids per path already), passed from `fileOps.relocateHeld`. That's SK's open file and a backend change, so it's logged here for SK or the owner rather than patched with more path guesses.
+- **How realistic:** low in daily use. It needs another program to delete a note and write a new file at the same path within the few milliseconds of an in-flight title rename (up to about 2 s if another Grove window is slow to grant its hold), and a second name has to be queued. Sync tools that replace files usually do it with an atomic save, which is a modify, and that is meant to keep the name (should-fix 2).
+
+### Should-fix 1: a peer folder move cancelled a name that should follow it
+
+- **Fix:** a move that keeps the file name never ends a request: the watcher's rename report of the folder is ignored, and the workspace's move (from the peer's DONE or this window) carries the request into the new folder.
+- **Check ("Lima"):** `SQF/Lima.md`, with "Lima two" accepted behind a held rename. The disk report `SQF` → `SQArch` arrives first, then the move itself. Result: `SQArch/Lima two.md`, with no notice.
+  - **On f12b61b5:** `SQArch/Lima.md` and a "deleted, replaced or renamed" notice.
+
+### Should-fix 2: an ordinary outside save cancelled an accepted name
+
+- **Fix:** modify and create reports never end a request.
+- **Checks:** with a name accepted behind a running rename, the note is saved in place elsewhere (modify) or atomically (create). Result: renamed to the accepted name, with no notice. The 'removed and made again' case still ends the name and says so.
+  - **On f12b61b5:** both kept the old name and gave a notice.
+
+### Should-fix 3: a later rename taken for this pane's own, and a quiet stop not told
+
+- **Fix:** the "ours" test is now exact provenance (above), so a later rename from elsewhere supersedes the request. A superseded request ends silently, since the newer name is the user's latest. Success is judged by `moved` whether or not the request is still live, so an invalidated request whose rename then stops quietly is told in a notice.
+- **Check ("Mike"):** the pane's rename to "Mike two" is held after its backend move. After 300 ms, `renameFile(Mike → Mike later)` runs from elsewhere. Result: `Mike later.md`, no `Mike two.md`, no notice.
+  - **On f12b61b5:** `Mike two.md`.
+- **Check ("November"):** the running rename to "November two" is held on its link lookup, `November.md` is removed on disk meanwhile, and writes are then sealed so the rename returns quietly. Result: a notice "Couldn't rename "November" to "November two"…".
+  - **On f12b61b5:** no notice.
+
+### Known limits (by design)
+
+- A replacement reported only as a modify or a create (an atomic replace by another program) can't be told apart from a save, so it keeps the accepted name. Should-fix 2 takes priority, and an identity check at the backend (blocker 2) would cover this too.
+- On a platform whose watcher reports Grove's own rename as a remove and a create (no rename pairing), the remove would end a queued name, with a notice. The Linux watcher pairs renames; this has not been seen.
+
+### Checks
+
+All through the gate, one at a time:
+- tsc 0.
+- `test-s1208-sq` 65/65.
+- With f12b61b5's `pane.ts` swapped in, exactly the six new r4 checks fail: saved in place, saved atomically, Kilo, Lima, Mike and November.
+- The external-case wait went from 2.8 s to 4.2 s, because a queued rename now waits 400 ms more.
+
+**Net change:** `pane.ts` +45/−33, `test-s1208-sq.mjs` +126/−14.
+
+**Real app** (private headless sway, debug build, Vite on 1447, real clicks and keys, the real backend watcher):
+- New note "Romeo" with a body. Then a click on the title, End, " two", Enter, a second click, End, " three", Enter at once.
+  - An outside append, racing the first rename, made a separate `Romeo two.md`. The first rename clashed with it, and the queued name was then applied: `Inbox/Romeo two three.md` with the body, and the outside file was left alone.
+- "Sierra" the same way, with an outside append to the note's current file: `Inbox/Sierra two three.md`, holding both the body and the outside line.
+- No notice and no title error appeared (`.notice` and `.rename-error` are empty), so the watcher's reports of Grove's own queued renames end nothing.
+- The harness was stopped afterwards.
+
+**Full run** (every `test` and `posttest` command plus tsc, through the gate): **132/137**.
+- vitest: 148 files / 2253 tests.
+- test-s1208-sq: pass.
+- **Failures:**
+  - The four known on main: test-r27a, test-r27g, test-canvas-notes, test-math.
+  - test-bases-card-links, the known intermittent one (an uncaught page exception). Rerun alone through the gate, it passed.
+- Screenshots the run rewrote were restored.

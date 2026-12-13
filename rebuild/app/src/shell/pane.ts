@@ -34,6 +34,9 @@ import { scrollbarHit } from "./scrollbar";
 import type { SideView } from "./sideView";
 import { createTabStrip, type TabStrip } from "./tabStrip";
 
+// The disk watcher reports within this after a change (its burst limit, src-tauri/src/watch.rs).
+const WATCH_REPORT_MS = 400;
+
 export type Panes = ReturnType<typeof createPanes>;
 
 /**
@@ -445,31 +448,33 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     const title = h("div", { class: "inline-title", contenteditable: "plaintext-only", spellcheck: "false", "aria-label": "Note title" });
     let titlePath: string | null = null;
     // A rename asked for from the title: bound to the note and vault it was typed for. Its path
-    // follows that note's moves (the rename itself included). It ends when the note is no longer
-    // that note: deleted here, in another window or on disk, replaced or moved on disk (a new note
-    // at the same path is another note), or renamed again later from elsewhere (that newer name
-    // wins). `accepted`: asked for with Enter.
+    // follows that note's moves (its own rename, a folder above it moving). It ends when the note
+    // is gone or is not that note any more as far as the pane can tell: deleted here, in another
+    // window or on disk, or renamed again from elsewhere (that newer name wins). A save of the note
+    // (a modify, or a create or a move onto its path, as editors and sync save) never ends it.
+    // `accepted`: asked for with Enter.
     type TitleRename = { tab: Tab; path: string; vault: string; text: string; accepted: boolean };
     const titleRenames = new Set<TitleRename>();
+    // Requests a later rename from elsewhere replaced: they end without a word.
+    const superseded = new WeakSet<TitleRename>();
     let latestRename: TitleRename | null = null;
-    let runningRename: TitleRename | null = null;
-    // The running rename's paths, before and after: the watcher reports that move too, maybe
-    // before this window has followed it.
-    let runningMove: [string, string] | null = null;
-    // Recent moves made here or told by another window: the watcher reports them again later.
-    const knownMoves: ((path: string) => string)[] = [];
+    // The rename this pane is running: its request, the move it asks for, and whether that move
+    // has been made (told by the workspace as exactly that move).
+    let running: { r: TitleRename; from: string; to: string; moved: boolean } | null = null;
     let disposed = false;
     const stopRenameMoves = ws.onMove((swap) => {
-      knownMoves.push(swap);
-      if (knownMoves.length > 16) knownMoves.shift();
-      // This pane's own rename running: every request follows it. Otherwise a request whose note
-      // was itself renamed (not only a folder above it moved) gives way to that later name.
-      const ours = !!runningRename && swap(runningRename.path) !== runningRename.path;
+      // This move is the running rename's own when it moves its note to exactly the name asked for.
+      const ours = !!running && !running.moved && swap(running.from) === running.to;
+      if (ours) running!.moved = true;
       for (const r of titleRenames) {
         const next = swap(r.path);
         if (next === r.path) continue;
-        if (!ours && r !== runningRename && fileName(next) !== fileName(r.path)) titleRenames.delete(r);
-        else r.path = next;
+        // Any other move that renames a waiting request's note (not only a folder above it): that
+        // later name wins.
+        if (!ours && r !== running?.r && fileName(next) !== fileName(r.path)) {
+          titleRenames.delete(r);
+          superseded.add(r);
+        } else r.path = next;
       }
       // The note shown moved (its title's own rename, say) while its title is typed in again: it
       // is still the same note, so the newer draft, its caret and its check stay.
@@ -479,16 +484,18 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       for (const r of titleRenames) if (gone(r.path)) titleRenames.delete(r);
     };
     const stopRenameForgets = ws.onForget(endRenames);
+    // The watcher's reports, as they arrive. Only a remove of the note or a folder above it, or a
+    // move that renames the note itself, ends a request. A move keeping its name (a folder above
+    // it, or the note into another folder) is followed when the workspace is told. While this
+    // pane's rename runs, a report on its destination counts for the requests still at its source
+    // (they follow it there), and only the exact move it asked for is its own report.
     const stopRenameDisk = ws.vault.onDiskChange((kind, paths) => {
-      // An echo of this pane's running rename, or of a move already followed, is not news.
-      if (runningMove && paths.every((p) => runningMove!.includes(p))) return;
-      if (kind === "rename") {
-        const [from, to] = paths;
-        if (from && to && knownMoves.some((swap) => swap(from) === to)) return;
-      }
-      // A remove, create, modify (a remove and create can arrive as one) or move of the note, or
-      // of a folder above it: what is at that path may be another note now.
-      endRenames((path) => paths.some((changed) => isUnder(path, changed)));
+      if (kind !== "remove" && kind !== "rename") return;
+      const [from, to] = paths;
+      if (kind === "rename" && running && from === running.from && to === running.to) return;
+      const at = (path: string) => (running && path === running.from ? [path, running.to] : [path]);
+      endRenames((path) => at(path).some((p) =>
+        kind === "remove" ? paths.some((gone) => isUnder(p, gone)) : !!to && p === from && fileName(to) !== fileName(from)));
     });
     const sizer = h("div", { class: "markdown-sizer" }, title, ws.editors.viewOf(group).dom);
     const scroller = h("div", { class: "view-content" }, sizer);
@@ -853,6 +860,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     // drops it. A name accepted with Enter is the user's: it is kept wherever the note is shown, and
     // a failure is told (on the title if the note is still shown, else in a notice).
     let committing: Promise<unknown> = Promise.resolve();
+    let queued = 0;
     const showing = (r: TitleRename) => !disposed && group.active === r.tab && r.tab.path === r.path;
     function commitTitle(text = title.textContent ?? "", accepted = false) {
       const tab = group.active;
@@ -863,7 +871,11 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       // A name accepted with Enter is work the user accepted from now: a close waits for it, and a
       // vault switch waits or names it.
       const untrack = accepted ? trackWork(`the name “${text.trim()}”`) : null;
+      const waited = queued++ > 0;
       const run = committing.then(async () => {
+        // A request that waited behind another rename waits out the watcher's report window too,
+        // so a remove made meanwhile has been reported before it starts.
+        if (waited) await new Promise((done) => setTimeout(done, WATCH_REPORT_MS));
         const from = r.path;
         // Whether the result may still be shown: the request is live and its note is on this title.
         const own = () => titleRenames.has(r) && showing(r);
@@ -876,16 +888,15 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
           return false;
         };
         try {
-          if (!titleRenames.has(r)) return accepted ? failed("The note was deleted, replaced or renamed again meanwhile.") : false;
+          if (!titleRenames.has(r)) return accepted && !superseded.has(r) ? failed("The note was deleted or replaced meanwhile.") : false;
           if (sourceVault() !== r.vault) return accepted ? failed("The vault changed meanwhile.") : false;
           if (!accepted && (!showing(r) || ws.layout.groupOf(tab) !== group)) return false;
-          runningRename = r;
           const dir = parentDir(r.path), ext = /\.[^./]+$/.exec(fileName(r.path))?.[0] ?? ".md";
-          runningMove = [r.path, `${dir ? dir + "/" : ""}${text.trim()}${ext}`];
+          const op = running = { r, from: r.path, to: `${dir ? dir + "/" : ""}${text.trim()}${ext}`, moved: false };
           await renameFile(ws, r.path, text);
-          // A rename can stop without an error (another window holding the note, a vault switch):
-          // the note then still has its old name.
-          if (titleRenames.has(r) && noteName(r.path) !== text.trim()) return failed("Another window or a vault switch held the note; it keeps its name.");
+          // Done only if this rename's own move was made (or the name was already this one). It can
+          // stop without an error: another window holding the note, a vault switch.
+          if (!op.moved && noteName(op.from) !== text.trim()) return failed("Another window or a vault switch held the note; it keeps its name.");
           // Only the latest rename asked for here sets the title: a newer one still to run keeps
           // its draft, and a title being typed in again keeps its text, caret and check. The same
           // text again would drop a selection a newer rename just made.
@@ -899,8 +910,9 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         } catch (err) {
           return failed(String(err instanceof Error ? err.message : err));
         } finally {
-          if (runningRename === r) { runningRename = null; runningMove = null; }
+          if (running?.r === r) running = null;
           titleRenames.delete(r);
+          queued--;
           untrack?.();
         }
       });
