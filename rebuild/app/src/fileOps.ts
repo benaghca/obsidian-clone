@@ -4,13 +4,15 @@
 // (Workspace.followMove, Workspace.forget).
 
 import { api, type FileEntry } from "./api";
-import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
+import { retargetFileCards } from "./canvas/document";
+import { discardCanvases, holdCanvases, moveOpenCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
+import { notice } from "./shell/notice";
 import { trackWork } from "./editGate";
 import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, sourceVault } from "./vaultRoot";
-import { changedSinceRead, discardHandoff, keptOtherVersion, flushHandoff, queueVaultCopy, queueVaultCreate, retargetHandoff, writeOverBase, writeVaultNote } from "./vaultWrite";
+import { changedSinceRead, discardHandoff, isDiskConflict, keptOtherVersion, flushHandoff, journalVaultCreate, queueVaultCopy, queueVaultCreate, retargetHandoff, writeOverBase, writeVaultNote } from "./vaultWrite";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
@@ -81,6 +83,40 @@ export async function keepConflictCopy(ws: Workspace, path: string, text: string
       taken.add(name.toLowerCase());
     }
   }
+}
+
+/** Conflicted copies of boards asked for in this page that the file list may not show yet. */
+const boardCopies = new Set<string>();
+
+/**
+ * Unsaved board text that a newer board on disk replaces, kept as a new board next to it (S1208 SK
+ * review r3). True when the copy's record is in the write journal now, in the same turn, so it is
+ * kept even if the window closes before the create lands. When storage refused the record (review
+ * r4), the promise says when the create landed (true) instead; until then nothing is kept but the
+ * caller's own text, which it must not drop.
+ */
+export function keepCanvasCopy(ws: Workspace, path: string, text: string, source = sourceVault()): true | Promise<boolean> {
+  const slash = path.lastIndexOf("/"), dot = path.lastIndexOf(".");
+  const ext = dot > slash ? path.slice(dot) : "";
+  const name = freeName(ws, conflictCopyStem(path, new Date()), ext, false, boardCopies);
+  boardCopies.add(name.toLowerCase());
+  const epoch = ws.vault?.fileEpoch?.() ?? 0;
+  const { journaled, landed } = journalVaultCreate("note", name, text, source);
+  void flushHandoff();
+  // The notice names the file the copy landed in: a create that met a file of that name lands
+  // under the next free one (S1208 SK review r5). A journaled copy that has not landed yet is
+  // named as reserved; its replay creates it.
+  const told = (copy: string) => notice([`“${fileName(path)}” changed elsewhere while you were editing it. Your version is kept in “${fileName(copy)}”.`]);
+  const shown = landed.then((entry) => {
+    told(entry.path);
+    void publish(ws, entry, epoch).catch((err) => console.warn(`Could not show the conflicted copy ${name}`, err));
+    return true;
+  }, (err) => {
+    console.warn(`Could not keep the conflicted copy ${name}`, err);
+    if (journaled) told(name);
+    return false;
+  });
+  return journaled ? true : shown;
 }
 
 async function makeFolder(path: string, source = sourceVault()): Promise<FileEntry> {
@@ -313,14 +349,20 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     };
     now(() => ws.editors.move(under, swap));
     now(() => retargetCanvases(under, swap));
+    // Open boards, their undo and redo and their unsaved text take the move in this turn (S1208 SK).
+    now(() => followBoardMove(from, to));
     now(() => retargetDrawings(under, swap));
     now(() => retargetHandoff(vault, under, swap));
     now(() => releaseSaves(ws, under));
+    // Boards follow in the order the moves landed, once the file list has this one (S1208 SK).
+    let listed!: () => void;
+    now(() => queueBoards(ws, from, to, vault, new Promise<void>((resolve) => { listed = resolve; })));
     await step(async () => {
       await flushHandoff();
       await flushSaves(ws, (p) => isUnder(p, to));
     });
     await step(() => ws.followMove(swap, epoch));
+    listed?.();
     // Asks first; the link updates the user accepts are tracked on their own (links/update.ts).
     await step(() => fileSettings.renamed(from, to, before, sources));
     return true;
@@ -328,6 +370,90 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     if (!moved) releaseSaves(ws, under);
     throw err;
   }
+}
+
+let boardQueue: Promise<void> = Promise.resolve();
+
+/**
+ * A file or folder moved, in this window or another (S1208 SK review r3): every board this page
+ * has open or unsaved takes it now, in one turn: its unsaved text once, then each view's board, undo
+ * and redo. Nothing is written here; the unsaved text saves as the user's own edit always does.
+ */
+export function followBoardMove(from: string, to: string): void {
+  moveOpenCanvases((text) => retargetFileCards(text, from, to));
+}
+
+/**
+ * Point every board's file cards at a moved file or folder, as Obsidian does (S1208 SK): a
+ * card left on the old path only says "File not found". The moves' updates run one after
+ * another, in the order the moves landed, so a quick second rename sees the first one's boards.
+ * A later move and a closing window wait for them. The rename itself does not.
+ */
+function queueBoards(ws: Workspace, from: string, to: string, vault: string, listed: Promise<void>) {
+  const untrack = trackWork(`the boards that show “${fileName(to)}”`);
+  const run = boardQueue
+    .then(() => listed)
+    .then(() => retargetBoards(ws, from, to, vault))
+    .catch((err) => console.warn("Could not point the boards' file cards at the new path", err))
+    .finally(untrack);
+  boardQueue = run;
+  void track(writing, run);
+}
+
+async function retargetBoards(ws: Workspace, from: string, to: string, vault: string) {
+  const change = (text: string) => retargetFileCards(text, from, to);
+  const boards = ws.vault.fileRefs().map((f) => f.path).filter((path) => /\.canvas$/i.test(path));
+  const left: string[] = [];
+  let next = 0;
+  // A few reads at a time: a vault with many boards does not flood the backend.
+  const worker = async () => {
+    while (next < boards.length) {
+      const path = boards[next++];
+      let done: BoardUpdate = "failed";
+      try { done = await retargetBoard(ws, path, change, vault); } catch (err) { console.warn(err); }
+      if (done !== "done") left.push(`${fileName(path)}${done === "too large" ? " (too large to update)" : ""}`);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, boards.length) }, worker));
+  // The move itself succeeded; such a board shows "File not found" on its card, as before.
+  if (left.length) {
+    console.warn(`Could not point the file cards of ${left.join(", ")} at the new path`);
+    notice([`Some boards still show “${fileName(from)}” on their cards: ${left.join(", ")}.`]);
+  }
+}
+
+type BoardUpdate = "done" | "too large" | "failed";
+
+/**
+ * One board on disk follows a move (S1208 SK review r3). It is written only over the disk version
+ * it read, checked by the backend at the write (`expected`). A board changed since is read again;
+ * one deleted since is not created. The backend's exchange has its own limit, in the notes. A board
+ * too large to read with its version is reported, not counted as done. Unsaved text of the board,
+ * in this window or another, is not touched here: it took the move already or takes it when this
+ * write is seen (pending.ts boardChanged), and its own save is checked against its base.
+ */
+async function retargetBoard(ws: Workspace, path: string, change: (text: string) => string | null, vault: string): Promise<BoardUpdate> {
+  for (let tries = 0; tries < 3; tries++) {
+    if (staleRoot(vault)) return "done";
+    // A cheap look first: most boards never show the moved file.
+    let text: string;
+    try { text = await api.readNote(path); } catch { return "done"; }
+    if (change(text) === null) return "done";
+    let disk;
+    try { disk = await api.noteVersion(vault, path); } catch { return "failed"; }
+    if (!disk) return "done"; // deleted meanwhile
+    if (disk.text === null) return "too large";
+    const next = change(disk.text);
+    if (next === null) return "done";
+    if (staleRoot(vault)) return "done";
+    try {
+      await writeVaultNote(path, next, () => ws.vault.written(path), undefined, vault, disk.version);
+      return "done";
+    } catch (err) {
+      if (!isDiskConflict(err)) return "failed";
+    }
+  }
+  return "failed";
 }
 
 function holdSaves(ws: Workspace, under: (path: string) => boolean) {
