@@ -738,8 +738,9 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
   await click(await blank5(1));
   await chord('w');
   await until(async () => (await views5()) === 1);
-  // g4. Storage refuses the conflicted copy's record, and its create is held: the editor stays
-  // open, detached from the board. Keys typed then are kept too, and a quit's save waits for them.
+  // g4. Storage refuses the conflicted copy's record, and its create is held. Review r6: the
+  // editor closes at once, as when the copy is journaled, so nothing typed is outside the copy;
+  // later keys reach nothing, and a quit's save waits for the copy.
   await run(() => {
     window.__skSetItem = Storage.prototype.setItem;
     Storage.prototype.setItem = function (key, value) {
@@ -762,9 +763,8 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
     ws.vault.written(B5);
   }, B5);
   check(await until(() => run(() => window.__skCreates > 0), 80), 'the copy is being created, and its create is held');
-  check(await inEditor(), 'with its record refused, the editor stays open until the copy lands');
+  check(await until(async () => !(await inEditor()), 80), 'with its record refused, the editor still closes at once');
   await send('Input.insertText', { text: ' later' });
-  await press('Escape');
   await sleep(300);
   await run(() => { window.__skSaved = 'waiting'; import('/src/canvas/pending.ts').then((m) => m.saveCanvases()).then((ok) => { window.__skSaved = ok; }, () => { window.__skSaved = 'failed'; }); });
   await sleep(500);
@@ -773,15 +773,173 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
   await until(() => run(() => window.__skSaved !== 'waiting'), 80);
   const saved4 = await run(() => window.__skSaved);
   await run(() => { Storage.prototype.setItem = window.__skSetItem; });
-  await until(async () => (await copies5()).length === 2, 80);
+  await until(async () => (await copies5()).length === 1, 80);
+  await sleep(300);
   kept5 = await copies5();
-  const texts4 = kept5.map((c) => c.board.nodes.find((n) => n.id === 'l')?.text).sort();
-  check(waited === 'waiting' && saved4 === true && (await card(B5, 'l'))?.text === 'Peer left' && JSON.stringify(texts4) === JSON.stringify(['Left card four', 'Left card four later']),
-    `the save waits for the copies (${waited}, then ${saved4}); the board keeps the other text, and the copies hold what was typed, the later keys too (${JSON.stringify(texts4)})`);
+  const texts4 = kept5.map((c) => c.board.nodes.find((n) => n.id === 'l')?.text);
+  check(waited === 'waiting' && saved4 === true && (await card(B5, 'l'))?.text === 'Peer left' && JSON.stringify(texts4) === JSON.stringify(['Left card four']),
+    `the save waits for the copy (${waited}, then ${saved4}); the board keeps the other text, later keys reach nothing, and the copy holds what was typed (${JSON.stringify(texts4)})`);
   await run((paths) => import('/src/api.ts').then(async ({ api }) => { for (const path of paths) await api.deletePath(path); await ws.vault.refreshFiles(); }), kept5.map((c) => c.path));
   await click(await blank5(0));
   await chord('w');
   await until(async () => (await views5()) === 0);
+
+  // 2f h. Review r6: one board in two splits, saves held. Group and edge labels committed in the
+  // right split, drawn before the left split removed or relabeled their target; then Undo in a
+  // split after its edit was made on the left split's unsaved board.
+  const B6 = 'SK6 board.canvas';
+  await run(async (B6, text) => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote(B6, text);
+    await ws.vault.refreshFiles();
+    await ws.open(B6);
+  }, B6, JSON.stringify({ nodes: [
+    { id: 'g', type: 'group', label: 'Team', x: -40, y: -60, width: 300, height: 140 },
+    { id: 'g2', type: 'group', label: 'Crew', x: 340, y: -60, width: 300, height: 140 },
+    { id: 'a', type: 'text', text: 'A card', x: 0, y: 200, width: 200, height: 80 },
+    { id: 'b', type: 'text', text: 'B card', x: 0, y: 400, width: 200, height: 80 },
+    { id: 'c', type: 'text', text: 'C card', x: 0, y: 600, width: 200, height: 80 },
+  ], edges: [
+    { id: 'e1', fromNode: 'a', fromSide: 'bottom', toNode: 'b', toSide: 'top', label: 'Link' },
+    { id: 'e2', fromNode: 'b', fromSide: 'bottom', toNode: 'c', toSide: 'top', label: 'Other link' },
+  ] }, null, '\t'));
+  const views6 = () => run((B6) => ws.groups().filter((g) => g.active.viewFile === B6).length, B6);
+  // The center of `sel` in split `nth` (0 the left one), or null when that split doesn't show it.
+  const inView6 = (sel, nth) => run((sel, nth) => {
+    const view = [...document.querySelectorAll('.canvas-view')].filter((el) => el.getBoundingClientRect().width > 0).sort((a, b) => a.getBoundingClientRect().x - b.getBoundingClientRect().x)[nth];
+    const r = view?.querySelector(sel)?.getBoundingClientRect();
+    return r && r.width > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+  }, sel, nth);
+  const nodeAt6 = (id, nth) => inView6(`.canvas-node[data-node-id="${id}"]`, nth);
+  const groupLabel6 = (id, nth) => inView6(`.canvas-node[data-node-id="${id}"] .canvas-group-label`, nth);
+  const edgeLabel6 = (id, nth) => inView6(`.canvas-edge-label[data-edge-id="${id}"]`, nth);
+  const blank6 = (nth) => run((nth) => { const v = [...document.querySelectorAll('.canvas-view')].filter((el) => el.getBoundingClientRect().width > 0).sort((a, b) => a.getBoundingClientRect().x - b.getBoundingClientRect().x)[nth].getBoundingClientRect(); return { x: v.x + v.width - 40, y: v.y + v.height - 60 }; }, nth);
+  const editing6 = () => run(() => !!document.activeElement?.closest('.canvas-node.is-editing, .canvas-group-label.is-editing, .canvas-edge-label.is-editing'));
+  const hold6 = () => run((B6) => import('/src/canvas/pending.ts').then((m) => { window.__skHold6 = (p) => p === B6; m.holdCanvases(window.__skHold6); }), B6);
+  const release6 = () => run(() => import('/src/canvas/pending.ts').then((m) => m.releaseCanvases(window.__skHold6)));
+  const pending6 = () => run(() => import('/src/canvas/pending.ts').then((m) => m.canvasesPending()));
+  const copies6 = () => run(() => import('/src/api.ts').then(async ({ api }) => {
+    await ws.vault.refreshFiles();
+    const found = ws.vault.files.filter((f) => f.path.startsWith('SK6 board (conflicted copy')).map((f) => f.path);
+    return Promise.all(found.map(async (path) => ({ path, board: JSON.parse(await api.readNote(path)) })));
+  }));
+  const dropCopies6 = async () => run((paths) => import('/src/api.ts').then(async ({ api }) => { for (const path of paths) await api.deletePath(path); await ws.vault.refreshFiles(); }), (await copies6()).map((c) => c.path));
+  const edge6 = async (id) => (await cards(B6))?.edges?.find((e) => e.id === id);
+  // Edit a label in split `nth` and commit it with Enter.
+  const relabel6 = async (at, value, what) => {
+    check(!!at, `${what} is on screen`);
+    if (!at) return;
+    await double(at);
+    check(await until(editing6), `double-click edits ${what}`);
+    await chord('a');
+    await type(value);
+    await press('Enter');
+    await sleep(300);
+  };
+  const settled6 = async (test) => until(async () => !(await pending6()) && await test(), 80);
+  // Which splits show a card or an edge label, left to right.
+  const shown6 = (sel) => run((sel) => [...document.querySelectorAll('.canvas-view')].filter((v) => v.getBoundingClientRect().width > 0)
+    .sort((a, b) => a.getBoundingClientRect().x - b.getBoundingClientRect().x).map((v) => !!v.querySelector(sel)), sel);
+  // Remove a card or group in the left split from its context menu.
+  const remove6 = async (at, sel) => {
+    await click(at, 'right');
+    await until(() => run(() => [...document.querySelectorAll('.menu-item')].some((e) => e.textContent.trim() === 'Remove')));
+    const item = await run(() => { const e = [...document.querySelectorAll('.menu-item')].find((e) => e.textContent.trim() === 'Remove'); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+    check(!!item, 'right-click offers Remove');
+    if (item) await click(item);
+    await sleep(300);
+    const now = await shown6(sel);
+    check(!now[0] && now[1], `the left split removed it, unsaved; the right one, not saved to, still shows it (${JSON.stringify(now)})`);
+  };
+  check(await until(async () => !!(await nodeAt6('a', 0))), 'the sixth board is open');
+  await palette('Split right');
+  check(await until(async () => (await views6()) === 2 && !!(await nodeAt6('a', 1))), `the sixth board is in two splits (${await views6()})`);
+  await sleep(500);
+  // h1. The left split removes a group; the right one, drawn before, relabels it.
+  await hold6();
+  const gLeft = await nodeAt6('g', 0);
+  if (gLeft) await remove6(gLeft, '.canvas-node[data-node-id="g"]');
+  await relabel6(await groupLabel6('g', 1), 'Right team', 'the removed group\'s label in the right split');
+  check(!(await editing6()), 'Enter closes the label editor');
+  await release6();
+  await settled6(async () => !(await card(B6, 'g')));
+  await until(async () => (await copies6()).length === 1, 80);
+  let kept6 = await copies6();
+  check(!(await card(B6, 'g')) && kept6.length === 1 && kept6[0].board.nodes.find((n) => n.id === 'g')?.label === 'Right team',
+    `the group stays removed, and the label typed for it is kept in a conflicted copy (${kept6.map((c) => c.board.nodes.find((n) => n.id === 'g')?.label).join(', ')})`);
+  await dropCopies6();
+  // h2. Both splits relabel one group: the left's label is saved first, the right's commit comes later.
+  await sleep(300);
+  await hold6();
+  await relabel6(await groupLabel6('g2', 0), 'Left crew', 'the group label in the left split');
+  await relabel6(await groupLabel6('g2', 1), 'Right crew', 'the same group label in the right split');
+  await release6();
+  await settled6(async () => (await card(B6, 'g2'))?.label === 'Left crew');
+  await until(async () => (await copies6()).length === 1, 80);
+  kept6 = await copies6();
+  check((await card(B6, 'g2'))?.label === 'Left crew' && kept6.length === 1 && kept6[0].board.nodes.find((n) => n.id === 'g2')?.label === 'Right crew',
+    `the left split's label stays, and the right split's is kept in a copy (${(await card(B6, 'g2'))?.label}; ${kept6.map((c) => c.board.nodes.find((n) => n.id === 'g2')?.label).join(', ')})`);
+  await dropCopies6();
+  // h3. The left split removes a card, and its edge with it; the right one relabels that edge.
+  await sleep(300);
+  await hold6();
+  const cLeft = await nodeAt6('c', 0);
+  if (cLeft) await remove6(cLeft, '.canvas-node[data-node-id="c"]');
+  await relabel6(await edgeLabel6('e2', 1), 'Right link', 'the removed edge\'s label in the right split');
+  await release6();
+  await settled6(async () => !(await edge6('e2')) && !(await card(B6, 'c')));
+  await until(async () => (await copies6()).length === 1, 80);
+  kept6 = await copies6();
+  const keptEdge = kept6[0]?.board.edges.find((e) => e.id === 'e2');
+  check(!(await edge6('e2')) && kept6.length === 1 && keptEdge?.label === 'Right link' && kept6[0].board.nodes.some((n) => n.id === 'c'),
+    `the edge stays removed, and its new label is kept in a copy with the card it needs (${JSON.stringify(keptEdge)})`);
+  await dropCopies6();
+  // h4. Both splits relabel one edge.
+  await sleep(300);
+  await hold6();
+  await relabel6(await edgeLabel6('e1', 0), 'Left link', 'the edge label in the left split');
+  await relabel6(await edgeLabel6('e1', 1), 'Right link', 'the same edge label in the right split');
+  await release6();
+  await settled6(async () => (await edge6('e1'))?.label === 'Left link');
+  await until(async () => (await copies6()).length === 1, 80);
+  kept6 = await copies6();
+  check((await edge6('e1'))?.label === 'Left link' && kept6.length === 1 && kept6[0].board.edges.find((e) => e.id === 'e1')?.label === 'Right link',
+    `the left split's edge label stays, and the right split's is kept in a copy (${(await edge6('e1'))?.label}; ${kept6.map((c) => c.board.edges.find((e) => e.id === 'e1')?.label).join(', ')})`);
+  await dropCopies6();
+  // h5. Typing in one card in the left split, a drag of another card in the right split, then Undo
+  // in the right split: the drag is undone, and the left split's typing stays.
+  await sleep(300);
+  for (const nth of [1, 0]) { await click(await blank6(nth)); await press('Escape'); }
+  await hold6();
+  const aLeft = await nodeAt6('a', 0);
+  if (aLeft) await double(aLeft);
+  check(await until(editing6), 'double-click edits a card in the left split');
+  await press('End');
+  await send('Input.insertText', { text: ' left' });
+  await sleep(200);
+  await click(await blank6(0));
+  await sleep(300);
+  const bRight = await nodeAt6('b', 1);
+  if (bRight) {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...bRight });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...bRight, button: 'left', buttons: 1, clickCount: 1 });
+    for (let i = 1; i <= 8; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: bRight.x + i * 10, y: bRight.y, button: 'left', buttons: 1 }); await sleep(16); }
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: bRight.x + 80, y: bRight.y, button: 'left', buttons: 0, clickCount: 1 });
+  } else check(false, 'the right split shows the card to drag');
+  await sleep(300);
+  await click(await blank6(1));
+  await chord('z');
+  await sleep(300);
+  await release6();
+  await settled6(async () => (await card(B6, 'a'))?.text === 'A card left');
+  check((await card(B6, 'a'))?.text === 'A card left' && (await card(B6, 'b'))?.x === 0,
+    `Undo in the right split takes back its drag and keeps the left split's typing (a ${JSON.stringify((await card(B6, 'a'))?.text)}, b.x ${(await card(B6, 'b'))?.x})`);
+  await click(await blank6(1));
+  await chord('w');
+  await until(async () => (await views6()) === 1);
+  await click(await blank6(0));
+  await chord('w');
+  await until(async () => (await views6()) === 0);
 
   // 2d. Many boards and two quick renames: every board ends on the second name, and the rename
   // itself does not wait for them.

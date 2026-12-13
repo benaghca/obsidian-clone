@@ -91,21 +91,38 @@ export function boardChanged(path: string, disk: string): boolean {
   return false;
 }
 
+/** The latest read of each board, while one is out (its entry goes with its reply). */
 const reads = new Map<string, number>();
+let readSeq = 0;
 /**
- * Read the board at `path` and compare it (boardChanged): after a change event, and once a
- * conflicted copy is kept. Its reply is taken only while it is the latest read of that board and
- * no save of this page landed while it was out (S1208 SK review r4, r5); such a reply may hold the
- * board from before that save, so it is read again. A board that can't be read keeps what it has.
+ * Read the board at `path` for this page (S1208 SK review r4, r5, r6): a view's first read, a
+ * change event's, and the read once a conflicted copy is kept all go through here. `take` gets
+ * the reply only while it is the latest read of that board and no save of this page landed
+ * while it was out: such a reply may hold the board from before that save, so it is read again.
+ * A reply a newer read overtook goes to `overtaken`; a failed read to `failed`.
  */
-export function checkBoard(path: string): void {
-  const mine = (reads.get(path) ?? 0) + 1, at = owned.published(path);
+export function readBoard(path: string, take: (text: string) => void, overtaken: () => void = () => {}, failed: () => void = () => {}): void {
+  const mine = ++readSeq, at = owned.published(path);
   reads.set(path, mine);
+  const latest = () => reads.get(path) === mine;
   void api.readNote(path).then((text) => {
-    if (reads.get(path) !== mine || !pageOwnsDisk()) return;
-    if (owned.published(path) !== at) { checkBoard(path); return; }
+    if (!latest()) { overtaken(); return; }
+    if (owned.published(path) !== at) { readBoard(path, take, overtaken, failed); return; }
+    reads.delete(path);
+    take(text);
+  }, () => {
+    if (!latest()) { overtaken(); return; }
+    reads.delete(path);
+    failed();
+  });
+}
+
+/** Read the board at `path` and compare it with this page's (boardChanged). */
+export function checkBoard(path: string): void {
+  readBoard(path, (text) => {
+    if (!pageOwnsDisk()) return;
     try { boardChanged(path, text); } catch (err) { console.warn(err); }
-  }, () => {});
+  });
 }
 
 /** Track an open canvas tab until the returned function is called. */

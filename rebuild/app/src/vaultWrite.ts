@@ -898,19 +898,32 @@ function persistOwn(): boolean {
 
 /** Drop an older per-item copy of a note this page just committed. */
 /**
- * Two records of one file whose texts were each written over their own base, neither over the
- * other's text (S1208 SK review r5): independent edits from two pages. A generation is local to
- * its page, so it can't say which one includes the other; neither may retire the other unseen.
+ * Which of two records of one file follows the other (S1208 SK review r5, r6). A generation is
+ * one page's count, so between two pages only a base says it: the record written over the
+ * other's text follows it ("a" or "b"). Two pages' records with bases, neither written over the
+ * other, are independent edits ("both"), and so are two pages' records of a board where either
+ * has no base (one from before S1208 SK): neither may go unseen. Null: one page's records, or two
+ * notes with no base to tell by; the generation decides, as before.
  */
-function independentEdits(a: { text?: unknown; base?: unknown }, b: { text?: unknown; base?: unknown }, keyA: string, keyB: string): boolean {
-  // One page's records of a file follow one another; only two pages' records can be independent.
+type Ancestry = "a" | "b" | "both" | null;
+function ancestry(a: { text?: unknown; base?: unknown; path?: unknown }, b: { text?: unknown; base?: unknown }, keyA: string, keyB: string): Ancestry {
   const page = (key: string) => key.slice(HANDOFF_PREFIX.length).split(".")[0];
-  if (!keyA.startsWith(HANDOFF_PREFIX) || !keyB.startsWith(HANDOFF_PREFIX) || page(keyA) === page(keyB)) return false;
-  if (typeof a.text !== "string" || typeof b.text !== "string" || typeof a.base !== "string" || typeof b.base !== "string") return false;
+  if (!keyA.startsWith(HANDOFF_PREFIX) || !keyB.startsWith(HANDOFF_PREFIX) || page(keyA) === page(keyB)) return null;
+  if (typeof a.text !== "string" || typeof b.text !== "string") return null;
   // Runs while the stored queue loads, before this module's later constants exist.
   const form = (text: string) => normalizeLineBreaks(text.startsWith("\uFEFF") ? text.slice(1) : text);
   const ta = form(a.text), tb = form(b.text);
-  return ta !== tb && form(a.base) !== tb && form(b.base) !== ta;
+  if (ta === tb) return null;
+  if (typeof b.base === "string" && form(b.base) === ta) return "b";
+  if (typeof a.base === "string" && form(a.base) === tb) return "a";
+  if (typeof a.base === "string" && typeof b.base === "string") return "both";
+  return typeof a.path === "string" && /\.canvas$/i.test(a.path) ? "both" : null;
+}
+
+/** True when record `a` may retire record `b` of the same file: it follows it, by base or generation. */
+function supersedes(a: { text?: unknown; base?: unknown; path?: unknown; gen?: number }, b: { text?: unknown; base?: unknown; gen?: number }, keyA: string, keyB: string): boolean {
+  const order = ancestry(a, b, keyA, keyB);
+  return order === "a" || order === null && (a.gen ?? 0) >= (b.gen ?? 0);
 }
 
 function releaseLosers(): boolean {
@@ -926,7 +939,7 @@ function releaseLosers(): boolean {
       if (!raw) continue;
       let other: { vault?: string; path?: string; gen?: number; text?: string; base?: string };
       try { other = JSON.parse(raw) as { vault?: string; path?: string; gen?: number; text?: string; base?: string }; } catch { continue; }
-      const hit = mine.find((note) => note.vault === other.vault && note.path === other.path && note.gen >= (other.gen ?? 0) && !independentEdits(note, other, note.key, key));
+      const hit = mine.find((note) => note.vault === other.vault && note.path === other.path && supersedes(note, other, note.key, key));
       if (!hit || disk.getItem(key) !== raw) continue;
       // A record that still names a move's source stays (review r19, r20): the newer note's record
       // names it instead, so no load replays it or its source, and it goes once they are gone.
@@ -946,7 +959,7 @@ function releaseLosers(): boolean {
     if (itemKind(key)) continue;
     stripLegacy(key, (body) => ({
       ...body,
-      notes: (body.notes ?? []).filter((note) => !mine.some((ours) => ours.vault === note.vault && ours.path === note.path && ours.gen >= (note.gen ?? 0) && !independentEdits(ours, note, ours.key, key))),
+      notes: (body.notes ?? []).filter((note) => !mine.some((ours) => ours.vault === note.vault && ours.path === note.path && supersedes(ours, note, ours.key, key))),
     }));
   }
   return ok;
@@ -988,10 +1001,11 @@ function rememberNote(saved: NoteHandoff, write = true): void {
   const id = noteKey(saved.vault, saved.path);
   const prev = notes.get(id);
   const key = ownKey("n", id);
-  // A record of another page that this one loaded is not older or newer by its generation: when
-  // the two are independent edits, it is kept as a copy (S1208 SK review r5).
-  if (prev && independentEdits(prev, saved, prev.key, key)) keepAside(prev, owned.get(prev));
-  else if (prev && prev.gen > saved.gen) return;
+  // A record of another page that this one loaded is not older or newer by its generation, but
+  // by its base (S1208 SK review r5, r6). Independent edits: it is kept as a copy.
+  const order = prev ? ancestry(prev, saved, prev.key, key) : null;
+  if (prev && order === "both") keepAside(prev, owned.get(prev));
+  else if (prev && (order === "a" || order === null && prev.gen > saved.gen)) return;
   notes.set(id, { ...saved, key, notify: saved.notify ?? prev?.notify });
   if (write) persistOwn();
 }
@@ -1039,6 +1053,23 @@ function keepAside(loser: NoteHandoff, raw?: string): void {
   if (move) keyMoves.set(job.key, [move]);
 }
 
+/**
+ * A board handed off with no base (S1208 SK review r6): one from before S1208 SK, or one whose
+ * page never read it. Nothing says whether the board on disk is older or newer, so a board on
+ * disk with other text stays, and this one is kept as a conflicted copy beside it. A board that
+ * can't be read is created only if it is still missing (a create refuses an existing file).
+ */
+async function writeUnbasedBoard(path: string, text: string, vault: string): Promise<void> {
+  let disk: string;
+  try { disk = await api.readNote(path); } catch {
+    await api.createNote(path, text, vault);
+    return;
+  }
+  if (editorForm(disk) === editorForm(text)) return;
+  if (!boardCopier) throw new Error(`No place yet to keep the handed-off board ${path}`);
+  if (await boardCopier(path, text) !== true) throw new Error(`The handed-off board ${path} is not kept yet`);
+}
+
 function takeNote(key: string, note: { vault?: string; path?: string; text?: string; gen?: number; expected?: unknown; approved?: unknown; base?: unknown } | undefined, raw?: string): void {
   if (!note || typeof note.vault !== "string" || typeof note.path !== "string" || typeof note.text !== "string") return;
   const id = noteKey(note.vault, note.path);
@@ -1066,14 +1097,16 @@ function takeNote(key: string, note: { vault?: string; path?: string; text?: str
     const id = JSON.stringify(loser);
     keyMoves.set(winner.key, [...(keyMoves.get(winner.key) ?? []).filter((move) => JSON.stringify(move) !== id), loser]);
   };
-  // Independent edits from two pages: the newer generation replays, the other is kept aside.
-  if (prev && prev.gen > next.gen) {
-    if (independentEdits(prev, next, prev.key, next.key)) keepAside(next, raw);
+  // Between two pages the base says which follows the other (S1208 SK review r6), never the
+  // generation; independent edits: the newer generation replays, the other is kept aside.
+  const order = prev ? ancestry(prev, next, prev.key, next.key) : null;
+  if (prev && (order === "a" || (order === null || order === "both") && prev.gen > next.gen)) {
+    if (order === "both") keepAside(next, raw);
     else mark(prev, record(next, raw));
     return;
   }
   if (prev) {
-    if (independentEdits(prev, next, prev.key, next.key)) keepAside(prev, owned.get(prev));
+    if (order === "both") keepAside(prev, owned.get(prev));
     else mark(next, record(prev, owned.get(prev)));
   }
   notes.set(id, next);
@@ -1643,7 +1676,9 @@ export async function flushHandoff(): Promise<boolean> {
   await Promise.all([
     ...noteEntries.map((saved) => fly(saved.key, async () => {
       const id = noteKey(saved.vault, saved.path);
-      if (pathGen(saved.path) > saved.gen) {
+      // A path generation is this page's count: it can retire only this page's record (S1208 SK
+      // review r6). Another page's record is checked against the disk by its write.
+      if (saved.key.startsWith(STORE + ".") && pathGen(saved.path) > saved.gen) {
         ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path)) }));
         return;
       }
@@ -1651,7 +1686,9 @@ export async function flushHandoff(): Promise<boolean> {
       try {
         await track(saved.base !== undefined && !saved.expected
           ? writeOverBase(saved.path, saved.text, saved.base)
-          : sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved));
+          : !saved.expected && /\.canvas$/i.test(saved.path)
+            ? writeUnbasedBoard(saved.path, saved.text, saved.vault)
+            : sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved));
         try { saved.notify?.(); } catch { /* the bytes landed */ }
         ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path && (note.gen ?? 0) <= saved.gen)) }));
         // Nothing it leaves at its key may replay: an older record it names included (review r21).
@@ -1689,6 +1726,9 @@ export async function flushHandoff(): Promise<boolean> {
     ...jobs.map((job) => fly(job.key, async () => {
       const done = (entry: FileEntry) => {
         ack(job, (body) => ({ ...body, structural: (body.structural ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.kind === job.kind)) }));
+        // A copy that keeps another record (keepAside) is done once that record can't replay
+        // (S1208 SK review r6): until it is gone, or named by a record here, it is owed.
+        if (keyMoves.has(job.key) && !settleOrOwe({ key: job.key, raw: owned.get(job), vault: job.vault })) failed = true;
         job.resolve?.(entry);
       };
       try {

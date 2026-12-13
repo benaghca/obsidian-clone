@@ -8,7 +8,7 @@ import { api, type FileEntry } from "./api";
 import { updateNoteText } from "./fileOps";
 import { NoteEditors } from "./noteEditors";
 import { sealWrites, unsealWrites } from "./saveSeal";
-import { resetBackendRootForTests, setBackendRoot, setPageVault } from "./vaultRoot";
+import { bumpPathGen, resetBackendRootForTests, setBackendRoot, setPageVault } from "./vaultRoot";
 import { flushHandoff, preserveAccepted, resetHandoffForTests, setDirtyCapture, writeVaultNote } from "./vaultWrite";
 import type { Workspace } from "./workspace";
 
@@ -19,6 +19,10 @@ vi.mock("./api", () => ({
 
 type VaultModule = typeof import("./vaultWrite");
 const store = new Map<string, string>();
+/** Keys whose removal storage refuses, for a test. */
+let refuseRemove: (key: string) => boolean = () => false;
+/** Writes storage refuses, for a test. */
+let refuseSet: (key: string, value: string) => boolean = () => false;
 let disk: Map<string, string>;
 const entry = (path: string): FileEntry => ({ path, name: path, is_dir: false, mtime_ms: 0, ctime_ms: 0, size: 1 });
 const copies = () => [...disk.keys()].filter((path) => path.includes("(conflicted copy"));
@@ -27,10 +31,12 @@ const editorForm = (text: string) => text.replace(/^﻿/, "").replace(/\r\n?/g, 
 beforeEach(() => {
   vi.clearAllMocks();
   store.clear();
+  refuseRemove = () => false;
+  refuseSet = () => false;
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => store.get(key) ?? null,
-    setItem: (key: string, value: string) => { store.set(key, value); },
-    removeItem: (key: string) => { store.delete(key); },
+    setItem: (key: string, value: string) => { if (refuseSet(key, value)) throw new Error("full"); store.set(key, value); },
+    removeItem: (key: string) => { if (refuseRemove(key)) throw new Error("refused"); store.delete(key); },
     key: (index: number) => [...store.keys()][index] ?? null,
     get length() { return store.size; },
     clear: () => { store.clear(); },
@@ -235,4 +241,94 @@ test("one window's later record of a board it wrote over still replaces its earl
   expect(await next.flushHandoff()).toBe(true);
   expect(disk.get("E.canvas")).toBe(board("A.md", "first", "one two"));
   expect(copies()).toEqual([]);
+});
+
+// S1208 SK review r6: between two windows the base, not the generation, says which record follows.
+test("a later window's record written over a board an earlier record left is not retired by that record's higher generation (S1208 SK review r6)", async () => {
+  disk.set("G.canvas", board("A.md", "first"));
+  sealWrites();
+  setDirtyCapture(() => [{ path: "G.canvas", text: board("A.md", "first", "A"), gen: 20, base: board("A.md", "first") }]);
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  unsealWrites();
+  // That text lands, but its record stays; a fresh window edits the board and hands it off.
+  disk.set("G.canvas", board("A.md", "first", "A"));
+  // @ts-expect-error Vite query instance: the second window, which loads the first one's record
+  const second = (await import("./vaultWrite.ts?window=ancestry-second")) as VaultModule;
+  second.setDirtyCapture(() => [{ path: "G.canvas", text: board("A.md", "first", "A", "B"), gen: 2, base: board("A.md", "first", "A") }]);
+  sealWrites();
+  expect(second.preserveAccepted("/vault-a")).toBe(true);
+  unsealWrites();
+  // @ts-expect-error Vite query instance: the next start
+  const next = (await import("./vaultWrite.ts?window=ancestry-next")) as VaultModule;
+  next.setBoardCopier?.(async () => false);
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disk.get("G.canvas")).toBe(board("A.md", "first", "A", "B"));
+  expect(copies()).toEqual([]);
+});
+
+test("another window's record whose write failed is not retired by this page's path generation (S1208 SK review r6)", async () => {
+  disk.set("H.canvas", board("A.md", "first"));
+  sealWrites();
+  setDirtyCapture(() => [{ path: "H.canvas", text: board("A.md", "first", "mine"), gen: 1, base: board("A.md", "first") }]);
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  unsealWrites();
+  // @ts-expect-error Vite query instance: the next start
+  const next = (await import("./vaultWrite.ts?window=pathgen-next")) as VaultModule;
+  vi.mocked(api.writeNote).mockRejectedValueOnce(new Error("disk busy"));
+  expect(await next.flushHandoff()).toBe(false);
+  // A board scan or a move in this page counts the path on.
+  for (let i = 0; i < 3; i++) bumpPathGen("H.canvas");
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disk.get("H.canvas")).toBe(board("A.md", "first", "mine"));
+});
+
+test("a board handed off with no base is kept as a copy beside a board that changed, and created where none is (S1208 SK review r6)", async () => {
+  disk.set("J.canvas", board("A.md", "first"));
+  sealWrites();
+  // As a page from before S1208 SK records a board: no base.
+  setDirtyCapture(() => [{ path: "J.canvas", text: board("A.md", "first", "old page"), gen: 1 }, { path: "K.canvas", text: board("A.md", "new"), gen: 1 }]);
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  disk.set("J.canvas", board("A.md", "first", "edited elsewhere"));
+  unsealWrites();
+  // @ts-expect-error Vite query instance: the next start
+  const next = (await import("./vaultWrite.ts?window=unbased-next")) as VaultModule;
+  const kept: [string, string][] = [];
+  next.setBoardCopier?.((path, text) => { kept.push([path, text]); return true; });
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disk.get("J.canvas")).toBe(board("A.md", "first", "edited elsewhere"));
+  expect(kept).toEqual([["J.canvas", board("A.md", "first", "old page")]]);
+  expect(disk.get("K.canvas")).toBe(board("A.md", "new"));
+});
+
+test("a copy kept for another window's record, landed while that record can't be removed, leaves a marker: no restart copies it again (S1208 SK review r6)", async () => {
+  disk.set("L.canvas", board("A.md", "first"));
+  sealWrites();
+  // The second window hands off first, so neither window sees the other's record: both reach the
+  // next start, and that start keeps one aside.
+  // @ts-expect-error Vite query instance: the second window
+  const second = (await import("./vaultWrite.ts?window=retire-second")) as VaultModule;
+  second.setDirtyCapture(() => [{ path: "L.canvas", text: board("A.md", "first", "right"), gen: 2, base: board("A.md", "first") }]);
+  expect(second.preserveAccepted("/vault-a")).toBe(true);
+  const secondKeys = new Set(store.keys());
+  setDirtyCapture(() => [{ path: "L.canvas", text: board("A.md", "first", "left"), gen: 1, base: board("A.md", "first") }]);
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  const firstKeys = [...store.keys()].filter((key) => !secondKeys.has(key));
+  expect(firstKeys.length).toBeGreaterThan(0);
+  unsealWrites();
+  // The first window's record (the lower generation) is the one kept as a copy. Storage refuses to
+  // remove it, and to store the copy's own record: the copy lands before its record is stored.
+  refuseRemove = (key) => firstKeys.includes(key);
+  refuseSet = (_key, value) => value.includes('"content"');
+  // @ts-expect-error Vite query instance: the next start
+  const next = (await import("./vaultWrite.ts?window=retire-next")) as VaultModule;
+  next.setBoardCopier?.(async () => false);
+  await next.flushHandoff();
+  expect(disk.get("L.canvas")).toBe(board("A.md", "first", "right"));
+  expect(copies().map((path) => disk.get(path))).toEqual([board("A.md", "first", "left")]);
+  // @ts-expect-error Vite query instance: a restart while that record is still there
+  const again = (await import("./vaultWrite.ts?window=retire-again")) as VaultModule;
+  again.setBoardCopier?.(async () => false);
+  expect(await again.flushHandoff()).toBe(true);
+  expect(copies()).toHaveLength(1);
+  expect(disk.get("L.canvas")).toBe(board("A.md", "first", "right"));
 });

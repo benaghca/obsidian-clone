@@ -37,7 +37,7 @@ import { canvasWork } from "./work";
 import { canvasBodies } from "./bodies";
 import { linkFrameBody } from "./linkFrame";
 import { canvasEdges } from "./edges";
-import { attachCanvas, checkBoard, holdCanvasWrite, trackCanvas, useCanvasCopies } from "./pending";
+import { attachCanvas, checkBoard, holdCanvasWrite, readBoard, trackCanvas, useCanvasCopies } from "./pending";
 
 const NS = "http://www.w3.org/2000/svg";
 function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>, ...children: SVGElement[]) {
@@ -97,8 +97,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   // The input an open editor holds (S1208 SK review r4): the card or edge and field it edits, what
   // that field held when it began, and what it holds now. Detached: another writer changed that
   // field or removed its target, so the input goes on no board, only into a conflicted copy.
-  interface Input { id: string; edge: boolean; field: "text" | "label"; start: string; value(): string; stop(): void; detached: boolean; copied?: string }
-  let input: Input | null = null;
+  interface Input { id: string; edge: boolean; field: "text" | "label"; start: string; value(): string; stop(): void; detached: boolean }
+  let input: Input | null = null, rebasing = false;
   let selectAfterDraw: string | undefined, editAfterDraw: string | undefined, building = false, cancelAutoEdit = 0;
   const owned = attachCanvas(path, {
     onWrote: () => { ws.vault.written(owned.path()); },
@@ -126,9 +126,13 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     const shared = owned.dirty ? owned.text() : source;
     const rebased = shared !== source;
     if (rebased) {
-      const before = source, lost = keepLostInput(shared, before);
+      const before = source;
+      rebasing = true;
+      let lost: Input | null;
+      try { lost = keepLostInput(shared, before); } finally { rebasing = false; }
       next = rebaseCanvas(before, next, shared);
       if (lost) next = withField(next, lost, shared);
+      takeShared(before, shared);
     }
     source = next;
     historyButtons();
@@ -200,9 +204,12 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
       return;
     }
     const mine = ++loading;
-    let text: string;
-    try { text = await api.readNote(owned.path()); } catch { text = ""; }
-    if (gone || mine !== loading || owned.dirty) return;
+    // The page's guarded read (S1208 SK review r6): a reply from before a save of this page
+    // landed, or one a newer read overtook, is not taken; the view reads again.
+    const text = await new Promise<string | null>((resolve) => readBoard(owned.path(), resolve, () => resolve(null), () => resolve("")));
+    if (gone || mine !== loading) return;
+    if (text === null) { void load(); return; }
+    if (owned.dirty) return;
     owned.setBase(text);
     if (text === source && world.childElementCount) return;
     owned.drop();
@@ -776,14 +783,14 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   // Keep what the editor holds, then close it. Nothing typed: it just closes, and the board shows
   // the other writer's version. When the copy can't be journaled, the editor stays open, detached,
   // until its create lands; what is typed meanwhile is kept again when it closes.
+  // The editor closes at once (S1208 SK review r6): nothing typed later is outside the copy. A
+  // copy whose record storage refused is held like an unsaved write until its create lands.
   function keepInput(session: Input, text: string) {
     if (session.value() === session.start) { session.stop(); return; }
-    session.copied = session.value();
-    const kept = keepCanvasCopy(ws, owned.path(), withInput(session, text));
-    if (kept === true) { session.stop(); return; }
     session.detached = true;
-    holdKept(kept);
-    void kept.then(() => { if (input === session) session.stop(); });
+    const kept = keepCanvasCopy(ws, owned.path(), withInput(session, text));
+    if (kept !== true) holdKept(kept);
+    session.stop();
   }
   // A copy of an editor's input that is not journaled is held like an unsaved write until its
   // create lands (S1208 SK review r5): a quit or a vault switch waits for it, and a failed one
@@ -792,16 +799,32 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     const at = owned.path();
     void holdCanvasWrite(at, kept.then((ok) => { if (!ok) throw new Error(`Could not keep the edits of ${at} in a copy`); })).catch((err) => console.warn(err));
   }
-  // An editor closed: true when it was detached (its input went into a copy, not onto the board).
+  // An editor closed: true when its input went into a copy, not onto the board; the caller then
+  // commits nothing. Before a commit, the editor is checked against the page's board, which
+  // another split's unsaved edit may have changed since this view drew (S1208 SK review r6): a
+  // label whose card or edge that split removed, or whose label it changed, is kept as a copy,
+  // and this view takes the page's board.
   function endInput(session: Input): boolean {
     if (input === session) input = null;
-    if (!session.detached) return false;
-    if (session.value() !== session.copied) {
-      const kept = keepCanvasCopy(ws, owned.path(), withInput(session, source));
+    if (session.detached) { redraw(); return true; }
+    const shared = !rebasing && owned.dirty ? owned.text() : source;
+    if (shared === source || !inputLost(session, shared, source)) return false;
+    session.detached = true;
+    if (session.value() !== session.start) {
+      const kept = keepCanvasCopy(ws, owned.path(), withInput(session, shared));
       if (kept !== true) holdKept(kept);
     }
+    const before = source;
+    source = shared;
+    takeShared(before, shared);
     redraw();
     return true;
+  }
+  // This view's history takes another split's unsaved edit too (S1208 SK review r6): an undo or
+  // redo then reverses only what this view did, not that split's work.
+  function takeShared(before: string, shared: string) {
+    for (const item of [...undo, ...redo]) { item.text = rebaseCanvas(before, shared, stepText(item)); item.seen = moves.length; }
+    historyButtons();
   }
   // Another writer changed the board: read it and compare (pending.ts checkBoard).
   const unwatch = ws.vault.onModified(changedPath => {

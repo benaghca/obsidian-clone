@@ -93,12 +93,16 @@ export function rebaseCanvas(before: string, after: string, onto: string): strin
     const was = byId(b[list]), now = byId(a[list]), mine = recs(a[list]);
     for (const id of was.keys()) if (!now.has(id) && list === "nodes") removed.add(id);
     let out = recs(o[list]).filter((r) => !(r && typeof r.id === "string" && was.has(r.id) && !now.has(r.id)));
+    // Cards first, so an edge's ends are checked against the board's cards as they end up.
+    const cards = list === "edges" ? cardIds(o) : null;
     out = out.map((r) => {
       const x = r && typeof r.id === "string" ? was.get(r.id) : undefined, y = x && now.get(r.id as string);
       if (!x || !y || same(x, y)) return r;
       const next: Rec = {};
       for (const [k, v] of Object.entries(y)) if (!same(x[k], v)) next[k] = v; else if (k in r) next[k] = r[k];
       for (const [k, v] of Object.entries(r)) if (!(k in next) && !(k in x)) next[k] = v;
+      // A reconnect to a card that is gone here is left out; the edge stays as it was (review r6).
+      if (cards && (!same(next.fromNode, r.fromNode) || !same(next.toNode, r.toNode)) && !endsOn(cards, next.fromNode, next.toNode)) return r;
       return next;
     });
     // The records the edit reordered take its order, in the places they hold.
@@ -125,9 +129,9 @@ export function rebaseCanvas(before: string, after: string, onto: string): strin
     o.edges = recs(o.edges).filter((e) => {
       if (!e) return true;
       if (removed.has(e.fromNode as string) || removed.has(e.toNode as string)) return false;
-      const x = typeof e.id === "string" ? was.get(e.id) : undefined, y = typeof e.id === "string" ? now.get(e.id) : undefined;
-      const touched = y && (!x || !same(x.fromNode, y.fromNode) || !same(x.toNode, y.toNode));
-      return !touched || endsOn(cards, e.fromNode, e.toNode);
+      // A new edge needs both its cards; a changed one was checked as it was patched.
+      const added = typeof e.id === "string" && !was.has(e.id) && now.has(e.id);
+      return !added || endsOn(cards, e.fromNode, e.toNode);
     });
   }
   return format(o);

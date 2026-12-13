@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "../api";
 import { resetHandoffForTests } from "../vaultWrite";
 import { retargetFileCards } from "./document";
-import { attachCanvas, boardChanged, checkBoard, discardCanvases, moveOpenCanvases, snapshotCanvases, trackCanvas, useCanvasCopies } from "./pending";
+import { attachCanvas, boardChanged, checkBoard, discardCanvases, readBoard, moveOpenCanvases, snapshotCanvases, trackCanvas, useCanvasCopies } from "./pending";
 
 vi.mock("../api", () => ({ isTauri: false, api: { readNote: vi.fn(), writeNote: vi.fn() } }));
 vi.mock("../vaultRoot", async (load) => ({ ...(await load<object>()), pageOwnsDisk: () => true }));
@@ -188,4 +188,30 @@ test("a board handed off at a quit or a vault switch carries its base (review r4
   owned.setText(board("first", "mine"));
   owned.touch();
   expect(snapshotCanvases()).toEqual([expect.objectContaining({ path: "G.canvas", text: board("first", "mine"), base: board("first") })]);
+});
+
+test("a board read from before this page's save landed is read again, and one a newer read overtook is not taken (review r6)", async () => {
+  disk.set("I.canvas", board("first"));
+  const { owned } = open("I.canvas");
+  const took: string[] = [];
+  let answer = (_text: string) => {};
+  vi.mocked(api.readNote).mockImplementationOnce(() => new Promise<string>((resolve) => { answer = resolve; }));
+  readBoard("I.canvas", (text) => took.push(text));
+  // This page saves while that read is out, and the read answers with the board from before.
+  owned.setText(board("first", "mine"));
+  owned.touch();
+  await owned.flush();
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => disk.get(path)!);
+  answer(board("first"));
+  await vi.waitFor(() => expect(took).toEqual([board("first", "mine")]));
+  // A newer read overtakes a slow one: the slow reply is not taken.
+  let late = (_text: string) => {};
+  const overtaken = vi.fn();
+  vi.mocked(api.readNote).mockImplementationOnce(() => new Promise<string>((resolve) => { late = resolve; }));
+  readBoard("I.canvas", (text) => took.push(`slow ${text}`), overtaken);
+  readBoard("I.canvas", (text) => took.push(text));
+  await vi.waitFor(() => expect(took).toHaveLength(2));
+  late(board("first"));
+  await vi.waitFor(() => expect(overtaken).toHaveBeenCalled());
+  expect(took).toEqual([board("first", "mine"), board("first", "mine")]);
 });

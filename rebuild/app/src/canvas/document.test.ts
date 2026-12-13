@@ -189,3 +189,12 @@ test("one split's edit goes on the board another split changed since, field by f
   const removed = JSON.stringify({ ...base, nodes: [base.nodes[1], base.nodes[2]], edges: [] });
   expect(JSON.parse(rebaseCanvas(before, removed, shared)).nodes.map((n: { id: string }) => n.id)).toEqual(["r", "n"]);
 });
+
+test("a split's reconnect to a card another split removed keeps the edge as it was (S1208 SK review r6)", () => {
+  const edge = { id: "e", fromNode: "a", toNode: "b", label: "Keep", future: 1 };
+  const before = JSON.stringify({ nodes: [{ id: "a" }, { id: "b" }, { id: "c" }], edges: [edge] });
+  const shared = JSON.stringify({ nodes: [{ id: "a" }, { id: "b" }], edges: [edge] });
+  const after = editCanvas(before, [], undefined, [], [{ id: "e", toNode: "c" } as never]);
+  expect(JSON.parse(after).edges[0].toNode).toBe("c");
+  expect(JSON.parse(rebaseCanvas(before, after, shared)).edges).toEqual([edge]);
+});
