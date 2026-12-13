@@ -415,7 +415,8 @@ case_ Earlyyear "$HOUR" "-d 120 11" when; check Earlyyear 0001-12-02T11:15:37 wh
 # Review r17: past the replay's budget. The year cleared from a part not known (a click on the year, then
 # one within 2px of its left edge, which Grove doesn't place; Backspace), then a hundred clicks on AM/PM,
 # each with Escape and 0 (AM/PM takes no digit), then a click on the year and 2027. Not knowing every way
-# isn't a sign the edit is wrong: nothing written before leaving, then 2027-12-02T08:15:37.
+# isn't a sign the edit is wrong. Review r18: then Up thirty times in the year with nothing clicked, the
+# field changing each time. Nothing written before leaving, then 2057-12-02T08:15:37.
 open Hundred
 tap $YEAR; sleep 1.2
 wt -k Escape; sleep 0.6
@@ -424,7 +425,9 @@ wt -k Escape; sleep 0.6
 # 1.8s; then every 2s from 4s on an Escape and 0.3s later a 0, each about a second after the click on AM/PM before it.
 keys=(-k Escape -s 1500 -k Escape -s 300 -k BackSpace -s 2200)
 for i in $(seq 100); do keys+=(-k Escape -s 300 0 -s 1700); done
-keys+=(-s 1000 -k Escape -s 300 -d 120 2027 -s 6000 -k Shift_L)
+keys+=(-s 1000 -k Escape -s 300 -d 120 2027 -s 1500)
+for i in $(seq 30); do keys+=(-k Up -s 150); done
+keys+=(-s 6000 -k Shift_L)
 wt "${keys[@]}" & typing=$!
 T0=$EPOCHREALTIME
 at() { local d; d=$(awk -v t="$1" -v s="$T0" -v n="$EPOCHREALTIME" 'BEGIN { d = s + t - n; print (d > 0 ? d : 0) }'); sleep "$d"; }
@@ -432,12 +435,13 @@ at 0.5; tap 674 212
 at 2.4; shot Hundred-cleared
 for i in $(seq 100); do at "$(( 2 * i )).8"; tap $AMPM; if [ "$i" = 1 ]; then shot Hundred-clicked; fi; done
 at 203.7; tap $YEAR
-at 207.5; shot Hundred-typed
+at 206.8; shot Hundred-typed
+at 217; shot Hundred-stepped
 mid Hundred "before leaving" 2026-12-02T08:15:37 when
 wait $typing
 tap $AWAY; sleep 1.2
 shot Hundred-away
-check Hundred 2027-12-02T08:15:37 when
+check Hundred 2057-12-02T08:15:37 when
 # Review r17: Dayclick on a year before 1000. The field draws 0001 and Grove measures the year so, so the
 # click back on the day is placed: December 1 of year 1, written on leaving.
 open Earlyday

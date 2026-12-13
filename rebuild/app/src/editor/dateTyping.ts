@@ -36,8 +36,11 @@ export const full = (kind: Num, digits: string, h12: boolean) => {
 };
 const days = (year: number, month: number) => new Date(Date.UTC(year, month, 0)).getUTCDate();
 
-/** How much work working out a trail of keys may take (ways looked at, copied or merged), per replay. */
-export const replay = { budget: 20000, out: false };
+/**
+ * How much work working out a trail of keys may take (ways looked at, copied, merged or summed up), per
+ * replay, and how many keys a trail keeps. `out`: the last replay ran past the budget; `runs`: replays so far.
+ */
+export const replay = { budget: 20000, keys: 600, out: false, runs: 0 };
 
 const fieldFormat = (time: boolean, seconds: boolean, lang?: string) =>
   new Intl.DateTimeFormat(lang || undefined, {
@@ -256,7 +259,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   // Keys pressed while the part the field is on isn't known (after a click, or a key it can't follow), with
   // no draft: `from` is the last whole value then, `bad` the parts wrong then, `blank` whether the field has
   // had no value since (a part cleared). Ended when the part is known again.
-  let trail: { from: string; bad: Set<Kind>; keys: string[]; blank: boolean } | null = null;
+  let trail: { from: string; bad: Set<Kind>; keys: string[]; blank: boolean; left?: number } | null = null;
   // The field has a value again after having none: the keys are played over `from` as the field would take
   // them, from each part it might have been on, moving on after a full part (Chromium) or not (WebKitGTK).
   // A way that shows the value the field shows is one the keys may have gone; in it a part typed is right
@@ -269,6 +272,15 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   const settle = () => {
     const { kinds, h12 } = order!;
     const t = trail!;
+    replay.runs++;
+    // Past the keys a trail keeps, which way they went isn't worked out: every part is wrong (leaving goes
+    // back), and the keys after start a trail of their own. (The four digits after a replay past the budget
+    // don't count against it.)
+    if (t.left === undefined && t.keys.length > replay.keys) {
+      for (const k of kinds) bad.add(k);
+      trail = null;
+      return;
+    }
     const a = read(t.from, h12);
     const b = read(input.value, h12)!;
     const last = kinds.length - 1;
@@ -324,18 +336,25 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
         const got = next.get(id(head));
         if (!got) return void next.set(id(head), { head, ways });
         if (got.ways === ways) return;
+        // Charged before it is done; what the balance can't pay for isn't done.
+        budget -= (got.own ? 0 : got.ways.size) + ways.size;
+        if (budget < 0) return;
         if (!got.own) {
-          budget -= got.ways.size;
           got.ways = new Set(got.ways);
           got.own = true;
         }
-        budget -= ways.size;
         for (const w of ways) got.ways.add(w);
       };
       if (key === "click")
         for (const advance of [false, true]) {
           const all = new Set<string>();
-          for (const g of groups) if (g.head.advance === advance) for (const w of g.ways) if (--budget >= 0) all.add(w);
+          for (const g of groups) {
+            if (g.head.advance !== advance) continue;
+            budget -= g.ways.size;
+            if (budget < 0) break;
+            for (const w of g.ways) all.add(w);
+          }
+          if (budget < 0) break;
           if (all.size) for (let at = 0; at <= last; at++) add({ at, cur: "", advance }, all);
         }
       else
@@ -343,15 +362,18 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
           if (--budget < 0) break;
           for (const [to, set] of moves(head, key)) {
             if (set) budget -= ways.size;
-            add(to, set && budget >= 0 ? new Set([...ways].map((w) => w.slice(0, head.at) + set + w.slice(head.at + 1))) : ways);
+            if (budget < 0) break;
+            add(to, set ? new Set([...ways].map((w) => w.slice(0, head.at) + set + w.slice(head.at + 1))) : ways);
           }
         }
       groups = budget < 0 ? null : [...next.values()];
     }
     const ways: { is: Map<Kind, "right" | "wrong">; on: Kind; cur: string }[] = [];
+    // Each way is charged for what is made of it below: its map, a look per part, and the part it ends on.
     for (const { head, ways: sets } of groups ?? [])
       for (const set of sets) {
-        if (--budget < 0) break;
+        budget -= kinds.length + 2;
+        if (budget < 0) break;
         if (set.includes("x")) continue;
         const is = new Map<Kind, "right" | "wrong">();
         kinds.forEach((k, n) => set[n] !== "k" && is.set(k, set[n] === "w" ? "wrong" : "right"));
@@ -407,6 +429,18 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
           if (may[p].includes(bit.w)) bad.add(k);
           else if (may[p].every((b) => b === bit.r)) bad.delete(k);
         });
+      // The field is on the part every place left ends on, if they agree, and the trail ends. Otherwise
+      // the trail is played again for at most the next four digits (the most a part takes, which may yet
+      // tell where these keys went: 0 then 5 in the day); any other key, or a fifth digit, starts a new trail
+      // from the value shown, with the parts wrong then. So a trail run past the budget isn't played again
+      // for every later key.
+      const head = conds[0]?.head;
+      const on = head && kinds[head.at];
+      if (on && on !== "dayPeriod" && conds.every((g) => g.head.at === head.at && g.head.cur === head.cur)) {
+        kind = on;
+        typed = head.cur;
+        trail = null;
+      } else t.left ??= 4;
       return;
     }
     if (!ways.length) for (const k of kinds) bad.add(k);
@@ -424,8 +458,10 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   };
   // A key the field takes while its part isn't known.
   const follow = (key: string) => {
+    if (trail?.left !== undefined && (!/^\d$/.test(key) || trail.left-- <= 0)) trail = null;
     trail ??= { from: seen, bad: new Set(bad), keys: [], blank: false };
-    trail.keys.push(key);
+    // One past the keys a trail keeps marks it as too long.
+    if (trail.left !== undefined || trail.keys.length <= replay.keys) trail.keys.push(key);
     if (!input.value) trail.blank = true;
   };
   // Where the field put the digit typed over `was`: the part it is on, if known and that part changed (or
@@ -493,7 +529,10 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       order ??= partOrder(time, time && +input.step < 60, input.lang);
       const hit = kept ? undefined : partSpans(input, time && +input.step < 60)?.find((p) => e.clientX > p.left + 2 && e.clientX < p.right - 2)?.type;
       reset();
-      if (kept) (trail = kept).keys.push("click");
+      if (kept) {
+        trail = kept;
+        follow("click");
+      }
       else if (hit && hit !== "dayPeriod") kind = hit;
       return;
     }

@@ -394,7 +394,10 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
   // known (a click just inside the year's right edge, which isn't placed; Backspace), then a hundred
   // clicks on AM/PM each with 0 (AM/PM takes no digit), then a click on the year and 2027. Written as
   // 2027-12-02T08:15:37. Every keydown, input and mousedown is timed from the window's capture to its
-  // bubble, which is Grove's handling of it (and the field's own).
+  // bubble, which is Grove's handling of it (and the field's own); leaving, from blur's capture to the
+  // focusout after it. Review r18: then Up fifty times with nothing clicked, the field changing each time:
+  // the trail decided past the budget isn't played again for each (no replay runs), and what the field
+  // shows then is written.
   {
     await open('RY hundred.md', 'when: 2026-12-02T08:15:37');
     const spans = Object.fromEntries((await run((selector) => import('/src/editor/dateTyping.ts').then(({ partSpans }) => partSpans(document.querySelector(selector), true)), field('datetime'))).map((p) => [p.type, p]));
@@ -402,9 +405,9 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     const y = r.y + r.h / 2;
     await run(() => {
       window.__ryTimes = [];
-      for (const type of ['keydown', 'input', 'mousedown']) {
+      for (const [type, end] of [['keydown', 'keydown'], ['input', 'input'], ['mousedown', 'mousedown'], ['blur', 'focusout']]) {
         window.addEventListener(type, () => { window.__ryStart = performance.now(); }, true);
-        window.addEventListener(type, () => { window.__ryTimes?.push(performance.now() - window.__ryStart); });
+        window.addEventListener(end, () => { window.__ryTimes?.push(performance.now() - window.__ryStart); });
       }
     });
     await tap({ x: spans.year.right - 1, y });
@@ -418,13 +421,19 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     await type('2027');
     await sleep(200);
     const mid = await run((selector) => { const i = document.querySelector(selector); return { shows: i.value, greyed: i.classList.contains('is-partial') }; }, field('datetime'));
-    const out = await run(() => import('/src/editor/dateTyping.ts').then(({ replay }) => replay.out));
-    const times = await run(() => window.__ryTimes.slice().sort((a, b) => b - a));
+    const replay = () => run(() => import('/src/editor/dateTyping.ts').then(({ replay }) => replay && { out: replay.out, runs: replay.runs }));
+    const was = await replay();
+    for (let i = 0; i < 50; i++) await press('ArrowUp');
+    await sleep(200);
+    const stepped = await run((selector) => { const i = document.querySelector(selector); return { shows: i.value, greyed: i.classList.contains('is-partial') }; }, field('datetime'));
+    const now = await replay();
     await tap({ x: 900, y: 600 });
-    const after = await saved('RY hundred.md', 'when', '2027-12-02T08:15:37');
-    console.log(`a hundred clicks with 0 while the year is blank, then 2027: ${times.length} events, slowest ${times.slice(0, 5).map((t) => t.toFixed(1)).join(', ')}ms`);
-    check(blank === '' && mid.shows === '2027-12-02T08:15:37' && !mid.greyed && out && after === '2027-12-02T08:15:37' && times[0] < 16,
-      `the year cleared, a hundred clicks on AM/PM each with 0, then 2027: past the replay's budget (${out}), not greyed, written (blank: '${blank}', typed: ${JSON.stringify(mid)}, saved: ${after}), every event handled within a frame (slowest ${times[0]?.toFixed(1)}ms)`);
+    await sleep(300);
+    const times = await run(() => window.__ryTimes.slice().sort((a, b) => b - a));
+    const after = await saved('RY hundred.md', 'when', stepped.shows);
+    console.log(`a hundred clicks with 0 while the year is blank, then 2027, then Up fifty times: ${times.length} events, slowest ${times.slice(0, 5).map((t) => t.toFixed(1)).join(', ')}ms`);
+    check(blank === '' && mid.shows === '2027-12-02T08:15:37' && !mid.greyed && stepped.shows !== mid.shows && !stepped.greyed && after === stepped.shows && was?.out && typeof was.runs === 'number' && now?.runs === was.runs && times[0] < 16,
+      `the year cleared, a hundred clicks on AM/PM each with 0, then 2027, then Up fifty times: written as shown (blank: '${blank}', typed: ${JSON.stringify(mid)}, stepped: ${JSON.stringify(stepped)}, saved: ${after}), past the replay's budget with no replay during the steps (${JSON.stringify(was)} then ${JSON.stringify(now)}), every event handled within a frame, leaving too (slowest ${times[0]?.toFixed(1)}ms)`);
     await run(() => { window.__ryTimes = null; });
   }
 

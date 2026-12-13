@@ -1124,8 +1124,9 @@ describe("typing a date as digits", () => {
     // The work a key costs is bounded. The year cleared, then clicks each with a digit (on AM/PM, which takes
     // none), then a click and 2027 in the year: written, no key taking long. A hundred clicks each with 0
     // run past the replay's budget (review r17): not knowing every way isn't a sign the edit is wrong, so
-    // it is still written.
-    for (const [pairs, digits] of [[12, "0123456789"], [40, "0123456789"], [100, "0"]] as const) {
+    // it is still written. Then Up fifty times with nothing clicked (review r18): the trail is decided once,
+    // so no step plays it again, each step stays quick, and the stepped value is written.
+    for (const [pairs, digits] of [[10, "0123456789"], [40, "0123456789"], [100, "0"], [195, "0"]] as const) {
       test(`${pairs} clicks with a digit while the field has no value, then the year: each key quick, written`, () => {
         const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
         c.key("Backspace", "", true);
@@ -1143,13 +1144,19 @@ describe("typing a date as digits", () => {
         timed(() => c.click());
         timed(() => c.key("Escape"));
         for (const [digit, shows] of [["2", "0002"], ["0", "0020"], ["2", "0202"], ["7", "2027"]]) timed(() => c.key(digit, `${shows}-12-02T08:15:37`, true));
-        console.log(`${pairs} clicks with a digit, then the year: slowest key ${slowest.toFixed(1)}ms`);
-        expect(slowest).toBeLessThan(50);
-        // Twelve are worked out way by way; a hundred run past the budget (forty do too, with every way counted).
-        if (pairs !== 40) expect(replay.out).toBe(pairs === 100);
         expect(c.partial()).toBe(false);
-        c.blur();
-        expect(c.written).toEqual(["2027-12-02T08:15:37"]);
+        // Ten are worked out way by way; a hundred and more run past the budget (forty do too, with every way
+        // counted). 195 is near the keys a trail keeps (600): the most a replay past the budget walks.
+        const out = replay?.out;
+        const runs = replay?.runs;
+        for (let year = 2028; year < 2078; year++) timed(() => c.key("ArrowUp", `${year}-12-02T08:15:37`));
+        timed(() => c.blur());
+        console.log(`${pairs} clicks with a digit, then the year, then Up fifty times: slowest event ${slowest.toFixed(1)}ms`);
+        expect(c.written).toEqual(["2077-12-02T08:15:37"]);
+        expect(slowest).toBeLessThan(50);
+        if (pairs !== 40) expect(out).toBe(pairs >= 100);
+        expect(runs).toBeTypeOf("number");
+        expect(replay.runs).toBe(runs);
       });
     }
     // Past the budget (set to nothing here, so every replay is): each part by what it may come to in any way.
@@ -1200,6 +1207,28 @@ describe("typing a date as digits", () => {
         c.blur();
         expect(c.written).toEqual(["2026-01-05T08:15:37"]);
       }));
+    // Past the keys a trail keeps (set to ten here): which way they went isn't worked out, so every part is
+    // wrong and leaving goes back.
+    test("a trail longer than the keys kept: every part wrong, nothing written", () => {
+      const was = replay.keys;
+      replay.keys = 10;
+      try {
+        const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+        c.key("Backspace", "", true);
+        for (let i = 0; i < 6; i++) {
+          c.click();
+          c.key("Escape");
+        }
+        c.click();
+        c.key("Escape");
+        for (const shows of ["0002", "0020", "0202", "2027"]) c.key(shows.slice(-1), `${shows}-12-02T08:15:37`, true);
+        expect(c.partial()).toBe(true);
+        c.blur();
+        expect([c.input.value, c.written]).toEqual(["2026-12-02T08:15:37", []]);
+      } finally {
+        replay.keys = was;
+      }
+    });
     test("a full month, Right (the field may have moved on by itself), the day cleared, 05: written", () => {
       const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
       c.click();
