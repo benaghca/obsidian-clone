@@ -373,18 +373,60 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
       `1 in the day of 2026-12-05, Right, Backspace, Left, 05, then ${year} in the year the field moved to: ${short ? 'greyed, nothing written, leaving goes back' : `one write, ${want}, on leaving`} (blank: '${blank}', typed: ${JSON.stringify(mid)}, after: ${JSON.stringify(after)})`);
   }
 
-  // Review r15/r16: a click on a whole value is told by where it lands, from the parts measured in the
-  // field's font (partSpans), checked against where each part is found without it (spanChecks, below). A
-  // datetime and a date; nothing measured, so a click not placed, for a year before 1000 (the field draws
-  // 0001, Intl writes 1) or a field given a lang of its own (Chromium draws it in the browser's locale all
-  // the same). The browser in en-GB is at the end.
+  // Review r15-r17: a click on a whole value is told by where it lands, from the parts measured in the
+  // field's font (partSpans), checked against where each part is found without it (spanChecks, below): a
+  // datetime, a date, and a year before 1000 (the field draws 0001, measured so). Nothing is measured, so a
+  // click isn't placed, for a field given a lang of its own (Chromium draws it in the browser's locale all
+  // the same), or at Grove's zoom of 144% or 69% in the browser preview (CSS zoom, where Chromium's own
+  // clicks don't land where it draws the parts; the app zooms its webview, checked in the real app). The
+  // browser in en-GB is at the end.
   const US = ['month', 'day', 'year', 'hour', 'minute', 'second', 'dayPeriod'];
   await spanChecks({ run, send, press, check, move }, [
     ['RY spans when', 'when: 2026-12-02T08:01:37', 'datetime', '', US, true],
     ['RY spans due', 'due: 2026-12-02', 'date', '', ['month', 'day', 'year'], true],
     ['RY spans lang', 'when: 2026-12-02T08:01:37', 'datetime', 'en-GB', US, false],
-    ['RY spans short', 'when: 0001-12-02T08:01:37', 'datetime', '', US, false],
+    ['RY spans short', 'when: 0001-12-02T08:01:37', 'datetime', '', US, true],
+    ['RY spans zoom in', 'when: 2026-12-02T08:01:37', 'datetime', '', null, false, 2],
+    ['RY spans zoom out', 'when: 2026-12-02T08:01:37', 'datetime', '', null, false, -2],
   ]);
+
+  // Review r17: past the replay's budget, in the real interaction path. The year cleared from a part not
+  // known (a click just inside the year's right edge, which isn't placed; Backspace), then a hundred
+  // clicks on AM/PM each with 0 (AM/PM takes no digit), then a click on the year and 2027. Written as
+  // 2027-12-02T08:15:37. Every keydown, input and mousedown is timed from the window's capture to its
+  // bubble, which is Grove's handling of it (and the field's own).
+  {
+    await open('RY hundred.md', 'when: 2026-12-02T08:15:37');
+    const spans = Object.fromEntries((await run((selector) => import('/src/editor/dateTyping.ts').then(({ partSpans }) => partSpans(document.querySelector(selector), true)), field('datetime'))).map((p) => [p.type, p]));
+    const r = await rect(field('datetime'));
+    const y = r.y + r.h / 2;
+    await run(() => {
+      window.__ryTimes = [];
+      for (const type of ['keydown', 'input', 'mousedown']) {
+        window.addEventListener(type, () => { window.__ryStart = performance.now(); }, true);
+        window.addEventListener(type, () => { window.__ryTimes?.push(performance.now() - window.__ryStart); });
+      }
+    });
+    await tap({ x: spans.year.right - 1, y });
+    await press('Backspace');
+    const blank = await run((selector) => document.querySelector(selector).value, field('datetime'));
+    for (let i = 0; i < 100; i++) {
+      await tap({ x: (spans.dayPeriod.left + spans.dayPeriod.right) / 2, y });
+      await type('0');
+    }
+    await tap({ x: (spans.year.left + spans.year.right) / 2, y });
+    await type('2027');
+    await sleep(200);
+    const mid = await run((selector) => { const i = document.querySelector(selector); return { shows: i.value, greyed: i.classList.contains('is-partial') }; }, field('datetime'));
+    const out = await run(() => import('/src/editor/dateTyping.ts').then(({ replay }) => replay.out));
+    const times = await run(() => window.__ryTimes.slice().sort((a, b) => b - a));
+    await tap({ x: 900, y: 600 });
+    const after = await saved('RY hundred.md', 'when', '2027-12-02T08:15:37');
+    console.log(`a hundred clicks with 0 while the year is blank, then 2027: ${times.length} events, slowest ${times.slice(0, 5).map((t) => t.toFixed(1)).join(', ')}ms`);
+    check(blank === '' && mid.shows === '2027-12-02T08:15:37' && !mid.greyed && out && after === '2027-12-02T08:15:37' && times[0] < 16,
+      `the year cleared, a hundred clicks on AM/PM each with 0, then 2027: past the replay's budget (${out}), not greyed, written (blank: '${blank}', typed: ${JSON.stringify(mid)}, saved: ${after}), every event handled within a frame (slowest ${times[0]?.toFixed(1)}ms)`);
+    await run(() => { window.__ryTimes = null; });
+  }
 
   // Review r10: the page reloaded (the browser's own reload, so its beforeunload) with 15 typed into a
   // date's day, the field still focused: the date goes to the note's write before the page is gone. The
@@ -445,23 +487,37 @@ async function spanChecks({ run, send, press, check, move }, cases) {
     }, path, line);
     await sleep(400);
   };
-  for (const [name, line, type, lang, want, measured] of cases) {
+  for (const [name, line, type, lang, want, measured, zoom = 0] of cases) {
+    // Grove's zoom level, as the browser preview applies it (CSS zoom on the page; the app zooms its webview).
+    // The zoom is applied a moment after the setting; the page is measured once it is.
+    if (zoom) { await run((zoom) => settings.set('appearance.json', 'zoomLevel', zoom), zoom); await sleep(1000); }
+    const factor = 1.2 ** zoom;
     await open(`${name}.md`, line);
     if (lang) await run((selector, lang) => { document.querySelector(selector).lang = lang; }, field(type), lang);
     await sleep(200);
     const spans = await run((selector, seconds) => import('/src/editor/dateTyping.ts').then(({ partSpans }) => partSpans(document.querySelector(selector), seconds)), field(type), type === 'datetime');
-    const r = await rect(field(type));
+    let r = await rect(field(type));
     const value = () => run((selector) => document.querySelector(selector)?.value ?? null, field(type));
     const start = await value();
     const pick = (v) => { const m = /^(\d+)-(\d+)-(\d+)(?:T(\d+):(\d+)(?::(\d+))?)?/.exec(v) ?? []; return { year: m[1], month: m[2], day: m[3], hour: m[4] && String(+m[4] % 12), minute: m[5], second: m[6], dayPeriod: m[4] && String(+m[4] >= 12) }; };
     const hits = [];
-    for (let x = Math.round(r.x) + 24; x < Math.min(r.x + r.w - 2, r.x + 260); x += 3) {
+    // Zoomed (CSS zoom): only that nothing is measured; Chromium's own clicks there don't match its drawing.
+    if (want) for (let x = Math.round(r.x + 24 * factor); x < Math.min(r.x + r.w - 2, r.x + 260 * factor); x += 3) {
       await tap({ x, y: r.y + r.h / 2 });
       await press('ArrowUp');
       const [a, b] = [pick(start), pick(await value())];
       const got = Object.keys(a).filter((k) => a[k] !== b[k]).join('+');
       if (got) await press('ArrowDown');
-      if (await value() !== start) { await press('Escape'); await tap({ x: 900, y: 600 }); await open(`${name}.md`, line); if (lang) await run((selector, lang) => { document.querySelector(selector).lang = lang; }, field(type), lang); }
+      if (await value() !== start) {
+        await press('Escape');
+        await tap({ x: 900, y: 600 });
+        await open(`${name}.md`, line);
+        if (lang) await run((selector, lang) => { document.querySelector(selector).lang = lang; }, field(type), lang);
+        await sleep(300);
+        const again = await rect(field(type));
+        if (Math.abs(again.x - r.x) > 0.5 || Math.abs(again.y - r.y) > 0.5) console.log(`${name}: the field moved after reopening, ${JSON.stringify(r)} to ${JSON.stringify(again)}`);
+        r = again;
+      }
       hits.push([x, got]);
     }
     await tap({ x: 900, y: 600 });
@@ -469,10 +525,11 @@ async function spanChecks({ run, send, press, check, move }, cases) {
     // A click that stepped two parts at once (a week: the calendar's own button, left of the parts) is on none.
     const order = hits.reduce((seen, [, got]) => (got && !got.includes('+') && got !== seen.at(-1) ? [...seen, got] : seen), []);
     const inside = (spans ?? []).map((span) => [span.type, hits.filter(([x]) => x > span.left + 2 && x < span.right - 2).map(([, got]) => got)]);
-    check(JSON.stringify(order) === JSON.stringify(want) && (measured
+    check((!want || JSON.stringify(order) === JSON.stringify(want)) && (measured
       ? JSON.stringify((spans ?? []).map((span) => span.type)) === JSON.stringify(want) && inside.every(([type, got]) => got.length && got.every((g) => g === type))
       : spans === null),
-      `${name}: ${type}${lang ? ` (lang ${lang})` : ''} ${start}: parts found by clicking across the field ${JSON.stringify(order)}; ${measured ? `measured the same, and every click well inside a measured part stepped it (${JSON.stringify(inside)})` : `nothing measured (${JSON.stringify(spans)})`}`);
+      `${name}: ${type}${lang ? ` (lang ${lang})` : ''}${zoom ? ` at ${Math.round(factor * 100)}% (${await run(() => document.documentElement.style.zoom)})` : ''} ${start}: parts found by clicking across the field ${JSON.stringify(order)}; ${measured ? `measured the same, and every click well inside a measured part stepped it (${JSON.stringify(inside)})` : `nothing measured (${JSON.stringify(spans)})`}`);
+    if (zoom) { await run(() => settings.set('appearance.json', 'zoomLevel', 0)); await sleep(1000); }
   }
 }
 

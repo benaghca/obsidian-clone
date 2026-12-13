@@ -94,6 +94,13 @@ note "Twoclick4" "when: 2026-12-02T08:15:37"
 note "Spread" "when: 2026-12-02T08:15:37"
 note "Earlyyear" "when: 0001-12-02T08:15:37"
 note "Gbdayclick" "when: 2026-12-02T08:01:37"
+note "Hundred" "when: 2026-12-02T08:15:37"
+note "Earlyday" "when: 0001-12-02T08:01:37"
+note "Dayedge" "when: 2026-12-02T08:01:37"
+note "Zoomday" "when: 2026-12-02T08:01:37"
+note "Zoomminute" "when: 2026-12-02T08:01:37"
+note "Zoomoutday" "when: 2026-12-02T08:01:37"
+note "Zoomoutminute" "when: 2026-12-02T08:01:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
 printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
@@ -147,7 +154,7 @@ pointer move 1000 700; sleep 0.5
 shot typed-open
 if [ -n "${LOCATE:-}" ]; then echo "located; stopping"; exit 0; fi
 # The field's parts (MM/DD/YYYY here) on the first property row, and a place in the body to click away to.
-MONTH="636 212" DAY="658 212" YEAR="690 212" HOUR="723 212" MINUTE="745 212" ICON="615 212" AWAY="900 500"
+MONTH="636 212" DAY="658 212" YEAR="690 212" HOUR="723 212" MINUTE="745 212" AMPM="790 212" ICON="615 212" AWAY="900 500"
 # One case: open the note, click a part, Escape for the calendar, then the keys (one wtype keyboard,
 # kept connected while the shot is taken), then a click away; the saved value is read from disk.
 case_() {
@@ -405,6 +412,89 @@ check Spread 2027-01-02T03:04:37 when
 # Review r16: a year before 1000. The field draws 0001 (Intl writes 1), so Grove measures nothing and the
 # click on the hour isn't placed; 11 typed there is the hour's.
 case_ Earlyyear "$HOUR" "-d 120 11" when; check Earlyyear 0001-12-02T11:15:37 when
+# Review r17: past the replay's budget. The year cleared from a part not known (a click on the year, then
+# one within 2px of its left edge, which Grove doesn't place; Backspace), then a hundred clicks on AM/PM,
+# each with Escape and 0 (AM/PM takes no digit), then a click on the year and 2027. Not knowing every way
+# isn't a sign the edit is wrong: nothing written before leaving, then 2027-12-02T08:15:37.
+open Hundred
+tap $YEAR; sleep 1.2
+wt -k Escape; sleep 0.6
+# One keyboard for the whole edit (WebKitGTK focuses a part on a click at its edge only while the field
+# keeps its keyboard), the clicks timed against its start: the edge click at 0.5s, Escape 1.5s, Backspace
+# 1.8s; then every 2s from 4s on an Escape and 0.3s later a 0, each about a second after the click on AM/PM before it.
+keys=(-k Escape -s 1500 -k Escape -s 300 -k BackSpace -s 2200)
+for i in $(seq 100); do keys+=(-k Escape -s 300 0 -s 1700); done
+keys+=(-s 1000 -k Escape -s 300 -d 120 2027 -s 6000 -k Shift_L)
+wt "${keys[@]}" & typing=$!
+T0=$EPOCHREALTIME
+at() { local d; d=$(awk -v t="$1" -v s="$T0" -v n="$EPOCHREALTIME" 'BEGIN { d = s + t - n; print (d > 0 ? d : 0) }'); sleep "$d"; }
+at 0.5; tap 674 212
+at 2.4; shot Hundred-cleared
+for i in $(seq 100); do at "$(( 2 * i )).8"; tap $AMPM; if [ "$i" = 1 ]; then shot Hundred-clicked; fi; done
+at 203.7; tap $YEAR
+at 207.5; shot Hundred-typed
+mid Hundred "before leaving" 2026-12-02T08:15:37 when
+wait $typing
+tap $AWAY; sleep 1.2
+shot Hundred-away
+check Hundred 2027-12-02T08:15:37 when
+# Review r17: Dayclick on a year before 1000. The field draws 0001 and Grove measures the year so, so the
+# click back on the day is placed: December 1 of year 1, written on leaving.
+open Earlyday
+tap $DAY; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -k BackSpace -d 120 0 -s 3000 -k Escape -s 600 -k BackSpace -d 120 1 -s 6000 -k Shift_L & typing=$!
+sleep 1.5
+tap $DAY; sleep 3
+shot Earlyday-typed
+mid Earlyday "before leaving" 0001-12-02T08:01:37 when
+wait $typing
+tap $AWAY; sleep 1.2
+shot Earlyday-away
+check Earlyday 0001-12-01T08:01:37 when
+# Review r17: Dayclick with the click back on the day within 2px of its left edge, which Grove doesn't
+# place. The 1 may be the day's or the minutes' (already 01), and one of those leaves the day as it was
+# (begun with 0), so it stays wrong: nothing written, and leaving goes back to 2026-12-02T08:01:37.
+open Dayedge
+tap $DAY; sleep 1.2
+wt -k Escape; sleep 0.6
+wt -k BackSpace -d 120 0 -s 3000 -k Escape -s 600 -k BackSpace -d 120 1 -s 6000 -k Shift_L & typing=$!
+sleep 1.5
+tap 651 212; sleep 3
+shot Dayedge-typed
+mid Dayedge "before leaving" 2026-12-02T08:01:37 when
+wait $typing
+tap $AWAY; sleep 1.2
+shot Dayedge-away
+check Dayedge 2026-12-02T08:01:37 when
+# Review r17: the app's zoom (Ctrl+= and Ctrl+-, Grove's zoom level; the webview zooms, so the field's parts
+# are drawn and clicked alike). Dayclick and Dayminute at 120% and at 83%, the parts located from
+# screenshots at that zoom: the click back on the day is the day's (December 1, written); on the minutes,
+# the minutes' (the day begun with 0 stays wrong: nothing written).
+zoomed() {
+  local name=$1 again=$2 want=$3
+  open "$name"
+  tap $ZDAY; sleep 1.2
+  wt -k Escape; sleep 0.6
+  wt -k BackSpace -d 120 0 -s 3000 -k Escape -s 600 -k BackSpace -d 120 1 -s 6000 -k Shift_L & typing=$!
+  sleep 1.5
+  tap $again; sleep 3
+  shot "$name-typed"
+  mid "$name" "before leaving" 2026-12-02T08:01:37 when
+  wait $typing
+  tap $AWAY; sleep 1.2
+  shot "$name-away"
+  check "$name" "$want" when
+}
+zoom() { for i in $(seq "$2"); do wt -M ctrl -k "$1" -m ctrl; sleep 1.2; done; sleep 1.5; }
+zoom equal 2
+shot Zoom-120
+ZDAY="687 254"; zoomed Zoomday "$ZDAY" 2026-12-01T08:01:37; zoomed Zoomminute "784 254" 2026-12-02T08:01:37
+zoom minus 4
+shot Zoom-83
+ZDAY="655 177"; zoomed Zoomoutday "$ZDAY" 2026-12-01T08:01:37; zoomed Zoomoutminute "723 177" 2026-12-02T08:01:37
+zoom equal 2
+open Dayclick; shot Zoom-back
 # The calendar driven by keys (each key its own wtype keyboard). While it is open the page gets no key
 # events. Five Tabs, then Down and Right, change nothing; Space then works its previous-month button: the
 # field gets input and change with no key (11/02, then 11/30), a choice, written at once. Return after it

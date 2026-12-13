@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r16 (what each review changed is under "Review r1 fixes" to "Review r16 fixes").
+As of review r17 (what each review changed is under "Review r1 fixes" to "Review r17 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -75,7 +75,7 @@ As of review r16 (what each review changed is under "Review r1 fixes" to "Review
   - Unfinished: Grove goes on at the first blank part.
   - Finished: the draft stays in the field, unsaved, and the field takes the keys itself again. Leaving writes it, or what was typed over it. A part then cleared or typed wrong goes back to the date saved before. A calendar choice is written at once.
 - **A change the field makes itself during a draft** (a key the draft leaves to it, such as Page Up where the field steps a part) hands the draft to the field, as a click does. The part it changed is the field's own; any other part the draft had blank or wrong (a day past its month's end among them) stays wrong, greyed, until set again. The field's own step or AM/PM letter on that part sets it, and so do its digits, or a new draft's. A part cleared in the field and set again is told against the last whole value it held; an AM/PM letter that makes it whole sets AM/PM. A part wrong when a new draft starts (AM/PM shown from the clock, say) stays wrong in it and through a second handoff; a click on that draft goes on at it. WebKitGTK's field does nothing with Page Up here.
-- **The part the field is on** is followed where it can be: learned from a digit, from a click well inside a part of a whole value (where each part is drawn is measured in the field's font, with the 1px either side properties.css gives each part in both engines; not when the value isn't written as the field draws it, such as a year before 1000, doesn't fit the field, or the field has a lang of its own), or the part the field changed at a handoff; kept by Backspace, Delete, a step, a letter or Escape; moved by Left, Right and Tab. Any other click or key, or a part filled (Chromium may move on by itself) loses it, as does a digit after a full part while the field has no value (there is nothing to take over). A digit, step or letter is credited to that part; when it isn't known, to the one part that changed, or the one part showing a digit that changed nothing. Digits typed while the field has no value (another part blank) count for the part it is on. While the part isn't known, every key the field takes is kept; when the field has a value again after having none, the keys are played over the value before them, from each part the field might have been on, moving on after a full part (Chromium) or not (WebKitGTK). A way whose result is the value shown is one the keys may have gone. In it, a part typed is right if what was typed fits (a year with four digits; 13 shown as 12, or a lone 0 shown as 01, is wrong), a part stepped is right, a part not reached keeps what it had. A step may also have been ignored (WebKitGTK and Page Up), so both are tried. The ways are carried forward key by key: where the field is (part, digits typed into it) and, for each part, only what its value comes to in the value shown (not reached, not shown, shown but wrong, right), since a later key sets a part without regard to what it held. A key that sets no part shares the ways it had; a click shares one set for every part. The work is bounded at 40000 ways looked at per replay; past that there is no way. A part wrong in any way is wrong; one right in every way is right; one that some way leaves as it was stays as it was, wrong if it was. With no way at all, every part is wrong. A click while the field has no value is one more key (from it the field may be on any part). When every way ends on the same part, the part is known again.
+- **The part the field is on** is followed where it can be: learned from a digit, from a click well inside a part of a whole value (where each part is drawn is measured in the field's font, with the 1px either side properties.css gives each part in both engines; a year before 1000 measured with four digits, as the field draws it; not when a number isn't two digits, the value doesn't fit the field, the field has a lang of its own, or the field is drawn at another size than its CSS size, as under the browser preview's CSS zoom), or the part the field changed at a handoff; kept by Backspace, Delete, a step, a letter or Escape; moved by Left, Right and Tab. Any other click or key, or a part filled (Chromium may move on by itself) loses it, as does a digit after a full part while the field has no value (there is nothing to take over). A digit, step or letter is credited to that part; when it isn't known, to the one part that changed, or the one part showing a digit that changed nothing. Digits typed while the field has no value (another part blank) count for the part it is on. While the part isn't known, every key the field takes is kept; when the field has a value again after having none, the keys are played over the value before them, from each part the field might have been on, moving on after a full part (Chromium) or not (WebKitGTK). A way whose result is the value shown is one the keys may have gone. In it, a part typed is right if what was typed fits (a year with four digits; 13 shown as 12, or a lone 0 shown as 01, is wrong), a part stepped is right, a part not reached keeps what it had. A step may also have been ignored (WebKitGTK and Page Up), so both are tried. The ways are carried forward key by key: where the field is (part, digits typed into it) and, for each part, only what its value comes to in the value shown (not reached, not shown, shown but wrong, right), since a later key sets a part without regard to what it held. A key that sets no part shares the ways it had; a click shares one set for every part. The work is bounded at 20000 ways looked at, copied or merged per replay. Past that the ways aren't known, which isn't taken as a sign the edit is wrong: the keys are played again keeping, for each part and each thing it may come to, only what the other parts may come to alongside. An outcome that leaves another part not shown in every way is dropped; of the rest, a part wrong in any is wrong, one right in every is right, otherwise as it was; a part with none means no way. That covers more ways than the real ones, so it only errs toward wrong. A part wrong in any way is wrong; one right in every way is right; one that some way leaves as it was stays as it was, wrong if it was. With no way at all, every part is wrong. A click while the field has no value is one more key (from it the field may be on any part). When every way ends on the same part, the part is known again.
 - **The note goes while its date has focus** (Ctrl+Tab or anything else that shows another note in the pane, or Ctrl+W closing a split's last tab): the field is left first, so what was typed is written to that note, or dropped if unfinished. The same for File properties when another pane becomes active, and for any date field when the page itself goes (the browser's `beforeunload`, before its last flush). A field taken off the page any other way writes nothing: its row was replaced because the property changed under it (undo, the file changed on disk).
 - **Keys left to the field:** Ctrl, Alt and Meta chords, Enter and Escape. In WebKitGTK the first digits of a part still go through the field itself, as before.
 - **An empty field** has no value to read a part from, so typing starts at its first part. Leaving it unfinished saves nothing.
@@ -148,9 +148,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r16:
-- **App source:** `dateTyping.ts` +616 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +3/-1.
-- **Tests:** `dateTyping.test.ts` +1330 (new), `test-s1208-ry.mjs` +487 (new), `real-app-date.sh` +596 (new).
+Against `c6fd9f4`, after review r17:
+- **App source:** `dateTyping.ts` +682 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +3/-1.
+- **Tests:** `dateTyping.test.ts` +1383 (new), `test-s1208-ry.mjs` +544 (new), `real-app-date.sh` +686 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -183,9 +183,9 @@ Against `c6fd9f4`, after review r16:
 - **A part cleared in the field and typed again to the very digits it had** is the part the field is on, when that is known (Right to it after a handoff, say). After a click it isn't, and the keys are played from each part the field might be on (below): with 5 in the day and in the minutes, the day set again is right in one way and left as it was in the other, so it stays wrong and leaving goes back. An AM/PM letter needs no such guess: only AM/PM takes a letter.
 - **Digits typed while the field has no value, in a part not known,** are checked by playing the keys over the value before them, not by seeing the part they went into. So:
   - Where the keys fit two places and one leaves a wrong part as it was, that part stays wrong and leaving goes back. Since r15 a click on a whole value is placed by where it lands, so this takes a click the measure can't place: within 2px of a part's edge, or on the text between parts (5 typed there, on a day and minutes both 5, say). Typing with the field known to be on the part sets it.
-  - The click measure assumes the field draws the value as `Intl` writes it in the default locale, in the field's font, each part with 1px either side (pinned in properties.css). It measures nothing when a number isn't written at the width the field draws it (year 4, others 2), the value doesn't fit the field, or the field has a lang (Chromium draws a field in the browser's own locale whatever its lang, or an emulated locale, says; Grove sets no lang). Checked in headless Chromium against every part found by clicking across the field (a datetime, a date, and a datetime in a browser started in en-GB) and in WebKitGTK (the measured boxes drawn over the field; real clicks in en-US and en-GB). A field drawn otherwise in a way these checks don't catch (another font for its parts only) could still place a click on the wrong part. The same default-locale assumption is what the part order Grove types in has always rested on.
+  - The click measure assumes the field draws the value as `Intl` writes it in the default locale, in the field's font, each part with 1px either side (pinned in properties.css), a year with four digits. It measures nothing when another number isn't two digits, the value doesn't fit the field, the field has a lang (Chromium draws a field in the browser's own locale whatever its lang, or an emulated locale, says; Grove sets no lang), or the field is drawn at another size than its CSS size (the browser preview's CSS zoom, where Chromium's own clicks don't land where it draws the parts). Checked in headless Chromium against every part found by clicking across the field (a datetime, a date, year 0001, and a datetime in a browser started in en-GB) and in WebKitGTK (the measured boxes drawn over the field; real clicks in en-US, en-GB, year 0001, and at the app's zoom of 120% and 83%). A field whose layout and Intl's default locale differ in part order isn't detected (the width checks can't see it). A field drawn otherwise in a way these checks don't catch (another font for its parts only) could still place a click on the wrong part. The same default-locale assumption is what the part order Grove types in has always rested on.
   - A click on a field with no whole value isn't placed (a blank part is drawn as each engine likes): it is one more key in the replay, from which the field may be on any part.
-  - A replay past 40000 ways looked at gives up: every part is wrong and leaving goes back. Forty clicks each with a digit, then the year, stay well inside it (written, under 3ms a key in the unit run).
+  - Past the replay's budget the per-part answer can be more cautious than the full replay: it may keep a part wrong (and leaving go back) where working out every way would have cleared it. A hundred clicks each with a digit, then the year, are written; the slowest handled event in real Chromium took a few milliseconds.
   - The field's own handling is modelled: Backspace and Delete blank a part, Up, Down, Page Up, Page Down, Home and End set it, Left, Right, Tab and a separator after digits move, a part's digits are kept until the part is left. A field that does otherwise (a separator with no digits before it moving on) matches no way, so every part is wrong and leaving goes back.
   - A part cleared before the part stopped being known (Backspace with the part known, then a click) isn't in the keys; set again after the click, it matches no way either.
   - In WebKitGTK, Right after a full part counts as not known too, since Chromium's field may have moved on by itself.
@@ -1041,3 +1041,68 @@ The three blockers had one cause: the first version read its own seeded and clam
 - Screenshots the run rewrote were restored.
 
 **Integration (not done now, as asked):** `package.json`'s test line conflicts with main. Keep every test command from both sides, as listed under "Review r6 fixes".
+
+## Review r17 fixes (Codex, 3d201caf: FAIL)
+
+**Blocker: running out of the replay's budget threw away a valid edit.**
+- **The path (`when: 2026-12-02T08:15:37`):** the year cleared from a part not known, then a hundred times a click on AM/PM and a 0 (AM/PM takes no digit) while the year is blank, then a click on the year and 2027. That is 2027-12-02T08:15:37.
+  - At the end of the budget, every part was marked wrong, so leaving went back.
+  - In the real app it did: Hundred (new) on 3d201caf kept 2026-12-02T08:15:37.
+- **Fixed: past the budget, the ways aren't known; that isn't proof the edit is wrong.**
+  - The exact replay runs as before, within the budget (below).
+  - If the budget runs out, a second, bounded replay decides instead. For each place the field may be, and for each part and each thing it may come to (left as it was, not shown, shown but wrong, right), it keeps only what each other part may come to alongside it, as four bits.
+    - This is a fixed amount per place, however many keys come.
+    - An outcome that leaves another part not shown in every way is dropped.
+    - Of the rest, a part wrong in any outcome is wrong, and one right in every outcome is right; otherwise it stays as it was.
+    - A part with no outcome left means no way at all, so every part is wrong.
+  - Pairs don't keep a third part together, so this covers more ways than the real ones. It can only err toward wrong (a part kept wrong, leaving goes back), never toward writing a value the keys couldn't give. Two forced-fallback unit tests check this both ways: the r15 Page Up keys (still wrong, nothing written) and the Twoclick4 keys (written).
+- **Real app, Hundred (new):**
+  - The year is cleared: a click on the year, Escape, then on one keyboard a click 1px inside the year's left edge (Grove doesn't place it), Escape, Backspace. The shot shows the year blank and highlighted.
+  - Then a hundred clicks on AM/PM, each followed by Escape and a 0, then the year and 2027. The clicks are timed against the keyboard's start, so a hundred cycles don't drift.
+  - Nothing is written before leaving. On leaving, 2027-12-02T08:15:37 is written.
+  - A finding while building it: in WebKitGTK, a click at a part's edge only focuses that part while one keyboard stays connected. With separate short wtype calls, no part was focused, so Backspace did nothing and the year was never cleared (my first two runs).
+- **Unit:** the long-edit fixture now runs 12, 40 and 100 pairs. The 100-pair run goes past the budget, is written, and its slowest key is under 50ms.
+- **Headless Chromium (new, "RY hundred"):** the same path with real clicks and keys. It goes past the budget, isn't greyed, and is saved as 2027-12-02T08:15:37.
+
+**Should-fix 1: click placement assumed unscaled geometry and matching locales.**
+- **CSS zoom (the browser preview's zoom):** `partSpans` now measures nothing when the field is drawn at another size than its CSS size (box width against CSS width, more than 0.5px apart). No click is placed.
+  - Why not scale the measure: under CSS zoom, Chromium's own clicks in the date field don't land where it draws the parts. In probes at 144%, part targets were about 5px off, and parts after the year didn't take clicks at all. No measure of the drawing would place those clicks right.
+  - Headless Chromium checks zoom in and zoom out (Grove's zoom level ±2): nothing measured.
+- **The desktop app's zoom is the webview's own** (Ctrl+= and Ctrl+-). It scales the drawing and the clicks alike, and the CSS size matches, so measuring goes on.
+  - Real clicks at 120% and 83% (parts located from screenshots at each zoom):
+    - Zoomday and Zoomoutday: Dayclick, with the click back on the day placed, written as December 1.
+    - Zoomminute and Zoomoutminute: the click on the minutes, placed there, so the day begun with 0 stays wrong and nothing is written.
+- **Year 0001:** the year is measured as four digits, as both engines draw it.
+  - **Real app, Earlyday (new):** Dayclick on `when: 0001-12-02T08:01:37`. The click back on the day is placed, and 0001-12-01T08:01:37 is written. This is the review's lost-repair path.
+  - Chromium's short-year check now expects the measure, and it matches the parts found by clicking.
+- **The ambiguous fallback, exercised:** Real app, Dayedge (new). This is Dayclick, but the click back on the day lands 1px inside its left edge, which Grove doesn't place. The 1 may be the day's or the minutes' (already 01), and one of those ways leaves the day begun with 0. So it stays wrong: nothing is written, and leaving goes back. This is the intended cautious answer, kept under Known gaps.
+- **Part order differing between the field and Intl at similar width** still isn't detected; it's kept under Known gaps. I tried a rule that refuses a placement contradicted by later keys, and dropped it: it couldn't be shown safe in every case.
+
+**Should-fix 2: the budget didn't count all the work, and settling is synchronous.**
+- **Counted now (budget 20000 per replay, down from 40000):**
+  - every way scanned by a click's union;
+  - the copy when a group first takes ways from another;
+  - every way merged, or rewritten by a key that sets a part;
+  - each group as it is expanded;
+  - each way in the final evaluation.
+- The budget is checked per group, not per key, and the replay stops as soon as it runs out. The fallback is a fixed amount of work per place per key.
+- **Measured in the real interaction path:** in headless Chromium, timing listeners (capture and bubble) on keydown, input and mousedown ran during the hundred-click edit. Across 212 events the slowest took 5.8ms; the test fails above 16ms (one frame). The unit limit per key dropped from 100ms to 50ms. The 40-pair trail, which runs out of the budget part way, stays under it too.
+- Settling is still synchronous. It is bounded by the budget, and the measurement above is the evidence that it doesn't hitch.
+
+**Tests, before and after (new tests copied onto a 3d201caf tree):**
+- **`dateTyping.test.ts` (86 tests):** all pass now.
+  - 4 fail on 3d201caf: 12 and 100 pairs and the two forced-fallback tests. All four stop on reading `replay`, which 3d201caf doesn't export (`replay.out` is checked before the value), so the unit run doesn't show the old behaviour. The real app does (below).
+- **`test-s1208-ry.mjs` (headless Chromium, 42 checks):** all pass now.
+  - On 3d201caf: short year, zoom in and zoom out fail, and the hundred block stops with an error because there is no `replay`.
+- **`real-app-date.sh` (WebKitGTK, private headless sway, 117 checks):**
+  - All pass now: `/tmp/grove-s1208-ry-app.v9gWxH`.
+  - On 3d201caf, Hundred and Earlyday fail (115 pass): `/tmp/grove-s1208-ry-app.5xTNSO`. In Hundred the shots show the year blank, then every part greyed after 2027, and the old value back on leaving.
+  - The zoom cases and Dayedge pass on both, as expected: the webview's zoom was already fine, and Dayedge's answer is unchanged.
+
+**Full run after r17:** tsc passes. 116 of the 122 test and posttest commands pass, `vitest run` and `test-s1208-ry.mjs` among them.
+- `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math` and `test-web-embeds` fail; they also fail on main.
+- `test-drawing` failed in the full run (a wait for an offset embed to fit timed out). It passes alone, 21 checks.
+- Screenshots the run rewrote were restored.
+
+**Integration (not done now, as asked):** `package.json`'s test line conflicts with main. Keep every test command from both sides, as listed under "Review r6 fixes".
+- **Cleanup:** sway, the app, Vite and the pointer were stopped by the scripts.

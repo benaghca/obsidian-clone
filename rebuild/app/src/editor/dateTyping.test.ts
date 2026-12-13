@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { full, partOrder, typeDates } from "./dateTyping";
+import { full, partOrder, replay, typeDates } from "./dateTyping";
 
 type Listener = (e: never) => void;
 const ORDER = ["month", "day", "year"] as const;
@@ -1121,11 +1121,12 @@ describe("typing a date as digits", () => {
       c.blur();
       expect(c.written).toEqual(["2027-01-02T03:04:37"]);
     });
-    // The work a key costs is bounded (40000 ways looked at; past that the replay gives up: every part
-    // wrong, leaving goes back). The year cleared, then clicks each with a digit (on AM/PM, which takes
-    // none), then 2027 in the year: worked out and written, no key taking more than a few milliseconds.
-    for (const [pairs, kept] of [[12, true], [40, true]] as const) {
-      test(`${pairs} clicks with a digit while the field has no value, then the year: each key quick, ${kept ? "written" : "not written"}`, () => {
+    // The work a key costs is bounded. The year cleared, then clicks each with a digit (on AM/PM, which takes
+    // none), then a click and 2027 in the year: written, no key taking long. A hundred clicks each with 0
+    // run past the replay's budget (review r17): not knowing every way isn't a sign the edit is wrong, so
+    // it is still written.
+    for (const [pairs, digits] of [[12, "0123456789"], [40, "0123456789"], [100, "0"]] as const) {
+      test(`${pairs} clicks with a digit while the field has no value, then the year: each key quick, written`, () => {
         const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
         c.key("Backspace", "", true);
         let slowest = 0;
@@ -1136,17 +1137,69 @@ describe("typing a date as digits", () => {
         };
         for (let i = 0; i < pairs; i++) {
           timed(() => c.click());
-          timed(() => c.key(String(i % 10), "", false));
+          timed(() => c.key("Escape"));
+          timed(() => c.key(digits[i % digits.length], "", false));
         }
         timed(() => c.click());
+        timed(() => c.key("Escape"));
         for (const [digit, shows] of [["2", "0002"], ["0", "0020"], ["2", "0202"], ["7", "2027"]]) timed(() => c.key(digit, `${shows}-12-02T08:15:37`, true));
         console.log(`${pairs} clicks with a digit, then the year: slowest key ${slowest.toFixed(1)}ms`);
-        expect(slowest).toBeLessThan(100);
-        expect(c.partial()).toBe(!kept);
+        expect(slowest).toBeLessThan(50);
+        // Twelve are worked out way by way; a hundred run past the budget (forty do too, with every way counted).
+        if (pairs !== 40) expect(replay.out).toBe(pairs === 100);
+        expect(c.partial()).toBe(false);
         c.blur();
-        expect(c.written).toEqual(kept ? ["2027-12-02T08:15:37"] : []);
+        expect(c.written).toEqual(["2027-12-02T08:15:37"]);
       });
     }
+    // Past the budget (set to nothing here, so every replay is): each part by what it may come to in any way.
+    // 13 typed in the month still makes it wrong; four clicks then 05 in the day are still written.
+    const pastBudget = (fn: () => void) => {
+      const was = replay.budget;
+      replay.budget = 0;
+      try {
+        fn();
+      } finally {
+        replay.budget = was;
+      }
+    };
+    test("past the replay's budget: 13 in the cleared month, Page Up ignored, Right, 05: still wrong, nothing written", () =>
+      pastBudget(() => {
+        const c = clock("2026-12-02T08:13:37", new Date(2026, 11, 10, 8, 15));
+        c.click();
+        c.key("Backspace", "", true);
+        c.key("ArrowRight");
+        c.key("Backspace", "", true);
+        c.key("ArrowLeft");
+        c.key("1", "", true);
+        c.key("3", "", true);
+        c.key("PageUp");
+        c.key("ArrowRight");
+        c.key("0", "2026-12-01T08:13:37", true);
+        c.key("5", "2026-12-05T08:13:37", true);
+        expect(c.partial()).toBe(true);
+        c.blur();
+        expect([c.input.value, c.written]).toEqual(["2026-12-02T08:13:37", []]);
+      }));
+    test("past the replay's budget: 1 in the month, four clicks while the day is blank, 05: written as January 5", () =>
+      pastBudget(() => {
+        const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+        c.click();
+        c.key("Backspace", "", true);
+        c.key("ArrowRight");
+        c.key("Backspace", "", true);
+        c.key("ArrowLeft");
+        c.key("1", "", true);
+        for (let i = 0; i < 4; i++) {
+          c.click();
+          c.key("Escape");
+        }
+        c.key("0", "2026-01-01T08:15:37", true);
+        c.key("5", "2026-01-05T08:15:37", true);
+        expect(c.partial()).toBe(false);
+        c.blur();
+        expect(c.written).toEqual(["2026-01-05T08:15:37"]);
+      }));
     test("a full month, Right (the field may have moved on by itself), the day cleared, 05: written", () => {
       const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
       c.click();

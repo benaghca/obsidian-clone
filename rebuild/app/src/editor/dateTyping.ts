@@ -36,6 +36,9 @@ export const full = (kind: Num, digits: string, h12: boolean) => {
 };
 const days = (year: number, month: number) => new Date(Date.UTC(year, month, 0)).getUTCDate();
 
+/** How much work working out a trail of keys may take (ways looked at, copied or merged), per replay. */
+export const replay = { budget: 20000, out: false };
+
 const fieldFormat = (time: boolean, seconds: boolean, lang?: string) =>
   new Intl.DateTimeFormat(lang || undefined, {
     year: "numeric",
@@ -56,9 +59,13 @@ export function partOrder(time: boolean, seconds: boolean, lang?: string): { kin
 
 /**
  * Where each part of the field's whole value is drawn, left to right on screen: the value as this locale
- * writes it, measured in the field's font from the left of its content box, each part with the 1px either
- * side properties.css gives it (both engines draw the parts there, in that font). Null with no whole value (a blank part is drawn as the engine likes), no layout, or a value not written
- * as the field draws it (a short year) or not fitting in the field, or a field with a lang of its own: a click is then not placed.
+ * writes it (a year with four digits, as the field draws it), measured in the field's font from the left of
+ * its content box, each part with the 1px either side properties.css gives it (both engines draw the parts
+ * there, in that font). Null with no whole value (a blank part is drawn as the engine likes), no layout, a
+ * number not two digits (a locale's own form), a value that doesn't fit in the field, a field with a lang
+ * of its own, or a field drawn at another size than its CSS size (CSS zoom, the browser preview's stand-in
+ * for the app's webview zoom: Chromium's clicks in a zoomed date field don't land where it draws the
+ * parts): a click is then not placed.
  */
 export function partSpans(input: HTMLInputElement, seconds: boolean): { type: Kind; left: number; right: number }[] | null {
   const m = FORM.exec(input.value);
@@ -74,21 +81,24 @@ export function partSpans(input: HTMLInputElement, seconds: boolean): { type: Ki
   const date = new Date(2000, 0, 1, +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0));
   date.setFullYear(+m[1], +m[2] - 1, +m[3]);
   const box = input.getBoundingClientRect();
-  let x = box.left + (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.paddingLeft) || 0);
+  const [left, padLeft, padRight, right] = [style.borderLeftWidth, style.paddingLeft, style.paddingRight, style.borderRightWidth].map((v) => parseFloat(v) || 0);
+  const css = (parseFloat(style.width) || 0) + (style.boxSizing === "border-box" ? 0 : left + padLeft + padRight + right);
+  if (Math.abs(box.width - css) > 0.5) return null;
+  let x = box.left + left + padLeft;
   const spans: { type: Kind; left: number; right: number }[] = [];
   // Each part is drawn with 1px either side, the text between with none (properties.css).
   for (const p of fieldFormat(time, seconds).formatToParts(date)) {
-    const width = context.measureText(p.value).width;
-    if (p.type === "dayPeriod" || (NUMS as string[]).includes(p.type)) {
-      // The field draws a year with four digits and every other number with two. Written otherwise (a year
-      // before 1000, a locale's own form), what is measured isn't what is drawn: not placed.
-      if (p.type !== "dayPeriod" && p.value.length !== (p.type === "year" ? 4 : 2)) return null;
+    const part = p.type === "dayPeriod" || (NUMS as string[]).includes(p.type);
+    const text = p.type === "year" ? p.value.padStart(4, "0") : p.value;
+    if (part && p.type !== "dayPeriod" && text.length !== (p.type === "year" ? 4 : 2)) return null;
+    const width = context.measureText(text).width;
+    if (part) {
       spans.push({ type: p.type as Kind, left: x + 1, right: x + 1 + width });
       x += width + 2;
     } else x += width;
   }
   // Nor when the value measured doesn't fit in the field (its font or layout isn't the one measured).
-  return x <= box.right - (parseFloat(style.borderRightWidth) || 0) - (parseFloat(style.paddingRight) || 0) ? spans : null;
+  return x <= box.right - padRight - right ? spans : null;
 }
 
 function read(value: string, h12: boolean): Parts | null {
@@ -276,66 +286,72 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       return !fits(k, +v) || v.length > width || (k === "year" && v.length < 4) ? "w" : "r";
     };
     const kept = kinds.map((k) => (!a || (k === "dayPeriod" ? a.pm !== b.pm : a[k] !== b[k]) ? "x" : t.bad.has(k) ? "k" : "r")).join("");
-    // Every state the field may be in after each key: where it is (the part, the digits typed into it), and
-    // the ways its parts may have come out from there. A key that sets no part leaves the ways as they are,
-    // shared; a click (the part is any of them) shares one set of ways for every part.
+    // Where the field may be after a key (the part, the digits typed into it), from where it was, and what the
+    // key set the part it was on to (null: nothing).
     type Head = { at: number; cur: string; advance: boolean };
-    type Group = { head: Head; ways: Set<string>; own: boolean };
-    let groups: Group[] = [false, true].flatMap((advance) => kinds.map((_, at) => ({ head: { at, cur: "", advance }, ways: new Set([kept]), own: false })));
-    // The work is bounded: past this many ways looked at, no way (every part wrong, leaving goes back).
-    let budget = 40000;
+    const moves = (head: Head, key: string): [Head, string | null][] => {
+      const k = kinds[head.at];
+      const to = (at: number, cur = ""): [Head, null] => [{ ...head, at, cur }, null];
+      const setTo = (v: string, cur = "", at = head.at): [Head, string] => [{ ...head, at, cur }, outcome(k, v)];
+      const by = key === "ArrowRight" || key === "Tab" || (SEPARATOR.test(key) && head.cur) ? 1 : key === "ArrowLeft" || key === "BackTab" ? -1 : 0;
+      // A click while the field had no value: the part it is on is any of them.
+      if (key === "click") return kinds.map((_, at) => to(at));
+      if (/^\d$/.test(key)) {
+        if (k === "dayPeriod") return [to(head.at, head.cur)];
+        const cur = head.cur + key;
+        return [head.advance && full(k, cur, h12) && head.at < last ? setTo(cur, "", head.at + 1) : setTo(cur, cur)];
+      }
+      if (by) return [to(Math.min(Math.max(head.at + by, 0), last))];
+      if (key === "Backspace" || key === "Delete") return [setTo("")];
+      // A step sets its part, or the field ignored it (WebKitGTK and Page Up): both are tried.
+      if (/^(ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(key)) return [setTo("step"), to(head.at)];
+      if (/^[ap]$/i.test(key) && k === "dayPeriod") return [setTo(key.toLowerCase())];
+      return [to(head.at)];
+    };
+    const id = (head: Head) => `${+head.advance}${head.at} ${head.cur}`;
+    const starts = [false, true].flatMap((advance) => kinds.map((_, at) => ({ at, cur: "", advance })));
+    // Every way, each as what its parts come to, by where the field is after it. A key that sets no part
+    // shares the ways it had; a click shares one set (every way so far, per engine) for every part. The
+    // work is bounded: every way looked at, copied or merged counts, and past the budget the ways aren't
+    // known.
+    let budget = replay.budget;
+    type Group = { head: Head; ways: Set<string>; own?: boolean };
+    let groups: Group[] | null = starts.map((head) => ({ head, ways: new Set([kept]) }));
     for (const key of t.keys) {
+      if (!groups) break;
       const next = new Map<string, Group>();
       const add = (head: Head, ways: Set<string>) => {
-        const id = `${+head.advance}${head.at} ${head.cur}`;
-        const g = next.get(id);
-        if (!g) return void next.set(id, { head, ways, own: false });
-        if (g.ways === ways) return;
-        if (!g.own) g.ways = new Set(g.ways);
-        g.own = true;
+        const got = next.get(id(head));
+        if (!got) return void next.set(id(head), { head, ways });
+        if (got.ways === ways) return;
+        if (!got.own) {
+          budget -= got.ways.size;
+          got.ways = new Set(got.ways);
+          got.own = true;
+        }
         budget -= ways.size;
-        for (const w of ways) g.ways.add(w);
+        for (const w of ways) got.ways.add(w);
       };
-      const setIn = (ways: Set<string>, at: number, to: string) => {
-        budget -= ways.size;
-        return new Set([...ways].map((w) => w.slice(0, at) + to + w.slice(at + 1)));
-      };
-      if (key === "click") {
+      if (key === "click")
         for (const advance of [false, true]) {
           const all = new Set<string>();
-          for (const g of groups) if (g.head.advance === advance) for (const w of g.ways) all.add(w);
-          budget -= all.size;
+          for (const g of groups) if (g.head.advance === advance) for (const w of g.ways) if (--budget >= 0) all.add(w);
           if (all.size) for (let at = 0; at <= last; at++) add({ at, cur: "", advance }, all);
         }
-      } else
+      else
         for (const { head, ways } of groups) {
-          budget--;
-          const k = kinds[head.at];
-          const to = (at: number, cur = "") => add({ ...head, at, cur }, ways);
-          const setTo = (v: string, cur = "", at = head.at) => add({ ...head, at, cur }, setIn(ways, head.at, outcome(k, v)));
-          const by = key === "ArrowRight" || key === "Tab" || (SEPARATOR.test(key) && head.cur) ? 1 : key === "ArrowLeft" || key === "BackTab" ? -1 : 0;
-          if (/^\d$/.test(key)) {
-            if (k === "dayPeriod") to(head.at, head.cur);
-            else {
-              const cur = head.cur + key;
-              if (head.advance && full(k, cur, h12) && head.at < last) setTo(cur, "", head.at + 1);
-              else setTo(cur, cur);
-            }
-          } else if (by) to(Math.min(Math.max(head.at + by, 0), last));
-          else if (key === "Backspace" || key === "Delete") setTo("");
-          else if (/^(ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(key)) {
-            // A step sets its part, or the field ignored it (WebKitGTK and Page Up): both are tried.
-            setTo("step");
-            to(head.at);
-          } else if (/^[ap]$/i.test(key) && k === "dayPeriod") setTo(key.toLowerCase());
-          else to(head.at);
+          if (--budget < 0) break;
+          for (const [to, set] of moves(head, key)) {
+            if (set) budget -= ways.size;
+            add(to, set && budget >= 0 ? new Set([...ways].map((w) => w.slice(0, head.at) + set + w.slice(head.at + 1))) : ways);
+          }
         }
-      groups = budget < 0 ? [] : [...next.values()];
-      if (!groups.length) break;
+      groups = budget < 0 ? null : [...next.values()];
     }
     const ways: { is: Map<Kind, "right" | "wrong">; on: Kind; cur: string }[] = [];
-    for (const { head, ways: sets } of groups)
+    for (const { head, ways: sets } of groups ?? [])
       for (const set of sets) {
+        if (--budget < 0) break;
         if (set.includes("x")) continue;
         const is = new Map<Kind, "right" | "wrong">();
         kinds.forEach((k, n) => set[n] !== "k" && is.set(k, set[n] === "w" ? "wrong" : "right"));
@@ -343,6 +359,56 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       }
     bad.clear();
     for (const k of t.bad) bad.add(k);
+    replay.out = budget < 0;
+    if (replay.out) {
+      // The ways weren't all worked out, which isn't a sign the edit is wrong. Then, for each part and each
+      // thing it may come to, only what the other parts may come to alongside (one bit each for k, x, w, r):
+      // more ways than the real ones, as parts beyond the pair aren't kept together, but bounded. A part's
+      // outcome that leaves another part not shown in every way is in no way that ends as shown. Of the
+      // rest: wrong in any, wrong; right in every, right; otherwise as it was; a part with none, no way at
+      // all. With more ways than the real ones this only errs toward wrong.
+      const bit: Record<string, number> = { k: 1, x: 2, w: 4, r: 8 };
+      type Cond = (number[] | null)[][];
+      const join = (a: Cond, b: Cond): Cond => a.map((row, p) => row.map((v, n) => (v && b[p][n] ? v.map((m, q) => m | b[p][n]![q]) : (v ?? b[p][n]))));
+      const setAt = (c: Cond, at: number, to: number): Cond => {
+        const out: Cond = c.map((row, p) => (p === at ? [null, null, null, null] : row.map((v) => v && v.map((m, q) => (q === at ? to : m)))));
+        const any = c[at].reduce<number[] | null>((u, v) => (v ? (u ? u.map((m, q) => m | v[q]) : [...v]) : u), null);
+        if (any) {
+          any[at] = to;
+          out[at][Math.log2(to)] = any;
+        }
+        return out;
+      };
+      const start: Cond = kinds.map((_, p) => [0, 1, 2, 3].map((n) => (bit[kept[p]] === 1 << n ? [...kept].map((c) => bit[c]) : null)));
+      let conds = starts.map((head) => ({ head, c: start }));
+      for (const key of t.keys) {
+        const next = new Map<string, { head: Head; c: Cond }>();
+        const add = (head: Head, c: Cond) => {
+          const got = next.get(id(head));
+          if (!got) next.set(id(head), { head, c });
+          else if (got.c !== c) got.c = join(got.c, c);
+        };
+        if (key === "click")
+          for (const advance of [false, true]) {
+            const of = conds.filter((g) => g.head.advance === advance);
+            if (of.length) {
+              const all = of.map((g) => g.c).reduce(join);
+              for (let at = 0; at <= last; at++) add({ at, cur: "", advance }, all);
+            }
+          }
+        else for (const { head, c } of conds) for (const [to, set] of moves(head, key)) add(to, set ? setAt(c, head.at, bit[set]) : c);
+        conds = [...next.values()];
+      }
+      const all = conds.length ? conds.map((g) => g.c).reduce(join) : null;
+      const may = kinds.map((_, p) => [bit.k, bit.w, bit.r].filter((b) => all?.[p][Math.log2(b)]?.every((m, q) => q === p || m !== bit.x)));
+      if (may.some((m) => !m.length)) for (const k of kinds) bad.add(k);
+      else
+        kinds.forEach((k, p) => {
+          if (may[p].includes(bit.w)) bad.add(k);
+          else if (may[p].every((b) => b === bit.r)) bad.delete(k);
+        });
+      return;
+    }
     if (!ways.length) for (const k of kinds) bad.add(k);
     for (const k of kinds) {
       const is = ways.map((w) => w.is.get(k));
