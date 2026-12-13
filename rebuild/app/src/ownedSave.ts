@@ -6,8 +6,8 @@
 import { fileSave, type FileSave } from "./fileSave";
 import { drainAllows, pathHeld, popPathHold, pushPathHold } from "./holdDrain";
 import { writesSealed } from "./saveSeal";
-import { sourceVault } from "./vaultRoot";
-import { writeVaultNote } from "./vaultWrite";
+import { bumpPathGen, markLanded, sourceVault } from "./vaultRoot";
+import { changedSinceRead, keptOtherVersion, writeVaultNote } from "./vaultWrite";
 
 interface ViewHooks {
   begin: ((text: string) => void) | null;
@@ -27,9 +27,27 @@ interface Owner {
   dropped: boolean;
   /** The view that last edited. Its prepare wins over a sibling opened later. */
   editor: ViewHooks | null;
-  /** Generation of the last edit on this path. */
+  /** Generation of the last edit on this path, on the page's path clock (S1208 SK review r7). */
   gen: number;
+  /** Generation of the first edit the unsaved or saved text holds; null once it was dropped. */
+  since: number | null;
   echoing: boolean;
+  /** Checked saves: the text on disk the unsaved text is based on; null when not known. */
+  base: string | null;
+  /** How many of this path's writes have landed: a read begun before one may be older than it. */
+  published: number;
+  /** The text a write of this path is sending now, or null. */
+  sending: string | null;
+}
+
+/**
+ * Saves that replace only the text they were based on (S1208 SK review r3, canvases). A write
+ * names the owner's base; the backend refuses it when the file holds other text, and `conflict`
+ * is given that text. It returns the text to write over it instead, or null when there is nothing
+ * to write (it kept the unsaved text elsewhere and dropped it). It may set the base.
+ */
+export interface CheckedSaves {
+  conflict(path: string, disk: string, text: string): string | null;
 }
 
 export interface OwnedHooks {
@@ -56,6 +74,10 @@ export interface OwnedHandle {
   readonly dirty: boolean;
   /** True while this path's write is telling the vault, so a sibling does not drop a newer edit. */
   readonly echoing: boolean;
+  /** Checked saves: the view read this text from disk while it had nothing unsaved. */
+  setBase(text: string): void;
+  /** How many of this path's writes have landed (S1208 SK review r4). */
+  readonly published: number;
 }
 
 export interface OwnedSaves {
@@ -66,7 +88,20 @@ export interface OwnedSaves {
   retarget(under: (path: string) => boolean, swap: (path: string) => string): void;
   discard(under: (path: string) => boolean): void;
   pending(which?: (path: string) => boolean): boolean;
-  snapshot(): { path: string; text: string; gen: number }[];
+  snapshot(): { path: string; text: string; gen: number; base?: string }[];
+  /** Change a path's unsaved text in place (null: no change). False when it has none. */
+  rewrite(path: string, change: (text: string) => string | null): boolean;
+  /** Checked saves: the disk text the path's owner is based on, and setting it. */
+  base(path: string): string | null;
+  setBase(path: string, text: string): void;
+  /** Forget a path's unsaved text (it was kept elsewhere). */
+  drop(path: string): void;
+  /** The path's unsaved text, or null. */
+  held(path: string): string | null;
+  /** The text a write of the path is sending now, or null (S1208 SK review r4). */
+  sending(path: string): string | null;
+  /** How many of this page's saves of the board at `path` have landed (S1208 SK review r5). */
+  published(path: string): number;
 }
 
 function editorHook(owner: Owner): ViewHooks | null {
@@ -76,7 +111,7 @@ function editorHook(owner: Owner): ViewHooks | null {
   return owner.stack.at(-1) ?? null;
 }
 
-export function createOwnedSaves(delay: number): OwnedSaves {
+export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSaves {
   const owners = new Map<string, Owner>();
   const holds: Array<(path: string) => boolean> = [];
 
@@ -89,7 +124,11 @@ export function createOwnedSaves(delay: number): OwnedSaves {
       dropped: false,
       editor: null,
       gen: 0,
+      since: null,
       echoing: false,
+      base: null,
+      published: 0,
+      sending: null,
     };
     owner.disk = fileSave({
       delay,
@@ -100,10 +139,35 @@ export function createOwnedSaves(delay: number): OwnedSaves {
       write: async (text) => {
         const source = sourceVault();
         const hook = editorHook(owner);
-        const writerGen = hook?.gen ?? 0;
+        const writerGen = hook?.gen ?? 0, textGen = owner.gen, since = owner.since;
         hook?.begin?.(text);
-        const status = await writeVaultNote(slot.path, text, undefined, undefined, source);
-        if (status !== "sent") throw new Error("sealed");
+        for (let tries = 0; ; tries++) {
+          const base = checked ? owner.base : null;
+          let status: "queued" | "sent";
+          try {
+            owner.sending = text;
+            status = await writeVaultNote(slot.path, text, undefined, undefined, source, undefined, undefined, undefined, base ?? undefined);
+          } catch (err) {
+            owner.sending = null;
+            // Ours landed; the backend kept the version it displaced as a conflicted copy.
+            if (base !== null && keptOtherVersion(err) !== null) status = "sent";
+            else {
+              const disk = base === null ? null : changedSinceRead(err);
+              if (disk === null || tries >= 2 || !checked) throw err;
+              const next = checked.conflict(slot.path, disk, text);
+              if (next === null) return;
+              text = next;
+              continue;
+            }
+          }
+          owner.sending = null;
+          if (status !== "sent") throw new Error("sealed");
+          break;
+        }
+        if (checked) owner.base = text;
+        // Evidence for the handoff: a record of an edit in this span is on disk (review r7).
+        if (since !== null && since === owner.since) markLanded(slot.path, since, textGen);
+        owner.published++;
         owner.echoing = true;
         try {
           // Clean siblings take the saved model. A newer dirty sibling keeps its own.
@@ -146,14 +210,18 @@ export function createOwnedSaves(delay: number): OwnedSaves {
         gen: 0,
       };
       owner.stack.push(mine);
-      const edited = () => { mine.gen = ++owner.gen; owner.editor = mine; };
+      const edited = () => {
+        mine.gen = owner.gen = bumpPathGen(owner.slot.path);
+        owner.since ??= owner.gen;
+        owner.editor = mine;
+      };
       return {
         path: () => owner.slot.path,
         text: () => owner.slot.text,
         setText: (text) => { owner.slot.text = text; edited(); },
         touch: () => { edited(); owner.disk.touch(); },
         flush: () => flushOwner(owner),
-        drop: () => owner.disk.drop(),
+        drop: () => { owner.disk.drop(); owner.since = null; },
         detach() {
           if (owner.dropped) return;
           const at = owner.stack.lastIndexOf(mine);
@@ -167,6 +235,8 @@ export function createOwnedSaves(delay: number): OwnedSaves {
         },
         get dirty() { return owner.disk.dirty; },
         get echoing() { return owner.echoing; },
+        setBase(text) { if (!owner.disk.dirty) owner.base = text; },
+        get published() { return owner.published; },
       };
     },
 
@@ -214,11 +284,51 @@ export function createOwnedSaves(delay: number): OwnedSaves {
       return [...owners.values()].some((owner) => !owner.dropped && which(owner.slot.path) && owner.disk.dirty);
     },
 
+    rewrite(path, change) {
+      const owner = owners.get(path);
+      if (!owner || owner.dropped || !owner.disk.dirty) return false;
+      const next = change(owner.slot.text);
+      if (next !== null) owner.slot.text = next;
+      return true;
+    },
+
+    base(path) {
+      const owner = owners.get(path);
+      return owner && !owner.dropped ? owner.base : null;
+    },
+
+    setBase(path, text) {
+      const owner = owners.get(path);
+      if (owner && !owner.dropped) owner.base = text;
+    },
+
+    drop(path) {
+      const owner = owners.get(path);
+      if (owner && !owner.dropped) { owner.disk.drop(); owner.since = null; }
+    },
+
+    sending(path) {
+      const owner = owners.get(path);
+      return owner && !owner.dropped ? owner.sending : null;
+    },
+
+    published(path) {
+      const owner = owners.get(path);
+      return owner && !owner.dropped ? owner.published : 0;
+    },
+
+    held(path) {
+      const owner = owners.get(path);
+      return owner && !owner.dropped && owner.disk.dirty ? owner.slot.text : null;
+    },
+
     snapshot() {
-      const out: { path: string; text: string; gen: number }[] = [];
+      const out: { path: string; text: string; gen: number; base?: string }[] = [];
       for (const owner of owners.values()) {
         if (owner.dropped || !owner.disk.dirty) continue;
-        out.push({ path: owner.slot.path, text: owner.slot.text, gen: owner.gen });
+        // A checked save hands off its base with it (S1208 SK review r4), so a replay after a
+        // quit or a vault switch is checked against the same board.
+        out.push({ path: owner.slot.path, text: owner.slot.text, gen: owner.gen, ...(checked && owner.base !== null ? { base: owner.base } : {}) });
       }
       return out;
     },
