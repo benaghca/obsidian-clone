@@ -315,13 +315,20 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     is kept whole as a kept file instead, outside the list and the budget.
     Neither history's pending version stays in, or goes into, the new history's pending slot.
     A version and its times are separate files, and no move takes them in together, so a version
-    there could be judged by another version's times. Each is first renamed in one step to a
-    kept name of its own folder, where nothing else writes and nothing removes it. It is dated by
-    its capture time only when the version and both its time records are still the files read
-    once it is renamed. Otherwise, for example when a sync program replaced it in between, it is
-    numbered from now, so no other version's capture can make it old. Each is then moved whole to
-    a snapshot of the new history under that number, the new history's own version first, as on
-    main. Its times are retired only when they were tied to it. A version is not listed twice,
+    there could be judged by another version's times. Each is first renamed in one step to
+    `pending.claim.kept` in its own folder, where nothing else writes and nothing removes it. It
+    is dated by its capture time only when the version and both its time records are still the
+    files read before the rename, with the same bytes. A sync program that replaced them in
+    between, or rewrote them in place, breaks that tie. A version whose tie is broken, or which
+    has no capture time, is not listed: it is kept whole as a kept file of the new history,
+    outside the list and the budget, so it is never expired early and never pushes dated history
+    out. The others are moved whole to snapshots of the new history under their capture, the new
+    history's own version first, as on main. Whatever is listed moves before anything is set
+    aside as a kept file. A move that fails, or a stop part way, leaves the claim under its name.
+    The next maintenance pass, or the next merge of that folder, puts it back in the pending slot
+    when the slot is free. When a newer pending version is in the slot, the claim is kept whole
+    as a kept file instead. A failed move's log line gives the claim's path. The new history's
+    times are retired last, and only when they were tied to its version. A version is not listed twice,
     but only for a copy at least as recent: one a snapshot numbered from its capture on already
     holds byte for byte, or the earlier of two identical pending versions (as on main, the later
     capture is kept). Such a copy stays a kept file. So a fresh version whose text only an older
@@ -335,12 +342,14 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     renames the record in one step to a kept name and checks the renamed file, so it never removes
     a file put there after the check. One that is not the file judged goes back, or stays as a
     kept file when its name was taken meanwhile; the log gives its path. A symlink or any other
-    entry that is not a file or folder is left in the old folder. A file that arrives after the
-    listing, or one put at a name just moved, stays in the old folder, which is then kept. A
-    kept or damaged file that appears in the old folder while the merge runs is carried in by
-    one more pass. A merge logs what it leaves in the old folder: each file, folder and record
-    with its path where the system gives the folder's path, or the bare name otherwise. It also
-    says so when the old folder cannot be listed again for that pass. Getting what is left back
+    entry that is not a file or folder is left in the old folder, and so is a file that arrives
+    after the listing, or one put at a name just moved. The old folder is then kept. A kept or
+    damaged file, or a claim, that appears in the old folder while the merge runs is carried in
+    by one more pass. A merge logs each file, folder and record it fails to move, with its path
+    where the system gives the folder's path, or the bare name otherwise. It also says so when
+    the old folder cannot be listed again for that pass. What it leaves on purpose (a symlink or
+    other entry, or a file that arrived later and is not a kept, damaged or claimed file) is not
+    logged. Getting what is left back
     may mean opening the old note's history folder. That folder's own
     maintenance later takes in any Windows files there.
     A snapshot, pending version, damaged or kept file moved into the new history is flushed in
@@ -353,15 +362,18 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     one file under two names (a move stopped after its link). The next move of that file finds
     the new name and keeps the old one as a kept file, without publishing it twice. A file or
     subfolder that fails is logged and the rest go on.
-    A Linux pending version with no due time beside it (none came with it, or its record cannot
-    be read) waits for nothing. Maintenance publishes it at once as a snapshot numbered now, so
-    neither expiry nor the budget takes it as an old capture. On main it stayed pending and was
-    counted as the oldest entry. Only a capture record that is absent (an earlier build's version
-    with a due time alone) is worked out from the due time. One that is there but cannot be read,
-    or holds no number, dates nothing: the version is never expired by any other record and waits
-    until its capture can be read. A version with no capture time that can be read is kept apart
-    from the budget, like the files below, until it is published, so no cap removes it, even with
-    recording off. A note whose promotion fails is logged, and the rest of the pass goes on.
+    A Linux pending version's capture time is read from `pending.at`. Only a capture record that
+    is absent (an earlier build's version with a due time alone) is worked out from the due time.
+    A version with no capture time that can be used has none beside it, or one that cannot be
+    read, or one that holds no number. Nothing dates it, so no record ever expires it. The next
+    maintenance pass with recording on keeps it whole as a kept file (*Files kept apart*), and so
+    does the next save of that note, before it would replace or clear it. It is never cleared as
+    a copy of a snapshot, and never numbered from now ahead of dated history. On main it stayed
+    pending, counted as the oldest entry, until a save replaced it. Until it is kept, it stays
+    apart from the budget like the files below, so no cap removes it, even with recording off. A
+    due time that is missing or cannot be read, beside a capture time that can, is taken as the
+    capture time plus the interval. A note whose promotion fails is logged, and the rest of the
+    pass goes on.
     None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
     logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those
     as snapshots when they are text, otherwise as damaged files.
@@ -463,7 +475,7 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     the total, so it never makes pruning remove a snapshot in its place. Files kept apart from the snapshots are left out of the
     budget altogether, on Windows and Linux. That means damaged files, set-aside versions not yet
     taken back, an earlier build's raw `pending.snap` not yet moved, kept files, and on Linux a
-    Windows version not yet taken in or a pending version with no capture time that can be read. Linux reads their sizes without opening them, so one Grove
+    Windows version not yet taken in, a merge's claim, or a pending version with no capture time that can be read. Linux reads their sizes without opening them, so one Grove
     may not read stops nothing. They never push snapshots out, and nothing removes them. Their count
     and space are logged, with the history folder, on every maintenance that finds any, so their
     growth is visible. Removing them is up to you (*Files kept apart*). On a drive whose change times File recovery
@@ -481,7 +493,9 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     `{number}.kept`, is a file File recovery could not prove safe to remove. On Linux that means a
     Windows version taken in, whose text is then also a snapshot. It also means a snapshot both
     histories of a merge held, the old name of a move stopped part way, or a file found at a time
-    record's name while that record was being retired. A merge carries kept files along, as it
+    record's name while that record was being retired. It also means a pending version nothing
+    dates, or one whose times a merge could not tie to it. A merge's claim, `pending.claim.kept`,
+    counts as one until a later pass takes it back. A Windows build leaves a claim where it is. A merge carries kept files along, as it
     does damaged ones, and logs the path of each one it moves, on Windows and Linux. File
     recovery never removes one. Nothing bounds their growth. Every Windows version taken in on
     Linux leaves one, about the size of the note, so a vault synced between Windows and Linux

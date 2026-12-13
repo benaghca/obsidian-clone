@@ -3302,7 +3302,147 @@ folder's path, or the bare name otherwise, and that a failed re-listing is repor
   capture. It lasts at least as long as it should, never less.
 - On Windows nothing changed this round. The Windows checks were rerun.
 
+## Review r22 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r22.md` (static, of e1f0ed21). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 386 passed, 0 failed, 7 ignored; r21's 388 test names, with one renamed (`a_pending_body_without_times_is_published_not_pruned_first_on_linux` is now `a_pending_body_without_times_is_kept_whole_not_pruned_on_linux`), plus the five new Linux tests (393); two r21 tests keep their names with new expectations (a kept file); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+One rule covers most of this round (Linux): **a pending body whose capture time cannot be
+established is kept whole under a kept name.** It is never cleared, never numbered from now and
+never left in the slot for the next save to replace. Kept files sit outside the list and the
+budget, are never removed, and are reported on every pass (as since r19). This replaces r20 and
+r21's "publish it numbered now", which the review shows can push dated history out.
+
+### Blocker 1: an in-place refresh could pass the tie check (Linux)
+
+`claim_pending` now reads the body's bytes and both records' bytes before the claim, and again
+after it. The capture dates the body only when the identities **and** the bytes are unchanged.
+A sync or restore that rewrites the files in place keeps the inodes but changes the bytes, so the
+tie breaks. A body whose tie breaks is kept whole as a kept file of the destination; r21 numbered
+it from now instead.
+
+The claim now has one fixed name, `pending.claim.kept`, rather than a numbered kept name, so a
+later pass can recognise it (should-fix 1).
+
+Tests (Linux, run):
+- `a_source_body_refreshed_in_place_during_a_merge_is_kept_whole_on_linux` (new). At the
+  `pending-dated` step it rewrites the body and both records in place, and checks that the inode
+  is unchanged. The new text is not listed, a kept file holds it, and it survives expiry.
+- `a_source_body_replaced_during_a_merge_is_never_given_the_old_capture_on_linux` is the r21
+  rename case. It keeps its name and now expects a kept file instead of a now-numbered snapshot.
+
+### Blocker 2: a malformed capture record left the body for the next save (Linux)
+
+- **`promote_one`.** It now reads the capture first. When there is none, or it cannot be read,
+  or it holds no number, the body is kept whole (`keep_undated`). Its time records are then
+  retired with `drop_name`. This happens on the maintenance pass, whatever the due time says.
+  The due time still never dates anything. When the due time is missing or cannot be read, it is
+  taken as the capture plus the interval.
+- **`record_locked`.** The Linux version does the same before a save would replace or clear the
+  slot. So a save with no maintenance before it cannot destroy the body either. The known total
+  is then counted again (`forget_ledger`).
+
+Test (Linux, run): `a_malformed_capture_record_never_lets_the_next_save_take_the_body_on_linux`.
+Each case has `pending.at` = "not a time" and a reached due time of 1000.
+- Note A gets maintenance, then a save.
+- Note B gets a save with no maintenance before it.
+- After a further maintenance pass, each note has a kept file holding the old text, and the new
+  save at 6000.
+
+The r21 mode-000 test, `a_capture_time_that_cannot_be_read_never_expires_a_fresh_body_on_linux`,
+keeps its name. It now expects the body in a kept file.
+
+### Should-fix 1: a stopped or failed merge could strand a claim (Linux)
+
+- **Retryable claim.** The claim is `pending.claim.kept`. `recover_claim` runs at the start of
+  every claim and every promotion, and promotion also runs for a folder holding only a claim. It
+  moves the claim back to `pending.snap`, never over a body there, when the slot is free. With a
+  body in the slot, the claim is an earlier body (one a later save would replace on main), so it
+  is kept whole under a numbered kept name.
+- **Carried by merges.** `merge_file` treats a claim as a pending body. The second pass of
+  `merge_dirs` already carries late `.kept` files, so a source claim left by a failed move is
+  retried once in the same merge. The source's time records stay while a claim is there.
+  `drop_obsolete_meta` counts a claim as a pending body.
+- **Order.** Whatever is listed moves first. A body is set aside as the earlier of two identical
+  ones only once its representative is in. The destination's times are retired last. A
+  retirement error is logged and no longer stops the merge.
+- **Logs.** A failed move's error names the claim's actual path ("the pending version waits at
+  …"). `merge_dirs` no longer adds the source's `pending.snap` path to a pending error.
+
+Test (Linux, run): `a_claim_left_by_a_stopped_merge_is_resumed_on_linux`.
+1. A lone claim with records 5000 is published at 5000 by maintenance.
+2. A claim beside a newer body (5500) becomes a kept file, and the newer body is published at
+   5500.
+3. A source claim is published at 5200 by the next merge.
+4. No claim remains.
+
+### Should-fix 2: promotion could clear an undated body (Linux)
+
+This is covered by the rule above. An undated body is kept whole before any duplicate or size
+check, so it is never cleared as a copy of the newest snapshot. A dated body over the per-note
+limit is still cleared, as on main.
+
+Test (Linux, run, recording on): `an_undated_body_matching_the_newest_snapshot_outlives_it_on_linux`.
+A body with no records holds the text of the newest snapshot (1000). After that snapshot expires,
+a kept file still holds the text.
+
+### Should-fix 3: a now-numbered merge body could evict dated history (Linux)
+
+`merge_pending_body` no longer numbers anything from now. An undated or untied body becomes a kept
+file of the destination, outside eviction.
+
+Tests (Linux, run):
+- `an_undated_incoming_body_never_evicts_dated_history_on_linux` (new). The source has an undated
+  body; the destination has one dated snapshot at 5000. With a one-entry cap, the
+  snapshot at 5000 stays and a kept file holds the undated text.
+- r20's `a_pending_body_without_times_is_published_not_pruned_first_on_linux` is renamed
+  `a_pending_body_without_times_is_kept_whole_not_pruned_on_linux`. It now expects a kept file,
+  and both dated snapshots to stay under the 2-entry cap. Before, it expected a snapshot at 3000
+  and the oldest one evicted.
+
+### Nit: merge logging claim
+
+WINDOWS.md now says what a merge logs: each file, folder and record it **fails** to move, and a
+failed second listing. It also says what it leaves on purpose without a log line: a symlink or
+other entry, or a late file that is not a kept, damaged or claimed file.
+
+### Not changed, stated plainly
+
+- Bodies are compared within the note size limit (`bytes_of`). A body over it cannot be compared,
+  so it is never tied and is kept whole.
+- A writer that still holds the claimed file open and writes after the second read is not
+  detected. The published snapshot is that file. Sync and restore tools replace files or rewrite
+  them before closing.
+- Undated and untied bodies are now unlisted until someone takes them out of the kept file by
+  hand (WINDOWS.md, *Files kept apart*). That is the trade for never letting them push dated
+  history out or expire early. They add to the unbounded kept-file growth that r20 documented.
+- On a filesystem without `RENAME_NOREPLACE`, `to_kept` fails. There an undated body stays in the
+  slot, apart from the budget, and the next save still replaces it, as on main. The failure is
+  logged.
+- A Windows build sees `pending.claim.kept` as a kept file: it is counted apart and never
+  removed. A Windows merge leaves it in the old folder, because its name has no number. No Windows
+  code changed this round, apart from that shared name being counted as a pending body in
+  `drop_obsolete_meta`. The Windows checks were rerun.
+- Linux recording still writes the body before its records, as on main.
+
 ## Line counts
+
+Review r22 commit against e1f0ed21 (`git diff --numstat e1f0ed21 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 38 | 24 |
+| `src-tauri/src/history.rs` (tests included) | 313 | 84 |
+| **total** | **351** | **108** |
+
+Net +243 for r22 (five new Linux tests, one renamed; undated or untied pending bodies kept whole, claims retryable, ties checked by content), plus this notes file.
 
 Review r21 commit against 02a80bf6 (`git diff --numstat 02a80bf6 -- rebuild/app`):
 
