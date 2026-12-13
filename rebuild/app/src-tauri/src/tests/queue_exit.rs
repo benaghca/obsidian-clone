@@ -27,7 +27,7 @@ fn shutdown_drains_accepted_writes_cancels_unclaimed_tickets_and_coordinates_exi
     let slow = tauri::async_runtime::spawn(async move {
         let ticket = st0.write_queue.take_ingress(10);
         drop(lease10);
-        install_vault(&st0, ticket, move || {
+        install_vault(&st0, ticket, false, move || {
             started_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             Ok(root)
@@ -272,7 +272,7 @@ fn exit_drain_spawn_failure_falls_back_without_blocking_or_losing_exit() {
     let slow = tauri::async_runtime::spawn(async move {
         let ticket = st0.write_queue.take_ingress(20);
         drop(lease20);
-        install_vault(&st0, ticket, move || {
+        install_vault(&st0, ticket, false, move || {
             started_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             Ok(root)

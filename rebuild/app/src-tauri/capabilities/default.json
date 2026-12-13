@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window and a note's own windows (Open in new window), on the app's own origin only, can call the vault commands (and read and write their own settings in the vault's .grove folder, and read the allowlisted Cinder and Obsidian settings files), open or create a vault folder, open a note in a window of its own, read a pasted image from the system clipboard and put a copied drawing on it, register an http(s) origin for an embedded frame, register a PDF blob for the built-in viewer, listen for vault-changed, drive their own frameless window and set its title (the note's name), set their own zoom level (Settings → Interface → Zoom level), and hand http, https and mailto links to the system opener.",
+  "description": "The main window and a note's own windows (Open in new window), on the app's own origin only, can call the vault commands (and read and write their own settings in the vault's .grove folder, and read the allowlisted Cinder and Obsidian settings files), open or create a vault folder (typed, or chosen in the system folder chooser), open a note in a window of its own, read a pasted image from the system clipboard and put a copied drawing on it, register an http(s) origin for an embedded frame, register a PDF blob for the built-in viewer, export a note to PDF through the print dialog, listen for vault-changed, drive their own frameless window and set its title (the note's name), set their own zoom level (Settings → Interface → Zoom level), and hand http, https and mailto links to the system opener.",
   "windows": [
     "main",
     "note-*"
@@ -11,6 +11,7 @@
     "core:event:default",
     "allow-open-vault",
     "allow-create-vault",
+    "allow-pick-folder",
     "allow-last-vault",
     "allow-list-files",
     "allow-read-note",
@@ -49,6 +50,7 @@
     "allow-preserve-snapshot",
     "allow-allow-pdf-blob",
     "allow-release-pdf-blob",
+    "allow-print-pdf",
     "core:window:allow-start-dragging",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",

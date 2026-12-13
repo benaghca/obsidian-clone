@@ -64,6 +64,9 @@ export async function withBrowser(test, { height = 1000, screenshots } = {}) {
   const url = `http://127.0.0.1:${port}/`;
   const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', String(port)], { cwd: root, stdio: 'ignore' });
   const browser = spawn(executable, ['--headless', '--no-sandbox', '--disable-gpu', '--disable-extensions', '--disable-background-networking', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${scratch}`, 'about:blank'], { stdio: 'ignore' });
+  // Recorded now, not at teardown: a process that has already exited (Chromium dying mid-print)
+  // never sends 'exit' again, so a listener added later would wait forever (S1208 SP review r5).
+  const exited = [server, browser].map(child => new Promise(resolve => child.once('exit', resolve)));
   let socket;
   try {
     let tabs;
@@ -165,7 +168,7 @@ export async function withBrowser(test, { height = 1000, screenshots } = {}) {
     assert.deepEqual(errors, [], 'no browser exceptions');
   } finally {
     socket?.close(); browser.kill(); server.kill();
-    await Promise.all([new Promise(r => browser.once('exit', r)), new Promise(r => server.once('exit', r))]);
+    await Promise.all(exited);
     await rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }

@@ -43,12 +43,15 @@ const SEARCH_LIMIT = 500;
 /** Matches shown per note before a "show more" row; keeps the DOM small for heavily linked notes. */
 const PAGE = 25;
 
+/** Tabs that show one file of the vault (notes link to and embed these as they do a note). */
+const FILE_VIEWS = new Set(["canvas", "base", "drawing", "image", "audio", "video", "pdf"]);
+
 /**
  * The Backlinks view. `pathOf` is the file it is for: in the right sidebar, the
- * active pane's note, or its canvas (notes link to and embed a canvas as they do
- * a note); a pane's own note when shown under it ("Backlinks in document").
+ * active pane's note, or the canvas, base, drawing, image, media or PDF it shows;
+ * a pane's own note when shown under it ("Backlinks in document").
  */
-export function createBacklinksView(ws: Workspace, pathOf: () => string | null = () => ws.active.path ?? (ws.active.type === "canvas" ? ws.active.viewFile ?? null : null)): SideView {
+export function createBacklinksView(ws: Workspace, pathOf: () => string | null = () => ws.active.path ?? (FILE_VIEWS.has(ws.active.type ?? "") ? ws.active.viewFile ?? null : null)): SideView {
   const collapsedFiles = new Set<string>();
   /** A row opened from its chevron, and a row folded while Show more context is on. */
   const opened = new Set<string>();
@@ -110,7 +113,8 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   let unlinkedTimer = 0;
   let unlinkedSeq = 0;
   let linkedSeq = 0;
-  let linkedPath: string | null = null;
+  /** The file the list is for; undefined until the first refresh, so it draws even for no file. */
+  let linkedPath: string | null | undefined = undefined;
   let linkedEntries: Backlink[] = [];
   /** A refresh is reading; an index or file change meanwhile sets `again`. */
   let reading = false;
@@ -262,7 +266,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       unlinked.count.textContent = "";
       return;
     }
-    // The name as the file explorer shows it: a canvas's without ".canvas".
+    // The name as the file explorer shows it: a canvas's without ".canvas", a base's without ".base".
     const title = explorerName(path);
     let hits: SearchHit[] = [];
     try {

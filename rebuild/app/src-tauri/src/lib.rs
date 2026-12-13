@@ -26,6 +26,7 @@ mod edit_fuzz;
 mod link_page_tests;
 #[cfg(test)]
 mod smoke;
+mod folder_dialog;
 mod fsutil;
 mod history;
 /// Fix B (piece HZ, prototype): `GROVE_FRAME_PACING=compositor`.
@@ -35,6 +36,7 @@ mod index;
 mod link_reads;
 mod lockdown;
 mod model;
+mod pdf_export;
 mod queue;
 mod search_scan;
 mod vault;
@@ -140,8 +142,9 @@ pub fn run() {
             create_note, create_folder, rename_path, delete_path, search, search_notes,
             search_lines, search_match, search_embedded, link_index, link_changes, backlinks, link_sources, frontmatter,
             properties, tags, read_config, write_config, read_foreign_config,
-            open_note_window, allow_frame_origin, allow_pdf_blob, release_pdf_blob, list_snapshots,
+            open_note_window, allow_frame_origin, allow_pdf_blob, release_pdf_blob, print_pdf, list_snapshots,
             read_snapshot, read_note_preview, note_version, clear_file_recovery, preserve_snapshot,
+            pick_folder,
         ]))
         .build(tauri::generate_context!())
         .expect("error while building grove")
@@ -217,11 +220,17 @@ fn write_vault<T: Send + 'static>(state: &AppState, ticket: WriteTicket, f: impl
     ticket.submit(move || f(write_lock(&inner).vault.as_mut().ok_or("no vault open")?))
 }
 
-/// Remember `raw`, watch it, and hand back its name. Shared by open and create.
-fn install_vault(state: &AppState, ticket: WriteTicket, prepare: impl FnOnce() -> Result<std::path::PathBuf, String> + Send + 'static) -> Reply<Result<VaultInfo, String>> {
+/// Remember `raw`, watch it, and hand back its name. Shared by open and create. `made`: `prepare`
+/// returns the real path of a folder it just made (Create), and only that folder may be installed.
+fn install_vault(state: &AppState, ticket: WriteTicket, made: bool, prepare: impl FnOnce() -> Result<std::path::PathBuf, String> + Send + 'static) -> Reply<Result<VaultInfo, String>> {
     let (inner, watch_tx) = (Arc::clone(&state.inner), state.watch_tx.clone());
     ticket.submit(move || {
-        let mut opened = vault::Vault::open(prepare()?)?;
+        // Vault::open resolves the path once and refuses a root that is not valid Unicode before
+        // it sweeps, recovers or scans; that resolution is the root installed and named here.
+        let path = prepare()?;
+        // Review r10: a new folder replaced between its making and this open is refused on the
+        // open's own resolution, before it sweeps or recovers anything in the replacement.
+        let mut opened = vault::Vault::open_expecting(path.clone(), made.then_some(path.as_path()))?;
         opened.index.set_defer_links(true);
         let (info, root) = (VaultInfo::from_path(&opened.root), opened.root.clone());
         let config_dir = read(&inner).config_dir.clone();
@@ -244,18 +253,120 @@ fn emit_other_windows<R: tauri::Runtime>(window: &tauri::Window<R>, kind: model:
 }
 
 #[tauri::command(async)]
-fn open_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String) -> Reply<Result<VaultInfo, String>> {
-    install_vault(&state, ticket, move || {
-        let raw = fsutil::expand_user(path.trim());
-        if !raw.is_dir() { return Err(format!("not a folder: {}", raw.display())); }
-        Ok(raw)
-    })
+fn open_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String, exact: Option<bool>) -> Reply<Result<VaultInfo, String>> {
+    install_vault(&state, ticket, false, move || vault_folder(&path, exact.unwrap_or(false)))
+}
+
+/// The folder `open_vault` opens. A typed path is trimmed and `~` expanded, as always. An
+/// `exact` path (one the system's chooser answered, or one the backend gave back: the last or a
+/// recent vault) is that folder or nothing: a name may end in a space, and if the folder is gone
+/// it is refused, never swapped for a trimmed sibling.
+fn vault_folder(path: &str, exact: bool) -> Result<std::path::PathBuf, String> {
+    if exact && cfg!(windows) && win32_drops_a_trailing_dot_or_space(path) {
+        return Err(format!("Grove cannot open a folder whose name ends in a dot or a space on Windows: {path}"));
+    }
+    let raw = if exact { std::path::PathBuf::from(path) } else { fsutil::expand_user(path.trim()) };
+    if !raw.is_dir() || (exact && !raw.is_absolute()) { return Err(format!("not a folder: {}", raw.display())); }
+    Ok(raw)
+}
+
+/// Ordinary Windows paths (not `\\?\`) lose a trailing dot or space from each folder name:
+/// `C:\x\Vault ` names `C:\x\Vault`. The shell's chooser answers ordinary paths, so an exact path
+/// with such a name could open its sibling; on Windows it is refused instead. A UNC host and
+/// share are the root, not folder names (`\\host.example.com.\share` is a fully qualified host).
+fn win32_drops_a_trailing_dot_or_space(path: &str) -> bool {
+    if path.starts_with(r"\\?\") {
+        return false;
+    }
+    let mut names = path.split(['\\', '/']).filter(|name| !name.is_empty());
+    if path.starts_with(r"\\") || path.starts_with("//") {
+        names.next();
+        names.next();
+    }
+    names.any(|name| name != "." && name != ".." && (name.ends_with('.') || name.ends_with(' ')))
+}
+
+/// A folder's real path (canonical), refused if it is not valid Unicode: the backend names vault
+/// roots as text (`VaultInfo`, config.json), and a lossy name could find another folder. Create
+/// checks the new folder's parent with it; `Vault::open` checks the root the same way.
+fn unicode_root(raw: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let root = raw.canonicalize().map_err(|e| e.to_string())?;
+    if root.to_str().is_none() {
+        return Err(format!("Grove cannot open a folder whose path is not valid Unicode: {}", root.display()));
+    }
+    Ok(root)
 }
 
 /// A new empty vault folder, then the same remember-and-watch path as `open_vault`.
 #[tauri::command(async)]
 fn create_vault(ticket: WriteTicket, state: State<'_, AppState>, path: String) -> Reply<Result<VaultInfo, String>> {
-    install_vault(&state, ticket, move || fsutil::create_vault_dir(&path))
+    install_vault(&state, ticket, true, move || new_vault_dir(&path))
+}
+
+/// Make the new vault folder inside its parent's real path, checked (`unicode_root`) first: a
+/// refusal of the path or its parent comes before mkdir and leaves no folder behind, and the
+/// folder is made where the check looked, not through the typed spelling again. The name itself
+/// came as text, so it is Unicode. Returns the folder's real path, confirmed after mkdir to be in
+/// the checked parent (`made_in`; a refusal there can leave the folder it made).
+fn new_vault_dir(path: &str) -> Result<std::path::PathBuf, String> {
+    let raw = fsutil::expand_user(path.trim());
+    if path.trim().is_empty() || raw.as_os_str().is_empty() {
+        return Err("empty path".into());
+    }
+    // Review r10: `New/.` names no new folder (mkdir refuses it), but `Path` drops a last `.`,
+    // which would make `New`. A trailing separator (`New/`) is ordinary and kept.
+    if ends_in_dot(&raw) {
+        return Err(format!("not a folder name: the path ends in \".\": {}", raw.display()));
+    }
+    let parent = raw.parent().filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir());
+    let (Some(parent), Some(name)) = (parent, raw.file_name()) else {
+        return Err(format!("parent is not a folder: {}", raw.display()));
+    };
+    // Review r9: joined on its own, a name such as Windows' `D:New` (the last part of
+    // `C:\Vaults\D:New`) would replace the checked parent.
+    if !one_folder_name(name) {
+        return Err(format!("not a folder name: {}", name.to_string_lossy()));
+    }
+    let checked = unicode_root(parent)?;
+    let target = checked.join(name);
+    if target.symlink_metadata().is_ok() {
+        return Err(format!("already exists: {}", raw.display()));
+    }
+    std::fs::create_dir(&target).map_err(|err| err.to_string())?;
+    made_in(&checked, &target)
+}
+
+/// The path's last part, written out, is `.` (`New/.`, `New/./`), which `Path::components` drops.
+fn ends_in_dot(path: &std::path::Path) -> bool {
+    let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let text = path.to_string_lossy();
+    text.trim_end_matches(seps).rsplit(seps).next() == Some(".")
+}
+
+/// `name` is one ordinary folder name standing alone: no separator, no drive or UNC prefix, not
+/// `.` or `..`, so joining it to a parent can only make a child of that parent.
+fn one_folder_name(name: &std::ffi::OsStr) -> bool {
+    let mut parts = std::path::Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(part)), None) if part == name)
+}
+
+/// The folder just made at `target`, by its real path, if that is still a child of `checked`. If
+/// the parent was replaced (by a link elsewhere) between the check and the mkdir, the folder is
+/// refused: it is left where it was made, empty, and named so the user can find it.
+fn made_in(checked: &std::path::Path, target: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    // Review r10: where the path resolves now is all that is known; a link swapped in after the
+    // mkdir can point at a folder that was already there.
+    let made = target.canonicalize().map_err(|e| {
+        format!("{} was made but cannot be found again ({e}); a folder may have been left there; nothing was opened", target.display())
+    })?;
+    if made.parent() != Some(checked) || made.file_name() != target.file_name() {
+        return Err(format!(
+            "the folder changed while it was being created: {} now resolves to {}; a folder may have been left at either; nothing was opened",
+            target.display(),
+            made.display()
+        ));
+    }
+    Ok(made)
 }
 
 #[tauri::command(async)]
@@ -522,10 +633,25 @@ fn write_file_bytes<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Windo
     }
 }
 
+/// "Browse" beside a vault folder path: the system's own folder chooser over this window
+/// (`folder_dialog`). The chosen folder's path, or `None` when it was cancelled. Opens nothing.
+#[tauri::command]
+async fn pick_folder<R: tauri::Runtime>(window: tauri::WebviewWindow<R>, title: String, start: Option<String>) -> Result<Option<String>, String> {
+    folder_dialog::pick(window, title, start).await
+}
+
 /// "Open in new window": the note (a percent-encoded vault path) in a window of its own.
 #[tauri::command]
 async fn open_note_window(app: AppHandle, note: String) -> Result<(), String> {
     lockdown::create_note_window(&app, &note)
+}
+
+/// Export to PDF: the print dialog on "Print to File", offering `<name>.pdf` (`pdf_export`).
+/// Resolves when the dialog is cancelled or the file is written; false where the page should
+/// call `window.print()` itself (not Linux).
+#[tauri::command(async)]
+async fn print_pdf(window: tauri::WebviewWindow, name: String) -> Result<bool, String> {
+    pdf_export::print(window, name).await
 }
 
 /// Register one http(s) origin so an embedded frame may load it. The main frame may not.
@@ -881,11 +1007,203 @@ fn search_embedded<R: tauri::Runtime>(
 fn smoke_commands(
     builder: tauri::Builder<tauri::test::MockRuntime>,
 ) -> tauri::Builder<tauri::test::MockRuntime> {
-    builder.invoke_handler(wrap_handler(tauri::generate_handler![open_vault, write_note, rename_path, preserve_snapshot, clear_file_recovery]))
+    builder.invoke_handler(wrap_handler(tauri::generate_handler![open_vault, create_vault, write_note, rename_path, preserve_snapshot, clear_file_recovery]))
 }
 
 #[cfg(test)]
 mod tests {
+    /// A typed path is trimmed. An exact one (browsed, or given back by the backend) is used as
+    /// given, and refused when it is not an absolute path to a folder.
+    #[test]
+    fn open_vault_trims_a_typed_path_and_refuses_a_missing_exact_one() {
+        let tmp = if cfg!(windows) { std::env::temp_dir() } else { std::path::PathBuf::from("/tmp") };
+        let root = tmp.join(format!("grove-s1208-si-unit-typed-{}", std::process::id()));
+        let only = root.join("Only");
+        std::fs::create_dir_all(&only).unwrap();
+        let text = only.to_str().unwrap().to_string();
+        assert_eq!(super::vault_folder(&format!("  {text}  "), false), Ok(only.clone()));
+        assert_eq!(super::vault_folder(&text, true), Ok(only.clone()));
+        // An exact path is that folder or nothing: not relative, not a file.
+        assert!(super::vault_folder("Only", true).unwrap_err().contains("not a folder"));
+        std::fs::write(root.join("note.md"), "").unwrap();
+        assert!(super::vault_folder(root.join("note.md").to_str().unwrap(), true).unwrap_err().contains("not a folder"));
+        assert!(super::vault_folder("  ", false).unwrap_err().contains("not a folder"));
+        assert!(super::vault_folder("", true).unwrap_err().contains("not a folder"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The Windows rule `open_vault` applies to exact paths, checked here on any system.
+    #[test]
+    fn a_windows_name_ending_in_a_dot_or_space_is_seen() {
+        let drops = super::win32_drops_a_trailing_dot_or_space;
+        assert!(drops(r"C:\Users\me\Vault "));
+        assert!(drops(r"C:\Users\me\Vault."));
+        assert!(drops(r"C:\Users\Odd \Vault"));
+        assert!(drops(r"\\server\share\Vault."));
+        assert!(!drops(r"C:\Users\me\Vault"));
+        assert!(!drops(r"C:\Users\me\.hidden vault"));
+        assert!(!drops(r"C:\Users\me\..\me\.\Vault"));
+        assert!(!drops(r"\\?\C:\Users\me\Vault "));
+        assert!(!drops(r"C:\"));
+        // The UNC host and share are the root: a fully qualified host ends in a dot.
+        assert!(!drops(r"\\server.example.com.\share\Vault"));
+        assert!(!drops(r"\\server.example.com.\share"));
+        assert!(drops(r"\\server.example.com.\share\Vault "));
+    }
+
+    /// Review r8: Create makes the folder in the parent's checked real path, not through the
+    /// typed spelling again. Under /tmp/grove-s1208-si-unit-create-*.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_is_created_through_a_link_is_made_in_the_checked_parent() {
+        let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-create-{}", std::process::id()));
+        let real = root.join("Real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("Alias")).unwrap();
+        let made = super::new_vault_dir(&format!("{}/Alias/New", root.display())).unwrap();
+        assert_eq!(made, real.join("New"));
+        assert!(real.join("New").is_dir());
+        let err = super::new_vault_dir(&format!("{}/Alias/New", root.display())).unwrap_err();
+        assert!(err.starts_with("already exists"), "{err}");
+        let err = super::new_vault_dir(&format!("{}/Missing/New", root.display())).unwrap_err();
+        assert!(err.starts_with("parent is not a folder"), "{err}");
+        assert_eq!(super::new_vault_dir("  "), Err("empty path".to_string()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Review r9: a parent replaced by a link between the check and the mkdir (done here in
+    /// sequence) puts the folder elsewhere; it is refused, and left there. A parent that stayed is
+    /// accepted. Under /tmp/grove-s1208-si-unit-moved-*.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_moved_while_it_was_created_is_refused() {
+        let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-moved-{}", std::process::id()));
+        let (here, other) = (root.join("Here"), root.join("Other"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let checked = super::unicode_root(&here).unwrap();
+        std::fs::create_dir(checked.join("Stayed")).unwrap();
+        assert_eq!(super::made_in(&checked, &checked.join("Stayed")), Ok(checked.join("Stayed")));
+        std::fs::rename(&here, root.join("Gone")).unwrap();
+        std::os::unix::fs::symlink(&other, &here).unwrap();
+        std::fs::create_dir(checked.join("New")).unwrap();
+        let err = super::made_in(&checked, &checked.join("New")).unwrap_err();
+        assert!(err.contains("changed while it was being created") && err.contains("Other/New"), "{err}");
+        assert!(other.join("New").is_dir(), "the empty folder is left where it was made");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Review r10: Create's new folder, already a link to an existing vault when it is opened, is
+    /// refused through the real `install_vault` before the open sweeps a dead temp file or
+    /// recovers a set-aside note in that vault; nothing is installed or remembered. The control
+    /// opens the same vault plainly and does both, so the fixtures are ones the open acts on.
+    /// Under /tmp/grove-s1208-si-unit-swapped-*.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_folder_swapped_for_a_link_is_refused_before_its_target_is_touched() {
+        use crate::fsutil::{machine_tag, seal, ASIDE_MARK, TEMP_MARK};
+        let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-swapped-{}", std::process::id()));
+        let (parent, existing) = (root.join("Parent"), root.join("Existing"));
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir_all(&existing).unwrap();
+        let temp = existing.join(format!(".Note.md.99999999.1{TEMP_MARK}"));
+        let aside = existing.join(format!(".Note.md.{}.{}.99999999.1{ASIDE_MARK}", machine_tag().unwrap_or("unknown"), seal(b"a placeholder")));
+        let fixtures = || {
+            std::fs::write(&temp, "left by a crash").unwrap();
+            std::fs::write(&aside, "the note, set aside").unwrap();
+        };
+        fixtures();
+        // The folder Create made, by its real path, then swapped for a link to the existing vault.
+        let made = super::unicode_root(&parent).unwrap().join("New");
+        std::os::unix::fs::symlink(&existing, &made).unwrap();
+
+        let (watch_tx, _rx) = std::sync::mpsc::channel();
+        let inner = std::sync::Arc::new(std::sync::RwLock::new(super::Inner { config_dir: root.join(".cfg"), vault: None }));
+        let state = super::AppState { inner, write_queue: super::WriteQueue::default(), watch_tx, search_gen: super::search_scan::SearchSlots::default() };
+        let path = made.clone();
+        let result = tauri::async_runtime::block_on(super::install_vault(&state, state.write_queue.take_ingress(0), true, move || Ok(path)));
+        let err = result.err().expect("the swapped folder must not open");
+        assert!(err.contains("now resolves to") && err.contains("Existing"), "{err}");
+        assert!(temp.is_file(), "no temp file was swept in the replacement");
+        assert!(aside.is_file() && !existing.join("Note.md").exists(), "no set-aside note was recovered in the replacement");
+        assert!(crate::lock(&state.inner).vault.is_none(), "nothing was installed");
+        assert!(!root.join(".cfg").join("config.json").exists(), "nothing was remembered");
+
+        // The control: a plain open of that vault sweeps the temp file and puts the note back.
+        let opened = crate::vault::Vault::open(existing.clone()).unwrap();
+        assert!(!temp.exists(), "the control open sweeps the dead temp file");
+        assert_eq!(std::fs::read_to_string(existing.join("Note.md")).ok().as_deref(), Some("the note, set aside"), "the control open recovers the note");
+        drop(opened);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Review r9: only a single ordinary name is joined to the checked parent.
+    #[test]
+    fn a_new_folder_name_is_one_name_on_its_own() {
+        use std::ffi::OsStr;
+        assert!(super::one_folder_name(OsStr::new("New")));
+        assert!(super::one_folder_name(OsStr::new("New vault.d")));
+        for bad in ["", ".", "..", "a/b", "/New"] {
+            assert!(!super::one_folder_name(OsStr::new(bad)), "{bad:?}");
+        }
+        // A drive-relative or prefixed name replaces the parent when joined on Windows.
+        #[cfg(windows)]
+        for bad in ["D:New", "D:", r"a\b", r"\\server\share", r"\\?\C:\New", r"\New"] {
+            assert!(!super::one_folder_name(OsStr::new(bad)), "{bad:?}");
+        }
+        // On Linux `D:New` is an ordinary name.
+        #[cfg(target_os = "linux")]
+        assert!(super::one_folder_name(OsStr::new("D:New")));
+    }
+
+    /// A Unicode link to a folder whose name is not Unicode would be named (canonically, as text)
+    /// with replacement characters, which could name another folder; it is refused. Linux only:
+    /// its file names are bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_that_is_not_unicode_is_refused_before_it_is_installed() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-lossy-{}", std::process::id()));
+        let odd = root.join(std::ffi::OsStr::from_bytes(b"Odd\xff"));
+        let lossy = root.join("Odd\u{fffd}");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::create_dir_all(&lossy).unwrap();
+        std::os::unix::fs::symlink(&odd, root.join("Link")).unwrap();
+        let err = super::unicode_root(&root.join("Link")).unwrap_err();
+        assert!(err.contains("not valid Unicode"), "{err}");
+        assert!(super::unicode_root(&odd).is_err());
+        assert_eq!(super::unicode_root(&lossy), Ok(lossy.clone()));
+        assert_eq!(super::unicode_root(&root), Ok(root.clone()));
+        // The open itself refuses it on its one resolution (review r8), and opens the U+FFFD folder.
+        let err = crate::vault::Vault::open(root.join("Link")).err().expect("the link must not open");
+        assert!(err.contains("not valid Unicode"), "{err}");
+        assert_eq!(crate::vault::Vault::open(lossy.clone()).map(|vault| vault.root), Ok(lossy.clone()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `Vault ` and `Vault` are two folders on Linux (ordinary Windows paths drop a trailing
+    /// space, so this fixture is Linux only). A browsed `Vault ` opens itself, and once it is
+    /// gone it is refused instead of opening its sibling; typed, it is trimmed to `Vault`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_vault_never_swaps_a_browsed_folder_for_its_trimmed_sibling() {
+        let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-{}", std::process::id()));
+        let spaced = root.join("Vault ");
+        let plain = root.join("Vault");
+        for dir in [&spaced, &plain] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let text = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        assert_eq!(super::vault_folder(&text(&spaced), true), Ok(spaced.clone()));
+        assert_eq!(super::vault_folder(&text(&plain), true), Ok(plain.clone()));
+        assert_eq!(super::vault_folder(&text(&spaced), false), Ok(plain.clone()));
+        assert!(super::vault_folder(&format!("{} ", text(&spaced)), true).is_err(), "an exact path is not trimmed");
+        std::fs::rename(&spaced, root.join("Renamed")).unwrap();
+        let err = super::vault_folder(&text(&spaced), true).unwrap_err();
+        assert!(err.contains("not a folder") && err.ends_with("Vault "), "{err}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A command that takes a `WriteTicket` only gets one through the write ingress: it must be
     /// listed in `is_write_command` and dispatched by `write_dispatch::run`. File recovery's
     /// restore and clear were neither, so in the app both failed with "vault write queue is closed".
@@ -1013,7 +1331,7 @@ mod tests {
         let inner = std::sync::Arc::new(std::sync::RwLock::new(super::Inner { config_dir: root.join(".cfg"), vault: None }));
         let state = super::AppState { inner, write_queue: super::WriteQueue::default(), watch_tx, search_gen: super::search_scan::SearchSlots::default() };
         let r = root.to_path_buf();
-        tauri::async_runtime::block_on(super::install_vault(&state, state.write_queue.take_ingress(0), move || Ok(r))).unwrap();
+        tauri::async_runtime::block_on(super::install_vault(&state, state.write_queue.take_ingress(0), false, move || Ok(r))).unwrap();
         state
     }
     pub(crate) fn sync_write<T: Send + 'static>(state: &super::AppState, f: impl FnOnce(&mut crate::vault::Vault) -> Result<T, String> + Send + 'static) -> Result<T, String> {
@@ -1087,7 +1405,7 @@ mod tests {
         state.write_queue.reserve_ingress(100);
         let (st0, root) = (Arc::clone(&state), dir.path.clone());
         let slow = tauri::async_runtime::spawn(async move {
-            super::install_vault(&st0, st0.write_queue.take_ingress(100), move || { started_tx.send(()).unwrap(); release_rx.recv_timeout(Duration::from_secs(2)).unwrap(); Ok(root) }).await
+            super::install_vault(&st0, st0.write_queue.take_ingress(100), false, move || { started_tx.send(()).unwrap(); release_rx.recv_timeout(Duration::from_secs(2)).unwrap(); Ok(root) }).await
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8) * 2;

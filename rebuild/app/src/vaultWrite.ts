@@ -616,6 +616,10 @@ function storeRecord(record: ObsRecord): boolean {
  */
 export function stageObsidianEdits(vault: string, file: SharedFile, edits: Changes): boolean {
   if (isEmpty(edits)) return true;
+  if (inMemory) {
+    inMemory.tell();
+    return true;
+  }
   obsLastAt = Math.max(Date.now(), obsLastAt);
   const ord = ++obsOrd;
   const record: ObsRecord = { key: ownKey("c", `${laneId(vault, file)}\0${ord}`), raw: "", vault, file, at: obsLastAt, page: STORE, ord, edits };
@@ -646,6 +650,7 @@ function acknowledge(lane: ObsLane, applied: readonly ObsRecord[]): void {
  * to `vault` now. On success the records applied are removed; on a refusal nothing is.
  */
 export function commitObsidianLane(vault: string, file: SharedFile): Promise<"queued" | Committed> {
+  if (inMemory) return Promise.resolve({ ok: true, wrote: false });
   const lane = laneOf(vault, file);
   const run = async (): Promise<"queued" | Committed> => {
     if (!canSubmit(vault)) return "queued";
@@ -1352,7 +1357,24 @@ export async function writeVaultNote(path: string, text: string, notify?: () => 
   return "sent";
 }
 
+/**
+ * A window that started with no vault (S1208 SI review r7): the first launch was dismissed, and
+ * the backend refuses every vault-scoped read and write ("no vault open"). Its settings have
+ * nowhere to go, so they are kept in this window's memory only. `tell` says so once, at the first
+ * change. Nothing is written, retried, recorded or handed off, so no save is left pending to hold
+ * up opening a vault, and nothing can land in the vault the window opens next.
+ */
+let inMemory: { tell(): void } | null = null;
+export function keepSettingsInMemory(tell: () => void): void {
+  let told = false;
+  inMemory = { tell: () => { if (!told) { told = true; tell(); } } };
+}
+
 export async function writeVaultConfig(name: string, text: string, source = sourceVault()): Promise<"queued" | "sent"> {
+  if (inMemory) {
+    inMemory.tell();
+    return "sent";
+  }
   if (!canSubmit(source)) {
     rememberConfig({ vault: source, name, text, key: STORE });
     return "queued";
@@ -1926,6 +1948,7 @@ export function restoreDurableHandoff(): void {
 }
 
 export function resetHandoffForTests(): void {
+  inMemory = null;
   notes.clear();
   configs.clear();
   structural.splice(0);
