@@ -508,3 +508,75 @@ All through the gate:
 - test-s1208-sq: pass.
 - **Failures:** the four known on main (test-r27a, test-r27g, test-canvas-notes, test-math).
 - Screenshots the run rewrote were restored.
+
+## Review r6 fixes
+
+r5's folder-follow from watcher reports caused r6 blocker 1 and should-fix 1. Following FIX_SQ_r6's guidance, I removed it rather than adding another guess. All changes are in `shell/pane.ts`; SK's files are untouched.
+
+### Blocker 1 and should-fix 1: folder-follow removed; an unclear move ends the request
+
+- **Rule now:** a waiting request follows a move only when the workspace is told of it (`ws.onMove`). That is the same mapping that moves the note's tab and editor.
+- **When only the watcher reports a move:** if the watcher reports a move that keeps the note's file name (a folder above it, or the note into another folder), the request is marked unsettled. A workspace move of the request clears that mark.
+- **At run time:** a request still unsettled when its turn comes does not run. It ends, and an accepted name is told in a notice: "The note was moved on disk meanwhile; it keeps its name." The pane can't tell where its note is, and a guess could rename another note.
+- **Where it ends up in each case:**
+  - **Peer folder move (another Grove window):** its DONE normally arrives before the queue resumes, so the name follows the folder as before (Lima).
+  - **Outside folder move, or a peer whose mapping comes late:** nothing is renamed, and the user is told. The name is dropped rather than risking the wrong note.
+- **Checks:**
+  - **Sierra (blocker 1):** a folder move with the note's new path removed in the same burst (remove reported first), then a new note made there. Result: nothing is renamed, with a notice.
+    - On ad8cfd60: `SQH2/Sierra two.md`, so the new note was renamed.
+  - **Victor (should-fix 1):** a folder move the watcher reports, with its workspace move arriving only after the waiting name's turn. Result: nothing is renamed, with a notice. Once the move arrives, the tab and the editor show `SQV2/Victor.md` and its body.
+    - On ad8cfd60: `SQV2/Victor two.md`, while the tab pointed at the missing `SQV2/Victor.md`, still showing the old text.
+  - **Quebec (changed):** an outside folder move plus a new note at the old path. Now neither note is renamed, with a notice.
+    - r5 renamed the moved note.
+    - On ad8cfd60 this check fails.
+  - **Lima** now also asserts that the tab shows `SQArch/Lima two.md`.
+
+### Should-fix 2: landing inferred from paths
+
+**Fixed (small, safe):**
+- The running rename's exact report (`from` → `to`) is always its own echo, including late, after landing. It no longer falls through as an outside rename for a request at a reused source.
+- A request at the source is judged at the destination only between landing and the workspace's move (`landed && !moved`). After the workspace has moved the existing requests, a new request for a different note at a reused source is judged at its own path.
+- **Check (Whiskey):** the pane's rename is followed but not finished, and a new note is made at its old path and given a name. A remove of the first note's new path, plus a late echo of the first move, leave it alone. Result: `Untitled two.md` (the new note renamed), with no notice.
+  - **On ad8cfd60:** a "deleted or replaced" notice, and no rename.
+
+**Not changed, logged:** these need operation identity, not more path rules.
+- **Same-pair peer move:** an outside or peer move with exactly the same `from` → `to` pair would count as this rename's landing, or as its move. That needs another program to make the very same rename at the same moment.
+- **Split or delayed echo:** on platforms that don't pair renames, a split or delayed echo leaves `landed` unset until the workspace follows. A split remove at the source can end a later name (the caveat noted in r4).
+- **Ancestor remove:** a remove at an ancestor of the destination is also an ancestor of the source, since title renames keep the folder. It is caught either way.
+
+### Nit
+
+Upper and Oscar now clear notices before the action under test.
+
+### Still open, logged for SK or the owner
+
+- **Blocker 2:** the in-flight rename can move whatever is at the path when `api.renamePath` runs, after `renameFile`'s waits.
+  - **Fix needed:** file identity at the backend rename (`rename_path` with the expected file id), through `fileOps.relocateHeld`.
+  - **How realistic:** I agree with the review that this is the credible remaining risk in synced, multi-window vaults, since a single Enter can hit it. In daily single-window use it is rare (a window of milliseconds).
+- **r5 blocker 1:** a replacement reported only as a modify or create, or merged into the move's own batch, is the same identity item.
+
+### Checks
+
+All through the gate:
+- tsc 0.
+- `test-s1208-sq` 72/72.
+- With ad8cfd60's `pane.ts` swapped in, exactly the four new or changed checks fail: Quebec, Sierra, Victor and Whiskey.
+
+**Net change:** `pane.ts` +26/−14 (the folder-follow code is gone), `test-s1208-sq.mjs` +94/−7.
+
+**Real app** (private headless sway, debug build, Vite on 1447, real clicks and keys, the real watcher):
+- New note "Yankee" with a body. Then a click past the end of the title, " two" and Enter, another click, " three" and Enter, and typing: `Inbox/Yankee two three.md`, with the typing in the body.
+- The title reads "Yankee two three", with no notice and no title error.
+- The harness was stopped afterwards.
+
+**Full run** (every `test` and `posttest` command plus tsc, through the gate): **132/137**.
+- vitest: 148 files / 2253 tests.
+- test-s1208-sq: pass.
+- **Failures:**
+  - The four known on main: test-r27a, test-r27g, test-canvas-notes, test-math.
+  - test-bases-card-links, the known intermittent one (it also fails on 3f02350f, and failed once in the r4 full run).
+- **The card-links failure:**
+  - Its symptom is in the test's own `scrollTo`: the Board view's percent-link cell is not found after the dashboard reopens (`document.querySelector(sel)` is null). No title rename is involved, and the pane's listeners only act on queued title renames.
+  - **Rerun alone through the gate:** failed once with the same symptom. Then, in one gated job, it passed 1 of 2 runs with this change and 2 of 2 with ad8cfd60's `pane.ts`.
+  - I read this as the existing flake, not a regression, but I'm recording the counts as they are.
+- Screenshots the run rewrote were restored.
