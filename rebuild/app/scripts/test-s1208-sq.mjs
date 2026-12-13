@@ -168,14 +168,19 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   // ---- Review r1: renames from the title are bound to their note, tab and pane.
   const typeKeys = async (text) => { for (const ch of text) { await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }); } };
   const files = () => run(() => ws.vault.fileRefs().map((f) => f.path));
-  // Renames held `ms`; one whose target ends with `reject` fails as a disk would.
-  const slowRenames = (ms = 400, reject = '') => run(async ({ ms, reject }) => {
+  // Renames held `ms` (only those from `holdFrom`, when given); one whose target ends with
+  // `reject` fails as a disk would.
+  const slowRenames = (ms = 400, reject = '', holdFrom = '') => run(async ({ ms, reject, holdFrom }) => {
     const { api } = await import('/src/api.ts');
     const rename = api.renamePath;
     window.__renames = [];
-    api.renamePath = (from, to) => { window.__renames.push([from, to]); return new Promise((done) => setTimeout(done, ms)).then(() => { if (reject && to.endsWith(reject)) throw new Error('Disk full'); return rename(from, to); }); };
+    api.renamePath = (from, to) => { window.__renames.push([from, to]); return new Promise((done) => setTimeout(done, holdFrom && from !== holdFrom ? 0 : ms)).then(() => { if (reject && to.endsWith(reject)) throw new Error('Disk full'); return rename(from, to); }); };
     window.__sqUnpatch = () => (api.renamePath = rename);
-  }, { ms, reject });
+  }, { ms, reject, holdFrom });
+  const titleEnd = () => run(() => { const t = document.querySelector('.mod-active .inline-title'); t.focus(); const r = document.createRange(); r.selectNodeContents(t); r.collapse(false); getSelection().removeAllRanges(); getSelection().addRange(r); });
+  const noticeText = () => run(() => [...document.querySelectorAll('.notice')].map((n) => n.textContent).join(' | '));
+  const clearNotices = () => run(() => document.querySelectorAll('.notice').forEach((n) => n.remove()));
+  const titleState = () => run(() => { const t = document.querySelector('.mod-active .inline-title'); return { path: ws.active.path, text: t.textContent, invalid: t.getAttribute('aria-invalid'), error: t.nextElementSibling?.classList.contains('rename-error') ? t.nextElementSibling.textContent : null, focus: document.activeElement?.className }; });
   const blurTitle = () => run(() => document.querySelector('.mod-active .inline-title').dispatchEvent(new FocusEvent('blur')));
   const newTitled = async (name) => {
     await chord('n');
@@ -269,6 +274,90 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   check(failed.path === dir(d1) + 'Delta.md' && /cm-content/.test(failed.focus) && failed.text === 'Delta late' && failed.invalid === 'true' && /Disk full/.test(failed.error ?? ''), `a failed latest rename shows on the title with the body focused (${JSON.stringify(failed)})`);
   await run(() => document.querySelector('.mod-active .inline-title').focus());
   await press('Escape');
+
+  // ---- Review r3.
+  // A note replaced on disk, outside Grove (no deleteFile), while a name accepted for it waits
+  // behind a slow rename: the watcher's report ends it, the new file keeps its name, and the
+  // accepted name's failure is told. Both ways the watcher can report it: a remove and a create,
+  // or one modify (an atomic replacement).
+  for (const [label, events] of [['remove + create', [['remove'], ['create']]], ['one modify', [['modify']]]]) {
+    const NOTE = `SQ Ext ${events.length}.md`;
+    await run(async (NOTE) => { const { api } = await import('/src/api.ts'); await api.createNote(NOTE, 'First.\n'); await ws.vault.refreshFiles(); }, NOTE);
+    await newTitled('Yank ' + events.length);
+    await slowRenames(1500);
+    await blurTitle();
+    await run(async (NOTE) => { const tab = ws.active; await ws.open(NOTE); if (ws.active !== tab) throw new Error('the tab was not reused'); }, NOTE);
+    await titleEnd();
+    await typeKeys(' two');
+    await press('Enter');
+    await clearNotices();
+    await run(async ({ NOTE, events }) => {
+      const { api } = await import('/src/api.ts');
+      await api.deletePath(NOTE, true);
+      await api.createNote(NOTE, 'Someone else.\n');
+      // What the backend's vault-changed event hands the vault.
+      for (const [kind] of events) ws.vault.onChanged(kind, [NOTE]);
+    }, { NOTE, events });
+    await sleep(2500);
+    const asked = await run(() => window.__renames);
+    await run(() => window.__sqUnpatch());
+    const list = await files(), told = await noticeText();
+    check(list.includes(NOTE) && !list.includes(NOTE.replace('.md', ' two.md')) && !asked.some(([from]) => from === NOTE) && /Couldn't rename/.test(told), `${label} on disk ends the accepted name for the note that was there, and says so (asked ${JSON.stringify(asked)}, notice "${told}")`);
+  }
+
+  // The note renamed again from elsewhere (the file list, another pane or window) while a name
+  // accepted here waits: the later rename wins, nothing renames it back.
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQ Cross.md', 'Cross.\n'); await ws.vault.refreshFiles(); });
+  const x1 = await newTitled('Xpane');
+  await slowRenames(1500, '', x1);
+  await blurTitle();
+  await run(async () => { const tab = ws.active; await ws.open('SQ Cross.md'); if (ws.active !== tab) throw new Error('the tab was not reused'); });
+  await titleEnd();
+  await typeKeys(' old');
+  await press('Enter');
+  // Queued behind Xpane's rename, the accepted name is already work a close waits for and a vault switch names.
+  const queuedWork = await run(async () => (await import('/src/editGate.ts')).pendingWork());
+  check(queuedWork.some((w) => w.includes('SQ Cross old')), `a name accepted with Enter is tracked work while it waits (${JSON.stringify(queuedWork)})`);
+  await run(async () => { const { renameFile } = await import('/src/fileOps.ts'); await renameFile(ws, 'SQ Cross.md', 'SQ Cross new'); });
+  await sleep(2500);
+  const crossAsked = await run(() => window.__renames);
+  await run(() => window.__sqUnpatch());
+  const cross = await files();
+  check(cross.includes('SQ Cross new.md') && !cross.includes('SQ Cross old.md') && !crossAsked.some(([from]) => from === 'SQ Cross new.md'), `a later rename from elsewhere wins over a name accepted before it (${JSON.stringify(cross.filter((f) => /SQ Cross/.test(f)))}, asked ${JSON.stringify(crossAsked)})`);
+
+  // A rename that stops without an error (writes sealed, as for a vault switch; a peer refusing
+  // its hold is the same quiet return): the accepted name is shown as not saved.
+  const f1 = await newTitled('Foxtrot');
+  await run(async () => (await import('/src/saveSeal.ts')).sealWrites());
+  await press('Enter');
+  await sleep(600);
+  const quiet = await titleState();
+  await run(async () => (await import('/src/saveSeal.ts')).unsealWrites());
+  check(quiet.path === f1 && /cm-content/.test(quiet.focus) && quiet.text === 'Foxtrot' && quiet.invalid === 'true' && /keeps its name/.test(quiet.error ?? ''), `a rename that stops quietly shows on the title that the name was not saved (${JSON.stringify(quiet)})`);
+  await run(() => document.querySelector('.mod-active .inline-title').focus());
+  await press('Escape');
+
+  // A rename whose note is deleted and made again in the same tab before its result comes back
+  // (here a failure): the new note's title is left alone, and the accepted name's failure is told.
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQ Late.md', 'Late.\n'); await ws.vault.refreshFiles(); await ws.open('SQ Late.md'); });
+  await sleep(300);
+  await slowRenames(1200, 'SQ Late x.md');
+  await titleEnd();
+  await typeKeys(' x');
+  await press('Enter');
+  await clearNotices();
+  await run(async () => {
+    const { deleteFile } = await import('/src/fileOps.ts');
+    const { api } = await import('/src/api.ts');
+    await deleteFile(ws, 'SQ Late.md', { confirmed: true });
+    await api.createNote('SQ Late.md', 'Replacement.\n');
+    await ws.vault.refreshFiles();
+    await ws.open('SQ Late.md');
+  });
+  await sleep(1800);
+  await run(() => window.__sqUnpatch());
+  const late = await titleState(), lateTold = await noticeText();
+  check(late.path === 'SQ Late.md' && late.text === 'SQ Late' && late.invalid !== 'true' && /Couldn't rename/.test(lateTold), `a late failure of a deleted note's rename stays off the new note's title and is told (${JSON.stringify(late)}, notice "${lateTold}")`);
 
   // A split closed with a rename queued behind a slow one: nothing is renamed after it closed (the
   // closed split kept its last tab active, still showing a note that exists).

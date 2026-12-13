@@ -285,3 +285,77 @@ All through the gate, one at a time:
 - vitest: 148 files / 2253 tests.
 - test-s1208-sq, test-bases-kanban-move and test-bases-card-links: pass.
 - **Failures:** the four known on main (test-r27a, test-r27g, test-canvas-notes, test-math).
+
+## Review r3 fixes
+
+The Codex review of 445f110e (`REVIEW_SQ_r3.md`) failed the round on the title queue again.
+
+**Changes:**
+- `shell/pane.ts` +63/−16.
+- `vault.ts` +4: an `onDiskChange` hook, emitted where the backend's `vault-changed` events enter (`Vault.onChanged`), after its own ownership check.
+- `scripts/test-s1208-sq.mjs` +93/−4.
+
+No Rust, `fileOps.ts` or other round's files changed.
+
+### Blocker: a queued title could rename a note replaced on disk
+
+- **Cause:** the disk watcher never ended queued requests. A note deleted and made again outside Grove, at the same path, passed every guard.
+- **Fix:** each pane listens to the watcher's reports as they arrive. A report of the note's path, or of a folder above it, ends its queued requests: a remove, a create, a modify (a remove and create can come as one) or a move. A note's later replacement is then another note.
+  - Reports of Grove's own moves are not news and are skipped: the rename this pane is running, its paths before and after, which the watcher can report before the window has followed it. Moves already followed are skipped too, from this window or told by another, kept as their last 16 mappings.
+  - Grove's own writes never reach the hook: the backend drops them.
+  - An external edit of the note while a name waits also ends that name. That is the safe side, and an accepted name says so in a notice.
+- **Check:** for each way the watcher can report it (a remove and a create, or one modify):
+  - Steps: a held rename, "SQ Ext N two" accepted with Enter behind it, then the file deleted and made again through the backend API directly (no `deleteFile`), with the report sent to `Vault.onChanged` as the `vault-changed` event would.
+  - **Result:** no rename is asked for the path, the new file keeps its name, and a notice says the name couldn't be saved.
+  - **On 445f110e:** the new file was renamed in both cases.
+- **Left, and why:** a request that has already started is inside `renameFile`. It can wait there for other windows' holds, save drains and link reads before the backend renames whatever is at the path then.
+  - Checking identity at that point needs the rename itself to check it. The backend already keeps a file id per path (`vault.rs` `ids`, `remember_id`), so a `rename_path` that takes the expected id would be the right fix.
+  - That changes the Tauri command and its caller in `fileOps.ts`, which is SK's open file, so it is not done here. It is logged for SK or the owner.
+  - The pane re-checks everything at the moment it starts a request. The window left is the one rename in flight, normally milliseconds.
+
+### Should-fix 1: an older accepted name overwrote a newer rename made elsewhere
+
+- **Cause:** every confirmed move retargeted the queued request, including a later rename of the same note made elsewhere.
+- **Fix:** when a move that this pane's running rename didn't make renames a waiting request's note itself (its file name changes), the request gives way to that newer name. This covers a move from another pane, the file list or another window.
+  - A move of a folder above the note keeps the request following it, as before.
+- **Check:** Xpane's rename held, "SQ Cross old" accepted behind it. The note is then renamed "SQ Cross new" through `renameFile`, as the file list does.
+  - **Result:** `SQ Cross new.md` stays, and nothing renames it.
+  - **On 445f110e:** it ended as `SQ Cross old.md`.
+
+### Should-fix 2: an accepted name could vanish on a quiet abort
+
+- **Cause:** `renameFile` can return without an error and without renaming: another window refusing its hold, writes sealed, or a stale backend root.
+- **Fix:** a rename is now a success only if the note has the name afterwards. Otherwise it counts as a failure, shown on the title as "Another window or a vault switch held the note; it keeps its name." when the note is still shown there, or else in a notice.
+  - The queue's own reasons to skip an accepted name (its note gone or renamed again, the vault changed) are told the same way.
+  - A name accepted with Enter is tracked work (`trackWork`) from the moment it's queued, not only once its rename starts. A close waits for it, and a vault switch waits for it or names it.
+- **Check (quiet abort):** "Foxtrot", writes sealed (`sealWrites`, the same quiet return as a refused hold), then Enter.
+  - **Result:** the caret is in the body, and the title reads `Foxtrot`, marked invalid with that reason.
+  - **On 445f110e:** the title read the old name with no error.
+- **Check (tracked work):** with "SQ Cross old" waiting, `pendingWork()` names it.
+  - **On 445f110e:** only the running rename was named.
+
+### Should-fix 3: a late result showed on a note made in its place
+
+- **Fix:** a rename's result reaches the title only while its request is still live (not ended by a delete, the watcher or a later rename) and its note is shown there. An accepted name's failure otherwise goes to a notice.
+- **Check:** "SQ Late x" accepted, with its rename held and then failing. Meanwhile `SQ Late.md` is deleted through Grove, made again and opened in the same tab.
+  - **Result:** the new note's title reads `SQ Late` with no error, and a notice tells of the failure.
+  - **On 445f110e:** the new note showed `SQ Late x` and "Disk full".
+
+### Checks
+
+All through the gate, one at a time:
+- tsc 0.
+- `test-s1208-sq` 60/60.
+- With 445f110e's `pane.ts` swapped in, exactly the six new checks fail.
+
+**Real app** (private headless sway, debug build, Vite on 1447, real keys and clicks, the real backend watcher echoing each rename):
+- SO's sequence gives `Inbox/> [!note] Call.md` with the body as typed.
+- "Echo" + " final", Enter, then Ctrl+O to Sourdough at once: `Inbox/Echo final.md`, and Sourdough keeps its name.
+- "Hotel", Enter and body text, then a real click on the title, End, " two", Enter and more typing: `Inbox/Hotel two.md`, with the typing in its body.
+- No notice and no title error appeared in any of these, so the watcher's reports of Grove's own renames end nothing.
+
+**Full run** (every `test` and `posttest` command plus tsc, through the gate): **133/137** exit 0.
+- vitest: 148 files / 2253 tests.
+- test-s1208-sq: pass.
+- **Failures:** the four known on main (test-r27a, test-r27g, test-canvas-notes, test-math).
+- Screenshots the run rewrote were restored.
