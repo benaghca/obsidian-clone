@@ -461,6 +461,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     const RENAMED = "The note was renamed elsewhere meanwhile.";
     const GONE = "The note was deleted or replaced meanwhile.";
     const MOVED = "The note was moved on disk meanwhile; it keeps its name.";
+    const UNVERIFIED = "The note was moved, and it could not be verified as the same note; the name was skipped.";
     // Requests whose note the watcher saw moved (a folder above it, or into another folder) before
     // the workspace moved them. They stay so even once the workspace moves them: the disk may have
     // changed at the new path in between (a remove reported before the move matched only the old
@@ -469,11 +470,13 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     // workspace before its watcher report and is then not marked; its post-move save waits can put
     // the report first, and then it is.
     const unsettled = new WeakSet<TitleRename>();
-    // Paths the watcher reported removed while requests wait. A move from elsewhere that the
-    // workspace then applies, carrying a request onto one of them (or under one), ends it: the
-    // note was removed at its new path before this window followed, and what is there now may be
-    // another note. Cleared when no request waits.
-    const removedOnDisk = new Set<string>();
+    // Paths the watcher reported removed while requests wait, each with the requests it is known to
+    // have come before the move of: the vault still listed both the removed path (another file or
+    // folder was there) and the request's note at its own path. A move from elsewhere that the
+    // workspace then applies, carrying any other request onto or under such a path, ends it: its
+    // note may have been removed at its new path before this window followed, and what is there now
+    // may be another note. Cleared when no request waits.
+    const removedOnDisk = new Map<string, Set<TitleRename>>();
     let latestRename: TitleRename | null = null;
     // The rename this pane is running: its request, the move it asks for (as renameFile makes it),
     // and whether that move has landed on disk (its own watcher report or the workspace's move
@@ -495,7 +498,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         if (!ours && r !== running?.r && fileName(next) !== fileName(r.path)) endRename(r, RENAMED);
         else {
           r.path = next;
-          if (!ours && [...removedOnDisk].some((gone) => isUnder(next, gone))) endRename(r, GONE);
+          if (!ours && [...removedOnDisk].some(([gone, before]) => isUnder(next, gone) && !before.has(r))) endRename(r, UNVERIFIED);
         }
       }
       // The note shown moved (its title's own rename, say) while its title is typed in again: it
@@ -513,7 +516,15 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     // at its destination.
     const stopRenameDisk = ws.vault.onDiskChange((kind, paths) => {
       if (kind !== "remove" && kind !== "rename") return;
-      if (kind === "remove" && titleRenames.size) for (const gone of paths) removedOnDisk.add(gone);
+      if (kind === "remove" && titleRenames.size) {
+        // The vault's list is still from before this report.
+        for (const gone of paths) {
+          const known = !!ws.vault.entry(gone);
+          const before = new Set([...titleRenames].filter((r) => known && !!ws.vault.entry(r.path)));
+          const was = removedOnDisk.get(gone);
+          removedOnDisk.set(gone, was ? new Set([...before].filter((r) => was.has(r))) : before);
+        }
+      }
       const [from, to] = paths;
       if (kind === "rename" && running && from === running.from && to === running.to) {
         running.landed = true;

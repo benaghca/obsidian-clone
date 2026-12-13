@@ -683,7 +683,48 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   await sleep(2700);
   await run(() => window.__sqUnpatch());
   const uniform = await files(), uniformTold = await noticeText();
-  check(uniform.includes('SQU2/Uniform.md') && !uniform.some((f) => /Uniform two/.test(f)) && /Couldn't rename "Uniform" to "Uniform two"/.test(uniformTold), `the note's new path removed, then the workspace's folder move, then its watcher report: a new note there keeps its name, and the accepted name's failure is told (${JSON.stringify(uniform.filter((f) => /Uniform/.test(f)))}, notice "${uniformTold}")`);
+  check(uniform.includes('SQU2/Uniform.md') && !uniform.some((f) => /Uniform two/.test(f)) && /Couldn't rename "Uniform" to "Uniform two"\..*could not be verified/.test(uniformTold), `the note's new path removed, then the workspace's folder move, then its watcher report: a new note there keeps its name, and the accepted name's failure is told (${JSON.stringify(uniform.filter((f) => /Uniform/.test(f)))}, notice "${uniformTold}")`);
+
+  // ---- Review r9.
+  // An old folder removed on disk while a name waits, then this window renames the note's folder to
+  // that now free name: the removal came before the move, so the name follows the note.
+  // The same with an old note of the same name removed, then this window moving the note into
+  // that folder.
+  for (const [label, NOTE, setup, move, to] of [
+    ['an old folder removed, then the note\'s folder renamed onto its name', 'Bravo',
+      ['SQAct/Bravo.md', 'SQArc/Bravo.md', 'SQArc/Other.md'], 'SQArc', 'SQArc/Bravo two.md'],
+    ['an old note of the same name removed, then the note moved into its folder', 'Charlie',
+      ['SQAct2/Charlie.md', 'SQArc2/Charlie.md', 'SQArc2/Keep.md'], 'SQArc2/Charlie.md', 'SQArc2/Charlie two.md'],
+  ]) {
+    await run(async (setup) => { const { api } = await import('/src/api.ts'); for (const p of setup) await api.createNote(p, 'Old or own.\n'); await ws.vault.refreshFiles(); }, setup);
+    const w = await newTitled(`${NOTE} wait`);
+    await slowRenames(1500, '', w);
+    await clearNotices();
+    await blurTitle();
+    await run(async (src) => { const tab = ws.active; await ws.open(src); if (ws.active !== tab) throw new Error('the tab was not reused'); }, setup[0]);
+    await titleEnd();
+    await typeKeys(' two');
+    await press('Enter');
+    await run(async ({ move, src }) => {
+      const { api } = await import('/src/api.ts');
+      const { renameFile, moveFile } = await import('/src/fileOps.ts');
+      await api.deletePath(move, true);
+      ws.vault.onChanged('remove', [move]);
+      await ws.vault.refreshFiles();
+      if (move.endsWith('.md')) {
+        await moveFile(ws, src, move.replace(/\/[^/]*$/, ''));
+        ws.vault.onChanged('rename', [src, move]);
+      } else {
+        const folder = src.replace(/\/[^/]*$/, '');
+        await renameFile(ws, folder, move);
+        ws.vault.onChanged('rename', [folder, move]);
+      }
+    }, { move, src: setup[0] });
+    await sleep(2500);
+    await run(() => window.__sqUnpatch());
+    const list = await files(), told = await noticeText(), tab = await run(() => ws.active.path);
+    check(list.includes(to) && !told && tab === to, `${label}: the waiting name follows the note (${JSON.stringify(list.filter((f) => f.includes(NOTE)))}, tab ${tab}, notice "${told}")`);
+  }
 
   // The note renamed again from elsewhere (the file list, another pane or window) while a name
   // accepted here waits: the later rename wins, nothing renames it back.

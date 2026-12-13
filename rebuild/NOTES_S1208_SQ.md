@@ -682,3 +682,52 @@ All through the gate:
   - test-canvas-cards, once: "Six on-screen link cards load a frame", a wait for canvas link-card web frames to load. No title rename is involved.
 - **The canvas-cards failure:** rerun through the gate, it passed 48/48 twice with this change and once with 60243a1a's `pane.ts`. I take it as a load-timing flake under the full run.
 - Screenshots the run rewrote were restored.
+
+## Review r9 fixes
+
+### Should-fix: an earlier removal at a move's future destination dropped a valid title
+
+- **Cause:** r8 recorded every removal reported while requests waited, with no order. Here is the clean sequence it got wrong:
+  1. A title for `Active/A.md` waits.
+  2. Sync removes the old `Archive` folder (or the old `Archive/A.md`).
+  3. The user renames `Active` to `Archive` (or moves the note there).
+  4. The request ends with "deleted or replaced", though the note moved intact.
+- **Fix (`shell/pane.ts`):** each recorded removal now carries the requests it is known to have come before. When the remove is reported, the vault's list is still from before it. If that list has both the removed path (another file or folder was there) and the request's note at its own path, the removal happened before the note's move. It is then never counted against that request.
+  - **Uniform's removal** is the moved note itself at a path the vault never listed (or, if a refresh did catch the move, the source is no longer listed). So it still counts, and the request still ends.
+  - A create at the destination plays no part.
+- **Notice:** a title dropped by this guard now says "The note was moved, and it could not be verified as the same note; the name was skipped." It no longer claims a deletion.
+
+### Checks
+
+- **Bravo (new):** the old folder `SQArc` (with an old `Bravo.md`) is removed on disk while "Bravo two" waits. Then this window renames `SQAct` to `SQArc`, followed by the watcher report. Result: `SQArc/Bravo two.md`, the tab there, and no notice.
+  - **On d249334e:** `SQArc/Bravo.md` and "deleted or replaced".
+- **Charlie (new):** an old `SQArc2/Charlie.md` is removed, then this window moves `SQAct2/Charlie.md` into `SQArc2`. Result: `SQArc2/Charlie two.md`, the tab there, and no notice.
+  - **On d249334e:** "deleted or replaced".
+- **Uniform** now asserts the reason ("could not be verified"). That is the nit, and Uniform fails on d249334e only because of it, since the old reason was "deleted or replaced". Its file outcome is unchanged.
+- Lima, Tango and Romeo still pass.
+
+### Limits, unchanged in kind
+
+- **Requests made after the removal:** a request made after a removal was reported isn't in that removal's "came before" set. If the workspace then carries it onto the removed path, it is dropped with the "could not be verified" notice. That's the conservative side.
+- **Remove before the first request:** a remove reported before any request waits isn't recorded (the r8 logged limit).
+- **In-flight window:** the in-flight backend rename window, and coalesced or ambiguous replacement reports, stay logged for SK or the owner (file identity at `rename_path`, compared against the note the title was typed for).
+
+### Results
+
+All through the gate:
+- tsc 0.
+- `test-s1208-sq` 77/77.
+- With d249334e's `pane.ts` swapped in, Bravo, Charlie and Uniform (its reason) fail.
+
+**Net change:** `pane.ts` +18/−7, `test-s1208-sq.mjs` +42/−1.
+
+**Real app** (private headless sway, debug build, Vite on 1447, real clicks and keys, the real watcher):
+- New note "Delta" with a body. Then " two" and Enter, and " three" and Enter in a row, with typing after: `Inbox/Delta two three.md`, with the typing in the body.
+- The title reads "Delta two three", with no notice and no title error.
+- The harness was stopped afterwards.
+
+**Full run** (every `test` and `posttest` command plus tsc, through the gate): **133/137**.
+- vitest: 148 files / 2253 tests.
+- test-s1208-sq: pass.
+- **Failures:** the four known on main (test-r27a, test-r27g, test-canvas-notes, test-math).
+- Screenshots the run rewrote were restored.
