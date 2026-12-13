@@ -445,13 +445,17 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
 
   // Review r19: the month and day cleared, 2 in the month (Chromium moves on to the day), a click on the day
   // (not placed: the field has no value), 0 there, Right five times to AM/PM and 1, which AM/PM ignores. The
-  // day was never given a day: leaving writes nothing, whatever the field shows of it.
-  {
-    await open('RY ignored.md', 'when: 2026-12-02T08:15:37', { when: 'datetime' });
+  // day was never given a day: before leaving the field shows February 1 greyed and the note keeps December 2
+  // (review r20), and leaving writes nothing. Review r20 ("refixed"): then a click within 2px of the day's
+  // left edge (on the day natively; Grove doesn't place it), Escape and 1 in the day, which changes nothing:
+  // the day is the one part showing 1, so February 1 is written on leaving.
+  for (const [name, fix, want] of [['ignored', false, '2026-12-02T08:15:37'], ['refixed', true, '2026-02-01T08:15:37']]) {
+    const path = `RY ${name}.md`;
+    await open(path, 'when: 2026-12-02T08:15:37', { when: 'datetime' });
     const spans = Object.fromEntries((await run((selector) => import('/src/editor/dateTyping.ts').then(({ partSpans }) => partSpans(document.querySelector(selector), true)), field('datetime'))).map((p) => [p.type, p]));
     const r = await rect(field('datetime'));
     const y = r.y + r.h / 2;
-    const state = () => run((selector) => { const i = document.querySelector(selector); return { shows: i.value, greyed: i.classList.contains('is-partial') }; }, field('datetime'));
+    const state = async () => ({ ...(await run((selector) => { const i = document.querySelector(selector); return { shows: i.value, greyed: i.classList.contains('is-partial') }; }, field('datetime'))), saved: await read(path, 'when') });
     await tap({ x: (spans.month.left + spans.month.right) / 2, y });
     await press('Backspace');
     await press('ArrowRight');
@@ -463,13 +467,21 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     const zero = await state();
     for (let i = 0; i < 5; i++) await press('ArrowRight');
     await type('1');
-    await sleep(200);
+    await sleep(500);
     const mid = await state();
+    let fixed = null;
+    if (fix) {
+      await tap({ x: spans.day.left + 1, y });
+      await press('Escape');
+      await type('1');
+      await sleep(500);
+      fixed = await state();
+    }
     await tap({ x: 900, y: 600 });
     await sleep(500);
-    const left = await saved('RY ignored.md', 'when', '2026-12-02T08:15:37');
-    check(left === '2026-12-02T08:15:37',
-      `the month and day cleared, 2, a click on the blank day, 0, Right five times, 1 on AM/PM: nothing written (after 0: ${JSON.stringify(zero)}, before leaving: ${JSON.stringify(mid)}, saved: ${left})`);
+    const left = await saved(path, 'when', want);
+    check(mid.shows === '2026-02-01T08:15:37' && mid.greyed && mid.saved === '2026-12-02T08:15:37' && (!fix || (fixed.shows === mid.shows && fixed.saved === mid.saved)) && left === want,
+      `the month and day cleared, 2, a click on the blank day, 0, Right five times, 1 on AM/PM: February 1 greyed and December 2 kept before leaving${fix ? '; then a click at the day\'s edge, Escape and 1 in the day' : ''}: ${want} on leaving (after 0: ${JSON.stringify(zero)}, after the 1 on AM/PM: ${JSON.stringify(mid)}${fix ? `, after the 1 in the day: ${JSON.stringify(fixed)}` : ''}, saved: ${left})`);
   }
 
   // Review r10: the page reloaded (the browser's own reload, so its beforeunload) with 15 typed into a

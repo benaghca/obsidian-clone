@@ -145,6 +145,9 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   let at = 0;
   let typed = "";
   let kind: Num | null = null;
+  // The field is on AM/PM, moved there from a part known (Right, Tab), and kept there as `kind` would be:
+  // a digit there changes nothing and is no other part's.
+  let amPm = false;
   // The digits of the part this just moved on from by itself (a 6 fills the seconds).
   let moved = "";
   // A digit the field is taking: the value before it, until its input event (or the next key) says where it went.
@@ -207,6 +210,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     typed = "";
     moved = "";
     kind = null;
+    amPm = false;
     before = "";
     for (const k in digitsOf) delete digitsOf[k as Num];
     secondsSet = false;
@@ -423,25 +427,33 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
         conds = [...next.values()];
       }
       const all = conds.length ? conds.map((g) => g.c).reduce(join) : null;
-      const may = kinds.map((_, p) => [bit.k, bit.w, bit.r].filter((b) => all?.[p][Math.log2(b)]?.every((m, q) => q === p || m !== bit.x)));
+      const mayOf = (c: Cond | null) => kinds.map((_, p) => [bit.k, bit.w, bit.r].filter((b) => c?.[p][Math.log2(b)]?.every((m, q) => q === p || m !== bit.x)));
+      const may = mayOf(all);
       if (may.some((m) => !m.length)) for (const k of kinds) bad.add(k);
       else
         kinds.forEach((k, p) => {
           if (may[p].includes(bit.w)) bad.add(k);
           else if (may[p].every((b) => b === bit.r)) bad.delete(k);
         });
-      // The field is on the part every place left ends on, if they agree, and the trail ends. Otherwise
-      // the trail is played again for at most the next four digits (the most a part takes, which may yet
+      // The field is on the part every place in some way ends on, if they agree (a place with a part that
+      // may come to nothing shown is in no way; review r20). If every place left agrees, the trail ends.
+      // Otherwise it is played again for at most the next four digits (the most a part takes, which may yet
       // tell where these keys went: 0 then 5 in the day); any other key, or a fifth digit, starts a new trail
-      // from the value shown, with the parts wrong then. So a trail run past the budget isn't played again
-      // for every later key.
-      const head = conds[0]?.head;
+      // from the value shown, with the parts wrong then (none while the part is known). So a trail run past
+      // the budget isn't played again for every later key.
+      const live = conds.filter((g) => mayOf(g.c).every((m) => m.length));
+      const head = live[0]?.head;
       const on = head && kinds[head.at];
-      if (on && on !== "dayPeriod" && conds.every((g) => g.head.at === head.at && g.head.cur === head.cur)) {
+      if (on && on !== "dayPeriod" && live.every((g) => g.head.at === head.at && g.head.cur === head.cur)) {
         kind = on;
         typed = head.cur;
-        trail = null;
-      } else t.left ??= 4;
+        amPm = false;
+        if (live.length === conds.length) {
+          trail = null;
+          return;
+        }
+      }
+      t.left ??= 4;
       return;
     }
     if (!ways.length) for (const k of kinds) bad.add(k);
@@ -455,11 +467,13 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       kind = on;
       typed = ways[0].cur;
       trail = null;
+      amPm = false;
     }
   };
   // A key the field takes while its part isn't known.
   const follow = (key: string) => {
     if (trail?.left !== undefined && (!/^\d$/.test(key) || trail.left-- <= 0)) trail = null;
+    if (!trail && kind) return;
     trail ??= { from: seen, bad: new Set(bad), keys: [], blank: false };
     // One past the keys a trail keeps marks it as too long.
     if (trail.left !== undefined || trail.keys.length <= replay.keys) trail.keys.push(key);
@@ -487,16 +501,19 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       const shows = NUMS.filter((k) => order!.kinds.includes(k) && b[k] === typedAs(k));
       // Nothing changed: the digit is the known part's (the field moves on only from a full part that
       // isn't last, and Grove takes over before then), or else the one part showing it (a 4 on April).
-      // A part set again to what it had, in a part not known, is the one part showing it, or none. With
-      // AM/PM, which takes no digit, it may have gone there, so nothing changing tells nothing (review r19).
-      const found = kind && (changed.includes(kind) || !changed.length) ? kind : changed.length === 1 ? changed[0] : !changed.length && shows.length === 1 && !order!.kinds.includes("dayPeriod") ? shows[0] : null;
+      // A part set again to what it had, in a part not known, is the one part showing it, or none. On
+      // AM/PM, known to be there, it is none: AM/PM takes no digit (review r19).
+      const found = kind && (changed.includes(kind) || !changed.length) ? kind : changed.length === 1 ? changed[0] : !changed.length && shows.length === 1 && !amPm ? shows[0] : null;
       // Several parts changed (across a gap with no value), none of them known to be the one typed in:
       // which took what isn't known, so each is wrong until set again.
       if (!found) for (const k of changed) bad.add(k);
       // A new part (Chromium moved on) holds only the last digit; so does one that doesn't show all of them.
       if (found && (kind ? found !== kind : b[found] !== typedAs(found))) typed = typed.slice(-1);
       kind = found ?? kind;
-      if (kind) trail = null;
+      if (kind) {
+        trail = null;
+        amPm = false;
+      }
     }
     if (!kind) return;
     // What was typed, not what the field made of it: 13 for a month, or a year still short of four digits.
@@ -535,7 +552,10 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
         trail = kept;
         follow("click");
       }
-      else if (hit && hit !== "dayPeriod") kind = hit;
+      else if (hit) {
+        if (hit === "dayPeriod") amPm = true;
+        else kind = hit;
+      }
       return;
     }
     const i = wrong(parts);
@@ -628,21 +648,25 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
           }
           // A part cleared, the field has no value: the digit is placed against the last one it had.
           before = input.value || seen;
-          if (!kind) follow(e.key);
+          if (!kind || trail?.left !== undefined) follow(e.key);
           // As in the draft: the last part filled early by one digit (a 6 in 24-hour seconds) takes the
           // next digit as its own, so 69 is 69, refused, whatever the field rolls it to.
           const early = kind && full(kind, typed, h12) && typed.length < String(range(kind, h12)[1]).length && kinds.indexOf(kind) === kinds.length - 1;
           typed = kind && full(kind, typed, h12) && !early ? e.key : typed + e.key;
         } else if (e.key !== "Shift") {
-          if (!kind) follow(e.key === "Tab" && e.shiftKey ? "BackTab" : e.key);
+          if (!kind || trail?.left !== undefined) follow(e.key === "Tab" && e.shiftKey ? "BackTab" : e.key);
           // A full part may have moved the field on by itself (Chromium): its part isn't known then.
           if (kind && full(kind, typed, h12) && kinds.indexOf(kind) < kinds.length - 1) kind = null;
           typed = "";
           // The field's part moves with Left, Right and Tab; Backspace, Delete, a step, a letter or Escape (the
           // calendar a click opened, closed) keep it.
           const by = e.key === "ArrowRight" || (e.key === "Tab" && !e.shiftKey) ? 1 : e.key === "ArrowLeft" || e.key === "Tab" ? -1 : 0;
-          const to: Kind | undefined = kind ? kinds[Math.min(Math.max(kinds.indexOf(kind) + by, 0), kinds.length - 1)] : undefined;
-          if (by || !(letter || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown|Escape)$/.test(e.key))) kind = by && to && to !== "dayPeriod" ? to : null;
+          const from: Kind | null = kind ?? (amPm ? "dayPeriod" : null);
+          const to: Kind | undefined = from ? kinds[Math.min(Math.max(kinds.indexOf(from) + by, 0), kinds.length - 1)] : undefined;
+          if (by || !(letter || /^(Backspace|Delete|ArrowUp|ArrowDown|PageUp|PageDown|Escape)$/.test(e.key))) {
+            kind = by && to && to !== "dayPeriod" ? to : null;
+            amPm = !!by && to === "dayPeriod";
+          }
         }
         return;
       }

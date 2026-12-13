@@ -29,12 +29,12 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r19 (what each review changed is under "Review r1 fixes" to "Review r19 fixes").
+As of review r20 (what each review changed is under "Review r1 fixes" to "Review r20 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
   - Mostly from what changed in the value.
-  - When nothing changed (a 4 on April), from the one part already showing what was typed. That also works when the field sends no `input` event for such a digit. Not in a field with AM/PM, which takes no digit: there nothing changing tells nothing.
+  - When nothing changed (a 4 on April), from the one part already showing what was typed. That also works when the field sends no `input` event for such a digit. Not when the field is known to be on AM/PM (Right or Tab onto it from a part known, or a click well inside it), which takes no digit: there the digit is no part's.
 - **Once that part is full, Grove takes the keys.** A part is full at its width, or when no further digit could fit, like a month starting with 2.
   - Digits fill the following parts in the order the locale shows them (`Intl.DateTimeFormat().formatToParts`: month, day, year in en-US). The order is worked out once per field.
   - Right and Left, Tab and Shift+Tab move between those parts.
@@ -75,7 +75,7 @@ As of review r19 (what each review changed is under "Review r1 fixes" to "Review
   - Unfinished: Grove goes on at the first blank part.
   - Finished: the draft stays in the field, unsaved, and the field takes the keys itself again. Leaving writes it, or what was typed over it. A part then cleared or typed wrong goes back to the date saved before. A calendar choice is written at once.
 - **A change the field makes itself during a draft** (a key the draft leaves to it, such as Page Up where the field steps a part) hands the draft to the field, as a click does. The part it changed is the field's own; any other part the draft had blank or wrong (a day past its month's end among them) stays wrong, greyed, until set again. The field's own step or AM/PM letter on that part sets it, and so do its digits, or a new draft's. A part cleared in the field and set again is told against the last whole value it held; an AM/PM letter that makes it whole sets AM/PM. A part wrong when a new draft starts (AM/PM shown from the clock, say) stays wrong in it and through a second handoff; a click on that draft goes on at it. WebKitGTK's field does nothing with Page Up here.
-- **The part the field is on** is followed where it can be: learned from a digit, from a click well inside a part of a whole value (where each part is drawn is measured in the field's font, with the 1px either side properties.css gives each part in both engines; a year before 1000 measured with four digits, as the field draws it; not when a number isn't two digits, the value doesn't fit the field, the field has a lang of its own, or the field is drawn at another size than its CSS size, as under the browser preview's CSS zoom), or the part the field changed at a handoff; kept by Backspace, Delete, a step, a letter or Escape; moved by Left, Right and Tab. Any other click or key, or a part filled (Chromium may move on by itself) loses it, as does a digit after a full part while the field has no value (there is nothing to take over). A digit, step or letter is credited to that part; when it isn't known, to the one part that changed, or the one part showing a digit that changed nothing (not with AM/PM, where it may have gone). Digits typed while the field has no value (another part blank) count for the part it is on. While the part isn't known, every key the field takes is kept; when the field has a value again after having none, the keys are played over the value before them, from each part the field might have been on, moving on after a full part (Chromium) or not (WebKitGTK). A way whose result is the value shown is one the keys may have gone. In it, a part typed is right if what was typed fits (a year with four digits; 13 shown as 12, or a lone 0 shown as 01, is wrong), a part stepped is right, a part not reached keeps what it had. A step may also have been ignored (WebKitGTK and Page Up), so both are tried. The ways are carried forward key by key: where the field is (part, digits typed into it) and, for each part, only what its value comes to in the value shown (not reached, not shown, shown but wrong, right), since a later key sets a part without regard to what it held. A key that sets no part shares the ways it had; a click shares one set for every part. The work is bounded at 20000 per replay: ways looked at, copied, merged or summed up, each charged before it is done, and a trail keeps at most 600 keys (past that, every part is wrong and leaving goes back). Past the budget the ways aren't known, which isn't taken as a sign the edit is wrong: the keys are played again keeping, for each part and each thing it may come to, only what the other parts may come to alongside. An outcome that leaves another part not shown in every way is dropped; of the rest, a part wrong in any is wrong, one right in every is right, otherwise as it was; a part with none means no way. That covers more ways than the real ones, so it errs toward wrong whenever some way fits (see Known gaps for when none does). Then the trail ends if every place agrees on the part; otherwise it is played again for at most the next four digits, and any other key starts a new trail from the value shown. A part wrong in any way is wrong; one right in every way is right; one that some way leaves as it was stays as it was, wrong if it was. With no way at all, every part is wrong. A click while the field has no value is one more key (from it the field may be on any part). When every way ends on the same part, the part is known again.
+- **The part the field is on** is followed where it can be: learned from a digit, from a click well inside a part of a whole value (where each part is drawn is measured in the field's font, with the 1px either side properties.css gives each part in both engines; a year before 1000 measured with four digits, as the field draws it; not when a number isn't two digits, the value doesn't fit the field, the field has a lang of its own, or the field is drawn at another size than its CSS size, as under the browser preview's CSS zoom), or the part the field changed at a handoff; kept by Backspace, Delete, a step, a letter or Escape; moved by Left, Right and Tab. Any other click or key, or a part filled (Chromium may move on by itself) loses it, as does a digit after a full part while the field has no value (there is nothing to take over). A digit, step or letter is credited to that part; when it isn't known, to the one part that changed, or the one part showing a digit that changed nothing (not while the field is known to be on AM/PM, which takes no digit). Digits typed while the field has no value (another part blank) count for the part it is on. While the part isn't known, every key the field takes is kept; when the field has a value again after having none, the keys are played over the value before them, from each part the field might have been on, moving on after a full part (Chromium) or not (WebKitGTK). A way whose result is the value shown is one the keys may have gone. In it, a part typed is right if what was typed fits (a year with four digits; 13 shown as 12, or a lone 0 shown as 01, is wrong), a part stepped is right, a part not reached keeps what it had. A step may also have been ignored (WebKitGTK and Page Up), so both are tried. The ways are carried forward key by key: where the field is (part, digits typed into it) and, for each part, only what its value comes to in the value shown (not reached, not shown, shown but wrong, right), since a later key sets a part without regard to what it held. A key that sets no part shares the ways it had; a click shares one set for every part. The work is bounded at 20000 per replay: ways looked at, copied, merged or summed up, each charged before it is done, and a trail keeps at most 600 keys (past that, every part is wrong and leaving goes back). Past the budget the ways aren't known, which isn't taken as a sign the edit is wrong: the keys are played again keeping, for each part and each thing it may come to, only what the other parts may come to alongside. An outcome that leaves another part not shown in every way is dropped; of the rest, a part wrong in any is wrong, one right in every is right, otherwise as it was; a part with none means no way. That covers more ways than the real ones, so it errs toward wrong whenever some way fits (see Known gaps for when none does). The part the field is on is known if every place in some way agrees on it (a place with a part that may come to nothing shown is in none). The trail ends if every place agrees; otherwise it is played again for at most the next four digits, and any other key starts a new trail from the value shown (none while the part is known). A part wrong in any way is wrong; one right in every way is right; one that some way leaves as it was stays as it was, wrong if it was. With no way at all, every part is wrong. A click while the field has no value is one more key (from it the field may be on any part). When every way ends on the same part, the part is known again.
 - **The note goes while its date has focus** (Ctrl+Tab or anything else that shows another note in the pane, or Ctrl+W closing a split's last tab): the field is left first, so what was typed is written to that note, or dropped if unfinished. The same for File properties when another pane becomes active, and for any date field when the page itself goes (the browser's `beforeunload`, before its last flush). A field taken off the page any other way writes nothing: its row was replaced because the property changed under it (undo, the file changed on disk).
 - **Keys left to the field:** Ctrl, Alt and Meta chords, Enter and Escape. In WebKitGTK the first digits of a part still go through the field itself, as before.
 - **An empty field** has no value to read a part from, so typing starts at its first part. Leaving it unfinished saves nothing.
@@ -148,9 +148,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r19:
-- **App source:** `dateTyping.ts` +723 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +3/-1.
-- **Tests:** `dateTyping.test.ts` +1452 (new), `test-s1208-ry.mjs` +588 (new), `real-app-date.sh` +706 (new).
+Against `c6fd9f4`, after review r20:
+- **App source:** `dateTyping.ts` +747 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +3/-1.
+- **Tests:** `dateTyping.test.ts` +1479 (new), `test-s1208-ry.mjs` +600 (new), `real-app-date.sh` +724 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -1205,3 +1205,43 @@ The three blockers had one cause: the first version read its own seeded and clam
 
 **Integration (not done now, as asked):** `package.json`'s test line conflicts with main, which now also holds SP. Keep every test command from both sides, as listed under "Review r6 fixes".
 - **Cleanup:** sway, the app, Vite and the pointer were stopped by the scripts. The throwaway Chromium probe was deleted.
+
+## Review r20 fixes (Codex, 42487382: FAIL)
+
+**Blocker: r19's AM/PM rule threw away a real day repair.**
+- **The path:** the Ignored trace through the lone 0 in the day (February 1 shown, the day wrong, December 2 saved). Then:
+  - a click just inside the day's left edge (on the day natively, but Grove doesn't place it);
+  - Escape, then 1 in the day.
+- **What went wrong:** the value didn't change. r19 let nothing that changes nothing count in a field with AM/PM, so the day stayed wrong and leaving went back to December 2.
+- **Fixed: Grove now knows when the field is on AM/PM, instead of distrusting every unchanged value:**
+  - **Known on AM/PM:** when Right or Tab moves the field there from a part known, or after a click well inside it. Kept by the keys that keep a part (Backspace, Up, a letter, Escape). Left from there is the part before it.
+    - A digit there is no part's: nothing changes and nothing is credited.
+  - **Otherwise** an unchanged value names the one part showing the digit again, as before r19. A digit typed after a click Grove can't place, which changes nothing, is the day's when only the day shows it. When where it went truly isn't known, the repair matching what the field shows is kept.
+- **The r19 trace still writes nothing, with every way worked out and past the budget:**
+  - The replay of the 0 finds the field on the day, so Right five times puts it on AM/PM (known), and the 1 there is ignored.
+  - **Past the budget:** the fallback's places include some that no way reaches (a part with nothing it may come to that shows as shown). They made the places disagree, and the part was lost.
+  - Now the part is known when every place that some way reaches agrees on it.
+  - The trail still ends only when every place agrees, so Twoclick4's 5 can still settle its month. Until then the keys still go to it: up to four digits, and any other key ends it, with no new trail while the part is known.
+- **Tests (each fails on 42487382):**
+  - **Unit, three tests:**
+    - the repair after the lone 0;
+    - the same past the budget;
+    - the repair after the 1 on AM/PM. That one checks the AM/PM 1 sets nothing and the day 1 does.
+    - Each writes 2026-02-01T08:15:37 on leaving.
+  - **Chromium, "RY refixed":** the Ignored keys, then a click 1px inside the day's left edge, Escape and 1. February 1 greyed and December 2 saved before leaving, then 2026-02-01T08:15:37.
+  - **Real app, Refixed:** the same on one keyboard, with the click at the day's edge as in Dayedge. December 2 after the 1 on AM/PM and before leaving, then 2026-02-01T08:15:37 on leaving. Its shot shows the day focused (01, blue) and the date greyed before leaving.
+  - The r19 Ignored checks still pass in all three.
+
+**Nit: the Chromium Ignored check now requires the state before leaving.** After the 1 on AM/PM, the field must show 2026-02-01T08:15:37 greyed while the note still holds 2026-12-02T08:15:37. Refixed requires the same after the 1 in the day.
+
+**Tests, before and after (new tests copied onto a 42487382 tree):**
+- **`dateTyping.test.ts` (94 tests):** all pass now. On 42487382 the three new tests fail.
+- **`test-s1208-ry.mjs` (headless Chromium, 44 checks):** all pass now. On 42487382 Refixed fails (December 2 kept), and the run stops there. Slowest of the Hundred's 315 events: 5.7ms.
+- **`real-app-date.sh` (WebKitGTK, private headless sway, 122 checks):** all pass now (`/tmp/grove-s1208-ry-app.7NyBbY`). On 42487382, 121 pass and Refixed fails: December 2 was kept, as the reviewer traced (`/tmp/grove-s1208-ry-app.ST8P5t`).
+
+**Full run after r20:** tsc passes. 117 of the 122 test and posttest commands pass, `vitest run`, `test-s1208-ry.mjs` and `test-bases-card-links` among them.
+- The five that fail also fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-web-embeds` and `test-math`.
+- Screenshots the run rewrote were restored.
+
+**Integration (not done now, as asked):** `package.json`'s test line conflicts with main. Keep every test command from both sides, as listed under "Review r6 fixes".
+- **Cleanup:** sway, the app, Vite and the pointer were stopped by the scripts.

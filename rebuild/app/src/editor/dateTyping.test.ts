@@ -1247,6 +1247,33 @@ describe("typing a date as digits", () => {
           c.blur();
           expect([c.input.value, c.written]).toEqual(["2026-12-02T08:15:37", []]);
         }));
+    // Review r20: the same lone 0 in the day, then a click that isn't placed (the field is on the day, at its
+    // edge), Escape and 1 in the day: nothing changes, and the day, the one part showing 1, is the one typed
+    // in (the field isn't known to be on AM/PM). February 1 is written, and so it is after the 1 on AM/PM
+    // first (that one still sets nothing).
+    for (const [past, ampm] of [[false, false], [true, false], [false, true]])
+      test(`${past ? "past the replay's budget: " : ""}a lone 0 in the day after a click${ampm ? ", Right to AM/PM, 1 ignored there" : ""}, then a click, Escape and 1 in the day: written as February 1`, () =>
+        (past ? pastBudget : (fn: () => void) => fn())(() => {
+          const c = clock("2026-12-02T08:15:37", new Date(2026, 11, 10, 8, 15));
+          c.click();
+          c.key("Backspace", "", true);
+          c.key("ArrowRight");
+          c.key("Backspace", "", true);
+          c.key("ArrowLeft");
+          c.key("2", "", true);
+          c.click();
+          c.key("0", "2026-02-01T08:15:37", true);
+          if (ampm) {
+            for (let i = 0; i < 5; i++) c.key("ArrowRight");
+            c.key("1");
+          }
+          c.click();
+          expect(c.partial()).toBe(true);
+          c.key("Escape");
+          c.key("1");
+          c.blur();
+          expect([c.input.value, c.written]).toEqual(["2026-02-01T08:15:37", ["2026-02-01T08:15:37"]]);
+        }));
     // Past the keys a trail keeps (set to ten here): which way they went isn't worked out, so every part is
     // wrong and leaving goes back.
     test("a trail longer than the keys kept: every part wrong, nothing written", () => {
