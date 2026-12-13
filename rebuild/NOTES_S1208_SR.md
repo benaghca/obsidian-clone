@@ -6,22 +6,22 @@ Round SR: an eighth working day in the real app, built from merged main b07b4f32
 
 | File | Change |
 | --- | --- |
-| `src/editor/lineBoundary.ts` (new, 81 lines) | A Live Preview keymap at high precedence. It handles Home, End and ArrowUp/ArrowDown, each with its Shift form. Each key keeps CodeMirror's own move unless that move goes wrong around a drawn embed (fixes 1 and 4). |
+| `src/editor/lineBoundary.ts` (new, 123 lines after review r1) | A Live Preview keymap at high precedence. It handles Home, End and ArrowUp/ArrowDown, each with its Shift form. Each key keeps CodeMirror's own move unless that move goes wrong around a drawn embed (fixes 1 and 4). |
 | `src/editor/editor.ts` (+2 −1) | Adds `lineBoundaryKeys` to the Live Preview extensions, next to `tableKeys`. |
 | `src/shell/hoverPreview.ts` (+14 −3) | Two changes. The preview-cancelling keydown listener moved from the document to the window, still in the capture phase (fix 2). A pointer move after a scroll, at the same spot, with the same buttons and no Ctrl, starts no preview (fix 3). |
 | `src/shell/hoverPreview.test.ts` (+16 −6) | The unit tests' mock window now receives events: it is an `EventTarget`, and a keydown reaches it before the mock document, as in a page. Before, it only counted listeners, so the moved listener never heard Escape there (two tests failed in the first full run). |
-| `scripts/test-s1208-sr.mjs` (new, 157 lines) | The regression test, added to `npm test` after test-s1208-sp. |
+| `scripts/test-s1208-sr.mjs` (new, 241 lines after review r1) | The regression test, added to `npm test` after test-s1208-sp. |
 | `package.json` (1 line) | Adds the test to `npm test`. |
 
-**Net line change:** +272 −10 in `rebuild/app`, net +262. App source is +98 −3; the rest is tests. Docs are not counted. There are no new packages, no Rust changes and no format changes: notes, canvases and bases are written exactly as before.
+**Net line change:** +272 −10 in `rebuild/app` at 0d20dc00, net +262; app source +98 −3. After review r1: +398 −10 against b07b4f32, net +388; app source +140 −3; the rest is tests. Docs are not counted. There are no new packages, no Rust changes and no format changes: notes, canvases and bases are written exactly as before.
 
 ### Fix 1: Home and End around a drawn embed (broken daily flow)
 
-`lineBoundary(forward, extend)` asks CodeMirror for the boundary (`view.moveToLineBoundary`).
+As changed in review r1 (see "Review r1 fixes" below), `lineBoundary(forward, extend)` works per range:
 
-- If the answer stays on the caret's line, it is used as is. Wrapped lines therefore still go to their visual line's end, as before.
-- If it leaves the line, End goes to `line.to` and Home goes to the first non-space character, or to `line.from` when the caret is already there (CodeMirror's Home does the same).
-- If no range strays, the key returns false, so CodeMirror's own command runs unchanged.
+1. It computes CodeMirror's own answer for the range (`nativeBoundary`, the same steps as `moveByLineBoundary` in @codemirror/commands, including its wrap-point retry).
+2. It replaces that answer only when the caret's line holds an embed and the answer lands outside `view.lineBlockAt(head)`. End then goes to `line.to`, and Home to the first non-space character, or to `line.from` when the caret is already there.
+3. If no range was replaced, the key returns false, so the app's Markdown Home or CodeMirror's command runs unchanged. Home also steps aside whenever Markdown Home applies.
 
 ### Fix 4: ArrowUp and ArrowDown over an embed's line (rough spot)
 
@@ -31,7 +31,7 @@ Round SR: an eighth working day in the real app, built from merged main b07b4f32
 - that line is not folded
 - `view.moveVertically` would land past it
 
-The caret then goes to the adjacent line, at the same column or its end. This mirrors `blocks.ts`'s `enter()` for tables, math and callouts, which only covers `blocksField` widgets, not embeds.
+The caret then goes to the adjacent line, at the same column or its end, keeping CodeMirror's goal column. Since review r1, a plain arrow on a selection collapses it to its edge (CodeMirror's `rangeEnd`), Shift extends from the anchor as `selectByLine` does, and every range the rule does not change gets CodeMirror's own result. This mirrors `blocks.ts`'s `enter()` for tables, math and callouts, which only covers `blocksField` widgets, not embeds.
 
 ### Fix 2: an app shortcut over a link (rough spot)
 
@@ -105,10 +105,65 @@ All runs went through `gheavy`, one at a time.
 - **Ctrl alone over a still pointer** was not re-checked in the real app. The input helper (`vinput.py`) cannot press a modifier on its own, and any Ctrl combo also sends a key, which closes the preview by design. The headless test covers it, and it passes on both trees.
 - **Fix 3 relies on the engine's scroll event coming before its synthetic move.** That holds in WebKitGTK here (pd1–pd6) and in Chromium (the test). If a scroll came after its move, that one preview could still open.
 - **Fix 4 recognises embeds by text** (`![[…]]`, `![…](…)` on the adjacent line), and only when CodeMirror's move would skip the whole line. An embed inside a longer line of text was not skipped in the first place (probe: "text before embed"), so it is left alone.
-- **Obsidian was not run** (update check, no network). The comparisons rest on its documented behaviour.
+- **Obsidian:** run offline for review r1 (see below). The lazy-list item and the canvas delete command were not compared there.
 - **Logged, not fixed** (steps are in the findings):
   - SP item 7 (table padding after Escape or a click)
   - SP item 6 (base column widths)
   - SP item 5 (`[[` menu with `|` or `#`; SN's area)
   - the `!` shown alone at an embed line's start
   - a dropped link joining an embed's line
+
+## Review r1 fixes
+
+Review r1 (Codex, on 0d20dc00) asked for three should-fixes and noted one nit. All three are done; the nit needed nothing beyond the real-app PageDown evidence, which is in the findings (pd1–pd6).
+
+### 1. Arrows keep CodeMirror's handling for every range the embed rule leaves alone
+
+`lineStep` now follows @codemirror/commands per range:
+
+- **Plain arrow:** a nonempty selection collapses to its edge in the arrow's direction (`rangeEnd`) and never enters the embed rule.
+- **Empty caret:** it moves by `view.moveVertically`, falling back to `moveToLineBoundary` at the document's edge. It is changed only when the move would jump over an unfolded embed line, and then lands on that line keeping CodeMirror's goal column.
+- **Shift:** the selection is turned to face the move (as `extendSel` does), the head moves by `moveVertically` or the embed stop, and the anchor and goal column are kept.
+- **Several cursors:** only ranges that hit the rule change. The key falls through to CodeMirror when none do.
+
+### 2. Home and End only step in for a drawn embed
+
+`lineBoundary` now changes a range only when its line holds an embed and CodeMirror's answer leaves the visible line block (`view.lineBlockAt(head)`). A fold-joined line therefore keeps End past its placeholder. Other ranges get `nativeBoundary`, a copy of `moveByLineBoundary` including its wrap-point retry and indentation step. Home steps aside entirely when the app's Markdown Home applies, using a dry run of `markdownHome` with no dispatch.
+
+### 3. Obsidian comparisons, and the real-app Home check on the embed line
+
+- **How Obsidian was run:** the installed Obsidian 1.15.1 ran in its own network namespace (`unshare -U -n --map-user=$(id -u) --map-group=$(id -g)`, loopback only), so it had no network. Its update check failed with `ERR_INTERNET_DISCONNECTED`.
+  - Its config, home, data and cache were under /tmp/grove-s1208-sr-obs, and its window was in the same private sway.
+  - Its vault was a fresh copy of the pristine test vault (/tmp/grove-s1208-sr-obsvault).
+  - Nothing under `~/.config/obsidian` changed (checked by modification time).
+  - Afterwards it was stopped by its own process group.
+- **What it showed** (details in `S1208_SR_FINDINGS.md`):
+  - **SP item 6:** Obsidian fits base columns to their cells, so the narrow default is a real difference (logged).
+  - **SP item 7:** Obsidian keeps a table aligned however a cell is left, so this is a real difference too (logged).
+  - **SP item 8:** Obsidian also previews links that scroll under a still pointer (5 of 10 PageDowns). Fix 3 deliberately does better.
+  - **SP item 9:** Obsidian's search sort is natural, as Grove's is.
+  - **Fixes 1, 2 and 4:** Obsidian behaves as fixed Grove now does: Home and End from an embed line's end, Ctrl+O on a resting link, and ArrowDown onto an embed line at the same column.
+- **Real-app Home check on the embed line:** done in Grove, on this tree, in the private sway with real keys, before the gated job swapped any file.
+  - Ctrl+Home, End, ArrowDown, ArrowRight ×4, Home, `Y` gave `Y![[Sourdough]]` (h6, h7).
+  - Backspace, End, `Z` gave `![[Sourdough]]Z` (h8). Both match Obsidian.
+- **Found on the way, logged** (findings items 11 and 12):
+  - Ctrl+O pressed within about 300 ms of "New canvas" loses its typing to the new canvas (SK's area).
+  - "Delete current file" is not offered for a canvas.
+
+### Tests after review r1
+
+All runs went through gheavy, one at a time.
+
+- **`tsc --noEmit`:** passes.
+- **`scripts/test-s1208-sr.mjs`:** passes 18 of 18. The six new checks:
+  1. a plain ArrowDown on a selection collapses it to its edge
+  2. Shift+ArrowDown extends onto the embed line and then past it
+  3. a mixed multi-cursor ArrowDown: a caret above an embed, a selection and a plain caret on ordinary lines; the other ranges must equal the same press without the embed caret
+  4. End on a folded heading goes to the end of its visible line
+  5. End with an embed caret and a caret at a wrapped line's wrap point; the wrapped one must equal End pressed alone
+  6. Markdown Home on a list item holding an embed
+- **With 0d20dc00's `lineBoundary.ts` swapped in:** 5 checks fail (collapse, mixed cursors, fold, wrapped line, Markdown Home). Shift+ArrowDown already worked there.
+- **With b07b4f32's `editor.ts` and `hoverPreview.ts`:** 9 fail. The script put every swapped file back.
+- **Nearby tests:** test-embed-typing (227 checks) and test-editing-feel (16) pass.
+- **Not re-run:** the full suite. Only `lineBoundary.ts` and the SR test changed since the last full run, and `vitest` has no tests for this file.
+

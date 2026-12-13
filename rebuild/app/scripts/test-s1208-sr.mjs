@@ -3,7 +3,9 @@
 //
 // 1. End on a line whose embed is drawn after its source (`![[Note]]` with the caret on the line)
 //    jumped the caret near the top of the note, and the next keys were typed there. Home and End
-//    now stay on the caret's line.
+//    now stay on the caret's line, and ArrowDown stops on an embed's line instead of skipping it.
+//    Only the range the embed throws off changes (review r1): selections, several cursors, folds,
+//    wrapped lines and Markdown Home move as before.
 // 2. In Reading view, a link that scrolls under a still pointer (PageDown with the pointer resting
 //    over the note) opened its page preview, because the engine sends a move at the same spot after
 //    a scroll. Only a real move opens one now.
@@ -82,6 +84,88 @@ await withBrowser(async ({ send, run, key, press, chord, check }) => {
   await press('End');
   const plainEnd = await state();
   check(plainEnd === plainText + '|', `End on a plain line goes to its end (${JSON.stringify(plainEnd)})`);
+
+  // ---- 1b. Review r1: only the range the embed throws off changes; every other range moves exactly
+  // as CodeMirror (or the app's Markdown Home) moves it without the repair. "Alone" below is the same
+  // range pressed with no embed range beside it, so this keymap stands aside and the key's own
+  // command answers: that answer is what the range must get in the mixed selection too.
+  const ranges = () => run(() => ws.view.state.selection.ranges.map((r) => [r.anchor, r.head, r.goalColumn ?? null]));
+  const select = (list) => run((list) => {
+    const ES = ws.view.state.selection.constructor;
+    ws.view.dispatch({ selection: ES.create(list.map(([a, h, assoc = 0, goal]) => a === h ? ES.cursor(h, assoc, undefined, goal ?? undefined) : ES.range(a, h, goal ?? undefined, undefined, assoc)), 0), userEvent: 'select' });
+    ws.view.focus();
+  }, list);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const doc3 = 'intro\n![[Other]]\nafter\nplain one\nplain two';
+  const embedFrom = 6, afterFrom = 17, plainFrom = 23;
+
+  // An unmodified arrow collapses a selection to its edge, as CodeMirror does; it does not jump it
+  // into the embed.
+  await reset(doc3, 0); await select([[0, 2]]);
+  await press('ArrowDown');
+  let got1 = await ranges();
+  check(same(got1.map((r) => r.slice(0, 2)), [[2, 2]]), `ArrowDown with "in" of intro selected collapses to the selection's end, not into the embed (${JSON.stringify(got1)})`);
+
+  // Shift+ArrowDown extends onto the embed's line, then on to the next line.
+  await reset(doc3, 2);
+  await press('ArrowDown', 8);
+  const ext1 = await ranges();
+  await press('ArrowDown', 8);
+  const ext2 = await ranges();
+  check(ext1.length === 1 && same(ext1[0].slice(0, 2), [2, embedFrom + 2]) && ext2[0][0] === 2 && ext2[0][1] >= afterFrom && ext2[0][1] <= afterFrom + 5,
+    `Shift+ArrowDown from intro extends onto the embed's line, then to the next line, the anchor staying put (${JSON.stringify({ ext1, ext2 })})`);
+
+  // Mixed: an empty caret above the embed, a selection on an ordinary line, and an empty caret on an
+  // ordinary line. Only the first changes; the others match the arrow pressed without it.
+  const others = [[plainFrom, plainFrom + 5], [plainFrom + 13, plainFrom + 13]];
+  await reset(doc3, 0); await select(others);
+  await press('ArrowDown');
+  const alone = await ranges();
+  await reset(doc3, 0); await select([[2, 2], ...others]);
+  await press('ArrowDown');
+  const mixed = await ranges();
+  check(same(mixed[0].slice(0, 2), [embedFrom + 2, embedFrom + 2]) && same(mixed.slice(1), alone),
+    `with several cursors, ArrowDown stops only the caret above the embed on its line; a selection on an ordinary line collapses and a plain caret moves as they do alone (${JSON.stringify({ mixed, alone })})`);
+
+  // A folded heading: its visible line runs past the fold's placeholder, and End goes there, as
+  // without the repair (no embed on that line).
+  const foldDoc = '# Head\nbody one\nbody two\n# Next\ntext';
+  await reset(foldDoc, 0);
+  const blockTo = await run(async () => {
+    const { toggleFoldAt } = await import('/src/editor/fold.ts');
+    toggleFoldAt(ws.view, ws.view.state.doc.line(1));
+    await new Promise(requestAnimationFrame);
+    return ws.view.lineBlockAt(0).to;
+  });
+  await sleep(200);
+  await press('End');
+  const folded = await ranges();
+  check(blockTo > 6 && folded[0][1] === blockTo, `End on a folded heading goes to the end of its visible line, past the fold (${JSON.stringify({ blockTo, folded })})`);
+  await run(async () => { const { unfoldEverything } = await import('/src/editor/fold.ts'); unfoldEverything(ws.view); });
+
+  // A wrapped line beside an embed line: the wrapped caret, already at its first wrap point, goes on
+  // as CodeMirror sends it (its retry past a wrap point), while the embed caret stays on its line.
+  const long = Array.from({ length: 60 }, (_, i) => `word${i}`).join(' ');
+  // The embed is the last line: there headless Chromium shows End's wrong measurement too.
+  const wrapDoc = `${long}\n![[Other]]`;
+  const longFrom = 0, embedEnd = wrapDoc.length;
+  await reset(wrapDoc, longFrom);
+  await press('End');
+  const wrapPoint = await run(() => { const r = ws.view.state.selection.main; return [r.anchor, r.head, r.assoc]; });
+  await press('End');
+  const wrapAlone = await ranges();
+  await reset(wrapDoc, 0); await select([wrapPoint, [embedEnd, embedEnd]]);
+  await press('End');
+  const wrapMixed = await ranges();
+  check(wrapPoint[1] > longFrom && wrapPoint[1] < long.length && same(wrapMixed[1].slice(0, 2), [embedEnd, embedEnd]) && same(wrapMixed.slice(0, 1).map((r) => r.slice(0, 2)), wrapAlone.map((r) => r.slice(0, 2))),
+    `End with a caret at an embed line's end and one at a wrapped line's first wrap point: the first stays, the second goes where End sends it alone (${JSON.stringify({ wrapPoint, wrapAlone, wrapMixed })})`);
+
+  // The app's Markdown Home on a list item holding an embed: after the marker, as before.
+  const listDoc = 'intro\n- ![[Other]]\nafter';
+  await reset(listDoc, listDoc.indexOf(']]') + 2);
+  await press('Home');
+  const listHome = await state();
+  check(listHome === 'intro\n- |![[Other]]\nafter', `Home on a list item holding an embed goes to just after its marker, as Markdown Home does (${JSON.stringify(listHome)})`);
 
   // ---- 2. Reading view: a link scrolled under a still pointer opens no preview
   await run(async () => { await ws.open('Paging.md'); ws.setMode('reading'); });

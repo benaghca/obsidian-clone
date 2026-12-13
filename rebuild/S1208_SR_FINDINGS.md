@@ -6,7 +6,11 @@ The day ran on merged main b07b4f32 in the real Tauri app: a debug binary of thi
 - **Home folder:** the app ran with `HOME=/tmp/grove-s1208-sr-home`, so the print dialog's `~/<note>.pdf` stayed in scratch.
 - **Vault:** `node scripts/sb-day-vault.mjs /tmp/grove-s1208-sr-vault 2026-12-13` (298 files), with a pristine copy for the end-of-day diff.
 - **Screenshots:** /tmp/grove-s1208-sr-shots/ (d01–d69, e1–e4, and the re-checks named below).
-- **Obsidian:** it is installed here, but it was not run: it checks for updates over the network, and this round has no network. Where these notes compare with Obsidian, the comparison comes from its documented behaviour, and is marked so.
+- **Obsidian (added for review r1):** the installed Obsidian 1.15.1 (`/usr/bin/obsidian`, Electron 43) was run with no network at all.
+  - **Setup:** it ran in its own network namespace (`unshare -U -n`, only loopback inside); its update check failed with `ERR_INTERNET_DISCONNECTED`. Its config, home, data and cache were under /tmp/grove-s1208-sr-obs, its window was in the same private sway, and it used the same real input. The vault was a fresh copy of the pristine test vault, `/tmp/grove-s1208-sr-obsvault`.
+  - **Your own Obsidian:** nothing under `~/.config/obsidian` changed (checked by modification time).
+  - **Screenshots:** o1–o4, op0, op-hover, oq0–oq10, os1–os2, oe1–oe6, oc0–oc2.
+  - **Scope:** every "Obsidian" line below is what this run showed, unless it says otherwise.
 
 Ranked: crashes, then data loss, then broken daily flows, then rough spots. **There were no crashes and no data loss.**
 
@@ -21,9 +25,15 @@ Steps (d04–d09):
 The caret jumped to the start of the first body line (in the daily note, the start of the `# Sunday, December 13, 2026` heading, out of sight above). The keys went there: `| Task | Owner |` landed above the H1 (d06), and in a scratch note `X` landed before `first line` (d08, d09). Home from the end of that line also left it (see the test below). Nothing was lost, but text goes in far from where the user is looking. End after inserting an embed is a very common move, before pressing Enter to keep writing.
 
 - **Cause:** CodeMirror finds a line's boundary by measuring: the caret's coordinates, then the position at the editor's edge at that height. With the caret on the line, the embed is drawn after the source as part of the same line, so the caret at the line's end measures as the embed, many lines tall. That measurement then maps to a position on another line. The headless test shows it on b07b4f32: End on a last-line embed typed `X` before `intro`, and Home from that line's end went to the note's start, also for an embed in the middle of a note.
-- **Fix:** `src/editor/lineBoundary.ts`, a small Live Preview keymap. Home, End, Shift+Home and Shift+End keep CodeMirror's answer when it stays on the caret's line. When it would leave the line, they go to the line's own end, or its start (after its indentation, as CodeMirror's Home does). Ordinary lines, including wrapped ones, are left to CodeMirror.
-- **Obsidian (documented behaviour):** End and Home move within the line.
-- **Re-checked in the real app** (fixed code, r5): ArrowDown onto `![[Sourdough]]`, End, type `Z` gave `![[Sourdough]]Z`. ArrowDown again, Home, `Q` gave `Qafter line`.
+- **Fix:** `src/editor/lineBoundary.ts`, a small Live Preview keymap for Home, End, Shift+Home and Shift+End. It changes a range only when both hold:
+  - the caret's line holds an embed;
+  - CodeMirror's own answer lands outside the visible line the caret is on. A folded heading counts as one visible line, so End may still go past its fold.
+
+  That range goes to the line's end, or its start (after its indentation, as CodeMirror's Home does). Every other range gets CodeMirror's own per-range result, with its wrap-point retry, or the app's Markdown Home when that applies. When no range needs the repair, the keys run exactly as before. The first version (0d20dc00) repaired any answer that left the source line, without checking for an embed; review r1 narrowed it.
+- **Obsidian:** with the caret at the end of `![[Sourdough]]` (ArrowDown onto the line, ArrowRight ×4), Home then `Y` gave `Y![[Sourdough]]`, and End then `Z` gave `![[Sourdough]]Z` (oe6). From inside the link text (column 10), Obsidian's Home and End did not move the caret at all.
+- **Re-checked in the real app** (fixed code):
+  - r5: ArrowDown onto `![[Sourdough]]`, End, `Z` gave `![[Sourdough]]Z`. ArrowDown again, Home, `Q` gave `Qafter line`.
+  - Review r1, the same steps as in Obsidian on the embed line itself: Ctrl+Home, End, ArrowDown, ArrowRight ×4, Home, `Y` gave `Y![[Sourdough]]` (h6, h7). Backspace, End, `Z` gave `![[Sourdough]]Z` (h8). Both match Obsidian.
 
 ### 2. Rough spot: an app shortcut pressed with the pointer resting on a link or embed opened its page preview
 
@@ -35,6 +45,7 @@ The quick switcher opened, and a page preview of the link or embed opened behind
 
 - **Cause:** Ctrl on a still pointer starts a preview by design (Ctrl+hover). The next non-modifier key cancels it. App shortcuts, though, are taken and stopped on the window in its capture phase (`commands.handleKeydown`), so the listener on the document that cancels never saw the O or H. Ctrl+F reaches the editor's own keymap, so it was seen.
 - **Fix:** `src/shell/hoverPreview.ts` listens for that key on the window, in its capture phase. Stopping propagation there does not stop other listeners on the same window. Ctrl alone on a still pointer still previews.
+- **Obsidian:** pointer resting on "Git internals" in `Compost` (Live Preview), Ctrl+O: only the quick switcher opened, with no preview behind it (oc1, oc2). Fixed Grove does the same.
 - **Re-checked in the real app** (fixed code): with the pointer resting on `Ada Park` in the daily note (Live Preview), Ctrl+O opened only the quick switcher (r6), and Ctrl+H only the replace bar (r7). The input helper cannot press Ctrl on its own (any Ctrl combo also sends a key, which cancels the preview by design), so "Ctrl alone still previews" is covered by the headless test only.
 
 ### 3. Rough spot (SP item 8): paging in Reading view opened page previews of links that scrolled under a still pointer
@@ -47,7 +58,9 @@ Three of six pages opened a page preview over the text. Each time a link had scr
 
 - **Cause:** after a scroll, the engine (WebKitGTK here) sends a pointer move at the same spot for whatever now lies under the pointer, and that move starts a preview.
 - **Fix:** `src/shell/hoverPreview.ts` skips that move. A move at the same spot, with the same buttons, no Ctrl held, and a scroll since the last move, starts nothing. A real move onto the link previews it as before, and so does Ctrl on a still pointer. The narrower rule keeps the canvas's Ctrl+hover patterns, which send repeated same-spot moves with Ctrl held, as they were.
-- **Obsidian:** its page preview follows the pointer moving onto a link. Whether its Electron build sends the same synthetic move after a scroll is not checked here (see the note on Obsidian above).
+- **Obsidian does this too.** Its Reading view previews on a plain hover, with no Ctrl (op-hover).
+  - With the pointer resting at (900, 548) in `Long reference`, ten PageDowns opened a preview on 5 of them (oq1, oq2, oq5, oq7, oq8: Compost, Negotiation, Color theory, Bayes rule, Sleep hygiene). Each time, a link had scrolled under the pointer.
+  - So this fix deliberately differs from Obsidian. The brief asks Grove to "feel better than Obsidian" with "calm reading" (`_common.md`), and a preview popping up while paging works against that. A real move onto a link still previews in both apps.
 - **Re-checked in the real app** (fixed code): `Long reference` in Reading view, the pointer resting at (560, 520), six PageDowns: no preview on any page (pd1–pd6). A real move onto "Fourier series" then opened its preview (r9).
 
 ### 4. Rough spot: ArrowDown from the line above a drawn embed jumped over the embed's line
@@ -59,16 +72,34 @@ Steps (e1–e4, and the real-app check before the fix):
 The caret skipped the embed's line and went to `after line`: `Q` landed in `after linQe`. The embed's source could be reached only from below or with ArrowLeft/ArrowRight. ArrowUp from below did stop on the embed line.
 
 - **Cause:** CodeMirror moves vertically by measuring too. The drawn embed replaces the whole line, so there is no text on that line to land on, and the move goes on to the next line below it.
-- **Fix:** in the same keymap (`src/editor/lineBoundary.ts`), ArrowDown and ArrowUp (and their Shift forms) stop on the next line when CodeMirror's own move would jump over the whole line and that line holds an embed (`![[…]]` or `![…](…)`). The caret lands at the same column or the line's end, and the source shows. A folded section is still stepped over. This is what `src/editor/blocks.ts` already does for tables, math blocks and callouts.
-- **Obsidian (documented behaviour):** moving onto an embed's line in Live Preview shows its source for editing.
+- **Fix:** in the same keymap (`src/editor/lineBoundary.ts`), ArrowDown and ArrowUp (and their Shift forms) stop on the next line when all of these hold:
+  - CodeMirror's own move from a caret (or from an extending selection's head) would jump over that whole line;
+  - the line holds an embed (`![[…]]` or `![…](…)`);
+  - it is not folded.
+
+  The caret lands at the same column or the line's end, keeps CodeMirror's goal column, and the source shows. This is what `src/editor/blocks.ts` already does for tables, math blocks and callouts. A plain arrow on a selection collapses it to its edge, as CodeMirror does. Every other range moves as CodeMirror moves it (review r1).
+- **Obsidian:** ArrowDown from the end of `first line` stopped on the embed's line at the same column, with the source shown and the embed drawn below. `Q` then gave `![[SourdouQgh]]` (oe5), the same column Grove now lands on (r5).
 - **Re-checked in the real app:** see fix 1 (r5): ArrowDown from `first line` stopped on the embed line with `![[Sourdough]]` shown.
 
-## SP's logged items 6–9
+## SP's logged items 6–9, compared with Obsidian
 
-- **6. Base table columns start narrow (confirmed, logged).** In `Projects.base`, file name and owner are cut off ("Conferen…", "Ivo Bra…") with most of the width free (d18, d65). The automatic width is sized to the header on purpose (`src/bases/view.ts`: "Cell text is measured on fit, not here, so opening a base stays header-sized"). That way a base with thousands of rows opens fast, and a double-click on a column's edge fits it to its cells. Changing the default trades against that, and needs Obsidian's default widths to compare with. Steps for another builder are below.
-- **7. A table row typed into is padded wider in the source (confirmed, logged).** It also happens for cells typed into from the drawn table (d54). Steps and cause are below. The drawn table is right; only the source's pipes are out of line.
-- **8. Paging in Reading view pops a page preview (confirmed, fixed).** Fix 3 above.
-- **9. Search sort "File name (A to Z)" not natural (not reproduced).** On b07b4f32 the sort is natural: `path:Inbox sourdough` lists Idea 2, Idea 4, Idea 22, Idea 24 (d17). `searchResults` ranks names with `compareNames`, an `Intl.Collator` with `numeric: true`. This vault has no idea above 40, so "Idea 103" was checked through the same comparer, not on screen.
+- **6. Base table columns start narrow (confirmed, real difference, logged).**
+  - **Grove:** in `Projects.base`, file name and owner are cut off ("Conferen…", "Ivo Bra…") with most of the width free (d18, d65). The automatic width is sized to the header on purpose (`src/bases/view.ts`: "Cell text is measured on fit, not here, so opening a base stays header-sized"), so a base with thousands of rows opens fast. A double-click on a column's edge fits it.
+  - **Obsidian:** the same base with no saved widths opens with columns fitted to their cells: "Onboarding guide", "Conference talk" and all but one owner show in full (o2). Its widths look capped: "Gus Moreno" shows as "Gus More…".
+  - **Decision:** logged, not fixed. Steps and a suggested approach are below.
+- **7. A cell typed into is padded wider in the source (confirmed, real difference, logged).**
+  - **Grove:** only Tab and Enter re-pad the table; leaving a cell by Escape or a click does not (d14, d54).
+  - **Obsidian:** keeps the whole table aligned however a cell is left (o3, o4, then the file read after each step):
+    - Enter in the last cell, `Extra`, Tab, `more text`: the originally unpadded `| Term | Meaning |` table was rewritten with every column padded.
+    - `Ops` typed into an empty cell, then a click outside: the row stayed aligned (`| Ops       | Extra |`).
+    - A cell typed longer than its column, then Escape: every row and the separator were widened.
+  - **Decision:** logged, not fixed. Steps are below.
+- **8. Paging in Reading view pops a page preview (confirmed, fixed, deliberately better than Obsidian).**
+  - **Obsidian:** does the same (5 previews in 10 PageDowns, oq0–oq10).
+  - **Grove:** fix 3 above. A real move still previews.
+- **9. Search sort "File name (A to Z)" not natural (not reproduced; same as Obsidian).**
+  - **Grove on b07b4f32:** `path:Inbox sourdough` lists Idea 2, Idea 4, Idea 22, Idea 24 (d17). A plain text sort would give 2, 22, 24, 4. `searchResults` ranks names with `compareNames`, an `Intl.Collator` with `numeric: true`.
+  - **Obsidian:** "File name (A to Z)" is its default, and lists the same query as Idea 2, 4, 22, 24 (os1). `path:Inbox file:Idea` lists Idea 1, 2, … 9, 10, 11, … 31 (os2).
 
 ## Not fixed: steps for another builder
 
@@ -77,17 +108,27 @@ The caret skipped the embed's line and went to `after line`: `Q` landed in `afte
    1. In a note with a table, click an empty cell (or use Tab to add a row) and type `Ops`.
    2. Press Escape, or click outside the table.
 
-   The row reads `| Ops            | Book room B |`: the typed text went in at the cell's left edge, in front of its padding, and nothing re-pads the row. The drawn table is right. The next Tab or Enter in that table re-pads every row (checked: `| Ops         | Book room B |`). The cell editor is in `src/editor/tables.ts` (`TableWidget`, its `leave` and `sync`). A re-pad on leaving a cell would add an edit of its own to the undo history, in a part with many review rounds behind it, so it is left for a round that can test undo around it.
+   The row reads `| Ops            | Book room B |`: the typed text went in at the cell's left edge, in front of its padding, and nothing re-pads the row. The drawn table is right. The next Tab or Enter in that table re-pads every row (checked: `| Ops         | Book room B |`).
+
+   Obsidian keeps the table aligned when a cell is left by a click or Escape too (see item 7 above), so Grove should re-pad on leaving a cell. The cell editor is in `src/editor/tables.ts` (`TableWidget`, its `leave` and `sync`). A re-pad on leave adds an edit of its own to the undo history, in a part with many review rounds behind it. It is left for a round that can test undo around it.
 6. **Base table columns start header-sized and cut cell text** (SP item 6; rough spot).
    Steps:
    1. Open `Notes/Projects.base` (table view, "All projects").
 
-   File names and owners are cut ("Conferen…", "Ivo Bra…") with free width to the right (d18). A double-click on a column's right edge fits it. The automatic width deliberately leaves cell text unmeasured so a large base opens fast (`src/bases/view.ts`, the comment above `automatic = …`, and `src/bases/columns.ts` `columnWidth`). Compare Obsidian's default column widths before changing it. A cheap middle ground would be to measure only the first screenful of rows for `file.name`.
+   File names and owners are cut ("Conferen…", "Ivo Bra…") with free width to the right (d18). A double-click on a column's right edge fits it. The automatic width deliberately leaves cell text unmeasured so a large base opens fast (`src/bases/view.ts`, the comment above `automatic = …`, and `src/bases/columns.ts` `columnWidth`). Obsidian fits columns to their cells, apparently with a cap (item 6 above). A cheap way to get close would be to measure only the first screenful of rows, with a maximum width.
 
 7. **Typing `|` or `#` while the `[[` menu is open keeps the partial text** (SP item 5; overlaps the open SN round, so not touched). Steps as in `S1208_SP_FINDINGS.md` item 5: type `[[Bayes`, then `|odds]]`, and the result is the unresolved `[[Bayes|odds]]`.
 8. **With the caret at the start of an embed's line, the line shows only `!` and a drawn link** (minor). Steps: put the caret at column 0 of `![[Sourdough]]` (ArrowUp from the line below). The line reads `!` followed by a drawn "Sourdough" link, not the full source. Typing there works as expected (it goes in front of the `!`). Cosmetic; the source shows in full once the caret is inside the brackets.
 9. **A file dropped from the explorer onto a drawn embed goes in on the embed's own line** (minor). Steps: drag a note from the file explorer and drop it over a drawn `![[Sourdough]]` in Live Preview. Its link was put on the embed's line, right after `![[Sourdough]]`, not on a line of its own. The exact text was not kept, and this was not re-run after the fixes or compared with Obsidian. It is likely the same kind of measuring as fixes 1 and 4 (the drawn embed is tall and belongs to one source line), but in the drop code, so it was left alone.
-10. **Text typed after a lazy list continuation indents the next line** (not a bug). Markdown treats a line after a list item without a blank line as part of the item, and Obsidian does the same.
+10. **Text typed after a lazy list continuation indents the next line** (not a bug). Markdown treats a line after a list item without a blank line as part of the item. Obsidian's handling was not re-run here.
+11. **Ctrl+O pressed within about 300 ms of clicking "New canvas" loses its typing** (minor; canvas view, the open SK round's area, so not touched).
+    Steps (found during the review r1 re-check; h1–h4, c1–c4):
+    1. Ctrl+T for an empty tab, then click "New canvas".
+    2. At once press Ctrl+O and type.
+
+    The switcher opens, but the new canvas takes focus right after, so the typing and Escape go nowhere. Nothing is written; the canvas stays `{}`. With a 300 ms pause, or a 1 s pause, it works. The canvas view's focus on mount (`src/canvas/view.ts`) should not take focus from an open modal.
+12. **"Delete current file" is not offered while a canvas is active** (minor).
+    Steps: open a canvas, then the command palette, and type "Delete current file". The palette reports "No commands found" (c8). The command (`app:delete-file` in `src/appCommands.ts`) deletes `note()`, so it is limited to notes. Obsidian's version also deletes canvases (not re-run here). The file explorer's menu still deletes them.
 
 ## Checked and fine
 
@@ -98,7 +139,7 @@ The caret skipped the embed's line and went to `after line`: `Q` landed in `afte
   - Ctrl+L to toggle a checkbox (Obsidian's default)
   - find (Ctrl+F) and replace (Ctrl+H)
 - **Tables:**
-  - "Insert table"; Tab and Enter between cells, adding rows (Enter keeps the column, as in Obsidian)
+  - "Insert table"; Tab and Enter between cells, adding rows (Enter keeps the column, as Obsidian does in o4)
   - clicking a drawn cell to edit it
   - Tab re-pads the whole table
 - **Embeds:** `![[Sourdough]]` is drawn with its math and footnote. Ctrl+End then Enter after it starts a new line.
@@ -118,3 +159,4 @@ The caret skipped the embed's line and went to `after line`: `Q` landed in `afte
 - **Manage vaults after a refusal:** "Create new vault..." on the open vault's own path asks again with the path and "Could not create vault: already exists" (d44).
 - **Menus:** every menu used (file explorer context menu, vault menu, base view menu, command palette, quick switcher) opened at once, with no animation.
 - **Real app, end of the day:** `Inbox/Embed caret test.md` was deleted with "Delete current file" and went to `.trash/Inbox/`. The vault diff against the pristine copy shows only the day's own edits: the daily note, `Habit loops.md` (one added line), `status: doing` in `Garden shed.md` and `Conference talk.md`, and the new canvas card (valid JSON, 7 nodes, 2 edges).
+- **Review r1 re-check leftovers:** the real-app checks for review r1 left `Inbox/Home check.md` and four empty `Inbox/Untitled*.canvas` files in the scratch vault (see item 12 for why they were not deleted through the palette).
