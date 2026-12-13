@@ -115,7 +115,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     },
   });
   function save() { return owned.flush(); }
-  function changed(next: string, drawNow = false) {
+  function changed(next: string, drawNow = false, removedEdges?: ReadonlySet<string>) {
     if (next === source) return;
     // A closing window takes no edit (a card dropped, a card's text committed): the board goes
     // back to what was accepted, as it would after a refused change (S1208 RA review r8).
@@ -130,7 +130,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
       rebasing = true;
       let lost: Input | null;
       try { lost = keepLostInput(shared, before); } finally { rebasing = false; }
-      next = rebaseCanvas(before, next, shared);
+      next = rebaseCanvas(before, next, shared, removedEdges);
       if (lost) next = withField(next, lost, shared);
       takeShared(before, shared);
     }
@@ -652,7 +652,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
         edgeDrawing.update(existing ?? edge);
       }
       if (added.length) { selectAfterDraw = added[0].id; editAfterDraw = added[0].id; }
-      changed(next, !!deleted?.size || !!deletedEdges?.size || !!added.length || left);
+      changed(next, !!deleted?.size || !!deletedEdges?.size || !!added.length || left, deletedEdges && new Set(deletedEdges));
     }, previewEdge, cardActions.connect, history, nodes => navigation.zoomTo(nodes), (item, refresh) => {
       if (!("fromNode" in item)) { edits.get(item.id)?.(undefined, refresh); return; }
       if (canvasReadOnly.has(el)) return;

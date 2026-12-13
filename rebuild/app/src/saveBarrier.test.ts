@@ -478,6 +478,26 @@ test("a board saved or deleted elsewhere just before the move's write keeps that
   expect(disk.has(GONE)).toBe(false);
 });
 
+test("a closed board with a UTF-8 BOM follows a rename, keeping the BOM and every other byte (S1208 SK review r8)", async () => {
+  usePathPeers({ bus: localSaveBus(), others: [], self: "main" });
+  const BOM = "Boards/Bom.canvas";
+  const body = '{\n\t"nodes":[\n\t\t{"id":"a","type":"file","file":"Old.md","x":0,"y":0,"width":400,"height":400,"big":12345678901234567890},\n\t\t{"id":"t","type":"text","text":"Old.md stays"}\n\t],\n\t"edges":[]\n}';
+  let raw = `\uFEFF${body}`;
+  // As the backend: a plain read gives the text without its BOM, the versioned read gives the
+  // file as it is, and a write keeps the file's BOM whether or not the text has one.
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => path === BOM ? raw.replace(/^\uFEFF/, "") : "");
+  vi.mocked(api.noteVersion).mockImplementation(async (_vault: string, path: string) => path === BOM ? { version: { mtime_ms: 1, size: raw.length, dev: 1, ino: 1 }, text: raw } as never : null);
+  vi.mocked(api.writeNote).mockImplementation(async (path: string, text: string) => {
+    if (path === BOM) raw = `\uFEFF${text.replace(/^\uFEFF/, "")}`;
+  });
+  const ws = {
+    ...renameWs(editors(), "Old.md"),
+    vault: { isFolder: () => false, files: [{ path: "Old.md" }], notes: [], fileRefs: () => [{ path: "New.md" }, { path: BOM }], written() {} },
+  } as unknown as Workspace;
+  await renameFile(ws, "Old.md", "New");
+  await vi.waitFor(() => expect(raw).toBe(`\uFEFF${body.replace('"file":"Old.md"', '"file":"New.md"')}`));
+});
+
 test("a board too large to update is reported, not counted as updated (S1208 SK review r3)", async () => {
   usePathPeers({ bus: localSaveBus(), others: [], self: "main" });
   const BIG = "Boards/Big.canvas";

@@ -91,10 +91,9 @@ export function boardChanged(path: string, disk: string): boolean {
   return false;
 }
 
-interface BoardRead { token: number; waiting: { take: (text: string) => void; failed: () => void; key?: string }[] }
+interface BoardRead { waiting: { take: (text: string) => void; failed: () => void; key?: string }[] }
 /** The latest read of each board, while one is out, and everyone waiting on it. */
 const reads = new Map<string, BoardRead>();
-let readSeq = 0;
 /**
  * Read the board at `path` for this page (S1208 SK review r4 to r7): a view's first read, a
  * change event's, and the read once a conflicted copy is kept all go through here. Every caller
@@ -105,14 +104,15 @@ let readSeq = 0;
  */
 export function readBoard(path: string, take: (text: string) => void, failed: () => void = () => {}, key?: string): void {
   const waiting = (reads.get(path)?.waiting ?? []).filter((w) => key === undefined || w.key !== key);
-  const read: BoardRead = { token: 0, waiting: [...waiting, { take, failed, key }] };
+  const read: BoardRead = { waiting: [...waiting, { take, failed, key }] };
   reads.set(path, read);
   sendRead(path, read);
 }
 
 function sendRead(path: string, read: BoardRead): void {
-  const token = read.token = ++readSeq, at = owned.published(path);
-  const latest = () => reads.get(path) === read && read.token === token;
+  // A newer read puts a new entry in place; a read sent again goes only from the latest reply.
+  const at = owned.published(path);
+  const latest = () => reads.get(path) === read;
   void api.readNote(path).then((text) => {
     if (!latest()) return;
     if (owned.published(path) !== at) { sendRead(path, read); return; }

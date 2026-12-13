@@ -11,6 +11,31 @@ Branch `rebuild/s1208-sk` from main 3d6e758. Brief: `S1208_SK_TASK.md`. The rank
   - `scripts/sh-real/probe.mjs` changes: it reads its client on each request; a closed long-poll is dropped (a reopened page used to have its first question swallowed); and a question no page answers times out after 20s instead of hanging. A question that times out is also taken off the queue, so a page that comes back later never runs it (review r1).
 - **Vault.** Made with `node scripts/sb-day-vault.mjs /tmp/grove-s1208-sk-vault 2026-12-11`. Its path guard accepts SB's and SK's scratch only (`/tmp/grove-s1208-{sb,sk}-*`, directly in `/tmp`, not a symlink), since it replaces the directory it is given (review r1).
 
+## Review r8 fixes (`FIX_SK_r8.md`)
+The vault Rust is unchanged.
+
+1. **A drawing record written over a newer drawing** (blocker). A drawing's saves carry no base, so its record took the unconditional write when no landed save was known to hold it. A drawing now replays as a board with no base does (`writeUnbasedBoard`, review r6), which keeps both versions:
+   - a drawing on disk with other text stays, and the handed-off one is kept as a conflicted copy beside it, through the same copy keeper;
+   - a drawing with the same text is left alone;
+   - one that can't be read is created only if it is still missing.
+
+   This covers records from before S1208 SK as well.
+
+   Regressions (`replayBase.test.ts`):
+   - "a drawing handed off with no base is kept as a copy beside a drawing changed elsewhere, not written over it";
+   - "a drawing's record whose edit was dropped before a later save is kept as a copy, not written over that save". This one uses the real owner in one module instance.
+2. **An edge the user removed with its card, kept because another split reconnected it** (should-fix 1). The view now passes the edges the user removed (the selection's edge set) to `rebaseCanvas`. Those go by id, wherever they end on the board now. Only an edge that went just because its card did is checked against its current ends (r7).
+   - Regression: `document.test.ts` "a stale split's removal of a card and, in the same selection, the edge another split reconnected away from it removes that edge".
+   - In the browser, SK test 2f h7, with real pointer input, saves held:
+     - the left split reconnects edge `e7` from b to c by dragging its end;
+     - the right split, drawn before, selects card b and Shift-clicks the edge;
+     - Remove from the context menu takes both.
+     Card b and the edge must be gone, and card c must stay.
+3. **The rename scan skipping a board with a UTF-8 BOM** (should-fix 2). `fileCards` in `canvas/document.ts`, which the rename scan, `filePathMoves` and `applyFileMoves` all use, reads past a leading BOM. It keeps its places in the text as given, so a patch keeps the BOM and every other byte. The backend also keeps a file's BOM on write.
+   - Regressions: `saveBarrier.test.ts` "a closed board with a UTF-8 BOM follows a rename, keeping the BOM and every other byte". As the backend does, its plain read drops the BOM and its versioned read keeps it. The board has a number past 2^53 and the old path in a text card.
+   - `document.test.ts` "file cards are found past a UTF-8 BOM, and a move keeps it".
+4. **Nit.** `readBoard` no longer keeps a token beside the read's entry. The entry's identity is enough: a newer read puts a new entry in place, and a read is sent again only from the latest reply.
+
 ## Review r7 fixes (`FIX_SK_r7.md`)
 The vault Rust is unchanged.
 
@@ -242,6 +267,7 @@ Nothing in the vault Rust changed (round SF owns it).
       - d. Another window's side of a rename, with an unsaved drag: the rename's news (`followBoardMove`) and that window's update of the board, in either order. The drag must be kept on the new path with no conflicted copy. With a board that also changed otherwise, the board must show it and the drag must be kept as a conflicted copy.
       - e. A CRLF board: a drag, then Ctrl+Z while the scan's read is held. The drag must be taken back on the new path. Then Ctrl+Y must redo it on the new path, a second rename must move the card, and Ctrl+Z must still have the history.
       - f (review r4). The editor's own target is changed by another writer. Nothing typed and the card's text changed: the editor closes, the board shows the other text, and later keys change nothing. Typed and saved, then the text replaced: the editor closes, the other text stays, and the user's text is in one conflicted copy. A group label typed but not committed, and the group renamed: the label editor closes, the other label stays, and the typed one is in a copy. Typed and saved, then the card deleted: the card stays deleted, and the user's card, with its text, is in a copy.
+      - h7 (review r8). With saves held, the left split drags edge `e7`'s end from card b to card c. The right split, drawn before, clicks card b and Shift-clicks the edge's line, then removes both from the context menu. Card b and the edge must be gone, and card c must stay.
       - h6 (review r7). The layout is put back with the board in both splits, as a restart does, while the backend answers reads in the order they were sent, 40ms apart. Both splits must show the board; it takes 2 reads.
       - h (review r6). One board in two splits, saves held, real pointer and keys. h1: the left split removes a group from its context menu, and the right split, drawn before, relabels it with Enter; the group stays removed, and the label is in a conflicted copy. h2: both splits relabel one group, the left first; the left's label stays, and the right's is in a copy. h3: the left split removes a card, and its edge with it; the right split relabels that edge; the edge stays removed, and the copy has it, with its new label and the card it needs. h4: both splits relabel one edge, as h2. h5: typing in one card in the left split, a drag of another in the right split, then Ctrl+Z in the right split; the drag is undone, and the typing stays.
       - g (review r5). One board in two splits, with real pointer and keys. g1: a drag in the left split and typing in the right, both unsaved while saves are held; the saved board has both, and both splits show it. g2: the right split removes a card, and the user types in it in the left split, drawn before; the editor closes, the card stays removed, and the typing is in one conflicted copy. g3: the right split removes another card, unsaved, the left split opens an editor on it, then the right split's save lands; the editor closes, later keys go nowhere, nothing is copied. g4: storage refuses the copy's record and its create is held while another program changes the card being edited; since review r6 the editor closes at once, later keys reach nothing, a save waits for the copy, and the one copy holds what was typed.
@@ -253,6 +279,10 @@ Nothing in the vault Rust changed (round SF owns it).
   - After a conflict, typing goes on the board from disk, and a close leaves no older snapshot queued.
   - A move changes unsaved text and every open view in one turn.
 - `src/canvas/document.test.ts` (review r3): `filePathMoves` tells a paths-only change from any other, and `applyFileMoves` applies one. `editCanvas` patches only the fields named, and drops a patch of an edge deleted meanwhile.
+- Review r8 unit tests:
+  - `canvas/document.test.ts`: a card and, in the same selection, the edge another split reconnected away from it, removed in a stale split: the edge goes. File cards are found past a UTF-8 BOM, and `retargetFileCards`, `filePathMoves` and `applyFileMoves` keep it.
+  - `replayBase.test.ts`: a drawing handed off with no base is kept as a copy beside a drawing changed elsewhere; with the real owner in one module instance, a drawing's record whose edit was dropped before a later save is kept as a copy, not written over that save.
+  - `saveBarrier.test.ts`: a closed board with a UTF-8 BOM follows a rename, and every byte but the path stays, the BOM included.
 - Review r7 unit tests:
   - `canvas/document.test.ts`: a stale split's removal of a card keeps the edge another split reconnected away from it; on a board where the edge still ends on that card it goes; an edge the split removed itself goes.
   - `canvas/pending.test.ts`: two splits' first reads answered in order both get the board, in at most 2 reads; the r6 read-order test now checks that the overtaken caller gets the newer reply.
@@ -297,6 +327,13 @@ All runs went through the gate, one at a time.
   - **`saveBarrier.test.ts`, the two r2 tests, on fe405e79's files.** Both fail.
     - The other window was never asked, so the order was only `["board follows the move"]`.
     - After the save at the write, the board stayed on `Old.md`.
+  - **The round-8 head under review, 095abb74** (review r8). The same page files, taken with `git show 095abb74:…`, then restored.
+    - All 5 r8 unit tests fail:
+      - the mixed-selection test, because the edge stayed;
+      - the BOM test, because no card was found (null);
+      - both drawing tests, because the old drawing was written over the newer one;
+      - the closed-board test, because the board kept the old path.
+    - With `CHECK_SOFT=1`, 1 SK check fails, h7's last one, and 161 pass. The edge the user removed with card b stayed, as `a → c`.
   - **The round-7 head under review, c5c1f83b** (review r7). The same page files, `vaultRoot.ts` and `ownedSave.ts` included, taken with `git show c5c1f83b:…`, then restored.
     - All 5 r7 unit tests fail:
       - the edge test, because the reconnected edge was removed;
@@ -356,6 +393,7 @@ All runs went through the gate, one at a time.
 - **`windowPermissions.test.ts`.** It passes now. With 3d6e758's capability file it fails: 2 of its 6 tests.
 - **Type check, unit tests and related browser tests.**
   - `tsc --noEmit` exits 0.
+  - Review r8: vitest 424 of 424 in the same files, tsc 0, `test-s1208-sk` 162 PASS lines. The same eleven related browser tests pass, with the same PASS counts. The first h7 run Shift-clicked the edge's label, which did not add the edge to the selection; it now Shift-clicks the edge's line.
   - Review r7: vitest 419 of 419 in the same files, tsc 0, `test-s1208-sk` 157 PASS lines; h6 took 2 reads. The same eleven related browser tests pass, with the same PASS counts, `test-drawing-commands` included (drawings share the owner).
   - Review r6: vitest 415 of 415 in the same files, and after the last test change, 118 of 118 in `replayBase`, `saveBarrier` and `canvas/`, with tsc 0. `test-s1208-sk` 156 PASS lines. The same eleven related browser tests pass, with the same PASS counts. In the first r6 runs, the new h cases found three test mistakes, not app bugs: a locator counted both splits' matches, so a removed item's sibling was looked for in the wrong split; a click plus Backspace on a group label didn't remove the group; and a selection toolbar left from h4 covered the card h5 double-clicks. The locators now look inside one split, a removal goes through the context menu, and h5 clears the selection first.
   - Review r5: vitest 409 of 409 in the same files plus every test file that hands off notes. `test-s1208-sk` 131 PASS lines. In its first r5 run, one g2 check read the board before the held save landed; the check now waits for the save, and the rerun passed. The same eleven related browser tests pass, with the same PASS counts as r4.
@@ -402,6 +440,14 @@ Feel was unchanged by the fixes. For the measured typing, menus, switching and s
 - The mixed board came back all CRLF (22 CRLF, 0 LF). That is the limit stated in r2 item 5.
 - Not done in the real app this time: the same rename with the board open. The explorer row of the board was off screen in this vault, and the scripted run stopped. The open-board path is covered by 2a, 2b and 2e in the browser and was seen in the real app in r1 (`d22`, `e3`). The session was stopped and nothing of this round was left running.
 
+**Review r8, in the real app.** The same run as r7's, on this tree, in the private headless sway, with real pointer and keys and every click target looked up first. It passed every step:
+- Connection points showed only on hover (0, then 1), and the drag from one saved `w → b`.
+- The open board showed another program's new card.
+- The editor closed when the other program replaced or deleted the card being typed in, and copies kept "Words real" and "Second here".
+- The rename with the board open moved the cards to `R4/Target 2.md`.
+- Five typed keys painted at a median of 5ms, at most 13ms, with no frame gap over 50ms.
+- No sway, app or Vite of the session was left.
+
 **Review r7, in the real app.** The same run as r6's, on this tree, in the private headless sway, with real pointer and keys and every click target looked up first. It passed every step:
 - Connection points showed only on hover (0, then 1), and the drag from one saved `w → b`.
 - The open board showed another program's new card.
@@ -435,14 +481,19 @@ Feel was unchanged by the fixes. For the measured typing, menus, switching and s
 **Review r3, in the real app.** Not rerun that round. The page's new paths are covered by 2e and 2f in the browser, and the gate's queue ran long. The scripted-click guard (`in.sh`) was checked against a scratch copy with an unreachable socket. An empty position, an off-screen one and a short drag are all refused before anything is sent, and nothing reached the input fifo.
 
 ## Net line change
-Against main 3d6e758, after review r7:
-- **Product code:** +1,002 / −75, net +927 (`canvas/document.ts` +204, `canvas/view.ts` +193, `canvas/pending.ts` +130, `fileOps.ts` +126, `vaultWrite.ts` +115, `ownedSave.ts` +110, `vaultRoot.ts` +19, `pathBarrier.ts` +16, `noteEditors.ts` +11, `main.ts` +2, `capabilities/default.json` +1).
-- **Tests:** +1,780 / −11 (`package.json`'s test script included).
+Against main 3d6e758, after review r8:
+- **Product code:** +1,007 / −75, net +932 (`canvas/document.ts` +209, `canvas/view.ts` +193, `canvas/pending.ts` +130, `fileOps.ts` +126, `vaultWrite.ts` +115, `ownedSave.ts` +110, `vaultRoot.ts` +19, `pathBarrier.ts` +16, `noteEditors.ts` +11, `main.ts` +2, `capabilities/default.json` +1).
+- **Tests:** +1,927 / −11 (`package.json`'s test script included).
 - **Day harness:** +317 / −10.
 - **Docs:** this file and the findings.
-- Against r6's c5c1f83b: product code +74 / −36, tests +119 / −8.
+- Against r7's 095abb74: product code +20 / −15, tests +147 / −0.
 
 ## Full `npm test`
+Review r8: run through the gate on this tree, each step on its own.
+- **vitest:** 2265 of 2265 pass.
+- **Browser and node steps:** 4,967 PASS lines, `test-s1208-sk.mjs` included. Every step passes except the same four known ones (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`).
+- The tracked screenshots were restored with `git checkout -- rebuild/round*-shots`.
+
 Review r7: run through the gate on this tree, each step on its own.
 - **vitest:** 2260 of 2260 pass.
 - **Browser and node steps:** 4,962 PASS lines, `test-s1208-sk.mjs` included. Every step passes except the same four known ones (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`).
@@ -488,6 +539,7 @@ Review r2: run through the gate on this commit's tree, with this worktree's `nod
 - Review r3: another window's side was run in one page, with the real store, views and change listener, and the rename's news called as main.ts's hook calls it. It was not run with two real windows.
 - Review r3: in another window, if the board on disk also changed otherwise and arrives before the rename's news, the conflicted copy keeps the old path on its file card. The scan ran before the copy existed.
 - Review r3: a save whose base the page doesn't know (no view of the board has read it in this page) is written without a check, as before. Every view sets the base when it loads. Since r4 the base is handed off with the unsaved text at a quit or a vault switch, and the replay checks it the same way.
+- Review r8: a drawing record that no landed save is known to hold, met by a drawing on disk that differs, is always kept as a copy, even when the disk drawing is just this page's later save after a reload. As for boards, that can't be told apart. Only extra copies result, never lost text.
 - Review r7: the early retirement of a board's or drawing's record is known only in the page that saved it, and only until that page reloads. After a reload, the record goes to its checked write. If the page had saved that edit and more since, the record is kept as a conflicted copy beside the board: a copy that wasn't needed, but nothing lost.
 - Review r7: a markdown note's record still goes by the path count, as before S1208 SK.
 - Review r6: two pages' independent records of one board, or two pages' records where one has no base, still put the higher generation on the board and the other in a copy. Which edit was later is not known, so neither is chosen by that; both are kept.

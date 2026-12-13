@@ -81,7 +81,7 @@ const byId = (list: unknown) => new Map(recs(list).flatMap((r) => r && typeof r.
  * id, and only the fields it changed; a z-order change reorders the cards it moved. The rest
  * stays as `onto` has it. An edge whose card is gone is dropped, as `editCanvas` does.
  */
-export function rebaseCanvas(before: string, after: string, onto: string): string {
+export function rebaseCanvas(before: string, after: string, onto: string, removedEdges: ReadonlySet<string> = new Set()): string {
   let b: Rec, a: Rec, o: Rec;
   try { b = JSON.parse(before); a = JSON.parse(after); o = JSON.parse(onto); } catch { return after; }
   if (![a, b, o].every((x) => x && typeof x === "object" && !Array.isArray(x))) return after;
@@ -94,7 +94,8 @@ export function rebaseCanvas(before: string, after: string, onto: string): strin
     for (const id of was.keys()) if (!now.has(id) && list === "nodes") removed.add(id);
     // An edge the edit dropped with a card it removed is not removed by id: the board may have
     // reconnected it, and the last filter drops it only if its ends now include that card (r7).
-    const withCard = (x: Rec | undefined) => list === "edges" && !!x && (removed.has(x.fromNode as string) || removed.has(x.toNode as string));
+    // One the user removed itself (`removedEdges`, review r8) goes by id, wherever it ends now.
+    const withCard = (x: Rec | undefined) => list === "edges" && !!x && !removedEdges.has(x.id as string) && (removed.has(x.fromNode as string) || removed.has(x.toNode as string));
     let out = recs(o[list]).filter((r) => !(r && typeof r.id === "string" && was.has(r.id) && !now.has(r.id) && !withCard(was.get(r.id))));
     // Cards first, so an edge's ends are checked against the board's cards as they end up.
     const cards = list === "edges" ? cardIds(o) : null;
@@ -210,12 +211,16 @@ export function applyFileMoves(text: string, moves: FileMoves): string | null {
   return moved ? out : null;
 }
 
-/** Where the `file` string of each file card in the top-level `nodes` array is in `text`. */
+/**
+ * Where the `file` string of each file card in the top-level `nodes` array is in `text`. A UTF-8
+ * BOM is read past (S1208 SK review r8): the places are in `text` itself, so a patch keeps it.
+ */
 function fileCards(text: string): FileCard[] {
-  const data = JSON.parse(text); // a broken board throws here, so the walk below sees valid JSON
+  const bom = text.startsWith("\uFEFF") ? 1 : 0;
+  const data = JSON.parse(text.slice(bom)); // a broken board throws here, so the walk below sees valid JSON
   if (!data || typeof data !== "object" || Array.isArray(data)) return [];
   const cards: FileCard[] = [];
-  let i = 0;
+  let i = bom;
   const space = () => { while (i < text.length && " \t\n\r".includes(text[i])) i++; };
   const string = () => { const start = i++; while (text[i] !== '"') i += text[i] === "\\" ? 2 : 1; i++; return start; };
   // role: what the value is: the board, its nodes array, one node, or anything else.

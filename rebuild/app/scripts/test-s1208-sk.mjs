@@ -957,6 +957,71 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
   const restored6 = await until(both6, 60);
   const reads6 = await run(async () => { const { api } = await import('/src/api.ts'); api.readNote = window.__skRead; return window.__skReads; });
   check(!!restored6, `both splits put back by the layout show the board, their first reads answered in order (${JSON.stringify(await both6())} cards, ${reads6} reads)`);
+  // h7 (review r8). A mixed selection in a stale split: the right split selects card b and the
+  // edge a → b, while the left split's reconnect of that edge to c is unsaved, and removes both.
+  // The edge was removed by the user, so it goes, though the board has it on a → c now.
+  await run(async (B6, text) => {
+    const { api } = await import('/src/api.ts');
+    await api.writeNote(B6, text);
+    ws.vault.written(B6);
+  }, B6, JSON.stringify({ nodes: [
+    { id: 'a', type: 'text', text: 'A card', x: 0, y: 0, width: 200, height: 80 },
+    { id: 'b', type: 'text', text: 'B card', x: 0, y: 220, width: 200, height: 80 },
+    { id: 'c', type: 'text', text: 'C card', x: 320, y: 220, width: 200, height: 80 },
+  ], edges: [{ id: 'e7', fromNode: 'a', fromSide: 'bottom', toNode: 'b', toSide: 'top', label: 'Seven' }] }, null, '\t'));
+  check(await until(async () => !!(await nodeAt6('c', 0)) && !!(await nodeAt6('c', 1)) && !!(await edgeLabel6('e7', 1))), 'both splits show the reset board');
+  await hold6();
+  const e7Left = await edgeLabel6('e7', 0);
+  if (e7Left) await click(e7Left);
+  const end7 = await inView6('.canvas-edge-end[data-edge-id="e7"][data-edge-end="to"]', 0);
+  const cTop = await run(() => {
+    const view = [...document.querySelectorAll('.canvas-view')].filter((el) => el.getBoundingClientRect().width > 0).sort((a, b) => a.getBoundingClientRect().x - b.getBoundingClientRect().x)[0];
+    const r = view.querySelector('.canvas-node[data-node-id="c"]').getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.top + 3 };
+  });
+  check(!!end7, 'the selected edge shows its end handle in the left split');
+  if (end7) {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...end7 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...end7, button: 'left', buttons: 1, clickCount: 1 });
+    for (let i = 1; i <= 10; i++) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: end7.x + (cTop.x - end7.x) * i / 10, y: end7.y + (cTop.y - end7.y) * i / 10, button: 'left', buttons: 1 }); await sleep(16); }
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...cTop, button: 'left', buttons: 0, clickCount: 1 });
+  }
+  await sleep(300);
+  const held7 = await run((B6) => import('/src/canvas/pending.ts').then((m) => m.snapshotCanvases().find((s) => s.path === B6)?.text ?? null), B6);
+  check(!!held7 && JSON.parse(held7).edges.find((e) => e.id === 'e7')?.toNode === 'c', `the left split's reconnect to c is unsaved (${held7 && JSON.stringify(JSON.parse(held7).edges)})`);
+  // A point on the edge's line in the right split, a quarter of the way along, clear of its label.
+  const e7Line = () => run(() => {
+    const view = [...document.querySelectorAll('.canvas-view')].filter((el) => el.getBoundingClientRect().width > 0).sort((a, b) => a.getBoundingClientRect().x - b.getBoundingClientRect().x)[1];
+    const e = view?.querySelector('path.canvas-edge[data-edge-id="e7"]');
+    if (!e) return null;
+    const p = e.getPointAtLength(e.getTotalLength() / 4), at = new DOMPoint(p.x, p.y).matrixTransform(e.getScreenCTM());
+    return { x: at.x, y: at.y };
+  });
+  const bRight7 = await nodeAt6('b', 1), e7Right = await e7Line();
+  if (bRight7) await click(bRight7);
+  if (e7Right) {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...e7Right, modifiers: 8 });
+    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...e7Right, button: 'left', clickCount: 1, modifiers: 8 });
+    await sleep(100);
+  }
+  const chosen7 = await run(() => {
+    const view = [...document.querySelectorAll('.canvas-view')].filter((el) => el.getBoundingClientRect().width > 0).sort((a, b) => a.getBoundingClientRect().x - b.getBoundingClientRect().x)[1];
+    return { cards: [...view.querySelectorAll('.canvas-node.is-selected')].map((n) => n.dataset.nodeId), edge: !!view.querySelector('path.canvas-edge[data-edge-id="e7"].is-selected') };
+  });
+  check(JSON.stringify(chosen7) === JSON.stringify({ cards: ['b'], edge: true }), `the right split, drawn before, has card b and the edge selected (${JSON.stringify(chosen7)})`);
+  const bAgain7 = await nodeAt6('b', 1);
+  if (bAgain7) {
+    await click(bAgain7, 'right');
+    await until(() => run(() => [...document.querySelectorAll('.menu-item')].some((e) => e.textContent.trim() === 'Remove')));
+    const item = await run(() => { const e = [...document.querySelectorAll('.menu-item')].find((e) => e.textContent.trim() === 'Remove'); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+    if (item) await click(item);
+  }
+  await sleep(300);
+  await release6();
+  await settled6(async () => !(await card(B6, 'b')));
+  const board7 = await cards(B6);
+  check(!!board7 && !board7.nodes.some((n) => n.id === 'b') && board7.nodes.some((n) => n.id === 'c') && !(board7.edges ?? []).some((e) => e.id === 'e7'),
+    `card b and the edge the user removed with it are gone, though the other split had moved the edge to c (${board7 && JSON.stringify(board7.edges)})`);
   await click(await blank6(1));
   await chord('w');
   await until(async () => (await views6()) === 1);

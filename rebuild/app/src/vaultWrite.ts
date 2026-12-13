@@ -1055,7 +1055,7 @@ function keepAside(loser: NoteHandoff, raw?: string): void {
 
 /**
  * A board handed off with no base (S1208 SK review r6): one from before S1208 SK, or one whose
- * page never read it. Nothing says whether the board on disk is older or newer, so a board on
+ * page never read it, and any drawing (review r8: its saves carry no base). Nothing says whether the board on disk is older or newer, so a board on
  * disk with other text stays, and this one is kept as a conflicted copy beside it. A board that
  * can't be read is created only if it is still missing (a create refuses an existing file).
  */
@@ -1687,7 +1687,7 @@ export async function flushHandoff(): Promise<boolean> {
       try {
         await track(saved.base !== undefined && !saved.expected
           ? writeOverBase(saved.path, saved.text, saved.base)
-          : !saved.expected && /\.canvas$/i.test(saved.path)
+          : !saved.expected && /\.(canvas|excalidraw)$/i.test(saved.path)
             ? writeUnbasedBoard(saved.path, saved.text, saved.vault)
             : sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved));
         try { saved.notify?.(); } catch { /* the bytes landed */ }

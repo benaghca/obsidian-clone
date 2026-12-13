@@ -214,3 +214,21 @@ test("a stale split's removal of a card keeps the edge another split reconnected
   const removeE = editCanvas(before, [], undefined, [], [], new Set(["e"]));
   expect(JSON.parse(rebaseCanvas(before, removeE, shared)).edges).toEqual([]);
 });
+
+test("a stale split's removal of a card and, in the same selection, the edge another split reconnected away from it removes that edge (S1208 SK review r8)", () => {
+  const edge = { id: "e", fromNode: "a", toNode: "b", label: "Gone" };
+  const before = JSON.stringify({ nodes: [{ id: "a" }, { id: "b" }, { id: "c" }], edges: [edge] });
+  const shared = JSON.stringify({ nodes: [{ id: "a" }, { id: "b" }, { id: "c" }], edges: [{ ...edge, toNode: "c" }] });
+  const removed = editCanvas(before, [], new Set(["b"]), [], [], new Set(["e"]));
+  const out = JSON.parse(rebaseCanvas(before, removed, shared, new Set(["e"])));
+  expect(out.nodes.map((n: { id: string }) => n.id)).toEqual(["a", "c"]);
+  expect(out.edges).toEqual([]);
+});
+
+test("file cards are found past a UTF-8 BOM, and a move keeps it (S1208 SK review r8)", () => {
+  const body = '{"nodes":[{"id":"a","type":"file","file":"Old.md"}],"edges":[]}';
+  expect(retargetFileCards(`\uFEFF${body}`, "Old.md", "New.md")).toBe(`\uFEFF${body.replace("Old.md", "New.md")}`);
+  const moves = filePathMoves(`\uFEFF${body}`, `\uFEFF${body.replace("Old.md", "New.md")}`);
+  expect(moves && [...moves.paths]).toEqual([["Old.md", "New.md"]]);
+  expect(applyFileMoves(`\uFEFF${body}`, moves!)).toBe(`\uFEFF${body.replace("Old.md", "New.md")}`);
+});

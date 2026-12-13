@@ -387,3 +387,47 @@ test("a board's record is retired by a later save of the page that holds its edi
   expect(disk.get("O.canvas")).toBe(board("A.md", "outside", "later"));
   expect(kept).toEqual([board("A.md", "first", "mine")]);
 });
+
+test("a drawing handed off with no base is kept as a copy beside a drawing changed elsewhere, not written over it (S1208 SK review r8)", async () => {
+  disk.set("D.excalidraw", "drawing first");
+  sealWrites();
+  // A drawing's saves carry no base, now as before S1208 SK.
+  setDirtyCapture(() => [{ path: "D.excalidraw", text: "drawing mine", gen: 1 }]);
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  setDirtyCapture(() => []);
+  disk.set("D.excalidraw", "drawing saved elsewhere");
+  unsealWrites();
+  // @ts-expect-error Vite query instance: the next start
+  const next = (await import("./vaultWrite.ts?window=drawing-next")) as VaultModule;
+  const kept: [string, string][] = [];
+  next.setBoardCopier?.((path, text) => { kept.push([path, text]); return true; });
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disk.get("D.excalidraw")).toBe("drawing saved elsewhere");
+  expect(kept).toEqual([["D.excalidraw", "drawing mine"]]);
+});
+
+test("a drawing's record whose edit was dropped before a later save is kept as a copy, not written over that save (S1208 SK review r8)", async () => {
+  disk.set("E.excalidraw", "drawing first");
+  const saves = createOwnedSaves(0);
+  const view = saves.attach("E.excalidraw");
+  view.setText("drawing mine");
+  view.touch();
+  vi.mocked(api.writeNote).mockRejectedValueOnce(new Error("disk busy"));
+  expect(await view.flush()).toBe(false);
+  setDirtyCapture(() => saves.snapshot());
+  sealWrites();
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  unsealWrites();
+  setDirtyCapture(() => []);
+  // Another program replaced the drawing; the page drops its edit and saves a later one.
+  view.drop();
+  disk.set("E.excalidraw", "drawing outside");
+  view.setText("drawing later");
+  view.touch();
+  expect(await view.flush()).toBe(true);
+  const kept: string[] = [];
+  setBoardCopier(async (_path, text) => { kept.push(text); return true; });
+  expect(await flushHandoff()).toBe(true);
+  expect(disk.get("E.excalidraw")).toBe("drawing later");
+  expect(kept).toEqual(["drawing mine"]);
+});
