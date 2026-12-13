@@ -431,3 +431,80 @@ All through the gate, one at a time:
   - The four known on main: test-r27a, test-r27g, test-canvas-notes, test-math.
   - test-bases-card-links, the known intermittent one (an uncaught page exception). Rerun alone through the gate, it passed.
 - Screenshots the run rewrote were restored.
+
+## Review r5 fixes
+
+All fixes are in `shell/pane.ts`. SK's files (`fileOps.ts`, `pathBarrier.ts`) are untouched, and no new watcher guesses were added. The three blockers are mostly the known identity gap, logged below with my judgment. What could be fixed safely in SQ's own file is fixed.
+
+### Should-fix 1: a `.MD` note's rename was taken for someone else's
+
+- **Cause:** the pane predicted `A.MD` → `B.MD`, while `renameFile` writes `B.md`.
+- **Fix:** the destination is now computed the way `renameFile` computes it (`viewFileExt(path) || ".md"`), so the exact-move test and the success check see the real operation.
+- **Check ("SQ Upper.MD"):** " two" and then " three" accepted in a row, with the renames held. Result: `SQ Upper two three.md`, with no notice and no title error.
+  - **On 5759a7ea:** `SQ Upper two.md`, plus a "held the note" notice.
+
+### Should-fix 2: the destination counted as the note before the note got there
+
+- **Fix:** the running rename now has a `landed` flag. It is set when the exact move is reported by the watcher, or when the workspace is told of it. Until then, a request still at the source is judged at the source only. After it, the request is judged at the destination only.
+  - In one watcher batch, `watch.rs` drops removes and creates at a rename's two ends, and emits removes before renames, so the order across batches is the order on disk.
+- **Check ("Oscar"):** the move is held before the backend. A file made and removed at `Oscar.md` does not end "Oscar two". Result: `Oscar two.md`, with no notice.
+  - **On 5759a7ea:** `Oscar.md`, plus a "deleted or replaced" notice.
+- **Kilo** (the r4 case) now delivers the real watcher's report of the move before the replacement's remove and create, as the real watcher would. Its result is unchanged: the replacement is left alone, and a notice is given.
+
+### Should-fix 3: supersession depended on which report came first
+
+- **Fix:** a rename of the note from elsewhere ends a waiting request the same way whichever arrives first, the workspace's move or the watcher's rename report. An accepted name ended this way is told: "Couldn't rename "Mike" to "Mike two". The note was renamed elsewhere meanwhile."
+  - The reason a request ended is kept with it (`endedWhy`), so the notice says what happened. It is no longer silent, and no longer "deleted or replaced" for a rename.
+- **Checks:**
+  - **Mike (workspace first):** `Mike later.md` and that notice.
+    - On 5759a7ea: no notice.
+  - **Papa (watcher first):** `Papa later.md` and the same notice.
+    - On 5759a7ea: "deleted or replaced".
+
+### Blocker 2, partly: an outside folder move
+
+- **Fixed for waiting requests:** a watcher-reported move that keeps the note's file name (a folder above it, or the note into another folder) is now followed directly, not only when the workspace is told. The two are idempotent: whichever comes second finds nothing left to move.
+- **Check ("Quebec"):** `SQG` is moved outside Grove (backend rename, watcher report, no workspace move) and a new `SQG/Quebec.md` is made, while "Quebec two" waits. Result: `SQGArch/Quebec two.md`, and the new `SQG/Quebec.md` is left alone.
+  - **On 5759a7ea:** `SQG/Quebec two.md`, which renamed the new note.
+- **Still open:** a move that arrives after the running rename has captured its source. That is the in-flight window below.
+
+### Nit
+
+- The 400 ms is now `WATCH_GRACE_MS`, described as a grace period, not a guarantee.
+- A request that has already ended skips the grace period, so a dropped item no longer prolongs a close or switch.
+
+### Still open, logged for SK or the owner
+
+These need file identity checked at the backend rename: `rename_path` taking the expected file id (vault.rs already keeps ids per path), passed through `fileOps.relocateHeld`.
+
+- **Blocker 1:** a replacement whose watcher reports are merged with the move's own batch, or reported only as a modify or create (an atomic replace), can't be told from a save by paths. It still inherits a queued name. Separately reported removes are caught, as Kilo shows.
+  - **How realistic:** low. Another program has to delete or atomically replace the note at its new name within about 100–400 ms of Grove's own rename landing, while a second title is queued.
+- **Blocker 3 and the in-flight part of blocker 2:** the backend renames whatever is at the path when `api.renamePath` runs, after `renameFile`'s waits (flush, peer hold, link lookup).
+  - **How realistic:** low in daily use. It needs a sync tool or another program to replace the note, or move its folder, during that window. Usually that is milliseconds; it is up to about 2 s when another Grove window is slow to grant its hold. I agree it is the remaining real risk for synced vaults with several windows open, and the backend id check is the right fix.
+
+### Observation (not this round's code)
+
+In the private WebKitGTK session, End did nothing in the inline title (a `plaintext-only` contenteditable), while it worked in the body (CodeMirror).
+- This round does not touch title keys. A click past the end of the title places the caret at the end, which is what the r3–r5 real-app checks relied on.
+- It's worth a look in a later round. It may be a WebKitGTK default keybinding gap.
+
+### Checks
+
+All through the gate:
+- tsc 0.
+- `test-s1208-sq` 69/69.
+- With 5759a7ea's `pane.ts` swapped in, exactly the five new or changed checks fail: Mike, Papa, Upper, Oscar and Quebec.
+
+**Net change:** `pane.ts` +54/−39, `test-s1208-sq.mjs` +92/−5.
+
+**Real app** (private headless sway, debug build, Vite on 1447, real clicks and keys, the real watcher):
+- New note "Tango" with a body. Then " two" and Enter, and " three" and Enter at once, with typing after: `Inbox/Tango two three.md`, with the typing in the body.
+- An outside-written `Inbox/Uniform.MD`, opened with Ctrl+O and renamed twice in a row: one `.md` file. My click landed inside the word, so the text went before the last letter: `Unifor two threem.md`. The note itself was renamed correctly.
+- No notice and no title error in either case, so the real echoes of `.MD` → `.md` and of queued moves end nothing.
+- The harness was stopped afterwards.
+
+**Full run** (every `test` and `posttest` command plus tsc, through the gate): **133/137**.
+- vitest: 148 files / 2253 tests.
+- test-s1208-sq: pass.
+- **Failures:** the four known on main (test-r27a, test-r27g, test-canvas-notes, test-math).
+- Screenshots the run rewrote were restored.

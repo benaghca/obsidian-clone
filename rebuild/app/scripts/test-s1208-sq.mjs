@@ -330,13 +330,15 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   await clearNotices();
   await sleep(200);
   const kilo = dir(k0) + 'Kilo.md';
-  await run(async (kilo) => {
+  await run(async ({ k0, kilo }) => {
     const { api } = await import('/src/api.ts');
+    // The watcher's report of the move itself (the backend has made it), then the replacement.
+    ws.vault.onChanged('rename', [k0, kilo]);
     await api.deletePath(kilo, true);
     await api.createNote(kilo, 'Someone else.\n');
     ws.vault.onChanged('remove', [kilo]);
     ws.vault.onChanged('create', [kilo]);
-  }, kilo);
+  }, { k0, kilo });
   await sleep(2500);
   const kiloAsked = await run(() => window.__renames);
   await run(() => window.__sqUnpatch());
@@ -365,8 +367,8 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   check(lima.includes('SQArch/Lima two.md') && !lima.some((f) => f.startsWith('SQF/')) && !limaTold, `a folder moved (reported on disk first) carries the accepted name with it (${JSON.stringify(lima.filter((f) => /Lima/.test(f)))}, notice "${limaTold}")`);
 
   // This pane's rename followed but not yet finished (its last step held), a second name accepted
-  // behind it, then the note renamed from elsewhere: that later rename stays, and the first is not
-  // reported as failed.
+  // behind it, then the note renamed from elsewhere: that later rename stays, the first is not
+  // reported as failed, and the accepted second name is told as renamed elsewhere.
   await run(async () => {
     const { fileSettings } = await import('/src/fileOps.ts');
     const renamed = fileSettings.renamed;
@@ -384,7 +386,7 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   await sleep(2500);
   await run(() => window.__sqUnhold());
   const mikeList = await files(), mikeTold = await noticeText();
-  check(mikeList.includes(dir(m0) + 'Mike later.md') && !mikeList.includes(dir(m0) + 'Mike two.md') && !mikeTold, `a later rename from elsewhere during this pane's rename is not taken for its own (${JSON.stringify(mikeList.filter((f) => /Mike/.test(f)))}, notice "${mikeTold}")`);
+  check(mikeList.includes(dir(m0) + 'Mike later.md') && !mikeList.includes(dir(m0) + 'Mike two.md') && /Couldn't rename "Mike" to "Mike two"\..*renamed elsewhere/.test(mikeTold) && !/held the note/.test(mikeTold), `a later rename from elsewhere during this pane's rename is not taken for its own, and the accepted name it replaced is told (${JSON.stringify(mikeList.filter((f) => /Mike/.test(f)))}, notice "${mikeTold}")`);
 
   // The running rename's note removed on disk while its rename waits (here on its link lookup),
   // and the rename then stops quietly (writes sealed): the accepted name is not saved, and that
@@ -416,6 +418,91 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   await run(async () => { window.__sqUnpatch(); (await import('/src/saveSeal.ts')).unsealWrites(); });
   const novTold = await noticeText();
   check(/Couldn't rename "November" to "November two"/.test(novTold), `a rename whose note was removed meanwhile and that then stops quietly is told (notice "${novTold}")`);
+
+  // ---- Review r5.
+  // Mike again with the watcher's report of the later rename arriving before the workspace's move:
+  // the same result and the same notice.
+  await run(async () => {
+    const { fileSettings } = await import('/src/fileOps.ts');
+    const renamed = fileSettings.renamed;
+    fileSettings.renamed = (...args) => new Promise((done) => setTimeout(done, 1200)).then(() => renamed(...args));
+    window.__sqUnhold = () => (fileSettings.renamed = renamed);
+  });
+  const p0 = await newTitled('Papa');
+  await blurTitle();
+  await typeKeys(' two');
+  await press('Enter');
+  await clearNotices();
+  await sleep(300);
+  const papa = dir(p0) + 'Papa.md';
+  await run(async (papa) => {
+    ws.vault.onChanged('rename', [papa, papa.replace('Papa.md', 'Papa later.md')]);
+    const { renameFile } = await import('/src/fileOps.ts');
+    await renameFile(ws, papa, 'Papa later');
+  }, papa);
+  await sleep(2500);
+  await run(() => window.__sqUnhold());
+  const papaList = await files(), papaTold = await noticeText();
+  check(papaList.includes(dir(p0) + 'Papa later.md') && !papaList.includes(dir(p0) + 'Papa two.md') && /Couldn't rename "Papa" to "Papa two"\..*renamed elsewhere/.test(papaTold), `a later rename reported by the watcher first gives the same result and notice as when the workspace is told first (${JSON.stringify(papaList.filter((f) => /Papa/.test(f)))}, notice "${papaTold}")`);
+
+  // A note with an upper-case extension (.MD is a note): its rename makes a .md file. Two names
+  // accepted in a row both apply, and neither is reported as failed.
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQ Upper.MD', 'Upper.\n'); await ws.vault.refreshFiles(); await ws.open('SQ Upper.MD'); });
+  await sleep(300);
+  await slowRenames(800);
+  await titleEnd();
+  await typeKeys(' two');
+  await press('Enter');
+  await titleEnd();
+  await typeKeys(' three');
+  await press('Enter');
+  await clearNotices();
+  await sleep(2800);
+  await run(() => window.__sqUnpatch());
+  const upper = await files(), upperTold = await noticeText(), upperTitle = await titleState();
+  check(upper.includes('SQ Upper two three.md') && !upper.some((f) => /^SQ Upper(\.MD| two\.md)$/.test(f)) && !upperTold && upperTitle.invalid !== 'true', `two names accepted for a .MD note both apply without a failure (${JSON.stringify(upper.filter((f) => /Upper/.test(f)))}, notice "${upperTold}", title ${JSON.stringify(upperTitle)})`);
+
+  // A file made and removed at the running rename's destination before the move reaches the disk
+  // (the move held before the backend): the note is still at its source, so the name accepted
+  // behind it stays.
+  await slowRenames(1200);
+  const o0 = await newTitled('Oscar');
+  await blurTitle();
+  await typeKeys(' two');
+  await press('Enter');
+  await clearNotices();
+  await sleep(200);
+  const oscar = dir(o0) + 'Oscar.md';
+  await run((oscar) => { ws.vault.onChanged('create', [oscar]); ws.vault.onChanged('remove', [oscar]); }, oscar);
+  await sleep(3500);
+  await run(() => window.__sqUnpatch());
+  const oscarList = await files(), oscarTold = await noticeText();
+  check(oscarList.includes(dir(o0) + 'Oscar two.md') && !oscarTold, `a file made and removed at the destination before the move lands does not end the name behind it (${JSON.stringify(oscarList.filter((f) => /Oscar/.test(f)))}, notice "${oscarTold}")`);
+
+  // A folder moved by another program (only the watcher's report, no workspace move) and a new
+  // note made at the old path, while a name accepted for the note waits: the name goes with the
+  // moved note, and the new note is left alone.
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQG/Quebec.md', 'Quebec.\n'); await ws.vault.refreshFiles(); });
+  const q0 = await newTitled('Quebec wait');
+  await slowRenames(1500, '', q0);
+  await blurTitle();
+  await run(async () => { const tab = ws.active; await ws.open('SQG/Quebec.md'); if (ws.active !== tab) throw new Error('the tab was not reused'); });
+  await titleEnd();
+  await typeKeys(' two');
+  await press('Enter');
+  await clearNotices();
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.renamePath('SQG', 'SQGArch');
+    ws.vault.onChanged('rename', ['SQG', 'SQGArch']);
+    await api.createNote('SQG/Quebec.md', 'Someone else.\n');
+    ws.vault.onChanged('create', ['SQG/Quebec.md']);
+    await ws.vault.refreshFiles();
+  });
+  await sleep(3000);
+  await run(() => window.__sqUnpatch());
+  const quebec = await files(), quebecTold = await noticeText();
+  check(quebec.includes('SQGArch/Quebec two.md') && quebec.includes('SQG/Quebec.md') && !quebec.includes('SQG/Quebec two.md') && !quebecTold, `a folder moved outside Grove carries the accepted name, and a new note at the old path is left alone (${JSON.stringify(quebec.filter((f) => /Quebec/.test(f)))}, notice "${quebecTold}")`);
 
   // The note renamed again from elsewhere (the file list, another pane or window) while a name
   // accepted here waits: the later rename wins, nothing renames it back.
