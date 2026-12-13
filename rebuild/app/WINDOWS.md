@@ -313,18 +313,22 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     replaced while the merge runs is never lost. As on main, a snapshot the new history already
     holds byte for byte under the same number is not listed twice. On main it was removed. Here it
     is kept whole as a kept file instead, outside the list and the budget.
-    The new history's own pending version is first moved to a snapshot under its capture, as on
-    main. When the newest snapshot already holds exactly its text, it goes to a kept file
-    instead, so it is not listed twice. Its times are retired next, each only while it is the
-    file that was there with that version, so times put there meanwhile with another version
-    stay. The old folder's pending version never goes into the new history's pending slot. A
-    version and its times are separate files, and no move takes them in together, so a version
-    there could be judged by another version's times. It is moved whole to a snapshot of the new
-    history instead, numbered from its own capture time (from now when that cannot be read). When
-    the newest snapshot already holds its text, it goes to a kept file. This differs from main,
-    where it stayed pending and was published at its due time, or replaced by the next save
-    within the interval. Here it is listed at once, and a merge never writes the new history's
-    pending times.
+    Neither history's pending version stays in, or goes into, the new history's pending slot.
+    A version and its times are separate files, and no move takes them in together, so a version
+    there could be judged by another version's times. Each is first renamed in one step to a
+    kept name of its own folder, where nothing else writes and nothing removes it. It is dated by
+    its capture time only when the version and both its time records are still the files read
+    once it is renamed. Otherwise, for example when a sync program replaced it in between, it is
+    numbered from now, so no other version's capture can make it old. Each is then moved whole to
+    a snapshot of the new history under that number, the new history's own version first, as on
+    main. Its times are retired only when they were tied to it. A version is not listed twice,
+    but only for a copy at least as recent: one a snapshot numbered from its capture on already
+    holds byte for byte, or the earlier of two identical pending versions (as on main, the later
+    capture is kept). Such a copy stays a kept file. So a fresh version whose text only an older
+    snapshot holds is still listed, and expiry of that older snapshot does not unlist its text.
+    This differs from main, where the incoming version stayed pending and was published at its
+    due time, or replaced by the next save within the interval. Here it is listed at once, and a
+    merge never writes the new history's pending times.
     The only files a merge removes are the time records (`clock`, `pending.at`, `pending.due`),
     which hold no note text. Each goes only while it is still the file read, and the pending times
     only once the pending version has left the old folder. Before such a removal, Linux first
@@ -334,8 +338,10 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     entry that is not a file or folder is left in the old folder. A file that arrives after the
     listing, or one put at a name just moved, stays in the old folder, which is then kept. A
     kept or damaged file that appears in the old folder while the merge runs is carried in by
-    one more pass. Anything a merge leaves in the old folder is logged with its path, so
-    getting it back may mean opening the old note's history folder. That folder's own
+    one more pass. A merge logs what it leaves in the old folder: each file, folder and record
+    with its path where the system gives the folder's path, or the bare name otherwise. It also
+    says so when the old folder cannot be listed again for that pass. Getting what is left back
+    may mean opening the old note's history folder. That folder's own
     maintenance later takes in any Windows files there.
     A snapshot, pending version, damaged or kept file moved into the new history is flushed in
     both folders. A whole subfolder the new history lacks is moved with a plain rename, not
@@ -350,9 +356,12 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     A Linux pending version with no due time beside it (none came with it, or its record cannot
     be read) waits for nothing. Maintenance publishes it at once as a snapshot numbered now, so
     neither expiry nor the budget takes it as an old capture. On main it stayed pending and was
-    counted as the oldest entry. One whose capture time cannot be read is never expired, and the
-    budget counts it as the newest. A note whose promotion fails is logged, and the rest of the
-    pass goes on.
+    counted as the oldest entry. Only a capture record that is absent (an earlier build's version
+    with a due time alone) is worked out from the due time. One that is there but cannot be read,
+    or holds no number, dates nothing: the version is never expired by any other record and waits
+    until its capture can be read. A version with no capture time that can be read is kept apart
+    from the budget, like the files below, until it is published, so no cap removes it, even with
+    recording off. A note whose promotion fails is logged, and the rest of the pass goes on.
     None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
     logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those
     as snapshots when they are text, otherwise as damaged files.
@@ -454,7 +463,7 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     the total, so it never makes pruning remove a snapshot in its place. Files kept apart from the snapshots are left out of the
     budget altogether, on Windows and Linux. That means damaged files, set-aside versions not yet
     taken back, an earlier build's raw `pending.snap` not yet moved, kept files, and on Linux a
-    Windows version not yet taken in. Linux reads their sizes without opening them, so one Grove
+    Windows version not yet taken in or a pending version with no capture time that can be read. Linux reads their sizes without opening them, so one Grove
     may not read stops nothing. They never push snapshots out, and nothing removes them. Their count
     and space are logged, with the history folder, on every maintenance that finds any, so their
     growth is visible. Removing them is up to you (*Files kept apart*). On a drive whose change times File recovery

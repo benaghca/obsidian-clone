@@ -3201,7 +3201,118 @@ when safety cannot be proven. WINDOWS.md (*Files kept apart*) now says plainly t
   that note's merge. Its files stay in the old folder.
 - On Windows, the new test compiles in both checks but was not run.
 
+## Review r21 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r21.md` (static, of 02a80bf6). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 381 passed, 0 failed, 7 ignored; r20's 383 test names plus the five new Linux tests (388); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Blocker 1: a failed capture read let the due time authorize deletion (Linux)
+
+`pending_captured` now tells an absent capture record apart from one it cannot use. Only an absent
+`pending.at` (an earlier build's due-only version) falls back to `pending.due`. A `pending.at`
+that is present but cannot be read is an error, as on main. So is one that holds no number, which
+main took as absent. No other record can date the body.
+
+- Expiry already maps that error to "not expired".
+- Promotion fails for that note, which is logged, and the pass goes on (r20).
+- The budget keeps the body apart (should-fix 2).
+
+Test (Linux, run): `a_capture_time_that_cannot_be_read_never_expires_a_fresh_body_on_linux`. A
+fresh body sits beside an unreadable `pending.at` (mode 000) and a stale `pending.due` of 1000.
+Maintenance with a 1-byte cap leaves the body in place.
+
+### Blocker 2: a replaced source body could get the earlier body's capture (Linux)
+
+New `claim_pending`, used for both bodies of a merge:
+1. It records the identities of the body and of its two time records.
+2. It reads the capture.
+3. It renames the body in one step to a kept name of its own folder (`to_kept`). Nothing else
+   writes or removes there, and the second pass of `merge_dirs` carries a source claim left
+   behind.
+4. It checks the identities again. The capture dates the body only if the claimed file and both
+   records are still the files that were read. Otherwise the body is numbered now, a listed
+   snapshot that no other body's capture can make old.
+
+The times of the destination's body are retired only when they are tied to it. The test step
+`pending-dated` sits between the capture read and the claim.
+
+Test (Linux, run): `a_source_body_replaced_during_a_merge_is_never_given_the_old_capture_on_linux`.
+The body and times are replaced at that step. The new text is published numbered from the merge,
+not 1000, and survives expiry.
+
+I chose a now-numbered snapshot over a kept file for an untied body. Like a kept file, it is never
+removed early, and unlike one it stays listed, which should-fix 1 asks for.
+
+### Should-fix 1: an older identical snapshot could hide a fresh capture (Linux)
+
+A pending body is now held back as a kept file only when a copy is at least as recent:
+- a snapshot numbered from its capture on that holds it byte for byte (`find_since`, the rule the
+  Windows import uses), or
+- the earlier of two identical bodies.
+
+The rule applies to the destination's body and to the incoming one.
+
+Test (Linux, run): `a_fresh_capture_matching_only_an_older_snapshot_stays_listed_on_linux`.
+1. The destination has the text at 1000, and its own pending body has it at 2000.
+2. The incoming body has it at 9000000.
+3. After the merge, maintenance expires 1000.
+4. The text is still listed, at 9000000.
+
+### Should-fix 2: an undated body could still be budget-deleted (Linux)
+
+In Linux `account_tree`, a pending body with no usable capture time is charged
+`ChargeKind::Leftover`, kept apart from the budget, until promotion publishes it. Before, it was
+sorted last but could still be evicted. The maintenance log names these files among those kept
+apart.
+
+Test (Linux, run): `an_undated_pending_body_is_never_evicted_on_linux`. Recording is off, so
+promotion is skipped, and the cap is 1 byte. The bare body stays.
+
+### Should-fix 3: identical pending bodies took two budget places (Linux)
+
+When the two pending bodies are identical, only the later capture is published. The earlier one
+stays a kept file, outside the list and the budget. On equal captures, the incoming body is
+published.
+
+Test (Linux, run): `identical_pending_bodies_take_one_place_in_the_budget_on_linux`. This is the
+review's case: snapshots at 100 and 400, both bodies holding x at 300 and 500, and a 3-entry cap.
+Afterwards, 100, 400 and 500 are listed and one kept file holds x.
+
+### Nit: merge logging
+
+The folder, clock and classify errors in `merge_dirs` now log `path_in(src, name)`. A failed second
+listing is logged. WINDOWS.md now says the log gives the full path where the system gives the
+folder's path, or the bare name otherwise, and that a failed re-listing is reported.
+
+### Not changed, stated plainly
+
+- A record rewritten in place (same inode) between the read and the check still passes as tied.
+  Grove and sync programs replace these files by rename.
+- Linux recording still writes the body before its records, as on main. With this round, a stop
+  in between can no longer get a fresh body expired through the due time, but it can still leave
+  the body with an earlier body's readable times.
+- A pending body that is replaced, and so numbered from now, keeps a later number than its real
+  capture. It lasts at least as long as it should, never less.
+- On Windows nothing changed this round. The Windows checks were rerun.
+
 ## Line counts
+
+Review r21 commit against 02a80bf6 (`git diff --numstat 02a80bf6 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 27 | 18 |
+| `src-tauri/src/history.rs` (tests included) | 214 | 39 |
+| **total** | **241** | **57** |
+
+Net +184 for r21 (five new Linux tests; pending bodies claimed before they are dated, undated bodies kept apart), plus this notes file.
 
 Review r20 commit against d7349001 (`git diff --numstat d7349001 -- rebuild/app`):
 
