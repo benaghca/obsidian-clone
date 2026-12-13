@@ -475,3 +475,102 @@ Run on `/tmp/grove-s1208-sp-vault`, with a snapshot taken first:
 - **Scripts:**
   - `scripts/pdf-text.mjs`: the subset and tokenizer, the bounded CMap, `runNode` and `pdfTextInChild`, and use as a program
   - `scripts/test-s1208-sp.mjs`: the PDF phase moved last and bounded, the reader run in the child, the new reader cases, the two r4 focus cases, and `release()`
+
+## Review r5 fixes
+
+Codex review r5 of 3d50e225 gave FAIL with four should-fix items and a nit. All five are fixed. The reader stays narrow: this round it gets narrower, down to what the Chromium and WebKit exports actually write.
+
+### Should-fix 1: the notice's retry works out the keyboard's way back when it is clicked
+
+- **`retarget(from)`.** In `src/shell/vaultSwitcher.ts`, this is now shared by the refusal and the notice. The target becomes what has focus at that moment, if anything does. With nothing focused, it becomes the active note, if the active pane or note changed since `from`.
+- **When it runs.** When the refusal arrives, `from` is the start of the request. When the notice is clicked, `from` is the moment the notice went up.
+- **Result.** If the notice went up while typing in A, and the user then moved to B and left nothing focused, clicking the notice and pressing Escape gives the keyboard to B.
+- **A click on a notice keeps focus where it was.** `notice.ts` now cancels the notice's `mousedown`, which applies to every notice; the click still fires. So "what has focus at that moment" is the user's real focus (a note, or Settings), not the page.
+  - The first gated run found why this matters: clicking the notice while Settings was up moved focus out of Settings, so Escape no longer closed it, and the next click on the notice was blocked again.
+- **Test (real clicks and keys):**
+  - Typing in A when the refusal comes gives the notice.
+  - Click into B, then the vault name, then Escape: B active, A on screen, nothing focused.
+  - Click the notice, which asks again. Escape, then `k`: B gets it and A is unchanged.
+
+### Should-fix 2: writing is tracked per note, composition included, and the retry stays until used or dismissed
+
+- **`watchWriting()`** runs for the length of each request. It listens in the capture phase and keeps, per `.cm-editor`, the time of the last writing event and whether a composition is open. Writing events are:
+  - `keydown` of a printable key, Backspace, Delete, Enter, `Process`, `Unidentified` or `Dead`, or any key while `isComposing`
+  - `beforeinput`
+  - `compositionstart`, `compositionupdate` and `compositionend`
+- **The refusal checks the note that has focus.** It defers if that note is mid-composition, or was written in within 1.5 s. Typing in A therefore no longer defers the prompt once the user has clicked into B without typing there.
+- **The retry notice stays.** `notice(lines, 0, onClick)`:
+  - has no timeout and gets a close button (×, `.notice-dismiss`)
+  - `onClick` returning false keeps it up
+
+  The retry's `onClick` returns whether the prompt opened, so a click while another modal blocks it keeps the notice and its path. A refusal that arrives while Settings is up also gets this notice now, in place of the reason-only one.
+- **Tests (real clicks and keys, plus CDP IME input):**
+  - **Per note.** Type `cd` in A, click into B, release: the prompt asks again at once. Escape, then `m`: B gets it.
+  - **Composition.** `Input.imeSetComposition` opens a composition in A. After 1.7 s, beyond the typing window, the request is released. No prompt opens, focus stays in A, and `Input.insertText` commits 日 into A. The notice is still up 12.5 s later, and its close button removes it without asking again.
+  - **Settings.** With Settings up, a click on the notice keeps it, with no prompt and Settings still open. After Escape closes Settings, a click on the same notice asks again with the path, and the notice goes.
+
+### Should-fix 3: the reader refuses paint state it cannot verify
+
+`scripts/pdf-text.mjs` now accepts only what the two exports use, which I checked in all four real PDFs: Chromium's note and blank control, and the app's two Cairo PDFs.
+- **Text.** Text objects BT … ET with Tf, Tm, Td, Tj and Tr 0 or 3. `TJ`, `'`, `"`, other text-state operators, other rendering modes, and any show or positioning operator outside BT … ET fail as unsupported. Neither export uses TJ, `'` or `"`, and neither shows text outside BT … ET.
+- **Glyph positions.** Each glyph is placed at its own origin: the text matrix, moved by Td and Tm through the line matrix and advanced by the glyph's width. Widths come from `/W` and `/DW` for Type0 Identity-H fonts, and `/FirstChar` and `/Widths` for simple fonts. A glyph counts only if its origin lies inside the clip, so a string that runs out of its clip counts only the glyphs inside. Most real Tj strings are one glyph; a few hold two or three.
+- **Graphics state.** `gs` must name an ExtGState in the page's resources (inline states are refused). It may set only `/Type`, `/ca`, `/CA`, `/BM /Normal` and the line-style keys `/LC /LJ /LW /ML /SA`. Fill alpha is tracked through q/Q, and text in mode 0 under any fill alpha other than 1 fails.
+  - Chromium uses one state, `<</ca 1 /BM /Normal>>`.
+  - Cairo also uses `/ca .4` and `/ca .102`, but only for filled rectangles. All of its text is drawn under `ca 1`, so both of its PDFs still read.
+- **Other operators.** The allowlist shrinks to rg/RG, BDC/EMC, q/Q, cm, gs, paths built with m, l, c, h and re, painting with f, f* S and n, and W/W*.
+- **Same text as before.** On all four real PDFs the narrowed reader gives exactly the same text as r4's.
+- **New self-checks:**
+  - glyph by glyph against a clip that cuts "Hello" after "Hel"
+  - an opaque ExtGState is accepted
+  - refused: fully transparent text (`/ca 0`), an ExtGState setting `/SMask`, TJ, Tj outside BT … ET, and rendering mode 1
+
+### Should-fix 4: the shared browser harness cannot hang in teardown
+
+`scripts/browser.mjs` creates the `exit` promises for Vite and Chromium as soon as they are spawned, and teardown awaits those. Before, teardown added new `once('exit')` listeners after `kill()`. A process that had already exited, such as Chromium dying mid-print, never fired them, so the test hung. This is a three-line change, and the full suite exercises it in every browser test.
+
+It is shown with a third broken copy of the SP test, whose Chromium closes itself (CDP `Browser.close`) where it would print. The copy must still end on its own.
+
+### Nit
+
+- **The reader is smaller in scope.** It is limited to the fonts and paint state the fixtures use. The header lists the contract, and everything outside it is refused.
+- **The first-use check now claims only what it covers.** Its comment and message say focus is sampled at two points: after the press on the vault name, and right after the click on Create returns, before any key. Keys typed from then on go to the prompt.
+
+### Results for r5
+
+All runs went through gheavy, one at a time.
+- **Fixed tree:**
+  - `tsc --noEmit` passes.
+  - `test-s1208-sp.mjs` passes all 78 checks.
+  - `test-s1208-si.mjs` passes.
+- **Full suite:** all 136 `pretest`/`test`/`posttest` commands, with the harness and notice changes in.
+  - 132 passed.
+  - 4 failed, and these are only the four known on main: test-r27a, test-r27g, test-canvas-notes, test-math.
+  - So every other browser test still passes with the new teardown, and every test that clicks a notice still works.
+- **Three broken copies** (`CHECK_SOFT=1`, under `timeout 400`). Each ended on its own, and every vault and focus check passed in each:
+  - **Export never starts.** Ended after 45 s. 74 passed and 5 failed: "Export never reached the print within 5000 ms" and the four PDF checks that need a print.
+  - **`Page.printToPDF` never answers.** Ended after 80 s. 75 passed and 3 failed: the two content checks and the page count.
+  - **Chromium closes itself mid-print.** Ended after 81 s, with harness teardown completing. 74 passed and 5 failed: the PDF checks, and "the print state is cleared", which can't be read from a closed browser.
+- **The first gated run** failed one check only: "with Settings closed, the same notice asks again". That found the notice focus problem described under should-fix 1. The second run, above, has it fixed.
+- **On 3f02350f's sources** (seven source files swapped in, then put back by the script): `test-s1208-sp.mjs` fails 24 of 78 checks. These are the r4 list plus the new r5 focus, notice and composition checks.
+  - Passing there too: the reader checks, the hidden-fallback and opened-from-body checks, the setup checks, and "with Settings up, the refusal is a visible notice". Base shows a reason-only notice there.
+- **The narrowed reader on all four real PDFs** gives exactly the same text as r4's: Chromium's note (503 characters) and blank control (the title only), and the app's two Cairo PDFs (329 + 0 and 333 characters).
+
+### Real-app check for r5 (private headless sway, real hover, click and typing)
+
+Run on `/tmp/grove-s1208-sp-vault`, with a snapshot taken first:
+- **Setup.** A scratch note `r5 scratch` holding `body one`.
+- **Refused Create.** The vault name, then Manage vaults…, then Create new vault…, then the vault's own path and Enter. The prompt came back with the path and "Could not create vault: already exists: /tmp/grove-s1208-sp-vault.", and no notice.
+- **Escape returns to the note.** Escape, then ` two`: the file read `body one two`.
+- **Not reproducible by hand.** The deferred-notice paths need the refusal to arrive late, and the real backend answers within milliseconds. They are covered by the held-request browser cases.
+- **Cleanup.** The scratch note was deleted through the app and is in `.trash`. A diff against the snapshot shows nothing else changed. Session stopped.
+
+### Net change for r5
+
+- **Source:**
+  - `src/shell/vaultSwitcher.ts`: `watchWriting`, `retarget`, and the sticky retry notice
+  - `src/shell/notice.ts`: sticky notices with a close button, `onClick` that can keep the notice, and focus kept on click
+  - `src/styles/base.css`: `.notice-dismiss`
+- **Scripts:**
+  - `scripts/browser.mjs`: exit promises recorded at spawn
+  - `scripts/pdf-text.mjs`: text, graphics-state and operator subset narrowed, and glyph widths
+  - `scripts/test-s1208-sp.mjs`: the r5 focus, composition and notice cases, the new reader cases, and the first-use wording

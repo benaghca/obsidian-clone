@@ -66,28 +66,72 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent, pressed
   showMenu(items, anchor, { point: { x: event.clientX, y: event.clientY } });
 }
 
-/** A key typed into a note this recently means the user is writing there: a refusal does not take the keyboard. */
+/** An edit in a note this recently means the user is writing there: a refusal does not take the keyboard. */
 const TYPING_MS = 1500;
+/** Keys that write, besides printable ones: deletions, Enter, and the keys IMEs and dead keys report. */
+const WRITING_KEYS = new Set(["Backspace", "Delete", "Enter", "Process", "Unidentified", "Dead"]);
+
+/**
+ * Writing in notes while a request runs (S1208 SP review r5): per editor, the last key or input
+ * there, and which editors have a composition (IME) open. `writingIn(el)` says whether the note
+ * holding `el` is being written in now.
+ */
+function watchWriting() {
+  const last = new WeakMap<Element, number>();
+  const composing = new Set<Element>();
+  const editorOf = (e: Event) => (e.target as Element | null)?.closest?.(".cm-editor") ?? null;
+  const stamp = (e: Event) => {
+    const editor = editorOf(e);
+    if (editor) last.set(editor, performance.now());
+  };
+  const key = (e: Event) => {
+    const k = e as KeyboardEvent;
+    if (!k.ctrlKey && !k.metaKey && !k.altKey && (k.isComposing || k.key.length === 1 || WRITING_KEYS.has(k.key))) stamp(e);
+  };
+  const compose = (open: boolean) => (e: Event) => {
+    const editor = editorOf(e);
+    if (!editor) return;
+    if (open) composing.add(editor);
+    else composing.delete(editor);
+    stamp(e);
+  };
+  const events: [string, (e: Event) => void][] = [["keydown", key], ["beforeinput", stamp], ["compositionstart", compose(true)], ["compositionupdate", stamp], ["compositionend", compose(false)]];
+  for (const [type, listener] of events) document.addEventListener(type, listener, true);
+  return {
+    writingIn(el: Element | null) {
+      const editor = el?.closest(".cm-editor");
+      return !!editor && (composing.has(editor) || performance.now() - (last.get(editor) ?? -Infinity) < TYPING_MS);
+    },
+    stop() {
+      for (const [type, listener] of events) document.removeEventListener(type, listener, true);
+    },
+  };
+}
 
 /** Open and create: the folder prompt, typed or browsed. The chooser starts beside the current vault. */
 function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement | null) {
   const start = parentFolder(ws.vault.path);
   // A path the backend refuses (S1208 SP): the prompt comes back with that path, as typed or
-  // browsed, and the reason under it, so a typo is fixed in place instead of typed again. If it
-  // cannot open (another modal is up) the reason is a notice instead (S1208 SP review r1).
+  // browsed, and the reason under it, so a typo is fixed in place instead of typed again.
   // Escape gives focus back to what had it when the vault name was pressed, or to what the user
   // focused while the request ran (a click into another note: review r2). The first prompt's input
   // is gone by the retry, so a page with nothing focused keeps the earlier target, unless the
   // active pane or note changed meanwhile: then the target is the active note (review r4). If the
   // target is gone or hidden by the time of Escape, the active pane's note gets the keyboard.
-  // A user typing in a note when the refusal comes keeps the keyboard: the reason is a notice, and
-  // clicking it asks again (review r4).
+  // When the prompt cannot come back now (the user is writing in that note, or another modal is
+  // up: reviews r1 and r4), the reason is a notice that stays until it is dismissed or a click on it
+  // opens the prompt; the target is worked out again at that click (review r5).
   const activeNote = () => (ws.active.path && !ws.active.type ? ws.view.contentDOM : null);
+  const where = () => ({ view: ws.view, path: ws.active.path });
   let back: HTMLElement | null = pressedFrom && pressedFrom !== document.body ? pressedFrom : null;
-  const ask = (create: boolean, query?: string, exact?: boolean, problem?: string): boolean => {
+  /** The keyboard's way back: what has focus now, else the active note if the user moved since `from`. */
+  const retarget = (from: ReturnType<typeof where>) => {
     const now = document.activeElement as HTMLElement | null;
     if (now && now !== document.body) back = now;
-    return openFolderPrompt({
+    else if (ws.view !== from.view || ws.active.path !== from.path) back = activeNote();
+  };
+  const ask = (create: boolean, query?: string, exact?: boolean, problem?: string): boolean =>
+    openFolderPrompt({
       ...(create
         ? { placeholder: "Folder for the new vault", enter: "to create", mode: "create" as const, title: "Choose where to create the vault" }
         : { placeholder: "Folder to open", enter: "to open", mode: "open" as const, title: "Open vault folder" }),
@@ -98,29 +142,19 @@ function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement
       returnFocus: back,
       fallbackFocus: activeNote,
       choose: (path, exact) => {
-        const from = { view: ws.view, path: ws.active.path };
-        let typedAt = -Infinity;
-        const onKey = (e: KeyboardEvent) => {
-          if (e.ctrlKey || e.metaKey || e.altKey || !(e.key.length === 1 || e.key === "Backspace" || e.key === "Delete" || e.key === "Enter")) return;
-          if ((e.target as Element | null)?.closest?.(".cm-editor")) typedAt = performance.now();
-        };
-        document.addEventListener("keydown", onKey, true);
+        const from = where();
+        const writing = watchWriting();
         void useVault(ws, path, create, create ? false : exact, (why) => {
-          const now = document.activeElement as HTMLElement | null;
-          const idle = !now || now === document.body;
-          if (idle && (ws.view !== from.view || ws.active.path !== from.path)) back = activeNote();
-          if (!idle && now.closest(".cm-editor") && performance.now() - typedAt < TYPING_MS) {
-            back = now;
-            notice([why, "Click here to fix the path."], 12000, () => {
-              if (!ask(create, path, exact, why)) notice([why]);
-            });
-            return;
-          }
-          if (!ask(create, path, exact, why)) notice([why]);
-        }).finally(() => document.removeEventListener("keydown", onKey, true));
+          retarget(from);
+          if (!writing.writingIn(document.activeElement) && ask(create, path, exact, why)) return;
+          const at = where();
+          notice([why, "Click here to fix the path."], 0, () => {
+            retarget(at);
+            return ask(create, path, exact, why);
+          });
+        }).finally(() => writing.stop());
       },
     });
-  };
   showMenu(
     [
       { title: "Open another vault...", action: () => ask(false) },

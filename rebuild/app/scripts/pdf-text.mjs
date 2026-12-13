@@ -10,14 +10,19 @@
 //   bounded by a valid /Length (direct, or an indirect object holding the number);
 // - pages: each /Type /Page, drawn from its /Contents (a stream, an array of streams, or a
 //   reference to such an array) with its own /Resources; /MediaBox its own or its parent's;
-// - fonts: a ToUnicode CMap with one code width of 1 or 2 bytes; a code with no mapping fails;
-// - content: the text operators, q/Q, cm, colour and graphics-state operators, marked content,
-//   path building and painting, and clipping to rectangles (`re` then W or W*). Comments are
-//   skipped and literal strings decoded in full (escapes, octal, nesting). XObjects (`Do`), inline
-//   images, shadings, Type 3 glyph operators and anything unknown fail as unsupported;
-// - painting: a Tj, TJ, ' or " string counts only if the point where it starts lies inside the
-//   current clip (the page's MediaBox, narrowed by each rectangle clip), and not in rendering
-//   modes 3 or 7 (invisible). Glyph widths are not read, so a string is placed by its start.
+// - fonts: Type0 Identity-H fonts with /W and /DW widths, or simple fonts with /FirstChar and
+//   /Widths; a ToUnicode CMap with one code width of 1 or 2 bytes; an unmapped code fails;
+// - content (review r5: only what those exports use): text objects BT … ET holding Tf, Tm, Td, Tj
+//   and Tr 0 or 3; q/Q and cm; gs naming an ExtGState resource that sets only alpha, blend mode
+//   Normal and line style; rg/RG colours; BDC/EMC marked content; paths built with m, l, c, h and
+//   re, painted with f, f*, S or n; clips to one rectangle (`re` then W or W*). Comments are
+//   skipped and literal strings decoded in full. Everything else fails as unsupported: TJ, ' and
+//   ", text outside BT … ET, other text state, other rendering modes, `Do` (forms and images),
+//   inline images, shadings, inline or other graphics states, and unknown operators;
+// - painting: each glyph is placed at its own origin (the text matrix advanced by the glyph
+//   widths) and counts only if that origin lies inside the current clip (the page's MediaBox,
+//   narrowed by each rectangle clip). Text must be opaque fill (mode 0 with fill alpha 1: text
+//   under any other alpha fails) or invisible (mode 3, never counted).
 // Spacing between strings is not rebuilt: compare with `squash`.
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -193,8 +198,12 @@ function* tokens(src, where) {
 // Affine matrices [a b c d e f], applied to row vectors as in the PDF spec: `mul(m, n)` is m then n.
 const mul = ([a, b, c, d, e, f], [A, B, C, D, E, F]) => [a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D, e * A + f * C + E, e * B + f * D + F];
 const IDENTITY = [1, 0, 0, 1, 0, 0];
-const IGNORED = new Set(['w', 'J', 'j', 'M', 'd', 'ri', 'i', 'gs', 'g', 'G', 'rg', 'RG', 'k', 'K', 'cs', 'CS', 'sc', 'SC', 'scn', 'SCN', 'BMC', 'BDC', 'EMC', 'MP', 'DP', 'Tc', 'Tw', 'Tz']);
-const PAINT = new Set(['f', 'F', 'f*', 'S', 's', 'B', 'B*', 'b', 'b*', 'n']);
+/** Operators that change nothing the reader checks: stroke and fill colour, marked content. */
+const IGNORED = new Set(['rg', 'RG', 'BDC', 'EMC']);
+const PATH = new Set(['m', 'l', 'c', 'h']);
+const PAINT = new Set(['f', 'f*', 'S', 'n']);
+/** ExtGState keys the subset accepts. Only /ca (fill alpha) matters to text, and /BM must be Normal. */
+const GS_KEYS = new Set(['Type', 'ca', 'CA', 'BM', 'LC', 'LJ', 'LW', 'ML', 'SA']);
 
 /**
  * The text each page paints, in drawing order: `{ pages: string[] }`. Throws a PdfError naming the
@@ -229,23 +238,55 @@ export function pdfText(pdf) {
     const inner = deref(value, what);
     return new Map([...inner.matchAll(/\/([^\s/<>\[\]()]+)\s+(\d+)\s+\d+\s+R/g)].map(([, name, id]) => [name, id]));
   };
+  const numberIn = (dict, key) => { const m = new RegExp(`/${key}\\s+(-?[\\d.]+)`).exec(dict); return m ? Number(m[1]) : null; };
   const fontCache = new Map();
+  /** A font: its ToUnicode map and code width, and each code's advance (glyph space / 1000). */
   const fontOf = (id) => {
-    if (!fontCache.has(id)) {
-      const font = get(id, 'font').dict;
-      const unicode = /\/ToUnicode\s+(\d+)\s+\d+\s+R/.exec(font);
-      if (!unicode) fail(`font ${id} has no ToUnicode map`);
-      const cmap = get(unicode[1], `ToUnicode of font ${id}`).stream ?? fail(`ToUnicode ${unicode[1]} is not a stream`);
-      fontCache.set(id, readCMap(unicode[1], cmap));
-    }
-    return fontCache.get(id);
+    if (fontCache.has(id)) return fontCache.get(id);
+    const font = get(id, 'font').dict;
+    const unicode = /\/ToUnicode\s+(\d+)\s+\d+\s+R/.exec(font);
+    if (!unicode) fail(`font ${id} has no ToUnicode map`);
+    const cmap = readCMap(unicode[1], get(unicode[1], `ToUnicode of font ${id}`).stream ?? fail(`ToUnicode ${unicode[1]} is not a stream`));
+    let advance;
+    if (/\/Subtype\s*\/Type0\b/.test(font)) {
+      // Chromium and Cairo: Identity-H, so a two-byte code is the CID; widths from /W and /DW.
+      if (!/\/Encoding\s*\/Identity-H\b/.test(font) || cmap.width !== 4) fail(`font ${id}: a Type0 font that is not Identity-H with 2-byte codes (not supported)`);
+      const list = deref(entry(font, 'DescendantFonts') ?? fail(`font ${id} has no /DescendantFonts`), `font ${id} /DescendantFonts`);
+      const cid = get(/(\d+)\s+\d+\s+R/.exec(list)?.[1] ?? fail(`font ${id}: bad /DescendantFonts`), `font ${id} descendant`).dict;
+      const fallback = numberIn(cid, 'DW') ?? 1000;
+      const widths = new Map(), ranges = [];
+      const w = entry(cid, 'W');
+      const tokens = w ? [...deref(w, `font ${id} /W`).slice(1, -1).matchAll(/\[|\]|-?\d*\.?\d+/g)].map((t) => t[0]) : [];
+      for (let i = 0; i < tokens.length; ) {
+        const first = Number(tokens[i++]);
+        if (tokens[i] === '[') {
+          for (let n = first, j = i + 1; ; j++, n++) { if (tokens[j] === ']') { i = j + 1; break; } if (j >= tokens.length) fail(`font ${id}: unterminated /W`); widths.set(n, Number(tokens[j])); }
+        } else {
+          const [last, width] = [Number(tokens[i]), Number(tokens[i + 1])];
+          if (!Number.isFinite(last) || !Number.isFinite(width)) fail(`font ${id}: bad /W`);
+          ranges.push([first, last, width]);
+          i += 2;
+        }
+      }
+      advance = (code) => { const n = parseInt(code, 16); return (widths.get(n) ?? ranges.find(([a, b]) => n >= a && n <= b)?.[2] ?? fallback) / 1000; };
+    } else if (/\/Subtype\s*\/(Type1|TrueType)\b/.test(font)) {
+      const first = numberIn(font, 'FirstChar');
+      const list = entry(font, 'Widths');
+      if (first === null || !list) fail(`font ${id}: a simple font without /FirstChar and /Widths (not supported)`);
+      const widths = deref(list, `font ${id} /Widths`).slice(1, -1).trim().split(/\s+/).map(Number);
+      advance = (code) => (widths[parseInt(code, 16) - first] ?? fail(`font ${id}: no width for code <${code}>`)) / 1000;
+    } else fail(`font ${id}: subtype not supported`);
+    const result = { ...cmap, advance };
+    fontCache.set(id, result);
+    return result;
   };
 
   const draw = (content, resources, mediaBox, where) => {
     const fonts = named(resources, 'Font', `${where} /Font`);
-    let state = { ctm: IDENTITY, clip: mediaBox, font: null, mode: 0, leading: 0, rise: 0 };
+    const states = named(resources, 'ExtGState', `${where} /ExtGState`);
+    let state = { ctm: IDENTITY, clip: mediaBox, font: null, size: 0, mode: 0, alpha: 1 };
     const saved = [];
-    let tm = IDENTITY, tlm = IDENTITY, path = [], clipping = false, out = '';
+    let tm = IDENTITY, tlm = IDENTITY, inText = false, path = [], clipping = false, out = '';
     let operands = [];
     const frames = []; // open [ and << while their operands are collected
     const numbers = (op, count) => {
@@ -253,22 +294,21 @@ export function pdfText(pdf) {
       if (values.length !== count || values.some((v) => typeof v !== 'number')) fail(`${where}: ${op} needs ${count} numbers`);
       return values;
     };
-    const last = (op, test, what) => { const v = operands.at(-1); if (v === undefined || !test(v)) fail(`${where}: ${op} needs ${what}`); return v; };
-    const isString = (v) => typeof v === 'object' && v !== null && 'string' in v;
-    const moveText = (tx, ty) => { tlm = mul([1, 0, 0, 1, tx, ty], tlm); tm = tlm; };
+    const text = (op) => { if (!inText) fail(`${where}: ${op} outside BT … ET`); };
     const inside = ([x, y], [x0, y0, x1, y1]) => x0 < x1 && y0 < y1 && x >= x0 - 0.01 && x <= x1 + 0.01 && y >= y0 - 0.01 && y <= y1 + 0.01;
-    const show = (strings) => {
-      if (!state.font) fail(`${where}: text before any font is set`);
-      if (state.mode === 3 || state.mode === 7) return;
-      const [, , c, d, e, f] = mul(tm, state.ctm);
-      if (!inside([c * state.rise + e, d * state.rise + f], state.clip)) return;
-      for (const hex of strings) {
-        for (let i = 0; i < hex.length; i += state.font.width) {
-          const code = hex.slice(i, i + state.font.width);
-          const text = state.font.map.get(code);
-          if (text === undefined) fail(`${where}: code <${code}> has no Unicode mapping`);
-          out += text;
-        }
+    // Each glyph is placed at its own origin (the text matrix, advanced by the glyph widths; Td and
+    // Tm move the line matrix) and
+    // counts if that origin lies inside the clip. Text must be opaque fill (mode 0, /ca 1) or
+    // invisible (mode 3, never counted).
+    const show = (hex) => {
+      const { font } = state;
+      if (!font) fail(`${where}: text before any font is set`);
+      if (state.mode === 0 && state.alpha !== 1) fail(`${where}: text painted with fill alpha ${state.alpha} (not supported)`);
+      for (let i = 0; i < hex.length; i += font.width) {
+        const code = hex.slice(i, i + font.width);
+        const [, , , , e, f] = mul(tm, state.ctm);
+        if (state.mode === 0 && inside([e, f], state.clip)) out += font.map.get(code) ?? fail(`${where}: code <${code}> has no Unicode mapping`);
+        tm = mul([1, 0, 0, 1, font.advance(code) * state.size, 0], tm);
       }
     };
     for (const token of tokens(content, where)) {
@@ -281,28 +321,35 @@ export function pdfText(pdf) {
         continue;
       }
       if (frames.length) fail(`${where}: operator ${op} inside [ ] or << >>`);
-      if (op === 'BT') { tm = tlm = IDENTITY; }
-      else if (op === 'ET') out += '\n';
+      if (op === 'BT') { if (inText) fail(`${where}: BT inside BT`); inText = true; tm = tlm = IDENTITY; }
+      else if (op === 'ET') { text(op); inText = false; out += '\n'; }
       else if (op === 'Tf') {
-        numbers(op, 1);
+        const [size] = numbers(op, 1);
         const name = operands.at(-2)?.name ?? fail(`${where}: Tf needs a font name`);
-        state = { ...state, font: fonts.has(name) ? fontOf(fonts.get(name)) : fail(`${where}: font /${name} is not in its resources`) };
-      } else if (op === 'Tr') state = { ...state, mode: numbers(op, 1)[0] };
-      else if (op === 'TL') state = { ...state, leading: numbers(op, 1)[0] };
-      else if (op === 'Ts') state = { ...state, rise: numbers(op, 1)[0] };
-      else if (op === 'Tm') { tm = tlm = numbers(op, 6); }
-      else if (op === 'Td') moveText(...numbers(op, 2));
-      else if (op === 'TD') { const [tx, ty] = numbers(op, 2); state = { ...state, leading: -ty }; moveText(tx, ty); }
-      else if (op === 'T*') moveText(0, -state.leading);
-      else if (op === 'Tj') show([last(op, isString, 'a string').string]);
-      else if (op === "'") { moveText(0, -state.leading); show([last(op, isString, 'a string').string]); }
-      else if (op === '"') { if (operands.slice(-3, -1).filter((v) => typeof v === 'number').length !== 2) fail(`${where}: " needs two numbers and a string`); moveText(0, -state.leading); show([last(op, isString, 'a string').string]); }
-      else if (op === 'TJ') show(last(op, (v) => !!v?.array, 'an array').array.filter(isString).map((s) => s.string));
-      else if (op === 'q') saved.push(state);
+        state = { ...state, size, font: fonts.has(name) ? fontOf(fonts.get(name)) : fail(`${where}: font /${name} is not in its resources`) };
+      } else if (op === 'Tr') {
+        const [mode] = numbers(op, 1);
+        if (mode !== 0 && mode !== 3) fail(`${where}: rendering mode ${mode} (not supported)`);
+        state = { ...state, mode };
+      } else if (op === 'Tm') { text(op); tm = tlm = numbers(op, 6); }
+      else if (op === 'Td') { text(op); const [tx, ty] = numbers(op, 2); tm = tlm = mul([1, 0, 0, 1, tx, ty], tlm); }
+      else if (op === 'Tj') {
+        text(op);
+        const s = operands.at(-1);
+        if (!s?.string && s?.string !== '') fail(`${where}: Tj needs a string`);
+        show(s.string);
+      } else if (op === 'gs') {
+        const name = operands.at(-1)?.name ?? fail(`${where}: gs needs a name`);
+        const dict = get(states.get(name) ?? fail(`${where}: ExtGState /${name} is not in its resources (inline states are not supported)`), `ExtGState /${name}`).dict;
+        for (const [, key] of dict.matchAll(/\/([A-Za-z]+)\s+(?:\/[A-Za-z]+|[-\d.]+|true|false)/g)) if (!GS_KEYS.has(key)) fail(`${where}: ExtGState /${name} sets /${key} (not supported)`);
+        if (/\/BM/.test(dict) && !/\/BM\s*\/Normal\b/.test(dict)) fail(`${where}: ExtGState /${name} has a blend mode other than Normal (not supported)`);
+        const ca = numberIn(dict, 'ca');
+        if (ca !== null) state = { ...state, alpha: ca };
+      } else if (op === 'q') saved.push(state);
       else if (op === 'Q') state = saved.pop() ?? fail(`${where}: Q without q`);
       else if (op === 'cm') state = { ...state, ctm: mul(numbers(op, 6), state.ctm) };
       else if (op === 're') path.push(numbers(op, 4));
-      else if (['m', 'l', 'c', 'v', 'y', 'h'].includes(op)) path.push(null);
+      else if (PATH.has(op)) path.push(null);
       else if (op === 'W' || op === 'W*') clipping = true;
       else if (PAINT.has(op)) {
         if (clipping) {
@@ -322,6 +369,7 @@ export function pdfText(pdf) {
       operands = [];
     }
     if (frames.length) fail(`${where}: unterminated [ or <<`);
+    if (inText) fail(`${where}: BT without ET`);
     return out;
   };
 

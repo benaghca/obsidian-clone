@@ -3,8 +3,11 @@
 
 import { h } from "./dom";
 
-/** `onClick`: also run when the notice is clicked (it closes either way). */
-export function notice(lines: string[], ms = 6000, onClick?: () => void): HTMLElement {
+/**
+ * `ms` 0 or less: the notice stays until it is dismissed with its close button or `onClick`
+ * succeeds. `onClick`: run when the notice is clicked; returning false keeps the notice up.
+ */
+export function notice(lines: string[], ms = 6000, onClick?: () => boolean | void): HTMLElement {
   let stack = document.querySelector<HTMLElement>(".notice-container");
   if (!stack) {
     stack = h("div", { class: "notice-container" });
@@ -16,11 +19,21 @@ export function notice(lines: string[], ms = 6000, onClick?: () => void): HTMLEl
     el.remove();
     if (!stack.childElementCount) stack.remove();
   };
+  // A click on a notice leaves focus where it was (a note, Settings), so the keyboard is not lost
+  // to the page and Escape still reaches an open modal (S1208 SP review r5).
+  el.addEventListener("mousedown", (e) => e.preventDefault());
   el.addEventListener("click", () => {
-    close();
-    onClick?.();
+    if (onClick?.() !== false) close();
   });
-  const timer = window.setTimeout(close, ms);
+  const timer = ms > 0 ? window.setTimeout(close, ms) : 0;
+  if (ms <= 0) {
+    const dismiss = h("button", { class: "notice-dismiss", "aria-label": "Dismiss" }, "×");
+    dismiss.addEventListener("click", (e) => {
+      e.stopPropagation();
+      close();
+    });
+    el.prepend(dismiss);
+  }
   stack.append(el);
   return el;
 }
