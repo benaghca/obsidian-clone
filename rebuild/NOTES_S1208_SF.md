@@ -3432,7 +3432,114 @@ other entry, or a late file that is not a kept, damaged or claimed file.
   `drop_obsolete_meta`. The Windows checks were rerun.
 - Linux recording still writes the body before its records, as on main.
 
+## Review r23 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r23.md` (static, of fb116437). Results after
+the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 389 passed, 0 failed, 7 ignored; r22's 393 test names, with `a_claim_left_by_a_stopped_merge_is_resumed_on_linux` replaced by `a_claim_left_by_a_stopped_merge_is_kept_whole_on_linux`, plus three new Linux tests (396); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+As the fix request suggests, this round **reduces the state a merge claim carries** rather than
+adding a marker:
+- A claim is never trusted after the call that made it.
+- A rejected claim never waits in memory.
+- `Claimed` now exists only for a tied body. Its `number` and `bytes` are no longer optional.
+
+### Blocker 1: a retried claim could take stale records (Linux)
+
+Each case below now ends with the body kept whole, never back beside records that could date it.
+
+| Case | What happens now |
+|---|---|
+| A body that fails the tie check | `claim_pending` renames it to a numbered kept file of its own folder at once. Nothing else moves first. A source one made during the merge is carried in by the second pass, as before. |
+| A claim found later (`recover_claim`) | Only a stop part way through a merge leaves one, and the tie result did not survive the stop. Maintenance keeps it whole as a numbered kept file, whether or not the slot is free. `merge_file` carries one found in the old folder straight across as a kept file. r22 put it back in a free slot, which is the stale-record path the review describes. |
+| A move that fails within the merge (`settle_claim`) | Each claim still there is settled before the error is returned. It goes back to the slot only while its records are still the files tied to it (by identity) and the slot is free. Otherwise it is kept whole. |
+
+The second merge walk therefore no longer retries a claim against records.
+
+Tests (Linux, run):
+- `a_claim_left_by_a_stopped_merge_is_kept_whole_on_linux` replaces r22's
+  `a_claim_left_by_a_stopped_merge_is_resumed_on_linux`. The lone claim has stale records (1000)
+  that are past retention at 100000, and it is kept whole, not expired. A claim beside a newer
+  body is kept whole, and the newer body is published. A claim in a merged folder is carried as
+  a kept file. No claim remains.
+- `a_rejected_claim_stays_rejected_when_a_merge_move_fails_on_linux` (new):
+  1. At `pending-dated`, the source body is rewritten in place and its stale records are left.
+  2. A new test step, `merge-claimed`, makes no-replace renames fail, so the destination's
+     publication and its settlement both fail.
+  3. The refreshed text is in exactly one kept file, both straight after the merge and after
+     maintenance past retention. The destination's claim is kept whole by that pass. No snapshot
+     holds the refreshed text, and no claim remains.
+
+### Should-fix 1: a keep that fails stopped recording (Linux)
+
+`record_locked` no longer returns early when `keep_undated` fails. The failure is logged, and when
+the body is still in the slot:
+- the slot is left untouched: not cleared, not replaced;
+- each save of the note is published as a snapshot of its own at once, due or not, with the
+  ordinary snapshot writer, which works without `RENAME_NOREPLACE`.
+
+When the save's text equals the newest snapshot, nothing is written, as on main, and the slot
+still stays. The r22 notes said the next save replaces the slot on such a filesystem; the review
+found the code refused the save instead. Both are gone.
+
+Test (Linux, run): `a_keep_that_cannot_be_made_never_stops_recording_on_linux`. No-replace renames
+are refused. One save is due (interval 0) and one is not (interval 1000000, just after the
+first). Both are snapshots, at 1000 and 2000, and the undated body is still in the slot.
+
+### Should-fix 2: an older identical snapshot hid a newer capture at promotion (Linux)
+
+`promote_one` now skips publication only when `find_since` finds a snapshot numbered from the
+capture on that holds the text: the rule merges use since r21. On main, the newest snapshot stood
+in however old it was. This applies to every dated pending body, not only a restored claim, so
+the rule is the same everywhere.
+
+Test (Linux, run): `a_pending_body_matching_only_an_older_snapshot_is_still_published_on_linux`.
+This is the review's case: a snapshot at 1000 and a pending body captured at 5000, with the same
+text. Maintenance runs at 6000 and 8000 with a retention of 6000, and the text is listed at 5000.
+
+### Nit: retry diagnostics
+
+- The promotion wrapper now names the note's folder ("a pending version in … was left for a
+  later pass"), not `pending.snap`.
+- A failed merge move's error ends with where each claim went:
+  - "is back at …/pending.snap",
+  - "is kept whole at …",
+  - or "waits at …/pending.claim.kept".
+
+  It says nothing more when the claim had already moved, so a flush failure after a rename no
+  longer names the old location.
+- The second walk's message now reads "a file made during the merge, <path>, was not carried
+  in". The only pending file that walk handles now is a claim carried as a kept file from the
+  old folder.
+
+### Not changed, stated plainly
+
+- A merge stopped part way leaves a tied body as a kept file. It is unlisted until it is taken
+  out by hand. That is the price of never trusting records a stop may have separated from it.
+- `settle_claim` checks the records' identities, not their bytes. The bytes were checked once
+  when the claim was made.
+- In the held-back case (a filesystem without no-replace renames), the undated body stays in the
+  slot, apart from the budget, until the note's history is cleared or the filesystem allows the
+  keep. Saves are not coalesced while it is there.
+- Windows code is unchanged. The checks were rerun.
+
 ## Line counts
+
+Review r23 commit against fb116437 (`git diff --numstat fb116437 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 22 | 13 |
+| `src-tauri/src/history.rs` (tests included) | 231 | 90 |
+| **total** | **253** | **103** |
+
+Net +150 for r23 (three new Linux tests, one replaced; claims never trusted after their call, recording goes on when a keep fails, promotion dedupes only against a copy at least as recent), plus this notes file.
 
 Review r22 commit against e1f0ed21 (`git diff --numstat e1f0ed21 -- rebuild/app`):
 
