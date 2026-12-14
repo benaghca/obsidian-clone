@@ -136,17 +136,27 @@ function kindOf(prefix: string | undefined): LineKind {
   return "numbered";
 }
 
+/**
+ * A line's quote, list and task markers: where its text starts after them, and where its list marker
+ * is (null without one). Null for a line without markers, or in code.
+ */
+export function lineMarkup(state: EditorState, line: { from: number; text: string }): { text: number; list: number | null } | null {
+  const m = /^([ \t]*(?:>[ \t]*)*)((?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?/.exec(line.text)!;
+  if (!m[0].trim()) return null;
+  for (let node = syntaxTree(state).resolveInner(line.from + m[0].length, 1); node.parent; node = node.parent) {
+    if (node.name === "FencedCode" || node.name === "CodeBlock") return null;
+  }
+  return { text: line.from + m[0].length, list: m[2] ? line.from + m[1].length : null };
+}
+
 /** Home toggles between the text after a list/quote marker and column zero. */
 export const markdownHome = (select = false): StateCommand => ({ state, dispatch }) => {
   if (state.readOnly) return false;
   const ranges = state.selection.ranges.map((range) => {
     const line = state.doc.lineAt(range.head);
-    const m = /^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?/.exec(line.text)!;
-    if (!m[0].trim()) return null;
-    for (let node = syntaxTree(state).resolveInner(line.from + m[0].length, 1); node.parent; node = node.parent) {
-      if (node.name === "FencedCode" || node.name === "CodeBlock") return null;
-    }
-    const start = line.from + m[0].length;
+    const markup = lineMarkup(state, line);
+    if (!markup) return null;
+    const start = markup.text;
     const head = range.head === start ? line.from : start;
     return select ? EditorSelection.range(range.anchor, head) : EditorSelection.cursor(head);
   });

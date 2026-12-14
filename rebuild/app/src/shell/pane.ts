@@ -663,6 +663,11 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         drawing = drawingFile ? drawingViews.get()!.createDrawingView(ws, drawingFile, tab) : null;
         if (drawing) { leaf.append(drawing.el); if (group === ws.activeGroup) drawing.el.focus({ preventScroll: true }); }
       }
+      // A board, base or drawing already drawn here when this pane becomes the active one because the
+      // focused pane beside it closed: focus fell to the page, and the view takes the keyboard back, as
+      // in Obsidian (S1208 ST). Focus anywhere else is left alone.
+      const held = canvas ?? drawing;
+      if (held && group === ws.activeGroup && (!document.activeElement || document.activeElement === document.body)) held.el.focus({ preventScroll: true });
       const graph = tab.type === "graph" || tab.type === "localgraph" ? graphFor(tab) : null;
       const links = tab.type === "backlinks" ? (tab.viewFile ?? null) : undefined;
       showBacklinksTab(links);

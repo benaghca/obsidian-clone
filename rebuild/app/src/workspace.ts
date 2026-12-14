@@ -40,6 +40,8 @@ interface ClosedTab {
   saved: SavedTab;
   group: Group;
   index: number;
+  /** When its group closed with it: the group that took its place, and the edge of it the group was on. */
+  beside?: { group: Group; edge: Edge };
 }
 
 const CLOSED_MAX = 20;
@@ -365,7 +367,11 @@ export class Workspace {
       }
       if (this.layout.groups().length > 1) {
         this.editors.drop(group);
-        this.layout.removeGroup(group);
+        const split = group.parent!, after = split.children.indexOf(group) > 0;
+        const edge: Edge = split.direction === "vertical" ? (after ? "right" : "left") : (after ? "bottom" : "top");
+        const next = this.layout.removeGroup(group);
+        // Undo close tab brings the pane back on that side of its neighbour, as Obsidian does.
+        if (next) for (const c of this.closed) if (c.group === group) c.beside = { group: next, edge };
         layoutChanged = true;
       } else {
         const blank = this.blankTab();
@@ -414,11 +420,14 @@ export class Workspace {
       const item = this.closed.pop()!;
       const tab = this.loadTab(item.saved);
       if (!tab) continue;
-      const group = this.layout.groups().includes(item.group) ? item.group : this.activeGroup;
+      const alive = (group: Group) => this.layout.groups().includes(group);
+      // Its pane closed with it: it comes back in a pane of its own, beside the one that took its place.
+      const beside = !alive(item.group) && item.beside && alive(item.beside.group) ? item.beside : null;
+      const group = alive(item.group) ? item.group : beside?.group ?? this.activeGroup;
+      const previous = this.opens.get(group);
+      const mine = Symbol();
       if (!tab.type) {
         if (!tab.path) continue;
-        const previous = this.opens.get(group);
-        const mine = Symbol();
         this.opens.set(group, mine);
         if (!(await this.editors.load(tab.path))) {
           this.restoreOpen(group, mine, previous);
@@ -429,6 +438,25 @@ export class Workspace {
           this.closed.push(item);
           return;
         }
+      }
+      if (beside) {
+        // The new pane paints at once, as a split does, so what it needs is loaded first; its neighbour
+        // is not navigating, and its open token goes back as it was.
+        this.opens.set(group, mine);
+        if (!this.tabReady(tab)) await this.prepareTab(tab);
+        if (!alive(group) || this.opens.get(group) !== mine) {
+          this.closed.push(item);
+          return;
+        }
+        this.restoreOpen(group, mine, previous);
+        const added = this.layout.split(group, beside.edge, [tab]);
+        // The pane's other closed tabs now come back into it.
+        for (const c of this.closed) if (c.group === item.group) c.group = added;
+        this.layout.activeGroup = added;
+        this.editors.present(added);
+        this.settle(true);
+        if (tab.path) requestAnimationFrame(() => this.editors.viewOf(added).focus());
+        return;
       }
       this.layout.addTab(group, tab, item.index);
       this.select(group, tab);
