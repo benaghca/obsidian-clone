@@ -376,8 +376,8 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     a copy of a snapshot, and never numbered from now ahead of dated history. On main it stayed
     pending, counted as the oldest entry, until a save replaced it. Until it is kept, it stays
     apart from the budget like the files below, so no cap removes it, even with recording off. A
-    due time that is missing or cannot be read, beside a capture time that can, is taken as the
-    capture time plus the interval. When the version cannot be kept whole (a filesystem without
+    version with a capture time but no due time that can be read is due at once: the next
+    maintenance pass publishes it under its capture, before a later save can replace it. When the version cannot be kept whole (a filesystem without
     a no-replace rename), it stays in the slot, untouched, and each save of that note is
     published as a snapshot of its own at once, due or not, so recording goes on. Promotion
     publishes a dated version unless a snapshot numbered from its capture on already holds its

@@ -1887,8 +1887,10 @@ fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
         Ok(Some(captured)) => captured,
         Ok(None) | Err(_) => return keep_undated(dir),
     };
-    // A due time that is missing or cannot be read is taken from the capture.
-    let due = read_clock_file(dir, "pending.due").ok().flatten().unwrap_or(captured.saturating_add(policy.interval_ms));
+    // A body with a capture but no due time that can be read (a save cut off while retiring its
+    // times) is due at once (S1208 SF review r27): it is published at this pass, under its capture,
+    // before a later save can clear the slot.
+    let due = read_clock_file(dir, "pending.due").ok().flatten().unwrap_or(captured);
     if now < due {
         return Ok(());
     }
@@ -8231,9 +8233,10 @@ mod tests {
 
     /// S1208 SF review r26 (Linux): a save inside the interval, cut off between the removal of the
     /// slot's old time records (here the second removal fails), never leaves the old body dated
-    /// older than its capture. Its due time goes first, so it keeps its own capture (1400), and
-    /// expiry at a cutoff (1200) between the due time less the interval (1000) and that capture
-    /// leaves its text.
+    /// older than its capture. Its due time goes first, so it keeps its own capture (1400). Review
+    /// r27: the next maintenance pass (1550, cutoff 1050, between the due time less the interval,
+    /// 1000, and that capture) publishes it at once under that capture, before the next save (1600)
+    /// can clear the slot; a snapshot with other text is there as well.
     #[cfg(not(windows))]
     #[test]
     fn a_save_cut_off_while_retiring_old_times_never_backdates_the_old_body_on_linux() {
@@ -8247,6 +8250,7 @@ mod tests {
         fs::write(folder.join("pending.snap"), "old\n").unwrap();
         fs::write(folder.join("pending.at"), "1400").unwrap();
         fs::write(folder.join("pending.due"), "1500").unwrap();
+        fs::write(folder.join("1100.snap"), "other\n").unwrap();
         let at = folder.clone();
         crate::fsutil::on_step(
             "due-retired",
@@ -8258,8 +8262,12 @@ mod tests {
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(saved.is_err(), "{:?}", files_under(&hist.path));
         assert_eq!(fs::read_to_string(folder.join("pending.at")).unwrap(), "1400");
-        maintain(&store, 1700, &Policy { retention_ms: 500, ..policy }).unwrap();
-        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "old\n", "{:?}", files_under(&hist.path));
+        maintain(&store, 1550, &Policy { retention_ms: 500, ..policy }).unwrap();
+        assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{:?}", files_under(&hist.path));
+        record(&store, "A.md", None, "newer\n", 1600, &policy).unwrap();
+        maintain(&store, 1600, &Policy { retention_ms: 500, ..policy }).unwrap();
+        assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{:?}", files_under(&hist.path));
+        assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{:?}", files_under(&hist.path));
     }
 
     /// S1208 SF review r24 (Linux): a claim a stopped merge left, which cannot be kept whole (a

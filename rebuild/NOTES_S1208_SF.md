@@ -3691,7 +3691,60 @@ This is the review's example:
 
 No action. r26 is one reordering, one test step and one test.
 
+## Review r27 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r27.md` (static, of 6fe17abf). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 393 passed, 0 failed, 7 ignored; the same 400 test names as r26 (one test extended under its name); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: a capture-only body could miss its promotion (Linux)
+
+In `promote_one` (Linux), a body with a usable capture but no usable due time is now **due at
+once**: its due time is taken as the capture itself, not the capture plus the interval as in r22.
+Such a body is the one a save cut off while retiring the old times leaves behind (r26). The next
+maintenance pass publishes it under its own capture, before a later save can clear the slot. The
+capture keeps dating it for expiry and the budget, as before.
+
+The review asks that a capture-only body be "published or kept" before a later save clears it.
+Publishing it at the next pass is the simpler of the two. It keeps the text listed and needs no
+new rule in `record_locked`.
+
+A save that comes with no maintenance pass in between still clears the slot, as on main. There,
+a pending body is superseded by the next due save, and maintenance runs every 30 seconds.
+
+Test (Linux, run): r26's `a_save_cut_off_while_retiring_old_times_never_backdates_the_old_body_on_linux`
+is extended to the review's sequence and keeps its name. The steps:
+1. A snapshot with other text sits at 1100.
+2. The save at 1450 is cut off after the due record is removed, as in r26.
+3. Maintenance at 1550, with a retention of 500, puts the cutoff at 1050. That lies between the
+   inferred 1000 and the real 1400.
+4. A save of different text at 1600 is followed by another pass.
+
+At the end, the old text is a snapshot at 1400 and the other snapshot is still at 1100. r26's
+check at 1700 expected the body to stay in the slot. It now expects publication at 1550, which is
+the behaviour asked for.
+
+### Nit: size
+
+No action. r27 changes one line of behaviour and extends one test.
+
 ## Line counts
+
+Review r27 commit against 6fe17abf (`git diff --numstat 6fe17abf -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 2 | 2 |
+| `src-tauri/src/history.rs` (tests included) | 15 | 7 |
+| **total** | **17** | **9** |
+
+Net +8 for r27 (one test extended; a capture-only pending body is due at once), plus this notes file.
 
 Review r26 commit against 36d1cbbe (`git diff --numstat 36d1cbbe -- rebuild/app`):
 
