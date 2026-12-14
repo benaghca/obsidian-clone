@@ -155,6 +155,8 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   let moved = "";
   // A digit the field is taking: the value before it, until its input event (or the next key) says where it went.
   let before = "";
+  // The key that typed it (its code): at that key's keyup, with no input event before it, it changed nothing.
+  let beforeKey = "";
   // The value last saved: put back when a date is left unfinished.
   let saved = input.value;
   // What the field held when this took over: shown in blank parts.
@@ -526,7 +528,27 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   };
   // Not on focus: WebKitGTK sends focus events to the field when its value is set while focused. A
   // focus from elsewhere follows a blur, which finishes.
-  input.addEventListener("blur", finish);
+  input.addEventListener("blur", () => {
+    focused = pressed = false;
+    finish();
+  });
+  // Focus from a control before the field (Tab, or Enter in the property's name) lands on its first part in
+  // both engines: the part the field is on is known (review r22). Not after a mousedown (the click told it),
+  // nor again while focused (WebKitGTK sends focus when the value is set), nor with no control focused
+  // before (the window focused again). Focus from a control after it (Shift+Tab) isn't followed.
+  let focused = false;
+  let pressed = false;
+  input.addEventListener("mouseup", () => (pressed = false));
+  input.addEventListener("focus", (e) => {
+    const from = (e as FocusEvent).relatedTarget as Node | null;
+    const was = focused || pressed;
+    focused = true;
+    if (was || parts || kind || near || typeof from?.compareDocumentPosition !== "function") return;
+    if (!(from.compareDocumentPosition(input as unknown as Node) & 4)) return;
+    order ??= partOrder(time, time && +input.step < 60, input.lang);
+    const first = order.kinds[0];
+    if (first !== "dayPeriod") kind = first;
+  });
   // A value the field took with no typing on its way is a calendar choice: it ends the draft and is
   // written. Typed values, and WebKitGTK's change on leaving, wait for leaving. Events sent by script
   // are neither.
@@ -539,6 +561,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     save();
   });
   input.addEventListener("mousedown", (e) => {
+    pressed = true;
     marks.clear();
     // A click moves the native part, which this can't see. A digit the field took that sent no input
     // event is placed first, so a part it made wrong stays wrong. A draft that isn't whole goes on at its
@@ -576,6 +599,13 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
   input.addEventListener("keyup", (e) => {
     // The key's own input event comes before its keyup; one after it isn't that key's.
     marks.delete(keyOf(e));
+    // So a digit with no input event by its keyup changed nothing: placed now, not at the next key or on
+    // leaving, so the field shows right away whether it is whole (review r22).
+    if (!parts && before && keyOf(e) === beforeKey) {
+      learn(before);
+      before = "";
+      input.classList.toggle("is-partial", bad.size > 0);
+    }
     if (e.key !== took) return;
     took = "";
     e.preventDefault();
@@ -652,6 +682,7 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
           }
           // A part cleared, the field has no value: the digit is placed against the last one it had.
           before = input.value || seen;
+          beforeKey = keyOf(e);
           if (!kind || trail?.left !== undefined) follow(e.key);
           // As in the draft: the last part filled early by one digit (a 6 in 24-hour seconds) takes the
           // next digit as its own, so 69 is 69, refused, whatever the field rolls it to.

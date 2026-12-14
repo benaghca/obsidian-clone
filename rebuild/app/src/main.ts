@@ -572,7 +572,9 @@ if (isTauri) {
       // is still unsaved then goes in the handoff record for the next open. It is not tried while
       // accepted work runs, and refuses while a replay is still in flight (review r14), since the
       // record cannot account for those; confirmCloseUnsaved is asked then, or when it fails.
-      await bindCloseFlush(getCurrentWindow(), () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
+      // A date typed in a property and not yet left is written (or dropped, if unfinished) before the
+      // editors flush: destroying the window sends no blur and no beforeunload (S1208 RY review r22).
+      await bindCloseFlush(getCurrentWindow(), () => flushForClose(() => (leaveDate(), ws.editors.flush())), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }

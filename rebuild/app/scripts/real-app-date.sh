@@ -94,6 +94,9 @@ note "Twoclick4" "when: 2026-12-02T08:15:37"
 note "Ignored" "when: 2026-12-02T08:15:37"
 note "Refixed" "when: 2026-12-02T08:15:37"
 note "Rerouted" "when: 2026-12-02T08:15:37"
+note "Tabin" "when: 2026-02-10T08:15:37"
+note "Closed" "due: 2026-12-02"
+note "Closedbad" "due: 2026-12-02"
 note "Spread" "when: 2026-12-02T08:15:37"
 note "Earlyyear" "when: 0001-12-02T08:15:37"
 note "Gbdayclick" "when: 2026-12-02T08:01:37"
@@ -106,7 +109,8 @@ note "Zoomoutday" "when: 2026-12-02T08:01:37"
 note "Zoomoutminute" "when: 2026-12-02T08:01:37"
 printf '{"types":{"due":"date","when":"datetime"}}\n' > "$VAULT/.obsidian/types.json"
 printf '{"vault":"%s"}' "$VAULT" > "$XDG/config/com.benaghca.grove/config.json"
-printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\n' > "$RUN/sway.conf"
+# Alt+F4 closes the focused window, as a desktop's binding does (review r22's keyboard close).
+printf 'output HEADLESS-1 resolution 1280x800\ndefault_border none\nbindsym Mod1+F4 kill\n' > "$RUN/sway.conf"
 SWAY="" VITE="" GROVE="" POINTER="" COPY=""
 cleanup() { exec 9>&- 2>/dev/null || true; for pid in $COPY $GROVE $POINTER $VITE $SWAY; do kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; }
 trap cleanup EXIT
@@ -444,6 +448,20 @@ wait $typing
 tap $AWAY; sleep 1.2
 shot Rerouted-away
 check Rerouted 2026-12-02T08:15:37 when
+# Review r22: a click on the property's name, then Tab into a datetime showing February 10: the field is on
+# the month (WebKitGTK's own Tab and Shift+Tab move between its parts, so the name, before the field, is
+# where Tab comes from). 2032026: the 2 the month already shows is the month's, and Grove takes the rest
+# from the day. February 3, written on leaving.
+open Tabin
+tap 505 212; sleep 1.2
+wt -k Tab -d 120 2032026 -s 3000 -k Shift_L & typing=$!
+sleep 2.5
+shot Tabin-typed
+mid Tabin "before leaving" 2026-02-10T08:15:37 when
+wait $typing
+tap $AWAY; sleep 1.2
+shot Tabin-away
+check Tabin 2026-02-03T08:15:37 when
 # Review r16: the year cleared from a part not known (a click at the month's left edge, which Grove doesn't
 # place; Right, Right), then a click and a digit in each of month, day, hour and minute while the year is
 # blank (Escape after each click), then a click on the year and 2027. One keyboard: each tap is about a
@@ -737,5 +755,28 @@ wait $typing
 tap $AWAY; sleep 1.2
 shot Gbdayclick-away
 check Gbdayclick 2026-12-01T08:01:37 when
+# Review r22: the window closed from the keyboard (Alt+F4) with the date still focused: destroying it sends
+# no blur and no beforeunload. The day (first here) clicked, 15 typed, Alt+F4 on the same keyboard: 15 is
+# written before the window goes. Then the app again, and 39 in the day (not a day) before Alt+F4: nothing
+# is written. Each checks the note on disk while typing, before the close, and once the app has exited.
+closed() {
+  local name=$1 keys=$2 want=$3
+  open "$name"
+  tap $MONTH; sleep 1.2
+  wt -k Escape; sleep 0.6
+  wt -d 120 "$keys" -s 3000 -M alt -k F4 -m alt -s 2000 -k Shift_L & typing=$!
+  sleep 1.5
+  shot "$name-typed"
+  mid "$name" "before the close" 2026-12-02
+  for i in $(seq 100); do kill -0 "$GROVE" 2>/dev/null || break; sleep 0.2; done
+  if kill -0 "$GROVE" 2>/dev/null; then shot "$name-open"; fail "$name: the app is still running after Alt+F4"; kill "$GROVE"; else pass "$name: the window closed"; fi
+  wait "$GROVE" 2>/dev/null; wait $typing 2>/dev/null
+  check "$name" "$want"
+}
+closed Closed 15 2026-12-15
+LOCPATH=$OUT/locales LC_ALL=en_GB.UTF-8 XDG_CONFIG_HOME=$XDG/config XDG_DATA_HOME=$XDG/data XDG_CACHE_HOME=$XDG/cache "$BIN" >> "$OUT/app-gb.log" 2>&1 &
+GROVE=$!
+sleep "${BOOT:-25}"
+closed Closedbad 39 2026-12-02
 echo "done: $OUT"
 exit $FAILED

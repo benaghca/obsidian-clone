@@ -483,8 +483,28 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     await tap({ x: 900, y: 600 });
     await sleep(500);
     const left = await saved(path, 'when', want);
-    check(mid.shows === '2026-02-01T08:15:37' && mid.greyed && mid.saved === '2026-12-02T08:15:37' && (!fix || (fixed.shows === mid.shows && fixed.saved === mid.saved)) && left === want,
+    check(mid.shows === '2026-02-01T08:15:37' && mid.greyed && mid.saved === '2026-12-02T08:15:37' && (!fix || (fixed.shows === mid.shows && fixed.saved === mid.saved && fixed.greyed === !!rights)) && left === want,
       `the month and day cleared, 2, a click on the blank day, 0, Right five times, 1 on AM/PM: February 1 greyed and December 2 kept before leaving${fix ? `; then a click at the day's edge, Escape${rights ? ', Right five times' : ''} and 1${rights ? ' (on AM/PM)' : ' in the day'}` : ''}: ${want} on leaving (after 0: ${JSON.stringify(zero)}, after the 1 on AM/PM: ${JSON.stringify(mid)}${fix ? `, after the 1 in the day: ${JSON.stringify(fixed)}` : ''}, saved: ${left})`);
+  }
+
+  // Review r22: a click on the property's name, then Tab into a datetime showing February 10 (the field is on
+  // the month), then 2032026. The 2 the month already shows is the month's, Grove takes the rest from the
+  // day: February 3, written on leaving.
+  {
+    await open('RY tabbed.md', 'when: 2026-02-10T08:15:37', { when: 'datetime' });
+    const name = await rect('.cm-content .property[data-key="when"] .property-key input');
+    const focused = () => run((selector) => document.activeElement === document.querySelector(selector), field('datetime'));
+    await tap({ x: name.x + name.w / 2, y: name.y + name.h / 2 });
+    const out = !(await focused());
+    await press('Tab');
+    const back = await focused();
+    await type('2032026');
+    await sleep(300);
+    const mid = await run((selector) => { const i = document.querySelector(selector); return { shows: i.value, greyed: i.classList.contains('is-partial') }; }, field('datetime'));
+    await tap({ x: 900, y: 600 });
+    const left = await saved('RY tabbed.md', 'when', '2026-02-03T08:15:37');
+    check(out && back && mid.shows === '2026-02-03T08:15:37' && !mid.greyed && left === '2026-02-03T08:15:37',
+      `a click on the name, Tab into a datetime showing February 10, then 2032026: February 3, written on leaving (on the name: ${out}, in the field after Tab: ${back}, typed: ${JSON.stringify(mid)}, saved: ${left})`);
   }
 
   // Review r10: the page reloaded (the browser's own reload, so its beforeunload) with 15 typed into a

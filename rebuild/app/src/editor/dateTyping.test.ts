@@ -167,6 +167,8 @@ function clock(value: string, today: Date, lang = "en-US") {
     key,
     type: (keys: string) => [...keys].forEach((k) => key(k)),
     partial: () => classes.has("is-partial"),
+    /** Focus from another control, before the field in the page (Tab) or after it (Shift+Tab). */
+    focus: (from: "before" | "after") => fire("focus", { relatedTarget: { compareDocumentPosition: () => (from === "before" ? 4 : 2) } }),
     /** A click, at `x` if given (where it lands is only told with `measured`, and no lang). */
     click: (x?: number) => fire("mousedown", x === undefined ? {} : { clientX: x }),
     /** Where `measured` draws a part of the value shown. */
@@ -1309,11 +1311,24 @@ describe("typing a date as digits", () => {
             c.key("Escape");
             for (let i = 0; i < rights; i++) c.key("ArrowRight");
             c.key("1");
+            // Placed at its keyup (no input event came: it changed nothing), so the field shows at once whether it is whole.
+            expect(c.partial()).toBe(!fixed);
             c.blur();
             expect([c.input.value, c.written]).toEqual(fixed ? ["2026-02-01T08:15:37", ["2026-02-01T08:15:37"]] : ["2026-12-02T08:15:37", []]);
           }),
         ));
     }
+    // Review r22: Tab into a datetime showing February 10 from the control before it, then 2032026: the field
+    // is on the month, and the 2 it already shows (no input event) is the month's, so Grove takes the 0 at
+    // the day: February 3. From the control after it (Shift+Tab) the part isn't followed.
+    test("Tab into the field, then 2032026 over February 10: written as February 3", () => {
+      const c = clock("2026-02-10T08:15:37", new Date(2026, 11, 10, 8, 15));
+      c.focus("before");
+      c.key("2");
+      for (const k of "032026") c.key(k);
+      c.blur();
+      expect(c.written).toEqual(["2026-02-03T08:15:37"]);
+    });
     // Past the keys a trail keeps (set to ten here): which way they went isn't worked out, so every part is
     // wrong and leaving goes back.
     test("a trail longer than the keys kept: every part wrong, nothing written", () => {
