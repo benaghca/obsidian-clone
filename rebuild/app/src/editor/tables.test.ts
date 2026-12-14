@@ -1,4 +1,4 @@
-import { history, redo, undo } from "@codemirror/commands";
+import { history, isolateHistory, redo, undo } from "@codemirror/commands";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { EditorState, Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
@@ -206,25 +206,49 @@ describe("padChanges (S1208 SS: a cell left by Escape or a click re-pads the sou
     for (const c of changes) expect(/^[ -]*$/.test(c.insert) && /^[ -]*$/.test(("x".repeat(10) + typed).slice(c.from, c.to))).toBe(true);
   });
 
-  it("keeps undo history pointing at the typing when the padding stays out of it", () => {
-    const start = "| Task       | Owner |\n| ---------- | ----- |\n| Ship notes | Ada   |\n|            |       |";
-    let state = EditorState.create({ doc: start, extensions: [history()] });
-    const at = start.lastIndexOf("|            |") + 2;
-    state = state.update({ changes: { from: at, insert: "Ops" }, userEvent: "input.type" }).state;
-    const changes = padChanges(0, state.doc.toString(), formatTable(parseTable(state.doc.toString())))!;
-    state = state.update({ changes, annotations: Transaction.addToHistory.of(false) }).state;
-    expect(state.doc.toString()).toBe(formatTable(parseTable(state.doc.toString())));
-    const run = (cmd: typeof undo) => { let next = state; cmd({ state, dispatch: (tr) => { next = tr.state; } }); state = next; };
-    run(undo);
-    expect(state.doc.toString()).not.toContain("Ops");
-    expect(state.doc.toString()).toContain("Ship notes | Ada");
-    run(redo);
-    expect(state.doc.toString()).toContain("| Ops ");
+  // Review r2: the re-pad is an undo step of its own (as Tab's is). Kept out of the history, its insertions would
+  // outlive an older edit undone around them: the paste that made the table left stray pipes and spaces behind.
+  const steps = (state: EditorState) => {
+    const run = (cmd: typeof undo) => { let next = state; cmd({ state, dispatch: (tr) => { next = tr.state; } }); state = next; return state.doc.toString(); };
+    return { undo: () => run(undo), redo: () => run(redo) };
+  };
+  const pasteTypePad = (table: string, after: string, insert: string, outOfHistory = false) => {
+    const note = "para\n";
+    let state = EditorState.create({ doc: note, extensions: [history()] });
+    state = state.update({ changes: { from: 0, insert: table + "\n\n" }, userEvent: "input.paste" }).state;
+    const pasted = state.doc.toString();
+    const at = pasted.indexOf(after) + after.length;
+    state = state.update({ changes: { from: at, insert }, userEvent: "input.type", annotations: isolateHistory.of("full") }).state;
+    const typed = state.doc.toString();
+    const tableText = typed.slice(0, typed.indexOf("\n\n"));
+    const changes = padChanges(0, tableText, formatTable(parseTable(tableText)))!;
+    expect(changes?.length).toBeGreaterThan(0);
+    state = state.update({ changes, annotations: outOfHistory ? Transaction.addToHistory.of(false) : isolateHistory.of("full") }).state;
+    const padded = state.doc.toString();
+    return { note, pasted, typed, padded, ...steps(state) };
+  };
+
+  it("undoes the re-pad, the typing and the paste that made the table back to the exact source, and redoes them", () => {
+    for (const [table, after] of [["a | b\n--- | ---\nx | y", "x"], ["|a|b|\n|---|---|\n|x|y|", "|x"], ["| `a \\| b` | c |\n|---|---|\n| d | e |", "| d"]]) {
+      const t = pasteTypePad(table, after, "Z");
+      expect(t.padded.slice(0, t.padded.indexOf("\n\n"))).toBe(formatTable(parseTable(t.typed.slice(0, t.typed.indexOf("\n\n")))));
+      expect(t.undo()).toBe(t.typed);
+      expect(t.undo()).toBe(t.pasted);
+      expect(t.undo()).toBe(t.note);
+      expect(t.redo()).toBe(t.pasted);
+      expect(t.redo()).toBe(t.typed);
+      expect(t.redo()).toBe(t.padded);
+    }
+  });
+
+  it("(why) kept out of the history, the re-pad would leave stray pipes and spaces once the paste is undone", () => {
+    const t = pasteTypePad("a | b\n--- | ---\nx | y", "x", "Z", true);
+    t.undo();
+    expect(t.undo()).not.toBe(t.note);
   });
 
   // Review r1: from a compact or unevenly padded cell, the padding grows on both sides of the text. The
-  // changes must go around the text, never replace it, so the typing's undo and redo keep their effect.
-  const cellsOf = (doc: string) => doc.split("\n").filter((_, i) => i !== 1).map((line) => parseTable(line + "\n|-|").rows[0]);
+  // changes go around the text, never replace it; undo and redo give back each exact source (r2).
   const typeThenPad = (start: string, after: string, insert: string) => {
     let state = EditorState.create({ doc: start, extensions: [history()] });
     const at = start.indexOf(after) + after.length;
@@ -241,26 +265,28 @@ describe("padChanges (S1208 SS: a cell left by Escape or a click re-pads the sou
     const lineFrom = typed.lastIndexOf("\n", at - 1) + 1;
     const cell = splitRow(typed.slice(lineFrom, typed.indexOf("\n", at) < 0 ? typed.length : typed.indexOf("\n", at))).find((r) => lineFrom + r.from <= at && at <= lineFrom + r.to)!;
     for (const c of changes) expect(c.to <= lineFrom + cell.from || c.from >= lineFrom + cell.to).toBe(true);
-    state = state.update({ changes, annotations: Transaction.addToHistory.of(false) }).state;
-    expect(state.doc.toString()).toBe(formatTable(parseTable(typed)));
-    const run = (cmd: typeof undo) => { let next = state; cmd({ state, dispatch: (tr) => { next = tr.state; } }); state = next; };
-    run(undo);
-    expect(cellsOf(state.doc.toString())).toEqual(cellsOf(start));
-    run(redo);
-    expect(cellsOf(state.doc.toString())).toEqual(cellsOf(typed));
+    state = state.update({ changes, annotations: isolateHistory.of("full") }).state;
+    const padded = state.doc.toString();
+    expect(padded).toBe(formatTable(parseTable(typed)));
+    const t = steps(state);
+    expect(t.undo()).toBe(typed);
+    expect(t.undo()).toBe(start);
+    expect(t.redo()).toBe(typed);
+    expect(t.redo()).toBe(padded);
   };
 
-  it("pads a compact cell around its text, and undo and redo still take and give back the typing", () => {
+  it("pads a compact cell around its text; undo and redo give back each exact source", () => {
     typeThenPad("|a|b|\n|---|---|\n|x|y|", "|x", "Z");
   });
 
-  it("pads an unevenly padded cell around its text, and undo and redo keep their effect", () => {
+  it("pads an unevenly padded cell around its text; undo and redo give back each exact source", () => {
     typeThenPad("| a | b |\n|---|---|\n|  x| y |", "|  x", "Z");
     typeThenPad("| a | b |\n|---|---|\n| x |y|", "|y", "Z");
   });
 
-  it("keeps escaped pipes in their cell, right-aligned columns and a table without outer pipes", () => {
+  it("keeps escaped pipes in their cell (also in a code span), right-aligned columns and a table without outer pipes", () => {
     typeThenPad("| a \\| b | c |\n|---|---|\n| d | e |", "| d", "Z");
+    typeThenPad("| `a \\| b` | c |\n|---|---|\n| d | e |", "| d", "Z");
     typeThenPad("| a | n |\n|---|--:|\n| x | 1 |", "| 1", "00");
     typeThenPad("a | b\n--- | ---\nx | y", "x", "Z");
   });

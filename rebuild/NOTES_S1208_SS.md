@@ -19,7 +19,7 @@ Branch `rebuild/s1208-ss`, from main bce0f076 (plus the brief commit c423a0d3). 
 | 4 | SR 12: Delete, Move, Reveal and Copy path not offered on a board. Also a deleted board's tab kept its icon with no name | rough spot | `appCommands.ts`: these five use `file()`. `tabs.ts`: `tabForgets` empties a file view's tab |
 | 5 | SR 9: a file dropped on a drawn image embed was glued onto its line | rough spot | `shell/treeDrag.ts`: `overDrawnBlock`; no caret and no drop over a drawn embed or block widget (as Obsidian) |
 | 6 | SR 6: base columns header-sized, cutting names and links | rough spot | `bases/view.ts`: automatic width measures the first 40 rows' text, capped at 320 px |
-| 7 | SR 5: a cell left by Escape or a click stayed padded wider in the source | rough spot | `editor/tables.ts`: `realign` on leaving a cell that was edited, through `padChanges` (padding only, kept out of undo history) |
+| 7 | SR 5: a cell left by Escape or a click stayed padded wider in the source | rough spot | `editor/tables.ts`: `realign` on leaving a cell that was edited, through `padChanges` (padding only; an undo step of its own since review r2) |
 
 ## Real-app checks of the fixes (same app, sources served by the round's Vite)
 
@@ -35,7 +35,7 @@ Branch `rebuild/s1208-ss`, from main bce0f076 (plus the brief commit c423a0d3). 
 5. **Fix 5:** drops on both halves of the drawn `![[diagram-0.png]]` and on a drawn table changed nothing, and no file moved. A drop on a line of text inserted `[[Habit loops]]` as before (then undone).
 6. **Fix 6:** in `Notes/Projects.base`, the columns were file name 128, Status 74, owner 112 and due 641 px (last column fills). Every name and owner showed in full (d32); before, all were cut (d14).
 7. **Fix 7:**
-   - Escape after `Ops` gave `| Ops        |       |`, aligned with the other rows. Ctrl+Z ×3 then Ctrl+Shift+Z ×3 kept the text right at every step.
+   - Escape after `Ops` gave `| Ops        |       |`, aligned with the other rows. Ctrl+Z ×3 then Ctrl+Shift+Z ×3 kept the text right at every step (re-padding was then kept out of history; see Review r2 fixes).
    - Typing in an empty cell and clicking below the table re-padded the whole table to the new width. Ctrl+Z removed the typing.
    - After narrowing fix 7 to edited visits (see the full-suite notes), the real app was checked again on a hand-written table (`|---|---|`, d34):
      - Clicking a cell and pressing Escape, then clicking a cell and clicking away, left the file byte for byte as written, with the same mtime.
@@ -46,7 +46,7 @@ Branch `rebuild/s1208-ss`, from main bce0f076 (plus the brief commit c423a0d3). 
 
 - **`scripts/test-s1208-ss.mjs`** (in `npm test`, after test-s1208-sk): sections 1–7 above, driven by CDP key and mouse input in the scratch vault. It includes a timed 3000-row base open.
 - **`src/tabs.test.ts`:** a deleted board, base, drawing, image or PDF leaves its tab empty; a local graph keeps its kind; a tab whose file still exists is untouched.
-- **`src/editor/tables.test.ts`:** `padChanges` changes only spaces and dashes. Kept out of history, undo and redo still step through the typing. It returns null when the shape would change.
+- **`src/editor/tables.test.ts`:** `padChanges` changes only spaces and dashes. Undo and redo still step through the typing (r1; since r2 the re-pad is its own undo step, below). It returns null when the shape would change.
 - **On bce0f076's sources** (the seven source files swapped in by a gated job, restored after and checked by `cmp`):
   - vitest: the 4 new tests fail, and the 18 others in those files pass.
   - The browser test: 21 checks fail, covering fixes 1, 2, 3, 4, 6 and 7. The hand-written-table check was added afterwards. It passes on bce0f076, which never re-padded on Escape: it guards fix 7 against rewriting untouched tables rather than proving a regression.
@@ -123,7 +123,7 @@ Review r1 (`REVIEW_SS_r1.md`, FAIL) found three should-fix problems, all in fix 
 
 The bug is confirmed, and it was worse than losing an undo. In the browser test on 4158c9ae's `tables.ts`, Ctrl+Z after Escape from a compact cell left a run of spaces and cell text (`a    b    ---  ---  xZ   y`) in the note. The same happened for an unevenly padded cell (`|  x|`), left by Escape or by a click.
 
-**Fix:** `padChanges` now cuts each row with the table's own parser (`splitRow`: escaped pipes and code spans stay in their cell).
+**Fix:** `padChanges` now cuts each row with the table's own parser (`splitRow`: an escaped pipe, also one inside an inline code span, stays in its cell; corrected in r2, where an earlier version of this note said code spans in general).
 - Every cell must read the same before and after. The one exception is the delimiter row's dashes, which may change length but keep the same alignment colons.
 - Only the gaps between cells change. A gap holds spaces and the one pipe between two cells; the row's outer pipes may be added.
 - Anything else returns null, and nothing is re-padded.
@@ -193,3 +193,65 @@ A press on another pane's tab header activates that pane on pointerdown, so the 
   - on release, the click activated the right tab, and its note got the keyboard as a tab click does;
   - no drag ghost was left, and hover reached the table's cells again;
   - a key typed then went into that note (then undone), and the left table's file stayed unchanged.
+
+## Review r2 fixes
+
+Review r2 (`REVIEW_SS_r2.md`, FAIL) found one should-fix and one nit.
+
+### Should-fix: re-padding outside the history left stray characters once the table's own creation was undone
+
+The r1 re-pad was dispatched with `addToHistory: false`. A change outside the history is mapped through every older history event, and CodeMirror keeps its insertions when an older deletion is undone around them.
+
+Steps:
+1. Paste `a | b`, `--- | ---` and `x | y` above a paragraph as one edit.
+2. Type `Z` in `x`.
+3. Click the paragraph.
+4. Undo the typing, then undo the paste.
+
+The paste went, but the outer pipes and spaces the re-pad had inserted stayed in the note. A table with outer pipes would have kept the inserted spaces and dashes the same way. So refusing tables without outer pipes would not have restored the exact source, and I did not take that fallback.
+
+**Fix (`editor/tables.ts`):** the re-pad is now an undo step of its own (`isolateHistory: "full"`), as Tab's and Enter's re-pad already are.
+- **Click-away:** the re-pad now runs in the capture-phase mousedown, before the press moves the caret. Its undo step puts the caret back in the cell for both ways out.
+- **Ctrl+Z after leaving** first takes back the leaving: the source exactly as typed, with the caret in the cell. The next Ctrl+Z takes back the typing, the next the paste, each exact, and Ctrl+Shift+Z gives each back.
+- **Undo and redo never cause a re-pad.** An undo or redo that changes the table resets the visit's starting text (`rebase`). Undoing back into a cell and clicking away leaves the table as the undo left it, and the redo history is kept. Otherwise the re-pad would be a new edit that drops the redo stack.
+- **Changed from r1:** Ctrl+Z right after leaving a cell no longer takes the typing first. It takes the padding, with the caret back in the cell, as after Tab.
+
+### Nit
+
+`pipes()` skips escaped pipes and does not track backticks. The comment on `padChanges` and these notes now say what is true: an escaped pipe, also one inside an inline code span, stays in its cell, and an unescaped pipe splits the row, code span or not, as in GFM. The unit tests exercise `` `a \| b` ``.
+
+### Regression tests
+
+- **`scripts/test-s1208-ss.mjs`,** browser, real keys and presses, exact documents throughout:
+  - A table without outer pipes, pasted above a paragraph as one paste event, typed in (`Z`) and left by Escape and by a click below. The padded table is exactly `| a   | b   |` / `| --- | --- |` / `| xZ  | y   |`.
+  - Ctrl+Z three times gives the typed source, the pasted source, then `para\n`. Ctrl+Shift+Z three times gives each back.
+  - The compact and unevenly padded cells: Ctrl+Z gives back the typed source with the caret in the cell, then the original source; two Ctrl+Shift+Z give back the padded table, all exact.
+  - Section 7 now checks the same, exactly, through every typing step.
+- **`src/editor/tables.test.ts`:**
+  - Paste, type and re-pad, then undo and redo back to the exact source, for three tables: without outer pipes, compact, and an escaped pipe in a code span.
+  - A contrast test showing that the r1 way (out of history) leaves the note changed after undoing the paste.
+  - Every `padChanges` fixture now checks exact source through two undos and two redos.
+- **On 91ab2d7a's `tables.ts`** (swapped in by the gated job, then restored and compared with `cmp`): the browser test fails 14 checks.
+  - Undoing the paste left `|      ||  ||     |para\n`, the review's stray pipes and spaces.
+  - The other failures are the exact-source checks around each cell's leaving.
+  - The unit tests pass there too (20/20): they apply `padChanges` with their own dispatch, so they document the rule, and the browser test is the regression proof.
+- **On the final code (gated, one at a time):**
+  - tsc exit 0, and vitest passes 150 files, 2309 tests.
+  - test-s1208-ss: 76 checks, none failed.
+  - test-rw-day, test-embed-typing, test-editing-feel, test-table-links, test-friction and test-r27b: all exit 0.
+  - Tracked screenshots were restored after the job.
+
+### Real-app check (private headless sway, final code, `Inbox/Paste table.md` holding `para`)
+
+- **Setup:** the three rows were put on the private session's clipboard with `wl-copy`, run with `WAYLAND_DISPLAY` set explicitly to the private socket and `DISPLAY` unset (stopped by its pid afterwards). They were pasted with a real Ctrl+V at the start of the note.
+- **Click-away (r2-01):** a real click into `x`, typing `Z`, then a click on the paragraph. The note was `| a   | b   |\n| --- | --- |\n| xZ  | y   |\n\npara\n` in the editor and on disk.
+  - Ctrl+Z ×3 gave, exactly: the typed source with the caret in the cell, the pasted source with the caret in the cell, then `para\n`, also on disk.
+  - Ctrl+Shift+Z ×3 gave back the pasted, typed and padded sources exactly, also on disk.
+- **Escape:** the same sequence, leaving by Escape, gave the same exact six states.
+- **Undo, then click away:** after two Ctrl+Z (caret in the cell, the pasted table), a click on the paragraph left it unchanged. Two Ctrl+Shift+Z then gave back the typed and the padded sources.
+
+### Lines in r2
+
+- `editor/tables.ts`: +23 / −9.
+- Tests: tables.test.ts +53 / −27, test-s1208-ss.mjs +51 / −14.
+- Round total for app sources against bce0f076: +201 / −20 (net +181).

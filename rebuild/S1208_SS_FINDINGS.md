@@ -115,10 +115,10 @@ Obsidian: SR found that Obsidian keeps a table aligned however a cell is left.
 
 **Fix (`editor/tables.ts`):** leaving a cell by Escape, an arrow or a click elsewhere re-pads the table.
 - Only padding changes: `padChanges` compares each cell between pipes and changes the middle that differs, so typed text is never rewritten. If the table's shape would change, it does nothing.
-- The change is kept out of undo history, so Ctrl+Z steps back through the typing as before.
+- The re-pad is an undo step of its own, as Tab's re-pad already was. Ctrl+Z first takes back the leaving (the source as typed, the caret back in the cell), then the typing. Undo and redo give back each exact source, also past the edit that made the table (review r2). An undo or redo never causes a re-pad.
 - Only a visit that changed the table re-pads it. A hand-written table such as `|---|---|`, clicked into and left as it was, keeps its source, so opening and reading a note never rewrites it.
 
-In the real app, Escape and a click away both left the source aligned. Ctrl+Z took `Ops` and then `Ada` away, and Ctrl+Shift+Z brought them back.
+In the real app, Escape and a click away both left the source aligned. Ctrl+Z took `Ops` and then `Ada` away, and Ctrl+Shift+Z brought them back. After review r2 the first Ctrl+Z takes back the padding; see `NOTES_S1208_SS.md`, "Review r2 fixes".
 
 As before this change, intermediate undo states can show uneven padding (for example `| Ada      |`). The text is right at every step; see item 11.
 

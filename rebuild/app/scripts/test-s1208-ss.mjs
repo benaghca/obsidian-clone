@@ -97,19 +97,19 @@ await withBrowser(async ({ send, run, key, press, chord, click, point, move, che
   const aligned = rows.length === 4 && rows.every((row) => row.length === rows[0].length);
   check(aligned, `Escape from a cell leaves the source aligned (${JSON.stringify(left)}; before Escape ${JSON.stringify(typed)})`);
   check(rows[3]?.startsWith('| Ops ') && rows[2]?.includes('Ship notes') && rows[2]?.includes('Ada'), `the cells keep their text (${JSON.stringify(rows)})`);
-  // Ctrl+Z steps back through the typing (how many steps depends on how keys were grouped); the re-pad
-  // is not a step of its own, so no Ctrl+Z only changes the padding.
-  let steps = 0, padOnly = false;
-  while ((await doc()).includes('Ops') && steps < 6) {
-    const was = await doc();
-    await chord('z'); await sleep(150); steps++;
-    const now = await doc();
-    if (now.replace(/[ -]+/g, ' ') === was.replace(/[ -]+/g, ' ')) padOnly = true;
-  }
+  // Ctrl+Z first takes back leaving the cell (the re-pad is an undo step of its own, as Tab's is): the source is
+  // exactly as typed, the caret back in the cell. Further Ctrl+Z take the typing away; Ctrl+Shift+Z gives every
+  // step back, exactly (S1208 SS review r2).
+  const afterEscape = await doc();
+  let back = 0;
+  while ((await doc()) !== typed && back < 3) { await chord('z'); await sleep(150); back++; }
+  check(await doc() === typed && await focus() === 'cell', `Ctrl+Z takes back leaving the cell: the source as typed, the caret in the cell (${back} steps, ${await focus()}: ${JSON.stringify(await doc())})`);
+  let steps = back;
+  while ((await doc()).includes('Ops') && steps < 12) { await chord('z'); await sleep(150); steps++; }
   const undone = await doc();
-  check(!undone.includes('Ops') && undone.includes('Ship notes') && !padOnly, `Ctrl+Z undoes the typing, never only the padding (${steps} steps: ${JSON.stringify(undone)})`);
+  check(!undone.includes('Ops') && undone.includes('Ship notes'), `then Ctrl+Z undoes the typing (${steps} steps: ${JSON.stringify(undone)})`);
   for (let i = 0; i < steps; i++) { await redo(); await sleep(150); }
-  check((await doc()).includes('Ops') && (await doc()).includes('Ada'), `Ctrl+Shift+Z brings the typing back (${JSON.stringify(await doc())})`);
+  check(await doc() === afterEscape, `Ctrl+Shift+Z gives back every step, exactly (${JSON.stringify(await doc())})`);
   // A click below the table leaves the cell too.
   const cellAt = await run(() => { const r = [...document.querySelectorAll('.cm-table-widget td')].pop().getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
   await click(cellAt);
@@ -154,6 +154,7 @@ await withBrowser(async ({ send, run, key, press, chord, click, point, move, che
       await press('End');
       await type('Z');
       await sleep(150);
+      const typedDoc = await doc();
       if (leaveBy === 'Escape') await press('Escape'); else await click(await paraPoint());
       await sleep(250);
       const padded = await doc();
@@ -161,11 +162,47 @@ await withBrowser(async ({ send, run, key, press, chord, click, point, move, che
       check(cellsOf(padded)[1][0] === 'xZ' && lines.every((l) => l.length === lines[0].length), `${label} cell left by ${leaveBy}: the table is padded (${JSON.stringify(padded)})`);
       await chord('z');
       await sleep(200);
-      check(same(cellsOf(await doc()), cellsOf(text)), `${label} cell left by ${leaveBy}: Ctrl+Z takes the typed Z away (${JSON.stringify(await doc())})`);
-      await redo();
+      check(await doc() === typedDoc && await focus() === 'cell', `${label} cell left by ${leaveBy}: Ctrl+Z takes back the leaving, exactly, the caret in the cell (${await focus()}: ${JSON.stringify(await doc())})`);
+      await chord('z');
       await sleep(200);
-      check(cellsOf(await doc())[1][0] === 'xZ', `${label} cell left by ${leaveBy}: Ctrl+Shift+Z gives it back (${JSON.stringify(await doc())})`);
+      check(await doc() === text, `${label} cell left by ${leaveBy}: Ctrl+Z takes the typed Z away, exactly (${JSON.stringify(await doc())})`);
+      await redo(); await sleep(200);
+      await redo(); await sleep(200);
+      check(await doc() === padded, `${label} cell left by ${leaveBy}: Ctrl+Shift+Z twice gives back the padded table, exactly (${JSON.stringify(await doc())})`);
     }
+  }
+
+  // --- Review r2: a table pasted in one edit (no outer pipes), typed in and left; Ctrl+Z takes back the leaving,
+  //     the typing and the paste, each exactly, leaving nothing behind; Ctrl+Shift+Z gives each back ---
+  const PASTE = 'a | b\n--- | ---\nx | y\n\n';
+  for (const leaveBy of ['Escape', 'a click below']) {
+    await setDoc('para\n');
+    await sleep(600);
+    await run(() => { ws.view.dispatch({ selection: { anchor: 0 } }); ws.view.focus(); });
+    await run((text) => {
+      const data = new DataTransfer();
+      data.setData('text/plain', text);
+      ws.view.contentDOM.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    }, PASTE);
+    await sleep(600);
+    const pasted = await doc();
+    check(pasted === PASTE + 'para\n', `the pasted rows make a table above the paragraph (${JSON.stringify(pasted)})`);
+    await click(await cellIn('x'));
+    await sleep(600);
+    await press('End');
+    await type('Z');
+    await sleep(150);
+    const typedDoc = await doc();
+    if (leaveBy === 'Escape') await press('Escape'); else await click(await paraPoint());
+    await sleep(250);
+    const padded = await doc();
+    check(padded === '| a   | b   |\n| --- | --- |\n| xZ  | y   |\n\npara\n', `pasted table, left by ${leaveBy}: padded with its outer pipes (${JSON.stringify(padded)})`);
+    const seen = [];
+    for (let i = 0; i < 3; i++) { await chord('z'); await sleep(200); seen.push(await doc()); }
+    check(same(seen, [typedDoc, pasted, 'para\n']), `pasted table, left by ${leaveBy}: Ctrl+Z three times gives the typed source, the pasted source, then the note as it was, exactly (${JSON.stringify(seen)})`);
+    const again = [];
+    for (let i = 0; i < 3; i++) { await redo(); await sleep(200); again.push(await doc()); }
+    check(same(again, [pasted, typedDoc, padded]), `pasted table, left by ${leaveBy}: Ctrl+Shift+Z three times gives each back, exactly (${JSON.stringify(again)})`);
   }
 
   // --- Review r1: an edit undone before leaving leaves the table as written, also after a move to another cell ---

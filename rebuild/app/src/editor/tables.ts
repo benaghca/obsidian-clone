@@ -98,6 +98,8 @@ export class TableWidget extends BlockWidget {
     let visit: string | null = null;
     /** Whether the cell editor has the keyboard (kept when its DOM is taken out of the page while focused). */
     let owned = false;
+    /** An undo or redo changed the table: what it left is the visit's starting point, not an edit to re-pad. */
+    let rebase = false;
     const start = () => view.posAtDOM(dom);
     const cellPos = (td: HTMLElement) => {
       const row = (td.parentElement as HTMLTableRowElement).rowIndex;
@@ -111,9 +113,12 @@ export class TableWidget extends BlockWidget {
     /**
      * Re-pad the table's source as the caret leaves its cells (Escape, an arrow out, a click elsewhere), as Tab
      * and Enter do: the row stayed padded wider in the source (S1208 SS; Obsidian keeps a table aligned however a
-     * cell is left). Only the padding changes, and it is kept out of the undo history, so Ctrl+Z undoes the typing
-     * as before. Only a visit that left the table changed re-pads it: a cell clicked and left as it was, or
-     * an edit undone before leaving, leaves the file alone. Returns the table's length afterwards.
+     * cell is left). Only the padding changes, and it is an undo step of its own, as Tab's re-pad is: Ctrl+Z
+     * first takes the padding away (the caret back in the cell), then the typing. Kept out of the history, its
+     * insertions would outlive an older edit undone around them (the paste that made the table), leaving stray
+     * pipes and spaces in the note (S1208 SS review r2). Only a visit that left the table changed re-pads it: a
+     * cell clicked and left as it was, or an edit undone before leaving, leaves the file alone; an undo or redo
+     * is never a reason to re-pad. Returns the table's length afterwards.
      */
     const realign = () => {
       const was = visit;
@@ -125,7 +130,7 @@ export class TableWidget extends BlockWidget {
       const after = formatTable(parseTable(text));
       const changes = padChanges(from, text, after);
       if (!changes?.length) return text.length;
-      view.dispatch({ changes, annotations: Transaction.addToHistory.of(false) });
+      view.dispatch({ changes, annotations: isolateHistory.of("full") });
       return after.length;
     };
     const leave = (dir: number) => {
@@ -168,6 +173,10 @@ export class TableWidget extends BlockWidget {
     };
     const sync = () => {
       if (!dom.isConnected) return;
+      if (rebase) {
+        rebase = false;
+        if (visit !== null) visit = widget.text;
+      }
       const { state } = view;
       if (inner && inner.state.facet(autoConvertHTML) !== state.facet(autoConvertHTML)) {
         syncing = true;
@@ -325,7 +334,10 @@ export class TableWidget extends BlockWidget {
       if (editing) inner.focus();
     };
     const schedule = (u?: ViewUpdate) => {
-      if (u?.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) dismissedAt = null;
+      if (u?.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) {
+        dismissedAt = null;
+        if (u.docChanged) rebase = true;
+      }
       if (range && u?.docChanged) {
         const old = range;
         let within = true;
@@ -389,9 +401,10 @@ export class TableWidget extends BlockWidget {
       // The cell's [[ menu is drawn under the note's editor, outside the table, but a press on it (an option, the
       // list's scrollbar) is the cell's own: leaving the cell here would destroy it before the pick is applied.
       if (inner && !dom.contains(e.target as Node) && !(e.target as Element).closest(".menu") && !inCellMenu(inner, e.target as Node)) {
+        // Re-padded now, before the press moves the caret: undoing it puts the caret back in the cell.
+        realign();
         queueMicrotask(() => {
           if (!dom.isConnected || !inner) return;
-          realign();
           dismissedAt = view.state.selection.main.head;
           sync();
         });
@@ -478,9 +491,10 @@ export function formatTable({ rows, cols }: Table): string {
 
 /**
  * The changes that turn a table's text into `after`, its re-padded form, touching only the padding. Each row is
- * cut into cells by the table's own rules (escaped pipes and code spans stay in their cell): every cell must read
- * the same in both, except the delimiter row's dashes, which may grow or shrink with the same alignment. Only the
- * gaps between cells (spaces and pipes) and those dashes change, so text typed in a cell is never replaced and the
+ * cut into cells by the table's own rules: an escaped pipe, also one inside an inline code span, stays in its
+ * cell (an unescaped one splits the row there, code span or not, as in GFM). Every cell must read the same in
+ * both, except the delimiter row's dashes, which may grow or shrink with the same alignment. Only the gaps
+ * between cells (spaces and pipes) and those dashes change, so text typed in a cell is never replaced and the
  * undo history of that typing keeps its place. Null when the two do not line up that way.
  */
 export function padChanges(from: number, before: string, after: string): { from: number; to: number; insert: string }[] | null {
