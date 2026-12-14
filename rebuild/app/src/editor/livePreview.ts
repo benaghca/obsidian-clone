@@ -679,6 +679,31 @@ const livePreviewPlugin = ViewPlugin.fromClass(LivePreview, {
 });
 
 /**
+ * Whether a note or base embed is drawn on [from, to]: in place of its source, or under it while the
+ * caret is on its line. These are the embeds that switch between the two (images and other media stay
+ * drawn under the caret), so lineBoundary.ts steps onto their lines and keeps Home and End on them.
+ */
+export function noteEmbedDrawnOn(view: EditorView, from: number, to: number): boolean {
+  let found = false;
+  view.plugin(livePreviewPlugin)?.decorations.between(from, to, (_from, _to, deco) => {
+    const widget = deco.spec.widget;
+    if (widget instanceof NoteEmbedWidget || widget instanceof BaseWidget) found = true;
+    return found ? false : undefined;
+  });
+  return found;
+}
+
+/** The spans in `from`–`to` whose source a note or base embed's drawing replaces (the caret is not on their lines). */
+export function noteEmbedsReplacing(view: EditorView, from: number, to: number): { from: number; to: number }[] {
+  const spans: { from: number; to: number }[] = [];
+  view.plugin(livePreviewPlugin)?.decorations.between(from, to, (start, end, deco) => {
+    const widget = deco.spec.widget;
+    if (end > start && (widget instanceof NoteEmbedWidget || widget instanceof BaseWidget)) spans.push({ from: start, to: end });
+  });
+  return spans;
+}
+
+/**
  * A double-click selects the word its first click put the caret in. That
  * click may have revealed markup (a bold word's `**`) and moved the word
  * out from under the pointer; the second click shouldn't select the `**`.

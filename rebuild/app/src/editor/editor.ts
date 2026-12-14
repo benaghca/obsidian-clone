@@ -17,6 +17,7 @@ import { type PdfGate, pdfStartGate } from "./embeds";
 import { indentList, markdownHome } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { type EditorHost, editorHost } from "./host";
+import { lineBoundaryKeys } from "./lineBoundary";
 import { livePreview } from "./livePreview";
 import { propertiesBlock } from "./properties";
 import { readingMode } from "./render";
@@ -71,7 +72,7 @@ export const viewModeCompartment = new Compartment();
 export const historyCompartment = new Compartment();
 
 export const VIEW_MODES: Record<ViewMode, Extension> = {
-  live: [livePreview, blocks, propertiesBlock, tableKeys],
+  live: [livePreview, blocks, propertiesBlock, tableKeys, lineBoundaryKeys],
   source: [EditorView.editorAttributes.of({ class: "is-source-mode" }), sourceMode],
   reading: [
     livePreview,
