@@ -280,8 +280,20 @@ function createEmbedHost(ws: Workspace): EmbedHost {
     const entry = ws.vault.entry(path);
     return entry && !entry.is_dir ? `${entry.mtime_ms}:${entry.size}` : "";
   };
+  // Whether each watched note (not media) was in the file list last time. A board's file card kept a deleted
+  // note's text, even on a board opened afterwards; Obsidian shows that the file could not be found (S1208 SS).
+  const notePresent = new Map<string, boolean>();
   ws.on((change) => {
     if (change !== "files") return;
+    // A note gone from the list is read again when asked for (its read then fails), and its watchers are told,
+    // as they are when it comes back. A change to its text is a modify, not this.
+    for (const path of [...notes.keys()]) if (!ws.vault.entry(path)) notes.delete(path);
+    for (const [path, was] of notePresent) {
+      const now = !!ws.vault.entry(path);
+      if (now === was) continue;
+      notePresent.set(path, now);
+      modified(path);
+    }
     for (const path of [...watchers.keys()]) {
       if (!mediaKind(path)) continue;
       const next = mediaSig(path);
@@ -379,6 +391,7 @@ function createEmbedHost(ws: Workspace): EmbedHost {
     },
     watch(path, fn) {
       if (mediaKind(path) && !seenMedia.has(path)) seenMedia.set(path, mediaSig(path));
+      if (!mediaKind(path) && !notePresent.has(path)) notePresent.set(path, !!ws.vault.entry(path));
       const bucket = kept(watchers, path, () => listeners());
       const stop = bucket.on(fn);
       let live = true;
@@ -389,6 +402,7 @@ function createEmbedHost(ws: Workspace): EmbedHost {
         if (bucket.size > 0) return;
         watchers.delete(path);
         seenMedia.delete(path);
+        notePresent.delete(path);
         loadedAhead.delete(path);
       };
     },

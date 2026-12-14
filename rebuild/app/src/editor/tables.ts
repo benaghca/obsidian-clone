@@ -5,7 +5,7 @@
 import { acceptCompletion, closeCompletion, completionStatus, currentCompletions, moveCompletionSelection, selectedCompletionIndex } from "@codemirror/autocomplete";
 import { defaultKeymap, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
-import { ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, Transaction } from "@codemirror/state";
+import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, Transaction } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { h } from "../shell/dom";
@@ -70,6 +70,8 @@ export const tableSource = StateField.define<number | null>({
 });
 
 const tableDOM = new WeakMap<HTMLElement, (widget: TableWidget) => void>();
+/** A change typed in a table cell (the only kind that makes a re-pad due when the cell is left). */
+const cellEdit = Annotation.define<boolean>();
 const tableSync = new WeakMap<EditorView, Set<(u?: ViewUpdate) => void>>();
 
 /** The keys a [[ menu on screen takes in a cell; the layout is read only for these (never while typing). */
@@ -94,6 +96,17 @@ export class TableWidget extends BlockWidget {
     let dismissedAt: number | null = null;
     let pending = false;
     let held: AbortController | null = null;
+    /** The table's text when the caret came into it; null while no cell is being edited. */
+    let visit: string | null = null;
+    /** Whether the cell editor has the keyboard (kept when its DOM is taken out of the page while focused). */
+    let owned = false;
+    /**
+     * A change not typed in a cell (an undo or redo, an outside edit from disk or another window, a re-pad) came
+     * in: if it changed this table, what it left is where the visit starts from, not an edit to re-pad. `seen` is
+     * the table's text at the last sync, to tell whether it did (an undo elsewhere in the note leaves it alone).
+     */
+    let foreign = false;
+    let seen = "";
     const start = () => view.posAtDOM(dom);
     const cellPos = (td: HTMLElement) => {
       const row = (td.parentElement as HTMLTableRowElement).rowIndex;
@@ -104,29 +117,80 @@ export class TableWidget extends BlockWidget {
       const offset = cell && cell.from !== cell.to ? cell.from : Math.min(cell?.from ?? line.length, line.lastIndexOf("|", (cell?.from ?? line.length) - 1) + 2);
       return start() + lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + offset;
     };
+    /**
+     * The re-pad due as the caret leaves the table's cells (Escape, an arrow out, a click elsewhere), as Tab and
+     * Enter re-pad: the row stayed padded wider in the source (S1208 SS; Obsidian keeps a table aligned however a
+     * cell is left). Only the padding changes, and it is an undo step of its own, as Tab's re-pad is: Ctrl+Z
+     * first takes back the leaving (the caret back in the cell), then the typing. Kept out of the history, its
+     * insertions would outlive an older edit undone around them (the paste that made the table), leaving stray
+     * pipes and spaces (review r2). Only typing in this visit's cells makes it due: a cell left as it was, an edit
+     * undone before leaving, or a change from elsewhere (disk, another window) leaves the file alone (review r3).
+     * Ends the visit. The changes are in the document as it is; null when none is due.
+     */
+    const padding = () => {
+      const was = visit;
+      visit = null;
+      if (!dom.isConnected) return null;
+      const from = start(), text = widget.text, { state } = view;
+      if (was === null || was === text) return null;
+      if (state.readOnly || state.facet(readingMode) || state.sliceDoc(from, from + text.length) !== text) return null;
+      const after = formatTable(parseTable(text));
+      const changes = padChanges(from, text, after);
+      return changes?.length ? { changes, length: after.length } : null;
+    };
+    const realign = () => {
+      const pad = padding();
+      if (pad) view.dispatch({ changes: pad.changes, annotations: isolateHistory.of("full") });
+    };
     const leave = (dir: number) => {
       const from = start();
-      const end = from + widget.text.length;
+      const pad = padding();
       // Leaving forward from a table that ends the note (only blank lines, or none, after it) puts
       // the caret at the start of the line after the first blank line, adding the line breaks the
       // note's end lacks for that (two after a bare table, one after a single final newline).
       // The end of the table's last line is inside its drawn source, where the next keys would edit
       // pipes and cells out of sight; and a line right under a table is one more row of it.
+      // The re-pad and those line breaks are one change, so one Ctrl+Z takes back the leaving (review r3).
       const { doc } = view.state;
-      const at = Math.min(end, doc.length);
+      const shift = pad ? pad.length - widget.text.length : 0;
+      const at = Math.min(from + widget.text.length, doc.length);
+      const end = at + shift;
       const tail = dir > 0 ? doc.sliceString(at) : null;
       const last = tail !== null && /^[ \t\n]*$/.test(tail);
       const second = last ? tail.indexOf("\n", tail.indexOf("\n") + 1) : -1;
       const insert = last && second < 0 ? (tail.includes("\n") ? "\n" : "\n\n") : "";
-      const anchor = dir < 0 ? Math.max(0, from - 1) : !last ? end + 1 : second >= 0 ? at + second + 1 : doc.length + insert.length;
-      view.dispatch({ changes: insert ? { from: doc.length, insert } : [], selection: { anchor } });
+      const anchor = dir < 0 ? Math.max(0, from - 1) : !last ? end + 1 : second >= 0 ? end + second + 1 : doc.length + shift + insert.length;
+      const changes = [...(pad?.changes ?? []), ...(insert ? [{ from: doc.length, to: doc.length, insert }] : [])];
+      view.dispatch({ changes, selection: { anchor }, annotations: pad ? isolateHistory.of("full") : undefined });
       dismissedAt = anchor;
       view.focus();
       sync();
       return true;
     };
+    /**
+     * Close the cell editor. An undo or redo can take away the table, or the caret out of the cell, while
+     * the cell has the keyboard: focus fell to the page, where Ctrl+Shift+Z and the arrows reach nothing
+     * (S1208 SS). If nothing else took it, it goes back to the note, as in Obsidian.
+     */
+    const dropCell = (focused: boolean) => {
+      inner?.destroy();
+      inner = null;
+      owned = false;
+      if (focused) queueMicrotask(() => {
+        const at = document.activeElement;
+        // Not when the user is leaving for another pane (a press on its tab header activates it and keeps focus
+        // where it was): focusing this note would make its pane the active one again.
+        const pane = view.dom.closest(".workspace-tabs");
+        if ((!at || at === document.body) && view.dom.isConnected && (!pane || pane.classList.contains("mod-active"))) view.focus();
+      });
+    };
     const sync = () => {
       if (!dom.isConnected) return;
+      if (foreign) {
+        foreign = false;
+        if (visit !== null && widget.text !== seen) visit = widget.text;
+      }
+      seen = widget.text;
       const { state } = view;
       if (inner && inner.state.facet(autoConvertHTML) !== state.facet(autoConvertHTML)) {
         syncing = true;
@@ -143,8 +207,8 @@ export class TableWidget extends BlockWidget {
       const col = found?.cell.col ?? -1;
       const target = table.rows[row]?.cells[col] ?? null;
       if (active !== target) {
-        inner?.destroy();
-        inner = null;
+        dropCell(!!inner?.hasFocus);
+        if (!target) visit = null;
         active = target;
         range = null;
         dirty = true;
@@ -198,6 +262,7 @@ export class TableWidget extends BlockWidget {
       const selection = EditorSelection.single(clamp(sel.anchor), clamp(sel.head));
       syncing = true;
       if (!inner) {
+        visit ??= widget.text;
         active.style.minWidth = `${active.getBoundingClientRect().width - 17}px`;
         active.replaceChildren();
         inner = new EditorView({
@@ -272,7 +337,7 @@ export class TableWidget extends BlockWidget {
               const changes: { from: number; to: number; insert: string }[] = [];
               tr.changes.iterChanges((f, t, _f, _t, insert) => changes.push({ from: at + f, to: at + t, insert: insert.toString() }));
               const s = tr.state.selection.main;
-              view.dispatch({ changes, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.annotation(Transaction.userEvent) ?? (tr.docChanged ? "input.type" : "select"), annotations: tr.docChanged ? undefined : isolateHistory.of("after") });
+              view.dispatch({ changes, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.annotation(Transaction.userEvent) ?? (tr.docChanged ? "input.type" : "select"), annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
             }
           },
         });
@@ -284,6 +349,7 @@ export class TableWidget extends BlockWidget {
     };
     const schedule = (u?: ViewUpdate) => {
       if (u?.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) dismissedAt = null;
+      if (u?.transactions.some((tr) => tr.docChanged && !tr.annotation(cellEdit))) foreign = true;
       if (range && u?.docChanged) {
         const old = range;
         let within = true;
@@ -347,15 +413,26 @@ export class TableWidget extends BlockWidget {
       // The cell's [[ menu is drawn under the note's editor, outside the table, but a press on it (an option, the
       // list's scrollbar) is the cell's own: leaving the cell here would destroy it before the pick is applied.
       if (inner && !dom.contains(e.target as Node) && !(e.target as Element).closest(".menu") && !inCellMenu(inner, e.target as Node)) {
-        queueMicrotask(() => { dismissedAt = view.state.selection.main.head; sync(); });
+        // Re-padded now, before the press moves the caret: undoing it puts the caret back in the cell.
+        realign();
+        queueMicrotask(() => {
+          if (!dom.isConnected || !inner) return;
+          dismissedAt = view.state.selection.main.head;
+          sync();
+        });
       }
     };
     window.addEventListener("mousedown", outside, true);
+    const focusMoved = (e: FocusEvent) => { owned = !!inner && inner.dom.contains(e.target as Node); };
+    document.addEventListener("focusin", focusMoved, true);
     onDestroy(dom, () => {
       window.removeEventListener("mousedown", outside, true);
+      document.removeEventListener("focusin", focusMoved, true);
       listeners.delete(schedule);
       held?.abort();
-      inner?.destroy();
+      // Its DOM may be out of the page already, so the cell's own focus cannot be asked here: whether it
+      // had the keyboard was kept as focus moved.
+      dropCell(owned);
       if (painted) release(painted);
     });
     // posAtDOM is available after CodeMirror has attached the widget.
@@ -422,6 +499,57 @@ export function formatTable({ rows, cols }: Table): string {
   const out = rows.map((r) => line(r.map((cell, c) => pad(cell, widths[c], cols[c].align))));
   out.splice(1, 0, line(cols.map((col, c) => DELIMITER[col.align](widths[c]))));
   return out.join("\n");
+}
+
+/**
+ * The changes that turn a table's text into `after`, its re-padded form, touching only the padding. Each row is
+ * cut into cells by the table's own rules: an escaped pipe, also one inside an inline code span, stays in its
+ * cell (an unescaped one splits the row there, code span or not, as in GFM). Every cell must read the same in
+ * both, except the delimiter row's dashes, which may grow or shrink with the same alignment. Only the gaps
+ * between cells (spaces and pipes) and those dashes change, so text typed in a cell is never replaced and the
+ * undo history of that typing keeps its place. Null when the two do not line up that way.
+ */
+export function padChanges(from: number, before: string, after: string): { from: number; to: number; insert: string }[] | null {
+  const a = before.split("\n"), b = after.split("\n");
+  if (a.length !== b.length) return null;
+  const changes: { from: number; to: number; insert: string }[] = [];
+  // The smallest change turning x into y, at `at` (their common start and end are kept).
+  const diff = (at: number, x: string, y: string) => {
+    if (x === y) return;
+    let start = 0;
+    while (start < x.length && start < y.length && x[start] === y[start]) start++;
+    let end = 0;
+    while (end < x.length - start && end < y.length - start && x[x.length - 1 - end] === y[y.length - 1 - end]) end++;
+    changes.push({ from: at + start, to: at + x.length - end, insert: y.slice(start, y.length - end) });
+  };
+  const GAP = /^[ \t]*\|?[ \t]*$/;
+  const DASHES = /^:?-+:?$/;
+  let pos = from;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i], y = b[i];
+    const xs = splitRow(x), ys = splitRow(y);
+    if (xs.length !== ys.length || !xs.length) return null;
+    let xAt = 0, yAt = 0;
+    for (let k = 0; k <= xs.length; k++) {
+      const xEnd = k < xs.length ? xs[k].from : x.length, yEnd = k < ys.length ? ys[k].from : y.length;
+      const gx = x.slice(xAt, xEnd), gy = y.slice(yAt, yEnd);
+      // Between two cells, exactly the one pipe on each side; the row's outer pipes may be added.
+      const inside = k > 0 && k < xs.length;
+      if (!GAP.test(gx) || !GAP.test(gy) || (inside && !(gx.includes("|") && gy.includes("|"))) || (!inside && gx.includes("|") && !gy.includes("|"))) return null;
+      diff(pos + xAt, gx, gy);
+      if (k === xs.length) break;
+      const cx = x.slice(xs[k].from, xs[k].to), cy = y.slice(ys[k].from, ys[k].to);
+      if (cx !== cy) {
+        const same = (s: string, t: string) => s.startsWith(":") === t.startsWith(":") && s.endsWith(":") === t.endsWith(":");
+        if (i !== 1 || !DASHES.test(cx) || !DASHES.test(cy) || !same(cx, cy)) return null;
+        diff(pos + xs[k].from, cx, cy);
+      }
+      xAt = xs[k].to;
+      yAt = ys[k].to;
+    }
+    pos += x.length + 1;
+  }
+  return changes;
 }
 
 /** A cell, by row (0 is the header) and column. */
