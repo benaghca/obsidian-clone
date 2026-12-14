@@ -55,7 +55,7 @@ await withBrowser(async ({ run, double, click, check }) => {
   await wait(() => ready('.bases-embed'), 'embed rows');
   const embedBefore = await width('.bases-embed th[data-property="t"]');
   // S1208 SS: a column opens wide enough for its first rows' text, up to 320px; the fit takes it further.
-  check(embedBefore <= 321, `embedded column starts within the opening cap (${embedBefore}px)`);
+  check(embedBefore >= 315 && embedBefore <= 321, `embedded column opens at the 320px cap, its first rows' text being longer (${embedBefore}px)`);
   await double('.bases-embed th[data-property="t"] .bases-resizer');
   await wait(() => run(() => /note\.t:\s*\d/.test(ws.view.state.doc.toString())), 'embed fit writes columnSize');
   await wait(() => run((before) => document.querySelector('.bases-embed th[data-property="t"]').getBoundingClientRect().width > before + 40, embedBefore), 'embed column widens');
@@ -69,7 +69,7 @@ await withBrowser(async ({ run, double, click, check }) => {
   await run(async () => { await ws.open('Fit.base'); });
   await wait(() => ready('.bases-view'), 'standalone rows');
   const before = await width('.bases-table th[data-property="t"]');
-  check(before <= 321, `standalone column starts within the opening cap (${before}px)`);
+  check(before >= 315 && before <= 321, `standalone column opens at the 320px cap, its first rows' text being longer (${before}px)`);
   await double('.bases-table th[data-property="t"] .bases-resizer');
   await wait(async () => saved(await run(async () => { const { api } = await import('/src/api.ts'); return api.readNote('Fit.base'); })) > before, 'standalone fit writes columnSize');
   await wait(() => run((before) => document.querySelector('.bases-table th[data-property="t"]').getBoundingClientRect().width > before + 40, before), 'standalone column widens');
@@ -113,7 +113,7 @@ views:
   }), 'hidden group is not drawn');
   const hideBefore = await width('.bases-table th[data-property="t"]');
   // The hidden group's text counts when the base opens, as its pills do (below); the fit leaves it out.
-  check(hideBefore <= 321, `hidden-group column starts within the opening cap (${hideBefore}px)`);
+  check(hideBefore >= 315 && hideBefore <= 321, `hidden-group column opens at the 320px cap, its first rows' text being longer (${hideBefore}px)`);
   await double('.bases-table th[data-property="t"] .bases-resizer');
   let hideGrew = false;
   for (let i = 0; i < 25; i++) {

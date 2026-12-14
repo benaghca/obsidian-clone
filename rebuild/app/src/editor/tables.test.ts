@@ -4,7 +4,7 @@ import { EditorState, Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { describe, expect, it } from "vitest";
 import { markdownSyntax } from "./syntax";
-import { cellBelow, cellTransaction, editTable, editTableSource, formatTable, nextCell, padChanges, parseTable, previousCell, type TableOp, tableAt, tableOps, tableSource } from "./tables";
+import { cellBelow, cellTransaction, editTable, editTableSource, formatTable, nextCell, padChanges, parseTable, previousCell, splitRow, type TableOp, tableAt, tableOps, tableSource } from "./tables";
 
 // The table and the results below are what Obsidian 1.14.4 wrote (observed).
 const SOURCE = "| Name | Value | Note |\n| --- | :---: | ---: |\n| alpha | 1 | first |\n| beta longer | 22 | second |";
@@ -220,6 +220,55 @@ describe("padChanges (S1208 SS: a cell left by Escape or a click re-pads the sou
     expect(state.doc.toString()).toContain("Ship notes | Ada");
     run(redo);
     expect(state.doc.toString()).toContain("| Ops ");
+  });
+
+  // Review r1: from a compact or unevenly padded cell, the padding grows on both sides of the text. The
+  // changes must go around the text, never replace it, so the typing's undo and redo keep their effect.
+  const cellsOf = (doc: string) => doc.split("\n").filter((_, i) => i !== 1).map((line) => parseTable(line + "\n|-|").rows[0]);
+  const typeThenPad = (start: string, after: string, insert: string) => {
+    let state = EditorState.create({ doc: start, extensions: [history()] });
+    const at = start.indexOf(after) + after.length;
+    state = state.update({ changes: { from: at, insert }, userEvent: "input.type" }).state;
+    const typed = state.doc.toString();
+    const changes = padChanges(0, typed, formatTable(parseTable(typed)))!;
+    expect(changes).not.toBeNull();
+    // No change reaches into a cell's text: what it removes and what it puts in is spaces, pipes or dashes.
+    for (const c of changes) {
+      expect(typed.slice(c.from, c.to)).toMatch(/^[ |:-]*$/);
+      expect(c.insert).toMatch(/^[ |:-]*$/);
+    }
+    // ...nor overlaps the typed cell's text (a change may only touch it from outside, at its ends).
+    const lineFrom = typed.lastIndexOf("\n", at - 1) + 1;
+    const cell = splitRow(typed.slice(lineFrom, typed.indexOf("\n", at) < 0 ? typed.length : typed.indexOf("\n", at))).find((r) => lineFrom + r.from <= at && at <= lineFrom + r.to)!;
+    for (const c of changes) expect(c.to <= lineFrom + cell.from || c.from >= lineFrom + cell.to).toBe(true);
+    state = state.update({ changes, annotations: Transaction.addToHistory.of(false) }).state;
+    expect(state.doc.toString()).toBe(formatTable(parseTable(typed)));
+    const run = (cmd: typeof undo) => { let next = state; cmd({ state, dispatch: (tr) => { next = tr.state; } }); state = next; };
+    run(undo);
+    expect(cellsOf(state.doc.toString())).toEqual(cellsOf(start));
+    run(redo);
+    expect(cellsOf(state.doc.toString())).toEqual(cellsOf(typed));
+  };
+
+  it("pads a compact cell around its text, and undo and redo still take and give back the typing", () => {
+    typeThenPad("|a|b|\n|---|---|\n|x|y|", "|x", "Z");
+  });
+
+  it("pads an unevenly padded cell around its text, and undo and redo keep their effect", () => {
+    typeThenPad("| a | b |\n|---|---|\n|  x| y |", "|  x", "Z");
+    typeThenPad("| a | b |\n|---|---|\n| x |y|", "|y", "Z");
+  });
+
+  it("keeps escaped pipes in their cell, right-aligned columns and a table without outer pipes", () => {
+    typeThenPad("| a \\| b | c |\n|---|---|\n| d | e |", "| d", "Z");
+    typeThenPad("| a | n |\n|---|--:|\n| x | 1 |", "| 1", "00");
+    typeThenPad("a | b\n--- | ---\nx | y", "x", "Z");
+  });
+
+  it("refuses a change to a cell's text, or to a column's alignment", () => {
+    expect(padChanges(0, "| a |\n| --- |\n| b |", "| a   |\n| --- |\n| c   |")).toBeNull();
+    expect(padChanges(0, "| a |\n| --- |\n| b |", "| a   |\n| --: |\n| b   |")).toBeNull();
+    expect(padChanges(0, "| a | b |\n| --- | --- |\n| x | y |", "| a | b |\n| --- | --- |\n| x   y |")).toBeNull();
   });
 
   it("does nothing for a table whose shape would change", () => {

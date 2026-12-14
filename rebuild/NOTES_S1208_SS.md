@@ -112,3 +112,84 @@ Branch `rebuild/s1208-ss`, from main bce0f076 (plus the brief commit c423a0d3). 
 - **Fix 6 measures only the first 40 rows**, so a long value further down still opens cut, until a double-click fits the column.
 - **Fix 6 counts a hidden group's text** in a column's opening width, as pills already were. A fit (double-click) leaves hidden groups out.
 - **Item 9 in Obsidian:** the first fast drag did not start a native drag under the virtual pointer. A slow drag (press, pause, small moves) did, and those runs are the comparison.
+
+## Review r1 fixes
+
+Review r1 (`REVIEW_SS_r1.md`, FAIL) found three should-fix problems, all in fix 7 and fix 1 in `editor/tables.ts`, and two nits. All are fixed. No other source file changed.
+
+### 1. Re-padding could replace a cell's text and lose the typing's undo
+
+`padChanges` cut rows at every `|`, escaped or not, and diffed each piece by common start and end. From a compact cell (`|xZ|` → `| xZ  |`), neither end matched, so the whole `xZ` was replaced. Existing undo history was mapped through that replacement.
+
+The bug is confirmed, and it was worse than losing an undo. In the browser test on 4158c9ae's `tables.ts`, Ctrl+Z after Escape from a compact cell left a run of spaces and cell text (`a    b    ---  ---  xZ   y`) in the note. The same happened for an unevenly padded cell (`|  x|`), left by Escape or by a click.
+
+**Fix:** `padChanges` now cuts each row with the table's own parser (`splitRow`: escaped pipes and code spans stay in their cell).
+- Every cell must read the same before and after. The one exception is the delimiter row's dashes, which may change length but keep the same alignment colons.
+- Only the gaps between cells change. A gap holds spaces and the one pipe between two cells; the row's outer pipes may be added.
+- Anything else returns null, and nothing is re-padded.
+- A cell's text is therefore never inside a change, and the typing's undo and redo keep their place.
+
+### 2. An undone edit still re-padded the table when it was left
+
+The `edited` flag stayed set after the edit was undone (and across a move to another cell).
+
+**Fix:** the flag is gone. The widget keeps the table's text from when the caret entered it (`visit`), taken when the cell editor is first made. On leaving (Escape, an arrow out, or a click elsewhere), the table is re-padded only if its text differs from that.
+- An edit undone before leaving leaves the table byte for byte as written.
+- Moving to another cell of the same table keeps the visit, so an edit made in one cell and still in place is padded when the table is left, whichever cell it is left from.
+- The visit ends when the caret leaves the table any other way (an undo or redo taking it out), without re-padding.
+
+### 3. Focus recovery could take focus back to the pane being left
+
+**Fix (`dropCell`):** the note's editor takes the keyboard back only if all of these hold:
+- the cell really had the keyboard. `owned` is kept by a document `focusin` listener, so it is still right when the cell's DOM leaves the page while focused (an undo taking the table away), and false for a cell that never had focus;
+- nothing else has focus by the microtask;
+- the editor is still on the page;
+- its pane, if it is in one, is still the active pane (`mod-active`).
+
+A press on another pane's tab header activates that pane on pointerdown, so the old note no longer takes it back. The deferred work in the click-outside handler now first checks that the widget is still on the page and still has its cell editor (before `posAtDOM` in `realign`), and `realign` checks this as well.
+
+### Nits
+
+- **test-bases-fit:** the three opening-width checks now require the 320 px cap (315–321 px), not just "at most the cap". Their first rows hold text longer than that, and the previous runs measured 320 px.
+- **Hover-only control,** checked in the real app (r1-03, r1-04, r1-05):
+  - The table's `</>` edit button is not shown with the pointer away. Hovering the table shows it, and `.cm-table-widget:hover > .embed-actions` matches.
+  - Moving the pointer onto it (`.embed-actions:hover`) and clicking opened the table's source, with the caret at its start, and left the file unchanged.
+
+### Regression tests
+
+- **`src/editor/tables.test.ts`:** 4 new tests, which fail on 4158c9ae (4 failed, 15 passed) and pass now.
+  - Compact cells, and cells padded unevenly on either side: no change touches the typed cell's text, and undo then redo take away and give back the typing.
+  - Escaped pipes, a right-aligned column, and a table without outer pipes.
+  - A change to a cell's text or a column's alignment is refused.
+- **`scripts/test-s1208-ss.mjs`,** all with real keys and presses:
+  - Compact and unevenly padded cells, each left by Escape and by a click below: the table is padded, Ctrl+Z takes the typed `Z` away, and Ctrl+Shift+Z gives it back.
+  - Typing, then Ctrl+Z in the cell, then a click below (directly, or after clicking another cell): the source is byte for byte as written.
+  - Two panes, a cell focused in one, then a press held on the other pane's tab header: the other pane stays active and the table's note does not take the keyboard. On release it is still active, and the cell has been left.
+  - On 4158c9ae's `tables.ts`, the four undo checks and the two undo-then-click-away checks fail. So does the held-press check, where the old note took its pane back: `{"focus":"table","active":"table"}`. That is 7 failed; with the fix, all 63 checks pass.
+
+### Test runs (gated, one at a time, on the final `tables.ts`)
+
+- tsc: exit 0.
+- vitest: 150 files, 2308 tests passed.
+- test-bases-fit, test-rw-day, test-embed-typing, test-editing-feel, test-table-links, test-friction and test-r27b: all exit 0.
+- test-s1208-ss: 63 checks, none failed.
+  - Its first run in this round did not load: a new `header` name clashed with one declared earlier, and my rename then also rewrote the class name `.workspace-tab-header`.
+  - Both are fixed, and I ran `node --check` on the file by hand before the rerun.
+
+### Lines in r1
+
+- `editor/tables.ts`: +66 / −27.
+- Tests: tables.test.ts +50 / −1, test-s1208-ss.mjs +85, test-bases-fit.mjs ±3.
+- Round total for app sources: +186 / −19 (net +167) in the same 7 files.
+- Tracked screenshots were restored after each job.
+
+### Real-app checks (private headless sway, final code)
+
+- **Compact table `|a|b|` (r1-01):** typing `Z` after `x` and pressing Escape padded the table on disk to `| xZ  | y   |`. Ctrl+Z gave `| x  | y   |`, and Ctrl+Shift+Z gave back `| xZ  | y   |`.
+- **Hand-written table:** typing `3` in `12` and pressing Ctrl+Z kept the cell. A click on the paragraph below, directly or after clicking the `Running` cell, left the file byte for byte as written (`cmp`).
+- **Split, held press (r1-02):** with a cell focused in the left pane, a press held on the right pane's tab header made the right pane active. The left note did not take the keyboard back (focus on the page, as on bce0f076 when a tab header is pressed), and the cell was left.
+- **Harness note:** in one attempt the release was never sent, because `in.sh` read a chained `up` as a screenshot geometry. The tab drag the press had started then stayed open, and the page's hover tracking stopped at the root until the app was restarted. A real pointer always releases, so this is not counted as a finding. On a fresh app, the clean sequence was checked again:
+  - while held, the right pane was active, the focus was on the page and the cell was closed;
+  - on release, the click activated the right tab, and its note got the keyboard as a tab click does;
+  - no drag ghost was left, and hover reached the table's cells again;
+  - a key typed then went into that note (then undone), and the left table's file stayed unchanged.

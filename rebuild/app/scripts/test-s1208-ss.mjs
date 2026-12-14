@@ -18,6 +18,9 @@
 //    up to 320px, instead of header-sized with names and links cut short.
 // 7. A table cell left by Escape or a click re-pads the table's source, as Tab does;
 //    Ctrl+Z still undoes the typing.
+// Review r1: padding goes around a cell's text (compact and unevenly padded cells keep their
+// undo and redo); an edit undone before leaving leaves the table as written; a cell left for
+// another pane does not take that pane's activation back.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, key, press, chord, click, point, move, check }) => {
@@ -129,6 +132,60 @@ await withBrowser(async ({ send, run, key, press, chord, click, point, move, che
   await sleep(200);
   // (Leaving forward from a table that ends the note adds the blank line under it, as before.)
   check((await doc()).startsWith(HAND), `a cell left as it was keeps a hand-written table as written (${JSON.stringify(await doc())})`);
+
+  // --- Review r1: a compact or unevenly padded cell left by Escape or a click is padded around its text, so
+  //     Ctrl+Z still takes the typing away and Ctrl+Shift+Z gives it back ---
+  const setDoc = (text) => run((text) => ws.view.dispatch({ changes: { from: 0, to: ws.view.state.doc.length, insert: text }, selection: { anchor: text.length } }), text);
+  const cellIn = (text, pane = '.workspace-tabs.mod-active') => run(([text, pane]) => {
+    const td = [...document.querySelector(pane).querySelectorAll('.cm-table-widget td')].find((td) => td.textContent.trim() === text);
+    const r = td.getBoundingClientRect();
+    return { x: r.x + r.width - 4, y: r.y + r.height / 2 };
+  }, [text, pane]);
+  const paraPoint = () => run(() => { const pos = ws.view.state.doc.toString().indexOf('para'); const c = ws.view.coordsAtPos(pos + 2); return { x: c.left, y: (c.top + c.bottom) / 2 }; });
+  const tableLines = (text) => text.split('\n').filter((l) => l.includes('|'));
+  const cellsOf = (text) => tableLines(text).filter((_, i) => i !== 1).map((l) => l.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map((c) => c.trim()));
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  for (const [label, text] of [['compact', '|a|b|\n|---|---|\n|x|y|\n\npara\n'], ['unevenly padded', '| a | b |\n|---|---|\n|  x| y |\n\npara\n']]) {
+    for (const leaveBy of ['Escape', 'a click below']) {
+      await setDoc(text);
+      await sleep(600);
+      await click(await cellIn('x'));
+      await sleep(150);
+      await press('End');
+      await type('Z');
+      await sleep(150);
+      if (leaveBy === 'Escape') await press('Escape'); else await click(await paraPoint());
+      await sleep(250);
+      const padded = await doc();
+      const lines = tableLines(padded);
+      check(cellsOf(padded)[1][0] === 'xZ' && lines.every((l) => l.length === lines[0].length), `${label} cell left by ${leaveBy}: the table is padded (${JSON.stringify(padded)})`);
+      await chord('z');
+      await sleep(200);
+      check(same(cellsOf(await doc()), cellsOf(text)), `${label} cell left by ${leaveBy}: Ctrl+Z takes the typed Z away (${JSON.stringify(await doc())})`);
+      await redo();
+      await sleep(200);
+      check(cellsOf(await doc())[1][0] === 'xZ', `${label} cell left by ${leaveBy}: Ctrl+Shift+Z gives it back (${JSON.stringify(await doc())})`);
+    }
+  }
+
+  // --- Review r1: an edit undone before leaving leaves the table as written, also after a move to another cell ---
+  const HAND2 = '| Habit | Days |\n|---|---|\n| Running | 12 |\n\npara\n';
+  for (const via of ['', 'another cell, then ']) {
+    await setDoc(HAND2);
+    await sleep(600);
+    await click(await cellIn('12'));
+    await sleep(150);
+    await press('End');
+    await type('3');
+    await sleep(150);
+    await chord('z');
+    await sleep(200);
+    check(await focus() === 'cell' && (await doc()) === HAND2, `Ctrl+Z in the cell undoes the typing and keeps the cell (${await focus()}, ${JSON.stringify(await doc())})`);
+    if (via) { await click(await cellIn('Running')); await sleep(150); }
+    await click(await paraPoint());
+    await sleep(250);
+    check(await doc() === HAND2, `typed, undone, then ${via}a click below: the table is as written, byte for byte (${JSON.stringify(await doc())})`);
+  }
 
   // --- 2. A board drawn under the open quick switcher leaves it the keyboard ---
   const BOARD = 'SS/Board.canvas';
@@ -275,4 +332,32 @@ await withBrowser(async ({ send, run, key, press, chord, click, point, move, che
   check(opened > 0 && opened < 3000, `a ${rowsN}-row base opens and paints in ${opened.toFixed(0)}ms`);
   const large = await whole('file.name');
   check(large.length > 0 && large.every((c) => !c.cut && c.text_px <= c.width), `its name column fits the first rows (${JSON.stringify(large.slice(0, 2))})`);
+
+  // --- Review r1: leaving a cell for another pane (pressing its tab header) keeps that pane active ---
+  await run(() => ws.open('SS/Table.md'));
+  await until(() => run(() => ws.active.path === 'SS/Table.md' && !!ws.view));
+  await setDoc(HAND2);
+  await sleep(300);
+  await run(() => ws.split());
+  await until(() => run(() => document.querySelectorAll('.workspace-tabs').length === 2));
+  await run(() => ws.open('SS/Embeds.md'));
+  await sleep(400);
+  const panes = await run(() => [...document.querySelectorAll('.workspace-tabs')].map((el) => el.querySelector('.cm-table-widget') ? 'table' : 'other'));
+  check(panes.includes('table') && panes.includes('other'), `two panes, one showing the table (${JSON.stringify(panes)})`);
+  const paneOf = () => run(() => { const el = document.activeElement?.closest('.workspace-tabs'); const active = document.querySelector('.workspace-tabs.mod-active'); return { focus: el ? (el.querySelector('.cm-table-widget') ? 'table' : 'other') : 'none', active: active?.querySelector('.cm-table-widget') ? 'table' : 'other' }; });
+  const tableCell = await run(() => { const pane = [...document.querySelectorAll('.workspace-tabs')].find((el) => el.querySelector('.cm-table-widget')); const td = [...pane.querySelectorAll('.cm-table-widget td')].find((td) => td.textContent.trim() === '12'); const r = td.getBoundingClientRect(); return { x: r.x + r.width - 4, y: r.y + r.height / 2 }; });
+  await click(tableCell);
+  await sleep(200);
+  check(await focus() === 'cell' && (await paneOf()).active === 'table', `a click in the table's cell makes its pane active (${JSON.stringify(await paneOf())})`);
+  const otherTab = await run(() => { const pane = [...document.querySelectorAll('.workspace-tabs')].find((el) => !el.querySelector('.cm-table-widget')); const r = pane.querySelector('.workspace-tab-header.is-active').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...otherTab });
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...otherTab, button: 'left', buttons: 1, clickCount: 1 });
+  await sleep(300);
+  const held = await paneOf();
+  check(held.active === 'other' && held.focus !== 'table', `pressing the other pane's tab header, held: that pane stays active, the table's note does not take the keyboard back (${JSON.stringify(held)})`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...otherTab, button: 'left', buttons: 0, clickCount: 1 });
+  await sleep(300);
+  const released = await paneOf();
+  check(released.active === 'other' && released.focus !== 'table', `released: the other pane is still the active one (${JSON.stringify(released)})`);
+  check(await run(() => !document.querySelector('.cm-table-widget .cm-table-cell')), 'the table cell was left');
 });
