@@ -1889,8 +1889,11 @@ fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
     };
     // A body with a capture but no due time that can be read (a save cut off while retiring its
     // times) is due at once (S1208 SF review r27): it is published at this pass, under its capture,
-    // before a later save can clear the slot.
-    let due = read_clock_file(dir, "pending.due").ok().flatten().unwrap_or(captured);
+    // before a later save can clear the slot. The recording clock is then left as it was (review
+    // r28): this early pass is not a capture of the interval, so the next save is recorded as it
+    // would have been.
+    let read_due = read_clock_file(dir, "pending.due").ok().flatten();
+    let due = read_due.unwrap_or(captured);
     if now < due {
         return Ok(());
     }
@@ -1910,7 +1913,9 @@ fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
     // merge): an older snapshot with the same text expires first.
     if text.len() as u64 <= policy.max_note_bytes && find_since(dir, captured, text.as_bytes())?.is_none() {
         write_text_snap(dir, captured, &text)?;
-        write_clock(dir, now)?;
+        if read_due.is_some() {
+            write_clock(dir, now)?;
+        }
     }
     clear_pending(dir)?;
     Ok(())
@@ -8268,6 +8273,44 @@ mod tests {
         maintain(&store, 1600, &Policy { retention_ms: 500, ..policy }).unwrap();
         assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{:?}", files_under(&hist.path));
         assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{:?}", files_under(&hist.path));
+    }
+
+    /// S1208 SF review r28 (Linux): the same cut-off save, then a pass before the old due time
+    /// (1485). The pass publishes the old body under its capture but leaves the recording clock at
+    /// 1000, so the next save (B, 1505) is due and becomes a snapshot of its own, as on main, before
+    /// the save after it (C, 1510) goes into the pending slot.
+    #[cfg(not(windows))]
+    #[test]
+    fn an_early_pass_on_a_capture_only_body_never_delays_the_next_save_on_linux() {
+        use std::os::unix::fs::PermissionsExt;
+        let vault = tmp_dir("fr-earlypass-v");
+        let hist = tmp_dir("fr-earlypass-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let folder = hist.path.join("notes").join("A.md");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("clock"), "1000").unwrap();
+        fs::write(folder.join("1100.snap"), "other\n").unwrap();
+        fs::write(folder.join("pending.snap"), "old\n").unwrap();
+        fs::write(folder.join("pending.at"), "1400").unwrap();
+        fs::write(folder.join("pending.due"), "1500").unwrap();
+        let at = folder.clone();
+        crate::fsutil::on_step(
+            "due-retired",
+            Some(Box::new(move |_| fs::set_permissions(&at, fs::Permissions::from_mode(0o555)).unwrap())),
+        );
+        let policy = Policy { interval_ms: 500, ..fast() };
+        let saved = record(&store, "A.md", None, "new\n", 1450, &policy);
+        crate::fsutil::on_step("due-retired", None);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(saved.is_err(), "{:?}", files_under(&hist.path));
+        maintain(&store, 1485, &policy).unwrap();
+        assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{:?}", files_under(&hist.path));
+        record(&store, "A.md", None, "B\n", 1505, &policy).unwrap();
+        record(&store, "A.md", None, "C\n", 1510, &policy).unwrap();
+        maintain(&store, 1515, &policy).unwrap();
+        assert_eq!(snapshots_holding(&folder, "B\n"), vec![1505], "{:?}", files_under(&hist.path));
+        assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "C\n");
     }
 
     /// S1208 SF review r24 (Linux): a claim a stopped merge left, which cannot be kept whole (a

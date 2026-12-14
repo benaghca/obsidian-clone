@@ -3734,7 +3734,58 @@ the behaviour asked for.
 
 No action. r27 changes one line of behaviour and extends one test.
 
+## Review r28 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r28.md` (static, of 340d0f2e). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 394 passed, 0 failed, 7 ignored; r27's 400 test names plus the new Linux test (401); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: an early pass delayed the next save (Linux)
+
+`promote_one` (Linux) still publishes a body with a capture but no usable due time at once (r27).
+It no longer writes the recording clock when it does. The clock is written, as on main, only when
+the body's own due time was read and reached. An early pass is not a capture of the interval, so
+the next save is recorded exactly as main would record it. The same applies to a due record that
+cannot be read.
+
+This follows the review's first suggestion: publish the recovered body and leave the recording
+clock as it was.
+
+Test (Linux, run): `an_early_pass_on_a_capture_only_body_never_delays_the_next_save_on_linux`.
+This is the review's sequence:
+1. The clock is 1000 and the interval 500. A snapshot with other text sits at 1100. The pending
+   body is captured at 1400, with its due time at 1500.
+2. A save at 1450 is cut off after the due record is removed.
+3. A pass at 1485 publishes the old text at 1400.
+4. B is saved at 1505, then C at 1510, and a pass runs at 1515.
+
+At the end, B is a snapshot at 1505, the old text is still at 1400, and C is pending. Before the
+fix, the pass set the clock to 1485, B went into the pending slot, and C replaced it.
+
+The "save before any maintenance pass" window was judged equivalent to main, and this fix does
+not touch it.
+
+### Nit: size
+
+No action. r28 changes three lines of behaviour and adds one test.
+
 ## Line counts
+
+Review r28 commit against 340d0f2e (`git diff --numstat 340d0f2e -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 3 | 1 |
+| `src-tauri/src/history.rs` (tests included) | 46 | 3 |
+| **total** | **49** | **4** |
+
+Net +45 for r28 (one new Linux test; an early promotion leaves the recording clock as it was), plus this notes file.
 
 Review r27 commit against 6fe17abf (`git diff --numstat 6fe17abf -- rebuild/app`):
 
