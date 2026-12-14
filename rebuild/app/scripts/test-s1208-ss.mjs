@@ -100,11 +100,11 @@ await withBrowser(async ({ send, run, key, press, chord, click, point, move, che
   // Ctrl+Z first takes back leaving the cell (the re-pad is an undo step of its own, as Tab's is): the source is
   // exactly as typed, the caret back in the cell. Further Ctrl+Z take the typing away; Ctrl+Shift+Z gives every
   // step back, exactly (S1208 SS review r2).
+  // The table ends the note: the re-pad and the line breaks Escape adds under it are one undo step (review r3).
   const afterEscape = await doc();
-  let back = 0;
-  while ((await doc()) !== typed && back < 3) { await chord('z'); await sleep(150); back++; }
-  check(await doc() === typed && await focus() === 'cell', `Ctrl+Z takes back leaving the cell: the source as typed, the caret in the cell (${back} steps, ${await focus()}: ${JSON.stringify(await doc())})`);
-  let steps = back;
+  await chord('z'); await sleep(150);
+  check(await doc() === typed && await focus() === 'cell', `one Ctrl+Z takes back leaving the cell: the source as typed, the caret in the cell (${await focus()}: ${JSON.stringify(await doc())})`);
+  let steps = 1;
   while ((await doc()).includes('Ops') && steps < 12) { await chord('z'); await sleep(150); steps++; }
   const undone = await doc();
   check(!undone.includes('Ops') && undone.includes('Ship notes'), `then Ctrl+Z undoes the typing (${steps} steps: ${JSON.stringify(undone)})`);
@@ -203,6 +203,99 @@ await withBrowser(async ({ send, run, key, press, chord, click, point, move, che
     const again = [];
     for (let i = 0; i < 3; i++) { await redo(); await sleep(200); again.push(await doc()); }
     check(same(again, [pasted, typedDoc, padded]), `pasted table, left by ${leaveBy}: Ctrl+Shift+Z three times gives each back, exactly (${JSON.stringify(again)})`);
+  }
+
+  // --- Review r3: leaving an edited table that ends the note (Escape, or an arrow out of its last cell) is one undo
+  //     step: the re-pad and the line breaks added under the table go together ---
+  for (const [end, label] of [['', 'no final newline'], ['\n', 'one final newline']]) {
+    for (const exit of ['Escape', 'ArrowRight']) {
+      const text = '|a|b|\n|---|---|\n|x|y|' + end;
+      await setDoc(text);
+      await sleep(600);
+      await click(await cellIn('y'));
+      await sleep(150);
+      await press('End');
+      await type('Z');
+      await sleep(150);
+      const typedDoc = await doc();
+      await press(exit);
+      await sleep(250);
+      const left = await doc();
+      check(left === '| a   | b   |\n| --- | --- |\n| x   | yZ  |\n\n', `table at the end (${label}) left by ${exit}: padded, the line breaks added (${JSON.stringify(left)})`);
+      await chord('z');
+      await sleep(200);
+      check(await doc() === typedDoc && await focus() === 'cell', `table at the end (${label}) left by ${exit}: one Ctrl+Z gives back the source as typed, the caret in the cell (${await focus()}: ${JSON.stringify(await doc())})`);
+      await chord('z');
+      await sleep(200);
+      check(await doc() === text, `table at the end (${label}) left by ${exit}: the next Ctrl+Z takes the typing away, exactly (${JSON.stringify(await doc())})`);
+      await redo(); await sleep(200);
+      await redo(); await sleep(200);
+      check(await doc() === left, `table at the end (${label}) left by ${exit}: two Ctrl+Shift+Z give back the left table, exactly (${JSON.stringify(await doc())})`);
+    }
+  }
+
+  // --- Review r3: a cell changed from disk while another cell is open (and not typed in) is not an edit to re-pad:
+  //     leaving keeps the source as it came from disk, and a redo pending elsewhere in the note survives ---
+  {
+    const OUT = 'SS/Outside.md';
+    const first = 'para one\n\n|a|b|\n|---|---|\n|x|y|\n\nend\n';
+    const outside = 'para one\n\n|a|b|\n|---|---|\n|x|w|\n\nend\n';
+    await run(async ([path, text]) => { const { api } = await import('/src/api.ts'); await api.createNote(path, text); await ws.vault.refreshFiles(); await ws.open(path); }, [OUT, first]);
+    await until(() => run(() => ws.active.path === 'SS/Outside.md' && !!document.querySelector('.workspace-tabs.mod-active .cm-table-widget')));
+    await sleep(300);
+    const endOfPara = await run(() => { const c = ws.view.coordsAtPos(ws.view.state.doc.toString().indexOf('para one') + 8); return { x: c.right + 2, y: (c.top + c.bottom) / 2 }; });
+    await click(endOfPara);
+    await sleep(150);
+    await type('Q');
+    await sleep(150);
+    await chord('z');
+    await sleep(1500);
+    check(await doc() === first, `typed in the paragraph and undone, a redo pending (${JSON.stringify(await doc())})`);
+    await click(await cellIn('x'));
+    await sleep(300);
+    check(await focus() === 'cell', `a click in a cell edits it (${await focus()})`);
+    await run(async ([path, text]) => { const { api } = await import('/src/api.ts'); await api.writeNote(path, text); await ws.editors.reload(path); }, [OUT, outside]);
+    await until(async () => (await doc()) === outside, 40);
+    check(await doc() === outside, `the other cell changes from disk while the cell is open (${JSON.stringify(await doc())})`);
+    const endPoint = await run(() => { const c = ws.view.coordsAtPos(ws.view.state.doc.toString().indexOf('end') + 1); return { x: c.left, y: (c.top + c.bottom) / 2 }; });
+    await click(endPoint);
+    await sleep(300);
+    check(await doc() === outside, `leaving the untouched cell keeps the source as it came from disk, not re-padded (${JSON.stringify(await doc())})`);
+    await redo();
+    await sleep(300);
+    check(await doc() === outside.replace('para one', 'para oneQ'), `the redo pending in the paragraph still works (${JSON.stringify(await doc())})`);
+    await run(() => ws.open('SS/Table.md'));
+    await until(() => run(() => ws.active.path === 'SS/Table.md'));
+    await sleep(300);
+  }
+
+  // --- Review r3 (partial undo): typing in one cell, then in another of the same table, then undoing the second:
+  //     what the undo left is where the visit starts from, so leaving does not re-pad (that would drop the
+  //     redo); the first cell's typing stays as typed until the next edit or Tab ---
+  {
+    const text = '|a|b|\n|---|---|\n|x|y|\n\npara\n';
+    await setDoc(text);
+    await sleep(600);
+    await click(await cellIn('x'));
+    await sleep(150);
+    await press('End');
+    await type('Z');
+    await sleep(600);
+    await click(await cellIn('y'));
+    await sleep(600);
+    await press('End');
+    await type('W');
+    await sleep(150);
+    await chord('z');
+    await sleep(200);
+    const partial = await doc();
+    check(partial === '|a|b|\n|---|---|\n|xZ|y|\n\npara\n', `Ctrl+Z takes the second cell's typing away (${JSON.stringify(partial)})`);
+    await click(await paraPoint());
+    await sleep(300);
+    check(await doc() === partial, `leaving after the partial undo keeps the source as the undo left it (${JSON.stringify(await doc())})`);
+    await redo();
+    await sleep(200);
+    check(await doc() === '|a|b|\n|---|---|\n|xZ|yW|\n\npara\n', `and Ctrl+Shift+Z still gives back the second cell's typing (${JSON.stringify(await doc())})`);
   }
 
   // --- Review r1: an edit undone before leaving leaves the table as written, also after a move to another cell ---

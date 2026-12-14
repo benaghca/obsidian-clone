@@ -5,7 +5,7 @@
 import { acceptCompletion, closeCompletion, completionStatus, currentCompletions, moveCompletionSelection, selectedCompletionIndex } from "@codemirror/autocomplete";
 import { defaultKeymap, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
-import { ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, Transaction } from "@codemirror/state";
+import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, Transaction } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { h } from "../shell/dom";
@@ -70,6 +70,8 @@ export const tableSource = StateField.define<number | null>({
 });
 
 const tableDOM = new WeakMap<HTMLElement, (widget: TableWidget) => void>();
+/** A change typed in a table cell (the only kind that makes a re-pad due when the cell is left). */
+const cellEdit = Annotation.define<boolean>();
 const tableSync = new WeakMap<EditorView, Set<(u?: ViewUpdate) => void>>();
 
 /** The keys a [[ menu on screen takes in a cell; the layout is read only for these (never while typing). */
@@ -98,8 +100,13 @@ export class TableWidget extends BlockWidget {
     let visit: string | null = null;
     /** Whether the cell editor has the keyboard (kept when its DOM is taken out of the page while focused). */
     let owned = false;
-    /** An undo or redo changed the table: what it left is the visit's starting point, not an edit to re-pad. */
-    let rebase = false;
+    /**
+     * A change not typed in a cell (an undo or redo, an outside edit from disk or another window, a re-pad) came
+     * in: if it changed this table, what it left is where the visit starts from, not an edit to re-pad. `seen` is
+     * the table's text at the last sync, to tell whether it did (an undo elsewhere in the note leaves it alone).
+     */
+    let foreign = false;
+    let seen = "";
     const start = () => view.posAtDOM(dom);
     const cellPos = (td: HTMLElement) => {
       const row = (td.parentElement as HTMLTableRowElement).rowIndex;
@@ -111,44 +118,50 @@ export class TableWidget extends BlockWidget {
       return start() + lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + offset;
     };
     /**
-     * Re-pad the table's source as the caret leaves its cells (Escape, an arrow out, a click elsewhere), as Tab
-     * and Enter do: the row stayed padded wider in the source (S1208 SS; Obsidian keeps a table aligned however a
+     * The re-pad due as the caret leaves the table's cells (Escape, an arrow out, a click elsewhere), as Tab and
+     * Enter re-pad: the row stayed padded wider in the source (S1208 SS; Obsidian keeps a table aligned however a
      * cell is left). Only the padding changes, and it is an undo step of its own, as Tab's re-pad is: Ctrl+Z
-     * first takes the padding away (the caret back in the cell), then the typing. Kept out of the history, its
+     * first takes back the leaving (the caret back in the cell), then the typing. Kept out of the history, its
      * insertions would outlive an older edit undone around them (the paste that made the table), leaving stray
-     * pipes and spaces in the note (S1208 SS review r2). Only a visit that left the table changed re-pads it: a
-     * cell clicked and left as it was, or an edit undone before leaving, leaves the file alone; an undo or redo
-     * is never a reason to re-pad. Returns the table's length afterwards.
+     * pipes and spaces (review r2). Only typing in this visit's cells makes it due: a cell left as it was, an edit
+     * undone before leaving, or a change from elsewhere (disk, another window) leaves the file alone (review r3).
+     * Ends the visit. The changes are in the document as it is; null when none is due.
      */
-    const realign = () => {
+    const padding = () => {
       const was = visit;
       visit = null;
-      if (!dom.isConnected) return widget.text.length;
+      if (!dom.isConnected) return null;
       const from = start(), text = widget.text, { state } = view;
-      if (was === null || was === text) return text.length;
-      if (state.readOnly || state.facet(readingMode) || state.sliceDoc(from, from + text.length) !== text) return text.length;
+      if (was === null || was === text) return null;
+      if (state.readOnly || state.facet(readingMode) || state.sliceDoc(from, from + text.length) !== text) return null;
       const after = formatTable(parseTable(text));
       const changes = padChanges(from, text, after);
-      if (!changes?.length) return text.length;
-      view.dispatch({ changes, annotations: isolateHistory.of("full") });
-      return after.length;
+      return changes?.length ? { changes, length: after.length } : null;
+    };
+    const realign = () => {
+      const pad = padding();
+      if (pad) view.dispatch({ changes: pad.changes, annotations: isolateHistory.of("full") });
     };
     const leave = (dir: number) => {
       const from = start();
-      const end = from + realign();
+      const pad = padding();
       // Leaving forward from a table that ends the note (only blank lines, or none, after it) puts
       // the caret at the start of the line after the first blank line, adding the line breaks the
       // note's end lacks for that (two after a bare table, one after a single final newline).
       // The end of the table's last line is inside its drawn source, where the next keys would edit
       // pipes and cells out of sight; and a line right under a table is one more row of it.
+      // The re-pad and those line breaks are one change, so one Ctrl+Z takes back the leaving (review r3).
       const { doc } = view.state;
-      const at = Math.min(end, doc.length);
+      const shift = pad ? pad.length - widget.text.length : 0;
+      const at = Math.min(from + widget.text.length, doc.length);
+      const end = at + shift;
       const tail = dir > 0 ? doc.sliceString(at) : null;
       const last = tail !== null && /^[ \t\n]*$/.test(tail);
       const second = last ? tail.indexOf("\n", tail.indexOf("\n") + 1) : -1;
       const insert = last && second < 0 ? (tail.includes("\n") ? "\n" : "\n\n") : "";
-      const anchor = dir < 0 ? Math.max(0, from - 1) : !last ? end + 1 : second >= 0 ? at + second + 1 : doc.length + insert.length;
-      view.dispatch({ changes: insert ? { from: doc.length, insert } : [], selection: { anchor } });
+      const anchor = dir < 0 ? Math.max(0, from - 1) : !last ? end + 1 : second >= 0 ? end + second + 1 : doc.length + shift + insert.length;
+      const changes = [...(pad?.changes ?? []), ...(insert ? [{ from: doc.length, to: doc.length, insert }] : [])];
+      view.dispatch({ changes, selection: { anchor }, annotations: pad ? isolateHistory.of("full") : undefined });
       dismissedAt = anchor;
       view.focus();
       sync();
@@ -173,10 +186,11 @@ export class TableWidget extends BlockWidget {
     };
     const sync = () => {
       if (!dom.isConnected) return;
-      if (rebase) {
-        rebase = false;
-        if (visit !== null) visit = widget.text;
+      if (foreign) {
+        foreign = false;
+        if (visit !== null && widget.text !== seen) visit = widget.text;
       }
+      seen = widget.text;
       const { state } = view;
       if (inner && inner.state.facet(autoConvertHTML) !== state.facet(autoConvertHTML)) {
         syncing = true;
@@ -323,7 +337,7 @@ export class TableWidget extends BlockWidget {
               const changes: { from: number; to: number; insert: string }[] = [];
               tr.changes.iterChanges((f, t, _f, _t, insert) => changes.push({ from: at + f, to: at + t, insert: insert.toString() }));
               const s = tr.state.selection.main;
-              view.dispatch({ changes, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.annotation(Transaction.userEvent) ?? (tr.docChanged ? "input.type" : "select"), annotations: tr.docChanged ? undefined : isolateHistory.of("after") });
+              view.dispatch({ changes, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.annotation(Transaction.userEvent) ?? (tr.docChanged ? "input.type" : "select"), annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
             }
           },
         });
@@ -334,10 +348,8 @@ export class TableWidget extends BlockWidget {
       if (editing) inner.focus();
     };
     const schedule = (u?: ViewUpdate) => {
-      if (u?.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) {
-        dismissedAt = null;
-        if (u.docChanged) rebase = true;
-      }
+      if (u?.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) dismissedAt = null;
+      if (u?.transactions.some((tr) => tr.docChanged && !tr.annotation(cellEdit))) foreign = true;
       if (range && u?.docChanged) {
         const old = range;
         let within = true;

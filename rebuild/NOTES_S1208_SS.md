@@ -255,3 +255,83 @@ The paste went, but the outer pipes and spaces the re-pad had inserted stayed in
 - `editor/tables.ts`: +23 / −9.
 - Tests: tables.test.ts +53 / −27, test-s1208-ss.mjs +51 / −14.
 - Round total for app sources against bce0f076: +201 / −20 (net +181).
+
+## Review r3 fixes
+
+Review r3 (`REVIEW_SS_r3.md`, FAIL) found two should-fixes and one nit, all in `editor/tables.ts`. The r2 findings were confirmed fixed.
+
+### Should-fix 1: one keyboard exit made two undo steps at the end of the note
+
+Leaving a table that ends the note (Escape, or an arrow out of its last cell) re-padded the table as one isolated history event. It then added the line breaks under the table as a second one. Ctrl+Z first removed only the line breaks and left the table padded.
+
+**Fix:** `leave()` now asks `padding()` for the re-pad's changes without dispatching them. It sends those and the line breaks as one change, with the caret move, as one isolated undo step. One Ctrl+Z gives back the source as typed, with the caret in the cell. The click-away path (`realign()`) is unchanged: it adds no line breaks.
+
+### Should-fix 2: a change from outside the cell could make leaving an untouched cell re-pad, and drop a pending redo
+
+The visit compared the table with its text at entry, and only an undo or redo reset that starting point. A reload from disk or from another window that changed a different cell therefore counted as an edit to re-pad. Since r2 the re-pad is in history, so it also cleared a redo pending elsewhere.
+
+**Fix:** edits typed in a cell are now marked when they reach the note (a `cellEdit` annotation). Any other document change that alters this table becomes the visit's new starting point. That covers undo, redo, a disk reload, another window and Tab's re-pad. Only typing in the cells makes a re-pad due. This one rule replaces r2's undo/redo-only `rebase`.
+
+### Nit: rebasing was document-wide
+
+The new rule only rebases when the table's own text changed since the last sync (`seen`). An undo elsewhere in the note, with the caret left in the table, no longer resets the visit.
+
+**Intended behaviour after a partial undo:**
+1. Type in cell A, click cell B of the same table, type there, then undo B's typing.
+2. The undo leaves A's typing in place, and that state becomes the visit's starting point.
+3. Leaving now does not re-pad. A re-pad would be a new edit, which would drop B's redo.
+4. A's typing stays as typed until the next edit in the table, or Tab, re-pads it.
+
+The browser test checks this, and so did the real app.
+
+### Regression tests (`scripts/test-s1208-ss.mjs`, real keys and presses, exact documents)
+
+- **Table at the end of the note,** with no final newline and with one, left by Escape and by ArrowRight from its last cell:
+  - the left table is exactly `| a   | b   |\n| --- | --- |\n| x   | yZ  |\n\n`;
+  - one Ctrl+Z gives back the typed source with the caret in the cell, and the next gives back the original;
+  - two Ctrl+Shift+Z give back the left table.
+- **Section 7** (the "Insert table" table at the end of the note) now requires exactly one Ctrl+Z to get back to the typed source.
+- **Change from disk:**
+  - a note with a paragraph and a table; typing `Q` in the paragraph and undoing it leaves a redo pending;
+  - clicking cell `x` without typing; `api.writeNote` then `ws.editors.reload()` (the real reload path: outside history, keeping disjoint undo and redo) change cell `y` to `w`;
+  - clicking the last paragraph keeps the source exactly as it came from disk, and Ctrl+Shift+Z still gives back `Q`.
+- **Partial undo:** the sequence above, with exact documents.
+- **On ce876866's `tables.ts`** (swapped in by the gated job, restored and compared with `cmp`): 11 checks fail.
+  - The first Ctrl+Z left the padded table at the end of the note, for all four end-of-note cases and section 7.
+  - Leaving after the disk change re-padded the table, and the redo was gone.
+  - The partial-undo check passes there too, since r2 already rebased on an undo; it records the intended behaviour.
+- **On the final code (gated, one at a time):**
+  - tsc exit 0, and vitest passes 150 files, 2309 tests.
+  - test-s1208-ss: 100 checks, none failed.
+  - test-rw-day, test-embed-typing, test-editing-feel, test-table-links, test-friction and test-r27b: all exit 0.
+  - Tracked screenshots were restored after the job.
+
+### Real-app checks (private headless sway, final code, real hover, clicks and typing)
+
+- **Should-fix 1:** `Inbox/Eof table.md` held `|a|b|\n|---|---|\n|x|y|`, with no final newline. Hover and click `y`, End, type `Z`:
+  - **Escape:** the editor and the disk read `| a   | b   |\n| --- | --- |\n| x   | yZ  |\n\n`. One Ctrl+Z gave `|a|b|\n|---|---|\n|x|yZ|` with the caret in the cell, and the next gave the original. Two Ctrl+Shift+Z gave back the left table, and two Ctrl+Z took it back to the original on disk too.
+  - **ArrowRight from the last cell (r3-01):** the same exact states.
+- **Should-fix 2 (r3-02):** `Inbox/Outside table.md`:
+  1. Typed `Q` at the end of `para one` and undid it; the disk was unchanged.
+  2. Clicked cell `x` without typing.
+  3. Changed `|x|y|` to `|x|w|` in the file on disk. The open note took it in and the cell stayed open.
+  4. Clicked the `end` line. The note and the disk stayed exactly `…|x|w|…`, not re-padded.
+  5. Ctrl+Shift+Z gave back `Q`, and that was saved.
+- **Partial undo:** typing `Z` in `x`, clicking `y`, typing `W`, then Ctrl+Z gave `|xZ|y|`. A click below left that unchanged, on disk too, and Ctrl+Shift+Z gave back `|xZ|yW|`.
+
+### Found while checking (pre-existing, logged, not fixed)
+
+A table that ends the note, with no final newline, shows two related problems.
+- **Steps:**
+  1. Click below the table.
+  2. The caret goes to the end of the table's last line, inside its drawn source, and no cell opens. Typed keys change nothing.
+  3. Click a cell, click it a second time, and type: the keys go nowhere either.
+- **Not from this round:** the same steps behave identically with bce0f076's `tables.ts` in the real app. A bisect across 4158c9ae, 91ab2d7a, ce876866 and the final code found no change in this behaviour.
+- **Fine elsewhere:** in Chromium, and on a table followed by a paragraph, two clicks on a cell then typing work.
+- **Not fixed:** it is the table editor's handling of a caret at the end of a drawn table's source, and the brief asks for a small fix.
+
+### Lines in r3
+
+- `editor/tables.ts`: +40 / −28.
+- Tests: test-s1208-ss.mjs +97 / −4.
+- Round total for app sources against bce0f076: +217 / −24 (net +193).

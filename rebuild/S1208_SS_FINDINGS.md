@@ -115,7 +115,7 @@ Obsidian: SR found that Obsidian keeps a table aligned however a cell is left.
 
 **Fix (`editor/tables.ts`):** leaving a cell by Escape, an arrow or a click elsewhere re-pads the table.
 - Only padding changes: `padChanges` compares each cell between pipes and changes the middle that differs, so typed text is never rewritten. If the table's shape would change, it does nothing.
-- The re-pad is an undo step of its own, as Tab's re-pad already was. Ctrl+Z first takes back the leaving (the source as typed, the caret back in the cell), then the typing. Undo and redo give back each exact source, also past the edit that made the table (review r2). An undo or redo never causes a re-pad.
+- The re-pad is an undo step of its own, as Tab's re-pad already was. Ctrl+Z first takes back the leaving (the source as typed, the caret back in the cell), then the typing. Undo and redo give back each exact source, also past the edit that made the table (review r2). An undo or redo never causes a re-pad, nor does a change from disk or another window: only typing in the cells does (review r3). At the end of the note, the re-pad and the line breaks added under the table are one undo step.
 - Only a visit that changed the table re-pads it. A hand-written table such as `|---|---|`, clicked into and left as it was, keeps its source, so opening and reading a note never rewrites it.
 
 In the real app, Escape and a click away both left the source aligned. Ctrl+Z took `Ops` and then `Ada` away, and Ctrl+Shift+Z brought them back. After review r2 the first Ctrl+Z takes back the padding; see `NOTES_S1208_SS.md`, "Review r2 fixes".
@@ -146,6 +146,10 @@ As before this change, intermediate undo states can show uneven padding (for exa
     - Adding bases would also change "Rename file" (F2), which focuses a note's inline title for anything but a board or drawing. Left alone.
 13. **A board tab left nameless by a delete before fix 4 stays so in a restored layout** until it is closed (cosmetic, one-off).
 14. **SR item 7** (`|` or `#` typed in the `[[` menu) belongs to the open SN round: not re-checked or touched.
+15. **A table that ends the note (no final newline): after a click below it, typed keys change nothing** (pre-existing, found in review r3's checks; the same with bce0f076's `tables.ts`).
+    - Steps: click below such a table. The caret goes to the end of its last line, inside the drawn source, and no cell opens; typing does nothing.
+    - Clicking a cell twice and typing then loses the keys as well. In Chromium, and with a paragraph after the table, this works.
+    - Details are in `NOTES_S1208_SS.md`, "Review r3 fixes".
 
 ## Checked and fine
 
