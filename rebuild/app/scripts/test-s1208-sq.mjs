@@ -653,43 +653,56 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   // ---- Review r8.
   // Tango's disk changes in another order: the note's new path removed (reported), then the
   // workspace's folder move, then the watcher's report of that move, then a new note at the new
-  // path: the new note keeps its name, and the accepted name's failure is told.
-  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SQU/Uniform.md', 'Uniform.\n'); await ws.vault.refreshFiles(); });
-  const u0 = await newTitled('Uniform wait');
-  await slowRenames(1500, '', u0);
-  await clearNotices();
-  await blurTitle();
-  await run(async () => { const tab = ws.active; await ws.open('SQU/Uniform.md'); if (ws.active !== tab) throw new Error('the tab was not reused'); });
-  await titleEnd();
-  await typeKeys(' two');
-  await press('Enter');
-  await run(async () => {
-    const { api } = await import('/src/api.ts');
-    await api.renamePath('SQU', 'SQU2');
-    await api.deletePath('SQU2/Uniform.md', true);
-    ws.vault.onChanged('remove', ['SQU2/Uniform.md']);
-  });
-  await sleep(100);
-  await run(async () => { const { movedPath } = await import('/src/paths.ts'); await ws.followMove((p) => movedPath(p, 'SQU', 'SQU2')); });
-  await sleep(100);
-  await run(() => ws.vault.onChanged('rename', ['SQU', 'SQU2']));
-  await sleep(200);
-  await run(async () => {
-    const { api } = await import('/src/api.ts');
-    await api.createNote('SQU2/Uniform.md', 'Someone else.\n');
-    ws.vault.onChanged('create', ['SQU2/Uniform.md']);
-    await ws.vault.refreshFiles();
-  });
-  await sleep(2700);
-  await run(() => window.__sqUnpatch());
-  const uniform = await files(), uniformTold = await noticeText();
-  check(uniform.includes('SQU2/Uniform.md') && !uniform.some((f) => /Uniform two/.test(f)) && /Couldn't rename "Uniform" to "Uniform two"\..*could not be verified/.test(uniformTold), `the note's new path removed, then the workspace's folder move, then its watcher report: a new note there keeps its name, and the accepted name's failure is told (${JSON.stringify(uniform.filter((f) => /Uniform/.test(f)))}, notice "${uniformTold}")`);
+  // path: the new note keeps its name, and the accepted name's failure is told. (r10) The same with
+  // this window's file list still holding an older note at the new path as well as the source when
+  // the remove arrives (a list refresh lagging behind a peer's move).
+  for (const [F, G, stale] of [['SQU', 'SQU2', false], ['SQW', 'SQW2', true]]) {
+    await run(async (F) => { const { api } = await import('/src/api.ts'); await api.createNote(`${F}/Uniform.md`, 'Uniform.\n'); await ws.vault.refreshFiles(); }, F);
+    const u0 = await newTitled(`Uniform wait ${F}`);
+    await slowRenames(1500, '', u0);
+    await clearNotices();
+    await blurTitle();
+    await run(async (F) => { const tab = ws.active; await ws.open(`${F}/Uniform.md`); if (ws.active !== tab) throw new Error('the tab was not reused'); }, F);
+    await titleEnd();
+    await typeKeys(' two');
+    await press('Enter');
+    const listed = await run(async ({ F, G, stale }) => {
+      const { api } = await import('/src/api.ts');
+      if (stale) {
+        // An older note at the new path, listed here, then gone from disk without this window's list hearing of it.
+        await api.createNote(`${G}/Uniform.md`, 'Older.\n');
+        await ws.vault.refreshFiles();
+        await api.deletePath(G, true);
+      }
+      await api.renamePath(F, G);
+      await api.deletePath(`${G}/Uniform.md`, true);
+      const both = !!ws.vault.entry(`${F}/Uniform.md`) && !!ws.vault.entry(`${G}/Uniform.md`);
+      ws.vault.onChanged('remove', [`${G}/Uniform.md`]);
+      return both;
+    }, { F, G, stale });
+    await sleep(100);
+    await run(async ({ F, G }) => { const { movedPath } = await import('/src/paths.ts'); await ws.followMove((p) => movedPath(p, F, G)); }, { F, G });
+    await sleep(100);
+    await run(({ F, G }) => ws.vault.onChanged('rename', [F, G]), { F, G });
+    await sleep(200);
+    await run(async (G) => {
+      const { api } = await import('/src/api.ts');
+      await api.createNote(`${G}/Uniform.md`, 'Someone else.\n');
+      ws.vault.onChanged('create', [`${G}/Uniform.md`]);
+      await ws.vault.refreshFiles();
+    }, G);
+    await sleep(2700);
+    await run(() => window.__sqUnpatch());
+    const uniform = await files(), uniformTold = await noticeText();
+    const body = await run(async (G) => (await import('/src/api.ts')).api.readNote(`${G}/Uniform.md`).catch(() => null), G);
+    check((!stale || listed) && uniform.includes(`${G}/Uniform.md`) && /Someone else/.test(body ?? '') && !uniform.some((f) => /Uniform two/.test(f)) && /Couldn't rename "Uniform" to "Uniform two"\..*could not be verified/.test(uniformTold), `the note's new path removed, then the workspace's folder move, then its watcher report${stale ? ', with both paths still listed here' : ''}: a new note there keeps its name, and the accepted name's failure is told (listed both ${listed}, ${JSON.stringify(uniform.filter((f) => f.startsWith(G + '/')))}, notice "${uniformTold}")`);
+  }
 
   // ---- Review r9.
   // An old folder removed on disk while a name waits, then this window renames the note's folder to
-  // that now free name: the removal came before the move, so the name follows the note.
-  // The same with an old note of the same name removed, then this window moving the note into
-  // that folder.
+  // that now free name; or an old note of the same name removed, then this window moves the note
+  // into that folder. (r10) The pane can't tell this removal from Uniform's (the moved note itself),
+  // so the name is skipped with the "could not be verified" notice; the note and its tab follow.
   for (const [label, NOTE, setup, move, to] of [
     ['an old folder removed, then the note\'s folder renamed onto its name', 'Bravo',
       ['SQAct/Bravo.md', 'SQArc/Bravo.md', 'SQArc/Other.md'], 'SQArc', 'SQArc/Bravo two.md'],
@@ -723,7 +736,9 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
     await sleep(2500);
     await run(() => window.__sqUnpatch());
     const list = await files(), told = await noticeText(), tab = await run(() => ws.active.path);
-    check(list.includes(to) && !told && tab === to, `${label}: the waiting name follows the note (${JSON.stringify(list.filter((f) => f.includes(NOTE)))}, tab ${tab}, notice "${told}")`);
+    const moved = to.replace(' two.md', '.md');
+    const skipped = new RegExp(`Couldn't rename "${NOTE}" to "${NOTE} two"\\..*could not be verified`);
+    check(list.includes(moved) && !list.includes(to) && skipped.test(told) && tab === moved, `${label}: the order can't be told, so the waiting name is skipped and told; the note and its tab follow the move (${JSON.stringify(list.filter((f) => f.includes(NOTE)))}, tab ${tab}, notice "${told}")`);
   }
 
   // The note renamed again from elsewhere (the file list, another pane or window) while a name

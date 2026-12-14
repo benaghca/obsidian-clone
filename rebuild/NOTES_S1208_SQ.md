@@ -731,3 +731,59 @@ All through the gate:
 - test-s1208-sq: pass.
 - **Failures:** the four known on main (test-r27a, test-r27g, test-canvas-notes, test-math).
 - Screenshots the run rewrote were restored.
+
+## Review r10 fixes
+
+### Blocker: the r9 exemption could let a queued title rename a replacement
+
+- **Cause:** r9 exempted a request from a recorded removal when this window's cached file list held both the removed path and the request's note. Two entries listed together give no order between the removal and the note's move.
+  - **The failing case:** in a synced vault, a peer moves `F` onto a vacant `G` while this window's list still holds an older `G/A.md`. The moved child is then removed, and its remove arrives before the workspace follow. Both lookups succeed, the request is exempted and follows to `G/A.md`, and a replacement there gets the title.
+- **Fix (`shell/pane.ts`):** the exemption is gone. No ordering is taken from the cached list.
+  - A removal reported while requests wait is recorded.
+  - A workspace move from elsewhere that carries a request onto or under a recorded path ends it, with "The note was moved, and it could not be verified as the same note; the name was skipped."
+  - The pane's own rename mapping stays exempt. That exemption comes from the operation itself (an exact `from` → `to` the pane asked for), not from the list.
+  - Against d249334e (r8), the only production change left is that notice text. r8 said "deleted or replaced".
+
+### Check: Uniform, extended
+
+Uniform now runs twice:
+1. **The original order:** only the source listed.
+2. **With this window's list still holding an older note at the new path as well as the source** when the child remove arrives. The test asserts that both were listed at that moment.
+
+In both, the replacement keeps its name and its body ("Someone else."), and the skipped title is told ("could not be verified").
+- **On 63097712, the second run:** "listed both true" and `SQW2/Uniform two.md`. The replacement was renamed, exactly as the review described.
+
+### Bravo and Charlie: the trade-off now taken
+
+An old folder or same-name note removed on disk, then this window moving the note onto that path, can't be told from Uniform's removal (the moved note itself) without an ordering the pane doesn't have.
+- **Result:** the waiting title is skipped with the "could not be verified" notice, which names both titles. The note, its body and its tab all follow the move: `SQArc/Bravo.md`, and `SQArc2/Charlie.md`.
+- **Why accept it:** losing a typed name with a notice that names it is accepted in FIX_SQ_r10. Renaming a different note is not.
+- **On 63097712:** both checks fail, because the title was applied and there was no notice. That was the r9 exemption.
+- **When the trade-off bites:** only when sync removes something at the move's destination while a title is still waiting, and that title's note is then moved there.
+
+### Logged limits (unchanged)
+
+- **Remove before the first request:** a remove reported before any title request exists is not recorded (r8).
+- **Backend window:** the in-flight backend rename window, and replacements without a separately observable remove, need file identity at `rename_path`, compared against the note the title was typed for. Logged for SK or the owner.
+
+### Results
+
+All through the gate:
+- tsc 0.
+- `test-s1208-sq` 78/78. Lima, Tango, Romeo and both Uniform runs pass.
+- With 63097712's `pane.ts` swapped in, the stale-list Uniform, Bravo and Charlie fail.
+
+**Net change:** `pane.ts` +8/−17 (the exemption removed), `test-s1208-sq.mjs` +50/−35.
+
+**Real app** (private headless sway, debug build, Vite on 1447, real clicks and keys, the real watcher):
+- New note "Foxglove" with a body. Then " two" and Enter, and " three" and Enter in a row, with typing after: `Inbox/Foxglove two three.md`, with the typing in the body.
+- The title reads "Foxglove two three", with no notice and no title error.
+- The harness was stopped afterwards.
+
+**Full run** (every `test` and `posttest` command plus tsc, through the gate): **132/137**.
+- vitest: 148 files / 2253 tests.
+- test-s1208-sq: pass.
+- **Failures:**
+  - The four known on main: test-r27a, test-r27g, test-canvas-notes, test-math.
+  - test-bases-card-links, the known intermittent one. It had the same symptom as in r6: the Board view's `scrollIntoView` target was null. Rerun twice through the gate, it passed both times.
+- Screenshots the run rewrote were restored.
