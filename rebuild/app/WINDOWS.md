@@ -376,10 +376,11 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     a copy of a snapshot, and never numbered from now ahead of dated history. On main it stayed
     pending, counted as the oldest entry, until a save replaced it. Until it is kept, it stays
     apart from the budget like the files below, so no cap removes it, even with recording off. A
-    version with a capture time but no due time that can be read is due at once: the next
-    maintenance pass publishes it under its capture, before a later save can replace it. That
-    pass leaves the note's recording clock as it was, so the next save is recorded as it would
-    have been on main. When the version cannot be kept whole (a filesystem without
+    version with a capture time but no due time that can be read is kept whole as a kept file
+    at the next maintenance pass, before a later save can replace it. It is not published early:
+    an early snapshot would stand in for a later save of the same text, and its retention would
+    count from the earlier capture. A kept file changes neither the list nor the note's
+    recording clock, so later saves are recorded as on main. When the version cannot be kept whole (a filesystem without
     a no-replace rename), it stays in the slot, untouched, and each save of that note is
     published as a snapshot of its own at once, due or not, so recording goes on. Promotion
     publishes a dated version unless a snapshot numbered from its capture on already holds its

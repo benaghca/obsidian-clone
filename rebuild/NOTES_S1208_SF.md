@@ -3775,7 +3775,64 @@ not touch it.
 
 No action. r28 changes three lines of behaviour and adds one test.
 
+## Review r29 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r29.md` (static, of a1d71a62). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 395 passed, 0 failed, 7 ignored; r28's 401 test names plus the new Linux test (402); two tests keep their names with a kept file expected; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: an early snapshot shortened a restoring save's retention (Linux)
+
+The review offered two fixes: mark the early copy so the newest-snapshot check skips it, or keep
+the later copy. I took the review's other route from r28 instead, which is simpler still. In
+`promote_one` (Linux), a body with a capture but no usable due time is **kept whole** as a
+numbered kept file at the next pass (`keep_undated`). r27 and r28 published it early under its
+capture instead.
+
+A kept file adds nothing to the list and does not touch the recording clock. So:
+- a later save of the same text is compared with the same newest snapshot as on main, and is
+  recorded with its own retention (r29);
+- the next save is timed as on main (r28);
+- the body still leaves the slot before a later save can clear it (r27).
+
+The r28 condition on `write_clock` is gone, because the path that needed it no longer publishes.
+
+I also looked at marking early snapshots by a number above the clock, and dropped it. A note's
+first save can legitimately leave a snapshot numbered above the clock (`previous` and the new
+text in the same millisecond), so later unchanged saves would have been recorded twice.
+
+The trade-off: the recovered body is unlisted until it is taken out of the kept file by hand,
+like other bodies no record fully dates (r22). It never expires, and the maintenance log gives
+its path. This state comes only from a save cut off between removing the due record and the
+capture record (r26).
+
+Tests (Linux, run):
+- `a_save_restoring_the_recovered_text_keeps_its_own_retention_on_linux` (new). This is the
+  review's sequence: the cut-off save, a pass at 1485, "old" saved again at 1505, and C at 1510.
+  "old" is a snapshot at 1505 and C is pending. Expiry at 2000 with a retention of 550 puts the
+  cutoff at 1450, between 1400 and 1505, and "old" is still listed at 1505.
+- The r26/r27 test (`a_save_cut_off_while_retiring_old_times_never_backdates_the_old_body_on_linux`)
+  and the r28 test (`an_early_pass_on_a_capture_only_body_never_delays_the_next_save_on_linux`)
+  keep their sequences and names. They now expect the old text in a kept file instead of a
+  snapshot at 1400. The r28 test still checks that B is a snapshot at 1505 and C is pending.
+
 ## Line counts
+
+Review r29 commit against a1d71a62 (`git diff --numstat a1d71a62 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 5 | 4 |
+| `src-tauri/src/history.rs` (tests included) | 56 | 20 |
+| **total** | **61** | **24** |
+
+Net +37 for r29 (one new Linux test; a capture-only pending body kept whole instead of published early), plus this notes file.
 
 Review r28 commit against 340d0f2e (`git diff --numstat 340d0f2e -- rebuild/app`):
 
