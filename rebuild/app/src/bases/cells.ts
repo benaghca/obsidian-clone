@@ -1,7 +1,7 @@
 import { Text } from "@codemirror/state";
 import { api } from "../api";
-import { authoritativeNote, onHandoffRetarget, writeVaultNote } from "../vaultWrite";
-import { backendRoot, onBackendRootChange, sourceVault } from "../vaultRoot";
+import { onHandoffRetarget, pendingNote, writeVaultNote, writeVaultNoteOver, type PendingNote } from "../vaultWrite";
+import { onBackendRootChange, sourceVault } from "../vaultRoot";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { fileName } from "../paths";
 import { addProperty, asType, fits, readFrontmatter, setValue, type Property, type PropertyType } from "../editor/frontmatter";
@@ -57,21 +57,27 @@ export function writeCell(ws: Workspace, target: CellTarget, key: string, type: 
 }
 
 /**
- * A note's text in the target's vault: what its queue still holds for it, else the note read from there.
- * A read the backend refuses because it now serves another vault (a switch under way) is tried again
- * once it serves this one again (the switch rolled back; it refuses to go on while this work is
- * pending): the accepted edit is applied then, not dropped.
+ * What a cell's write to a note that isn't open starts from, in the target's vault: what its queue still
+ * holds for the note (a write a switch's seal or a rename's hold keeps from disk), with that write's
+ * guards, if a later write hasn't passed it; else the note read from that vault, as the write's base.
+ * A read the backend refuses because it serves another vault meanwhile (a switch under way) is tried
+ * again: at once when this page's backend root changes, else after a pause that grows to 2s. A peer's
+ * root never changes when the starter rolls back, and the refusal can come after it did, so no event
+ * alone is waited for (S1208 RY review r25, r26).
  */
-async function noteText(target: CellTarget): Promise<string> {
-  for (;;) {
-    const queued = authoritativeNote(target.vault, target.path);
-    if (queued !== undefined) return queued;
+async function noteStart(target: CellTarget): Promise<PendingNote> {
+  for (let pause = 100; ; pause = Math.min(pause * 2, 2000)) {
+    const pending = pendingNote(target.vault, target.path);
+    if (pending) return pending;
     try {
-      return await api.readNote(target.path, target.vault);
+      const text = await api.readNote(target.path, target.vault);
+      return { text, base: text };
     } catch (err) {
       if (!String(err instanceof Error ? err.message : err).includes("different vault")) throw err;
       await new Promise<void>((resolve) => {
-        const off = onBackendRootChange(() => { if (backendRoot() === target.vault) { off(); resolve(); } });
+        const done = () => { off(); clearTimeout(timer); resolve(); };
+        const off = onBackendRootChange(done);
+        const timer = setTimeout(done, pause);
       });
     }
   }
@@ -79,12 +85,16 @@ async function noteText(target: CellTarget): Promise<string> {
 
 /**
  * Use the Properties writer against the current document; preserve unsaved edits. A note not open is
- * edited from the text its vault's queue still holds for it, if any (a write queued while a vault switch
- * or a rename holds it, so not on disk yet), else from the note read from that vault: never from another
- * vault the backend has moved to meanwhile, which refuses the read (S1208 RY review r25).
+ * edited from noteStart's text and written over its base: changed on disk meanwhile (another window),
+ * the edit is merged onto the note as it is now, never written over it from an older text (S1208 RY
+ * review r26). A restore still queued keeps its condition instead.
  */
 async function setCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"]) {
-  const doc = ws.editors.doc(target.path) ?? Text.of((await noteText(target)).split("\n"));
+  const open = () => ws.editors.isLoaded(target.path) ? ws.editors.doc(target.path) : undefined;
+  const start = open() ? undefined : await noteStart(target);
+  // Opened during the read: its editor's text, not the one read.
+  const editing = open();
+  const doc = editing ?? Text.of(start!.text.split("\n"));
   const path = target.path;
   const fm = readFrontmatter(doc);
   if (fm && !fm.props) throw Error("This note's frontmatter cannot be edited safely");
@@ -93,9 +103,25 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
   const changes = p ? setValue(fm!, p, value, type) : addProperty(fm, key, type, value);
   // Tracked work (cellEditor): a closing window's shut gate lets the edit through, and one refused anyway
   // is reported, not dropped (S1208 RY review r23).
-  if (ws.editors.isLoaded(path)) {
+  if (editing) {
     if (!ws.editors.change(path, { changes, userEvent: `${TRACKED_EDIT}.property`, scrollIntoView: false })) throw Error(`Could not change ${fileName(path)}`);
-  } else { await writeVaultNote(path, doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), () => ws.vault.written(path), undefined, target.vault); }
+    return;
+  }
+  const text = doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), notify = () => ws.vault.written(path);
+  if (start!.expected) await writeVaultNote(path, text, notify, undefined, target.vault, start!.expected, target.vault, start!.approved);
+  else if (start!.base !== undefined) await writeVaultNoteOver(path, text, start!.base, notify, target.vault);
+  else await writeVaultNote(path, text, notify, undefined, target.vault);
+}
+
+/**
+ * One accepted cell value, written after `before`, then `after`. Until then it is tracked work: a close
+ * waits for it and counts it as unsaved, and a switch refuses. A date is committed when its field is
+ * left, which a close's own blur can be (S1208 RY review r23).
+ */
+export function commitCell(ws: Workspace, path: string, key: string, type: PropertyType, value: Property["value"], before: Promise<void>, after: (target: CellTarget) => Promise<void> | void): Promise<void> {
+  const untrack = trackWork(`“${key}” in ${fileName(path)}`, "save");
+  const target = cellTarget(path);
+  return before.then(() => writeCell(ws, target, key, type, value)).then(() => after(target)).finally(untrack);
 }
 const LINK = /!?\[\[([^\]|#\n]*)(#[^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
 
@@ -155,14 +181,9 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
   let writing = Promise.resolve();
   const view = ws.editors.viewOf(group);
   const commit = (next: Property["value"], part: string) => {
-    // Accepted: until it is written (after the row's note is read, if it isn't open), a close waits for it
-    // and counts it as unsaved. A date is committed when its field is left, which a close's own blur can
-    // be (S1208 RY review r23).
-    const untrack = trackWork(`“${key}” in ${fileName(path)}`, "save");
-    const target = cellTarget(path);
-    writing = writing.then(() => writeCell(ws, target, key, type, next)).then(async () => {
+    writing = commitCell(ws, path, key, type, next, writing, async (target) => {
       if (part === "add" && el.isConnected) {
-        const doc = ws.editors.doc(path) ?? Text.of((await noteText({ vault: target.vault, path })).split("\n"));
+        const doc = ws.editors.doc(target.path) ?? Text.of((await noteStart(target)).text.split("\n"));
         const latest = readFrontmatter(doc)?.props?.find(p => p.key === key);
         if (latest) {
           const focused = el.contains(document.activeElement); value = latest.value;
@@ -171,7 +192,7 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
         }
       }
       changed();
-    }).catch(error).finally(untrack);
+    }).catch(error);
   };
   const el = propertyValue(view, { ...p, type, value }, commit);
   el.classList.toggle("is-empty", value === "" || value === null);

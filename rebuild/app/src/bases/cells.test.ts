@@ -1,8 +1,10 @@
-// A Base's cell writes to a note that isn't open (S1208 RY review r24, r25): each waits its turn behind
+// A Base's cell writes to a note that isn't open (S1208 RY review r24 to r26): each waits its turn behind
 // the one before, and edits the text that one left, whether it landed or was queued (a vault switch's
-// seal, a rename's hold). Reads are bound to the vault the edit was accepted in, so a switch that has
-// moved the backend can't hand one vault's note to another. The backend is a stand-in with two vaults,
-// each with its own Pair.md; the queue, its seal, holds and replay are the real ones.
+// seal, a rename's hold), but not a queued text a later write has passed. Reads are bound to the vault
+// the edit was accepted in, so a switch that has moved the backend can't hand one vault's note to
+// another, and are tried again until that vault is served. Each write is made over the text it was made
+// from, so another window's save meanwhile is merged, not overwritten. The backend is a stand-in with
+// two vaults, each with its own Pair.md; the queue, its seal, holds, replay and tracking are the real ones.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "../api";
 import { popPathHold, pushPathHold, resetHoldsForTests } from "../holdDrain";
@@ -10,7 +12,8 @@ import { sealWrites, unsealWrites } from "../saveSeal";
 import { resetBackendRootForTests, setBackendRoot, setPageVault } from "../vaultRoot";
 import { flushHandoff, resetHandoffForTests, retargetHandoff } from "../vaultWrite";
 import type { Workspace } from "../workspace";
-import { cellTarget, writeCell } from "./cells";
+import { pendingWork } from "../editGate";
+import { cellTarget, commitCell, writeCell } from "./cells";
 
 vi.mock("../api", () => ({
   isTauri: false,
@@ -46,7 +49,12 @@ beforeEach(() => {
     if (text === undefined) throw new Error(`no note ${path}`);
     return text;
   });
-  vi.mocked(api.writeNote).mockImplementation(async (path: string, content: string) => { disks[serving].set(path, content); });
+  // A write over a base the note no longer holds is refused with the note's text, as the backend does.
+  vi.mocked(api.writeNote).mockImplementation(async (path: string, content: string, _expected?: unknown, _vault?: string, _approved?: string[], base?: string) => {
+    const now = disks[serving].get(path);
+    if (base !== undefined && now !== undefined && now !== base) throw new Error(`note-changed-since-read\n${now}`);
+    disks[serving].set(path, content);
+  });
   setBackendRoot(A);
   setPageVault(A);
 });
@@ -142,3 +150,71 @@ for (const released of ["while the path is held", "after the move"] as const) {
     expect(disks[A].has("Pair.md")).toBe(false);
   });
 }
+
+test("a peer unsealed with a cell write still queued, then two cell edits written at once and the flush: the whole note right, another window's body kept", async () => {
+  // While the peer is sealed for a switch, the date is queued for A.
+  sealWrites();
+  await writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-15");
+  expect(api.writeNote).not.toHaveBeenCalled();
+  // The switch rolls back. The peer is only unsealed (no flush), and another window saves a new body.
+  unsealWrites();
+  const body = "Body of A, saved by another window.";
+  disks[A].set("Pair.md", PAIR(body));
+  // The checkbox starts from the queued date, and is merged onto the note as it is now.
+  await writeCell(ws, cellTarget("Pair.md"), "done", "checkbox", true);
+  expect(disks[A].get("Pair.md")).toBe(`---\ndue: 2026-12-15\ndone: true\n---\n${body}\n`);
+  // The queued date is passed now: the next cell starts from the note, not from it.
+  await writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-20");
+  const whole = `---\ndue: 2026-12-20\ndone: true\n---\n${body}\n`;
+  expect(disks[A].get("Pair.md")).toBe(whole);
+  // The flush skips the passed record: nothing undone, no conflict copy, B untouched.
+  expect(await flushHandoff()).toBe(true);
+  expect(disks[A].get("Pair.md")).toBe(whole);
+  expect([...disks[A].keys()]).toEqual(["Pair.md"]);
+  expect(disks[B].get("Pair.md")).toBe(PAIR("Body of B."));
+});
+
+test("a sealed peer's cell read refused while the backend serves B, its own root never changing: retried at a growing pause, not in a tight loop", async () => {
+  sealWrites();
+  serving = B;
+  const box = commitCell(ws, "Pair.md", "done", "checkbox", true, Promise.resolve(), () => {});
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  // Tried at 0, 100 and 300ms, then 700: no more than three reads, and none of B written.
+  const reads = vi.mocked(api.readNote).mock.calls.length;
+  expect(reads).toBeGreaterThanOrEqual(2);
+  expect(reads).toBeLessThanOrEqual(3);
+  expect(pendingWork("save")).toContain("“done” in Pair.md");
+  serving = A;
+  unsealWrites();
+  await box;
+  expect(disks[A].get("Pair.md")).toBe("---\ndue: 2026-12-02\ndone: true\n---\nBody of A.\n");
+  expect(disks[B].get("Pair.md")).toBe(PAIR("Body of B."));
+  expect(pendingWork()).toEqual([]);
+});
+
+test("a sealed peer's refusal that arrives after the rollback, and a cell after it, its own root never changing: both written in A, tracked until then", async () => {
+  // The peer is sealed and the starter has opened B; this page still has A as its root, throughout.
+  sealWrites();
+  serving = B;
+  let deliver!: () => void;
+  const late = new Promise<void>((resolve) => { deliver = resolve; });
+  const read = vi.mocked(api.readNote).getMockImplementation()!;
+  // Refused while B is served; the refusal reaches the page only after the backend is back on A.
+  vi.mocked(api.readNote).mockImplementationOnce(async (path: string, vault?: string) => {
+    try { return await read(path, vault); } finally { await late; }
+  });
+  const box = commitCell(ws, "Pair.md", "done", "checkbox", true, Promise.resolve(), () => {});
+  await vi.waitFor(() => expect(api.readNote).toHaveBeenCalledTimes(1));
+  const date = commitCell(ws, "Pair.md", "due", "date", "2026-12-15", Promise.resolve(), () => {});
+  expect(pendingWork("save")).toEqual(["“done” in Pair.md", "“due” in Pair.md"]);
+  // The peer refused the switch: the starter rolls back (the backend serves A again) and thaws the peer.
+  serving = A;
+  deliver();
+  unsealWrites();
+  await Promise.all([box, date]);
+  expect(disks[A].get("Pair.md")).toBe("---\ndue: 2026-12-15\ndone: true\n---\nBody of A.\n");
+  expect(disks[B].get("Pair.md")).toBe(PAIR("Body of B."));
+  // The refused read, its retry, and the date's own read of the note the checkbox wrote.
+  expect(vi.mocked(api.readNote).mock.calls).toEqual([["Pair.md", A], ["Pair.md", A], ["Pair.md", A]]);
+  expect(pendingWork()).toEqual([]);
+});

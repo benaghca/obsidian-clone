@@ -201,6 +201,8 @@ let propReplay: Promise<void> | null = null;
 const copies: CopyHandoff[] = [];
 const later: LaterJob[] = [];
 const sending = new Map<string, string>();
+/** The record behind each `sending` text, for pendingNote. */
+const sendingNotes = new Map<string, NoteHandoff>();
 const sendingConfig = new Map<string, string>();
 /**
  * Replays a flush took out of the queues and has not seen settle, by durable key ("" for a
@@ -520,6 +522,21 @@ export function queuedCopy(vault: string, from: string): string | undefined {
 /** Queued text, or a recovery write that has left the queue but not finished. */
 export function authoritativeNote(vault: string, path: string): string | undefined {
   return sending.get(noteKey(vault, path)) ?? notes.get(noteKey(vault, path))?.text;
+}
+
+/**
+ * What a writer editing a note that isn't open starts from: the note's queued record, or a replay
+ * still out, with the guards its write carries (`base`, or a restore's `expected`). Only one that
+ * would still replay: once a later write for the path was made, the replay skips the record, so
+ * a writer must not start from it either; the note itself is newer (S1208 RY review r26).
+ */
+export interface PendingNote { text: string; base?: string; expected?: DiskVersion; approved?: string[] }
+export function pendingNote(vault: string, path: string): PendingNote | undefined {
+  const id = noteKey(vault, path), at = pathGen(path);
+  const live = [sendingNotes.get(id), notes.get(id)].filter((job): job is NoteHandoff => job !== undefined && job.gen >= at);
+  const job = live.sort((x, y) => y.gen - x.gen)[0];
+  if (!job) return undefined;
+  return { text: job.text, ...(job.expected ? { expected: job.expected, ...(job.approved ? { approved: job.approved } : {}) } : job.base !== undefined ? { base: job.base } : {}) };
 }
 
 /** A .grove file's newest text still being handed off. Not for `obsidian/` names: see pendingObsidianEdits. */
@@ -1229,11 +1246,38 @@ export async function writeOverBase(path: string, text: string, base: string): P
       if (found === null || tries >= 4) throw err;
       // Compared and merged in editor form (no BOM, "\n" breaks), as the backend compares; it
       // writes the note's own line breaks and BOM back.
-      const local = editorForm(text);
-      const { changes, conflicts } = merge3(editorForm(base), local, found);
-      if (conflicts) await keepConflictCopy(path, found);
-      text = changes.apply(Text.of(local.split("\n"))).toString();
-      base = found;
+      ({ text, base } = await mergeOnto(path, text, base, found));
+    }
+  }
+}
+
+/** `text`'s changes from `base` merged onto `found`, the note's text now; a conflict keeps `found` as a copy. */
+async function mergeOnto(path: string, text: string, base: string, found: string): Promise<{ text: string; base: string }> {
+  const local = editorForm(text);
+  const { changes, conflicts } = merge3(editorForm(base), local, found);
+  if (conflicts) await keepConflictCopy(path, found);
+  return { text: changes.apply(Text.of(local.split("\n"))).toString(), base: found };
+}
+
+/**
+ * A note's text written over `base`, the text it was made from. When the note no longer holds that
+ * (another window saved it meanwhile), the changes are merged onto what it holds and written over
+ * that, as a queued save's replay does (writeOverBase). Each try is submitted only as writeVaultNote
+ * submits, and queued with its base when it can't be (S1208 RY review r26).
+ */
+export async function writeVaultNoteOver(path: string, text: string, base: string, notify?: () => void, source = sourceVault()): Promise<"queued" | "sent"> {
+  base = editorForm(base);
+  for (let tries = 0; ; tries++) {
+    try {
+      return await writeVaultNote(path, text, notify, undefined, source, undefined, undefined, undefined, base);
+    } catch (err) {
+      if (keptOtherVersion(err) !== null) {
+        try { notify?.(); } catch { /* written */ }
+        return "sent";
+      }
+      const found = changedSinceRead(err);
+      if (found === null || tries >= 4) throw err;
+      ({ text, base } = await mergeOnto(path, text, base, found));
     }
   }
 }
@@ -1590,6 +1634,7 @@ export async function flushHandoff(): Promise<boolean> {
         return;
       }
       sending.set(id, saved.text);
+      sendingNotes.set(id, saved);
       try {
         await track(saved.base !== undefined && !saved.expected
           ? writeOverBase(saved.path, saved.text, saved.base)
@@ -1602,7 +1647,7 @@ export async function flushHandoff(): Promise<boolean> {
       } catch {
         failed = true;
         if (!notes.has(id)) notes.set(id, saved);
-      } finally { sending.delete(id); }
+      } finally { sending.delete(id); sendingNotes.delete(id); }
     })),
     ...configEntries.map((saved) => fly(saved.key, async () => {
       const id = configKey(saved.vault, saved.name);
@@ -1818,6 +1863,7 @@ export function restoreDurableHandoff(): void {
   copies.splice(0);
   later.splice(0);
   sending.clear();
+  sendingNotes.clear();
   sendingConfig.clear();
   lanes.clear();
   keyMoves.clear();
@@ -1843,6 +1889,7 @@ export function resetHandoffForTests(): void {
   owed.splice(0);
   quiet = Promise.resolve();
   sending.clear();
+  sendingNotes.clear();
   sendingConfig.clear();
   captureDirty = () => [];
   conflictCopier = plainCopier;
