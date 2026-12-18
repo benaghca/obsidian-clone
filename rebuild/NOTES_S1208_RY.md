@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r23 (what each review changed is under "Review r1 fixes" to "Review r23 fixes").
+As of review r24 (what each review changed is under "Review r1 fixes" to "Review r24 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -148,9 +148,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r23:
-- **App source:** `dateTyping.ts` +785 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +6/-2, `bases/cells.ts` +12/-3.
-- **Tests:** `dateTyping.test.ts` +1546 (new), `test-s1208-ry.mjs` +709 (new), `real-app-date.sh` +782 (new).
+Against `c6fd9f4`, after review r24:
+- **App source:** `dateTyping.ts` +785 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +14/-4, `bases/cells.ts` +27/-4, `editGate.ts` +12/-6.
+- **Tests:** `dateTyping.test.ts` +1546 (new), `test-s1208-ry.mjs` +739 (new), `saveLoss.test.ts` +14/-1, `real-app-date.sh` +782 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -180,7 +180,7 @@ Against `c6fd9f4`, after review r23:
 - **Clearing every part clears the property,** as a native empty field does. One part left blank keeps the date.
 - **Digits typed natively in the last part roll within it,** as WebKitGTK's own field does. Grove takes over only once the part is full: after a 6 in the seconds no digit fits, so the 9 is Grove's and makes 69, refused.
 - **The headless Chromium test reads notes through the browser mock backend,** not files on disk: there is no disk there. The WebKitGTK script reads the files. Since r3 it tells a missing line from an empty value.
-- **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked. Since r23 a cell's write is tracked work the close waits for, and a read-only field (a file timestamp) is left to the field (see "Review r23 fixes").
+- **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked. Since r23 a cell's write is tracked work the close waits for, and a read-only field (a file timestamp) is left to the field (see "Review r23 fixes"). Since r24 cells' writes to one note go one at a time, each reading the note after the one before has written.
 - **A part left wrong by a draft handed to the field is set only by a change.** The field shows a blank part filled in (AM from the clock, say). Pressing the AM/PM it already shows changes nothing and sends nothing, so the part stays wrong and leaving goes back to the date saved before; the other letter, Up or a click on it then a letter does set it. This needs a draft with a blank part and then a change the field makes itself, which WebKitGTK's didn't for Page Up.
 - **A part cleared in the field and typed again to the very digits it had** is the part the field is on, when that is known (Right to it after a handoff, say). After a click it isn't, and the keys are played from each part the field might be on (below): with 5 in the day and in the minutes, the day set again is right in one way and left as it was in the other, so it stays wrong and leaving goes back. An AM/PM letter needs no such guess: only AM/PM takes a letter.
 - **Digits typed while the field has no value, in a part not known,** are checked by playing the keys over the value before them, not by seeing the part they went into. So:
@@ -197,6 +197,7 @@ Against `c6fd9f4`, after review r23:
   - In WebKitGTK, Right after a full part counts as not known too, since Chromium's field may have moved on by itself.
 - **End in a datetime field moves the keyboard into the note's body** (WebKitGTK, seen in r10 on e8236b3 and c80bc25; review r11 judged it to predate RY, not checked here on pre-RY code). Keys after it move the caret and type there. Not part of this round; left as found.
 - **A browser reload or close with a date focused** leaves the field and starts the last flush, but the browser doesn't wait for an asynchronous save, as for any other edit. The desktop close (`freezeForClose`) waits.
+- **A Base's table drawn while a cell's write waits its turn** (review r24) shows that cell as the file has it until the write lands. Leaving a cell's field rebuilds the rows (BV's focusout catch-up). With a read of a few milliseconds it wasn't seen; with a held read, a checkbox clicked after a date showed unchecked until both were written.
 - **A Bases cell's date field taken off the page** (the base redrawn while it has focus) writes nothing, like the Properties rows. Not seen.
 - **Paste into a date field** does nothing, as before. Obsidian's native field doesn't take a paste either.
 - **Not checked in Obsidian itself;** its behaviour above is from its public help and forum.
@@ -1386,3 +1387,35 @@ The three blockers had one cause: the first version read its own seeded and clam
   - An A/B, three runs each alternating: this tree failed once, and the 3a7fc0d4 tree once ("List embedded: a notice when the found note cannot be loaded").
   - So it is the intermittent failure the review lists as known, not this change.
 - **Everything else passes, `test-s1208-ry.mjs` and the other Bases suites among them.** Screenshots the run rewrote were restored.
+
+## Review r24 fixes (Codex, e38a0c26: FAIL)
+
+**Blocker: two cells of one unopened row left at once could undo each other.**
+- **Fixed in `bases/cells.ts`:** every cell's write to a note now waits its turn behind the one before for that note (`inTurn`, keyed by the note's path), across cells and across the Base's views. Each turn reads the note (or its open document) only once the write before it has landed.
+  - So the checkbox's change reads the note with the date already in it, and writes both. Typing is untouched: a date still commits on leaving, and only the read, change and write wait.
+  - Each cell's own queue and the tracking from r23 stay as they were. The close waits for both commits.
+- **Test, Chromium (RY bases, Pair).** Pair is a row whose note isn't open, `due: 2026-12-02`, `done: false`. The first read of the note after arming is captured and then held.
+  - 15 is typed in the day and the field stays focused for 400ms. Then a real click on the row's checkbox: leaving the date starts its write, whose read is held.
+  - **While held:** one read of the note so far (the checkbox's waits its turn).
+  - **The close:** started through the stand-in window (r23), and the read released 300ms in.
+  - **At destroy:** `---\ndue: 2026-12-15\ndone: true\n---\nPair\n`, both values and the body as it was. Then the table shows 2026-12-15 and the box checked.
+  - **On e38a0c26:** two reads while held, and at destroy `due: 2026-12-15` with `done: false`: the date's late write undid the checkbox. That is the reviewer's interleaving.
+- **Seen while testing:** leaving a cell's field has the table rebuild its rows from the files (BV's focusout catch-up). While the checkbox's write waits behind a held read, that rebuild draws the box with the file's value, unchecked, until the write lands and the next rebuild shows it checked.
+  - It isn't new. A date cell whose write hasn't landed is drawn the same way, on e38a0c26 too.
+  - Nothing is lost, and with an ordinary read of a few milliseconds it wasn't seen. It's listed under Known gaps.
+
+**Nit: the close's warning for a pending cell save.**
+- **Tracked work now has a kind** (`editGate.ts`): `rename` is the default, used by a rename's link updates, its tabs and bookmarks, and another window's move. A Bases cell's write is tracked as `save`.
+- **The close's dialog** (`stillRunning()` in `main.ts`) keeps "closing now can leave links, tabs or bookmarks with the old name" for renames. A pending cell save says "Grove is still saving “due” in Note.md; closing now can lose those changes."
+- A vault switch's refusal names the work as before ("while Grove is still updating …").
+- **Unit (`saveLoss.test.ts`):** `pendingWork` by kind, and both sentences in main.ts.
+  - The first form of this change put the sentences inside `confirmCloseUnsaved`, past the 600 characters an existing check of that function allows before its `confirmDialog`. It failed that check, and the sentences moved to the helper.
+
+**Tests, before and after (the new Chromium suite copied onto an e38a0c26 tree):**
+- **`test-s1208-ry.mjs` (headless Chromium, 50 checks):** all pass now. On e38a0c26, Pair fails, as above, and every r23 check passes (run with `CHECK_SOFT=1`; the en-GB block after it doesn't run once a check has failed).
+- **`vitest run`:** 141 files, 2293 tests pass, the new kind test among them.
+- **`real-app-date.sh`:** unchanged this round. Rerun on this tree, all 133 checks pass (`/tmp/grove-s1208-ry-app.4Io1cs`). The Bases changes have no native case: the real-app script drives note properties.
+
+**Full run after r24:** tsc passes, and so do `vitest run` and 118 of the 123 test and posttest commands, `test-s1208-ry.mjs`, `test-friction` and every Bases suite among them.
+- The five that fail are the ones that fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-web-embeds` and `test-math`.
+- Screenshots the run rewrote were restored.

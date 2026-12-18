@@ -19,7 +19,13 @@ let shut = 0;
 export const TRACKED_EDIT = "tracked";
 
 /** Work the user accepted that is still running, with a label for the close's dialog. */
-const work = new Map<symbol, { label: string; done: Promise<void>; finish: () => void }>();
+const work = new Map<symbol, { label: string; kind: WorkKind; done: Promise<void>; finish: () => void }>();
+
+/**
+ * What the work is, for the close's warning: a rename's (its links, tabs and bookmarks would keep
+ * the old name), or a save of an edit (a Bases cell's write, S1208 RY review r24), which would be lost.
+ */
+export type WorkKind = "rename" | "save";
 
 /**
  * Track work the user has accepted and the page still has to finish, such as the link updates
@@ -27,11 +33,11 @@ const work = new Map<symbol, { label: string; done: Promise<void>; finish: () =>
  * ends, and its editor edits (user event `TRACKED_EDIT`) pass the shut gate. Call the returned
  * function when the work ends, however it ends.
  */
-export function trackWork(label: string): () => void {
+export function trackWork(label: string, kind: WorkKind = "rename"): () => void {
   let finish!: () => void;
   const done = new Promise<void>((resolve) => { finish = resolve; });
   const key = Symbol(label);
-  work.set(key, { label, done, finish });
+  work.set(key, { label, kind, done, finish });
   return () => {
     if (work.delete(key)) finish();
   };
@@ -42,9 +48,9 @@ export function workPending(): boolean {
   return work.size > 0;
 }
 
-/** The labels of the tracked work still running. */
-export function pendingWork(): string[] {
-  return [...work.values()].map((entry) => entry.label);
+/** The labels of the tracked work still running (of one kind, if given). */
+export function pendingWork(kind?: WorkKind): string[] {
+  return [...work.values()].filter((entry) => !kind || entry.kind === kind).map((entry) => entry.label);
 }
 
 /** Resolves once no tracked work is running (work started meanwhile is waited for too). */

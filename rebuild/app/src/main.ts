@@ -541,6 +541,13 @@ ws.on((change) => {
   clearTimeout(workspaceTimer);
   workspaceTimer = window.setTimeout(rememberWorkspace, 500);
 });
+// Accepted work still running, such as a rename's link updates (S1208 RA review r9), or a Bases cell's
+// save (S1208 RY review r24), each with its own consequence.
+function stillRunning(): string {
+  const renames = pendingWork("rename"), saves = pendingWork("save");
+  return (renames.length ? `Grove is still updating ${renames.join(", ")}; closing now can leave links, tabs or bookmarks with the old name. ` : "")
+    + (saves.length ? `Grove is still saving ${saves.join(", ")}; closing now can lose those changes. ` : "");
+}
 // A close that ends with saves still failing (a file system Grove cannot write safely, a name
 // too long for its safe save) first keeps them in the durable handoff record for the next open
 // (local main 0163ba8). It asks before discarding only when that could not keep them, or when
@@ -549,8 +556,7 @@ async function confirmCloseUnsaved(): Promise<boolean> {
   const notes = ws.editors.unsavedPaths().map(fileName);
   const work = pendingWork();
   const what = notes.length ? notes.join(", ") : work.length ? "" : "some changes";
-  // Accepted work still running, such as a rename's link updates (S1208 RA review r9).
-  const still = work.length ? `Grove is still updating ${work.join(", ")}; closing now can leave links, tabs or bookmarks with the old name. ` : "";
+  const still = stillRunning();
   const { ok } = await confirmDialog({
     title: "Close without saving?",
     message: `${still}${what ? `Grove could not save ${what}, or keep it to save the next time this vault opens. ` : ""}If you close now, those changes are lost. Keep Grove open to copy the text somewhere safe, or to try again.`,

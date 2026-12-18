@@ -11,7 +11,7 @@ import { deleteFile, mergeNote, renameFile, updateNoteText } from "./fileOps";
 import { updateLinks } from "./links/update";
 import { fileSave } from "./fileSave";
 import { NoteEditors } from "./noteEditors";
-import { resetEditGateForTests } from "./editGate";
+import { pendingWork, resetEditGateForTests, trackWork } from "./editGate";
 import * as close from "./quitFlush";
 import { bindCloseFlush, editsFrozen, flushOpenSaves, freezeEdits, freezeForClose, freezeInSteps, installInputGuard, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
 import { unsealWrites, writesSealed } from "./saveSeal";
@@ -1273,4 +1273,17 @@ test("a close that can neither save nor keep, with no one to ask, leaves the win
   expect(destroy).not.toHaveBeenCalled();
   expect(editsFrozen()).toBe(false);
   expect(notes.unsavedPaths()).toEqual(["Note.md"]);
+});
+
+test("the close's warning names a pending cell save as a save, and keeps the rename warning for renames (S1208 RY review r24)", () => {
+  const rename = trackWork("the links to “New”");
+  const save = trackWork("“due” in Note.md", "save");
+  expect(pendingWork()).toEqual(["the links to “New”", "“due” in Note.md"]);
+  expect(pendingWork("rename")).toEqual(["the links to “New”"]);
+  expect(pendingWork("save")).toEqual(["“due” in Note.md"]);
+  rename();
+  save();
+  expect(pendingWork()).toEqual([]);
+  expect(mainSource).toMatch(/renames\.length \? `Grove is still updating \$\{renames\.join\(", "\)\}; closing now can leave links, tabs or bookmarks with the old name/);
+  expect(mainSource).toMatch(/saves\.length \? `Grove is still saving \$\{saves\.join\(", "\)\}; closing now can lose those changes/);
 });

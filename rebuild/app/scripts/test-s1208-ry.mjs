@@ -509,15 +509,17 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
 
   // Review r23: dates in a Base's table (RY bases).
   {
-    const base = 'filters:\n  and:\n    - file.inFolder("RYB")\nviews:\n  - type: table\n    name: Table\n    order:\n      - file.name\n      - due\n      - file.mtime\n';
+    const base = 'filters:\n  and:\n    - file.inFolder("RYB")\nviews:\n  - type: table\n    name: Table\n    order:\n      - file.name\n      - due\n      - file.mtime\n      - done\n';
     await run(async (base) => {
       settings.setPropertyType('due', 'date');
+      settings.setPropertyType('done', 'checkbox');
       const { api } = await import('/src/api.ts');
       // Stamp's modified time is February 10, 08:15:37 here (the browser mock stamps a note with Date.now()).
       const now = Date.now;
       Date.now = () => new Date(2026, 1, 10, 8, 15, 37).getTime();
       try { await api.createNote('RYB/Stamp.md', '---\ndue: 2026-12-02\n---\nStamp\n'); } finally { Date.now = now; }
       for (const name of ['Unopened', 'Loaded']) await api.createNote(`RYB/${name}.md`, `---\ndue: 2026-12-02\n---\n${name}\n`);
+      await api.createNote('RYB/Pair.md', '---\ndue: 2026-12-02\ndone: false\n---\nPair\n');
       await api.createNote('RYB/Cells.base', base);
       await ws.vault.refreshFiles();
       await ws.open('RYB/Loaded.md');
@@ -556,12 +558,15 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
       const read = api.readNote;
       api.readNote = async (path, ...rest) => {
         if (path === window.__ryDelayed) await new Promise((resolve) => setTimeout(resolve, 1000));
+        // Review r24: the next read of this note takes its text, then holds it until released.
+        const held = window.__ryHeld;
+        if (held && path === held.path && !held.reads++) { const text = await read.call(api, path, ...rest); await held.until; return text; }
         return read.call(api, path, ...rest);
       };
       const due = async (path) => (await read.call(api, path)).match(/^due:(.*)$/m)?.[1].trim();
       window.__ryClose = async (hold) => {
         let handler, destroyed = null;
-        const win = { onCloseRequested: async (next) => { handler = next; }, destroy: async () => { destroyed = { Unopened: await due('RYB/Unopened.md'), Loaded: await due('RYB/Loaded.md') }; } };
+        const win = { onCloseRequested: async (next) => { handler = next; }, destroy: async () => { destroyed = { Unopened: await due('RYB/Unopened.md'), Loaded: await due('RYB/Loaded.md'), Pair: await read.call(api, 'RYB/Pair.md') }; } };
         await bindCloseFlush(win, () => flushForClose(async () => { leaveDate(); await hold; return ws.editors.flush(); }), QUIT_FLUSH_MS, undefined, undefined, () => savesPending(ws.editors) || workPending(), freezeForClose, () => false);
         try { await handler({ preventDefault() {} }); } finally { resetEditGateForTests(); }
         return destroyed;
@@ -589,6 +594,31 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     const closedLoaded = await run(() => { window.__ryRelease(); return window.__ryLoaded; });
     check(loaded.Loaded && typedLoaded.focused && typedLoaded.shows === '2026-12-15' && closedLoaded?.Loaded === '2026-12-15',
       `15 typed in a Base's date cell for an open note (Loaded, loaded: ${loaded.Loaded}) while the close's first drain runs, the field still focused at the freeze: written before the window is destroyed (typed: ${JSON.stringify(typedLoaded)}, on disk at destroy: ${JSON.stringify(closedLoaded)})`);
+    // Review r24: in another row whose note isn't open, Pair, 15 typed in the date's day and a pause, then a
+    // click on the row's checkbox. Leaving the date starts its write, whose read of the note is held; the
+    // checkbox's write waits its turn, so it reads the note with the date written. Released during a close,
+    // both are on disk at destroy, and the body is as it was.
+    const pairDate = cell('Pair', 'due'), pairBox = `.bases-table tr[data-path="RYB/Pair.md"] td[data-property="done"] input[type="checkbox"]`;
+    const pairLoaded = await run(() => ws.editors.isLoaded('RYB/Pair.md'));
+    r = await rect(pairDate);
+    await tap({ x: r.x + 52, y: r.y + r.h / 2 });
+    await type('15');
+    await sleep(400);
+    const typedPair = await state(pairDate);
+    await run(() => { window.__ryHeld = { path: 'RYB/Pair.md', reads: 0, until: new Promise((resolve) => { window.__ryHeldGo = resolve; }) }; });
+    const box = await rect(pairBox);
+    await tap({ x: box.x + box.w / 2, y: box.y + box.h / 2 });
+    await sleep(300);
+    // Reads of the note while the first is held: one (the checkbox's waits its turn). Leaving the date has the
+    // table rebuilt from the file, so until the writes land the box may show the file's value (unchecked).
+    const mid = await run((selector) => ({ checked: document.querySelector(selector)?.checked, reads: window.__ryHeld.reads }), pairBox);
+    await run(() => { window.__ryPair = window.__ryClose(); });
+    await sleep(300);
+    const closedPair = await run(() => { window.__ryHeldGo(); window.__ryHeld = null; return window.__ryPair; });
+    await sleep(800);
+    const shownPair = await run((date, box) => ({ due: document.querySelector(date)?.value, done: document.querySelector(box)?.checked }), pairDate, pairBox);
+    check(!pairLoaded && typedPair.focused && typedPair.shows === '2026-12-15' && mid.reads === 1 && closedPair?.Pair === '---\ndue: 2026-12-15\ndone: true\n---\nPair\n' && shownPair.due === '2026-12-15' && shownPair.done === true,
+      `15 typed in a Base's date cell (Pair, note not open), then a click on the row's checkbox while the date's read is held: both written, the body as it was (typed: ${JSON.stringify(typedPair)}, after the click: ${JSON.stringify(mid)}, at destroy: ${JSON.stringify(closedPair?.Pair)}, the table then: ${JSON.stringify(shownPair)})`);
     await run(async () => { await ws.open('RY typed.md'); });
     await sleep(300);
   }

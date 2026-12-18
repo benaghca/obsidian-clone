@@ -10,6 +10,20 @@ import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
 import { noteKey } from "./model";
 
+/**
+ * Every cell's write to a note, in turn: each reads the note (or its open document) only once the one
+ * before has written, so two cells of a row left at once (a date's day, then the row's checkbox) don't
+ * both edit the text read before either, the later write undoing the other (S1208 RY review r24).
+ */
+const turns = new Map<string, Promise<void>>();
+function inTurn(path: string, job: () => Promise<void>): Promise<void> {
+  const run = (turns.get(path) ?? Promise.resolve()).then(job);
+  const done = run.catch(() => {});
+  turns.set(path, done);
+  void done.then(() => { if (turns.get(path) === done) turns.delete(path); });
+  return run;
+}
+
 /** Use the Properties writer against the current document; preserve unsaved edits. */
 async function setCell(ws: Workspace, path: string, key: string, type: PropertyType, value: Property["value"]) {
   const doc = ws.editors.doc(path) ?? Text.of((await api.readNote(path)).split("\n"));
@@ -85,8 +99,8 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
     // Accepted: until it is written (after the row's note is read, if it isn't open), a close waits for it
     // and counts it as unsaved. A date is committed when its field is left, which a close's own blur can
     // be (S1208 RY review r23).
-    const untrack = trackWork(`“${key}” in ${fileName(path)}`);
-    writing = writing.then(() => setCell(ws, path, key, type, next)).then(async () => {
+    const untrack = trackWork(`“${key}” in ${fileName(path)}`, "save");
+    writing = writing.then(() => inTurn(path, () => setCell(ws, path, key, type, next))).then(async () => {
       if (part === "add" && el.isConnected) {
         const doc = ws.editors.doc(path) ?? Text.of((await api.readNote(path)).split("\n"));
         const latest = readFrontmatter(doc)?.props?.find(p => p.key === key);
