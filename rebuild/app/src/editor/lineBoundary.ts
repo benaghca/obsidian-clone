@@ -20,11 +20,14 @@
 // (its wrap points, goal column and collapse of a selection), or the app's Markdown Home. When no range
 // is next to such an embed, or `blocks.ts` will step into a table, math block or callout with this key,
 // the key is left to them entirely, before anything is measured.
-import { foldedRanges } from "@codemirror/language";
+//
+// A plain ArrowUp or ArrowDown that lands before or inside a list item's marker lands after it, as in
+// Obsidian (S1208 ST): typing there went before the bullet, number or checkbox and broke the item.
+import { foldedRanges, syntaxTree } from "@codemirror/language";
 import { EditorSelection, findClusterBreak, type Line, Prec, type SelectionRange, Transaction } from "@codemirror/state";
 import { type EditorView, keymap } from "@codemirror/view";
 import { blockAhead } from "./blocks";
-import { markdownHome } from "./format";
+import { lineMarkup, markdownHome } from "./format";
 import { noteEmbedDrawnOn, noteEmbedsReplacing } from "./livePreview";
 
 /** `moveByLineBoundary` from @codemirror/commands, which its Home and End run for each range. */
@@ -151,15 +154,50 @@ function landAt(view: EditorView, { next, goal }: { next: Line; goal: number }, 
   return EditorSelection.cursor(best, assoc, undefined, goal);
 }
 
+/**
+ * Where a plain arrow's `moved` landing goes instead, or null when it stands. A plain arrow onto
+ * another line, or onto another row of a wrapped item, that lands before or inside a list item's
+ * drawn marker (its bullet, number or checkbox) lands just after it instead, as in Obsidian, so typing
+ * goes into the item's text and does not break its marker (S1208 ST). Every other move is
+ * CodeMirror's own.
+ */
+function afterMarker(view: EditorView, range: SelectionRange, moved: SelectionRange): SelectionRange | null {
+  const { state } = view;
+  const line = state.doc.lineAt(moved.head);
+  const markup = lineMarkup(state, line);
+  if (markup?.list == null || moved.head >= markup.text || syntaxTree(state).resolveInner(markup.list, 1).name !== "ListMark") return null;
+  // On the caret's own line, only ArrowUp from a later row of a wrapped item, whose rows start under
+  // the marker; on the note's first row CodeMirror's ArrowUp goes to its start, and still does.
+  if (line.number === state.doc.lineAt(range.head).number && view.moveToLineBoundary(range, false).head <= markup.text) return null;
+  return EditorSelection.cursor(markup.text, 1, undefined, moved.goalColumn);
+}
+
+/** Plain arrows with no embed beside a caret: CodeMirror's moves, repaired at list markers; false when none is. */
+function listStep(view: EditorView, forward: boolean): boolean {
+  const { state } = view;
+  let repaired = false;
+  const heads = state.selection.ranges.map((range) => {
+    if (!range.empty) return EditorSelection.cursor(forward ? range.to : range.from);
+    const moved = view.moveVertically(range, forward);
+    const marker = afterMarker(view, range, moved);
+    if (marker) repaired = true;
+    return marker ?? moved;
+  });
+  if (!repaired) return false;
+  view.dispatch({ selection: EditorSelection.create(heads, state.selection.mainIndex), scrollIntoView: true, userEvent: "select" });
+  return true;
+}
+
 function lineStep(forward: boolean, extend: boolean) {
   return (view: EditorView) => {
     const { state } = view;
     const ranges = state.selection.ranges;
-    // Before any measuring: no caret (or extending head) next to a drawn embed's line, and the key goes
-    // on unchanged. Nor when blocks.ts will take it: a plain arrow from an empty main caret into a drawn
-    // table, math block or callout (it acts on nothing else, so other cases keep the embed repair).
-    if (!ranges.some((range) => extend ? embedLineAhead(view, facing(range, forward), forward) : range.empty && embedLineAhead(view, range, forward))) return false;
+    // Before any measuring: when blocks.ts will take the key, a plain arrow from an empty main caret into
+    // a drawn table, math block or callout (it acts on nothing else, so other cases keep the embed
+    // repair). With no caret (or extending head) next to a drawn embed's line, only a plain arrow onto a
+    // list item's marker is repaired; anything else goes on unchanged.
     if (!extend && state.selection.main.empty && blockAhead(state, state.selection.main.head, forward ? 1 : -1)) return false;
+    if (!ranges.some((range) => extend ? embedLineAhead(view, facing(range, forward), forward) : range.empty && embedLineAhead(view, range, forward))) return !extend && listStep(view, forward);
     const moves = ranges.map((range) => {
       if (extend) {
         // As @codemirror/commands' selectLineDown/Up: the head moves, the anchor stays.
@@ -171,9 +209,12 @@ function lineStep(forward: boolean, extend: boolean) {
       if (!range.empty) return { from: null, step: null, range: EditorSelection.cursor(forward ? range.to : range.from) };
       const moved = view.moveVertically(range, forward);
       const step = embedStep(view, range, moved, forward);
-      return { from: null, step, range: moved.head !== range.head ? moved : view.moveToLineBoundary(range, forward) };
+      // A caret beside the others that steps onto a list item's marker lands after it, as in listStep.
+      const marker = step ? null : afterMarker(view, range, moved);
+      return { from: null, step, range: marker ?? (moved.head !== range.head ? moved : view.moveToLineBoundary(range, forward)) };
     });
-    if (!moves.some((move) => move.step)) return false;
+    // No embed to repair after all: only the list markers, if any caret steps onto one.
+    if (!moves.some((move) => move.step)) return !extend && listStep(view, forward);
     const place = (move: (typeof moves)[number], head: SelectionRange) => move.from ? extendTo(move.from, head) : head;
     const select = (heads: SelectionRange[]) => EditorSelection.create(heads, state.selection.mainIndex);
     // First the carets go onto the embeds' lines, so that their source shows and can be measured...
