@@ -34,7 +34,7 @@ import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { leaveDate, refreshPropertyTypes } from "./editor/properties";
 import { fileSettings, keepConflictCopy, newNote } from "./fileOps";
-import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, workPending } from "./quitFlush";
+import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, stillRunning, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
@@ -541,13 +541,6 @@ ws.on((change) => {
   clearTimeout(workspaceTimer);
   workspaceTimer = window.setTimeout(rememberWorkspace, 500);
 });
-// Accepted work still running, such as a rename's link updates (S1208 RA review r9), or a Bases cell's
-// save (S1208 RY review r24), each with its own consequence.
-function stillRunning(): string {
-  const renames = pendingWork("rename"), saves = pendingWork("save");
-  return (renames.length ? `Grove is still updating ${renames.join(", ")}; closing now can leave links, tabs or bookmarks with the old name. ` : "")
-    + (saves.length ? `Grove is still saving ${saves.join(", ")}; closing now can lose those changes. ` : "");
-}
 // A close that ends with saves still failing (a file system Grove cannot write safely, a name
 // too long for its safe save) first keeps them in the durable handoff record for the next open
 // (local main 0163ba8). It asks before discarding only when that could not keep them, or when
@@ -556,6 +549,7 @@ async function confirmCloseUnsaved(): Promise<boolean> {
   const notes = ws.editors.unsavedPaths().map(fileName);
   const work = pendingWork();
   const what = notes.length ? notes.join(", ") : work.length ? "" : "some changes";
+  // Accepted work still running, each kind with its consequence (quitFlush.ts).
   const still = stillRunning();
   const { ok } = await confirmDialog({
     title: "Close without saving?",

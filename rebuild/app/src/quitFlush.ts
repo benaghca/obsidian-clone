@@ -15,10 +15,21 @@ import { settings } from "./settings/store";
 import { backendRoot, pageVault } from "./vaultRoot";
 import { flushHandoff, handoffInFlight, preserveAccepted } from "./vaultWrite";
 
-import { cancelGestures, freezeEdits, freezeInSteps, workPending, workSettled } from "./editGate";
+import { cancelGestures, freezeEdits, freezeInSteps, pendingWork, workPending, workSettled } from "./editGate";
 
 export { editsFrozen, freezeEdits, freezeInSteps, installInputGuard, pendingWork, trackWork, workPending } from "./editGate";
 export { handoffInFlight } from "./vaultWrite";
+
+/**
+ * The close's warning about accepted work still running, each kind with its consequence: a rename's
+ * (its link updates, tabs and bookmarks; S1208 RA review r9) can leave the old name, and a save of an
+ * edit (a Bases cell's write; S1208 RY review r24) can be lost. Empty when none runs.
+ */
+export function stillRunning(): string {
+  const renames = pendingWork("rename"), saves = pendingWork("save");
+  return (renames.length ? `Grove is still updating ${renames.join(", ")}; closing now can leave links, tabs or bookmarks with the old name. ` : "")
+    + (saves.length ? `Grove is still saving ${saves.join(", ")}; closing now can lose those changes. ` : "");
+}
 
 /**
  * Editing stops while a closing window waits for its native destruction (S1208 RA review r7, r8).

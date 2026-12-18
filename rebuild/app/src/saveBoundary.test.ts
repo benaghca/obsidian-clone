@@ -12,7 +12,7 @@ import { copyNote, deleteFile, renameFile, updateNoteText } from "./fileOps";
 import { listeners } from "./listeners";
 import { NoteEditors } from "./noteEditors";
 import { installPathBarrier, usePathPeers } from "./pathBarrier";
-import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, QUIT_FLUSH_MS } from "./quitFlush";
+import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, QUIT_FLUSH_MS, stillRunning } from "./quitFlush";
 import { pendingWork, resetEditGateForTests, workPending } from "./editGate";
 import { sealWrites, unsealWrites, writesSealed } from "./saveSeal";
 import type { Tab } from "./tabs";
@@ -678,11 +678,13 @@ test("a rename is tracked work until tabs and bookmarks follow it, so a close ca
   const renaming = renameFile(ws, "Old.md", "New");
   await vi.waitFor(() => expect(api.renamePath).toHaveBeenCalledWith("Old.md", "New.md"));
   expect(pendingWork()).toEqual(["the tabs and bookmarks for “New.md”"]);
+  // The close's warning, as the dialog shows it (S1208 RY review r25: the message, not its spelling).
+  expect(stillRunning()).toBe("Grove is still updating the tabs and bookmarks for “New.md”; closing now can leave links, tabs or bookmarks with the old name. ");
   land();
   await renaming;
   expect(atFollow).toEqual([true]);
   expect(workPending()).toBe(false);
-  expect(mainSource).toMatch(/closing now can leave links, tabs or bookmarks with the old name/);
+  expect(mainSource).toMatch(/async function confirmCloseUnsaved\(\)[\s\S]{0,400}const still = stillRunning\(\);[\s\S]{0,200}message: `\$\{still\}/);
 });
 
 test("a rename the backend refuses ends its tracked work", async () => {

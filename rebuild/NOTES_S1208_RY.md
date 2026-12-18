@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r24 (what each review changed is under "Review r1 fixes" to "Review r24 fixes").
+As of review r25 (what each review changed is under "Review r1 fixes" to "Review r25 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -148,9 +148,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r24:
-- **App source:** `dateTyping.ts` +785 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +14/-4, `bases/cells.ts` +27/-4, `editGate.ts` +12/-6.
-- **Tests:** `dateTyping.test.ts` +1546 (new), `test-s1208-ry.mjs` +739 (new), `saveLoss.test.ts` +14/-1, `real-app-date.sh` +782 (new).
+Against `c6fd9f4`, after review r25:
+- **App source:** `dateTyping.ts` +785 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +9/-5, `bases/cells.ts` +92/-9, `editGate.ts` +12/-6, `vaultWrite.ts` +16, `quitFlush.ts` +12/-1.
+- **Tests:** `dateTyping.test.ts` +1546 (new), `test-s1208-ry.mjs` +739 (new), `bases/cells.test.ts` +144 (new), `saveLoss.test.ts` +22/-1, `saveBoundary.test.ts` +4/-2, `real-app-date.sh` +782 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -180,7 +180,7 @@ Against `c6fd9f4`, after review r24:
 - **Clearing every part clears the property,** as a native empty field does. One part left blank keeps the date.
 - **Digits typed natively in the last part roll within it,** as WebKitGTK's own field does. Grove takes over only once the part is full: after a 6 in the seconds no digit fits, so the 9 is Grove's and makes 69, refused.
 - **The headless Chromium test reads notes through the browser mock backend,** not files on disk: there is no disk there. The WebKitGTK script reads the files. Since r3 it tells a missing line from an empty value.
-- **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked. Since r23 a cell's write is tracked work the close waits for, and a read-only field (a file timestamp) is left to the field (see "Review r23 fixes"). Since r24 cells' writes to one note go one at a time, each reading the note after the one before has written.
+- **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked. Since r23 a cell's write is tracked work the close waits for, and a read-only field (a file timestamp) is left to the field (see "Review r23 fixes"). Since r24 cells' writes to one note go one at a time. Since r25 each is bound to the vault that accepted it and follows a rename of its note, and edits the text still queued for the note, if any (see "Review r25 fixes").
 - **A part left wrong by a draft handed to the field is set only by a change.** The field shows a blank part filled in (AM from the clock, say). Pressing the AM/PM it already shows changes nothing and sends nothing, so the part stays wrong and leaving goes back to the date saved before; the other letter, Up or a click on it then a letter does set it. This needs a draft with a blank part and then a change the field makes itself, which WebKitGTK's didn't for Page Up.
 - **A part cleared in the field and typed again to the very digits it had** is the part the field is on, when that is known (Right to it after a handoff, say). After a click it isn't, and the keys are played from each part the field might be on (below): with 5 in the day and in the minutes, the day set again is right in one way and left as it was in the other, so it stays wrong and leaving goes back. An AM/PM letter needs no such guess: only AM/PM takes a letter.
 - **Digits typed while the field has no value, in a part not known,** are checked by playing the keys over the value before them, not by seeing the part they went into. So:
@@ -198,6 +198,7 @@ Against `c6fd9f4`, after review r24:
 - **End in a datetime field moves the keyboard into the note's body** (WebKitGTK, seen in r10 on e8236b3 and c80bc25; review r11 judged it to predate RY, not checked here on pre-RY code). Keys after it move the caret and type there. Not part of this round; left as found.
 - **A browser reload or close with a date focused** leaves the field and starts the last flush, but the browser doesn't wait for an asynchronous save, as for any other edit. The desktop close (`freezeForClose`) waits.
 - **A Base's table drawn while a cell's write waits its turn** (review r24) shows that cell as the file has it until the write lands. Leaving a cell's field rebuilds the rows (BV's focusout catch-up). With a read of a few milliseconds it wasn't seen; with a held read, a checkbox clicked after a date showed unchecked until both were written.
+- **Cells' writes are ordered within one window only** (review r25). Another window's write to the same note isn't waited for. A cell's read or write that stalls stalls the later cells' writes to that note; the close's deadline then asks.
 - **A Bases cell's date field taken off the page** (the base redrawn while it has focus) writes nothing, like the Properties rows. Not seen.
 - **Paste into a date field** does nothing, as before. Obsidian's native field doesn't take a paste either.
 - **Not checked in Obsidian itself;** its behaviour above is from its public help and forum.
@@ -1418,4 +1419,44 @@ The three blockers had one cause: the first version read its own seeded and clam
 
 **Full run after r24:** tsc passes, and so do `vitest run` and 118 of the 123 test and posttest commands, `test-s1208-ry.mjs`, `test-friction` and every Bases suite among them.
 - The five that fail are the ones that fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-web-embeds` and `test-math`.
+- Screenshots the run rewrote were restored.
+
+## Review r25 fixes (Codex, ac64ff1f: FAIL)
+
+**Blocker: a delayed second cell could copy another vault's note during a switch's rollback, and a rename could lose or misplace a waiting cell write.**
+- **Cause:** r24's turns assumed a write that resolved was on disk for the next turn's read. A write sealed by a switch, or held by a rename, resolves as queued without touching disk. The next turn then read with no vault, from whichever vault the backend served.
+- **Fixed in `bases/cells.ts`:**
+  - **Bound to the accepting vault.** A cell's write is bound, from the moment it is accepted, to the page's vault then (`cellTarget`). Its turn is keyed by that vault and the note's path.
+  - **Edits the latest text.** A turn for a note that isn't open edits the text that vault's queue still holds for the note (`authoritativeNote`: queued, or a recovery write still out), and reads the note only when there is none. So a turn behind a queued write edits that write's text, whether the queue holds it for a switch's seal or a rename's hold.
+  - **Read bound to the vault.** The read names that vault (`readNote(path, vault)`, which the backend refuses for a vault it doesn't serve), and the write is submitted for it (`writeVaultNote`'s source). A refused read isn't dropped: the turn waits until the backend serves that vault again (a switch rolled back) and reads then.
+  - **The switch can't go on meanwhile.** The write is tracked work, which the switch counts as unsaved (`stillDirty`). A peer with it refuses, so the switch rolls back rather than going on, and the wait isn't on a barrier that needs this work.
+  - **Follows a rename.** A write still waiting follows a rename of its note. `vaultWrite.ts` gains `onHandoffRetarget`, called from `retargetHandoff`, which a rename runs in the same turn as it releases its hold. The waiting writes' paths, and their turns, move with the queue, so a later turn writes the moved note and doesn't make the old path again.
+  - Typing is untouched: none of this runs before a cell's value is committed.
+- **Tests, `bases/cells.test.ts` (new, unit, 4 tests).** The queue, seal, holds, retarget and replay are the real ones. The backend is a stand-in with vaults A and B, each with its own Pair.md body: it refuses a read for the vault it doesn't serve, and writes go to the vault it serves.
+  - **Switch and rollback.**
+    - The date's read is held after taking A's text, and the checkbox is accepted while A is current.
+    - Writes sealed and the backend moved to B, then the read released: both writes queued for A. The checkbox's turn edited the date's queued text: one read in all, for A, and nothing written.
+    - Rolled back (backend A, unsealed) and the queue replayed: A's Pair.md has `due: 2026-12-15`, `done: true` and A's body. B's is untouched.
+  - **A read that starts after the backend moved** (before the page heard): refused for A, nothing read from or written to B. When the backend serves A again, it reads A and writes there.
+  - **Pair under a rename, twice:** the date's read released while the path is held, and after the move.
+    - The rename does as fileOps does: hold, move on disk, retarget, release, flush.
+    - Both times Moved.md has both edits and the body, and Pair.md isn't made again.
+  - **Mutants (scratch copies of the tree):**
+    - The read put back as before (no vault, no queued text): the switch test, the moved-backend test and the rename-while-held test fail.
+    - The retarget hook disabled: the rename-after-the-move test fails.
+- **Chromium (RY bases):** unchanged, all four Bases checks pass with the new writer, Pair included.
+- **Not covered:**
+  - **Peers:** the switch's peer protocol itself isn't driven in the test. The seal, backend move, rollback and replay are, in the order the review gives.
+  - **Other windows:** one window's turns don't order another window's writes, as the review notes.
+  - **A stalled read or write** stalls later cell writes to that note. The close's deadline then asks.
+
+**Nit: the close warning's test checked spelling.**
+- **`stillRunning()` moved to `quitFlush.ts`,** exported. main.ts's dialog calls it.
+- **`saveLoss.test.ts`** now builds the message with save-only, rename-only and mixed work, and checks it exactly. A source check confirms the dialog puts `stillRunning()` first in its message.
+- **`saveBoundary.test.ts`'s rename test** checked main.ts's source for the old-name sentence. It now checks `stillRunning()` while the rename's work runs, and that the dialog uses it.
+
+**Full run after r25:** tsc passes, and so do `vitest run` (the new `bases/cells.test.ts` among it) and 118 of the 123 test and posttest commands, `test-s1208-ry.mjs` (50 checks) and every Bases suite among them.
+- The five that fail are the ones that fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-web-embeds` and `test-math`.
+- `test-bases-card-links` stopped after 107 checks in the chain, and once alone (`scrollIntoView` found no link yet, the load flake noted before). The next run alone passed all 112. On e38a0c26 it stopped at the same 107. It draws cards, lists and boards and writes no cell.
+- **`real-app-date.sh`:** unchanged this round. Rerun on this tree, all 133 checks pass (`/tmp/grove-s1208-ry-app.suXPgh`). The Bases changes have no native case.
 - Screenshots the run rewrote were restored.

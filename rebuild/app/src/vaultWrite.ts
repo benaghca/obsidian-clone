@@ -714,7 +714,23 @@ function seqOf(key: string, body: { seq?: unknown }): number | undefined {
   return part !== undefined && /^\d+$/.test(part) ? Number(part) : undefined;
 }
 
+type Retarget = (vault: string, under: (path: string) => boolean, swap: (path: string) => string) => void;
+const retargetWatchers = new Set<Retarget>();
+
+/**
+ * Hear each move of the queue's paths, in the same turn (before the hold is released). A writer
+ * still waiting to write a path (a Bases cell's write waiting its turn) follows it there, so it
+ * writes the moved file, not the old path (S1208 RY review r25).
+ */
+export function onHandoffRetarget(hear: Retarget): () => void {
+  retargetWatchers.add(hear);
+  return () => { retargetWatchers.delete(hear); };
+}
+
 export function retargetHandoff(vault: string, under: (path: string) => boolean, swap: (path: string) => string): void {
+  for (const hear of [...retargetWatchers]) {
+    try { hear(vault, under, swap); } catch (err) { console.error("A writer could not follow a move", err); }
+  }
   // Each record is moved with its new one written and confirmed before the old one goes, never
   // onto another payload's key (moveRecord, review r17, r18). One a newer snapshot at the
   // destination supersedes just goes.
