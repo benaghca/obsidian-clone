@@ -1,0 +1,147 @@
+# S1208 SV notes: twelfth real-app day
+
+Branch `rebuild/s1208-sv`, from main aecca256. The findings, ranked and compared with Obsidian, are in `S1208_SV_FINDINGS.md`.
+
+## What was found and fixed
+
+| # | Kind | Fixed |
+|---|---|---|
+| 1 | Data-loss risk (from before this round) | Renaming a picture gave it a `.md` extension (`x.png` → `y.png.md`), while its embeds were rewritten to `y.png`. On aecca256 this was reachable from Rename in the editor's image menu. |
+| 2 | Broken daily flow (SS item 12) | A base could not be renamed anywhere. With a base open, Delete, Move, Reveal and Copy path were not offered. |
+| 3 | Rough spot (ST finding 5) | A base's row names and link properties had no menu. |
+| 4 | Rough spot (ST finding 6) | Ctrl+A on a board selected the page's text. |
+| 5 | Rough spot (ST finding 7) | The search total left out matches in file names. |
+
+## Changes
+
+| File | Lines | What |
+|---|---|---|
+| `src/fileOps.ts` | +22 −15 | **1.** `renameTarget`, used by both `renameError` and `renameFile`, works out the new path. A file keeps its folder and its extension: a note's `.md`; a canvas's, base's or drawing's own; or any other file's own. A typed name that already ends with that extension does not get it twice. A file with no extension gets none, where before it got `.md`. Notes, boards, bases, drawings and folders rename as before. |
+| `src/appCommands.ts` | +3 −3 | **2.** `file()` counts an open base as the current file, as it already did a board or drawing. Delete, Move, Make a copy, Reveal, both Copy path commands and Rename now apply to it. Rename (F2) focuses the inline title only for a note (`ws.active.path`). Any other current file is renamed in the explorer, as boards already were. |
+| `src/shell/menus.ts` | +27 −4 | **2.** In the explorer's file menu, a `.base` gets Open in new tab, Open to the right and Make a copy. Every file gets Rename. **3.** A new `link(path, row)` menu: Open in new tab and Open to the right, then Open in new window for a note or board; Rename, Move, Bookmark; Copy path; Reveal. The row's own name adds Delete file. This follows Obsidian's order, minus the two system items Grove does not have. |
+| `src/shell/pane.ts` | +19 | **3.** One `contextmenu` listener on the pane's leaf, kept apart from SQ's title code and SU's margin press. It handles a resolved `a.internal-link` inside `.bases-view`, unless the event is already handled: Kanban cards and card properties keep their own menus. `baseLinkPath` reads the file from `data-preview-path` (unescaped, with any `#heading` dropped) or from the link's address, and only an existing file gets a menu. |
+| `src/canvas/editing.ts` | +7 | **4.** Ctrl/Cmd+A in the board's key handler selects every card and clears the edge selection. It does nothing while a drag is under way. |
+| `src/shell/searchQuery.ts` | +21 | **5.** `nameCount(path, q)` counts the query's non-negated plain words, phrases and `/regex/`es in the file's name. It counts them as one more line, with overlapping matches once, as `matchCount` does. |
+| `src/shell/searchView.ts` | +3 −2 | **5.** The total adds `nameCount` for each result. Each file's own count, the Rust search and the TS mirror's counts, and with them the parity corpus, are unchanged. |
+| `src/fileOps.test.ts` | +14 | A unit test for 1. |
+| `scripts/test-s1208-sv.mjs` | +165 | The regression test (below). |
+| `package.json` | +1 −1 | The test runs after `test-s1208-st.mjs` in `npm test`. |
+
+App code: +102 −24, a net +78 lines. No new packages or crates, and no Rust change.
+
+- Menus open at once, with no animation.
+- Files stay in Obsidian's formats. A renamed picture is still a picture.
+- Base edits are not touched: `bases/cells.ts`, `vaultWrite.ts` and the save on close are RY's.
+
+## Regression tests
+
+`scripts/test-s1208-sv.mjs` drives the mock vault with real CDP clicks, right-clicks and keys. Every check runs and is reported, and the script fails if any check failed.
+
+| Part | Checks |
+|---|---|
+| Base links | Right-click a row name: the file menu with Delete file. Right-click a link property: the menu without it. "Open to the right" opens the linked note beside the base. |
+| Base as current file | With a base open, the six current-file commands are available. F2 starts an explorer rename of the base. Typing a name renames it, and the tab follows. |
+| Explorer menus | A base gets Open in new tab, Open to the right, Make a copy, Rename and Delete. An image gets Rename. Renaming `pic.png` to `picture.png` gives `picture.png`, not `picture.png.md`. |
+| Board | Ctrl+A after a click on empty board space selects 3 of 3 cards, no edge and no page text. |
+| Search | `xylofon` appears 3 times in text and once in a name: "4 results", and the file's own count is still 2. `"Xylofon log"`, found only in a name: "1 result". |
+
+`src/fileOps.test.ts` adds "another file keeps its own extension, typed or not":
+- `diagram.png` → `network.png`, typed with or without `.png`;
+- `Projects.base` → `Plans.base`;
+- `LICENSE` → `COPYING`;
+- the same name again does nothing.
+
+Every run went through `gheavy`. The old run checks out aecca256's seven source files, runs, then puts them back (`/tmp/grove-s1208-sv-out/ab.sh`, `ab2.sh`):
+
+| Run | Result |
+|---|---|
+| `tsc --noEmit` (fixes) | exit 0 |
+| `vitest` `fileOps.test.ts` + `src/shell` (fixes) | 22 files, 154 tests passed |
+| `vitest` `fileOps.test.ts` (aecca256) | the new test fails, 10 others pass |
+| `test-s1208-sv.mjs` (fixes) | 14 of 14 passed, exit 0 |
+| `test-s1208-sv.mjs` (aecca256) | 10 of 12 failed, exit 1 |
+
+On aecca256, two checks pass: the base shows its rows, and each file's own search count. Those are the baseline the fixes must keep. Two checks do not run there, because their steps depend on earlier ones: the rename of the base and the rename of the image. On aecca256 the image menu has no Rename, so the rename step cannot be reached.
+
+## Real-app checks
+
+These ran in the private headless sway, on the debug app loading this worktree through Vite on :1490. Screenshots are in `/tmp/grove-s1208-sv-shots`; `d*` are before the fixes, `f*` after them.
+
+- **Base links:**
+  - Right-click `Grove launch` in `Projects.base`: the file menu with Delete file (f03).
+  - Right-click `Ada Park` in the owner column: the menu without Delete (f04).
+  - "Open to the right" opened Ada Park beside the base (f06).
+- **Base as the current file:**
+  - F2 on the base started the explorer rename with "Projects" selected (f07).
+  - Renamed to `Project list` and back: the tab followed both times (f08, f09), and nothing else in the vault changed.
+  - The palette's `current file` listed Move, Delete, Reveal, both Copy paths and Make a copy (f10).
+  - Make a copy produced `Projects 1.base`, byte-identical to the original (f11).
+  - Delete current file sent it to `.trash/Notes/`. The vault's `promptDelete: false` skips the question.
+- **Explorer:**
+  - The base's menu now has Open in new tab, Open to the right, Make a copy and Rename (f13).
+  - The image's menu has Rename (f21).
+  - `diagram-3.png` renamed by typing `network-diagram` gave `network-diagram.png`, and its two embeds followed.
+  - Renamed back by typing `diagram-3.png`: the name was not doubled, and the vault matched the pristine copy.
+  - Before the fix, the same rename gave `network-diagram.png.md` with the embeds pointing at `network-diagram.png`. That file was moved back by hand, and its bytes were intact.
+- **Week board:** Ctrl+A selected every card, with the selection toolbar showing and no page text (f22).
+- **Search** (f23–f26), each matching Obsidian:
+
+  | Query | Results |
+  |---|---|
+  | `sourdough` | 172 |
+  | `"Idea 21"` | 1 result |
+  | `Idea 22` | 140 |
+  | `"Rust ownership"` | 173 |
+
+  The per-file counts are unchanged (`2026-10-22` 3, `Idea 22 - Sourdough` 1).
+
+## Before and after
+
+| | Before (aecca256) | After |
+|---|---|---|
+| Right-click a base row name or link property | no menu | Obsidian's file menu (9 or 8 items) |
+| Current-file commands with a base open | 0 of 6 | 6 of 6 |
+| F2 on a base | nothing | explorer rename |
+| Explorer menu, `.base` / image | 4 / 4 items | 8 / 5 items |
+| Rename `diagram-3.png` to `network-diagram.png` | `network-diagram.png.md`, embeds broken | `network-diagram.png`, embeds follow |
+| Ctrl+A on Week board | page text selected, no card | every card selected, no edge |
+| `sourdough` / `"Rust ownership"` / `"Idea 21"` / `Idea 22` | 169 / 170 / 0 / 137 | 172 / 173 / 1 / 140 (as in Obsidian) |
+| Time to show a menu | first frame | first frame (unchanged; no animation) |
+
+## Items left, with steps
+
+These are also in the findings file.
+
+1. **Image explorer menu: Open and Make a copy.**
+   - Steps: right-click `diagram-0.png` in the explorer.
+   - Obsidian also offers Open in new tab, Open to the right, Open in new window and Make a copy.
+   - Grove's `copyNote` would name an image's copy `.md`, so Make a copy needs its own fix.
+2. **Explorer names.**
+   - Steps: look at Attachments in the explorer.
+   - Grove shows `diagram-0.png PNG`; Obsidian shows `diagram-0 PNG`.
+   - Changing it changes what each rename edits and what many tests read.
+3. **New window for a base.** "Open in new window" is not offered for a base; Grove's note window has not been checked with a base.
+4. **Rename location.** F2 on a board or base renames in the explorer; Obsidian renames inline in the header.
+5. **SN's area.** SR item 7 / SS item 14 (typing `|` or `#` while the `[[` menu is open) was not exercised.
+
+No item fell into SU's, RY's, SF's, SQ's or SN's files. S2 was not touched.
+
+## Known gaps
+
+- Obsidian was compared on 1.14.4 offline, as in earlier rounds. Its two system menu items were not compared further.
+- Of the base views, the right-click menu was checked on the table in the real app and in the test. The list view's name link uses the same path (`.bases-list-name`), but it was not opened in the real app.
+- One early `tsc --noEmit` ran outside gheavy by mistake; every build and test after it went through gheavy.
+
+## Full suite
+
+`npm test`'s commands ran one at a time through gheavy, carrying on past failures, as in ST (`/tmp/grove-s1208-sv-out/suite.mjs`; log in `suite1.txt`, failure logs in `suite-logs/`). Of 142 commands, 138 passed and 4 failed. The four failures are exactly the known failures on main: test-r27a, test-r27g, test-canvas-notes and test-math. test-bases-card-links and test-bases-cards passed the first time. The run includes `test-s1208-sv.mjs` and `test-s1208-st.mjs`. The tracked screenshots and fixtures the suite rewrote under `rebuild/round*-shots` were restored with `git checkout`.
+
+## Cleanup
+
+Stopped, each by its own pid:
+- Grove, with `session.sh quit`.
+- Obsidian, as its own process group, before the fixes.
+- The private sway and vinput, with `session.sh down`.
+- Vite (pid 643479, its cwd checked first).
+
+Port 1490 is free. Only programs started for this round were stopped. The scratch vault `/tmp/grove-s1208-sv-vault` matches `/tmp/grove-s1208-sv-pristine` except for the day's own edits: `Daily/2026-12-18.md`, `Inbox/SV standup notes.md` and `.trash/Notes/Projects 1.base`. Scratch stays in `/tmp/grove-s1208-sv-*`.

@@ -76,7 +76,8 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
   check(ownerMenu.includes('Open to the right') && ownerMenu.includes('Rename...') && !ownerMenu.includes('Delete file'), `right-click on a link property shows the file menu without Delete (${JSON.stringify(ownerMenu)})`);
   const opened = await clickItem('Open to the right');
   check(opened && await until(() => run(() => ws.groups().length === 2 && ws.active.path === 'SV/Beta.md')), `"Open to the right" opens the linked note beside the base (${await run(() => `${ws.groups().length} panes, ${ws.active.path}`)})`);
-  await run(() => { ws.closeTab(ws.active); });
+  if (await run(() => ws.groups().length === 2)) await run(() => { ws.closeTab(ws.active); });
+  else await closeMenu();
   await until(() => run(() => ws.groups().length === 1 && ws.active.type === 'base'));
 
   // ---- 1. The open base is the current file.
@@ -84,7 +85,8 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
   const offered = await run(async (ids) => { const { commands } = await import('/src/commands.ts'); return ids.filter((id) => commands.isAvailable(commands.get(id))); }, cmdIds);
   check(offered.length === cmdIds.length, `with a base open, the current-file commands are offered (${JSON.stringify(offered)})`);
   // F2 renames it in the explorer, as for a board.
-  await click(await center('.bases-view'));
+  const view = await center('.bases-view');
+  if (view) await click(view);
   await press('F2');
   const renaming = await until(() => run(() => document.activeElement?.closest('.tree-item-self')?.dataset.path ?? null).then((p) => p === 'SV/Projects.base'));
   check(renaming, `F2 on an open base starts renaming it in the explorer (${await run(() => document.activeElement?.className ?? null)})`);
@@ -99,12 +101,17 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
   const basePath = (await exists('SV/Plans.base')) ? 'SV/Plans.base' : 'SV/Projects.base';
   if (!(await run((sel) => !!document.querySelector(sel), row('SV/pic.png')))) await click(row('SV'));
   await until(() => run((sel) => !!document.querySelector(sel), row('SV/pic.png')));
+  await sleep(300);
   await run((sel) => document.querySelector(sel)?.scrollIntoView({ block: 'center' }), row(basePath));
+  await sleep(300);
   await click(row(basePath), 'right');
   await until(() => run(() => !!document.querySelector('.menu')));
   const baseMenu = await menuTitles();
-  check(['Open in new tab', 'Open to the right', 'Make a copy', 'Rename...', 'Delete'].every((t) => baseMenu.includes(t)), `the explorer's menu for a base offers Open, Make a copy and Rename (${JSON.stringify(baseMenu)})`);
+  // No new window: that menu is a board's or a note's (the row beside it), not the base's.
+  check(['Open in new tab', 'Open to the right', 'Make a copy', 'Rename...', 'Delete'].every((t) => baseMenu.includes(t)) && !baseMenu.includes('Open in new window'), `the explorer's menu for a base offers Open, Make a copy and Rename (${JSON.stringify(baseMenu)})`);
   await closeMenu();
+  await run((sel) => document.querySelector(sel)?.scrollIntoView({ block: 'center' }), row('SV/pic.png'));
+  await sleep(300);
   await click(row('SV/pic.png'), 'right');
   await until(() => run(() => !!document.querySelector('.menu')));
   const picMenu = await menuTitles();
