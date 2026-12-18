@@ -733,17 +733,7 @@ fn record_locked(
         return Ok(());
     }
     let clock = read_clock(&note)?;
-    let mut due = held_back || clock.is_none_or(|stamp| now.saturating_sub(stamp) >= policy.interval_ms);
-    // Old time records are retired before a pending body is written (S1208 SF review r25), and the
-    // new capture goes in before its due time: a stop or a failed write in between leaves a body
-    // nothing dates, which is kept whole, or one its own capture dates, never one an earlier
-    // body's records date. When they cannot be retired, this save is a snapshot of its own, and
-    // the slot and the records stay as they are.
-    if !due && !retire_records(&note) {
-        eprintln!("file recovery: old pending times stay at {}; this save is kept as a snapshot", path_in(&note, ""));
-        held_back = true;
-        due = true;
-    }
+    let due = held_back || clock.is_none_or(|stamp| now.saturating_sub(stamp) >= policy.interval_ms);
     if due {
         write_text_snap(&note, now, &new)?;
         write_clock(&note, now)?;
@@ -758,11 +748,15 @@ fn record_locked(
     } else {
         let pending_before = counted_len(&store.history_root, &note, "pending.snap");
         let at = clock.unwrap_or(now).saturating_add(policy.interval_ms);
-        write_bytes(&note, "pending.snap", new.as_bytes())?;
-        #[cfg(test)]
-        crate::fsutil::fire_step("pending-body-written", Path::new(""));
-        write_bytes(&note, "pending.at", now.to_string().as_bytes())?;
+        // The times go in before the body, each replaced whole, and none is removed first (S1208 SF
+        // review r25, r32): a stop or a failed write leaves the body before it with its due time
+        // (the same one while the clock and interval stay) and a capture no older than its own,
+        // so it is published when main would publish it; old times never date the new text.
         write_bytes(&note, "pending.due", at.to_string().as_bytes())?;
+        write_bytes(&note, "pending.at", now.to_string().as_bytes())?;
+        #[cfg(test)]
+        crate::fsutil::fire_step("pending-times-written", Path::new(""));
+        write_bytes(&note, "pending.snap", new.as_bytes())?;
         adjust_known(&store.history_root, pending_before, Some(new.len() as u64));
     }
     Ok(())
@@ -1891,17 +1885,13 @@ fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
         Ok(Some(captured)) => captured,
         Ok(None) | Err(_) => return keep_undated(dir),
     };
-    // A body with a capture but no due time (a save cut off while retiring its times) keeps the
-    // due time that save had worked out (S1208 SF review r31): the clock plus the interval, or its
-    // capture plus the interval with no clock. The clock does not move while a body is pending,
-    // so it is published, and the clock set, when main would (not early: reviews r28, r29). A due
-    // record or clock that cannot be read leaves no due time, so the body is kept whole.
+    // A body with a capture but no due time, or one that holds no number, is left pending, as
+    // main leaves it (S1208 SF review r32): nothing is published early or late, and the clock stays.
+    // A save keeps it whole before replacing or clearing it ([`record_locked`]). Saves no longer
+    // leave one (review r32). A due record that cannot be read at all is kept whole now.
     let due = match read_clock_file(dir, "pending.due") {
         Ok(Some(due)) => due,
-        Ok(None) => match read_clock(dir) {
-            Ok(clock) => clock.unwrap_or(captured).saturating_add(policy.interval_ms),
-            Err(_) => return keep_undated(dir),
-        },
+        Ok(None) => return Ok(()),
         Err(_) => return keep_undated(dir),
     };
     if now < due {
@@ -2507,25 +2497,6 @@ fn flush_after(dir: &Dir, path: &str) {
     if let Err(err) = flush(dir) {
         eprintln!("file recovery: {path} is in place, but its folder could not be flushed ({err})");
     }
-}
-
-/// Linux (S1208 SF review r25, r26): `dir`'s pending time records removed (they hold no note
-/// text); whether none is left. The due time goes first (review r26): a body left with its capture
-/// alone is still dated by that capture, while one left with its due time alone would be dated by
-/// the due time less the interval, which can be older than its capture.
-#[cfg(not(windows))]
-fn retire_records(dir: &Dir) -> bool {
-    let gone = |name: &str| match dir.classify(OsStr::new(name)) {
-        Ok(Kind::File) => dir.remove_file(OsStr::new(name)).is_ok(),
-        Err(err) => is_missing(&err),
-        Ok(_) => false,
-    };
-    if !gone("pending.due") {
-        return false;
-    }
-    #[cfg(test)]
-    crate::fsutil::fire_step("due-retired", Path::new(""));
-    gone("pending.at")
 }
 
 /// Linux (S1208 SF review r16, r18, r19, r24): the file `name` of `dir` moved to the first free
@@ -8202,12 +8173,12 @@ mod tests {
 
     /// S1208 SF review r25 (Linux): a merge whose destination moves fail leaves the destination's
     /// old pending times behind; maintenance keeps its claim whole, and a snapshot there survives.
-    /// The next save inside the interval is cut off after its body is written (here its records
-    /// cannot be written). The old times were retired before that body went in, so nothing dates
-    /// it: maintenance past the old capture's retention keeps the new text whole.
+    /// Review r32: a save inside the interval writes its own times before its body, so old times
+    /// never date its text: one cut off after its times (here its body cannot be written) leaves
+    /// no new text in the slot.
     #[cfg(not(windows))]
     #[test]
-    fn old_pending_times_never_date_a_later_save_cut_off_after_its_body_on_linux() {
+    fn old_pending_times_never_date_a_later_save_cut_off_before_its_body_on_linux() {
         use std::os::unix::fs::PermissionsExt;
         let vault = tmp_dir("fr-oldtimes-v");
         let hist = tmp_dir("fr-oldtimes-h");
@@ -8234,158 +8205,71 @@ mod tests {
         assert_eq!(snapshots_holding(&dst, "snap\n"), vec![900], "{:?}", files_under(&hist.path));
         fs::write(dst.join("clock"), "2500").unwrap();
         let to = dst.clone();
-        crate::fsutil::on_step("pending-body-written", Some(Box::new(move |_| lock(&to, 0o555))));
+        crate::fsutil::on_step("pending-times-written", Some(Box::new(move |_| lock(&to, 0o555))));
         let saved = record(&store, "B.md", None, "new\n", 3000, &Policy { interval_ms: 1_000_000, ..fast() });
-        crate::fsutil::on_step("pending-body-written", None);
+        crate::fsutil::on_step("pending-times-written", None);
         lock(&dst, 0o755);
         assert!(saved.is_err(), "{:?}", files_under(&hist.path));
-        assert_eq!(fs::read_to_string(dst.join("pending.snap")).unwrap(), "new\n");
-        maintain(&store, 10_000, &Policy { retention_ms: 5000, ..fast() }).unwrap();
-        assert_eq!(kept_holding(&dst, "new\n").len(), 1, "{:?}", files_under(&hist.path));
+        assert!(!dst.join("pending.snap").exists(), "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(dst.join("pending.at")).unwrap(), "3000");
     }
 
-    /// S1208 SF review r26 (Linux): a save inside the interval, cut off between the removal of the
-    /// slot's old time records (here the second removal fails), never leaves the old body dated
-    /// older than its capture. Its due time goes first, so it keeps its own capture (1400). Review
-    /// r31: the next maintenance pass (1550, cutoff 1050, between the due time less the interval,
-    /// 1000, and that capture) publishes it at that capture, past the due time the clock gives
-    /// (1500), as main does; a snapshot with other text is there as well.
+    /// S1208 SF review r32 (Linux): a note folder with clock 1000, `snap` holding other text, and
+    /// "old" pending (captured 1400, due 1500, interval 500); a save inside the interval (1450) is
+    /// cut off after its times are written and before its body (here the body cannot be written).
+    /// "old" stays pending with its due time (1500) and the save's capture (1450).
     #[cfg(not(windows))]
-    #[test]
-    fn a_save_cut_off_while_retiring_old_times_never_backdates_the_old_body_on_linux() {
+    fn cut_off_before_the_body(folder: &Path, snap: &str, store: &Store) {
         use std::os::unix::fs::PermissionsExt;
-        let vault = tmp_dir("fr-halfretire-v");
-        let hist = tmp_dir("fr-halfretire-h");
-        let store = Store::at(hist.path.clone(), vault.path.clone());
-        let folder = hist.path.join("notes").join("A.md");
-        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(folder).unwrap();
         fs::write(folder.join("clock"), "1000").unwrap();
+        fs::write(folder.join(snap), "other\n").unwrap();
         fs::write(folder.join("pending.snap"), "old\n").unwrap();
         fs::write(folder.join("pending.at"), "1400").unwrap();
         fs::write(folder.join("pending.due"), "1500").unwrap();
-        fs::write(folder.join("1100.snap"), "other\n").unwrap();
-        let at = folder.clone();
+        let at = folder.to_path_buf();
         crate::fsutil::on_step(
-            "due-retired",
+            "pending-times-written",
             Some(Box::new(move |_| fs::set_permissions(&at, fs::Permissions::from_mode(0o555)).unwrap())),
         );
-        let policy = Policy { interval_ms: 500, ..fast() };
-        let saved = record(&store, "A.md", None, "new\n", 1450, &policy);
-        crate::fsutil::on_step("due-retired", None);
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(saved.is_err(), "{:?}", files_under(&hist.path));
-        assert_eq!(fs::read_to_string(folder.join("pending.at")).unwrap(), "1400");
-        maintain(&store, 1550, &Policy { retention_ms: 500, ..policy }).unwrap();
-        assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{:?}", files_under(&hist.path));
-        record(&store, "A.md", None, "newer\n", 1600, &policy).unwrap();
-        maintain(&store, 1600, &Policy { retention_ms: 500, ..policy }).unwrap();
-        assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{:?}", files_under(&hist.path));
+        let saved = record(store, "A.md", None, "new\n", 1450, &Policy { interval_ms: 500, ..fast() });
+        crate::fsutil::on_step("pending-times-written", None);
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(saved.is_err(), "{:?}", files_under(folder));
+        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(folder.join("pending.at")).unwrap(), "1450");
+        assert_eq!(fs::read_to_string(folder.join("pending.due")).unwrap(), "1500");
+    }
+
+    /// S1208 SF review r26, r32 (Linux): the cut-off save never leaves the old body dated older
+    /// than its capture. The pass at 1550 (cutoff 1050) publishes it, at the save's capture (1450).
+    #[cfg(not(windows))]
+    #[test]
+    fn a_save_cut_off_before_its_body_never_backdates_the_old_body_on_linux() {
+        let vault = tmp_dir("fr-halfsave-v");
+        let hist = tmp_dir("fr-halfsave-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let folder = hist.path.join("notes").join("A.md");
+        cut_off_before_the_body(&folder, "1100.snap", &store);
+        maintain(&store, 1550, &Policy { interval_ms: 500, retention_ms: 500, ..fast() }).unwrap();
+        assert_eq!(snapshots_holding(&folder, "old\n"), vec![1450], "{:?}", files_under(&hist.path));
         assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1550");
     }
 
-    /// S1208 SF review r28, r29 (Linux): the same cut-off save, then a pass before the old due time
-    /// (1485). The pass leaves the old body pending (review r31) and the recording clock at 1000, so
-    /// the next save (B, 1505) is due and becomes a snapshot of its own, as on main, keeping the old
-    /// body whole first, before the save after it (C, 1510) goes into the pending slot.
-    #[cfg(not(windows))]
-    #[test]
-    fn an_early_pass_on_a_capture_only_body_never_delays_the_next_save_on_linux() {
-        use std::os::unix::fs::PermissionsExt;
-        let vault = tmp_dir("fr-earlypass-v");
-        let hist = tmp_dir("fr-earlypass-h");
-        let store = Store::at(hist.path.clone(), vault.path.clone());
-        let folder = hist.path.join("notes").join("A.md");
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("clock"), "1000").unwrap();
-        fs::write(folder.join("1100.snap"), "other\n").unwrap();
-        fs::write(folder.join("pending.snap"), "old\n").unwrap();
-        fs::write(folder.join("pending.at"), "1400").unwrap();
-        fs::write(folder.join("pending.due"), "1500").unwrap();
-        let at = folder.clone();
-        crate::fsutil::on_step(
-            "due-retired",
-            Some(Box::new(move |_| fs::set_permissions(&at, fs::Permissions::from_mode(0o555)).unwrap())),
-        );
-        let policy = Policy { interval_ms: 500, ..fast() };
-        let saved = record(&store, "A.md", None, "new\n", 1450, &policy);
-        crate::fsutil::on_step("due-retired", None);
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(saved.is_err(), "{:?}", files_under(&hist.path));
-        maintain(&store, 1485, &policy).unwrap();
-        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "old\n", "{:?}", files_under(&hist.path));
-        record(&store, "A.md", None, "B\n", 1505, &policy).unwrap();
-        record(&store, "A.md", None, "C\n", 1510, &policy).unwrap();
-        maintain(&store, 1515, &policy).unwrap();
-        assert_eq!(snapshots_holding(&folder, "B\n"), vec![1505], "{:?}", files_under(&hist.path));
-        assert_eq!(kept_holding(&folder, "old\n").len(), 1, "{:?}", files_under(&hist.path));
-        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "C\n");
-    }
-
-    /// S1208 SF review r29 (Linux): the same cut-off save and early pass (1485), then the failed edit
-    /// is undone: the recovered text ("old") is saved again at 1505, and C at 1510. The early pass
-    /// published nothing, so the 1505 save keeps the pending body whole and is a snapshot of its own,
-    /// as on main, and C goes into the pending slot. Expiry with a cutoff between 1400 and 1505 leaves the restored text listed.
-    #[cfg(not(windows))]
-    #[test]
-    fn a_save_restoring_the_recovered_text_keeps_its_own_retention_on_linux() {
-        use std::os::unix::fs::PermissionsExt;
-        let vault = tmp_dir("fr-restore-v");
-        let hist = tmp_dir("fr-restore-h");
-        let store = Store::at(hist.path.clone(), vault.path.clone());
-        let folder = hist.path.join("notes").join("A.md");
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("clock"), "1000").unwrap();
-        fs::write(folder.join("1100.snap"), "other\n").unwrap();
-        fs::write(folder.join("pending.snap"), "old\n").unwrap();
-        fs::write(folder.join("pending.at"), "1400").unwrap();
-        fs::write(folder.join("pending.due"), "1500").unwrap();
-        let at = folder.clone();
-        crate::fsutil::on_step(
-            "due-retired",
-            Some(Box::new(move |_| fs::set_permissions(&at, fs::Permissions::from_mode(0o555)).unwrap())),
-        );
-        let policy = Policy { interval_ms: 500, ..fast() };
-        let saved = record(&store, "A.md", None, "new\n", 1450, &policy);
-        crate::fsutil::on_step("due-retired", None);
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(saved.is_err(), "{:?}", files_under(&hist.path));
-        maintain(&store, 1485, &policy).unwrap();
-        record(&store, "A.md", None, "old\n", 1505, &policy).unwrap();
-        record(&store, "A.md", None, "C\n", 1510, &policy).unwrap();
-        assert_eq!(snapshots_holding(&folder, "old\n"), vec![1505], "{:?}", files_under(&hist.path));
-        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "C\n");
-        maintain(&store, 2000, &Policy { retention_ms: 550, ..policy }).unwrap();
-        assert_eq!(snapshots_holding(&folder, "old\n"), vec![1505], "{:?}", files_under(&hist.path));
-    }
-
-    /// S1208 SF review r30, r31 (Linux): the same cut-off save with the only snapshot (900) about to
+    /// S1208 SF review r30, r32 (Linux): the cut-off save with the only snapshot (900) about to
     /// expire. The pass at 1485 (cutoff 935) removes 900 and leaves the old body pending, before
-    /// its due time, so the clock (1000) stays, as on main. So B (1490) goes pending (keeping the
-    /// old body whole first), C (1505) is due and becomes a snapshot, and D (1510) goes pending.
+    /// its due time, so the clock (1000) stays, as on main. So B (1490) goes pending, C (1505) is
+    /// due and becomes a snapshot, and D (1510) goes pending.
     #[cfg(not(windows))]
     #[test]
-    fn a_capture_only_body_keeps_the_clock_through_cleanup_on_linux() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_cut_off_save_keeps_the_clock_through_cleanup_on_linux() {
         let vault = tmp_dir("fr-keepclock-v");
         let hist = tmp_dir("fr-keepclock-h");
         let store = Store::at(hist.path.clone(), vault.path.clone());
         let folder = hist.path.join("notes").join("A.md");
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("clock"), "1000").unwrap();
-        fs::write(folder.join("900.snap"), "other\n").unwrap();
-        fs::write(folder.join("pending.snap"), "old\n").unwrap();
-        fs::write(folder.join("pending.at"), "1400").unwrap();
-        fs::write(folder.join("pending.due"), "1500").unwrap();
-        let at = folder.clone();
-        crate::fsutil::on_step(
-            "due-retired",
-            Some(Box::new(move |_| fs::set_permissions(&at, fs::Permissions::from_mode(0o555)).unwrap())),
-        );
+        cut_off_before_the_body(&folder, "900.snap", &store);
         let policy = Policy { interval_ms: 500, retention_ms: 550, ..fast() };
-        let saved = record(&store, "A.md", None, "new\n", 1450, &policy);
-        crate::fsutil::on_step("due-retired", None);
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(saved.is_err(), "{:?}", files_under(&hist.path));
         maintain(&store, 1485, &policy).unwrap();
         assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "old\n", "{:?}", files_under(&hist.path));
         assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1000");
@@ -8393,7 +8277,6 @@ mod tests {
         record(&store, "A.md", None, "C\n", 1505, &policy).unwrap();
         record(&store, "A.md", None, "D\n", 1510, &policy).unwrap();
         assert_eq!(snapshots_holding(&folder, "C\n"), vec![1505], "{:?}", files_under(&hist.path));
-        assert_eq!(kept_holding(&folder, "old\n").len(), 1, "{:?}", files_under(&hist.path));
         assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "D\n");
     }
 
@@ -8421,51 +8304,70 @@ mod tests {
         assert_eq!(fs::read_to_string(folder.join("42.kept")).unwrap(), "elsewhere\n");
     }
 
-    /// S1208 SF review r31 (Linux): the same cut-off save, then a pass past the old due time
-    /// (1550). The body is published at its capture (1400) and the clock set to 1550, as on main,
-    /// so B (2040) goes pending, C (2055) is due and becomes a snapshot, and D (2060) goes pending.
+    /// S1208 SF review r31, r32 (Linux): the cut-off save, then a pass past the old due time
+    /// (1550), at the same interval (500) or after it was changed (1000). The body is published
+    /// and the clock set to 1550 by its stored due time, as on main, so B goes pending, C is due
+    /// and becomes a snapshot, and D goes pending.
     #[cfg(not(windows))]
     #[test]
-    fn a_recovered_capture_only_body_sets_the_clock_as_main_does_on_linux() {
-        use std::os::unix::fs::PermissionsExt;
-        let vault = tmp_dir("fr-dueclock-v");
-        let hist = tmp_dir("fr-dueclock-h");
-        let store = Store::at(hist.path.clone(), vault.path.clone());
-        let folder = hist.path.join("notes").join("A.md");
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("clock"), "1000").unwrap();
-        fs::write(folder.join("1100.snap"), "other\n").unwrap();
-        fs::write(folder.join("pending.snap"), "old\n").unwrap();
-        fs::write(folder.join("pending.at"), "1400").unwrap();
-        fs::write(folder.join("pending.due"), "1500").unwrap();
-        let at = folder.clone();
-        crate::fsutil::on_step(
-            "due-retired",
-            Some(Box::new(move |_| fs::set_permissions(&at, fs::Permissions::from_mode(0o555)).unwrap())),
-        );
-        let policy = Policy { interval_ms: 500, ..fast() };
-        let saved = record(&store, "A.md", None, "new\n", 1450, &policy);
-        crate::fsutil::on_step("due-retired", None);
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(saved.is_err(), "{:?}", files_under(&hist.path));
-        maintain(&store, 1550, &policy).unwrap();
-        assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{:?}", files_under(&hist.path));
-        assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1550");
-        record(&store, "A.md", None, "B\n", 2040, &policy).unwrap();
-        record(&store, "A.md", None, "C\n", 2055, &policy).unwrap();
-        record(&store, "A.md", None, "D\n", 2060, &policy).unwrap();
-        assert_eq!(snapshots_holding(&folder, "C\n"), vec![2055], "{:?}", files_under(&hist.path));
-        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "D\n");
+    fn a_cut_off_save_keeps_its_due_time_on_linux() {
+        for (interval, b, c, d) in [(500, 2040, 2055, 2060), (1000, 2500, 2560, 2570)] {
+            let vault = tmp_dir("fr-dueclock-v");
+            let hist = tmp_dir("fr-dueclock-h");
+            let store = Store::at(hist.path.clone(), vault.path.clone());
+            let folder = hist.path.join("notes").join("A.md");
+            cut_off_before_the_body(&folder, "1100.snap", &store);
+            let policy = Policy { interval_ms: interval, ..fast() };
+            maintain(&store, 1550, &policy).unwrap();
+            assert_eq!(snapshots_holding(&folder, "old\n"), vec![1450], "{:?}", files_under(&hist.path));
+            assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1550");
+            record(&store, "A.md", None, "B\n", b, &policy).unwrap();
+            record(&store, "A.md", None, "C\n", c, &policy).unwrap();
+            record(&store, "A.md", None, "D\n", d, &policy).unwrap();
+            assert_eq!(snapshots_holding(&folder, "C\n"), vec![c], "{:?}", files_under(&hist.path));
+            assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "D\n");
+        }
     }
 
-    /// S1208 SF review r30 (Linux): the same cut-off save, then a filesystem refusing no-replace
-    /// renames, so the capture-only body cannot be kept whole. Neither a pass before its due time
-    /// (1485) nor a due save (1600) nor a save inside the interval (1620) clears or replaces it:
-    /// each save is a snapshot of its own, and the body stays in the slot.
+    /// S1208 SF review r32 (Linux): a pending body with a capture (1400) and a due record that holds
+    /// no number, or none (an earlier build of this round left one), is left pending by a pass past
+    /// its capture (1550), as main leaves it, and the clock (1000) stays. The next save (B, 1600) is
+    /// due, keeps the body whole first and becomes a snapshot, and C (1610) goes pending.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_body_with_no_due_time_is_left_pending_as_on_main_on_linux() {
+        for due in [Some("soon"), None] {
+            let vault = tmp_dir("fr-baddue-v");
+            let hist = tmp_dir("fr-baddue-h");
+            let store = Store::at(hist.path.clone(), vault.path.clone());
+            let folder = hist.path.join("notes").join("A.md");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("clock"), "1000").unwrap();
+            fs::write(folder.join("1100.snap"), "other\n").unwrap();
+            fs::write(folder.join("pending.snap"), "old\n").unwrap();
+            fs::write(folder.join("pending.at"), "1400").unwrap();
+            if let Some(due) = due {
+                fs::write(folder.join("pending.due"), due).unwrap();
+            }
+            let policy = Policy { interval_ms: 500, ..fast() };
+            maintain(&store, 1550, &policy).unwrap();
+            assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "old\n", "{:?}", files_under(&hist.path));
+            assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1000");
+            record(&store, "A.md", None, "B\n", 1600, &policy).unwrap();
+            record(&store, "A.md", None, "C\n", 1610, &policy).unwrap();
+            assert_eq!(snapshots_holding(&folder, "B\n"), vec![1600], "{:?}", files_under(&hist.path));
+            assert_eq!(kept_holding(&folder, "old\n").len(), 1, "{:?}", files_under(&hist.path));
+            assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "C\n");
+        }
+    }
+
+    /// S1208 SF review r30, r32 (Linux): the same body with a capture alone, and a filesystem
+    /// refusing no-replace renames, so it cannot be kept whole. Neither a pass (1485) nor a due
+    /// save (1600) nor a save inside the interval (1620) clears or replaces it: each save is a
+    /// snapshot of its own, and the body stays in the slot.
     #[cfg(not(windows))]
     #[test]
     fn a_capture_only_body_that_cannot_be_kept_is_held_from_saves_on_linux() {
-        use std::os::unix::fs::PermissionsExt;
         let vault = tmp_dir("fr-holdcap-v");
         let hist = tmp_dir("fr-holdcap-h");
         let store = Store::at(hist.path.clone(), vault.path.clone());
@@ -8475,17 +8377,7 @@ mod tests {
         fs::write(folder.join("1100.snap"), "other\n").unwrap();
         fs::write(folder.join("pending.snap"), "old\n").unwrap();
         fs::write(folder.join("pending.at"), "1400").unwrap();
-        fs::write(folder.join("pending.due"), "1500").unwrap();
-        let at = folder.clone();
-        crate::fsutil::on_step(
-            "due-retired",
-            Some(Box::new(move |_| fs::set_permissions(&at, fs::Permissions::from_mode(0o555)).unwrap())),
-        );
         let policy = Policy { interval_ms: 500, ..fast() };
-        let saved = record(&store, "A.md", None, "new\n", 1450, &policy);
-        crate::fsutil::on_step("due-retired", None);
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(saved.is_err(), "{:?}", files_under(&hist.path));
         refuse_noreplace_here(true);
         let pass = maintain(&store, 1485, &policy);
         let due = record(&store, "A.md", None, "newer\n", 1600, &policy);

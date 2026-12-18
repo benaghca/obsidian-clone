@@ -376,24 +376,22 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     a copy of a snapshot, and never numbered from now ahead of dated history. On main it stayed
     pending, counted as the oldest entry, until a save replaced it. Until it is kept, it stays
     apart from the budget like the files below, so no cap removes it, even with recording off. A
-    version with a capture time but no due time takes the due time its save worked out: the
-    note's recording clock plus the interval (the clock does not move while a version is
-    pending). So it is published at its capture, and the clock set, when main would publish it,
-    never early. A save before then keeps it whole as a kept file first, rather than replacing or
-    clearing it, and is timed by the clock as on main. One whose due time or clock cannot be read
-    is kept whole at the next maintenance pass. When the version cannot be kept whole (a filesystem without
-    a no-replace rename), it stays in the slot, untouched, and each save of that note is
-    published as a snapshot of its own at once, due or not, so recording goes on. Promotion
-    publishes a dated version unless a snapshot numbered from its capture on already holds its
-    text; an older snapshot with the same text does not stand in, because it expires first. On
-    main the newest snapshot stood in, however old it was. Before a save writes a Linux pending
-    version, it removes any time records already there (the due time first, so a version cut off
-    there keeps its own capture rather than one worked out from its due time, which can be
-    older), then writes the text, then its capture time, then its due time. On main the due time came before the capture time, and old records
-    stayed until they were replaced. A stop or a failed write part way leaves a version with no
-    time, which is kept whole, or one dated by its own capture. It never leaves one that an
-    earlier version's times could expire. When old records cannot be removed, that save is
-    published as a snapshot at once, and the records and the slot stay as they are. A note whose
+    version with a capture time but no due time, or a due time that holds no number, is left
+    pending at maintenance, as on main: it is not published, and the note's recording clock
+    stays. A save keeps it whole as a kept file first, rather than replacing or clearing it, and
+    is timed by the clock as on main. One whose due time cannot be read at all is kept whole at
+    the next maintenance pass. When the version cannot be kept whole (a filesystem without a
+    no-replace rename), it stays in the slot, untouched, and each save of that note is published
+    as a snapshot of its own at once, due or not, so recording goes on. Promotion publishes a
+    dated version unless a snapshot numbered from its capture on already holds its text; an
+    older snapshot with the same text does not stand in, because it expires first. On main the
+    newest snapshot stood in, however old it was. A save that writes a Linux pending version
+    writes its due time, then its capture time, then the text, each replacing the file before it
+    whole; no time record is removed first. On main the text came first, then the due time and
+    the capture time. A stop or a failed write part way leaves the version before it in the slot,
+    with its own due time (the same one, unless the interval was changed in between) and a
+    capture no older than its own, so it is published, and the clock set, when main would publish
+    it. Old times never date the new text. A note whose
     promotion fails is logged, and the rest of the pass goes on.
     None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
     logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those

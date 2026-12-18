@@ -3950,7 +3950,103 @@ review's sequence, with no pending body:
 
 No separate action. r31 replaces two conditions and adds two tests.
 
+## Review r32 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r32.md` (static, of 9b4e62cf). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 398 passed, 0 failed, 7 ignored; 405 test names: r31's 406 less the r28 and r29 tests, with four r26–r31 tests replaced or renamed and two new; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+Both findings came from one source: since r25, a Linux save removed the old pending time records
+before writing its new body, and r31 then guessed the lost due time back from the clock. r32
+removes the removal and the guess.
+
+### Should-fix 1: a failed body write after both removals cost a later revision (Linux)
+
+A Linux save that writes a pending version now writes `pending.due`, then `pending.at`, then
+`pending.snap`. Each is staged in a temp file, synced, and renamed over the old file whole
+(`write_bytes`). No time record is removed first, and `retire_records` is gone.
+
+If the save is stopped, or a write fails (no space, say), the version before it stays in the
+slot with:
+- its own due time: the save writes the clock plus the interval, which is the same value while a
+  body is pending, unless the interval was changed in between;
+- either its own capture, or the save's capture, which is newer.
+
+So it is published, and the clock is set, when main would publish it. The new text only goes in
+once its own times are there, so old times never date it (the r25 aim).
+
+The cost: an old body cut off after the new capture time was written is published under the
+save's capture (1450 in the tests) instead of its own (1400 on main). Its snapshot is numbered
+less than one interval later and kept that much longer.
+
+### Should-fix 2: the worked-out deadline could differ from the saved one (Linux)
+
+The r31 reconstruction is removed. A body with a capture but no due record, or a due record that
+holds no number, is now left pending by maintenance, as main leaves a body whose due record holds
+no number. It is not published, and the clock stays.
+
+A save still keeps such a body whole before replacing or clearing it (the r30 guard, unchanged),
+and the clock times that save as on main. A due record that cannot be read at all (an I/O error)
+still keeps the body whole at the pass.
+
+Saves no longer leave a capture-only body. Only an earlier build of this round could have left
+one. Since nothing is inferred from the clock now, a changed interval or a merge that advances
+the clock no longer moves a pending deadline.
+
+### Tests (Linux, all run)
+
+The six r26–r31 tests that cut a save off between the two removals (`due-retired` step) no longer
+apply. The step is now `pending-times-written`, after the save's times and before its body, which
+cannot then be written. The tests share one fixture, `cut_off_before_the_body`: clock 1000, "old"
+captured 1400 and due 1500, interval 500, and the save cut off at 1450.
+
+- `a_save_cut_off_before_its_body_never_backdates_the_old_body_on_linux` (replaces the r26 test):
+  the pass at 1550 publishes "old" at 1450 and sets the clock to 1550.
+- `a_cut_off_save_keeps_the_clock_through_cleanup_on_linux` (review r32 #1, the r30 sequence):
+  - 900.snap and retention 550.
+  - The pass at 1485 keeps "old" pending and the clock at 1000.
+  - B at 1490 goes pending, C at 1505 is a snapshot, and D at 1510 goes pending.
+- `a_cut_off_save_keeps_its_due_time_on_linux` (review r32 #1 with r31 #2, and r32 #2): 1100.snap
+  and a pass at 1550, which publishes "old" and sets the clock to 1550. Then B goes pending, C is
+  a snapshot and D goes pending, in two runs:
+  - interval 500, with B, C and D at 2040, 2055 and 2060;
+  - interval changed to 1000, with B, C and D at 2500, 2560 and 2570.
+- `a_body_with_no_due_time_is_left_pending_as_on_main_on_linux` (review r32 #2): a due record of
+  "soon", and no due record at all.
+  - The pass at 1550 leaves "old" pending and the clock at 1000.
+  - B at 1600 keeps "old" whole and is a snapshot, and C at 1610 goes pending.
+- `a_capture_only_body_that_cannot_be_kept_is_held_from_saves_on_linux` (r30): the fixture now has
+  a hand-made capture-only body; the assertions are unchanged.
+- `an_unrelated_kept_file_never_keeps_the_clock_on_linux` (r31): unchanged.
+- The r25 test is renamed `old_pending_times_never_date_a_later_save_cut_off_before_its_body_on_linux`.
+  A save cut off after its times leaves no new text in the slot.
+- Removed: the r28 test (`an_early_pass_on_a_capture_only_body_never_delays_the_next_save_on_linux`)
+  and the r29 test (`a_save_restoring_the_recovered_text_keeps_its_own_retention_on_linux`). Both
+  depended on a capture-only body left by a cut-off save, which saves no longer leave. Their
+  timing cases are covered by the tests above.
+
+### Nit
+
+`WINDOWS.md` no longer promises the timing unconditionally: it names the changed interval as the
+exception. This round removes more than it adds.
+
 ## Line counts
+
+Review r32 commit against 9b4e62cf (`git diff --numstat 9b4e62cf -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 16 | 18 |
+| `src-tauri/src/history.rs` (tests included) | 115 | 223 |
+| **total** | **131** | **241** |
+
+Net -110 for r32 (a Linux save writes its times before its body and removes none; the r31 reconstruction removed), plus this notes file.
 
 Review r31 commit against fde75e52 (`git diff --numstat fde75e52 -- rebuild/app`):
 
