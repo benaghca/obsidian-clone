@@ -1938,10 +1938,17 @@ fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
         }
     };
     // Not published twice only when a copy at least as recent holds it (S1208 SF review r23, as a
-    // merge): an older snapshot with the same text expires first.
-    if text.len() as u64 <= policy.max_note_bytes && find_since(dir, captured, text.as_bytes())?.is_none() {
-        write_text_snap(dir, captured, &text)?;
-        write_clock(dir, now)?;
+    // merge): an older snapshot with the same text expires first. The clock is set only when the
+    // newest snapshot holds other text, as on main (review r34), so a copy kept for retention
+    // never delays the next save.
+    if text.len() as u64 <= policy.max_note_bytes {
+        let changed = newest_text(dir)?.as_deref() != Some(text.as_str());
+        if find_since(dir, captured, text.as_bytes())?.is_none() {
+            write_text_snap(dir, captured, &text)?;
+        }
+        if changed {
+            write_clock(dir, now)?;
+        }
     }
     clear_pending(dir)?;
     Ok(())
@@ -8451,6 +8458,36 @@ mod tests {
         record(&store, "A.md", None, "D\n", 2060, &policy).unwrap();
         assert_eq!(snapshots_holding(&folder, "C\n"), vec![2055], "{:?}", files_under(&hist.path));
         assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "D\n");
+    }
+
+    /// S1208 SF review r34 (Linux): a merge from a note with a later clock (1300) brings in a snapshot
+    /// (1200) of the pending text. The pass at 1550 keeps a copy numbered from the capture (1400)
+    /// for retention, but leaves the clock at 1300, as main does when the newest snapshot holds the
+    /// text, so B (1850, 550 on) is a snapshot at once and C (1860) goes pending.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_promoted_copy_of_the_newest_text_leaves_the_clock_on_linux() {
+        let vault = tmp_dir("fr-sameclock-v");
+        let hist = tmp_dir("fr-sameclock-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let folder = hist.path.join("notes").join("A.md");
+        old_pending(&folder, "1100.snap");
+        let src = hist.path.join("notes").join("S.md");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("clock"), "1300").unwrap();
+        fs::write(src.join("1200.snap"), "old\n").unwrap();
+        relocate(&store, "S.md", "A.md").unwrap();
+        assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1300", "{:?}", files_under(&hist.path));
+        old_pair_kept(&folder);
+        let policy = Policy { interval_ms: 500, ..fast() };
+        maintain(&store, 1550, &policy).unwrap();
+        assert!(!folder.join("pending.snap").exists(), "{:?}", files_under(&hist.path));
+        assert!(snapshots_holding(&folder, "old\n").contains(&1400), "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1300");
+        record(&store, "A.md", None, "B\n", 1850, &policy).unwrap();
+        record(&store, "A.md", None, "C\n", 1860, &policy).unwrap();
+        assert_eq!(snapshots_holding(&folder, "B\n"), vec![1850], "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "C\n");
     }
 
     /// S1208 SF review r32 (Linux): a pending body with a capture (1400) and a due record that holds

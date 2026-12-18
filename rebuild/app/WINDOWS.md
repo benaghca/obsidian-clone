@@ -385,13 +385,20 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     as a snapshot of its own at once, due or not, so recording goes on. Promotion publishes a
     dated version unless a snapshot numbered from its capture on already holds its text; an
     older snapshot with the same text does not stand in, because it expires first. On main the
-    newest snapshot stood in, however old it was. A save that writes a Linux pending version
+    newest snapshot stood in, however old it was. The note's recording clock is set only when
+    the newest snapshot holds other text, as on main, so a copy kept for retention never delays
+    the next save. A save that writes a Linux pending version
     first writes and syncs the text, its due time and its capture time as temporary files, and
-    only then renames them into place, so a failed write (a full disk, say) leaves the version
-    before it in the slot with its own two times, as on main. No time record is removed first.
-    Into an empty slot the times are renamed before the text, so old times never date the new
-    text. Over a pending version the text goes first, then the due time, then the capture time,
-    which is main's order: a stop between two renames leaves what main leaves at that point. A note whose
+    only then renames them into place, so a failed write of any of the three (a full disk, say)
+    leaves the version before it in the slot with its own two times. On main only a failed text
+    write did that: a failed time write came after the new text was in place. Temporary files a
+    failed write leaves are removed where possible, and otherwise by the next save of that note.
+    No time record is removed first. Into an empty slot the times are renamed before the text,
+    so old times never date the new text. Over a pending version the text goes first, then the
+    due time, then the capture time, which is main's order: a rename that fails (some
+    filesystems need space for one) or a stop between two renames leaves what main leaves at
+    that point, the new text with the slot's earlier times, which a merge or a changed interval
+    may have left from before the current interval. A note whose
     promotion fails is logged, and the rest of the pass goes on.
     None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
     logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those

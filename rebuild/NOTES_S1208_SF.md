@@ -4118,7 +4118,74 @@ from a test step on. The steps are `body-staged`, `due-staged`, `at-staged`, `bo
 timing for a failed write and main's own state for a stop between renames, and nothing more.
 r32's interval caveat is gone, because a failed save no longer changes the old times.
 
+## Review r34 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r34.md` (static, of ed55d42b). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 402 passed, 0 failed, 7 ignored; 409 test names: r33's 408 plus the new Linux test; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: promotion set the clock for a copy of the newest text (Linux)
+
+Since r23, Linux promotion publishes a pending body unless a snapshot numbered from its capture
+on already holds the same text, so a copy kept for retention is never one that expires first.
+It also set the clock every time it published. Main sets the clock only when the newest snapshot
+holds other text, and otherwise just clears the slot.
+
+So when a merge had brought in an older snapshot (1200) of the pending text, SF published a copy
+at 1400 and moved the clock to 1550. The next distinct save at 1850 then went pending instead of
+becoming a snapshot, and the save after it replaced it.
+
+`promote_one` (Linux) now keeps the two decisions apart:
+- The retention copy is written as before, when no snapshot numbered from the capture on holds
+  the text.
+- The clock is set only when the newest snapshot, read before that copy is written, holds other
+  text. That is main's rule.
+
+When the text is too large, neither is written, as on main.
+
+Test (Linux, run): `a_promoted_copy_of_the_newest_text_leaves_the_clock_on_linux`. This is the
+review's case:
+1. The merge source has clock 1300 and a 1200.snap holding "old". The destination has 1100
+   "other", clock 1000, and "old" pending, captured 1400 and due 1500.
+2. The merge sets the clock to 1300 and leaves the pending pair.
+3. The pass at 1550 keeps a copy of "old" at 1400 and leaves the clock at 1300.
+4. B at 1850 is a snapshot at once, and C at 1860 goes pending.
+
+The r33 merge test (distinct source text) still sets the clock to 1550.
+
+### Nit: failure and cleanup claims narrowed
+
+`WINDOWS.md` now says:
+- Staging keeps the prior slot on a failed write of any of the three files. On main only a
+  failed body write did; a failed time write came after the new body was in place.
+- Temp files from a failed write are removed where possible, and otherwise swept by the next
+  save of that note.
+- A rename can fail (some filesystems need space for one). A failed rename, or a stop between
+  two renames over a pending body, leaves main's intermediate state: the new text with the
+  slot's earlier times.
+- Those earlier times need not be from the current interval after a merge or a changed interval.
+
+The r33 notes above said those times were written within the current interval; that holds only
+without a merge or policy change in between. The de-duplication equivalence the r33 notes claim
+holds with this fix.
+
 ## Line counts
+
+Review r34 commit against ed55d42b (`git diff --numstat ed55d42b -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 13 | 6 |
+| `src-tauri/src/history.rs` (tests included) | 41 | 4 |
+| **total** | **54** | **10** |
+
+Net +44 for r34 (Linux promotion sets the clock by the newest-text rule, as main; one new test), plus this notes file.
 
 Review r33 commit against d92158c0 (`git diff --numstat d92158c0 -- rebuild/app`):
 
