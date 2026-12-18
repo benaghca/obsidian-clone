@@ -784,7 +784,10 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   // and Escape, or F2 and a click back into the body, without typing: only the accepted rename is
   // asked for, and the note, its tab and its body are the renamed note's.
   const f2 = async () => { for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: 'F2', code: 'F2', windowsVirtualKeyCode: 113 }); };
-  for (const [label, NOTE, away] of [['F2 then Escape', 'SQ Hotel', 'escape'], ['F2 then a click in the body', 'SQ India', 'click']]) {
+  // r13: also F2, then a pause with the title focused until the rename lands and the tab says
+  // B.md, then a click in the body: the untouched title reads the new name, still selected, and
+  // asks for nothing.
+  for (const [label, NOTE, away] of [['F2 then Escape', 'SQ Hotel', 'escape'], ['F2 then a click in the body', 'SQ India', 'click'], ['F2, the rename landing with the title focused, then a click in the body', 'SQ India late', 'late']]) {
     await run(async (NOTE) => { const { api } = await import('/src/api.ts'); await api.createNote(`${NOTE}.md`, `${NOTE} body.\n`); await ws.vault.refreshFiles(); await ws.open(`${NOTE}.md`); }, NOTE);
     await sleep(300);
     await slowRenames(1500);
@@ -796,6 +799,11 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
     await f2();
     await sleep(150);
     const opened = await titleState();
+    if (away === 'late') {
+      for (let i = 0; i < 40 && (await run(() => ws.active.path)) !== `${NOTE} two.md`; i++) await sleep(100);
+      const landed = await run(() => { const t = document.querySelector('.mod-active .inline-title'); return { path: ws.active.path, focused: document.activeElement === t, text: t.textContent, selected: getSelection()?.toString() }; });
+      check(landed.path === `${NOTE} two.md` && landed.focused && landed.text === `${NOTE} two` && landed.selected === `${NOTE} two`, `${label}: when the tab reaches the new name the focused, untouched title reads it, all selected as F2 left it (${JSON.stringify(landed)})`);
+    }
     if (away === 'escape') await press('Escape');
     else await click('.mod-active .cm-content');
     await sleep(3000);
@@ -804,6 +812,51 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
     const list = await files(), told = await noticeText(), state = await titleState();
     const body = await run(async (p) => (await import('/src/api.ts')).api.readNote(p).catch(() => null), `${NOTE} two.md`);
     check(/inline-title/.test(opened.focus) && JSON.stringify(asked) === JSON.stringify([[`${NOTE}.md`, `${NOTE} two.md`]]) && list.includes(`${NOTE} two.md`) && !list.includes(`${NOTE}.md`) && state.path === `${NOTE} two.md` && state.text === `${NOTE} two` && body === `${NOTE} body.\n` && !told, `${label} while an accepted rename waits: only that rename is asked for, and the note, tab and body stay the renamed note's (title focused ${opened.focus}, asked ${JSON.stringify(asked)}, tab ${state.path}, title ${state.text}, body ${JSON.stringify(body)}, notice "${told}")`);
+  }
+
+  // r13: F2, then the window losing focus (a blur while the title stays focused), then typing: the
+  // name stays selected, the typing replaces it, and the title still shows for the rename.
+  {
+    const NOTE = 'SQ Lark';
+    await run(async (NOTE) => { const { api } = await import('/src/api.ts'); await api.createNote(`${NOTE}.md`, `${NOTE} body.\n`); await ws.vault.refreshFiles(); await ws.open(`${NOTE}.md`); }, NOTE);
+    await sleep(300);
+    await click('.mod-active .cm-content');
+    await clearNotices();
+    await f2();
+    await sleep(150);
+    await blurTitle();
+    await sleep(100);
+    const kept = await run(() => { const t = document.querySelector('.mod-active .inline-title'); return { focused: document.activeElement === t, renaming: t.classList.contains('is-renaming'), selected: getSelection()?.toString() }; });
+    await typeKeys(`${NOTE} four`);
+    await press('Enter');
+    await sleep(1500);
+    const list = await files(), state = await titleState(), told = await noticeText();
+    check(kept.focused && kept.renaming && kept.selected === NOTE && list.includes(`${NOTE} four.md`) && !list.includes(`${NOTE}.md`) && state.path === `${NOTE} four.md` && state.text === `${NOTE} four` && !told, `F2, the window blurring, then typing: the name stays selected and the typing replaces it (after the blur ${JSON.stringify(kept)}, files ${JSON.stringify(list.filter((f) => /Lark/.test(f)))}, tab ${state.path}, title ${state.text}, notice "${told}")`);
+  }
+
+  // r13: a name typed in is asked for even when it is the note's name before the waiting rename:
+  // the old name retyped and accepted with Enter renames the note back, as asked, after the first.
+  {
+    const NOTE = 'SQ Juliet';
+    await run(async (NOTE) => { const { api } = await import('/src/api.ts'); await api.createNote(`${NOTE}.md`, `${NOTE} body.\n`); await ws.vault.refreshFiles(); await ws.open(`${NOTE}.md`); }, NOTE);
+    await sleep(300);
+    await slowRenames(1500);
+    await clearNotices();
+    await titleEnd();
+    await typeKeys(' two');
+    await press('Enter');
+    await sleep(150);
+    await click('.mod-active .inline-title');
+    await chord('a');
+    await typeKeys(NOTE);
+    const typed = await titleState();
+    await press('Enter');
+    await sleep(5000);
+    const asked = await run(() => window.__renames);
+    await run(() => window.__sqUnpatch());
+    const list = await files(), told = await noticeText(), state = await titleState();
+    const body = await run(async (p) => (await import('/src/api.ts')).api.readNote(p).catch(() => null), `${NOTE}.md`);
+    check(typed.path === `${NOTE}.md` && typed.text === NOTE && JSON.stringify(asked) === JSON.stringify([[`${NOTE}.md`, `${NOTE} two.md`], [`${NOTE} two.md`, `${NOTE}.md`]]) && list.includes(`${NOTE}.md`) && !list.includes(`${NOTE} two.md`) && state.path === `${NOTE}.md` && state.text === NOTE && body === `${NOTE} body.\n` && !told, `the old name typed again and accepted while the rename waits is asked for after it, renaming the note back as asked (typed on ${typed.path}: "${typed.text}", asked ${JSON.stringify(asked)}, tab ${state.path}, title ${state.text}, body ${JSON.stringify(body)}, notice "${told}")`);
   }
 
   // The note renamed again from elsewhere (the file list, another pane or window) while a name

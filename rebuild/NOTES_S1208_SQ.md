@@ -908,3 +908,68 @@ Through the gate, on the final tree:
   - Run 1 passed all 112 checks.
   - Run 2 timed out on a different check, "List embedded: a notice when the found note cannot be loaded" (a 3 s wait for a notice after a click on a Bases card). An earlier round's rerun log (`bcl-new-1.log`) has the same failure. It concerns Bases card opening, which this round doesn't touch, so it is logged as intermittent too.
 - **The first full run, before the trim line,** failed `test:fixes` as described above. That is how the trim case was found.
+
+## Review r13 fixes
+
+### Should-fix: an untouched F2 title could still undo an accepted rename when the rename landed before the click away
+
+- **Cause:** r12 compared the blurred title with the note's *current* name.
+  - **The failing case:** accept B with Enter on `A.md`, then press F2 while the rename waits. The title loads and selects A.
+  - If the rename lands before the click away, the focused title's `titlePath` moves to `B.md`, but the title still reads A. The blur then compared A with B, queued A against `B.md`, and renamed the note back.
+  - **Reproduced** on 55051744 by the new check ("SQ India late"): the requests were A → B, then B → A.
+- **Fix (`shell/pane.ts`, local to title editing):** the pane tracks whether the title was actually typed in (`titleEdited`).
+  - **Set** by the title's `input` event.
+  - **Cleared** by F2 / `focusTitle`, by Escape / `cancelTitle`, when render shows a new note's name, and when focus returns to a title that reads the note's name.
+  - **Kept** when focus returns to a draft (the window blurred and focused again), so the draft is still asked for.
+  - **A blur asks for nothing when untouched** (and not cancelled or failed), and shows the note's name as it is now. A failed name shown again with its error (`aria-invalid`) is retried as before.
+  - **A typed name is always asked for,** even the note's name from before the waiting rename. This removes r12's documented limit: retyping A and pressing Enter while the tab still says A now renames B back to A, as asked, after A → B.
+  - **When a confirmed move lands** (the workspace's `onMove`) while the title is focused and untouched and still reads the old name, it reads the new name. It stays fully selected if F2 left it selected; otherwise the caret goes to its end. An edited draft, its caret and its check are left alone, as before.
+
+### Found in the real app: F2, then typing, inserted before the name (an SQ regression from r12)
+
+- **Symptom:** checking "editing a title after F2" in the private sway, F2 then typing "Merlin four" gave `Merlin fourMerlin two three.md`.
+- **Bisected on the real app with the page's own log:**
+  - 3f02350f's `pane.ts` gave "Plover four.md", correct.
+  - 55051744's gave "Pelican fourPelican.md", and r13 before this fix gave "Osprey fourOsprey.md".
+  - A temporary on-page log, since removed, showed the sequence. The keyboard leaving and re-entering the window (each `wtype` run does this, as does switching windows) blurs the title while it stays focused. r12's unchanged-blur path then set `title.textContent` to the same name, and WebKit dropped F2's selection and put the caret at the start.
+- **Fix:**
+  - That path now writes the name only when the text differs (a trimmed or stale name).
+  - It removes `is-renaming` only when focus really left. The commit path already did that, and otherwise a title shown only for the rename would hide while focused.
+- **Check (SQ Lark):** F2, a blur with the title still focused, then real typing and Enter.
+  - The name stays selected and focused, with `is-renaming`, and the typing replaces it: `SQ Lark four.md`.
+  - **On 55051744:** "SQ Lark fourSQ Lark.md", with the selection empty and `is-renaming` gone.
+
+### Checks (new)
+
+- **SQ India late:** real Enter on " two" with the rename held 1.5 s, then real F2, then a wait until the tab says `… two.md` while the title is still focused.
+  - The title reads the new name, fully selected.
+  - Then a real click in the body. Only A → B was asked for. The file, tab and title are B, the body is intact, and there is no notice.
+- **SQ Juliet:** Enter on " two" with the rename held. Then a real click into the title, Ctrl+A, the old name typed and Enter. Both renames were asked for, in order (A → B, B → A). The note, tab and title are A, the body is intact, and there is no notice.
+- **SQ Lark:** described above.
+- Hotel, India's early click, Beta's edited draft, Golf, Oscar, Lima, Tango, Romeo, both Uniform runs, Bravo and Charlie are unchanged and pass.
+
+### Results
+
+All through the gate:
+- tsc 0.
+- `test-s1208-sq` 87/87.
+- With 55051744's `pane.ts` swapped in, exactly the four new checks fail (India late ×2, Lark, Juliet).
+
+**Real app** (private headless sway, debug build, Vite on 1447, real keys and clicks, the real watcher), on the final code:
+- New note "Robin" with a body, then " two" and Enter, then " three" and Enter: `Inbox/Robin two three.md`.
+- **Editing after F2:** F2, "Robin four" and Enter: `Robin four.md`.
+- **F2, a 2.5 s pause, then a click in the body and typing:** still `Robin four.md`, and the typing went into the body.
+- **F2 then Escape:** unchanged.
+- No notice and no title error. The harness was stopped, and port 1447 is closed.
+- Text typed right after a title's Enter goes to the start of the body. That is the existing Enter behaviour (the caret goes to the body's start).
+
+**Net change:** `pane.ts` +41/−9, `test-s1208-sq.mjs` +54/−1.
+
+### Full run
+
+Through the gate, on the final tree:
+- 137 commands, 132 exit 0.
+- `test-s1208-sq` (87/87), `test:fixes` and `test-r26-fixes` pass. test-bases-card-links passed this time.
+- **Failures:**
+  - The four known main failures: test-r27a, test-r27g, test-canvas-notes and test-math.
+  - vitest: 2252 of 2253 tests passed. The one failure was the timing ceiling in `src/bases/edge.test.ts`, "sorts 10,000 rows inside the 50ms ceiling" (54 ms). That is Bases sorting, which this round doesn't touch. Rerun alone twice through the gate, it passed 7/7 both times.

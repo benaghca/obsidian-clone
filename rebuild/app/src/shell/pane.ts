@@ -448,6 +448,9 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     // ----- note view -----
     const title = h("div", { class: "inline-title", contenteditable: "plaintext-only", spellcheck: "false", "aria-label": "Note title" });
     let titlePath: string | null = null;
+    // Whether the title has been typed in since it last took focus or was shown again: untouched,
+    // it only reads the note's name, and a blur asks for nothing.
+    let titleEdited = false;
     // A rename asked for from the title: bound to the note and vault it was typed for. Its path
     // follows that note's moves as the workspace is told of them (its own rename, a folder above it
     // moving), the same moves that carry the note's tab. It ends when the note is gone or is not
@@ -504,7 +507,21 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       }
       // The note shown moved (its title's own rename, say) while its title is typed in again: it
       // is still the same note, so the newer draft, its caret and its check stay.
-      if (titlePath && document.activeElement === title) titlePath = swap(titlePath);
+      if (titlePath && document.activeElement === title) {
+        const was = titlePath;
+        titlePath = swap(titlePath);
+        // An untouched title (F2, a click in) still reads the old name: it reads the new one,
+        // selected as it was.
+        if (!titleEdited && titlePath !== was && title.textContent === noteName(was)) {
+          const all = getSelection()?.toString() === title.textContent;
+          title.textContent = noteName(titlePath);
+          const range = document.createRange();
+          range.selectNodeContents(title);
+          if (!all) range.collapse(false);
+          getSelection()?.removeAllRanges();
+          getSelection()?.addRange(range);
+        }
+      }
     });
     const stopRenameForgets = ws.onForget((gone) => {
       for (const r of titleRenames) if (gone(r.path)) endRename(r, GONE);
@@ -774,7 +791,10 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       // path has its own name: keeping the draft would select the previous
       // name and rename the new note onto it.
       // The same name again is left alone: setting it moves a focused title's caret to its start.
-      if (path && (pathChanged || document.activeElement !== title) && !title.hasAttribute("aria-invalid") && title.textContent !== noteName(path)) title.textContent = noteName(path);
+      if (path && (pathChanged || document.activeElement !== title) && !title.hasAttribute("aria-invalid") && title.textContent !== noteName(path)) {
+        title.textContent = noteName(path);
+        titleEdited = false;
+      }
       // The editor may have moved here from another group (a tab dragged out).
       const dom = ws.editors.viewOf(group).dom;
       if (dom.parentElement !== sizer) sizer.insertBefore(dom, backlinksBox);
@@ -878,6 +898,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       // With the inline title turned off, it shows just for the rename.
       const path = group.active.path;
       if (path) title.textContent = noteName(path);
+      titleEdited = false;
       fieldError(title, "");
       title.classList.add("is-renaming");
       title.focus();
@@ -964,6 +985,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
 
     function cancelTitle() {
       title.textContent = group.active.path ? noteName(group.active.path) : "";
+      titleEdited = false;
       title.classList.remove("is-renaming");
       fieldError(title, "");
       // The blur this focus change makes is a cancel, not a draft.
@@ -995,14 +1017,17 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     let enterAccepts = false;
     let cancelling = false;
     title.addEventListener("blur", () => {
-      // Nothing to ask for when the title was cancelled, or still reads the shown note's name (F2 and
-      // away, a click in and out): queued behind a rename still running, that old name would rename
-      // the note back. A name that failed and is shown again with its error is asked for again.
+      // Nothing to ask for when the title was cancelled, or not typed in since it took focus (F2 and
+      // away, a click in and out): queued behind a rename still running, or after it landed, the
+      // name it read would rename the note back. A name that failed and is shown again with its
+      // error is asked for again; a name typed in is asked for, even the note's name before.
       const path = group.active.path;
-      if (cancelling || (!title.hasAttribute("aria-invalid") && path && (title.textContent ?? "").trim() === noteName(path))) {
-        // Spaces around the unchanged name are dropped, as a rename to it would show it.
-        if (path) title.textContent = noteName(path);
-        title.classList.remove("is-renaming");
+      if (cancelling || (path && !titleEdited && !title.hasAttribute("aria-invalid"))) {
+        // It shows the note's name as it is now. The same text again is left alone: the window
+        // losing focus blurs the title while it stays focused, and setting it would drop F2's
+        // selection, so the next keys would go in before the name.
+        if (path && title.textContent !== noteName(path)) title.textContent = noteName(path);
+        if (document.activeElement !== title) title.classList.remove("is-renaming");
         return;
       }
       void commitTitle(undefined, enterAccepts).then((ok) => {
@@ -1010,7 +1035,14 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         if (ok && document.activeElement !== title) title.classList.remove("is-renaming");
       });
     });
+    // Focus back on a title reading the note's name starts it untouched; a draft still in it (the
+    // window blurred and focused again) stays typed in.
+    title.addEventListener("focus", () => {
+      const path = group.active.path;
+      if (path && title.textContent === noteName(path)) titleEdited = false;
+    });
     title.addEventListener("input", () => {
+      titleEdited = true;
       const path = group.active.path;
       fieldError(title, path ? renameError(ws, path, title.textContent ?? "") : "");
     });
