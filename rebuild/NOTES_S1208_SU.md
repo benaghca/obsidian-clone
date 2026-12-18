@@ -165,3 +165,30 @@ The review of 1a66885e (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r2.md`) foun
 **Lines since 1a66885e:** `tables.ts` +42 / −18; `test-s1208-su.mjs` +91.
 
 **Real-app checks** (private sway, screenshots d26–d30): the header-only and short-row templates, with undo and redo; the quoted table's click-below and template; the top-level table beside it; and the source button.
+
+## Review r3 fixes
+
+The review of 48c9fab8 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r3.md`) found one should-fix and a nit. Both are fixed.
+
+1. **After a redo had written a short row's missing cell, the next key escaped that cell's closing pipe.**
+   - Steps: a short row `|x|`, Ctrl+End, "Insert template" (Cell lines), Ctrl+Z, Ctrl+Shift+Z, then type `K`.
+   - On 48c9fab8, after the redo the open cell held ` Line one<br>Line \| two<br> |` with its padding and closing pipe. `K` then saved `… two<br> \|K`, so the row lost its last delimiter.
+   - Reproduced as the review predicted, in Chromium (the gated job) and in the real app with real keys (the old `tables.ts` served from the scratch copy).
+   - Cause: the widget kept the open cell's range by mapping it through every change that fell inside it. The empty cell's range was zero-width at the end of `|x|`, so the redo's whole insertion "fell inside". The range was mapped to cover the padding and the pipe.
+   - Fix (`tables.ts`, the widget's update hook): only the cell's own edits (those it marks `cellEdit`) map the range. Any other change, such as undo, redo, a template or a change on disk, drops it, so the cell is found again in the redrawn table. The table is redrawn on such a change anyway, since its widget's text changed.
+   - Now, in Chromium and in the real app: after the redo the open cell holds `Line one<br>Line \| two<br>`, and `K` gives `… two<br>K |`. The first Ctrl+Z takes back `K` and the second takes back the template, both exact on disk.
+   - Typing in a cell, then Ctrl+Z, Ctrl+Shift+Z and more typing still keeps the cell open with the right text and caret (real app: `yabcZ`, re-padded on Escape). SS's 100 checks, which cover undo and redo in cells, pass.
+2. **(Nit) The test waited out its readiness timeout on a table with no body rows.**
+   - The open helper now waits for a header cell (`th`), which every drawn table has.
+   - It also asserts readiness for each note it opens.
+
+**Tests:**
+- With 48c9fab8's `tables.ts` swapped in, the two new redo checks fail and 102 pass. The source was restored and compared.
+- New code: tsc exit 0, `test-s1208-su` 104 PASS (including the readiness checks), `test-s1208-ss` 100 PASS.
+- The full `npm test` list, run part by part (126 parts), afterwards: the four known failures on main failed (test-r27a, test-r27g, test-canvas-notes, test-math). vitest passed 150 files and 2309 tests.
+- test-geometry also failed once, on its frame-time limit (one frame of 21.7 ms against Ctrl+O in Reading view). It is the same failure as in review r1, and both times my real-app session was running beside part 8. Run alone afterwards through the gate, it passed twice (exit 0, exit 0).
+- Tracked screenshots were restored after each job.
+
+**Real-app checks** (private sway, real keys, screenshot d31): the old code's escaped pipe, the fix, undo through both steps, and in-cell typing, undo and redo, as above.
+
+**Lines since 48c9fab8:** `tables.ts` +4; `test-s1208-su.mjs` +11 / −1.

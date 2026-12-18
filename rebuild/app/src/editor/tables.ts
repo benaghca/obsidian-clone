@@ -377,6 +377,10 @@ export class TableWidget extends BlockWidget {
         const old = range;
         let within = true;
         u.changes.iterChangedRanges((f, t) => { if (f < old.from || t > old.to) within = false; });
+        // Only the cell's own edits map its range: an outside one (a redo writing a cell a short row lacked, with
+        // its padding and closing pipe) can't be told from the cell's text, so the cell is found again in the
+        // redrawn table (S1208 SU review r3).
+        if (!u.transactions.every((tr) => !tr.docChanged || tr.annotation(cellEdit))) within = false;
         // Ordinary typing changes only the nested editor, keeping every other cell DOM intact.
         if (within && inner) dirty = false;
         range = within ? { from: u.changes.mapPos(old.from, -1), to: u.changes.mapPos(old.to, 1) } : null;

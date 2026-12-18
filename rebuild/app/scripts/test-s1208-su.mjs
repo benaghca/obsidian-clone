@@ -47,7 +47,8 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
       const { api } = await import('/src/api.ts');
       await api.createNote(path, content); await ws.vault.refreshFiles(); await ws.open(path);
     }, path, content);
-    await until(() => run((path) => ws.active.path === path && !!document.querySelector('.workspace-tabs.mod-active .cm-table-widget td'), path));
+    // A table with no body rows has header cells only (review r3).
+    check(await until(() => run((path) => ws.active.path === path && !!document.querySelector('.workspace-tabs.mod-active .cm-table-widget th'), path)), `${path} is open with its table drawn`);
     await sleep(300);
   };
   const cell = (text) => run((text) => {
@@ -346,6 +347,15 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   check(await doc() === shortRow, `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
   await redo();
   check(await doc() === shortDone, `Ctrl+Shift+Z puts it back (${JSON.stringify(await doc())})`);
+  // The cell redo wrote is the one being edited, without its padding or closing pipe; typing goes into it (review r3).
+  const redone = await run(() => document.querySelector('.workspace-tabs.mod-active .cm-table-cell .cm-content')?.textContent ?? null);
+  check(await focus() === 'cell' && /^Line one<br>Line \\?\| two<br>$/.test(redone ?? ''), `after the redo the new cell is open with its own text (${await focus()}, ${JSON.stringify(redone)})`);
+  await type('K'); await sleep(300);
+  check(await doc() === shortDone.replace('two<br> |', 'two<br>K |'), `K typed there ends the row in "two<br>K |" (${JSON.stringify(await doc())})`);
+  await undo();
+  check(await doc() === shortDone, `Ctrl+Z takes back the K (${JSON.stringify(await doc())})`);
+  await undo();
+  check(await doc() === shortRow, `a second Ctrl+Z takes back the template (${JSON.stringify(await doc())})`);
 
   // A table in a quote, ending the note, below a top-level table.
   const quoted = '|c|d|\n|---|---|\n|z|w|\n\n> |a|b|\n> |---|---|\n> |x|y|';
