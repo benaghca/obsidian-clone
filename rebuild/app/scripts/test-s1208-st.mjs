@@ -288,6 +288,45 @@ await withBrowser(async ({ send, run, press, chord, key }) => {
     `typing after that undo goes into A (${JSON.stringify(typedA)})`);
   check(sorted(keptFour) === sorted(wantBack), `a layout save and restore keeps all four panes (${JSON.stringify(keptFour)})`);
 
+  // Review r3: columns A | B | D, B split down to C. Close D, close A (real clicks into each pane, real
+  // Ctrl+W), then Ctrl+Shift+T twice: A | (B over C) | D again, D full height, before and after a
+  // layout save and restore. Undoing A wraps the root, and D's saved neighbour (the B-over-C column)
+  // must follow into the wrapper's inner split.
+  const clickPane = async (path) => {
+    const at = await run((path) => {
+      const g = ws.layout.groups().find((g) => g.active.path === path);
+      const r = ws.editors.viewOf(g).dom.getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    }, path);
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+    await sleep(300);
+  };
+  await run(async () => {
+    while (ws.layout.groups().length > 1) ws.closeTabs(ws.layout.groups()[1].tabs);
+    await ws.open('Col A.md');
+    ws.closeOthers(ws.active);
+    ws.split(ws.active, 'right'); await ws.open('Col B.md');
+    ws.split(ws.active, 'right'); await ws.open('Col D.md');
+    const b = ws.layout.groups().find((g) => g.active.path === 'Col B.md');
+    ws.split(b.active, 'bottom'); await ws.open('Col C.md');
+  });
+  await sleep(500);
+  const middle = await boxes();
+  await clickPane('Col D.md'); await chord('w'); await sleep(400);
+  await clickPane('Col A.md'); await chord('w'); await sleep(400);
+  const column = await boxes();
+  await undoClose();
+  await undoClose();
+  const outer = await boxes();
+  await run(async () => { await ws.restoreLayout(JSON.parse(JSON.stringify(ws.saveLayout()))); });
+  await sleep(600);
+  const outerKept = await boxes();
+  const wantMiddle = { 'Col A.md': [0, 0, 33, 100], 'Col B.md': [33, 0, 33, 50], 'Col C.md': [33, 50, 33, 50], 'Col D.md': [67, 0, 33, 100] };
+  check(sorted(middle) === sorted(wantMiddle) && Object.keys(column).sort().join() === 'Col B.md,Col C.md' && sorted(outer) === sorted(wantMiddle),
+    `A | (B over C) | D: close D, close A, Ctrl+Shift+T twice gives back A | (B over C) | D with D full height (${JSON.stringify({ middle, column, outer })})`);
+  check(sorted(outerKept) === sorted(wantMiddle), `and a layout save and restore keeps it (${JSON.stringify(outerKept)})`);
+
   // ---- 3. A board or base keeps the keyboard when the split beside it closes
   const board = { nodes: [{ id: 'card', type: 'text', text: 'Card', x: 0, y: 0, width: 200, height: 80 }], edges: [] };
   await run(async (board) => {

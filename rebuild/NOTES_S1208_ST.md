@@ -211,3 +211,46 @@ Shots are in `/tmp/grove-s1208-st-shots/r2-*.png`.
 Both times I stopped the leftover Vite by its pid, after checking it was this worktree's and started by this round. The script is shared rw-day tooling and is left unchanged here. A fix would be `(cd "$APP" || exit; setsid node … & echo $! > …)`.
 
 At the end, Grove, sway, vinput and Vite are all stopped.
+
+## Review r3 fixes
+
+From `FIX_ST_r3.md` (Codex review of f223021f: one should-fix item). It is fixed.
+
+### Should-fix: two undos around an intact middle column reopened the last pane at half height
+
+**Cause.** The layout was A | (B over C) | D.
+1. Closing D saved the B-over-C split as its neighbour (left of D).
+2. Closing A removed the outer row, so that same B-over-C split became the root.
+3. Undoing A reopened it beside the whole root split. To keep the root object, which the view draws the root by, `Layout.split` turned the root into a vertical split and moved B and C into a new inner split.
+4. D's saved neighbour was still the root object, now vertical. The whole-split check rejected it for the right edge, and D was split off C alone: A | (B over (C | D)). The saved layout kept that.
+
+**Fix (`src/workspace.ts`, undo close).** When the undo wraps the root this way, other closed tabs whose saved neighbour was the root are pointed at the new inner split, which now holds that column. `wrapped` is a whole split without a parent; that is the only path where `Layout.split` moves a split's contents into a new object.
+
+D then finds B-over-C intact and comes back to its right, full height: A | (B over C) | D. The r1 and r2 paths are unchanged: the successor map, the parent-membership walk and the nearest-group fallback.
+
+**Regressions (`test-s1208-st.mjs`).** These build A | B | D and split B down to C. They close D, then A, each by a real mouse click into the pane and a real Ctrl+W, then press Ctrl+Shift+T twice:
+- "A | (B over C) | D: close D, close A, Ctrl+Shift+T twice gives back A | (B over C) | D with D full height": the rectangles before the closes and after the two undos must both be A [0,0,33,100], B [33,0,33,50], C [33,50,33,50], D [67,0,33,100]. After the closes only B and C remain.
+- "and a layout save and restore keeps it": the same rectangles after `saveLayout`/`restoreLayout` round-tripped through JSON.
+
+On f223021f both fail, with exactly the reported layout: D at [75,50,25,50] under C's half, and B and C at different widths. The same layout survives the restore.
+
+### Test runs (all through gheavy, one at a time)
+
+- **`ab.sh` on the fixed tree** (`/tmp/grove-s1208-st-out/ab6.txt`): tsc exit 0, and `test-s1208-st.mjs` passes 27 of 27, which includes the r1 and r2 checks.
+- **f223021f's sources swapped in:** the 2 new checks fail, and the other 25 pass.
+- **Related tests** (`r3.txt`): `vitest run` 2301 passed; test-tabs, test-close-freeze, test-friction and test-s1208-sr all exit 0.
+- **Full suite:** not rerun for r3. The change is one remap in undo close.
+- **Tracked files:** no tracked screenshots or fixtures were rewritten.
+
+### Real-app check (private headless sway, real clicks and keys)
+
+1. Turned the r2 workspace into A | (B over C) | D by clicking into each pane and opening notes with Ctrl+O (`r3-start`).
+2. Clicked into D, Ctrl+W; clicked into A, Ctrl+W: B over C fill the window (`r3-closed`).
+3. Ctrl+Shift+T twice gave back A | (B over C) | D with D full height on the right (`r3-undone`). Typing `R` then went into D's note, and only that file changed on disk.
+4. Restarting the app restored the same layout from the saved workspace (`r3-relaunch`).
+
+Shots are in `/tmp/grove-s1208-st-shots/r3-*.png`.
+
+### Cleanup
+
+Grove, sway and vinput were stopped by `session.sh down`. The Vite it leaves behind (see the r2 session tooling note) was stopped by its pid, after checking that it was this worktree's and started by this round.

@@ -470,7 +470,15 @@ export class Workspace {
         let top: LayoutNode<Tab> = node, attached = true;
         for (; top.parent; top = top.parent) if (!top.parent.children.includes(top)) { attached = false; break; }
         const whole = node.kind === "split" && attached && top === this.layout.root && (node.direction === "vertical") !== (beside.edge === "left" || beside.edge === "right");
+        // A whole root split is wrapped: the root object stays the root (the view draws the root by it)
+        // and its panes move into a new inner split. Tabs still waiting to come back beside that
+        // column of panes are pointed at the inner split, which holds it now.
+        const wrapped = whole && !node.parent;
         const added = this.layout.split(whole ? node : group, beside.edge, [tab]);
+        if (wrapped && node.kind === "split") {
+          const inner = node.children.find((c) => c !== added);
+          if (inner) for (const c of this.closed) if (c.beside?.node === node) c.beside.node = inner;
+        }
         // The pane's other closed tabs now come back into it, and tabs closed beside it find it.
         for (const c of this.closed) if (c.group === item.group) c.group = added;
         this.replaced.set(item.group, added);
