@@ -3822,7 +3822,75 @@ Tests (Linux, run):
   keep their sequences and names. They now expect the old text in a kept file instead of a
   snapshot at 1400. The r28 test still checks that B is a snapshot at 1505 and C is pending.
 
+## Review r30 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r30.md` (static, of b500c191). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 397 passed, 0 failed, 7 ignored; r29's 402 test names plus the two new Linux tests (404); the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: cleanup reset the clock beside a kept body (Linux)
+
+`drop_obsolete_meta` removes a note's `clock` and pending records once it has no snapshot and no
+pending body. On Linux it now leaves the `clock` while a kept file is in the folder. Main kept
+the clock while that body was still pending, so the next saves are timed as main times them. The
+pending records still go.
+
+I chose any kept file rather than only one kept from this slot: it is simpler, and a kept file
+cannot be told apart by its name. A clock that stays longer than it would on main only affects a
+save made within one interval of it. Such a save goes pending instead of straight to a snapshot,
+and the pending version is published when due, as on main. Windows is unchanged
+(`cfg!(not(windows))`).
+
+Test (Linux, run): `keeping_a_capture_only_body_never_resets_the_clock_on_linux`. This is the
+review's sequence:
+1. Snapshot 900, clock 1000, interval 500, retention 550.
+2. The cut-off save at 1450.
+3. A pass at 1485 (cutoff 935) keeps "old" whole, removes 900, and leaves the clock at 1000.
+4. B is saved at 1490 and goes pending.
+5. C is saved at 1505. It is due, so it becomes a snapshot at 1505.
+6. D is saved at 1510 and goes pending.
+
+### Should-fix 2: a failed keep left a capture-only body exposed to the next save (Linux)
+
+The guard at the start of `record_locked` (Linux) treats a body as dated only when its capture
+can be used **and** its due record can be read. That is the same test promotion uses since r29.
+A capture-only body is therefore kept whole before the save, or, when it cannot be kept, held in
+the slot (`held_back`): the save is then a snapshot of its own, and the slot is neither cleared
+nor replaced.
+
+An earlier build's body with a due time alone still counts as dated. Its capture falls back to
+the due time and its due record is readable, so the legacy case is unchanged.
+
+Test (Linux, run): `a_capture_only_body_that_cannot_be_kept_is_held_from_saves_on_linux`.
+1. The r26 cut-off save at 1450.
+2. No-replace renames are refused for a pass at 1550, a due save at 1600 and a save inside the
+   interval at 1620.
+
+At the end, "old" is still in the slot, and the two saves are snapshots at 1600 and 1620. This
+also covers a save that comes before the first recovery pass, since the same guard runs on every
+save.
+
+### Nit
+
+No action. r30 changes two conditions and adds two tests.
+
 ## Line counts
+
+Review r30 commit against b500c191 (`git diff --numstat b500c191 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 5 | 4 |
+| `src-tauri/src/history.rs` (tests included) | 89 | 3 |
+| **total** | **94** | **7** |
+
+Net +87 for r30 (two new Linux tests; the clock stays beside a kept file, capture-only bodies guarded before a save), plus this notes file.
 
 Review r29 commit against a1d71a62 (`git diff --numstat a1d71a62 -- rebuild/app`):
 
