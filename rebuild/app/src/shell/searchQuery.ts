@@ -886,6 +886,27 @@ export function resultCount(lines: readonly Line[], q: Query | null, matchCase =
   return count;
 }
 
+/**
+ * The query's words and patterns in a result's file name, counted as one more line. Obsidian adds these to the
+ * results total but not to the file's own count: `sourdough` is 169 in text and 3 in names, 172 results (S1208 SV).
+ */
+export function nameCount(path: string, q: Query | null, matchCase = false): number {
+  const name = noteName(path);
+  const spans: Span[] = [];
+  for (const [l, negated] of leaves(q)) {
+    if (negated || (l.op !== "term" && l.op !== "regex") || l.field !== "any") continue;
+    if (l.op === "regex") { spans.push(...(regexOf(l, q!)?.spans(name) ?? [])); continue; }
+    const hay = l.sensitive ?? matchCase ? name : name.toLowerCase();
+    for (let i = hay.indexOf(l.text); l.text && i >= 0; i = hay.indexOf(l.text, i + l.text.length)) spans.push({ from: i, to: i + l.text.length });
+  }
+  let count = 0, end = -1;
+  for (const s of spans.sort((a, b) => a.from - b.from || a.to - b.to)) {
+    if (s.from >= end) count++;
+    end = Math.max(end, s.to);
+  }
+  return count;
+}
+
 /** `path:"folder"` for a folder, quoted when it has spaces, as Obsidian writes it. */
 export const pathQuery = (folder: string) => `path:"${folder}" `;
 

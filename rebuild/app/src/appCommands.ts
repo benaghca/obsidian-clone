@@ -94,7 +94,7 @@ const nowTime = () => formatDate(new Date(), templates().timeFormat || "HH:mm");
 export function registerAppCommands(parts: AppParts) {
   const { ws, bookmarks } = parts;
   const hasNote = () => !!ws.active.path;
-  const file = () => ws.active.path ?? (ws.active.type === "canvas" || ws.active.type === "drawing" ? ws.active.viewFile : null);
+  const file = () => ws.active.path ?? (ws.active.type === "canvas" || ws.active.type === "drawing" || ws.active.type === "base" ? ws.active.viewFile : null);
   const drawing = () => (ws.active.type === "drawing" ? ws.active.viewFile ?? null : null);
   /** The active .base tab's view, which exports what it shows (bases/view.ts). */
   const baseView = () => ws.active.type === "base"
@@ -478,10 +478,10 @@ export function registerAppCommands(parts: AppParts) {
     { id: "app:decrease-font-size", name: "Decrease font size", icon: "a-large-small", run: () => setFontSize(-1) },
 
     // ----- the open file -----
-    // A board or drawing is the current file too: Obsidian offers these for a canvas (S1208 SS).
+    // A board, drawing or base is the current file too: Obsidian offers these for them (S1208 SS, SV).
     conditionalAction("workspace:edit-file-title", "Rename file", "pen-line",
       () => {
-        if (ws.active.type !== "canvas" && ws.active.type !== "drawing") return parts.panes.focusTitle(true);
+        if (ws.active.path) return parts.panes.focusTitle(true);
         showLeft("files");
         parts.left.renameInTree(file()!);
       }, hasFile, [{ key: "f2" }]),

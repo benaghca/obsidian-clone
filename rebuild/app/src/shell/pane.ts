@@ -879,6 +879,15 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     });
 
     const leaf = h("div", { class: "workspace-leaf" }, header, scroller, empty, imageView, mediaView, pdfView);
+    // A link in a base (a row's name, a link property) gets its file's menu, as in Obsidian (S1208 SV).
+    leaf.addEventListener("contextmenu", (e) => {
+      const link = (e.target as Element).closest<HTMLElement>(".bases-view a.internal-link:not(.is-unresolved)");
+      if (!link || e.defaultPrevented) return;
+      const path = baseLinkPath(ws, link);
+      if (!path) return;
+      e.preventDefault();
+      showMenu(menus().link(path, !!link.closest('td[data-property="file.name"], .bases-list-name')), { x: e.clientX, y: e.clientY });
+    });
     const el = h("div", { class: "workspace-tabs" }, strip.el, leaf);
     // A press or focus anywhere in a pane makes it the active one.
     const activate = () => ws.focusGroup(group);
@@ -909,6 +918,16 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       },
     };
   }
+}
+
+/**
+ * The file a base's link points at. A link property keeps it escaped in `data-preview-path`, maybe with a
+ * `#heading` (bases/linkText.ts); a row's name and a cell's link have it as their address.
+ */
+function baseLinkPath(ws: Workspace, link: HTMLElement): string | null {
+  const preview = link.dataset.previewPath;
+  const path = preview !== undefined ? preview.replace(/#.*$/s, "").replace(/%23/g, "#").replace(/%25/g, "%") : link.getAttribute("href");
+  return path && ws.vault.entry(path) ? path : null;
 }
 
 export type { GroupView };

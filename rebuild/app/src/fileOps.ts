@@ -17,7 +17,7 @@ import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveD
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
 import type { NoteRef } from "./editor/host";
-import { fileName, isUnder, movedPath, parentDir, viewFileExt } from "./paths";
+import { fileName, isNoteFile, isUnder, movedPath, parentDir, viewFileExt } from "./paths";
 import type { OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
 import { conflictCopyStem } from "./editor/merge3";
@@ -205,31 +205,38 @@ function pathTaken(vault: { files: readonly FileEntry[]; matchPath?: (path: stri
   return fileAt(vault, path) !== undefined;
 }
 
+/**
+ * The typed name and where it renames `path` to (null when it is the same name). A file keeps its folder and
+ * extension: a note's ".md", a canvas's, base's or drawing's, and any other file's own, which the explorer
+ * shows, so typing it again does not double it. Before S1208 SV a picture got ".md" ("x.png.md").
+ */
+function renameTarget(ws: Workspace, path: string, newName: string): { name: string; to: string | null } {
+  let name = newName.trim();
+  const isDir = ws.vault.isFolder(path);
+  const own = isDir || viewFileExt(path) || isNoteFile(path) ? "" : /\.[^.]+$/.exec(fileName(path))?.[0] ?? "";
+  if (own && name.toLowerCase().endsWith(own.toLowerCase())) name = name.slice(0, -own.length);
+  const ext = isDir ? "" : viewFileExt(path) || own || (isNoteFile(path) ? ".md" : "");
+  if (name === (ext ? fileName(path).slice(0, -ext.length) : fileName(path))) return { name, to: null };
+  const dir = parentDir(path);
+  return { name, to: `${dir ? dir + "/" : ""}${name}${ext}` };
+}
+
 /** Why a rename is refused, or "" when it can be committed. An empty draft is only an error on commit. */
 export function renameError(ws: Workspace, path: string, newName: string, commit = false): string {
-  const name = newName.trim();
+  const { name, to } = renameTarget(ws, path, newName);
   if (!name || name === "." || name === "..") return commit ? "Enter a file or folder name." : "";
   if (/[\\/:\x00-\x1f]/.test(name)) return "File name cannot contain any of these characters: \\ / :";
-  const isDir = ws.vault.isFolder(path);
-  const ext = isDir ? "" : viewFileExt(path) || ".md";
-  if (name === (isDir ? fileName(path) : fileName(path).slice(0, -ext.length))) return "";
-  const dir = parentDir(path);
-  const to = `${dir ? dir + "/" : ""}${name}${ext}`;
-  const clash = fileAt(ws.vault, to);
+  const clash = to && fileAt(ws.vault, to);
   if (clash && clash.path !== path) return "There's already a file with the same name";
   return "";
 }
 
-/** Rename a note/canvas (keeping its folder and extension) or a folder. */
+/** Rename a file (keeping its folder and extension) or a folder. */
 export async function renameFile(ws: Workspace, path: string, newName: string) {
   const problem = renameError(ws, path, newName, true);
   if (problem) throw new Error(problem);
-  const name = newName.trim();
-  const isDir = ws.vault.isFolder(path);
-  const ext = isDir ? "" : viewFileExt(path) || ".md";
-  if (name === (isDir ? fileName(path) : fileName(path).slice(0, -ext.length))) return;
-  const dir = parentDir(path);
-  await relocate(ws, path, `${dir ? dir + "/" : ""}${name}${ext}`);
+  const { to } = renameTarget(ws, path, newName);
+  if (to) await relocate(ws, path, to);
 }
 
 /** Move a note or folder into another folder ("" for the vault root). */

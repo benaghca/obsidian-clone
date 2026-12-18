@@ -41,6 +41,20 @@ test("valid unicode names and case-only renames keep their existing relocation b
   expect(api.renamePath).toHaveBeenLastCalledWith("Folder", "Renamed");
 });
 
+test("another file keeps its own extension, typed or not (S1208 SV: a picture became x.png.md)", async () => {
+  await renameFile(ws, "Attachments/diagram.png", "network.png");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Attachments/diagram.png", "Attachments/network.png");
+  await renameFile(ws, "Attachments/diagram.png", "network");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Attachments/diagram.png", "Attachments/network.png");
+  await renameFile(ws, "Notes/Projects.base", "Plans");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Notes/Projects.base", "Notes/Plans.base");
+  await renameFile(ws, "LICENSE", "COPYING");
+  expect(api.renamePath).toHaveBeenLastCalledWith("LICENSE", "COPYING");
+  vi.mocked(api.renamePath).mockClear();
+  await renameFile(ws, "Attachments/diagram.png", "diagram.png");
+  expect(api.renamePath).not.toHaveBeenCalled();
+});
+
 
 const movingWorkspace = () => ({
   ...ws,

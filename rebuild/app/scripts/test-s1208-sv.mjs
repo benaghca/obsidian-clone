@@ -1,0 +1,158 @@
+// S1208 SV: a twelfth real-app day's fixes, with real keys and clicks against the in-memory mock vault.
+//
+// 1. A base could not be renamed anywhere: F2 on an open base did nothing, the explorer's menu for a
+//    .base had no Rename (nor Open or Make a copy), and with a base open the current-file commands
+//    (Delete, Move, Reveal, Copy path) were not offered (SS item 12). Images had no Rename either.
+// 2. A link in a base (a row's name, a link property) had no menu. It gets the file's menu, as in
+//    Obsidian; the row's own name adds "Delete file" (ST finding 5).
+// 3. Ctrl+A on a board selected the page's text. It selects every card, as in Obsidian (ST finding 6).
+// 4. The search total left out matches in file names. Obsidian counts each one once more in the total,
+//    though not in the file's own count: `sourdough` is 169 in text, 3 in names, 172 results (ST finding 7).
+import { withBrowser, sleep } from './browser.mjs';
+
+await withBrowser(async ({ send, run, press, chord, key, click }) => {
+  // Every check runs and is reported, so a run on the old code shows each part that fails.
+  const failed = [];
+  const check = (ok, label) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${label}`); if (!ok) failed.push(label); };
+  const until = async (test, tries = 60) => { for (let i = 0; i < tries; i++) { if (await test()) return true; await sleep(50); } return false; };
+  const type = async (text) => { await send('Input.insertText', { text }); await sleep(150); };
+  const menuTitles = () => run(() => [...document.querySelectorAll('.menu .menu-item')].map((e) => e.querySelector('.menu-item-title')?.textContent.trim() ?? e.textContent.trim()));
+  const closeMenu = async () => { await press('Escape'); await until(() => run(() => !document.querySelector('.menu'))); };
+  const clickItem = async (title) => {
+    const at = await run((title) => {
+      const el = [...document.querySelectorAll('.menu .menu-item')].find((e) => (e.querySelector('.menu-item-title')?.textContent.trim() ?? e.textContent.trim()) === title);
+      const r = el?.getBoundingClientRect();
+      return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+    }, title);
+    if (at) await click(at);
+    return !!at;
+  };
+  const center = (sel) => run((sel) => {
+    const el = [...document.querySelectorAll(sel)].find((e) => e.getBoundingClientRect().width > 0);
+    const r = el?.getBoundingClientRect();
+    return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+  }, sel);
+  const row = (path) => `.nav-files .tree-item-self[data-path=${JSON.stringify(path)}]`;
+  const exists = (path) => run(async (path) => !!ws.vault.entry(path), path);
+
+  const BASE = [
+    'filters:', '  and:', '    - file.inFolder("SV")', '    - file.ext == "md"',
+    'views:', '  - type: table', '    name: All', '    order:', '      - file.name', '      - owner', '',
+  ].join('\n');
+  const BOARD = JSON.stringify({
+    nodes: [
+      { id: 'a', type: 'text', text: 'One', x: 0, y: 0, width: 200, height: 80 },
+      { id: 'b', type: 'text', text: 'Two', x: 300, y: 0, width: 200, height: 80 },
+      { id: 'c', type: 'text', text: 'Three', x: 0, y: 200, width: 200, height: 80 },
+    ],
+    edges: [{ id: 'e', fromNode: 'a', fromSide: 'right', toNode: 'b', toSide: 'left' }],
+  }, null, '\t');
+  await run(async (BASE, BOARD) => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('SV/Alpha.md', '---\nowner: "[[Beta]]"\n---\nAlpha body, xylofon here.\n');
+    await api.createNote('SV/Beta.md', 'Beta body.\n');
+    await api.createNote('SV/Xylofon log.md', 'One xylofon, and xylofon again.\n');
+    await api.createNote('SV/Projects.base', BASE);
+    await api.createNote('SV/pic.png', 'not really a picture');
+    await api.createNote('SV/Board.canvas', BOARD);
+    await ws.vault.refreshFiles();
+    await ws.vault.refreshLinks();
+    await ws.open('SV/Projects.base');
+  }, BASE, BOARD);
+  const nameLink = 'td[data-property="file.name"] a.internal-link';
+  const ownerLink = '.bases-view td:not([data-property="file.name"]) a.internal-link';
+  check(await until(() => center(nameLink).then(Boolean), 100) && await until(() => center(ownerLink).then(Boolean), 100), 'the base shows its rows with a name link and an owner link');
+
+  // ---- 2. Base links get the file's menu.
+  await click(await center(nameLink), 'right');
+  await until(() => run(() => !!document.querySelector('.menu')));
+  const rowMenu = await menuTitles();
+  const want = ['Open in new tab', 'Open to the right', 'Rename...', 'Move file to...', 'Copy path', 'Reveal file in navigation', 'Delete file'];
+  check(want.every((t) => rowMenu.includes(t)), `right-click on a row's name shows the file menu with Delete (${JSON.stringify(rowMenu)})`);
+  await closeMenu();
+  await click(await center(ownerLink), 'right');
+  await until(() => run(() => !!document.querySelector('.menu')));
+  const ownerMenu = await menuTitles();
+  check(ownerMenu.includes('Open to the right') && ownerMenu.includes('Rename...') && !ownerMenu.includes('Delete file'), `right-click on a link property shows the file menu without Delete (${JSON.stringify(ownerMenu)})`);
+  const opened = await clickItem('Open to the right');
+  check(opened && await until(() => run(() => ws.groups().length === 2 && ws.active.path === 'SV/Beta.md')), `"Open to the right" opens the linked note beside the base (${await run(() => `${ws.groups().length} panes, ${ws.active.path}`)})`);
+  await run(() => { ws.closeTab(ws.active); });
+  await until(() => run(() => ws.groups().length === 1 && ws.active.type === 'base'));
+
+  // ---- 1. The open base is the current file.
+  const cmdIds = ['app:delete-file', 'file-explorer:move-file', 'file-explorer:reveal-active-file', 'workspace:copy-path', 'workspace:copy-full-path', 'workspace:edit-file-title'];
+  const offered = await run(async (ids) => { const { commands } = await import('/src/commands.ts'); return ids.filter((id) => commands.isAvailable(commands.get(id))); }, cmdIds);
+  check(offered.length === cmdIds.length, `with a base open, the current-file commands are offered (${JSON.stringify(offered)})`);
+  // F2 renames it in the explorer, as for a board.
+  await click(await center('.bases-view'));
+  await press('F2');
+  const renaming = await until(() => run(() => document.activeElement?.closest('.tree-item-self')?.dataset.path ?? null).then((p) => p === 'SV/Projects.base'));
+  check(renaming, `F2 on an open base starts renaming it in the explorer (${await run(() => document.activeElement?.className ?? null)})`);
+  if (renaming) {
+    await chord('a');
+    await type('Plans');
+    await press('Enter');
+    check(await until(async () => (await exists('SV/Plans.base')) && !(await exists('SV/Projects.base')) && (await run(() => ws.active.viewFile)) === 'SV/Plans.base', 100), `the base is renamed to SV/Plans.base and its tab follows (${await run(() => ws.active.viewFile)})`);
+  }
+
+  // The explorer's menu for a .base and for an image.
+  const basePath = (await exists('SV/Plans.base')) ? 'SV/Plans.base' : 'SV/Projects.base';
+  if (!(await run((sel) => !!document.querySelector(sel), row('SV/pic.png')))) await click(row('SV'));
+  await until(() => run((sel) => !!document.querySelector(sel), row('SV/pic.png')));
+  await run((sel) => document.querySelector(sel)?.scrollIntoView({ block: 'center' }), row(basePath));
+  await click(row(basePath), 'right');
+  await until(() => run(() => !!document.querySelector('.menu')));
+  const baseMenu = await menuTitles();
+  check(['Open in new tab', 'Open to the right', 'Make a copy', 'Rename...', 'Delete'].every((t) => baseMenu.includes(t)), `the explorer's menu for a base offers Open, Make a copy and Rename (${JSON.stringify(baseMenu)})`);
+  await closeMenu();
+  await click(row('SV/pic.png'), 'right');
+  await until(() => run(() => !!document.querySelector('.menu')));
+  const picMenu = await menuTitles();
+  check(picMenu.includes('Rename...') && !picMenu.includes('Make a copy'), `the explorer's menu for an image offers Rename (${JSON.stringify(picMenu)})`);
+  if (await clickItem('Rename...')) {
+    await until(() => run(() => !!document.activeElement?.closest('.tree-item-inner[contenteditable]')));
+    await chord('a');
+    await type('picture.png');
+    await press('Enter');
+    check(await until(async () => (await exists('SV/picture.png')) && !(await exists('SV/pic.png')), 100) && !(await exists('SV/picture.png.md')),
+      `renaming the image to "picture.png" keeps it a picture (${JSON.stringify(await run(() => ws.vault.files.map((f) => f.path).filter((p) => p.startsWith('SV/pic'))))})`);
+  } else await closeMenu();
+
+  // ---- 3. Ctrl+A on a board.
+  await run(() => ws.open('SV/Board.canvas'));
+  await until(() => run(() => document.querySelectorAll('.canvas-view .canvas-node').length === 3), 100);
+  await sleep(300);
+  const empty = await run(() => { const r = document.querySelector('.canvas-view').getBoundingClientRect(); return { x: r.right - 60, y: r.bottom - 120 }; });
+  await click(empty);
+  await chord('a');
+  await sleep(200);
+  const picked = await run(() => ({
+    cards: document.querySelectorAll('.canvas-view .canvas-node.is-selected').length,
+    edges: document.querySelectorAll('.canvas-view [data-edge-id].is-selected').length,
+    text: window.getSelection()?.toString().length ?? 0,
+  }));
+  check(picked.cards === 3 && picked.edges === 0 && picked.text === 0, `Ctrl+A on a board selects every card, no edge and no page text (${JSON.stringify(picked)})`);
+  await press('Escape');
+
+  // ---- 4. Search totals count matches in file names.
+  await run(() => grove.run('global-search:open'));
+  const input = await run(() => { const r = document.querySelector('.search-view input').getBoundingClientRect(); return { x: r.x + 24, y: r.y + r.height / 2 }; });
+  const total = async (query) => {
+    await click(input);
+    await chord('a');
+    await type(query);
+    await until(() => run(() => /result/.test(document.querySelector('.search-results-count-label')?.textContent ?? '')), 100);
+    await sleep(400);
+    return run(() => ({
+      label: document.querySelector('.search-results-count-label')?.textContent ?? '',
+      own: Object.fromEntries([...document.querySelectorAll('.search-view .tree-item.search-result')].map((el) => [el.querySelector('.search-result-file-name')?.textContent.trim(), el.querySelector('.search-result-count')?.textContent.trim() ?? ''])),
+    }));
+  };
+  const words = await total('xylofon');
+  check(words.label === '4 results', `"xylofon": 3 in text and 1 in a file name is "4 results", as in Obsidian (${words.label})`);
+  check(words.own['Xylofon log'] === '2', `the file's own count stays its text matches (${JSON.stringify(words.own)})`);
+  const named = await total('"Xylofon log"');
+  check(named.label === '1 result', `a phrase only in a file name is "1 result", as in Obsidian (${named.label})`);
+
+  if (failed.length) throw new Error(`${failed.length} check(s) failed:\n${failed.join('\n')}`);
+});
