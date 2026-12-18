@@ -337,12 +337,19 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     holds byte for byte, or the earlier of two identical pending versions (as on main, the later
     capture is kept). Such a copy stays a kept file. So a fresh version whose text only an older
     snapshot holds is still listed, and expiry of that older snapshot does not unlist its text.
-    This differs from main, where the incoming version stayed pending and was published at its
-    due time, or replaced by the next save within the interval. Here it is listed at once, and a
-    merge never writes the new history's pending times.
+    When the new history has no pending version, a tied incoming one instead takes its slot with
+    its own capture and due times, as on main, so it is listed, and the note's clock set, when
+    main would list it: at its due time, or replaced by the next save within the interval. Its
+    times are written first, each replacing the slot's whole, and a time it lacks is removed from
+    the slot, so no time it did not come with dates it; the version goes in last, never over
+    another file. A stop before that leaves times with no version, which date nothing, and the
+    claim in the old folder, which the next pass keeps whole. When both histories have a pending
+    version, this differs from main, where the incoming version stayed pending and was published
+    at its due time: here both are listed at once, and their times are not put in the slot.
     The only files a merge removes are the time records (`clock`, `pending.at`, `pending.due`),
     which hold no note text. Each goes only while it is still the file read, and the pending times
-    only once the pending version has left the old folder. Before such a removal, Linux first
+    only once the pending version has left the old folder, except the slot's own times that an
+    incoming version replaces when it takes the slot. Before such a removal, Linux first
     renames the record in one step to a kept name and checks the renamed file, so it never removes
     a file put there after the check. One that is not the file judged goes back, or stays as a
     kept file when its name was taken meanwhile; the log gives its path. A symlink or any other
@@ -391,14 +398,17 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     first writes and syncs the text, its due time and its capture time as temporary files, and
     only then renames them into place, so a failed write of any of the three (a full disk, say)
     leaves the version before it in the slot with its own two times. On main only a failed text
-    write did that: a failed time write came after the new text was in place. Temporary files a
-    failed write leaves are removed where possible, and otherwise by the next save of that note.
-    No time record is removed first. Into an empty slot the times are renamed before the text,
-    so old times never date the new text. Over a pending version the text goes first, then the
-    due time, then the capture time, which is main's order: a rename that fails (some
-    filesystems need space for one) or a stop between two renames leaves what main leaves at
-    that point, the new text with the slot's earlier times, which a merge or a changed interval
-    may have left from before the current interval. A note whose
+    write did that: a failed time write came after the new text was in place, so main left the
+    new text with the earlier due time, or with the new due time and the earlier capture.
+    Temporary files a failed write leaves are removed where possible; the next save of that note
+    tries again to list and remove any left, and goes on if it cannot. No time record is removed
+    first. Into an empty slot the times are renamed before the text, so old times never date the
+    new text. Over a pending version the text goes first, then the due time, then the capture
+    time, which is main's order, so a rename that fails (some filesystems need space for one) or
+    a stop leaves what main leaves at that point: before the first rename, the earlier version
+    with both its times; after the text, the new text with both earlier times; after the due
+    time, the new text and due time with the earlier capture. Earlier times may come from before
+    the current interval, left by a merge or a changed interval. A note whose
     promotion fails is logged, and the rest of the pass goes on.
     None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
     logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those

@@ -4175,7 +4175,82 @@ The r33 notes above said those times were written within the current interval; t
 without a merge or policy change in between. The de-duplication equivalence the r33 notes claim
 holds with this fix.
 
+## Review r35 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r35.md` (static, of 7b7d91c3). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 403 passed, 0 failed, 7 ignored; 410 test names: r34's 409 plus the new Linux test; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: an incoming pending body skipped the clock after a merge (Linux)
+
+Since r20, a merge never put an incoming pending body in the destination's slot. It published
+the body as a snapshot under its capture during the merge. So a later maintenance pass found no
+pending body and never set the clock. That shifted which later saves became snapshots.
+
+The review's case, with interval 500:
+1. S.md has 1000.snap, clock 1000, and P pending, captured 1400 and due 1500. A.md has 900.snap
+   and clock 900. S.md is moved onto A.md.
+2. Main put P in the empty slot with its times and kept clock 1000. The pass at 1550 published
+   P at 1400 and set the clock to 1550.
+3. Then B (1900) stayed pending, C (2100) was a snapshot, and D (2110) went pending.
+4. SF left the clock at 1000, numbered B, and so let D replace C.
+
+`merge_pending_body` (Linux) now handles the case where the destination has no pending body.
+A tied incoming body takes the empty slot with its own times, as on main (`take_slot`):
+- Its due and capture records are copied first, each replacing the destination's whole. A record
+  it lacks is removed from the destination, so no time it did not come with dates it.
+- The body goes last, with a no-replace rename from its claim.
+- A stop before the body leaves times with no body, which date nothing. The claim stays in the
+  source folder, where the next pass keeps it whole, as for any claim found later.
+
+The rest of the merge is unchanged:
+- An untied body is still kept whole.
+- When both histories have a pending body, both are still published at once.
+- The source's times are still retired with the rest.
+
+Test (Linux, run): `an_incoming_pending_body_keeps_main_timing_after_a_merge_on_linux`, the
+review's case through D. After the move, A holds P pending at 1400 with due 1500 and clock 1000.
+The pass at 1550 lists P at 1400 and sets clock 1550. B goes pending, C is listed at 2100, and
+D is pending.
+
+Reworked test (Linux, run): `an_incoming_pending_body_is_never_judged_by_orphaned_times_on_linux`
+(r20). The destination has orphaned times (1000) and no body. When the times are copied, the
+slot holds the incoming body's own times and still no body. After the move it holds the body with
+its own times. Maintenance publishes it at its own capture (9000000), which the expired orphaned
+time never removed.
+
+### Nit: sweep and rename outcomes
+
+The source comments (`record_locked`, `stage`, Linux `sweep_tmps`) and `WINDOWS.md` now say:
+- Staging keeps the old slot on a failed write of any of the three files. On main only a failed
+  body write did; the source comment no longer says main did so for every write.
+- Temps a failed write leaves are removed where possible. The next save's sweep is another
+  attempt: it ignores a listing or removal that fails.
+- Over a pending body, a failed rename or a stop leaves main's state at that point:
+  - before the first rename: the old body and both old times;
+  - after the body: the new body and both old times;
+  - after the due time: the new body and due time, and the old capture.
+
+This corrects the r34 notes above, which described the sweep as certain and joined these states
+into one.
+
 ## Line counts
+
+Review r35 commit against 7b7d91c3 (`git diff --numstat 7b7d91c3 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 22 | 12 |
+| `src-tauri/src/history.rs` (tests included) | 99 | 21 |
+| **total** | **121** | **33** |
+
+Net +88 for r35 (a tied incoming pending body takes an empty slot with its own times, as main; one new test, one reworked), plus this notes file.
 
 Review r34 commit against ed55d42b (`git diff --numstat ed55d42b -- rebuild/app`):
 

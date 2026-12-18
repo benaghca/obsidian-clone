@@ -750,10 +750,14 @@ fn record_locked(
         let at = clock.unwrap_or(now).saturating_add(policy.interval_ms);
         // The body and both times are written and synced as temps before any is put in place
         // (S1208 SF review r33), so a failed write (no space, say) leaves the slot's body and its
-        // own two times as they were, as on main; no time record is removed first (review r32).
-        // They are then renamed into place: into an empty slot the times first, so old times never
-        // date the new text (review r25); over a body the body first, then the due time and the
-        // capture, as main writes them, so a stop between two renames leaves what main leaves.
+        // own two times as they were; main did so only when the body write failed. No time record
+        // is removed first (review r32). A temp a failed write leaves is removed where possible,
+        // and the next save tries again ([`sweep_tmps`]). They are then renamed into place: into
+        // an empty slot the times first, so old times never date the new text (review r25); over a
+        // body the body first, then the due time and the capture, as main writes them (review
+        // r35), so a failed rename or a stop leaves what main leaves there: the old body and times
+        // before the first; the new body with both old times after it; the new body and due time
+        // with the old capture after the second.
         let filled = note.classify(OsStr::new("pending.snap")).ok() == Some(Kind::File);
         let (due_text, at_text) = (at.to_string(), now.to_string());
         let mut staged: Vec<(String, &str)> = Vec::new();
@@ -3368,7 +3372,8 @@ fn write_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Linux: `bytes` written and synced in a new temp for `name` (swept as a temp, [`sweep_tmps`]),
+/// Linux: `bytes` written and synced in a new temp for `name` (removed on a failed write where
+/// possible, and otherwise left for a later sweep to try again, [`sweep_tmps`]),
 /// whose name is returned; nothing at `name` is touched yet.
 #[cfg(not(windows))]
 fn stage(dir: &Dir, name: &str, bytes: &[u8]) -> Result<String, String> {
@@ -3612,11 +3617,13 @@ fn claim_pending(dir: &Dir) -> Result<Option<Claimed>, String> {
     }
 }
 
-/// Linux (S1208 SF review r18 to r23): `src`'s pending body merged into `dst`. Neither body is ever
-/// put in, or left in, `dst`'s slot: a body and its times are separate files, and no move takes
-/// them together (review r20). Each is claimed first ([`claim_pending`]); one not tied to its
-/// records is kept whole there and then (review r22, r23). A tied one is published, moved whole to
-/// a snapshot of `dst` under its capture.
+/// Linux (S1208 SF review r18 to r23): `src`'s pending body merged into `dst`. Each is claimed
+/// first ([`claim_pending`]); one not tied to its records is kept whole there and then (review r22,
+/// r23). When `dst` has no pending body, a tied incoming one takes its slot with its own times, as
+/// on main (review r35), so it is published, and the clock set, when main would ([`take_slot`]).
+/// Otherwise neither body is put in, or left in, `dst`'s slot: a body and its times are separate
+/// files, and no move takes them together (review r20). A tied one is then published, moved whole
+/// to a snapshot of `dst` under its capture.
 ///
 /// A body is not listed twice (review r21), but only for a copy at least as recent as itself: one
 /// that a snapshot of `dst` numbered from its capture on already holds byte for byte ([`find_since`],
@@ -3645,6 +3652,9 @@ fn merge_pending_body(src: &Dir, dst: &Dir) -> Result<(), String> {
     let theirs_listed = theirs.as_ref().is_some_and(|theirs| listed(theirs, mine_ref, false));
     let mine_listed = mine_ref.is_some_and(|mine| listed(mine, theirs.as_ref(), true));
     let moved = (|| -> Result<(), String> {
+        if theirs.is_none() && mine_ref.is_some() {
+            return take_slot(src, dst);
+        }
         if let Some(theirs) = theirs.as_ref().filter(|_| theirs_listed) {
             move_free(dst, claim, dst, theirs.number, ".snap")?;
         }
@@ -3674,6 +3684,30 @@ fn merge_pending_body(src: &Dir, dst: &Dir) -> Result<(), String> {
         }
     }
     mine.map(drop)
+}
+
+/// Linux (S1208 SF review r35): `src`'s claimed pending body put in `dst`'s empty slot with its own
+/// times, as main moved them. Its records (tied to it when claimed) are copied first, each replacing
+/// `dst`'s whole, and a record it lacks is removed from `dst`, so no other times date it; the body
+/// goes last, never over another file. A stop before the body leaves `dst` times with no body,
+/// which date nothing, and the claim in `src`, which the next pass keeps whole. `src`'s records are
+/// retired with the rest of its times ([`merge_dirs`]).
+#[cfg(not(windows))]
+fn take_slot(src: &Dir, dst: &Dir) -> Result<(), String> {
+    for name in ["pending.due", "pending.at"].map(OsStr::new) {
+        match bytes_of(src, name) {
+            Some(bytes) => write_bytes(dst, &name.to_string_lossy(), &bytes)?,
+            None => match dst.remove_file(name) {
+                Err(err) if !is_missing(&err) => return Err(map_io(err)),
+                _ => {}
+            },
+        }
+    }
+    #[cfg(test)]
+    crate::fsutil::fire_step("slot-times-copied", Path::new(""));
+    src.rename_noreplace_to(OsStr::new(CLAIM), dst, OsStr::new("pending.snap")).map_err(map_io)?;
+    flush_after(dst, &path_in(dst, "pending.snap"));
+    Ok(())
 }
 
 /// Linux: `src`'s history merged into `dst`'s (S1208 SF review r17, r18). Each note-text file the
@@ -4150,6 +4184,8 @@ fn history_temp_owner(label: &str) -> Option<(&str, u32, &str)> {
     Some((stem, pid.parse().ok()?, machine))
 }
 
+/// Linux: one attempt to remove the temps a stopped or failed write left in `dir`. A listing or a
+/// removal that fails is ignored, and the next save of the note tries again (S1208 SF review r35).
 #[cfg(not(windows))]
 fn sweep_tmps(dir: &Dir) {
     let Ok(names) = dir.entries() else { return };
@@ -7807,10 +7843,10 @@ mod tests {
         assert_eq!(snapshots_holding(&dst, "fresh\n"), vec![9_000_000], "{:?}", files_under(&hist.path));
     }
 
-    /// S1208 SF review r20 (Linux): an incoming pending body is never judged by times it did not
-    /// come with. The destination has times left without a body (a clear that stopped after
-    /// removing it); at the point where a merge could stop once the body has moved, the slot is
-    /// still empty, and the incoming text is a snapshot under its own recent capture, which the
+    /// S1208 SF review r20, r35 (Linux): an incoming pending body is never judged by times it did
+    /// not come with. The destination has times left without a body (a clear that stopped after
+    /// removing it); when the body moves into the slot (review r35), its own times have already
+    /// replaced the orphaned ones, and it is then published under its own capture, which the
     /// expired orphaned time never removes.
     #[cfg(not(windows))]
     #[test]
@@ -7829,18 +7865,21 @@ mod tests {
         fs::write(dst.join("500.snap"), "other\n").unwrap();
         let at = dst.clone();
         crate::fsutil::on_step(
-            "merge-moved",
-            Some(Box::new(move |label| {
-                if label == Path::new("pending.snap") {
-                    assert!(!at.join("pending.snap").exists(), "the incoming body went into the slot");
-                }
+            "slot-times-copied",
+            Some(Box::new(move |_| {
+                assert!(!at.join("pending.snap").exists(), "the body came before its times");
+                assert_eq!(fs::read_to_string(at.join("pending.at")).unwrap(), "9000000");
+                assert_eq!(fs::read_to_string(at.join("pending.due")).unwrap(), "9500000");
             })),
         );
         let result = relocate(&store, "A.md", "B.md");
-        crate::fsutil::on_step("merge-moved", None);
+        crate::fsutil::on_step("slot-times-copied", None);
         result.unwrap();
-        assert_eq!(snapshots_holding(&dst, "incoming\n"), vec![9_000_000], "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(dst.join("pending.snap")).unwrap(), "incoming\n");
+        assert_eq!(fs::read_to_string(dst.join("pending.at")).unwrap(), "9000000");
+        assert_eq!(fs::read_to_string(dst.join("pending.due")).unwrap(), "9500000");
         maintain(&store, 10_000_000, &Policy { retention_ms: 5_000_000, ..fast() }).unwrap();
+        assert_eq!(snapshots_holding(&dst, "incoming\n"), vec![9_000_000], "{:?}", files_under(&hist.path));
         assert_eq!(read(&store, "B.md", 9_000_000).unwrap(), "incoming\n");
     }
 
@@ -8488,6 +8527,45 @@ mod tests {
         record(&store, "A.md", None, "C\n", 1860, &policy).unwrap();
         assert_eq!(snapshots_holding(&folder, "B\n"), vec![1850], "{:?}", files_under(&hist.path));
         assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "C\n");
+    }
+
+    /// S1208 SF review r35 (Linux): a note renamed (at 1450) onto a name whose history has no
+    /// pending body brings its pending body (captured 1400, due 1500) into that slot with its own
+    /// times, as main does. The pass at 1550 publishes it at 1400 and sets the clock to 1550, so B
+    /// (1900) goes pending, C (2100, 550 on) becomes a snapshot and D (2110) goes pending.
+    #[cfg(not(windows))]
+    #[test]
+    fn an_incoming_pending_body_keeps_main_timing_after_a_merge_on_linux() {
+        let vault = tmp_dir("fr-takeslot-v");
+        let hist = tmp_dir("fr-takeslot-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let (src, folder) = (hist.path.join("notes").join("S.md"), hist.path.join("notes").join("A.md"));
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("clock"), "1000").unwrap();
+        fs::write(src.join("1000.snap"), "first\n").unwrap();
+        fs::write(src.join("pending.snap"), "P\n").unwrap();
+        fs::write(src.join("pending.at"), "1400").unwrap();
+        fs::write(src.join("pending.due"), "1500").unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("clock"), "900").unwrap();
+        fs::write(folder.join("900.snap"), "theirs\n").unwrap();
+        fs::write(folder.join("pending.at"), "100").unwrap();
+        relocate(&store, "S.md", "A.md").unwrap();
+        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "P\n", "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(folder.join("pending.at")).unwrap(), "1400");
+        assert_eq!(fs::read_to_string(folder.join("pending.due")).unwrap(), "1500");
+        assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1000");
+        let policy = Policy { interval_ms: 500, ..fast() };
+        maintain(&store, 1550, &policy).unwrap();
+        assert_eq!(snapshots_holding(&folder, "P\n"), vec![1400], "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1550");
+        record(&store, "A.md", None, "B\n", 1900, &policy).unwrap();
+        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "B\n");
+        assert!(snapshots_holding(&folder, "B\n").is_empty(), "{:?}", files_under(&hist.path));
+        record(&store, "A.md", None, "C\n", 2100, &policy).unwrap();
+        record(&store, "A.md", None, "D\n", 2110, &policy).unwrap();
+        assert_eq!(snapshots_holding(&folder, "C\n"), vec![2100], "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "D\n");
     }
 
     /// S1208 SF review r32 (Linux): a pending body with a capture (1400) and a due record that holds
