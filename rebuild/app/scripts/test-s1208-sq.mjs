@@ -463,8 +463,9 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   check(upper.includes('SQ Upper two three.md') && !upper.some((f) => /^SQ Upper(\.MD| two\.md)$/.test(f)) && !upperTold && upperTitle.invalid !== 'true', `two names accepted for a .MD note both apply without a failure (${JSON.stringify(upper.filter((f) => /Upper/.test(f)))}, notice "${upperTold}", title ${JSON.stringify(upperTitle)})`);
 
   // A file made and removed at the running rename's destination before the move reaches the disk
-  // (the move held before the backend): the note is still at its source, so the name accepted
-  // behind it stays.
+  // (the move held before the backend). (r11) The pane can't tell this removal from one of the
+  // moved note itself (Golf, below), so the name accepted behind it is skipped and told; the first
+  // rename still applies.
   await slowRenames(1200);
   await clearNotices();
   const o0 = await newTitled('Oscar');
@@ -477,7 +478,7 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   await sleep(3500);
   await run(() => window.__sqUnpatch());
   const oscarList = await files(), oscarTold = await noticeText();
-  check(oscarList.includes(dir(o0) + 'Oscar two.md') && !oscarTold, `a file made and removed at the destination before the move lands does not end the name behind it (${JSON.stringify(oscarList.filter((f) => /Oscar/.test(f)))}, notice "${oscarTold}")`);
+  check(oscarList.includes(dir(o0) + 'Oscar.md') && !oscarList.includes(dir(o0) + 'Oscar two.md') && /Couldn't rename "Oscar" to "Oscar two"\..*could not be verified/.test(oscarTold), `a file made and removed at the destination before the move lands: the first rename applies, the name behind it is skipped and told (${JSON.stringify(oscarList.filter((f) => /Oscar/.test(f)))}, notice "${oscarTold}")`);
 
   // A folder moved by another program (only the watcher's report, no workspace move) and a new
   // note made at the old path, while a name accepted for the note waits: the pane can't tell where
@@ -740,6 +741,40 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
     const skipped = new RegExp(`Couldn't rename "${NOTE}" to "${NOTE} two"\\..*could not be verified`);
     check(list.includes(moved) && !list.includes(to) && skipped.test(told) && tab === moved, `${label}: the order can't be told, so the waiting name is skipped and told; the note and its tab follow the move (${JSON.stringify(list.filter((f) => f.includes(NOTE)))}, tab ${tab}, notice "${told}")`);
   }
+
+  // ---- Review r11.
+  // This pane's own rename moved on disk (the workspace not told yet), then its new path removed
+  // and reported (as a rescan reports it, with no move report before it), its exact move report
+  // after that, then a new note at that path, all before the workspace follows: the name accepted
+  // behind it is not given to the new note, and is told as skipped.
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const rename = api.renamePath;
+    window.__renames = [];
+    api.renamePath = (from, to) => { window.__renames.push([from, to]); return rename(from, to).then(() => new Promise((done) => setTimeout(done, 1200))); };
+    window.__sqUnpatch = () => (api.renamePath = rename);
+  });
+  await clearNotices();
+  const g0 = await newTitled('Golf');
+  await blurTitle();
+  await titleEnd();
+  await typeKeys(' two');
+  await press('Enter');
+  await sleep(200);
+  const golf = dir(g0) + 'Golf.md';
+  await run(async ({ g0, golf }) => {
+    const { api } = await import('/src/api.ts');
+    await api.deletePath(golf, true);
+    ws.vault.onChanged('remove', [golf]);
+    ws.vault.onChanged('rename', [g0, golf]);
+    await api.createNote(golf, 'Someone else.\n');
+    ws.vault.onChanged('create', [golf]);
+  }, { g0, golf });
+  await sleep(3000);
+  await run(() => window.__sqUnpatch());
+  const golfList = await files(), golfTold = await noticeText();
+  const golfBody = await run(async (golf) => (await import('/src/api.ts')).api.readNote(golf).catch(() => null), golf);
+  check(golfList.includes(golf) && /Someone else/.test(golfBody ?? '') && !golfList.includes(dir(g0) + 'Golf two.md') && /Couldn't rename "Golf" to "Golf two"\..*could not be verified/.test(golfTold), `this pane's own move, its new path removed before the workspace follows: a new note there keeps its name and body, and the name behind it is told as skipped (${JSON.stringify(golfList.filter((f) => /Golf/.test(f)))}, body ${JSON.stringify(golfBody)}, notice "${golfTold}")`);
 
   // The note renamed again from elsewhere (the file list, another pane or window) while a name
   // accepted here waits: the later rename wins, nothing renames it back.

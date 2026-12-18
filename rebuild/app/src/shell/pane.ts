@@ -470,10 +470,11 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     // workspace before its watcher report and is then not marked; its post-move save waits can put
     // the report first, and then it is.
     const unsettled = new WeakSet<TitleRename>();
-    // Paths the watcher reported removed while requests wait. A move from elsewhere that the
-    // workspace then applies, carrying a request onto or under one, ends it: the pane can't tell
-    // whether the removal came before the move (an old file cleared away) or after it (the moved
-    // note itself, and what is there now may be another note), so the name is skipped and told.
+    // Paths the watcher reported removed while requests wait. A move the workspace then applies,
+    // carrying a waiting request onto or under one, ends it: the pane can't tell whether the
+    // removal came before the move (an old file cleared away) or after it (the moved note itself,
+    // and what is there now may be another note), so the name is skipped and told. This holds for
+    // this pane's own rename too: its exact mapping says where the note went, not when.
     // Cleared when no request waits.
     const removedOnDisk = new Set<string>();
     let latestRename: TitleRename | null = null;
@@ -497,7 +498,8 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         if (!ours && r !== running?.r && fileName(next) !== fileName(r.path)) endRename(r, RENAMED);
         else {
           r.path = next;
-          if (!ours && [...removedOnDisk].some((gone) => isUnder(next, gone))) endRename(r, UNVERIFIED);
+          // The running rename itself has already moved its note; only the requests it carries end.
+          if ((!ours || r !== running?.r) && [...removedOnDisk].some((gone) => isUnder(next, gone))) endRename(r, UNVERIFIED);
         }
       }
       // The note shown moved (its title's own rename, say) while its title is typed in again: it

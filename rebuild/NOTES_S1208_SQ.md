@@ -787,3 +787,71 @@ All through the gate:
   - The four known on main: test-r27a, test-r27g, test-canvas-notes, test-math.
   - test-bases-card-links, the known intermittent one. It had the same symptom as in r6: the Board view's `scrollIntoView` target was null. Rerun twice through the gate, it passed both times.
 - Screenshots the run rewrote were restored.
+
+## Review r11 fixes
+
+### Blocker: the pane's own move could carry a waiting title past a recorded removal of the moved note
+
+- **Cause:** the recorded-removal check (r8–r10) skipped this pane's own rename mapping.
+  - **The failing case:** a running rename `A.md` → `B.md` has moved on disk, and the workspace follow is still pending on post-move flushes. Sync deletes `B.md`, and the watcher reports that removal before any echo of the move. The rescan path reports removals without a paired rename.
+  - The removal is recorded, but the requests are still at `A.md`. The exact mapping then carried the waiting title to `B.md` unchecked, and a replacement there got the name.
+- **Fix (`shell/pane.ts`):** the check now applies to this pane's own move too. An exact mapping says where the note went, not whether an earlier removal came before or after that.
+  - A waiting request that any workspace move carries onto or under a path removed while titles wait ends, with "The note was moved, and it could not be verified as the same note; the name was skipped."
+  - The running request itself is not ended: its rename has already happened.
+
+### Check ("Golf", new)
+
+- **Sequence:**
+  1. The backend moves the new note to `Golf.md` at once, while the rest of the rename (the workspace follow) is held.
+  2. "Golf two" is accepted behind it.
+  3. `Golf.md` is removed and reported, then the exact echo `Untitled.md` → `Golf.md` arrives.
+  4. A new `Golf.md` ("Someone else.") is made and reported.
+  5. Then the follow.
+- **Result:** the new note keeps its name and body, there is no `Golf two.md`, and "Couldn't rename "Golf" to "Golf two"… could not be verified" is told.
+- **On f239e89a:** `Golf two.md` (the replacement renamed), and the body at `Golf.md` was gone.
+
+### Trade-off: Oscar now skips its second title
+
+- Oscar (r5) makes and removes a file at the running rename's destination before the move reaches the disk.
+- That removal is reported before the move lands, so it looks the same to the pane as Golf's removal of the moved note itself. Nothing in the operation shows which came first without SK's backend id.
+- **Result:** the first rename applies (`Oscar.md`), and the second title is skipped with the "could not be verified" notice, which names both titles.
+- **On f239e89a:** `Oscar two.md` with no notice, the old expectation.
+- **When it bites:** only when something on disk is removed at the rename's destination while a second title waits.
+
+### Unchanged
+
+- Kilo (a removal after the echo) still ends via the watcher handler.
+- Lima, Tango, Romeo, both Uniform runs, Bravo and Charlie pass.
+- The logged limits for SK or the owner stand: a removal before the first request, the in-flight backend rename, and replacements without a separate remove.
+
+### Results
+
+All through the gate:
+- tsc 0.
+- `test-s1208-sq` 79/79.
+- With f239e89a's `pane.ts` swapped in, Golf and Oscar fail.
+
+**Net change:** `pane.ts` +7/−5, `test-s1208-sq.mjs` +38/−3.
+
+**Real app** (private headless sway, debug build, Vite on 1447, real clicks and keys, the real watcher):
+- New note "Juniper" with a body. Then " two" and Enter, and " three" and Enter in a row, with typing after: `Inbox/Juniper two three.md`, with the typing in the body.
+- The title reads "Juniper two three", with no notice and no title error. Ordinary successive renames are unaffected.
+- The harness was stopped afterwards, and port 1447 is closed.
+
+**Full run** (every `test` and `posttest` command plus tsc, through the gate): **131/137**.
+- vitest: 148 files / 2253 tests.
+- test-s1208-sq: pass.
+- **Failures:**
+  - The four known on main: test-r27a, test-r27g, test-canvas-notes, test-math.
+  - test-canvas-cards: "Six on-screen link cards load a frame", the same symptom as r8.
+  - test-bases-card-links: the Board view's `scrollIntoView` target was null, the same symptom as r6 and r10.
+- **The two extra failures:** neither involves a title rename.
+- **Reruns, one at a time in one gated job:**
+
+  | Test | With this change | With f239e89a's `pane.ts` |
+  | --- | --- | --- |
+  | canvas-cards | passed twice | passed once |
+  | card-links | failed once (same Board symptom), then passed | passed once |
+
+  I read both as the known timing flakes, not regressions, and record the counts as they are.
+- Screenshots the run rewrote were restored.
