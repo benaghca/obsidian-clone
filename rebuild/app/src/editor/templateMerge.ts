@@ -163,7 +163,8 @@ export function mergeTemplate(noteText: string, templateText: string, selection 
     }
   }
 
-  const body = bodyAs(toEol(tf ? template.slice(tf.close.end) : template));
+  const raw = toEol(tf ? template.slice(tf.close.end) : template);
+  const body = raw ? bodyAs(raw) : "";
   const earliest = nf ? nf.close.end : bom;
   const from = Math.min(noteText.length, Math.max(selection.from, earliest));
   const to = Math.min(noteText.length, Math.max(selection.to, from));

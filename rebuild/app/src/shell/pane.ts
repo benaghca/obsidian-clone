@@ -863,8 +863,10 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       fieldError(title, path ? renameError(ws, path, title.textContent ?? "") : "");
     });
     // Margins place the caret beside the line; only space below the text goes to the end. A press on the
-    // scrollbar (which WebKitGTK also gives the scroller as target) leaves the caret alone.
+    // scrollbar (which WebKitGTK also gives the scroller as target) leaves the caret alone, as does any press but
+    // the primary one: a right-click below a table that ends the note must not start a line (S1208 SU review r1).
     scroller.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
       const view = ws.editors.viewOf(group);
       // (The editor's own box reaches into the left margin, for the fold chevron.)
       if ((e.target === scroller && !scrollbarHit(scroller, e)) || e.target === sizer || e.target === view.dom) {

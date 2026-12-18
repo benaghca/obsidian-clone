@@ -198,16 +198,22 @@ export class TableWidget extends BlockWidget {
         syncing = false;
       }
       const sel = state.selection.main;
+      // The place a cell was left only keeps it closed while the caret stays there: a press outside the cell
+      // records the caret before the press moves it, and coming back there later (Ctrl+Home to a table that
+      // starts the note) must open the cell again (S1208 SU review r1).
+      if (dismissedAt !== null && sel.head !== dismissedAt) dismissedAt = null;
       if (!dirty && range && inner?.hasFocus && !state.facet(readingMode) && sel.head !== dismissedAt && sel.anchor === range.from + inner.state.selection.main.anchor && sel.head === range.from + inner.state.selection.main.head && state.sliceDoc(range.from, range.to) === inner.state.doc.toString()) return;
       const from = start();
       const found = tableAt(state, sel.head);
       const direct = state.sliceDoc(from, from + widget.text.length) === widget.text;
       const editing = direct && state.field(tableSource, false) !== from && sel.head !== dismissedAt && !state.readOnly && !state.facet(readingMode) && (view.hasFocus || inner?.hasFocus);
-      const row = editing && found?.from === from && sel.from >= from && sel.to <= from + widget.text.length ? found.cell.row : -1;
+      // Several ranges stay the note's own: a cell holds one (review r1).
+      const row = editing && state.selection.ranges.length === 1 && found?.from === from && sel.from >= from && sel.to <= from + widget.text.length ? found.cell.row : -1;
       const col = found?.cell.col ?? -1;
       // A caret after a row's closing pipe (a note reopened there, Ctrl+End) is in its last cell: drawn over, it had
-      // no cell to show it, and typed keys went nowhere (S1208 SU).
-      const cellAt = (r: number) => { const cells = table.rows[r]?.cells; return cells?.[Math.min(col, cells.length - 1)] ?? null; };
+      // no cell to show it, and typed keys went nowhere (S1208 SU). Only a caret: a selection ending there (the whole
+      // table) stays the note's (review r1).
+      const cellAt = (r: number) => { const cells = table.rows[r]?.cells; return cells?.[sel.empty ? Math.min(col, cells.length - 1) : col] ?? null; };
       const target = cellAt(row);
       if (active !== target) {
         dropCell(!!inner?.hasFocus);
@@ -302,12 +308,14 @@ export class TableWidget extends BlockWidget {
               }
               if (e.key === "Escape") return leave(1);
               // Ctrl+End and Ctrl+Home leave the table (re-padded, as any way out) for the note's end or start, as in
-              // Obsidian; under a table that ends the note, Ctrl+End stops on the line Escape makes (S1208 SU).
+              // Obsidian; under a table that ends the note, Ctrl+End stops on the line Escape makes (S1208 SU). Whether
+              // this table is the note's end or start decides, not a table found there (review r1).
               if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "End" || e.key === "Home")) {
                 const down = e.key === "End";
+                const from = start(), { doc } = view.state;
+                const edge = down ? !doc.sliceString(from + widget.text.length).trim() : from === 0;
                 leave(down ? 1 : -1);
-                const at = down ? view.state.doc.length : 0;
-                if (!tableAt(view.state, at)) { view.dispatch({ selection: { anchor: at }, scrollIntoView: true }); sync(); }
+                if (!edge) { view.dispatch({ selection: { anchor: down ? view.state.doc.length : 0 }, scrollIntoView: true }); sync(); }
                 return true;
               }
               if ((e.ctrlKey || e.metaKey) && /^(z|y)$/i.test(e.key) && runScopeHandlers(view, e, "editor")) return true;
@@ -456,8 +464,8 @@ export class TableWidget extends BlockWidget {
   }
 }
 
-/** Text put into a table cell from outside it (a template's body): pipes escaped, line breaks as `<br>`, as cellTransaction does with typing and pastes. */
-export function asCellText(text: string): string {
+/** A cell's text as stored: unescaped pipes escaped, line breaks as `<br>` (what cellTransaction does with typing). */
+function cellSource(text: string): string {
   let out = "";
   let slashes = 0;
   for (const c of text.replace(/\r\n?/g, "\n")) {
@@ -465,6 +473,40 @@ export function asCellText(text: string): string {
     slashes = c === "\\" ? slashes + 1 : 0;
   }
   return out;
+}
+
+/**
+ * Where text put into a drawn table cell from outside it (a template's body) goes: the cell holding `sel`, a caret
+ * (after a row's closing pipe: its last cell, as the drawing shows it) or a range inside that one cell. `text` gives
+ * the cell's whole new text, escaped as a cell's is with the text around the insertion (a backslash before it, a
+ * pipe after it), and a space before the closing pipe if the text would end by escaping it; `caret` is just after
+ * the inserted text. null for a selection across cells or rows, or the table's source being edited (review r1).
+ */
+export function cellInsertion(state: EditorState, sel: { from: number; to: number }): { from: number; to: number; text: (body: string) => { insert: string; caret: number } } | null {
+  const found = tableAt(state, sel.from);
+  if (!found || sel.to > found.to || state.field(tableSource, false) === found.from) return null;
+  const line = state.doc.lineAt(sel.from);
+  if (state.doc.lineAt(sel.to).number !== line.number || line.number === state.doc.lineAt(found.from).number + 1) return null;
+  const columns = splitRow(state.doc.lineAt(found.from).text).length;
+  const lead = line.text.trimStart().startsWith("|") ? 1 : 0;
+  const colOf = (pos: number) => Math.max(0, pipes(line.text, pos - line.from).length - lead);
+  const col = sel.from === sel.to ? Math.min(colOf(sel.from), columns - 1) : colOf(sel.from);
+  const cell = splitRow(line.text)[col];
+  if (!cell || col >= columns || colOf(sel.to) !== colOf(sel.from) && sel.from !== sel.to) return null;
+  const from = cell.from === cell.to ? Math.min(cell.from, line.text.lastIndexOf("|", cell.from - 1) + 2) : cell.from;
+  const to = Math.max(from, cell.to);
+  const clamp = (pos: number) => Math.max(from, Math.min(to, pos - line.from));
+  const before = line.text.slice(from, clamp(sel.from));
+  const after = line.text.slice(clamp(sel.to), to);
+  return {
+    from: line.from + from,
+    to: line.from + to,
+    text: (body) => {
+      let insert = cellSource(before + body + after);
+      if (/(^|[^\\])(\\\\)*\\$/.test(insert) && line.text[to] === "|") insert += " ";
+      return { insert, caret: cellSource(before + body).length };
+    },
+  };
 }
 
 /** Escape delimiter pipes (also after deleting their escape) and keep pasted lines in one cell. */

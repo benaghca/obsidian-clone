@@ -25,7 +25,7 @@ import { linkAt } from "./editor/linkAt";
 import { insertMathBlock } from "./editor/mathHelp";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
 import { mergeTemplate, newNoteTemplate } from "./editor/templateMerge";
-import { asCellText, tableAt } from "./editor/tables";
+import { cellInsertion } from "./editor/tables";
 import { openAlias, openNewProperty } from "./editor/properties";
 import {
   BLOCKS,
@@ -191,12 +191,14 @@ export function registerAppCommands(parts: AppParts) {
     const view = ws.view;
     const text = await templateText(path, ws.active.path ? noteName(ws.active.path) : "");
     // The body at the cursor, the template's properties merged into the note's: one transaction, one undo step.
-    // In a table cell the body goes into the cell, its line breaks as <br>, so the table stays whole (as in Obsidian).
+    // In a drawn table cell the body goes into the cell, escaped as a cell's text (line breaks as <br>), so the table
+    // stays whole, as in Obsidian. Source mode and selections across cells insert it as written (review r1).
     const sel = view.state.selection.main;
-    const table = tableAt(view.state, sel.from);
-    const merged = mergeTemplate(view.state.doc.toString(), text, sel, table && sel.to <= table.to ? asCellText : undefined);
+    const cell = ws.active.mode === "live" && view.state.selection.ranges.length === 1 ? cellInsertion(view.state, sel) : null;
+    let caret = 0;
+    const merged = mergeTemplate(view.state.doc.toString(), text, cell ?? sel, cell ? (body) => { const made = cell.text(body); caret = made.insert.length - made.caret; return made.insert; } : undefined);
     if (merged.skipped) baseNotice("The template's properties weren't added: this note's properties can't be edited safely.");
-    view.dispatch({ changes: merged.changes, ...(merged.bodyInserted ? { selection: { anchor: merged.cursor } } : {}), scrollIntoView: true, userEvent: "input.template" });
+    view.dispatch({ changes: merged.changes, ...(merged.bodyInserted ? { selection: { anchor: merged.cursor - caret } } : {}), scrollIntoView: true, userEvent: "input.template" });
     view.focus();
   }
 

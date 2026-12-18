@@ -12,6 +12,15 @@
 // 5. Ctrl+End and Ctrl+Home in a cell went to the cell's end or start. As in Obsidian, they leave the table
 //    (re-padded) for the note's end or start; under a table that ends the note, Ctrl+End stops on the line
 //    Escape makes.
+// Review r1:
+// - "Insert template" right after Ctrl+End into a table that ends the note wrote after the closing pipe (an
+//   extra, invisible field): it goes into the last cell the caret is shown in.
+// - Template text in a cell is escaped together with the cell's text around it (a backslash before the caret,
+//   an escaped pipe after it), and a trailing backslash does not escape the cell's closing pipe.
+// - A selection ending after a closing pipe (the whole table) or several cursors stay the note's: no cell opens.
+// - Ctrl+End and Ctrl+Home from a cell go to the note's end or start past another table.
+// - Source mode inserts a template as written, even over a table.
+// - A right-click below a table that ends the note leaves the note alone.
 // 6. A backslash escape showed its backslash: a pipe typed in a cell read `\|` in the drawn table. It shows
 //    only its character until the caret touches it, as in Obsidian.
 import { withBrowser, sleep } from './browser.mjs';
@@ -165,4 +174,139 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   await press('End'); await sleep(300);
   const line = await run(() => [...document.querySelectorAll('.workspace-tabs.mod-active .cm-line')].find((l) => l.textContent.startsWith('para with')).textContent);
   check(line === 'para with a | b and *stars\\*', `the caret at the line's end shows the escape it touches, the others stay hidden (${JSON.stringify(line)})`);
+  // --- Review r1
+  const redo = async () => {
+    await key('Control', 2); await key('Shift', 10);
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Z', code: 'KeyZ', modifiers: 10, windowsVirtualKeyCode: 90 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Z', code: 'KeyZ', modifiers: 10, windowsVirtualKeyCode: 90 });
+    await key('Shift', 2, 'keyUp'); await key('Control', 0, 'keyUp'); await sleep(250);
+  };
+  const command = async (name) => {
+    await chord('p');
+    await until(() => run(() => !!document.querySelector('.prompt-input')));
+    await send('Input.insertText', { text: name }); await sleep(150);
+    await until(() => run((name) => document.querySelector('.suggestion-item.is-selected')?.textContent.includes(name), name));
+    await press('Enter'); await sleep(400);
+    if (await run(() => !!document.querySelector('.prompt-input'))) { await press('Escape'); await sleep(200); }
+  };
+  const lineAt = (text, dx = 10) => run((text, dx) => {
+    const l = [...document.querySelectorAll('.workspace-tabs.mod-active .cm-line')].find((l) => l.textContent === text);
+    if (!l) return null;
+    const r = l.getBoundingClientRect();
+    return { x: Math.round(dx < 0 ? r.x + Math.min(r.width - 4, 400) : r.x + dx), y: Math.round(r.y + r.height / 2) };
+  }, text, dx);
+  const cellTexts = () => run(() => [...document.querySelectorAll('.workspace-tabs.mod-active .cm-table-widget tr')].map((tr) => [...tr.cells].map((c) => c.textContent)));
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('Templates/Abc body.md', 'ABC');
+    await api.createNote('Templates/Xonly.md', 'X');
+    await api.createNote('Templates/Win path.md', 'C:\\dir\\');
+    await api.createNote('Templates/New table.md', '|c|d|\n|---|---|\n|z|w|');
+    await ws.vault.refreshFiles();
+  });
+
+  // Ctrl+End into a table that ends the note, then a template straight away: into the last cell.
+  await open('SU/R1 ctrl end template.md', 'para\n\n' + table);
+  await click(await lineAt('para')); await sleep(200);
+  await ctrl('End');
+  await insert('Abc body');
+  const abc = 'para\n\n|a|b|\n|---|---|\n|x|yABC|';
+  check(await doc() === abc, `Ctrl+End, then a template: it goes into the last cell, not after the closing pipe (${JSON.stringify(await doc())})`);
+  await undo();
+  check(await doc() === 'para\n\n' + table, `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+  await redo();
+  check(await doc() === abc, `Ctrl+Shift+Z puts it back (${JSON.stringify(await doc())})`);
+
+  // Between a backslash and the pipe it escapes: the pipe stays escaped, the row keeps two cells.
+  await open('SU/R1 escaped.md', 'p\n\n|a|b|\n|---|---|\n|a\\|b|y|\n\nafter\n');
+  await click(await cell('a|b')); await sleep(300);
+  await press('Home'); await press('ArrowRight'); await press('ArrowRight'); await sleep(150);
+  await insert('Xonly');
+  check(await doc() === 'p\n\n|a|b|\n|---|---|\n|a\\X\\|b|y|\n\nafter\n', `a template between "\\" and "|" keeps the pipe escaped (${JSON.stringify(await doc())})`);
+  await press('Escape'); await sleep(300);
+  const escapedRows = await cellTexts();
+  check(JSON.stringify(escapedRows[1]) === JSON.stringify(['a\\X|b', 'y']), `the row still has two cells, reading "a\\X|b" and "y" (${JSON.stringify(escapedRows)})`);
+
+  // A template ending in a backslash, at the end of a cell: the closing pipe is not escaped.
+  await open('SU/R1 path.md', table + '\n\nafter\n');
+  await click(await cell('y')); await sleep(300);
+  await press('End'); await sleep(150);
+  await insert('Win path');
+  check(await doc() === '|a|b|\n|---|---|\n|x|yC:\\dir\\ |\n\nafter\n', `a trailing backslash is kept off the closing pipe (${JSON.stringify(await doc())})`);
+  const pathRows = await cellTexts();
+  check(JSON.stringify(pathRows[1]?.[0]) === '"x"' && pathRows[1]?.length === 2, `the row keeps its two cells (${JSON.stringify(pathRows)})`);
+  await undo();
+  check(await doc() === table + '\n\nafter\n', `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+
+  // The whole table selected (forward, the head after the closing pipe): no cell opens, Backspace deletes it all.
+  await open('SU/R1 whole.md', table);
+  await command('Toggle Live Preview/Source mode');
+  await click(await lineAt('|a|b|')); await sleep(200);
+  await chord('a'); await sleep(150);
+  await command('Toggle Live Preview/Source mode');
+  await sleep(300);
+  const whole = await run(() => ({ mode: ws.active.mode, from: ws.view.state.selection.main.from, to: ws.view.state.selection.main.to, cells: document.querySelectorAll('.workspace-tabs.mod-active .cm-table-cell').length }));
+  check(whole.mode === 'live' && whole.from === 0 && whole.to === table.length && whole.cells === 0 && await focus() === 'note', `the whole table selected stays the note's selection: no cell opens (${JSON.stringify(whole)}, ${await focus()})`);
+  await press('Backspace'); await sleep(200);
+  check(await doc() === '', `Backspace deletes the whole selection (${JSON.stringify(await doc())})`);
+
+  // Two cursors, the main one after the last row's closing pipe: they stay the note's.
+  await open('SU/R1 cursors.md', 'para line\n\n' + table);
+  await command('Toggle Live Preview/Source mode');
+  await click(await lineAt('|---|---|', -1)); await sleep(200);
+  await press('End'); await sleep(100);
+  await command('Add cursor below');
+  await command('Toggle Live Preview/Source mode');
+  await sleep(300);
+  const cursors = await run(() => ({ mode: ws.active.mode, ranges: ws.view.state.selection.ranges.length, cells: document.querySelectorAll('.workspace-tabs.mod-active .cm-table-cell').length }));
+  check(cursors.mode === 'live' && cursors.ranges === 2 && cursors.cells === 0 && await focus() === 'note', `two cursors stay the note's: no cell opens (${JSON.stringify(cursors)}, ${await focus()})`);
+
+  // Ctrl+End and Ctrl+Home from a cell, past another table.
+  const two = '|a|b|\n|---|---|\n|x|y|\n\nmiddle one\n\nmiddle two\n\n|c|d|\n|---|---|\n|z|w|';
+  await open('SU/R1 two tables.md', two);
+  await click(await cell('y')); await sleep(300);
+  await press('End'); await type('1'); await ctrl('End'); await type('Q'); await sleep(300);
+  check(await doc() === '| a   | b   |\n| --- | --- |\n| x   | y1  |\n\nmiddle one\n\nmiddle two\n\n|c|d|\n|---|---|\n|z|wQ|',
+    `Ctrl+End from the first table: re-padded, and typing goes at the note's end, in the last table's last cell (${JSON.stringify(await doc())})`);
+  for (let i = 0; i < 4 && await doc() !== two; i++) await undo();
+  check(await doc() === two, `undo gives back the note exactly (${JSON.stringify(await doc())})`);
+  await open('SU/R1 two tables up.md', two);
+  await click(await cell('w')); await sleep(300);
+  await press('End'); await type('2'); await ctrl('Home'); await type('H'); await sleep(300);
+  check(await doc() === '|Ha|b|\n|---|---|\n|x|y|\n\nmiddle one\n\nmiddle two\n\n| c   | d   |\n| --- | --- |\n| z   | w2  |',
+    `Ctrl+Home from the second table: re-padded, and typing goes at the note's start, in the first table's first cell (${JSON.stringify(await doc())})`);
+
+  // Source mode: a template over a selected table goes in as written.
+  const swap = 'para\n\n|a|b|\n|---|---|\n|x|y|\n\nafter\n';
+  await open('SU/R1 source.md', swap);
+  await command('Toggle Live Preview/Source mode');
+  await click(await lineAt('|a|b|')); await sleep(200);
+  await press('Home'); await press('ArrowDown', 8); await press('ArrowDown', 8); await press('End', 8); await sleep(150);
+  check(await run(() => { const s = ws.view.state.selection.main; return ws.view.state.sliceDoc(s.from, s.to); }) === table, 'Source mode: the table is selected');
+  await insert('New table');
+  check(await doc() === 'para\n\n|c|d|\n|---|---|\n|z|w|\n\nafter\n', `Source mode: the template replaces the table as written (${JSON.stringify(await doc())})`);
+  await command('Toggle Live Preview/Source mode');
+
+  // A right-click below a table that ends the note: in the pane's margin (where a left click starts the line
+  // below it), and on the editor's empty space below it, which opens the editor's menu.
+  await open('SU/R1 right click.md', table);
+  const spots = await run(() => {
+    const t = document.querySelector('.workspace-tabs.mod-active .cm-table-widget').getBoundingClientRect();
+    const box = document.querySelector('.workspace-tabs.mod-active .view-content').getBoundingClientRect();
+    const y = Math.round(t.bottom + 80);
+    const margin = { x: Math.round(box.x + 12), y };
+    const hit = document.elementFromPoint(margin.x, margin.y);
+    return { margin, below: { x: Math.round(t.x + 40), y }, hit: hit?.className ?? null };
+  });
+  check(/view-content|markdown-sizer/.test(spots.hit ?? ''), `the margin spot is the pane's margin (${spots.hit})`);
+  await click(spots.margin, 'right'); await sleep(300);
+  await press('Escape'); await sleep(150);
+  check(await doc() === table, `a right-click in the margin below the table leaves the note alone (${JSON.stringify(await doc())})`);
+  await click(spots.below, 'right'); await sleep(300);
+  const menu = await run(() => !!document.querySelector('.menu'));
+  await press('Escape'); await sleep(150);
+  check(menu && await doc() === table, `a right-click on the space below opens the menu and leaves the note alone (menu ${menu}, ${JSON.stringify(await doc())})`);
+  await click(spots.margin); await sleep(200);
+  await type('k'); await sleep(200);
+  check(await doc() === table + '\n\nk', `a left click in the same margin still starts the line below the table (${JSON.stringify(await doc())})`);
 });

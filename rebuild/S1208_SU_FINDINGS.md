@@ -100,6 +100,19 @@ Fixed (`editor/livePreview.ts`): an escape shows only its character until the ca
 8. **Ctrl+End from above a table that ends the note** puts the caret in its last cell (fix 1b). Obsidian shows no caret, then types into the header's first cell (o10, o11). Grove's behaviour is the clearer one; noted only as a difference.
 9. **ST finding 5 (a base row's link has no context menu) and ST finding 6 (no Ctrl+A select-all on a board)** were optional and not done here.
 10. **SR item 7 / SS item 14** (typing `|` or `#` while the `[[` menu is open) belongs to the open SN round: not re-checked or touched.
+11. **Typing with a selection the drawn table hides is lost or misplaced in the real app** (found checking review r1, older than this round; rough spot, rare).
+   - Steps:
+     1. In a note that is only `|a|b|\n|---|---|\n|x|y|`, switch to Source mode and press Ctrl+A.
+     2. Switch back to Live Preview and type `Z`. Nothing is typed.
+   - Backspace and Delete work, because they act on the note's selection. Typed text goes through the page's own caret, and WebKit has no place to draw a selection made only of a block that is drawn over. The same steps on a note with plain text work.
+   - With two cursors inside a drawn table (Source mode, "Add cursor below", back to Live Preview), `Z` is typed once, on the blank line above the table.
+   - 1a1a3872 behaved the same for both, since no cell opened there either. On efd49b95 a cell opened instead, and the edit went into its text alone, which review r1 found wrong.
+   - A fix would turn typed text into an edit of the note's selection when that selection is drawn over. That needs its own design for composition and the input handler, so it is left here.
+12. **Ctrl+End and Ctrl+Home across two tables differ from Obsidian in which cell they reach** (difference only, o12–o14).
+   - Note: `|a|b|\n|---|---|\n|x|y|\n\nmiddle one\n\nmiddle two\n\n|c|d|\n|---|---|\n|z|w|`.
+   - Ctrl+End from the first table: Obsidian types into the last table's header (`| Qc  |`, as in item 8); Grove types into its last cell (`|z|wQ|`).
+   - Ctrl+Home from the second table: Obsidian types into the first table's first body cell (`| Hx  |`); Grove into its header's first cell (`|Ha|b|`), which is where the note starts.
+   - Both re-pad the table left in both apps.
 
 ## Checked and fine on the day (real input, d10–d20)
 

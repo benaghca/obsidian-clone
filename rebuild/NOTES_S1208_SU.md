@@ -31,6 +31,7 @@ Branch `rebuild/s1208-su`, from local main 1a1a3872 (SS merged). Findings, ranke
 - **A line typed right under a table joins it as a row** (GFM parsing). Obsidian draws it as a paragraph. Changing that means changing the table parser for both views.
 - **A cell left through the palette or for another pane keeps its row unpadded** (cosmetic).
 - **ST findings 5 and 6** (optional) were not done. **SR item 7 / SS item 14** belongs to SN.
+- **Typing with a selection the drawn table hides** (only the table selected, or several cursors in it) is lost or lands above the table in the real app (findings item 11, found in review r1; 1a1a3872 behaved the same).
 
 ## Tests
 
@@ -79,3 +80,56 @@ Grove ran on `/tmp/grove-s1208-su-vault` and the day vault; screenshots are in `
 - App sources against 1a1a3872: +66 / −8 (net +58). By file: `appCommands.ts` +7 / −2; `editor/livePreview.ts` +5 / −0; `editor/render.ts` +2 / −1; `editor/tables.ts` +49 / −3; `editor/templateMerge.ts` +3 / −2.
 - Tests: `test-s1208-su.mjs` is new (168 lines), `test-s1208-ss.mjs` +3, and `blocks.test.ts` changed one line.
 - Harness: `scripts/su-day/` (a copy of `ss-day/`, plus `obsidian.sh` and two probe ops).
+
+## Review r1 fixes
+
+The independent review of efd49b95 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r1.md`) failed the round on five should-fix findings and a nit. All six are fixed, and each has a check in `test-s1208-su.mjs` that fails on efd49b95's code and passes now. Each was also re-checked in the real app in the private sway.
+
+1. **"Insert template" right after Ctrl+End wrote after the closing pipe** (`|x|y|ABC`, an extra field the drawing hides).
+   - New `cellInsertion` in `tables.ts` finds the cell holding the selection. A caret after a row's closing pipe counts as in the row's last cell, which is the cell the drawing shows.
+   - The template's body replaces that cell's whole text. The caret goes after the inserted text.
+   - Now: `|x|yABC|`. One Ctrl+Z restores the note, and Ctrl+Shift+Z puts the template back (Chromium and the real app).
+2. **Template escaping missed the text around the insertion.**
+   - The cell's whole new text (the text before the caret, the body, the text after) is escaped as one piece. A backslash before the caret and an escaped pipe after it are taken into account. A text ending in an odd backslash gets a space before the closing pipe, so the pipe stays a delimiter.
+   - `a\` + `X` + `\|b` now gives `a\X\|b`, and the drawn row keeps two cells, `a\X|b` and `y`.
+   - A body ending in `C:\dir\` at the end of a cell gives `|x|yC:\dir\ |`, keeping two cells.
+   - `asCellText` is gone. `mergeTemplate` now calls its `bodyAs` only for a non-empty body, so a properties-only template leaves the cell alone.
+3. **A selection ending after a closing pipe, or several cursors, opened the last cell.**
+   - The last-cell fallback in `sync` applies only to an empty selection. A cell opens only when there is a single range.
+   - Now the whole table selected forward (Source mode, Ctrl+A, back to Live Preview) stays the note's selection. No cell opens, and Backspace deletes the whole table.
+   - Two cursors stay two cursors, and no cell opens.
+   - While checking this I found that typed text with such a selection is lost or lands above the table in WebKit. 1a1a3872 behaved the same; logged as findings item 11.
+4. **Ctrl+End/Ctrl+Home stopped at the wrong table.**
+   - The keys now check whether the table being left is itself the note's end (only blank lines after it) or start (offset 0). They no longer check whether some table sits at the destination.
+   - Fixing this exposed an older bug. A cell's `dismissedAt` (the place it was left, kept closed) was set by a press outside the cell to the caret *before* the press moved it, and never cleared afterwards. The note opens with its caret at 0, which opens the first table's cell. Clicking any other cell then left that table "dismissed" at 0 for good. Ctrl+Home, even plainly from a paragraph, then showed no caret, and the key went to the line under the table.
+   - `dismissedAt` is now forgotten as soon as the caret is anywhere else. Escape and ArrowUp out of a table that starts the note still leave the caret at 0 with the cell closed (checked in the real app).
+   - Now Ctrl+End from the first of two tables types at the note's end (`|z|wQ|`), and Ctrl+Home from the second types at its start (`|Ha|b|`). Both re-pad the table left, and undo gives back the note exactly.
+   - Obsidian, on the same note (o13, o14), types `Qc` into the last table's header and `Hx` into the first table's first body row (findings item 12).
+5. **Source mode turned a template that replaces a table into one escaped line.**
+   - Cell conversion now applies only in Live Preview, with one range, inside a single cell of a drawn table whose source isn't being edited.
+   - A selection across cells or rows, Source mode and a table shown as source insert the template as written.
+   - Now selecting a table in Source mode and inserting a table template replaces it as written.
+6. **(Nit) A right-click in the margin below a table that ends the note added `\n\n`.**
+   - The pane's margin press now acts on the primary button only (`pane.ts`, one line plus the comment, in the margin handler only; ST's and SQ's parts of `pane.ts` are untouched).
+   - Before the fix, a real right-click in the left margin under `|x|y|` saved `|x|y|\n\n`. Now the note is unchanged.
+   - A right-click on the space below the table opens the editor's menu and leaves the note unchanged. A left click in the same margin still starts the line below.
+   - The check's first version right-clicked the editor's own content, which never had this bug, and passed on efd49b95. It now aims at the margin and checks what the press hits.
+
+**Tests (one gated job; earlier jobs, one at a time, found the problems above):**
+- With efd49b95's `tables.ts`, `appCommands.ts`, `templateMerge.ts` and `pane.ts` swapped in, `test-s1208-su` fails 13 checks and passes 43. Every review r1 check fails. The second right-click check fails only because the first press had already added the lines. The sources were restored and compared.
+- New code: tsc exit 0, `test-s1208-su` 56 PASS, `test-s1208-ss` 100 PASS.
+- The full `npm test` list, run part by part (126 parts), afterwards: only the known failures on main failed (test-r27a, test-r27g, test-canvas-notes, test-math). vitest passed 150 files and 2309 tests. test-geometry missed its frame-time limit once (one frame of 21.7 ms) in a run I stopped early; it passed in this one.
+- Tracked screenshots were restored after the job.
+
+**Real-app checks** (Grove's binary unchanged, served the round's sources; screenshots d21–d25):
+- Ctrl+End then the template, with undo and redo: exact on disk.
+- The two escaping templates: exact on disk, and cells read as above.
+- The whole table, and two cursors, from Source mode.
+- Ctrl+End/Ctrl+Home across two tables.
+- ArrowUp out of a table at offset 0.
+- A template replacing a table in Source mode.
+- Right and left clicks in the margin.
+
+While tracing item 4, a scratch copy of the sources with a temporary log (`/tmp/grove-s1208-su-dbg`) was served to the app on the session's port, so nothing under `rebuild/app` changed while a gated test ran.
+
+**Lines since efd49b95:** app sources +62 / −15: `tables.ts` +50 / −8, `appCommands.ts` +7 / −5, `templateMerge.ts` +2 / −1, `pane.ts` +3 / −1. `test-s1208-su.mjs` +144.
