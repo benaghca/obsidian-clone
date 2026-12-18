@@ -100,6 +100,33 @@ await withBrowser(async ({ send, run, press, chord, key }) => {
   const top = await run(() => ws.view.state.selection.main.head);
   check(top === 0, `ArrowUp on the note's first line still goes to its start (${top})`);
 
+  // Several carets (review r1): one above a drawn note embed, one at the start of the line above a
+  // bullet. ArrowDown stops the first on the embed's line and lands the second after the bullet.
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('Embedded.md', '# Embedded\n\nOne.\n');
+    await api.createNote('Mixed.md', 'top\n');
+    await ws.vault.refreshFiles(); await ws.vault.refreshLinks();
+    await ws.open('Mixed.md'); ws.setMode('live');
+  });
+  await sleep(400);
+  const MIXED = 'top line\n![[Embedded]]\nmid line\n- item one\n';
+  await reset(MIXED, MIXED.length);
+  await sleep(500);
+  const embedDrawn = await run(() => !!document.querySelector('.cm-content .internal-embed'));
+  await run((at) => {
+    const ES = ws.view.state.selection.constructor;
+    ws.view.dispatch({ selection: ES.create([ES.cursor(0), ES.cursor(at)], 0), userEvent: 'select' });
+    ws.view.focus();
+  }, MIXED.indexOf('mid line'));
+  await sleep(200);
+  await press('ArrowDown');
+  await type('V');
+  got = await text();
+  const lines = got.split('\n');
+  check(embedDrawn && lines[1].includes('V') && lines[1].replace('V', '') === '![[Embedded]]' && lines[3] === '- Vitem one',
+    `with a caret above a drawn embed and another above a bullet, ArrowDown stops the first on the embed's line and lands the second after the bullet (${JSON.stringify(lines.slice(0, 4))})`);
+
   // ---- 2. Undo close tab brings a closed split back
   await run(async () => {
     const { api } = await import('/src/api.ts');
@@ -161,6 +188,60 @@ await withBrowser(async ({ send, run, press, chord, key }) => {
   await sleep(600);
   const same = await panes();
   check(JSON.stringify(same.map((p) => p.tabs)) === JSON.stringify(kept.map((p) => p.tabs)), `a closed tab whose pane is still open comes back into that pane, at its place (${JSON.stringify({ kept, same })})`);
+
+  // Review r1: three columns A, B, C. Close C, then B, then Ctrl+Shift+T twice: three columns again,
+  // in their order (C's neighbour B was itself closed and reopened in between).
+  const boxes = () => run(() => {
+    const rects = ws.layout.rects();
+    return Object.fromEntries(ws.layout.groups().map((g) => {
+      const r = rects.get(g);
+      return [g.tabs.map((t) => t.path).join('+'), [r.x, r.y, r.w, r.h].map((n) => Math.round(n * 100))];
+    }));
+  });
+  const undoClose = async () => { await key('Control', 2); await key('Shift', 10); await press('T', 10); await key('Shift', 2, 'keyUp'); await key('Control', 0, 'keyUp'); await sleep(600); };
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    for (const n of ['A', 'B', 'C']) await api.createNote(`Col ${n}.md`, `Column ${n}.\n`);
+    await ws.vault.refreshFiles();
+    while (ws.layout.groups().length > 1) ws.closeTabs(ws.layout.groups()[1].tabs);
+    await ws.open('Col A.md');
+    ws.closeOthers(ws.active);
+    ws.split(ws.active, 'right'); await ws.open('Col B.md');
+    ws.split(ws.active, 'right'); await ws.open('Col C.md');
+  });
+  await sleep(500);
+  const three = await boxes();
+  await chord('w'); await sleep(400);
+  await chord('w'); await sleep(400);
+  const one = await boxes();
+  await undoClose();
+  await undoClose();
+  const again = await boxes();
+  const order = Object.entries(again).sort((a, b) => a[1][0] - b[1][0]).map(([k]) => k).join();
+  check(Object.keys(three).length === 3 && Object.keys(one).join() === 'Col A.md' && order === 'Col A.md,Col B.md,Col C.md',
+    `close C, close B, then Ctrl+Shift+T twice gives back three columns A, B, C in order (${JSON.stringify({ three, one, again })})`);
+
+  // Review r1: A, then B to its right, then C below B. Close A and undo: A takes the whole left
+  // column again, with B over C on the right; and so after the layout is saved and restored.
+  await run(async () => {
+    while (ws.layout.groups().length > 1) ws.closeTabs(ws.layout.groups()[1].tabs);
+    await ws.open('Col A.md');
+    ws.closeOthers(ws.active);
+    ws.split(ws.active, 'right'); await ws.open('Col B.md');
+    ws.split(ws.active, 'bottom'); await ws.open('Col C.md');
+  });
+  await sleep(500);
+  const nested = await boxes();
+  await run(() => ws.closeTab(ws.layout.groups().find((g) => g.active.path === 'Col A.md').active));
+  await sleep(400);
+  await undoClose();
+  const back = await boxes();
+  await run(async () => { await ws.restoreLayout(JSON.parse(JSON.stringify(ws.saveLayout()))); });
+  await sleep(600);
+  const restored = await boxes();
+  const want = { 'Col A.md': [0, 0, 50, 100], 'Col B.md': [50, 0, 50, 50], 'Col C.md': [50, 50, 50, 50] };
+  check(JSON.stringify(nested) === JSON.stringify(want) && JSON.stringify(back) === JSON.stringify(want) && JSON.stringify(restored) === JSON.stringify(want),
+    `closing A beside a split of B over C and undoing puts A back as the whole left column, also after a layout save and restore (${JSON.stringify({ nested, back, restored })})`);
 
   // ---- 3. A board or base keeps the keyboard when the split beside it closes
   const board = { nodes: [{ id: 'card', type: 'text', text: 'Card', x: 0, y: 0, width: 200, height: 80 }], edges: [] };

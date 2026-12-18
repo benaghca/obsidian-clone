@@ -16,7 +16,7 @@ import { IMAGE_EXT } from "./editor/embeds";
 import { mediaKind } from "./media";
 import { kindReady, notesReady, preloadKinds } from "./viewLoad";
 import { createEditorHost } from "./editorHost";
-import { type Edge, Layout } from "./layout";
+import { type Edge, Layout, type LayoutNode } from "./layout";
 import { formatLink, type LinkStyle, newNoteTarget, resolveLink } from "./links/internal";
 import { listeners } from "./listeners";
 import { createNote, fileSettings, keepConflictCopy } from "./fileOps";
@@ -40,8 +40,11 @@ interface ClosedTab {
   saved: SavedTab;
   group: Group;
   index: number;
-  /** When its group closed with it: the group that took its place, and the edge of it the group was on. */
-  beside?: { group: Group; edge: Edge };
+  /**
+   * When its group closed with it: the node that took its place (a group, or a split of several), the
+   * group nearest to where it was, and the edge of that node the group was on.
+   */
+  beside?: { group: Group; node: LayoutNode<Tab>; edge: Edge };
 }
 
 const CLOSED_MAX = 20;
@@ -77,6 +80,8 @@ export class Workspace {
   private selections = listeners<[EditorView]>();
   private shownKey = "";
   private closed: ClosedTab[] = [];
+  /** A closed pane's successor: the group that took its place, then the pane Undo close tab made for it. */
+  private replaced = new WeakMap<Group, Group>();
   /** A new empty tab's tab it was opened from: closing it while still empty goes back there. */
   private origins = new WeakMap<Tab, Tab>();
 
@@ -367,11 +372,15 @@ export class Workspace {
       }
       if (this.layout.groups().length > 1) {
         this.editors.drop(group);
-        const split = group.parent!, after = split.children.indexOf(group) > 0;
+        const split = group.parent!, at = split.children.indexOf(group), after = at > 0;
         const edge: Edge = split.direction === "vertical" ? (after ? "right" : "left") : (after ? "bottom" : "top");
+        const node = split.children[after ? at - 1 : at + 1];
         const next = this.layout.removeGroup(group);
         // Undo close tab brings the pane back on that side of its neighbour, as Obsidian does.
-        if (next) for (const c of this.closed) if (c.group === group) c.beside = { group: next, edge };
+        if (next) {
+          this.replaced.set(group, next);
+          for (const c of this.closed) if (c.group === group) c.beside = { group: next, node, edge };
+        }
         layoutChanged = true;
       } else {
         const blank = this.blankTab();
@@ -422,7 +431,11 @@ export class Workspace {
       if (!tab) continue;
       const alive = (group: Group) => this.layout.groups().includes(group);
       // Its pane closed with it: it comes back in a pane of its own, beside the one that took its place.
-      const beside = !alive(item.group) && item.beside && alive(item.beside.group) ? item.beside : null;
+      // A neighbour closed since then is followed to its successor (the pane that took its place, or
+      // the one Undo close tab made for it).
+      let near: Group | undefined = item.beside?.group;
+      for (let hops = 0; near && !alive(near) && hops < CLOSED_MAX * 2; hops++) near = this.replaced.get(near);
+      const beside = !alive(item.group) && item.beside && near && alive(near) ? { ...item.beside, group: near } : null;
       const group = alive(item.group) ? item.group : beside?.group ?? this.activeGroup;
       const previous = this.opens.get(group);
       const mine = Symbol();
@@ -449,9 +462,16 @@ export class Workspace {
           return;
         }
         this.restoreOpen(group, mine, previous);
-        const added = this.layout.split(group, beside.edge, [tab]);
-        // The pane's other closed tabs now come back into it.
+        // Several panes that took its space together (a split) are put back beside it as a whole, when
+        // that split is still in the layout as it was; otherwise the nearest group stands in.
+        const { node } = beside;
+        let top: LayoutNode<Tab> = node;
+        while (top.parent) top = top.parent;
+        const whole = node.kind === "split" && top === this.layout.root && (node.direction === "vertical") !== (beside.edge === "left" || beside.edge === "right");
+        const added = this.layout.split(whole ? node : group, beside.edge, [tab]);
+        // The pane's other closed tabs now come back into it, and tabs closed beside it find it.
         for (const c of this.closed) if (c.group === item.group) c.group = added;
+        this.replaced.set(item.group, added);
         this.layout.activeGroup = added;
         this.editors.present(added);
         this.settle(true);

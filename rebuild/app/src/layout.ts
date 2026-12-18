@@ -99,11 +99,11 @@ export class Layout<T> {
   // ----- splitting -----
 
   /**
-   * Put a new group holding `tabs` on one edge of `target`. Next to a
+   * Put a new group holding `tabs` on one edge of `target` (a group, or a whole split). Next to a
    * sibling in a split of the same direction it joins that split; otherwise
    * `target` is replaced by a new split of the two.
    */
-  split(target: TabGroup<T>, edge: Edge, tabs: T[], active: T = tabs[0]): TabGroup<T> {
+  split(target: LayoutNode<T>, edge: Edge, tabs: T[], active: T = tabs[0]): TabGroup<T> {
     const group = this.makeGroup(tabs, active);
     const direction = edgeDirection(edge);
     const after = edgeIsAfter(edge);
@@ -118,6 +118,30 @@ export class Layout<T> {
         parent.sizes.splice(i, 1, half);
         parent.sizes.splice(at, 0, half);
       } else parent.sizes = equal(parent.children.length);
+      return group;
+    }
+    if (!parent && target.kind === "split" && target.direction === direction) {
+      // A whole root split of the same direction: the new group joins it at that end.
+      const end = after ? target.children.length - 1 : 0;
+      target.children.splice(after ? end + 1 : 0, 0, group);
+      group.parent = target;
+      if (target.resized) {
+        const half = target.sizes[end] / 2;
+        target.sizes.splice(end, 1, half);
+        target.sizes.splice(after ? end + 1 : 0, 0, half);
+      } else target.sizes = equal(target.children.length);
+      return group;
+    }
+    if (!parent && target.kind === "split") {
+      // The root split keeps its identity, which the view draws the root by: its children move into a
+      // new split, and the root holds that and the new group.
+      const inner = this.makeSplit(target.direction, target.children, target.sizes, target.resized);
+      inner.parent = target;
+      group.parent = target;
+      target.direction = direction;
+      target.children = after ? [inner, group] : [group, inner];
+      target.sizes = [0.5, 0.5];
+      target.resized = false;
       return group;
     }
     const pair = after ? [target, group] : [group, target];

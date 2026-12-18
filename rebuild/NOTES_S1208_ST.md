@@ -83,3 +83,74 @@ Includes `test-s1208-st.mjs` (19 of 19), `vitest run` and `tsc --noEmit` (throug
 ## Cleanup
 
 Stopped: Grove, Obsidian (its own process group), and the private sway, Vite and vinput (`session.sh down`). Only programs started for this round were stopped. Scratch stays in `/tmp/grove-s1208-st-*`.
+
+## Review r1 fixes
+
+From `FIX_ST_r1.md` (Codex review of 7e00b77b: two should-fix items and one nit). All three are fixed, each with a regression that fails on 7e00b77b.
+
+### Should-fix 1: successive closes lose the first pane's restore target
+
+**Cause.** A closed tab remembered the group that took its pane's place (`beside.group`). With columns A | B | C, closing C records B. Closing B then removes B too, so C's target was dead. The first undo brought B back as a new group B′, and the second undo fell back to the active group: C opened as a tab in B′, not as a third column.
+
+**Fix (`src/workspace.ts`).** `replaced` (line 84) is a `WeakMap` from each removed pane to its successor:
+- When a pane is removed on close, it maps to the group that took its place (line 381).
+- When undo reopens a pane, the old pane maps to the reopened one (line 474).
+- Undo follows that chain from `beside.group` to a live group (lines 436–439).
+- Pending closed entries whose own pane was the one reopened are pointed at it (line 473).
+
+So C's target B resolves to B′, and C comes back to its right.
+
+**Regression.** `test-s1208-st.mjs`: "close C, close B, then Ctrl+Shift+T twice gives back three columns A, B, C in order". It uses real Ctrl+W and Ctrl+Shift+T and checks the three pane rectangles. On 7e00b77b, B and C end up as tabs of one pane (`Col C.md+Col B.md`).
+
+### Should-fix 2: reopening beside a nested split changes the layout
+
+**Cause.** With A | (B / C), closing A recorded only the nearest group, B. Undo split B to the left, which gave (A | B) / C: A took half of B's row, not the whole left column.
+
+**Fix.**
+- **`src/workspace.ts`.** A closed entry now also keeps the neighbouring node (`beside.node`, a group or a whole split) and the edge (line 47, set at line 382).
+  - On undo, if that neighbour is still in the tree and is a split across the edge (B over C, closing to its left), the tab comes back beside the whole split (lines 465–471).
+  - Otherwise it comes back beside the nearest group, as before.
+- **`src/layout.ts`.** `Layout.split` now takes any node, not only a group (lines 123–147).
+  - Splitting the root split keeps the root's identity: its children move into a new inner split. The view (`shell/pane.ts`) draws the root by the root split's id. Without this, the old root was re-parented under a new root, and `arrange` tried to insert the root element into itself (`HierarchyRequestError`, caught by the harness's no-exceptions check on the first try).
+  - A same-direction root split takes the new group at that end.
+  - `shell/pane.ts` is unchanged.
+
+**Regressions.**
+- `test-s1208-st.mjs`: "closing A beside a split of B over C and undoing puts A back as the whole left column, also after a layout save and restore". It checks A [0,0,50,100], B [50,0,50,50] and C [50,50,50,50] (percent) after the split, after the undo, and after `saveLayout`/`restoreLayout` round-tripped through JSON.
+- `src/layout.test.ts`: "splits a whole root split beside a new group, keeping the root's identity". It fails on 7e00b77b's `layout.ts`: the root is replaced.
+
+### Nit: mixed carets above an embed and above a bullet
+
+**Cause.** In `lineBoundary.ts`, once any caret faced a drawn embed, ArrowDown routed every range through the embed branch. A second caret at column zero above a bullet skipped the list-marker repair and landed before `- `.
+
+**Fix (`src/editor/lineBoundary.ts`).** The marker check is now `afterMarker` (line 164). `listStep` uses it (line 182), and the embed branch applies it per caret that the embed rule doesn't move (line 213). When no caret takes the embed step, the whole move falls back to `listStep` (lines 200, 217).
+
+**Regression.** `test-s1208-st.mjs`: "with a caret above a drawn embed and another above a bullet, ArrowDown stops the first on the embed's line and lands the second after the bullet". On 7e00b77b the item reads `-V item one`.
+
+### Test runs (all through gheavy, one at a time)
+
+- **`ab.sh` (tsc plus `test-s1208-st.mjs`):**
+  - Fixed tree: tsc exit 0, and all 22 checks pass with no browser exceptions (`/tmp/grove-s1208-st-out/ab4.txt`).
+  - Each check's source files swapped to 7e00b77b: exactly the 3 new checks fail.
+  - Swapped to main 136c54c4: 16 of the 22 fail (`ab3.txt`; the test file has not changed since that run).
+- **`vitest run`:** 150 files, 2301 tests passed. `layout.test.ts` against 7e00b77b's `layout.ts`: the new test fails, and the other 11 pass (`sub.txt`).
+- **Related browser tests,** all exit 0: test-tabs, test-close-freeze, test-friction, test-embed-typing, test-s1208-sr, test-s1208-sp, test-s1208-si, test-reading, test-nested-hover.
+- **Full suite:** not rerun for r1. The change is limited to undo-close, `Layout.split` on a whole root split, and the list-marker step. The tests that drive those paths were run above.
+- **Tracked files:** no tracked screenshots or fixtures were rewritten. `git status` showed only the five intended files.
+
+### Real-app checks (private headless sway, real clicks and keys)
+
+Vault `/tmp/grove-s1208-st-vault`, with notes Col A/B/C and Mixed added. Shots are in `/tmp/grove-s1208-st-shots/r1-*.png`.
+- **Three columns.** Built with tab menu → Split right twice, Ctrl+O to open each note. Clicked into C, Ctrl+W; clicked into B, Ctrl+W. A was left alone, then Ctrl+Shift+T twice gave back A | B | C in order, at equal widths (`r1-abc`, `r1-closed`, `r1-undone`).
+- **Nested.** From A | B, Split down on B and opened C, giving A | (B / C) (`r1-nested`). Clicked into A, Ctrl+W: B / C fill the width (`r1-nested-closed`). Ctrl+Shift+T gave back A as the whole left column with B over C (`r1-nested-undone`). Typing `Z` went into A's note. Restarting the app restored the same layout from the saved workspace (`r1-nested-relaunch`).
+- **Mixed carets:** not checked in the real app. `vinput.py` cannot hold Ctrl through a click to add the second caret, as noted for hover. It is covered by the browser test with real CDP key events.
+
+### Gaps
+
+- **Merged neighbour.** If the neighbouring split has since been merged into another split by a later close, undo puts the tab beside the nearest live group, as before r1, not beside a rebuilt subtree.
+- **Pane size.** A reopened pane still takes half of the space it splits, as in the round (see Known gaps).
+- **Leftover Vite and input-driver restart.**
+  - The round's Cleanup line above was not fully true: the round's Vite on port 1480 had stayed running since Dec 13.
+  - This r1 check reused it (it serves this worktree's live sources). It was then stopped, by its pid, after confirming it was this worktree's.
+  - The private session was also restarted once in r1: a mistyped input line (`sleep` without its argument) crashed `vinput.py` before any input reached the app.
+  - Grove, sway, vinput and Vite are all stopped now.

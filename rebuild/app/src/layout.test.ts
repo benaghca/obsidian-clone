@@ -9,6 +9,24 @@ function show(node: LayoutNode<string>): string {
 const sizes = (l: Layout<string>) => (l.root.kind === "split" ? l.root.sizes.map((s) => +s.toFixed(3)) : [1]);
 
 describe("Layout", () => {
+  it("splits a whole root split beside a new group, keeping the root's identity (S1208 ST)", () => {
+    const l = new Layout("b");
+    const b = l.activeGroup;
+    l.split(b, "bottom", ["c"]);
+    const root = l.root;
+    expect(show(root)).toBe("H(b | c)");
+    l.split(root, "left", ["a"]);
+    expect(l.root).toBe(root);
+    expect(show(l.root)).toBe("V(a | H(b | c))");
+    expect(sizes(l)).toEqual([0.5, 0.5]);
+    expect(b.parent!.parent).toBe(l.root);
+    // Of the same direction, the new group joins the root at that end.
+    l.split(l.root, "right", ["d"]);
+    expect(l.root).toBe(root);
+    expect(show(l.root)).toBe("V(a | H(b | c) | d)");
+    expect(sizes(l)).toEqual([0.333, 0.333, 0.333]);
+  });
+
   it("splits right and down, nesting, with the new group active", () => {
     const l = new Layout("a");
     const b = l.split(l.activeGroup, "right", ["b"]);
