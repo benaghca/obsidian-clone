@@ -1,6 +1,6 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { api } from "./api";
-import { fileSettings, moveFile, renameFile } from "./fileOps";
+import { fileSettings, moveFile, renameError, renameFile } from "./fileOps";
 import type { Workspace } from "./workspace";
 
 vi.mock("./api", () => ({ api: { renamePath: vi.fn().mockResolvedValue(undefined), linkSources: vi.fn().mockResolvedValue([]) } }));
@@ -53,6 +53,38 @@ test("another file keeps its own extension, typed or not (S1208 SV: a picture be
   vi.mocked(api.renamePath).mockClear();
   await renameFile(ws, "Attachments/diagram.png", "diagram.png");
   expect(api.renamePath).not.toHaveBeenCalled();
+});
+
+test("a note, board, base or drawing takes the typed name whole; a dotted name stays (S1208 SV r1)", async () => {
+  await renameFile(ws, "Notes/Projects.base", "Plans.base");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Notes/Projects.base", "Notes/Plans.base.base");
+  await renameFile(ws, "Boards/Map.canvas", "Plan.canvas");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Boards/Map.canvas", "Boards/Plan.canvas.canvas");
+  await renameFile(ws, "Note.md", "v1.2");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Note.md", "v1.2.md");
+  await renameFile(ws, "Note.md", "Draft.md");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Note.md", "Draft.md.md");
+  vi.mocked(api.renamePath).mockClear();
+  await renameFile(ws, "Notes/v1.2.md", "v1.2");
+  expect(api.renamePath).not.toHaveBeenCalled();
+});
+
+test("an attachment, base or board refuses a name its links would break on (S1208 SV r1: ![[pic [1].png|200]])", async () => {
+  for (const name of ["pic [1].png", "pic [1]", "a]b", "a|b", "a#b", "a^b"]) {
+    expect(renameError(ws, "Attachments/pic.png", name)).toBe("Links will not work with file names containing any of these characters: # ^ [ ] |");
+    await expect(renameFile(ws, "Attachments/pic.png", name)).rejects.toThrow("Links will not work");
+  }
+  await expect(renameFile(ws, "Notes/Projects.base", "Plans [old]")).rejects.toThrow("Links will not work");
+  await expect(renameFile(ws, "Boards/Map.canvas", "Map #2")).rejects.toThrow("Links will not work");
+  expect(flush).not.toHaveBeenCalled();
+  expect(api.renamePath).not.toHaveBeenCalled();
+  // Notes and folders are as before.
+  await renameFile(ws, "Note.md", "C# notes");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Note.md", "C# notes.md");
+  await renameFile(ws, "Folder", "Old [2025]");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Folder", "Old [2025]");
+  await renameFile(ws, "Attachments/pic.png", "pic (1) - final.png");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Attachments/pic.png", "Attachments/pic (1) - final.png");
 });
 
 

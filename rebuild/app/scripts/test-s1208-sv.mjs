@@ -54,6 +54,7 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
     await api.createNote('SV/Xylofon log.md', 'One xylofon, and xylofon again.\n');
     await api.createNote('SV/Projects.base', BASE);
     await api.createNote('SV/pic.png', 'not really a picture');
+    await api.createNote('SV/Gallery.md', 'Shot:\n\n![[pic.png|200]]\n');
     await api.createNote('SV/Board.canvas', BOARD);
     await ws.vault.refreshFiles();
     await ws.vault.refreshLinks();
@@ -116,13 +117,37 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
   await until(() => run(() => !!document.querySelector('.menu')));
   const picMenu = await menuTitles();
   check(picMenu.includes('Rename...') && !picMenu.includes('Make a copy'), `the explorer's menu for an image offers Rename (${JSON.stringify(picMenu)})`);
+  const gallery = () => run(async () => (await import('/src/api.ts')).api.readNote('SV/Gallery.md'));
+  const picFiles = () => run(() => ws.vault.files.map((f) => f.path).filter((p) => p.startsWith('SV/pic')));
   if (await clickItem('Rename...')) {
-    await until(() => run(() => !!document.activeElement?.closest('.tree-item-inner[contenteditable]')));
+    const editing = () => run(() => !!document.activeElement?.closest('.tree-item-inner[contenteditable="plaintext-only"]'));
+    await until(editing);
+    // r1: "pic [1].png" would rewrite ![[pic.png|200]] to ![[pic [1].png|200]], which Grove does not read as
+    // an embed, so the picture disappears. Obsidian warns with these words; Grove also refuses it.
+    await chord('a');
+    await type('pic [1].png');
+    const warned = await run(() => document.querySelector('.nav-files .rename-error')?.textContent ?? '');
+    await press('Enter');
+    await sleep(500);
+    check(warned.includes('Links will not work with file names containing any of these characters: # ^ [ ] |') && await editing()
+      && JSON.stringify(await picFiles()) === '["SV/pic.png"]' && (await gallery()).includes('![[pic.png|200]]'),
+      `"pic [1].png" is refused with Obsidian's warning, and the picture and its embed are unchanged (${JSON.stringify({ warned, files: await picFiles(), note: await gallery() })})`);
     await chord('a');
     await type('picture.png');
     await press('Enter');
+    const update = async () => {
+      const at = await center('.modal-container button.mod-cta');
+      if (at) await click(at);
+      return (await gallery()).includes('picture.png');
+    };
+    await until(update, 100);
     check(await until(async () => (await exists('SV/picture.png')) && !(await exists('SV/pic.png')), 100) && !(await exists('SV/picture.png.md')),
-      `renaming the image to "picture.png" keeps it a picture (${JSON.stringify(await run(() => ws.vault.files.map((f) => f.path).filter((p) => p.startsWith('SV/pic'))))})`);
+      `renaming the image to "picture.png" keeps it a picture (${JSON.stringify(await picFiles())})`);
+    await run(() => ws.open('SV/Gallery.md'));
+    const shown = await until(() => run(() => ws.active.path === 'SV/Gallery.md'
+      && [...document.querySelectorAll('.cm-content .internal-embed.image-embed img')].some((img) => img.getBoundingClientRect().width > 0)), 100);
+    const note = await gallery();
+    check(note.includes('![[picture.png|200]]') && shown, `its embed follows as ![[picture.png|200]] and still shows as an image (${JSON.stringify({ note, shown })})`);
   } else await closeMenu();
 
   // ---- 3. Ctrl+A on a board.

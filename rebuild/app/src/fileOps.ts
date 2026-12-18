@@ -207,8 +207,9 @@ function pathTaken(vault: { files: readonly FileEntry[]; matchPath?: (path: stri
 
 /**
  * The typed name and where it renames `path` to (null when it is the same name). A file keeps its folder and
- * extension: a note's ".md", a canvas's, base's or drawing's, and any other file's own, which the explorer
- * shows, so typing it again does not double it. Before S1208 SV a picture got ".md" ("x.png.md").
+ * extension. A note, board, base or drawing shows only its name, so what is typed is the whole name: "Plans.base"
+ * for a base gives "Plans.base.base", and a dotted name like "v1.2" stays as typed. Any other file shows its
+ * extension, so typing it again ("network.png") does not double it. Before S1208 SV a picture got ".md".
  */
 function renameTarget(ws: Workspace, path: string, newName: string): { name: string; to: string | null } {
   let name = newName.trim();
@@ -221,11 +222,16 @@ function renameTarget(ws: Workspace, path: string, newName: string): { name: str
   return { name, to: `${dir ? dir + "/" : ""}${name}${ext}` };
 }
 
+const LINK_CHARS = "Links will not work with file names containing any of these characters: # ^ [ ] |";
+
 /** Why a rename is refused, or "" when it can be committed. An empty draft is only an error on commit. */
 export function renameError(ws: Workspace, path: string, newName: string, commit = false): string {
   const { name, to } = renameTarget(ws, path, newName);
   if (!name || name === "." || name === "..") return commit ? "Enter a file or folder name." : "";
   if (/[\\/:\x00-\x1f]/.test(name)) return "File name cannot contain any of these characters: \\ / :";
+  // Grove's links stop at these, so a renamed attachment's updated embeds would stop working (Obsidian
+  // warns with these words and goes on). Notes are left as they were (S1208 SV review r1).
+  if (!ws.vault.isFolder(path) && !isNoteFile(path) && /[#^[\]|]/.test(name)) return LINK_CHARS;
   const clash = to && fileAt(ws.vault, to);
   if (clash && clash.path !== path) return "There's already a file with the same name";
   return "";

@@ -16,7 +16,7 @@ Branch `rebuild/s1208-sv`, from main aecca256. The findings, ranked and compared
 
 | File | Lines | What |
 |---|---|---|
-| `src/fileOps.ts` | +22 −15 | **1.** `renameTarget`, used by both `renameError` and `renameFile`, works out the new path. A file keeps its folder and its extension: a note's `.md`; a canvas's, base's or drawing's own; or any other file's own. A typed name that already ends with that extension does not get it twice. A file with no extension gets none, where before it got `.md`. Notes, boards, bases, drawings and folders rename as before. |
+| `src/fileOps.ts` | +22 −15 | **1.** `renameTarget`, used by both `renameError` and `renameFile`, works out the new path. A file keeps its folder and its extension: a note's `.md`; a canvas's, base's or drawing's own; or any other file's own. Only a file whose extension the explorer shows (a picture, a PDF) drops a typed copy of it, so `network.png` is not doubled. A note, board, base or drawing shows only its name, so the typed text is the whole name, as before: `Plans.base` for a base gives `Plans.base.base`, and a dotted name such as `v1.2` stays. A file with no extension gets none, where before it got `.md`. Folders rename as before. |
 | `src/appCommands.ts` | +3 −3 | **2.** `file()` counts an open base as the current file, as it already did a board or drawing. Delete, Move, Make a copy, Reveal, both Copy path commands and Rename now apply to it. Rename (F2) focuses the inline title only for a note (`ws.active.path`). Any other current file is renamed in the explorer, as boards already were. |
 | `src/shell/menus.ts` | +27 −4 | **2.** In the explorer's file menu, a `.base` gets Open in new tab, Open to the right and Make a copy. Every file gets Rename. **3.** A new `link(path, row)` menu: Open in new tab and Open to the right, then Open in new window for a note or board; Rename, Move, Bookmark; Copy path; Reveal. The row's own name adds Delete file. This follows Obsidian's order, minus the two system items Grove does not have. |
 | `src/shell/pane.ts` | +19 | **3.** One `contextmenu` listener on the pane's leaf, kept apart from SQ's title code and SU's margin press. It handles a resolved `a.internal-link` inside `.bases-view`, unless the event is already handled: Kanban cards and card properties keep their own menus. `baseLinkPath` reads the file from `data-preview-path` (unescaped, with any `#heading` dropped) or from the link's address, and only an existing file gets a menu. |
@@ -123,6 +123,11 @@ These are also in the findings file.
 3. **New window for a base.** "Open in new window" is not offered for a base; Grove's note window has not been checked with a base.
 4. **Rename location.** F2 on a board or base renames in the explorer; Obsidian renames inline in the header.
 5. **SN's area.** SR item 7 / SS item 14 (typing `|` or `#` while the `[[` menu is open) was not exercised.
+6. **A note named with `# ^ [ ] |`.**
+   - Steps: rename a linked note to `Plan [v2]` (or `C# notes`).
+   - Its updated links become `[[Plan [v2]]]`, which Grove does not read as a link.
+   - Obsidian warns and goes on. It reads brackets inside `[[…]]`, but not `#` or `|`.
+   - Grove still allows these names for notes, as before SV. Notes are renamed through the title, which is SQ's area. Review r1 refuses these names only for other files.
 
 No item fell into SU's, RY's, SF's, SQ's or SN's files. S2 was not touched.
 
@@ -145,3 +150,82 @@ Stopped, each by its own pid:
 - Vite (pid 643479, its cwd checked first).
 
 Port 1490 is free. Only programs started for this round were stopped. The scratch vault `/tmp/grove-s1208-sv-vault` matches `/tmp/grove-s1208-sv-pristine` except for the day's own edits: `Daily/2026-12-18.md`, `Inbox/SV standup notes.md` and `.trash/Notes/Projects 1.base`. Scratch stays in `/tmp/grove-s1208-sv-*`.
+
+## Review r1 fixes
+
+The review (`REVIEW_SV_r1.md`) found one should-fix and one nit.
+
+### 1. Renaming an attachment could break its embeds (should-fix)
+
+**Reproduced first, with real clicks and keys.** The debug app ran in the private headless sway on `/tmp/grove-s1208-sv-vault`, with `Notes/Home network.md` changed to `![[diagram-3.png|200]]`.
+
+1. Right-click `diagram-3.png` in the explorer, choose Rename..., Ctrl+A, type `diagram [1].png`, then Enter.
+   - No warning appeared.
+   - The file became `diagram [1].png`, and the embeds became `![[diagram [1].png|200]]` and `![[diagram [1].png]]`.
+   - The note showed the raw text where the image had been (`r1-g05`).
+   - Grove's parser stops at any `[` inside `[[…]]` (`editor/syntax.ts`).
+2. Obsidian, on the same steps in its own scratch vault:
+   - While the name was typed, it warned "Links will not work with file names containing any of these characters: # ^ [ ] |" (`r1-o03`).
+   - On Enter it renamed anyway and wrote the same `![[diagram [1].png|200]]` ("Updated 2 links in 2 files").
+   - It still showed the image at 200 px, because its parser reads brackets inside a link (`r1-o04`, `r1-o05`).
+   - For `#` and `|`, Obsidian's own links break the same way.
+
+**Fix.** `fileOps.ts` +8 −2. `renameError` refuses, for any file that is not a note or folder, a name containing `# ^ [ ] |`, using Obsidian's words.
+- The explorer's rename field already shows `renameError` under the name while typing, and keeps the field open when Enter is refused. So the warning shows as soon as the character is typed, and Enter does nothing but leave the field open with the message. Nothing moves and no link is touched.
+- Other ways of writing the link were not used. Grove could keep the file name and write a Markdown link with the path encoded, such as `![](diagram%20%5B1%5D.png)`. But that would replace the user's `![[…|200]]` with a different syntax than Obsidian writes. Teaching Grove's parser Obsidian's bracket rule would touch the editor syntax, the link index and the Rust index, and would still not help `#` or `|`.
+- The refusal also covers bases, boards and drawings, which are linked the same way.
+- Notes are as before (item 6 above).
+
+**Real-app re-check** (fixed code, same steps, `r1-f01`–`r1-f05`):
+- Typing `diagram [1].png` showed the warning, and Enter left the field open with the file and both embeds unchanged (`r1-f03`).
+- Ctrl+A, `diagram (1).png`, then Enter: the file moved, the embeds became `![[diagram (1).png|200]]` and `![[diagram (1).png]]`, and Home network showed the image at 200 px (`r1-f04`).
+- Renamed back to `diagram-3` from the same menu, then the `|200` was removed by hand. Both scratch vaults match the pristine copy again.
+
+**Regression tests.**
+- `test-s1208-sv.mjs` +27 −2: new note `SV/Gallery.md` with `![[pic.png|200]]`. In the explorer: right-click `pic.png`, Rename..., Ctrl+A, then type `pic [1].png`.
+  - The rename error reads Obsidian's warning.
+  - Enter leaves the field open.
+  - `SV/pic.png` is the only `SV/pic*` file.
+  - The note still reads `![[pic.png|200]]`.
+  - Then Ctrl+A, `picture.png`, Enter, and Update on the link question: the note reads `![[picture.png|200]]`, and opened, it shows an image embed with a visible `img`.
+- `fileOps.test.ts`: "an attachment, base or board refuses a name its links would break on":
+  - `pic [1].png`, `pic [1]`, `a]b`, `a|b`, `a#b` and `a^b` for a picture;
+  - a base and a board;
+  - no flush and no `renamePath`;
+  - while `C# notes` for a note, `Old [2025]` for a folder and `pic (1) - final.png` still rename.
+
+### 2. The suffix rule, stated and pinned (nit)
+
+The `fileOps` row above and the `renameTarget` comment now say it plainly:
+- Only a file whose extension the explorer shows drops a typed copy of it.
+- A note, board, base or drawing takes the typed text as its whole name, as before.
+
+New unit test "a note, board, base or drawing takes the typed name whole; a dotted name stays":
+- `Plans.base` → `Plans.base.base`;
+- `Plan.canvas` → `Plan.canvas.canvas`;
+- `v1.2` → `v1.2.md`;
+- `Draft.md` → `Draft.md.md`;
+- `v1.2` typed for `Notes/v1.2.md` does nothing.
+
+These behaviours are unchanged; the test only pins them.
+
+### Runs (all through gheavy)
+
+| Run | Result |
+|---|---|
+| `tsc --noEmit` | exit 0 |
+| `vitest` `fileOps.test.ts` + `src/shell` | 22 files, 156 tests passed |
+| `test-s1208-sv.mjs` (fixed) | 17 of 17 passed, exit 0 |
+| `vitest` `fileOps.test.ts`, 9187b963's `fileOps.ts` | the r1 refusal test fails; 12 others pass |
+| `test-s1208-sv.mjs`, 9187b963's `fileOps.ts` | the 3 new checks fail: the file became `SV/pic [1].png` and the embed `![[pic [1].png|200]]` |
+
+The first fixed run failed one new check because the image selector was wrong (`.workspace-leaf.mod-active`). The note text was right. After the selector was corrected, the fixed run passed and the old run failed as above.
+
+- **Full suite:** not rerun for r1. The change is one guard in `renameError` and its tests, and the tests on that path were run.
+- **Tracked files:** no tracked screenshot or fixture was rewritten.
+
+Net line change for r1: app code +8 −2. Tests: +60 −3.
+
+### Cleanup
+
+Stopped, each by pid: Grove (`session.sh quit`), Obsidian (its own process group), sway and vinput (`session.sh down`), and Vite.
