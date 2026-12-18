@@ -30,6 +30,7 @@ import { createBacklinksView } from "./backlinksView";
 import { scrollbarHit } from "./scrollbar";
 import type { SideView } from "./sideView";
 import { createTabStrip, type TabStrip } from "./tabStrip";
+import { isModalOpen } from "./prompt";
 
 export type Panes = ReturnType<typeof createPanes>;
 
@@ -41,6 +42,24 @@ export type Panes = ReturnType<typeof createPanes>;
 const MIN_PANE_WIDTH = 200;
 const MIN_PANE_HEIGHT = 120;
 const minFor = (direction: Direction) => (direction === "vertical" ? MIN_PANE_WIDTH : MIN_PANE_HEIGHT);
+
+/**
+ * Give a board or drawing that was just drawn the keyboard. A quick switcher or other modal opened
+ * meanwhile (Ctrl+O pressed right after "New canvas") keeps it: the board takes it once the modal is
+ * gone, if `wanted` still holds and nothing else has the focus by then (S1208 SS).
+ */
+function focusDrawn(el: HTMLElement, wanted: () => boolean) {
+  if (!isModalOpen()) { el.focus({ preventScroll: true }); return; }
+  const watch = new MutationObserver(() => {
+    if (isModalOpen()) return;
+    watch.disconnect();
+    queueMicrotask(() => {
+      const at = document.activeElement;
+      if ((!at || at === document.body) && el.isConnected && wanted()) el.focus({ preventScroll: true });
+    });
+  });
+  watch.observe(document.body, { childList: true });
+}
 
 interface GroupView {
   group: Group;
@@ -654,14 +673,14 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
           : null;
         // Only the active pane's board takes the keyboard. Drawn in another pane (a restored split),
         // its focus would make that pane the active one and take the keys from the note (S1208 RA).
-        if (canvas) { leaf.append(canvas.el); if (group === ws.activeGroup) canvas.el.focus({ preventScroll: true }); }
+        if (canvas) { const shown = canvas; leaf.append(shown.el); if (group === ws.activeGroup) focusDrawn(shown.el, () => canvas === shown && group === ws.activeGroup); }
       }
       if (drawingFile !== drawingPath || tab !== drawingTab) {
         drawing?.dispose();
         drawingPath = drawingFile;
         drawingTab = tab;
         drawing = drawingFile ? drawingViews.get()!.createDrawingView(ws, drawingFile, tab) : null;
-        if (drawing) { leaf.append(drawing.el); if (group === ws.activeGroup) drawing.el.focus({ preventScroll: true }); }
+        if (drawing) { const shown = drawing; leaf.append(shown.el); if (group === ws.activeGroup) focusDrawn(shown.el, () => drawing === shown && group === ws.activeGroup); }
       }
       // A board, base or drawing already drawn here when this pane becomes the active one because the
       // focused pane beside it closed: focus fell to the page, and the view takes the keyboard back, as
