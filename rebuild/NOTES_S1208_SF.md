@@ -3880,7 +3880,87 @@ save.
 
 No action. r30 changes two conditions and adds two tests.
 
+## Review r31 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r31.md` (static, of fde75e52). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 399 passed, 0 failed, 7 ignored; 406 test names: r30's 404 plus the two new Linux tests, with one r30 test renamed; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 2: a recovered capture-only body now keeps its original due decision (Linux)
+
+A save sets a pending body's due time to the clock plus the interval, or to its capture plus the
+interval when there is no clock. While a body is pending, the clock does not move: only a due
+save or a promotion sets it, and both clear the slot. So when a cut-off save has retired the due
+record, the due time it held can be worked out again.
+
+`promote_one` (Linux) now does that for a body with a capture but no due record. The body stays
+pending until that time, then it is published at its capture and the clock is set, as main does.
+It is not published early, so the r28 and r29 timing cases stay as they were. The clock is not
+advanced at any keep.
+
+A due record or clock that cannot be read still leaves the body kept whole. The save-time guard
+from r30 is unchanged: a save that comes first keeps the body whole (or holds it), and is timed
+by the clock, as on main.
+
+The cost: an interval changed in settings while the body was pending moves the worked-out due
+time with it. Main kept the due time from the save.
+
+Test (Linux, run): `a_recovered_capture_only_body_sets_the_clock_as_main_does_on_linux`. This is
+the review's sequence:
+1. The r30 cut-off save at 1450, with 1100.snap holding other text.
+2. A pass at 1550 publishes "old" at 1400 and sets the clock to 1550.
+3. B is saved at 2040 and goes pending.
+4. C is saved at 2055. It is due, so it becomes a snapshot at 2055.
+5. D is saved at 2060 and goes pending.
+
+### Should-fix 1: an unrelated kept file no longer keeps the clock (Linux)
+
+The r30 exception in `drop_obsolete_meta` is removed. Cleanup again removes the clock, as on main,
+once a note has no snapshot and no pending body; kept files do not count.
+
+The r30 case no longer needs the exception, because the interrupted body now stays pending until
+its due time: a pending body keeps the clock on both builds. The r30 regression is renamed
+`a_capture_only_body_keeps_the_clock_through_cleanup_on_linux`. After the pass at 1485, it now
+checks that "old" is still pending and the clock is 1000. Then B goes pending and keeps "old"
+whole first, C is a snapshot at 1505, and D goes pending.
+
+New test (Linux, run): `an_unrelated_kept_file_never_keeps_the_clock_on_linux`. This is the
+review's sequence, with no pending body:
+1. 42.kept, 900.snap and clock 1000.
+2. A pass at 1485 removes 900 and the clock.
+3. B at 1490 is a snapshot at once, and C at 1495 goes pending.
+4. 42.kept is untouched.
+
+### Earlier tests
+
+- r26/r27 (`a_save_cut_off_while_retiring_old_times_never_backdates_the_old_body_on_linux`): the
+  1550 pass now publishes "old" at its own capture (1400), not at 1000.
+- r28 (`an_early_pass_on_a_capture_only_body_never_delays_the_next_save_on_linux`): "old" is
+  still pending after the 1485 pass, and is kept whole by the save at 1505.
+- r30 (`a_capture_only_body_that_cannot_be_kept_is_held_from_saves_on_linux`): its pass now runs
+  at 1485, before the due time, so the failed keep is tested at the two saves.
+
+### Nit
+
+No separate action. r31 replaces two conditions and adds two tests.
+
 ## Line counts
+
+Review r31 commit against fde75e52 (`git diff --numstat fde75e52 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 6 | 6 |
+| `src-tauri/src/history.rs` (tests included) | 100 | 36 |
+| **total** | **106** | **42** |
+
+Net +64 for r31 (two new Linux tests; a capture-only body takes its due time from the clock, the r30 kept-file clock exception removed), plus this notes file.
 
 Review r30 commit against b500c191 (`git diff --numstat b500c191 -- rebuild/app`):
 
