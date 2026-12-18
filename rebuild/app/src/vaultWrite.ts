@@ -7,6 +7,7 @@
 
 import { Text } from "@codemirror/state";
 import { api, type DiskVersion, type FileEntry } from "./api";
+import { applyFileMoves, filePathMoves } from "./canvas/document";
 import { conflictCopyStem, merge3 } from "./editor/merge3";
 import { normalizeLineBreaks } from "./editor/minimalChange";
 import { retryDelay } from "./fileSave";
@@ -28,7 +29,7 @@ import { drainAllows, pathHeld } from "./holdDrain";
 import { type Changes, combineChanges, decodeChanges, encodeChanges, isEmpty, noChanges, type SharedFile } from "./settings/obsidian";
 import { commitObsidian, type Committed } from "./settings/obsidianWrite";
 import { writesSealed } from "./saveSeal";
-import { backendRoot, bumpPathGen, pathGen, sourceVault } from "./vaultRoot";
+import { backendRoot, bumpPathGen, landedHolds, pathGen, sourceVault } from "./vaultRoot";
 
 const pageId = `${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
 const STORE = HANDOFF_PREFIX + pageId;
@@ -901,6 +902,36 @@ function persistOwn(): boolean {
 }
 
 /** Drop an older per-item copy of a note this page just committed. */
+/**
+ * Which of two records of one file follows the other (S1208 SK review r5, r6). A generation is
+ * one page's count, so between two pages only a base says it: the record written over the
+ * other's text follows it ("a" or "b"). Two pages' records with bases, neither written over the
+ * other, are independent edits ("both"), and so are two pages' records of a board where either
+ * has no base (one from before S1208 SK), or of a drawing (review r9: its saves carry no base):
+ * neither may go unseen. Null: one page's records, or two
+ * notes with no base to tell by; the generation decides, as before.
+ */
+type Ancestry = "a" | "b" | "both" | null;
+function ancestry(a: { text?: unknown; base?: unknown; path?: unknown }, b: { text?: unknown; base?: unknown }, keyA: string, keyB: string): Ancestry {
+  const page = (key: string) => key.slice(HANDOFF_PREFIX.length).split(".")[0];
+  if (!keyA.startsWith(HANDOFF_PREFIX) || !keyB.startsWith(HANDOFF_PREFIX) || page(keyA) === page(keyB)) return null;
+  if (typeof a.text !== "string" || typeof b.text !== "string") return null;
+  // Runs while the stored queue loads, before this module's later constants exist.
+  const form = (text: string) => normalizeLineBreaks(text.startsWith("\uFEFF") ? text.slice(1) : text);
+  const ta = form(a.text), tb = form(b.text);
+  if (ta === tb) return null;
+  if (typeof b.base === "string" && form(b.base) === ta) return "b";
+  if (typeof a.base === "string" && form(a.base) === tb) return "a";
+  if (typeof a.base === "string" && typeof b.base === "string") return "both";
+  return typeof a.path === "string" && /\.(canvas|excalidraw)$/i.test(a.path) ? "both" : null;
+}
+
+/** True when record `a` may retire record `b` of the same file: it follows it, by base or generation. */
+function supersedes(a: { text?: unknown; base?: unknown; path?: unknown; gen?: number }, b: { text?: unknown; base?: unknown; gen?: number }, keyA: string, keyB: string): boolean {
+  const order = ancestry(a, b, keyA, keyB);
+  return order === "a" || order === null && (a.gen ?? 0) >= (b.gen ?? 0);
+}
+
 function releaseLosers(): boolean {
   const mine = [...notes.values()].filter((note) => note.key.startsWith(STORE + "."));
   if (!mine.length) return true;
@@ -912,9 +943,9 @@ function releaseLosers(): boolean {
     if (itemKind(key) === "n") {
       const raw = disk.getItem(key);
       if (!raw) continue;
-      let other: { vault?: string; path?: string; gen?: number };
-      try { other = JSON.parse(raw) as { vault?: string; path?: string; gen?: number }; } catch { continue; }
-      const hit = mine.find((note) => note.vault === other.vault && note.path === other.path && note.gen >= (other.gen ?? 0));
+      let other: { vault?: string; path?: string; gen?: number; text?: string; base?: string };
+      try { other = JSON.parse(raw) as { vault?: string; path?: string; gen?: number; text?: string; base?: string }; } catch { continue; }
+      const hit = mine.find((note) => note.vault === other.vault && note.path === other.path && supersedes(note, other, note.key, key));
       if (!hit || disk.getItem(key) !== raw) continue;
       // A record that still names a move's source stays (review r19, r20): the newer note's record
       // names it instead, so no load replays it or its source, and it goes once they are gone.
@@ -934,7 +965,7 @@ function releaseLosers(): boolean {
     if (itemKind(key)) continue;
     stripLegacy(key, (body) => ({
       ...body,
-      notes: (body.notes ?? []).filter((note) => !mine.some((ours) => ours.vault === note.vault && ours.path === note.path && ours.gen >= (note.gen ?? 0))),
+      notes: (body.notes ?? []).filter((note) => !mine.some((ours) => ours.vault === note.vault && ours.path === note.path && supersedes(ours, note, ours.key, key))),
     }));
   }
   return ok;
@@ -975,8 +1006,12 @@ function stringList(value: unknown): string[] | undefined {
 function rememberNote(saved: NoteHandoff, write = true): void {
   const id = noteKey(saved.vault, saved.path);
   const prev = notes.get(id);
-  if (prev && prev.gen > saved.gen) return;
   const key = ownKey("n", id);
+  // A record of another page that this one loaded is not older or newer by its generation, but
+  // by its base (S1208 SK review r5, r6). Independent edits: it is kept as a copy.
+  const order = prev ? ancestry(prev, saved, prev.key, key) : null;
+  if (prev && order === "both") keepAside(prev, owned.get(prev));
+  else if (prev && (order === "a" || order === null && prev.gen > saved.gen)) return;
   notes.set(id, { ...saved, key, notify: saved.notify ?? prev?.notify });
   if (write) persistOwn();
 }
@@ -1007,6 +1042,40 @@ export function preserveAccepted(vault: string): boolean {
   return persistOwn();
 }
 
+/**
+ * Independent edits of one file from two pages (S1208 SK review r5): the one that replays is
+ * written over its base, and `loser` is kept as a conflicted copy, created through the journal.
+ * The copy's record names `loser`'s record, so that one is removed once the copy's record is
+ * stored (or its create lands), and a load before that still finds and keeps it.
+ */
+function keepAside(loser: NoteHandoff, raw?: string): void {
+  const slash = loser.path.lastIndexOf("/"), dot = loser.path.lastIndexOf(".");
+  const job: StructHandoff = { vault: loser.vault, kind: "note", path: `${conflictCopyStem(loser.path, new Date())}${dot > slash ? loser.path.slice(dot) : ""}`, content: loser.text, key: "", seq: ++createSeq };
+  job.key = ownKey("s", createId(job));
+  structural.push(job);
+  const move: Move | null = itemKind(loser.key)
+    ? (raw !== undefined ? { key: loser.key, raw } : null)
+    : { key: loser.key, note: { vault: loser.vault, path: loser.path, gen: loser.gen } };
+  if (move) keyMoves.set(job.key, [move]);
+}
+
+/**
+ * A board handed off with no base (S1208 SK review r6): one from before S1208 SK, or one whose
+ * page never read it, and any drawing (review r8: its saves carry no base). Nothing says whether the board on disk is older or newer, so a board on
+ * disk with other text stays, and this one is kept as a conflicted copy beside it. A board that
+ * can't be read is created only if it is still missing (a create refuses an existing file).
+ */
+async function writeUnbasedBoard(path: string, text: string, vault: string): Promise<void> {
+  let disk: string;
+  try { disk = await api.readNote(path); } catch {
+    await api.createNote(path, text, vault);
+    return;
+  }
+  if (editorForm(disk) === editorForm(text)) return;
+  if (!boardCopier) throw new Error(`No place yet to keep the handed-off board ${path}`);
+  if (await boardCopier(path, text) !== true) throw new Error(`The handed-off board ${path} is not kept yet`);
+}
+
 function takeNote(key: string, note: { vault?: string; path?: string; text?: string; gen?: number; expected?: unknown; approved?: unknown; base?: unknown } | undefined, raw?: string): void {
   if (!note || typeof note.vault !== "string" || typeof note.path !== "string" || typeof note.text !== "string") return;
   const id = noteKey(note.vault, note.path);
@@ -1034,11 +1103,18 @@ function takeNote(key: string, note: { vault?: string; path?: string; text?: str
     const id = JSON.stringify(loser);
     keyMoves.set(winner.key, [...(keyMoves.get(winner.key) ?? []).filter((move) => JSON.stringify(move) !== id), loser]);
   };
-  if (prev && prev.gen > next.gen) {
-    mark(prev, record(next, raw));
+  // Between two pages the base says which follows the other (S1208 SK review r6), never the
+  // generation; independent edits: the newer generation replays, the other is kept aside.
+  const order = prev ? ancestry(prev, next, prev.key, next.key) : null;
+  if (prev && (order === "a" || (order === null || order === "both") && prev.gen > next.gen)) {
+    if (order === "both") keepAside(next, raw);
+    else mark(prev, record(next, raw));
     return;
   }
-  if (prev) mark(next, record(prev, owned.get(prev)));
+  if (prev) {
+    if (order === "both") keepAside(prev, owned.get(prev));
+    else mark(next, record(prev, owned.get(prev)));
+  }
   notes.set(id, next);
 }
 
@@ -1196,6 +1272,17 @@ export function setConflictCopier(fn: ConflictCopier | null): void {
   conflictCopier = fn ?? plainCopier;
 }
 
+type BoardCopier = (path: string, text: string) => true | Promise<boolean>;
+let boardCopier: BoardCopier | null = null;
+
+/**
+ * Where a replayed board that meets a newer board on disk is kept (S1208 SK review r4): as its
+ * own conflicted copy (fileOps.keepCanvasCopy). True, or a promise of true, once it is kept.
+ */
+export function setBoardCopier(fn: BoardCopier | null): void {
+  boardCopier = fn;
+}
+
 export function keepConflictCopy(path: string, text: string): Promise<string> {
   return conflictCopier(path, text);
 }
@@ -1216,6 +1303,16 @@ export async function writeOverBase(path: string, text: string, base: string): P
       if (keptOtherVersion(err) !== null) return;
       const found = changedSinceRead(err);
       if (found === null || tries >= 4) throw err;
+      // A board is JSON, not lines (S1208 SK review r4): a newer board that only moved file
+      // cards takes this board's text on the new paths; any other is kept, and this board is
+      // kept as a conflicted copy beside it. Until that copy is kept, the record replays again.
+      if (/\.canvas$/i.test(path)) {
+        const moved = filePathMoves(editorForm(base), found);
+        if (moved) { text = applyFileMoves(text, moved) ?? text; base = found; continue; }
+        if (!boardCopier) throw err;
+        if (await boardCopier(path, text) !== true) throw err;
+        return;
+      }
       // Compared and merged in editor form (no BOM, "\n" breaks), as the backend compares; it
       // writes the note's own line breaks and BOM back.
       const local = editorForm(text);
@@ -1287,12 +1384,23 @@ export async function writeVaultConfig(name: string, text: string, source = sour
 }
 
 export function queueVaultCreate(kind: "note" | "folder", path: string, content = "", source = sourceVault()): Promise<FileEntry> {
-  return new Promise((resolve) => {
-    const job: StructHandoff = { vault: source, kind, path, content, key: "", seq: ++createSeq, resolve };
+  return journalVaultCreate(kind, path, content, source).landed;
+}
+
+/**
+ * As `queueVaultCreate`, and whether this create's own record is in the write journal now
+ * (S1208 SK review r4): when storage refused it, only `landed` keeps it, so a caller that must
+ * not lose the content waits for that.
+ */
+export function journalVaultCreate(kind: "note" | "folder", path: string, content = "", source = sourceVault()): { journaled: boolean; landed: Promise<FileEntry> } {
+  let job!: StructHandoff;
+  const landed = new Promise<FileEntry>((resolve) => {
+    job = { vault: source, kind, path, content, key: "", seq: ++createSeq, resolve };
     job.key = ownKey("s", createId(job));
     structural.push(job);
     persistOwn();
   });
+  return { journaled: owned.has(job), landed };
 }
 
 /** Attachment or export bytes. The captured `source` is checked again at submission. */
@@ -1591,7 +1699,10 @@ export async function flushHandoff(): Promise<boolean> {
   await Promise.all([
     ...noteEntries.map((saved) => fly(saved.key, async () => {
       const id = noteKey(saved.vault, saved.path);
-      if (pathGen(saved.path) > saved.gen) {
+      // A path generation is this page's count: it can retire only this page's record (S1208 SK
+      // review r6). Another page's record is checked against the disk by its write. A board's or
+      // a drawing's record is retired only by a landed save known to hold its edit (review r7).
+      if (saved.key.startsWith(STORE + ".") && (/\.(canvas|excalidraw)$/i.test(saved.path) ? landedHolds(saved.path, saved.gen) : pathGen(saved.path) > saved.gen)) {
         ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path)) }));
         return;
       }
@@ -1599,7 +1710,9 @@ export async function flushHandoff(): Promise<boolean> {
       try {
         await track(saved.base !== undefined && !saved.expected
           ? writeOverBase(saved.path, saved.text, saved.base)
-          : sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved));
+          : !saved.expected && /\.(canvas|excalidraw)$/i.test(saved.path)
+            ? writeUnbasedBoard(saved.path, saved.text, saved.vault)
+            : sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved));
         try { saved.notify?.(); } catch { /* the bytes landed */ }
         ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path && (note.gen ?? 0) <= saved.gen)) }));
         // Nothing it leaves at its key may replay: an older record it names included (review r21).
@@ -1637,6 +1750,9 @@ export async function flushHandoff(): Promise<boolean> {
     ...jobs.map((job) => fly(job.key, async () => {
       const done = (entry: FileEntry) => {
         ack(job, (body) => ({ ...body, structural: (body.structural ?? []).filter((row) => !(row.vault === job.vault && row.path === job.path && row.kind === job.kind)) }));
+        // A copy that keeps another record (keepAside) is done once that record can't replay
+        // (S1208 SK review r6): until it is gone, or named by a record here, it is owed.
+        if (keyMoves.has(job.key) && !settleOrOwe({ key: job.key, raw: owned.get(job), vault: job.vault })) failed = true;
         job.resolve?.(entry);
       };
       try {

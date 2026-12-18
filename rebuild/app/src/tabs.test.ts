@@ -56,6 +56,22 @@ describe("tabs", () => {
     expect(stepHistory(gone, -1)?.place).toEqual({ anchor: 4, head: 4 });
   });
 
+  it("a deleted board, base or image leaves its tab empty, as a deleted note does (S1208 SS)", () => {
+    for (const type of ["canvas", "base", "drawing", "image", "pdf"] as const) {
+      const tab: Tab = { ...blank(), type, viewFile: "Gone/File.x" };
+      tabForgets(tab, (p) => p.startsWith("Gone/"));
+      expect([tab.type, tab.viewFile, tabTitle(tab)]).toEqual([undefined, null, "New tab"]);
+    }
+    // A graph or backlinks pane of the deleted note keeps its kind.
+    const local: Tab = { ...blank(), type: "localgraph", viewFile: "Gone/A.md" };
+    tabForgets(local, (p) => p.startsWith("Gone/"));
+    expect([local.type, tabTitle(local)]).toEqual(["localgraph", "Local graph"]);
+    // A file that is still there keeps the tab as it was.
+    const kept: Tab = { ...blank(), type: "canvas", viewFile: "Here/Board.canvas" };
+    tabForgets(kept, (p) => p.startsWith("Gone/"));
+    expect([kept.type, kept.viewFile]).toEqual(["canvas", "Here/Board.canvas"]);
+  });
+
   it("modifier clicks open in a new tab or to the right", () => {
     expect(whereFromEvent({ ctrlKey: false, metaKey: false, altKey: false })).toBe(false);
     expect(whereFromEvent({ ctrlKey: true, metaKey: false, altKey: false })).toBe("tab");

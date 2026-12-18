@@ -5,25 +5,33 @@
 // (or create_vault for a new folder). The window reloads so every view follows
 // the new vault.
 
+import { EditorView } from "@codemirror/view";
 import { api } from "../api";
 import { commitVaultSwitch, savesPending } from "../vaultSwitch";
 import type { Workspace } from "../workspace";
 import { h } from "./dom";
 import { icon } from "./icons";
-import { type MenuItems, SEPARATOR, showMenu } from "./menu";
-import { notice } from "./notice";
+import { isMenuOpen, type MenuItems, SEPARATOR, showMenu } from "./menu";
+import { closeNotice, notice } from "./notice";
 import { openFolderPrompt, parentFolder } from "./folderPrompt";
 import { addRecent, readRecents, rememberVault, type VaultRef } from "./recentVaults";
 
 export function mountVaultSwitcher(ws: Workspace) {
   const name = h("div", { class: "workspace-drawer-vault-name" });
+  // What had the keyboard when the vault name was pressed (S1208 SP review r2). The press itself
+  // moves focus off the note as before, so a key typed before a prompt takes focus never reaches
+  // the note; Escape on Manage vaults' prompt gives the keyboard back to this element.
+  let pressedFrom: HTMLElement | null = null;
   const button = h(
     "div",
     {
       class: "vault-switcher",
       role: "button",
       "aria-label": "Manage vaults",
-      onclick: (e: MouseEvent) => openMenu(ws, button, e),
+      onmousedown: () => {
+        pressedFrom = document.activeElement as HTMLElement | null;
+      },
+      onclick: (e: MouseEvent) => openMenu(ws, button, e, pressedFrom),
     },
     icon("chevrons-up-down", 16),
     name,
@@ -41,7 +49,7 @@ function current(ws: Workspace): VaultRef {
   return { path: ws.vault.path, name: ws.vault.name };
 }
 
-function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent) {
+function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent, pressedFrom: HTMLElement | null) {
   const here = current(ws);
   const recents = here.path ? addRecent(readRecents(), here) : readRecents();
   const items: MenuItems = [
@@ -54,26 +62,122 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent) {
       },
     })),
     SEPARATOR,
-    { title: "Manage vaults...", icon: "vault", action: () => showManage(ws, anchor) },
+    { title: "Manage vaults...", icon: "vault", action: () => showManage(ws, anchor, pressedFrom) },
   ];
   showMenu(items, anchor, { point: { x: event.clientX, y: event.clientY } });
 }
 
+/** An edit in a note this recently means the user is writing there: a refusal does not take the keyboard. */
+const TYPING_MS = 1500;
+/** Keys that write, besides printable ones: deletions, Enter, and the keys IMEs and dead keys report. */
+const WRITING_KEYS = new Set(["Backspace", "Delete", "Enter", "Process", "Unidentified", "Dead"]);
+
+/**
+ * Writing in notes while a request runs (S1208 SP reviews r5, r6): per note, the last key or input
+ * there, and which notes have a composition (IME) open. Keyed by the note an editor shows (`noteOf`),
+ * not the editor: a pane's one editor swaps notes when its tab changes. `writingIn(el)` says
+ * whether the note holding `el` is being written in now.
+ */
+function watchWriting(noteOf: (el: Element | null) => string | null) {
+  const last = new Map<string, number>();
+  const composing = new Set<string>();
+  const stamp = (e: Event) => {
+    const note = noteOf(e.target as Element | null);
+    if (note) last.set(note, performance.now());
+  };
+  const key = (e: Event) => {
+    const k = e as KeyboardEvent;
+    if (!k.ctrlKey && !k.metaKey && !k.altKey && (k.isComposing || k.key.length === 1 || WRITING_KEYS.has(k.key))) stamp(e);
+  };
+  const compose = (open: boolean) => (e: Event) => {
+    const note = noteOf(e.target as Element | null);
+    if (!note) return;
+    if (open) composing.add(note);
+    else composing.delete(note);
+    stamp(e);
+  };
+  const events: [string, (e: Event) => void][] = [["keydown", key], ["beforeinput", stamp], ["compositionstart", compose(true)], ["compositionupdate", stamp], ["compositionend", compose(false)]];
+  for (const [type, listener] of events) document.addEventListener(type, listener, true);
+  return {
+    writingIn(el: Element | null) {
+      const note = noteOf(el);
+      return !!note && (composing.has(note) || performance.now() - (last.get(note) ?? -Infinity) < TYPING_MS);
+    },
+    stop() {
+      for (const [type, listener] of events) document.removeEventListener(type, listener, true);
+    },
+  };
+}
+
+/** The one retry notice waiting for a click (S1208 SP review r6): a newer refusal replaces it. */
+let pendingRetry: HTMLElement | null = null;
+
 /** Open and create: the folder prompt, typed or browsed. The chooser starts beside the current vault. */
-function showManage(ws: Workspace, anchor: HTMLElement) {
+function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement | null) {
   const start = parentFolder(ws.vault.path);
+  // A path the backend refuses (S1208 SP): the prompt comes back with that path, as typed or
+  // browsed, and the reason under it, so a typo is fixed in place instead of typed again.
+  // Escape gives focus back to what had it when the vault name was pressed, or to what the user
+  // focused while the request ran (a click into another note: review r2). The first prompt's input
+  // is gone by the retry, so a page with nothing focused keeps the earlier target, unless the
+  // active pane or note changed meanwhile: then the target is the active note (review r4). If the
+  // target is gone or hidden by the time of Escape, the active pane's note gets the keyboard.
+  // When the prompt cannot come back now (the user is writing in that note, another modal is up,
+  // or a menu is open: reviews r1, r4, r6), the reason is a notice with a "Fix the path" button
+  // that stays until it is dismissed or opens the prompt; the target is worked out again then
+  // (review r5). Only the newest such notice is kept (review r6).
+  const activeNote = () => (ws.active.path && !ws.active.type ? ws.view.contentDOM : null);
+  const where = () => ({ view: ws.view, path: ws.active.path });
+  let back: HTMLElement | null = pressedFrom && pressedFrom !== document.body ? pressedFrom : null;
+  /** The note an element is in: the one its editor shows now. */
+  const noteOf = (el: Element | null) => {
+    const dom = el?.closest?.(".cm-editor");
+    const view = dom ? EditorView.findFromDOM(dom as HTMLElement) : null;
+    return view ? ws.editors.pathOf(view) : null;
+  };
+  /**
+   * The keyboard's way back: what has focus now (not the retry notice's own button), else the
+   * active note if the user moved since `from`.
+   */
+  const retarget = (from: ReturnType<typeof where>) => {
+    const now = document.activeElement as HTMLElement | null;
+    if (now && now !== document.body && !now.closest(".notice")) back = now;
+    else if (ws.view !== from.view || ws.active.path !== from.path) back = activeNote();
+  };
+  const ask = (create: boolean, query?: string, exact?: boolean, problem?: string): boolean =>
+    openFolderPrompt({
+      ...(create
+        ? { placeholder: "Folder for the new vault", enter: "to create", mode: "create" as const, title: "Choose where to create the vault" }
+        : { placeholder: "Folder to open", enter: "to open", mode: "open" as const, title: "Open vault folder" }),
+      start,
+      query,
+      exact,
+      problem,
+      returnFocus: back,
+      fallbackFocus: activeNote,
+      choose: (path, exact) => {
+        const from = where();
+        const writing = watchWriting(noteOf);
+        void useVault(ws, path, create, create ? false : exact, (why) => {
+          retarget(from);
+          // A menu still open owns Escape (review r6): the retry waits in the notice like a modal.
+          if (!isMenuOpen() && !writing.writingIn(document.activeElement) && ask(create, path, exact, why)) return;
+          const at = where();
+          if (pendingRetry) closeNotice(pendingRetry);
+          const shown = notice([why], 0, () => {
+            retarget(at);
+            const opened = ask(create, path, exact, why);
+            if (opened && pendingRetry === shown) pendingRetry = null;
+            return opened;
+          }, "Fix the path");
+          pendingRetry = shown;
+        }).finally(() => writing.stop());
+      },
+    });
   showMenu(
     [
-      {
-        title: "Open another vault...",
-        action: () =>
-          openFolderPrompt({ placeholder: "Folder to open", enter: "to open", mode: "open", title: "Open vault folder", start, choose: (path, exact) => void useVault(ws, path, false, exact) }),
-      },
-      {
-        title: "Create new vault...",
-        action: () =>
-          openFolderPrompt({ placeholder: "Folder for the new vault", enter: "to create", mode: "create", title: "Choose where to create the vault", start, choose: (path) => void useVault(ws, path, true, false) }),
-      },
+      { title: "Open another vault...", action: () => ask(false) },
+      { title: "Create new vault...", action: () => ask(true) },
     ],
     anchor,
   );
@@ -86,8 +190,15 @@ export function switchProblem(message: string, err?: unknown): string {
   return `${message}: ${reason}${/[.!?]$/.test(reason) ? "" : "."}`;
 }
 
-/** `exact`: open `path` as given (browsed or recent), never a trimmed sibling. */
-async function useVault(ws: Workspace, path: string, create: boolean, exact: boolean) {
+/**
+ * `exact`: open `path` as given (browsed or recent), never a trimmed sibling. `again`: when the
+ * backend refuses the path, it is called with the reason after the switch has given up (the
+ * folder prompt asks again), and no notice is shown for that refusal.
+ */
+async function useVault(ws: Workspace, path: string, create: boolean, exact: boolean, again?: (problem: string) => void) {
+  const openers = vaultOpeners(exact);
+  let refusal: { err: unknown } | null = null;
+  let retry = "";
   await commitVaultSwitch(path, create, {
     flushNotes: () => ws.editors.flush(),
     dirty: () => savesPending(ws.editors),
@@ -98,10 +209,21 @@ async function useVault(ws: Workspace, path: string, create: boolean, exact: boo
     // where the path now resolves and what may have been left there).
     warn: (message, err) => {
       console.warn(message, err ?? "");
-      notice([switchProblem(message, err)]);
+      const problem = switchProblem(message, err);
+      if (again && refusal && err === refusal.err) retry = problem;
+      else notice([problem]);
     },
-    ...vaultOpeners(exact),
+    ...openers,
+    open: async (folder, creating) => {
+      try {
+        return await openers.open(folder, creating);
+      } catch (err) {
+        refusal = { err };
+        throw err;
+      }
+    },
   });
+  if (retry) again?.(retry);
 }
 
 /**

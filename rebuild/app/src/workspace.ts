@@ -850,7 +850,7 @@ export class Workspace {
 
   /** The split tree, sizes, each group's tabs and active tab, and the active pane. */
   saveLayout(): SavedWorkspace {
-    return { v: 1, root: this.layout.toJSON((t) => this.saveTab(t)), active: this.layout.groups().indexOf(this.activeGroup) };
+    return { v: 1, root: this.layout.toJSON((t) => this.saveTab(t)), active: this.layout.groups().indexOf(this.activeGroup), recent: this.recent.slice(0, 50) };
   }
 
   /**
@@ -859,7 +859,12 @@ export class Workspace {
    */
   async restoreLayout(saved: unknown): Promise<boolean> {
     if (!saved || typeof saved !== "object" || (saved as SavedWorkspace).v !== 1) return false;
-    const { root, active } = saved as SavedWorkspace;
+    const { root, active, recent } = saved as SavedWorkspace;
+    // Recents come back in their saved order, even when no tab does (the switcher lists only those
+    // that still exist). Painting the restored panes must not reorder them: put them back after.
+    const kept = Array.isArray(recent) ? recent.filter((path): path is string => typeof path === "string") : [];
+    const keepRecent = () => { if (kept.length) this.recent = [...new Set([...kept, ...this.recent])].slice(0, 50); };
+    keepRecent();
     const layout = Layout.fromJSON<Tab, SavedTab>(root, (s) => this.loadTab(s), active);
     if (!layout || !layout.tabs().some((t) => t.path || t.type)) return false;
     await Promise.all(layout.groups().map((g) => (g.active.path ? this.editors.load(g.active.path) : null)));
@@ -874,6 +879,7 @@ export class Workspace {
     this.editors.dropAll();
     this.layout = layout;
     this.presentAll();
+    keepRecent();
     this.shownKey = "";
     this.settle(true);
     if (this.active.path) this.view.focus();

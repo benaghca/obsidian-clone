@@ -153,6 +153,10 @@ body {
   .is-printing .print-target .properties {
     display: none !important;
   }
+  /* The editor's scroll-past-end space (50vh) is not part of the note: printed, it made a blank last page (S1208 SP). */
+  .is-printing .print-target .cm-content {
+    padding-bottom: 0 !important;
+  }
 }
 
 /* Shared label clipping; each view supplies its wrapping policy. */
@@ -233,3 +237,8 @@ body {
   overflow-wrap: anywhere;
 }
 .notice-line + .notice-line { margin-top: 2px; }
+/* A notice that stays until dismissed (S1208 SP review r5): its close button. */
+.notice-dismiss { float: right; margin: -4px -8px 0 10px; padding: 0 4px; border: 0; background: none; color: var(--text-muted); font-size: 16px; line-height: 1; cursor: pointer; }
+.notice-dismiss:hover { color: var(--text-normal); }
+.notice-action { display: block; margin-top: 6px; padding: 2px 8px; border: 1px solid var(--background-modifier-border); border-radius: 4px; background: var(--interactive-normal, transparent); color: var(--text-normal); font: inherit; cursor: pointer; }
+.notice-action:hover, .notice-action:focus-visible { background: var(--interactive-hover, var(--background-modifier-hover)); }

@@ -478,6 +478,7 @@ export function registerAppCommands(parts: AppParts) {
     { id: "app:decrease-font-size", name: "Decrease font size", icon: "a-large-small", run: () => setFontSize(-1) },
 
     // ----- the open file -----
+    // A board or drawing is the current file too: Obsidian offers these for a canvas (S1208 SS).
     conditionalAction("workspace:edit-file-title", "Rename file", "pen-line",
       () => {
         if (ws.active.type !== "canvas" && ws.active.type !== "drawing") return parts.panes.focusTitle(true);
@@ -488,7 +489,7 @@ export function registerAppCommands(parts: AppParts) {
       "app:delete-file",
       "Delete current file",
       "trash-2",
-      () => deleteFile(ws, note()).catch((err) => console.warn("Could not delete", err)),
+      () => deleteFile(ws, file()!).catch((err) => console.warn("Could not delete", err)), hasFile,
     ),
     conditionalAction(
       "file-explorer:duplicate-file",
@@ -496,21 +497,21 @@ export function registerAppCommands(parts: AppParts) {
       "files",
       () => copyNote(ws, file()!).catch((err) => console.warn("Could not copy", err)), hasFile,
     ),
-    conditionalAction("file-explorer:move-file", "Move current file to another folder", "folder-tree", () => openMovePrompt(ws, note())),
+    conditionalAction("file-explorer:move-file", "Move current file to another folder", "folder-tree", () => openMovePrompt(ws, file()!), hasFile),
     pluginAction("note-composer", "note-composer:merge-file", "Note composer: Merge current file with another file...", "git-merge",
       () => openMergePrompt(ws, note()), () => hasNote() && ws.vault.notes.length > 1),
     {
       id: "file-explorer:reveal-active-file",
       name: "Files: Reveal current file in navigation",
       icon: "navigation",
-      when: hasNote,
+      when: hasFile,
       run: () => {
         showLeft("files");
-        parts.left.reveal(note());
+        parts.left.reveal(file()!);
       },
     },
-    conditionalAction("workspace:copy-path", "Copy current file path from vault folder", "copy", () => writeClipboard(note())),
-    conditionalAction("workspace:copy-full-path", "Copy current file path from system root", "hard-drive", () => writeClipboard(systemPath(ws.vault.path, note()))),
+    conditionalAction("workspace:copy-path", "Copy current file path from vault folder", "copy", () => writeClipboard(file()!), hasFile),
+    conditionalAction("workspace:copy-full-path", "Copy current file path from system root", "hard-drive", () => writeClipboard(systemPath(ws.vault.path, file()!)), hasFile),
     { id: "editor:save-file", name: "Save current file", hotkeys: mod("s"), when: hasNote, run: () => ws.saveNow() },
     pluginAction("bookmarks", "bookmarks:bookmark-current-file", "Bookmarks: Bookmark current file", "bookmark",
       () => bookmarks.toggle(note()), () => hasNote() && !bookmarks.has(note())),
