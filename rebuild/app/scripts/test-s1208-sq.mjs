@@ -115,8 +115,10 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   for (const width of [270, 220]) {
     const pane = await drag(width);
     check(Math.abs(pane - width) <= 4, `the left pane is dragged to about ${width}px (${pane.toFixed(0)}px)`);
+    const modes = [];
     for (let i = 0; i < 2; i++) {
       const m = await measure();
+      modes.push(m.mode);
       check(m.path === 'Git internals v2', `${width}px, ${m.mode}: the left pane shows the note (${m.path})`);
       check(m.scroll <= m.client, `${width}px, ${m.mode}: no sideways scrolling (content ${m.scroll}px in a ${m.client}px pane)`);
       check(m.content <= m.sizer, `${width}px, ${m.mode}: the text wraps to the pane's column (${m.content}px in ${m.sizer}px)`);
@@ -127,6 +129,7 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
       check(m.tableReach?.wide && m.tableReach.reached, `${width}px, ${m.mode}: the table overflows its strip and its last column scrolls fully into view (${JSON.stringify(m.tableReach)})`);
       await toggleMode();
     }
+    check(new Set(modes).size === 2, `${width}px: both modes were measured (${modes.join(', ')})`);
   }
 
   // Normal widths are unchanged: the column is the readable line width, or the pane's room.
@@ -775,6 +778,33 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   const golfList = await files(), golfTold = await noticeText();
   const golfBody = await run(async (golf) => (await import('/src/api.ts')).api.readNote(golf).catch(() => null), golf);
   check(golfList.includes(golf) && /Someone else/.test(golfBody ?? '') && !golfList.includes(dir(g0) + 'Golf two.md') && /Couldn't rename "Golf" to "Golf two"\..*could not be verified/.test(golfTold), `this pane's own move, its new path removed before the workspace follows: a new note there keeps its name and body, and the name behind it is told as skipped (${JSON.stringify(golfList.filter((f) => /Golf/.test(f)))}, body ${JSON.stringify(golfBody)}, notice "${golfTold}")`);
+
+  // ---- Review r12.
+  // A name accepted with Enter while its rename is held (the tab still shows the old name), then F2
+  // and Escape, or F2 and a click back into the body, without typing: only the accepted rename is
+  // asked for, and the note, its tab and its body are the renamed note's.
+  const f2 = async () => { for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: 'F2', code: 'F2', windowsVirtualKeyCode: 113 }); };
+  for (const [label, NOTE, away] of [['F2 then Escape', 'SQ Hotel', 'escape'], ['F2 then a click in the body', 'SQ India', 'click']]) {
+    await run(async (NOTE) => { const { api } = await import('/src/api.ts'); await api.createNote(`${NOTE}.md`, `${NOTE} body.\n`); await ws.vault.refreshFiles(); await ws.open(`${NOTE}.md`); }, NOTE);
+    await sleep(300);
+    await slowRenames(1500);
+    await clearNotices();
+    await titleEnd();
+    await typeKeys(' two');
+    await press('Enter');
+    await sleep(150);
+    await f2();
+    await sleep(150);
+    const opened = await titleState();
+    if (away === 'escape') await press('Escape');
+    else await click('.mod-active .cm-content');
+    await sleep(3000);
+    const asked = await run(() => window.__renames);
+    await run(() => window.__sqUnpatch());
+    const list = await files(), told = await noticeText(), state = await titleState();
+    const body = await run(async (p) => (await import('/src/api.ts')).api.readNote(p).catch(() => null), `${NOTE} two.md`);
+    check(/inline-title/.test(opened.focus) && JSON.stringify(asked) === JSON.stringify([[`${NOTE}.md`, `${NOTE} two.md`]]) && list.includes(`${NOTE} two.md`) && !list.includes(`${NOTE}.md`) && state.path === `${NOTE} two.md` && state.text === `${NOTE} two` && body === `${NOTE} body.\n` && !told, `${label} while an accepted rename waits: only that rename is asked for, and the note, tab and body stay the renamed note's (title focused ${opened.focus}, asked ${JSON.stringify(asked)}, tab ${state.path}, title ${state.text}, body ${JSON.stringify(body)}, notice "${told}")`);
+  }
 
   // The note renamed again from elsewhere (the file list, another pane or window) while a name
   // accepted here waits: the later rename wins, nothing renames it back.

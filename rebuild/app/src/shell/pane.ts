@@ -966,7 +966,13 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       title.textContent = group.active.path ? noteName(group.active.path) : "";
       title.classList.remove("is-renaming");
       fieldError(title, "");
-      ws.editors.viewOf(group).focus();
+      // The blur this focus change makes is a cancel, not a draft.
+      cancelling = true;
+      try {
+        ws.editors.viewOf(group).focus();
+      } finally {
+        cancelling = false;
+      }
     }
     title.addEventListener("keydown", (e) => {
       const view = ws.editors.viewOf(group);
@@ -987,7 +993,18 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       }
     });
     let enterAccepts = false;
+    let cancelling = false;
     title.addEventListener("blur", () => {
+      // Nothing to ask for when the title was cancelled, or still reads the shown note's name (F2 and
+      // away, a click in and out): queued behind a rename still running, that old name would rename
+      // the note back. A name that failed and is shown again with its error is asked for again.
+      const path = group.active.path;
+      if (cancelling || (!title.hasAttribute("aria-invalid") && path && (title.textContent ?? "").trim() === noteName(path))) {
+        // Spaces around the unchanged name are dropped, as a rename to it would show it.
+        if (path) title.textContent = noteName(path);
+        title.classList.remove("is-renaming");
+        return;
+      }
       void commitTitle(undefined, enterAccepts).then((ok) => {
         // A create or rename may have focused the title again while this commit finished.
         if (ok && document.activeElement !== title) title.classList.remove("is-renaming");

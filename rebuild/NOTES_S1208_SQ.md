@@ -855,3 +855,56 @@ All through the gate:
 
   I read both as the known timing flakes, not regressions, and record the counts as they are.
 - Screenshots the run rewrote were restored.
+
+## Review r12 fixes
+
+### Should-fix: F2 and Escape (or F2 and a click away) could undo an accepted rename
+
+- **Cause:** every title blur queued a draft.
+  - **The failing case:** accept B with Enter on `A.md` while that rename waits (the tab still says `A.md`). F2 loads "A" from the current path, and Escape (or a click back into the body) blurs the title.
+  - That blur queued "A" as a new draft. It was carried to `B.md` when A → B landed, and after the grace period it renamed `B.md` back to `A.md`, with no notice.
+- **Fix (`shell/pane.ts`):**
+  - **Escape** now suppresses the blur it causes (`cancelling`, set around the editor focus in `cancelTitle`).
+  - **A blur asks for nothing** while the title's text, trimmed, is still the shown note's current name. That covers F2 and away, and a click in and out, which are the only ways the old name gets queued behind a running rename.
+  - A name that failed and is shown again with its error (`aria-invalid`) is still asked for again.
+  - Deliberate edits, Enter acceptance and a second deliberate title are unchanged: their text differs from the current name.
+  - A skipped blur still shows the name trimmed ("Name " and Enter shows "Name"), as the no-op rename did before. The first full run caught this: `test:fixes` (round 19), "no-op rename displays the trimmed file title", failed in all three modes until the skip path set the title to the note's name.
+- **One case can't be expressed now:** typing the old name back while the rename to the new name is still running is treated as untouched. The user can rename again once the first rename lands.
+
+### Checks (new)
+
+- **SQ Hotel (real Enter, F2 and Escape) and SQ India (real Enter, F2 and a click in the body):**
+  - The renames are held 1.5 s. The title is checked to be focused after F2.
+  - After the queue would have drained, only `SQ Hotel.md` → `SQ Hotel two.md` (and the same for SQ India) was asked for.
+  - The tab and file are the renamed note, the title reads "… two", the body is intact, and there is no notice.
+  - **On e8c31ddf:** a second request was asked for, `… two.md` → `….md`, renaming the note back. Both fail.
+- **Nit:** the narrow-pane loop now asserts that each width measured both modes, Live Preview and Reading. Both pass.
+
+### Results
+
+All through the gate:
+- tsc 0.
+- `test-s1208-sq` 83/83. Golf, Oscar, Lima, Tango, Romeo, both Uniform runs, Bravo and Charlie still pass.
+- With e8c31ddf's `pane.ts` swapped in, exactly the two F2 checks fail.
+
+**Net change:** `pane.ts` +18/−1, `test-s1208-sq.mjs` +30.
+
+**Real app** (private headless sway, debug build, Vite on 1447, real keys and clicks, the real watcher):
+- New note "Kestrel" with a body. Then " two" and Enter, and " three" and Enter in a row: `Inbox/Kestrel two three.md`, with typing in the body.
+- Then F2 and Escape, and F2 and a click in the body followed by typing: the file stays `Kestrel two three.md`, the typing went into the body, and there is no notice and no title error.
+- **Second run:** a screenshot after F2 shows the whole title selected for renaming. After Escape the title is back to normal and nothing was renamed.
+- These real-app runs came before the trim line was added; that line only sets the shown text on the skip path.
+- The harness was stopped afterwards, and port 1447 is closed.
+
+### Full run
+
+Through the gate, on the final tree:
+- 137 commands, 132 exit 0. vitest: 148 files, 2253 tests.
+- `test-s1208-sq`, `test:fixes` and `test-r26-fixes` pass.
+- **Failures:**
+  - The four known main failures: test-r27a, test-r27g, test-canvas-notes and test-math.
+  - test-bases-card-links, the known intermittent one. It had the same symptom as in r6, r10 and r11: the Board view's `scrollIntoView` target was null.
+- **test-bases-card-links reruns (twice, through the gate):**
+  - Run 1 passed all 112 checks.
+  - Run 2 timed out on a different check, "List embedded: a notice when the found note cannot be loaded" (a 3 s wait for a notice after a click on a Bases card). An earlier round's rerun log (`bcl-new-1.log`) has the same failure. It concerns Bases card opening, which this round doesn't touch, so it is logged as intermittent too.
+- **The first full run, before the trim line,** failed `test:fixes` as described above. That is how the trim case was found.
