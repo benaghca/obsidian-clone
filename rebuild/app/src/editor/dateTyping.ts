@@ -638,6 +638,9 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     input.classList.toggle("is-partial", bad.size > 0);
   });
   input.addEventListener("keydown", (e) => {
+    // A read-only field (a Bases file timestamp) is the field's own: it takes no keys, and neither does this
+    // (review r23).
+    if (input.readOnly) return;
     letter = /^[ap]$/i.test(e.key);
     // What may open the calendar: Alt+Down or Up, F4, and Space unless a draft takes it as a separator
     // (WebKitGTK opens the calendar on Space's keyup, which the draft keeps from the field).

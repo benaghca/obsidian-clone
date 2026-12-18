@@ -1,6 +1,8 @@
 import { Text } from "@codemirror/state";
 import { api } from "../api";
 import { writeVaultNote } from "../vaultWrite";
+import { TRACKED_EDIT, trackWork } from "../editGate";
+import { fileName } from "../paths";
 import { addProperty, asType, fits, readFrontmatter, setValue, type Property, type PropertyType } from "../editor/frontmatter";
 import { propertyValue } from "../editor/properties";
 import { h } from "../shell/dom";
@@ -16,8 +18,11 @@ async function setCell(ws: Workspace, path: string, key: string, type: PropertyT
   const p = fm?.props?.find(p => p.key === key);
   if (p && p.type === type && JSON.stringify(p.value) === JSON.stringify(value)) return;
   const changes = p ? setValue(fm!, p, value, type) : addProperty(fm, key, type, value);
-  if (ws.editors.isLoaded(path)) ws.editors.change(path, { changes, userEvent: "input.property", scrollIntoView: false });
-  else { await writeVaultNote(path, doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), () => ws.vault.written(path)); }
+  // Tracked work (cellEditor): a closing window's shut gate lets the edit through, and one refused anyway
+  // is reported, not dropped (S1208 RY review r23).
+  if (ws.editors.isLoaded(path)) {
+    if (!ws.editors.change(path, { changes, userEvent: `${TRACKED_EDIT}.property`, scrollIntoView: false })) throw Error(`Could not change ${fileName(path)}`);
+  } else { await writeVaultNote(path, doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), () => ws.vault.written(path)); }
 }
 const LINK = /!?\[\[([^\]|#\n]*)(#[^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
 
@@ -77,6 +82,10 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
   let writing = Promise.resolve();
   const view = ws.editors.viewOf(group);
   const commit = (next: Property["value"], part: string) => {
+    // Accepted: until it is written (after the row's note is read, if it isn't open), a close waits for it
+    // and counts it as unsaved. A date is committed when its field is left, which a close's own blur can
+    // be (S1208 RY review r23).
+    const untrack = trackWork(`“${key}” in ${fileName(path)}`);
     writing = writing.then(() => setCell(ws, path, key, type, next)).then(async () => {
       if (part === "add" && el.isConnected) {
         const doc = ws.editors.doc(path) ?? Text.of((await api.readNote(path)).split("\n"));
@@ -88,7 +97,7 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
         }
       }
       changed();
-    }).catch(error);
+    }).catch(error).finally(untrack);
   };
   const el = propertyValue(view, { ...p, type, value }, commit);
   el.classList.toggle("is-empty", value === "" || value === null);

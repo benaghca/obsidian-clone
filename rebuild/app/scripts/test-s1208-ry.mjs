@@ -393,7 +393,7 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
   // Review r17: past the replay's budget, in the real interaction path. The year cleared from a part not
   // known (a click just inside the year's right edge, which isn't placed; Backspace), then a hundred
   // clicks on AM/PM each with 0 (AM/PM takes no digit), then a click on the year and 2027. Written as
-  // 2027-12-02T08:15:37. Every keydown, input and mousedown is timed from the window's capture to its
+  // 2027-12-02T08:15:37. Every keydown, keyup (review r23: it may place a digit), input and mousedown is timed from the window's capture to its
   // bubble, which is Grove's handling of it (and the field's own); leaving, from blur's capture to the
   // focusout after it. Review r18: then Up fifty times with nothing clicked, the field changing each time:
   // the trail decided past the budget isn't played again for each (no replay runs), and what the field
@@ -407,7 +407,7 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     await run((selector) => {
       window.__ryTimes = [];
       window.__ryLeave = [];
-      for (const [type, end] of [['keydown', 'keydown'], ['input', 'input'], ['mousedown', 'mousedown'], ['blur', 'focusout']]) {
+      for (const [type, end] of [['keydown', 'keydown'], ['keyup', 'keyup'], ['input', 'input'], ['mousedown', 'mousedown'], ['blur', 'focusout']]) {
         window.addEventListener(type, () => { window.__ryStart = performance.now(); }, true);
         window.addEventListener(end, (e) => {
           window.__ryTimes?.push(performance.now() - window.__ryStart);
@@ -505,6 +505,92 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     const left = await saved('RY tabbed.md', 'when', '2026-02-03T08:15:37');
     check(out && back && mid.shows === '2026-02-03T08:15:37' && !mid.greyed && left === '2026-02-03T08:15:37',
       `a click on the name, Tab into a datetime showing February 10, then 2032026: February 3, written on leaving (on the name: ${out}, in the field after Tab: ${back}, typed: ${JSON.stringify(mid)}, saved: ${left})`);
+  }
+
+  // Review r23: dates in a Base's table (RY bases).
+  {
+    const base = 'filters:\n  and:\n    - file.inFolder("RYB")\nviews:\n  - type: table\n    name: Table\n    order:\n      - file.name\n      - due\n      - file.mtime\n';
+    await run(async (base) => {
+      settings.setPropertyType('due', 'date');
+      const { api } = await import('/src/api.ts');
+      // Stamp's modified time is February 10, 08:15:37 here (the browser mock stamps a note with Date.now()).
+      const now = Date.now;
+      Date.now = () => new Date(2026, 1, 10, 8, 15, 37).getTime();
+      try { await api.createNote('RYB/Stamp.md', '---\ndue: 2026-12-02\n---\nStamp\n'); } finally { Date.now = now; }
+      for (const name of ['Unopened', 'Loaded']) await api.createNote(`RYB/${name}.md`, `---\ndue: 2026-12-02\n---\n${name}\n`);
+      await api.createNote('RYB/Cells.base', base);
+      await ws.vault.refreshFiles();
+      await ws.open('RYB/Loaded.md');
+      await ws.open('RYB/Cells.base', { where: 'tab' });
+    }, base);
+    await sleep(800);
+    const cell = (name, key) => `.bases-table tr[data-path="RYB/${name}.md"] td[data-property="${key}"] input`;
+    const state = (selector) => run((selector) => { const i = document.querySelector(selector); return i && { shows: i.value, greyed: i.classList.contains('is-partial'), focused: document.activeElement === i }; }, selector);
+
+    // A file timestamp is drawn read-only. A click on its month and 2032026 change nothing, in the field or
+    // the file, as the browser's own read-only field does.
+    const stamp = cell('Stamp', 'file.mtime');
+    const shown = (await state(stamp))?.shows;
+    let r = await rect(stamp);
+    await tap({ x: r.x + 30, y: r.y + r.h / 2 });
+    await type('2032026');
+    await sleep(200);
+    const typedStamp = await state(stamp);
+    await tap({ x: 900, y: 600 });
+    await sleep(300);
+    const leftStamp = await state(stamp);
+    const fileStamp = await run(async () => { const { api } = await import('/src/api.ts'); return api.readNote('RYB/Stamp.md'); });
+    check(shown === '2026-02-10T08:15:37' && typedStamp.focused && typedStamp.shows === shown && !typedStamp.greyed && leftStamp.shows === shown && fileStamp === '---\ndue: 2026-12-02\n---\nStamp\n',
+      `a click on a read-only modified time's month, then 2032026: it still shows ${shown} while focused and after leaving, nothing written (typed: ${JSON.stringify(typedStamp)}, left: ${JSON.stringify(leftStamp)}, file unchanged: ${fileStamp === '---\ndue: 2026-12-02\n---\nStamp\n'})`);
+
+    // The window closes with a finished date cell still focused, through the app's own close binding and
+    // flush (main.ts's, on a stand-in window): the date is on disk when the window is destroyed. Unopened's
+    // note isn't loaded, so its write first reads the note, delayed here by a second. Loaded's is, and its
+    // 15 is typed while the close's first drain is held: the freeze after that drain leaves the field.
+    await run(async () => {
+      const { api } = await import('/src/api.ts');
+      const { bindCloseFlush, flushForClose, freezeForClose, QUIT_FLUSH_MS } = await import('/src/quitFlush.ts');
+      const { leaveDate } = await import('/src/editor/properties.ts');
+      const { savesPending } = await import('/src/vaultSwitch.ts');
+      const { resetEditGateForTests, workPending } = await import('/src/editGate.ts');
+      const read = api.readNote;
+      api.readNote = async (path, ...rest) => {
+        if (path === window.__ryDelayed) await new Promise((resolve) => setTimeout(resolve, 1000));
+        return read.call(api, path, ...rest);
+      };
+      const due = async (path) => (await read.call(api, path)).match(/^due:(.*)$/m)?.[1].trim();
+      window.__ryClose = async (hold) => {
+        let handler, destroyed = null;
+        const win = { onCloseRequested: async (next) => { handler = next; }, destroy: async () => { destroyed = { Unopened: await due('RYB/Unopened.md'), Loaded: await due('RYB/Loaded.md') }; } };
+        await bindCloseFlush(win, () => flushForClose(async () => { leaveDate(); await hold; return ws.editors.flush(); }), QUIT_FLUSH_MS, undefined, undefined, () => savesPending(ws.editors) || workPending(), freezeForClose, () => false);
+        try { await handler({ preventDefault() {} }); } finally { resetEditGateForTests(); }
+        return destroyed;
+      };
+    });
+    const loaded = await run(() => ({ Unopened: ws.editors.isLoaded('RYB/Unopened.md'), Loaded: ws.editors.isLoaded('RYB/Loaded.md') }));
+    const unopened = cell('Unopened', 'due');
+    r = await rect(unopened);
+    await tap({ x: r.x + 52, y: r.y + r.h / 2 });
+    await type('15');
+    await sleep(150);
+    const typedUnopened = await state(unopened);
+    const closedUnopened = await run(async () => { window.__ryDelayed = 'RYB/Unopened.md'; try { return await window.__ryClose(); } finally { window.__ryDelayed = null; } });
+    check(!loaded.Unopened && typedUnopened.focused && typedUnopened.shows === '2026-12-15' && closedUnopened?.Unopened === '2026-12-15',
+      `15 typed in a Base's date cell for a note not open (Unopened, loaded: ${loaded.Unopened}), the window closed with it focused and the note's read delayed: written before the window is destroyed (typed: ${JSON.stringify(typedUnopened)}, on disk at destroy: ${JSON.stringify(closedUnopened)})`);
+    await sleep(1500);
+
+    const cellLoaded = cell('Loaded', 'due');
+    await run(() => { window.__ryLoaded = window.__ryClose(new Promise((resolve) => { window.__ryRelease = resolve; })); });
+    r = await rect(cellLoaded);
+    await tap({ x: r.x + 52, y: r.y + r.h / 2 });
+    await type('15');
+    await sleep(150);
+    const typedLoaded = await state(cellLoaded);
+    const closedLoaded = await run(() => { window.__ryRelease(); return window.__ryLoaded; });
+    check(loaded.Loaded && typedLoaded.focused && typedLoaded.shows === '2026-12-15' && closedLoaded?.Loaded === '2026-12-15',
+      `15 typed in a Base's date cell for an open note (Loaded, loaded: ${loaded.Loaded}) while the close's first drain runs, the field still focused at the freeze: written before the window is destroyed (typed: ${JSON.stringify(typedLoaded)}, on disk at destroy: ${JSON.stringify(closedLoaded)})`);
+    await run(async () => { await ws.open('RY typed.md'); });
+    await sleep(300);
   }
 
   // Review r10: the page reloaded (the browser's own reload, so its beforeunload) with 15 typed into a

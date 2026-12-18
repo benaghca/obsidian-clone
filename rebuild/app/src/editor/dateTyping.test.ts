@@ -1329,6 +1329,18 @@ describe("typing a date as digits", () => {
       c.blur();
       expect(c.written).toEqual(["2026-02-03T08:15:37"]);
     });
+    // Review r23: a read-only field (a Bases file timestamp) takes no keys, and neither does Grove: a click
+    // well inside the month and 2032026 over February 10 leave it as it is, nothing written.
+    test("a read-only field: a click on the month and 2032026 change nothing", () =>
+      measured(() => {
+        const c = clock("2026-02-10T08:15:37", new Date(2026, 11, 10, 8, 15), "");
+        (c.input as { readOnly?: boolean }).readOnly = true;
+        c.click(c.span("month").left + 8);
+        for (const k of "2032026") c.key(k);
+        expect([c.input.value, c.partial()]).toEqual(["2026-02-10T08:15:37", false]);
+        c.blur();
+        expect([c.input.value, c.written]).toEqual(["2026-02-10T08:15:37", []]);
+      }));
     // Past the keys a trail keeps (set to ten here): which way they went isn't worked out, so every part is
     // wrong and leaving goes back.
     test("a trail longer than the keys kept: every part wrong, nothing written", () => {

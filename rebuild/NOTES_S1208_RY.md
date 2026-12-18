@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r22 (what each review changed is under "Review r1 fixes" to "Review r22 fixes").
+As of review r23 (what each review changed is under "Review r1 fixes" to "Review r23 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -148,15 +148,16 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r22:
-- **App source:** `dateTyping.ts` +782 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +6/-2.
-- **Tests:** `dateTyping.test.ts` +1534 (new), `test-s1208-ry.mjs` +623 (new), `real-app-date.sh` +782 (new).
+Against `c6fd9f4`, after review r23:
+- **App source:** `dateTyping.ts` +785 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +6/-2, `bases/cells.ts` +12/-3.
+- **Tests:** `dateTyping.test.ts` +1546 (new), `test-s1208-ry.mjs` +709 (new), `real-app-date.sh` +782 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
 
 - **The part order comes from `Intl` in the page's locale.** WebKitGTK lays the field out from the same system locale; they matched here (en-US). A system whose `Intl` locale differs from the field's would fill the wrong next part.
 - **WebKitGTK draws no highlight on the focused part here,** so nothing shows which part Grove is filling. In Chromium the native highlight stays on the part where Grove took over.
+- **A wrong part credited after a click Grove places beside a literal** (review r23): if the field is in fact on a part that isn't one of the two beside the click, a digit it already shows changes nothing. A candidate also showing that digit is then credited, and the next digit can start Grove's draft at the wrong part. In Chromium a click on a literal went to a part beside it; no ordinary route to the mismatch was found.
 - **An empty field always starts at its first part.** A click on its day placeholder followed by digits types the month. There is no value to tell the part from. Since r1 such an unfinished entry saves nothing.
 - **A blanked part shows the date's old part, faint, not WebKitGTK's blank.** The value can't hold a half date. Left that way, nothing is saved.
 - **A repair to the very digit a wrong part shows, after a click Grove can't measure** (a field with a lang of its own, the browser preview's CSS zoom, a number not two digits), in a field with AM/PM, isn't taken: the digit changed nothing and may have gone to AM/PM. The part stays wrong and leaving goes back. Typing another value first, or a click well inside the part, sets it (review r21).
@@ -179,7 +180,7 @@ Against `c6fd9f4`, after review r22:
 - **Clearing every part clears the property,** as a native empty field does. One part left blank keeps the date.
 - **Digits typed natively in the last part roll within it,** as WebKitGTK's own field does. Grove takes over only once the part is full: after a 6 in the seconds no digit fits, so the 9 is Grove's and makes 69, refused.
 - **The headless Chromium test reads notes through the browser mock backend,** not files on disk: there is no disk there. The WebKitGTK script reads the files. Since r3 it tells a missing line from an empty value.
-- **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked.
+- **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked. Since r23 a cell's write is tracked work the close waits for, and a read-only field (a file timestamp) is left to the field (see "Review r23 fixes").
 - **A part left wrong by a draft handed to the field is set only by a change.** The field shows a blank part filled in (AM from the clock, say). Pressing the AM/PM it already shows changes nothing and sends nothing, so the part stays wrong and leaving goes back to the date saved before; the other letter, Up or a click on it then a letter does set it. This needs a draft with a blank part and then a change the field makes itself, which WebKitGTK's didn't for Page Up.
 - **A part cleared in the field and typed again to the very digits it had** is the part the field is on, when that is known (Right to it after a handoff, say). After a click it isn't, and the keys are played from each part the field might be on (below): with 5 in the day and in the minutes, the day set again is right in one way and left as it was in the other, so it stays wrong and leaving goes back. An AM/PM letter needs no such guess: only AM/PM takes a letter.
 - **Digits typed while the field has no value, in a part not known,** are checked by playing the keys over the value before them, not by seeing the part they went into. So:
@@ -1315,10 +1316,10 @@ The three blockers had one cause: the first version read its own seeded and clam
   - **Unit, "Tab into the field, then 2032026 over February 10":** February 3. On 02f5040a it fails.
   - **Chromium, "RY tabbed":** a click on the name, Tab (the field is focused), then 2032026. The field shows 2026-02-03T08:15:37, not greyed, and it is written on leaving.
   - **Real app, Tabin:** the same. 2026-02-10T08:15:37 on disk before leaving, then 2026-02-03T08:15:37. On 02f5040a the note kept 2026-02-10T08:15:37: the reviewer's trace, natively.
-- **A click on a literal (the colon), then Right, then a repair (reasoned, not probed):** a mismatch between where Chromium put the click and the parts Grove takes it to be beside can only withhold credit, never give it.
+- **A click on a literal (the colon), then Right, then a repair (reasoned, not probed).** Corrected in r23: the claim that a mismatch between where Chromium put the click and the parts Grove takes it to be beside can only withhold credit was wrong.
   - An unchanged digit is credited only to a candidate showing it.
-  - A digit that went to the native part changes that part, unless it shows the same digit, and then that part, not being a candidate, isn't credited.
-  - At worst the repair isn't taken and leaving goes back.
+  - A digit that went to a part that isn't a candidate changes that part, unless it shows the same digit. Then nothing changed, and a candidate showing that digit too is credited, wrongly (see Known gaps).
+  - Where no candidate shows it, the repair isn't taken and leaving goes back.
 
 **Nit: greyed after the last digit.**
 - A digit with no input event by its own keyup changed nothing, and is now placed at that keyup, not at the next key or on leaving. The field shows at once whether it is whole.
@@ -1344,3 +1345,44 @@ The three blockers had one cause: the first version read its own seeded and clam
 
 **Integration (not done now, as asked):** `package.json`'s test line conflicts with main. Keep every test command from both sides, as listed under "Review r6 fixes".
 - **Cleanup:** sway, the app, Vite and the pointer were stopped by the scripts. The throwaway real-app probes ran from a scratch copy of the script's setup.
+
+## Review r23 fixes (Codex, 3a7fc0d4: FAIL)
+
+**Blocker: a finished Bases date lost on close while its row's note is read.**
+- **Fixed in `bases/cells.ts`:** each cell commit is tracked work (`trackWork`, as a rename's link updates are) from the moment it is accepted until its write is done, or fails.
+  - **What that means for the close:** it waits for the commit before its first flush (`flushForClose` awaits `workSettled`) and counts it as unsaved until then. That includes a commit accepted by the freeze's own blur: the next check finds it pending and flushes again. The handoff keep isn't tried while it runs; the close asks instead. A vault switch waits for it the same way.
+  - **A loaded note's cell edit carries the user event `tracked.property`** (it was `input.property`), so the shut gate lets it through. A change refused anyway is now an error the cell reports, not a silent `false`.
+  - **Behaviour otherwise:** nothing else reads that user event. Unloaded notes are written through `writeVaultNote` as before. The label in the close's dialog is `“due” in Note.md`.
+  - The writer is BV's Bases code. Local main (1a1a3872) hasn't changed `cells.ts`, `editGate.ts` or `quitFlush.ts` since this branch's base.
+- **Tests, Chromium (RY bases).** A Base's table, closed through `bindCloseFlush` with main.ts's flush, pending check and freeze on a stand-in window. The note on disk is read when the window is destroyed.
+  - **Unopened:** the note isn't loaded, and its read is delayed by a second during the close. 15 is typed in the day and the cell is still focused at the close. On disk at destroy: 2026-12-15.
+  - **Loaded:** the note is open in another tab. The close's first drain is held while 15 is typed in the cell; the freeze then blurs it with the gate about to shut. On disk at destroy: 2026-12-15.
+  - **On 3a7fc0d4:** on disk at destroy, Unopened 2026-12-02 (its write came after), and Loaded 2026-12-02 (its change refused by the shut gate).
+- **Main without RY (by reading, not run):** there, Chromium's field sends `change` as soon as a part is typed, so the cell commits while typing, not at the close.
+  - **Unopened:** the same untracked read-then-write follows. A close within that read's time can still destroy the window first, so the race exists on main, with a shorter window.
+  - **Loaded:** its queued write runs a microtask after the `change`, long before any freeze, so the second route needs RY's hold-until-leaving.
+  - **WebKitGTK** writes a date only on blur on main too, so both routes apply there as here.
+
+**Should-fix: typing over a read-only Bases timestamp.**
+- **Fixed:** `typeDates` does nothing with a key while the field is read-only, so the field's own read-only handling is all there is. Nothing assigns to the value then, nothing greys, and there is no draft to keep on leaving.
+- **Tests:**
+  - **Unit:** a read-only field showing February 10, a click well inside the month, then 2032026. It still shows February 10, not greyed, and nothing is written. On 3a7fc0d4 it fails.
+  - **Chromium (RY bases):** a Base with the modified-time column. The note's mtime is February 10, 08:15:37: the browser mock stamps a note with `Date.now()`, which is set for its creation. A real click on the month, then 2032026 as keys. The cell still shows 2026-02-10T08:15:37 while focused and after leaving, and the note is unchanged. On 3a7fc0d4 the cell showed 2026-02-03T08:15:37 while focused: the reviewer's trace. Nothing was written there either; leaving put it back.
+  - **Not checked in the real app:** WebKitGTK's own read-only field isn't exercised. Grove's handler now returns before any key there in both engines.
+
+**Nits:**
+- **Keyup is timed:** the Chromium Hundred probe now times keyup with keydown, input and mousedown. Slowest of its 470 events: 8.4ms (6.3ms on 3a7fc0d4 with the same probe).
+- **Corrected claim:** r22's note that a wrong click candidate can only withhold credit was wrong. After a click on a literal, if the field is in fact on another part and the digit changes nothing, a candidate that already shows that digit is credited. The next digit could then start Grove's draft in the wrong part. The claim is corrected above and listed under Known gaps. No ordinary route to it was found: Chromium's click on a literal goes to a part beside it, the candidates.
+
+**Tests, before and after (new tests copied onto a 3a7fc0d4 tree):**
+- **`dateTyping.test.ts` (100 tests):** all pass now. On 3a7fc0d4 only the read-only test fails.
+- **`test-s1208-ry.mjs` (headless Chromium, 49 checks):** all pass now. On 3a7fc0d4 (run with `CHECK_SOFT=1` to see every check), 45 pass and three fail: the read-only modified time, Unopened and Loaded.
+- **`real-app-date.sh` (WebKitGTK, private headless sway):** unchanged this round. Rerun on this tree, all 133 checks pass (`/tmp/grove-s1208-ry-app.luk84Z`).
+
+**Full run after r23:** tsc and `vitest run` pass.
+- **Known main failures, failing here too:** `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-web-embeds` and `test-math`.
+- **`test-friction`:** failed in the chain on one budget (`enter_list_item` 17ms against 16ms, an editor path this round doesn't touch) and passes alone.
+- **`test-bases-card-links`:** failed in the chain and once alone, at a card link's open, not a cell edit.
+  - An A/B, three runs each alternating: this tree failed once, and the 3a7fc0d4 tree once ("List embedded: a notice when the found note cannot be loaded").
+  - So it is the intermittent failure the review lists as known, not this change.
+- **Everything else passes, `test-s1208-ry.mjs` and the other Bases suites among them.** Screenshots the run rewrote were restored.
