@@ -137,8 +137,9 @@ function mergeProperties(note: string, nf: Fence, tf: Fence, eol: string): Chang
 /**
  * Insert `templateText` (its variables already filled in) into `noteText`
  * over `selection` (default: the end of the note), merging its properties.
+ * `bodyAs` rewrites the body first (in a table cell: one cell's text).
  */
-export function mergeTemplate(noteText: string, templateText: string, selection = { from: noteText.length, to: noteText.length }): TemplateMerge {
+export function mergeTemplate(noteText: string, templateText: string, selection = { from: noteText.length, to: noteText.length }, bodyAs = (body: string) => body): TemplateMerge {
   const template = templateText.replace(/^﻿/, "");
   // A template whose `---` is never closed has no frontmatter (Obsidian's reading): all of it is body.
   const tf = closed(fence(template));
@@ -162,7 +163,7 @@ export function mergeTemplate(noteText: string, templateText: string, selection 
     }
   }
 
-  const body = toEol(tf ? template.slice(tf.close.end) : template);
+  const body = bodyAs(toEol(tf ? template.slice(tf.close.end) : template));
   const earliest = nf ? nf.close.end : bom;
   const from = Math.min(noteText.length, Math.max(selection.from, earliest));
   const to = Math.min(noteText.length, Math.max(selection.to, from));

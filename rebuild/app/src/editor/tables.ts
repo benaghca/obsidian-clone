@@ -205,7 +205,10 @@ export class TableWidget extends BlockWidget {
       const editing = direct && state.field(tableSource, false) !== from && sel.head !== dismissedAt && !state.readOnly && !state.facet(readingMode) && (view.hasFocus || inner?.hasFocus);
       const row = editing && found?.from === from && sel.from >= from && sel.to <= from + widget.text.length ? found.cell.row : -1;
       const col = found?.cell.col ?? -1;
-      const target = table.rows[row]?.cells[col] ?? null;
+      // A caret after a row's closing pipe (a note reopened there, Ctrl+End) is in its last cell: drawn over, it had
+      // no cell to show it, and typed keys went nowhere (S1208 SU).
+      const cellAt = (r: number) => { const cells = table.rows[r]?.cells; return cells?.[Math.min(col, cells.length - 1)] ?? null; };
+      const target = cellAt(row);
       if (active !== target) {
         dropCell(!!inner?.hasFocus);
         if (!target) visit = null;
@@ -253,7 +256,7 @@ export class TableWidget extends BlockWidget {
         dirty = false;
       }
       // A newly drawn table may already contain the note's caret (undo or arrow entry).
-      active = row >= 0 ? table.rows[row]?.cells[col] ?? null : null;
+      active = row >= 0 ? cellAt(row) : null;
       if (!active) return;
       range ??= { from: cellPos(active), to: from + Number(active.dataset.end) };
       const at = range.from;
@@ -298,6 +301,15 @@ export class TableWidget extends BlockWidget {
                 }
               }
               if (e.key === "Escape") return leave(1);
+              // Ctrl+End and Ctrl+Home leave the table (re-padded, as any way out) for the note's end or start, as in
+              // Obsidian; under a table that ends the note, Ctrl+End stops on the line Escape makes (S1208 SU).
+              if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "End" || e.key === "Home")) {
+                const down = e.key === "End";
+                leave(down ? 1 : -1);
+                const at = down ? view.state.doc.length : 0;
+                if (!tableAt(view.state, at)) { view.dispatch({ selection: { anchor: at }, scrollIntoView: true }); sync(); }
+                return true;
+              }
               if ((e.ctrlKey || e.metaKey) && /^(z|y)$/i.test(e.key) && runScopeHandlers(view, e, "editor")) return true;
               const go = (op: TableOp) => { editTable(view, op, true); sync(); return true; };
               if (e.key === "Tab") return go(e.shiftKey ? previousCell : nextCell);
@@ -337,7 +349,10 @@ export class TableWidget extends BlockWidget {
               const changes: { from: number; to: number; insert: string }[] = [];
               tr.changes.iterChanges((f, t, _f, _t, insert) => changes.push({ from: at + f, to: at + t, insert: insert.toString() }));
               const s = tr.state.selection.main;
-              view.dispatch({ changes, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.annotation(Transaction.userEvent) ?? (tr.docChanged ? "input.type" : "select"), annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
+              // A move of the cell's caret is a plain "select" for the note: a "select.pointer" (a click in the cell)
+              // let the note write the page's selection after its drawn table, out of the cell that has the
+              // keyboard, and WebKit then dropped typed keys (S1208 SU).
+              view.dispatch({ changes, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.docChanged ? tr.annotation(Transaction.userEvent) ?? "input.type" : "select", annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
             }
           },
         });
@@ -439,6 +454,17 @@ export class TableWidget extends BlockWidget {
     schedule();
     return dom;
   }
+}
+
+/** Text put into a table cell from outside it (a template's body): pipes escaped, line breaks as `<br>`, as cellTransaction does with typing and pastes. */
+export function asCellText(text: string): string {
+  let out = "";
+  let slashes = 0;
+  for (const c of text.replace(/\r\n?/g, "\n")) {
+    out += c === "|" && slashes % 2 === 0 ? "\\|" : c === "\n" ? "<br>" : c;
+    slashes = c === "\\" ? slashes + 1 : 0;
+  }
+  return out;
 }
 
 /** Escape delimiter pipes (also after deleting their escape) and keep pasted lines in one cell. */
@@ -669,10 +695,30 @@ const inTable = (fn: (view: EditorView) => boolean) => (view: EditorView) =>
  *  across Ctrl+E, so switching to Reading view must close the cell being edited. */
 export const tableUpdates = EditorView.updateListener.of((u) => { if (u.docChanged || u.selectionSet || u.focusChanged || u.startState.facet(autoConvertHTML) !== u.state.facet(autoConvertHTML) || u.startState.facet(readingMode) !== u.state.facet(readingMode)) tableSync.get(u.view)?.forEach((sync) => sync(u)); });
 
+/**
+ * A click below a table that ends the note (S1208 SU) would put the caret at the end of the table's source, under
+ * its drawing, where typed keys went nowhere (or above the table). As in Obsidian, the click starts a line under the
+ * table instead, after a blank line, since a line right under a table is one of its rows (GFM). One undo step.
+ */
+const belowTable = EditorState.transactionFilter.of((tr) => {
+  const sel = tr.selection?.main;
+  const { state } = tr;
+  const end = state.doc.length;
+  if (!sel || tr.docChanged || !tr.isUserEvent("select.pointer") || tr.selection!.ranges.length > 1 || !sel.empty || sel.head !== end || state.readOnly || state.facet(readingMode)) return tr;
+  const last = state.doc.lineAt(end);
+  // The table's last row is the note's last line, or the line before an empty last line.
+  const row = last.text === "" && last.number > 1 ? state.doc.line(last.number - 1) : last;
+  const table = row.text.trim() ? tableAt(state, row.to) : null;
+  if (!table || table.to !== row.to || state.field(tableSource, false) === table.from) return tr;
+  const insert = row === last ? "\n\n" : "\n";
+  return { changes: { from: end, insert }, selection: { anchor: end + insert.length }, scrollIntoView: true, userEvent: "input.table" };
+});
+
 /** The keys, ahead of list continuation and indenting, while the caret is in a table. */
 export const tableKeys = [
   tableSource,
   tableUpdates,
+  belowTable,
   Prec.highest(keymap.of([
     { key: "Tab", run: inTable((v) => editTable(v, nextCell, true)) },
     { key: "Shift-Tab", run: inTable((v) => editTable(v, previousCell, true)) },

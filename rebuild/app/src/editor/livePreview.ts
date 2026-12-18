@@ -313,6 +313,11 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
             mark("cm-comment", node.from, node.to);
             return false;
 
+          case "Escape":
+            // A backslash escape (`\|`, which a table cell writes for a typed pipe, `\*`) shows only its character
+            // until the caret touches it, as in Obsidian (S1208 SU).
+            if (!touches(node.from, node.to)) hide(node.from, node.from + 1);
+            return;
           case "EmphasisMark":
           case "StrikethroughMark":
           case "HighlightMark":
