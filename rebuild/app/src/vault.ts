@@ -281,6 +281,9 @@ export class Vault {
   /** Listen for a file being modified (on disk, or saved here); returns a function that stops. */
   readonly onModified = this.modified.on;
   private mediaPaths = listeners<[string, number]>();
+  private diskChanges = listeners<[string, readonly string[]]>();
+  /** Each change on disk that is not ours (the watcher's kind and paths), as it arrives, before any batching. */
+  readonly onDiskChange = this.diskChanges.on;
   /**
    * An audio, video, or PDF path was created, removed, or renamed in one disk batch.
    * Fired once per path after that batch's file list is installed, or when that read is
@@ -626,6 +629,7 @@ export class Vault {
     // A sealed page, or one whose vault is no longer the backend, must not
     // queue a refresh that would replace its models with the other vault.
     if (this.suspended || !pageOwnsDisk()) return;
+    this.diskChanges.emit(kind, paths);
     const start = this.pending === null;
     (this.pending ??= []).push({ kind, paths });
     if (start && !this.running) this.armFlush();
