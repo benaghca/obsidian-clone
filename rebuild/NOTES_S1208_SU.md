@@ -192,3 +192,41 @@ The review of 48c9fab8 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r3.md`) foun
 **Real-app checks** (private sway, real keys, screenshot d31): the old code's escaped pipe, the fix, undo through both steps, and in-cell typing, undo and redo, as above.
 
 **Lines since 48c9fab8:** `tables.ts` +4; `test-s1208-su.mjs` +11 / −1.
+
+## Review r4 fixes
+
+The review of 0c76be79 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r4.md`) predicted, statically, that r3's fix broke undo of ordinary typing in a cell. Both of its cases reproduced in the real app with real keys before any change (private sway, 0c76be79's code).
+
+- **Case A.** Steps: in `|New|y|`, click the first cell, press End, type a space, pause 1.2 s (a separate undo step), type `York`, press Ctrl+Z, type `Jersey`.
+  - After the undo the open cell held `New`, with the caret at 3. The note had `|New |y|`.
+  - The row saved `| NewJersey | y   |`.
+- **Case B.** Steps: in `|C:|keep|`, click the first cell, press End, type `\`, pause, type `dir`, press Ctrl+Z.
+  - The note had `|C:\|keep|`, and the open cell held `C:\|keep`.
+  - Ctrl+A and `X` then saved `|X|`. The neighbouring value and a column were gone, which is worse than the review predicted.
+  - In the input driver, `key backslash` sends nothing. The backslash was typed as text (`type \`). A first try with `key backslash` therefore typed only `dir`, and one Ctrl+Z restored `|C:|keep|`.
+
+**Cause:** r3 dropped the open cell's range on every change the cell didn't make itself, undo and redo of its own typing included. Found again in the drawing, the cell loses a trailing space (trimmed as padding), and after a trailing backslash it runs on past the pipe that backslash escapes.
+
+**Fix** (`tables.ts`, the widget's update hook): a change inside the open cell maps its bounds again, whoever made it. The cell is found again only when the mapped text can't be one cell's text, because it holds a line break or an unescaped pipe. That is exactly r3's redo, which writes ` Line one<br>Line \| two<br> |` into an empty cell's zero-width range.
+
+**Now** (real app with real keys, and Chromium):
+- Case A: the open cell holds `New ` (caret at 4), and the row saves `| New Jersey | y   |`.
+- Case B: the open cell holds `C:\`, and Ctrl+A then `X` saves `| X   | keep |`.
+- r3's redo (real app): the cell holds `Line one<br>Line \| two<br>`, `K` gives `… two<br>K |`, and two Ctrl+Z steps restore `|x|`.
+
+**Tests:**
+- `test-s1208-su.mjs` has a new "Review r4" block with both cases, typed with real key events, a pause and Ctrl+Z. It checks the note, focus, the open cell's text, the continued typing and the re-padded result. The r3 redo checks stay.
+- With 0c76be79's `tables.ts` swapped in, all four new checks fail (`NewJersey`, and `C:\|keep` then `|X|`) and 106 pass. The source was restored and compared.
+- New code: tsc exit 0, `test-s1208-su` 110 PASS, `test-s1208-ss` 100 PASS.
+- The full `npm test` list, run part by part (126 parts): the four known failures on main failed (test-r27a, test-r27g, test-canvas-notes, test-math), plus two parts that pass on their own:
+  - vitest: two speed limits, a 5,000-element drawing parse (25.9 ms against 25) and a 10,000-row bases sort (52 ms against 50).
+  - test-math-typing: "the first command, \frac, is picked", checked as soon as the list appears. It passed in r3's run.
+- Neither part touches tables. Run alone afterwards through the gate:
+  - test-math-typing passed twice.
+  - vitest's first run failed one other test, `config.test.ts` "Enter with several carets keeps a nonbreaking space" (a quote, no table). Its second run passed all 2309 tests in 150 files.
+  - I count these as timing flakes. The changed code runs only for a drawn table with an open cell.
+- Tracked screenshots were restored after each job.
+
+**Lines since 0c76be79:** `tables.ts` +9 / −5; `test-s1208-su.mjs` +22.
+
+**Not compared with Obsidian:** both expected results are plain text editing in a cell, and I kept the private session off while the gated suite ran, since a session running beside the suite is the likely cause of the test-geometry timing failures.
