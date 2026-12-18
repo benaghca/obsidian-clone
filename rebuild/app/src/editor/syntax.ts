@@ -157,5 +157,34 @@ export const Comment: MarkdownConfig = {
   ],
 };
 
+/** Whether `text` holds a pipe that is not escaped. */
+function hasPipe(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === PIPE) return true;
+    if (text[i] === "\\") i++;
+  }
+  return false;
+}
+const leadingPipe = (text: string) => text.trimStart().charCodeAt(0) === PIPE;
+
+/**
+ * Where a table ends, as Obsidian draws it: GFM takes every line up to a blank one as a row, but in
+ * Obsidian a line typed right under a table with no pipe in it is a paragraph, and so is one whose
+ * leading pipe differs from the header's ("3 | 4" under "| x | y |"). Only a table past its delimiter
+ * row is ended: the GFM table parser holds the rows it has parsed so far.
+ */
+export const TableEnd: MarkdownConfig = {
+  parseBlock: [
+    {
+      name: "TableEnd",
+      endLeaf(_cx: BlockContext, line: Line, leaf) {
+        if (!leaf.parsers.some((p) => Array.isArray((p as { rows?: unknown }).rows))) return false;
+        const text = line.text.slice(line.pos);
+        return !hasPipe(text) || leadingPipe(text) !== leadingPipe(leaf.content);
+      },
+    },
+  ],
+};
+
 /** Markdown with every extension above: the notes' language, in the editor and in rendered embeds. */
-export const markdownSyntax = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag, Highlight, Comment, MarkerStyles, FootnoteSyntax, MathSyntax], addKeymap: false, pasteURLAsLink: false });
+export const markdownSyntax = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag, Highlight, Comment, MarkerStyles, FootnoteSyntax, MathSyntax, TableEnd], addKeymap: false, pasteURLAsLink: false });

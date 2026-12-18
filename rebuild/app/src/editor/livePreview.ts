@@ -193,6 +193,11 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   const doc = state.doc;
   const touches = (from: number, to: number) => sel.some((r) => r.from <= to && r.to >= from);
   const touchesLines = (from: number, to: number) => touches(doc.lineAt(from).from, doc.lineAt(to).to);
+  // The note's link reference definitions (`[label]: url`), read once a pass and only if a bare `[label]` is drawn.
+  const label = (text: string) => text.trim().toLowerCase().replace(/\s+/g, " ");
+  let definitions: Set<string> | null = null;
+  const referenced = (text: string) =>
+    (definitions ??= new Set([...doc.toString().matchAll(/^ {0,3}\[([^\]\n]+)\]:/gm)].map((m) => label(m[1])))).has(label(text));
   const decos: Range<Decoration>[] = [];
   // Links to missing notes are faded, as in Obsidian: wikilinks in both
   // views, markdown links to notes only in Reading view. One set lookup per
@@ -393,6 +398,9 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     // footnotes; one with no definition here (a section embed's, defined outside the section) is
     // text, as Obsidian shows it. A reference link, `[^text][label]`, is still a link.
     if (!url && /^\[\^[^\s\]]+\]$/.test(doc.sliceString(node.from, node.to))) return;
+    // A word in brackets (`[draft]`, a callout's `[!note]` being edited) with no definition for it in
+    // the note is text, as Obsidian shows it; `[text][label]` and a defined `[label]` stay links.
+    if (!url && !node.getChild("LinkLabel") && !referenced(doc.sliceString(textFrom, textTo))) return;
     if (!url || touches(node.from, node.to)) {
       for (const m of marks) mark("cm-formatting cm-formatting-link", m.from, m.to);
       mark("cm-link", textFrom, textTo, href);
@@ -494,10 +502,12 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const target = node.getChild("WikiLinkTarget");
     if (!target) return;
     const alias = node.getChild("WikiLinkAlias");
-    if (doc.sliceString(node.from - 1, node.from) === "!" && decorateEmbed(node, target, alias)) return;
+    const bang = doc.sliceString(node.from - 1, node.from) === "!";
+    if (bang && decorateEmbed(node, target, alias)) return;
     const href = doc.sliceString(target.from, target.to).trim();
     const cls = missing(href) ? "cm-wikilink is-unresolved" : "cm-wikilink";
-    if (touches(node.from, node.to)) {
+    // An embed's source starts at its "!": a caret there (the start of its line) shows all of it.
+    if (touches(bang ? node.from - 1 : node.from, node.to)) {
       for (const m of node.getChildren("WikiLinkMark")) mark("cm-formatting cm-formatting-link", m.from, m.to);
       mark(cls, target.from, target.to, href);
       if (alias) mark(cls, alias.from, alias.to, href);

@@ -96,6 +96,34 @@ test("an audio or video embed is a player, a PDF is the document, and a script s
   expect(widgets.some((widget) => widget.src === "run.sh")).toBe(false);
 });
 
+// S1208 SW (SR item 8): with the caret at the start of an embed's line, the line read "!" and a
+// drawn link. Obsidian shows the whole source there, as Grove does from inside the brackets.
+test("a caret on an embed's ! shows the embed's whole source, as one inside its brackets does", () => {
+  const text = "first line\n![[Sourdough]]\nafter line";
+  const embed = text.indexOf("!");
+  for (const caret of [embed, embed + 1, embed + 5, text.indexOf("]]") + 2]) expect(editor(text, caret).shown()).toEqual(["[[", "]]"]);
+  // Off the line, the embed is drawn in place of its source; a link elsewhere is still drawn.
+  expect(editor(text, 0).shown()).toEqual([]);
+  expect(editor("a [[Sourdough]] b", 0).shown()).toEqual([]);
+});
+
+// S1208 SW: "[draft] text", "[x]" and a callout's "[!note]" being edited were drawn as links (teal);
+// Obsidian shows a bracketed word with no definition in the note as text.
+test("a bracketed word with no definition is text; a defined or full reference link, and an inline link, stay links", () => {
+  // The links drawn on the first line (a definition's own URL, further down, is styled too).
+  const linked = (text: string, caret = text.length) => {
+    const { lp, view } = editor(text, caret);
+    const out: string[] = [];
+    lp.decorations.between(0, view.state.doc.line(1).to, (from, to, d) => void (/\bcm-link\b/.test(d.spec.class ?? "") && out.push(view.state.sliceDoc(from, to))));
+    return out;
+  };
+  expect(linked("[draft] text and [x] here\n")).toEqual([]);
+  expect(linked("> [!note] Key idea\n> Body.\n", 15)).toEqual([]);
+  expect(linked("See [Ref] here.\n\n[ref]: https://example.com\n")).toEqual(["Ref"]);
+  expect(linked("See [text][label] here.\n")).toEqual(["text"]);
+  expect(linked("See [site](https://example.com) here.\n")).toEqual(["site"]);
+});
+
 test("the PDF embeds a paste writes are the ones Live Preview draws as PDFs, by its own parse", () => {
   const forms = [
     "![[Doc.pdf]]", "![[Broken.pdf|300]]", "![[Doc.pdf#page=2]]", "![scan](Broken.pdf 'Scan')", '![t](T.pdf "T")', "![p](T.pdf (Paren))",

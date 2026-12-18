@@ -30,6 +30,17 @@ export const toggleWrap =
     const isMarker = (from: number, to: number) =>
       state.sliceDoc(from, to) === marker &&
       (m > 1 || (state.sliceDoc(from - 1, from) !== marker && state.sliceDoc(to, to + 1) !== marker));
+    // Whether the line before `pos` leaves a span of this marker open: an odd count of markers.
+    const openedBefore = (pos: number) => {
+      let open = false;
+      for (let i = state.doc.lineAt(pos).from; i + m <= pos; ) {
+        if (isMarker(i, i + m)) {
+          open = !open;
+          i += m;
+        } else i++;
+      }
+      return open;
+    };
     const changes = state.changeByRange((range) => {
       const word = range.empty ? state.wordAt(range.head) : null;
       const target = word && word.from < range.head && range.head < word.to ? word : range;
@@ -37,6 +48,9 @@ export const toggleWrap =
       const outside = from >= m && isMarker(from - m, from) && isMarker(to, to + m);
       if (target.empty) {
         if (outside) return { changes: { from: from - m, to: to + m }, range: EditorSelection.cursor(from - m) };
+        // At the end of a span this marker opened earlier on the line (Ctrl+B, a word, Ctrl+B):
+        // the caret steps past its closing marker, as in Obsidian, and nothing is inserted.
+        if (isMarker(from, from + m) && openedBefore(from)) return { range: EditorSelection.cursor(from + m) };
         return { changes: { from, insert: marker + marker }, range: EditorSelection.cursor(from + m) };
       }
       const text = state.sliceDoc(from, to);

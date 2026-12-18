@@ -10,6 +10,20 @@
 .bases-toolbar-search { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .bases-search-input { flex: 0 1 160px; width: 160px; min-width: 60px; height: 24px; padding: 0 6px; border: 0; border-radius: 4px; background: var(--background-modifier-form-field); box-shadow: var(--input-shadow); color: inherit; font: inherit; font-size: 12px; outline: none; }
 .bases-search-input[hidden] { display: none; }
+/* A pane narrower than the whole toolbar (a split, a sidebar): its actions show icons only, as in an
+   embed, and the view's name and the count shorten, as Obsidian's do. Every control stays in reach;
+   a 250px pane cut off Sort, Group, Filter, Properties and New (S1208 SW). */
+.bases-view { container-type: inline-size; }
+@container (max-width: 620px) {
+  .bases-toolbar { gap: 4px; }
+  .bases-toolbar-actions { gap: 2px; min-width: min-content; }
+  .bases-toolbar-search { min-width: min-content; }
+  .bases-search-input { flex-basis: 64px; width: 64px; min-width: 0; }
+  .bases-toolbar-actions button { font-size: 0; gap: 0; }
+  .bases-toolbar-actions .bases-badge { font-size: 11px; margin-left: 2px; }
+  .bases-toolbar > .bases-view-name, .bases-toolbar > .bases-count { min-width: 0; flex-shrink: 4; overflow: hidden; }
+  .bases-toolbar > button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+}
 .bases-edit-property { min-width: 200px; }
 .bases-badge { border-radius: 4px; background: var(--background-modifier-hover); padding: 0 4px; font-size: 11px; }
 .bases-notice { color: var(--text-muted); font-size: 12px; padding: 4px 8px 10px; overflow-wrap: anywhere; }

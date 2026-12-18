@@ -58,3 +58,29 @@ test("%%comments%% inline, and as a block across lines", () => {
 test("![[embeds]] are wikilinks after a plain \"!\"", () => {
   expect(nodes("![[pic.png|200]]")).toEqual(["WikiLink:[[pic.png|200]]", "WikiLinkMark:[[", "WikiLinkTarget:pic.png", "WikiLinkMark:|", "WikiLinkAlias:200", "WikiLinkMark:]]"]);
 });
+
+// S1208 SW (SU finding 6): a line typed right under a table joined it as a row (GFM) where Obsidian
+// draws a paragraph. Obsidian ends a table at a line with no pipe, or whose leading pipe differs from
+// the header's; rows that match go on as before.
+test("a table ends where Obsidian ends it: a line with no pipe, or a leading pipe unlike the header's", async () => {
+  const { markdownSyntax } = await import("./syntax");
+  const blocks = (doc: string) => {
+    const out: string[] = [];
+    markdownSyntax.language.parser.parse(doc).iterate({
+      enter: (n) => {
+        if (n.name === "Table" || n.name === "Paragraph") out.push(`${n.name}: ${doc.slice(n.from, n.to)}`);
+        return n.name !== "Table" && n.name !== "Paragraph";
+      },
+    });
+    return out;
+  };
+  expect(blocks("| x | y |\n|---|---|\n| 1 | 2 |\n3 after\n")).toEqual(["Table: | x | y |\n|---|---|\n| 1 | 2 |", "Paragraph: 3 after"]);
+  expect(blocks("| x | y |\n|---|---|\n| 1 | 2 |\n3 | 4\n")).toEqual(["Table: | x | y |\n|---|---|\n| 1 | 2 |", "Paragraph: 3 | 4"]);
+  expect(blocks("a | b\n--- | ---\n1 | 2\n3 | 4\n| 5 | 6 |\n")).toEqual(["Table: a | b\n--- | ---\n1 | 2\n3 | 4", "Paragraph: | 5 | 6 |"]);
+  // Right after the delimiter row, too; an escaped pipe is not one.
+  expect(blocks("| x |\n|---|\nplain \\| text\n")).toEqual(["Table: | x |\n|---|", "Paragraph: plain \\| text"]);
+  // Unchanged: rows that match, a pipe inside a cell's code, a table inside a quote, a paragraph with pipes.
+  expect(blocks("| x | y |\n|---|---|\n| 1 | 2 |\n|3|`a|b`|\n")).toEqual(["Table: | x | y |\n|---|---|\n| 1 | 2 |\n|3|`a|b`|"]);
+  expect(blocks("> | x |\n> |---|\n> | 1 |\n> after\n")).toEqual(["Table: | x |\n> |---|\n> | 1 |", "Paragraph: after"]);
+  expect(blocks("a | b\nc | d\n")).toEqual(["Paragraph: a | b\nc | d"]);
+});

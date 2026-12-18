@@ -227,3 +227,22 @@ test("bold, italic and comment at an interior caret toggle the word and preserve
     expect(run(toggleWrap(marker), "a | b")).toBe(`a ${marker}|${marker} b`);
   }
 });
+
+// S1208 SW: Ctrl+B, a word, Ctrl+B typed "**word******" (the second press inserted another pair) where
+// Obsidian steps out of the bold. At the end of a span the marker opened earlier on the line, the
+// press only moves the caret past the closing marker.
+test("the same format key at the end of a span it opened steps past its closing marker", () => {
+  for (const marker of ["**", "*", "~~", "`", "$", "%%"]) {
+    expect(run(toggleWrap(marker), `a ${marker}word|${marker} b`)).toBe(`a ${marker}word${marker}| b`);
+    expect(run(toggleWrap(marker), `x ${marker}a${marker} and ${marker}b|${marker}`)).toBe(`x ${marker}a${marker} and ${marker}b${marker}|`);
+    // Before a span's opening marker (none open before it), an empty pair goes in as before.
+    expect(run(toggleWrap(marker), `x |${marker}b${marker}`)).toBe(`x ${marker}|${marker}${marker}b${marker}`);
+  }
+  // Ctrl+B, typing, Ctrl+B, typing: one bold word.
+  let doc = run(toggleWrap("**"), "a |");
+  doc = doc.replace("|", "urgent|");
+  doc = run(toggleWrap("**"), doc);
+  expect(doc.replace("|", " items|")).toBe("a **urgent** items|");
+  // Bold's marker is not read as two italic markers.
+  expect(run(toggleWrap("*"), "**bold|** x")).toBe("**bold*|*** x");
+});
