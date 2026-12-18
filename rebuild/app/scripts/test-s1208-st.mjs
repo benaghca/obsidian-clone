@@ -217,8 +217,13 @@ await withBrowser(async ({ send, run, press, chord, key }) => {
   await undoClose();
   await undoClose();
   const again = await boxes();
-  const order = Object.entries(again).sort((a, b) => a[1][0] - b[1][0]).map(([k]) => k).join();
-  check(Object.keys(three).length === 3 && Object.keys(one).join() === 'Col A.md' && order === 'Col A.md,Col B.md,Col C.md',
+  // Review r2: side by side, not stacked: x strictly increasing, full height, and the rectangles
+  // they had before the closes.
+  const cols = Object.entries(again).sort((a, b) => a[1][0] - b[1][0]);
+  const order = cols.map(([k]) => k).join();
+  const side = cols.every(([, r], i) => r[1] === 0 && r[3] === 100 && (i === 0 || r[0] > cols[i - 1][1][0]));
+  const sameRects = Object.keys(three).every((k) => JSON.stringify(three[k]) === JSON.stringify(again[k])) && Object.keys(again).length === 3;
+  check(Object.keys(three).length === 3 && Object.keys(one).join() === 'Col A.md' && order === 'Col A.md,Col B.md,Col C.md' && side && sameRects,
     `close C, close B, then Ctrl+Shift+T twice gives back three columns A, B, C in order (${JSON.stringify({ three, one, again })})`);
 
   // Review r1: A, then B to its right, then C below B. Close A and undo: A takes the whole left
@@ -242,6 +247,46 @@ await withBrowser(async ({ send, run, press, chord, key }) => {
   const want = { 'Col A.md': [0, 0, 50, 100], 'Col B.md': [50, 0, 50, 50], 'Col C.md': [50, 50, 50, 50] };
   check(JSON.stringify(nested) === JSON.stringify(want) && JSON.stringify(back) === JSON.stringify(want) && JSON.stringify(restored) === JSON.stringify(want),
     `closing A beside a split of B over C and undoing puts A back as the whole left column, also after a layout save and restore (${JSON.stringify({ nested, back, restored })})`);
+
+  // Review r2: D, A to its right, B below A, C to B's right. Closing A merges B | C into the row with
+  // D, which leaves the saved B | C split detached. Undo must bring A back into the visible layout
+  // (beside B, the nearest live pane), active, typed into, and kept by a layout save and restore.
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('Col D.md', 'Column D.\n');
+    await ws.vault.refreshFiles();
+    while (ws.layout.groups().length > 1) ws.closeTabs(ws.layout.groups()[1].tabs);
+    await ws.open('Col D.md');
+    ws.closeOthers(ws.active);
+    ws.split(ws.active, 'right'); await ws.open('Col A.md');
+    ws.split(ws.active, 'bottom'); await ws.open('Col B.md');
+    ws.split(ws.active, 'right'); await ws.open('Col C.md');
+  });
+  await sleep(500);
+  const four = await boxes();
+  await run(() => ws.closeTab(ws.layout.groups().find((g) => g.active.path === 'Col A.md').active));
+  await sleep(400);
+  const merged = await boxes();
+  await undoClose();
+  const reopened = await boxes();
+  const state = await run(() => {
+    const tabs = ws.layout.groups().flatMap((g) => g.tabs.map((t) => t.path));
+    return { tabs, activeInTree: ws.layout.groups().includes(ws.layout.activeGroup), active: ws.active.path, shown: document.querySelectorAll('.workspace-leaf').length };
+  });
+  await type('Q');
+  await sleep(300);
+  const typedA = await run(() => ws.editors.doc('Col A.md')?.toString());
+  await run(async () => { await ws.restoreLayout(JSON.parse(JSON.stringify(ws.saveLayout()))); });
+  await sleep(600);
+  const keptFour = await boxes();
+  const wantBack = { 'Col D.md': [0, 0, 50, 100], 'Col A.md': [50, 0, 25, 50], 'Col B.md': [50, 50, 25, 50], 'Col C.md': [75, 0, 25, 100] };
+  const sorted = (o) => JSON.stringify(Object.entries(o).sort());
+  check(Object.keys(four).length === 4 && Object.keys(merged).length === 3 && state.tabs.filter((p) => p === 'Col A.md').length === 1 && state.tabs.length === 4
+    && state.activeInTree && state.active === 'Col A.md' && sorted(reopened) === sorted(wantBack),
+    `after D | (A over B | C), closing A and Ctrl+Shift+T brings A back once, in the layout and active, above B (${JSON.stringify({ four, merged, reopened, state })})`);
+  check(/Q/.test(typedA ?? '') && !/Q/.test(JSON.stringify(await run(() => ['Col B.md', 'Col C.md', 'Col D.md'].map((p) => ws.editors.doc(p)?.toString())))),
+    `typing after that undo goes into A (${JSON.stringify(typedA)})`);
+  check(sorted(keptFour) === sorted(wantBack), `a layout save and restore keeps all four panes (${JSON.stringify(keptFour)})`);
 
   // ---- 3. A board or base keeps the keyboard when the split beside it closes
   const board = { nodes: [{ id: 'card', type: 'text', text: 'Card', x: 0, y: 0, width: 200, height: 80 }], edges: [] };

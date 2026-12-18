@@ -464,10 +464,12 @@ export class Workspace {
         this.restoreOpen(group, mine, previous);
         // Several panes that took its space together (a split) are put back beside it as a whole, when
         // that split is still in the layout as it was; otherwise the nearest group stands in.
+        // A split merged away by a later close keeps its parent pointer but is no longer among that
+        // parent's children, so every link up to the root is checked.
         const { node } = beside;
-        let top: LayoutNode<Tab> = node;
-        while (top.parent) top = top.parent;
-        const whole = node.kind === "split" && top === this.layout.root && (node.direction === "vertical") !== (beside.edge === "left" || beside.edge === "right");
+        let top: LayoutNode<Tab> = node, attached = true;
+        for (; top.parent; top = top.parent) if (!top.parent.children.includes(top)) { attached = false; break; }
+        const whole = node.kind === "split" && attached && top === this.layout.root && (node.direction === "vertical") !== (beside.edge === "left" || beside.edge === "right");
         const added = this.layout.split(whole ? node : group, beside.edge, [tab]);
         // The pane's other closed tabs now come back into it, and tabs closed beside it find it.
         for (const c of this.closed) if (c.group === item.group) c.group = added;

@@ -154,3 +154,60 @@ Vault `/tmp/grove-s1208-st-vault`, with notes Col A/B/C and Mixed added. Shots a
   - This r1 check reused it (it serves this worktree's live sources). It was then stopped, by its pid, after confirming it was this worktree's.
   - The private session was also restarted once in r1: a mistyped input line (`sleep` without its argument) crashed `vinput.py` before any input reached the app.
   - Grove, sway, vinput and Vite are all stopped now.
+
+## Review r2 fixes
+
+From `FIX_ST_r2.md` (Codex review of e0493843: one should-fix item and one nit). Both are fixed.
+
+### Should-fix: undo could reopen a pane outside the visible layout
+
+**Cause.** The layout was D | (A over (B | C)). Closing A removed its column split, and B | C merged into the outer row, leaving D | B | C.
+- The discarded B | C split kept its `parent` pointer, so walking up from it still reached the root.
+- r1's whole-split check accepted it, and `Layout.split` replaced it inside a parent that no longer held it (`children[-1]`).
+- A became the active group but was in no part of the tree that is drawn or saved. It showed nowhere, typing missed it, and `saveLayout` wrote active index −1.
+
+**Fix (`src/workspace.ts`, undo close).** Before using the saved neighbouring split, undo checks every link up to the root: each node must still be in its parent's `children`. A split that a later close merged away fails this check, and the tab comes back beside the nearest live group, as the r1 notes intended.
+
+For this layout, A comes back above B in B's column: D | (A over B) | C. `layout.ts` is unchanged in r2.
+
+**Regressions (`test-s1208-st.mjs`).** These build D | (A over B | C), close A, and undo with real Ctrl+Shift+T:
+- "brings A back once, in the layout and active, above B": A appears exactly once among the tabs; there are four tabs; the active group is in the tree; and the rectangles are D [0,0,50,100], A [50,0,25,50], B [50,50,25,50], C [75,0,25,100].
+- "typing after that undo goes into A": a real `Q` keystroke lands in A's note and in no other.
+- "a layout save and restore keeps all four panes": `saveLayout`/`restoreLayout` round-tripped through JSON.
+
+On e0493843 all three fail: tabs D, B and C only, active group not in the tree, the typed `Q` not in A's note, and three panes after restore.
+
+### Nit: the three-column check accepted stacked panes
+
+The check now also requires that, sorted by x, the panes have strictly increasing x, y = 0 and full height. Each pane's rectangle after the two undos must also equal its rectangle before the closes. Three stacked rows would fail on full height and on increasing x.
+
+### Test runs (all through gheavy, one at a time)
+
+- **Fixed tree** (`/tmp/grove-s1208-st-out/r2.txt`, `r2-st.txt`):
+  - tsc: exit 0.
+  - `vitest run`: 2301 passed.
+  - `test-s1208-st.mjs`: 25 of 25 pass.
+  - test-tabs, test-close-freeze, test-friction, test-s1208-sr: all exit 0.
+- **e0493843's sources swapped in** (`ab5.txt`): the three new four-pane checks fail, and the rest pass.
+- **First fixed-tree run failed on my own expectation.** In `ab5.txt` I had expected equal thirds. The merge keeps the panes' shares (D half, B and C a quarter each), so A correctly came back at [50,0,25,50]. I corrected the expected rectangles and reran.
+- **Full suite:** not rerun for r2. The change is one guard in undo close, and the tests on that path were run.
+- **Tracked files:** no tracked screenshots or fixtures were rewritten.
+
+### Real-app check (private headless sway, real clicks and keys)
+
+1. Built D | (A over B | C) with Ctrl+O into each pane and the tab menu's Split right on B (`r2-four`).
+2. Clicked into A, Ctrl+W: D | B | C (`r2-closed`).
+3. Ctrl+Shift+T brought A back above B in B's column. Typing `Q` went into A's note (on disk: `Col A.md` only) (`r2-undone`).
+4. Restarting the app restored all four panes from the saved workspace (`r2-relaunch`).
+
+Shots are in `/tmp/grove-s1208-st-shots/r2-*.png`.
+
+### Session tooling note
+
+`scripts/rw-day/session.sh up` starts Vite with `(cd "$APP" && setsid node … & echo $! > vite.pid)`. The `&` backgrounds the whole `cd && setsid` list, so `vite.pid` holds a bash subshell, not Vite:
+- `down` kills the subshell and Vite keeps running. This is how the round's Vite outlived Dec 13 (see r1).
+- The subshell keeps the caller's stdout open, so `session.sh up | tail` never returns. That hung my first r2 start before the app launched; I stopped that task and started the app separately.
+
+Both times I stopped the leftover Vite by its pid, after checking it was this worktree's and started by this round. The script is shared rw-day tooling and is left unchanged here. A fix would be `(cd "$APP" || exit; setsid node … & echo $! > …)`.
+
+At the end, Grove, sway, vinput and Vite are all stopped.
