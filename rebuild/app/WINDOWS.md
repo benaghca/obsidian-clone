@@ -386,12 +386,12 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     dated version unless a snapshot numbered from its capture on already holds its text; an
     older snapshot with the same text does not stand in, because it expires first. On main the
     newest snapshot stood in, however old it was. A save that writes a Linux pending version
-    writes its due time, then its capture time, then the text, each replacing the file before it
-    whole; no time record is removed first. On main the text came first, then the due time and
-    the capture time. A stop or a failed write part way leaves the version before it in the slot,
-    with its own due time (the same one, unless the interval was changed in between) and a
-    capture no older than its own, so it is published, and the clock set, when main would publish
-    it. Old times never date the new text. A note whose
+    first writes and syncs the text, its due time and its capture time as temporary files, and
+    only then renames them into place, so a failed write (a full disk, say) leaves the version
+    before it in the slot with its own two times, as on main. No time record is removed first.
+    Into an empty slot the times are renamed before the text, so old times never date the new
+    text. Over a pending version the text goes first, then the due time, then the capture time,
+    which is main's order: a stop between two renames leaves what main leaves at that point. A note whose
     promotion fails is logged, and the rest of the pass goes on.
     None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
     logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those

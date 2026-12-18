@@ -4036,7 +4036,99 @@ captured 1400 and due 1500, interval 500, and the save cut off at 1450.
 `WINDOWS.md` no longer promises the timing unconditionally: it names the changed interval as the
 exception. This round removes more than it adds.
 
+## Review r33 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r33.md` (static, of d92158c0). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 401 passed, 0 failed, 7 ignored; 408 test names: r32's 405 with two tests replaced and three new; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1 and 2: a failed save changed the old body's times (Linux)
+
+Both findings came from r32's order: its first rename put the new due time, and then the new
+capture time, in place before the body. If the body write then failed, the old body was left
+with a due time from the current clock and interval (finding 1). Its capture also moved from
+1400 to 1450 (finding 2).
+
+The fix is one change, in `record_locked` (Linux), on the path that writes a pending version:
+
+1. The text, the due time and the capture time are each written and synced to a temp file (the
+   new `stage`, which `write_bytes` now uses too). No live file is touched yet.
+2. If any of these writes fails (a full disk, say), the temps made so far are removed and the
+   error is returned. The slot's body keeps its own two times, exactly as on main.
+3. Only then are the temps renamed into place. Renames need no space.
+   - Into an empty slot, the times go before the text (`due`, `at`, body). Old times left in an
+     empty slot therefore never date the new text (r25).
+   - Over a pending body, the text goes first, then the due time, then the capture (main's
+     order). A stop between two renames leaves what main leaves at the same point: the new text
+     with the slot's times, which were written within the current interval.
+
+No time record is removed first, and nothing is inferred from the clock (r32). The old body keeps
+its own pair of times, so its due time, its capture, its expiry and its de-duplication are as on
+main. Nothing is written from the wall clock into the old body's records, so a clock moving
+backwards cannot backdate it.
+
+Remaining difference from main: none for a failed write. A stop between two renames over a
+pending body (only a crash or a failing rename can cause it) is main's own window, unchanged.
+
+### Tests (Linux, all run)
+
+Shared fixture: `old_pending` sets up clock 1000, "old" captured 1400 and due 1500, and another
+snapshot. `save_failing_at(step, interval)` saves "new" at 1450 and makes the folder read-only
+from a test step on. The steps are `body-staged`, `due-staged`, `at-staged`, `body-placed`,
+`due-placed` and `at-placed`.
+
+- `a_failed_save_keeps_the_old_body_and_its_times_on_linux` (replaces r32's backdating test):
+  - the save fails after each of the three temp writes;
+  - "old" keeps 1400 and 1500;
+  - the pass at 1550 publishes it at 1400 and sets the clock to 1550.
+- `a_failed_save_keeps_its_due_time_on_linux` (review #1, changed interval): the interval is 500
+  or 1000 before the failed save. The pass at 1550 publishes "old", then B goes pending, C is a
+  snapshot and D goes pending, in two runs:
+  - interval 500, with B, C and D at 2040, 2055 and 2060;
+  - interval 1000, with B, C and D at 2500, 2560 and 2570.
+- `a_failed_save_after_a_merge_keeps_its_due_time_on_linux` (review #1, merged clock):
+  - merging a note with clock 1300, another snapshot and no pending body sets the clock to 1300
+    and leaves due 1500;
+  - the failed save leaves both times;
+  - the pass at 1550 sets the clock to 1550;
+  - C at 2055 is a snapshot and D at 2060 is pending.
+- `a_failed_save_lets_the_old_body_expire_as_on_main_on_linux` (review #2, retention boundary):
+  - retention 100000;
+  - the pass at 101425 (cutoff 1425) expires "old" (capture 1400) and removes the clock;
+  - B at 101435 is a snapshot at once, and C at 101445 is pending.
+- `a_save_stopped_between_renames_leaves_what_main_leaves_on_linux`: a stop after the body
+  rename, or after the body and due renames, leaves "new" with 1400 and 1500, as main would.
+- `a_cut_off_save_keeps_the_clock_through_cleanup_on_linux` (r30/r32): now uses a failed body
+  write; unchanged otherwise.
+- The r25 test (`old_pending_times_never_date_a_later_save_cut_off_before_its_body_on_linux`):
+  the empty slot is now stopped after both times are renamed (`at-placed`). There is no new text
+  in the slot.
+- Unchanged: the r32 test for a due record that is not a number or is missing, the r30 held-body
+  test, and the r31 unrelated kept-file test.
+
+### Nit
+
+`WINDOWS.md` now describes the staged writes and the two rename orders. It promises main's
+timing for a failed write and main's own state for a stop between renames, and nothing more.
+r32's interval caveat is gone, because a failed save no longer changes the old times.
+
 ## Line counts
+
+Review r33 commit against d92158c0 (`git diff --numstat d92158c0 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 6 | 6 |
+| `src-tauri/src/history.rs` (tests included) | 180 | 56 |
+| **total** | **186** | **62** |
+
+Net +124 for r33 (a Linux pending save stages all three files before any rename; new tests for the changed interval, merged clock, retention boundary and stops between renames), plus this notes file.
 
 Review r32 commit against 9b4e62cf (`git diff --numstat 9b4e62cf -- rebuild/app`):
 
