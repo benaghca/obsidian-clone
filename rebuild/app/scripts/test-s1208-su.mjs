@@ -21,6 +21,13 @@
 // - Ctrl+End and Ctrl+Home from a cell go to the note's end or start past another table.
 // - Source mode inserts a template as written, even over a table.
 // - A right-click below a table that ends the note leaves the note alone.
+// Review r2:
+// - After Ctrl+End into a table with no body rows, "Insert template" wrote after the delimiter row; into a short
+//   row, it wrote raw lines after it. It goes into the cell the caret is shown in (the header's last cell; the
+//   cell the short row lacks, written with the text).
+// - A table in a quote is not drawn with cells: a template goes into its source as written, and a click below it
+//   at the note's end adds no lines. A top-level table beside it, and one shown by its "Edit this block" button,
+//   behave as before.
 // 6. A backslash escape showed its backslash: a pipe typed in a cell read `\|` in the drawn table. It shows
 //    only its character until the caret touches it, as in Obsidian.
 import { withBrowser, sleep } from './browser.mjs';
@@ -309,4 +316,88 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   await click(spots.margin); await sleep(200);
   await type('k'); await sleep(200);
   check(await doc() === table + '\n\nk', `a left click in the same margin still starts the line below the table (${JSON.stringify(await doc())})`);
+  // --- Review r2
+  const drawn = () => run(() => [...document.querySelectorAll('.workspace-tabs.mod-active .cm-table-widget tr')].map((tr) => [...tr.cells].map((c) => c.textContent)));
+
+  // A table with no body rows, ending the note: Ctrl+End, then a template, into the header's last cell.
+  const headerOnly = 'para\n\n|a|b|\n|---|---|';
+  await open('SU/R2 header only.md', headerOnly);
+  await click(await lineAt('para')); await sleep(200);
+  await ctrl('End');
+  await insert('Abc body');
+  check(await doc() === 'para\n\n|a|bABC|\n|---|---|', `Ctrl+End to a table with no body rows, then a template: into the header's last cell (${JSON.stringify(await doc())})`);
+  check(JSON.stringify(await drawn()) === JSON.stringify([['a', 'bABC']]), `the drawn header reads a, bABC (${JSON.stringify(await drawn())})`);
+  await undo();
+  check(await doc() === headerOnly, `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+  await redo();
+  check(await doc() === 'para\n\n|a|bABC|\n|---|---|', `Ctrl+Shift+Z puts it back (${JSON.stringify(await doc())})`);
+
+  // A short last row: the caret is shown in the cell it lacks, and the template is written as that cell.
+  const shortRow = 'para\n\n|a|b|\n|---|---|\n|x|';
+  const shortDone = 'para\n\n|a|b|\n|---|---|\n|x| Line one<br>Line \\| two<br> |';
+  await open('SU/R2 short row.md', shortRow);
+  await click(await lineAt('para')); await sleep(200);
+  await ctrl('End');
+  await insert('Cell lines');
+  check(await doc() === shortDone, `Ctrl+End to a short row, then a two-line template: written as the cell it lacks (${JSON.stringify(await doc())})`);
+  const shortRows = await drawn();
+  check(shortRows.length === 2 && shortRows[1].length === 2 && shortRows[1][0] === 'x' && /^Line one(<br>)?Line (\\)?\| two/.test(shortRows[1][1]), `the row still draws two cells, x and the template's lines (the open cell shows its source) (${JSON.stringify(shortRows)})`);
+  await undo();
+  check(await doc() === shortRow, `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+  await redo();
+  check(await doc() === shortDone, `Ctrl+Shift+Z puts it back (${JSON.stringify(await doc())})`);
+
+  // A table in a quote, ending the note, below a top-level table.
+  const quoted = '|c|d|\n|---|---|\n|z|w|\n\n> |a|b|\n> |---|---|\n> |x|y|';
+  await open('SU/R2 quoted.md', quoted);
+  const underQuote = await run(() => {
+    const lines = [...document.querySelectorAll('.workspace-tabs.mod-active .cm-line')];
+    const last = lines[lines.length - 1].getBoundingClientRect();
+    const s = ws.view.scrollDOM.getBoundingClientRect();
+    return { x: Math.round(last.x + 40), y: Math.round(Math.min(last.bottom + 60, s.bottom - 10)) };
+  });
+  await click(underQuote); await sleep(300);
+  check(await doc() === quoted && await run(() => ws.view.state.selection.main.head) === quoted.length, `a click below a quoted table at the note's end puts the caret there and adds no lines (${JSON.stringify(await doc())})`);
+  await insert('Cell lines');
+  check(await doc() === quoted + 'Line one\nLine | two\n', `a template at the end of a quoted table's source goes in as written (${JSON.stringify(await doc())})`);
+  await undo();
+  check(await doc() === quoted, `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+  // The same caret reached by keyboard (a click on the row's text, then End), not by the click below, in a note
+  // the click below never touched.
+  await open('SU/R2 quoted keys.md', quoted);
+  await click(await run(() => {
+    const lines = [...document.querySelectorAll('.workspace-tabs.mod-active .cm-line')];
+    const r = lines[lines.length - 1].getBoundingClientRect();
+    return { x: Math.round(r.x + 12), y: Math.round(r.y + r.height / 2) };
+  })); await sleep(200);
+  await press('End'); await sleep(150);
+  check(await run(() => ws.view.state.selection.main.head) === quoted.length, 'End puts the caret after the quoted row');
+  await insert('Cell lines');
+  check(await doc() === quoted + 'Line one\nLine | two\n', `a template at a caret moved there by keyboard goes in as written (${JSON.stringify(await doc())})`);
+  await undo();
+  check(await doc() === quoted, `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+  await click(await cell('w')); await sleep(300);
+  await press('End'); await sleep(150);
+  await insert('Cell lines');
+  check(await doc() === '|c|d|\n|---|---|\n|z|wLine one<br>Line \\| two<br>|\n\n> |a|b|\n> |---|---|\n> |x|y|', `the top-level table beside it still takes the template into its cell (${JSON.stringify(await doc())})`);
+
+  // A table shown as source by its "Edit this block" button: the template goes in as written.
+  await open('SU/R2 source button.md', 'para\n\n' + table + '\n\nafter\n');
+  const box = await run(() => { const r = document.querySelector('.workspace-tabs.mod-active .cm-table-widget').getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; });
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y }); await sleep(300);
+  const button = await run(() => {
+    const b = document.querySelector('.workspace-tabs.mod-active .cm-table-widget .embed-actions .embed-action');
+    if (!b || getComputedStyle(b.parentElement).opacity === '0') return null;
+    const r = b.getBoundingClientRect();
+    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+  });
+  check(!!button, 'hovering the table shows its "Edit this block" button');
+  if (button) {
+    await click(button); await sleep(300);
+    check(await run(() => !document.querySelector('.workspace-tabs.mod-active .cm-table-widget')), 'the table shows its source');
+    await press('ArrowDown'); await press('ArrowDown'); await press('End'); await sleep(150);
+    check(await run(() => ws.view.state.selection.main.head) === 'para\n\n|a|b|\n|---|---|\n|x|y|'.length, 'the caret is after the last row');
+    await insert('Cell lines');
+    check(await doc() === 'para\n\n' + table + 'Line one\nLine | two\n\n\nafter\n', `a template in the table's source goes in as written (${JSON.stringify(await doc())})`);
+  }
 });

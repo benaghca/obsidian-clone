@@ -133,3 +133,35 @@ The independent review of efd49b95 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_
 While tracing item 4, a scratch copy of the sources with a temporary log (`/tmp/grove-s1208-su-dbg`) was served to the app on the session's port, so nothing under `rebuild/app` changed while a gated test ran.
 
 **Lines since efd49b95:** app sources +62 / −15: `tables.ts` +50 / −8, `appCommands.ts` +7 / −5, `templateMerge.ts` +2 / −1, `pane.ts` +3 / −1. `test-s1208-su.mjs` +144.
+
+## Review r2 fixes
+
+The review of 1a66885e (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r2.md`) found two should-fix cases. Both are fixed in `tables.ts` only. The new checks in `test-s1208-su.mjs` fail on 1a66885e's `tables.ts`, and each case was re-checked in the real app and in Obsidian.
+
+1. **A template still broke a table whose drawn cell has another source position.**
+   - In a table with no body rows, Ctrl+End leaves the note's caret on the delimiter row. The cell editor shows it at the end of the header's last cell, but the template was written after the delimiter (`|---|---|ABC`).
+   - In a short last row (`|x|` under two columns), the drawing shows an empty second cell. The template fell back to raw lines after the row.
+   - The fix: for a caret, `cellInsertion` now maps the position the way the cell editor does. A caret on the delimiter row goes to the header, and the column is clamped to the header's count. A caret at a cell the row lacks writes that cell (` text |`) in the same edit.
+   - Now: `|a|bABC|\n|---|---|`, and `|x| Line one<br>Line \| two<br> |` (two drawn cells). One Ctrl+Z restores each note exactly, and Ctrl+Shift+Z puts the template back.
+   - In the real app, typing afterwards goes into the new cell. Two Ctrl+Z steps take back the typing and the template.
+   - Obsidian (o16, o17) types into the header's first cell instead, as in findings item 8, and writes the missing cell when it re-pads. Both apps keep the table whole.
+2. **Live Preview converted templates in tables it doesn't draw as cells.**
+   - A table in a quote (or a callout or a list) is not a top-level block, so Grove shows its source and opens no cell editor. `tableAt` still found it.
+   - `tableAt` now also reports whether its table is top-level (`top`). `cellInsertion` and the click-below rule (`belowTable`) act only on top-level tables.
+   - In the note `|c|d|…|z|w|\n\n> |a|b|\n> |---|---|\n> |x|y|`, a click below the quote puts the caret at the end and adds no lines. A template there goes in as written. The top-level table beside it still takes a template into its cell, with `<br>` and `\|`.
+   - A table shown by its "Edit this block" button (reached by a real hover, then a click) takes a template as written.
+   - Obsidian (o18, o19) also shows a quoted table as source in Live Preview, and does exactly the same: no lines added, the template as written.
+
+**Tests** (gated jobs, one at a time). The new checks are in the "Review r2" block of `test-s1208-su.mjs`: palette, Ctrl+End, real clicks and hover, exact Markdown, drawn cells, undo and redo.
+- With 1a66885e's `tables.ts` swapped in, 10 checks fail and 65 pass.
+  - The header-only and short-row checks fail (`|---|---|ABC`, and raw lines after `|x|`).
+  - So do the click below the quote (`\n\n` added) and its knock-on checks.
+  - So does the template at a caret moved after the quoted row by keyboard, in a fresh note: `> |x|yLine one<br>Line \| two<br>|`.
+  - The source restored and compared.
+- New code: tsc exit 0, `test-s1208-su` 75 PASS, `test-s1208-ss` 100 PASS.
+- The full `npm test` list was run part by part (126 parts) on this code before the last check was added; that change was to the test file only. Only the known failures on main failed (test-r27a, test-r27g, test-canvas-notes, test-math). vitest passed 150 files and 2309 tests.
+- Tracked screenshots were restored after each job.
+
+**Lines since 1a66885e:** `tables.ts` +42 / −18; `test-s1208-su.mjs` +91.
+
+**Real-app checks** (private sway, screenshots d26–d30): the header-only and short-row templates, with undo and redo; the quoted table's click-below and template; the top-level table beside it; and the source button.

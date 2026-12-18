@@ -476,23 +476,43 @@ function cellSource(text: string): string {
 }
 
 /**
- * Where text put into a drawn table cell from outside it (a template's body) goes: the cell holding `sel`, a caret
- * (after a row's closing pipe: its last cell, as the drawing shows it) or a range inside that one cell. `text` gives
- * the cell's whole new text, escaped as a cell's is with the text around the insertion (a backslash before it, a
- * pipe after it), and a space before the closing pipe if the text would end by escaping it; `caret` is just after
- * the inserted text. null for a selection across cells or rows, or the table's source being edited (review r1).
+ * Where text put into a drawn table cell from outside it (a template's body) goes: the cell holding `sel` as the
+ * drawing shows it, or a range inside that one cell. A caret goes where the cell editor puts it: on the delimiter
+ * row, at the end of the header's cell; past a row's last cell, in its last column (review r1); in a cell a short
+ * row lacks, in that cell, written with the text (review r2). `text` gives the cell's whole new text, escaped as a
+ * cell's is with the text around the insertion (a backslash before it, a pipe after it), and a space before the
+ * closing pipe if the text would end by escaping it; `caret` is just after the inserted text. null outside a
+ * top-level drawn table, for a selection across cells or rows, or the table's source being edited.
  */
 export function cellInsertion(state: EditorState, sel: { from: number; to: number }): { from: number; to: number; text: (body: string) => { insert: string; caret: number } } | null {
   const found = tableAt(state, sel.from);
-  if (!found || sel.to > found.to || state.field(tableSource, false) === found.from) return null;
-  const line = state.doc.lineAt(sel.from);
-  if (state.doc.lineAt(sel.to).number !== line.number || line.number === state.doc.lineAt(found.from).number + 1) return null;
-  const columns = splitRow(state.doc.lineAt(found.from).text).length;
-  const lead = line.text.trimStart().startsWith("|") ? 1 : 0;
-  const colOf = (pos: number) => Math.max(0, pipes(line.text, pos - line.from).length - lead);
-  const col = sel.from === sel.to ? Math.min(colOf(sel.from), columns - 1) : colOf(sel.from);
-  const cell = splitRow(line.text)[col];
-  if (!cell || col >= columns || colOf(sel.to) !== colOf(sel.from) && sel.from !== sel.to) return null;
+  if (!found?.top || sel.to > found.to || state.field(tableSource, false) === found.from) return null;
+  const header = state.doc.lineAt(found.from);
+  const columns = splitRow(header.text).length;
+  const at = state.doc.lineAt(sel.from);
+  const colOf = (pos: number) => Math.max(0, pipes(at.text, pos - at.from).length - (at.text.trimStart().startsWith("|") ? 1 : 0));
+  let line = at;
+  let col = Math.min(found.cell.col, columns - 1);
+  if (sel.from !== sel.to) {
+    col = colOf(sel.from);
+    if (state.doc.lineAt(sel.to).number !== at.number || at.number === header.number + 1 || colOf(sel.to) !== col || col >= columns) return null;
+  } else if (found.cell.row === 0) line = header;
+  const cells = splitRow(line.text);
+  const cell = cells[col];
+  if (!cell) {
+    if (sel.from !== sel.to) return null;
+    // The drawing shows the cells a short row lacks, empty: write them up to this one.
+    const end = line.text.trimEnd().length;
+    const fill = (pipes(line.text).includes(end - 1) ? "" : " |") + "  |".repeat(col - cells.length);
+    return {
+      from: line.from + end,
+      to: line.from + end,
+      text: (body) => {
+        const text = cellSource(body);
+        return { insert: `${fill} ${text} |`, caret: fill.length + 1 + text.length };
+      },
+    };
+  }
   const from = cell.from === cell.to ? Math.min(cell.from, line.text.lastIndexOf("|", cell.from - 1) + 2) : cell.from;
   const to = Math.max(from, cell.to);
   const clamp = (pos: number) => Math.max(from, Math.min(to, pos - line.from));
@@ -664,8 +684,12 @@ export const tableOps = {
   sortDesc: (t, at) => ({ table: withRows(t, [t.rows[0], ...t.rows.slice(1).sort((a, b) => b[at.col].localeCompare(a[at.col]))]), to: at }),
 } satisfies Record<string, TableOp>;
 
-/** The table around `pos` (its lines' extent) and the cell `pos` is in; null outside a table. */
-export function tableAt(state: EditorState, pos: number): { from: number; to: number; cell: Cell } | null {
+/**
+ * The table around `pos` (its lines' extent) and the cell `pos` is in; null outside a table. `top`: a top-level
+ * table, the only kind the note draws with cells to edit (one in a quote, a callout or a list is drawn whole or
+ * shows its source; S1208 SU review r2).
+ */
+export function tableAt(state: EditorState, pos: number): { from: number; to: number; cell: Cell; top: boolean } | null {
   const table = (side: -1 | 1) => {
     let node: SyntaxNode | null = syntaxTree(state).resolveInner(pos, side);
     while (node && node.name !== "Table") node = node.parent;
@@ -679,7 +703,7 @@ export function tableAt(state: EditorState, pos: number): { from: number; to: nu
   const n = line.number - state.doc.lineAt(from).number;
   // The column: the pipes before the caret, not counting a leading one.
   const col = pipes(line.text, pos - line.from).length - (line.text.trimStart().startsWith("|") ? 1 : 0);
-  return { from, to, cell: { row: n < 2 ? 0 : n - 1, col: Math.max(0, col) } };
+  return { from, to, cell: { row: n < 2 ? 0 : n - 1, col: Math.max(0, col) }, top: node.parent?.name === "Document" };
 }
 
 /** The table at `pos`, read, with the cell `pos` is in. */
@@ -751,7 +775,7 @@ const belowTable = EditorState.transactionFilter.of((tr) => {
   // The table's last row is the note's last line, or the line before an empty last line.
   const row = last.text === "" && last.number > 1 ? state.doc.line(last.number - 1) : last;
   const table = row.text.trim() ? tableAt(state, row.to) : null;
-  if (!table || table.to !== row.to || state.field(tableSource, false) === table.from) return tr;
+  if (!table?.top || table.to !== row.to || state.field(tableSource, false) === table.from) return tr;
   const insert = row === last ? "\n\n" : "\n";
   return { changes: { from: end, insert }, selection: { anchor: end + insert.length }, scrollIntoView: true, userEvent: "input.table" };
 });

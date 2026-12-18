@@ -98,6 +98,7 @@ Fixed (`editor/livePreview.ts`): an escape shows only its character until the ca
    - Steps (the day note): type in a cell, then run "Split right" from the palette. The saved row reads `| See [[Grove launch]] for the plan.                   |`, wider than its column.
    - Only Escape, the arrows, Tab, Enter and a click elsewhere re-pad (SS). Re-padding on any loss of focus would also fire for the cell's own `[[` menu and for dialogs that hand the keyboard back, so it needs its own design.
 8. **Ctrl+End from above a table that ends the note** puts the caret in its last cell (fix 1b). Obsidian shows no caret, then types into the header's first cell (o10, o11). Grove's behaviour is the clearer one; noted only as a difference.
+   - Review r2: the same holds for a table with no body rows and for one whose last row is short (o16, o17). Obsidian puts "Insert template" text into the header's first cell and re-pads, writing the short row's missing cell. Grove puts it in the cell the caret is shown in: the header's last cell, or the short row's missing cell, written with the text. Both keep the table whole.
 9. **ST finding 5 (a base row's link has no context menu) and ST finding 6 (no Ctrl+A select-all on a board)** were optional and not done here.
 10. **SR item 7 / SS item 14** (typing `|` or `#` while the `[[` menu is open) belongs to the open SN round: not re-checked or touched.
 11. **Typing with a selection the drawn table hides is lost or misplaced in the real app** (found checking review r1, older than this round; rough spot, rare).
