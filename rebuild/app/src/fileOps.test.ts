@@ -60,6 +60,10 @@ test("a note, board, base or drawing takes the typed name whole; a dotted name s
   expect(api.renamePath).toHaveBeenLastCalledWith("Notes/Projects.base", "Notes/Plans.base.base");
   await renameFile(ws, "Boards/Map.canvas", "Plan.canvas");
   expect(api.renamePath).toHaveBeenLastCalledWith("Boards/Map.canvas", "Boards/Plan.canvas.canvas");
+  await renameFile(ws, "Sketches/Flow.excalidraw", "Plan.excalidraw");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Sketches/Flow.excalidraw", "Sketches/Plan.excalidraw.excalidraw");
+  await renameFile(ws, "Sketches/Flow.excalidraw", "Plan");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Sketches/Flow.excalidraw", "Sketches/Plan.excalidraw");
   await renameFile(ws, "Note.md", "v1.2");
   expect(api.renamePath).toHaveBeenLastCalledWith("Note.md", "v1.2.md");
   await renameFile(ws, "Note.md", "Draft.md");
@@ -85,6 +89,22 @@ test("an attachment, base or board refuses a name its links would break on (S120
   expect(api.renamePath).toHaveBeenLastCalledWith("Folder", "Old [2025]");
   await renameFile(ws, "Attachments/pic.png", "pic (1) - final.png");
   expect(api.renamePath).toHaveBeenLastCalledWith("Attachments/pic.png", "Attachments/pic (1) - final.png");
+});
+
+test("an attachment refuses a name with a %XX escape its links would decode (S1208 SV r2: Site%20plan.png showed Site plan.png)", async () => {
+  for (const [name, escape] of [["Site%20plan.png", "%20"], ["Site%20plan", "%20"], ["a%2Fb", "%2F"], ["x%e9y.png", "%e9"]]) {
+    expect(renameError(ws, "Attachments/pic.png", name)).toBe(`Links will not work with file names containing “${escape}”: links read it as an escaped character.`);
+    await expect(renameFile(ws, "Attachments/pic.png", name)).rejects.toThrow("Links will not work");
+  }
+  await expect(renameFile(ws, "Sketches/Flow.excalidraw", "Flow%20v2")).rejects.toThrow("Links will not work");
+  expect(flush).not.toHaveBeenCalled();
+  expect(api.renamePath).not.toHaveBeenCalled();
+  // A plain percent sign stays usable.
+  for (const name of ["50% off.png", "100%.png", "a%zz.png", "a%2.png"]) {
+    expect(renameError(ws, "Attachments/pic.png", name)).toBe("");
+  }
+  await renameFile(ws, "Attachments/pic.png", "50% off.png");
+  expect(api.renamePath).toHaveBeenLastCalledWith("Attachments/pic.png", "Attachments/50% off.png");
 });
 
 

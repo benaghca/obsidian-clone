@@ -231,7 +231,13 @@ export function renameError(ws: Workspace, path: string, newName: string, commit
   if (/[\\/:\x00-\x1f]/.test(name)) return "File name cannot contain any of these characters: \\ / :";
   // Grove's links stop at these, so a renamed attachment's updated embeds would stop working (Obsidian
   // warns with these words and goes on). Notes are left as they were (S1208 SV review r1).
-  if (!ws.vault.isFolder(path) && !isNoteFile(path) && /[#^[\]|]/.test(name)) return LINK_CHARS;
+  if (!ws.vault.isFolder(path) && !isNoteFile(path)) {
+    if (/[#^[\]|]/.test(name)) return LINK_CHARS;
+    // Grove's link lookup decodes "%20" and the like, so ![[Site%20plan.png]] would show "Site plan.png"
+    // (Obsidian reads it as written). A "%" without two hex digits after it is fine (S1208 SV review r2).
+    const escape = /%[0-9a-f]{2}/i.exec(name)?.[0];
+    if (escape) return `Links will not work with file names containing “${escape}”: links read it as an escaped character.`;
+  }
   const clash = to && fileAt(ws.vault, to);
   if (clash && clash.path !== path) return "There's already a file with the same name";
   return "";

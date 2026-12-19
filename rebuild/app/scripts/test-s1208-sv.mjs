@@ -55,6 +55,7 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
     await api.createNote('SV/Projects.base', BASE);
     await api.createNote('SV/pic.png', 'not really a picture');
     await api.createNote('SV/Gallery.md', 'Shot:\n\n![[pic.png|200]]\n');
+    await api.createNote('SV/Site plan.png', 'the site plan, another picture');
     await api.createNote('SV/Board.canvas', BOARD);
     await ws.vault.refreshFiles();
     await ws.vault.refreshLinks();
@@ -132,6 +133,16 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
     check(warned.includes('Links will not work with file names containing any of these characters: # ^ [ ] |') && await editing()
       && JSON.stringify(await picFiles()) === '["SV/pic.png"]' && (await gallery()).includes('![[pic.png|200]]'),
       `"pic [1].png" is refused with Obsidian's warning, and the picture and its embed are unchanged (${JSON.stringify({ warned, files: await picFiles(), note: await gallery() })})`);
+    // r2: "Site%20plan.png" would be written as ![[Site%20plan.png|200]], which Grove's lookup decodes to the
+    // other picture, "Site plan.png" (Obsidian reads it as written). Refused before anything moves.
+    await chord('a');
+    await type('Site%20plan.png');
+    const warned20 = await run(() => document.querySelector('.nav-files .rename-error')?.textContent ?? '');
+    await press('Enter');
+    await sleep(500);
+    check(warned20.includes('Links will not work with file names containing “%20”') && await editing()
+      && JSON.stringify(await picFiles()) === '["SV/pic.png"]' && !(await exists('SV/Site%20plan.png')) && (await gallery()).includes('![[pic.png|200]]'),
+      `"Site%20plan.png" beside "Site plan.png" is refused, and the picture and its embed are unchanged (${JSON.stringify({ warned20, files: await picFiles(), note: await gallery() })})`);
     await chord('a');
     await type('picture.png');
     await press('Enter');
@@ -147,7 +158,12 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
     const shown = await until(() => run(() => ws.active.path === 'SV/Gallery.md'
       && [...document.querySelectorAll('.cm-content .internal-embed.image-embed img')].some((img) => img.getBoundingClientRect().width > 0)), 100);
     const note = await gallery();
-    check(note.includes('![[picture.png|200]]') && shown, `its embed follows as ![[picture.png|200]] and still shows as an image (${JSON.stringify({ note, shown })})`);
+    // Which file the embed shows: the target as written, through the lookup Live Preview uses
+    // (editorHost.resolve), so "Site%20plan.png" and "Site plan.png" are told apart.
+    const target = /!\[\[([^|\]]+)/.exec(note)?.[1] ?? '';
+    const resolved = await run(async (target) => (await import('/src/links/internal.ts')).resolveLink(target, 'SV/Gallery.md', ws.vault.fileRefs()), target);
+    check(note.includes('![[picture.png|200]]') && shown && resolved === 'SV/picture.png',
+      `its embed follows as ![[picture.png|200]] and shows that picture (${JSON.stringify({ note, shown, resolved })})`);
   } else await closeMenu();
 
   // ---- 3. Ctrl+A on a board.

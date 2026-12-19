@@ -128,6 +128,11 @@ These are also in the findings file.
    - Its updated links become `[[Plan [v2]]]`, which Grove does not read as a link.
    - Obsidian warns and goes on. It reads brackets inside `[[…]]`, but not `#` or `|`.
    - Grove still allows these names for notes, as before SV. Notes are renamed through the title, which is SQ's area. Review r1 refuses these names only for other files.
+7. **`%XX` in link targets.**
+   - Grove's TS link lookup (`links/internal.ts` `bareTarget`) decodes `%20` and the like in every target, wikilinks included.
+   - Obsidian reads a wikilink as written. Grove's own Rust index decodes only Markdown links.
+   - So a file that already has such a name, or a note renamed to one, still resolves to the decoded name. For example, `[[A%20B]]` opens `A B.md` if that exists.
+   - Review r2 refuses such names when an attachment, base, board or drawing is renamed. The lookup itself is unchanged, because changing it touches every link resolution.
 
 No item fell into SU's, RY's, SF's, SQ's or SN's files. S2 was not touched.
 
@@ -229,3 +234,67 @@ Net line change for r1: app code +8 −2. Tests: +60 −3.
 ### Cleanup
 
 Stopped, each by pid: Grove (`session.sh quit`), Obsidian (its own process group), sway and vinput (`session.sh down`), and Vite.
+
+## Review r2 fixes
+
+The review (`REVIEW_SV_r2.md`) found one should-fix and one nit.
+
+### 1. A `%20` in a renamed attachment pointed its embeds at another picture (should-fix)
+
+**Reproduced first, with real clicks and keys** in the private headless sway.
+- **Setup:** `Attachments/Site plan.png` was added to each scratch vault as a copy of the green/pink `diagram-0.png`. The orange/blue `diagram-3.png` was embedded as `![[diagram-3.png|200]]` in one note and `![[diagram-3.png]]` in another.
+- **Obsidian:**
+  - Right-click `diagram-3`, Rename..., Ctrl+A, type `Site%20plan`, then Enter. No warning appeared (`r2-o02`).
+  - The file became `Site%20plan.png`, and the embeds became `![[Site%20plan.png|200]]` and `![[Site%20plan.png]]`.
+  - The note still showed the orange/blue picture, the renamed file (`r2-o06`). Obsidian reads a wikilink target as written.
+- **Grove (33ffabe2):**
+  - Right-click `diagram-3.png`, Rename..., Ctrl+A, type `Site%20plan.png`, then Enter. No warning appeared.
+  - The file and the embeds changed the same way, but Home network then showed the green/pink "Site plan.png" (`r2-g04`).
+  - Grove's TS lookup decodes `%20` in every link target (`bareTarget`).
+  - The vault was put back by hand, because renaming back through Grove would have updated the other file's links.
+
+**Fix.** `fileOps.ts` +7 −1. For a file that is not a note or folder, `renameError` now also refuses a name containing `%` followed by two hex digits. That is the pattern both of Grove's decoders read as an escape. The message names the escape: "Links will not work with file names containing “%20”: links read it as an escaped character."
+- As in r1, the explorer shows this under the name while typing, and Enter leaves the field open. Nothing moves.
+- A `%` not followed by two hex digits is still allowed, such as `50% off`, `100%` or `a%zz`.
+- The lookup itself was not changed: decoding only Markdown targets, as Obsidian does, would change how every existing link resolves (item 7).
+
+**Real-app re-check** (fixed code; shots `r2-f00`–`r2-f04`):
+- **`Site%20plan.png`:** typing it showed the message, and Enter left the field open. The file and both embeds were unchanged (`r2-f02`).
+- **`diagram-3 50% off.png`:** Ctrl+A, then typing this renamed the file and both embeds. Home network showed the orange/blue picture, the right file (`r2-f03`).
+- **Back to `diagram-3`:** done from the same menu. The added `Site plan.png` copies and the `|200` were then removed by hand, and both scratch vaults' Attachments and both notes match the pristine copy.
+
+**Regression tests.**
+- **`test-s1208-sv.mjs`** (+17 −1): `SV/Site plan.png` (distinct bytes) now sits beside `SV/pic.png` and `SV/Gallery.md` (`![[pic.png|200]]`).
+  - In the same explorer rename, Ctrl+A, `Site%20plan.png`, Enter: the message names `%20`, the field stays open, `SV/pic.png` is the only `SV/pic*` file, `SV/Site%20plan.png` does not exist, and the note still reads `![[pic.png|200]]`.
+  - After the later rename to `picture.png`, the check reads the embed's target from the note and resolves it with `resolveLink(target, 'SV/Gallery.md', ws.vault.fileRefs())`, the lookup Live Preview uses (`editorHost.resolve`). It must be `SV/picture.png`.
+  - An image with width cannot tell the two files apart, as the review said. The first try fetched the image's blob to compare its bytes, but `connect-src` blocks `fetch` of a blob URL, so the check reads the resolved path instead.
+- **`fileOps.test.ts`:** "an attachment refuses a name with a %XX escape its links would decode":
+  - refused: `Site%20plan.png`, `Site%20plan`, `a%2Fb` and `x%e9y.png` (each message names its escape), and a drawing renamed `Flow%20v2`, with no flush and no `renamePath`;
+  - allowed: `50% off.png`, `100%.png`, `a%zz.png` and `a%2.png`, and `50% off.png` renames.
+
+### 2. A drawing in the suffix test (nit)
+
+The suffix test now covers `.excalidraw`:
+- `Sketches/Flow.excalidraw` given `Plan.excalidraw` → `Plan.excalidraw.excalidraw`;
+- given `Plan` → `Plan.excalidraw`.
+
+### Runs (all through gheavy)
+
+| Run | Result |
+|---|---|
+| `tsc --noEmit` | exit 0 |
+| `vitest` `fileOps.test.ts` + `src/shell` | 22 files, 157 tests passed |
+| `test-s1208-sv.mjs` (fixed) | 17 of 17 passed, exit 0 |
+| `vitest` `fileOps.test.ts`, 33ffabe2's `fileOps.ts` | the r2 `%XX` test fails; 13 others pass |
+| `test-s1208-sv.mjs`, 33ffabe2's `fileOps.ts` | 3 checks fail: the pic was renamed to `Site%20plan.png` and the embed `![[Site%20plan.png|200]]` resolves to `SV/Site plan.png` |
+
+The first two fixed runs failed only on the new "shows that picture" check, because its blob fetch was blocked as described above. The rename steps passed in both. Once the check resolved the path instead, the fixed run passed and the old run failed as above.
+
+- **Full suite:** not rerun for r2. The change is one more guard in `renameError`, and the tests on that path were run.
+- **Tracked files:** no tracked screenshot or fixture was rewritten.
+
+Net line change for r2: app code +7 −1. Tests: +37 −1.
+
+### Cleanup
+
+Stopped, each by pid: Obsidian (its own process group), Grove (`session.sh quit`), sway and vinput (`session.sh down`), and Vite. Port 1490 is free.
