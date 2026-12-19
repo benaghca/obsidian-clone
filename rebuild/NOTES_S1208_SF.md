@@ -4240,7 +4240,98 @@ The source comments (`record_locked`, `stage`, Linux `sweep_tmps`) and `WINDOWS.
 This corrects the r34 notes above, which described the sweep as certain and joined these states
 into one.
 
+## Review r36 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r36.md` (static, of faf9adf2). No blocker.
+Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 404 passed, 0 failed, 7 ignored; 411 test names: r35's 410 plus the new Linux test; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: two pending bodies still skipped the clock after a merge (Linux)
+
+r35 put an incoming pending body in the destination's slot only when that slot was empty. When
+both histories had a pending body, SF still published both at merge time. So no pending body was
+left to set the clock, and in the review's case D replaced C.
+
+Main, when both have one, numbers the destination's body, puts the incoming body in the slot and
+copies its times. `merge_pending_body` (Linux) now does the same:
+1. The incoming body is claimed first.
+   - If it is not tied to its records, it is kept whole at once, and the destination's slot is
+     left as it is. Main never touches the slot when there is no incoming body.
+   - A claim error leaves the destination untouched too.
+2. The destination's own body, claimed too, leaves the slot. It is published under its capture,
+   or kept whole as a kept file in two cases:
+   - it holds the incoming text (main kept that text with the incoming times);
+   - a snapshot numbered from its capture on already holds it (r21).
+3. The incoming body takes the slot with its own times (`take_slot`).
+
+The earlier rule that listed the later of two identical captures is gone. The incoming body's
+times now always win, as on main. The slot lookup whose result the empty-slot path discarded is
+gone too.
+
+Tests (Linux, run):
+- `an_incoming_pending_body_keeps_main_timing_after_a_merge_on_linux` now runs both the empty
+  slot and the review's occupied one. In the occupied case, A has 990.snap, clock 990, and Q
+  captured 1200, due 1490. Q is a snapshot at 1200 and P is pending with its own times; then come
+  clock 1000, P at 1400, clock 1550, B pending, C at 2100, D pending, and Q still at 1200.
+- `renaming_onto_existing_history_keeps_colliding_snapshots_and_both_pendings`: the incoming body
+  is in the slot with its capture and due, and the destination's is a snapshot.
+- `merging_pending_keeps_the_newer_capture_time`: the incoming body is in the slot with its
+  times, before and after maintenance.
+- `identical_pending_bodies_take_one_place_in_the_budget_on_linux` and
+  `a_fresh_capture_matching_only_an_older_snapshot_stays_listed_on_linux`: maintenance runs past
+  the incoming due time, since the body is now published then.
+- `a_rejected_claim_stays_rejected_when_a_merge_move_fails_on_linux`: the source is claimed
+  first now. A source body rewritten in place is kept whole, and the destination's slot keeps its
+  body and times.
+- `a_pending_merge_never_gives_its_times_to_another_body_on_linux`: the writer now acts between
+  the incoming times and the incoming body. Its fresh body keeps its own times, the no-replace
+  rename refuses, and the incoming body is kept whole. The destination's old body is a snapshot
+  at 2000.
+
+### Should-fix 2: the slot's times were read again after the tie (Linux)
+
+`take_slot` read the source's records again after the claim had tied them, so a record rewritten
+in between dated the body. `bytes_of` also took a read failure for a missing record.
+
+Now:
+- A claim (`Claimed`) carries the capture and due bytes that were tied to it, and `take_slot`
+  writes those, never reading the records again.
+- `claim_pending` reads the records with `record_of`, which tells a missing record (`Ok(None)`)
+  from one that cannot be read (`Err`). A read failure, before or after the rename, breaks the
+  tie, so the body is kept whole. A due record that cannot be read is never treated as missing,
+  so it never leads to the due-minus-interval fallback.
+
+Test (Linux, run): `a_merged_body_is_dated_by_the_times_tied_to_it_on_linux`.
+- This is the successful variant of the r24 case. The source's records are rewritten from 50000
+  to 1 after the claim. The slot gets 50000, and maintenance at 100000, with a retention of 60000,
+  lists the text at 50000.
+- A source due record with no read permission leaves the body kept whole, and nothing goes in the
+  destination's slot.
+
+`WINDOWS.md`'s Linux merge paragraph is rewritten for both fixes.
+
+One Linux run, under raised load, failed only the timing test
+`link_page_tests::a_save_behind_a_note_linking_to_many_new_targets_stays_quick`: a publish hold
+took 5.37 ms against its 5 ms limit. This round changes no link code. The final run, the one in
+the table, passed it.
+
 ## Line counts
+
+Review r36 commit against faf9adf2 (`git diff --numstat faf9adf2 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 25 | 28 |
+| `src-tauri/src/history.rs` (tests included) | 206 | 157 |
+| **total** | **231** | **185** |
+
+Net +46 for r36 (an incoming pending body takes an occupied slot too, dated by the times tied to it; one new test, seven reworked), plus this notes file.
 
 Review r35 commit against 7b7d91c3 (`git diff --numstat 7b7d91c3 -- rebuild/app`):
 

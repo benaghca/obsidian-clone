@@ -313,39 +313,36 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     replaced while the merge runs is never lost. As on main, a snapshot the new history already
     holds byte for byte under the same number is not listed twice. On main it was removed. Here it
     is kept whole as a kept file instead, outside the list and the budget.
-    Neither history's pending version stays in, or goes into, the new history's pending slot.
-    A version and its times are separate files, and no move takes them in together, so a version
-    there could be judged by another version's times. Each is first renamed in one step to
-    `pending.claim.kept` in its own folder, where nothing else writes and nothing removes it. It
-    is dated by its capture time only when the version and both its time records are still the
-    files read before the rename, with the same bytes. A sync program that replaced them in
-    between, or rewrote them in place, breaks that tie. A version whose tie is broken, or which
-    has no capture time, is not listed: it is renamed to a numbered kept file at once, before
-    anything else moves, outside the list and the budget. So it is never expired early, never
-    pushes dated history out, and no later pass can date it by those records. The others are
-    moved whole to snapshots of the new history under their capture, the new history's own
-    version first, as on main. Whatever is listed moves before anything is set aside as a kept
-    file. When a move fails, each claim still there is kept whole as a numbered kept file before
+    As on main, the incoming pending version takes the new history's pending slot with its own
+    capture and due times, so it is listed, and the note's clock set, when main would list it: at
+    its due time, or replaced by the next save within the interval. A version and its times are
+    separate files, and no move takes them in together, so each pending version is first renamed
+    in one step to `pending.claim.kept` in its own folder, where nothing else writes and nothing
+    removes it. It is tied to its times only when the version and both its time records are still
+    the files read before the rename, with the same bytes; a record that is there but cannot be
+    read breaks the tie. A sync program that replaced them in between, or rewrote them in place,
+    breaks it too. An incoming version whose tie is broken, or which has no capture time, is not
+    listed: it is renamed to a numbered kept file at once, outside the list and the budget, and
+    the new history's slot is left as it is. So it is never expired early, never pushes dated
+    history out, and no later pass can date it by those records.
+    The new history's own pending version leaves the slot first. As on main, it is moved whole to
+    a snapshot under its capture, unless it holds the incoming text (main kept that text with the
+    incoming times) or a snapshot numbered from its capture on already holds it byte for byte;
+    such a copy stays a kept file. So a fresh version whose text only an older snapshot holds is
+    still listed, and expiry of that older snapshot does not unlist its text. One whose tie is
+    broken is kept whole at once, as above.
+    Then the incoming version's times go into the slot: the bytes read when it was tied, never
+    read again, so a record rewritten after the check never dates it. Each replaces the slot's
+    whole, and a time it lacked is removed from the slot, so no time it did not come with dates
+    it. The version goes in last, never over another file. A stop before that leaves times with
+    no version, which date nothing, and the claim in the old folder.
+    When a move fails, each claim still there is kept whole as a numbered kept file before
     the merge reports the error. It never goes back to the pending slot, because its records may
     have been rewritten since they were checked. A claim found later was left by a stop part way,
     and whether it was tied did not survive the stop. So the next maintenance pass keeps it whole
     as a numbered kept file, and a merge carries it as one; neither ever puts it back beside
     records. A claim that cannot be moved (a filesystem without a no-replace rename) is logged
-    with its path and stays. Promotion of a pending version in the slot beside it goes on. The new history's times are retired last, and
-    only when they were tied to its version. A version is not listed twice,
-    but only for a copy at least as recent: one a snapshot numbered from its capture on already
-    holds byte for byte, or the earlier of two identical pending versions (as on main, the later
-    capture is kept). Such a copy stays a kept file. So a fresh version whose text only an older
-    snapshot holds is still listed, and expiry of that older snapshot does not unlist its text.
-    When the new history has no pending version, a tied incoming one instead takes its slot with
-    its own capture and due times, as on main, so it is listed, and the note's clock set, when
-    main would list it: at its due time, or replaced by the next save within the interval. Its
-    times are written first, each replacing the slot's whole, and a time it lacks is removed from
-    the slot, so no time it did not come with dates it; the version goes in last, never over
-    another file. A stop before that leaves times with no version, which date nothing, and the
-    claim in the old folder, which the next pass keeps whole. When both histories have a pending
-    version, this differs from main, where the incoming version stayed pending and was published
-    at its due time: here both are listed at once, and their times are not put in the slot.
+    with its path and stays. Promotion of a pending version in the slot beside it goes on.
     The only files a merge removes are the time records (`clock`, `pending.at`, `pending.due`),
     which hold no note text. Each goes only while it is still the file read, and the pending times
     only once the pending version has left the old folder, except the slot's own times that an

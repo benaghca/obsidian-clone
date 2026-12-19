@@ -3521,8 +3521,20 @@ struct Claimed {
     number: u64,
     /// Its bytes, read from the claim.
     bytes: Vec<u8>,
-    /// Its time records (device, inode) as they were tied to it; they may then be retired.
-    times: [Option<(u64, u64)>; 2],
+    /// Its capture and due records' bytes as they were tied to it (`None`: no such record), so
+    /// nothing read later dates it (S1208 SF review r36).
+    records: [Option<Vec<u8>>; 2],
+}
+
+/// Linux (S1208 SF review r36): the bytes of the record `name` of `dir`, `Ok(None)` when there is
+/// none; `Err` when it is there but cannot be read, which is never taken for a missing record.
+#[cfg(not(windows))]
+fn record_of(dir: &Dir, name: &OsStr) -> Result<Option<Vec<u8>>, ()> {
+    match dir.open_file(name) {
+        Ok(file) => read_held_capped(&file, DEFAULT_MAX_NOTE_BYTES).map(Some).map_err(|_| ()),
+        Err(err) if is_missing(&err) => Ok(None),
+        Err(_) => Err(()),
+    }
 }
 
 /// Linux (S1208 SF review r22, r23): a claim ([`CLAIM`]) found in `dir` is one a stopped merge left.
@@ -3584,8 +3596,9 @@ fn keep_undated(dir: &Dir) -> Result<(), String> {
 /// is none, or when it is not tied to its records. A claim a stopped merge left is kept whole first
 /// ([`recover_claim`]). The body is tied to its records only when, once claimed, it and both records
 /// are the same files with the same bytes as read before: a sync or restore that rewrites them in
-/// place keeps their identities but not their bytes. One that is not tied is kept whole under a
-/// numbered kept name of `dir` at once (review r23), so no later pass can date it by those records.
+/// place keeps their identities but not their bytes. A record that is there but cannot be read
+/// breaks the tie (review r36). One that is not tied is kept whole under a numbered kept name of
+/// `dir` at once (review r23), so no later pass can date it by those records.
 #[cfg(not(windows))]
 fn claim_pending(dir: &Dir) -> Result<Option<Claimed>, String> {
     recover_claim(dir)?;
@@ -3593,7 +3606,7 @@ fn claim_pending(dir: &Dir) -> Result<Option<Claimed>, String> {
     let records = ["pending.at", "pending.due"].map(OsStr::new);
     let Some(body) = ident_at(dir, slot) else { return Ok(None) };
     let times = records.map(|name| ident_at(dir, name));
-    let seen = (bytes_of(dir, slot), records.map(|name| bytes_of(dir, name)));
+    let seen = (bytes_of(dir, slot), records.map(|name| record_of(dir, name)));
     let at = pending_captured(dir, 0).ok().flatten();
     #[cfg(test)]
     crate::fsutil::fire_step("pending-dated", Path::new(""));
@@ -3607,9 +3620,10 @@ fn claim_pending(dir: &Dir) -> Result<Option<Claimed>, String> {
         && records.map(|name| ident_at(dir, name)) == times
         && bytes.is_some()
         && bytes == seen.0
-        && records.map(|name| bytes_of(dir, name)) == seen.1;
-    match (at, bytes) {
-        (Some(number), Some(bytes)) if tied => Ok(Some(Claimed { number, bytes, times })),
+        && seen.1.iter().all(Result::is_ok)
+        && records.map(|name| record_of(dir, name)) == seen.1;
+    match (at, bytes, seen.1) {
+        (Some(number), Some(bytes), [Ok(at), Ok(due)]) if tied => Ok(Some(Claimed { number, bytes, records: [at, due] })),
         _ => {
             recover_claim(dir)?;
             Ok(None)
@@ -3617,87 +3631,54 @@ fn claim_pending(dir: &Dir) -> Result<Option<Claimed>, String> {
     }
 }
 
-/// Linux (S1208 SF review r18 to r23): `src`'s pending body merged into `dst`. Each is claimed
-/// first ([`claim_pending`]); one not tied to its records is kept whole there and then (review r22,
-/// r23). When `dst` has no pending body, a tied incoming one takes its slot with its own times, as
-/// on main (review r35), so it is published, and the clock set, when main would ([`take_slot`]).
-/// Otherwise neither body is put in, or left in, `dst`'s slot: a body and its times are separate
-/// files, and no move takes them together (review r20). A tied one is then published, moved whole
-/// to a snapshot of `dst` under its capture.
-///
-/// A body is not listed twice (review r21), but only for a copy at least as recent as itself: one
-/// that a snapshot of `dst` numbered from its capture on already holds byte for byte ([`find_since`],
-/// as the Windows import), or the older of two identical bodies, as on main where the later capture
-/// is kept. Such a copy stays whole as a [`KEPT`] file. What is listed moves first (review r22), so
-/// a body is parked only once the copy listed in its place is in. When a move fails, each claim
-/// still there is kept whole before the error is returned ([`settle_claim`]; review r23, r24), and
-/// the error says where it went. `dst`'s times are retired last, and only when tied to its body.
+/// Linux (S1208 SF review r18 to r23, r36): `src`'s pending body merged into `dst`, as main: the
+/// incoming body takes `dst`'s slot with its own times ([`take_slot`]; review r35), so it is
+/// published, and the clock set, when main would. It is claimed first ([`claim_pending`]); one not
+/// tied to its records is kept whole there and then (review r22, r23), and `dst`'s slot is left as
+/// it is. `dst`'s own pending body, claimed too, leaves the slot first (review r36): it is published,
+/// moved whole to a snapshot of `dst` under its capture, unless it holds the incoming text (which
+/// main kept with the incoming times) or a snapshot of `dst` numbered from its capture on already
+/// holds it byte for byte ([`find_since`]; review r21). Such a copy stays whole as a [`KEPT`] file.
+/// When a move fails, each claim still there is kept whole before the error is returned
+/// ([`settle_claim`]; review r23, r24), and the error says where it went. `dst`'s times are
+/// replaced by the incoming body's (main's `copy_pending_time`), never retired apart.
 #[cfg(not(windows))]
 fn merge_pending_body(src: &Dir, dst: &Dir) -> Result<(), String> {
     let claim = OsStr::new(CLAIM);
-    let theirs = claim_pending(dst)?;
-    let mine = claim_pending(src);
-    let mine_ref = mine.as_ref().ok().and_then(Option::as_ref);
+    let Some(mine) = claim_pending(src)? else { return Ok(()) };
+    let theirs = match claim_pending(dst) {
+        Ok(theirs) => theirs,
+        Err(err) => return Err(format!("{err}{}", settle_claim(src))),
+    };
     #[cfg(test)]
     crate::fsutil::fire_step("merge-claimed", Path::new(""));
-    let held = |claimed: &Claimed| find_since(dst, claimed.number, &claimed.bytes).ok().flatten().is_some();
-    // Whether a body is listed: not held by a copy at least as recent, and not the earlier of two
-    // identical bodies (the incoming one wins a tie, as before).
-    let listed = |claimed: &Claimed, other: Option<&Claimed>, wins_tie: bool| {
-        let beaten = other.is_some_and(|other| {
-            other.bytes == claimed.bytes && if wins_tie { other.number > claimed.number } else { other.number >= claimed.number }
-        });
-        !beaten && !held(claimed)
-    };
-    let theirs_listed = theirs.as_ref().is_some_and(|theirs| listed(theirs, mine_ref, false));
-    let mine_listed = mine_ref.is_some_and(|mine| listed(mine, theirs.as_ref(), true));
     let moved = (|| -> Result<(), String> {
-        if theirs.is_none() && mine_ref.is_some() {
-            return take_slot(src, dst);
+        if let Some(theirs) = &theirs {
+            let held = theirs.bytes == mine.bytes || find_since(dst, theirs.number, &theirs.bytes).ok().flatten().is_some();
+            move_free(dst, claim, dst, theirs.number, if held { KEPT } else { ".snap" })?;
         }
-        if let Some(theirs) = theirs.as_ref().filter(|_| theirs_listed) {
-            move_free(dst, claim, dst, theirs.number, ".snap")?;
-        }
-        if let Some(mine) = mine_ref.filter(|_| mine_listed) {
-            move_free(src, claim, dst, mine.number, ".snap")?;
-        }
-        if let Some(theirs) = theirs.as_ref().filter(|_| !theirs_listed) {
-            move_free(dst, claim, dst, theirs.number, KEPT)?;
-        }
-        if let Some(mine) = mine_ref.filter(|_| !mine_listed) {
-            move_free(src, claim, dst, mine.number, KEPT)?;
-        }
-        Ok(())
+        take_slot(src, dst, &mine)
     })();
     if let Err(err) = moved {
         let theirs_went = if theirs.is_some() { settle_claim(dst) } else { String::new() };
-        let mine_went = if mine_ref.is_some() { settle_claim(src) } else { String::new() };
-        return Err(format!("{err}{theirs_went}{mine_went}"));
+        return Err(format!("{err}{theirs_went}{}", settle_claim(src)));
     }
-    if let Some(theirs) = &theirs {
-        for (name, held) in ["pending.at", "pending.due"].into_iter().zip(theirs.times) {
-            if let Some(held) = held {
-                if let Err(err) = drop_name(dst, OsStr::new(name), held) {
-                    eprintln!("file recovery: a time record stays at {} ({err})", path_in(dst, name));
-                }
-            }
-        }
-    }
-    mine.map(drop)
+    Ok(())
 }
 
-/// Linux (S1208 SF review r35): `src`'s claimed pending body put in `dst`'s empty slot with its own
-/// times, as main moved them. Its records (tied to it when claimed) are copied first, each replacing
-/// `dst`'s whole, and a record it lacks is removed from `dst`, so no other times date it; the body
-/// goes last, never over another file. A stop before the body leaves `dst` times with no body,
-/// which date nothing, and the claim in `src`, which the next pass keeps whole. `src`'s records are
-/// retired with the rest of its times ([`merge_dirs`]).
+/// Linux (S1208 SF review r35, r36): `src`'s claimed pending body put in `dst`'s empty slot with its
+/// own times, as main moved them. The times are the bytes tied to it when it was claimed, never read
+/// again (review r36). They are written first, each replacing `dst`'s whole, and a record it lacked
+/// is removed from `dst`, so no other times date it; the body goes last, never over another file.
+/// A stop before the body leaves `dst` times with no body, which date nothing, and the claim in
+/// `src`, which the next pass keeps whole. `src`'s records are retired with the rest of its times
+/// ([`merge_dirs`]).
 #[cfg(not(windows))]
-fn take_slot(src: &Dir, dst: &Dir) -> Result<(), String> {
-    for name in ["pending.due", "pending.at"].map(OsStr::new) {
-        match bytes_of(src, name) {
-            Some(bytes) => write_bytes(dst, &name.to_string_lossy(), &bytes)?,
-            None => match dst.remove_file(name) {
+fn take_slot(src: &Dir, dst: &Dir, mine: &Claimed) -> Result<(), String> {
+    for (name, record) in [("pending.due", &mine.records[1]), ("pending.at", &mine.records[0])] {
+        match record {
+            Some(bytes) => write_bytes(dst, name, bytes)?,
+            None => match dst.remove_file(OsStr::new(name)) {
                 Err(err) if !is_missing(&err) => return Err(map_io(err)),
                 _ => {}
             },
@@ -5719,12 +5700,15 @@ mod tests {
         let pending = store.history_root.join("notes").join("Gone.md").join(SLOT);
         #[cfg(windows)]
         assert_eq!(fs::read_to_string(pending).unwrap(), "src-pending");
-        // Linux (S1208 SF review r20): the incoming pending version is a snapshot at once, never put
-        // in the slot beside times it did not come with.
+        // Linux (S1208 SF review r36): as on main, the destination's pending version is a snapshot
+        // and the incoming one takes the slot with its own times, published when main would.
         #[cfg(not(windows))]
         {
-            assert!(snaps.contains(&"src-pending".to_string()), "{snaps:?}");
-            assert!(!pending.exists());
+            assert_eq!(fs::read_to_string(&pending).unwrap(), "src-pending");
+            let slot = pending.parent().unwrap();
+            assert_eq!(fs::read_to_string(slot.join("pending.at")).unwrap(), (t + 1).to_string());
+            assert_eq!(fs::read_to_string(slot.join("pending.due")).unwrap(), (t + 60_000).to_string());
+            assert_eq!(snapshots_holding(slot, "dest-pending").len(), 1, "{:?}", files_under(slot));
         }
         assert!(!store.history_root.join("notes").join("Live.md").exists());
     }
@@ -6127,12 +6111,13 @@ mod tests {
         relocate(&store, "Live.md", "Gone.md").unwrap();
         assert!(!src.exists());
         let gone = notes.join("Gone.md");
-        // Linux (S1208 SF review r20): the incoming pending version is a snapshot under its own
-        // capture at once, never put in the slot beside times it did not come with.
+        // Linux (S1208 SF review r36): as on main, the incoming pending version takes the slot with
+        // its own times.
         #[cfg(not(windows))]
         {
-            assert_eq!(snapshots_holding(&gone, "fresh"), vec![now - day]);
-            assert!(!gone.join(SLOT).exists());
+            assert_eq!(fs::read_to_string(gone.join(SLOT)).unwrap(), "fresh");
+            assert_eq!(fs::read_to_string(gone.join("pending.at")).unwrap(), (now - day).to_string());
+            assert_eq!(fs::read_to_string(gone.join("pending.due")).unwrap(), (now + 5 * day).to_string());
         }
         #[cfg(windows)]
         assert_eq!(read_pending(&gone.join(SLOT)).unwrap(), "fresh");
@@ -6144,7 +6129,7 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(read_pending(&gone.join(SLOT)).unwrap(), "fresh");
         #[cfg(not(windows))]
-        assert_eq!(snapshots_holding(&gone, "fresh"), vec![now - day]);
+        assert_eq!(fs::read_to_string(gone.join(SLOT)).unwrap(), "fresh");
         assert!(!gone.join(format!("{now}.snap")).exists());
     }
 
@@ -7803,10 +7788,11 @@ mod tests {
         fs::rename(&tmp, path).unwrap();
     }
 
-    /// S1208 SF review r19, r20 (Linux): a pending merge never gives its times to another body. A
-    /// fresh body and times put in the destination's slot during the merge, after the incoming
-    /// body has gone in, keep their own: the incoming body is a snapshot under its own capture,
-    /// never in the slot, and an expired incoming capture never makes expiry remove the fresh body.
+    /// S1208 SF review r19, r20, r36 (Linux): a pending merge never gives its times to another body.
+    /// A fresh body and times put in the destination's slot during the merge, after the incoming
+    /// times have gone in and before the incoming body (review r36), keep their own: the incoming
+    /// body never goes over them, and is kept whole; an expired incoming capture never makes expiry
+    /// remove the fresh body. The destination's own body is a snapshot under its capture.
     #[cfg(not(windows))]
     #[test]
     fn a_pending_merge_never_gives_its_times_to_another_body_on_linux() {
@@ -7822,23 +7808,22 @@ mod tests {
         }
         let at = dst.clone();
         crate::fsutil::on_step(
-            "merge-moved",
-            Some(Box::new(move |label| {
-                assert_eq!(label, Path::new("pending.snap"), "the body is the first file merged here");
+            "slot-times-copied",
+            Some(Box::new(move |_| {
                 put_new(&at.join("pending.snap"), "fresh\n");
                 put_new(&at.join("pending.at"), "9000000");
                 put_new(&at.join("pending.due"), "9000000");
             })),
         );
         let result = relocate(&store, "A.md", "B.md");
-        crate::fsutil::on_step("merge-moved", None);
-        result.unwrap();
+        crate::fsutil::on_step("slot-times-copied", None);
+        assert!(result.is_err(), "{:?}", files_under(&hist.path));
         assert_eq!(fs::read_to_string(dst.join("pending.snap")).unwrap(), "fresh\n");
         assert_eq!(fs::read_to_string(dst.join("pending.at")).unwrap(), "9000000");
         assert_eq!(fs::read_to_string(dst.join("pending.due")).unwrap(), "9000000");
-        assert_eq!(snapshots_holding(&dst, "incoming\n"), vec![1000], "{:?}", files_under(&hist.path));
+        let kept = |folder: &Path| if folder.exists() { kept_holding(folder, "incoming\n").len() } else { 0 };
+        assert_eq!(kept(&src) + kept(&dst), 1, "{:?}", files_under(&hist.path));
         assert_eq!(snapshots_holding(&dst, "old\n"), vec![2000], "{:?}", files_under(&hist.path));
-        assert!(!src.exists(), "{:?}", files_under(&hist.path));
         maintain(&store, 10_000_000, &Policy { retention_ms: 5_000_000, ..fast() }).unwrap();
         assert_eq!(snapshots_holding(&dst, "fresh\n"), vec![9_000_000], "{:?}", files_under(&hist.path));
     }
@@ -7982,8 +7967,9 @@ mod tests {
         assert_eq!(snapshots_holding(&dst, "other\n"), Vec::<u64>::new(), "{:?}", files_under(&hist.path));
     }
 
-    /// S1208 SF review r21 (Linux): an incoming pending body whose text only an older snapshot holds
-    /// is still listed under its own capture, so expiry of that older copy leaves the text listed.
+    /// S1208 SF review r21, r36 (Linux): an incoming pending body whose text only an older snapshot
+    /// holds is still listed under its own capture, so expiry of that older copy leaves the text
+    /// listed. It is published at its due time (review r36), as on main.
     #[cfg(not(windows))]
     #[test]
     fn a_fresh_capture_matching_only_an_older_snapshot_stays_listed_on_linux() {
@@ -8001,13 +7987,13 @@ mod tests {
         fs::write(dst.join("pending.at"), "2000").unwrap();
         fs::write(dst.join("pending.due"), "2000").unwrap();
         relocate(&store, "A.md", "B.md").unwrap();
-        maintain(&store, 9_100_000, &Policy { retention_ms: 5_000_000, ..fast() }).unwrap();
+        maintain(&store, 9_600_000, &Policy { retention_ms: 5_000_000, ..fast() }).unwrap();
         assert_eq!(snapshots_holding(&dst, "same\n"), vec![9_000_000], "{:?}", files_under(&hist.path));
     }
 
-    /// S1208 SF review r21 (Linux): two identical pending bodies take one place in the budget: the
-    /// later capture is listed (as on main) and the earlier kept whole apart, so distinct history
-    /// is not pushed out by a second copy.
+    /// S1208 SF review r21, r36 (Linux): two identical pending bodies take one place in the budget:
+    /// the incoming one keeps the slot with its times (as on main), published at its due time, and
+    /// the destination's is kept whole apart, so distinct history is not pushed out by a second copy.
     #[cfg(not(windows))]
     #[test]
     fn identical_pending_bodies_take_one_place_in_the_budget_on_linux() {
@@ -8026,7 +8012,7 @@ mod tests {
         fs::write(src.join("pending.at"), "500").unwrap();
         fs::write(src.join("pending.due"), "99000").unwrap();
         relocate(&store, "A.md", "B.md").unwrap();
-        maintain(&store, 1000, &Policy { max_entries: 3, ..fast() }).unwrap();
+        maintain(&store, 100_000, &Policy { max_entries: 3, ..fast() }).unwrap();
         assert_eq!(snapshots_holding(&dst, "a\n"), vec![100], "{:?}", files_under(&hist.path));
         assert_eq!(snapshots_holding(&dst, "b\n"), vec![400], "{:?}", files_under(&hist.path));
         assert_eq!(snapshots_holding(&dst, "x\n"), vec![500], "{:?}", files_under(&hist.path));
@@ -8170,11 +8156,10 @@ mod tests {
         assert!(files_under(&hist.path).iter().all(|name| !name.ends_with(CLAIM)), "{:?}", files_under(&hist.path));
     }
 
-    /// S1208 SF review r23 (Linux): a source body refreshed in place while its stale records stay
-    /// is rejected, and the rejection lasts: the body is kept whole at once, so a move that then
-    /// fails (here the destination's, on a filesystem refusing no-replace renames) leaves nothing a
-    /// later pass could date by those records. The destination's tied claim, which could not be
-    /// settled there either, is kept whole by the next pass. Expiry takes neither.
+    /// S1208 SF review r23, r36 (Linux): a source body refreshed in place while its stale records
+    /// stay is rejected, and the rejection lasts: the body is kept whole at once, so nothing a later
+    /// pass could date by those records is left, and expiry never takes it. With no tied incoming
+    /// body, the destination's slot is left as it is (review r36), as main leaves it.
     #[cfg(not(windows))]
     #[test]
     fn a_rejected_claim_stays_rejected_when_a_merge_move_fails_on_linux() {
@@ -8191,29 +8176,24 @@ mod tests {
         fs::write(dst.join("pending.at"), "2000").unwrap();
         fs::write(dst.join("pending.due"), "2000").unwrap();
         let at = src.clone();
-        // The first claim is the destination's; the second, the source's, is refreshed in place.
+        // The first claim is the source's, refreshed in place.
         crate::fsutil::on_step(
             "pending-dated",
-            Some(Box::new(move |_| {
-                let at = at.clone();
-                crate::fsutil::on_step(
-                    "pending-dated",
-                    Some(Box::new(move |_| fs::write(at.join("pending.snap"), "fresh\n").unwrap())),
-                );
-            })),
+            Some(Box::new(move |_| fs::write(at.join("pending.snap"), "fresh\n").unwrap())),
         );
-        crate::fsutil::on_step("merge-claimed", Some(Box::new(|_| refuse_noreplace_here(true))));
         let result = relocate(&store, "A.md", "B.md");
-        refuse_noreplace_here(false);
         crate::fsutil::on_step("pending-dated", None);
-        crate::fsutil::on_step("merge-claimed", None);
-        assert!(result.is_err(), "{:?}", files_under(&hist.path));
-        let kept = |text: &str| kept_holding(&src, text).len() + kept_holding(&dst, text).len();
-        assert_eq!(kept("fresh\n"), 1, "{:?}", files_under(&hist.path));
+        let kept = |text: &str| {
+            let count = |folder: &Path| if folder.exists() { kept_holding(folder, text).len() } else { 0 };
+            count(&src) + count(&dst)
+        };
+        assert_eq!(kept("fresh\n"), 1, "{result:?} {:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(dst.join("pending.snap")).unwrap(), "theirs\n");
+        assert_eq!(fs::read_to_string(dst.join("pending.at")).unwrap(), "2000");
+        assert_eq!(fs::read_to_string(dst.join("pending.due")).unwrap(), "2000");
         maintain(&store, 100_000, &Policy { retention_ms: 10_000, ..fast() }).unwrap();
         assert_eq!(kept("fresh\n"), 1, "{:?}", files_under(&hist.path));
-        assert_eq!(kept("theirs\n"), 1, "{:?}", files_under(&hist.path));
-        assert!(snapshots_holding(&dst, "fresh\n").is_empty() && snapshots_holding(&src, "fresh\n").is_empty());
+        assert!(snapshots_holding(&dst, "fresh\n").is_empty() && (!src.exists() || snapshots_holding(&src, "fresh\n").is_empty()));
         assert!(files_under(&hist.path).iter().all(|name| !name.ends_with(CLAIM)), "{:?}", files_under(&hist.path));
     }
 
@@ -8253,6 +8233,60 @@ mod tests {
         let kept = |folder: &Path| if folder.exists() { kept_holding(folder, "unique\n").len() } else { 0 };
         assert_eq!(kept(&src) + kept(&dst), 1, "{after_merge:?} {:?}", files_under(&hist.path));
         assert!(files_under(&hist.path).iter().all(|name| !name.ends_with(CLAIM)), "{:?}", files_under(&hist.path));
+    }
+
+    /// S1208 SF review r36 (Linux): the successful variant of the r24 case. The source's records,
+    /// tied to its body when it was claimed, are rewritten in place (to 1) before the body takes the
+    /// destination's slot; the slot gets the times that were tied (50000), never the rewritten ones,
+    /// so maintenance at 100000 with a retention of 60000 lists the text at its own capture. A due
+    /// record that is there but cannot be read is never taken for a missing one: the body is not
+    /// tied, so it is kept whole and nothing is put in the slot.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_merged_body_is_dated_by_the_times_tied_to_it_on_linux() {
+        use std::os::unix::fs::PermissionsExt;
+        let vault = tmp_dir("fr-tiedtimes-v");
+        let hist = tmp_dir("fr-tiedtimes-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let (src, dst) = (hist.path.join("notes").join("A.md"), hist.path.join("notes").join("B.md"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("pending.snap"), "unique\n").unwrap();
+        fs::write(src.join("pending.at"), "50000").unwrap();
+        fs::write(src.join("pending.due"), "50000").unwrap();
+        let at = src.clone();
+        crate::fsutil::on_step(
+            "merge-claimed",
+            Some(Box::new(move |_| {
+                fs::write(at.join("pending.at"), "1").unwrap();
+                fs::write(at.join("pending.due"), "1").unwrap();
+            })),
+        );
+        let result = relocate(&store, "A.md", "B.md");
+        crate::fsutil::on_step("merge-claimed", None);
+        result.unwrap();
+        assert_eq!(fs::read_to_string(dst.join("pending.at")).unwrap(), "50000", "{:?}", files_under(&hist.path));
+        assert_eq!(fs::read_to_string(dst.join("pending.due")).unwrap(), "50000");
+        maintain(&store, 100_000, &Policy { retention_ms: 60_000, ..fast() }).unwrap();
+        assert_eq!(snapshots_holding(&dst, "unique\n"), vec![50_000], "{:?}", files_under(&hist.path));
+
+        let (src, dst) = (hist.path.join("notes").join("C.md"), hist.path.join("notes").join("D.md"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("pending.snap"), "locked\n").unwrap();
+        fs::write(src.join("pending.at"), "50000").unwrap();
+        fs::write(src.join("pending.due"), "50000").unwrap();
+        fs::set_permissions(src.join("pending.due"), fs::Permissions::from_mode(0o000)).unwrap();
+        let result = relocate(&store, "C.md", "D.md");
+        for folder in [&src, &dst] {
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o644));
+            }
+        }
+        let _ = result;
+        let kept = |folder: &Path| if folder.exists() { kept_holding(folder, "locked\n").len() } else { 0 };
+        assert_eq!(kept(&src) + kept(&dst), 1, "{:?}", files_under(&hist.path));
+        assert!(!dst.join("pending.snap").exists(), "{:?}", files_under(&hist.path));
     }
 
     /// S1208 SF review r25 (Linux): a merge whose destination moves fail leaves the destination's
@@ -8529,43 +8563,58 @@ mod tests {
         assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "C\n");
     }
 
-    /// S1208 SF review r35 (Linux): a note renamed (at 1450) onto a name whose history has no
-    /// pending body brings its pending body (captured 1400, due 1500) into that slot with its own
-    /// times, as main does. The pass at 1550 publishes it at 1400 and sets the clock to 1550, so B
-    /// (1900) goes pending, C (2100, 550 on) becomes a snapshot and D (2110) goes pending.
+    /// S1208 SF review r35, r36 (Linux): a note renamed (at 1450) onto a name brings its pending body
+    /// (captured 1400, due 1500) into that name's slot with its own times, as main does: into an
+    /// empty slot (review r35), or into one whose own body (Q, captured 1200, due 1490) is first
+    /// published at its capture (review r36). The pass at 1550 publishes P at 1400 and sets the
+    /// clock to 1550, so B (1900) goes pending, C (2100, 550 on) becomes a snapshot and D (2110)
+    /// goes pending.
     #[cfg(not(windows))]
     #[test]
     fn an_incoming_pending_body_keeps_main_timing_after_a_merge_on_linux() {
-        let vault = tmp_dir("fr-takeslot-v");
-        let hist = tmp_dir("fr-takeslot-h");
-        let store = Store::at(hist.path.clone(), vault.path.clone());
-        let (src, folder) = (hist.path.join("notes").join("S.md"), hist.path.join("notes").join("A.md"));
-        fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("clock"), "1000").unwrap();
-        fs::write(src.join("1000.snap"), "first\n").unwrap();
-        fs::write(src.join("pending.snap"), "P\n").unwrap();
-        fs::write(src.join("pending.at"), "1400").unwrap();
-        fs::write(src.join("pending.due"), "1500").unwrap();
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("clock"), "900").unwrap();
-        fs::write(folder.join("900.snap"), "theirs\n").unwrap();
-        fs::write(folder.join("pending.at"), "100").unwrap();
-        relocate(&store, "S.md", "A.md").unwrap();
-        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "P\n", "{:?}", files_under(&hist.path));
-        assert_eq!(fs::read_to_string(folder.join("pending.at")).unwrap(), "1400");
-        assert_eq!(fs::read_to_string(folder.join("pending.due")).unwrap(), "1500");
-        assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1000");
-        let policy = Policy { interval_ms: 500, ..fast() };
-        maintain(&store, 1550, &policy).unwrap();
-        assert_eq!(snapshots_holding(&folder, "P\n"), vec![1400], "{:?}", files_under(&hist.path));
-        assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1550");
-        record(&store, "A.md", None, "B\n", 1900, &policy).unwrap();
-        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "B\n");
-        assert!(snapshots_holding(&folder, "B\n").is_empty(), "{:?}", files_under(&hist.path));
-        record(&store, "A.md", None, "C\n", 2100, &policy).unwrap();
-        record(&store, "A.md", None, "D\n", 2110, &policy).unwrap();
-        assert_eq!(snapshots_holding(&folder, "C\n"), vec![2100], "{:?}", files_under(&hist.path));
-        assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "D\n");
+        for occupied in [false, true] {
+            let vault = tmp_dir("fr-takeslot-v");
+            let hist = tmp_dir("fr-takeslot-h");
+            let store = Store::at(hist.path.clone(), vault.path.clone());
+            let (src, folder) = (hist.path.join("notes").join("S.md"), hist.path.join("notes").join("A.md"));
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("clock"), "1000").unwrap();
+            fs::write(src.join("1000.snap"), "first\n").unwrap();
+            fs::write(src.join("pending.snap"), "P\n").unwrap();
+            fs::write(src.join("pending.at"), "1400").unwrap();
+            fs::write(src.join("pending.due"), "1500").unwrap();
+            fs::create_dir_all(&folder).unwrap();
+            if occupied {
+                fs::write(folder.join("clock"), "990").unwrap();
+                fs::write(folder.join("990.snap"), "theirs\n").unwrap();
+                fs::write(folder.join("pending.snap"), "Q\n").unwrap();
+                fs::write(folder.join("pending.at"), "1200").unwrap();
+                fs::write(folder.join("pending.due"), "1490").unwrap();
+            } else {
+                fs::write(folder.join("clock"), "900").unwrap();
+                fs::write(folder.join("900.snap"), "theirs\n").unwrap();
+                fs::write(folder.join("pending.at"), "100").unwrap();
+            }
+            relocate(&store, "S.md", "A.md").unwrap();
+            let all = files_under(&hist.path);
+            assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "P\n", "{all:?}");
+            assert_eq!(fs::read_to_string(folder.join("pending.at")).unwrap(), "1400");
+            assert_eq!(fs::read_to_string(folder.join("pending.due")).unwrap(), "1500");
+            assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1000");
+            assert_eq!(snapshots_holding(&folder, "Q\n"), if occupied { vec![1200] } else { vec![] }, "{all:?}");
+            let policy = Policy { interval_ms: 500, ..fast() };
+            maintain(&store, 1550, &policy).unwrap();
+            assert_eq!(snapshots_holding(&folder, "P\n"), vec![1400], "{:?}", files_under(&hist.path));
+            assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1550");
+            record(&store, "A.md", None, "B\n", 1900, &policy).unwrap();
+            assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "B\n");
+            assert!(snapshots_holding(&folder, "B\n").is_empty(), "{:?}", files_under(&hist.path));
+            record(&store, "A.md", None, "C\n", 2100, &policy).unwrap();
+            record(&store, "A.md", None, "D\n", 2110, &policy).unwrap();
+            assert_eq!(snapshots_holding(&folder, "C\n"), vec![2100], "{:?}", files_under(&hist.path));
+            assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "D\n");
+            assert_eq!(snapshots_holding(&folder, "Q\n"), if occupied { vec![1200] } else { vec![] });
+        }
     }
 
     /// S1208 SF review r32 (Linux): a pending body with a capture (1400) and a due record that holds
