@@ -34,6 +34,9 @@
 // Review r5: "Insert template" from the palette parsed the cell again from the row, so after the same steps it
 // put "Jersey" before the typed space ("NewJersey ") and replaced a selected "C:\" as "X\|keep" (the next
 // cell pulled in). It uses the bounds the cell editor had.
+// Review r6: undoing a template that also added properties found the cell again in the drawing, so after
+// "C:\" the open cell held "C:\|keep" and the next replacement took "keep" with it. The cell keeps the bounds it
+// had in that note text.
 // 6. A backslash escape showed its backslash: a pipe typed in a cell read `\|` in the drawn table. It shows
 //    only its character until the caret touches it, as in Obsidian.
 import { withBrowser, sleep } from './browser.mjs';
@@ -458,4 +461,27 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   check(await doc() === 'para\n\n|a|b|\n|---|---|\n|New Jersey|y|\n\nafter\n', `after undoing "York", the Jersey template goes after the space: "|New Jersey|y|" (${JSON.stringify(await doc())})`);
   await undo();
   check(await doc() === 'para\n\n|a|b|\n|---|---|\n|New |y|\n\nafter\n', `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+  // --- Review r6: a template that also adds properties, then undo
+  const slashRow = 'para\n\n|a|b|\n|---|---|\n|C:\\|keep|\n\nafter\n';
+  for (const [name, next] of [['typing X', 'type'], ['the Xonly template', 'template']]) {
+    const path = `SU/R6 path ${next}.md`;
+    await open(path, pathRow);
+    await click(await cell('C:')); await sleep(300);
+    await press('End'); await type('\\'); await sleep(200);
+    await chord('a'); await sleep(150);
+    await insert('Cell meeting');
+    const title = path.slice(3, -3);
+    check(await doc() === `---\ntype: meeting\n---\npara\n\n|a|b|\n|---|---|\n|## ${title}<br>- [ ] |keep|\n\nafter\n`, `"C:\\" selected, the Cell meeting template: properties added, its body in the cell (${JSON.stringify(await doc())})`);
+    await undo();
+    check(await doc() === slashRow && await focus() === 'cell' && await cellText() === 'C:\\', `one Ctrl+Z restores the note and the open cell is "C:\\", not "C:\\|keep" (${JSON.stringify(await doc())}, ${await focus()}, ${JSON.stringify(await cellText())})`);
+    if (next === 'type') {
+      await chord('a'); await type('X'); await press('Escape'); await sleep(300);
+      check(await doc() === 'para\n\n| a   | b    |\n| --- | ---- |\n| X   | keep |\n\nafter\n', `then ${name} replaces the path only; "keep" stays (${JSON.stringify(await doc())})`);
+    } else {
+      await insert('Xonly');
+      check(await doc() === 'para\n\n|a|b|\n|---|---|\n|X|keep|\n\nafter\n', `then ${name} replaces the path only: "|X|keep|" (${JSON.stringify(await doc())})`);
+      await undo();
+      check(await doc() === slashRow, `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+    }
+  }
 });

@@ -263,3 +263,38 @@ The review of 7ecf378b (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r5.md`) pred
 **Real-app checks** (private sway, real keys and the keyboard palette, screenshots d34, d35): both variants before and after the fix, with one undo each, and the no-history variant after the early-return change.
 
 **Lines since 7ecf378b:** `tables.ts` +29 / −10; `test-s1208-su.mjs` +26.
+
+## Review r6 fixes
+
+The review of 86e4be15 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r6.md`) predicted, statically, that undoing a template that also adds properties loses the cell's bounds. It reproduced in the real app with real keys and the keyboard palette before any change (private sway, 86e4be15's code).
+
+- **Steps:** a note `para` above `|C:|keep|`, with no properties. Click the first cell, press End, type `\`, press Ctrl+A. Then Ctrl+P, "Insert template", "Cell meeting".
+- **The template worked:** the note gained `type: meeting` and the row became `|## R6 path<br>- [ ] |keep|`.
+- **One Ctrl+Z restored the note exactly** (`|C:\|keep|`), but the open cell held `C:\|keep` with the caret at 3.
+- **Ctrl+A and `X` then saved `|X|`:** the neighbouring value and a column were gone.
+
+**Cause:** the undo also removes the properties, which sit before the cell. A change outside the open cell makes the cell editor find the cell again in the drawing (r4). The drawing can't tell that the pipe after `C:\` is the cell's end, so the cell ran on past it.
+
+**Fix** (`tables.ts`):
+- Each cell editor remembers its bounds in the last 100 note texts it was in, kept by note text.
+- When it has to find the cell again, and the note's text equals one of those (same length, then `Text.eq`) with the cell starting at the same place, it uses the bounds it had there.
+- An undo or redo always returns to a text the cell was in, so this restores the logical range from before the template, as the review asks.
+- Otherwise the drawing decides, as before. The r3 missing-cell redo still gets its re-found bounds: the text after the template was seen with the correct, re-found range.
+- The same records feed the r5 bounds for "Insert template".
+
+**Now** (real app with real keys and the palette, and Chromium):
+- After the undo the open cell holds `C:\` (caret at 3), and Ctrl+A then `X` saves `| X   | keep |`.
+- The review's other variant, Xonly inserted over the path still selected after the undo, saves `|X|keep|`.
+
+**Tests:**
+- `test-s1208-su.mjs` has a new "Review r6" block: both variants, with real clicks and key events, the palette and Ctrl+Z.
+- It checks the note after the template, then the note, focus and open cell after the undo, then the next replacement's exact row, and one more undo for the template variant.
+- The r5 palette checks, the r4 direct-typing checks and the r3 redo checks stay.
+- With 86e4be15's `tables.ts` swapped in, the four new after-undo checks fail (open cell `C:\|keep`; then `|X|` and `|X\|keep|`) and 124 pass. The source was restored and compared.
+- New code: tsc exit 0, `test-s1208-su` 128 PASS, `test-s1208-ss` 100 PASS.
+- The full `npm test` list, run part by part (126 parts): only the known failures on main failed (test-r27a, test-r27g, test-canvas-notes, test-math). vitest passed 150 files and 2309 tests.
+- Tracked screenshots were restored after each job.
+
+**Real-app checks** (private sway, real keys and the keyboard palette, screenshots d36, d37): the bug on 86e4be15, then both variants on the fix.
+
+**Lines since 86e4be15:** `tables.ts` +20 / −3; `test-s1208-su.mjs` +26.

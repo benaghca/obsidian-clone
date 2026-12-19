@@ -113,6 +113,19 @@ export class TableWidget extends BlockWidget {
      * the table's text at the last sync, to tell whether it did (an undo elsewhere in the note leaves it alone).
      */
     let foreign = false;
+    /**
+     * The cell's bounds in the recent note texts it was edited in. An undo or redo back to one of those texts (an
+     * undo of a template that also added properties, which changes the note outside the cell) gives the bounds the
+     * cell had there: found again in the drawing, they would lose a typed trailing space or run on past a pipe a
+     * typed trailing backslash escapes (S1208 SU review r6).
+     */
+    const seenIn: { doc: Text; from: number; to: number }[] = [];
+    const remember = (doc: Text, at: { from: number; to: number }) => {
+      cellBounds.set(doc, { ...at });
+      if (seenIn[seenIn.length - 1]?.doc === doc) seenIn.pop();
+      seenIn.push({ doc, from: at.from, to: at.to });
+      if (seenIn.length > 100) seenIn.shift();
+    };
     let seen = "";
     const start = () => view.posAtDOM(dom);
     const cellPos = (td: HTMLElement) => {
@@ -211,7 +224,7 @@ export class TableWidget extends BlockWidget {
       if (dismissedAt !== null && sel.head !== dismissedAt) dismissedAt = null;
       if (!dirty && range && inner?.hasFocus && !state.facet(readingMode) && sel.head !== dismissedAt && sel.anchor === range.from + inner.state.selection.main.anchor && sel.head === range.from + inner.state.selection.main.head && state.sliceDoc(range.from, range.to) === inner.state.doc.toString()) {
         // Already in step (typing in the cell): its bounds still go with the new note text (review r5).
-        cellBounds.set(state.doc, { ...range });
+        remember(state.doc, range);
         return;
       }
       const from = start();
@@ -275,8 +288,12 @@ export class TableWidget extends BlockWidget {
       // A newly drawn table may already contain the note's caret (undo or arrow entry).
       active = row >= 0 ? cellAt(row) : null;
       if (!active) return;
-      range ??= { from: cellPos(active), to: from + Number(active.dataset.end) };
-      cellBounds.set(state.doc, { ...range });
+      if (!range) {
+        const drawn = { from: cellPos(active), to: from + Number(active.dataset.end) };
+        const seen = seenIn.findLast((v) => v.from === drawn.from && v.doc.length === state.doc.length && v.doc.eq(state.doc));
+        range = seen ? { from: seen.from, to: seen.to } : drawn;
+      }
+      remember(state.doc, range);
       const at = range.from;
       const text = state.sliceDoc(at, range.to);
       const clamp = (p: number) => Math.max(0, Math.min(text.length, p - at));
