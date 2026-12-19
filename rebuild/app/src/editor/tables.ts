@@ -5,7 +5,7 @@
 import { acceptCompletion, closeCompletion, completionStatus, currentCompletions, moveCompletionSelection, selectedCompletionIndex } from "@codemirror/autocomplete";
 import { defaultKeymap, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
-import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, Transaction } from "@codemirror/state";
+import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, type Text, Transaction } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { h } from "../shell/dom";
@@ -73,6 +73,13 @@ const tableDOM = new WeakMap<HTMLElement, (widget: TableWidget) => void>();
 /** A change typed in a table cell (the only kind that makes a re-pad due when the cell is left). */
 const cellEdit = Annotation.define<boolean>();
 const tableSync = new WeakMap<EditorView, Set<(u?: ViewUpdate) => void>>();
+/**
+ * The bounds of the cell being edited, kept with the note text they hold in. Text from outside the cell (a template
+ * from the palette, which takes the keyboard from it) goes there while the note is unchanged: parsed again from the
+ * row, they'd lose a typed trailing space ("New " + "Jersey") or run on past a pipe a typed trailing backslash
+ * escapes, which the insertion would then escape for good ("C:\" → "X\|keep"; S1208 SU review r5).
+ */
+const cellBounds = new WeakMap<Text, { from: number; to: number }>();
 
 /** The keys a [[ menu on screen takes in a cell; the layout is read only for these (never while typing). */
 const MENU_KEYS = new Set(["Escape", "Enter", "Tab", "ArrowUp", "ArrowDown", "PageUp", "PageDown"]);
@@ -202,7 +209,11 @@ export class TableWidget extends BlockWidget {
       // records the caret before the press moves it, and coming back there later (Ctrl+Home to a table that
       // starts the note) must open the cell again (S1208 SU review r1).
       if (dismissedAt !== null && sel.head !== dismissedAt) dismissedAt = null;
-      if (!dirty && range && inner?.hasFocus && !state.facet(readingMode) && sel.head !== dismissedAt && sel.anchor === range.from + inner.state.selection.main.anchor && sel.head === range.from + inner.state.selection.main.head && state.sliceDoc(range.from, range.to) === inner.state.doc.toString()) return;
+      if (!dirty && range && inner?.hasFocus && !state.facet(readingMode) && sel.head !== dismissedAt && sel.anchor === range.from + inner.state.selection.main.anchor && sel.head === range.from + inner.state.selection.main.head && state.sliceDoc(range.from, range.to) === inner.state.doc.toString()) {
+        // Already in step (typing in the cell): its bounds still go with the new note text (review r5).
+        cellBounds.set(state.doc, { ...range });
+        return;
+      }
       const from = start();
       const found = tableAt(state, sel.head);
       const direct = state.sliceDoc(from, from + widget.text.length) === widget.text;
@@ -265,6 +276,7 @@ export class TableWidget extends BlockWidget {
       active = row >= 0 ? cellAt(row) : null;
       if (!active) return;
       range ??= { from: cellPos(active), to: from + Number(active.dataset.end) };
+      cellBounds.set(state.doc, { ...range });
       const at = range.from;
       const text = state.sliceDoc(at, range.to);
       const clamp = (p: number) => Math.max(0, Math.min(text.length, p - at));
@@ -495,6 +507,9 @@ function cellSource(text: string): string {
 export function cellInsertion(state: EditorState, sel: { from: number; to: number }): { from: number; to: number; text: (body: string) => { insert: string; caret: number } } | null {
   const found = tableAt(state, sel.from);
   if (!found?.top || sel.to > found.to || state.field(tableSource, false) === found.from) return null;
+  // The cell being edited, as the cell editor has it (a cell with text: an empty or missing one is found below).
+  const open = cellBounds.get(state.doc);
+  if (open && open.from < open.to && open.from <= sel.from && sel.to <= open.to) return insertion(state.doc.lineAt(open.from), open.from, open.to, sel);
   const header = state.doc.lineAt(found.from);
   const columns = splitRow(header.text).length;
   const at = state.doc.lineAt(sel.from);
@@ -522,16 +537,20 @@ export function cellInsertion(state: EditorState, sel: { from: number; to: numbe
     };
   }
   const from = cell.from === cell.to ? Math.min(cell.from, line.text.lastIndexOf("|", cell.from - 1) + 2) : cell.from;
-  const to = Math.max(from, cell.to);
-  const clamp = (pos: number) => Math.max(from, Math.min(to, pos - line.from));
-  const before = line.text.slice(from, clamp(sel.from));
-  const after = line.text.slice(clamp(sel.to), to);
+  return insertion(line, line.from + from, line.from + Math.max(from, cell.to), sel);
+}
+
+/** Text put into the cell `from`–`to` of `line` in place of `sel` (clamped to the cell): see cellInsertion. */
+function insertion(line: { from: number; text: string }, from: number, to: number, sel: { from: number; to: number }) {
+  const clamp = (pos: number) => Math.max(from, Math.min(to, pos)) - line.from;
+  const before = line.text.slice(from - line.from, clamp(sel.from));
+  const after = line.text.slice(clamp(sel.to), to - line.from);
   return {
-    from: line.from + from,
-    to: line.from + to,
-    text: (body) => {
+    from,
+    to,
+    text: (body: string) => {
       let insert = cellSource(before + body + after);
-      if (/(^|[^\\])(\\\\)*\\$/.test(insert) && line.text[to] === "|") insert += " ";
+      if (/(^|[^\\])(\\\\)*\\$/.test(insert) && line.text[to - line.from] === "|") insert += " ";
       return { insert, caret: cellSource(before + body).length };
     },
   };

@@ -31,6 +31,9 @@
 // Review r4: undoing a word typed after a pause (a separate undo step) found the cell again in the drawing,
 // which trims a typed trailing space ("New " → "New", so "Jersey" made "NewJersey") and, after a typed trailing
 // backslash, took the next cell into the open one ("C:\|keep"), so select-all and typing replaced both.
+// Review r5: "Insert template" from the palette parsed the cell again from the row, so after the same steps it
+// put "Jersey" before the typed space ("NewJersey ") and replaced a selected "C:\" as "X\|keep" (the next
+// cell pulled in). It uses the bounds the cell editor had.
 // 6. A backslash escape showed its backslash: a pipe typed in a cell read `\|` in the drawn table. It shows
 //    only its character until the caret touches it, as in Obsidian.
 import { withBrowser, sleep } from './browser.mjs';
@@ -432,4 +435,27 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\|keep|\n\nafter\n' && await focus() === 'cell' && await cellText() === 'C:\\', `undoing the word leaves the open cell as "C:\\", not "C:\\|keep" (${JSON.stringify(await doc())}, ${await focus()}, ${JSON.stringify(await cellText())})`);
   await chord('a'); await type('X'); await press('Escape'); await sleep(300);
   check(await doc() === 'para\n\n| a   | b    |\n| --- | ---- |\n| X   | keep |\n\nafter\n', `select-all and X replace the path only; "keep" stays (${JSON.stringify(await doc())})`);
+  // --- Review r5: the same steps, then a template from the palette
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('Templates/Jersey.md', 'Jersey'); await ws.vault.refreshFiles(); });
+  const pathRow = 'para\n\n|a|b|\n|---|---|\n|C:|keep|\n\nafter\n';
+  for (const [name, pause] of [['after an undo', true], ['straight away', false]]) {
+    await open(`SU/R5 path ${pause ? 'undo' : 'now'}.md`, pathRow);
+    await click(await cell('C:')); await sleep(300);
+    await press('End'); await type('\\');
+    if (pause) { await sleep(800); await type('dir'); await sleep(200); await undo(); }
+    await sleep(200);
+    await chord('a'); await sleep(150);
+    await insert('Xonly');
+    check(await doc() === 'para\n\n|a|b|\n|---|---|\n|X|keep|\n\nafter\n', `"C:\\" selected ${name}, the Xonly template: "|X|keep|" (${JSON.stringify(await doc())})`);
+    await undo();
+    check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\|keep|\n\nafter\n', `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+  }
+  await open('SU/R5 space.md', 'para\n\n|a|b|\n|---|---|\n|New|y|\n\nafter\n');
+  await click(await cell('New')); await sleep(300);
+  await press('End'); await type(' '); await sleep(800); await type('York'); await sleep(200);
+  await undo();
+  await insert('Jersey');
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|New Jersey|y|\n\nafter\n', `after undoing "York", the Jersey template goes after the space: "|New Jersey|y|" (${JSON.stringify(await doc())})`);
+  await undo();
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|New |y|\n\nafter\n', `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
 });

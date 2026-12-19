@@ -230,3 +230,36 @@ The review of 0c76be79 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r4.md`) pred
 **Lines since 0c76be79:** `tables.ts` +9 / −5; `test-s1208-su.mjs` +22.
 
 **Not compared with Obsidian:** both expected results are plain text editing in a cell, and I kept the private session off while the gated suite ran, since a session running beside the suite is the likely cause of the test-geometry timing failures.
+
+## Review r5 fixes
+
+The review of 7ecf378b (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r5.md`) predicted, statically, that "Insert template" from the palette lost the cell bounds r4 keeps for typing. Both of its variants reproduced in the real app with real keys and the keyboard palette before any change (private sway, 7ecf378b's code).
+
+- **Case B variant.** Steps: in `|C:|keep|`, click the first cell, press End, type `\`, pause, type `dir`, press Ctrl+Z and Ctrl+A (the cell showed `C:\`). Then Ctrl+P, "Insert template", Xonly. The note saved `|X\|keep|`: `keep` was pulled into the first cell and the second was left empty.
+- **Case A variant.** Steps: in `|New|y|`, type a space, pause, type `York`, press Ctrl+Z (the cell showed `New ` with the caret at 4). Then insert a template whose body is `Jersey`. The note saved `|NewJersey |y|`.
+
+**Cause:** the command sees only the note's selection, and `cellInsertion` parsed the cell again from the row. Parsed again, `New ` loses its trailing space, and after `C:\` the cell runs on past the escaped pipe. The insertion then escaped that pipe for good.
+
+**Fix** (`tables.ts`):
+- Each time the cell editor syncs, the widget records the cell's bounds together with the note's document object. A document object is never modified (each edit makes a new one), so the record holds only while the note is unchanged.
+- `cellInsertion` uses those bounds when the selection lies inside them and the cell has text. Before, the palette took the keyboard and closed the cell, so its bounds were gone.
+- Otherwise it parses the row as before. That path still covers an empty cell, a short row's missing cell (r2, r3), the header after Ctrl+End, and cells never opened.
+- Escaping is unchanged: the cell's whole new text is escaped as one piece, so a real escaped pipe inside a cell (`a\|b`, r1) stays escaped.
+- The shared tail of `cellInsertion` moved into a small `insertion` helper used by both paths.
+- The first test run of this fix failed one check: `C:\` selected straight after typing the backslash, with no undo, still gave `X\|keep`. After typing, `sync` returns early when the cell editor already matches the note, so the bounds stayed recorded for the note text before the backslash. That early return now records the bounds too. I stopped that run during its full list (my own job, by process group) and reran everything after the change.
+
+**Now** (real app with real keys and the palette, and Chromium):
+- Case B: `|X|keep|`. In Chromium this holds both after the undo and when `C:\` is selected straight after typing the backslash, with no history.
+- Case A: `|New Jersey|y|`, with the cell still open and the caret after `Jersey`.
+- One Ctrl+Z restores `|C:\|keep|` and `|New |y|` respectively.
+
+**Tests:**
+- `test-s1208-su.mjs` has a new "Review r5" block covering both variants. They use real clicks and key events, a pause, Ctrl+Z, Ctrl+A and the palette, and check the exact row and one undo. The r4 direct-typing checks and the r3 redo checks stay.
+- With 7ecf378b's `tables.ts` swapped in, the three new palette checks fail (`|X\|keep|` twice, `|NewJersey |y|`) and 116 pass. The source was restored and compared.
+- New code: tsc exit 0, `test-s1208-su` 119 PASS, `test-s1208-ss` 100 PASS.
+- The full `npm test` list, run part by part (126 parts): only the known failures on main failed (test-r27a, test-r27g, test-canvas-notes, test-math). vitest passed 150 files and 2309 tests.
+- Tracked screenshots were restored after each job.
+
+**Real-app checks** (private sway, real keys and the keyboard palette, screenshots d34, d35): both variants before and after the fix, with one undo each, and the no-history variant after the early-return change.
+
+**Lines since 7ecf378b:** `tables.ts` +29 / −10; `test-s1208-su.mjs` +26.
