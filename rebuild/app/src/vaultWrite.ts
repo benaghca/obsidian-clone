@@ -203,6 +203,12 @@ const later: LaterJob[] = [];
 const sending = new Map<string, string>();
 /** The record behind each `sending` text, for pendingNote. */
 const sendingNotes = new Map<string, NoteHandoff>();
+/**
+ * Records a later write made from them has landed over (writeNoteFrom). A writer or an editor
+ * opening the note never starts from one again; one already out for replay finishes as a merge
+ * over its base (S1208 RY review r27).
+ */
+const passed = new WeakSet<NoteHandoff>();
 const sendingConfig = new Map<string, string>();
 /**
  * Replays a flush took out of the queues and has not seen settle, by durable key ("" for a
@@ -521,7 +527,8 @@ export function queuedCopy(vault: string, from: string): string | undefined {
 
 /** Queued text, or a recovery write that has left the queue but not finished. */
 export function authoritativeNote(vault: string, path: string): string | undefined {
-  return sending.get(noteKey(vault, path)) ?? notes.get(noteKey(vault, path))?.text;
+  const id = noteKey(vault, path), out = sendingNotes.get(id), queued = notes.get(id);
+  return (out && passed.has(out) ? undefined : sending.get(id)) ?? (queued && !passed.has(queued) ? queued.text : undefined);
 }
 
 /**
@@ -530,13 +537,26 @@ export function authoritativeNote(vault: string, path: string): string | undefin
  * would still replay: once a later write for the path was made, the replay skips the record, so
  * a writer must not start from it either; the note itself is newer (S1208 RY review r26).
  */
-export interface PendingNote { text: string; base?: string; expected?: DiskVersion; approved?: string[] }
+export interface PendingNote { text: string; base?: string; expected?: DiskVersion; approved?: string[]; /** The record, for writeNoteFrom. */ from?: unknown }
 export function pendingNote(vault: string, path: string): PendingNote | undefined {
   const id = noteKey(vault, path), at = pathGen(path);
-  const live = [sendingNotes.get(id), notes.get(id)].filter((job): job is NoteHandoff => job !== undefined && job.gen >= at);
+  const live = [sendingNotes.get(id), notes.get(id)].filter((job): job is NoteHandoff => job !== undefined && job.gen >= at && !passed.has(job));
   const job = live.sort((x, y) => y.gen - x.gen)[0];
   if (!job) return undefined;
-  return { text: job.text, ...(job.expected ? { expected: job.expected, ...(job.approved ? { approved: job.approved } : {}) } : job.base !== undefined ? { base: job.base } : {}) };
+  return { text: job.text, from: job, ...(job.expected ? { expected: job.expected, ...(job.approved ? { approved: job.approved } : {}) } : job.base !== undefined ? { base: job.base } : {}) };
+}
+
+/** A record a landed write was made from: never started from again, and dropped from the queue if still there. */
+function retireNote(job: NoteHandoff): void {
+  passed.add(job);
+  const id = noteKey(job.vault, job.path);
+  // Out for replay (it acknowledges itself), or a newer record has taken its place: left as it is.
+  if (notes.get(id) !== job) return;
+  notes.delete(id);
+  retireKey(job.key, owned.get(job), (body) => ({
+    ...body,
+    notes: (body.notes ?? []).filter((note) => !(note.vault === job.vault && note.path === job.path && (note.gen ?? 0) <= job.gen)),
+  }));
 }
 
 /** A .grove file's newest text still being handed off. Not for `obsidian/` names: see pendingObsidianEdits. */
@@ -1260,25 +1280,38 @@ async function mergeOnto(path: string, text: string, base: string, found: string
 }
 
 /**
- * A note's text written over `base`, the text it was made from. When the note no longer holds that
- * (another window saved it meanwhile), the changes are merged onto what it holds and written over
- * that, as a queued save's replay does (writeOverBase). Each try is submitted only as writeVaultNote
- * submits, and queued with its base when it can't be (S1208 RY review r26).
+ * A note's text made from `start`: pendingNote's record, or the note as read (`start.base`). It is
+ * that record's successor (S1208 RY review r26, r27).
+ * - Queued in the record's place, with its guards, when the vault can't take it now.
+ * - Else sent with the record's guards: a restore's condition, or over its base, merged onto the
+ *   note and sent again when another window changed it (as a queued save's replay does).
+ * - The record stays as it was until this lands: a write that fails leaves it to replay and to start
+ *   from. Once landed, the record is retired (retireNote).
+ * - A write sent doesn't advance the path's generation: a record another writer queued meanwhile
+ *   is newer, and still replays.
  */
-export async function writeVaultNoteOver(path: string, text: string, base: string, notify?: () => void, source = sourceVault()): Promise<"queued" | "sent"> {
-  base = editorForm(base);
+export async function writeNoteFrom(path: string, text: string, start: PendingNote, notify?: () => void, source = sourceVault()): Promise<"queued" | "sent"> {
+  const from = start.from as NoteHandoff | undefined, expected = start.expected, approved = expected ? start.approved : undefined;
+  let base = !expected && start.base !== undefined ? editorForm(start.base) : undefined;
   for (let tries = 0; ; tries++) {
-    try {
-      return await writeVaultNote(path, text, notify, undefined, source, undefined, undefined, undefined, base);
-    } catch (err) {
-      if (keptOtherVersion(err) !== null) {
-        try { notify?.(); } catch { /* written */ }
-        return "sent";
-      }
-      const found = changedSinceRead(err);
-      if (found === null || tries >= 4) throw err;
-      ({ text, base } = await mergeOnto(path, text, base, found));
+    if (!canSubmit(source, path)) {
+      rememberNote({ vault: source, path, text, gen: bumpPathGen(path), notify, key: STORE, ...(expected ? { expected, ...(approved ? { approved } : {}) } : base !== undefined ? { base } : {}) });
+      return "queued";
     }
+    try {
+      await track(expected ? sendNote(path, text, expected, source, approved) : base !== undefined ? api.writeNote(path, text, undefined, undefined, undefined, base) : api.writeNote(path, text));
+    } catch (err) {
+      // Written, with another writer's version kept beside it as a copy.
+      if (keptOtherVersion(err) === null) {
+        const found = base !== undefined ? changedSinceRead(err) : null;
+        if (found === null || tries >= 4) throw err;
+        ({ text, base } = await mergeOnto(path, text, base!, found));
+        continue;
+      }
+    }
+    if (from) retireNote(from);
+    try { notify?.(); } catch { /* the bytes landed; a listener can fail on its own */ }
+    return "sent";
   }
 }
 

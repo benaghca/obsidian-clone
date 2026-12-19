@@ -1,6 +1,6 @@
 import { Text } from "@codemirror/state";
 import { api } from "../api";
-import { onHandoffRetarget, pendingNote, writeVaultNote, writeVaultNoteOver, type PendingNote } from "../vaultWrite";
+import { onHandoffRetarget, pendingNote, writeNoteFrom, type PendingNote } from "../vaultWrite";
 import { onBackendRootChange, sourceVault } from "../vaultRoot";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { fileName } from "../paths";
@@ -107,10 +107,8 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
     if (!ws.editors.change(path, { changes, userEvent: `${TRACKED_EDIT}.property`, scrollIntoView: false })) throw Error(`Could not change ${fileName(path)}`);
     return;
   }
-  const text = doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), notify = () => ws.vault.written(path);
-  if (start!.expected) await writeVaultNote(path, text, notify, undefined, target.vault, start!.expected, target.vault, start!.approved);
-  else if (start!.base !== undefined) await writeVaultNoteOver(path, text, start!.base, notify, target.vault);
-  else await writeVaultNote(path, text, notify, undefined, target.vault);
+  // The queued record it started from stays until this lands or is queued in its place (S1208 RY review r27).
+  await writeNoteFrom(path, doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), start!, () => ws.vault.written(path), target.vault);
 }
 
 /**
