@@ -40,6 +40,16 @@ function linkPath(target: string, from: string | null, notes: NoteLike[], format
   return clash ? target : fileName(target);
 }
 
+/**
+ * Where a link to `target` resolves if it is written from the note at `from` as a rename writes it (`linkPath`
+ * in `style`), among `files` as they will be (null: nowhere). A link can land elsewhere: a folder named
+ * "Site%20A" is read as "Site A", and "plan.png" finds the note "plan.png.md" first (S1208 SV review r3).
+ */
+export function writtenLinkResolves(target: string, from: string, files: NoteLike[], style: LinkStyle): string | null {
+  const path = linkPath(target, from, files, style.format);
+  return resolveLink(style.wikilinks ? stripMd(path) : encodeDest(path), from, files);
+}
+
 /** Markdown destinations; renames can retain backslash-escaped parentheses. */
 export const encodeDest = (path: string, escaped = false) => path.replace(/%/g, "%25").replace(/ /g, "%20").replace(/\(/g, escaped ? "\\(" : "%28").replace(/\)/g, escaped ? "\\)" : "%29");
 

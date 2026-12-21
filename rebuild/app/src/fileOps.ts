@@ -17,7 +17,8 @@ import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveD
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
 import type { NoteRef } from "./editor/host";
-import { fileName, isNoteFile, isUnder, movedPath, parentDir, viewFileExt } from "./paths";
+import { fileName, isNoteFile, isUnder, movedPath, noteName, parentDir, viewFileExt } from "./paths";
+import { writtenLinkResolves } from "./links/internal";
 import type { OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
 import { conflictCopyStem } from "./editor/merge3";
@@ -234,13 +235,43 @@ export function renameError(ws: Workspace, path: string, newName: string, commit
   if (!ws.vault.isFolder(path) && !isNoteFile(path)) {
     if (/[#^[\]|]/.test(name)) return LINK_CHARS;
     // Grove's link lookup decodes "%20" and the like, so ![[Site%20plan.png]] would show "Site plan.png"
-    // (Obsidian reads it as written). A "%" without two hex digits after it is fine (S1208 SV review r2).
+    // (Obsidian reads it as written). Only a name the lookup would decode is refused: "50%" and "%e9" alone
+    // (not UTF-8, so read as written) are fine (S1208 SV review r2, r3).
     const escape = /%[0-9a-f]{2}/i.exec(name)?.[0];
-    if (escape) return `Links will not work with file names containing “${escape}”: links read it as an escaped character.`;
+    if (escape && decoded(name) !== name) return `Links will not work with file names containing “${escape}”: links read it as an escaped character.`;
   }
   const clash = to && fileAt(ws.vault, to);
   if (clash && clash.path !== path) return "There's already a file with the same name";
   return "";
+}
+
+/** `name` as the link lookup reads it (`bareTarget`): percent escapes decoded, unless they are not UTF-8. */
+function decoded(name: string): string {
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
+
+/**
+ * Refuse to move a file other than a note when the links a rename would write to it, from the notes that
+ * link there, would open another file or none: a folder named "Site%20A" is read as "Site A", and
+ * "plan.png" finds the note "plan.png.md" first. Checked against the files as they will be, before
+ * anything moves (S1208 SV review r3).
+ */
+async function linksFollow(ws: Workspace, from: string, to: string) {
+  if (ws.vault.isFolder(from) || isNoteFile(from)) return;
+  const sources = (await api.linkSources([from])).filter((src) => src !== from);
+  if (!sources.length) return;
+  const after = ws.vault.fileRefs().map((f) => (f.path === from ? { name: noteName(to), path: to } : f));
+  for (const src of sources) {
+    const lands = writtenLinkResolves(to, src, after, ws.linkStyle());
+    if (lands === to) continue;
+    throw new Error(lands
+      ? `Links to “${fileName(from)}” would open “${lands}” at “${to}”, so it was not moved there.`
+      : `Links to “${fileName(from)}” would not find it at “${to}”, so it was not moved there.`);
+  }
 }
 
 /** Rename a file (keeping its folder and extension) or a folder. */
@@ -248,7 +279,9 @@ export async function renameFile(ws: Workspace, path: string, newName: string) {
   const problem = renameError(ws, path, newName, true);
   if (problem) throw new Error(problem);
   const { to } = renameTarget(ws, path, newName);
-  if (to) await relocate(ws, path, to);
+  if (!to) return;
+  await linksFollow(ws, path, to);
+  await relocate(ws, path, to);
 }
 
 /** Move a note or folder into another folder ("" for the vault root). */
@@ -260,7 +293,14 @@ export async function moveFile(ws: Workspace, path: string, folder: string) {
   const to = folder ? `${folder}/${name}` : name;
   const clash = pathTaken(ws.vault, to);
   const ext = isDir ? "" : /\.[^.]+$/.exec(name)?.[0] ?? "";
-  await relocate(ws, path, clash ? freeName(ws, to.slice(0, to.length - ext.length), ext, true) : to);
+  const dest = clash ? freeName(ws, to.slice(0, to.length - ext.length), ext, true) : to;
+  try {
+    await linksFollow(ws, path, dest);
+  } catch (err) {
+    notice([(err as Error).message], 8000); // the move prompt and a drag only log a failed move
+    throw err;
+  }
+  await relocate(ws, path, dest);
 }
 
 // A move waits for note writes already sent, and a link update holds its next

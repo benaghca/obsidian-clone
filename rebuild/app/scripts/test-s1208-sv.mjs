@@ -56,6 +56,11 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
     await api.createNote('SV/pic.png', 'not really a picture');
     await api.createNote('SV/Gallery.md', 'Shot:\n\n![[pic.png|200]]\n');
     await api.createNote('SV/Site plan.png', 'the site plan, another picture');
+    await api.createNote('R3/Site%20A/r3photo.png', 'the first picture');
+    await api.createNote('R3/Site A/plan.png', 'the second picture');
+    await api.createNote('R3/shot.png', 'a third picture');
+    await api.createNote('R3/plan2.png.md', 'A note whose name ends in .png.\n');
+    await api.createNote('R3/Gallery.md', 'One: ![[r3photo.png|200]]\n\nTwo: ![[shot.png|120]]\n');
     await api.createNote('SV/Board.canvas', BOARD);
     await ws.vault.refreshFiles();
     await ws.vault.refreshLinks();
@@ -165,6 +170,60 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
     check(note.includes('![[picture.png|200]]') && shown && resolved === 'SV/picture.png',
       `its embed follows as ![[picture.png|200]] and shows that picture (${JSON.stringify({ note, shown, resolved })})`);
   } else await closeMenu();
+
+  // r3: a clean name whose rewritten link would open another file. Renaming "R3/Site%20A/r3photo.png" to plan.png
+  // gives it the name of "R3/Site A/plan.png", so the link names the folder: ![[R3/Site%20A/plan.png]], read
+  // as "Site A". Renaming "shot.png" to plan2.png gives ![[plan2.png]], which finds the note "plan2.png.md".
+  // Both are refused before anything moves, with the file the link would open named.
+  const r3 = () => run(async () => (await import('/src/api.ts')).api.readNote('R3/Gallery.md'));
+  const r3Before = await r3();
+  const reveal = async (path) => {
+    const parts = path.split('/');
+    for (let i = 1; i < parts.length; i++) {
+      const folder = parts.slice(0, i).join('/'), child = parts.slice(0, i + 1).join('/');
+      if (!(await run((sel) => !!document.querySelector(sel), row(folder)))) return;
+    if (!(await run((sel) => !!document.querySelector(sel), row(child)))) await click(row(folder));
+      await until(() => run((sel) => !!document.querySelector(sel), row(child)));
+    }
+    await run((sel) => document.querySelector(sel)?.scrollIntoView({ block: 'center' }), row(path));
+    await sleep(300);
+  };
+  const refusedRename = async (path, name) => {
+    await reveal(path);
+    if (!(await run((sel) => !!document.querySelector(sel), row(path)))) return 'no such file';
+    await click(row(path), 'right');
+    await until(() => run(() => !!document.querySelector('.menu')));
+    if (!(await clickItem('Rename...'))) { await closeMenu(); return 'no Rename'; }
+    await until(() => run(() => !!document.activeElement?.closest('.tree-item-inner[contenteditable="plaintext-only"]')));
+    await chord('a');
+    await type(name);
+    await press('Enter');
+    await sleep(800);
+    const said = await run(() => document.querySelector('.nav-files .rename-error')?.textContent ?? '');
+    // Close a refused field; a rename that went ahead may be asking whether to update links.
+    if (await run(() => !!document.querySelector('.nav-files .tree-item-inner[contenteditable="plaintext-only"]'))) {
+      await press('Escape');
+      await sleep(300);
+    }
+    return said;
+  };
+  const said1 = await refusedRename('R3/Site%20A/r3photo.png', 'plan.png');
+  check(said1.includes('would open “R3/Site A/plan.png”') && (await exists('R3/Site%20A/r3photo.png')) && !(await exists('R3/Site%20A/plan.png')) && (await r3()) === r3Before,
+    `renaming "Site%20A/r3photo.png" to plan.png beside "Site A/plan.png" is refused, file and embed unchanged (${JSON.stringify({ said1, note: await r3() })})`);
+  const said2 = await refusedRename('R3/shot.png', 'plan2.png');
+  check(said2.includes('would open “R3/plan2.png.md”') && (await exists('R3/shot.png')) && !(await exists('R3/plan2.png')) && (await r3()) === r3Before,
+    `renaming "shot.png" to plan2.png beside the note "plan2.png.md" is refused, file and embed unchanged (${JSON.stringify({ said2, note: await r3() })})`);
+  // The same folder with a name of its own: the shortest link leaves the folder out, so the rename goes ahead.
+  const said3 = await refusedRename('R3/Site%20A/r3photo.png', 'site photo.png');
+  await until(async () => {
+    const at = await center('.modal-container button.mod-cta');
+    if (at) await click(at);
+    return (await r3()).includes('site photo.png');
+  }, 100);
+  const r3After = await r3();
+  const lands = await run(async () => (await import('/src/links/internal.ts')).resolveLink('site photo.png', 'R3/Gallery.md', ws.vault.fileRefs()));
+  check(!said3 && (await exists('R3/Site%20A/site photo.png')) && r3After.includes('![[site photo.png|200]]') && lands === 'R3/Site%20A/site photo.png',
+    `renaming it to a name of its own in the same folder goes ahead, and its embed opens it (${JSON.stringify({ said3, note: r3After, lands })})`);
 
   // ---- 3. Ctrl+A on a board.
   await run(() => ws.open('SV/Board.canvas'));

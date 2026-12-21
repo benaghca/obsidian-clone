@@ -133,6 +133,10 @@ These are also in the findings file.
    - Obsidian reads a wikilink as written. Grove's own Rust index decodes only Markdown links.
    - So a file that already has such a name, or a note renamed to one, still resolves to the decoded name. For example, `[[A%20B]]` opens `A B.md` if that exists.
    - Review r2 refuses such names when an attachment, base, board or drawing is renamed. The lookup itself is unchanged, because changing it touches every link resolution.
+8. **The picture view stretches a small picture.**
+   - Steps: open a 240×160 PNG in its own tab.
+   - It is drawn at its own width but the pane's full height (`r3-f13`).
+   - Seen during review r3. SV did not touch the picture view, so it is logged here, not fixed.
 
 No item fell into SU's, RY's, SF's, SQ's or SN's files. S2 was not touched.
 
@@ -298,3 +302,92 @@ Net line change for r2: app code +7 −1. Tests: +37 −1.
 ### Cleanup
 
 Stopped, each by pid: Obsidian (its own process group), Grove (`session.sh quit`), sway and vinput (`session.sh down`), and Vite. Port 1490 is free.
+
+## Review r3 fixes
+
+The review (`REVIEW_SV_r3.md`) found two should-fixes and one nit. Both should-fixes had the same cause: a rename or move could rewrite a working link so that it opened a different file, although the new name was clean.
+
+### 1 and 2. A rewritten link could open another file (should-fixes)
+
+**Reproduced first, with real clicks and keys**, on r2's `fileOps.ts` (51821956), in the private headless sway with the debug app. The scratch vault was `/tmp/grove-s1208-sv-r3vault`:
+- three solid pictures: red `Site%20A/r3photo.png`, green `Site A/plan.png` and blue `shot.png`;
+- the note `plan2.png.md`;
+- `Gallery.md`, with `![[r3photo.png|200]]` and `![[shot.png|120]]`.
+
+Shortest links were on (the default).
+
+1. **To a note (finding 2).**
+   - Right-click `shot.png`, Rename..., Ctrl+A, type `plan2.png`, Enter, then Update.
+   - The file became `plan2.png` and the embed `![[plan2.png|120]]`.
+   - Grove's lookup tries `plan2.png.md` first, so Gallery showed "“plan2.png” could not be loaded." in place of the blue picture (`r3-b05`).
+2. **Through an escaped folder (finding 1).**
+   - Expand `Site%20A`, right-click `r3photo.png`, Rename..., Ctrl+A, type `plan.png`, Enter, then Update.
+   - The file became `Site%20A/plan.png`. Its name now clashed with `Site A/plan.png`, so the updater wrote the path: `![[Site%20A/plan.png|200]]`.
+   - The lookup read that as `Site A/plan.png`, and Gallery showed the green picture in place of the red one (`r3-b09`).
+   - No escape was typed.
+
+The vault was then reset from its pristine copy.
+
+**Fix.** `fileOps.ts` +45 −5, `links/internal.ts` +10.
+- **The check.** Before a file other than a note or folder is renamed or moved, `linksFollow` asks the backend which notes link to it (`api.linkSources`). For each one, it works out the link a rename would write there, with the files as they will be after the move. That link is the updater's own `linkPath` in the vault's link style, wikilink or Markdown. It then resolves that link with `resolveLink`, the lookup Live Preview uses.
+  - If any such link would open another file, or none, nothing moves.
+  - The message names both files: "Links to “r3photo.png” would open “Site A/plan.png” at “Site%20A/plan.png”, so it was not moved there."
+- **Where the message shows.** A rename shows it under the name in the explorer field, which stays open. A move from "Move file to..." or a drag shows it in a notice: those callers only log a failed move, so before this a refusal there would have been silent.
+- **New export.** `links/internal.ts` adds `writtenLinkResolves`, which reuses `linkPath` and `resolveLink` and writes nothing.
+- **Unaffected.** A file nobody links to is not checked. A `%` in a parent folder is not refused as such: a shortest link that is unique leaves the folder out and still opens the file, so that rename goes ahead.
+- **Cost.** One more read-only `link_sources` call per attachment rename or move. Notes and folders are as before.
+
+**Real-app re-check** (fixed code; same vault reset; `r3-f01`–`r3-f12`):
+- **`r3photo.png` → `plan.png`:** refused with the message above (`r3-f03`). Files and Gallery unchanged.
+- **`shot.png` → `plan2.png`:** refused with "Links to “shot.png” would open “plan2.png.md” at “plan2.png”…" (`r3-f06`). Files and Gallery unchanged.
+- **The safe case:** `r3photo.png` → `site photo.png` in the same `Site%20A` folder went ahead after Update. Gallery reads `![[site photo.png|200]]` and still shows the red picture (`r3-f09`).
+- **A move:**
+  - First, a green `Site A/shot.png` was added beside the root `shot.png`.
+  - Then: right-click the root `shot.png`, Move file to..., type `Site%20A`, Enter.
+  - A notice said "Links to “shot.png” would open “Site A/shot.png” at “Site%20A/shot.png”, so it was not moved there." Nothing moved, and Gallery still showed the blue picture (`r3-f12`).
+- **Obsidian:** not re-run for r3. The machine rebooted between sessions and cleared `/tmp`, including the private Obsidian profile. Grove's refusals write nothing, so files stay in Obsidian's format.
+
+**Regression tests.**
+- **`test-s1208-sv.mjs`** (+59): an `R3/` set in the mock vault. `R3/Site%20A/r3photo.png` and `R3/Site A/plan.png` hold different text. There are also `R3/shot.png`, the note `R3/plan2.png.md`, and `R3/Gallery.md` with both embeds. Each check is a real right-click, Rename..., Ctrl+A, typing and Enter:
+  - `r3photo.png` → `plan.png` is refused naming `R3/Site A/plan.png`, with the file and the note unchanged;
+  - `shot.png` → `plan2.png` is refused naming `R3/plan2.png.md`, with the file and the note unchanged;
+  - `r3photo.png` → `site photo.png` goes ahead, the note reads `![[site photo.png|200]]`, and `resolveLink` gives `R3/Site%20A/site photo.png`.
+- **`fileOps.test.ts`**:
+  - "an attachment rename whose rewritten links would open another file is refused": the two-folder case, the `plan.png.md` case, and the safe shortest-link case in a `Site%20A` folder, which renames;
+  - "an attachment move … is refused": absolute links into `Site%20A` beside `Site A/pic.png`, shortest links with a clashing name, and a unique name that moves.
+- **Existing test changed:** the drawing-rename test now gets two `linkSources` answers, because the check asks before the rename does, and a `linkStyle`.
+
+### 3. The `%XX` rule names only what the lookup decodes (nit)
+
+`renameError` now refuses an escape only if `decodeURIComponent` would change the name, as `bareTarget` reads it.
+- A lone `%e9` (not UTF-8, so read as written) is now allowed.
+- `%20`, `%2F` and `caf%C3%A9` are still refused.
+- Plain `50%` and `100%` stay allowed.
+
+The unit test now covers `caf%C3%A9.png` (refused) and `x%e9y.png` (allowed).
+
+### Runs (all through gheavy)
+
+| Run | Result |
+|---|---|
+| `tsc --noEmit` | exit 0 |
+| `vitest` `fileOps.test.ts` + `src/shell` + `src/links` | 28 files, 210 tests passed |
+| `test-s1208-sv.mjs` (fixed) | 20 of 20 passed, exit 0 |
+| `vitest` `fileOps.test.ts`, 51821956's `fileOps.ts` | the r2 `%XX` test (its new `%e9` case) and both r3 tests fail; 13 others pass |
+| `test-s1208-sv.mjs`, 51821956's `fileOps.ts` | the 3 new checks fail: neither rename is refused, and the safe step finds its file gone |
+
+Earlier runs of the new browser checks failed because of the test, not the fix:
+- **Fixture names:** R3's `pic.png` and `photo.png` were already the names of other files in the mock vault, so the embeds resolved elsewhere. They were renamed to `r3photo.png`.
+- **Escape:** the helper pressed Escape after every Enter, which dismissed the "Update links?" question. It now does so only while the field is still open.
+- **Killed while waiting:** two gheavy waits were killed while waiting for the lock (exit 143), so nothing ran in them.
+
+The final runs above are the 2026-12-20 ones.
+
+- **Full suite:** not rerun for r3. The change is the pre-move check in `fileOps` and its tests. The tests on that path, plus `src/links` and `src/shell`, were run.
+- **Tracked files:** no tracked screenshot or fixture was rewritten.
+
+Net line change for r3: app code +55 −5. Tests: +112 −3.
+
+### Cleanup
+
+Stopped, each by pid: Grove (`session.sh quit`), sway and vinput (`session.sh down`), and Vite. Port 1490 is free. A `grove` process from SU's build was running and was left alone. Scratch is in `/tmp/grove-s1208-sv-*`.
