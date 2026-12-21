@@ -342,16 +342,19 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     over another file: the bytes read when the version was tied, never read again, so a record
     rewritten after the check never dates it. A time it lacked stays absent. The version goes in
     last, never over another file. Then the version and its times are checked to be the very
-    files put there; a time record another program put in the slot meanwhile, with no version of
-    its own, breaks that, and the incoming version is kept whole as a numbered kept file.
+    files put there, still holding the bytes that were tied to the version; a time record another
+    program put in the slot meanwhile, or rewrote in place, with no version of its own, breaks
+    that, and the incoming version is kept whole as a numbered kept file.
     When any step fails, a pending version found in the slot by then, which may stand beside the
     incoming times or without its own, is kept whole as a numbered kept file; with none, the
-    incoming times placed are retired. The merge reports the error, and the marker goes only once
-    that is done. While the marker is there (a stop part way, or a cleanup that failed), nothing
-    dates, expires or evicts a version in that slot: the next maintenance pass or save keeps it
-    whole as a numbered kept file, whatever its times say, or retires the times when there is no
-    version, and only then removes the marker. A time record another program changes after the
-    marker is gone is beyond what a merge can see, as for any pending version.
+    incoming times placed are retired; when whether the slot holds a version cannot be told, it
+    stays marked. The merge reports the error, and the marker goes only once that is done. While
+    the marker is there (a stop part way, or a cleanup that failed), or whether it is there cannot
+    be told (a lookup that fails), nothing dates, expires or evicts a version in that slot, and a
+    save keeps it whole before writing: the next maintenance pass or save that can tell keeps it
+    whole as a numbered kept file, whatever its times say, or retires the times when there is
+    surely no version, and only then removes the marker. A time record another program changes
+    after the marker is gone is beyond what a merge can see, as for any pending version.
     When a move fails, each claim still there is kept whole as a numbered kept file before
     the merge reports the error. It never goes back to the pending slot, because its records may
     have been rewritten since they were checked. A claim found later was left by a stop part way,
@@ -408,9 +411,10 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     newest snapshot stood in, however old it was. When that older snapshot is the newest one, it
     is renamed up to the capture's number (or the next free one) instead of copied, so the text
     takes one place in the budget, as on main, and a second copy never pushes other text out.
-    When a snapshot cannot be read just after that rename, the pending version is kept whole as
-    a numbered kept file, outside the list and the budget, rather than listed a second time; a
-    merge keeps the new history's displaced version whole the same way.
+    When a snapshot it checks cannot be looked up or read, before that rename or just after it
+    (the number it moved to is checked directly), the pending version is kept whole as a numbered
+    kept file, outside the list and the budget, rather than listed a second time; a merge keeps
+    the new history's displaced version whole the same way.
     The note's recording clock is set only when the newest snapshot holds other text, as on main,
     so a version kept for retention never delays the next save. A save that writes a Linux pending version
     first writes and syncs the text, its due time and its capture time as temporary files, and

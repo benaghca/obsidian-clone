@@ -697,7 +697,7 @@ fn record_locked(
     // (an earlier build's body with a due time alone is still dated by it). Keeping it changes no
     // timing: this save is timed by the clock, as on main.
     // Review r38: a body a merge may have left beside its times is kept whole the same way.
-    if marked(&note) {
+    if mark_state(&note) != Ok(false) {
         if let Err(err) = recover_merge(&note) {
             eprintln!("file recovery: {err}");
         }
@@ -705,7 +705,7 @@ fn record_locked(
     }
     let mut held_back = false;
     if note.classify(OsStr::new("pending.snap")).ok() == Some(Kind::File)
-        && (marked(&note)
+        && (mark_state(&note) != Ok(false)
             || !(matches!(pending_captured(&note, policy.interval_ms), Ok(Some(_)))
                 && read_clock_file(&note, "pending.due").ok().flatten().is_some()))
     {
@@ -2520,49 +2520,78 @@ fn find_since(dir: &Dir, at: u64, content: &[u8]) -> Result<Option<(std::ffi::Os
     Ok(None)
 }
 
-/// Linux (S1208 SF review r23, r37): whether a snapshot of `dir` numbered `at` or later holds
-/// exactly `content` ([`find_since`]), once the newest snapshot is moved up to `at` (or the first
+/// Linux (S1208 SF review r23, r37 to r39): whether a snapshot of `dir` numbered `at` or later holds
+/// exactly `content`, once the newest snapshot is moved up to `at` (or the first
 /// free number after it) when it holds `content` but is older. So a text main would not publish
 /// again, because the newest snapshot holds it, is listed from its later capture without a second
 /// copy that could push distinct history out of the budget. The move is a rename, never over
 /// another file; a newest snapshot replaced in between moves as it is, and the answer is then
-/// `false`. After a move, a snapshot that cannot be opened or read is an error, never taken for one
-/// that holds other text (review r38): the caller then keeps what it holds, rather than listing a
-/// second copy that could push distinct history out.
+/// `false`. A snapshot that cannot be looked up, opened or read is an error, never taken for one
+/// that holds other text (review r38, r39), before the move as well as after it, which checks the
+/// very number it moved to ([`move_free_at`]): the caller then keeps what it holds, rather than
+/// listing a second copy that could push distinct history out.
 #[cfg(not(windows))]
 fn listed_from(dir: &Dir, at: u64, content: &[u8]) -> Result<bool, String> {
-    if find_since(dir, at, content)?.is_some() {
-        return Ok(true);
+    let ids = snap_ids_strict(dir)?;
+    for &id in ids.iter().rev().take_while(|id| **id >= at) {
+        if snap_strict(dir, id, content)? == Some(true) {
+            return Ok(true);
+        }
     }
-    let Some(newest) = snap_ids(dir)?.last().map(|id| std::ffi::OsString::from(format!("{id}.snap"))) else {
-        return Ok(false);
-    };
-    if bytes_of(dir, &newest).as_deref() != Some(content) {
+    let Some(&newest) = ids.last() else { return Ok(false) };
+    if snap_strict(dir, newest, content)? != Some(true) {
         return Ok(false);
     }
     #[cfg(test)]
     crate::fsutil::fire_step("newest-moving", Path::new(""));
-    move_free(dir, &newest, dir, at, ".snap")?;
+    let id = move_free_at(dir, OsStr::new(&format!("{newest}.snap")), dir, at, ".snap")?;
     #[cfg(test)]
     crate::fsutil::fire_step("newest-moved", Path::new(""));
-    let found = (|| {
-        for id in snap_ids(dir)?.into_iter().rev().take_while(|id| *id >= at) {
-            let name = format!("{id}.snap");
-            let file = match dir.open_file(OsStr::new(&name)) {
-                Ok(file) => file,
-                Err(err) if is_missing(&err) => continue,
-                Err(err) => return Err(format!("{} could not be read ({})", path_in(dir, &name), map_io(err))),
-            };
-            let len = file.metadata().map_err(|err| format!("{} could not be read ({})", path_in(dir, &name), map_io(err)))?.len();
-            if len == content.len() as u64 && read_held_capped(&file, DEFAULT_MAX_NOTE_BYTES)? == content {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    })();
+    let found = match snap_strict(dir, id, content) {
+        Ok(Some(holds)) => Ok(holds),
+        Ok(None) => Err(format!("{} is gone just after a move", path_in(dir, &format!("{id}.snap")))),
+        Err(err) => Err(err),
+    };
     #[cfg(test)]
     crate::fsutil::fire_step("newest-checked", Path::new(""));
     found
+}
+
+/// Linux (S1208 SF review r39): the ids of `dir`'s numbered snapshots, strictly: a name whose
+/// lookup fails is an error, never skipped as [`snap_ids`] skips it.
+#[cfg(not(windows))]
+fn snap_ids_strict(dir: &Dir) -> Result<Vec<u64>, String> {
+    let mut ids = Vec::new();
+    for name in dir.entries().map_err(map_io)? {
+        let Some(id) = name.to_string_lossy().strip_suffix(".snap").and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if lookup(dir, &name)? == Some(Kind::File) {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// Linux (S1208 SF review r39): whether `{id}.snap` of `dir` holds exactly `content`; `None` when
+/// there is no file there. A lookup, open or read that fails is an error, never a mismatch.
+#[cfg(not(windows))]
+fn snap_strict(dir: &Dir, id: u64, content: &[u8]) -> Result<Option<bool>, String> {
+    let name = format!("{id}.snap");
+    let failed = |err: io::Error| format!("{} could not be read ({})", path_in(dir, &name), map_io(err));
+    if lookup(dir, OsStr::new(&name))? != Some(Kind::File) {
+        return Ok(None);
+    }
+    let file = match dir.open_file(OsStr::new(&name)) {
+        Ok(file) => file,
+        Err(err) if is_missing(&err) => return Ok(None),
+        Err(err) => return Err(failed(err)),
+    };
+    if file.metadata().map_err(failed)?.len() != content.len() as u64 {
+        return Ok(Some(false));
+    }
+    Ok(Some(read_held_capped(&file, DEFAULT_MAX_NOTE_BYTES)? == content))
 }
 
 /// Linux (S1208 SF review r16, r18): `content` as a snapshot of `dir` at the first free number
@@ -2610,6 +2639,14 @@ fn flush_after(dir: &Dir, path: &str) {
 /// goes to a [`KEPT`] file of `to`, never removed.
 #[cfg(not(windows))]
 fn move_free(dir: &Dir, name: &OsStr, to: &Dir, from: u64, ext: &str) -> Result<(), String> {
+    move_free_at(dir, name, to, from, ext).map(drop)
+}
+
+/// Linux (S1208 SF review r39): [`move_free`], answering the number now holding the file: the
+/// `{id}{ext}` it went to, or, when it was already at a taken `{id}{ext}` (and went on to a kept
+/// file), that number.
+#[cfg(not(windows))]
+fn move_free_at(dir: &Dir, name: &OsStr, to: &Dir, from: u64, ext: &str) -> Result<u64, String> {
     let mut id = from;
     loop {
         let target = format!("{id}{ext}");
@@ -2623,12 +2660,13 @@ fn move_free(dir: &Dir, name: &OsStr, to: &Dir, from: u64, ext: &str) -> Result<
                 }
                 flush_after(to, &path);
                 flush_after(dir, &path);
-                return Ok(());
+                return Ok(id);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists && id < u64::MAX => {
                 let here = ident_at(dir, name);
                 if ext != KEPT && here.is_some() && ident_at(to, OsStr::new(&target)) == here {
-                    return move_free(dir, name, to, id, KEPT);
+                    move_free(dir, name, to, id, KEPT)?;
+                    return Ok(id);
                 }
                 id += 1;
             }
@@ -2644,10 +2682,14 @@ fn expire_tree(dir: &Dir, cutoff: u64, interval_ms: u64) -> Result<(), String> {
     // A body whose times cannot be read is not expired (S1208 SF review r20): promotion keeps it
     // whole (review r22). Nor is one a merge may have left beside its times (review r38): it is
     // kept whole first, or, while it cannot be, left undated.
-    if let Err(err) = recover_merge(dir) {
-        eprintln!("file recovery: {err}");
-    }
-    if dir.classify(OsStr::new("pending.snap")).ok() == Some(Kind::File) && !marked(dir) {
+    let settled = match recover_merge(dir) {
+        Ok(()) => mark_state(dir) == Ok(false),
+        Err(err) => {
+            eprintln!("file recovery: {err}");
+            false
+        }
+    };
+    if settled && dir.classify(OsStr::new("pending.snap")).ok() == Some(Kind::File) {
         if pending_captured(dir, interval_ms).ok().flatten().is_some_and(|at| at < cutoff) {
             clear_pending(dir)?;
         }
@@ -2914,7 +2956,7 @@ fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>) -> Result<(), Strin
         // promotion keeps it whole (S1208 SF review r20 to r22): nothing dates it, so nothing may
         // evict it.
         let (id, kind) = match pending_captured(dir, 0).ok().flatten() {
-            Some(id) if !marked(dir) => (id, ChargeKind::Pending),
+            Some(id) if mark_state(dir) == Ok(false) => (id, ChargeKind::Pending),
             _ => (u64::MAX, ChargeKind::Leftover),
         };
         out.push(Charge { rel: rel.to_string(), id, bytes, kind });
@@ -3612,11 +3654,28 @@ fn record_of(dir: &Dir, name: &OsStr) -> Result<Option<Vec<u8>>, ()> {
 #[cfg(not(windows))]
 const MERGING: &str = "pending.merge";
 
-/// Linux (S1208 SF review r38): whether `dir`'s slot carries a merge's marker ([`MERGING`]), so
-/// that no time record beside its body can be trusted to date it.
+/// Linux (S1208 SF review r39): what is at `name` in `dir`, `Ok(None)` only when nothing is there.
+/// A lookup that fails is `Err`, never taken for absence.
 #[cfg(not(windows))]
-fn marked(dir: &Dir) -> bool {
-    dir.classify(OsStr::new(MERGING)).ok() == Some(Kind::File)
+fn lookup(dir: &Dir, name: &OsStr) -> Result<Option<Kind>, String> {
+    let failed = |why: String| format!("{} could not be looked up ({why})", path_in(dir, &name.to_string_lossy()));
+    #[cfg(test)]
+    if LOOKUP_FAULTS.with(|faults| faults.borrow().iter().any(|fault| OsStr::new(fault) == name)) {
+        return Err(failed("a test fault".into()));
+    }
+    match dir.classify(name) {
+        Ok(kind) => Ok(Some(kind)),
+        Err(err) if is_missing(&err) => Ok(None),
+        Err(err) => Err(failed(map_io(err))),
+    }
+}
+
+/// Linux (S1208 SF review r38, r39): whether `dir`'s slot carries a merge's marker ([`MERGING`]),
+/// so that no time record beside its body can be trusted to date it. Anything at that name counts.
+/// `Err` when that cannot be told (review r39): callers then treat the slot as marked.
+#[cfg(not(windows))]
+fn mark_state(dir: &Dir) -> Result<bool, String> {
+    Ok(lookup(dir, OsStr::new(MERGING))?.is_some())
 }
 
 /// Linux (S1208 SF review r38): a merge's marker ([`MERGING`]) found in `dir` means a merge stopped,
@@ -3624,22 +3683,32 @@ fn marked(dir: &Dir) -> bool {
 /// one another program put there) may stand beside the merge's times, or beside none of its own.
 /// Nothing dates it: it is kept whole under a numbered kept name ([`keep_undated`]), whatever its
 /// times say. With no body, the slot's time records are retired. The marker goes only once that is
-/// done; until then nothing dates, expires or evicts the body ([`marked`]).
+/// done; until then nothing dates, expires or evicts the body ([`mark_state`]). A lookup that fails,
+/// of the marker, the body or a record, leaves everything as it is (review r39), for the next pass.
 #[cfg(not(windows))]
 fn recover_merge(dir: &Dir) -> Result<(), String> {
-    if !marked(dir) {
+    if !mark_state(dir)? {
         return Ok(());
     }
     let slot = OsStr::new("pending.snap");
-    if dir.classify(slot).ok() == Some(Kind::File) {
-        keep_undated(dir)?;
-        if dir.classify(slot).ok() == Some(Kind::File) {
-            return Err(format!("a pending version stays at {} beside a merge's times", path_in(dir, "pending.snap")));
+    match lookup(dir, slot)? {
+        Some(Kind::File) => {
+            keep_undated(dir)?;
+            if lookup(dir, slot)?.is_some() {
+                return Err(format!("a pending version stays at {} beside a merge's times", path_in(dir, "pending.snap")));
+            }
         }
-    } else {
-        for name in ["pending.at", "pending.due"].map(OsStr::new) {
-            if let Some(held) = ident_at(dir, name) {
+        Some(_) => return Err(format!("{} is not a file, so the slot stays marked", path_in(dir, "pending.snap"))),
+        None => {
+            for name in ["pending.at", "pending.due"].map(OsStr::new) {
+                if lookup(dir, name)?.is_none() {
+                    continue;
+                }
+                let held = ident_at(dir, name).ok_or_else(|| format!("{} could not be looked up", path_in(dir, &name.to_string_lossy())))?;
                 drop_name(dir, name, held).map_err(map_io)?;
+                if lookup(dir, name)?.is_some() {
+                    return Err(format!("a time record stays at {} beside a marked slot", path_in(dir, &name.to_string_lossy())));
+                }
             }
         }
     }
@@ -3794,13 +3863,14 @@ fn merge_pending_body(src: &Dir, dst: &Dir) -> Result<(), String> {
 /// - the marker is put in, and the slot's time records retired, each only while it is the file read
 ///   ([`drop_name`]); one that stays (put there meanwhile) fails the merge;
 /// - the incoming times go in without replacing a file, then the body, never over another file;
-/// - the body and the records are then checked to be the very files put there (or, for a record
-///   the body lacked, still absent). A record another program put there meanwhile breaks that tie,
-///   and the incoming body is kept whole ([`keep_undated`]).
+/// - the body and the records are then checked to be the very files put there, holding the bytes
+///   tied to the body (review r39), or, for a record the body lacked, surely absent. A record
+///   another program put there meanwhile, or rewrote in place, breaks that tie, and the incoming
+///   body is kept whole ([`keep_undated`]).
 ///
 /// When a step fails, a body found in the slot by then may stand beside the incoming times: it is
-/// kept whole; with none, the incoming times placed are retired. The marker goes only once that is
-/// done. The claim in `src` is settled by the caller. `src`'s records are retired with the rest of
+/// kept whole; with surely none, the incoming times placed are retired; a slot whose state cannot
+/// be told stays marked (review r39). The marker goes only once that is done. The claim in `src` is settled by the caller. `src`'s records are retired with the rest of
 /// its times ([`merge_dirs`]).
 #[cfg(not(windows))]
 fn take_slot(src: &Dir, dst: &Dir, mine: &Claimed) -> Result<(), String> {
@@ -3844,11 +3914,18 @@ fn take_slot(src: &Dir, dst: &Dir, mine: &Claimed) -> Result<(), String> {
         src.rename_noreplace_to(OsStr::new(CLAIM), dst, slot).map_err(map_io)?;
         let tied = body.is_some()
             && ident_at(dst, slot) == body
+            && record_of(dst, slot) == Ok(Some(mine.bytes.clone()))
             && records.into_iter().zip([&mine.records[1], &mine.records[0]]).all(|(name, record)| {
                 let here = ident_at(dst, OsStr::new(name));
+                // The very file put there, still holding the bytes tied to the body (review r39:
+                // a record rewritten in place keeps its identity, not its bytes).
                 match record {
-                    Some(_) => here.is_some() && placed.iter().any(|(placed, held)| *placed == name && Some(*held) == here),
-                    None => here.is_none() && dst.classify(OsStr::new(name)).is_err(),
+                    Some(_) => {
+                        here.is_some()
+                            && placed.iter().any(|(placed, held)| *placed == name && Some(*held) == here)
+                            && record_of(dst, OsStr::new(name)) == Ok(record.clone())
+                    }
+                    None => lookup(dst, OsStr::new(name)) == Ok(None),
                 }
             });
         if tied {
@@ -3857,13 +3934,19 @@ fn take_slot(src: &Dir, dst: &Dir, mine: &Claimed) -> Result<(), String> {
             Err(format!("a time record beside the pending version at {} changed during the merge", path_in(dst, "pending.snap")))
         }
     })();
-    let found = result.is_err() && dst.classify(slot).ok() == Some(Kind::File);
-    let settled = match &result {
-        Ok(()) => Ok(()),
-        Err(_) if found => keep_undated(dst).and_then(|()| {
-            if dst.classify(slot).ok() == Some(Kind::File) { Err(taken()) } else { Ok(()) }
+    // A body in the slot by then is kept whole; only a slot known to be empty has the incoming
+    // times retired, and a slot whose state cannot be told stays marked (review r39).
+    let state = if result.is_err() { lookup(dst, slot) } else { Ok(None) };
+    let found = matches!(state, Ok(Some(_)));
+    let settled = match (&result, state) {
+        (Ok(()), _) => Ok(()),
+        (Err(_), Ok(Some(Kind::File))) => keep_undated(dst).and_then(|()| match lookup(dst, slot)? {
+            None => Ok(()),
+            Some(_) => Err(taken()),
         }),
-        Err(_) => placed.iter().try_for_each(|(name, held)| drop_name(dst, OsStr::new(name), *held).map(drop).map_err(map_io)),
+        (Err(_), Ok(Some(_))) => Err(taken()),
+        (Err(_), Ok(None)) => placed.iter().try_for_each(|(name, held)| drop_name(dst, OsStr::new(name), *held).map(drop).map_err(map_io)),
+        (Err(_), Err(err)) => Err(err),
     };
     let left = match settled {
         Ok(()) => match dst.remove_file(OsStr::new(MERGING)) {
@@ -4094,6 +4177,14 @@ fn noreplace_at(from_dir: &Dir, from: &std::ffi::CStr, to_dir: &Dir, to: &std::f
 #[cfg(all(test, not(windows)))]
 thread_local! {
     static REFUSE_NOREPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOOKUP_FAULTS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests (Linux, S1208 SF review r39): on this thread, strict lookups ([`lookup`], [`snap_strict`])
+/// of these names fail, as an I/O error would, until set again.
+#[cfg(all(test, not(windows)))]
+fn fail_lookups_here(names: &[&'static str]) {
+    LOOKUP_FAULTS.with(|faults| *faults.borrow_mut() = names.to_vec());
 }
 
 /// Tests (Linux): this thread's no-replace renames answer as on a filesystem without them.
@@ -8058,26 +8149,28 @@ mod tests {
         (src, dst, result)
     }
 
-    /// Tests (S1208 SF review r38): `body` run with the check of `{folder}/1400.snap` just after the
-    /// newest snapshot is moved up there made to fail once (it cannot be opened), when `unreadable`.
+    /// Tests (S1208 SF review r38, r39): `body` run with the check of `{folder}/1400.snap` just after
+    /// the newest snapshot is moved up there made to fail once: `"chmod"`, it cannot be opened;
+    /// `"lookup"`, even looking it up fails (review r39). `"none"`: no failure.
     #[cfg(not(windows))]
-    fn with_moved_unreadable<T>(folder: &Path, unreadable: bool, body: impl FnOnce() -> T) -> T {
+    fn with_moved_unreadable<T>(folder: &Path, how: &'static str, body: impl FnOnce() -> T) -> T {
         use std::os::unix::fs::PermissionsExt;
         let moved = folder.join("1400.snap");
-        if unreadable {
-            let (at, back) = (moved.clone(), moved.clone());
-            crate::fsutil::on_step(
-                "newest-moved",
-                Some(Box::new(move |_| fs::set_permissions(&at, fs::Permissions::from_mode(0o000)).unwrap())),
-            );
-            crate::fsutil::on_step(
-                "newest-checked",
-                Some(Box::new(move |_| fs::set_permissions(&back, fs::Permissions::from_mode(0o644)).unwrap())),
-            );
-        }
+        let (at, back) = (moved.clone(), moved.clone());
+        let (fail, heal): (Box<dyn FnMut(&Path)>, Box<dyn FnMut(&Path)>) = match how {
+            "chmod" => (
+                Box::new(move |_| fs::set_permissions(&at, fs::Permissions::from_mode(0o000)).unwrap()),
+                Box::new(move |_| fs::set_permissions(&back, fs::Permissions::from_mode(0o644)).unwrap()),
+            ),
+            "lookup" => (Box::new(|_| fail_lookups_here(&["1400.snap"])), Box::new(|_| fail_lookups_here(&[]))),
+            _ => (Box::new(|_| {}), Box::new(|_| {})),
+        };
+        crate::fsutil::on_step("newest-moved", Some(fail));
+        crate::fsutil::on_step("newest-checked", Some(heal));
         let out = body();
         crate::fsutil::on_step("newest-moved", None);
         crate::fsutil::on_step("newest-checked", None);
+        fail_lookups_here(&[]);
         if moved.exists() {
             fs::set_permissions(&moved, fs::Permissions::from_mode(0o644)).unwrap();
         }
@@ -8128,6 +8221,73 @@ mod tests {
         }
     }
 
+    /// S1208 SF review r39 (Linux): a merge's marker, or the body beside it, that cannot be looked
+    /// up never lets a pass date, expire or evict that body, nor a save replace it. The state left
+    /// by a merge stopped after both its times (a fresh body beside 1000) survives maintenance at
+    /// 10000000 with a retention of 5000000 while the lookup fails, in the slot or kept whole, and
+    /// the first pass after the fault clears keeps it whole and removes the marker.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_marker_that_cannot_be_looked_up_never_dates_its_slot_on_linux() {
+        for (fault, by_save) in [(MERGING, false), ("pending.snap", false), (MERGING, true)] {
+            let vault = tmp_dir("fr-mfault-v");
+            let hist = tmp_dir("fr-mfault-h");
+            let store = Store::at(hist.path.clone(), vault.path.clone());
+            let folder = hist.path.join("notes").join("B.md");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("pending.snap"), "fresh\n").unwrap();
+            fs::write(folder.join("pending.at"), "1000").unwrap();
+            fs::write(folder.join("pending.due"), "1000").unwrap();
+            fs::write(folder.join(MERGING), "").unwrap();
+            fail_lookups_here(&[fault]);
+            if by_save {
+                let saved = record(&store, "B.md", None, "save\n", 9_500_000, &Policy { interval_ms: 60_000, ..fast() });
+                fail_lookups_here(&[fault]);
+                saved.unwrap();
+            }
+            let result = maintain(&store, 10_000_000, &Policy { retention_ms: 5_000_000, max_entries: 1, ..fast() });
+            fail_lookups_here(&[]);
+            result.unwrap();
+            let all = files_under(&hist.path);
+            let case = format!("{fault} {by_save}");
+            let in_slot = fs::read_to_string(folder.join("pending.snap")).ok().as_deref() == Some("fresh\n");
+            assert_eq!(usize::from(in_slot) + kept_holding(&folder, "fresh\n").len(), 1, "{case}: {all:?}");
+            assert!(snapshots_holding(&folder, "fresh\n").is_empty(), "{case}: {all:?}");
+            maintain(&store, 10_000_000, &Policy { retention_ms: 5_000_000, ..fast() }).unwrap();
+            let all = files_under(&hist.path);
+            assert_eq!(kept_holding(&folder, "fresh\n").len(), 1, "{case}: {all:?}");
+            assert!(!folder.join(MERGING).exists() && !folder.join("pending.snap").exists(), "{case}: {all:?}");
+        }
+    }
+
+    /// S1208 SF review r39 (Linux): the state a pass leaves when it stops just after moving the
+    /// newest snapshot up (1100 "other", 1400 "old", "old" still pending from 1400, clock 1300). The
+    /// next pass at 1550 with room for two entries finds 1400 and clears the slot; when 1400 cannot
+    /// be looked up then, it keeps the body whole rather than listing a second copy, and 1100 stays.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_moved_snapshot_that_cannot_be_looked_up_is_never_copied_on_linux() {
+        for fault in [false, true] {
+            let vault = tmp_dir("fr-movedfault-v");
+            let hist = tmp_dir("fr-movedfault-h");
+            let store = Store::at(hist.path.clone(), vault.path.clone());
+            let folder = hist.path.join("notes").join("A.md");
+            old_pending(&folder, "1100.snap");
+            fs::write(folder.join("clock"), "1300").unwrap();
+            fs::write(folder.join("1400.snap"), "old\n").unwrap();
+            fail_lookups_here(if fault { &["1400.snap"] } else { &[] });
+            let result = maintain(&store, 1550, &Policy { interval_ms: 500, max_entries: 2, ..fast() });
+            fail_lookups_here(&[]);
+            result.unwrap();
+            let all = files_under(&hist.path);
+            assert!(!folder.join("pending.snap").exists(), "{fault}: {all:?}");
+            assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{fault}: {all:?}");
+            assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{fault}: {all:?}");
+            assert_eq!(kept_holding(&folder, "old\n").len(), usize::from(fault), "{fault}: {all:?}");
+            assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1300");
+        }
+    }
+
     /// S1208 SF review r38 (Linux): when the incoming body cannot go in (the filesystem refuses
     /// no-replace renames from there on) after a writer put a fresh body in the slot, and keeping
     /// that body whole fails too, the slot stays marked: a later pass keeps it whole, never dates it
@@ -8155,23 +8315,37 @@ mod tests {
         assert!(!dst.join(MERGING).exists() && !dst.join("pending.snap").exists(), "{all:?}");
     }
 
-    /// S1208 SF review r38 (Linux): a time record another program puts in the slot while the
+    /// S1208 SF review r38, r39 (Linux): a time record another program puts in the slot while the
     /// incoming body (captured and due 9000000) is installed, with no body of its own, never dates
     /// that body. Put there once the incoming due time is in, the capture cannot go in; put over
-    /// the incoming capture before the body moves, the body moves but is not tied to it. Either
-    /// way the incoming text is kept whole, and maintenance at 10000000 with a retention of 5000000
-    /// leaves it.
+    /// the incoming capture before the body moves, by a rename or rewritten in place (review r39:
+    /// same file, other bytes), or the due time rewritten in place, the body moves but is not tied
+    /// to it. Either way the incoming text is kept whole, and maintenance at 10000000 with a
+    /// retention of 5000000 leaves it.
     #[cfg(not(windows))]
     #[test]
     fn a_time_record_arriving_during_a_merge_never_dates_the_incoming_body_on_linux() {
-        for step in ["slot-time-placed", "slot-times-copied"] {
+        for (step, record, in_place) in [
+            ("slot-time-placed", "pending.at", false),
+            ("slot-times-copied", "pending.at", false),
+            ("slot-times-copied", "pending.at", true),
+            ("slot-times-copied", "pending.due", true),
+        ] {
             let vault = tmp_dir("fr-mrec-v");
             let hist = tmp_dir("fr-mrec-h");
             let store = Store::at(hist.path.clone(), vault.path.clone());
-            let at = hist.path.join("notes").join("B.md");
-            let restore: Box<dyn FnMut(&Path)> = Box::new(move |_| put_new(&at.join("pending.at"), "1000"));
+            let at = hist.path.join("notes").join("B.md").join(record);
+            let restore: Box<dyn FnMut(&Path)> = Box::new(move |_| {
+                if in_place {
+                    let file = fs::OpenOptions::new().write(true).truncate(true).open(&at).unwrap();
+                    (&file).write_all(b"1000").unwrap();
+                } else {
+                    put_new(&at, "1000");
+                }
+            });
             let (src, dst, result) = merge_with(&hist.path, &store, "9000000", vec![(step, restore)]);
             let all = files_under(&hist.path);
+            let step = format!("{step} {record} {in_place}");
             assert!(result.is_some_and(|result| result.is_err()), "{step}: {all:?}");
             assert!(!dst.join("pending.snap").exists() && !dst.join(MERGING).exists(), "{step}: {all:?}");
             assert_eq!(kept_in(&[&src, &dst], "incoming\n"), 1, "{step}: {all:?}");
@@ -8184,12 +8358,12 @@ mod tests {
     /// whose text the newest snapshot (1200) already holds is listed from its capture (1400) by
     /// moving that snapshot up, never by a second copy: with room for three entries (the incoming
     /// body pending, 1100 and 1400), the other text (1100) stays, as on main, where that body was
-    /// not written again. Review r38: when 1400 cannot be read just after the move, the displaced
-    /// body is kept whole, never listed a second time at 1401.
+    /// not written again. Review r38, r39: when 1400 cannot be read, or even looked up, just after
+    /// the move, the displaced body is kept whole, never listed a second time at 1401.
     #[cfg(not(windows))]
     #[test]
     fn a_displaced_body_held_by_the_newest_snapshot_takes_one_place_on_linux() {
-        for unreadable in [false, true] {
+        for unreadable in ["none", "chmod", "lookup"] {
             let vault = tmp_dir("fr-displaced-v");
             let hist = tmp_dir("fr-displaced-h");
             let store = Store::at(hist.path.clone(), vault.path.clone());
@@ -8926,12 +9100,13 @@ mod tests {
     /// for retention, but leaves the clock at 1300, as main does when the newest snapshot holds the
     /// text, so B (1850, 550 on) is a snapshot at once and C (1860) goes pending. Review r37: that
     /// newest snapshot is moved up to 1400 rather than copied, so with room for two entries the
-    /// other text (1100) stays, as on main. Review r38: when 1400 cannot be read just after the
-    /// move, the pending body is kept whole, outside the budget, never listed a second time.
+    /// other text (1100) stays, as on main. Review r38, r39: when 1400 cannot be read, or even
+    /// looked up, just after the move, the pending body is kept whole, outside the budget, never
+    /// listed a second time.
     #[cfg(not(windows))]
     #[test]
     fn a_promoted_copy_of_the_newest_text_leaves_the_clock_on_linux() {
-        for unreadable in [false, true] {
+        for unreadable in ["none", "chmod", "lookup"] {
             let vault = tmp_dir("fr-sameclock-v");
             let hist = tmp_dir("fr-sameclock-h");
             let store = Store::at(hist.path.clone(), vault.path.clone());
@@ -8950,7 +9125,7 @@ mod tests {
             assert!(!folder.join("pending.snap").exists(), "{unreadable}: {all:?}");
             assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{unreadable}: {all:?}");
             assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{unreadable}: {all:?}");
-            assert_eq!(kept_holding(&folder, "old\n").len(), usize::from(unreadable), "{unreadable}: {all:?}");
+            assert_eq!(kept_holding(&folder, "old\n").len(), usize::from(unreadable != "none"), "{unreadable}: {all:?}");
             assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1300");
             record(&store, "A.md", None, "B\n", 1850, &policy).unwrap();
             record(&store, "A.md", None, "C\n", 1860, &policy).unwrap();

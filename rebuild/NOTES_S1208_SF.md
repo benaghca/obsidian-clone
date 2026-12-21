@@ -4501,7 +4501,110 @@ with the check of 1400.snap failing once (unreadable during the check only).
   the clock stays at 1300.
 - In the merge fixture the displaced body is kept whole and nothing is listed at 1401.
 
+## Review r39 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r39.md` (static, of e5a1653d). Two blockers,
+one should-fix, one nit. Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 410 passed, 0 failed, 7 ignored; 417 test names: r38's 415 plus the two new Linux tests; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Blocker 1: a capture rewritten in place still dated the incoming body (Linux)
+
+The r38 check after the move compared only file identities, so a record truncated and rewritten
+in place (same inode, other bytes) passed it. `take_slot` (Linux) now also compares bytes:
+- the body's bytes against those read from the claim (`mine.bytes`);
+- each record's bytes against the bytes tied to the body (`mine.records`), through `record_of`.
+
+A read failure counts as a mismatch, and a record the body lacked must be surely absent. On any
+mismatch the incoming body is kept whole, as for a record replaced by rename.
+
+Test (Linux, run): `a_time_record_arriving_during_a_merge_never_dates_the_incoming_body_on_linux`
+now also rewrites `pending.at`, and separately `pending.due`, to 1000 in place just before the
+body moves. The incoming text (9000000) is kept whole and survives maintenance at 10000000, with
+a retention of 5000000.
+
+### Blocker 2: a marker lookup that failed counted as no marker (Linux)
+
+`marked()` turned every lookup error into "unmarked", so expiry could delete a body the marker
+protected. It is replaced:
+- A new `lookup` returns `Ok(None)` only when nothing is at the name; a failed lookup is `Err`.
+- `mark_state` builds on it and returns `Err` when the marker's presence cannot be told. Every
+  caller then treats the slot as marked:
+  - expiry skips the slot unless recovery succeeded and the marker is surely gone;
+  - the budget counts the body apart unless the slot is surely unmarked;
+  - a save keeps the body whole before writing, and holds it back if that fails.
+- `recover_merge` uses strict lookups for the body and each record:
+  - only a slot known to be empty has its records retired;
+  - a record that cannot be looked up, or that stays, leaves everything as it is;
+  - a slot entry that is not a file leaves the marker in place.
+- `take_slot`'s cleanup after a failure has the same rule: a slot whose state cannot be told
+  stays marked, and only a surely empty slot has the incoming times retired.
+
+Tests use a thread-local lookup fault (`fail_lookups_here`, in the style of
+`refuse_noreplace_here`). Only strict lookups see it.
+
+Test (Linux, run): `a_marker_that_cannot_be_looked_up_never_dates_its_slot_on_linux`. The state
+a merge stopped after both its times leaves (fresh beside 1000, and the marker) runs three cases:
+1. With the marker's lookup failing, maintenance at 10000000 (retention 5000000, one entry) leaves
+   fresh in the slot.
+2. With the body's lookup failing, the same.
+3. With the marker's lookup failing, a save first keeps fresh whole.
+
+In all three, the first pass after the fault clears keeps fresh whole and removes the marker.
+
+### Should-fix 1: the check after the move could still miss the moved file (Linux)
+
+`listed_from` verified with `snap_ids`, which skips a name whose lookup fails. So one failed
+lookup of the moved 1400.snap still read as "not listed", and a copy at 1401 cost 1100 again. The
+restart path, through `find_since` and `bytes_of`, treated unreadable files the same way.
+
+Now:
+- `move_free_at` returns the number the file went to. `move_free` keeps its old signature on top
+  of it.
+- `listed_from` checks that number directly with `snap_strict`.
+- It also lists and reads strictly throughout, before the move as well as after, with
+  `snap_ids_strict` and `snap_strict`. A lookup, open or read that fails is an error, never a
+  miss, so a later pass that finds the moved snapshot unreadable keeps the body whole instead of
+  copying it.
+
+Tests (Linux, run):
+- The r34 two-entry fixture and the r37 displaced-body fixture now run three modes: no failure,
+  the moved 1400.snap unreadable (chmod), and its lookup itself failing, each only during the
+  check. With a failure the body is kept whole, nothing is listed at 1401, and 1100 stays.
+- New: `a_moved_snapshot_that_cannot_be_looked_up_is_never_copied_on_linux`. This is the restart
+  case: the state left by a pass stopped just after the move (1100 other, 1400 old, old still
+  pending from 1400). The next pass clears the slot, or keeps the body whole when 1400 cannot be
+  looked up. Either way 1100 stays and the clock stays at 1300.
+
+### Nit: guarantees aligned
+
+`WINDOWS.md` and the `take_slot` comment now say:
+- the check after the move compares the bytes tied to the version, so a record rewritten in place
+  breaks the tie;
+- a slot whose marker or body cannot be looked up stays marked, and nothing dates, expires or
+  evicts its body;
+- a snapshot that cannot be looked up or read, before the move or just after it, keeps the pending
+  version whole. The number the snapshot moved to is checked directly.
+
+The Linux run in the table was built before the last edits to the `take_slot` comment and
+`WINDOWS.md` (text only). The Windows checks ran on the final source.
+
 ## Line counts
+
+Review r39 commit against e5a1653d (`git diff --numstat e5a1653d -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 15 | 11 |
+| `src-tauri/src/history.rs` (tests included) | 265 | 90 |
+| **total** | **280** | **101** |
+
+Net +179 for r39 (the merge check compares bytes; a lookup that fails is never taken for absence, of the marker, the slot or a moved snapshot; two new tests, four reworked), plus this notes file.
 
 Review r38 commit against 929d5e29 (`git diff --numstat 929d5e29 -- rebuild/app`):
 
