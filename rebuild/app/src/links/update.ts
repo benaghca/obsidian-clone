@@ -10,7 +10,51 @@ import { isMoving, movesSettled, updateNoteText } from "../fileOps";
 import { writesSealed } from "../saveSeal";
 import { isNoteFile, isUnder, movedPath, noteName } from "../paths";
 import type { Workspace } from "../workspace";
-import { type LinkMoves, type LinkStyle, rewriteLinks } from "./internal";
+import { type LinkMoves, type LinkStyle, resolveLink, rewriteLinks } from "./internal";
+
+type MovePair = { old: string; now: string; note: boolean; order: number };
+
+/** What `rewriteLinks` takes: notes resolve among the notes, other files among every file. */
+function movesFor(pairs: readonly MovePair[], before: NoteRef[], notesAfter: NoteRef[], filesAfter: NoteRef[]): LinkMoves[] {
+  const moved = (note: boolean) => new Map(pairs.filter((p) => p.note === note).map((p) => [p.old, { to: p.now, order: p.order }]));
+  const out: LinkMoves[] = [];
+  if (pairs.some((p) => p.note)) out.push({ moved: moved(true), before: before.filter((n) => isNoteFile(n.path)), after: notesAfter });
+  if (pairs.some((p) => !p.note)) out.push({ moved: moved(false), before, after: filesAfter });
+  return out;
+}
+
+/**
+ * Before `from` (a file or folder) moves to `to`: the first link the update would write to a file
+ * other than a note that would not open it once everything has moved, or null. Each linking note's
+ * text is rewritten here as the update will rewrite it (its own syntax, the whole folder, the note's
+ * new place), and nothing is written. A wikilink fails if its target holds `[ ] | #`, which end or
+ * split the link; any link fails if the lookup finds another file or none: a folder named "Site%20A"
+ * is read as "Site A", and "plan.png" finds the note "plan.png.md" first (S1208 SV review r3, r4).
+ * Links to notes are left as before.
+ */
+export async function wrongRewrite(
+  ws: Workspace, from: string, to: string, before: NoteRef[], sources: readonly string[],
+): Promise<{ to: string; target: string; lands: string | null } | null> {
+  const swap = (p: string) => movedPath(p, from, to);
+  const pairs = before.filter((n) => isUnder(n.path, from)).map((n, order) => ({ old: n.path, now: swap(n.path), note: isNoteFile(n.path), order }));
+  if (!pairs.some((p) => !p.note) || !sources.length) return null;
+  const filesAfter = before.map((n) => (isUnder(n.path, from) ? { name: noteName(swap(n.path)), path: swap(n.path) } : n));
+  const moves = movesFor(pairs, before, filesAfter.filter((n) => isNoteFile(n.path)), filesAfter);
+  const style = ws.linkStyle();
+  for (const src of new Set(sources)) {
+    let text: string | null = ws.editors.doc(src)?.toString() ?? null;
+    if (text === null) text = await ws.editors.text(src).catch(() => null);
+    if (text === null) continue; // the update reports a note it cannot read
+    let wrong: { to: string; target: string; lands: string | null } | null = null;
+    rewriteLinks(text, src, moves, style, swap(src), (link) => {
+      if (wrong || isNoteFile(link.to)) return;
+      const lands = link.wiki && /[[\]|#]/.test(link.target) ? null : resolveLink(link.target, swap(src), filesAfter);
+      if (lands !== link.to) wrong = { to: link.to, target: link.target, lands };
+    });
+    if (wrong) return wrong;
+  }
+  return null;
+}
 
 /**
  * Rewrite links after `from` moved to `to`. `before` is the vault's files as
@@ -48,22 +92,15 @@ export async function updateLinks(
   cancelled?: () => void,
 ): Promise<number> {
   const swap = (p: string) => movedPath(p, from, to);
-  const pairs = before.filter((n) => isUnder(n.path, from)).map((n, order) => ({ old: n.path, now: swap(n.path), note: isNoteFile(n.path), order }));
+  const pairs: MovePair[] = before.filter((n) => isUnder(n.path, from)).map((n, order) => ({ old: n.path, now: swap(n.path), note: isNoteFile(n.path), order }));
   if (!pairs.length) return 0;
 
   // One pass per linking note. Notes resolve among the notes, as before;
   // other files among every file, which after the move are the same files, moved.
   // Each move keeps its place in `before`: a link that both groups resolve takes the earlier move, as before.
-  const notesBefore = before.filter((n) => isNoteFile(n.path));
   let notesAfter: NoteRef[] = ws.vault.notes;
   let filesAfter = pairs.some((p) => !p.note) ? before.map((n) => (isUnder(n.path, from) ? { name: noteName(swap(n.path)), path: swap(n.path) } : n)) : [];
-  const build = () => {
-    const moved = (note: boolean) => new Map(pairs.filter((p) => p.note === note).map((p) => [p.old, { to: p.now, order: p.order }]));
-    const out: LinkMoves[] = [];
-    if (pairs.some((p) => p.note)) out.push({ moved: moved(true), before: notesBefore, after: notesAfter });
-    if (pairs.some((p) => !p.note)) out.push({ moved: moved(false), before, after: filesAfter });
-    return out;
-  };
+  const build = () => movesFor(pairs, before, notesAfter, filesAfter);
   let moves = build();
   // Sources were collected before the rename, so a note that moved with the
   // folder is still named by its old path: links resolve from `src`, and

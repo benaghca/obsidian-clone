@@ -15,7 +15,14 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
   const failed = [];
   const check = (ok, label) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${label}`); if (!ok) failed.push(label); };
   const until = async (test, tries = 60) => { for (let i = 0; i < tries; i++) { if (await test()) return true; await sleep(50); } return false; };
-  const type = async (text) => { await send('Input.insertText', { text }); await sleep(150); };
+  // One key press per character, as a person types (r4): each keystroke reaches the field's own handlers.
+  const type = async (text) => {
+    for (const ch of text) {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch, unmodifiedText: ch });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
+    }
+    await sleep(150);
+  };
   const menuTitles = () => run(() => [...document.querySelectorAll('.menu .menu-item')].map((e) => e.querySelector('.menu-item-title')?.textContent.trim() ?? e.textContent.trim()));
   const closeMenu = async () => { await press('Escape'); await until(() => run(() => !document.querySelector('.menu'))); };
   const clickItem = async (title) => {
@@ -61,6 +68,11 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
     await api.createNote('R3/shot.png', 'a third picture');
     await api.createNote('R3/plan2.png.md', 'A note whose name ends in .png.\n');
     await api.createNote('R3/Gallery.md', 'One: ![[r3photo.png|200]]\n\nTwo: ![[shot.png|120]]\n');
+    await api.createNote('R4/Old/r4pic.png', 'the old picture');
+    await api.createNote('R4/Site A/r4pic.png', 'another picture with that name');
+    await api.createNote('R4/Site [B]/r4b.png', 'a picture in a bracketed folder');
+    await api.createNote('R4/Other/plan4.png', 'a picture called plan4');
+    await api.createNote('R4/Gallery.md', 'Old: ![[Old/r4pic.png|200]]\n\nB: ![[r4b.png|120]]\n');
     await api.createNote('SV/Board.canvas', BOARD);
     await ws.vault.refreshFiles();
     await ws.vault.refreshLinks();
@@ -131,8 +143,13 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
     // r1: "pic [1].png" would rewrite ![[pic.png|200]] to ![[pic [1].png|200]], which Grove does not read as
     // an embed, so the picture disappears. Obsidian warns with these words; Grove also refuses it.
     await chord('a');
-    await type('pic [1].png');
+    await type('pic');
+    const before = await run(() => document.querySelector('.nav-files .rename-error')?.textContent ?? '');
+    await type(' [');
+    const early = await run(() => document.querySelector('.nav-files .rename-error')?.textContent ?? '');
+    await type('1].png');
     const warned = await run(() => document.querySelector('.nav-files .rename-error')?.textContent ?? '');
+    check(before === '' && early.includes('Links will not work'), `typing "pic [" key by key shows the warning at the "[" (${JSON.stringify({ before, early })})`);
     await press('Enter');
     await sleep(500);
     check(warned.includes('Links will not work with file names containing any of these characters: # ^ [ ] |') && await editing()
@@ -224,6 +241,18 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
   const lands = await run(async () => (await import('/src/links/internal.ts')).resolveLink('site photo.png', 'R3/Gallery.md', ws.vault.fileRefs()));
   check(!said3 && (await exists('R3/Site%20A/site photo.png')) && r3After.includes('![[site photo.png|200]]') && lands === 'R3/Site%20A/site photo.png',
     `renaming it to a name of its own in the same folder goes ahead, and its embed opens it (${JSON.stringify({ said3, note: r3After, lands })})`);
+
+  // r4: a folder renamed to "Site%20A" rewrites ![[Old/r4pic.png|200]] as ![[Site%20A/r4pic.png|200]], read as
+  // "Site A/r4pic.png"; a picture in "Site [B]" renamed to a name "Other" also has is written ![[Site [B]/plan4.png|120]],
+  // which is not read as a link. Both are refused before anything moves.
+  const r4 = () => run(async () => (await import('/src/api.ts')).api.readNote('R4/Gallery.md'));
+  const r4Before = await r4();
+  const said4 = await refusedRename('R4/Old', 'Site%20A');
+  check(said4.includes('would open “R4/Site A/r4pic.png”') && (await exists('R4/Old/r4pic.png')) && !(await exists('R4/Site%20A')) && (await r4()) === r4Before,
+    `renaming the folder "Old" to "Site%20A" beside "Site A/r4pic.png" is refused, folder and embed unchanged (${JSON.stringify({ said4, note: await r4() })})`);
+  const said5 = await refusedRename('R4/Site [B]/r4b.png', 'plan4.png');
+  check(said5.includes('“R4/Site [B]/plan4.png”, which would not open it') && (await exists('R4/Site [B]/r4b.png')) && (await r4()) === r4Before,
+    `renaming "Site [B]/r4b.png" to plan4.png beside "Other/plan4.png" is refused, file and embed unchanged (${JSON.stringify({ said5, note: await r4() })})`);
 
   // ---- 3. Ctrl+A on a board.
   await run(() => ws.open('SV/Board.canvas'));

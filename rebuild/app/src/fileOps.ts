@@ -17,8 +17,8 @@ import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveD
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
 import type { NoteRef } from "./editor/host";
-import { fileName, isNoteFile, isUnder, movedPath, noteName, parentDir, viewFileExt } from "./paths";
-import { writtenLinkResolves } from "./links/internal";
+import { fileName, isNoteFile, isUnder, movedPath, parentDir, viewFileExt } from "./paths";
+import { wrongRewrite } from "./links/update";
 import type { OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
 import { conflictCopyStem } from "./editor/merge3";
@@ -254,34 +254,12 @@ function decoded(name: string): string {
   }
 }
 
-/**
- * Refuse to move a file other than a note when the links a rename would write to it, from the notes that
- * link there, would open another file or none: a folder named "Site%20A" is read as "Site A", and
- * "plan.png" finds the note "plan.png.md" first. Checked against the files as they will be, before
- * anything moves (S1208 SV review r3).
- */
-async function linksFollow(ws: Workspace, from: string, to: string) {
-  if (ws.vault.isFolder(from) || isNoteFile(from)) return;
-  const sources = (await api.linkSources([from])).filter((src) => src !== from);
-  if (!sources.length) return;
-  const after = ws.vault.fileRefs().map((f) => (f.path === from ? { name: noteName(to), path: to } : f));
-  for (const src of sources) {
-    const lands = writtenLinkResolves(to, src, after, ws.linkStyle());
-    if (lands === to) continue;
-    throw new Error(lands
-      ? `Links to “${fileName(from)}” would open “${lands}” at “${to}”, so it was not moved there.`
-      : `Links to “${fileName(from)}” would not find it at “${to}”, so it was not moved there.`);
-  }
-}
-
 /** Rename a file (keeping its folder and extension) or a folder. */
 export async function renameFile(ws: Workspace, path: string, newName: string) {
   const problem = renameError(ws, path, newName, true);
   if (problem) throw new Error(problem);
   const { to } = renameTarget(ws, path, newName);
-  if (!to) return;
-  await linksFollow(ws, path, to);
-  await relocate(ws, path, to);
+  if (to) await relocate(ws, path, to);
 }
 
 /** Move a note or folder into another folder ("" for the vault root). */
@@ -293,15 +271,16 @@ export async function moveFile(ws: Workspace, path: string, folder: string) {
   const to = folder ? `${folder}/${name}` : name;
   const clash = pathTaken(ws.vault, to);
   const ext = isDir ? "" : /\.[^.]+$/.exec(name)?.[0] ?? "";
-  const dest = clash ? freeName(ws, to.slice(0, to.length - ext.length), ext, true) : to;
   try {
-    await linksFollow(ws, path, dest);
+    await relocate(ws, path, clash ? freeName(ws, to.slice(0, to.length - ext.length), ext, true) : to);
   } catch (err) {
-    notice([(err as Error).message], 8000); // the move prompt and a drag only log a failed move
+    if (err instanceof LinkRedirect) notice([err.message], 8000); // the move prompt and a drag only log a failed move
     throw err;
   }
-  await relocate(ws, path, dest);
 }
+
+/** A move refused because a link it would write would open another file, or none (S1208 SV review r3, r4). */
+class LinkRedirect extends Error {}
 
 // A move waits for note writes already sent, and a link update holds its next
 // read or write while a move runs, so neither works on a path that is moving.
@@ -381,6 +360,15 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
       releaseSaves(ws, under);
       console.warn("Could not rename while a vault switch is saving");
       return false;
+    }
+    // With the same files and linking notes the update will use: a link it would write to a moved
+    // file other than a note must still open that file. Nothing has moved yet (S1208 SV review r3, r4).
+    const wrong = await wrongRewrite(ws, from, to, before, sources);
+    if (wrong) {
+      const now = `“${fileName(wrong.to)}” at “${wrong.to}”`;
+      throw new LinkRedirect(wrong.lands
+        ? `A link to ${now} would be written as “${wrong.target}”, which would open “${wrong.lands}”, so nothing was moved.`
+        : `A link to ${now} would be written as “${wrong.target}”, which would not open it, so nothing was moved.`);
     }
     const epoch = ws.vault?.fileEpoch?.() ?? 0;
     await api.renamePath(from, to);

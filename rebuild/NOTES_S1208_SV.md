@@ -391,3 +391,112 @@ Net line change for r3: app code +55 −5. Tests: +112 −3.
 ### Cleanup
 
 Stopped, each by pid: Grove (`session.sh quit`), sway and vinput (`session.sh down`), and Vite. Port 1490 is free. A `grove` process from SU's build was running and was left alone. Scratch is in `/tmp/grove-s1208-sv-*`.
+
+## Review r4 fixes
+
+The review (`REVIEW_SV_r4.md`) found three should-fixes and one nit. All three should-fixes came from r3's check predicting the link a rename would write instead of looking at the links actually there. It used the vault's link style, not each link's own syntax. It looked at one file, not a moved folder's contents. And it resolved the target as a string without asking whether the editor would parse it as a link.
+
+### Reproduced first, with real clicks and keys
+
+These ran on a05b3212's `fileOps.ts`, `links/internal.ts` and `links/update.ts`, in the private headless sway with the debug app. The scratch vault was `/tmp/grove-s1208-sv-r4vault`, with solid pictures:
+- a red `Old/pic.png` and a green `Site A/pic.png`;
+- a blue `Site [B]/shot.png` and a yellow `Other/plan.png`;
+- for finding 1, a red `Site%20A/red.png` beside a green `Site A/plan.png`.
+
+`Gallery.md` holds `![[Old/pic.png|200]]`, `![[shot.png|120]]`, `![shot](shot.png)` and `![[red.png|200]]`. Shortest links were on.
+
+1. **A folder rename (finding 2).**
+   - Right-click `Old`, Rename..., Ctrl+A, type `Site%20A`, Enter, then Update.
+   - The folder moved, and Gallery's embed became `![[Site%20A/pic.png|200]]`, which showed the green picture (`r4-b05`).
+2. **A wikilink the parser cannot read (finding 3).**
+   - Expand `Site [B]`, right-click `shot.png`, Rename..., type `plan.png`, Enter, then Update.
+   - The embed became `![[Site [B]/plan.png|120]]` and Gallery showed it as plain text (`r4-b11`).
+   - The Markdown link became `![shot](Site%20[B]/plan.png)` and still showed blue.
+3. **Markdown links on, with a wikilink already there (finding 1).**
+   - In Settings, Files and links, turn off "Use [[Wikilinks]]". Grove wrote Obsidian's `"useMarkdownLinks": true` to `.obsidian/app.json`.
+   - Expand `Site%20A`, right-click `red.png`, Rename..., type `plan.png`, Enter, then Update.
+   - r3's check predicted a Markdown link (`Site%2520A/plan.png`) and let the rename through. The updater kept the wikilink, writing `![[Site%20A/plan.png|200]]`, which showed the green picture (`r4-b20`).
+
+### Fix: check the rewrite itself, inside the move
+
+`fileOps.ts` +17 −29, `links/internal.ts` +20 −16, `links/update.ts` +47 −10.
+- **`rewriteLinks` reports what it writes.** It takes an optional `written` callback. For each link it rewrites, the callback gets the syntax (wikilink or Markdown), the target exactly as written (Markdown targets encoded, without alias or size) and the path it is meant for. It costs nothing when the callback is absent.
+- **`wrongRewrite` (links/update.ts).** It builds the same `LinkMoves` as `updateLinks` (the shared code is now `movesFor`), for every file under the moved path and with the files as they will be after the move. It then runs `rewriteLinks` over each linking note's current text (open editor first, else disk), from the note's own new place, and writes nothing. For each written link to a file other than a note:
+  - a wikilink whose target holds `[`, `]`, `|` or `#` fails, because the editor parser ends or splits the link there. This includes folder parts actually written;
+  - any link fails if `resolveLink`, the lookup Live Preview uses, finds another file or none.
+  - A unique shortest name leaves the folder out, so `Site [B]/blueshot.png` passes.
+  - Links to notes are not checked, as before.
+- **Where it runs.** In `relocateHeld`, after the snapshot (`before`) and the `linkSources` query it already takes, and before `api.renamePath`. One snapshot and one query serve both the check and the update; r3's separate `linksFollow` query is gone. A refusal throws before anything moves. The existing catch releases the held saves, and coordinated peers are aborted as for any failed move.
+- **Messages.** "A link to “pic.png” at “Site%20A/pic.png” would be written as “Site%20A/pic.png”, which would open “Site A/pic.png”, so nothing was moved." If the link would open nothing, or not parse, the message ends "…which would not open it, so nothing was moved."
+  - A rename shows the message under the name field, as before.
+  - `moveFile` shows it in a notice (a new `LinkRedirect` error class), because the move prompt and a drag only log failures.
+- **Removed (dead).** r3's `linksFollow` (fileOps.ts) and `writtenLinkResolves` (links/internal.ts).
+
+### Real-app re-check
+
+Fixed code, fresh vault, same steps (`r4-f00`–`r4-f21`):
+- **`Old` → `Site%20A`:**
+  - The first try hit the ordinary "There's already a file with the same name", because this vault also has a `Site%20A` folder.
+  - So `Site%20A` was first renamed to `Reds`. That is safe (`![[red.png|200]]` is unique) and went ahead after Update.
+  - Then `Old` → `Site%20A` was refused under the field with the message above (`r4-f05`). Nothing moved, and Gallery was unchanged and still red.
+- **`Site [B]/shot.png` → `plan.png`:** refused, "A link to “plan.png” at “Site [B]/plan.png” would be written as “Site [B]/plan.png”, which would not open it…" (`r4-f08`).
+  - In the same field, `blueshot.png` went ahead after Update.
+  - Gallery reads `![[blueshot.png|120]]` and `![shot](blueshot.png)`, and both show blue (`r4-f10`).
+- **Markdown links on:**
+  - `Reds` was renamed back to `Site%20A` (allowed), and wikilinks were turned off with a real click.
+  - `red.png` → `plan.png` was refused, naming `Site A/plan.png` (`r4-f16`). Nothing moved.
+- **The reverse (wikilinks on, only a Markdown link):**
+  - The vault was `/tmp/grove-s1208-sv-r4md`, with `Site%20A/red.png`, `Site A/plan.png` and a Gallery with only `![red](red.png)`.
+  - `red.png` → `plan.png` went ahead (r3 refused it). Gallery reads `![red](Site%2520A/plan.png)` and still shows red (`r4-f21`).
+- **Not done in the real app:** moving `Old` into an existing `Site%20A` beside `Site A/Old/pic.png`. It runs the same check in the same place as the folder rename and is covered by the unit test.
+- **Obsidian:** not re-run (no private profile since the reboot; see r3). Refusals write nothing. The Markdown-link setting was saved as Obsidian's own `useMarkdownLinks`.
+- **A slip of mine during the session:** I sent `vinput` a `sleep 1.5`, but it takes whole milliseconds. It crashed, and the next input hung on the fifo. I stopped that job and restarted `vinput` the way `session.sh up` does, on the private socket, then carried on.
+
+### Regression tests
+
+- **`fileOps.test.ts`.** Each case now gives the linking note's real text, and the check runs on it:
+  - "an attachment rename…" adds finding 1:
+    - with Markdown links set, `![[pic.png|200]]` is refused;
+    - with wikilinks set, `![shot](pic.png)` alone renames;
+    - a note with both is refused;
+    - with Markdown links set, a Markdown link alone renames.
+  - New: "a folder rename or move checks the links to every file in it":
+    - `Old` → `Site%20A` beside `Site A/pic.png` is refused;
+    - moving `Old` into an existing `Site%20A` beside `Site A/Old/pic.png` is refused;
+    - `Old` → `Pictures` renames;
+    - a note inside `Old` linking to its own picture by a relative path renames with the folder.
+  - New: "a written wikilink whose folder holds [ ] | or #…":
+    - for `Site [A]`, `Site|A` and `C#`, a rename to a name `Other/` also has is refused, and a unique name renames;
+    - a Markdown link in `Site [A]` renames.
+  - The drawing test now gets one `linkSources` answer and Gallery-like text for its linking note.
+- **`test-s1208-sv.mjs`** (+31 −2):
+  - **Nit:** `type` now sends one `keyDown`/`keyUp` per character, not `Input.insertText`, for every rename. A new check types `pic`, then ` [`, then `1].png` key by key. It shows no warning after `pic` and shows the warning as soon as `[` is typed.
+  - **New `R4/` fixtures:** `Old/r4pic.png`, `Site A/r4pic.png`, `Site [B]/r4b.png`, `Other/plan4.png` and `Gallery.md`. With real right-click, Rename..., Ctrl+A, key-by-key typing and Enter:
+    - `Old` → `Site%20A` is refused naming `R4/Site A/r4pic.png`, with the folder and Gallery unchanged;
+    - `Site [B]/r4b.png` → `plan4.png` is refused as "would not open it", with the file and Gallery unchanged.
+
+### Runs (all through gheavy)
+
+| Run | Result |
+|---|---|
+| `tsc --noEmit` | exit 0 |
+| full `vitest run` | 150 files, 2318 tests passed |
+| `vitest` `fileOps.test.ts` + `src/shell` + `src/links` (final tree) | 28 files, 212 tests passed |
+| `test-s1208-sv.mjs` (fixed) | 23 of 23 passed, exit 0 |
+| `vitest` `fileOps.test.ts`, a05b3212's three files | 4 fail (see below); 14 pass |
+| `test-s1208-sv.mjs`, a05b3212's three files | the 2 new R4 checks fail; the per-key typing check passes (it tests the test, not the fix) |
+
+- **The four old-code unit failures:** both r3 tests (their new finding-1 cases), the folder test, the wikilink-delimiter test, and the drawing test. The drawing test fails only because the old code asks `linkSources` twice and the mock now answers once.
+- **The second old-code browser check** reports "no such file": on the old code the folder rename before it went through and left its Update dialog open.
+- **First runs:**
+  - Two `tsc` errors: argument destructuring in `rewriteLinks`, and an assignment to the read-only `editors` in the drawing test. Both fixed.
+  - One stale assertion: `flush` is now called because the check runs inside the move, after saves are flushed. Removed.
+- **Tracked files:** no tracked screenshot or fixture was rewritten.
+
+Net line change for r4: app code +84 −55 (r3's prediction removed). Tests: +91 −28.
+
+Still deferred, as logged: the lookup decodes `%XX` in existing wikilinks (item 7). Newly written wrong targets are now refused.
+
+### Cleanup
+
+Stopped, each by pid: Grove (`session.sh quit`), sway and vinput (`session.sh down`), and Vite (pid 343102, cwd checked). Port 1490 is free. Scratch is in `/tmp/grove-s1208-sv-*` (vaults `r4vault`, `r4pristine` and `r4md`; shots in `/tmp/grove-s1208-sv-shots`).
