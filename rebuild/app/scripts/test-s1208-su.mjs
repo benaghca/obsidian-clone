@@ -37,6 +37,9 @@
 // Review r6: undoing a template that also added properties found the cell again in the drawing, so after
 // "C:\" the open cell held "C:\|keep" and the next replacement took "keep" with it. The cell keeps the bounds it
 // had in that note text.
+// Review r7: a typed trailing backslash escaped the closing pipe in the Markdown itself ("|C:\|keep|" is one cell),
+// so the drawing, Tab, Escape's re-pad and an undo after the r6 history ran out all read one cell. A cell ending in
+// a backslash keeps a space before its closing pipe ("|C:\ |keep|"); the r6 note-text history is gone.
 // 6. A backslash escape showed its backslash: a pipe typed in a cell read `\|` in the drawn table. It shows
 //    only its character until the caret touches it, as in Obsidian.
 import { withBrowser, sleep } from './browser.mjs';
@@ -435,7 +438,7 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   await click(await cell('C:')); await sleep(300);
   await press('End'); await type('\\'); await sleep(800); await type('dir'); await sleep(200);
   await undo();
-  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\|keep|\n\nafter\n' && await focus() === 'cell' && await cellText() === 'C:\\', `undoing the word leaves the open cell as "C:\\", not "C:\\|keep" (${JSON.stringify(await doc())}, ${await focus()}, ${JSON.stringify(await cellText())})`);
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\ |keep|\n\nafter\n' && await focus() === 'cell' && await cellText() === 'C:\\', `undoing the word leaves the open cell as "C:\\", not "C:\\|keep" (${JSON.stringify(await doc())}, ${await focus()}, ${JSON.stringify(await cellText())})`);
   await chord('a'); await type('X'); await press('Escape'); await sleep(300);
   check(await doc() === 'para\n\n| a   | b    |\n| --- | ---- |\n| X   | keep |\n\nafter\n', `select-all and X replace the path only; "keep" stays (${JSON.stringify(await doc())})`);
   // --- Review r5: the same steps, then a template from the palette
@@ -451,7 +454,7 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
     await insert('Xonly');
     check(await doc() === 'para\n\n|a|b|\n|---|---|\n|X|keep|\n\nafter\n', `"C:\\" selected ${name}, the Xonly template: "|X|keep|" (${JSON.stringify(await doc())})`);
     await undo();
-    check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\|keep|\n\nafter\n', `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+    check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\ |keep|\n\nafter\n', `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
   }
   await open('SU/R5 space.md', 'para\n\n|a|b|\n|---|---|\n|New|y|\n\nafter\n');
   await click(await cell('New')); await sleep(300);
@@ -462,7 +465,7 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   await undo();
   check(await doc() === 'para\n\n|a|b|\n|---|---|\n|New |y|\n\nafter\n', `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
   // --- Review r6: a template that also adds properties, then undo
-  const slashRow = 'para\n\n|a|b|\n|---|---|\n|C:\\|keep|\n\nafter\n';
+  const slashRow = 'para\n\n|a|b|\n|---|---|\n|C:\\ |keep|\n\nafter\n';
   for (const [name, next] of [['typing X', 'type'], ['the Xonly template', 'template']]) {
     const path = `SU/R6 path ${next}.md`;
     await open(path, pathRow);
@@ -484,4 +487,65 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
       check(await doc() === slashRow, `one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
     }
   }
+  // --- Review r7: the Markdown keeps the typed backslash apart from the closing pipe
+  const keptRow = 'para\n\n|a|b|\n|---|---|\n|C:\\ |keep|\n\nafter\n';
+  const replaced = 'para\n\n| a   | b    |\n| --- | ---- |\n| X   | keep |\n\nafter\n';
+  const typeSlash = async (path, lead = false) => {
+    await open(path, pathRow);
+    await click(await cell('C:')); await sleep(300);
+    if (lead) { await press('Home'); await type(' '); }
+    await press('End'); await type('\\'); await sleep(200);
+  };
+  await typeSlash('SU/R7 drawn.md');
+  check(await doc() === keptRow && await cellText() === 'C:\\', `a backslash typed at the end of a cell keeps a space before its closing pipe (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  check(JSON.stringify((await drawn())[1]) === '["C:\\\\","keep"]', `the row still draws two cells, C:\\ and keep (${JSON.stringify(await drawn())})`);
+  await press('Escape'); await sleep(300);
+  check(await doc() === 'para\n\n| a   | b    |\n| --- | ---- |\n| C:\\ | keep |\n\nafter\n', `Escape re-pads two cells, "C:\\" and "keep" (${JSON.stringify(await doc())})`);
+  // Grouped typing after the template (one undo step), undone, then the template undone: no history to run out of.
+  await typeSlash('SU/R7 grouped.md');
+  await chord('a'); await sleep(150);
+  await insert('Cell meeting');
+  const grouped = await doc();
+  check(grouped === '---\ntype: meeting\n---\npara\n\n|a|b|\n|---|---|\n|## R7 grouped<br>- [ ] |keep|\n\nafter\n', `"C:\\" selected, the Cell meeting template replaces it and the space before the pipe (${JSON.stringify(grouped)})`);
+  await sleep(800);
+  await type('abcdefghijklmnopqrstuvwxyz'.repeat(5).slice(0, 110)); await sleep(300);
+  for (let i = 0; i < 6 && await doc() !== grouped; i++) await undo();
+  check(await doc() === grouped, 'Ctrl+Z takes back the 110 typed letters');
+  await undo();
+  check(await doc() === keptRow && await focus() === 'cell' && await cellText() === 'C:\\', `one more Ctrl+Z restores the note and the open cell is "C:\\" (${JSON.stringify(await doc())}, ${await focus()}, ${JSON.stringify(await cellText())})`);
+  await chord('a'); await type('X'); await press('Escape'); await sleep(300);
+  check(await doc() === replaced, `then select-all and X replace the path only; "keep" stays (${JSON.stringify(await doc())})`);
+  // A leading space typed first (Home, Space, End).
+  await typeSlash('SU/R7 lead.md', true);
+  await chord('a'); await sleep(150);
+  await insert('Cell meeting');
+  await undo();
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n| C:\\ |keep|\n\nafter\n' && await cellText() === ' C:\\', `with a typed leading space, Ctrl+Z gives back " C:\\" in the open cell (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  await chord('a'); await type('X'); await press('Escape'); await sleep(300);
+  check(await doc() === replaced, `then select-all and X replace the path only (${JSON.stringify(await doc())})`);
+  // The r6 steps, then Tab: the table has two cells, and Tab goes to keep.
+  await typeSlash('SU/R7 tab.md');
+  await chord('a'); await sleep(150);
+  await insert('Cell meeting');
+  await undo();
+  check(JSON.stringify((await drawn())[1]) === '["C:\\\\","keep"]', `after the undo the row draws C:\\ and keep (${JSON.stringify(await drawn())})`);
+  await press('Tab'); await sleep(300);
+  check(await doc() === 'para\n\n| a   | b    |\n| --- | ---- |\n| C:\\ | keep |\n\nafter\n' && await cellText() === 'keep', `Tab re-pads two cells and opens keep (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  check(JSON.stringify((await drawn())[1]) === '["C:\\\\","keep"]', `the drawing still reads C:\\ and keep (${JSON.stringify(await drawn())})`);
+  // Redo of the backslash: the space is the pipe's; typing goes right after the backslash. A space typed after one stays.
+  await typeSlash('SU/R7 redo.md');
+  await sleep(600); await undo(); await redo();
+  check(await doc() === keptRow && await cellText() === 'C:\\', `Ctrl+Shift+Z puts back "C:\\ |" with "C:\\" in the open cell (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  await type('d'); await sleep(200);
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\d|keep|\n\nafter\n', `d typed then goes after the backslash (${JSON.stringify(await doc())})`);
+  await press('Backspace'); await sleep(200);
+  check(await doc() === keptRow && await cellText() === 'C:\\', `Backspace gives back "C:\\ |" (${JSON.stringify(await doc())})`);
+  await type(' to'); await sleep(200);
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\ to|keep|\n\nafter\n' && await cellText() === 'C:\\ to', `a space typed after the backslash stays in the cell (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  // An outside change away from the typed text and back, the caret put in keep: keep's cell opens.
+  await typeSlash('SU/R7 outside.md');
+  await run(() => ws.view.dispatch({ changes: { from: 0, insert: 'z' } })); await sleep(200);
+  await run(() => { const d = ws.view.state.doc.toString(); ws.view.dispatch({ changes: { from: 0, to: 1 }, selection: { anchor: d.indexOf('keep') + 1 } }); });
+  await sleep(300);
+  check(await doc() === keptRow && await cellText() === 'keep', `an outside change back to the same text with the caret in keep opens keep (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
 });

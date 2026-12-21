@@ -298,3 +298,54 @@ The review of 86e4be15 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r6.md`) pred
 **Real-app checks** (private sway, real keys and the keyboard palette, screenshots d36, d37): the bug on 86e4be15, then both variants on the fix.
 
 **Lines since 86e4be15:** `tables.ts` +20 / −3; `test-s1208-su.mjs` +26.
+
+## Review r7 fixes
+
+The review of ac79b63f (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r7.md`) found two should-fix problems, both from one cause. A backslash typed at the end of a cell escaped the closing pipe in the Markdown itself: `|C:\|keep|` is one cell, `C:\|keep`, to GFM. The cell editor knew better only while its own bounds lasted. The r6 history of note texts covered one path but ran out, and the drawing, Tab, the re-pad and the Markdown still saw one cell.
+
+**Reproduced first** on ac79b63f, unchanged. Every case started from `para` above `|C:|keep|`, after a click in `C:`, End and a typed `\`.
+- **Chromium (scratch script, key events and the palette):**
+  - **A. Grouped typing:** Ctrl+A, "Cell meeting" from the palette, a pause, 110 letters typed one key at a time (one undo step). Then Ctrl+Z until the template's text came back, then one more. The open cell held `C:\|keep`, and Ctrl+A then X saved `|X|`.
+  - **B. A typed leading space:** Home, Space, End, `\`, Ctrl+A, Cell meeting, Ctrl+Z. The open cell held `C:\|keep`, and Ctrl+A then X saved `| X|`.
+  - **C. Tab:** the r6 steps (Ctrl+A, Cell meeting, Ctrl+Z), then the cells and Tab. The drawing showed `C:\` and an empty second cell. Tab saved `| C:\|keep |     |` and opened the empty cell.
+  - **D (my own extra case). Escape straight after the backslash:** the note kept `|C:\|keep|`, and the drawing read one cell `C:|keep` and an empty one.
+  - **E. The review's reverse case:** an outside change (a dispatch without the cell's annotation) and its reversal back to the typed text, with the note's caret put in `keep`. The cell editor opened as `C:\` (the r6 history's bounds), not on `keep`.
+- **The real app** (private headless sway, wtype keys, the Ctrl+P palette):
+  - A saved `|X|`.
+  - B saved `| X|`.
+  - C drew `C:\` and an empty cell, and Tab saved `| C:\|keep |     |`.
+  - I didn't rerun D and E in the app. They are the same state as in Chromium.
+
+**Fix** (`tables.ts`): the Markdown stays unambiguous while editing, so drawing, editing, Tab, the re-pad and the file all read the same cells.
+- **The guard space.** When typing (or Backspace, or a paste) leaves a cell ending in an odd run of backslashes right before its closing pipe, the same change writes one space between them: `|C:\ |keep|`.
+  - GFM reads that as `C:\` and `keep`. The cell editor still shows `C:\`.
+  - The space goes again, in the same change, when the cell stops ending so, provided the row is unpadded there (a pipe right before the cell). A padded row keeps its padding.
+  - "Insert template" over such a cell replaces the space too, and writes it again only if the new text still ends in a backslash. So the r5 and r6 results stay `|X|keep|` and `|## …<br>- [ ] |keep|`.
+- **The cell's bounds never include the guard space.**
+  - Typing in the cell sets the bounds from what the cell editor holds, so a space deliberately typed after a backslash (`Use \ to`) stays in the cell.
+  - An undo or redo that changes the cell up to its closing pipe maps the bounds. Then a single space between an odd trailing backslash and the pipe is the pipe's. Before this, a redo of `\` left the caret after that space, and `d` wrote `C:\ d`.
+- **The r6 history of note texts (`seenIn`) is gone.**
+  - Nothing needs to remember bounds: the Markdown says where the cell ends, so A and B no longer depend on history depth.
+  - The reverse case E can't happen: no remembered bounds are ever applied to an outside change.
+  - When a cell is found again after an undo or redo, the selection that put back keeps the cell's spaces that the drawing trims, up to its pipes. This covers a typed leading space (B), and a trailing space before a template that also added properties. It is the only part of the r6 behaviour that history provided.
+
+**Now**, in the real app with the same keys and the palette:
+- **A:** after the undos the note is `|C:\ |keep|`, the cell `C:\`, and the drawing `C:\` and `keep`. Ctrl+A then X then Escape saves `| X   | keep |`.
+- **B:** the cell is ` C:\`, and the replacement saves `| X   | keep |`.
+- **C:** the drawing reads `C:\` and `keep`. Tab saves `| C:\ | keep |` and opens `keep`.
+- **D:** Escape saves `| C:\ | keep |`.
+- **Redo:** a redo of `\` opens `C:\` with the caret after the backslash, and `d` gives `|C:\d|keep|`. Backspace gives back `|C:\ |keep|`.
+- **`Use \ to`:** typed, undone and redone, it keeps its space.
+
+**Tests:**
+- `test-s1208-su.mjs` has a "Review r7" block covering all of these with clicks, key events, the palette, Ctrl+Z and Ctrl+Shift+Z:
+  - each check covers the saved Markdown, the open cell's text and, where the review asked, the drawn cells;
+  - the 110 letters are typed one key at a time.
+- The r6, r5, r4 and r3 checks stay. Where they wrote out the note during editing, they now expect `|C:\ |keep|` for `|C:\|keep|`. The text after leaving the cell is unchanged.
+- **Old-code proof:** with ac79b63f's `tables.ts` swapped in, 18 SU checks fail and 133 pass. The failures are every r7 case (grouped typing `|X|`, leading space `| X|`, Tab `| C:\|keep |     |`, Escape, redo, Backspace, the outside change) and the older checks' new guard space. The source was restored and compared.
+- **New code:** tsc exit 0, `test-s1208-su` 151 PASS, `test-s1208-ss` 100 PASS.
+- **Full `npm test` list, run part by part (126 parts):** only the known failures on main failed (test-r27a, test-r27g, test-canvas-notes, test-math).
+  - `vitest run` exited 127 in that loop: run from `bash -c` without npm, it isn't on the PATH.
+  - Run again with `npx vitest run` through gheavy, it passed 150 files and 2309 tests.
+- Tracked screenshots were restored after each job.
+- **Lines since ac79b63f:** `tables.ts` +53 / −24; `test-s1208-su.mjs` +67 / −3.

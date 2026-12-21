@@ -5,7 +5,7 @@
 import { acceptCompletion, closeCompletion, completionStatus, currentCompletions, moveCompletionSelection, selectedCompletionIndex } from "@codemirror/autocomplete";
 import { defaultKeymap, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
-import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, type Text, Transaction } from "@codemirror/state";
+import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { h } from "../shell/dom";
@@ -26,6 +26,22 @@ function pipes(line: string, end = line.length): number[] {
     else if (line[i] === "|") at.push(i);
   }
   return at;
+}
+
+/** Whether text ends in an odd run of backslashes, which would escape a pipe right after it. */
+const escapesEnd = (text: string) => /(^|[^\\])(\\\\)*\\$/.test(text);
+
+/**
+ * A cell ending in a typed backslash keeps one space before its closing pipe: right before it, the backslash would
+ * escape the pipe, and the row would read as one cell ("|C:\|keep|"), to the drawing, the re-pad, Tab and the
+ * Markdown alike (S1208 SU review r7). The space goes again when the cell stops ending so, if the cell has no space
+ * after its opening pipe either (an unpadded row, as typed). The change for a cell `from`–`to` of `doc` whose text
+ * goes from `was` to `now`, or null.
+ */
+function guardChange(doc: Text, from: number, to: number, was: string, now: string) {
+  const next = doc.sliceString(to, to + 2);
+  if (escapesEnd(now)) return next[0] === "|" ? { from: to, to, insert: " " } : null;
+  return escapesEnd(was) && next === " |" && doc.sliceString(from - 1, from) === "|" ? { from: to, to: to + 1, insert: "" } : null;
 }
 
 /**
@@ -76,8 +92,7 @@ const tableSync = new WeakMap<EditorView, Set<(u?: ViewUpdate) => void>>();
 /**
  * The bounds of the cell being edited, kept with the note text they hold in. Text from outside the cell (a template
  * from the palette, which takes the keyboard from it) goes there while the note is unchanged: parsed again from the
- * row, they'd lose a typed trailing space ("New " + "Jersey") or run on past a pipe a typed trailing backslash
- * escapes, which the insertion would then escape for good ("C:\" → "X\|keep"; S1208 SU review r5).
+ * row, they'd lose a typed trailing space ("New " + "Jersey"; S1208 SU review r5).
  */
 const cellBounds = new WeakMap<Text, { from: number; to: number }>();
 
@@ -113,19 +128,8 @@ export class TableWidget extends BlockWidget {
      * the table's text at the last sync, to tell whether it did (an undo elsewhere in the note leaves it alone).
      */
     let foreign = false;
-    /**
-     * The cell's bounds in the recent note texts it was edited in. An undo or redo back to one of those texts (an
-     * undo of a template that also added properties, which changes the note outside the cell) gives the bounds the
-     * cell had there: found again in the drawing, they would lose a typed trailing space or run on past a pipe a
-     * typed trailing backslash escapes (S1208 SU review r6).
-     */
-    const seenIn: { doc: Text; from: number; to: number }[] = [];
-    const remember = (doc: Text, at: { from: number; to: number }) => {
-      cellBounds.set(doc, { ...at });
-      if (seenIn[seenIn.length - 1]?.doc === doc) seenIn.pop();
-      seenIn.push({ doc, from: at.from, to: at.to });
-      if (seenIn.length > 100) seenIn.shift();
-    };
+    /** An undo or redo came in since the last sync: the selection it put back may hold a cell's end spaces. */
+    let restored = false;
     let seen = "";
     const start = () => view.posAtDOM(dom);
     const cellPos = (td: HTMLElement) => {
@@ -211,6 +215,8 @@ export class TableWidget extends BlockWidget {
         if (visit !== null && widget.text !== seen) visit = widget.text;
       }
       seen = widget.text;
+      const undone = restored;
+      restored = false;
       const { state } = view;
       if (inner && inner.state.facet(autoConvertHTML) !== state.facet(autoConvertHTML)) {
         syncing = true;
@@ -224,7 +230,7 @@ export class TableWidget extends BlockWidget {
       if (dismissedAt !== null && sel.head !== dismissedAt) dismissedAt = null;
       if (!dirty && range && inner?.hasFocus && !state.facet(readingMode) && sel.head !== dismissedAt && sel.anchor === range.from + inner.state.selection.main.anchor && sel.head === range.from + inner.state.selection.main.head && state.sliceDoc(range.from, range.to) === inner.state.doc.toString()) {
         // Already in step (typing in the cell): its bounds still go with the new note text (review r5).
-        remember(state.doc, range);
+        cellBounds.set(state.doc, { ...range });
         return;
       }
       const from = start();
@@ -290,10 +296,19 @@ export class TableWidget extends BlockWidget {
       if (!active) return;
       if (!range) {
         const drawn = { from: cellPos(active), to: from + Number(active.dataset.end) };
-        const seen = seenIn.findLast((v) => v.from === drawn.from && v.doc.length === state.doc.length && v.doc.eq(state.doc));
-        range = seen ? { from: seen.from, to: seen.to } : drawn;
+        // The drawing trims a cell's spaces. An undo or redo that put the selection back in them (an undo of a template
+        // that also added properties, after a typed trailing space) keeps them in the cell, up to its pipes.
+        if (undone) {
+          const line = state.doc.lineAt(drawn.from);
+          const bars = pipes(line.text).map((p) => line.from + p);
+          const left = Math.max(line.from - 1, ...bars.filter((p) => p < drawn.from)) + 1;
+          const right = Math.min(line.to, ...bars.filter((p) => p >= drawn.to));
+          if (sel.from >= left && sel.from < drawn.from) drawn.from = sel.from;
+          if (sel.to <= right && sel.to > drawn.to) drawn.to = sel.to;
+        }
+        range = drawn;
       }
-      remember(state.doc, range);
+      cellBounds.set(state.doc, { ...range });
       const at = range.from;
       const text = state.sliceDoc(at, range.to);
       const clamp = (p: number) => Math.max(0, Math.min(text.length, p - at));
@@ -385,11 +400,16 @@ export class TableWidget extends BlockWidget {
               const at = range!.from;
               const changes: { from: number; to: number; insert: string }[] = [];
               tr.changes.iterChanges((f, t, _f, _t, insert) => changes.push({ from: at + f, to: at + t, insert: insert.toString() }));
+              const guard = tr.docChanged ? guardChange(view.state.doc, at, range!.to, tr.startState.doc.toString(), tr.state.doc.toString()) : null;
+              if (guard) changes.push(guard);
               const s = tr.state.selection.main;
               // A move of the cell's caret is a plain "select" for the note: a "select.pointer" (a click in the cell)
               // let the note write the page's selection after its drawn table, out of the cell that has the
               // keyboard, and WebKit then dropped typed keys (S1208 SU).
               view.dispatch({ changes, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.docChanged ? tr.annotation(Transaction.userEvent) ?? "input.type" : "select", annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
+              // The cell holds what was typed: not the space kept before the closing pipe, but a space typed after a backslash.
+              const typed = tr.state.doc.toString();
+              if (range && tr.docChanged && view.state.sliceDoc(at, at + typed.length) === typed) range = { from: at, to: at + typed.length };
             }
           },
         });
@@ -400,12 +420,15 @@ export class TableWidget extends BlockWidget {
       if (editing) inner.focus();
     };
     const schedule = (u?: ViewUpdate) => {
-      if (u?.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) dismissedAt = null;
+      if (u?.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) { dismissedAt = null; restored = true; }
       if (u?.transactions.some((tr) => tr.docChanged && !tr.annotation(cellEdit))) foreign = true;
       if (range && u?.docChanged) {
         const old = range;
         let within = true;
-        u.changes.iterChangedRanges((f, t) => { if (f < old.from || t > old.to) within = false; });
+        // Up to the cell's closing pipe: the space kept before it after a typed backslash goes with the backslash.
+        let end = old.to;
+        while (end < u.startState.doc.length && /[ \t]/.test(u.startState.doc.sliceString(end, end + 1))) end++;
+        u.changes.iterChangedRanges((f, t) => { if (f < old.from || t > end) within = false; });
         const next = { from: u.changes.mapPos(old.from, -1), to: u.changes.mapPos(old.to, 1) };
         // A change inside the cell (typing, or undoing and redoing it) keeps the cell's bounds: found again in the
         // drawing, they'd lose a typed trailing space or take in the next cell after a typed backslash (review
@@ -414,6 +437,9 @@ export class TableWidget extends BlockWidget {
         // the redrawn table (review r3).
         const text = within ? u.state.sliceDoc(next.from, next.to) : "";
         if (pipes(text).length || text.includes("\n")) within = false;
+        // That space, put back by a redo with the backslash, is the closing pipe's, not the cell's (typing in the cell
+        // gives the cell's bounds itself, a space typed after a backslash included).
+        if (within && text.endsWith(" ") && escapesEnd(text.slice(0, -1)) && u.state.sliceDoc(next.to, next.to + 1) === "|") next.to--;
         // Ordinary typing changes only the nested editor, keeping every other cell DOM intact.
         if (within && inner) dirty = false;
         range = within ? next : null;
@@ -562,12 +588,15 @@ function insertion(line: { from: number; text: string }, from: number, to: numbe
   const clamp = (pos: number) => Math.max(from, Math.min(to, pos)) - line.from;
   const before = line.text.slice(from - line.from, clamp(sel.from));
   const after = line.text.slice(clamp(sel.to), to - line.from);
+  // The space a typed backslash keeps before the closing pipe is replaced too, and written again if still needed.
+  const guard = guardChange(Text.of([line.text]), from - line.from, to - line.from, line.text.slice(from - line.from, to - line.from), "");
+  const end = guard ? to + 1 : to;
   return {
     from,
-    to,
+    to: end,
     text: (body: string) => {
       let insert = cellSource(before + body + after);
-      if (/(^|[^\\])(\\\\)*\\$/.test(insert) && line.text[to - line.from] === "|") insert += " ";
+      if (escapesEnd(insert) && line.text[end - line.from] === "|") insert += " ";
       return { insert, caret: cellSource(before + body).length };
     },
   };
