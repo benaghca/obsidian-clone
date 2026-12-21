@@ -4321,7 +4321,104 @@ One Linux run, under raised load, failed only the timing test
 took 5.37 ms against its 5 ms limit. This round changes no link code. The final run, the one in
 the table, passed it.
 
+## Review r37 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r37.md` (static, of 48e00504). One blocker,
+one should-fix, one nit. Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, recreated) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 405 passed, 0 failed, 7 ignored; 412 test names: r36's 411 plus the new Linux test; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Blocker 1: a failed occupied-slot merge could leave a fresh body under the merge's times (Linux)
+
+`take_slot` wrote the incoming times over whatever records the slot held. Only the body's move
+refused to replace a file. So a sync or restore could put a fresh body and its own times in the
+slot after both claims. Then:
+- the merge wrote the incoming times (1000) over the fresh ones (9000000);
+- the body's move failed;
+- the fresh body was left beside times it never came with, and maintenance expired it.
+
+`take_slot` (Linux) now never writes over anything in the slot:
+1. A slot that holds a body is left as it is, and the merge fails. The incoming claim is kept
+   whole, as for any failed move.
+2. The slot's time records (the displaced body's, or orphans) are retired, each only while it is
+   the file read (`drop_name`). One that stays, because it was put there meanwhile, fails the
+   merge.
+3. The incoming times are staged, then renamed in with a no-replace rename. A writer's time
+   record that is already there makes this fail instead of being replaced.
+4. The body goes last, as before, with a no-replace rename.
+
+When a step fails, the incoming times already placed are retired by identity. If a body has
+appeared in the slot by then, it may stand beside those times, so its times cannot be trusted. It
+is kept whole as a numbered kept file (`keep_undated`), never left dated by them. The one check
+before the writes is only a shortcut; the no-replace steps and the final check close the race.
+
+One case is not covered. A process stop after the times go in and before the body leaves times
+with no body. A body another program then puts in the slot without its own times could be dated
+by them. `WINDOWS.md` now says so.
+
+Test (Linux, run): `a_pending_merge_never_gives_its_times_to_another_body_on_linux` now runs the
+writer at three points:
+- `merge-claimed` (the review's case): the fresh body stays in the slot with its own 9000000
+  times and is listed at 9000000 by maintenance at 10000000, retention 5000000.
+- `slot-vacant` (after the check, before the old records are retired) and `slot-times-copied`
+  (after the incoming times): the fresh body is kept whole, and nothing expires it.
+
+In every case the incoming body is kept whole and the destination's old body is a snapshot at
+2000.
+
+### Should-fix 1: a copy kept for retention could evict other text (Linux)
+
+Since r23, promotion publishes a body unless a snapshot numbered from its capture on holds it.
+When only an older snapshot held it, a second copy was written. In the r34 fixture (other at 1100,
+old at 1200, old pending at 1400), a budget of two entries then removed 1100. Main kept 1100 and
+1200, because it writes nothing when the newest snapshot holds the text.
+
+The new `listed_from` helper decides both cases:
+- A snapshot from the capture on that holds the text answers yes, as before.
+- Otherwise, if the newest snapshot holds the text but is older, it is renamed up to the capture's
+  number (or the next free one), never over another file. So the text takes one place in the
+  budget, as on main, and is still listed from its later capture.
+- A newest snapshot replaced in between moves as it is, and the answer is then no, so a copy is
+  written.
+
+`promote_one` (Linux) and the merge's displaced-body decision both use it. A displaced body held
+that way stays whole as a kept file, outside the list and the budget, as before.
+
+Tests (Linux, run):
+- `a_promoted_copy_of_the_newest_text_leaves_the_clock_on_linux` (r34) maintains at 1550 with
+  `max_entries: 2`. Old is listed only at 1400, other stays at 1100, and the clock stays at 1300.
+- New: `a_displaced_body_held_by_the_newest_snapshot_takes_one_place_on_linux`. The destination
+  has other at 1100, old at 1200 (the newest) and old pending at 1400. An incoming body P takes
+  the slot.
+  - Old is listed only at 1400, the displaced body is a kept file, and P is pending.
+  - Maintenance with room for three entries keeps other at 1100.
+
+### Nit: merge documentation and parity with main
+
+`WINDOWS.md` and the `merge_pending_body` comment now say that main kept the displaced body
+unless the newest snapshot held its text, whatever its age. SF checks any snapshot from the
+capture on, and moves an older newest snapshot up. The empty-slot failure text now covers a body
+that arrives meanwhile, and the stop case above.
+
+Scratch files: a /tmp cleanup removed `/tmp/grove-s1208-sf-logs`, `-scratch` and `-shim` during
+this round. The windres shim was recreated as described at the top of these notes.
+
 ## Line counts
+
+Review r37 commit against 48e00504 (`git diff --numstat 48e00504 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 25 | 14 |
+| `src-tauri/src/history.rs` (tests included) | 192 | 70 |
+| **total** | **217** | **84** |
+
+Net +133 for r37 (the merge never writes over the slot and keeps an uncertain body whole; a text the newest snapshot holds is moved up, not copied; one new test, two reworked), plus this notes file.
 
 Review r36 commit against faf9adf2 (`git diff --numstat faf9adf2 -- rebuild/app`):
 

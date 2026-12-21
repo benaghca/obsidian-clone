@@ -325,17 +325,26 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     listed: it is renamed to a numbered kept file at once, outside the list and the budget, and
     the new history's slot is left as it is. So it is never expired early, never pushes dated
     history out, and no later pass can date it by those records.
-    The new history's own pending version leaves the slot first. As on main, it is moved whole to
-    a snapshot under its capture, unless it holds the incoming text (main kept that text with the
-    incoming times) or a snapshot numbered from its capture on already holds it byte for byte;
-    such a copy stays a kept file. So a fresh version whose text only an older snapshot holds is
-    still listed, and expiry of that older snapshot does not unlist its text. One whose tie is
-    broken is kept whole at once, as above.
-    Then the incoming version's times go into the slot: the bytes read when it was tied, never
-    read again, so a record rewritten after the check never dates it. Each replaces the slot's
-    whole, and a time it lacked is removed from the slot, so no time it did not come with dates
-    it. The version goes in last, never over another file. A stop before that leaves times with
-    no version, which date nothing, and the claim in the old folder.
+    The new history's own pending version leaves the slot first. Main kept it as a snapshot
+    unless the newest snapshot held its text, however old that snapshot was. Here it is moved
+    whole to a snapshot under its capture unless it holds the incoming text (main kept that text
+    with the incoming times) or a snapshot numbered from its capture on already holds it byte for
+    byte; such a copy stays a kept file. A newest snapshot that holds its text but is older is
+    renamed up to its capture first, as promotion does, so the text takes one place in the
+    budget, as on main. So a fresh version whose text only an older snapshot holds is still
+    listed, and expiry of that older snapshot does not unlist its text. One whose tie is broken
+    is kept whole at once, as above.
+    Then the incoming version goes into the slot, which is never written over. When a pending
+    version is there by then (another program put it there), the slot is left as it is and the
+    merge fails. Otherwise the slot's time records are retired, each only while it is the file
+    read, and the incoming times go in, never over another file: the bytes read when the version
+    was tied, never read again, so a record rewritten after the check never dates it. A time it
+    lacked stays absent. The version goes in last, never over another file. When any of this
+    fails, the incoming times placed are retired, and a pending version that has appeared in the
+    slot meanwhile, which may stand beside those times, is kept whole as a numbered kept file;
+    the merge reports the error. A stop before the version goes in leaves times with no version,
+    which date nothing, and the claim in the old folder; a version another program puts in the
+    slot after such a stop could be dated by those times.
     When a move fails, each claim still there is kept whole as a numbered kept file before
     the merge reports the error. It never goes back to the pending slot, because its records may
     have been rewritten since they were checked. A claim found later was left by a stop part way,
@@ -389,9 +398,11 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     as a snapshot of its own at once, due or not, so recording goes on. Promotion publishes a
     dated version unless a snapshot numbered from its capture on already holds its text; an
     older snapshot with the same text does not stand in, because it expires first. On main the
-    newest snapshot stood in, however old it was. The note's recording clock is set only when
-    the newest snapshot holds other text, as on main, so a copy kept for retention never delays
-    the next save. A save that writes a Linux pending version
+    newest snapshot stood in, however old it was. When that older snapshot is the newest one, it
+    is renamed up to the capture's number (or the next free one) instead of copied, so the text
+    takes one place in the budget, as on main, and a second copy never pushes other text out.
+    The note's recording clock is set only when the newest snapshot holds other text, as on main,
+    so a version kept for retention never delays the next save. A save that writes a Linux pending version
     first writes and syncs the text, its due time and its capture time as temporary files, and
     only then renames them into place, so a failed write of any of the three (a full disk, say)
     leaves the version before it in the slot with its own two times. On main only a failed text
