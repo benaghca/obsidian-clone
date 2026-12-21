@@ -22,13 +22,15 @@ Screenshots: Grove d01–d39 and Obsidian o01–o17, in /tmp/grove-s1208-sw-shot
 
 **Obsidian (o08):** the second press steps the caret past the closing marker, giving `**urgent** items` and `*soft* word`.
 
-**Now:** the same as Obsidian. When the caret sits on a closing marker and an odd number of that marker comes before it on the line, the key moves the caret past the marker and inserts nothing (`editor/format.ts`).
+**Now:** the same as Obsidian. When the caret sits on a closing marker that the Markdown parser matched to an opener before it, the key moves the caret past the marker and inserts nothing (`editor/format.ts`).
+
+The first version counted markers on the line, an odd count meaning "inside a span". Review r1 showed that a list bullet (`* task `), a star inside inline code, an escaped `\*`, a lone `*` in `2 * 3` and nested emphasis (`**bold *soft|***`) all upset the count. The check now asks the parse tree: the caret must sit on the last child mark of a node that began before the caret and ends right after the marker. Bullets, literal stars and openers are therefore never stepped over, and in nested emphasis each key steps past its own closer only.
 
 Obsidian's own oddity, where Ctrl+B Ctrl+B on nothing gives `**x****`, is not copied. An empty Ctrl+B Ctrl+B still removes the empty pair, as before.
 
 **Tests:**
-- `format.test.ts`: "the same format key at the end of a span it opened steps past its closing marker", covering all six markers.
-- `scripts/test-s1208-sw.mjs` part 1: real Ctrl+B and Ctrl+I key events.
+- `format.test.ts`: "the same format key at the end of a span it opened steps past its closing marker", covering all six markers. Since review r1 it runs with the note's Markdown parser and covers `* task ` Ctrl+I soft Ctrl+I, `* task |*later*` (an opener is not stepped over), stars in code, escaped and lone stars, and nested bold and italic in both directions.
+- `scripts/test-s1208-sw.mjs` part 1: real Ctrl+B and Ctrl+I key events, and Ctrl+I in a `* task` list item.
 
 **Real app:** Ctrl+B urgent Ctrl+B ` items`, then Enter, then Ctrl+I soft Ctrl+I ` word`. The file on disk reads `**urgent** items` / `*soft* word`.
 
@@ -46,7 +48,7 @@ Obsidian's own oddity, where Ctrl+B Ctrl+B on nothing gives `**x****`, is not co
 **Now (`styles/bases.css`, `shell/dom.ts`):**
 - Below 620px of pane width (a container query on `.bases-view`), the actions show icons only. This is the same compact look a base embed already used.
 - The view name and the result count shorten with an ellipsis.
-- An opened search box is 64px, so New stays in the pane.
+- An opened search box takes a row of its own under the controls, so the controls keep their room. Review r1 found that with a sort active (its count badge showing) the 64px box still pushed New past the edge at 250px. Now the toolbar wraps: below 620px the action buttons sit in the toolbar's own flex row (`display: contents`), the view name and count shrink first, and the search box breaks onto a full-width second row.
 - An icon with no visible label shows its name as a tooltip on hover, with the app's usual delay and no fade. At normal widths the labels show as before, and no tooltip covers them.
 - Menus still open on the first frame.
 
@@ -54,7 +56,9 @@ Obsidian's own oddity, where Ctrl+B Ctrl+B on nothing gives `**x****`, is not co
 - every control is inside the pane;
 - hovering Filter shows "Filter";
 - a click on Sort opens its menu;
-- searching narrows the rows while the box and New stay in the pane;
+- with a sort active (badge showing), every control from View to New is inside the pane and is the element under its own centre (so a half-covered button no longer passes);
+- searching narrows the rows; the box is at least 100px wide on its own row and every control is still inside and clickable; Properties opens its menu while search is open;
+- the same holds when the divider is dragged to its 200px minimum;
 - at 760px, labels show and hovering a label shows no tooltip.
 
 **Real app:**
@@ -94,7 +98,9 @@ Obsidian's own oddity, where Ctrl+B Ctrl+B on nothing gives `**x****`, is not co
 
 **Now:** a narrow parser extension (`TableEnd`, an `endLeaf` hook in `editor/syntax.ts`) ends a table leaf on:
 - a line with no unescaped `|`;
-- a line whose leading pipe differs from the table's first line.
+- a line with no leading pipe under a table whose first line has one (`3 | 4` under `| x | y |`).
+
+**Review r1:** the first version also ended the table the other way round, on a line *with* a leading pipe under a header without one. That split live tables: in `a | b` / `--- | ---` / `1 | 2` / `3 | 4`, emptying cell `1` in the table editor writes ` | 2`, whose trimmed line starts with a pipe, so the table ended there and `3 | 4` fell out as a paragraph. That direction is dropped. `| 5 | 6 |` under an `a | b` table stays a row, as GFM reads it, and differs from Obsidian. The direction that is kept is safe because the table editor only ever adds outer pipes (its formatting writes `| … |` rows and its re-pad never removes a pipe), so no edit in a `| x | y |` table can produce a row without its leading pipe.
 
 **Assessment:** a narrow fix, not a broad parser change, so it was safe to make here.
 - Tables are drawn from the parse tree's Table node, so both views follow without touching `editor/tables.ts` (SU's area).
@@ -103,8 +109,8 @@ Obsidian's own oddity, where Ctrl+B Ctrl+B on nothing gives `**x****`, is not co
 - Canvas text uses the plain Markdown language, so it is unchanged.
 
 **Tests:**
-- `syntax.test.ts`: "a table ends where Obsidian ends it…", covering no-pipe lines, mismatched leading pipes, escaped pipes, a pipe inside inline code, quoted tables, and pipe paragraphs that are not tables.
-- `test-s1208-sw.mjs` part 4: both views in the browser.
+- `syntax.test.ts`: "a table ends where Obsidian ends it…", covering no-pipe lines, a missing leading pipe, a leading pipe under a pipeless header (stays a row, the ` | 2` and `| 2` rows of an emptied cell too), escaped pipes, a pipe inside inline code (a lone `` `c|d` `` line is a row under a pipeless header, as in GFM, and a paragraph under a `| a | b |` header), quoted tables, a table inside a list item, and pipe paragraphs that are not tables.
+- `test-s1208-sw.mjs` part 4: both views in the browser. Part 4b: a real click on cell `1` of the `a | b` table, Backspace, typing 9, Backspace, a click below the table to leave the cell (so the widget is drawn again from the parse), and Ctrl+Z back to the original note. The table keeps both body rows at every step. Run with the first version's `syntax.ts`, the click below the table drops `3 | 4` from the table.
 
 **Real app:** `Inbox/Table under.md` (d37 Live Preview, d38 Reading) shows a 2-row table, then `3 after` and `next para` as paragraphs.
 
@@ -119,8 +125,10 @@ Obsidian's own oddity, where Ctrl+B Ctrl+B on nothing gives `**x****`, is not co
 
 **Now:** a bare `[label]` is drawn as a link only when the note defines `[label]:` (`editor/livePreview.ts`). Full references `[text][label]` and inline links are unchanged.
 
+The first version found definitions with a line regex. Review r1 showed it missed `> [ref]: url` in a quote and took `[ref]: url` inside a fenced code block as a definition. The labels now come from the parser's `LinkReference` nodes, walking only the document and its quotes and lists. Labels are normalised as CommonMark does (case folded, runs of white space made one), so `[My  Ref]` matches `[my ref]:`. The set is cached per parse tree, so moving the caret reuses it.
+
 **Tests:**
-- `livePreview.test.ts`: "a bracketed word with no definition is text…", which also covers the callout, a defined shortcut, a full reference and an inline link.
+- `livePreview.test.ts`: "a bracketed word with no definition is text…", which also covers the callout, a defined shortcut, a full reference and an inline link. Since review r1 it also covers definitions in a quote and in a list (links), in fenced and indented code (not links), label normalisation, and the cache (the same set after a caret move, a new one after an edit).
 - `test-s1208-sw.mjs` part 5: real typing.
 
 **Real app:**
@@ -148,8 +156,19 @@ Grove's behaviour is the safer of the two, so it is left as is.
 - **SR item 7 / SS item 14** (typing `|` or `#` while the `[[` menu is open) is SN's area.
 - Both are left for their rounds. Typing under a table (item 4) is fixed in the parser only. SU's table editing code (`editor/tables.ts`, the margin press in `shell/pane.ts`) is untouched.
 
+### 8. Rough spot (SU's area, found in review r1 testing): emptying the first cell of a table without outer pipes moves the row's other text one column left
+
+**Steps:**
+1. Write `a | b` / `--- | ---` / `1 | 2` / `3 | 4`, then a paragraph below it.
+2. Click cell `1`, press Backspace, then click below the table.
+
+**Grove:** the table editor writes the row as ` | 2`. GFM reads an empty first cell before a pipe as the optional outer pipe, so `splitRow` in `editor/tables.ts` reads the row as one cell, `2`. Once the widget is drawn again, `2` shows under `a` and the `b` column is empty. Clicking the empty cell then edits `2`. The table itself stays whole (item 4). No text is lost, and Ctrl+Z restores the row. Typing into the cell again before leaving it also restores it, since the widget is not redrawn while a cell has focus.
+
+Writing an empty first cell in a pipeless table needs outer pipes (`| | 2 |`) or the whole table formatted. That is the table editor's write, in `editor/tables.ts`, so it is left for SU.
+
 ## Checked and fine
 
+- **Typing a bullet's `*` (review r1 check):** with "Auto-pair Markdown syntax" on, `*` at the start of a line auto-pairs to `**`, so typing `* task ` leaves `* task *`. Ctrl+I soft Ctrl+I ` more` then ends `* task *soft* more*`. Obsidian, offline, gives the same three states with the same keys, so this is left as is.
 - **Notes and titles:**
   - Ctrl+N, typing the title straight away, Enter into the body, and `[[` completion (d02).
   - Ctrl+N and F2 rename inside a 250px pane (d05, d06).

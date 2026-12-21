@@ -62,7 +62,7 @@ test("![[embeds]] are wikilinks after a plain \"!\"", () => {
 // S1208 SW (SU finding 6): a line typed right under a table joined it as a row (GFM) where Obsidian
 // draws a paragraph. Obsidian ends a table at a line with no pipe, or whose leading pipe differs from
 // the header's; rows that match go on as before.
-test("a table ends where Obsidian ends it: a line with no pipe, or a leading pipe unlike the header's", async () => {
+test("a table ends where Obsidian ends it: a line with no pipe, or one with no leading pipe under a header with one", async () => {
   const { markdownSyntax } = await import("./syntax");
   const blocks = (doc: string) => {
     const out: string[] = [];
@@ -76,11 +76,22 @@ test("a table ends where Obsidian ends it: a line with no pipe, or a leading pip
   };
   expect(blocks("| x | y |\n|---|---|\n| 1 | 2 |\n3 after\n")).toEqual(["Table: | x | y |\n|---|---|\n| 1 | 2 |", "Paragraph: 3 after"]);
   expect(blocks("| x | y |\n|---|---|\n| 1 | 2 |\n3 | 4\n")).toEqual(["Table: | x | y |\n|---|---|\n| 1 | 2 |", "Paragraph: 3 | 4"]);
-  expect(blocks("a | b\n--- | ---\n1 | 2\n3 | 4\n| 5 | 6 |\n")).toEqual(["Table: a | b\n--- | ---\n1 | 2\n3 | 4", "Paragraph: | 5 | 6 |"]);
+  // SW review r1: under a header with no leading pipe, a row that starts with one stays (GFM's mixed outer
+  // pipes), as does one whose first cell the table editor has emptied, with the row after it.
+  expect(blocks("a | b\n--- | ---\n1 | 2\n3 | 4\n| 5 | 6 |\n")).toEqual(["Table: a | b\n--- | ---\n1 | 2\n3 | 4\n| 5 | 6 |"]);
+  expect(blocks("a | b\n--- | ---\n | 2\n3 | 4\n")).toEqual(["Table: a | b\n--- | ---\n | 2\n3 | 4"]);
+  expect(blocks("a | b\n--- | ---\n| 2\n3 | 4\n")).toEqual(["Table: a | b\n--- | ---\n| 2\n3 | 4"]);
+  expect(blocks("| a | b |\n|---|---|\n|  | 2 |\n| 3 | 4 |\n")).toEqual(["Table: | a | b |\n|---|---|\n|  | 2 |\n| 3 | 4 |"]);
   // Right after the delimiter row, too; an escaped pipe is not one.
   expect(blocks("| x |\n|---|\nplain \\| text\n")).toEqual(["Table: | x |\n|---|", "Paragraph: plain \\| text"]);
   // Unchanged: rows that match, a pipe inside a cell's code, a table inside a quote, a paragraph with pipes.
   expect(blocks("| x | y |\n|---|---|\n| 1 | 2 |\n|3|`a|b`|\n")).toEqual(["Table: | x | y |\n|---|---|\n| 1 | 2 |\n|3|`a|b`|"]);
   expect(blocks("> | x |\n> |---|\n> | 1 |\n> after\n")).toEqual(["Table: | x |\n> |---|\n> | 1 |", "Paragraph: after"]);
   expect(blocks("a | b\nc | d\n")).toEqual(["Paragraph: a | b\nc | d"]);
+  // An unescaped pipe splits a row even inside a code span, as in GFM, so a line whose only pipe is in code
+  // is a row (of two cells) under a table, like any other.
+  expect(blocks("a | b\n--- | ---\n`c|d`\n")).toEqual(["Table: a | b\n--- | ---\n`c|d`"]);
+  expect(blocks("| a | b |\n|---|---|\n`c|d`\n")).toEqual(["Table: | a | b |\n|---|---|", "Paragraph: `c|d`"]);
+  // In a list item, as in a quote.
+  expect(blocks("- item\n\n  | x |\n  |---|\n  | 1 |\n  after\n")).toEqual(["Paragraph: item", "Table: | x |\n  |---|\n  | 1 |", "Paragraph: after"]);
 });

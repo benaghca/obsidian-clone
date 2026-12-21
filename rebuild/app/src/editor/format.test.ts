@@ -1,7 +1,7 @@
 import { insertNewlineContinueMarkupCommand, markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { indentUnit } from "@codemirror/language";
 import { deleteCharBackward, history, undo } from "@codemirror/commands";
-import { EditorSelection, EditorState, type StateCommand } from "@codemirror/state";
+import { EditorSelection, EditorState, type Extension, type StateCommand } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { describe, expect, it, test } from "vitest";
 import {
@@ -22,17 +22,17 @@ import {
   toggleWrap,
 } from "./format";
 import { linkAt } from "./linkAt";
-import { Tag, WikiLink } from "./syntax";
+import { markdownSyntax, Tag, WikiLink } from "./syntax";
 
 /** Run a command on text where « » mark the selection (or | a caret); return the result marked the same way. */
-function run(cmd: StateCommand, marked: string, unit = "    "): string {
+function run(cmd: StateCommand, marked: string, unit = "    ", lang: Extension = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag] })): string {
   const anchor = marked.search(/[«|]/);
   const clean = marked.replace(/[«»|]/g, "");
   const head = marked.includes("»") ? marked.indexOf("»") - 1 : anchor;
   let state = EditorState.create({
     doc: clean,
     selection: EditorSelection.single(anchor, head),
-    extensions: [markdown({ base: markdownLanguage, extensions: [WikiLink, Tag] }), indentUnit.of(unit)],
+    extensions: [lang, indentUnit.of(unit)],
   });
   cmd({ state, dispatch: (tr) => (state = tr.state) });
   const { from, to } = state.selection.main;
@@ -232,17 +232,34 @@ test("bold, italic and comment at an interior caret toggle the word and preserve
 // Obsidian steps out of the bold. At the end of a span the marker opened earlier on the line, the
 // press only moves the caret past the closing marker.
 test("the same format key at the end of a span it opened steps past its closing marker", () => {
+  // In a note's own language (math and comments too), as the editor runs it.
+  const note = (cmd: StateCommand, marked: string) => run(cmd, marked, "    ", markdownSyntax);
   for (const marker of ["**", "*", "~~", "`", "$", "%%"]) {
-    expect(run(toggleWrap(marker), `a ${marker}word|${marker} b`)).toBe(`a ${marker}word${marker}| b`);
-    expect(run(toggleWrap(marker), `x ${marker}a${marker} and ${marker}b|${marker}`)).toBe(`x ${marker}a${marker} and ${marker}b${marker}|`);
-    // Before a span's opening marker (none open before it), an empty pair goes in as before.
-    expect(run(toggleWrap(marker), `x |${marker}b${marker}`)).toBe(`x ${marker}|${marker}${marker}b${marker}`);
+    expect(note(toggleWrap(marker), `a ${marker}word|${marker} b`)).toBe(`a ${marker}word${marker}| b`);
+    expect(note(toggleWrap(marker), `x ${marker}a${marker} and ${marker}b|${marker}`)).toBe(`x ${marker}a${marker} and ${marker}b${marker}|`);
+    // Before a span's opening marker, an empty pair goes in as before.
+    expect(note(toggleWrap(marker), `x |${marker}b${marker}`)).toBe(`x ${marker}|${marker}${marker}b${marker}`);
   }
   // Ctrl+B, typing, Ctrl+B, typing: one bold word.
-  let doc = run(toggleWrap("**"), "a |");
-  doc = doc.replace("|", "urgent|");
-  doc = run(toggleWrap("**"), doc);
-  expect(doc.replace("|", " items|")).toBe("a **urgent** items|");
+  const typed = (marker: string, start: string) => {
+    let doc = note(toggleWrap(marker), start);
+    doc = note(toggleWrap(marker), doc.replace("|", "soft|"));
+    return doc.replace("|", " more|");
+  };
+  expect(typed("**", "a |")).toBe("a **soft** more|");
+  // SW review r1: a list's "*" bullet is no opener, in either direction.
+  expect(typed("*", "* task |")).toBe("* task *soft* more|");
+  expect(note(toggleWrap("*"), "* task |*later*")).toBe("* task *|**later*");
+  // A literal star (in code, escaped, or alone) is no opener, and one after the caret is no closer.
+  expect(typed("*", "`a*b` x |")).toBe("`a*b` x *soft* more|");
+  expect(typed("*", "\\*x |")).toBe("\\*x *soft* more|");
+  expect(note(toggleWrap("*"), "`x*` and y |*z")).toBe("`x*` and y *|**z");
+  expect(note(toggleWrap("*"), "2 * 3 |* 4")).toBe("2 * 3 *|** 4");
+  // Nested emphasis: each key steps out of its own span, inner first.
+  expect(note(toggleWrap("*"), "**bold *soft|***")).toBe("**bold *soft*|**");
+  expect(note(toggleWrap("**"), "**bold *soft*|**")).toBe("**bold *soft***|");
+  expect(note(toggleWrap("**"), "*soft **bold|***")).toBe("*soft **bold**|*");
+  expect(note(toggleWrap("*"), "*soft **bold**|*")).toBe("*soft **bold***|");
   // Bold's marker is not read as two italic markers.
-  expect(run(toggleWrap("*"), "**bold|** x")).toBe("**bold*|*** x");
+  expect(note(toggleWrap("*"), "**bold|** x")).toBe("**bold*|*** x");
 });

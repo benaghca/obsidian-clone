@@ -4,7 +4,7 @@ import type { EditorView, ViewUpdate } from "@codemirror/view";
 import type { MarkdownParser } from "@lezer/markdown";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { editingEmbed, MediaWidget, NoteEmbedWidget, PdfWidget, pdfGate, waitingOf } from "./embeds";
-import { checkedTaskText, LivePreview, wordClick } from "./livePreview";
+import { checkedTaskText, definedLabels, LivePreview, wordClick } from "./livePreview";
 import { readingMode } from "./render";
 import { markdownSyntax, Tag, WikiLink } from "./syntax";
 
@@ -122,6 +122,20 @@ test("a bracketed word with no definition is text; a defined or full reference l
   expect(linked("See [Ref] here.\n\n[ref]: https://example.com\n")).toEqual(["Ref"]);
   expect(linked("See [text][label] here.\n")).toEqual(["text"]);
   expect(linked("See [site](https://example.com) here.\n")).toEqual(["site"]);
+  // SW review r1: the definitions are the parser's. One in a quote or a list defines the label; one in a
+  // code block is a sample and does not. Labels match whatever their case and spacing.
+  expect(linked("See [ref] here.\n\n> [ref]: https://example.com\n")).toEqual(["ref"]);
+  expect(linked("See [ref] here.\n\n- item\n\n  [ref]: https://example.com\n")).toEqual(["ref"]);
+  expect(linked("See [ref] here.\n\n```\n[ref]: https://example.com\n```\n")).toEqual([]);
+  expect(linked("See [ref] here.\n\n    [ref]: https://example.com\n")).toEqual([]);
+  expect(linked("See [My  Ref] here.\n\n[my ref]: https://example.com\n")).toEqual(["My  Ref"]);
+  // Read once per parse: a caret move keeps the labels found, an edit reads them again.
+  const state = EditorState.create({ doc: "See [ref].\n\n[ref]: https://example.com\n", extensions: [markdownSyntax] });
+  const moved = state.update({ selection: { anchor: 3 } }).state;
+  expect(definedLabels(moved)).toBe(definedLabels(state));
+  expect([...definedLabels(state)]).toEqual(["ref"]);
+  const edited = state.update({ changes: { from: 0, insert: "x" } }).state;
+  expect(definedLabels(edited)).not.toBe(definedLabels(state));
 });
 
 test("the PDF embeds a paste writes are the ones Live Preview draws as PDFs, by its own parse", () => {

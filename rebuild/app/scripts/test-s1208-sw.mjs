@@ -7,6 +7,7 @@
 //  3. (SR item 8) With the caret at the start of an embed's line, the line read "!" and a drawn link.
 //  4. (SU finding 6) A line typed right under a table, with no blank line, joined the table as a row
 //     where Obsidian draws a paragraph.
+//  4b. (SW review r1) Emptying a row's first cell in the table editor must not drop rows from the table.
 //  5. A bracketed word ("[draft]", a callout's "[!note]" being edited) was drawn as a link.
 import { withBrowser, sleep } from './browser.mjs';
 
@@ -19,6 +20,12 @@ views:
     order:
       - file.name
       - status
+    groupBy:
+      property: status
+      direction: ASC
+    sort:
+      - property: file.name
+        direction: DESC
 `;
 
 await withBrowser(async ({ run, send, open, move, click, press, chord, check }) => {
@@ -42,6 +49,17 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   await sleep(100);
   const typed = await doc();
   check(typed === 'Start\n**urgent** items\n*soft* word', `Ctrl+B, a word, Ctrl+B (and Ctrl+I) types one bold (italic) word and steps out of it (${JSON.stringify(typed)})`);
+
+  // SW review r1: on a "*" list item, the bullet is no opener: Ctrl+I, a word, Ctrl+I still steps out.
+  await open('SW/List.md', '* task ', 300);
+  await toEnd();
+  await chord('i');
+  await typeKeys('soft');
+  await chord('i');
+  await typeKeys(' more');
+  await sleep(100);
+  const listed = await doc();
+  check(listed === '* task *soft* more', `on a "*" list item, Ctrl+I, a word, Ctrl+I types one italic word (${JSON.stringify(listed)})`);
 
   // ---- 3. The caret at the start of an embed's line shows the embed's whole source.
   await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('SW/SW target.md', 'Target body.\n'); await ws.vault.refreshFiles(); });
@@ -91,6 +109,52 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   await chord('e');
   await sleep(300);
 
+  // ---- 4b. SW review r1: emptying a row's first cell in the table editor (a table with no leading pipes,
+  // a row after it) keeps both rows in the table, the cell being edited included, through retyping and undo.
+  const TABLE = 'a | b\n--- | ---\n1 | 2\n3 | 4\n\nafter\n';
+  await open('SW/Cells.md', TABLE, 400);
+  const cells = () => run(() => {
+    const v = ws.editors.viewOf(ws.activeGroup), table = v.contentDOM.querySelector('.cm-table-widget table');
+    return {
+      doc: v.state.doc.toString(),
+      rows: table ? [...table.querySelectorAll('tr')].map((tr) => [...tr.children].map((td) => td.textContent.trim()).join('|')) : null,
+      inCell: !!document.activeElement?.closest('.cm-table-cell'),
+    };
+  });
+  const cellOne = await run(() => { const td = [...document.querySelectorAll('.cm-content .cm-table-widget td')].find((td) => td.textContent.trim() === '1'); const r = td.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  await click(cellOne);
+  await sleep(200);
+  await press('End');
+  await press('Backspace');
+  await sleep(300);
+  const emptied = await cells();
+  check(emptied.inCell && JSON.stringify(emptied.rows) === JSON.stringify(['a|b', '|2', '3|4']) && /\n *\|? *\| *2 *\|?\n/.test(emptied.doc), `a click on cell "1" and Backspace empty it; both rows stay in the table, the caret in the cell (${JSON.stringify(emptied)})`);
+  await typeKeys('9');
+  await sleep(300);
+  const retyped = await cells();
+  check(retyped.inCell && retyped.rows?.length === 3 && retyped.rows[1].replace(/\s/g, '') === '9|2' && /\n *9 *\| *2\n3 \| 4\n/.test(retyped.doc), `typing 9 in the emptied cell fills it again (${JSON.stringify(retyped)})`);
+  await press('Backspace');
+  await sleep(300);
+  // Leave the emptied cell with a click on the line below the table: the table is drawn again from the note's
+  // parse, where the emptied row once ended it (its line now starts with a pipe, the header's does not).
+  // Which column its 2 is drawn in is the table editor's (tables.ts splitRow reads " | 2" as one cell, as GFM
+  // does); this checks the rows only.
+  const afterLine = await run(() => { const el = [...document.querySelectorAll('.cm-content .cm-line')].find((l) => l.textContent.trim() === 'after'); const r = el.getBoundingClientRect(); return { x: r.x + 40, y: r.y + r.height / 2 }; });
+  await click(afterLine);
+  await sleep(400);
+  const left = await cells();
+  check(!left.inCell && left.rows?.length === 3 && left.rows[1].replace(/[\s|]/g, '') === '2' && left.rows[2] === '3|4' && /\n *\| *2\n3 \| 4\n\nafter/.test(left.doc), `a click below the table leaves the cell; the table is drawn with both rows, the emptied one too (${JSON.stringify(left)})`);
+  let undone = left;
+  for (let i = 0; i < 6 && undone.doc !== TABLE; i++) {
+    await chord('z');
+    await sleep(250);
+    undone = await cells();
+    check(undone.rows?.length === 3 && undone.rows[2].replace(/\s/g, '') === '3|4', `Ctrl+Z ${i + 1}: the table keeps its two rows (${JSON.stringify(undone.rows)})`);
+  }
+  check(undone.doc === TABLE, `Ctrl+Z takes the note back to the table as it was (${JSON.stringify(undone.doc)})`);
+  await press('Escape');
+  await sleep(100);
+
   // ---- 2. A base in a narrow pane keeps every toolbar control in reach.
   await run(async (BASE) => {
     const { api } = await import('/src/api.ts');
@@ -118,49 +182,63 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
     await sleep(400);
     return leftTabs();
   };
-  // The left pane's toolbar: each control's box, and the pane's right edge.
+  // The left pane's toolbar: each control's box, whether it is the element under its own centre (not
+  // clipped or covered), and the pane's edges. SW review r1: a control 1px wide inside the pane passed before.
   const toolbar = () => run(() => {
     const pane = [...document.querySelectorAll('.workspace-tabs')].filter((e) => e.offsetParent).sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)[0];
-    const edge = pane.getBoundingClientRect().right;
-    const bar = pane.querySelector('.bases-toolbar');
+    const p = pane.getBoundingClientRect();
+    const bar = pane.querySelector('.bases-toolbar'), scroll = pane.querySelector('.bases-scroll');
     const controls = [...bar.querySelectorAll(':scope > button, .bases-toolbar-actions button, .bases-search-input:not([hidden])')].map((el) => {
-      const r = el.getBoundingClientRect();
-      return { name: el.getAttribute('aria-label'), left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width) };
+      const r = el.getBoundingClientRect(), hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      return { name: el.getAttribute('aria-label'), left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), width: Math.round(r.width), hit: !!hit && el.contains(hit) };
     });
-    return { edge: Math.round(edge), controls };
+    return { left: Math.round(p.left), edge: Math.round(p.right), below: Math.round(scroll.getBoundingClientRect().top) >= Math.round(bar.getBoundingClientRect().bottom), controls };
   });
-  const inside = (t) => t.controls.every((c) => c.width > 0 && c.right <= t.edge - 4);
+  const NAMES = ['View', 'Results', 'Sort', 'Group', 'Filter', 'Properties', 'Search', 'New'];
+  const inside = (t) => NAMES.every((n) => t.controls.some((c) => c.name === n)) && t.below && t.controls.every((c) => c.width >= 20 && c.left >= t.left && c.right <= t.edge - 2 && c.hit);
+  const show = (t) => `edge ${t.left}-${t.edge}, table below: ${t.below}; ${t.controls.map((c) => `${c.name} ${c.left}-${c.right}@${c.top}${c.hit ? '' : ' (not hit)'}`).join(', ')}`;
   const at = async (label) => run((label) => {
     const pane = [...document.querySelectorAll('.workspace-tabs')].filter((e) => e.offsetParent).sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)[0];
     const r = pane.querySelector(`.bases-toolbar [aria-label="${label}"]`).getBoundingClientRect();
     return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
   }, label);
   const tip = () => run(() => document.querySelector('.tooltip')?.textContent ?? null);
+  const menuOpen = (selector) => run((selector) => !!document.querySelector(selector), selector);
+  const rowsShown = () => run(() => [...document.querySelectorAll('.workspace-tabs')].filter((e) => e.offsetParent).sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)[0].querySelectorAll('.bases-table tbody tr[data-path]').length);
 
   const pane = await drag(250);
   check(Math.abs(pane - 250) <= 4, `the left pane is dragged to about 250px (${pane.toFixed(0)}px)`);
+  check(await run(() => !!document.querySelector('.bases-toolbar [aria-label="Sort"] .bases-badge')), 'the view is sorted: Sort shows its badge');
   const narrow = await toolbar();
-  const names = narrow.controls.map((c) => c.name);
-  check(['View', 'Results', 'Sort', 'Group', 'Filter', 'Properties', 'Search', 'New'].every((n) => names.includes(n)) && inside(narrow), `250px: every toolbar control is inside the pane (edge ${narrow.edge}: ${narrow.controls.map((c) => `${c.name} ${c.left}-${c.right}`).join(', ')})`);
+  check(inside(narrow), `250px, sorted and grouped: every toolbar control is whole, inside the pane and clickable (${show(narrow)})`);
   // An icon with no label shows its name on hover; a click opens its menu at once.
   await move({ x: 300, y: 500 });
   await move(await at('Filter'));
   await sleep(450);
   check((await tip()) === 'Filter', `250px: hovering the Filter icon shows "Filter" (${await tip()})`);
   await click(await at('Sort'));
-  check(await run(() => !!document.querySelector('.bases-sort-menu')), '250px: a click on the Sort icon opens its menu at once');
+  check(await menuOpen('.bases-sort-menu'), '250px: a click on the Sort icon opens its menu at once');
   await press('Escape');
   await sleep(100);
-  // The search box opened in the narrow pane: it filters, and New stays in reach.
+  // The search box opened in the sorted view: it filters, and every control, New too, stays whole and in reach.
   await click(await at('Search'));
   await sleep(100);
   await typeKeys('One');
   await sleep(400);
-  const searching = await toolbar();
-  const rows = await run(() => [...document.querySelectorAll('.workspace-tabs')].filter((e) => e.offsetParent).sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)[0].querySelectorAll('.bases-table tbody tr[data-path]').length);
-  check(rows === 1 && searching.controls.some((c) => c.name === 'Search results') && inside(searching), `250px, searching "One": one row (${rows}), and the box and New stay in the pane (edge ${searching.edge}: ${searching.controls.map((c) => `${c.name} ${c.left}-${c.right}`).join(', ')})`);
+  const searching = await toolbar(), rows = await rowsShown();
+  check(rows === 1 && searching.controls.some((c) => c.name === 'Search results' && c.width >= 100) && inside(searching), `250px, sorted, searching "One": one row (${rows}), and every control and the box are whole and clickable (${show(searching)})`);
+  await click(await at('Properties'));
+  check(await menuOpen('.menu'), '250px, searching: a click on the Properties icon opens its menu');
   await press('Escape');
   await sleep(100);
+  await click(await at('Search results'));
+  await press('Escape');
+  await sleep(150);
+  check(await run(() => document.querySelector('.bases-search-input').hidden), 'Escape in the search box closes it');
+  // Narrower still: what does not fit goes to a second row, never past the pane.
+  const least = await drag(170);
+  const tight = await toolbar();
+  check(inside(tight), `${least.toFixed(0)}px: every control is still whole, inside the pane and clickable (${show(tight)})`);
 
   // At a normal width the toolbar is as before: labels shown, and no tip over a label.
   await drag(760);
