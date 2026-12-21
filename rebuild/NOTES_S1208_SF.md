@@ -4408,7 +4408,110 @@ that arrives meanwhile, and the stop case above.
 Scratch files: a /tmp cleanup removed `/tmp/grove-s1208-sf-logs`, `-scratch` and `-shim` during
 this round. The windres shim was recreated as described at the top of these notes.
 
+## Review r38 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r38.md` (static, of 929d5e29). Two blockers,
+one should-fix, one nit. Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 408 passed, 0 failed, 7 ignored; 415 test names: r37's 412 plus the three new Linux tests; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Blockers 1 and 2: an interrupted or contested merge left slot times that could not be trusted (Linux)
+
+r37 never wrote over the slot, but two cases remained.
+
+Blocker 1: a writer could finish its body and times once `take_slot` had found the slot empty.
+`take_slot` then retired those times as the slot's own and put in the incoming ones. If Grove
+stopped there, the next pass dated the fresh body by the incoming due time (1000), with or without
+the incoming capture, and expired it. A failed keep of that body had the same result.
+
+Blocker 2: a writer could put only a capture record (1000) over the incoming one before the
+incoming body moved in. The body moved in successfully and inherited it.
+
+The fix is a marker, `pending.merge`, in the destination folder:
+- `take_slot` puts it in, and syncs the folder, before its first change to the slot. It removes
+  it only once the slot holds a body and times known to be tied together.
+- After the body moves in, `take_slot` checks that the body and each record are the very files it
+  put there, by identity. A record the incoming body lacked must still be absent. A record put
+  there meanwhile breaks the tie, and the incoming body is kept whole as a kept file.
+- When a step fails:
+  - a body found in the slot is kept whole (`keep_undated`);
+  - with none, the incoming times already placed are retired.
+
+  The marker goes only once that succeeds, so a failed keep leaves the slot marked.
+- `recover_merge` handles a marked slot. It keeps any body whole, whatever its times say, or
+  retires the times when there is no body, and only then removes the marker. It runs before
+  anything dates the slot:
+  - `promote_one`;
+  - the Linux `expire_tree`;
+  - `record_locked` (a save);
+  - `claim_pending` (a later merge).
+- While a marker stays, because recovery itself failed:
+  - expiry skips that slot;
+  - the budget counts its body apart;
+  - a save holds the body back and becomes a snapshot of its own.
+
+`relocate` and `maintain` share one lock, so a marker that recovery finds was left by a merge
+that stopped or could not finish. A record another program changes after the marker is gone is
+beyond what a merge can see, as for any pending body. `WINDOWS.md` and the `take_slot` comment
+now give these failure and stop guarantees (the nit).
+
+Tests (Linux, run). A test helper, `merge_with`, stops a merge where it is by panicking in a step
+hook inside `catch_unwind`, which leaves the disk as a process stop would.
+- `a_merge_stopped_while_installing_never_dates_another_body_on_linux`. This is the review's
+  `slot-vacant` writer (fresh, both times 9000000). The merge retires those times and then stops:
+  - after its due time (1000), leaving fresh with due 1000 and no capture;
+  - after both its times.
+
+  In both, the next maintenance pass at 10000000, with retention 5000000, keeps fresh whole. The
+  stopped claim is kept whole too, and the marker is gone. A third case has a save, not
+  maintenance, find the marked slot; it also keeps fresh whole.
+- `a_failed_keep_after_a_merge_leaves_the_slot_marked_on_linux`. A writer puts fresh in the slot,
+  and from then on the filesystem refuses no-replace renames. The body move fails and keeping
+  fresh fails, so the slot stays marked. Maintenance after the fault clears keeps fresh whole.
+- `a_time_record_arriving_during_a_merge_never_dates_the_incoming_body_on_linux`. A capture of
+  1000 arrives with no body, against incoming times of 9000000:
+  - after the incoming due time is in, the incoming capture cannot go in;
+  - after both, the body moves but is not tied to it.
+
+  Either way the incoming text is kept whole and survives maintenance.
+
+### Should-fix 1: a failed check after the move could still list a second copy (Linux)
+
+After `listed_from` renamed the newest snapshot up to the capture, it checked the result with
+`find_since`. That function skips a snapshot it cannot open or read. So a one-off read failure
+there looked like "not listed": promotion wrote a copy at 1401, and the budget again removed
+1100. The merge path also turned any error into "not listed".
+
+Now:
+- After the move, a snapshot that cannot be opened or read is an error, never taken for one that
+  holds other text.
+- Promotion keeps the pending body whole as a kept file on that error. The kept file is outside
+  the list and the budget, and the moved snapshot still holds the text.
+- The merge keeps the displaced body whole on any error from `listed_from`
+  (`unwrap_or(true)`).
+
+Tests (Linux, run): the r34 two-entry fixture and the r37 displaced-body fixture now also run
+with the check of 1400.snap failing once (unreadable during the check only).
+- In the r34 fixture the body is kept whole, old is listed only at 1400, other stays at 1100, and
+  the clock stays at 1300.
+- In the merge fixture the displaced body is kept whole and nothing is listed at 1401.
+
 ## Line counts
+
+Review r38 commit against 929d5e29 (`git diff --numstat 929d5e29 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 19 | 9 |
+| `src-tauri/src/history.rs` (tests included) | 368 | 94 |
+| **total** | **387** | **103** |
+
+Net +284 for r38 (a merge marks the slot until its body and times are tied, and recovery keeps a marked body whole; an unreadable check after a move keeps the body whole; three new tests, two reworked), plus this notes file.
 
 Review r37 commit against 48e00504 (`git diff --numstat 48e00504 -- rebuild/app`):
 
