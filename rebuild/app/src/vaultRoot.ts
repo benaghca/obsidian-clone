@@ -80,6 +80,15 @@ export function bumpPathGen(path: string): number {
   return next;
 }
 
+/**
+ * Next generation for `path`, above `floor` too: a record loaded from another page's clock can
+ * carry a higher one, and its successor must compare greater (S1208 RY review r28).
+ */
+export function bumpPathGenAbove(path: string, floor: number): number {
+  clock = Math.max(clock, floor);
+  return bumpPathGen(path);
+}
+
 export function pathGen(path: string): number {
   return gens.get(path) ?? 0;
 }

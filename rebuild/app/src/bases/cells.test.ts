@@ -1,7 +1,8 @@
-// A Base's cell writes to a note that isn't open (S1208 RY review r24 to r27): each waits its turn behind
+// A Base's cell writes to a note that isn't open (S1208 RY review r24 to r28): each waits its turn behind
 // the one before, and edits the text that one left, whether it landed or was queued (a vault switch's
-// seal, a rename's hold), but not a queued text a later write has landed over. A queued text stays
-// until its successor lands or is queued in its place, so a failed write loses nothing. Reads are bound to the vault
+// seal, a rename's hold). A change made from a queued text takes its place in the queue, and the queue's
+// own replay sends it; a replay already out is waited for. Whenever the note's state changed before a
+// change is committed, the cell's value is set again on what is there now. Reads are bound to the vault
 // the edit was accepted in, so a switch that has moved the backend can't hand one vault's note to
 // another, and are tried again until that vault is served. Each write is made over the text it was made
 // from, so another window's save meanwhile is merged, not overwritten. The backend is a stand-in with
@@ -11,8 +12,8 @@ import { api, type DiskVersion } from "../api";
 import { NoteEditors } from "../noteEditors";
 import { popPathHold, pushPathHold, resetHoldsForTests } from "../holdDrain";
 import { sealWrites, unsealWrites } from "../saveSeal";
-import { resetBackendRootForTests, setBackendRoot, setPageVault } from "../vaultRoot";
-import { authoritativeNote, flushHandoff, pendingNote, queuedNote, resetHandoffForTests, retargetHandoff, writeVaultNote } from "../vaultWrite";
+import { bumpPathGen, resetBackendRootForTests, setBackendRoot, setPageVault } from "../vaultRoot";
+import { authoritativeNote, flushHandoff, handoffPending, pendingNote, queuedNote, resetHandoffForTests, retargetHandoff, writeVaultNote } from "../vaultWrite";
 import type { Workspace } from "../workspace";
 import { pendingWork } from "../editGate";
 import { cellTarget, commitCell, writeCell } from "./cells";
@@ -36,17 +37,20 @@ function put(vault: string, path: string, text: string): void {
   versions.set(`${vault}\0${path}`, (versions.get(`${vault}\0${path}`) ?? 0) + 1);
 }
 
-const ws = { editors: { doc: () => undefined, isLoaded: () => false }, vault: { written: vi.fn() } } as unknown as Workspace;
+const ws = { editors: { doc: () => undefined, isLoaded: () => false, reload: async () => {} }, vault: { written: vi.fn() } } as unknown as Workspace;
+// Storage that refuses every change, as a full or locked store does.
+let readOnly = false;
 
 beforeEach(() => {
   disks = { [A]: new Map([["Pair.md", PAIR("Body of A.")]]), [B]: new Map([["Pair.md", PAIR("Body of B.")]]) };
   serving = A;
   stored.clear();
   versions.clear();
+  readOnly = false;
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => stored.get(key) ?? null,
-    setItem: (key: string, value: string) => { stored.set(key, value); },
-    removeItem: (key: string) => { stored.delete(key); },
+    setItem: (key: string, value: string) => { if (readOnly) throw new Error("QuotaExceededError"); stored.set(key, value); },
+    removeItem: (key: string) => { if (readOnly) throw new Error("SecurityError"); stored.delete(key); },
     key: (index: number) => [...stored.keys()][index] ?? null,
     get length() { return stored.size; },
     clear: () => { stored.clear(); },
@@ -80,6 +84,19 @@ afterEach(() => {
   setPageVault("");
   vi.unstubAllGlobals();
 });
+
+/** The next write waits until released; then it is made, or fails with the error given. */
+function holdNextWrite(): (fail?: Error) => void {
+  let open!: (fail?: Error) => void;
+  const gate = new Promise<Error | undefined>((resolve) => { open = resolve; });
+  const write = vi.mocked(api.writeNote).getMockImplementation()!;
+  vi.mocked(api.writeNote).mockImplementationOnce(async (...args: Parameters<typeof api.writeNote>) => {
+    const fail = await gate;
+    if (fail) throw fail;
+    return write(...args);
+  });
+  return (fail) => open(fail);
+}
 
 /** The next read takes its text now and hands it over only when released. */
 function holdNextRead(): () => void {
@@ -232,63 +249,228 @@ test("a sealed peer's refusal that arrives after the rollback, and a cell after 
   expect(pendingWork()).toEqual([]);
 });
 
-test("a cell write made from a queued date that fails before writing: the date stays queued, and the flush writes it on the newer body", async () => {
+/** The date queued for A while the peer was sealed for a switch; the switch rolled back and only unsealed it. */
+async function queuedDate(date = "2026-12-15"): Promise<void> {
   sealWrites();
-  await writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-15");
+  await writeCell(ws, cellTarget("Pair.md"), "due", "date", date);
   unsealWrites();
+}
+const IO = () => new Error("Input/output error (os error 5)");
+const NOTE = (due: string, done: boolean, body: string) => `---\ndue: ${due}\ndone: ${done}\n---\n${body}\n`;
+
+test("a cell change made from a queued date whose replay fails once: both stay queued in one record, and the next flush writes both on the newer body", async () => {
+  await queuedDate();
   const body = "Body of A, saved by another window.";
   put(A, "Pair.md", PAIR(body));
-  // The checkbox's write fails once, before any bytes are written; then the disk works again.
-  vi.mocked(api.writeNote).mockImplementationOnce(async () => { throw new Error("Input/output error (os error 5)"); });
-  await expect(writeCell(ws, cellTarget("Pair.md"), "done", "checkbox", true)).rejects.toThrow("Input/output error");
-  // The date is still the queued text to start from, with its base.
-  expect(pendingNote(A, "Pair.md")).toMatchObject({ text: "---\ndue: 2026-12-15\ndone: false\n---\nBody of A.\n", base: PAIR("Body of A.") });
+  vi.mocked(api.writeNote).mockImplementationOnce(async () => { throw IO(); });
+  // Queued in the date's place, its own flush failing: accepted, nothing lost.
+  await writeCell(ws, cellTarget("Pair.md"), "done", "checkbox", true);
+  expect(disks[A].get("Pair.md")).toBe(PAIR(body));
+  expect(pendingNote(A, "Pair.md")).toMatchObject({ text: NOTE("2026-12-15", true, "Body of A."), base: PAIR("Body of A.") });
   expect(await flushHandoff()).toBe(true);
-  expect(disks[A].get("Pair.md")).toBe(`---\ndue: 2026-12-15\ndone: false\n---\n${body}\n`);
+  expect(disks[A].get("Pair.md")).toBe(NOTE("2026-12-15", true, body));
   expect([...disks[A].keys()]).toEqual(["Pair.md"]);
-  expect(pendingNote(A, "Pair.md")).toBeUndefined();
+  expect(queuedNote(A, "Pair.md")).toBeUndefined();
 });
 
-test("a cell write made from a queued restore whose file changed since: refused, the restore kept with its condition, the changed file left alone", async () => {
-  // A restore queued while the peer was sealed, conditional on the file as it was then.
+test("a cell change made from a queued restore whose file changed since: queued in its place with its condition, never forced over the changed file", async () => {
   const restored = "---\ndue: 2026-11-30\ndone: false\n---\nRestored body.\n";
   sealWrites();
   expect(await writeVaultNote("Pair.md", restored, undefined, undefined, A, versionOf(A, "Pair.md"), A)).toBe("queued");
   unsealWrites();
   const changed = PAIR("Body of A, saved by another window.");
   put(A, "Pair.md", changed);
-  await expect(writeCell(ws, cellTarget("Pair.md"), "done", "checkbox", true)).rejects.toThrow("note-changed-on-disk");
+  await writeCell(ws, cellTarget("Pair.md"), "done", "checkbox", true);
   expect(disks[A].get("Pair.md")).toBe(changed);
-  // The restore is still queued as it was, with its condition: its replay is refused too, and changes nothing.
-  expect(queuedNote(A, "Pair.md")).toBe(restored);
-  expect(pendingNote(A, "Pair.md")).toMatchObject({ text: restored, expected: { mtime_ms: 0 } });
+  expect(pendingNote(A, "Pair.md")).toMatchObject({ text: "---\ndue: 2026-11-30\ndone: true\n---\nRestored body.\n", expected: { mtime_ms: 0 } });
   expect(await flushHandoff()).toBe(false);
   expect(disks[A].get("Pair.md")).toBe(changed);
-  expect(queuedNote(A, "Pair.md")).toBe(restored);
+  expect(queuedNote(A, "Pair.md")).toBe("---\ndue: 2026-11-30\ndone: true\n---\nRestored body.\n");
 });
 
-test("the note opened after a cell write from a queued date landed: the editor shows the note as written, and a cell changed through it is saved", async () => {
-  sealWrites();
-  await writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-15");
-  unsealWrites();
+test("the note opened after a cell change from a queued date landed: the editor shows the note as written, and a cell changed through it is saved", async () => {
+  await queuedDate();
   const body = "Body of A, saved by another window.";
   put(A, "Pair.md", PAIR(body));
   await writeCell(ws, cellTarget("Pair.md"), "done", "checkbox", true);
-  const landed = `---\ndue: 2026-12-15\ndone: true\n---\n${body}\n`;
+  const landed = NOTE("2026-12-15", true, body);
   expect(disks[A].get("Pair.md")).toBe(landed);
   expect(authoritativeNote(A, "Pair.md")).toBeUndefined();
-  // Opened before any flush: the whole document is the note on disk, not the queued date-only text.
   vi.useFakeTimers(); // the editor's own save timer: the flush below saves
   const editors = new NoteEditors({} as never, { shown() {}, loaded() {}, changed() {}, saved: vi.fn() });
   await editors.load("Pair.md");
   expect(editors.doc("Pair.md")?.toString()).toBe(landed);
-  // The table, refreshed, unchecks the box: through the editor, then saved.
   const open = { editors, vault: { written: vi.fn() } } as unknown as Workspace;
   await writeCell(open, cellTarget("Pair.md"), "done", "checkbox", false);
-  expect(editors.doc("Pair.md")?.toString()).toBe(`---\ndue: 2026-12-15\ndone: false\n---\n${body}\n`);
   expect(await editors.flush()).toBe(true);
   vi.useRealTimers();
-  expect(disks[A].get("Pair.md")).toBe(`---\ndue: 2026-12-15\ndone: false\n---\n${body}\n`);
+  expect(disks[A].get("Pair.md")).toBe(NOTE("2026-12-15", false, body));
   expect(await flushHandoff()).toBe(true);
-  expect(disks[A].get("Pair.md")).toBe(`---\ndue: 2026-12-15\ndone: false\n---\n${body}\n`);
+  expect(disks[A].get("Pair.md")).toBe(NOTE("2026-12-15", false, body));
 });
+
+for (const outcome of ["lands", "fails late"] as const) {
+  test(`the date set back to the 2nd while a replay of the queued 15th is out, which ${outcome}: the change waits for it and is made on what it left; the 2nd stays`, async () => {
+    await queuedDate();
+    const release = holdNextWrite();
+    // A retry's flush: the 15th is out.
+    const flush = flushHandoff();
+    await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(1));
+    const back = writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-02");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.writeNote).toHaveBeenCalledTimes(1);
+    release(outcome === "lands" ? undefined : IO());
+    expect(await flush).toBe(outcome === "lands");
+    await back;
+    expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A."));
+    expect(queuedNote(A, "Pair.md")).toBeUndefined();
+    expect(await flushHandoff()).toBe(true);
+    expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A."));
+  });
+}
+
+test("the date set back to the 2nd first, its write held, and a flush meanwhile: the 15th is never sent; a late failure leaves the 2nd to the next flush", async () => {
+  await queuedDate();
+  const release = holdNextWrite();
+  const back = writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-02");
+  await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(1));
+  // The change took the 15th's place in the queue: what is out is the 2nd.
+  expect(vi.mocked(api.writeNote).mock.calls[0][1]).toBe(PAIR("Body of A."));
+  expect(await flushHandoff()).toBe(true);
+  expect(api.writeNote).toHaveBeenCalledTimes(1);
+  release(IO());
+  await back;
+  expect(queuedNote(A, "Pair.md")).toBe(PAIR("Body of A."));
+  expect(await flushHandoff()).toBe(true);
+  expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A."));
+  expect(vi.mocked(api.writeNote).mock.calls.some((call) => call[1].includes("2026-12-15"))).toBe(false);
+});
+
+test("a change that lands while storage refuses to drop the record: pending until storage works, then retired; after a reload nothing of it replays, and an unrelated record still does", async () => {
+  await queuedDate();
+  // Storage fails just as the change lands: its record can't be dropped.
+  const write = vi.mocked(api.writeNote).getMockImplementation()!;
+  let otherFails = false;
+  vi.mocked(api.writeNote).mockImplementation(async (...args: Parameters<typeof api.writeNote>) => {
+    if (args[0] === "Other.md" && otherFails) throw IO();
+    await write(...args);
+    if (args[0] === "Pair.md") readOnly = true;
+  });
+  await writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-02");
+  expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A."));
+  expect(queuedNote(A, "Pair.md")).toBeUndefined();
+  expect(handoffPending(A)).toBe(true);
+  const pairRecords = () => [...stored.values()].filter((raw) => raw.includes('"path":"Pair.md"') && raw.includes('"text"'));
+  expect(pairRecords()).toHaveLength(1);
+  // Storage works again. An unrelated save is queued under a seal, and its replay fails for now.
+  readOnly = false;
+  vi.mocked(api.writeNote).mockImplementation(async (...args: Parameters<typeof api.writeNote>) => {
+    if (args[0] === "Other.md" && otherFails) throw IO();
+    await write(...args);
+  });
+  put(A, "Other.md", "Other.\n");
+  sealWrites();
+  expect(await writeVaultNote("Other.md", "Other, typed.\n", undefined, undefined, A, undefined, undefined, undefined, "Other.\n")).toBe("queued");
+  unsealWrites();
+  otherFails = true;
+  expect(await flushHandoff()).toBe(false);
+  expect(pairRecords()).toHaveLength(0);
+  // A reload: a new page reads the stored queue.
+  // @ts-expect-error Vite query instance: a new page reading the stored queue
+  const next = (await import("../vaultWrite.ts?window=r28-reload")) as typeof import("../vaultWrite");
+  expect(next.queuedNote(A, "Pair.md")).toBeUndefined();
+  expect(next.queuedNote(A, "Other.md")).toBe("Other, typed.\n");
+  otherFails = false;
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disks[A].get("Other.md")).toBe("Other, typed.\n");
+  expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A."));
+});
+
+test("a recovered date record from a higher clock, its startup replay failed, then the checkbox while writes are sealed: queued above it, and the flush writes both", async () => {
+  // Another page's clock had run to 20 when it queued the date.
+  for (let i = 0; i < 20; i++) bumpPathGen("Pair.md");
+  await queuedDate();
+  // This page's clock starts again at zero, the record still held.
+  resetBackendRootForTests();
+  setBackendRoot(A);
+  setPageVault(A);
+  vi.mocked(api.writeNote).mockImplementationOnce(async () => { throw IO(); });
+  expect(await flushHandoff()).toBe(false);
+  expect(queuedNote(A, "Pair.md")).toBe(NOTE("2026-12-15", false, "Body of A."));
+  sealWrites();
+  await writeCell(ws, cellTarget("Pair.md"), "done", "checkbox", true);
+  expect(queuedNote(A, "Pair.md")).toBe(NOTE("2026-12-15", true, "Body of A."));
+  unsealWrites();
+  expect(await flushHandoff()).toBe(true);
+  expect(disks[A].get("Pair.md")).toBe(NOTE("2026-12-15", true, "Body of A."));
+});
+
+test("a direct cell write refused because another window changed the note, while a newer snapshot is queued under a seal: the change is made on that snapshot, its body edit kept", async () => {
+  const release = holdNextWrite();
+  const box = writeCell(ws, cellTarget("Pair.md"), "done", "checkbox", true);
+  await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(1));
+  put(A, "Pair.md", PAIR("Body changed by another window."));
+  sealWrites();
+  const snapshot = PAIR("Body changed, then edited here.");
+  expect(await writeVaultNote("Pair.md", snapshot, undefined, undefined, A, undefined, undefined, undefined, PAIR("Body changed by another window."))).toBe("queued");
+  release();
+  await box;
+  expect(pendingNote(A, "Pair.md")).toMatchObject({ text: NOTE("2026-12-02", true, "Body changed, then edited here."), base: PAIR("Body changed by another window.") });
+  unsealWrites();
+  expect(await flushHandoff()).toBe(true);
+  expect(disks[A].get("Pair.md")).toBe(NOTE("2026-12-02", true, "Body changed, then edited here."));
+});
+
+for (const outcome of ["lands", "fails"] as const) {
+  test(`a direct cell write that ${outcome} while a newer record is queued: that record is left as it was`, async () => {
+    const release = holdNextWrite();
+    const box = writeCell(ws, cellTarget("Pair.md"), "done", "checkbox", true);
+    await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(1));
+    sealWrites();
+    const snapshot = PAIR("Body of A, edited here.");
+    expect(await writeVaultNote("Pair.md", snapshot, undefined, undefined, A, undefined, undefined, undefined, PAIR("Body of A."))).toBe("queued");
+    release(outcome === "fails" ? IO() : undefined);
+    if (outcome === "fails") await expect(box).rejects.toThrow("Input/output error");
+    else await box;
+    expect(queuedNote(A, "Pair.md")).toBe(snapshot);
+    expect(disks[A].get("Pair.md")).toBe(outcome === "lands" ? NOTE("2026-12-02", true, "Body of A.") : PAIR("Body of A."));
+    unsealWrites();
+    expect(await flushHandoff()).toBe(true);
+    expect(disks[A].get("Pair.md")).toBe(outcome === "lands" ? NOTE("2026-12-02", true, "Body of A, edited here.") : snapshot);
+  });
+}
+
+for (const order of ["the editor loads while the change's write is out", "the editor's read is taken before the change lands and handed over after"] as const) {
+  test(`the note opened in this window while a cell change from a queued date is written (${order}): the editor ends with the note as written, and a cell changed through it is saved`, async () => {
+    await queuedDate();
+    const body = "Body of A, saved by another window.";
+    put(A, "Pair.md", PAIR(body));
+    const landed = NOTE("2026-12-15", true, body);
+    vi.useFakeTimers(); // the editor's own save timer: the flush below saves
+    const editors = new NoteEditors({} as never, { shown() {}, loaded() {}, changed() {}, saved: vi.fn() });
+    const open = { editors, vault: { written: vi.fn() } } as unknown as Workspace;
+    const writes = vi.mocked(api.writeNote).mock.calls.length, reads = vi.mocked(api.readNote).mock.calls.length;
+    if (order === "the editor loads while the change's write is out") {
+      const release = holdNextWrite();
+      const box = writeCell(open, cellTarget("Pair.md"), "done", "checkbox", true);
+      await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(writes + 1));
+      await editors.load("Pair.md");
+      release();
+      await box;
+    } else {
+      const release = holdNextRead();
+      const loading = editors.load("Pair.md");
+      await vi.waitFor(() => expect(api.readNote).toHaveBeenCalledTimes(reads + 1));
+      await writeCell(open, cellTarget("Pair.md"), "done", "checkbox", true);
+      expect(disks[A].get("Pair.md")).toBe(landed);
+      release();
+      await loading;
+    }
+    await vi.waitFor(() => expect(editors.doc("Pair.md")?.toString()).toBe(landed));
+    // The table, refreshed, unchecks the box: through the editor, then saved.
+    await writeCell(open, cellTarget("Pair.md"), "done", "checkbox", false);
+    expect(await editors.flush()).toBe(true);
+    vi.useRealTimers();
+    expect(disks[A].get("Pair.md")).toBe(NOTE("2026-12-15", false, body));
+  });
+}

@@ -1,6 +1,6 @@
 import { Text } from "@codemirror/state";
 import { api } from "../api";
-import { onHandoffRetarget, pendingNote, writeNoteFrom, type PendingNote } from "../vaultWrite";
+import { noteReplaying, onHandoffRetarget, pendingNote, writeNoteFrom, type PendingNote } from "../vaultWrite";
 import { onBackendRootChange, sourceVault } from "../vaultRoot";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { fileName } from "../paths";
@@ -63,10 +63,16 @@ export function writeCell(ws: Workspace, target: CellTarget, key: string, type: 
  * A read the backend refuses because it serves another vault meanwhile (a switch under way) is tried
  * again: at once when this page's backend root changes, else after a pause that grows to 2s. A peer's
  * root never changes when the starter rolls back, and the refusal can come after it did, so no event
- * alone is waited for (S1208 RY review r25, r26).
+ * alone is waited for (S1208 RY review r25, r26). A replay of the note still out is waited for first: the
+ * change is made to what it leaves, landed or back in the queue (S1208 RY review r28).
  */
 async function noteStart(target: CellTarget): Promise<PendingNote> {
   for (let pause = 100; ; pause = Math.min(pause * 2, 2000)) {
+    const out = noteReplaying(target.vault, target.path);
+    if (out) {
+      await out;
+      continue;
+    }
     const pending = pendingNote(target.vault, target.path);
     if (pending) return pending;
     try {
@@ -85,30 +91,40 @@ async function noteStart(target: CellTarget): Promise<PendingNote> {
 
 /**
  * Use the Properties writer against the current document; preserve unsaved edits. A note not open is
- * edited from noteStart's text and written over its base: changed on disk meanwhile (another window),
- * the edit is merged onto the note as it is now, never written over it from an older text (S1208 RY
- * review r26). A restore still queued keeps its condition instead.
+ * edited from noteStart's state: its queued record, whose place the change takes in the queue, or the
+ * note as read, which the change is written over. Whenever that state is no longer the note's when the
+ * change is committed (a replay, another writer or another window got there first), the cell's value
+ * is set again on what is there now, never written from the older text (S1208 RY review r26 to r28).
+ * Once written, an editor that opened the note meanwhile takes the note as written, typing kept
+ * (its reload): its own load could have read the note before (S1208 RY review r28).
  */
 async function setCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"]) {
-  const open = () => ws.editors.isLoaded(target.path) ? ws.editors.doc(target.path) : undefined;
-  const start = open() ? undefined : await noteStart(target);
-  // Opened during the read: its editor's text, not the one read.
-  const editing = open();
-  const doc = editing ?? Text.of(start!.text.split("\n"));
-  const path = target.path;
-  const fm = readFrontmatter(doc);
-  if (fm && !fm.props) throw Error("This note's frontmatter cannot be edited safely");
-  const p = fm?.props?.find(p => p.key === key);
-  if (p && p.type === type && JSON.stringify(p.value) === JSON.stringify(value)) return;
-  const changes = p ? setValue(fm!, p, value, type) : addProperty(fm, key, type, value);
-  // Tracked work (cellEditor): a closing window's shut gate lets the edit through, and one refused anyway
-  // is reported, not dropped (S1208 RY review r23).
-  if (editing) {
-    if (!ws.editors.change(path, { changes, userEvent: `${TRACKED_EDIT}.property`, scrollIntoView: false })) throw Error(`Could not change ${fileName(path)}`);
-    return;
+  for (let tries = 0; ; tries++) {
+    const open = () => ws.editors.isLoaded(target.path) ? ws.editors.doc(target.path) : undefined;
+    const start = open() ? undefined : await noteStart(target);
+    // Opened during the read: its editor's text, not the one read.
+    const editing = open();
+    const doc = editing ?? Text.of(start!.text.split("\n"));
+    const path = target.path;
+    const fm = readFrontmatter(doc);
+    if (fm && !fm.props) throw Error("This note's frontmatter cannot be edited safely");
+    const p = fm?.props?.find(p => p.key === key);
+    if (p && p.type === type && JSON.stringify(p.value) === JSON.stringify(value)) return;
+    const changes = p ? setValue(fm!, p, value, type) : addProperty(fm, key, type, value);
+    // Tracked work (cellEditor): a closing window's shut gate lets the edit through, and one refused anyway
+    // is reported, not dropped (S1208 RY review r23).
+    if (editing) {
+      if (!ws.editors.change(path, { changes, userEvent: `${TRACKED_EDIT}.property`, scrollIntoView: false })) throw Error(`Could not change ${fileName(path)}`);
+      return;
+    }
+    const written = () => {
+      ws.vault.written(target.path);
+      void ws.editors.reload(target.path);
+    };
+    const done = await writeNoteFrom(path, doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), start!, written, target.vault);
+    if (done !== "stale") return;
+    if (tries >= 4) throw Error(`${fileName(path)} kept changing: “${key}” wasn't saved`);
   }
-  // The queued record it started from stays until this lands or is queued in its place (S1208 RY review r27).
-  await writeNoteFrom(path, doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), start!, () => ws.vault.written(path), target.vault);
 }
 
 /**
