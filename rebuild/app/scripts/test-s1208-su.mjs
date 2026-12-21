@@ -40,6 +40,9 @@
 // Review r7: a typed trailing backslash escaped the closing pipe in the Markdown itself ("|C:\|keep|" is one cell),
 // so the drawing, Tab, Escape's re-pad and an undo after the r6 history ran out all read one cell. A cell ending in
 // a backslash keeps a space before its closing pipe ("|C:\ |keep|"); the r6 note-text history is gone.
+// Review r8: an outside change taking that space away again ("|C:\|keep|", one cell) left the open cell as "C:\"
+// with the caret clamped there, so X split the value ("|C:\X|keep|"); the cell is found again when its closing pipe
+// is escaped. Undoing a word after a typed "\ " dropped the space ("|C:\from|keep|"); it stays.
 // 6. A backslash escape showed its backslash: a pipe typed in a cell read `\|` in the drawn table. It shows
 //    only its character until the caret touches it, as in Obsidian.
 import { withBrowser, sleep } from './browser.mjs';
@@ -548,4 +551,48 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   await run(() => { const d = ws.view.state.doc.toString(); ws.view.dispatch({ changes: { from: 0, to: 1 }, selection: { anchor: d.indexOf('keep') + 1 } }); });
   await sleep(300);
   check(await doc() === keptRow && await cellText() === 'keep', `an outside change back to the same text with the caret in keep opens keep (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  // --- Review r8
+  const innerCaret = () => run(() => { const c = document.querySelector('.workspace-tabs.mod-active .cm-table-cell .cm-content'); const v = c?.cmTile?.root?.view ?? c?.cmView?.view; return v ? v.state.selection.main.head : null; });
+  const genuine = 'para\n\n|a|b|\n|---|---|\n|C:\\|keep|\n\nafter\n';
+  // An outside change takes the space away again with the caret put in keep: the cell is the row's one cell again.
+  const spaceAway = async (name) => {
+    await run(() => { const d = ws.view.state.doc.toString(); const at = d.indexOf('\\ |keep') + 1; ws.view.dispatch({ changes: { from: at, to: at + 1 }, selection: { anchor: d.indexOf('keep') + 1 } }); });
+    await sleep(300);
+    check(await doc() === genuine && await cellText() === 'C:\\|keep' && await innerCaret() === 6, `${name}: taken away again with the caret in keep, the open cell is "C:\\|keep", caret in keep (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())}, ${await innerCaret()})`);
+    check(JSON.stringify((await drawn())[1]) === '["C:\\\\|keep",""]', `${name}: the row draws one cell (${JSON.stringify(await drawn())})`);
+    await type('X'); await sleep(200);
+    check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\|keXep|\n\nafter\n', `${name}: X goes into keep, in the same cell (${JSON.stringify(await doc())})`);
+  };
+  await open('SU/R8 genuine.md', genuine);
+  await click(await run(() => { const r = document.querySelector('.workspace-tabs.mod-active .cm-table-widget td').getBoundingClientRect(); return { x: Math.round(r.x + 8), y: Math.round(r.y + r.height / 2) }; }));
+  await sleep(300);
+  check(await cellText() === 'C:\\|keep', `the file's own "|C:\\|keep|" opens as one cell (${JSON.stringify(await cellText())})`);
+  await run(() => { const d = ws.view.state.doc.toString(); const at = d.indexOf('\\|keep') + 1; ws.view.dispatch({ changes: { from: at, insert: ' ' }, selection: { anchor: at - 1 } }); });
+  await sleep(300);
+  check(await doc() === keptRow && await cellText() === 'C:\\', `an outside change adding a space before the pipe makes it two cells, "C:\\" open (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  await spaceAway('the file\'s own escaped pipe');
+  await typeSlash('SU/R8 typed.md');
+  await spaceAway('a typed backslash');
+  // Backslash, space, a pause, a word, then undo: the typed space stays, and the next word goes after it.
+  await typeSlash('SU/R8 space.md');
+  await type(' '); await sleep(800); await type('to'); await sleep(200);
+  await undo();
+  check(await doc() === keptRow && await cellText() === 'C:\\ ' && await innerCaret() === 4, `undoing "to" keeps the typed space in the open cell, caret after it (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())}, ${await innerCaret()})`);
+  await type('from'); await sleep(200);
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\ from|keep|\n\nafter\n', `"from" then gives "|C:\\ from|keep|" (${JSON.stringify(await doc())})`);
+  // Undoing a letter typed after the backslash: the space is the pipe's again. Undoing and redoing a typed space.
+  await typeSlash('SU/R8 undo d.md');
+  await sleep(800); await type('d'); await sleep(800);
+  await undo();
+  check(await doc() === keptRow && await cellText() === 'C:\\', `undoing d gives back "C:\\ |" with "C:\\" open (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  await type('e'); await sleep(200);
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\e|keep|\n\nafter\n', `e then goes right after the backslash (${JSON.stringify(await doc())})`);
+  await press('Backspace'); await sleep(800);
+  await type(' '); await sleep(800);
+  await undo();
+  check(await doc() === keptRow && await cellText() === 'C:\\', `undoing a typed space after the backslash gives "C:\\" (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  await redo();
+  check(await doc() === keptRow && await cellText() === 'C:\\ ', `redoing it gives "C:\\ " (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  await type('x'); await sleep(200);
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\ x|keep|\n\nafter\n', `x then goes after the space (${JSON.stringify(await doc())})`);
 });

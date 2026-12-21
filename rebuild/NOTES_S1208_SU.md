@@ -349,3 +349,50 @@ The review of ac79b63f (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r7.md`) foun
   - Run again with `npx vitest run` through gheavy, it passed 150 files and 2309 tests.
 - Tracked screenshots were restored after each job.
 - **Lines since ac79b63f:** `tables.ts` +53 / −24; `test-s1208-su.mjs` +67 / −3.
+
+## Review r8 fixes
+
+The review of 155ab26a (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r8.md`) found two should-fix problems around the space r7 keeps between a trailing backslash and the closing pipe.
+
+**Reproduced first** on 155ab26a, unchanged:
+
+1. **An outside change that takes the space away.**
+   - **Chromium**, with outside changes as the review describes (dispatches without the cell's annotation):
+     - Fixture: the file's own short row `|C:\|keep|`, with its one cell open (`C:\|keep`).
+     - Step 1: a space inserted before the escaped pipe, the caret left on the path. The cell became `C:\`, which is right for `|C:\ |keep|`.
+     - Step 2: the space removed again with the caret put in `keep`. The cell stayed `C:\` (caret 3), and the drawing still read `C:\` and `keep`.
+     - Result: X saved `|C:\X|keep|`. The same final step from a typed `\` gave the same result.
+   - **Real app** (private sway): there, the outside change was the file rewritten on disk. A disk change can't put the caret in `keep`, so the observable step was Ctrl+A then X with real keys.
+     - The file's own `|C:\|keep|` was open in its cell (`C:\|keep`).
+     - The file was written with the space and then without it. The cell stayed `C:\`, and the drawing stayed two cells.
+     - Ctrl+A then X saved `|X|keep|`. The file's single cell should have become `|X|`.
+2. **Undoing a word after a typed `\ `.** In `|C:|keep|`: `\`, Space, a pause, `to`, Ctrl+Z, then `from`. The cell after the undo was `C:\` (the space dropped), and `from` saved `|C:\from|keep|`. This happened in Chromium, and in the real app with wtype keys.
+
+**Fix** (`tables.ts`, the mapping of the open cell's bounds through a change):
+1. **The cell must still be a whole cell of its row.**
+   - After a change, its mapped bounds must still end at an unescaped pipe or the line's end (spaces aside), and start after one or the line's start.
+   - A change that escapes the closing pipe, even one wholly in the space after the cell, therefore drops the bounds. The cell is then found again in the redrawn row, the one cell `C:\|keep`, with the caret where the change put it.
+2. **The space is the pipe's only when the undo or redo wrote it.**
+   - Either it was written together with the backslash (a redo of `\`), or it was written in place of a letter with the caret put back before it (an undo of `d` typed after `\`).
+   - A space the change left alone (an undo of `to` after a typed `\ `) stays in the cell. So does one written with the caret after it (a redo of a typed space).
+
+**Now** (Chromium and the real app):
+- **1, outside change:** the cell reopens as `C:\|keep` with the caret in `keep` (6), and the drawing reads one cell. X gives `|C:\|keXep|`. In the real app's disk variant, Ctrl+A then X saves `|X|`.
+- **2, undo of a word:** after undoing `to` the cell is `C:\ ` with the caret after the space, and `from` gives `|C:\ from|keep|`.
+- **r7's redo of the bare backslash:** still gives `C:\`, and `d` writes `|C:\d|keep|`.
+- **Other undo and redo cases (real app):**
+  - An undo of `d` gives `C:\`.
+  - An undo of a typed space after the backslash gives `C:\`.
+  - Its redo gives `C:\ `, and `x` writes `|C:\ x|keep|`.
+
+**Tests:**
+- `test-s1208-su.mjs` has a "Review r8" block, with key events and the outside dispatches the review describes:
+  - **Case 1:** both fixtures (the file's own escaped pipe, and a typed backslash). It checks the full open source `C:\|keep`, the caret, the drawn row and the next keystroke's Markdown.
+  - **Case 2:** it checks the open cell, the caret and `from`.
+  - **Other undo and redo cases:** an undo of `d` then `e`, and an undo and a redo of a typed space then `x`.
+- All the earlier SU checks stay.
+- **Old-code proof:** with 155ab26a's `tables.ts` swapped in, 10 SU checks fail and 160 pass. The failures cover both case-1 fixtures (cell `C:\`, caret 3, two cells drawn, `|C:\X|keep|`), case 2 (`C:\`, `|C:\from|keep|`) and the redo of a typed space. The source was restored and compared.
+- **New code:** tsc exit 0, `test-s1208-su` 170 PASS, `test-s1208-ss` 100 PASS.
+- **Full `npm test` list, run part by part** (126 parts, with `node_modules/.bin` on the PATH this time): vitest passed 150 files and 2309 tests. Only the known failures on main failed: test-r27a, test-r27g, test-canvas-notes, test-math.
+- Tracked screenshots were restored.
+- **Lines since 155ab26a:** `test-s1208-su.mjs` +47 / −0; `tables.ts` +25 / −3.

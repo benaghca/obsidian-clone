@@ -44,6 +44,17 @@ function guardChange(doc: Text, from: number, to: number, was: string, now: stri
   return escapesEnd(was) && next === " |" && doc.sliceString(from - 1, from) === "|" ? { from: to, to: to + 1, insert: "" } : null;
 }
 
+/** Whether `from`–`to` of `doc` is a whole cell of its row, spaces aside: between unescaped pipes or the line's ends. */
+function delimited(doc: Text, { from, to }: { from: number; to: number }) {
+  const line = doc.lineAt(from);
+  if (to > line.to) return false;
+  const bars = pipes(line.text);
+  let a = from - line.from, b = to - line.from;
+  while (a > 0 && /[ \t]/.test(line.text[a - 1])) a--;
+  while (b < line.text.length && /[ \t]/.test(line.text[b])) b++;
+  return (a === 0 || bars.includes(a - 1)) && (b === line.text.length || bars.includes(b));
+}
+
 /**
  * A row's cells, as offsets into the line, trimmed: split at pipes that
  * aren't escaped; the pipes at either end are optional, as in GFM.
@@ -437,9 +448,20 @@ export class TableWidget extends BlockWidget {
         // the redrawn table (review r3).
         const text = within ? u.state.sliceDoc(next.from, next.to) : "";
         if (pipes(text).length || text.includes("\n")) within = false;
-        // That space, put back by a redo with the backslash, is the closing pipe's, not the cell's (typing in the cell
-        // gives the cell's bounds itself, a space typed after a backslash included).
-        if (within && text.endsWith(" ") && escapesEnd(text.slice(0, -1)) && u.state.sliceDoc(next.to, next.to + 1) === "|") next.to--;
+        // A space between a trailing backslash and the closing pipe that this undo or redo wrote is the pipe's, not the
+        // cell's: written with the backslash (a redo of it), or with the caret put back before it (an undo of a letter
+        // typed in its place). A space it left alone, or wrote with the caret after it (a redo of a space typed after
+        // the backslash), was typed in the cell and stays (review r8). Typing gives the cell's bounds itself.
+        if (within && text.endsWith(" ") && escapesEnd(text.slice(0, -1)) && u.state.sliceDoc(next.to, next.to + 1) === "|") {
+          let wrote = 0;
+          u.changes.iterChanges((_fa, _ta, fb, tb) => { if (fb < next.to && tb >= next.to) wrote = fb < next.to - 1 ? 2 : 1; });
+          if (wrote === 2 || (wrote === 1 && u.state.selection.main.to < next.to)) next.to--;
+        }
+        // The cell still ends where the row's cells do: at an unescaped pipe or the line's end, spaces aside, and starts
+        // after one or the line's start. A change outside the cell that escapes its closing pipe (a space before it
+        // taken away from disk, "|C:\ |keep|" back to "|C:\|keep|") makes the rest of the row part of it: the cell
+        // is found again in the redrawn row (review r8).
+        if (within && !delimited(u.state.doc, next)) within = false;
         // Ordinary typing changes only the nested editor, keeping every other cell DOM intact.
         if (within && inner) dirty = false;
         range = within ? next : null;
