@@ -439,3 +439,43 @@ footnote scan or the link menu. A browser-test run rewrites `round24-shots/grove
 of the commit. No real-app session this round: the changes are the scan's restart and which completion list counts for the
 reopen write, and the browser test drives the reopen with real keys. Net since a8da7210: footnoteView.ts +22/-11 (most of it
 comments), wikilinkComplete.ts +4/-4, footnotes.test.ts +6, test-s1208-sn.mjs +29/-1.
+
+## Integration with main 942d6cbe
+
+Review r11 (Codex, static, `558b7f0d`): PASS, no blocker, no should-fix, no new nit. Main had moved on to 942d6cbe (97 commits
+past the round's base c676adb8), so it was merged in before the hand-off.
+
+- `git merge --no-ff --no-commit 942d6cbe` in /mnt/build/grove-s1208-sn. Only three files changed on both sides
+  (`git diff --name-only` of c676adb8..942d6cbe against c676adb8..558b7f0d): package.json, src/shell/hoverPreview.ts and
+  src/styles/editor.css. Merge commit `33251e93`.
+- **rebuild/app/package.json** (the one conflict): the `test` line is main's list, unchanged and in its order, with
+  `node scripts/test-s1208-sn.mjs` once at the end, after `test-table-links.mjs`, where SN had put it. Main's nine new round
+  tests (SQ, SW, SL, SK, SI, SP, SS, SR, ST) are kept. `posttest` and the other scripts are main's. A word diff against
+  942d6cbe shows nothing else.
+- **src/shell/hoverPreview.ts** (auto-merged): main (S1208 SR) added the scroll flag and the "still pointer after a scroll"
+  filter in the pointermove listener, and moved the close-on-key listener to the window's capture phase. SN changed only the
+  editor lookup (`editorOf`, from the `.cm-editor` root, so a footnote marker's link inside a widget finds its editor) in
+  `inspect` and in the link test. Main's filter returns before `inspect`, and a Ctrl press on a still pointer still reaches
+  `inspect` and so `editorOf`. There is no other `EditorView.findFromDOM` in the merged file. The two do not touch.
+- **src/styles/editor.css** (auto-merged): main added `.cm-content.cm-lineWrapping { min-width: 0 }` at the top. SN's
+  `.cm-footnote-keep { white-space: nowrap }`, the `--link-menu-room` caps, the TeX-list exception and the wrapping footer
+  are untouched lower down. The keep span is capped at 24 clusters before the marker and 12 after, so main's narrower content
+  measure leaves it as before: a long unbroken token may still run past the line, as it already could.
+
+Verification on the merged tree, one gated job (`~/workspaces/remote/bc-share/grove-1208/gheavy bash integrate.sh`, run in
+rebuild/app, 01:04-01:40 PT on Dec 22). It runs `npx tsc --noEmit`, `npx vitest run`, `node scripts/test-s1208-sn.mjs` and
+`npm run audit:offline`, then every command of the `test` and `posttest` lists on its own (144 commands, `&&` taken
+apart so a known failure does not stop the rest), each with its exit code:
+- `tsc --noEmit` exit 0. `vitest run` exit 0: 150 files, 2,320 of 2,320 tests. `test-s1208-sn` exit 0 (61 checks, none
+  failed). `audit:offline` exit 0 ("Offline audit passed: 279 source files, dist/, CSP, capabilities and dependencies
+  checked").
+- Full list: 139 of the 143 commands besides `vitest run` (run above) exit 0. Among them are `test:geometry`, test-s1208-sr
+  (main's hover fixes), test-s1208-sw, test-s1208-sq, test-canvas-hover, test-nested-hover, test-canvas-edge-hover,
+  test-table-links, test-reading, test-reading-blocks, test-math-typing and test-s1208-sn. Four fail, the known ones:
+  test-r27a ("status bar is a right-hand cluster"), test-r27g ("pills are 13px normal text…"), test-canvas-notes (a bare
+  `@codemirror/state` module specifier in the page) and test-math ("KaTeX fonts are loaded from the app itself").
+- The suites rewrote 60 tracked files under `rebuild/round23-shots` through `rebuild/round33-shots`. All were put back with
+  `git checkout --`; `git status` was clean before this notes commit.
+
+No real-app session: the merge changes none of SN's code paths, and the browser suites drive the merged hover and menu code.
+Not pushed, not merged into main.
