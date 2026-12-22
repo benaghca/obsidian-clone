@@ -495,13 +495,24 @@ const JOINING = ["\u0915\u094d", "\u{1F469}"];
 function segmentsAt(text: string, at: number): boolean {
   return graphemes!.segment(text).containing(at)?.index === at;
 }
-/** Whether a boundary falls between `a` and `b` whatever came before them: asked of `Intl.Segmenter` itself, alone and after
- *  each context that could join them, where there is one; by `breaksBetween` where there is not. A lone surrogate (the half
- *  of a code point a window cut) proves nothing: the segmenter breaks after it, but the text does not. */
-function provedBreak(a: string, b: string, native: boolean): boolean {
+/** Whether a boundary falls before `points[i]` whatever came before the window `points` was cut from. With `Intl.Segmenter`
+ *  the segmenter itself is asked. A pair it joins is not a break (flag pairing could make one, from out of sight). The rules
+ *  that look back (GB9c, GB11) reach only through the run of marks and joiners right before `points[i]` and the character
+ *  before that run: when that character is in the window, the segmenter is asked with the real text from it, which is exact
+ *  (`कु` before `क` breaks: no virama). When the run reaches the window's start, the context is out of sight and it is asked
+ *  after each context that could join (JOINING). Without the segmenter `breaksBetween` decides. A lone surrogate (the half of
+ *  a code point the window cut) proves nothing: the segmenter breaks after it, but the text does not. */
+function provedBreak(points: string[], i: number, native: boolean): boolean {
+  const a = points[i - 1], b = points[i];
   if (!graphemes || !native) return breaksBetween(a, b);
-  if (/\p{Cs}/u.test(a) || /\p{Cs}/u.test(b)) return false;
-  return segmentsAt(a + b, a.length) && JOINING.every((c) => segmentsAt(c + a + b, c.length + a.length));
+  if (/\p{Cs}/u.test(a) || /\p{Cs}/u.test(b) || !segmentsAt(a + b, a.length)) return false;
+  let k = i - 1;
+  while (k >= 0 && MARK.test(points[k])) k--;
+  if (k >= 0 && !/\p{Cs}/u.test(points[k])) {
+    const head = points.slice(k, i).join("");
+    return segmentsAt(head + b, head.length);
+  }
+  return JOINING.every((c) => segmentsAt(c + a + b, c.length + a.length));
 }
 /** User-visible characters of a run that starts on a boundary. `Intl.Segmenter` where there is one. Without it (or with
  *  `native` false, for the tests) a break is made only where `breaksBetween` proves it: clusters can be longer than the real
@@ -521,10 +532,10 @@ export function splitClusters(text: string, native = true): string[] {
  *  (the widget's buffers leave a break opportunity on both sides of it). Capped: a long unbroken token may still break.
  *  The range is made of whole user-visible characters, and where a script breaks between any two of them only the one
  *  beside the marker belongs to it: the rest of the run can still wrap. When the 400 units before the marker begin mid-line
- *  they are read from the first place in them that `provedBreak` shows to be a boundary (asked of `Intl.Segmenter` where
- *  there is one), so a flag, a joined emoji, a conjunct or a base with marks is never cut by where the window happens to
- *  start; ordinary text, marked or not, restarts within its first few characters. A window with no such place (flags or
- *  joined emoji alone) gives no mark on the near side. */
+ *  they are read from the first place in them that `provedBreak` shows to be a boundary (asked of `Intl.Segmenter`, with the
+ *  window's own text before it where that settles it, where there is one), so a flag, a joined emoji, a conjunct or a base
+ *  with marks is never cut by where the window happens to start; ordinary text, marked or not, restarts within its first few
+ *  characters. A window with no such place (flags or joined emoji alone) gives no mark on the near side. */
 function wordAround(doc: Text, from: number, to: number): { from: number; to: number } | null {
   const line = doc.lineAt(from);
   const lo = Math.max(line.from, from - 400);
@@ -532,7 +543,7 @@ function wordAround(doc: Text, from: number, to: number): { from: number; to: nu
   if (lo > line.from) {
     const points = Array.from(text);
     let at = -1, units = 0;
-    for (let i = 1; i < points.length && at < 0; i++) { units += points[i - 1].length; if (provedBreak(points[i - 1], points[i], scan.native)) at = units; }
+    for (let i = 1; i < points.length && at < 0; i++) { units += points[i - 1].length; if (provedBreak(points, i, scan.native)) at = units; }
     text = at < 0 ? "" : text.slice(at);
   }
   const before = splitClusters(text, scan.native);

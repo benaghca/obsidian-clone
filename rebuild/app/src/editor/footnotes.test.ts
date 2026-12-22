@@ -755,6 +755,12 @@ test("a marker's range starts and ends on whole user-visible characters, also at
   expect(keeps(`${prepends}가\u{16D63}${"x".repeat(23)}[^a]`, false)).toEqual([`${"x".repeat(23)}[^a]`]);
   expect(keep(`${prepends}क्\u0301क${"x".repeat(23)}[^a]`)).toEqual([`${"x".repeat(23)}[^a]`]);
   expect(keep(`${prepends}👩\u200d👩${"x".repeat(23)}[^a]`)).toEqual([`${"x".repeat(23)}[^a]`]);
+  // Devanagari syllables, a consonant and a vowel sign: every pair across a syllable is a mark before a consonant, which a
+  // virama out of sight could join. The consonant before the mark is in the window, so the segmenter is asked with it, and the
+  // text keeps its suffix. (The fallback cannot tell a vowel sign from a virama without the conjunct data, so it keeps nothing
+  // here; `keeps` checks the native path alone. The conjunct case above, `क्\u0301क` after Prepend letters, is the same lookup
+  // with a virama in the run: still joined.)
+  expect(keeps(`${"कु".repeat(225)}[^a]`, false)).toEqual([`${"कु".repeat(24)}[^a]`]);
   expect(keep(`${"x".repeat(600)}${flag.repeat(3)}🇺[^a]`)).toEqual([`${"x".repeat(20)}${flag.repeat(3)}🇺[^a]`]);
   // ...and a window with no such place (flags, joined emoji or marks alone) gives no mark, rather than a guess that could cut a
   // flag, a joined emoji or a base with its marks. A letter after it is a place.

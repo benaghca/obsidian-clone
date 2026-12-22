@@ -396,3 +396,46 @@ passed twice on a rerun alone. A browser-test run rewrites `round24-shots/grove-
 of the commit. No real-app session this round: the changes are the scan's internals and which menu writes the pane's cap, and
 the browser test drives both menus with real keys and clicks. Net since 06fbf252: footnoteView.ts +37/-10, wikilinkComplete.ts
 +12/-8, footnotes.test.ts +30/-7, test-s1208-sn.mjs +77.
+
+## Review r10 fixes
+
+Review (Codex, `a8da7210`): FAIL with no blocker, one should-fix, one nit. The r9 CR LF, Hangul LV + Kirat Rai and
+overlapping-menu fixes are kept as they were.
+
+- **The restart dropped the keep mark on ordinary Devanagari syllables.** `"कु"×225 + "[^a]"`: every pair in the window is
+  KA × U (joined) or U before KA, which the r9 probe asked after KA + VIRAMA, so it made a conjunct and was refused. No
+  restart was found and the near side kept nothing. `provedBreak` (footnoteView.ts) now takes the window's points and an
+  index. The UAX #29 rules that look back (GB9c conjuncts, GB11 emoji ZWJ sequences) reach back only through the run of marks
+  and joiners right before the candidate and the one character before that run. When that character is in the window (and is
+  not a lone surrogate the window start cut), the segmenter is asked with the real text from it, which is exact: `कु` before
+  `क` breaks, because the run holds no virama. Only when the run reaches the window's start is the context out of sight; then
+  the r9 probe after each joining context (JOINING) still decides, so a truncated conjunct or ZWJ sequence is never cut. The
+  pair the segmenter joins on its own stays refused (flag parity from out of sight can only turn a join into a break), as does a
+  lone surrogate. Test: `"कु"×225` keeps exactly the last 24 syllables and the reference (native path; `keeps` also checks that
+  the mark starts on a native boundary). The `क्́क` case after 400 Prepend letters, which has a virama in the run, still
+  keeps only the letters after the conjunct. The fallback without a segmenter is unchanged and conservative: telling a vowel
+  sign from a virama needs the InCB=Linker data, which JS regexes do not expose, so it keeps nothing on the near side here
+  (Devanagari stays outside AFTER_MARK). It never splits a native cluster, as the corpus test checks.
+- **Nit: a bare `[[` reopened kept no early cap write.** `options` is empty for an empty query (it only feeds the first-row
+  selection), so a bare `[[` dismissed with Escape and reopened with Ctrl+Space skipped the opening write, and its first frame
+  had no pane cap. The reopen test now asks `currentCompletions(update.state)` (wikilinkComplete.ts), which holds the bare
+  `[[`'s list too. `options` itself is unchanged, so selection and priming behave as before. Browser test
+  (`test-s1208-sn.mjs`): in a 150px pane, real keys type ` [[` (the cap is 142px), Escape closes the menu (cap and tooltip
+  gone, the `[[` still in the note), and Ctrl+Space reopens it. A MutationObserver records the pane's cap at the moment the new
+  tooltip node is added: 142px. After its measure the menu and the pane both have 142px.
+
+Counter-checks (through gheavy, with a8da7210's footnoteView.ts and wikilinkComplete.ts swapped in and restored after): the
+footnote vitest fails on the new Devanagari expectation (`expected [] to deeply equal [ Array(1) ]`), and the browser test fails
+on "when the new tooltip is added the pane already has the menu's 142px cap" (`{"pane":"","own":""}`). Every other check,
+the 11 overlap checks included, passes on both.
+
+Checks through gheavy on the final tree: `tsc --noEmit`, `test-s1208-sn` (all checks, the new reopen checks and the 11 overlap
+checks included), `test-table-links`, `test-r27c`, `test-round22b`, `test-reading` and `test-math-typing` pass. `vitest run`
+passed 2,233 of 2,234 in the full run under load: the one failure was config.test.ts "Enter with several carets keeps a
+nonbreaking space" (its 2,000-paragraph note is parsed within a time budget, so under load Enter's continuation can see no tree).
+It passed three times on a rerun alone, with footnotes.test.ts beside it (45/45 each time). `test-canvas-cards` failed once
+on "Six on-screen link cards load a frame" (a 1s wait for frames) and passed twice on a rerun alone. Neither test touches the
+footnote scan or the link menu. A browser-test run rewrites `round24-shots/grove-partb.*`; those were put back and are not part
+of the commit. No real-app session this round: the changes are the scan's restart and which completion list counts for the
+reopen write, and the browser test drives the reopen with real keys. Net since a8da7210: footnoteView.ts +22/-11 (most of it
+comments), wikilinkComplete.ts +4/-4, footnotes.test.ts +6, test-s1208-sn.mjs +29/-1.

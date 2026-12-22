@@ -416,10 +416,10 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     }
     if (query == null) { this.release(); return; }
     // Measured when a menu appears: a bracket query begins (no query before this update: `== null`, an empty query is a
-    // query), or its list comes back after Escape or an empty list released the cap (no pane held, options again), so the new
-    // tooltip's first frame has this editor's cap and not another menu's. While it stays open, request() re-measures in the
-    // measure phase.
-    if (bracketQuery(update.startState) == null || (!this.roomPane && options.length)) this.writeRoom(this.measureRoom(), true);
+    // query), or its list comes back after Escape or an empty list released the cap (no pane held, options again; a bare `[[`
+    // has options too, which `options` above leaves out for the first-row selection), so the new tooltip's first frame has
+    // this editor's cap and not another menu's. While it stays open, request() re-measures in the measure phase.
+    if (bracketQuery(update.startState) == null || (!this.roomPane && currentCompletions(update.state).length)) this.writeRoom(this.measureRoom(), true);
     this.request();
   }
 });

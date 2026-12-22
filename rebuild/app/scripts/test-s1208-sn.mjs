@@ -12,7 +12,7 @@ const FILLER = Array.from({ length: 60 }, (_, i) => `Filler line ${i + 1}.`).joi
 const SOURCE = `# Why it matters\n\n${PARA}\n\n${FILLER}\n\n[^1]: A note about time.\n`;
 const HINT = 'Notes/Callout.md';
 
-await withBrowser(async ({ send, run, click, move, point, check, press, open }) => {
+await withBrowser(async ({ send, run, click, move, point, check, press, chord, open }) => {
   const wait = async (fn, ms = 4000) => { for (let t = 0; t < ms; t += 50) { if (await fn()) return true; await sleep(50); } return false; };
   const type = async text => { for (const ch of text) { await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }); } };
 
@@ -252,6 +252,34 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   const tex = await run(() => { const tip = document.querySelector('.cm-tooltip.cm-math-suggest'); return { w: Math.round(tip.getBoundingClientRect().width), max: getComputedStyle(tip).maxWidth }; });
   check(tex.w > 150 && parseFloat(tex.max) >= 400, `and its list is not held to the old cap (${tex.w}px wide, max-width ${tex.max})`);
   await press('Escape');
+
+  // ---- A bare `[[` menu dismissed and opened again with the query unchanged (Ctrl+Space): the pane has the menu's cap again by
+  // the time the new tooltip is in the page, not only after its first measure.
+  await open('Notes/Bare.md', 'x\n', 300);
+  await run(() => { ws.setMode('live'); const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = '150px'; });
+  await sleep(300);
+  await endOfNote();
+  await type(' [[');
+  check(await wait(() => run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest li'))), 'a bare [[ opens the link menu in the 150px pane');
+  check(await wait(async () => (await cap()).trim() === '142px'), `and the pane carries its 142px cap (${await cap()})`);
+  await press('Escape');
+  check(await wait(async () => (await cap()).trim() === '' && await run(() => !document.querySelector('.cm-tooltip.cm-link-suggest'))), 'Escape closes it and the cap goes, with the bare [[ still in the note');
+  await run(() => {
+    const leaf = ws.view.dom.closest('.workspace-leaf');
+    window.bareReopen = null;
+    window.bareWatch = new MutationObserver(records => {
+      for (const r of records) for (const n of r.addedNodes) if (window.bareReopen == null && n.nodeType === 1 && n.matches('.cm-tooltip.cm-link-suggest')) window.bareReopen = { pane: leaf.style.getPropertyValue('--link-menu-room'), own: n.style.getPropertyValue('--link-menu-room') };
+    });
+    window.bareWatch.observe(document.body, { childList: true, subtree: true });
+  });
+  await chord(' ');
+  check(await wait(() => run(() => !!document.querySelector('.cm-tooltip.cm-link-suggest li'))), 'Ctrl+Space opens the menu again for the same bare [[');
+  const reopened = await run(() => { window.bareWatch.disconnect(); return window.bareReopen; });
+  check(reopened?.pane === '142px', `when the new tooltip is added the pane already has the menu's 142px cap (${JSON.stringify(reopened)})`);
+  check(await wait(async () => (await cap()).trim() === '142px' && await run(() => document.querySelector('.cm-tooltip.cm-link-suggest').style.getPropertyValue('--link-menu-room') === '142px')), 'and after its measure the menu and the pane both have 142px');
+  await press('Escape');
+  await press('Backspace'); await press('Backspace'); await press('Backspace');
+  await run(() => { const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = ''; leaf.style.width = ''; });
 
   // ---- Two menus open on one pane at different scales: a nested link editor as a table cell has (`cellLinkSuggest` of the note,
   // its menu drawn in the note's editor) drawn at 2x, beside the note's editor at 1x, in a 400px pane (caps of about 192px and
