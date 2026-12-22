@@ -479,3 +479,28 @@ apart so a known failure does not stop the rest), each with its exit code:
 
 No real-app session: the merge changes none of SN's code paths, and the browser suites drive the merged hover and menu code.
 Not pushed, not merged into main.
+
+## Integration with main ab4fb385
+
+Main moved from 942d6cbe to ab4fb385 (15 commits, the SU merge: table backslash guard, pipe escape, right-click margin) after
+the integration above, so it was merged in too.
+
+- `git merge --no-ff --no-commit ab4fb385` in /mnt/build/grove-s1208-sn. The only file changed on both sides
+  (942d6cbe..ab4fb385 against 942d6cbe..73826846) is rebuild/app/package.json, and that is the one conflict. SU and SN
+  share no source file. Merge commit `83b4d50a` (19 files, +2138/-23 from main).
+- **rebuild/app/package.json:** the file is main's, with `node scripts/test-s1208-sn.mjs` added once at the end of the
+  `test` list, after `test-table-links.mjs`. `test-s1208-su.mjs` is kept where main put it, and every other script is
+  main's. `git diff --word-diff=porcelain ab4fb385 -- rebuild/app/package.json` shows only that addition.
+
+Verification on the merged tree, one gated job (`~/workspaces/remote/bc-share/grove-1208/gheavy bash integrate2.sh`, run in
+rebuild/app, 02:41-02:44 PT on Dec 22):
+- `npx tsc --noEmit` exit 0.
+- `npx vitest run` exit 0: 150 files, 2,320 of 2,320 tests.
+- `node scripts/test-s1208-sn.mjs` exit 0: 61 checks, none failed.
+- `node scripts/test-s1208-su.mjs` exit 0: 200 checks, none failed.
+- `npm run audit:offline` exit 0 ("Offline audit passed: 279 source files, dist/, CSP, capabilities and dependencies
+  checked").
+- No suite rewrote a tracked file this time. `git status` was clean before this notes commit.
+
+As the brief says, no real-app session and no rerun of the full list: SU changes none of SN's code paths, and the full list
+passed on the 942d6cbe merge apart from the four known failures. Not pushed, not merged into main.
