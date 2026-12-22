@@ -87,17 +87,25 @@ export const toggleWrap =
 /** The text of each line `from`–`to` touches, past the line's block markup and trimmed; empty parts are left out. */
 function wrapParts(state: EditorState, from: number, to: number): { from: number; to: number }[] {
   const parts: { from: number; to: number }[] = [];
+  // Lines of the properties, a code block, a table or a math block are left as they are: markers there
+  // would break the block (Obsidian 1.15.1 skips all but indented code, which Grove leaves alone too).
+  const fm = state.field(frontmatterField, false) ?? readFrontmatter(state.doc);
+  const tree = ensureSyntaxTree(state, to, 50) ?? syntaxTree(state);
   for (let n = state.doc.lineAt(from).number, end = state.doc.lineAt(to).number; n <= end; n++) {
     const line = state.doc.line(n);
+    if (fm && line.from <= fm.end) continue;
     const markup = lineMarkup(state, line)?.text ?? line.from;
     const heading = /^#{1,6}[ \t]+/.exec(state.sliceDoc(markup, line.to))?.[0].length ?? 0;
     let start = Math.max(from, markup + heading), stop = Math.min(to, line.to);
     while (start < stop && /\s/.test(state.sliceDoc(start, start + 1))) start++;
     while (stop > start && /\s/.test(state.sliceDoc(stop - 1, stop))) stop--;
-    if (start < stop) parts.push({ from: start, to: stop });
+    if (start < stop && !inBlock(tree.resolveInner(start, 1))) parts.push({ from: start, to: stop });
   }
   return parts;
 }
+
+const KEPT_BLOCKS = new Set(["FencedCode", "CodeBlock", "Table", "MathBlock"]);
+const inBlock = (node: SyntaxNode | null): boolean => !!node && (KEPT_BLOCKS.has(node.name) || inBlock(node.parent));
 
 /** The parsed `marker` marks of spans that lie wholly inside `part` ("**bold**" in a selection Ctrl+B wraps), for removal. */
 function marksWithin(state: EditorState, part: { from: number; to: number }, marker: string): { from: number; to: number }[] {

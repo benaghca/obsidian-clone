@@ -289,4 +289,18 @@ test("a format key wraps each selected line's text, spaces and block markup outs
   expect(note(toggleWrap("**"), "- fi«rst\n- sec»ond")).toBe("- fi**«rst**\n- **sec»**ond");
   // A selection of only white space is wrapped as it is.
   expect(note(toggleWrap("**"), "a« »b")).toBe("a**« »**b");
+  // Properties, code, tables and math blocks are left as they are; the lines around them are wrapped.
+  // (S1208 SX: the first version wrapped "```" and a table's rows, which broke both.)
+  // (Ctrl+A, then the key; written out here, as a table's pipes are this file's caret mark.)
+  const all = (doc: string) => {
+    let state = EditorState.create({ doc, selection: EditorSelection.single(0, doc.length), extensions: [markdownSyntax] });
+    toggleWrap("**")({ state, dispatch: (tr) => (state = tr.state) });
+    return state.doc.toString();
+  };
+  expect(all("Para one\n```js\nlet a = 1;\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n$$\nx = 1\n$$\n\n    code\n\nPara two")).toBe(
+    "**Para one**\n```js\nlet a = 1;\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n$$\nx = 1\n$$\n\n    code\n\n**Para two**",
+  );
+  expect(note(toggleWrap("**"), "«---\ntags:\n  - a\n---\nBody line\n- item»")).toBe("---\ntags:\n  - a\n---\n**«Body line**\n- **item»**");
+  // A selection wholly inside a block is wrapped as before.
+  expect(note(toggleWrap("**"), "```\nlet «a» = 1;\n```")).toBe("```\nlet **«a»** = 1;\n```");
 });

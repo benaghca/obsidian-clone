@@ -4,7 +4,7 @@ I spent the day in the real Tauri app, a debug build whose front end is 942d6cbe
 
 Obsidian 1.15.1 ran offline (no network namespace, its own HOME under /tmp/grove-s1208-sx-obs) against a copy of the vault, so each difference below could be checked side by side.
 
-Screenshots: Grove x01–x26 and Obsidian o01–o10, in /tmp/grove-s1208-sx-shots (not committed).
+Screenshots: Grove x01–x26 and y01–y11, Obsidian o01–o17, in /tmp/grove-s1208-sx-shots (not committed). The day ran in two sessions; the second covered bases in a narrow split with a sorted base and its search open, vault search, tabs, properties, keyboard-only use and reference links, and re-checked the fixes.
 
 **Ranks:** crash, data loss, broken daily flow, rough spot. Nothing crashed. Nothing on disk was lost, but finding 1 hides typed text from view, which reads as loss.
 
@@ -55,16 +55,18 @@ The guard lives in `blocks.ts`, next to the arrow-key entry, and not in SU's `ta
 - A selection is cut into the text of each line it covers. The cut starts past the line's quote, list, task or heading markup and leaves out spaces at either end.
 - Each part is wrapped, and the same markers already inside it come off (`**` inside a bold wrap; italics stay).
 - When every part is already wrapped, whether the markers lie just inside or just around it, the key takes them off.
-- A selection of only spaces is wrapped as before.
+- Lines of the properties, a fenced or indented code block, a table or a `$$` math block are left as they are. Ctrl+A then Ctrl+B in Obsidian (o11, o12) skips the front matter, fenced code, a table it reads as a table, and math. Obsidian does put `**` into indented code; Grove leaves code alone there as well. Comment lines and a `---` rule are wrapped, as Obsidian wraps them.
+- A selection of only spaces, or one lying wholly inside such a block, is wrapped as before.
 - An empty selection, a word under the caret, and SW's step past a closing marker are unchanged.
 
 **Tests:**
-- `format.test.ts`: "a format key wraps each selected line's text, spaces and block markup outside, the same markers inside taken off". It covers leading and trailing spaces, toggling off, two list items both ways, quotes, tasks, headings, a blank line between paragraphs, a selection starting mid-line, and a whitespace-only selection. On 942d6cbe it fails.
+- `format.test.ts`: "a format key wraps each selected line's text, spaces and block markup outside, the same markers inside taken off". It covers leading and trailing spaces, toggling off, two list items both ways, quotes, tasks, headings, a blank line between paragraphs, a selection starting mid-line, a whitespace-only selection, and a whole note with front matter, fenced code, a table, math and indented code. The block lines were added after the second session showed the first version of this fix wrapping ```` ``` ```` and a table's rows, which broke both blocks; that case fails on the first version (1c9dad12). On 942d6cbe it fails.
 - `scripts/test-s1208-sx.mjs` part 2 uses real Shift+Left and Shift+Down/End selections with real Ctrl+B, on, then off.
 
 **Real app (x22):**
 - Thirty-seven Right presses, fourteen Shift+Left and Ctrl+B gave `Plain paragraph with a **[[Sourdough]]** link` on disk, and Ctrl+B again took it off.
 - Home, Shift+Down, Shift+End and Ctrl+B over the two items gave Obsidian's two lines exactly, and Ctrl+B again took both off.
+- (y10) Ctrl+A, Ctrl+B in a note with a paragraph, fenced code, a table, a math block, a rule and a paragraph wrapped the two paragraphs and the rule only, matching Obsidian's o11/o12; Ctrl+B again gave the note back byte for byte.
 
 Taking the inner bold off is not undone when the outer bold comes off. Obsidian does the same.
 
@@ -153,12 +155,31 @@ In finding 1, the joined paragraph became a third cell in a two-column table, an
 
 `Notes/Typography.md` shows a `[^8]:` definition next to the reference `^1`. Footnotes are SN's area: logged only.
 
+### 10. Rough spot: no note suggestions after `[[` in a property value
+
+**Steps:** in a note's properties, press Ctrl+; (the key field opens and suggests `owner` for `ow`; Enter moves to the value), then type `[[Kai`.
+
+**Grove (y09):** the value field suggests only the values the key already has in the vault. `[[Kai Lund]]` can be typed in full, and is then written as `owner: "[[Kai Lund]]"` and drawn as a link, as Obsidian writes it.
+
+**Obsidian (o13):** after `[[` the value field suggests notes (`Kai Lund`, `People/`), with the `#`, `^` and `|` hints.
+
+Not fixed: the link can be typed, so the flow is slower but not broken. The suggestion would reuse the editor's `[[` completion, which lives in `wikilinkComplete.ts`, SN's file this round.
+
+### 11. Rough spot: a reference link draws its label and brackets
+
+`See [the docs][ref] and [ref]` draws `[the docs]` as a link with `[ref]` after it as plain text. Obsidian (o17) draws `the docs` and hides `[ref]`. Both draw `[missing][nope]` as a link though `nope` has no definition. Finding 8's definition line is the same area. Drawing only; the file is unchanged.
+
+### 12. Rough spot: a tab whose picture was deleted while Grove was closed opens blank
+
+After `diagram-0 1.png` was deleted outside Grove, the next start restored its tab as an empty pane with the old title and no message (y01). Closing it is one Ctrl+W. Not compared with Obsidian, as it needs a deleted file under a saved workspace.
+
 ## The same as Obsidian (no change)
 
 - `[ref]` inside a callout is plain text in both.
 - Ctrl+B and Ctrl+I on a selected word, or with the caret inside a word, toggle that word both ways.
 - Ctrl+B with an empty selection in a space inserts `****` with the caret in the middle.
 - Ctrl+K on a selected word gives `[Ending]()` with the caret in the parentheses.
+- Following a link out of a base with its search open, then going back (Ctrl+Alt+Left), shows the base without its search (o15, o16; Grove y04).
 
 ## Checked, fine
 
@@ -167,4 +188,8 @@ In finding 1, the joined paragraph became a third cell in a two-column table, an
 - Canvas: a double-click on empty board space made a card. The typed text, with bold and a wikilink, was saved as JSON Canvas `text` and the link drawn.
 - Bases: the view switcher menu, the By status board, and dragging Tax prep from doing to done writes `status: done` into its front matter.
 - Undo and redo step through the edits in order.
+- Bases in a split (y02–y04): Sort A → Z on `due` from the header's right-click menu (open at once) wrote `sort: - property: due direction: ASC` to the `.base` file. Its search filtered to the four rows matching `re`. Split right from ⋮, then a drag of the divider to a 250 px pane, gave the icon toolbar with the search box on its own row and a sideways-scrolling table; a row link opened the note in that pane and Ctrl+Alt+Left came back.
+- Vault search, keyboard only (y05, y06): Ctrl+Shift+F, a query, Down to a match, Enter opened the note with the match selected. 25 files, as grep finds.
+- Properties, keyboard only: a value edited by click and typing was written as `status: done`; Ctrl+; opened a new key field, `ow` suggested `owner`, Enter went to the value.
+- Tabs, keyboard only: Ctrl+O to open, Ctrl+T, Ctrl+Tab both ways, Ctrl+W and Ctrl+Shift+T reopening the closed tab.
 - Every file the day wrote, Markdown, JSON Canvas and PNG, stayed in Obsidian's format. The vault was restored from its pristine copy afterwards.
