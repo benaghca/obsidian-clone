@@ -394,7 +394,7 @@ fn ingress_handler_wiring_malformed_requests_and_errors_do_not_stall_queue() {
         enqueue_write_file_bytes(&state, state.write_queue.take_ingress(7), &hdrs, &raw_body);
     drop(lease7);
     assert_eq!(
-        tauri::async_runtime::block_on(wrote).unwrap().0.path,
+        tauri::async_runtime::block_on(wrote).unwrap().0.unwrap().0.path,
         "pic.png"
     );
     let lease8 = hold(&state, "write_note", 8);
