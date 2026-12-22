@@ -171,3 +171,36 @@ checks were not reached on the old code.
 
 **Net app source since 998d1f99:** 8 files, 78 lines added, 39 removed
 (unit test included).
+
+## Review r2 fixes
+
+Review: `REVIEW_SZ_r2.md` on 42e5295d (1 should-fix, 1 nit). Both are done.
+
+1. **The first click or drag after a waiting redraw is kept** (`shell/sidebar.ts`, `shell/treeDrag.ts`).
+   - A press on a row (left or middle button) holds redraws until its click has been handled. The waiting redraw
+     then runs.
+   - Once the press becomes a drag, the waiting redraw runs at once and the drag goes on over the new rows, so the
+     folder just named is a drop target. Later changes during a drag are drawn too; before, any change cancelled it.
+     The drag ends only if something dragged is no longer in the vault.
+   - The press itself can commit a rename. If that moves the pressed file (a file inside the folder being renamed),
+     the click or drag follows it to its new path.
+2. **Block id scan** (`editor/livePreview.ts`, `blockIdStart`): the id is matched first, then the spaces before it are
+   trimmed in one pass. The old pattern took 22 s on a line with 200,000 spaces.
+
+**Tests.** `test-s1208-sz.mjs` has 64 checks (17 new, section 2d), with real pointer input. With 42e5295d's
+`sidebar.ts` and `treeDrag.ts` put back, 8 fail: click on a file, middle click, click on a folder, click inside the
+renamed folder, drag start, a change during a drag, its drop target and the drop. `livePreview.test.ts` has 2 new
+tests for `blockIdStart`; the old pattern was timed separately, not run in that test.
+
+**Real app** (private sway, real input, the watcher reporting the new folder):
+- New folder, wait 2 s, one click on `Ids`: it opened. With a name typed, one click on `People` closed it and the
+  name was kept.
+- New folder, `Zoo` typed, drag `Ids`: a file written from outside appeared and the drag went on. Naming the folder
+  sorted it below `Zed`, so `Zed` was then under the pointer; the ghost said so and the file went there.
+- Rename `Zed` to `Zeal`, then one click on `Ids` inside it: `Zeal/Ids.md` opened.
+
+**Through gheavy** (final tree): tsc exit 0; vitest 2322 of 2322; test-s1208-sz 64, test-explorer-drag 65,
+test-s1208-sn 61 and test-canvas-drops 65 checks, all exit 0. The full `npm test` was not rerun for r2; it last ran
+on 998d1f99.
+
+**Net app source since 42e5295d:** 3 files, 78 lines added, 18 removed (unit test not included).

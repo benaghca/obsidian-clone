@@ -4,6 +4,7 @@
 // 2. New folder: its name field survives the file list being drawn again (the watcher reports the new folder just
 //    after the rename starts), so the typed name names the folder.
 //    A name that is refused does not freeze the list or stop the next New folder (review r1).
+//    A press on another row while the list waits to be drawn still opens or drags that row (review r2).
 // 3. A block id (`text ^id`, or on its own line under a block) is hidden in Reading view and in a hover preview, as in Obsidian; Live Preview keeps it.
 // 4. Ctrl+hover on a note in the file explorer shows its preview: that file's, also when its name holds a "#".
 import { withBrowser, sleep } from './browser.mjs';
@@ -117,6 +118,86 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   check(await wait(async () => { const f = await field(); return f?.path === 'Untitled 1' && f.focused && !f.error; }, 1500), 'after a refused name, Rename on another row opens its field');
   await press('Escape');
   check(await wait(async () => !(await field()) && await has('Untitled') && await has('Untitled 1')), 'and both rows keep their names');
+
+  // ---- 2d. The list changed while a name field had the keyboard: the next press on a row is not lost.
+  const ROW = path => `.nav-files-container .tree-item-self[data-path="${path}"]`;
+  const mouse = (type, p, more = {}) => send('Input.dispatchMouseEvent', { type, ...p, button: 'left', clickCount: 1, ...more });
+  const rowPoint = async path => { await run(sel => document.querySelector(sel).scrollIntoView({ block: 'nearest' }), ROW(path)); await sleep(60); return point(ROW(path)); };
+  // New folder, `text` typed as its name (or the default kept), and a file the tree has yet to show.
+  let made = 0;
+  const waiting = async (text = '') => {
+    await click('.nav-files [aria-label="New folder"]');
+    await wait(async () => (await field())?.focused);
+    if (text) await send('Input.insertText', { text });
+    const file = `AAC waiting ${++made}.md`;
+    await addFile(file);
+    check((await field())?.focused && !(await has(file)), `the list waits for the name field (${file})`);
+    return file;
+  };
+  // Press and release with real time between them, as a hand does.
+  const slowClick = async (path, button = 'left') => {
+    const p = await rowPoint(path);
+    await move(p);
+    await mouse('mousePressed', p, { button }); await sleep(120); await mouse('mouseReleased', p, { button });
+  };
+  const dragSteps = async (from, to) => {
+    for (let i = 1; i <= 8; i++) { await mouse('mouseMoved', { x: from.x + (to.x - from.x) * i / 8, y: from.y + (to.y - from.y) * i / 8 }, { buttons: 1 }); await sleep(20); }
+    await sleep(40);
+  };
+  const noDrag = () => run(() => !document.querySelector('.drag-ghost, .is-being-dragged, .is-being-dragged-over') && !document.body.classList.contains('is-grabbing'));
+  const isFile = path => run(path => !!ws.vault.entry(path), path);
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createFolder('AA box'); await api.createNote('AA box/Inside.md', '# Inside\n'); await ws.vault.refreshFiles(); });
+
+  let late = await waiting();
+  await slowClick('AAA during.md');
+  check(await wait(() => run(() => ws.active.path === 'AAA during.md'), 1500), 'one click on a file opens it, from an open name field with a redraw waiting');
+  check(await wait(async () => !(await field()) && await has(late), 1500), 'and the waiting change is drawn after the click');
+
+  late = await waiting();
+  await slowClick('AAB after.md', 'middle');
+  check(await wait(() => run(() => ws.active.path === 'AAB after.md'), 1500), 'a middle click opens it in a tab');
+
+  late = await waiting('AA named');
+  await slowClick('AA box');
+  check(await wait(async () => await has('AA box/Inside.md') && await has('AA named') && await has(late), 1500), 'one click on a folder opens it, and the typed name is kept');
+
+  // The renamed folder's own file: its path changes during the press.
+  if (!(await has('AA box/Inside.md'))) await click(ROW('AA box'));
+  await renameRow('AA box');
+  await wait(async () => (await field())?.focused);
+  await send('Input.insertText', { text: 'AA crate' });
+  await slowClick('AA box/Inside.md');
+  check(await wait(() => run(() => ws.active.path === 'AA crate/Inside.md'), 1500), 'a click on a file whose folder is renamed by that press opens it at its new path');
+  check(!(await isFile('AA box/Inside.md')) && await isFile('AA crate/Inside.md'), 'and leaves no file at the old one');
+
+  // A drag, onto the folder that press just named.
+  late = await waiting('AA target');
+  let from = await rowPoint('AAA during.md');
+  await move(from);
+  await mouse('mousePressed', from); await sleep(120);
+  await dragSteps(from, { x: from.x + 12, y: from.y });
+  check(await run(sel => !!document.querySelector('.drag-ghost') && document.querySelectorAll('.is-being-dragged').length === 1 && document.querySelector(sel).classList.contains('is-being-dragged'), ROW('AAA during.md')), 'a press and drag on a file starts the drag, from an open name field with a redraw waiting');
+  check(await has(late) && await has('AA target'), 'the waiting change and the new name are drawn as the drag starts');
+  // The list changes again during the drag, which goes on over the new rows.
+  await addFile('AAA above.md');
+  check(await has('AAA above.md') && await run(() => !!document.querySelector('.drag-ghost') && document.querySelectorAll('.is-being-dragged').length === 1), 'a change during the drag is drawn and the drag goes on');
+  let to = await point(ROW('AA target'));
+  await dragSteps({ x: from.x + 12, y: from.y }, to);
+  check(await run(() => document.querySelector('.is-being-dragged-over > [data-path]')?.dataset.path === 'AA target'), 'the folder under the pointer is the drop target');
+  await mouse('mouseReleased', to);
+  check(await wait(async () => await isFile('AA target/AAA during.md') && !(await isFile('AAA during.md')), 1500), 'dropping moves the file into it');
+  check(await noDrag(), 'nothing of the drag is left');
+
+  // A dragged file deleted meanwhile ends the drag.
+  from = await rowPoint('AAA above.md');
+  await move(from);
+  await mouse('mousePressed', from);
+  await dragSteps(from, await point(ROW('AA target')));
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.deletePath('AAA above.md'); await ws.vault.refreshFiles(); });
+  await sleep(60);
+  check(await noDrag() && !(await has('AAA above.md')), 'a dragged file that is deleted ends the drag');
+  await mouse('mouseReleased', from);
+  await sleep(100);
 
   // ---- 3. Block ids.
   const SOURCE = '# Questions\n\nWhat is the simplest example? ^simple1\n\n- [ ] Who else knows this well? ^who-2\n\nPlain line with a caret^ in it.\n';

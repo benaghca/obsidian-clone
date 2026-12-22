@@ -144,7 +144,7 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   /** Show file explorer parks on the active file. The next plain arrow draws the ring there. */
   let armed = false;
   const placed = new Map<string, { node: TreeNode; depth: number }>();
-  let cancelDrag: (() => void) | undefined;
+  let drag: ReturnType<typeof startTreeDrag> | undefined;
   const sorted = listeners();
   let sortOrder: SortOrder = "alphabetical";
   let autoReveal = false;
@@ -225,6 +225,25 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   // field has the keyboard; one refused and left open moves, draft and error, into the new row.
   let renaming: { path: string; label: HTMLElement; settle: () => Promise<void> } | null = null;
   let redrawLater = false;
+
+  // The row a press is on. Pressing it takes the keyboard from an open name field, which would redraw the tree
+  // under the pointer and lose the click; a redraw waits until the click is done, or a drag starts (S1208 SZ r2).
+  // `path` follows a rename that lands meanwhile; `from` is the path the row was drawn with.
+  let held: { from: string; path: string } | null = null;
+  function hold(path: string) {
+    const mine = held = { from: path, path };
+    const listening = new AbortController();
+    // The click comes right after the pointerup, in the same task.
+    const release = () => {
+      listening.abort();
+      setTimeout(() => { if (held === mine) letGo(); });
+    };
+    for (const type of ["pointerup", "pointercancel", "blur"]) window.addEventListener(type, release, listening);
+  }
+  function letGo() {
+    held = null;
+    if (redrawLater) render();
+  }
   function startRename(path: string) {
     const label = rows.get(path)?.querySelector<HTMLElement>(".tree-item-inner");
     if (!label || renaming?.label === label) return label?.focus();
@@ -300,9 +319,11 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
             else void ws.open(entry.path, { where: whereFromEvent(e) });
           },
           onpointerdown: (e: PointerEvent) => {
-            if (e.button !== 0 || (e.target as HTMLElement).isContentEditable) return;
-            cancelDrag?.();
-            cancelDrag = startTreeDrag(e, entry, list, ws, (path) => openFolders.get(path)?.(), draggedPaths(entry));
+            if (e.button > 1 || (e.target as HTMLElement).isContentEditable) return;
+            hold(entry.path);
+            if (e.button) return;
+            drag?.cancel();
+            drag = startTreeDrag(e, entry, list, ws, (path) => openFolders.get(path)?.(), letGo, draggedPaths(entry));
           },
           onauxclick: (e: MouseEvent) => {
             if (e.button === 1 && !entry.is_dir) void ws.open(entry.path, { where: "tab" });
@@ -429,9 +450,9 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   function render() {
     // A redraw would take the keyboard from the name being typed: in the app the watcher reports a new
     // folder just after its rename starts (S1208 SZ). The tree is drawn once the field closes or loses focus.
+    if (held) { redrawLater = true; return; }
     if (renaming && document.activeElement === renaming.label && ws.vault.entry(renaming.path)) { redrawLater = true; return; }
     redrawLater = false;
-    cancelDrag?.();
     const live = new Set(ws.vault.files.map((file) => file.path));
     const previous = visiblePaths();
     const oldIndex = cursor == null ? -1 : previous.indexOf(cursor);
@@ -461,6 +482,7 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     paintSelection();
     syncCollapseButton();
     rememberFolds();
+    drag?.redrawn();
   }
 
   let activeRow: HTMLElement | undefined;
@@ -514,6 +536,7 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   }
 
   ws.onMove((swap) => {
+    if (held) held.path = swap(held.path);
     if (!expanded.size) return;
     const next = new Set<string>();
     for (const path of expanded) next.add(swap(path));
@@ -634,6 +657,15 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     if (typingTarget(event.target)) return;
     if (document.activeElement !== list) list.focus({ preventScroll: true });
   });
+  // The pressed row's file was renamed or deleted during the press: the click goes to the row it has now, if any.
+  for (const type of ["click", "auxclick"]) list.addEventListener(type, (event) => {
+    if (!held || (held.path === held.from && ws.vault.entry(held.path))) return;
+    if ((event.target as HTMLElement).closest<HTMLElement>("[data-path]")?.dataset.path !== held.from) return;
+    event.stopPropagation();
+    const { path } = held;
+    letGo();
+    rows.get(path)?.dispatchEvent(new MouseEvent(type, event));
+  }, true);
   list.addEventListener("focus", () => {
     landCursor();
     paintSelection();
