@@ -65,14 +65,17 @@ export const toggleWrap =
       // No line's text selected (a selection of white space, or in a code block, a table or a math block):
       // a selection inside one line's text is wrapped as it is; one that takes in the properties, a fence,
       // a table's pipes or a line's markup is left as it is (review r1).
-      if (!parts.length) {
+      const inner = !parts.length;
+      if (inner) {
         if (!interior(state, tree, from, to)) return { range };
         parts.push({ from, to });
       }
       // A part's markers: the opening and closing marks of one span the parser matched, each just inside
       // the part or just outside it (a line of a wrapped selection selected again ends with its own closing
       // marker, its opening one outside). Two marks of different spans ("**one** and **two**") are none.
-      const markers = (p: { from: number; to: number }) => spanMarks(state, tree, p, marker);
+      // In code, math or white space nothing is parsed as emphasis: there the markers this key put around
+      // the selection are found by their text, if the parser took none of them as marks (review r2).
+      const markers = (p: { from: number; to: number }) => spanMarks(state, tree, p, marker) ?? (inner ? plainMarks(state, tree, p, marker) : null);
       // Every part already formatted: its markers come off. Otherwise each part not yet formatted is
       // wrapped, and the same markers inside it come off, so they do not nest.
       const off = parts.every((p) => markers(p));
@@ -90,8 +93,8 @@ export const toggleWrap =
   };
 
 /** Where a line's own text starts: past its indentation, quote, list or task markup and heading marks. */
-function textStart(state: EditorState, line: Line): number {
-  const markup = lineMarkup(state, line)?.text ?? line.from;
+function textStart(state: EditorState, line: Line, tree: Tree): number {
+  const markup = lineMarkup(state, line, tree)?.text ?? line.from;
   const heading = /^#{1,6}[ \t]+/.exec(state.sliceDoc(markup, line.to))?.[0].length ?? 0;
   return markup + heading + (/^[ \t]*/.exec(state.sliceDoc(markup + heading, line.to))?.[0].length ?? 0);
 }
@@ -110,7 +113,7 @@ export function wrapParts(state: EditorState, from: number, to: number, tree: Tr
   for (let n = state.doc.lineAt(from).number, end = state.doc.lineAt(to).number; n <= end; n++) {
     const line = state.doc.line(n);
     if (fm && line.from <= fm.end) continue;
-    let start = Math.max(from, textStart(state, line)), stop = Math.min(to, line.to);
+    let start = Math.max(from, textStart(state, line, tree)), stop = Math.min(to, line.to);
     while (start < stop && /\s/.test(state.sliceDoc(start, start + 1))) start++;
     while (stop > start && /\s/.test(state.sliceDoc(stop - 1, stop))) stop--;
     if (start < stop && !inBlock(tree.resolveInner(start, 1))) parts.push(spanEdges(state, tree, start, stop));
@@ -124,9 +127,8 @@ export function wrapParts(state: EditorState, from: number, to: number, tree: Tr
  */
 function spanEdges(state: EditorState, tree: Tree, from: number, to: number): { from: number; to: number } {
   const pair = (node: SyntaxNode | null) => {
-    const span = node?.parent, open = span?.firstChild, close = span?.lastChild;
-    return span && open && close && open !== close && /Mark$/.test(open.name) && /Mark$/.test(close.name) &&
-      state.sliceDoc(open.from, open.to) === state.sliceDoc(close.from, close.to) ? { span, open, close } : null;
+    const span = node?.parent, marks = span && markPair(state, span);
+    return marks ? { span: span!, ...marks } : null;
   };
   for (let moved = true; moved; ) {
     moved = false;
@@ -147,7 +149,7 @@ const STRUCTURE = new Set(["CodeMark", "CodeInfo", "MathMark", "TableDelimiter"]
 /** Whether `from`–`to` lies inside one line's own text, out of the properties and clear of any block's marks. */
 function interior(state: EditorState, tree: Tree, from: number, to: number): boolean {
   const line = state.doc.lineAt(from);
-  if (to > line.to || from < textStart(state, line)) return false;
+  if (to > line.to || from < textStart(state, line, tree)) return false;
   const fm = state.field(frontmatterField, false) ?? readFrontmatter(state.doc);
   if (fm && line.from <= fm.end) return false;
   let clear = true;
@@ -157,21 +159,65 @@ function interior(state: EditorState, tree: Tree, from: number, to: number): boo
   return clear;
 }
 
+/** A span whose first and last children are marks of the same text (emphasis, code, strikethrough, a comment...). */
+function markPair(state: EditorState, node: SyntaxNode): { open: SyntaxNode; close: SyntaxNode } | null {
+  const open = node.firstChild, close = node.lastChild;
+  return open && close && open !== close && /Mark$/.test(open.name) && /Mark$/.test(close.name) &&
+    open.from === node.from && close.to === node.to && state.sliceDoc(open.from, open.to) === state.sliceDoc(close.from, close.to)
+    ? { open, close } : null;
+}
+
 /**
- * The marks of the span `part` is formatted with: a node the parser matched whose first and last children
- * are `marker` marks, starting at the part or just before it and ending at it or just after it.
+ * The marks of the span `part` is formatted with: the nearest span around the part the parser matched with
+ * `marker` marks, the part being its content with or without either mark. Spans of other marks the part is
+ * exactly the content of are passed through ("***[[Link]]***": the italic around the bold around the link,
+ * review r2); any other node around the part ends the search, so marks of two spans are never a pair.
  */
 function spanMarks(state: EditorState, tree: Tree, part: { from: number; to: number }, marker: string): { from: number; to: number }[] | null {
-  const m = marker.length;
-  const isMark = (node: SyntaxNode | null) => !!node && /Mark$/.test(node.name) && node.to - node.from === m && state.sliceDoc(node.from, node.to) === marker;
-  for (const start of [part.from, part.from - m]) {
-    if (start < 0) continue;
-    for (let node: SyntaxNode | null = tree.resolveInner(start, 1); node && node.from === start; node = node.parent) {
-      const open = node.firstChild, close = node.lastChild;
-      if ((node.to === part.to || node.to === part.to + m) && open !== close && isMark(open) && isMark(close) && open!.from === start && close!.to === node.to)
-        return [{ from: open!.from, to: open!.to }, { from: close!.from, to: close!.to }];
+  let { from, to } = part;
+  let node: SyntaxNode | null = tree.resolveInner(from, 1);
+  while (node && (node.from > from || node.to < to)) node = node.parent;
+  for (; node; node = node.parent) {
+    const pair = markPair(state, node);
+    const own = pair && state.sliceDoc(pair.open.from, pair.open.to) === marker;
+    if (node.from === from && node.to === to) {
+      // A node that is the part itself: its own marks if they are `marker`'s; a link or a span of other marks is passed.
+      if (own) return [{ from: pair.open.from, to: pair.open.to }, { from: pair.close.from, to: pair.close.to }];
+      continue;
     }
+    if (!pair || (from !== node.from && from !== pair.open.to) || (to !== node.to && to !== pair.close.from)) return null;
+    if (own) return [{ from: pair.open.from, to: pair.open.to }, { from: pair.close.from, to: pair.close.to }];
+    (from = node.from), (to = node.to);
   }
+  return null;
+}
+
+/**
+ * Where nothing is parsed as emphasis (code, math, a selection of white space): `marker` runs just around
+ * `part`, or at its ends, of the same length on both sides, none taken by the parser as a mark. A lone "*"
+ * is an odd run, so "**a**" is not italic.
+ */
+function plainMarks(state: EditorState, tree: Tree, part: { from: number; to: number }, marker: string): { from: number; to: number }[] | null {
+  const m = marker.length, c = marker[0];
+  if (marker !== c.repeat(m)) return null;
+  const run = (pos: number, dir: 1 | -1) => {
+    let n = 0;
+    while (state.sliceDoc(dir > 0 ? pos + n : pos - n - 1, dir > 0 ? pos + n + 1 : pos - n) === c) n++;
+    return n;
+  };
+  const parsed = (from: number, to: number) => {
+    let hit = false;
+    tree.iterate({ from, to, enter: (node) => { if (/Mark$/.test(node.name) && node.from < to && node.to > from) hit = true; } });
+    return hit;
+  };
+  const fits = (n: number) => n >= m && (m > 1 || n % 2 === 1);
+  const { from, to } = part;
+  const left = run(from, -1), right = run(to, 1);
+  if (left === right && fits(left) && !parsed(from - left, from) && !parsed(to, to + right))
+    return [{ from: from - m, to: from }, { from: to, to: to + m }];
+  const head = run(from, 1), tail = run(to, -1);
+  if (!left && !right && head === tail && fits(head) && from + head < to - tail && !parsed(from, from + head) && !parsed(to - tail, to))
+    return [{ from, to: from + m }, { from: to - m, to }];
   return null;
 }
 
@@ -276,10 +322,10 @@ function kindOf(prefix: string | undefined): LineKind {
  * A line's quote, list and task markers: where its text starts after them, and where its list marker
  * is (null without one). Null for a line without markers, or in code.
  */
-export function lineMarkup(state: EditorState, line: { from: number; text: string }): { text: number; list: number | null } | null {
+export function lineMarkup(state: EditorState, line: { from: number; text: string }, tree: Tree = syntaxTree(state)): { text: number; list: number | null } | null {
   const m = /^([ \t]*(?:>[ \t]*)*)((?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?/.exec(line.text)!;
   if (!m[0].trim()) return null;
-  for (let node = syntaxTree(state).resolveInner(line.from + m[0].length, 1); node.parent; node = node.parent) {
+  for (let node = tree.resolveInner(line.from + m[0].length, 1); node.parent; node = node.parent) {
     if (node.name === "FencedCode" || node.name === "CodeBlock") return null;
   }
   return { text: line.from + m[0].length, list: m[2] ? line.from + m[1].length : null };

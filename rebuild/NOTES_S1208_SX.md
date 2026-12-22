@@ -210,3 +210,73 @@ SX touches SV's `fileOps.ts` only for imports and copying. When SV merges:
 - The scratch notes were removed from both vaults. The Grove vault matches /tmp/grove-s1208-sx-pristine again (`diff -rq` is empty).
 - The app, Obsidian, Vite (1490), vinput and sway were stopped, and ports 1448 and 1490 are closed.
 - Round SY's own app and Vite were left alone.
+
+## Review r2 fixes
+
+The second review (REVIEW_SX_r2.md) found two places where the format keys no longer toggled off, plus a nit. All three are fixed. Each new test fails on fd902a86's `format.ts` and passes now.
+
+### 1. The key again takes a format off through the spans nested inside it
+
+- **Cause.** `spanMarks` looked for the span starting at the part, or one marker before it. With only the link of `***[[Link]]***` selected, the italic starts three characters before the selection, outside the bold around the link, so it wasn't found. A second Ctrl+I gave `****[[Link]]****`. The caret-in-a-word case ("**wo|rd**", Ctrl+I twice) failed the same way.
+- **Change.** `spanMarks` now walks up from the innermost node around the part:
+  - A node that is exactly the part and isn't a span of this marker (a link, a span of other marks) is passed.
+  - A span with another marker (`markPair`: first and last children are marks of the same text) is passed only if the part is exactly its content, with or without its marks. The part then becomes that whole span.
+  - The first span of this marker reached that way is the one whose marks come off.
+  - Any other node ends the search, so marks of two different spans are still never a pair ("**one** and **two**" as before).
+
+  `spanEdges` now shares `markPair`.
+- **Tests.** "review r2 (1)", each with the second press:
+  - `**«[[Link]]»**` with Ctrl+I, and `*«[[Link]]»*` with Ctrl+B;
+  - the caret in `**wo|rd**`;
+  - the link inside strikethrough, both ways.
+
+  On fd902a86 it fails with `'****«[[Link]]»****'`, the review's case.
+
+### 2. In code, math or white space the key again takes off the markers it put there
+
+- **Cause.** r1 required the marks to be parsed. Nothing in fenced or indented code or block math is parsed as emphasis, and the stars of `a** **b` are no emphasis either. So the second press on these edits wrapped again (`let ****a**** = 1;`).
+- **Change.** Only for an interior part, where no line's text was wrapped (the `interior` case), `plainMarks` reads the markers by their text. They must be runs of the marker character, the same length on each side, either just around the part or just inside its ends (with none outside). The parser must have taken none of them as a mark. A lone `*` must be an odd run, so `**a**` is not italic, while `***a***` loses one star for Ctrl+I and two for Ctrl+B.
+
+  Prose text never reaches this path: a selection with any line text still goes through the parse alone. The protected-only and structural selections from r1 are still refused by `interior`, before any marker check.
+- **Tests.** "review r2 (2)":
+  - two presses for `**`, `*`, `` ` `` and `%%` in fenced code, indented code, block math and the whitespace selection `a« »b`;
+  - in code, Ctrl+B then Ctrl+I, each taken off again by its own key;
+  - two non-pairs: a space selected between `**a**` and `**b**` (their parsed marks stay, and the space is wrapped), and an unequal `**a*` in code.
+
+  On fd902a86 it fails with `'```\nlet ****«a»**** = 1;\n```'`.
+
+### Nit: one tree for the command
+
+`lineMarkup(state, line, tree = syntaxTree(state))` now takes a tree. `textStart`, which `wrapParts` and `interior` call, passes the ensured tree, so the selection path reads only that parse. Other callers (Home, `lineBoundary.ts`) keep the default.
+
+### Results
+
+All runs went through `gheavy`:
+- tsc: 0 errors.
+- format.test: 28 of 28. On fd902a86's `format.ts` (swapped in and restored), both r2 tests fail as above and the rest pass.
+- Full vitest: 2320 of 2320.
+- test-s1208-sx: 31 of 31. test-s1208-sw: 26 of 26.
+- Screenshots under `rebuild/round*-shots` were restored.
+
+### Real-app re-check
+
+Private headless sway, real keys through vinput, the file read from disk after each autosave.
+- `Start **[[Typography]]** end`: the caret moved to the link with Right and the link selected with Shift+Right ([8, 22]).
+  - Ctrl+I: `***[[Typography]]***`, with the selection still on the link.
+  - Ctrl+I again: `**[[Typography]]**`, at [8, 22].
+- `let a = 1;` in a fenced js block, `a` selected with Shift+Right:
+  - Ctrl+B: `let **a** = 1;`
+  - Ctrl+I: `let ***a*** = 1;`
+  - Ctrl+I: `let **a** = 1;`
+  - Ctrl+B: `let a = 1;`, with the selection back on `a`.
+- `word *bold* x`, caret inside `bold`: Ctrl+B gives `word ***bold*** x`, and Ctrl+B again gives `word *bold* x`, with the caret back at 60.
+
+Port 1490 was in use by another round's Vite this time. The app was round ST's existing debug build (`/mnt/build/cargo/grove-s1208-st`, devUrl 1480), used read-only with this worktree's Vite on 1480. It was built Dec 13 18:14, after the last `src-tauri` change (Dec 13 04:12), and `git diff rebuild/s1208-sx rebuild/s1208-st -- rebuild/app/src-tauri` is empty. The page was confirmed loading from 1480.
+
+### Size
+
+Against fd902a86: `format.ts` +67 −21, `format.test.ts` +37. Net source for the whole round against 942d6cbe: +260 −19 in 5 non-test files.
+
+### Cleanup
+
+The scratch note was removed, and the vault matches /tmp/grove-s1208-sx-pristine (`diff -rq` is empty). The app, Vite (1480), vinput and sway were stopped and the port is closed. Other rounds' servers were left alone.

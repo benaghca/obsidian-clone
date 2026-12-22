@@ -368,3 +368,40 @@ test("review r1 (3): a parse that stops short of the selection changes nothing",
   expect(wrapParts(state, 0, doc.length, partial)).toBeNull();
   expect(wrapParts(state, 0, doc.length, markdownSyntax.language.parser.parse(doc))).toEqual([{ from: 0, to: 4 }, { from: doc.indexOf("End"), to: doc.length }]);
 });
+
+// SX review r2. (1) An italic around a bold around a link: with only the link selected, Ctrl+I again took
+// nothing off ("****[[Link]]****"); the italic is found through the bold the link is exactly the content of.
+// (2) A word wrapped inside code or math, or a selection of white space, did not come off again: nothing
+// there is parsed as emphasis, so those markers are found by their text, never where the parser took them as marks.
+const r2note = (cmd: StateCommand, marked: string) => run(cmd, marked, "    ", markdownSyntax);
+const r2both = (marker: string, before: string, after: string) => {
+  expect(r2note(toggleWrap(marker), before)).toBe(after);
+  expect(r2note(toggleWrap(marker), after)).toBe(before);
+};
+
+test("review r2 (1): the key again takes a format off through the spans nested inside it", () => {
+  const note = r2note, both = r2both;
+  both("*", "**«[[Link]]»**", "***«[[Link]]»***");
+  both("**", "*«[[Link]]»*", "***«[[Link]]»***");
+  both("*", "**wo|rd**", "***wo|rd***");
+  both("*", "a ~~«[[Link]]»~~ b", "a ~~*«[[Link]]»*~~ b");
+  expect(note(toggleWrap("*"), "a *~~«[[Link]]»~~* b")).toBe("a ~~«[[Link]]»~~ b");
+});
+
+test("review r2 (2): in code, math or white space the key again takes off the markers it put there", () => {
+  const note = r2note, both = r2both;
+  for (const marker of ["**", "*", "`", "%%"]) {
+    both(marker, "```\nlet «a» = 1;\n```", `\`\`\`\nlet ${marker}«a»${marker} = 1;\n\`\`\``);
+    both(marker, "    «code» here", `    ${marker}«code»${marker} here`);
+    both(marker, "$$\nx = «1»\n$$", `$$\nx = ${marker}«1»${marker}\n$$`);
+    both(marker, "a« »b", `a${marker}« »${marker}b`);
+  }
+  // Bold, then italic, in code: each key again takes off its own.
+  const code = (marked: string) => `\`\`\`\nlet ${marked} = 1;\n\`\`\``;
+  expect(note(toggleWrap("*"), code("**«a»**"))).toBe(code("***«a»***"));
+  expect(note(toggleWrap("*"), code("***«a»***"))).toBe(code("**«a»**"));
+  expect(note(toggleWrap("**"), code("***«a»***"))).toBe(code("*«a»*"));
+  // Not a pair: the marks of two bold spans around a selected space, or stars in code that are not one run each side.
+  expect(note(toggleWrap("**"), "**a**« »**b**")).toBe("**a****« »****b**");
+  expect(note(toggleWrap("*"), code("**«a»*"))).toBe(code("***«a»**"));
+});
