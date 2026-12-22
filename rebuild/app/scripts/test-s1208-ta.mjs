@@ -3,7 +3,7 @@
 // 1. `[[` in a Canvas text card showed almost nothing (SN finding 5): the card's editor drew the menu inside the card,
 //    and the card clips its body, so only a sliver of the list showed under the card's bottom edge (and at a small
 //    zoom the menu shrank with the board). Obsidian draws the suggestions over the board, whole and at full size.
-//    The menu is now drawn in the pane, over the board; it follows the card when the board pans, the wheel scrolls
+//    The menu is now drawn on the page, over the board; it follows the card when the board pans, the wheel scrolls
 //    it (not the board), a click on it picks a link and keeps the card in editing, and Escape still closes the menu
 //    first and the card second.
 import { withBrowser, sleep } from './browser.mjs';
@@ -95,7 +95,7 @@ await withBrowser(async ({ send, run, press, click, double, open }) => {
   await press('Escape');
   await sleep(300);
   check(!(await editing()), 'the second Escape ends the card\'s editing');
-  check(await run(() => !document.querySelector('.canvas-card-menus')), 'nothing of the menu is left in the pane');
+  check(await run(() => !document.querySelector('.canvas-card-menus')), 'nothing of the menu is left on the page');
   await sleep(1200);
   const saved = await run(async () => JSON.parse(await (await import('/src/api.ts')).api.readNote('TA/Board.canvas')).nodes[0].text);
   check(!!pick && saved.startsWith(`Sprint idea: [[${pick.label}]]`), `the card is saved with the link in JSON Canvas (${JSON.stringify(saved)})`);
@@ -132,6 +132,67 @@ await withBrowser(async ({ send, run, press, click, double, open }) => {
   check(rows.rows.every((r) => r.inside && r.whole), `every name lies whole inside its row (${JSON.stringify(rows.rows.filter((r) => !r.inside || !r.whole).map((r) => r.text))} cut)`);
   check(syncs.every((r) => r.lines >= 2), `a name longer than the menu wraps onto a second line, as in Obsidian (${JSON.stringify(syncs.map((r) => r.lines))} lines)`);
   await press('Escape');
+
+  // 3. Both together, at a zoom (review r1): the card's menu is not zoomed, but its width limit was still worked out
+  //    in the card's zoomed pixels, twice the pane at 0.5x (the menu ran past the pane) and half of it at 2x (names
+  //    wrapped for nothing). At any zoom it is as wide as the pane allows, lies inside it, and starts at its brackets.
+  const world = () => run(() => new DOMMatrix(getComputedStyle(document.querySelector('.canvas-world')).transform).a);
+  // Where the query starts (just after `[[`), where the caret's line is, the menu and the pane, in window pixels.
+  const place = () => run((tip) => {
+    const node = document.querySelector('.canvas-node.is-editing');
+    const walker = document.createTreeWalker(node.querySelector('.cm-content'), NodeFilter.SHOW_TEXT);
+    let at = null;
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const i = n.data.lastIndexOf('[[');
+      if (i >= 0) { const range = document.createRange(); range.setStart(n, i); range.setEnd(n, i + 2); at = range.getBoundingClientRect(); }
+    }
+    const m = document.querySelector(tip).getBoundingClientRect(), p = node.closest('.workspace-leaf').getBoundingClientRect();
+    return { from: at.right, lineTop: at.top, lineBottom: at.bottom, left: m.left, right: m.right, top: m.top, bottom: m.bottom, width: m.width, paneLeft: p.left, paneRight: p.right };
+  }, TIP);
+  // Ctrl+wheel at the brackets, with the menu open: they stay where they are and the board zooms around them.
+  const zoomTo = async (scale) => {
+    const p = await place(), deltaY = -300 * Math.log2(scale / await world());
+    await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: p.from, y: (p.lineTop + p.lineBottom) / 2, deltaX: 0, deltaY, modifiers: 2 });
+    await until(async () => Math.abs(await world() - scale) < 0.005);
+    await sleep(400);
+  };
+  const zoomed = async (label, scale) => {
+    const path = `TA/Zoom ${label} ${scale}.canvas`;
+    await open(path, { nodes: [{ id: 'z', type: 'text', x: 0, y: 0, width: 250, height: 60, text: '' }], edges: [] }, 600);
+    await double('.canvas-node');
+    await until(editing, 100);
+    await sleep(300);
+    await type('[[2026-11-11');
+    check(await until(menuOpen, 100), `${label}: the menu opens`);
+    await sleep(300);
+    await zoomTo(1);
+    const one = await place();
+    await zoomTo(scale);
+    const at = await world(), p = await place(), n = (o) => JSON.stringify(Object.fromEntries(Object.entries(o).map(([k, v]) => [k, Math.round(v)])));
+    check(Math.abs(at - scale) < 0.01, `${label}: the board zoomed to ${scale}x with the menu open (${at.toFixed(3)})`);
+    check(p.left >= p.paneLeft - 1 && p.right <= p.paneRight + 1, `${label}, ${scale}x: both edges of the menu lie inside the pane (${n(p)})`);
+    check(Math.abs(p.width - one.width) <= 1, `${label}, ${scale}x: the menu is as wide as at 1x (${Math.round(one.width)}px, now ${Math.round(p.width)}px)`);
+    // At the brackets, or as near as the pane's right edge lets it be; on the line below them or above.
+    const want = Math.max(p.paneLeft, Math.min(p.from, p.paneRight - p.width - 2));
+    const gap = Math.min(Math.abs(p.top - p.lineBottom), Math.abs(p.lineTop - p.bottom));
+    check(Math.abs(p.left - want) <= 1.5 && gap <= 8, `${label}, ${scale}x: the menu is at its brackets (left ${p.left.toFixed(1)}, wanted ${want.toFixed(1)}; ${gap.toFixed(1)}px from the line)`);
+    const seen = (await shownOptions()).filter((o) => o.shown), option = seen.find((o) => /sync 90$/.test(o.label));
+    if (option) await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: option.x, y: option.y });
+    await sleep(150);
+    const hovered = await run((tip) => document.querySelector(`${tip} li:hover .cm-completionLabel`)?.textContent ?? null, TIP);
+    check(!!option && hovered === option.label && await menuOpen() && await editing(), `${label}, ${scale}x: the pointer reaches an option and the menu stays (${JSON.stringify(hovered)})`);
+    if (option) await click({ x: option.x, y: option.y });
+    await sleep(300);
+    check(await editing() && !(await menuOpen()), `${label}, ${scale}x: a click on it closes the menu and keeps the card in editing`);
+    await press('Escape');
+    await sleep(1200);
+    const text = await run(async (path) => JSON.parse(await (await import('/src/api.ts')).api.readNote(path)).nodes[0].text, path);
+    check(text === '[[2026-11-11 Grove launch sync 90]]', `${label}, ${scale}x: the link is saved (${JSON.stringify(text)})`);
+  };
+  for (const scale of [0.5, 2]) await zoomed('narrow split', scale);
+  await send('Emulation.setDeviceMetricsOverride', { width: 2000, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await sleep(500);
+  for (const scale of [0.5, 2]) await zoomed('wide split', scale);
 
   if (failed.length) throw new Error(`${failed.length} check(s) failed:\n${failed.join('\n')}`);
 });

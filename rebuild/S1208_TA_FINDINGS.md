@@ -45,12 +45,12 @@ zoom the menu shrank with the board. Enter still picked "Grove launch" (RZ's rul
 
 **Obsidian:** the suggestions are drawn over the board, whole, at the interface's size.
 
-**Fix:** the card's editor draws its tooltips in the pane, over the board (`tooltips({ parent })` in
+**Fix:** the card's editor draws its tooltips on the page, over the board (`tooltips({ parent })` in
 `editTextCard`, `canvas/cards.ts`), outside the card's clip and the board's transform, so the menu is whole and at
-full size. It follows the card when the board pans or zooms or the card is dragged (`repositionTooltips` on a style
+full size, and as wide as the pane allows whatever the board's zoom (review r1). It follows the card when the board pans or zooms or the card is dragged (`repositionTooltips` on a style
 change of the card or the board), the wheel over it scrolls its list and not the board, a click on an option picks it
 and keeps the card in editing, and Escape still closes the menu first and the card second. A table in a card keeps
-its cell menus where they were (RZ's cell rules are unchanged). Test: `scripts/test-s1208-ta.mjs` part 1.
+its cell menus where they were (RZ's cell rules are unchanged). Test: `scripts/test-s1208-ta.mjs` parts 1 and 3.
 
 ## Rough spots
 
@@ -115,12 +115,20 @@ edge's middle and here overlaps the upper card's text. Low; not changed.
   their text and the edge came back as saved; the file is JSON Canvas.
 - **Narrow splits and layout:** two panes, one about 270px; dragging the divider resizes both; tabs; both sidebars
   collapse and expand at once; quit and reopen restores panes, tabs, widths and the right sidebar (see 5 for the left).
-- **Post-SV flows:** an image renamed from the explorer ("diagram-0.png" → "shed plan.png") updated its three embeds; F2 on an open base starts its explorer rename; a person renamed from a base's link menu
+- **Post-SV flows:** an image renamed from the explorer ("diagram-0.png" → "shed plan.png") updated its three embeds; a drawing
+  renamed with F2 ("Shed sketch") updated its embed and its aliased link, and moved to Attachments updated a link by
+  path (`[[Inbox/Shed sketch.excalidraw]]` → `[[Shed sketch.excalidraw]]`); a base renamed with F2 (Projects → Work
+  board) updated its embed and a link by path, stayed open with its 10 rows, and moved back to Notes updated a link by
+  path (these four in review r1, in the real app, read back from disk); a person renamed from a base's link menu
   (Eli Novak → Eli Novakova) updated all 45 linking notes and the base's cell; the base link menus (row name with
   Delete file, property link without) match SV; a note dragged onto a folder moves on disk; search "internals" gives
   171 results, a click on a match opens the daily note at the match.
 - **Graph view:** opens with every note; wheel zoom (labels fade out when zoomed out), pan, hover a node (its links
   light up, its path shows), click a node opens the note in the graph's tab. Filters/Groups/Display/Forces panel opens.
+  Filters (review r1, in the real app): the search `path:People` leaves exactly the 12 People notes; Tags adds their two
+  tag nodes; clearing the search brings every note back; "Existing files only" removes the unresolved nodes; the
+  choices are saved in `.obsidian/graph.json` (`search`, `showTags`, `hideUnresolved`). Unverified: the Attachments and
+  Orphans toggles, and the settings inside Groups, Display and Forces.
   It opens at the saved zoom (1 by default, as Obsidian's `graph.json`), which for 286 notes is dense.
 - **Drawing editor:** a new drawing from the ribbon, a rectangle and a text label, the style panel opens at once;
   saved as `.excalidraw` in Inbox.

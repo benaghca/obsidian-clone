@@ -272,11 +272,11 @@ export function editTextCard(card: HTMLElement, content: HTMLElement, text: stri
   changed: (text: string) => void, finished: (paint: boolean) => void) {
   const events = new AbortController();
   let stopped = false;
-  // The `[[` menu (any of the editor's tooltips) is drawn over the board, outside the card that would clip it and the
-  // board's zoom, as in Obsidian: in the pane, beside the board, so the board's own wheel and pointer handlers leave it be.
-  // It keeps the editor's class for the menu's look.
+  // The `[[` menu (any of the editor's tooltips) is drawn on the page, over the board, as in Obsidian: outside the card
+  // that would clip it, the board's zoom, and the board's own wheel and pointer handlers. It keeps the editor's class for
+  // the menu's look.
   const menus = h("div", { class: "cm-editor canvas-card-menus" });
-  (card.closest(".workspace-leaf-content") ?? document.body).append(menus);
+  document.body.append(menus);
   const stop = (paint = true) => {
     if (stopped) return;
     stopped = true; events.abort(); view.destroy(); menus.remove(); card.classList.remove("is-editing"); finished(paint);
@@ -289,7 +289,14 @@ export function editTextCard(card: HTMLElement, content: HTMLElement, text: stri
   // A pan, a zoom or a drag moves the card with a style write on it or on the board: the menu, drawn outside, follows.
   const moved = new MutationObserver(() => repositionTooltips(view));
   for (let el: HTMLElement | null = card; el && !el.classList.contains("canvas-view"); el = el.parentElement) moved.observe(el, { attributes: true, attributeFilter: ["style"] });
-  events.signal.addEventListener("abort", () => moved.disconnect());
+  // The menu is not zoomed with the board, so its room is the pane's own width (canvas.css), whatever the zoom.
+  const pane = card.closest<HTMLElement>(".workspace-leaf");
+  const sized = new ResizeObserver(() => {
+    menus.style.setProperty("--canvas-menu-room", `${Math.max(1, pane!.clientWidth - 8)}px`);
+    repositionTooltips(view);
+  });
+  if (pane) sized.observe(pane);
+  events.signal.addEventListener("abort", () => { moved.disconnect(); sized.disconnect(); });
   view.dom.addEventListener("keydown", e => {
     // A completion menu takes the first Escape; the card ends with the next. Which menu is the one the editor under
     // the keystroke will itself close: a table cell's own menu while it shows (it leaves the cell otherwise), the

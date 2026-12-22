@@ -30,8 +30,8 @@ Branch `rebuild/s1208-ta`, from main 78f0527b (SV merged). The findings, ranked 
 
 | File | Lines | What |
 |---|---|---|
-| `src/canvas/cards.ts` | +13 −3 | **2.** `editTextCard` gives the card's editor `tooltips({ parent })`: a small `.cm-editor.canvas-card-menus` box in the pane (`.workspace-leaf-content`), outside the card that clips and the board's transform; it is removed when editing ends. It keeps the `.cm-editor` class so the menu's own styles (`.cm-editor .cm-tooltip.cm-link-suggest …`) apply unchanged, and it lies outside `.canvas-view`, so the board's wheel, double-click and pointer handlers leave the menu alone. A `MutationObserver` on the style of the card and its ancestors up to the board calls CodeMirror's `repositionTooltips`, so the menu follows a pan, a zoom or a drag. A press on the menu no longer ends the card's editing (the document `pointerdown` that ends it skips the menu box). |
-| `src/styles/canvas.css` | +2 | **2.** The menu box is a zero-size point at the pane's top left. |
+| `src/canvas/cards.ts` | +13 −3 | **2.** `editTextCard` gives the card's editor `tooltips({ parent })`: a small `.cm-editor.canvas-card-menus` box on the page (`document.body`), outside the card that clips and the board's transform; it is removed when editing ends. It keeps the `.cm-editor` class so the menu's own styles (`.cm-editor .cm-tooltip.cm-link-suggest …`) apply unchanged, and it lies outside `.canvas-view`, so the board's wheel, double-click and pointer handlers leave the menu alone. A `MutationObserver` on the style of the card and its ancestors up to the board calls CodeMirror's `repositionTooltips`, so the menu follows a pan, a zoom or a drag. A press on the menu no longer ends the card's editing (the document `pointerdown` that ends it skips the menu box). |
+| `src/styles/canvas.css` | +2 | **2.** The menu box is a zero-size point at the page's top left. (The width rule was added in review r1, below.) |
 | `src/styles/editor.css` | +13 | **3.** An option's name in the `[[` menu may wrap inside its row; a heading or alias row (one-line height) ends it in an ellipsis. |
 | `scripts/test-s1208-ta.mjs` | +137 (new) | The regression test (below). |
 | `scripts/test-table-links.mjs` | +5 −4 | RZ's plain-card Escape checks look for the card's menu where it is now drawn (`.canvas-card-menus`), not inside the card; what they check is unchanged. |
@@ -92,3 +92,43 @@ the rest:
   screenshots showed a stale frame for a minute, and one typed line ("Final check …") reached no file (the double-click
   before it did make a card). A minute later everything responded and the same steps worked. Probably the headless
   session's frame pacing after a long idle, not Grove; if it shows up again, record `grim` against an on-screen clock.
+
+## Review r1 fixes
+
+Review r1 of 1a6c7c44: FAIL with one SHOULD-FIX and one NIT.
+
+**1. The card menu's width still followed the board's zoom.** `wikilinkComplete.ts` works out the menu's room in the
+editor's zoomed pixels and writes it on the menu (`--link-menu-room`), which was right while the menu was zoomed with
+the card. The detached menu is not zoomed, so in a 208px pane it was 408px wide at 0.5x (past the pane) and 96px at 2x
+(names wrapped for nothing).
+
+- `src/canvas/cards.ts`: the menu box carries the pane's real width less the usual 8px margin (`--canvas-menu-room`),
+  kept by a `ResizeObserver` on the pane, which also places the menu again when the pane is resized.
+- `src/styles/canvas.css`: in that box only, `--link-menu-room` is that width. `!important` is needed to win over the
+  value written on the menu itself. `wikilinkComplete.ts` (SZ's) is untouched, and a table cell's menu in a card, which
+  is still zoomed with the card, keeps its own scaled room.
+- Correction to r1's text: the menu box was described as sitting in the pane (`.workspace-leaf-content`). Note and
+  canvas panes have no such element, so it has been on `document.body` all along. That is the better place (the pane is
+  its own stacking layer, so a tall menu could be covered by the pane below it), so the code now says it plainly and the
+  dead lookup is gone. It is also why the pane's width is measured rather than taken from a container unit (`cqw`),
+  which on the page would be the window's.
+
+**Test:** `scripts/test-s1208-ta.mjs` part 3. In a narrow (208px) and a wide Canvas split, the board is zoomed by a real
+Ctrl+wheel to 0.5x and 2x with the menu open: both edges inside the pane, the same width as at 1x, at its brackets and
+against their line, an option reached by the pointer and clicked, the link saved. All pass on the fix. On 1a6c7c44's
+`cards.ts` and `canvas.css` 4 checks fail: at 0.5x the menu runs 200px past the pane and is 408px wide instead of
+200px; at 2x it is 96px (narrow split, instead of 200px) and 406px (wide split, instead of 438px).
+
+**Real app:** in a ~270px canvas pane, the board zoomed out and then in with its buttons, `[[2026-11-11 Gr` typed in a new
+card: the same width both times, inside the pane; at the large zoom a click on "… sync 40" linked it and the `.canvas`
+held the link. The private session's input helper has no Ctrl+wheel, so zooming with the menu already open is
+covered by the browser test only.
+
+**2. NIT, unrecorded checks.** Run in the real app and recorded in the findings: renaming and moving a drawing and a
+base with their links read back from disk, and the Graph's search, Tags and "Existing files only" filters. What was not
+tried is marked unverified there.
+
+**Runs** (through `gheavy`): `tsc --noEmit` 0 errors; `test-s1208-ta` and `test-table-links` pass; vitest 150 files, 2338
+tests; and the 36 scripts that touch card editing or the link menu (the two above among them): 35 pass, and
+`test-canvas-notes` fails with the same module-specifier error as before (known on main). The rest of `npm test` was not
+run again for this fix. App code in this fix: +16 −6. Rewritten screenshots restored.
