@@ -3039,9 +3039,41 @@ fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>) -> Result<(), Strin
             Some(id) if mark_state(dir) == Ok(false) => (id, ChargeKind::Pending),
             _ => (u64::MAX, ChargeKind::Leftover),
         };
-        out.push(Charge { rel: rel.to_string(), id, bytes, kind });
+        // A dated body a snapshot already stands for takes no place of its own (review r43).
+        if kind != ChargeKind::Pending || !represented(dir, rel, id, bytes, out) {
+            out.push(Charge { rel: rel.to_string(), id, bytes, kind });
+        }
     }
     Ok(())
+}
+
+/// Linux (S1208 SF review r43): whether `dir`'s dated pending body (captured `at`, `bytes` long) is
+/// already held by one of `dir`'s snapshots counted in `out` that its promotion would let stand for
+/// it ([`listed_from`]): one numbered from the capture on, or the newest. Promotion then adds no
+/// entry, so the budget never charges that text twice, in whatever call it runs (a pass with
+/// recording off, which promotes nothing, or a restore's preserve), and never evicts other history
+/// for it. When the body or a snapshot of the same size cannot be read, the body is not charged
+/// either: the budget then errs toward keeping history, and the next walk counts again.
+#[cfg(not(windows))]
+fn represented(dir: &Dir, rel: &str, at: u64, bytes: u64, out: &[Charge]) -> bool {
+    let own: Vec<&Charge> = out.iter().filter(|charge| charge.rel == rel && charge.kind == ChargeKind::Snap).collect();
+    let newest = own.iter().map(|charge| charge.id).max();
+    let mut body: Option<String> = None;
+    for charge in own.iter().filter(|charge| charge.bytes == bytes && (charge.id >= at || Some(charge.id) == newest)) {
+        let text = match &body {
+            Some(text) => text,
+            None => match read_file_opt(dir, "pending.snap") {
+                Ok(Some(text)) => body.insert(text),
+                Ok(None) => return false,
+                Err(_) => return true,
+            },
+        };
+        match snap_strict(dir, charge.id, text.as_bytes()) {
+            Ok(Some(true)) | Err(_) => return true,
+            Ok(_) => {}
+        }
+    }
+    false
 }
 
 /// A note directory with no snapshot and no pending body does not keep a clock.
@@ -6947,8 +6979,7 @@ mod tests {
         file.set_modified(modified).unwrap();
     }
 
-    /// Tests: the ids of the numbered snapshots in `folder` that hold `text`, oldest first.
-    /// Every snapshot number in `folder`, in order.
+    /// Tests (Linux): every numbered snapshot's id in `folder`, oldest first.
     #[cfg(not(windows))]
     fn snap_ids_in(folder: &Path) -> Vec<u64> {
         let mut ids: Vec<u64> = fs::read_dir(folder)
@@ -6960,6 +6991,7 @@ mod tests {
         ids
     }
 
+    /// Tests: the ids of the numbered snapshots in `folder` that hold `text`, oldest first.
     fn snapshots_holding(folder: &Path, text: &str) -> Vec<u64> {
         let mut ids: Vec<u64> = fs::read_dir(folder)
             .unwrap()
@@ -8429,6 +8461,56 @@ mod tests {
             record(&store, "A.md", None, "C\n", 1860, &policy).unwrap();
             assert_eq!(snapshots_holding(&folder, "B\n"), vec![1850], "{fault}: {:?}", files_under(&hist.path));
             assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "C\n", "{fault}");
+        }
+    }
+
+    /// S1208 SF review r43 (Linux): the state a pass leaves when it could not promote "old"
+    /// (pending from 1400) beside a snapshot of the same text (1400, from its capture on, or 1300,
+    /// the newest), with 1100 "other" and the clock at 1300. A call between that pass and the next
+    /// enabled one never evicts 1100 for the duplicate: maintenance with recording off (which
+    /// promotes nothing), or a restore's preserve of A.md (whose text 1400 already holds) or of
+    /// B.md, each with room for the distinct entries only. The next enabled pass then lists "old"
+    /// once. A distinct pending body ("dis", the same size as "old") is still charged: with
+    /// recording off, 1100 goes for it.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_pending_body_a_snapshot_holds_is_never_charged_twice_on_linux() {
+        for (case, snap, body) in [
+            ("off", "1400.snap", "old\n"),
+            ("preserve-a", "1400.snap", "old\n"),
+            ("preserve-b", "1400.snap", "old\n"),
+            ("off", "1300.snap", "old\n"),
+            ("off", "1400.snap", "dis\n"),
+        ] {
+            let vault = tmp_dir("fr-dupe-v");
+            let hist = tmp_dir("fr-dupe-h");
+            let store = Store::at(hist.path.clone(), vault.path.clone());
+            let folder = hist.path.join("notes").join("A.md");
+            old_pending(&folder, "1100.snap");
+            fs::write(folder.join("pending.snap"), body).unwrap();
+            fs::write(folder.join("clock"), "1300").unwrap();
+            fs::write(folder.join(snap), "old\n").unwrap();
+            let cap = if case == "preserve-b" { 3 } else { 2 };
+            let policy = Policy { interval_ms: 500, max_entries: cap, ..fast() };
+            match case {
+                "off" => maintain(&store, 1551, &Policy { enabled: false, ..policy.clone() }).unwrap(),
+                "preserve-a" => preserve(&store, "A.md", "old\n", 1551, &policy).unwrap(),
+                _ => preserve(&store, "B.md", "b\n", 1551, &policy).unwrap(),
+            }
+            let label = format!("{case} {snap} {body:?}");
+            let all = files_under(&hist.path);
+            assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), body, "{label}: {all:?}");
+            assert_eq!(snapshots_holding(&folder, "old\n").len(), 1, "{label}: {all:?}");
+            if body != "old\n" {
+                assert!(snapshots_holding(&folder, "other\n").is_empty(), "{label}: {all:?}");
+                continue;
+            }
+            assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{label}: {all:?}");
+            maintain(&store, 1560, &policy).unwrap();
+            let all = files_under(&hist.path);
+            assert!(!folder.join("pending.snap").exists(), "{label}: {all:?}");
+            assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{label}: {all:?}");
+            assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{label}: {all:?}");
         }
     }
 

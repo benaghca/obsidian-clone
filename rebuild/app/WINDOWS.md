@@ -445,7 +445,10 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     pass's budget, neither counted nor evicted, so a pending version still beside a copy of
     itself never pushes other text out, and the next pass settles it. Their snapshots still
     count, and files kept apart beside them are still logged, so a version that can never be
-    kept whole never lets that note's snapshots grow past the budget.
+    kept whole never lets that note's snapshots grow past the budget. In every Linux budget
+    walk, also with recording off or before a restore, a dated pending version that a snapshot
+    from its capture on, or the newest snapshot, already holds takes no place of its own, since
+    promoting it adds no entry; one that cannot be compared is not counted either.
     None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
     logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those
     as snapshots when they are text, otherwise as damaged files.

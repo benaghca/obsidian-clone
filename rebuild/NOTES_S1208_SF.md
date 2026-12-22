@@ -4815,7 +4815,72 @@ reruns are the results above (same 421 test names).
 folder whose kind cannot be told, is left out of that pass's budget. Its snapshots still count,
 and its kept-apart files are still logged.
 
+## Review r43 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r43.md` (static, of 446da28a). No blocker,
+one should-fix, two nits. Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 415 passed, 0 failed, 7 ignored; 422 test names: r42's 421 plus the new Linux test; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: a duplicate could evict distinct history between passes (Linux)
+
+r42 left an unsettled pending body out of the budget only in the pass where promotion failed.
+A later call that prunes without promoting rebuilt the charges from disk and counted the duplicate
+again. Two such calls:
+- maintenance with recording off;
+- a restore's `preserve`, of that note or of any other.
+
+With the state the folder-lookup fault leaves (1100 "other", 1400 "old", "old" still pending from
+1400), either call counted three entries against two and removed 1100. A stop just after a
+promotion moved the newest snapshot up leaves the same state.
+
+Now the rule sits where every Linux budget walk charges entries (`account_tree`): a dated pending
+body takes no place of its own when one of the note's snapshots already holds its text, either
+one numbered from its capture on or the newest one (`represented`). Those are the very snapshots
+promotion lets stand for it ([`listed_from`]), so promoting it adds no entry. Details:
+- Only a snapshot of the same size is read.
+- If the body or such a snapshot cannot be read, the body is not counted either, so the budget
+  errs toward keeping history, and the next walk counts again.
+- Distinct pending bodies and all snapshots are charged as before.
+- Maintenance with recording off still promotes nothing.
+- r42's exclusion of an unsettled note's pending body stays.
+
+Test (Linux, run): `a_pending_body_a_snapshot_holds_is_never_charged_twice_on_linux`. It starts
+from 1100 "other", clock 1300, and "old" pending from 1400, and runs one call at 1551:
+- maintenance with recording off, cap 2, beside 1400 "old";
+- preserve A.md "old" (already held by 1400), cap 2;
+- preserve B.md "b" (a third distinct entry), cap 3;
+- maintenance with recording off beside an older newest snapshot 1300 "old", cap 2;
+- the control: a distinct pending body "dis", the same size as "old", beside 1400 "old", with
+  recording off, cap 2.
+
+In the first four cases 1100 survives and the body stays pending. The next enabled pass at 1560
+then lists "old" once, at 1400, with 1100 still there. In the control the distinct body is
+charged and 1100 is evicted, as before.
+
+### Nits
+
+- The text-matching comment is back on `snapshots_holding`, and `snap_ids_in` says it returns
+  every numbered snapshot. The optional nested-folder and sibling-prefix fixture was not added.
+- `WINDOWS.md`: one sentence for the new rule. The optional move of recovery internals out of the
+  guide was not done, to keep the patch small.
+
 ## Line counts
+
+Review r43 commit against 446da28a (`git diff --numstat 446da28a -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 4 | 1 |
+| `src-tauri/src/history.rs` (tests included) | 85 | 3 |
+| **total** | **89** | **4** |
+
+Net +85 for r43 (a dated pending body a snapshot already holds takes no place in any Linux budget walk; one new test), plus this notes file.
 
 Review r42 commit against 5a819505 (`git diff --numstat 5a819505 -- rebuild/app`):
 
