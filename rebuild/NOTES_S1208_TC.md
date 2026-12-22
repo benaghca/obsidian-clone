@@ -1,24 +1,31 @@
-# S1208 TC notes: UNFINISHED, stopped at a usage limit
+# S1208 TC notes: a real-app day on search, tabs, files and properties
 
-Branch `rebuild/s1208-tc` from 90adb415. Findings: `S1208_TC_FINDINGS.md`. Not ready for review or merge.
+Branch `rebuild/s1208-tc` from main 90adb415. Findings, ranked, with steps: `S1208_TC_FINDINGS.md`.
 
-## How it was run
-- `ROUND=tc PORT=1492 bash scripts/rw-day/session.sh up`, then `ROUND=tc BIN=/tmp/grove-s1208-tc-bin/grove-78f ... app`.
-- That binary is a scratch copy of SZ's debug build (Rust as in 78f0527b, **without SF's Rust**) with its dev port patched to
-  1492; the frontend is this worktree's. Driver: `/tmp/grove-s1208-tc-bin/i 'key ...' -- shot`. The session is stopped.
+## How the day was run
+- `ROUND=tc PORT=1492 bash scripts/rw-day/session.sh up`, then `… app`: private headless sway, real input through `in.sh`.
+- BINARY
+- `/tmp/grove-s1208-tc-vault`, with a pristine copy beside it for diffs.
 
 ## Changes
-- `editor/properties.ts`, `editor/frontmatter.ts`, `noteEditors.ts`: findings 1, 2, 3, 8.
-- `tabs.ts`, `savedLayout.ts`, `workspace.ts`, `vault.ts`: findings 4, 6.
-- `editor/findMarks.ts` (new), `editor/editor.ts`, `livePreview.ts`, `blocks.ts`, `appCommands.ts`, `editor.css`: 5, 7.
+| Findings | Files | What |
+|---|---|---|
+| 1, 2, 5, 10 | `editor/properties.ts`, `noteEditors.ts` | `commitPropertyDraft` before a pane lets go of its note. A block notes where the focus goes when a field is left, and takes it back only when its own redraw removed that place |
+| 5, 11 | `editor/frontmatter.ts` | `sameName`; `itemWriter` keeps a list's numbers, dates and booleans |
+| 3, 4 | `links/internal.ts`, `editor/livePreview.ts`, `embeds.ts`, `linkAt.ts`, `mock/backend.ts` | `markdownDest`; the link pattern reads `<…>`, one level of parentheses and a title, as the Rust index does |
+| 6 | `editor/findMarks.ts` (new), `editor.ts`, `blocks.ts`, `livePreview.ts`, `editor.css` | Focus in the note's find panel opens markup around the current match; drawn blocks are marked with the CSS Custom Highlight API, so `tables.ts` (SY) is untouched |
+| 7, 8 | `workspace.ts`, `savedLayout.ts`, `tabs.ts`, `vault.ts` | Closed tabs, history and restored layouts follow or drop view files; `link` is saved |
+| 9 | `editor.ts`, `appCommands.ts` | `openFind`; panel clicks leave the keyboard in the field |
+| 12 | `tabs.css` | The icon row ends before the window buttons |
+| 13 | `shell/searchQuery.ts`, `searchView.ts` | |
 
-## Not done
-1. Type-check. (One `tsc` was run outside gheavy by mistake; its output was discarded and it is not a result.)
-2. Regression tests that fail on 90adb415: `scripts/test-s1208-tc.mjs` and unit tests for tabs, savedLayout, frontmatter.
-3. Real-app re-check of findings 3 and 4, Ctrl+W with a draft, the File properties view, Enter in number and date fields,
-   and finding 9.
-4. This worktree's own binary. The queued build was cancelled before it ran; `/mnt/build/cargo/grove-s1208-tc` may be absent.
-   Build with `TAURI_CONFIG='{"build":{"devUrl":"http://localhost:1492"}}'` and `--offline`, through gheavy.
-5. The rest of the day: File recovery on SF's Rust, outside edits to an open note, create/duplicate/move/delete with Unicode
-   and spaces, link and embed updates on move, more vault search operators, audio and heading embeds, lists and checkboxes.
-6. The full `npm test`, then restore rewritten screenshots.
+No new packages or crates, no Rust change. Not touched: `tables.ts`, `format.ts`, `vaultWrite.ts`, `handoffStore.ts`, `sidebar.ts`,
+Canvas, Drawing and Graph code.
+
+## Known limits
+- In a drawn block, the current match is told apart only when the block shows each of its matches as text. Otherwise (a
+  property's name in its field, a link's hidden target in a table cell) all its visible matches are marked, none as current.
+- Links with parentheses nested two deep are still missed by a rename.
+- One `tsc` was run outside gheavy by mistake early in the round; its output was discarded.
+
+RESULTS

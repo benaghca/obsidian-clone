@@ -1,37 +1,73 @@
-# S1208 TC: a day in the real app (findings, round unfinished)
+# S1208 TC: a day in the real app (findings)
 
-Real app in a private headless sway (`ROUND=tc`), real keys and clicks, vault `/tmp/grove-s1208-tc-vault`.
-Fixes 1-7 were seen failing first and then re-checked in the app, except where a line says otherwise.
-**No regression test, type-check or suite has been run on them yet** (see the notes).
+The real Tauri app in a private headless sway (`ROUND=tc`, its own socket), real keys, hover, clicks, right-clicks and
+drags. Vault `/tmp/grove-s1208-tc-vault` (`sb-day-vault.mjs … 2026-12-22`, plus notes made during the day), 1600x1000.
+Each fix was seen failing in the app first, then re-checked there. "Obsidian" is stated only where a rule was already
+recorded by an earlier round; it was not run in this one.
+
+## Crash
+### 0. A sound file in a note freezes the window (TB's finding 1, logged)
+A note with `![[voice.wav]]` froze the page for good (WebKit: `invalid (NULL) pointer instance`), on a machine without
+`gst-plugins-good`. TB has fixed it (`canPlayMedia`). Not touched here, so audio embeds were not covered further.
 
 ## Data loss
-1. **A half-typed property is lost on Ctrl+Tab** (fixed). Two tabs; type in `status`, press Ctrl+Tab: the text is gone from
-   the note and disk. `NoteEditors.stash` swapped the state under the focused field and WebKit sends no blur. From
-   reading the code, Chromium/WebView2 may write it into the other note (not reproduced). Ctrl+W takes the same path (not tried).
-2. **Leaving a property field takes the keyboard back** (fixed). Type in a value, then Ctrl+O or Ctrl+P: the dialog opens
-   but its keys go to the property row; Escape does not close it. From a number field, the keys typed for
-   the switcher blanked `rating` on disk. Tab and a click on the next field also bounced back.
+### 1. A property still being typed is lost when a key changes the note — fixed
+Two tabs. Click a value (`status`), type, press Ctrl+Tab. The text was gone from the note and from disk, with no word said.
+Ctrl+W, and the File properties sidebar, took the same path. The pane swapped the note under the focused field, and WebKit
+tells nobody when a focused field is removed. **Fix:** the pane writes the field to its own note before it lets go of it.
+
+### 2. Leaving a property field takes the keyboard back — fixed
+Type in a value, then Ctrl+O or Ctrl+P. The dialog opened but its keys went to the property's row; Escape did not close it.
+From a number field, the letters meant for the switcher blanked `rating` on disk. With the palette left open, a click meant
+for the note hit a command and later keys replaced another note's text (undone with Ctrl+Z). Tab and a click on the
+next field bounced back to the old row, and a click in the note's text scrolled it about 76px.
+**Fix:** a value written on leaving no longer takes the focus back.
 
 ## Broken daily flow
-3. **Adding `Status` beside `status`** turned the whole Properties block into raw YAML (fixed in code: names now compare
-   ignoring case in add, rename, paste, aliases and rename-everywhere). Failure seen; **fix not re-checked in the app**.
-4. **Undo close tab and moved or deleted boards** (fixed in code). Close a board, rename it on disk, Ctrl+Shift+T: an empty,
-   editable board under the old name, still empty when the file returned; adding a card made a conflicted copy (no loss).
-   Closed tabs, Back history and restored layouts now follow or drop view files. **Fix not re-checked in the app.**
-5. **Find showed nothing for matches in tables, Properties, callouts or hidden link targets** (fixed), so Replace changed
-   text unseen.
+### 3. A Markdown link in angle brackets opens an empty new note — fixed
+`[text](<Compost.md>)`, as other Markdown editors write names with spaces. A click made and opened `<Compost.md>.md`, empty,
+in the new-note folder: it looks like the note was wiped. A picture `![](<diagram.png>)` was not drawn.
 
-## Rough spots
-6. **"Link with tab..." was lost on restart** (fixed; found by reading the code, fix checked across a restart).
-7. **Find panel:** after clicking `.*`, Ctrl+H replaced the pattern with the matched text (fixed).
-8. **Ctrl+Z on a property row did nothing** (fixed).
-9. Clicking the note's text after editing a property scrolled the note about 76px (seen before fix 2; not re-checked).
+### 4. A rename leaves some Markdown links broken — fixed
+"Automatically update internal links" missed `[x](<My note.md>)`, a name with parentheses (`Report%20(1).md`) and a link with a
+title (`[t](Note.md "tip")`). The index already counted them as links, so nothing warned. They now follow, each in its own form.
 
-## Overlaps, logged only
-- RY's `leaveDate` (`properties.ts`, `noteEditors.ts`) is fix 1 for date fields only. `commitPropertyDraft` covers every
-  field; the date and number branches are left as on main to ease the merge.
-- `bases/cells.ts` `setCell` (RY) finds the property by exact case, so it may add a case-variant duplicate (code reading only).
+### 5. Adding "Status" beside `status` turns the Properties block into YAML — fixed
+Names that differ only in case make a frontmatter Grove will not edit. Add, rename, paste, "Add alias" and rename-everywhere
+now treat them as one name: adding goes to the property there is.
+
+### 6. Find shows nothing for a match in a drawn block or a hidden link target — fixed
+Matches in a table, Properties, a callout or `[[target|alias]]` were counted (`7 / 13`) but not marked anywhere, so Replace
+changed text unseen, and in a long table the match could be off screen.
+
+### 7. Undo close tab opens an empty board — fixed
+Close a board, rename or delete its file, Ctrl+Shift+T: an empty, editable board under the old name, still empty once the file
+was back. A card added to it became a conflicted copy (nothing lost). Bases, drawings, images and media were the same, as were
+Back to a deleted one and a restored layout holding one.
+
+## Rough spots, all fixed
+8. **"Link with tab..." was lost on restart.** The two panes came back unlinked.
+9. **The find panel's `.*` toggle:** after a click on it Enter did nothing, and Ctrl+H replaced the pattern with the matched text.
+10. **Ctrl+Z after a property edit did nothing** on the property's row, on a checkbox, or after an item's ×.
+11. **Editing a list turned its numbers into text:** removing one item of `[1, 2.5]` wrote `- "1"`.
+12. **The right sidebar's icons ran under the window buttons:** at the default width, minimize lay over Calendar.
+13. **Search said "0 results" over a list** for `file:` and `path:` (now "6 files"), and "No matches found." for `/[/` (now
+    "This regular expression is not valid.").
+
+## Logged, not fixed
+- **RY overlap:** RY's `leaveDate` is fix 1 for date fields. `commitPropertyDraft` covers every field, so at the merge
+  `leaveDate`'s two calls in `noteEditors.ts` can go. The date and number code is left as on main.
+- **RY's area:** `bases/cells.ts` `setCell` finds a property by exact case, so a base column `status` on a note with `Status` may
+  add a second one (from reading the code; not tried).
+- **`src-tauri/src/edit.rs`** (`set_property`: Kanban moves) quotes a list's numbers as 11 did (from reading; not tried).
 
 ## Checked and fine
-Ctrl+E keeps a property draft; replace one and its undo; regex replace all with `$1` groups; `tag:` + word search; an open
-board survives its file leaving and returning; tabs, split, modes and caret after a restart.
+- **Find and replace:** case, next and previous, replace one, replace all with `$1` groups, each taken back by one Ctrl+Z.
+- **Search:** `path:` with a phrase, `-term`, a regular expression, `file: OR file:`, `[status:doing]`, `tag:` with a nested tag
+  (counts match grep), `task-todo:`, `line:( )`, an accented path.
+- **Tabs and restart:** tabs, a split, Live Preview beside Reading view, modes, the active tab and the caret came back.
+- **Files:** a folder with an accented name dragged into another; whole-note, heading and block embeds, a wikilink with a
+  path and a property link followed it. Make a copy. Delete right after typing: the trashed file has the words.
+- **Outside edits:** an open note takes an outside edit in place, and one landing while keys are typed merges with them, with no
+  conflicted copy. An open board stays while its file is away.
+- **Properties:** Ctrl+E keeps a half-typed value.
