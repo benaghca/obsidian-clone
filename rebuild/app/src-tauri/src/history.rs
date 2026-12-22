@@ -2196,7 +2196,7 @@ fn prune_notes_except(notes: &Dir, now: u64, policy: &Policy, history_root: &Pat
     expire_tree(notes, cutoff, policy.interval_ms)?;
     drop_obsolete_meta(notes)?;
     let mut charges = Vec::new();
-    account_tree(notes, "", &mut charges)?;
+    account_tree(notes, "", &mut charges, policy.interval_ms)?;
     let under = |rel: &str| unsettled.iter().any(|top| top.is_empty() || rel == top || rel.strip_prefix(top.as_str()).is_some_and(|rest| rest.starts_with('/')));
     charges.retain(|charge| !(charge.kind == ChargeKind::Pending && under(&charge.rel)));
     let (apart, mut charges): (Vec<_>, Vec<_>) = charges.into_iter().partition(|charge| charge.kind == ChargeKind::Leftover);
@@ -2997,10 +2997,14 @@ fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>, complete: &mut bool
     Ok(())
 }
 
+/// `interval_ms` is the policy's, with which promotion infers the capture of a body that has only
+/// a due time (S1208 SF review r44), so [`represented`] asks what promotion will.
 #[cfg(not(windows))]
-fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>) -> Result<(), String> {
+fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>, interval_ms: u64) -> Result<(), String> {
     let names = dir.entries().map_err(map_io)?;
     let mut pending_bytes: Option<u64> = None;
+    // This folder's own snapshots, as (id, bytes), for [`represented`] (review r44).
+    let mut own: Vec<(u64, u64)> = Vec::new();
     for name in names {
         let label = name.to_string_lossy();
         if skip_walk(&label) {
@@ -3011,11 +3015,12 @@ fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>) -> Result<(), Strin
             Kind::Dir => {
                 let child = dir.open_dir_child(&name).map_err(map_io)?;
                 let child_rel = if rel.is_empty() { label.into_owned() } else { format!("{rel}/{label}") };
-                account_tree(&child, &child_rel, out)?;
+                account_tree(&child, &child_rel, out, interval_ms)?;
             }
             Kind::File if !rel.is_empty() => {
                 if let Some(id) = label.strip_suffix(".snap").and_then(|text| text.parse::<u64>().ok()) {
                     if let Some(bytes) = file_len(dir, &name)? {
+                        own.push((id, bytes));
                         out.push(Charge { rel: rel.to_string(), id, bytes, kind: ChargeKind::Snap });
                     }
                 } else if label == "pending.snap" {
@@ -3039,27 +3044,30 @@ fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>) -> Result<(), Strin
             Some(id) if mark_state(dir) == Ok(false) => (id, ChargeKind::Pending),
             _ => (u64::MAX, ChargeKind::Leftover),
         };
-        // A dated body a snapshot already stands for takes no place of its own (review r43).
-        if kind != ChargeKind::Pending || !represented(dir, rel, id, bytes, out) {
+        // A dated body a snapshot already stands for takes no place of its own (review r43). The
+        // sort key stays the due time for a body with no capture record, as on main; whether a
+        // snapshot stands for it is judged from the capture promotion infers (review r44).
+        let inferred = pending_captured(dir, interval_ms).ok().flatten().unwrap_or(id);
+        if kind != ChargeKind::Pending || !represented(dir, inferred, bytes, &own) {
             out.push(Charge { rel: rel.to_string(), id, bytes, kind });
         }
     }
     Ok(())
 }
 
-/// Linux (S1208 SF review r43): whether `dir`'s dated pending body (captured `at`, `bytes` long) is
-/// already held by one of `dir`'s snapshots counted in `out` that its promotion would let stand for
-/// it ([`listed_from`]): one numbered from the capture on, or the newest. Promotion then adds no
+/// Linux (S1208 SF review r43, r44): whether `dir`'s dated pending body (captured `at`, as promotion
+/// infers it, `bytes` long) is already held by one of `dir`'s own snapshots (`own`, as (id, bytes))
+/// that its promotion would let stand for it ([`listed_from`]): one numbered from the capture on,
+/// or the newest. Promotion then adds no
 /// entry, so the budget never charges that text twice, in whatever call it runs (a pass with
 /// recording off, which promotes nothing, or a restore's preserve), and never evicts other history
 /// for it. When the body or a snapshot of the same size cannot be read, the body is not charged
 /// either: the budget then errs toward keeping history, and the next walk counts again.
 #[cfg(not(windows))]
-fn represented(dir: &Dir, rel: &str, at: u64, bytes: u64, out: &[Charge]) -> bool {
-    let own: Vec<&Charge> = out.iter().filter(|charge| charge.rel == rel && charge.kind == ChargeKind::Snap).collect();
-    let newest = own.iter().map(|charge| charge.id).max();
+fn represented(dir: &Dir, at: u64, bytes: u64, own: &[(u64, u64)]) -> bool {
+    let newest = own.iter().map(|(id, _)| *id).max();
     let mut body: Option<String> = None;
-    for charge in own.iter().filter(|charge| charge.bytes == bytes && (charge.id >= at || Some(charge.id) == newest)) {
+    for &(id, _) in own.iter().filter(|(id, len)| *len == bytes && (*id >= at || Some(*id) == newest)) {
         let text = match &body {
             Some(text) => text,
             None => match read_file_opt(dir, "pending.snap") {
@@ -3068,7 +3076,7 @@ fn represented(dir: &Dir, rel: &str, at: u64, bytes: u64, out: &[Charge]) -> boo
                 Err(_) => return true,
             },
         };
-        match snap_strict(dir, charge.id, text.as_bytes()) {
+        match snap_strict(dir, id, text.as_bytes()) {
             Ok(Some(true)) | Err(_) => return true,
             Ok(_) => {}
         }
@@ -8511,6 +8519,50 @@ mod tests {
             assert!(!folder.join("pending.snap").exists(), "{label}: {all:?}");
             assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{label}: {all:?}");
             assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{label}: {all:?}");
+        }
+    }
+
+    /// S1208 SF review r44 (Linux): an older pending body with only a due time (1900, interval 500,
+    /// so promotion infers its capture as 1400) holding "old", beside 1100 "other", 1400 "old" and
+    /// 1500 "new" (the newest), with room for three entries. 1400 stands for it, though it is not
+    /// the newest and comes before the due time: maintenance with recording off at 1950, or a
+    /// preserve of A.md with "new", never evicts 1100 for it, and the next enabled pass at 1960
+    /// leaves the three snapshots and no pending body. In the control, the only "old" (1300) comes
+    /// before the inferred capture and is not the newest: promotion would list the body again, so
+    /// it is charged, and 1100 goes for it.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_due_only_pending_body_a_snapshot_holds_is_never_charged_twice_on_linux() {
+        for (case, snap) in [("off", "1400.snap"), ("preserve", "1400.snap"), ("off", "1300.snap")] {
+            let vault = tmp_dir("fr-dueonly-v");
+            let hist = tmp_dir("fr-dueonly-h");
+            let store = Store::at(hist.path.clone(), vault.path.clone());
+            let folder = hist.path.join("notes").join("A.md");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("1100.snap"), "other\n").unwrap();
+            fs::write(folder.join(snap), "old\n").unwrap();
+            fs::write(folder.join("1500.snap"), "new\n").unwrap();
+            fs::write(folder.join("clock"), "1500").unwrap();
+            fs::write(folder.join("pending.snap"), "old\n").unwrap();
+            fs::write(folder.join("pending.due"), "1900").unwrap();
+            let policy = Policy { interval_ms: 500, max_entries: 3, ..fast() };
+            match case {
+                "off" => maintain(&store, 1950, &Policy { enabled: false, ..policy.clone() }).unwrap(),
+                _ => preserve(&store, "A.md", "new\n", 1950, &policy).unwrap(),
+            }
+            let label = format!("{case} {snap}");
+            let all = files_under(&hist.path);
+            assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "old\n", "{label}: {all:?}");
+            assert_eq!(snapshots_holding(&folder, "new\n"), vec![1500], "{label}: {all:?}");
+            if snap == "1300.snap" {
+                assert!(snapshots_holding(&folder, "other\n").is_empty(), "{label}: {all:?}");
+                continue;
+            }
+            assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{label}: {all:?}");
+            maintain(&store, 1960, &policy).unwrap();
+            let all = files_under(&hist.path);
+            assert!(!folder.join("pending.snap").exists(), "{label}: {all:?}");
+            assert_eq!(snap_ids_in(&folder), vec![1100, 1400, 1500], "{label}: {all:?}");
         }
     }
 

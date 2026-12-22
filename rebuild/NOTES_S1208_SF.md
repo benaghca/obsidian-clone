@@ -4870,7 +4870,62 @@ charged and 1100 is evicted, as before.
 - `WINDOWS.md`: one sentence for the new rule. The optional move of recovery internals out of the
   guide was not done, to keep the patch small.
 
+## Review r44 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r44.md` (static, of e6de3f8a). No blocker,
+one should-fix, two nits. Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 416 passed, 0 failed, 7 ignored; 423 test names: r43's 422 plus the new Linux test; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: a pending body with only a due time could still be charged twice (Linux)
+
+Older pending files store only a due time (`pending.due`, no `pending.at`). Promotion and expiry
+infer the capture as the due time less the interval, but the budget walk passed interval 0. So
+r43's `represented` searched for a match only from the due time on. A snapshot between the
+inferred capture and the due time, other than the newest, was missed, and the duplicate was
+charged.
+
+Example: 1100 "other", 1400 "old", 1500 "new", pending "old" due 1900, interval 500, cap 3.
+Maintenance with recording off, or a preserve, evicted 1100. The next enabled pass then inferred
+capture 1400, found "old" there, and added nothing, leaving two versions where three fit.
+
+Now the Linux `account_tree` takes the policy interval (from `prune_notes_except`), and
+`represented` judges from the capture promotion infers (`pending_captured(dir, interval)`). The
+sort key of such a body stays its due time, as on main, so the order distinct legacy bodies are
+evicted in is unchanged.
+
+Test (Linux, run): `a_due_only_pending_body_a_snapshot_holds_is_never_charged_twice_on_linux`
+uses the example above and runs one call at 1950:
+- maintenance with recording off;
+- preserve A.md "new".
+
+In both, 1100 survives. The enabled pass at 1960 then clears the pending body and leaves 1100,
+1400 and 1500. In the control, the only "old" is 1300: before the inferred capture, and not the
+newest. Promotion would list it again, so it is charged, and 1100 is evicted.
+
+### Nits
+
+- `represented` no longer scans every charge gathered so far. `account_tree` collects the folder's
+  own snapshots, as (id, bytes), while listing it and passes only those.
+- The `WINDOWS.md` cleanup stays open, to keep the patch small. One sentence is added for the
+  inferred capture.
+
 ## Line counts
+
+Review r44 commit against e6de3f8a (`git diff --numstat e6de3f8a -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 3 | 1 |
+| `src-tauri/src/history.rs` (tests included) | 65 | 13 |
+| **total** | **68** | **14** |
+
+Net +54 for r44 (the budget walk judges a due-only pending body from the capture promotion infers, against the folder's own snapshots only; one new test), plus this notes file.
 
 Review r43 commit against 446da28a (`git diff --numstat 446da28a -- rebuild/app`):
 
