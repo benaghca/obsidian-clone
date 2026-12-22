@@ -588,3 +588,73 @@ Stopped, each by pid:
 - Vite (pid 637022, cwd checked).
 
 Port 1490 is free. Scratch is in `/tmp/grove-s1208-sv-*`: the vaults `r5vault` and `r5pristine`, and the shots in `/tmp/grove-s1208-sv-shots`.
+
+## Review r6 fixes
+
+The review (`REVIEW_SV_r6.md`) found one should-fix.
+
+### 1. A file added while "Update links?" is open could still redirect a written link (should-fix)
+
+The updater checked written links against the pre-rename file list, moved to where the move put things. A file created while the question was open never entered that list. A rewrite kept from before the question was written without being checked again.
+
+**Reproduced first, with real clicks and keys**, on 9df2d200's `links/update.ts`, in the private headless sway with the debug app. Each vault held a red root `pic.png` and `Gallery.md`:
+- vault A (`/tmp/grove-s1208-sv-r6a-pristine`): `![shot](pic.png)`;
+- vault B (`…-r6b-pristine`): `![[pic.png|200]]`.
+
+The steps each time: right-click `pic.png`, Rename..., Ctrl+A, type `plan.png`, Enter. While "Update links?" was open, files were changed from the shell. After 4 s, Update was clicked.
+
+1. **A, Gallery's tab closed; note created and Gallery edited at once.**
+   - The edit was not seen as a change before the write. The updater wrote its kept Markdown rewrite, so Gallery became `![shot](plan.png)`, and Grove's merge kept the edit in a "Gallery (conflicted copy …).md".
+   - The written link is still a redirect: the lookup tries `plan.png.md` first, so the embed showed "“plan.png” could not be loaded." (`r6-b04`).
+2. **A, Gallery open (the app restored its tab); note created, 3 s later Gallery edited.**
+   - Gallery became `![[plan.png|200]]`, the review's exact result. The embed opened the note and showed "“plan.png” could not be loaded." (`r6-b07`).
+3. **B; note created only.**
+   - The kept rewrite `![[plan.png|200]]` was written, with the same result (`r6-b10`).
+
+**Fix.** `links/update.ts` +35 −10:
+- **Old links still resolve against the original snapshot.** The rewrite is unchanged.
+- **Each rewrite keeps the links it writes** (`Source.links`, from the `written` callback).
+- **The check uses the vault's files as they are now.** That is `vault.fileRefs()`, without this move's old paths, plus its new paths in case the list has not caught up with the move. The list is rebuilt only when the vault list or the move generation changes, so the lookup indexes one array.
+- **Checked when computed, and again just before the write.** This covers a result kept from before the question. A note that fails either time is left as it is and named in the existing failed-notes notice.
+- **In unit tests** a fake vault without `fileRefs` is checked against the projection, as before.
+
+**Real-app re-check** (fixed code, same steps):
+- **Variant A, spaced, Gallery open:** Gallery stays `![[pic.png|200]]`, and the notice reads "Grove could not update the links to “plan.png” in 1 note: Gallery.md…" (`r6-f02`).
+- **Variant A, at once, Gallery closed:** the same notice. Gallery is left exactly as edited, with no conflicted copy (`r6-f05`).
+- **Variant B:** Gallery stays `![[pic.png|200]]`, with the notice (`r6-f08`).
+- **Control (vault B, no note added):** Gallery becomes `![[plan.png|200]]`, no notice, and it shows the red picture (`r6-f09`, `r6-f10`).
+
+**Not done:** Obsidian was not re-run. Refusals write nothing, and the control wrote a plain Obsidian wikilink.
+
+### Regression tests
+
+- **`links/update.test.ts`** (+50 −1). Root `pic.png` → `plan.png`. The vault's `fileRefs` array is replaced with one that includes `plan.png.md` while `ask` is open, with no move event:
+  - with Gallery also changed to `![[pic.png|200]]` (and the change mark): nothing is written, and `failed` gets `Gallery.md`;
+  - with Gallery already `![[pic.png|200]]` (the kept rewrite): nothing is written, and `failed` gets `Gallery.md`;
+  - control: without the added note, the same rename writes `![[plan.png|200]]`.
+  - "in every link format" now has an explicit 30 s timeout. It takes about 4.3 s alone on both 9df2d200 and the fix (measured twice each), and hit the 5 s default once under full-suite load.
+- **`test-s1208-sv.mjs`** (+43). Root `r6pic.png` and `r6pic2.png`, plus `R6/Gallery.md`. Each check is a real right-click, Rename..., Ctrl+A, key-by-key typing, Enter, then a click on Update. While the question is open, the note is created with `api.createNote`, and Grove installs the list with `vault.refreshFiles()`:
+  - A: Gallery is also changed on disk to a wikilink;
+  - B: only the note is added.
+  - Both times Gallery is left as it is, and the notice names `R6/Gallery.md`.
+- **A fixture slip of mine:** the first version put the pictures in `R6/`. There a bare `r6plan.png` has no exact vault path, so the lookup matches by name, and both `R6/r6plan.png` and `R6/r6plan.png.md` match; list order decides. The check uses the same lookup, agreed it opened the picture, and let the write through. That is consistent, not a redirect. The fixtures were moved to the vault root, where an exact path lookup tries `.md` first, as in the review's case.
+
+### Runs (all through gheavy)
+
+| Run | Result |
+|---|---|
+| `tsc --noEmit` | exit 0 |
+| full `vitest run` (final tree) | 150 files, 2325 tests passed |
+| `test-s1208-sv.mjs` (fixed) | 27 of 27 passed, exit 0 |
+| `vitest` `links/update.test.ts`, 9df2d200's `update.ts` | the 2 new tests fail; 18 pass |
+| `test-s1208-sv.mjs`, 9df2d200's `update.ts` (root fixtures) | the 2 R6 checks fail: Gallery got `![[r6plan.png|200]]` and `![[r6plan2.png|200]]` |
+
+Tracked files: no tracked screenshot or fixture was rewritten.
+
+Net line change for r6: app code +35 −10. Tests: +93 −1.
+
+### Cleanup
+
+- **Stopped, each by pid:** Grove (`session.sh quit`), sway and vinput (`session.sh down`), and Vite (pid 866073, cwd checked).
+- **A slip of mine:** the cleanup loop's `pgrep -f` also matched its own shell, whose cwd was the app folder, so it signalled that shell, which ended the command. No other process was touched. Port 1490 is free.
+- **Scratch** is in `/tmp/grove-s1208-sv-*`: the vaults `r6vault`, `r6a-pristine` and `r6b-pristine`, and the shots in `/tmp/grove-s1208-sv-shots`.

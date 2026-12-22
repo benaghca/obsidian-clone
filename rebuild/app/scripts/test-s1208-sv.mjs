@@ -78,6 +78,9 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
     await api.createNote('R5/Site%20A/r5pic2.png', 'the second picture');
     await api.createNote('R5/Site A/r5plan2.png', 'another picture called r5plan2');
     await api.createNote('R5/Gallery.md', 'Kept: ![shot](r5pic.png)\n\nChanged: ![shot](r5pic2.png)\n');
+    await api.createNote('r6pic.png', 'a picture');
+    await api.createNote('r6pic2.png', 'another picture');
+    await api.createNote('R6/Gallery.md', 'A: ![shot](r6pic.png)\n\nB: ![[r6pic2.png|200]]\n');
     await api.createNote('SV/Board.canvas', BOARD);
     await ws.vault.refreshFiles();
     await ws.vault.refreshLinks();
@@ -288,6 +291,46 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
   const note7 = await r5();
   check(!said7 && asked7 && told && note7 === changed && !note7.includes('Site%20A/r5plan2') && (await exists('R5/Site%20A/r5plan2.png')),
     `Gallery changed to a wikilink while Update was asked is left as it is and named in the notice (${JSON.stringify({ said7, told, note: note7, notice: await run(() => [...document.querySelectorAll('.notice')].map((n) => n.textContent)) })})`);
+  await run(() => document.querySelector('.notice-container')?.remove());
+
+  // r6: a file added while "Update links?" is open. The vault-root "r6pic.png" is renamed to "r6plan.png"; with the
+  // question open the note "r6plan.png.md" is created at the root and Grove installs the new file list (no move).
+  // The lookup tries "r6plan.png.md" first for that exact path, so ![[r6plan.png|200]] would open the note.
+  // A: Gallery is also changed to a wikilink (the rewrite is redone). B: Gallery already has a wikilink (the
+  // rewrite kept from before the question is the one checked).
+  const r6 = () => run(async () => (await import('/src/api.ts')).api.readNote('R6/Gallery.md'));
+  const addNote = (path) => run(async (path) => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote(path, 'A note whose name ends in .png.\n');
+    await ws.vault.refreshFiles();
+    return !!ws.vault.entry(path);
+  }, path);
+  const noticed = (path) => until(() => run((path) => [...document.querySelectorAll('.notice')].some((n) => n.textContent.includes(path)), path), 100);
+  const said8 = await refusedRename('r6pic.png', 'r6plan.png');
+  const asked8 = await until(asking, 40);
+  const added8 = await addNote('r6plan.png.md');
+  const changed8 = await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const text = (await api.readNote('R6/Gallery.md')).replace('![shot](r6pic.png)', '![[r6pic.png|200]]');
+    await api.writeNote('R6/Gallery.md', text);
+    ws.vault.written('R6/Gallery.md');
+    return text;
+  });
+  await sleep(300);
+  if (asked8) await click(await center('.modal-container button.mod-cta'));
+  const told8 = await noticed('R6/Gallery.md');
+  check(!said8 && asked8 && added8 && told8 && (await r6()) === changed8 && (await exists('r6plan.png')),
+    `A: a note added and Gallery changed to a wikilink while Update was asked: Gallery is left and named (${JSON.stringify({ said8, added8, told8, note: await r6() })})`);
+  await run(() => document.querySelector('.notice-container')?.remove());
+  const r6Before = await r6();
+  const said9 = await refusedRename('r6pic2.png', 'r6plan2.png');
+  const asked9 = await until(asking, 40);
+  const added9 = await addNote('r6plan2.png.md');
+  await sleep(300);
+  if (asked9) await click(await center('.modal-container button.mod-cta'));
+  const told9 = await noticed('R6/Gallery.md');
+  check(!said9 && asked9 && added9 && told9 && (await r6()) === r6Before && (await exists('r6plan2.png')),
+    `B: a note added while Update was asked: the wikilink kept from before is checked, Gallery is left and named (${JSON.stringify({ said9, added9, told9, note: await r6() })})`);
   await run(() => document.querySelector('.notice-container')?.remove());
 
   // ---- 3. Ctrl+A on a board.

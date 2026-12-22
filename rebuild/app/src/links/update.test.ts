@@ -244,7 +244,9 @@ test("folder, subfolder, note and image moves write what the per-pair code wrote
     }
     expect(links, what).toBe([...written.keys()].reduce((n, path) => n + ref.get(path)!.count, 0));
   }
-});
+  // 30 moves, each run through the updater and the per-pair reference: about 4.3 s alone, so the 5 s
+  // default ran out once under the full suite's load (S1208 SV r6).
+}, 30_000);
 
 test("a long move lets other tasks run while it rewrites and writes", async () => {
   // Every read settles at once (a loaded note, or the browser mock), and each note takes 5 ms.
@@ -386,4 +388,51 @@ test("a rewrite redone after a later move is checked too (S1208 SV r5)", async (
   expect(await updateLinks(ws, "Site%20A/pic.png", "Site%20A/plan.png", before, ["Gallery.md"], style, ask, failed)).toBe(0);
   expect(updateNoteText).not.toHaveBeenCalled();
   expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+});
+
+// S1208 SV review r6: a file added while the question is open. Root "pic.png" is renamed to "plan.png"; then
+// the note "plan.png.md" appears, and the lookup tries it first, so ![[plan.png|200]] would open the note.
+// The vault's file list is replaced as Grove installs it; there is no move event.
+const addedNote = (text: () => string, modified?: (fn: (path: string) => void) => void) => {
+  let refs = [{ path: "plan.png", name: "plan.png" }, { path: "Gallery.md", name: "Gallery" }];
+  const ws = fake({
+    vault: {
+      notes: [refs[1]],
+      fileRefs: () => refs,
+      onModified: (fn: (path: string) => void) => { modified?.(fn); return () => {}; },
+    },
+    editors: { text: vi.fn(async () => text()) },
+  });
+  const add = () => { refs = [...refs, { path: "plan.png.md", name: "plan.png" }]; };
+  return { ws, add };
+};
+const before6 = [{ path: "pic.png", name: "pic.png" }, { path: "Gallery.md", name: "Gallery" }];
+
+test("a note added and Gallery changed to a wikilink while Update is asked: Gallery is left and reported (S1208 SV r6)", async () => {
+  let text = "![shot](pic.png)";
+  let changed!: (path: string) => void;
+  const { ws, add } = addedNote(() => text, (fn) => { changed = fn; });
+  const failed = vi.fn();
+  const ask = async () => {
+    add();
+    text = "![[pic.png|200]]";
+    changed("Gallery.md");
+    return true;
+  };
+  expect(await updateLinks(ws, "pic.png", "plan.png", before6, ["Gallery.md"], style, ask, failed)).toBe(0);
+  expect(updateNoteText).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+});
+
+test("a note added while Update is asked is checked against the rewrite kept from before (S1208 SV r6)", async () => {
+  const { ws, add } = addedNote(() => "![[pic.png|200]]");
+  const failed = vi.fn();
+  const ask = async () => { add(); return true; };
+  expect(await updateLinks(ws, "pic.png", "plan.png", before6, ["Gallery.md"], style, ask, failed)).toBe(0);
+  expect(updateNoteText).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+  // Without the added note, the same rename writes ![[plan.png|200]].
+  const plain = addedNote(() => "![[pic.png|200]]");
+  expect(await updateLinks(plain.ws, "pic.png", "plan.png", before6, ["Gallery.md"], style, async () => true)).toBe(1);
+  expect(updateNoteText).toHaveBeenCalledWith(plain.ws, "Gallery.md", "![[plan.png|200]]", "![[pic.png|200]]", "tracked.links");
 });

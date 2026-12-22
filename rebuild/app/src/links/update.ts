@@ -91,6 +91,8 @@ export async function wrongRewrite(
  * rewrite would write a link that opens another file or none (`misread`): every rewrite is checked,
  * as first read, read again after a change, or redone after a later move, and such a note is left
  * as it is. The check before the move saw the text then; this sees the text written (S1208 SV review r5).
+ * The written links are checked against the vault's files as they are, once more just before each
+ * write, so a file added while the question is open counts too (review r6).
  */
 export async function updateLinks(
   ws: Workspace,
@@ -117,7 +119,7 @@ export async function updateLinks(
   // Sources were collected before the rename, so a note that moved with the
   // folder is still named by its old path: links resolve from `src`, and
   // `path` is where the note is now.
-  const notes: Source[] = [...new Set(sources)].map((src) => ({ src, path: swap(src), read: null, seen: 0, result: null, unsafe: false, generation: 0 }));
+  const notes: Source[] = [...new Set(sources)].map((src) => ({ src, path: swap(src), read: null, seen: 0, result: null, links: [], generation: 0 }));
 
   // Moves after this one, and changes to notes on disk (saves, outside edits).
   let generation = 0;
@@ -142,13 +144,33 @@ export async function updateLinks(
   const label = `the links to “${noteName(to)}”`;
   const missed: string[] = [];
   let untrack = ask ? null : trackWork(label);
+  // What a written link is checked against: the vault's files as they are now, so a file added
+  // while the question is open counts (S1208 SV review r6), with this move's files at their new
+  // paths and not their old ones in case that list has not caught up with the move. Old links
+  // still resolve in `before`. One array while neither changes, so the lookup indexes it once.
+  let checked: { live: readonly NoteRef[]; size: number; generation: number; files: NoteLike[] } | null = null;
+  const checkFiles = (): NoteLike[] => {
+    const live = ws.vault.fileRefs?.();
+    if (!live) return filesAfter;
+    if (checked?.live === live && checked.size === live.length && checked.generation === generation) return checked.files;
+    const gone = new Set(pairs.map((p) => p.old));
+    for (const p of pairs) gone.delete(p.now);
+    const have = new Set(live.map((f) => f.path));
+    const files = [...live.filter((f) => !gone.has(f.path)), ...pairs.filter((p) => !have.has(p.now)).map((p) => ({ name: noteName(p.now), path: p.now }))];
+    checked = { live, size: live.length, generation, files };
+    return files;
+  };
+  /** Whether a link the note's last rewrite writes would open another file, or none, among the files now. */
+  const unsafe = (n: Source) => {
+    const files = checkFiles();
+    return n.links.some((link) => misread(link, n.path, files) !== null);
+  };
   const rewrite = (n: Source, text: string) => {
     n.read = text;
     n.generation = generation;
-    let wrong: Misread | null = null;
-    const r = rewriteLinks(text, n.src, moves, style, n.path, (link) => void (wrong ??= misread(link, n.path, filesAfter)));
-    n.unsafe = wrong !== null;
-    return (n.result = wrong ? { text, count: 0 } : r);
+    n.links = [];
+    const r = rewriteLinks(text, n.src, moves, style, n.path, (link) => void n.links.push(link));
+    return (n.result = unsafe(n) ? { text, count: 0, unsafe: true } : r);
   };
 
   /** The note's text: its editor's if it is loaded, else from disk. Null if it can't be read. */
@@ -192,7 +214,9 @@ export async function updateLinks(
       // From here to the write nothing waits, so neither the editor nor the
       // change marks can move on in between.
       const r = text === n.read && n.generation === generation ? n.result! : rewrite(n, text);
-      if (n.unsafe) {
+      // Checked again with the files as they are now, a result kept from before included: a file
+      // added since can take the name a link is written with (S1208 SV review r6).
+      if ("unsafe" in r || (r.count && unsafe(n))) {
         missed.push(n.path);
         return 0;
       }
@@ -224,7 +248,7 @@ export async function updateLinks(
           continue;
         }
         const r = rewrite(batch[k], text);
-        if (batch[k].unsafe) unread.push(batch[k].path);
+        if ("unsafe" in r) unread.push(batch[k].path);
         else if (r.count) {
           edits.push(batch[k]);
           links += r.count;
@@ -296,9 +320,10 @@ interface Source {
   path: string;
   /** The text the links were last rewritten in, and the result. */
   read: string | null;
-  result: { text: string; count: number } | null;
-  /** The last rewrite would write a link that opens another file or none: the note is left as it is. */
-  unsafe: boolean;
+  /** `unsafe`: it would write a link that opens another file or none, so the note is left as it is. */
+  result: { text: string; count: number; unsafe?: true } | null;
+  /** The links the last rewrite writes, checked again just before the write. */
+  links: WrittenLink[];
   /** The change count when it was read, and the move generation it was rewritten for. */
   seen: number;
   generation: number;
