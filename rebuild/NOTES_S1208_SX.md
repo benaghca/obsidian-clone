@@ -312,3 +312,41 @@ Private headless sway, real keys, the file read from disk after each autosave. S
 - `let n = x*rate;` in a js fence, `rate` selected: Ctrl+B `x***rate**`, again `x*rate`, again `x***rate**`, Ctrl+Z, Ctrl+Y, Ctrl+B `x*rate`.
 - `` `rate` `` and `$rate$`: two presses with the word selected and with the caret in it. Each gave the original back.
 - The file ended byte-equal to where it started. The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
+
+## Review r4 fixes
+
+REVIEW_SX_r4.md found three problems. All are fixed.
+
+### 1. Multiplication and power signs around a factor, in code and math
+
+- **Cause.** Reading equal runs from the text (`plainMarks`) took the two `*` of `x*rate*y` for italic markers, so the first Ctrl+I deleted both.
+- **Change.** Runs with an operand against their outer side (`besideOperand`: a letter, digit, bracket or closing quote before, or a letter, digit, opening bracket or backslash after) are not read from the text. They come off only if a format key is remembered to have written them (`wrappedField`, r3). Standalone pairs (`*rate*`, `"**a**"`) still come off from the text alone.
+- **Limit.** As in r3, the memory belongs to the open editor. Markers a key wrote between operands are not recognised after the note is closed and opened again: the key wraps, and never deletes.
+
+### 2. A span over a soft line break
+
+- **Cause.** `toggleWrap` split the selection by line before looking for a span, so `**first\nsecond**` was wrapped again line by line.
+- **Change.** One parsed span covering the whole selection is looked for first, and comes off whole. Separate spans and separate list items still go line by line. When a larger selection is wrapped, `marksWithin` also removes the marks of a span that crosses the break, so they do not nest.
+- Pressing again writes one pair per line, as for any selection of several lines.
+
+### 3. Backspace under a table
+
+- **Cause.** `backspaceUnderTable` took any `\|` at the row's end for an escaped pipe. After an even number of backslashes that pipe closes the row, so the caret went past the last cell.
+- **Change.** It uses the table's own `splitRow` offsets, limited to the header's column count, so a row with extra cells puts the caret in the last cell drawn. `tables.ts` is only imported from, not changed.
+
+### Tests and results
+
+All through `gheavy`:
+- format.test "review r4 (1)": five inline and block literal contexts, with selection and caret, asserting the text after each of three presses; standalone pairs; quoted strings.
+- format.test "review r4 (2)": soft break in a paragraph, a quote and a list item; inner and marker-inclusive selections; nested; a larger selection; separate spans and items.
+- test-s1208-sx: four tables (one, two and three backslashes, and an extra cell), each with Backspace then typing, checking the visible cell and the paragraph (8 new checks).
+- With 61833877's `format.ts` and `blocks.ts` swapped in, both new unit tests fail. The browser test stops at the two-backslash table; it exits at its first failure, so the extra-cell case was not reached on the old code. The files were then restored.
+- tsc 0 errors, full vitest 2324 of 2324, test-s1208-sx 39 of 39, test-s1208-sw 26 of 26.
+
+### Real-app re-check
+
+Private headless sway, real mouse and keys, the file read from disk after each autosave. ST's debug build was used read-only, with this worktree's Vite on 1480.
+- `x*rate*y` in a js fence, in inline code and in inline math, the word double-clicked: Ctrl+I `x**rate**y`, again `x*rate*y`, again `x**rate**y`.
+- `**first line` / `second line**` selected with Shift+Down and Shift+End: Ctrl+B takes the pair off; again gives one pair on each line.
+- Backspace under a row ending `path\\|`, then 5: `path\\5|`. Under a row ending `path\|`: `path\|5`. The paragraph below did not change.
+- The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.

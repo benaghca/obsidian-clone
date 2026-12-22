@@ -44,6 +44,31 @@ await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
   const typedInCell = await editor();
   check(/\| milk \| 15 *\|\nAfter the table, a paragraph\.\n/.test(typedInCell.doc), `typing then goes into that cell, the paragraph staying its own line (${JSON.stringify(typedInCell.doc)})`);
   await press('Escape');
+  // Backslashes before the last pipe: an even count leaves it a pipe, an odd one makes it the cell's text. A cell
+  // past the columns is not drawn, so the last one that is takes the caret (review r4).
+  for (const [i, [row, text, after]] of [
+    ['| 1 | path\\\\|', 'path\\\\', 'path\\\\5'],
+    ['| 1 | path\\|', 'path\\|', 'path\\|5'],
+    ['| 1 | path\\\\\\|', 'path\\\\\\|', 'path\\\\\\|5'],
+    ['| 1 | 2 | extra |', '2', '25'],
+  ].entries()) {
+    const doc = `| a | b |\n| - | - |\n${row}\nAfter\n`;
+    await open(`SX/Pipes${i}.md`, doc, 400);
+    await click(await at('After', 3));
+    await press('Home');
+    await press('Backspace');
+    await sleep(300);
+    const put = await editor(), end = doc.indexOf(text, doc.indexOf(row)) + text.length;
+    check(put.doc === doc && put.from === end, `Backspace under ${row} puts the caret at the end of its last drawn cell (${put.from}, ${end})`);
+    await typeKeys('5');
+    await sleep(300);
+    const got = await run(() => {
+      const v = ws.editors.viewOf(ws.activeGroup), cell = document.activeElement?.closest('td, th');
+      return { doc: v.state.doc.toString(), cell: cell?.textContent ?? null, col: cell?.cellIndex ?? null };
+    });
+    check(got.doc.includes(`| ${after}`) && got.doc.endsWith('\nAfter\n') && got.col === 1 && got.cell.includes('5'), `and typing goes into that cell, the paragraph as it was (${JSON.stringify(got)})`);
+    await press('Escape');
+  }
   // A blank line under the table still goes with Backspace, as before.
   await open('SX/Table2.md', '| a | b |\n| - | - |\n| 1 | 2 |\n\nNext\n', 400);
   await click(await at('Next', 2));

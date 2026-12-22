@@ -471,3 +471,52 @@ test("review r3 (2): in inline code and inline math the key again takes off its 
   expect(steps("«**one** and **two**»", bold)[0]).toBe("**«one and two»**");
   expect(steps("«`rate`» x", bold, bold)).toEqual(["**«`rate`»** x", "«`rate`» x"]);
 });
+
+// SX review r4. (1) Ctrl+I on the rate of "x*rate*y" in code or math took both multiplication signs. (2) A bold
+// span over a soft line break was split into lines before it was looked for, so Ctrl+B added stars to it.
+test("review r4 (1): signs between operands in code and math stay; the key takes off only what it wrote there", () => {
+  const wraps: ((t: string) => string)[] = [
+    (t) => `Use \`${t}\` here.`, (t) => `Use $${t}$ here.`,
+    (t) => `\`\`\`\nn = ${t};\n\`\`\``, (t) => `    n = ${t};`, (t) => `$$\nn = ${t}\n$$`,
+  ];
+  for (const wrap of wraps)
+    for (const word of ["«rate»", "ra|te"]) {
+      const both = (marker: string, before: string, after: string) => {
+        const [a, b] = [before, after].map((t) => wrap(t.replace("rate", word)));
+        expect(steps(a, toggleWrap(marker), toggleWrap(marker), toggleWrap(marker))).toEqual([b, a, b]);
+      };
+      both("*", "x*rate*y", "x**rate**y");
+      both("**", "x*rate*y", "x***rate***y");
+      both("**", "x**rate**y", "x****rate****y");
+      both("*", "(x)*rate*(y)", "(x)**rate**(y)");
+      both("*", "2*rate* y", "2**rate** y");
+      // Standing alone, a balanced pair is still read from its text.
+      expect(steps(wrap(`x + *${word}* + y`), italic)).toEqual([wrap(`x + ${word} + y`)]);
+      expect(steps(wrap(`f(**${word}**)`), bold)).toEqual([wrap(`f(${word})`)]);
+    }
+  expect(steps("Use `x«*rate*»y` here.", italic)).toEqual(["Use `x*«*rate*»*y` here."]);
+  expect(steps("Use `\"**«rate»**\"` here.", bold)).toEqual(["Use `\"«rate»\"` here."]);
+  expect(steps("Use `\"s\"*«n»*k` here.", italic)).toEqual(["Use `\"s\"**«n»**k` here."]);
+});
+
+test("review r4 (2): one span over a soft line break comes off whole; items and separate spans do not pair", () => {
+  for (const [inner, outer, off] of [
+    ["**«first\nsecond»**", "«**first\nsecond**»", "«first\nsecond»"],
+    ["a **«first\nmid\nlast»** b", "a «**first\nmid\nlast**» b", "a «first\nmid\nlast» b"],
+    ["> **«first\n> second»**", "> «**first\n> second**»", "> «first\n> second»"],
+    ["- **«first\n  second»**", "- «**first\n  second**»", "- «first\n  second»"],
+    ["***«first\nsecond»***", "«***first\nsecond***»", "*«first\nsecond»*"],
+  ]) {
+    expect(steps(inner, bold)).toEqual([off]);
+    if (!outer.includes("***")) expect(steps(outer, bold)).toEqual([off]);
+  }
+  expect(steps("*«first\nsecond»*", italic)).toEqual(["«first\nsecond»"]);
+  // Shift+End stops before hidden closing marks.
+  expect(steps("«**first\nsecond»**", bold)).toEqual(["«first\nsecond»"]);
+  // Selected with more around it, the span's own marks go and each line gets a pair.
+  expect(steps("«x **first\nsecond** y»", bold, bold)).toEqual(["**«x first**\n**second y»**", "«x first\nsecond y»"]);
+  // Two spans, or two items, are still each its own.
+  expect(steps("«**one**\n**two**»", bold)).toEqual(["«one\ntwo»"]);
+  expect(steps("«**one** a\nb **two**»", bold)).toEqual(["**«one a**\n**b two»**"]);
+  expect(steps("- **«one\n- two»**", bold)).toEqual(["- ****«one**\n- **two»****"]);
+});

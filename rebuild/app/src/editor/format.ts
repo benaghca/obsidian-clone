@@ -114,8 +114,11 @@ export const toggleWrap =
       // cannot span two list items or paragraphs (S1208 SX). Nothing changes until the note is parsed
       // through the selection: a line past the parse would look like a paragraph, a code block's too.
       const tree = ensureSyntaxTree(state, to, 200);
-      const parts = tree && wrapParts(state, from, to, tree);
-      if (!parts) return { range };
+      const lines = tree && wrapParts(state, from, to, tree);
+      if (!lines) return { range };
+      // One span the selection is the text of, over a soft line break, comes off whole (review r4).
+      const whole = lines.length > 1 ? { from: lines[0].from, to: lines[lines.length - 1].to } : null;
+      const parts = whole && spanMarks(state, tree, whole, marker) ? [whole] : lines;
       // No line's text selected (a selection of white space, or in a code block, a table or a math block):
       // a selection inside one line's text is wrapped as it is; one that takes in the properties, a fence,
       // a table's pipes or a line's markup is left as it is (review r1).
@@ -134,13 +137,13 @@ export const toggleWrap =
       // Every part already formatted: its markers come off. Otherwise each part not yet formatted is
       // wrapped, and the same markers inside it come off, so they do not nest.
       const off = parts.every((p) => markers(p));
+      const first = parts[0].from, last = parts[parts.length - 1].to;
       const specs = parts.flatMap((p) =>
         off ? markers(p)!
         : markers(p) ? []
-        : [{ from: p.from, insert: marker }, ...marksWithin(state, tree, p, marker), { from: p.to, insert: marker }],
+        : [{ from: p.from, insert: marker }, ...marksWithin(state, tree, p, marker, { from: first, to: last }), { from: p.to, insert: marker }],
       );
       const set = state.changes(specs);
-      const first = parts[0].from, last = parts[parts.length - 1].to;
       const text = set.apply(state.doc);
       const written = off ? [] : parts.filter((p) => !markers(p)).map((p) => {
         const from = set.mapPos(p.from, -1) + m, to = set.mapPos(p.to, -1);
@@ -266,7 +269,8 @@ function spanMarks(state: EditorState, tree: Tree, part: { from: number; to: num
 /**
  * Where nothing is parsed as emphasis (code and math, inline too, a selection of white space): `marker` runs just around
  * `part`, or at its ends, of the same length on both sides, none taken by the parser as a mark. A lone "*"
- * is an odd run, so "**a**" is not italic.
+ * is an odd run, so "**a**" is not italic. Runs against an operand ("x*rate*y") may be the note's own
+ * multiplication or power signs: those come off only if a format key is known to have written them (review r4).
  */
 function plainMarks(state: EditorState, tree: Tree, part: { from: number; to: number }, marker: string): { from: number; to: number }[] | null {
   const m = marker.length, c = marker[0];
@@ -284,6 +288,7 @@ function plainMarks(state: EditorState, tree: Tree, part: { from: number; to: nu
   const fits = (n: number) => n >= m && (m > 1 || n % 2 === 1);
   const { from, to } = part;
   const left = run(from, -1), right = run(to, 1);
+  if (/\S/.test(state.sliceDoc(from, to)) && besideOperand(state, from - left, to + right)) return null;
   if (left === right && fits(left) && !parsed(from - left, from) && !parsed(to, to + right))
     return [{ from: from - m, to: from }, { from: to, to: to + m }];
   const head = run(from, 1), tail = run(to, -1);
@@ -292,15 +297,26 @@ function plainMarks(state: EditorState, tree: Tree, part: { from: number; to: nu
   return null;
 }
 
-/** The parsed `marker` marks of spans that lie wholly inside `part` ("**bold**" in a selection Ctrl+B wraps), for removal. */
-function marksWithin(state: EditorState, tree: Tree, part: { from: number; to: number }, marker: string): { from: number; to: number }[] {
+/** Whether a value ends right before `from` or starts right after `to`: a letter, a digit, a bracket, a string's end. */
+function besideOperand(state: EditorState, from: number, to: number): boolean {
+  const line = state.doc.lineAt(from), before = line.text.slice(0, from - line.from), after = state.sliceDoc(to, to + 2);
+  const quote = /["']$/.exec(before)?.[0];
+  // A quote ends a string if it is the second of a pair on its line; else the markers are the string's own text.
+  return /[\p{L}\p{M}\p{N}_)\]}]$/u.test(before) || /^[\p{L}\p{N}_([{\\]/u.test(after) || (!!quote && before.split(quote).length % 2 === 1);
+}
+
+/**
+ * The parsed `marker` marks in `part` of spans that lie wholly inside the selection's text `all` ("**bold**" in
+ * a selection Ctrl+B wraps), for removal. Such a span may go on into the next part, over a soft line break.
+ */
+function marksWithin(state: EditorState, tree: Tree, part: { from: number; to: number }, marker: string, all: { from: number; to: number }): { from: number; to: number }[] {
   const out: { from: number; to: number }[] = [];
   tree.iterate({
     from: part.from,
     to: part.to,
     enter: (node) => {
       const span = node.node.parent;
-      if (/Mark$/.test(node.name) && span && span.from >= part.from && span.to <= part.to && state.sliceDoc(node.from, node.to) === marker) out.push({ from: node.from, to: node.to });
+      if (/Mark$/.test(node.name) && span && node.from >= part.from && node.to <= part.to && span.from >= all.from && span.to <= all.to && state.sliceDoc(node.from, node.to) === marker) out.push({ from: node.from, to: node.to });
     },
   });
   return out;

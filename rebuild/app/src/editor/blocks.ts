@@ -25,7 +25,7 @@ import { duringFragmentPaint, footnoteBlockKey, footnotePaintFor, footnotesField
 import { frontmatterField } from "./frontmatter";
 import { filesChanged } from "./livePreview";
 import { embedChain, paintWith, readingMode } from "./render";
-import { tableSource, TableWidget } from "./tables";
+import { splitRow, tableSource, TableWidget } from "./tables";
 
 interface Block {
   from: number;
@@ -236,10 +236,9 @@ const backspaceUnderTable = (view: EditorView) => {
   // A table whose source is showing (being edited as text) joins as text does.
   if (!block || !(block.widget instanceof TableWidget) || block.to !== line.from - 1 || state.field(tableSource, false) === block.from) return false;
   const row = state.doc.lineAt(block.to);
-  // The last cell's text ends before the row's closing pipe (an escaped one is text) and its spaces.
-  let end = row.text.trimEnd();
-  if (end.endsWith("|") && !end.endsWith("\\|")) end = end.slice(0, -1).trimEnd();
-  view.dispatch({ selection: { anchor: row.from + end.length }, scrollIntoView: true, userEvent: "select" });
+  // The last cell drawn, by the table's own reading of its pipes: a row may have more cells than there are columns.
+  const cells = splitRow(row.text).slice(0, splitRow(state.doc.lineAt(block.from).text).length);
+  view.dispatch({ selection: { anchor: row.from + (cells.at(-1)?.to ?? row.length) }, scrollIntoView: true, userEvent: "select" });
   return true;
 };
 
