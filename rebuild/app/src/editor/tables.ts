@@ -474,14 +474,29 @@ export class TableWidget extends BlockWidget {
               const guard = tr.docChanged ? guardChange(view.state.doc, at, range!.to, tr.startState.doc.toString(), tr.state.doc.toString()) : null;
               if (guard) changes.push(guard);
               const effects = guard?.insert ? guardEffects(at + tr.state.doc.length) : [];
+              // A row's first cell emptied in a table written without outer pipes would leave " | 2", one cell "2" (an
+              // outer pipe is optional), and the row would move left. The table's lines get their leading pipe, and the
+              // emptied cell is after this row's (S1208 SY; SW item 8). Obsidian rewrites the whole table here.
+              const row = view.state.doc.lineAt(at);
+              let shift = 0;
+              if (tr.docChanged && !tr.state.doc.length && !/^\s*\|/.test(row.text) && !view.state.sliceDoc(row.from, at).trim()) {
+                const table = tableAt(view.state, at)!;
+                for (let n = view.state.doc.lineAt(table.from).number; n <= view.state.doc.lineAt(table.to).number; n++) {
+                  const line = view.state.doc.line(n);
+                  if (/^\s*\|/.test(line.text)) continue;
+                  changes.push({ from: line.from, to: line.from, insert: "|" });
+                  // The cell moves with the pipes on its own line and the lines above it.
+                  if (line.from <= at) shift++;
+                }
+              }
               const s = tr.state.selection.main;
               // A move of the cell's caret is a plain "select" for the note: a "select.pointer" (a click in the cell)
               // let the note write the page's selection after its drawn table, out of the cell that has the
               // keyboard, and WebKit then dropped typed keys (S1208 SU).
-              view.dispatch({ changes, effects, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.docChanged ? tr.annotation(Transaction.userEvent) ?? "input.type" : "select", annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
+              view.dispatch({ changes, effects, selection: EditorSelection.single(at + shift + s.anchor, at + shift + s.head), userEvent: tr.docChanged ? tr.annotation(Transaction.userEvent) ?? "input.type" : "select", annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
               // The cell holds what was typed: not the space kept before the closing pipe, but a space typed after a backslash.
               const typed = tr.state.doc.toString();
-              if (range && tr.docChanged && view.state.sliceDoc(at, at + typed.length) === typed) range = { from: at, to: at + typed.length };
+              if (range && tr.docChanged && view.state.sliceDoc(at + shift, at + shift + typed.length) === typed) range = { from: at + shift, to: at + shift + typed.length };
             }
           },
         });
