@@ -228,7 +228,8 @@ it("graph batches only backend queries, reuses matches across options and invali
   expect(flush.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(api.searchMatch).mock.invocationCallOrder[0]);
   const built = source.build(cfg, facts, null, null);
   expect(built.model.nodes.map(n => n.path)).toContain("a.md");
-  expect(built.groups.map(g => g.match(built.model.nodes[0]))).toEqual([true, true, true]);
+  // The group with no query yet colours nothing, as in Obsidian (S1208 TB).
+  expect(built.groups.map(g => [g.rgb, g.match(built.model.nodes[0])])).toEqual([[0xff0000, true], [0, true]]);
   await source.facts({ ...cfg, showTags: true });
   expect(api.searchMatch).toHaveBeenCalledTimes(1);
   expect(api.tags).toHaveBeenCalledTimes(1);

@@ -67,6 +67,40 @@ export function readClipboard(): Promise<ClipboardSnapshot> {
   });
 }
 
+/**
+ * What a Ctrl+V pastes on a view that is no text field (a board, a drawing), from its keydown, whose
+ * default must not be prevented. WebKitGTK lets a page read what another app copied only through a
+ * paste the user makes in an editable field, so the key's own paste is caught in a hidden one in
+ * `el`, and the focus goes back. With no paste event it falls back to `readClipboard`.
+ */
+export function readKeyPaste(el: HTMLElement): Promise<ClipboardSnapshot> {
+  return new Promise((resolve) => {
+    const before = document.activeElement;
+    const field = document.createElement("textarea");
+    field.setAttribute("aria-hidden", "true");
+    field.tabIndex = -1;
+    field.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;opacity:0;pointer-events:none";
+    let done = false;
+    const finish = (snap: Promise<ClipboardSnapshot> | ClipboardSnapshot | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      const had = document.activeElement === field;
+      field.remove();
+      if (had) (before instanceof HTMLElement && before.isConnected ? before : el).focus({ preventScroll: true });
+      resolve(snap ?? readClipboard());
+    };
+    field.addEventListener("paste", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(snapshotFromTransfer(event.clipboardData));
+    });
+    const timer = setTimeout(() => finish(null), 150);
+    el.append(field);
+    field.focus({ preventScroll: true });
+  });
+}
+
 /** Plain text from `readClipboard`. */
 export function readClipboardText(): Promise<string> {
   return readClipboard().then((snap) => snap.text);

@@ -15,18 +15,21 @@ import { isExternalUrl, isNotePath } from "../links/external";
 import { resolveLink } from "../links/internal";
 import { isDrawingPath, openDrawingImages, renderDrawing } from "../drawing/render";
 import { parseScene } from "../drawing/scene";
+import { mediaKind } from "../media";
 import { isNoteFile, noteName } from "../paths";
 import { h } from "../shell/dom";
 import { settings } from "../settings/store";
 import type { Group, Tab } from "../tabs";
 import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
+import { writeClipboard } from "../editor/clipboard";
+import { copyCards } from "./clip";
 import { canvasReadOnly } from "./controls";
 import { canvasCards, editTextCard } from "./cards";
 import { canvasNavigation } from "./navigation";
 import { editCanvas, rebaseCanvas } from "./document";
 import { canvasEditing } from "./editing";
-import { opensWithName, spaceCardBody } from "./spacing";
+import { fitCardText, opensWithName, spaceCardBody } from "./spacing";
 import { groupBackground } from "./groups";
 import { editNoteCard } from "./note";
 import { editCanvasLabel } from "./labels";
@@ -36,6 +39,7 @@ import type { Guide } from "./align";
 import { canvasWork } from "./work";
 import { canvasBodies } from "./bodies";
 import { linkFrameBody } from "./linkFrame";
+import { mediaBody } from "./mediaCard";
 import { canvasEdges } from "./edges";
 import { attachCanvas, checkBoard, holdCanvasWrite, readBoard, trackCanvas, useCanvasCopies } from "./pending";
 
@@ -99,7 +103,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   // field or removed its target, so the input goes on no board, only into a conflicted copy.
   interface Input { id: string; edge: boolean; field: "text" | "label"; start: string; value(): string; stop(): void; detached: boolean }
   let input: Input | null = null, rebasing = false;
-  let selectAfterDraw: string | undefined, editAfterDraw: string | undefined, building = false, cancelAutoEdit = 0;
+  let selectAfterDraw: readonly string[] | undefined, editAfterDraw: string | undefined, building = false, cancelAutoEdit = 0;
   const owned = attachCanvas(path, {
     onWrote: () => { ws.vault.written(owned.path()); },
     // A sibling pane adopts the saved board. It does not drop, and it does not become dirty. An
@@ -158,8 +162,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   });
   let cleanups: (() => void)[] = [];
   let live: { nodes: CanvasNode[]; edges: CanvasEdge[]; present(ids: readonly string[]): void } | null = null;
-  let presentation: { start(): void; stop(restore?: boolean): void; dispose(): void } = { start() {}, stop() {}, dispose() {} };
-  const clear = () => { presentation.stop(false); live = null; refreshFrames = () => {}; cardActions.reset(); stopText?.(false); cleanups.splice(0).reverse().forEach(fn => fn()); world.replaceChildren(); };
+  let presentation: Pick<ReturnType<typeof attachPresentation>, "start" | "redrawn" | "dispose"> = { start() {}, redrawn() {}, dispose() {} };
+  const clear = () => { live = null; refreshFrames = () => {}; cardActions.reset(); stopText?.(false); cleanups.splice(0).reverse().forEach(fn => fn()); world.replaceChildren(); };
   const navigation = canvasNavigation(el, world, tab, path, history, () => draw(), () => presentation.start());
   const cardActions = canvasCards(el, world, ws, path, (node, edge) => {
     if (gone || canvasReadOnly.has(el)) return;
@@ -167,10 +171,13 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     const nodes = Array.isArray(node) ? node : [node];
     if (!nodes.length) return;
     undo.push(step()); redo = [];
-    selectAfterDraw = nodes[0].id; editAfterDraw = nodes.length === 1 && nodes[0].type === "text" && !nodes[0].text ? nodes[0].id : undefined;
-    changed(editCanvas(source, [], undefined, nodes, edge ? [edge] : []), true);
-    if (!(nodes.length === 1 && nodes[0].type === "text" && !nodes[0].text)) el.focus({ preventScroll: true });
-  });
+    // Pasted cards (their edges come as a list) are all selected, and none is opened for typing.
+    const pasted = Array.isArray(edge), typing = !pasted && nodes.length === 1 && nodes[0].type === "text" && !nodes[0].text;
+    selectAfterDraw = pasted ? nodes.map(n => n.id) : [nodes[0].id]; editAfterDraw = typing ? nodes[0].id : undefined;
+    changed(editCanvas(source, [], undefined, nodes, pasted ? edge : edge ? [edge] : []), true);
+    if (!typing) el.focus({ preventScroll: true });
+  }, () => live?.nodes ?? []);
+  const copy = (ids: Set<string>) => { const text = copyCards(source, ids); if (text !== null) writeClipboard(text); return text !== null; };
   const selected = () => [...el.querySelectorAll<HTMLElement>(".canvas-node.is-selected")].flatMap(node => node.dataset.nodeId ? [node.dataset.nodeId] : []);
   presentation = attachPresentation({
     el,
@@ -218,7 +225,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   async function draw() {
     clear();
     const mine = ++generation; building = true;
-    const selectedId = selectAfterDraw, editId = editAfterDraw;
+    const selectedIds = selectAfterDraw ?? [], editId = editAfterDraw;
     selectAfterDraw = editAfterDraw = undefined;
     let startEditor: (() => void) | undefined;
     const { nodes, edges } = readCanvas(source);
@@ -244,6 +251,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     }));
     const edits = new Map<string, (line?: number, refresh?: () => void) => void>();
     const backgrounds = new Map<string, () => void>();
+    const fits = new Map<string, () => void>();
     const byId = new Map(nodes.map(n => [n.id, n]));
     const edgeDrawing = canvasEdges(world, drawing, edges, byId, work, color);
     cleanups.push(() => edgeDrawing.dispose());
@@ -502,6 +510,14 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
         cleanups.push(drop);
         continue;
       }
+      const media = node.type === "file" && ws.vault.entry(node.file ?? "") ? mediaKind(node.file!) : null;
+      if (media) {
+        const body = mediaBody(ws, node, media, content, { slotted: id => bodies.slotted(id), ready: item => bodies.ready(item) });
+        card.classList.add("is-media");
+        bodies.add(node, card, body);
+        cleanups.push(() => body.release());
+        continue;
+      }
       if (node.type === "file" && !isNoteFile(node.file ?? "")) {
         bodies.add(node, card, { element: content, ensure() { content.textContent = node.file ? `Unsupported file: ${node.file}` : "File not found"; }, release() { content.replaceChildren(); }, ready: () => !!content.textContent });
         continue;
@@ -555,8 +571,10 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
         if (node.type === "file" && !opensWithName(painted.state, noteName(node.file!))) content.prepend(h("div", { class: "canvas-note-title" }, noteName(node.file!)));
         content.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach(input => input.disabled = true);
         prepared = true; bodies.ready(node);
+        if (node.type === "text") fitCardText(card, content, node);
       };
       if (node.type === "text") {
+        fits.set(node.id, () => { if (prepared && !card.classList.contains("is-editing")) fitCardText(card, content, node); });
         const edit = () => {
           if (canvasReadOnly.has(el) || card.classList.contains("is-editing")) return;
           stopText?.();
@@ -630,8 +648,9 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     cleanups.push(canvasEditing(el, world, nodes, edges, changed => {
       const ids = new Set(changed.map(n => n.id));
       for (const n of changed) {
-        const card = cards.get(n.id)!;
+        const card = cards.get(n.id)!, sized = card.style.width !== `${n.width}px` || card.style.height !== `${n.height}px`;
         Object.assign(card.style, { left: `${n.x}px`, top: `${n.y}px`, width: `${n.width}px`, height: `${n.height}px` });
+        if (sized) fits.get(n.id)?.();
         card.classList.toggle("is-colored", !!n.color); card.style.setProperty("--canvas-color", color(n.color)); backgrounds.get(n.id)?.();
       }
       bodies.changed(changed); edgeDrawing.changed(ids);
@@ -651,7 +670,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
         if (existing) Object.assign(existing, edge); else edges.push(edge);
         edgeDrawing.update(existing ?? edge);
       }
-      if (added.length) { selectAfterDraw = added[0].id; editAfterDraw = added[0].id; }
+      if (added.length) { selectAfterDraw = [added[0].id]; editAfterDraw = added[0].id; }
       changed(next, !!deleted?.size || !!deletedEdges?.size || !!added.length || left, deletedEdges && new Set(deletedEdges));
     }, previewEdge, cardActions.connect, history, nodes => navigation.zoomTo(nodes), (item, refresh) => {
       if (!("fromNode" in item)) { edits.get(item.id)?.(undefined, refresh); return; }
@@ -676,11 +695,12 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
           edgeDrawing.update(item); refresh();
         }
       });
-    }, selectedId, (node, anchor, apply) => groupBackground(ws, node, anchor, apply, () => !gone && mine === generation && !canvasReadOnly.has(el)), showGuides, openBoardMenu, openCreateMenu, ids => edgeDrawing.select(ids)));
+    }, selectedIds, (node, anchor, apply) => groupBackground(ws, node, anchor, apply, () => !gone && mine === generation && !canvasReadOnly.has(el)), showGuides, openBoardMenu, openCreateMenu, ids => edgeDrawing.select(ids), { copy, paste: () => cardActions.paste() }));
     live = { nodes, edges, present: ids => bodies.present(ids) };
     built = true; building = false;
     const view = navigation.snapshot(); if (view) { bodies.update(); edgeDrawing.mode(view.titles, view.band, view); }
     work.resume();
+    presentation.redrawn();
     if (import.meta.env.DEV) {
       const dev = window as unknown as { __canvasProbe?: () => unknown }, probe = () => ({ contexts: contexts.size, ...bodies.stats(), ...work.stats(), built });
       dev.__canvasProbe = probe; cleanups.push(() => { if (dev.__canvasProbe === probe) delete dev.__canvasProbe; });

@@ -13,6 +13,10 @@ export interface PromptOptions<T> {
   instructions: [string, string][];
   /** The suggestions for a query, best first. Runs on each keystroke, so keep it cheap. */
   items(query: string): T[];
+  /** Something `items` reads is still loading: the list is made again, its selection kept, once this resolves. */
+  loading?: Promise<unknown>;
+  /** The same choice in two lists, for `loading`. */
+  same?(a: T, b: T): boolean;
   /** Fill a row for an item. */
   render(item: T, row: HTMLElement): void;
   choose(item: T, e: KeyboardEvent | MouseEvent): void;
@@ -58,10 +62,10 @@ export const hints = (enter: string): [string, string][] => [
   ["esc", "to dismiss"],
 ];
 
-/** A suggestion's title, its matched letters bold, and a muted note under it (a folder) if given. */
-export function suggestionText(row: HTMLElement, title: string, indices: number[], note = "") {
+/** A suggestion's title and a muted note under it (a folder) if given, the matched letters of each bold. */
+export function suggestionText(row: HTMLElement, title: string, indices: number[], note = "", noteIndices: number[] = []) {
   const content = h("div", { class: "suggestion-content" }, h("div", { class: "suggestion-title" }, highlight(title, indices)));
-  if (note) content.append(h("div", { class: "suggestion-note" }, note));
+  if (note) content.append(h("div", { class: "suggestion-note" }, highlight(note, noteIndices)));
   row.append(content);
 }
 
@@ -242,6 +246,12 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
   openCount++;
   document.body.append(overlay);
   setQuery(opts.query ?? "");
+  void opts.loading?.then(() => {
+    if (closed) return;
+    // A row the user moved to stays selected; the first row is only the best match so far.
+    const at = selected > 0 ? items[selected] : undefined, same = opts.same;
+    update(at !== undefined && same ? (item) => same(item, at) : undefined);
+  }, () => {});
 }
 
 /**

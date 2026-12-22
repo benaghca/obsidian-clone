@@ -40,6 +40,7 @@ const WHEEL_GAP = 650;
 export function attachPresentation(host: PresentHost) {
   let on = false, current = 0, showGen = 0, addedReadOnly = false, wheeled = 0, fsGen = 0;
   let slides: CanvasNode[] = [];
+  let leaf: HTMLElement | null = null;
   let saved: Camera | undefined;
   let ui: HTMLElement | undefined, countEl: HTMLElement | undefined;
   let down: { x: number; y: number; skip: boolean } | undefined;
@@ -128,6 +129,8 @@ export function attachPresentation(host: PresentHost) {
     showGen++;
     host.cancelGlide();
     document.body.classList.remove("is-canvas-presenting");
+    leaf?.classList.remove("is-presenting-pane");
+    leaf = null;
     ui?.remove();
     ui = undefined;
     countEl = undefined;
@@ -162,11 +165,26 @@ export function attachPresentation(host: PresentHost) {
     host.hold(true);
     lock();
     document.body.classList.add("is-canvas-presenting");
+    // This pane covers the window, and any other split under it (canvas.css).
+    leaf = host.el.closest<HTMLElement>(".workspace-leaf");
+    leaf?.classList.add("is-presenting-pane");
     mountUi();
     host.el.focus({ preventScroll: true });
     fullscreen(true);
     host.reflow();
     void show(order.start, false);
+  }
+
+  // The board was drawn again during the show: it changed on disk (a sync, another window) or in
+  // another split. The show goes on at the same slide, or at the one now in its place.
+  function redrawn() {
+    if (!on) return;
+    const id = slides[current]?.id;
+    slides = slideOrder(host.nodes(), host.edges()).slides.slice();
+    if (!slides.length) { stop(true); return; }
+    const at = slides.findIndex(slide => slide.id === id);
+    host.cancelGlide();
+    void show(at >= 0 ? at : current, false);
   }
 
   window.addEventListener("keydown", e => {
@@ -196,8 +214,16 @@ export function attachPresentation(host: PresentHost) {
       return;
     }
     const content = target.closest<HTMLElement>(".canvas-node-content");
-    if (content && content.scrollHeight > content.clientHeight + 1) {
+    // A long note scrolls. It is moved from here, not made a scroller: WebKitGTK gives a scroller its
+    // own layer, drawn at the board's 100% and then enlarged, which blurs a slide's text. At its end
+    // the wheel turns the slide, once it has rested.
+    const most = content ? content.scrollHeight - content.clientHeight : 0;
+    if (content && most > 1 && (e.deltaY > 0 ? content.scrollTop < most - 1 : content.scrollTop > 0)) {
+      e.preventDefault();
       e.stopPropagation();
+      wheeled = performance.now();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? content.clientHeight : 1;
+      content.scrollTop += e.deltaY * unit / (host.camera()?.scale || 1);
       return;
     }
     e.preventDefault();
@@ -212,7 +238,7 @@ export function attachPresentation(host: PresentHost) {
   host.el.addEventListener("pointerdown", e => {
     if (!on) return;
     const target = e.target as Element;
-    const skip = !!target.closest("a, [data-href], button, .canvas-present-ui");
+    const skip = !!target.closest("a, [data-href], button, audio, video, .canvas-present-ui");
     down = { x: e.clientX, y: e.clientY, skip };
     if (skip) return;
     e.stopPropagation();
@@ -221,7 +247,7 @@ export function attachPresentation(host: PresentHost) {
   host.el.addEventListener("click", e => {
     if (!on || e.button !== 0 || e.detail > 1) return;
     const target = e.target as Element;
-    if (target.closest("a, [data-href], button, .canvas-present-ui, .canvas-controls")) return;
+    if (target.closest("a, [data-href], button, audio, video, .canvas-present-ui, .canvas-controls")) return;
     if (!down || down.skip || Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 3) return;
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -243,7 +269,7 @@ export function attachPresentation(host: PresentHost) {
   }, { capture: true, signal });
 
   return {
-    start, stop,
+    start, stop, redrawn,
     dispose() { stop(false); events.abort(); },
   };
 }

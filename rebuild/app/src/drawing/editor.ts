@@ -11,12 +11,16 @@
 // Each gesture is one undo step, and each element it changes gets one new
 // version.
 
+import { readClipboard, readClipboardImageFile, readKeyPaste, writeClipboard } from "../editor/clipboard";
 import { dragPointer, h, keyButton } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
+import { modKey } from "../shell/keys";
+import { SEPARATOR, showMenu } from "../shell/menu";
 import {
   arrowLabelPatch, arrowsBoundTo, bindPoints, bindTargetAt, boundWith, deletePatches, dragGaps, followArrows, followIfMoved, labelsFor,
   Patches, sceneLookup, setBinding, targetOf, unbindLeft, type Target,
 } from "./binding";
+import { clipCentre, clipText, parseClip, placeClip, type DrawingClip } from "./clip";
 import {
   boxFrom, centreOf, elementFrame, frameCorners, handleAt, handleCursor, handlePoints, hitElement, hitTest, HANDLE_HIT, isEditable,
   marqueeHits, normalizeAngle, resizeFrame, rotateFrame, rotatePoint, selectionFrame, toLocal, type Frame, type Handle,
@@ -24,7 +28,7 @@ import {
 import { DrawingHistory, stepIds, type Transaction } from "./history";
 import { isLinear, midpoints, pathMidpoint, pointAt, pointsPatch, snapAngle, strokePatch, worldPoints } from "./linear";
 import { drawingColor, fontFamilyCss } from "./render";
-import { findElement, type DrawingElement, type Json, type LinearElement, type Point, type Scene, type TextAlign, type TextElement } from "./scene";
+import { findElement, newElementRecord, type DrawingElement, type Json, type JsonObject, type LinearElement, type Point, type Scene, type TextAlign, type TextElement } from "./scene";
 import { arrowTextPatch, freeTextPatch, labelPatch, labelWidthFor, roughMeasure, type Measure, type TextStyle } from "./text";
 import {
   followOf, followPatch, groupResizedPatch, groupRotatedPatch, movedPatch, resizable, resizedPatch,
@@ -42,6 +46,8 @@ export interface EditorHost {
   scale(): number;
   node(id: string): SVGElement | null;
   repaint(ids: Iterable<string>): void;
+  /** Put image files a paste brought into the drawing's own, and paint with them. */
+  addFiles(files: DrawingClip["files"]): void;
   /** The scene changed: save it soon. */
   changed(): void;
 }
@@ -76,14 +82,19 @@ const TOOLS: [Tool, string, IconName, string][] = [
   ["text", "Text", "type", "t"],
   ["eraser", "Eraser", "eraser", "x"],
 ];
+// Excalidraw's other keys for the same tools: its numbers, and O for the ellipse.
+const TOOL_ALIASES: Record<string, Tool> = {
+  "1": "select", "2": "rectangle", "3": "diamond", "4": "ellipse", "5": "arrow", "6": "line", "7": "freedraw", "8": "text", "0": "eraser", o: "ellipse",
+};
 
 export const DRAWING_KEYS: [string, string][] = [
   ["V", "Select"],
-  ["R, D, E", "Rectangle, diamond, ellipse"],
+  ["R, D, E or O", "Rectangle, diamond, ellipse"],
   ["A, L", "Arrow, line"],
   ["P", "Pen"],
   ["T", "Text"],
   ["X", "Eraser"],
+  ["1 to 8, 0", "The same tools, in the toolbar's order"],
   ["Shift + drag", "Square or circle; keep proportions; snap turns and lines to 15°; move on one axis"],
   ["Alt + drag", "Draw or resize from the centre"],
   ["Shift + click", "Add to or take from the selection"],
@@ -93,6 +104,8 @@ export const DRAWING_KEYS: [string, string][] = [
   ["Double-click or Enter", "Edit text, or a shape's or arrow's label"],
   ["Esc or Ctrl + Enter", "Finish editing text"],
   ["Ctrl + A", "Select all"],
+  ["Ctrl + C, X, V", "Copy, cut, paste (elements, text or a picture)"],
+  ["Ctrl + D", "Duplicate"],
   ["Arrow keys", "Nudge by 1 (with Shift, by 10)"],
   ["Delete or Backspace", "Delete the selection"],
   ["Ctrl + Z", "Undo"],
@@ -640,6 +653,81 @@ export function drawingEditor(host: EditorHost) {
     if (!s) return;
     if (tool !== "select") setTool("select");
     setSelection(s.elements.filter((e) => isEditable(e) && !isLabel(e)).map((e) => e.id));
+  }
+
+  // ----- clipboard -----
+  /** The selection as it is copied: shapes and arrows with their labels, in stacking order. */
+  function copied(s: Scene): DrawingElement[] {
+    const ids = new Set(selection);
+    for (const list of labelsOf(s, selection).values()) for (const label of list) ids.add(label.id);
+    return s.elements.filter((e) => ids.has(e.id) && isEditable(e));
+  }
+
+  function copy(cut = false) {
+    const s = scene();
+    const els = s ? copied(s) : [];
+    if (!s || !els.length) return;
+    writeClipboard(clipText(s, els));
+    if (cut) remove();
+  }
+
+  /** Add copies of `clip` moved by (dx, dy), as one step, and select them. */
+  function addClip(s: Scene, clip: DrawingClip, dx: number, dy: number) {
+    if (tool !== "select") setTool("select");
+    const tx = history.begin(s, selection);
+    const added = placeClip(clip, dx, dy).map((raw) => tx.add(String(raw.type), raw));
+    const bare = new Set(added.map((e) => e.id));
+    if (Object.keys(clip.files).length) host.addFiles(clip.files);
+    finishEdit(tx, bare, added.filter((e) => isEditable(e) && !(isLabel(e) && bare.has(labelOwner(e)!))).map((e) => e.id));
+  }
+
+  function duplicate() {
+    const s = scene();
+    const els = s ? copied(s) : [];
+    // The files are this drawing's already.
+    if (s && els.length) addClip(s, { elements: els.map((e) => e.raw), files: {} }, 10, 10);
+  }
+
+  // Where the pointer is over the drawing, in the window: a paste goes there, as in Excalidraw.
+  let pointer: [number, number] | null = null;
+
+  async function paste(at = pointer, read = readClipboard) {
+    const s = scene();
+    if (!s) return;
+    const rect = el.getBoundingClientRect();
+    const [x, y] = at ?? [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    const p = host.toScene(x, y);
+    const snap = await read();
+    const image = snap.files[0] ?? (snap.bare ? await readClipboardImageFile() : null);
+    const picture = image ? await readPicture(image) : null;
+    // Closed, changed on disk, or in the middle of another edit since.
+    if (scene() !== s || !host.ready() || gesture || editing) return;
+    dropLiveStyle();
+    if (picture) {
+      const scale = Math.min(1, rect.width * 0.6 / host.scale() / picture.width, rect.height * 0.6 / host.scale() / picture.height);
+      const width = r2(picture.width * scale), height = r2(picture.height * scale);
+      const element = newElementRecord("image", { x: r2(p[0] - width / 2), y: r2(p[1] - height / 2), width, height, fileId: picture.file.id, status: "saved", strokeColor: "transparent", roughness: 0 });
+      addClip(s, { elements: [element], files: { [picture.file.id as string]: picture.file } }, 0, 0);
+      return;
+    }
+    const clip = parseClip(snap.text);
+    if (clip) {
+      const c = clipCentre(clip);
+      addClip(s, clip, r2(p[0] - c[0]), r2(p[1] - c[1]));
+      return;
+    }
+    const text = snap.text.replace(/\r\n?/g, "\n").trimEnd();
+    if (!text.trim()) return;
+    if (tool !== "select") setTool("select");
+    const tx = history.begin(s, selection);
+    const made = tx.add("text", {
+      x: p[0], y: p[1], text: "", originalText: "", fontSize: defaults.fontSize, fontFamily: defaults.fontFamily, textAlign: "left",
+      strokeColor: defaults.strokeColor, opacity: defaults.opacity, roughness: 0, strokeWidth: 1,
+    });
+    tx.update(made.id, freeTextPatch(made, text, textStyle(made), measure));
+    const box = findElement(s, made.id)!;
+    tx.update(made.id, { x: r2(p[0] - box.width / 2), y: r2(p[1] - box.height / 2) });
+    finishEdit(tx, [made.id], [made.id]);
   }
 
   // ----- text -----
@@ -1239,6 +1327,7 @@ export function drawingEditor(host: EditorHost) {
   };
 
   const onHover = (event: PointerEvent) => {
+    pointer = (event.target as Element).closest(CHROME) ? null : [event.clientX, event.clientY];
     if (gesture || event.buttons || !host.ready()) return;
     if ((event.target as Element).closest(CHROME)) { el.style.cursor = ""; return; }
     const s = scene();
@@ -1259,6 +1348,33 @@ export function drawingEditor(host: EditorHost) {
     el.style.cursor = over ? "move" : "";
   };
 
+  const onLeave = () => { pointer = null; };
+
+  const onContextMenu = (event: MouseEvent) => {
+    if ((event.target as Element).closest(CHROME)) return;
+    event.preventDefault();
+    const s = scene();
+    if (!s || gesture || editing || !host.ready()) return;
+    // The menu acts on what was clicked: an element that isn't selected becomes the selection.
+    const hit = hitTest(s.elements, host.toScene(event.clientX, event.clientY), tolerance());
+    if (hit && !selection.includes(hit.id)) { if (tool !== "select") setTool("select"); setSelection([hit.id]); }
+    else if (!hit && selection.length) {
+      const frame = selectionFrame(selected(s));
+      if (!frame || !insideFrame(frame, host.toScene(event.clientX, event.clientY))) setSelection([]);
+    }
+    const some = selection.length > 0, at: [number, number] = [event.clientX, event.clientY];
+    showMenu([
+      some && { title: "Cut", icon: "scissors", hotkey: `${modKey} + X`, action: () => copy(true) },
+      some && { title: "Copy", icon: "copy", hotkey: `${modKey} + C`, action: () => copy() },
+      { title: "Paste", icon: "clipboard-paste", hotkey: `${modKey} + V`, action: () => void paste(at) },
+      some && { title: "Duplicate", icon: "files", hotkey: `${modKey} + D`, action: duplicate },
+      SEPARATOR,
+      { title: "Select all", icon: "mouse-pointer-2", hotkey: `${modKey} + A`, action: selectAll },
+      SEPARATOR,
+      some && { title: "Delete", icon: "trash-2", danger: true, action: remove },
+    ], { x: event.clientX, y: event.clientY }, { className: "drawing-context-menu" });
+  };
+
   const onKey = (event: KeyboardEvent) => {
     if (isTyping(event.target) || event.isComposing || !scene() || !host.ready()) return;
     if ((event.target as Element).closest?.(".drawing-controls, .drawing-toolbar")) {
@@ -1276,6 +1392,14 @@ export function drawingEditor(host: EditorHost) {
     } else if (mod && !event.altKey && key === "z") step(event.shiftKey);
     else if (mod && !event.altKey && !event.shiftKey && key === "y") step(true);
     else if (mod && !event.altKey && !event.shiftKey && key === "a") selectAll();
+    else if (mod && !event.altKey && !event.shiftKey && !gesture && (key === "c" || key === "x") && selection.length) copy(key === "x");
+    else if (mod && !event.altKey && !event.shiftKey && !gesture && key === "v") {
+      // The paste itself is the browser's (clipboard.ts readKeyPaste).
+      event.stopPropagation();
+      void paste(pointer, () => readKeyPaste(el));
+      return;
+    }
+    else if (mod && !event.altKey && !event.shiftKey && !gesture && key === "d" && selection.length) duplicate();
     else if (mod || event.altKey || gesture) handled = false;
     else if (event.key === "Delete" || event.key === "Backspace") remove();
     else if (event.key === "Enter" && selection.length === 1) {
@@ -1290,8 +1414,8 @@ export function drawingEditor(host: EditorHost) {
       const [dx, dy] = event.key === "ArrowLeft" ? [-d, 0] : event.key === "ArrowRight" ? [d, 0] : event.key === "ArrowUp" ? [0, -d] : [0, d];
       nudge(dx, dy);
     } else {
-      const picked = TOOLS.find(([, , , k]) => k === key);
-      if (picked && !event.shiftKey) setTool(picked[0]);
+      const picked = TOOLS.find(([, , , k]) => k === key)?.[0] ?? TOOL_ALIASES[key];
+      if (picked && !event.shiftKey) setTool(picked);
       else handled = false;
     }
     if (handled) { event.preventDefault(); event.stopPropagation(); }
@@ -1299,6 +1423,8 @@ export function drawingEditor(host: EditorHost) {
 
   el.addEventListener("pointerdown", onPointerDown);
   el.addEventListener("pointermove", onHover);
+  el.addEventListener("pointerleave", onLeave);
+  el.addEventListener("contextmenu", onContextMenu);
   el.addEventListener("dblclick", onDoubleClick);
   el.addEventListener("keydown", onKey);
   el.dataset.tool = tool;
@@ -1326,11 +1452,34 @@ export function drawingEditor(host: EditorHost) {
       endLive();
       el.removeEventListener("pointerdown", onPointerDown);
       el.removeEventListener("pointermove", onHover);
+      el.removeEventListener("pointerleave", onLeave);
+      el.removeEventListener("contextmenu", onContextMenu);
       el.removeEventListener("dblclick", onDoubleClick);
       el.removeEventListener("keydown", onKey);
       overlay.remove(); toolbar.remove(); panel.remove(); help.remove();
     },
   };
+}
+
+/** A pasted picture as an Excalidraw file record (its bytes in a data URL), and its size. */
+async function readPicture(image: File): Promise<{ file: JsonObject; width: number; height: number } | null> {
+  try {
+    const dataURL = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(image);
+    });
+    const img = new Image();
+    img.src = dataURL;
+    await img.decode();
+    if (!img.naturalWidth || !img.naturalHeight) return null;
+    const id = newElementRecord("image").id as string, now = Date.now();
+    return { file: { mimeType: image.type, id, dataURL, created: now, lastRetrieved: now }, width: img.naturalWidth, height: img.naturalHeight };
+  } catch (err) {
+    console.warn("Grove could not paste the picture", err);
+    return null;
+  }
 }
 
 const r2 = (v: number) => Math.round(v * 100) / 100;

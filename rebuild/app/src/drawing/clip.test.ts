@@ -1,0 +1,54 @@
+import { expect, test } from "vitest";
+import { clipCentre, clipText, parseClip, placeClip } from "./clip";
+import { parseScene, type JsonObject, type Scene } from "./scene";
+
+const base = (id: string, type: string, x: number, y: number, extra: JsonObject = {}): JsonObject => ({ id, type, x, y, width: 100, height: 50, angle: 0, groupIds: [], frameId: null, boundElements: null, seed: 5, version: 9, versionNonce: 3, updated: 1, isDeleted: false, index: "a1", ...extra });
+const scene = (elements: JsonObject[], files: JsonObject = {}): Scene => {
+  const parsed = parseScene(JSON.stringify({ type: "excalidraw", version: 2, elements, appState: {}, files }));
+  if (!parsed.ok) throw new Error(parsed.error);
+  return parsed.scene;
+};
+
+const drawing = scene([
+  base("box", "rectangle", 0, 0, { groupIds: ["g"], boundElements: [{ id: "label", type: "text" }, { id: "arrow", type: "arrow" }, { id: "other", type: "arrow" }] }),
+  base("label", "text", 10, 10, { containerId: "box", text: "Hi", groupIds: ["g"] }),
+  base("arrow", "arrow", 100, 25, { points: [[0, 0], [60, -40]], startBinding: { elementId: "box", focus: 0, gap: 4 }, endBinding: { elementId: "far", focus: 0, gap: 4 } }),
+  base("far", "ellipse", 300, 0),
+  base("pic", "image", 500, 0, { fileId: "f1" }),
+], { f1: { id: "f1", mimeType: "image/png", dataURL: "data:image/png;base64,AA==", created: 1 }, f2: { id: "f2", mimeType: "image/png", dataURL: "data:,", created: 1 } });
+const pick = (...ids: string[]) => drawing.elements.filter((e) => ids.includes(e.id));
+
+test("a copy is Excalidraw's own clipboard text, with only the image files it uses (S1208 TB)", () => {
+  const data = JSON.parse(clipText(drawing, pick("box", "pic")));
+  expect(data.type).toBe("excalidraw/clipboard");
+  expect(data.elements.map((e: JsonObject) => e.id)).toEqual(["box", "pic"]);
+  expect(Object.keys(data.files)).toEqual(["f1"]);
+});
+
+test("pasted elements get new ids that point at each other, and drop ties to what wasn't copied", () => {
+  const clip = parseClip(clipText(drawing, pick("box", "label", "arrow")))!;
+  const [box, label, arrow] = placeClip(clip, 10, 20);
+  expect(new Set([box.id, label.id, arrow.id, "box", "label", "arrow"]).size).toBe(6);
+  expect([box.x, box.y, label.x, label.y]).toEqual([10, 20, 20, 30]);
+  expect(label.containerId).toBe(box.id);
+  expect(box.boundElements).toEqual([{ id: label.id, type: "text" }, { id: arrow.id, type: "arrow" }]);
+  expect(arrow.startBinding).toEqual({ elementId: box.id, focus: 0, gap: 4 });
+  expect(arrow.endBinding).toBeNull();
+  expect(box.groupIds).toEqual(label.groupIds);
+  expect(box.groupIds).not.toEqual(["g"]);
+  expect(box.version).toBe(1);
+  expect("index" in box).toBe(false);
+  // The clip is left as it was: a second paste makes other elements.
+  expect(placeClip(clip, 0, 0)[0].id).not.toBe(box.id);
+});
+
+test("the middle of a copy counts lines that reach left of and above their start", () => {
+  expect(clipCentre({ elements: [base("a", "arrow", 100, 100, { points: [[0, 0], [-100, -60]] })], files: {} })).toEqual([50, 70]);
+});
+
+test("only a drawing's copy is read as one", () => {
+  expect(parseClip("Plain { text }")).toBeNull();
+  expect(parseClip('{"type":"other","elements":[]}')).toBeNull();
+  expect(parseClip('{"type":"excalidraw/clipboard","elements":[{"id":1}]}')).toBeNull();
+  expect(parseClip(JSON.stringify({ type: "excalidraw", elements: [base("a", "rectangle", 0, 0), base("b", "rectangle", 0, 0, { isDeleted: true })] }))!.elements).toHaveLength(1);
+});

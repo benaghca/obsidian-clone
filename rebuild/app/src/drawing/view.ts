@@ -68,6 +68,15 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
 
   const svgOf = () => world.firstElementChild instanceof SVGSVGElement ? world.firstElementChild : null;
 
+  // While the drawing pans or zooms it is one layer, so a frame only moves it. At rest it is not: an
+  // engine that rasters a layer once and scales the bitmap (WebKitGTK does) blurs it zoomed in.
+  let rest = 0;
+  function moving() {
+    if (!rest) world.classList.add("is-moving");
+    clearTimeout(rest);
+    rest = window.setTimeout(() => { rest = 0; world.classList.remove("is-moving"); }, 120);
+  }
+
   function draw() {
     if (!state || !viewW || !viewH) return;
     const x = viewW / 2 - state.cx * state.scale;
@@ -100,6 +109,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
       cy: state.cy + (py - viewH / 2) * (1 / state.scale - 1 / next),
       scale: next,
     };
+    moving();
     draw();
   }
 
@@ -275,6 +285,17 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     scale: () => state?.scale ?? 1,
     node: nodeOf,
     repaint,
+    addFiles(files) {
+      if (!scene) return;
+      const doc = scene.data.files;
+      const all = doc && typeof doc === "object" && !Array.isArray(doc) ? doc : (scene.data.files = {});
+      for (const [id, file] of Object.entries(files)) {
+        if (id in all || typeof file.dataURL !== "string" || typeof file.mimeType !== "string") continue;
+        all[id] = file;
+        scene.files.set(id, { id, mimeType: file.mimeType, dataURL: file.dataURL, created: typeof file.created === "number" ? file.created : 0 });
+      }
+      paint(scene, darkSeen);
+    },
     changed,
   });
   gate.busy = () => editor.busy;
@@ -364,6 +385,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
         cy: state.cy + (event.shiftKey ? 0 : event.deltaY * unit * 0.93 / state.scale),
         scale: state.scale,
       };
+      moving();
       draw();
     }
   }, { passive: false });
@@ -389,6 +411,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     const originX = event.clientX, originY = event.clientY;
     cancelDrag = dragPointer(event, el, (move) => {
       state = { path, scale: start.scale, cx: start.cx - (move.clientX - originX) / start.scale, cy: start.cy - (move.clientY - originY) / start.scale };
+      moving();
       draw();
     }, () => { el.classList.remove("is-panning"); cancelDrag = undefined; });
   }, true);
@@ -415,6 +438,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
       chunkGen++;
       clearTimeout(parseTimer);
       clearTimeout(chunkTimer);
+      clearTimeout(rest);
       cancelDrag?.();
       resize.disconnect();
       theme.disconnect();
