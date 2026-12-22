@@ -351,10 +351,13 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     stays marked. The merge reports the error, and the marker goes only once that is done. While
     the marker is there (a stop part way, or a cleanup that failed), or whether it is there cannot
     be told (a lookup that fails), nothing dates, expires or evicts a version in that slot, and a
-    save keeps it whole before writing: the next maintenance pass or save that can tell keeps it
-    whole as a numbered kept file, whatever its times say, or retires the times when there is
-    surely no version, and only then removes the marker. A time record another program changes
-    after the marker is gone is beyond what a merge can see, as for any pending version.
+    save neither clears nor replaces it: the save is written as a snapshot of its own. The next
+    maintenance pass or save that can tell keeps the version whole as a numbered kept file,
+    whatever its times say, and only then removes the marker. Retiring the time records beside a
+    version kept that way is best effort: one that cannot be looked up then stays, beside an empty
+    slot. With surely no version, each time record must be retired, or surely absent, before the
+    marker goes. A time record another program changes after the marker is gone is beyond what a
+    merge can see, as for any pending version.
     When a move fails, each claim still there is kept whole as a numbered kept file before
     the merge reports the error. It never goes back to the pending slot, because its records may
     have been rewritten since they were checked. A claim found later was left by a stop part way,
@@ -411,12 +414,14 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     newest snapshot stood in, however old it was. When that older snapshot is the newest one, it
     is renamed up to the capture's number (or the next free one) instead of copied, so the text
     takes one place in the budget, as on main, and a second copy never pushes other text out.
-    When a snapshot it checks cannot be looked up or read, before that rename or just after it
-    (the number it moved to is checked directly), the pending version is kept whole as a numbered
-    kept file, outside the list and the budget, rather than listed a second time; a merge keeps
-    the new history's displaced version whole the same way.
-    The note's recording clock is set only when the newest snapshot holds other text, as on main,
-    so a version kept for retention never delays the next save. A save that writes a Linux pending version
+    Whether a snapshot from the capture on holds the text, and whether the newest one does, come
+    from one scan that looks up and reads each snapshot it needs. When one cannot be looked up or
+    read, before that rename or just after it (the number it moved to is checked directly), the
+    pending version is kept whole as a numbered kept file, outside the list and the budget, rather
+    than listed a second time, and the clock stays; a merge keeps the new history's displaced
+    version whole the same way. The note's recording clock is set only when the newest snapshot
+    surely holds other text, as on main, so a version kept for retention never delays the next
+    save. A save that writes a Linux pending version
     first writes and syncs the text, its due time and its capture time as temporary files, and
     only then renames them into place, so a failed write of any of the three (a full disk, say)
     leaves the version before it in the slot with its own two times. On main only a failed text

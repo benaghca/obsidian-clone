@@ -4594,7 +4594,86 @@ Tests (Linux, run):
 The Linux run in the table was built before the last edits to the `take_slot` comment and
 `WINDOWS.md` (text only). The Windows checks ran on the final source.
 
+## Review r40 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r40.md` (static, of e79d9dea). One blocker,
+one should-fix, one nit. Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 411 passed, 0 failed, 7 ignored; 418 test names: r39's 417 plus the new Linux test; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Blocker 1: a save could still clear or replace a marked slot (Linux)
+
+`record_locked` logged a failed recovery and then used ordinary lookups, which turned an error
+into "no body". So a save could clear the fresh body (no clock) or rename over it (within the
+interval). With only the marker's lookup failing, a successful keep left the marker in place, and
+a recent clock could then put new pending text beneath it.
+
+Now the save keeps the slot out of use until it is settled:
+- After a recovery attempt, the slot is held back unless the marker is surely gone.
+- The body is looked up strictly (`lookup`). A lookup that fails also holds the slot back.
+- While held back, the save takes the existing path for a body that cannot be kept: the text is
+  written as a snapshot of its own, the clock is set, and the slot is neither cleared nor
+  replaced. No pending text is put beneath a marker.
+- A body nothing dates is still kept whole first when the slot is settled (r22, r30).
+
+Test (Linux, run): `a_save_never_clears_or_replaces_an_unsettled_slot_on_linux`. It starts from
+the state a merge stopped after both its times leaves (fresh beside 1000, and the marker) and
+saves "save" at 9500000 in three cases:
+1. the body's lookup failing through recovery and the save, with no clock;
+2. the same with a recent clock (9499000, interval 60000);
+3. only the marker's lookup failing, with a recent clock.
+
+Each time "save" becomes a snapshot at 9500000, and fresh stays in the slot under the marker. Once
+the fault clears, maintenance keeps fresh whole, removes the marker, and the save stays listed.
+
+### Should-fix 1: restart could still charge twice or advance the clock (Linux)
+
+Promotion read the newest snapshot with `newest_text` before the strict scan. So a failed read of
+the moved 1400 made promotion exit with the body still pending, and the budget then charged 1100,
+1400 and the pending body. A skipped lookup of 1400 made `newest_text` answer with 1100's text, so
+the clock moved from 1300 to 1550.
+
+Now `listed_from` answers both questions from one strict scan: whether the text is listed, and
+whether the newest snapshot held it before any move. Promotion uses only that answer. On any
+error the body is kept whole, outside the list and the budget, and the clock stays. The merge
+uses the first half of the answer as before.
+
+Tests use new one-shot test faults (`fail_once_here`) that fail the next strict lookup, or the
+next strict snapshot read, of a name.
+
+Test (Linux, run): `a_moved_snapshot_that_cannot_be_looked_up_is_never_copied_on_linux` (the
+restart fixture) now runs four modes: no failure; 1400's lookup failing throughout; its first
+lookup failing; its first read failing. In every case:
+- 1100 stays and the clock stays at 1300;
+- B at 1850 is a snapshot and C at 1860 goes pending;
+- with a failure, the body is kept whole.
+
+### Nit: recovery wording
+
+`WINDOWS.md` and the `recover_merge` comment now say:
+- a save neither clears nor replaces an unsettled slot, and writes a snapshot of its own;
+- once a body is kept whole, retiring the records beside it is best effort, so one that cannot be
+  looked up stays beside an empty slot, and the marker then goes;
+- with no body, each record must be retired, or surely absent, before the marker goes;
+- the listing and the newest-snapshot comparison come from one strict scan, and an unreadable
+  snapshot keeps the body whole and the clock unchanged.
+
 ## Line counts
+
+Review r40 commit against e79d9dea (`git diff --numstat e79d9dea -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 15 | 10 |
+| `src-tauri/src/history.rs` (tests included) | 134 | 36 |
+| **total** | **149** | **46** |
+
+Net +103 for r40 (a save leaves an unsettled slot alone and writes its own snapshot; promotion takes listing and newest equality from one strict scan; one new test, one reworked), plus this notes file.
 
 Review r39 commit against e5a1653d (`git diff --numstat e5a1653d -- rebuild/app`):
 
