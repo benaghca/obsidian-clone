@@ -7,8 +7,8 @@ recorded by an earlier round; it was not run in this one.
 
 ## Crash
 ### 0. A sound file in a note freezes the window (TB's finding 1, logged)
-A note with `![[voice.wav]]` froze the page for good (WebKit: `invalid (NULL) pointer instance`), on a machine without
-`gst-plugins-good`. TB has fixed it (`canPlayMedia`). Not touched here, so audio embeds were not covered further.
+Opening a note with `![[voice.wav]]` killed the page (SIGABRT in `coredumpctl`; the window stays, frozen), on a machine
+without `gst-plugins-good`. TB has fixed it (`canPlayMedia`). Not touched here, so audio embeds were not covered further.
 
 ## Data loss
 ### 1. A property still being typed is lost when a key changes the note — fixed
@@ -45,13 +45,17 @@ Close a board, rename or delete its file, Ctrl+Shift+T: an empty, editable board
 was back. A card added to it became a conflicted copy (nothing lost). Bases, drawings, images and media were the same, as were
 Back to a deleted one and a restored layout holding one.
 
+### 8. File recovery opens on another note — fixed
+With more than 40 notes in the history (one rename of a much-linked note is enough), the dialog opened on the first note by
+path, with Restore ready to press, and nothing said the open note had snapshots further down. It opens on the open note.
+
 ## Rough spots, all fixed
-8. **"Link with tab..." was lost on restart.** The two panes came back unlinked.
-9. **The find panel's `.*` toggle:** after a click on it Enter did nothing, and Ctrl+H replaced the pattern with the matched text.
-10. **Ctrl+Z after a property edit did nothing** on the property's row, on a checkbox, or after an item's ×.
-11. **Editing a list turned its numbers into text:** removing one item of `[1, 2.5]` wrote `- "1"`.
-12. **The right sidebar's icons ran under the window buttons:** at the default width, minimize lay over Calendar.
-13. **Search said "0 results" over a list** for `file:` and `path:` (now "6 files"), and "No matches found." for `/[/` (now
+9. **"Link with tab..." was lost on restart.** The two panes came back unlinked.
+10. **The find panel's `.*` toggle:** after a click on it Enter did nothing, and Ctrl+H replaced the pattern with the matched text.
+11. **Ctrl+Z after a property edit did nothing** on the property's row, on a checkbox, or after an item's ×.
+12. **Editing a list turned its numbers into text:** removing one item of `[1, 2.5]` wrote `- "1"`.
+13. **The right sidebar's icons ran under the window buttons:** at the default width, minimize lay over Calendar.
+14. **Search said "0 results" over a list** for `file:` and `path:` (now "6 files"), and "No matches found." for `/[/` (now
     "This regular expression is not valid.").
 
 ## Logged, not fixed
@@ -59,7 +63,7 @@ Back to a deleted one and a restored layout holding one.
   `leaveDate`'s two calls in `noteEditors.ts` can go. The date and number code is left as on main.
 - **RY's area:** `bases/cells.ts` `setCell` finds a property by exact case, so a base column `status` on a note with `Status` may
   add a second one (from reading the code; not tried).
-- **`src-tauri/src/edit.rs`** (`set_property`: Kanban moves) quotes a list's numbers as 11 did (from reading; not tried).
+- **`src-tauri/src/edit.rs`** (`set_property`: Kanban moves) quotes a list's numbers as 12 did (from reading; not tried).
 
 ## Checked and fine
 - **Find and replace:** case, next and previous, replace one, replace all with `$1` groups, each taken back by one Ctrl+Z.
@@ -71,3 +75,9 @@ Back to a deleted one and a restored layout holding one.
 - **Outside edits:** an open note takes an outside edit in place, and one landing while keys are typed merges with them, with no
   conflicted copy. An open board stays while its file is away.
 - **Properties:** Ctrl+E keeps a half-typed value.
+- **File recovery (SF's Rust, this worktree's build):** the snapshots of a note edited through the day, the comparison, Restore
+  back to the first text byte for byte, and one Ctrl+Z to undo the restore.
+
+## Not covered
+Audio and video embeds past the crash above; drags of tabs between panes (earlier rounds); a mouse paste into the find panel,
+which the input driver cannot do (`test-s1208-sb.mjs` covers it).

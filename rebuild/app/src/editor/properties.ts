@@ -171,7 +171,7 @@ export function openAlias(view: EditorView): boolean {
 /**
  * `view` is about to show another note: a property still being typed for this one (in its block or
  * the File properties view) is written first, as leaving its field does. The swap takes the field
- * away, which WebKit reports to nobody and Chromium only once the other note is there.
+ * off the page, and what was typed in it was lost.
  */
 export function commitPropertyDraft(view: EditorView) {
   const field = globalThis.document?.activeElement as HTMLElement | null | undefined;

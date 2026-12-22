@@ -188,6 +188,12 @@ function styleSearchPanel(panel: HTMLElement, field: HTMLInputElement) {
     textButton("replace", "Replace"), textButton("replaceAll", "Replace all"));
   panel.replaceChildren(row, ...(replacement ? [replacement] : []));
   if (focused) { field.focus(); field.setSelectionRange(...selection); }
+  // CodeMirror reads a field on key-up and when it is left. Pasted by mouse or put in by an input method it has
+  // had no key, and a click on a button below no longer leaves it: read it on every input.
+  panel.addEventListener("input", (e) => {
+    const t = e.target as HTMLInputElement;
+    if (t.type !== "checkbox") t.dispatchEvent(new Event("change"));
+  });
   // A click on a button or toggle leaves the keyboard in the field, so Enter goes on finding.
   panel.addEventListener("mousedown", (e) => {
     if (!(e.target as Element).closest("button, label")) return;
