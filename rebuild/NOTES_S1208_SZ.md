@@ -117,3 +117,57 @@ Counter-checks, through gheavy:
   - `shell/dom.ts` +4 / -2
 - Test: `scripts/test-s1208-sz.mjs`, 113 new lines, plus one entry in `package.json`.
 - Harness: `vinput.py` +5.
+
+## Review r1 fixes
+
+Review: `REVIEW_SZ_r1.md` on 998d1f99 (2 should-fix, 4 nits). All are done.
+
+1. **A refused rename no longer freezes the explorer** (`shell/sidebar.ts`, `shell/dom.ts`).
+   - A redraw waits only while the name field has the keyboard, and runs when it loses it.
+   - A refused name left open moves into its redrawn row with its draft and error, so other changes show at once.
+   - New folder and Rename first settle the open field: its name is committed, or cancelled if it is refused.
+     `editInPlace` returns that call. `onClose` now runs once even if Escape lands while a commit is in flight.
+2. **A preview shows and opens the file whose row it is** (`shell/hoverPreview.ts`).
+   - A side panel's path (explorer, search, backlinks) is no longer parsed as a link. The file's path and the
+     anchor travel separately to the preview, to its open button and to the links inside it.
+   - A Base's links are escaped link text, not paths, so `bases/linkText.ts` marks them `data-preview-link`. That is
+     one attribute; RY's files (`cells.ts` and the rest) are untouched.
+   - `hoverPreview.test.ts` had pinned the joined string `Note.md#Head`; it now checks the path and the anchor.
+3. **Nits.**
+   - The test adds a file while a name is being typed, presses Escape, and finds the new row with no other change.
+   - `vinput.py`: a tap no longer releases a modifier that `hold` has down.
+   - Block ids: also hidden on `#` headings, list items, and on their own line under a block (`editor/render.ts`
+     leaves that line out of the spacing). The exact scope, with what is not covered, is in findings 3.
+   - Drag, click-to-dismiss and footnote editing: steps, outcomes and what was not tried are in the findings,
+     under "Checked and fine".
+
+**Tests.** `test-s1208-sz.mjs` has 47 checks and all pass. With 998d1f99's sources put back, 10 of them fail:
+the frozen list, the next New folder and Rename, the heading and own-line ids, and `Project#2.md`'s preview and open
+button. That run then stops at the `[[#Part]]` link, which the wrong file's preview does not have, so the last few
+checks were not reached on the old code.
+
+**Real app** (private sway, real input):
+- New folder, `Daily`, click in the note: refused with "There's already a file with the same name". A file written to
+  the vault from outside then appeared in the list with the draft still open (d50). New folder again took the keyboard,
+  and `After refusal` named it.
+- Ctrl+hover on `Hash/Project.md` and `Hash/Project#2.md` showed each one's own text (d51); the open button opened
+  `Hash/Project#2.md`, and no other note was made.
+- `# Ids ^head-1` and an own-line `^fence1` under a code block are hidden, with an ordinary gap (d53).
+- `hold shift`, `type Ab`, `release shift`, `type c` typed `ABc`.
+- Rename from the row menu was checked in the browser test only.
+
+**Through gheavy:**
+
+- tsc: exit 0.
+- vitest: 2319 of 2320 passed. The one failure was a timing check,
+  `unlinked.test.ts` "is quick on a long note"; rerun alone it passed (4 of 4).
+- test-s1208-sz: exit 0, 47 checks.
+- Neighbours, run before the last unit-test-only edit: test-s1208-sn,
+  test-nested-hover, test-round19-fixes, test-r27f, test-r27n, test-r27o,
+  test-bases-card-links and test-reading exit 0. test-round18 has one failure,
+  the Reading embedded H1 size, which already fails on main and is not in
+  `npm test`.
+- The full `npm test` was not rerun for r1; it last ran on 998d1f99.
+
+**Net app source since 998d1f99:** 8 files, 78 lines added, 39 removed
+(unit test included).

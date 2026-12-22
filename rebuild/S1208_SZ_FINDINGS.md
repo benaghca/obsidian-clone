@@ -51,6 +51,8 @@ Cause: the new folder is added to the list at once, and the rename starts on its
 
 Fix: while a row's name is being typed, the explorer puts a redraw off and draws once when the field closes (`editInPlace` in `shell/dom.ts` gained an `onClose`). If the row being renamed is itself gone (deleted from outside), the redraw happens at once.
 
+Review r1: in the first version a refused name left open (a sibling's name, then a click elsewhere) kept the redraws waiting, so new files stayed invisible and the next New folder got no name field. Now only a field that has the keyboard holds a redraw back. A refused one moves, draft and error, into its redrawn row, and New folder or another Rename first commits or cancels it.
+
 ### 3. Rough spot: a block id showed in Reading view and in hover previews
 
 Steps:
@@ -63,7 +65,9 @@ Steps:
 | Grove on 1449167a | Reading view and the preview show "What is the simplest example? ^b83dae". |
 | Grove fixed | Reading view and the preview show only the text (d37). Live Preview still shows the id, and the file is unchanged. |
 
-Fix: in Reading view, `livePreview.ts` hides a trailing ` ^id` at the end of a paragraph or a task. A `^` inside a line is left alone.
+Fix: in Reading view, `livePreview.ts` hides a trailing ` ^id` at the end of a paragraph, a list item, a task or an ATX (`#`) heading, and an id on its own line under a block (a code fence, a quote), whose line then takes no room (d53). A `^` inside a line, or anything inside a code block, is left alone.
+
+Not covered: an id written directly under a table with no blank line between (GFM reads it as a table row), and one inside a table cell or an underlined (Setext) heading. Grove's own completion writes none of these. The heading and own-line forms were not compared with Obsidian.
 
 ### 4. Rough spot: no Ctrl+hover preview on a note in the file explorer
 
@@ -76,6 +80,8 @@ Steps: hold Ctrl and hover a note in the file explorer.
 | Grove fixed | The note's preview, beside the dock (d40). A plain hover opens nothing, and Escape closes the preview. |
 
 Fix: explorer rows for notes carry `data-preview-path`, as search and backlink rows do.
+
+Review r1: a side panel's path was read as a link, so `Project#2.md` previewed and opened `Project.md`. Search and backlinks had the same fault on 1449167a. A row's path is now used as it is, for the preview and for what it opens (d51).
 
 ## Logged, not fixed
 
@@ -150,5 +156,9 @@ A real mouse sends a stream of moves, so this is the harness's one-jump pointer,
   - The `.canvas` JSON is valid.
 - **Graph view:** opens zoomed in with dense labels, as in Obsidian (o17).
 - **Lists:** Shift+Tab outdents a list item.
+- **Checked after review r1** (Grove only, not compared with Obsidian):
+  - **Drag:** `AAA outside` dragged from the file list onto the folder `Hash` moved the file into it on disk. Dragging tabs, canvas cards and blocks was not tried this round.
+  - **Click to dismiss a preview:** with an explorer note's preview open, a click in the editor closed it at once and opened nothing.
+  - **Footnote editing:** in Live Preview, a click in `[^1]: First text.`, End, then typing ` Edited.` changed that line on disk, and Ctrl+hover on the marker showed "First text. Edited.". Editing a footnote from inside its popover was not tried.
 - **Delete current file:** moves the file to `.trash`; the vault has `promptDelete: false`.
 - **Overlaps:** none of SV's, RY's or SF's areas were touched. Table behavior is SY's (item 9).

@@ -104,16 +104,18 @@ export function fieldError(field: HTMLElement, message: string, cancel?: () => v
 }
 
 /** Inline rename: Enter or blur commits; an error keeps the draft editable, Escape cancels. `invalid` is shown while typing.
- *  `onClose` runs once the field is no longer being edited. */
+ *  `onClose` runs once, when the field is no longer being edited. Returns a call that ends the edit before something
+ *  else starts: the draft is committed, or cancelled if it is refused. */
 export function editInPlace(label: HTMLElement, commit: (text: string) => void | Promise<void>, invalid?: (text: string) => string, onClose?: () => void) {
   const shown = label.textContent ?? "";
-  let pending = false, closed = false;
+  let pending: Promise<void> | null = null, closed = false;
   label.contentEditable = "plaintext-only";
   label.focus();
   getSelection()?.selectAllChildren(label);
   const clear = () => fieldError(label, "");
   const preview = () => fieldError(label, invalid?.(label.textContent ?? "") ?? "");
   const close = () => {
+    if (closed) return;
     closed = true;
     clear();
     label.contentEditable = "false";
@@ -123,13 +125,11 @@ export function editInPlace(label: HTMLElement, commit: (text: string) => void |
     label.removeEventListener("input", preview);
     onClose?.();
   };
-  const finish = async () => {
-    if (pending || closed) return;
-    pending = true;
+  const save = async () => {
     try { await commit(label.textContent ?? ""); close(); }
     catch (err) { if (!closed && label.isConnected) fieldError(label, String(err instanceof Error ? err.message : err), () => { close(); label.blur(); }); }
-    finally { pending = false; }
   };
+  const finish = async () => { if (!closed) await (pending ??= save().finally(() => { pending = null; })); };
   label.addEventListener("blur", finish);
   label.addEventListener("input", preview);
   label.onkeydown = (ev) => {
@@ -139,6 +139,7 @@ export function editInPlace(label: HTMLElement, commit: (text: string) => void |
       else void finish().then(() => { if (closed) label.blur(); });
     }
   };
+  return () => finish().then(close);
 }
 
 /** Make an element a keyboard button: in the Tab order, and Enter or Space presses it like a click. */

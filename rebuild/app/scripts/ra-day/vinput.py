@@ -137,6 +137,7 @@ def set_mods(m):
     send(KBD, 2, struct.pack("<IIII", m, 0, 0, 0))
 
 def tap(code, mods=()):
+    mods = [m for m in mods if not mask & MODS[m][1]]  # one already held (`hold`) stays held
     for m in mods:
         key(MODS[m][0], True); set_mods(mask | MODS[m][1])
     key(code, True); time.sleep(0.008); key(code, False)

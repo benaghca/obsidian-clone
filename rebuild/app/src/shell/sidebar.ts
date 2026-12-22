@@ -91,8 +91,7 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
     /** Start an inline rename of a row. */
     renameInTree(path: string) {
       select("files");
-      explorer.reveal(path);
-      explorer.startRename(path);
+      void explorer.rename(path);
     },
     /** Create an "Untitled" folder and start renaming it. */
     newFolderIn: (parent: string) => void explorer.newFolderIn(parent),
@@ -222,20 +221,30 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     return paths.length > 1 ? paths : [entry.path];
   }
 
-  // The row whose name is being typed, and whether a redraw waited for it to close.
-  let renaming: string | null = null, redrawLater = false;
+  // The row being renamed: its name field, and `settle`, which commits or cancels it. A redraw waits while the
+  // field has the keyboard; one refused and left open moves, draft and error, into the new row.
+  let renaming: { path: string; label: HTMLElement; settle: () => Promise<void> } | null = null;
+  let redrawLater = false;
   function startRename(path: string) {
     const label = rows.get(path)?.querySelector<HTMLElement>(".tree-item-inner");
-    if (!label) return;
-    renaming = path;
-    editInPlace(label, (name) => renameFile(ws, path, name), (name) => renameError(ws, path, name), () => {
-      renaming = null;
-      if (redrawLater) { redrawLater = false; render(); }
+    if (!label || renaming?.label === label) return label?.focus();
+    const settle = editInPlace(label, (name) => renameFile(ws, path, name), (name) => renameError(ws, path, name), () => {
+      if (renaming?.label === label) renaming = null;
+      if (redrawLater) render();
     });
+    renaming = { path, label, settle };
+    label.addEventListener("blur", () => { if (redrawLater) render(); });
+  }
+
+  async function rename(path: string) {
+    if (renaming && renaming.path !== path) await renaming.settle();
+    reveal(path);
+    startRename(path);
   }
 
   async function newFolderIn(parent: string) {
     try {
+      await renaming?.settle();
       const path = await newFolder(ws, parent);
       if (parent) expandTo(path);
       startRename(path);
@@ -257,6 +266,8 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
             icon("chevron-down", 14),
           )
         : null;
+      const field = renaming?.path === entry.path ? renaming.label : null;
+      const problem = field?.nextElementSibling?.classList.contains("rename-error") ? field.nextElementSibling : null;
       const self = h(
         "div",
         {
@@ -302,7 +313,8 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
           },
         },
         chevron ?? (/\.base$/i.test(entry.path) ? h("div", { class: "tree-item-icon" }, icon("table", 14)) : /\.canvas$/i.test(entry.path) ? h("div", { class: "tree-item-icon" }, icon("layout-dashboard", 14)) : /\.excalidraw$/i.test(entry.path) ? h("div", { class: "tree-item-icon" }, icon("pencil", 14)) : null),
-        h("div", { class: "tree-item-inner" }, label),
+        field ?? h("div", { class: "tree-item-inner" }, label),
+        problem,
         !entry.is_dir && !isNoteFile(entry.path)
           ? h("div", { class: "nav-file-tag" }, entry.path.split(".").pop()!)
           : null,
@@ -357,6 +369,7 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
         }
       }
       for (const field of box.querySelectorAll<HTMLElement>("[aria-invalid]")) fieldError(field, "");
+      if (renaming && box.contains(renaming.label)) renaming = null;
       box.remove();
     });
   }
@@ -414,9 +427,10 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   }
 
   function render() {
-    // A redraw would drop the name being typed with its field: in the app the watcher reports a new
-    // folder just after its rename starts (S1208 SZ). The row is drawn again once the field closes.
-    if (renaming && rows.get(renaming)?.isConnected && ws.vault.entry(renaming)) { redrawLater = true; return; }
+    // A redraw would take the keyboard from the name being typed: in the app the watcher reports a new
+    // folder just after its rename starts (S1208 SZ). The tree is drawn once the field closes or loses focus.
+    if (renaming && document.activeElement === renaming.label && ws.vault.entry(renaming.path)) { redrawLater = true; return; }
+    redrawLater = false;
     cancelDrag?.();
     const live = new Set(ws.vault.files.map((file) => file.path));
     const previous = visiblePaths();
@@ -434,11 +448,14 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     pruneExpanded();
     if (loaded) allCollapsed = expanded.size === 0;
     openFolders.clear();
-    for (const field of list.querySelectorAll<HTMLElement>("[aria-invalid]")) fieldError(field, "");
+    if (renaming && !ws.vault.entry(renaming.path)) renaming = null;
+    for (const field of list.querySelectorAll<HTMLElement>("[aria-invalid]")) if (field !== renaming?.label) fieldError(field, "");
     rows.clear();
     placed.clear();
     const frag = document.createDocumentFragment() as unknown as HTMLElement;
     renderNodes(buildTree(ws.vault.files, sortOrder), 0, frag);
+    // A field whose folder is closed now has no row to go to.
+    if (renaming && !frag.contains(renaming.label)) { fieldError(renaming.label, ""); renaming = null; }
     list.replaceChildren(frag);
     markActive();
     paintSelection();
@@ -666,7 +683,7 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     focusActive,
     collapseAll,
     expandAll,
-    startRename,
+    rename,
     newFolderIn,
     get sortOrder() {
       return sortOrder;

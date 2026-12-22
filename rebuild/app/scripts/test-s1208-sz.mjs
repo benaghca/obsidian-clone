@@ -3,8 +3,9 @@
 //    previous tab, and Shift+Tab inside a confirm dialog stays in its own focus ring.
 // 2. New folder: its name field survives the file list being drawn again (the watcher reports the new folder just
 //    after the rename starts), so the typed name names the folder.
-// 3. A block id (`text ^id`) is hidden in Reading view and in a hover preview, as in Obsidian; Live Preview keeps it.
-// 4. Ctrl+hover on a note in the file explorer shows its preview.
+//    A name that is refused does not freeze the list or stop the next New folder (review r1).
+// 3. A block id (`text ^id`, or on its own line under a block) is hidden in Reading view and in a hover preview, as in Obsidian; Live Preview keeps it.
+// 4. Ctrl+hover on a note in the file explorer shows its preview: that file's, also when its name holds a "#".
 import { withBrowser, sleep } from './browser.mjs';
 
 const CTRL = 2, SHIFT = 8;
@@ -69,8 +70,70 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   await run(() => document.querySelector('.nav-folder-title[data-path="SZ"]')?.click());
   check(await wait(() => run(() => !!document.querySelector('.nav-file-title[data-path="SZ/Later.md"]')), 1000), 'the explorer keeps up with later changes');
 
+  // ---- 2b. A change while a name is typed, then Escape: the row being renamed is still there, and so is the change.
+  const FIELD = '.nav-files-container .tree-item-inner[contenteditable="plaintext-only"]';
+  const addFile = path => run(async path => { const { api } = await import('/src/api.ts'); await api.createNote(path, '# Added\n'); await ws.vault.refreshFiles(); }, path);
+  const has = path => run(path => !!document.querySelector(`.nav-files-container [data-path="${path}"]`), path);
+  const field = () => run(sel => { const el = document.querySelector(sel); return el && { path: el.closest('[data-path]').dataset.path, text: el.textContent, focused: document.activeElement === el, error: el.parentElement.querySelector('.rename-error')?.textContent ?? '' }; }, FIELD);
+  await run(() => { document.querySelector('.nav-files-container').scrollTop = 0; });
+  await click('.nav-files [aria-label="New folder"]');
+  check(await wait(async () => (await field())?.focused), 'New folder again: its name field has the keyboard');
+  await send('Input.insertText', { text: 'Half a na' });
+  await addFile('AAA during.md');
+  const during = await field();
+  check(during?.focused && during.text === 'Half a na' && during.path === 'Untitled', 'a new file during the typing leaves the field, its text and the keyboard');
+  await press('Escape');
+  check(await wait(async () => !(await field()) && await has('AAA during.md') && await has('Untitled')), 'Escape: the folder keeps its path, and the new file is in the list with no other change');
+
+  // ---- 2c. A refused name left open (a sibling's name, then a click elsewhere).
+  await click('.nav-files [aria-label="New folder"]');
+  check(await wait(async () => (await field())?.path === 'Untitled 1'), 'a third New folder starts its rename');
+  await send('Input.insertText', { text: 'Fresh SZ' });
+  await click('.cm-content');
+  check(await wait(async () => { const f = await field(); return f && !f.focused && f.error; }), 'a name already taken is refused, with its error, when the field loses the keyboard');
+  await addFile('AAB after.md');
+  check(await wait(() => has('AAB after.md'), 1500), 'a new file is shown while the refused name is open');
+  const kept = await field();
+  check(kept?.path === 'Untitled 1' && kept.text === 'Fresh SZ' && !!kept.error, 'the refused draft and its error are still on their row');
+  await click('.nav-files [aria-label="New folder"]');
+  check(await wait(async () => { const f = await field(); return f?.path === 'Untitled 2' && f.focused; }), 'New folder then starts a rename on the new folder, with the keyboard');
+  check(await run(sel => document.querySelectorAll(sel).length === 1 && !document.querySelector('.rename-error'), FIELD), 'the refused rename is closed: one field, no error left');
+  await send('Input.insertText', { text: 'After refusal' });
+  await press('Enter');
+  check(await wait(async () => await has('After refusal') && await has('Untitled 1') && !(await has('Untitled 2'))), 'and its typed name names it; the refused folder keeps its old name');
+
+  // The Rename menu item does the same: a refused name open on one row, then Rename on another.
+  const renameRow = async path => {
+    await click(`.nav-files-container [data-path="${path}"]`, 'right');
+    const item = await run(() => { const r = [...document.querySelectorAll('.menu-item')].find(el => /^Rename/.test(el.querySelector('.menu-item-title')?.textContent ?? ''))?.getBoundingClientRect(); return r && { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+    await click(item);
+  };
+  await renameRow('Untitled');
+  check(await wait(async () => { const f = await field(); return f?.path === 'Untitled' && f.focused; }, 1500), 'Rename in the row menu opens the name field');
+  await send('Input.insertText', { text: 'Fresh SZ' });
+  await click('.cm-content');
+  await wait(async () => (await field())?.error);
+  await renameRow('Untitled 1');
+  check(await wait(async () => { const f = await field(); return f?.path === 'Untitled 1' && f.focused && !f.error; }, 1500), 'after a refused name, Rename on another row opens its field');
+  await press('Escape');
+  check(await wait(async () => !(await field()) && await has('Untitled') && await has('Untitled 1')), 'and both rows keep their names');
+
   // ---- 3. Block ids.
   const SOURCE = '# Questions\n\nWhat is the simplest example? ^simple1\n\n- [ ] Who else knows this well? ^who-2\n\nPlain line with a caret^ in it.\n';
+  const OTHER = '# Title here ^head-1\n\nBefore.\n\n```\ncode ^notid\n```\n\n^fence1\n\nAfter the fence.\n';
+  await open('SZ/Other ids.md', OTHER, 200);
+  await run(() => ws.setMode('reading'));
+  await sleep(300);
+  const other = await run(() => {
+    const line = text => [...ws.view.contentDOM.querySelectorAll('.cm-line')].find(l => l.textContent.includes(text));
+    const code = [...ws.view.contentDOM.querySelectorAll('.cm-codeblock')].at(-1), after = line('After the fence.');
+    return { text: ws.view.contentDOM.innerText, gap: after.getBoundingClientRect().top - code.getBoundingClientRect().bottom };
+  });
+  console.log('gap under the fence', other.gap);
+  check(other.text.includes('Title here') && !other.text.includes('^head-1'), 'Reading view hides a heading\'s block id');
+  check(!other.text.includes('^fence1') && other.text.includes('code ^notid'), 'and one on its own line under a code block, but not text inside the code');
+  check(Math.abs(other.gap - 16) <= 2, 'the id\'s line takes no room: one ordinary gap between the blocks');
+  await run(() => ws.setMode('live'));
   await open('SZ/Blocks.md', SOURCE, 200);
   await run(async () => {
     const { api } = await import('/src/api.ts');
@@ -110,4 +173,43 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   check(await wait(() => run(() => !!document.querySelector('.hover-popover')?.textContent.includes('One'))), 'Ctrl+hover on an explorer note shows its preview');
   await press('Escape');
   check(await wait(() => run(() => !document.querySelector('.hover-popover'))), 'Escape closes it');
+
+  // A "#" in a file's name is part of its path, not an anchor.
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('SZ/Project.md', 'The plain project.\n'); await api.createNote('SZ/Project#2.md', 'The second project.\n\n## Part\n\nSee [[#Part]].\n');
+    await ws.vault.refreshFiles();
+  });
+  const preview = async (sel, dx = 0) => {
+    await run(sel => document.querySelector(sel).scrollIntoView({ block: 'center' }), sel);
+    await sleep(100);
+    const p = await point(sel);
+    await move({ x: p.x, y: p.y + 150 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x + 1 + dx, y: p.y, modifiers: CTRL });
+    await wait(() => run(() => !!document.querySelector('.hover-popover .cm-line, .hover-popover [data-line]')), 2000);
+    return run(() => document.querySelector('.hover-popover')?.textContent ?? '');
+  };
+  for (const [path, body, not] of [['SZ/Project.md', 'The plain project.', 'second'], ['SZ/Project#2.md', 'The second project.', 'plain']]) {
+    const text = await preview(`.nav-file-title[data-path="${path}"]`);
+    check(text.includes(body) && !text.includes(not), `Ctrl+hover on ${path} previews that file`);
+    await run(async () => { await ws.open('SZ/One.md'); });
+    await preview(`.nav-file-title[data-path="${path}"]`, 1);
+    await click('.hover-popover .markdown-embed-link');
+    check(await wait(() => run(path => ws.active.path === path, path)), `the preview's open button opens ${path}`);
+    check(await run(() => !ws.vault.entry('2.md') && !document.querySelector('.hover-popover')), 'no other note is made, and the preview closes');
+  }
+  await run(async () => { await ws.open('SZ/One.md'); });
+  await preview('.nav-file-title[data-path="SZ/Project#2.md"]');
+  await click('.hover-popover [data-href="#Part"]');
+  check(await wait(() => run(() => ws.active.path === 'SZ/Project#2.md' && ws.view.state.doc.lineAt(ws.view.state.selection.main.head).text === '## Part')), 'a heading link inside that preview opens the same file at the heading');
+  // Search results name files the same way.
+  await run(async () => { await ws.open('SZ/One.md'); grove.run('global-search:open'); });
+  await click('input[aria-label=Search]');
+  await send('Input.insertText', { text: 'second project' });
+  const HIT = '.search-view [data-preview-path="SZ/Project#2.md"].search-result-file-match';
+  check(await wait(() => run(sel => !!document.querySelector(sel), HIT)), 'search finds the second project');
+  check((await preview(HIT)).includes('The second project.'), 'and Ctrl+hover on the result previews that file');
+  // A click elsewhere closes the preview.
+  await click('.cm-content');
+  check(await wait(() => run(() => !document.querySelector('.hover-popover'))), 'a click outside the preview closes it');
 });
