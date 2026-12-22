@@ -103,7 +103,7 @@ export const propertyIndex = perWorkspace((ws: Workspace) => {
   /** Every note's frontmatter aliases that a link can show ([[ suggestions, the quick switcher). */
   async function aliases(): Promise<{ path: string; name: string; alias: string }[]> {
     const out: { path: string; name: string; alias: string }[] = [];
-    for (const [path, note] of await notes()) {
+    for (const [path, note] of await index.notes()) {
       for (const prop of note.props) {
         if (prop.type !== "aliases" && prop.key !== "aliases") continue;
         const values = Array.isArray(prop.value) ? prop.value : typeof prop.value === "string" ? [prop.value] : [];
@@ -124,7 +124,8 @@ export const propertyIndex = perWorkspace((ws: Workspace) => {
     values,
   };
 
-  return { notes, names, values, aliases, host };
+  const index = { notes, names, values, aliases, host };
+  return index;
 });
 
 
