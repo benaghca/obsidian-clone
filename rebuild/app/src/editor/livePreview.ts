@@ -335,6 +335,15 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
             lineClass("cm-math-source-line", node.from, node.to);
             return false;
 
+          case "Paragraph":
+          case "Task": {
+            // A block's id (`text ^id`, which linking to the block writes) is hidden in Reading view, as in Obsidian;
+            // the line's source keeps it (S1208 SZ).
+            const id = reading ? /\s+\^[A-Za-z0-9-]+\s*$/.exec(slice(doc.lineAt(node.to).from, node.to)) : null;
+            if (id) hide(node.to - id[0].length, node.to);
+            return;
+          }
+
           case "Comment":
             if (reading) hide(node.from, node.to);
             else mark("cm-comment", node.from, node.to);

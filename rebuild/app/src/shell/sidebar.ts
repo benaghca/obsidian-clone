@@ -222,9 +222,16 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     return paths.length > 1 ? paths : [entry.path];
   }
 
+  // The row whose name is being typed, and whether a redraw waited for it to close.
+  let renaming: string | null = null, redrawLater = false;
   function startRename(path: string) {
     const label = rows.get(path)?.querySelector<HTMLElement>(".tree-item-inner");
-    if (label) editInPlace(label, (name) => renameFile(ws, path, name), (name) => renameError(ws, path, name));
+    if (!label) return;
+    renaming = path;
+    editInPlace(label, (name) => renameFile(ws, path, name), (name) => renameError(ws, path, name), () => {
+      renaming = null;
+      if (redrawLater) { redrawLater = false; render(); }
+    });
   }
 
   async function newFolderIn(parent: string) {
@@ -255,6 +262,8 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
         {
           class: `tree-item-self${entry.is_dir ? " nav-folder-title mod-collapsible" : " nav-file-title"}${selected.has(entry.path) ? " is-selected" : ""}`,
           "data-path": entry.path,
+          // Ctrl+hover previews a note, as from search results and backlinks (Obsidian's file explorer does).
+          "data-preview-path": !entry.is_dir && isNoteFile(entry.path) ? entry.path : undefined,
           onclick: (e: MouseEvent) => {
             if ((e.target as HTMLElement).isContentEditable) return;
             cursor = entry.path;
@@ -405,6 +414,9 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   }
 
   function render() {
+    // A redraw would drop the name being typed with its field: in the app the watcher reports a new
+    // folder just after its rename starts (S1208 SZ). The row is drawn again once the field closes.
+    if (renaming && rows.get(renaming)?.isConnected && ws.vault.entry(renaming)) { redrawLater = true; return; }
     cancelDrag?.();
     const live = new Set(ws.vault.files.map((file) => file.path));
     const previous = visiblePaths();

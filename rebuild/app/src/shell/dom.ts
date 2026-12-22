@@ -103,8 +103,9 @@ export function fieldError(field: HTMLElement, message: string, cancel?: () => v
   }
 }
 
-/** Inline rename: Enter or blur commits; an error keeps the draft editable, Escape cancels. `invalid` is shown while typing. */
-export function editInPlace(label: HTMLElement, commit: (text: string) => void | Promise<void>, invalid?: (text: string) => string) {
+/** Inline rename: Enter or blur commits; an error keeps the draft editable, Escape cancels. `invalid` is shown while typing.
+ *  `onClose` runs once the field is no longer being edited. */
+export function editInPlace(label: HTMLElement, commit: (text: string) => void | Promise<void>, invalid?: (text: string) => string, onClose?: () => void) {
   const shown = label.textContent ?? "";
   let pending = false, closed = false;
   label.contentEditable = "plaintext-only";
@@ -120,6 +121,7 @@ export function editInPlace(label: HTMLElement, commit: (text: string) => void |
     label.onkeydown = null;
     label.removeEventListener("blur", finish);
     label.removeEventListener("input", preview);
+    onClose?.();
   };
   const finish = async () => {
     if (pending || closed) return;
