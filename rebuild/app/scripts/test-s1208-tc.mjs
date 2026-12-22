@@ -16,6 +16,7 @@
 // 10. The search view said "0 results" over the files a file: or path: search listed, and "No matches found." for a
 //     regular expression that is not one.
 // 11. The right sidebar's icons ran under the window's own buttons: minimize lay over Calendar.
+// 12. File recovery opened on the first note by path, not the open one, once more than 40 notes had snapshots.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click }) => {
@@ -195,6 +196,7 @@ await withBrowser(async ({ send, run, press, chord, click }) => {
   await sleep(200);
   check(await run(() => document.querySelector('.cm-search [name=search]').value) === '(\\d{4})-(\\d\\d)-(\\d\\d)', 'Ctrl+H keeps the pattern');
   await type('$3.$2.$1');
+  if (process.env.TC_DEBUG) console.log(await run(() => document.querySelector('.cm-search')?.outerHTML.replace(/<svg.*?<\/svg>/g, '') + ' | ' + document.activeElement.outerHTML.slice(0, 200)));
   await click('.cm-search [name=replaceAll]');
   await sleep(200);
   check((await run(() => ws.view.state.doc.toString())).includes('02.01.2026 and 04.03.2026'), 'Replace all fills in the groups');
@@ -239,6 +241,24 @@ await withBrowser(async ({ send, run, press, chord, click }) => {
       return { room: Math.round(dock.right - 92 - r.right), hit: e.contains(document.elementFromPoint(x, r.top + r.height / 2)) }; });
   });
   check(icons.length === 8 && icons.every((i) => i.room >= 0 && i.hit), `all eight can be clicked beside the window buttons (${JSON.stringify(icons)})`);
+
+  // ---- 12. File recovery opens on the open note, however many notes have snapshots ----
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    for (let i = 10; i < 56; i++) { const p = `TC/R${i}.md`; await api.createNote(p, 'one\n'); await api.writeNote(p, 'two\n'); }
+    await api.createNote('TC/Zz late.md', 'Early text.\n'); await api.writeNote('TC/Zz late.md', 'Late text.\n');
+    await ws.vault.refreshFiles();
+  });
+  await openNote('TC/Zz late.md');
+  await run(() => { grove.run('file-recovery:open'); });
+  const recovery = () => run(() => ({ note: document.querySelector('.file-recovery-files')?.value ?? null, files: [...document.querySelectorAll('.file-recovery-files option')].map((o) => o.value), snaps: document.querySelectorAll('.file-recovery-snaps button').length, more: document.querySelector('.file-recovery-files + .file-recovery-more')?.hidden === false }));
+  await until(async () => (await recovery()).snaps > 0);
+  let r = await recovery();
+  check(r.note === 'TC/Zz late.md' && r.snaps > 0 && r.more, `File recovery opens on the open note, past the first page of the list (${r.note}, ${r.files.length} listed, ${r.snaps} snapshots)`);
+  for (let i = 0; i < 5 && (await recovery()).more; i++) { await click('.file-recovery-files + .file-recovery-more'); await sleep(200); }
+  r = await recovery();
+  check(!r.more && new Set(r.files).size === r.files.length && Array.from({ length: 46 }, (_, i) => `TC/R${i + 10}.md`).every((p) => r.files.includes(p)), `"Show more files" lists every note once (${r.files.length})`);
+  await press('Escape');
 
   if (failed.length) throw new Error(`${failed.length} check(s) failed:\n${failed.join('\n')}`);
 });

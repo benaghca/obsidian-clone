@@ -150,10 +150,10 @@ export function entryFollowsMove(e: string, swap: (path: string) => string): str
   return !view ? swap(e) : view.file ? viewEntry({ type: view.type, viewFile: swap(view.file) }) : e;
 }
 
-/** The file a history entry shows, if it shows one: a note's path, or a view's file. */
+/** The file a history entry can't do without: a note's path, or a file view's file (a local graph or backlinks pane stays without its note). */
 export const entryFile = (e: string): string | null => {
   const view = parseViewEntry(e);
-  return view ? view.file : e;
+  return !view ? e : FILE_VIEWS.has(view.type) ? view.file : null;
 };
 
 /** A file or folder moved (`swap` maps old paths to new): the tab's note, view, history and memory follow. */

@@ -150,7 +150,7 @@ test("the PDF embeds a paste writes are the ones Live Preview draws as PDFs, by 
     if (d.spec.widget instanceof PdfWidget) drawn.push(view.state.sliceDoc(from, to));
   });
   const held = waitingOf(view.state).map((w) => view.state.sliceDoc(w.from, w.to));
-  expect(held).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![[Doc.pdf#page=2]]", "![scan](Broken.pdf 'Scan')", '![t](T.pdf "T")', "![p](T.pdf (Paren))"]);
+  expect(held).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![[Doc.pdf#page=2]]", "![scan](Broken.pdf 'Scan')", '![t](T.pdf "T")', "![p](T.pdf (Paren))", "![x](<c d.pdf>)"]);
   expect(drawn).toEqual(held);
 });
 
