@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { menuShift } from "./wikilinkComplete";
+import { menuRoom, menuShift } from "./wikilinkComplete";
 
 // The menu's left edge as the page would show it: CodeMirror's base position plus the shift, in the menu's own
 // CSS pixels, drawn `scale` times larger (a Canvas card zoomed in).
@@ -44,4 +44,12 @@ test("a menu that would run off the window ends at its right edge", () => {
   const { left } = settle(900, 1, 1200, 1280, 438);
   expect(left).toBeCloseTo(1280 - 438 - 2, 0);
   expect(settle(10, 2, -50, 1280, 100).left).toBe(0);
+});
+
+test("the menu's room is the pane's own width, with no floor above it (a 150px pane, a zoomed card)", () => {
+  expect(menuRoom(600, 1)).toBe(592);
+  expect(menuRoom(150, 1)).toBe(142);
+  expect(menuRoom(300, 2)).toBe(142);
+  expect(menuRoom(300, 4)).toBe(67);
+  expect(menuRoom(5, 1)).toBe(1);
 });
