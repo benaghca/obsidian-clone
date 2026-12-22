@@ -105,12 +105,22 @@ async function finishPeers(io: SwitchIo, id: string, ok: boolean, to: string | n
   }
   const pending = new Set(io.others);
   let wake = () => {};
-  const unlisten = await io.bus.listen(DONE_ACK, (payload) => {
-    const body = bodyOf(payload);
-    if (body.id !== id || !body.label || !pending.has(body.label)) return;
-    pending.delete(body.label);
-    wake();
-  });
+  let unlisten: () => void;
+  try {
+    unlisten = await io.bus.listen(DONE_ACK, (payload) => {
+      const body = bodyOf(payload);
+      if (body.id !== id || !body.label || !pending.has(body.label)) return;
+      pending.delete(body.label);
+      wake();
+    });
+  } catch {
+    // No ack can be heard: a peer that took the hold still gets DONE, now and twice more later
+    // (a repeat is acked and ignored), so it is not left held (S1208 SK review r3).
+    const send = async () => { try { await io.bus.emit(DONE, { id, from: io.self, ok, to }); } catch { /* sent again below */ } };
+    await send();
+    void (async () => { for (let attempt = 0; attempt < 2; attempt++) { await sleep(retryDelay(attempt)); await send(); } })();
+    return;
+  }
   const finished = (async () => {
     let attempt = 0;
     while (pending.size) {
@@ -157,7 +167,8 @@ function askHold(io: SwitchIo, id: string, path: string): Promise<boolean> {
   }).then((unlisten) => {
     stop = unlisten;
     timer = timerHost().setTimeout(() => finish(false), PEER_WAIT_MS);
-    return io.bus.emit(HOLD, { id, from: io.self, path }).then(() => done);
+    // A failed send may have reached some peers: the caller still tells them it is over.
+    return io.bus.emit(HOLD, { id, from: io.self, path }).then(() => done, (err) => { finish(false); throw err; });
   });
 }
 
@@ -173,7 +184,12 @@ export async function coordinatePaths(from: string, to: string | null, run: () =
     return false;
   }
   const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  const agreed = await askHold(io, id, from);
+  let agreed = false;
+  try {
+    agreed = await askHold(io, id, from);
+  } catch (err) {
+    console.warn("Could not ask the other windows to hold the path", err);
+  }
   if (!agreed) {
     console.warn(to === null ? "Could not delete while a window is still saving" : "Could not rename while a window is still saving");
     await finishPeers(io, id, false, to);

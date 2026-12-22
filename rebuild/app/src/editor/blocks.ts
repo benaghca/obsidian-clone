@@ -202,14 +202,22 @@ const focusSync = ViewPlugin.define((view) => ({
 
 // Arrow keys step into a block from the line above or below it (its source
 // then shows), as in Obsidian, instead of jumping over it.
+/** The drawn block an arrow from `head` steps into (see `enter`), if any. Also used by lineBoundary.ts, which stands aside for it. */
+export function blockAhead(state: EditorState, head: number, dir: 1 | -1) {
+  const line = state.doc.lineAt(head);
+  const next = dir > 0 ? line.to + 1 : line.from - 1;
+  const block = !state.facet(readingMode) && state.field(blocksField).list.find((b) => b.widget && b.from <= next && b.to >= next);
+  // Already inside the block (its source is showing): the arrow key moves on as usual.
+  if (!block || next < 0 || next > state.doc.length || (block.from <= line.from && block.to >= line.to)) return null;
+  return block;
+}
+
 const enter = (dir: 1 | -1) => (view: EditorView) => {
   const { state } = view;
   const head = state.selection.main;
   const line = state.doc.lineAt(head.head);
-  const next = dir > 0 ? line.to + 1 : line.from - 1;
-  const block = head.empty && !state.facet(readingMode) && state.field(blocksField).list.find((b) => b.widget && b.from <= next && b.to >= next);
-  // Already inside the block (its source is showing): the arrow key moves on as usual.
-  if (!block || next < 0 || next > state.doc.length || (block.from <= line.from && block.to >= line.to)) return false;
+  const block = head.empty && blockAhead(state, head.head, dir);
+  if (!block) return false;
   const target = state.doc.lineAt(dir > 0 ? block.from : block.to);
   view.dispatch({ selection: { anchor: Math.min(target.to, target.from + head.head - line.from) }, scrollIntoView: true });
   return true;

@@ -4,7 +4,8 @@ import { markdownLanguage } from "@codemirror/lang-markdown";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { api } from "../api";
-import { deliverForeignChange } from "../vaultRoot";
+import { pageOwnsDisk } from "../vaultRoot";
+import { keepCanvasCopy } from "../fileOps";
 import { editsFrozen } from "../editGate";
 import { commands } from "../commands";
 import { IMAGE_EXT, embedPart } from "../editor/embeds";
@@ -23,7 +24,7 @@ import type { Workspace } from "../workspace";
 import { canvasReadOnly } from "./controls";
 import { canvasCards, editTextCard } from "./cards";
 import { canvasNavigation } from "./navigation";
-import { editCanvas } from "./document";
+import { editCanvas, rebaseCanvas } from "./document";
 import { canvasEditing } from "./editing";
 import { opensWithName, spaceCardBody } from "./spacing";
 import { groupBackground } from "./groups";
@@ -36,7 +37,7 @@ import { canvasWork } from "./work";
 import { canvasBodies } from "./bodies";
 import { linkFrameBody } from "./linkFrame";
 import { canvasEdges } from "./edges";
-import { attachCanvas } from "./pending";
+import { attachCanvas, checkBoard, holdCanvasWrite, readBoard, trackCanvas, useCanvasCopies } from "./pending";
 
 const NS = "http://www.w3.org/2000/svg";
 function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>, ...children: SVGElement[]) {
@@ -65,44 +66,89 @@ function withoutBlockIds(text: string) {
   });
 }
 export function createCanvasView(ws: Workspace, path: string, group: Group, tab: Tab) {
+  useCanvasCopies((file, text) => keepCanvasCopy(ws, file, text));
   const host = ws.editors.viewOf(group).state.facet(editorHost)!;
   const world = h("div", { class: "canvas-world" });
   const el = h("div", { class: "view-content canvas-view", "aria-label": "Canvas", tabindex: "0" }, world);
   let gone = false, generation = 0, loading = 0, source = "";
-  let undo: string[] = [], redo: string[] = [];
+  // Files moved while this view was open. Each undo or redo step records how many it has already
+  // seen, and takes only the later ones when it is used (S1208 SK review r2, r3).
+  const moves: ((text: string) => string | null)[] = [];
+  interface Step { text: string; seen: number }
+  const step = (text = source): Step => ({ text, seen: moves.length });
+  const stepText = (item: Step) => moves.slice(item.seen).reduce((text, change) => change(text) ?? text, item.text);
+  let undo: Step[] = [], redo: Step[] = [];
+  // Each card and edge as the last draw showed it or this view last committed it. An edit saves only
+  // the fields it changed since, so a newer board under an open editor or a gesture keeps its other
+  // fields (S1208 SK review r3).
+  let drawnNodes = new Map<string, CanvasNode>(), drawnEdges = new Map<string, CanvasEdge>();
+  const patch = <T extends { id: string }>(item: T, drawn: Map<string, T>): T => {
+    const was = drawn.get(item.id);
+    if (!was) { drawn.set(item.id, structuredClone(item)); return item; }
+    const out: Record<string, unknown> = { id: item.id };
+    for (const [key, value] of Object.entries(item)) if (key !== "id" && JSON.stringify(value) !== JSON.stringify((was as Record<string, unknown>)[key])) out[key] = value;
+    for (const key of Object.keys(was)) if (!(key in item)) out[key] = undefined;
+    // What this view now holds for it: a later commit that sets a field back is still a change.
+    drawn.set(item.id, structuredClone(item));
+    return out as T;
+  };
+  const nodePatch = (node: CanvasNode) => patch(node, drawnNodes), edgePatch = (edge: CanvasEdge) => patch(edge, drawnEdges);
   let stopText: ((paint?: boolean) => void) | undefined;
+  // The input an open editor holds (S1208 SK review r4): the card or edge and field it edits, what
+  // that field held when it began, and what it holds now. Detached: another writer changed that
+  // field or removed its target, so the input goes on no board, only into a conflicted copy.
+  interface Input { id: string; edge: boolean; field: "text" | "label"; start: string; value(): string; stop(): void; detached: boolean }
+  let input: Input | null = null, rebasing = false;
   let selectAfterDraw: string | undefined, editAfterDraw: string | undefined, building = false, cancelAutoEdit = 0;
   const owned = attachCanvas(path, {
     onWrote: () => { ws.vault.written(owned.path()); },
-    // A sibling pane adopts the saved board. It does not drop, and it does not become dirty.
+    // A sibling pane adopts the saved board. It does not drop, and it does not become dirty. An
+    // open editor whose card or field the sibling changed keeps its input first (S1208 SK r5).
     adopt: (text) => {
       if (text === source) return;
+      const before = source;
       source = text;
       undo = [];
       redo = [];
-      void draw();
+      keepLostInput(text, before);
+      redraw();
     },
   });
   function save() { return owned.flush(); }
-  function changed(next: string, redraw = false) {
+  function changed(next: string, drawNow = false, removedEdges?: ReadonlySet<string>) {
     if (next === source) return;
     // A closing window takes no edit (a card dropped, a card's text committed): the board goes
     // back to what was accepted, as it would after a refused change (S1208 RA review r8).
     if (editsFrozen()) { void draw(); return; }
+    // Another split of this board has an unsaved edit (S1208 SK review r5): the page's board is
+    // the shared text, not this view's. The edit goes on it, only what it changed; an open editor
+    // whose card or field that split changed keeps its input in a copy, and leaves the field.
+    const shared = owned.dirty ? owned.text() : source;
+    const rebased = shared !== source;
+    if (rebased) {
+      const before = source;
+      rebasing = true;
+      let lost: Input | null;
+      try { lost = keepLostInput(shared, before); } finally { rebasing = false; }
+      next = rebaseCanvas(before, next, shared, removedEdges);
+      if (lost) next = withField(next, lost, shared);
+      takeShared(before, shared);
+    }
     source = next;
-    navigation.updateHistory(undo.some(text => text !== source), redo.some(text => text !== source));
+    historyButtons();
     owned.setText(next);
     owned.touch();
-    if (redraw) draw();
+    if (drawNow) draw();
+    else if (rebased) redraw();
   }
   function history(forward: boolean) {
     if (canvasReadOnly.has(el)) return;
     stopText?.();
     const from = forward ? redo : undo, to = forward ? undo : redo;
-    let next = from.pop();
-    while (next === source) next = from.pop();
+    let item = from.pop(), next = item && stepText(item);
+    while (item && next === source) { item = from.pop(); next = item && stepText(item); }
     if (next === undefined) return;
-    to.push(source); changed(next, true); el.focus({ preventScroll: true });
+    to.push(step()); changed(next, true); el.focus({ preventScroll: true });
   }
   let refreshFrames = () => {};
   const stopEmbeds = settings.on((file, key) => {
@@ -120,7 +166,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     stopText?.();
     const nodes = Array.isArray(node) ? node : [node];
     if (!nodes.length) return;
-    undo.push(source); redo = [];
+    undo.push(step()); redo = [];
     selectAfterDraw = nodes[0].id; editAfterDraw = nodes.length === 1 && nodes[0].type === "text" && !nodes[0].text ? nodes[0].id : undefined;
     changed(editCanvas(source, [], undefined, nodes, edge ? [edge] : []), true);
     if (!(nodes.length === 1 && nodes[0].type === "text" && !nodes[0].text)) el.focus({ preventScroll: true });
@@ -145,8 +191,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   });
   const unregisterPresentation = registerPresentation(el, () => presentation.start());
   const openBoardMenu = (x: number, y: number) => cardActions.boardMenu(x, y, {
-    undo: undo.some(text => text !== source),
-    redo: redo.some(text => text !== source),
+    undo: undo.some(item => item.text !== source),
+    redo: redo.some(item => item.text !== source),
     apply: history,
   }, () => draw());
   const openCreateMenu = (box: { x: number; y: number; width: number; height: number }, at: { x: number; y: number }) =>
@@ -158,9 +204,12 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
       return;
     }
     const mine = ++loading;
-    let text: string;
-    try { text = await api.readNote(owned.path()); } catch { text = ""; }
-    if (gone || mine !== loading || owned.dirty) return;
+    // The page's guarded read (S1208 SK review r6, r7): it answers with the latest read of the
+    // board, read again if a save of this page landed while it was out.
+    const text = await new Promise<string>((resolve) => readBoard(owned.path(), resolve, () => resolve("")));
+    if (gone || mine !== loading) return;
+    if (owned.dirty) return;
+    owned.setBase(text);
     if (text === source && world.childElementCount) return;
     owned.drop();
     source = text; undo = []; redo = [];
@@ -173,6 +222,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     selectAfterDraw = editAfterDraw = undefined;
     let startEditor: (() => void) | undefined;
     const { nodes, edges } = readCanvas(source);
+    drawnNodes = new Map(nodes.map(n => [n.id, structuredClone(n)]));
+    drawnEdges = new Map(edges.map(e => [e.id, structuredClone(e)]));
     const bounds = boundsOf();
     const work = canvasWork(), bodies = canvasBodies(nodes, work, () => navigation.snapshot());
     refreshFrames = () => { if (!gone && mine === generation) bodies.recheck(); };
@@ -259,9 +310,12 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
         const edit = (_line?: number, refresh?: () => void) => {
           if (canvasReadOnly.has(el) || card.classList.contains("is-editing")) return;
           stopText?.(); card.classList.add("is-editing");
+          const session: Input = { id: node.id, edge: false, field: "label", start: node.label ?? "", value: () => label.textContent ?? "", stop: () => stopText?.(false), detached: false };
+          input = session;
           stopText = editCanvasLabel(label, (value, save) => {
             stopText = undefined; card.classList.remove("is-editing");
-            if (save && value !== node.label) { node.label = value; undo.push(source); redo = []; changed(editCanvas(source, [node])); }
+            if (endInput(session)) return;
+            if (save && value !== node.label) { node.label = value; undo.push(step()); redo = []; changed(editCanvas(source, [nodePatch(node)])); }
             if (save) { label.textContent = node.label ?? ""; refresh?.(); }
           });
         };
@@ -509,10 +563,14 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
           if (content.parentElement !== card) card.append(content);
           if (painted) { release(painted); painted = undefined; }
           let checkpoint = false;
+          const session: Input = { id: node.id, edge: false, field: "text", start: node.text ?? "", value: () => node.text ?? "", stop: () => stopText?.(false), detached: false };
+          input = session;
           stopText = editTextCard(card, content, node.text ?? "", cardHost, text => {
-            if (!checkpoint) { undo.push(source); redo = []; checkpoint = true; }
-            node.text = text; changed(editCanvas(source, [node]));
-          }, repaint => { stopText = undefined; title.textContent = canvasTitle(node); if (repaint) paint(node.text ?? ""); });
+            node.text = text;
+            if (session.detached) return;
+            if (!checkpoint) { undo.push(step()); redo = []; checkpoint = true; }
+            changed(editCanvas(source, [nodePatch(node)]));
+          }, repaint => { stopText = undefined; if (endInput(session)) return; title.textContent = canvasTitle(node); if (repaint) paint(node.text ?? ""); });
         };
         edits.set(node.id, edit);
         card.addEventListener("dblclick", event => {
@@ -579,9 +637,14 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
       bodies.changed(changed); edgeDrawing.changed(ids);
       navigation.loaded(boundsOf(), nodes);
     }, (nodes, deleted, changedEdges, deletedEdges, added = []) => {
-      const next = editCanvas(source, nodes, deleted, added, changedEdges, deletedEdges);
-      if (next === source) return;
-      undo.push(source); redo = [];
+      // A new edge or a reconnect to a card another writer deleted meanwhile is not saved (editCanvas).
+      const next = editCanvas(source, nodes.map(nodePatch), deleted, added, changedEdges?.map(edgePatch), deletedEdges);
+      // An edge left out that way is drawn no more.
+      let cards: Set<string> | null = null;
+      try { const list = JSON.parse(next)?.nodes; if (Array.isArray(list)) cards = new Set<string>(list.flatMap((n: CanvasNode | null) => n?.id ? [n.id] : [])); } catch { cards = null; }
+      const left = !!cards && (changedEdges ?? []).some(edge => !cards!.has(edge.fromNode) || !cards!.has(edge.toNode));
+      if (next === source) { if (left) redraw(); return; }
+      undo.push(step()); redo = [];
       if (nodes.length) edgeDrawing.settle();
       for (const edge of changedEdges ?? []) {
         const existing = edges.find(item => item.id === edge.id);
@@ -589,7 +652,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
         edgeDrawing.update(existing ?? edge);
       }
       if (added.length) { selectAfterDraw = added[0].id; editAfterDraw = added[0].id; }
-      changed(next, !!deleted?.size || !!deletedEdges?.size || !!added.length);
+      changed(next, !!deleted?.size || !!deletedEdges?.size || !!added.length || left, deletedEdges && new Set(deletedEdges));
     }, previewEdge, cardActions.connect, history, nodes => navigation.zoomTo(nodes), (item, refresh) => {
       if (!("fromNode" in item)) { edits.get(item.id)?.(undefined, refresh); return; }
       if (canvasReadOnly.has(el)) return;
@@ -600,12 +663,15 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
       record.label = label; world.append(label); edgeDrawing.place(record);
       label.textContent = item.label ?? "";
       label.setAttribute("aria-label", "Edge label");
+      const session: Input = { id: item.id, edge: true, field: "label", start: item.label ?? "", value: () => label.textContent ?? "", stop: () => stopText?.(false), detached: false };
+      input = session;
       stopText = editCanvasLabel(label, (value, save) => {
         stopText = undefined;
+        if (endInput(session)) return;
         if (save) {
           if (value !== item.label) {
-            item.label = value; undo.push(source); redo = [];
-            changed(editCanvas(source, [], undefined, [], [item]));
+            item.label = value; undo.push(step()); redo = [];
+            changed(editCanvas(source, [], undefined, [], [edgePatch(item)]));
           }
           edgeDrawing.update(item); refresh();
         }
@@ -622,7 +688,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     if (cancelAutoEdit !== mine) startEditor?.();
     function boundsOf() { return nodes.length ? { left: Math.min(...nodes.map(n => n.x)), top: Math.min(...nodes.map(n => n.y)), right: Math.max(...nodes.map(n => n.x + n.width)), bottom: Math.max(...nodes.map(n => n.y + n.height)) } : { left: 0, top: 0, right: 0, bottom: 0 }; }
     navigation.loaded(bounds, nodes);
-    navigation.updateHistory(undo.some(text => text !== source), redo.some(text => text !== source));
+    navigation.updateHistory(undo.some(item => item.text !== source), redo.some(item => item.text !== source));
   }
   // Large-board construction yields, but Escape/board Undo must not disappear
   // into that interval. A new empty card's editor is installed before yielding.
@@ -633,9 +699,136 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   }, true);
   const flush = () => { void save(); };
   window.addEventListener("beforeunload", flush);
+  // A file or folder moved: the board's file cards follow it, undo and redo included (S1208 SK).
+  // The shared unsaved text is changed once, by the move (pending.ts); this view only follows in
+  // its own model, in the same turn, so it never edits for the move. Under an open card editor or
+  // a pointer gesture the model changes at once and the board is redrawn once it ends: an edit
+  // made meanwhile saves only its own fields onto the moved board.
+  let pointing = false, redrawLater = false;
+  const busy = () => pointing || !!stopText;
+  function redraw() { if (busy()) redrawLater = true; else void draw(); }
+  const idle = new AbortController();
+  const settle = () => queueMicrotask(() => { if (redrawLater && !busy() && !gone) { redrawLater = false; void draw(); } });
+  el.addEventListener("pointerdown", () => { pointing = true; }, { capture: true, signal: idle.signal });
+  for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => { pointing = false; settle(); }, { capture: true, signal: idle.signal });
+  for (const type of ["keyup", "focusout"]) el.addEventListener(type, settle, { capture: true, signal: idle.signal });
+  function historyButtons() { navigation.updateHistory(undo.some(item => item.text !== source), redo.some(item => item.text !== source)); }
+  // The board and its steps take a move now; a step taken later already has it.
+  const follow = (change: (text: string) => string | null) => {
+    moves.push(change);
+    const next = change(source);
+    if (next === null || next === source) return;
+    source = next;
+    historyButtons();
+    redraw();
+  };
+  const untrack = trackCanvas({
+    get path() { return owned.path(); },
+    save: async () => { await save(); },
+    move: follow,
+    replace(text, before) {
+      if (text === source) return;
+      source = text; undo = []; redo = [];
+      keepLostInput(text, before);
+      historyButtons();
+      redraw();
+    },
+  });
+  // The board changed under an open editor (from disk, a sibling's save or a sibling's unsaved
+  // edit): when its card or field changed, the input is kept and the editor closes. Returns the
+  // editor it closed.
+  function keepLostInput(text: string, before: string | null): Input | null {
+    const session = input;
+    if (!session || session.detached || !inputLost(session, text, before)) return null;
+    keepInput(session, text);
+    return session;
+  }
+  // `text` with the editor's field as `from` has it: a field another split changed stays theirs.
+  function withField(text: string, session: Input, from: string): string {
+    let value: unknown;
+    try { value = (JSON.parse(from)?.[session.edge ? "edges" : "nodes"] ?? []).find((item: { id?: string } | null) => item?.id === session.id)?.[session.field]; } catch { return text; }
+    if (value === undefined && !session.edge && session.field === "text") return text;
+    const patch = { id: session.id, [session.field]: typeof value === "string" ? value : "" };
+    return session.edge ? editCanvas(text, [], undefined, [], [patch as unknown as CanvasEdge]) : editCanvas(text, [patch as unknown as CanvasNode]);
+  }
+  // An open editor's field on the board from disk (S1208 SK review r4): lost when its card or edge
+  // is gone, or when the other writer changed that field (compared with the board before).
+  function inputLost(session: Input, text: string, before: string | null): boolean {
+    const find = (board: string | null) => {
+      if (board === null) return undefined;
+      try { const list = JSON.parse(board)?.[session.edge ? "edges" : "nodes"]; return Array.isArray(list) ? list.find((item: { id?: string } | null) => item?.id === session.id) ?? null : null; }
+      catch { return null; }
+    };
+    const now = find(text);
+    if (!now) return true;
+    const was = find(before);
+    return (now[session.field] ?? "") !== (was ? was[session.field] ?? "" : session.start);
+  }
+  // The board from disk with the editor's input put back on its card or edge (re-added, with any
+  // card an edge needs, when another writer removed it): what the conflicted copy keeps.
+  function withInput(session: Input, text: string): string {
+    const value = session.value();
+    const has = (id: string) => { try { return (JSON.parse(text)?.nodes ?? []).some((n: CanvasNode | null) => n?.id === id); } catch { return false; } };
+    if (!session.edge) {
+      if (has(session.id)) return editCanvas(text, [{ id: session.id, [session.field]: value } as unknown as CanvasNode]);
+      const node = drawnNodes.get(session.id);
+      return node ? editCanvas(text, [], undefined, [{ ...structuredClone(node), [session.field]: value }]) : text;
+    }
+    const edge = drawnEdges.get(session.id);
+    if (!edge) return text;
+    const ends = [...new Set([edge.fromNode, edge.toNode])].filter(id => !has(id)).map(id => drawnNodes.get(id)).filter((n): n is CanvasNode => !!n).map(n => structuredClone(n));
+    return editCanvas(ends.length ? editCanvas(text, [], undefined, ends) : text, [], undefined, [], [{ ...structuredClone(edge), label: value }]);
+  }
+  // Keep what the editor holds in a copy, then close it at once (S1208 SK review r6), so nothing
+  // typed later is outside the copy. Nothing typed: it just closes, and the board shows the other
+  // writer's version. A copy whose record storage refused is held like an unsaved write until
+  // its create lands.
+  function keepInput(session: Input, text: string) {
+    if (session.value() === session.start) { session.stop(); return; }
+    session.detached = true;
+    const kept = keepCanvasCopy(ws, owned.path(), withInput(session, text));
+    if (kept !== true) holdKept(kept);
+    session.stop();
+  }
+  // A copy of an editor's input that is not journaled is held like an unsaved write until its
+  // create lands (S1208 SK review r5): a quit or a vault switch waits for it, and a failed one
+  // stops them, as a failed save does.
+  function holdKept(kept: Promise<boolean>) {
+    const at = owned.path();
+    void holdCanvasWrite(at, kept.then((ok) => { if (!ok) throw new Error(`Could not keep the edits of ${at} in a copy`); })).catch((err) => console.warn(err));
+  }
+  // An editor closed: true when its input went into a copy, not onto the board; the caller then
+  // commits nothing. Before a commit, the editor is checked against the page's board, which
+  // another split's unsaved edit may have changed since this view drew (S1208 SK review r6): a
+  // label whose card or edge that split removed, or whose label it changed, is kept as a copy,
+  // and this view takes the page's board.
+  function endInput(session: Input): boolean {
+    if (input === session) input = null;
+    if (session.detached) { redraw(); return true; }
+    const shared = !rebasing && owned.dirty ? owned.text() : source;
+    if (shared === source || !inputLost(session, shared, source)) return false;
+    session.detached = true;
+    if (session.value() !== session.start) {
+      const kept = keepCanvasCopy(ws, owned.path(), withInput(session, shared));
+      if (kept !== true) holdKept(kept);
+    }
+    const before = source;
+    source = shared;
+    takeShared(before, shared);
+    redraw();
+    return true;
+  }
+  // This view's history takes another split's unsaved edit too (S1208 SK review r6): an undo or
+  // redo then reverses only what this view did, not that split's work.
+  function takeShared(before: string, shared: string) {
+    for (const item of [...undo, ...redo]) { item.text = rebaseCanvas(before, shared, stepText(item)); item.seen = moves.length; }
+    historyButtons();
+  }
+  // Another writer changed the board: read it and compare (pending.ts checkBoard).
   const unwatch = ws.vault.onModified(changedPath => {
-    deliverForeignChange(changedPath === owned.path(), owned.echoing, () => owned.drop(), () => { void load(); });
+    if (changedPath !== owned.path() || owned.echoing || !pageOwnsDisk()) return;
+    checkBoard(changedPath);
   });
   void load();
-  return { el, dispose() { gone = true; presentation.dispose(); unregisterPresentation(); flush(); owned.detach(); window.removeEventListener("beforeunload", flush); navigation.dispose(); cardActions.dispose(); unwatch(); stopEmbeds(); clear(); el.remove(); } };
+  return { el, dispose() { gone = true; untrack(); idle.abort(); presentation.dispose(); unregisterPresentation(); flush(); owned.detach(); window.removeEventListener("beforeunload", flush); navigation.dispose(); cardActions.dispose(); unwatch(); stopEmbeds(); clear(); el.remove(); } };
 }

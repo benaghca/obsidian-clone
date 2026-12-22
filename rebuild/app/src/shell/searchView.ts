@@ -10,7 +10,7 @@ import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
 import { icon, moreOptionsGlyph } from "./icons";
-import { showMenu, type MenuEntry } from "./menu";
+import { composing, showMenu, type MenuEntry } from "./menu";
 import { searchReader, searchResults, type SearchRequest } from "./searchRead";
 import { explainQuery, highlightsOf, parseQuery, regexNotice, spansOf } from "./searchQuery";
 
@@ -236,6 +236,14 @@ export function createSearchView(ws: Workspace): { el: HTMLElement; search(query
     void run();
   }
   input.addEventListener("input", () => void run());
+  // Escape leaves the field for the note and keeps the query and its results, so a search is not
+  // lost by a stray key (<input type="search"> clears itself on Escape). The clear button clears.
+  input.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || composing(e) || e.defaultPrevented || document.querySelector(".menu")) return;
+    e.preventDefault();
+    if (ws.active.path) ws.view.focus();
+    else input.blur();
+  });
 
   const el = h(
     "div",

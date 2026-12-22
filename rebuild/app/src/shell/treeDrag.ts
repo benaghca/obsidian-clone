@@ -1,7 +1,7 @@
 // Explorer moves use the tab drag's threshold/ghost and the shared pointer
 // driver. Measure rows at drag start, then only again after auto-expansion;
 // scrolling changes their offset, not their measured content coordinates.
-import type { EditorView } from "@codemirror/view";
+import { BlockType, type EditorView } from "@codemirror/view";
 import type { FileEntry } from "../api";
 import { moveFile } from "../fileOps";
 import { fileName, isUnder, noteName, parentDir } from "../paths";
@@ -33,6 +33,15 @@ function editorUnder(ws: Workspace, x: number, y: number): EditorView | null {
     if (view.dom === dom && ws.editors.pathOf(view)) return view;
   }
   return null;
+}
+
+/** Whether the pointer is over an embed drawn in the note, or a block drawn in place of source lines (a table). */
+function overDrawnBlock(view: EditorView, x: number, y: number): boolean {
+  const el = document.elementFromPoint(x, y);
+  if (el?.closest(".internal-embed") && view.contentDOM.contains(el)) return true;
+  const at = y - view.documentTop;
+  const block = view.elementAtHeight(at);
+  return block.type === BlockType.WidgetRange && at >= block.top && at < block.bottom;
 }
 
 export function startTreeDrag(
@@ -101,8 +110,11 @@ export function startTreeDrag(
         destination.textContent = "";
       }
       dropView = view;
-      const pos = view.posAtCoords({ x, y }, false);
-      if (pos != null && pos !== dropAt) {
+      // Over a drawn block (an embed, a table, a callout) the nearest place is the start of its source: the
+      // link would be glued onto the embed's line. Obsidian takes no drop there; nor does this (S1208 SS).
+      const pos = overDrawnBlock(view, x, y) ? null : view.posAtCoords({ x, y }, false);
+      if (pos == null) dropAt = -1;
+      else if (pos !== dropAt) {
         dropAt = pos;
         view.dispatch({ selection: { anchor: pos }, userEvent: "select" });
         if (!tookFocus) {

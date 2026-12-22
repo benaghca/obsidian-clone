@@ -167,6 +167,17 @@ export class NoteEditors {
   private pane(group: Group): Pane {
     return kept(this.panes, group, () => {
       const view = new EditorView({ dispatchTransactions: (trs, v) => this.dispatch(trs, v) });
+      // A note in Reading view is focused without scrolling. WebKitGTK's user agent says
+      // "Version/60.5", so CodeMirror's Safari 26 workaround never passes preventScroll: it focuses
+      // plainly and restores the scroll, and WebKit then scrolls the content's top edge to the top
+      // a moment later, hiding the inline title of every note opened in Reading view (S1208 SK).
+      // Editable content keeps CodeMirror's own focus: the browser scrolls to its caret, which the
+      // view keeps in sight.
+      const focus = view.focus.bind(view);
+      view.focus = () => {
+        if (!view.contentDOM.isContentEditable && document.activeElement !== view.contentDOM) view.contentDOM.focus({ preventScroll: true });
+        focus();
+      };
       const pane = { group, view, scroller: null, tab: null, path: null };
       this.paneOfView.set(view, pane);
       return pane;

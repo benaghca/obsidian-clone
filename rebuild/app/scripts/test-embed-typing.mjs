@@ -241,7 +241,8 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await press('Escape');
   await click('.cm-content .cm-line:last-child');
   await press('End');
-  await stillTyping(`intro\n\n| a | b |\n| --- | --- |\n| x | y ![[Broken.pdf]] |\n\nend${steady}|`, 'typed in a table cell');
+  // Leaving the edited cell re-pads the table (S1208 SS), as Tab and Enter do.
+  await stillTyping(`intro\n\n| a   | b                 |\n| --- | ----------------- |\n| x   | y ![[Broken.pdf]] |\n\nend${steady}|`, 'typed in a table cell');
   check(await count('.cm-content table .pdf-embed .pdf-embed-hold') === 1, 'typed in a table cell: Broken.pdf waits in its box inside the table');
   await reset('intro\n\n> [!note] Box\n> body\n\nend');
   check(await wait('.cm-content .callout'), 'the callout is drawn');
@@ -453,7 +454,7 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await press('End');
   await click('.cm-content > .cm-line:last-child');
   await press('End');
-  await stillTyping(`intro\n\n| a | b |\n| --- | --- |\n| x | y ![scan](Broken.pdf 'Scan') |\n\nend${steady}|`, "![scan](Broken.pdf 'Scan') typed in a table cell");
+  await stillTyping(`intro\n\n| a   | b                            |\n| --- | ---------------------------- |\n| x   | y ![scan](Broken.pdf 'Scan') |\n\nend${steady}|`, "![scan](Broken.pdf 'Scan') typed in a table cell");
   check(await count('.cm-content table .pdf-embed .pdf-embed-hold') === 1, "![scan](Broken.pdf 'Scan') typed in a table cell: it waits in its box inside the table");
   // Pasted into a cell, then the cell left: the table paints it straight away.
   await reset('intro\n\n| a | b |\n| --- | --- |\n| x | y |\n\nend');
@@ -466,7 +467,7 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await press('Escape');
   await click('.cm-content > .cm-line:last-child');
   await press('End');
-  await stillTyping(`intro\n\n| a | b |\n| --- | --- |\n| x | y ![scan](Broken.pdf 'Scan') |\n\nend${steady}|`, "![scan](Broken.pdf 'Scan') pasted into a table cell");
+  await stillTyping(`intro\n\n| a   | b                            |\n| --- | ---------------------------- |\n| x   | y ![scan](Broken.pdf 'Scan') |\n\nend${steady}|`, "![scan](Broken.pdf 'Scan') pasted into a table cell");
   check(await count('.cm-content table .pdf-embed .pdf-embed-hold') === 1, "![scan](Broken.pdf 'Scan') pasted into a table cell: it waits in its box inside the table");
   // Pasted at the end of a callout's body with a paragraph after it, the caret ending outside the
   // callout: the callout paints it straight away.

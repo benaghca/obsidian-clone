@@ -33,14 +33,14 @@ import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { refreshPropertyTypes } from "./editor/properties";
-import { fileSettings, keepConflictCopy, newNote } from "./fileOps";
+import { fileSettings, followBoardMove, keepCanvasCopy, keepConflictCopy, newNote } from "./fileOps";
 import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
 import { installVaultSwitch, savesPending } from "./vaultSwitch";
 import { onPageRegainsDisk, pageOwnsDisk, setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
-import { discardHandoff, replayHandoff, retargetHandoff, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
+import { discardHandoff, keepSettingsInMemory, replayHandoff, retargetHandoff, setBoardCopier, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
 import { linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
 import { noteBacklinks, VaultMoved } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
@@ -53,6 +53,7 @@ import { type SettingsFile, settings } from "./settings/store";
 import { preloadKinds, warmHeavyViews } from "./viewLoad";
 import { isRecoveryOpen } from "./fileRecovery/modal";
 import { confirmDialog, isConfirmOpen } from "./shell/confirm";
+import { askFirstVault } from "./shell/folderPrompt";
 import { installTooltips, h, iconButton } from "./shell/dom";
 import { icon, type IconName } from "./shell/icons";
 import { installHoverPreviews } from "./shell/hoverPreview";
@@ -79,6 +80,7 @@ import { Workspace } from "./workspace";
 const ws = new Workspace();
 setDirtyCapture(() => [...ws.editors.snapshot(), ...snapshotCanvases(), ...snapshotDrawings()]);
 setConfigCapture(() => settings.pendingText());
+setBoardCopier((path, text) => keepCanvasCopy(ws, path, text));
 // A queued save or a link update that met a newer version on disk with the same lines changed:
 // the other version is kept as a copy the explorer shows, and the user is told where.
 setConflictCopier(async (path, text) => {
@@ -624,7 +626,8 @@ if (isTauri) {
       discardHandoff(sourceVault(), under);
     },
     epoch: () => ws.vault.fileEpoch(),
-    async moved(_from, _to, swap, epoch) {
+    async moved(from, to, swap, epoch) {
+      followBoardMove(from, to);
       await ws.followMove(swap, epoch);
     },
     async removed(under, epoch) {
@@ -637,11 +640,14 @@ window.addEventListener("beforeunload", () => {
   void flushOpenSaves(() => ws.editors.flush());
 });
 
-await ws.vault.open(!!popoutNote);
+await ws.vault.open(!!popoutNote, askFirstVault);
 if (ws.vault.path) {
   setBackendRoot(ws.vault.path);
   setPageVault(ws.vault.path);
   rememberVault({ path: ws.vault.path, name: ws.vault.name });
+} else if (isTauri) {
+  // No vault (the first launch was dismissed): settings live in this window's memory only.
+  keepSettingsInMemory(() => notice(["No vault is open, so this setting applies to this window only and is not saved. Settings are kept in a vault: open or create one from the vault menu at the bottom of the sidebar."]));
 }
 await replayHandoff();
 // The vault's own settings (its .grove folder) before the first note shows.

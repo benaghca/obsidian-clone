@@ -4,6 +4,12 @@
 .cm-content {
   font-family: var(--font-text);
 }
+/* Wrapped text takes the pane's measure. CodeMirror lets the content shrink but keeps its
+   minimum at its widest block's: the Properties block's number field alone (an input's own
+   width) held a 270px pane's lines at 358px, cut off under a sideways scrollbar. */
+.cm-content.cm-lineWrapping {
+  min-width: 0;
+}
 
 /* Inline spans cover Reading view's words, leaving the surrounding space alone. */
 .is-reading-mode .cm-reading-text {

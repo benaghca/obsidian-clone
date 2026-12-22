@@ -157,7 +157,9 @@ export const keyButton = (icon: SVGElement, label: string, onPress: (e: MouseEve
   pressable(h("div", { class: `clickable-icon ${cls}`.trim(), "aria-label": label, role: "button" }, icon), onPress);
 
 const TIP_DELAY = 300;
-const TIP_TARGET = ".clickable-icon[aria-label], .workspace-tab-header-inner-close-button[aria-label], .workspace-tab-header-status-icon[aria-label], .status-bar-item.mod-clickable[aria-label], .copy-code-button[aria-label], .code-block-flair[aria-label], .cm-foldPlaceholder[aria-label]";
+const TIP_TARGET = ".clickable-icon[aria-label], .workspace-tab-header-inner-close-button[aria-label], .workspace-tab-header-status-icon[aria-label], .status-bar-item.mod-clickable[aria-label], .copy-code-button[aria-label], .code-block-flair[aria-label], .cm-foldPlaceholder[aria-label], .bases-toolbar-actions button[aria-label]";
+/** A base toolbar's action names itself while its label shows; only its icon (a narrow pane, an embed) needs the tip. */
+const labelShown = (el: HTMLElement) => el.matches(".bases-toolbar-actions button") && getComputedStyle(el).fontSize !== "0px";
 
 /** One delayed tooltip for labelled controls. It appears after a short wait, with no fade. */
 export function installTooltips() {
@@ -175,7 +177,7 @@ export function installTooltips() {
     const next = (event.target as Element).closest<HTMLElement>(TIP_TARGET);
     if (next === owner) return;
     close();
-    if (!next?.getAttribute("aria-label") || event.buttons) return;
+    if (!next?.getAttribute("aria-label") || event.buttons || labelShown(next)) return;
     owner = next;
     listening = new AbortController();
     const options = { capture: true, signal: listening.signal };

@@ -157,5 +157,39 @@ export const Comment: MarkdownConfig = {
   ],
 };
 
+/** Whether `text` holds a pipe that is not escaped. */
+function hasPipe(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === PIPE) return true;
+    if (text[i] === "\\") i++;
+  }
+  return false;
+}
+const leadingPipe = (text: string) => text.trimStart().charCodeAt(0) === PIPE;
+
+/**
+ * Where a table ends, as Obsidian draws it: GFM takes every line up to a blank one as a row, but in
+ * Obsidian a line typed right under a table with no pipe in it is a paragraph, and so is a line with no
+ * leading pipe under a header that has one ("3 | 4" under "| x | y |"). Only a table past its delimiter
+ * row is ended: the GFM table parser holds the rows it has parsed so far.
+ *
+ * Not the other way round (SW review r1): under a header with no leading pipe, a row that starts with
+ * one stays a row, as in GFM. Emptying a row's first cell in the table editor writes just that, " | 2"
+ * or "| 2", and the row (with the cell being edited) must not drop out of the table. The editor never
+ * takes a row's leading pipe away: it writes rows with outer pipes and only ever adds them.
+ */
+export const TableEnd: MarkdownConfig = {
+  parseBlock: [
+    {
+      name: "TableEnd",
+      endLeaf(_cx: BlockContext, line: Line, leaf) {
+        if (!leaf.parsers.some((p) => Array.isArray((p as { rows?: unknown }).rows))) return false;
+        const text = line.text.slice(line.pos);
+        return !hasPipe(text) || (leadingPipe(leaf.content) && !leadingPipe(text));
+      },
+    },
+  ],
+};
+
 /** Markdown with every extension above: the notes' language, in the editor and in rendered embeds. */
-export const markdownSyntax = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag, Highlight, Comment, MarkerStyles, FootnoteSyntax, MathSyntax], addKeymap: false, pasteURLAsLink: false });
+export const markdownSyntax = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag, Highlight, Comment, MarkerStyles, FootnoteSyntax, MathSyntax, TableEnd], addKeymap: false, pasteURLAsLink: false });

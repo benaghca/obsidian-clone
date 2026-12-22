@@ -52,7 +52,13 @@ function setup(hit?: { closest: (selector: string) => unknown; contains: () => b
     live.push(typeof options === "object" ? options.signal : undefined);
     add(type, fn, options);
   };
-  const win = { setTimeout, addEventListener: (_type: string, _fn: unknown, options?: AddEventListenerOptions) => { live.push(options?.signal); } };
+  // The window gets keys first (its capture phase), as in a page; its listeners count too.
+  const win = Object.assign(new EventTarget(), { setTimeout });
+  const addOnWindow = win.addEventListener.bind(win);
+  win.addEventListener = (type: string, fn: EventListenerOrEventListenerObject | null, options?: AddEventListenerOptions | boolean) => {
+    live.push(typeof options === "object" ? options.signal : undefined);
+    addOnWindow(type, fn, options);
+  };
   listeners = () => live.filter((signal) => !signal?.aborted).length;
   const rect = { x: 100, y: 100, left: 100, top: 100, bottom: 120 };
   const link = { dataset: { href: "Note" }, getBoundingClientRect: () => rect };
@@ -69,11 +75,15 @@ function setup(hit?: { closest: (selector: string) => unknown; contains: () => b
   const ws = { view: source, resolve: resolveSpy, vault: { files: [] }, embeds: {}, editors: { pathOf: () => "Source.md" }, on: () => () => {} };
   installHoverPreviews(ws as unknown as Workspace);
   const event = (type: string, props = {}) => {
-    const e = new Event(type);
-    const { target = el, ...attributes } = props as { target?: unknown };
-    Object.defineProperty(e, "target", { value: target });
-    Object.assign(e, { ctrlKey: true, pointerType: "mouse", clientX: 120, clientY: 110, buttons: 0, ...attributes });
-    doc.dispatchEvent(e);
+    const make = () => {
+      const e = new Event(type);
+      const { target = el, ...attributes } = props as { target?: unknown };
+      Object.defineProperty(e, "target", { value: target });
+      Object.assign(e, { ctrlKey: true, pointerType: "mouse", clientX: 120, clientY: 110, buttons: 0, ...attributes });
+      return e;
+    };
+    if (type === "keydown") win.dispatchEvent(make());
+    doc.dispatchEvent(make());
   };
   return event;
 }

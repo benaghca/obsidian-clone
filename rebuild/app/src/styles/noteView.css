@@ -72,6 +72,11 @@
   .view-content {
     padding: 0 8px;
   }
+  /* A table's strip reaches into the side margins only as far as they go. */
+  .view-content .cm-table-widget {
+    margin-inline: -8px;
+    padding-inline: 8px;
+  }
   .inline-title {
     font-size: var(--h2-size);
   }
