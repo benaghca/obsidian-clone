@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r32 (what each review changed is under "Review r1 fixes" to "Review r32 fixes").
+As of review r33 (what each review changed is under "Review r1 fixes" to "Review r33 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -148,9 +148,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r32:
-- **App source:** `dateTyping.ts` +785 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +40/-3, `propertiesView.ts` +4/-1, `main.ts` +9/-5, `bases/cells.ts` +184/-13, `editGate.ts` +12/-6, `vaultWrite.ts` +304/-34, `vaultRoot.ts` +9, `quitFlush.ts` +12/-1.
-- **Tests:** `dateTyping.test.ts` +1546 (new), `test-s1208-ry.mjs` +791 (new), `bases/cells.test.ts` +901 (new), `saveLoss.test.ts` +22/-1, `saveBoundary.test.ts` +4/-2, `real-app-date.sh` +782 (new).
+Against `c6fd9f4`, after review r33:
+- **App source:** `dateTyping.ts` +785 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +40/-3, `propertiesView.ts` +4/-1, `main.ts` +9/-5, `bases/cells.ts` +184/-13, `editGate.ts` +12/-6, `vaultWrite.ts` +494/-80, `handoffStore.ts` +9/-3, `vaultRoot.ts` +9, `quitFlush.ts` +12/-1.
+- **Tests:** `dateTyping.test.ts` +1546 (new), `test-s1208-ry.mjs` +791 (new), `bases/cells.test.ts` +1124 (new), `saveLoss.test.ts` +22/-1, `saveBoundary.test.ts` +4/-2, `real-app-date.sh` +782 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -180,7 +180,7 @@ Against `c6fd9f4`, after review r32:
 - **Clearing every part clears the property,** as a native empty field does. One part left blank keeps the date.
 - **Digits typed natively in the last part roll within it,** as WebKitGTK's own field does. Grove takes over only once the part is full: after a 6 in the seconds no digit fits, so the 9 is Grove's and makes 69, refused.
 - **The headless Chromium test reads notes through the browser mock backend,** not files on disk: there is no disk there. The WebKitGTK script reads the files. Since r3 it tells a missing line from an empty value.
-- **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked. Since r23 a cell's write is tracked work the close waits for, and a read-only field (a file timestamp) is left to the field (see "Review r23 fixes"). Since r24 cells' writes to one note go one at a time. Since r25 each is bound to the vault that accepted it and follows a rename of its note, and edits the text still queued for the note, if any (see "Review r25 fixes"). Since r26 only a queued text no later write has passed, and each write is made over the text it started from, merged onto the note if another window changed it; a read refused during a switch is retried at a growing pause (see "Review r26 fixes"). Since r28 a change made from a queued text takes its place in the queue and the queue's replay sends it, after any replay of the note still out; whenever the note's state changed before the change commits, the value is set again on what is there now, and an editor that opened the note meanwhile reloads it (see "Review r28 fixes"). Since r29 a retry whose property was changed elsewhere to another value reports a conflict instead of writing over it; an open editor takes the written text itself, and the next cell write waits for that; a replay out follows a move and stops on a delete (see "Review r29 fixes"). Since r30 a replay out is found at its path now: a later write there waits for it, and its landing reaches the editor at the path it wrote. A delete retires its record at once, and a move rewrites that record to the new path (see "Review r30 fixes"). Since r31 a note queued at the old name meanwhile gets a key of its own, and a cell change to a note open in this window waits for a replay out there (see "Review r31 fixes"). Since r32 a move's refused rewrite of a replay's record is retried by each commit, which reports failure until it is made, and an editor's own save (typing in Properties too) waits for a replay out at its note (see "Review r32 fixes").
+- **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked. Since r23 a cell's write is tracked work the close waits for, and a read-only field (a file timestamp) is left to the field (see "Review r23 fixes"). Since r24 cells' writes to one note go one at a time. Since r25 each is bound to the vault that accepted it and follows a rename of its note, and edits the text still queued for the note, if any (see "Review r25 fixes"). Since r26 only a queued text no later write has passed, and each write is made over the text it started from, merged onto the note if another window changed it; a read refused during a switch is retried at a growing pause (see "Review r26 fixes"). Since r28 a change made from a queued text takes its place in the queue and the queue's replay sends it, after any replay of the note still out; whenever the note's state changed before the change commits, the value is set again on what is there now, and an editor that opened the note meanwhile reloads it (see "Review r28 fixes"). Since r29 a retry whose property was changed elsewhere to another value reports a conflict instead of writing over it; an open editor takes the written text itself, and the next cell write waits for that; a replay out follows a move and stops on a delete (see "Review r29 fixes"). Since r30 a replay out is found at its path now: a later write there waits for it, and its landing reaches the editor at the path it wrote. A delete retires its record at once, and a move rewrites that record to the new path (see "Review r30 fixes"). Since r31 a note queued at the old name meanwhile gets a key of its own, and a cell change to a note open in this window waits for a replay out there (see "Review r31 fixes"). Since r32 a move's refused rewrite of a replay's record is retried by each commit, which reports failure until it is made, and an editor's own save (typing in Properties too) waits for a replay out at its note (see "Review r32 fixes"). Since r33 storage that can't be had, or a key that can't be read, counts as a failure, never as an absent record, on every path that moves, retires or loads a record; a record whose write landed but whose read-back failed is still recognized as its own; and a delete's retirement that fails is owed (see "Review r33 fixes").
 - **A part left wrong by a draft handed to the field is set only by a change.** The field shows a blank part filled in (AM from the clock, say). Pressing the AM/PM it already shows changes nothing and sends nothing, so the part stays wrong and leaving goes back to the date saved before; the other letter, Up or a click on it then a letter does set it. This needs a draft with a blank part and then a change the field makes itself, which WebKitGTK's didn't for Page Up.
 - **A part cleared in the field and typed again to the very digits it had** is the part the field is on, when that is known (Right to it after a handoff, say). After a click it isn't, and the keys are played from each part the field might be on (below): with 5 in the day and in the minutes, the day set again is right in one way and left as it was in the other, so it stays wrong and leaving goes back. An AM/PM letter needs no such guess: only AM/PM takes a letter.
 - **Digits typed while the field has no value, in a part not known,** are checked by playing the keys over the value before them, not by seeing the part they went into. So:
@@ -1832,4 +1832,86 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - `test-bases-card-links` failed in the chain, timing out waiting for "List embedded: a notice when the found note cannot be loaded". Alone it passed all 112 checks, twice, on this tree. That check is about loading a note, which this round doesn't touch.
 - The catch's commit was added after the chain. Rerun on the final tree: tsc, `vitest run`, the cell tests, the A/B, `test-s1208-ry.mjs` (51 checks) and `real-app-date.sh`, all as above.
 - **`real-app-date.sh`:** all 133 checks pass (`/tmp/grove-s1208-ry-app.kpSfls`).
+- Screenshots the runs rewrote were restored.
+
+## Review r33 fixes (Codex, 37cb26d9: FAIL)
+
+**What changed (`vaultWrite.ts`, `handoffStore.ts`):**
+- **Storage that can't be had isn't a key holding nothing:** `storeFlightPath` (a moved replay's record rewrite), `retireKey` and `moveRecord` now treat `storage()` returning null as a failure. That covers the getter throwing and storage missing. A key that can't be read is a failure too, kept apart from a read that finds nothing.
+  - Before, `storeFlightPath` read null as an absent key and cleared its retry mark. The first commit then failed, but the next one, after storage came back, skipped the unmarked replay and succeeded with its record still naming Pair.md.
+- **One mark for a record that may name an old path (`stalePath`):** this replaces r32's `Flight.unstored`. A job joins when a move begins, for a replay out or a queued job of any kind, and leaves only when a write of its record is confirmed by reading it back.
+  - A replay out: each commit rewrites it in place (`storeFlightPath`), only while its key holds its own text. A key that reads as empty has nothing of it to replay, so the mark goes.
+  - A queued job on this page's own keys: each commit's put rewrites it.
+  - A queued job on another page's key, or a legacy blob's note: each commit makes its move again (`restage`, `moveNoteRecord`).
+  - While any job is marked, the commit (`persistOwn`, so `preserveAccepted` and each queued write's commit) returns false.
+  - A queued note whose move wasn't confirmed and that a flush then sends keeps its mark as a replay. Before, nothing marked it: the move of a queued note with storage unavailable, then its replay going out, left a record of the old name that no commit fixed.
+- **A write taken whose read-back throws stays the job's own (`tried`, `ownedNow`, `ourTexts`):** `ownItem` remembers the exact text it tried, `movedFrom` entries included, per job and key, until a confirmed write of that job replaces it.
+  - Each check of what a job owns (a replay's rewrite, `moveRecord`, a landing's acknowledgement, a cell change taking a queued record's place, a bytes replacement superseding another) takes such a text as the job's once storage shows it holds it.
+  - Each retirement (landing, a replay's drop, a bytes landing, a superseded snapshot) also retires it as one of the job's own texts (with `prior`). That works without a commit in between, and while reads still fail it is owed.
+  - Unrelated payloads are left alone: only the exact texts the job wrote count.
+- **A delete's retirement owed when storage fails (`discardRecord`):** a queued job's record on a delete goes whatever its key holds, as before. But storage unavailable, an unreadable key, or a refused removal now leave the retirement owed, with every text of the job's the key may hold, so the note is pending and each flush and commit tries again.
+  - Before, an unreadable key counted as nothing to retire, and a refused one was ignored. This page's own keys were only cleaned by a later commit's sweep, so a restart before it replayed the deleted note at its old name. Another page's key was never cleaned.
+- **A destination snapshot superseding a moved queued note:** that retirement is now owed when not settled, as above, instead of ignored.
+- **A key list that stops part way (`storedKeys(disk, listed)`):** the commit's sweep can't show that nothing is left to go, so the commit fails.
+- **A load whose list stops part way, or one of whose records can't be read:** nothing is loaded, and every record stays for the next load. Before, an unreadable record was skipped. If it was the one that names another as moved (a rename whose old record storage wouldn't remove), the old record loaded and replayed at the old name.
+- **Reads that threw out of the commit:** `releaseLosers` read two keys outside any `try`, so a read that threw escaped `persistOwn`. Now that commit fails and the record is left as it is. `stripLegacy` read outside its `try` too, so a delete's legacy strip could throw out of `discardHandoff` and skip the rest of the delete. Now it returns false.
+
+**The sweep: every storage call in `handoffStore.ts` and `vaultWrite.ts`, by failure.** "Conservative" means the failure is taken as not done, and something tries again: a commit, a flush, owed retirement, or the next load.
+- **`storage()`** (getter throws, no storage): returns null. `writeItem`, `dropKey`, `stripLegacy`, `ackRecord`, `retireLanded`, `persistOwn`, `releaseLosers` and `settleKey` already treated null as failure. `storeFlightPath`, `retireKey`, `moveRecord` and the delete path did not, and now do. The legacy note move (`moveNoteRecord`) counts it as taken. `loadStored` loads nothing (conservative: the next load reads it). `namesAll` reads it as "not named" (conservative).
+- **`getItem` throws:** `moveRecord` (both keys), `storeFlightPath`, `discardRecord`, `releaseLosers`, `stripLegacy` and `ownedNow` now handle it. The rest already caught it: `retireKey`, `ackRecord` and `retireLanded` return false. `sourceThere` and `moveDone` count it as not done, under `moveDone`'s `try`. `loadStored` now loads nothing when any record's read throws, as above. `namesAll` and `obsidianRecordKey` treat it as not there. The `.obsidian` lane's `acknowledge` leaves the record for a later write, which applies it again harmlessly.
+- **`setItem` throws:** `writeItem` returns false. `ownItem` keeps the job's earlier text, and now remembers the tried one. Every caller of `ownItem` either rewrites again at the next commit or marks the job (`stalePath`, owed, `lane.unstored`).
+- **The read-back after a write throws:** `writeItem` returns false, though storage may hold the new text. That text is now the job's (`tried`); see above. `stripLegacy`'s write read-back returns false, and the row is stripped again later.
+- **`removeItem` throws:** `dropKey`, `stripLegacy` and `moveDone` return false. Callers owe it (landings, drops, deletes, superseded snapshots), keep the tombstone, or fail the commit (the sweep). `releaseLosers`' removal of another page's older copy is left: a later load replays the newer generation, and the older is named by it.
+- **Absent key vs unreadable storage:** absent reads as `null` from an available store. Every site above that reads a key now tells that apart from storage null or a throw.
+- **`storedKeys`** (`length` or `key()` throws): the commit's sweep fails the commit, and a load loads nothing. `releaseLosers` keeps what it listed, which is conservative: nothing listed is dropped.
+- **Not changed:**
+  - A legacy (pre-r17) blob's structural, bytes or property jobs still aren't moved to their own records on a rename (as before r33).
+  - A legacy note's replay out isn't rewritten while it flies, but now the commit fails until it settles.
+  - A delete's strip of a legacy blob isn't owed when refused.
+  - All three need a record written by a version before S1208 RA r17.
+
+**Blocker, storage unavailable during the rename:**
+- **Tests, one per failure (the page can't have storage at all; every read throws):**
+  - The 15th is replaying over another window's 20th, its conflict copy held, its record stored. Storage fails while Pair.md is renamed to Moved.md, and a commit returns false.
+  - Storage comes back. The record still names Pair.md: nothing counted it settled.
+  - A new Pair.md is made and its date set to the 31st while sealed. That write's commit makes the rewrite.
+  - A commit then returns true, with Moved.md's record holding the 15th and Pair.md's the 31st.
+  - **The restart:** a new page, the old one's copy still held, writes the 15th to Moved.md (the 20th kept as a copy) and the 31st to Pair.md.
+- **On 37cb26d9:** with storage unavailable, Moved.md had no record after recovery. The rewrite was never tried again, because the replay had been taken as settled. With every read throwing, it already passed: r32 retried a read that threw.
+- **Test, a queued note moved while storage is unavailable, then sent:**
+  - The 15th is queued, storage goes, and Pair.md is renamed. The flush sends the 15th to Moved.md, and the write is held, never answered.
+  - A commit fails. Storage comes back, and the next commit rewrites the replay's record to Moved.md.
+  - A restart writes the 15th to Moved.md, and Pair.md stays absent.
+  - On 37cb26d9 the record still named Pair.md after recovery.
+
+**Should-fix, a write taken whose read-back throws:**
+- **Tests, with a commit before the landing and without one:**
+  - The 15th is replaying, its copy held. The move's rewrite is written and its read-back throws once. Storage holds the record naming Moved.md.
+  - Then optionally a commit (it succeeds), and the copy is released. The 15th lands in Moved.md.
+  - Its record is gone and nothing is pending.
+  - Another window then sets the 25th, and a restart has nothing to replay: Moved.md keeps the 25th.
+- **On 37cb26d9:** with a commit, the commit returned false, rejecting the moved bytes as foreign. Without one, the moved record stayed stored after landing.
+
+**Other variants covered (`cells.test.ts`):**
+- **A moved replay landing while every removal throws:** the flush fails and the note is pending, its record still stored. Once removals work, a flush retires it, and a restart leaves a later change alone. This passed on 37cb26d9 too.
+- **A queued note deleted, one test per failure (storage unavailable; every read throws; every removal throws):** the note is pending and a commit fails. Once storage works, a flush retires the record, and a restart doesn't write Pair.md. All three failed on 37cb26d9, with nothing pending after the delete.
+- **A restart that can't read the moved record while the one it replaced is still stored:** the rename's new record was written, and the old one's removal threw. The new page loads nothing, so Pair.md isn't written. The next start reads both, loads the moved record, and writes the 15th to Moved.md. On 37cb26d9 the first restart queued the 15th for Pair.md.
+- r32's refused rewrite (`setItem` throwing) and r30's refused removal on a delete are kept.
+
+**Mutants (scratch copies, each against the cells tests):**
+- `storeFlightPath` taking storage null as an absent key: the unavailable-storage rewrite test fails.
+- `ownItem` not remembering a tried text: both read-back tests fail.
+- A delete's retirement not owed: the three delete tests fail.
+- A queued job's move not marked: the queued-move test fails.
+- A load skipping a record it can't read: the load test fails.
+- r32's two, r31's two and r30's five mutants were run again. Each still fails its own tests, and r32's rewrite-retry, r31's key and r30's rewrite mutants now fail some of this round's tests too.
+
+**On 37cb26d9:** with this round's `cells.test.ts`, the 8 new tests named above fail and the 44 others pass.
+
+**Not reproduced in the browser or the real app:** every case needs a replay held on its conflict copy, or a queued write, while storage fails in a chosen way during a rename or delete, and then a restart. Neither the browser mock nor the release build can make the page's storage throw on demand or hold a conflict copy. A user can't time a rename inside that window either. Nothing was driven by hand for these. They were driven in unit tests with the real queue, holds and storage accounting against a storage stub whose getter, reads, removals and read-back fail on demand, using the steps fileOps takes, and a fresh module instance as the restarted page. The Chromium and real-app runs below are the existing checks.
+
+**Full run after r33:** tsc passes, and so do `vitest run` (142 files, 2345 tests, Bases' 52 cell tests among them), the 10 Bases suites (247 tests), and 117 of the 123 test and posttest commands, `test-s1208-ry.mjs` (51 checks) and every Bases suite among them.
+- Five of the six that fail are the ones that fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-web-embeds` and `test-math`.
+- `test-math-typing` failed in the chain at "the first command, `\frac`, is picked", after its 23 checks before that passed. Run alone, it passed all 64 checks, twice, on this tree. It types in math, which this round doesn't touch.
+- **`real-app-date.sh`:** all 133 checks pass (`/tmp/grove-s1208-ry-app.ln7P14`).
 - Screenshots the runs rewrote were restored.

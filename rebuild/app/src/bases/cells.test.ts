@@ -40,6 +40,13 @@ function put(vault: string, path: string, text: string): void {
 const ws = { editors: { doc: () => undefined, isLoaded: () => false, wrote: async () => {} }, vault: { written: vi.fn() } } as unknown as Workspace;
 // Storage that refuses every change, as a full or locked store does.
 let readOnly = false;
+/**
+ * The other ways storage fails (S1208 RY review r33): the page can't have it at all (its getter
+ * throws, as a blocked origin's does), every read throws, every removal throws, or the read-back
+ * right after a write throws while the write itself took (`readBack` counts those still to fail).
+ */
+const fault = { unavailable: false, reads: false, removes: false, readBack: 0, readOf: "" };
+let justSet: string | null = null;
 
 beforeEach(() => {
   disks = { [A]: new Map([["Pair.md", PAIR("Body of A.")]]), [B]: new Map([["Pair.md", PAIR("Body of B.")]]) };
@@ -47,13 +54,31 @@ beforeEach(() => {
   stored.clear();
   versions.clear();
   readOnly = false;
-  vi.stubGlobal("localStorage", {
-    getItem: (key: string) => stored.get(key) ?? null,
-    setItem: (key: string, value: string) => { if (readOnly) throw new Error("QuotaExceededError"); stored.set(key, value); },
-    removeItem: (key: string) => { if (readOnly) throw new Error("SecurityError"); stored.delete(key); },
+  Object.assign(fault, { unavailable: false, reads: false, removes: false, readBack: 0, readOf: "" });
+  justSet = null;
+  const disk = {
+    getItem: (key: string) => {
+      if (fault.reads || (fault.readOf !== "" && key === fault.readOf)) throw new Error("SecurityError: the operation is insecure");
+      if (fault.readBack > 0 && key === justSet) {
+        fault.readBack--;
+        justSet = null;
+        throw new Error("SecurityError: the operation is insecure");
+      }
+      return stored.get(key) ?? null;
+    },
+    setItem: (key: string, value: string) => { if (readOnly) throw new Error("QuotaExceededError"); stored.set(key, value); justSet = key; },
+    removeItem: (key: string) => { if (readOnly || fault.removes) throw new Error("SecurityError"); stored.delete(key); },
     key: (index: number) => [...stored.keys()][index] ?? null,
     get length() { return stored.size; },
     clear: () => { stored.clear(); },
+  };
+  // A getter, so the page can be refused storage itself (fault.unavailable).
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get: () => {
+      if (fault.unavailable) throw new Error("SecurityError: access to localStorage is denied");
+      return disk;
+    },
   });
   vi.stubGlobal("window", { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, addEventListener() {}, removeEventListener() {} });
   // As the backend: a read for a vault it doesn't serve is refused; a write goes to the vault it serves.
@@ -84,6 +109,7 @@ afterEach(() => {
   resetBackendRootForTests();
   setPageVault("");
   vi.unstubAllGlobals();
+  delete (globalThis as { localStorage?: unknown }).localStorage;
 });
 
 /** The next write waits until released; then it is made, or fails with the error given. */
@@ -685,6 +711,28 @@ const newPage: Record<string, () => Promise<Page>> = {
   "reuse fails": () => import("../vaultWrite.ts?window=r31-reuse-fails"),
   // @ts-expect-error Vite query instance
   "refused rewrite": () => import("../vaultWrite.ts?window=r32-refused-rewrite"),
+  // @ts-expect-error Vite query instance
+  "rewrite storage unavailable": () => import("../vaultWrite.ts?window=r33-rewrite-unavailable"),
+  // @ts-expect-error Vite query instance
+  "rewrite reads throw": () => import("../vaultWrite.ts?window=r33-rewrite-reads"),
+  // @ts-expect-error Vite query instance
+  "read-back commit": () => import("../vaultWrite.ts?window=r33-readback-commit"),
+  // @ts-expect-error Vite query instance
+  "read-back landing": () => import("../vaultWrite.ts?window=r33-readback-landing"),
+  // @ts-expect-error Vite query instance
+  "landing removal throws": () => import("../vaultWrite.ts?window=r33-landing-removes"),
+  // @ts-expect-error Vite query instance
+  "queued move unavailable": () => import("../vaultWrite.ts?window=r33-queued-move"),
+  // @ts-expect-error Vite query instance
+  "delete storage unavailable": () => import("../vaultWrite.ts?window=r33-delete-unavailable"),
+  // @ts-expect-error Vite query instance
+  "delete reads throw": () => import("../vaultWrite.ts?window=r33-delete-reads"),
+  // @ts-expect-error Vite query instance
+  "delete removal throws": () => import("../vaultWrite.ts?window=r33-delete-removes"),
+  // @ts-expect-error Vite query instance
+  "load read throws": () => import("../vaultWrite.ts?window=r33-load-read"),
+  // @ts-expect-error Vite query instance
+  "load read works": () => import("../vaultWrite.ts?window=r33-load-works"),
 };
 
 for (const copy of ["kept", "fails"] as const) {
@@ -898,4 +946,179 @@ test("a date set in the moved note's own Properties while the old name's replay 
   expect([...disks[A].keys()].filter((path) => path.includes("conflicted")).sort()).toEqual(["Pair (conflicted copy).md"]);
   expect(disks[A].get("Pair (conflicted copy).md")).toBe(theirs);
   expect(disks[A].has("Pair.md")).toBe(false);
+});
+
+/** A new page reading the stored queue (a restart), its own conflict copies kept at once. */
+async function restart(name: string): Promise<Page> {
+  const next = await newPage[name]();
+  next.setConflictCopier(async (path, text) => {
+    put(A, `${path.slice(0, -3)} (restart copy).md`, text);
+    return `${path.slice(0, -3)} (restart copy).md`;
+  });
+  return next;
+}
+
+// The storage-failure sweep (S1208 RY review r33): each way storage can fail while a moved replay's
+// record is rewritten, with its conflict copy held. No commit counts as safe until storage works and
+// the record names Moved.md; then a new note at the old name is queued, and a restart replays both.
+for (const [name, fail, heal] of [
+  ["rewrite storage unavailable", () => { fault.unavailable = true; }, () => { fault.unavailable = false; }],
+  ["rewrite reads throw", () => { fault.reads = true; }, () => { fault.reads = false; }],
+] as const) {
+  test(`a moved replay's record rewrite while ${name === "rewrite storage unavailable" ? "the page can't have storage at all" : "every storage read throws"}, its conflict copy held: no commit is safe until the record names Moved.md, and a restart replays both notes to their own files`, async () => {
+    const { theirs } = await replayOnHeldCopy();
+    expect(recordsOf("Pair.md")).toHaveLength(1);
+    fail();
+    movePair();
+    expect(preserveAccepted(A)).toBe(false);
+    heal();
+    // Still naming the old path: not counted settled while storage failed.
+    expect(recordsOf("Pair.md")).toHaveLength(1);
+    const fresh = "---\ndue: 2026-12-30\n---\nA new note.\n";
+    put(A, "Pair.md", fresh);
+    sealWrites();
+    await writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-31");
+    expect(preserveAccepted(A)).toBe(true);
+    const ours = fresh.replace("2026-12-30", "2026-12-31"), moved = NOTE("2026-12-15", false, "Body of A.");
+    expect(recordsOf("Moved.md").map((raw) => JSON.parse(raw).text)).toEqual([moved]);
+    expect(recordsOf("Pair.md").map((raw) => JSON.parse(raw).text)).toEqual([ours]);
+    unsealWrites();
+    const next = await restart(name);
+    expect(await next.flushHandoff()).toBe(true);
+    expect(disks[A].get("Moved.md")).toBe(moved);
+    expect(disks[A].get("Moved (restart copy).md")).toBe(theirs);
+    expect(disks[A].get("Pair.md")).toBe(ours);
+    next.resetHandoffForTests();
+  });
+}
+
+for (const commit of [true, false]) {
+  test(`a moved replay's record rewritten while its conflict copy is held, the write taken but its read-back throwing once${commit ? ", then a commit" : ", no commit before it lands"}: the moved text is still its own, retired when it lands, and no restart replays it over a later change`, async () => {
+    const { theirs, release, flush } = await replayOnHeldCopy();
+    // Armed for the write the move makes: its read-back throws, once.
+    justSet = null;
+    fault.readBack = 1;
+    movePair();
+    expect(fault.readBack).toBe(0);
+    // The write took: storage holds the moved record, unconfirmed.
+    const moved = NOTE("2026-12-15", false, "Body of A.");
+    expect(recordsOf("Moved.md").map((raw) => JSON.parse(raw).text)).toEqual([moved]);
+    expect(recordsOf("Pair.md")).toHaveLength(0);
+    if (commit) expect(preserveAccepted(A)).toBe(true);
+    release();
+    expect(await flush).toBe(true);
+    expect(disks[A].get("Moved.md")).toBe(moved);
+    expect(disks[A].get("Pair (conflicted copy).md")).toBe(theirs);
+    // Landed: nothing of it stored, and nothing pending.
+    expect(recordsOf("Moved.md")).toHaveLength(0);
+    expect(handoffPending(A)).toBe(false);
+    // Another window changes the note; a restart then has nothing to replay over it.
+    const later = NOTE("2026-12-25", false, "Body of A.");
+    put(A, "Moved.md", later);
+    const next = await restart(commit ? "read-back commit" : "read-back landing");
+    expect(next.queuedNote(A, "Moved.md")).toBeUndefined();
+    expect(await next.flushHandoff()).toBe(true);
+    expect(disks[A].get("Moved.md")).toBe(later);
+    expect(disks[A].has("Pair.md")).toBe(false);
+    next.resetHandoffForTests();
+  });
+}
+
+test("a moved replay landing while every storage removal throws: pending and stored until removals work, then retired, and no restart replays it", async () => {
+  const { release, flush } = await replayOnHeldCopy();
+  movePair();
+  fault.removes = true;
+  release();
+  expect(await flush).toBe(false);
+  expect(handoffPending(A)).toBe(true);
+  expect(recordsOf("Moved.md")).toHaveLength(1);
+  fault.removes = false;
+  expect(await flushHandoff()).toBe(true);
+  expect(handoffPending(A)).toBe(false);
+  expect(recordsOf("Moved.md")).toHaveLength(0);
+  const later = NOTE("2026-12-25", false, "Body of A.");
+  put(A, "Moved.md", later);
+  const next = await restart("landing removal throws");
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disks[A].get("Moved.md")).toBe(later);
+  next.resetHandoffForTests();
+});
+
+test("a queued note moved while the page can't have storage, its replay then sent and held: no commit is safe until its record names Moved.md, and a restart writes Moved.md, never the old name", async () => {
+  await queuedDate();
+  expect(recordsOf("Pair.md")).toHaveLength(1);
+  fault.unavailable = true;
+  movePair();
+  // Its replay goes out (the vault takes it), its write held.
+  holdNextWrite();
+  const flush = flushHandoff();
+  await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(api.writeNote).mock.calls[0][0]).toBe("Moved.md");
+  expect(preserveAccepted(A)).toBe(false);
+  fault.unavailable = false;
+  expect(recordsOf("Pair.md")).toHaveLength(1);
+  expect(preserveAccepted(A)).toBe(true);
+  expect(recordsOf("Pair.md")).toHaveLength(0);
+  const moved = NOTE("2026-12-15", false, "Body of A.");
+  expect(recordsOf("Moved.md").map((raw) => JSON.parse(raw).text)).toEqual([moved]);
+  // The restart, the write never answered.
+  const next = await restart("queued move unavailable");
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disks[A].get("Moved.md")).toBe(moved);
+  expect(disks[A].has("Pair.md")).toBe(false);
+  next.resetHandoffForTests();
+  void flush;
+});
+
+for (const [name, fail, heal] of [
+  ["delete storage unavailable", () => { fault.unavailable = true; }, () => { fault.unavailable = false; }],
+  ["delete reads throw", () => { fault.reads = true; }, () => { fault.reads = false; }],
+  ["delete removal throws", () => { fault.removes = true; }, () => { fault.removes = false; }],
+] as const) {
+  test(`a queued note deleted while ${name === "delete storage unavailable" ? "the page can't have storage" : name === "delete reads throw" ? "every storage read throws" : "every storage removal throws"}: pending until its record is retired, and no restart writes the old name`, async () => {
+    await queuedDate();
+    expect(recordsOf("Pair.md")).toHaveLength(1);
+    fail();
+    pushPathHold(isPair);
+    disks[A].delete("Pair.md");
+    discardHandoff(A, isPair);
+    popPathHold(isPair);
+    expect(handoffPending(A)).toBe(true);
+    expect(preserveAccepted(A)).toBe(false);
+    heal();
+    expect(await flushHandoff()).toBe(true);
+    expect(handoffPending(A)).toBe(false);
+    expect(recordsOf("Pair.md")).toHaveLength(0);
+    const next = await restart(name);
+    expect(next.queuedNote(A, "Pair.md")).toBeUndefined();
+    expect(await next.flushHandoff()).toBe(true);
+    expect(disks[A].has("Pair.md")).toBe(false);
+    next.resetHandoffForTests();
+  });
+}
+
+test("a restart that can't read the moved record while the one it replaced is still stored: nothing loads, so the old name isn't written, and the next start writes the moved note", async () => {
+  await queuedDate();
+  // The move's new record is written, but storage won't remove the one it replaced.
+  fault.removes = true;
+  movePair();
+  fault.removes = false;
+  const movedKey = [...stored].find(([, raw]) => raw.includes(`"path":"Moved.md"`))![0];
+  expect(recordsOf("Pair.md")).toHaveLength(1);
+  // The restart: that record's read throws.
+  fault.readOf = movedKey;
+  const next = await restart("load read throws");
+  fault.readOf = "";
+  expect(next.queuedNote(A, "Pair.md")).toBeUndefined();
+  expect(next.queuedNote(A, "Moved.md")).toBeUndefined();
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disks[A].has("Pair.md")).toBe(false);
+  // Kept for the next start, which reads it: the moved note, never the old name.
+  expect(stored.has(movedKey)).toBe(true);
+  const after = await restart("load read works");
+  expect(after.queuedNote(A, "Pair.md")).toBeUndefined();
+  expect(await after.flushHandoff()).toBe(true);
+  expect(disks[A].get("Moved.md")).toBe(NOTE("2026-12-15", false, "Body of A."));
+  expect(disks[A].has("Pair.md")).toBe(false);
+  after.resetHandoffForTests();
 });

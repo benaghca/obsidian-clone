@@ -23,14 +23,18 @@ export function storage(): Storage | null {
   }
 }
 
-export function storedKeys(disk: Storage): string[] {
+/** The handoff's keys. `listed.all` goes false when the list stopped part way (S1208 RY review r33). */
+export function storedKeys(disk: Storage, listed?: { all: boolean }): string[] {
   const out: string[] = [];
   try {
     for (let i = 0; i < disk.length; i++) {
       const key = disk.key(i);
       if (key && key.startsWith(HANDOFF_PREFIX)) out.push(key);
     }
-  } catch { /* a storage that cannot be listed keeps the keys we already know */ }
+  } catch {
+    // A storage that cannot be listed keeps the keys we already know.
+    if (listed) listed.all = false;
+  }
   return out;
 }
 
@@ -86,7 +90,9 @@ export function dropKey(key: string): boolean {
 export function stripLegacy(key: string, edit: (body: StoredHandoff) => StoredHandoff): boolean {
   const disk = storage();
   if (!disk) return false;
-  const raw = disk.getItem(key);
+  // A read that throws is not a key holding nothing (S1208 RY review r33).
+  let raw: string | null;
+  try { raw = disk.getItem(key); } catch { return false; }
   if (raw == null) return true;
   let saved: StoredHandoff;
   try { saved = JSON.parse(raw) as StoredHandoff; } catch { return false; }
