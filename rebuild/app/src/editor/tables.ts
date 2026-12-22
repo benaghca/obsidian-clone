@@ -879,11 +879,11 @@ export const tableOps = {
 } satisfies Record<string, TableOp>;
 
 /**
- * The table around `pos` (its lines' extent, and `start`, after a quote's or list's prefix) and the cell `pos` is in; null outside a table. `top`: a top-level
- * table, the only kind the note draws with cells to edit (one in a quote, a callout or a list is drawn whole or
- * shows its source; S1208 SU review r2).
+ * The table around `pos` (its lines' extent, `start`, after a quote's or list's prefix, and how many `quotes` it is
+ * in) and the cell `pos` is in; null outside a table. `top`: a top-level table, the only kind the note draws with
+ * cells to edit (one in a quote, a callout or a list is drawn whole or shows its source; S1208 SU review r2).
  */
-export function tableAt(state: EditorState, pos: number): { from: number; to: number; start: number; cell: Cell; top: boolean } | null {
+export function tableAt(state: EditorState, pos: number): { from: number; to: number; start: number; quotes: number; cell: Cell; top: boolean } | null {
   const table = (side: -1 | 1) => {
     let node: SyntaxNode | null = syntaxTree(state).resolveInner(pos, side);
     while (node && node.name !== "Table") node = node.parent;
@@ -897,7 +897,9 @@ export function tableAt(state: EditorState, pos: number): { from: number; to: nu
   const n = line.number - state.doc.lineAt(from).number;
   // The column: the pipes before the caret, not counting a leading one.
   const col = pipes(line.text, pos - line.from).length - (line.text.trimStart().startsWith("|") ? 1 : 0);
-  return { from, to, start: node.from, cell: { row: n < 2 ? 0 : n - 1, col: Math.max(0, col) }, top: node.parent?.name === "Document" };
+  let quotes = 0;
+  for (let up = node.parent; up; up = up.parent) if (up.name === "Blockquote") quotes++;
+  return { from, to, start: node.from, quotes, cell: { row: n < 2 ? 0 : n - 1, col: Math.max(0, col) }, top: node.parent?.name === "Document" };
 }
 
 /** The table at `pos`, read, with the cell `pos` is in. */
@@ -951,8 +953,11 @@ export const previousCell: TableOp = (t, { row, col }) => (col > 0 ? go(t, row, 
 /** Enter: the cell below, or a new row under the last one. */
 export const cellBelow: TableOp = (t, at) => (at.row + 1 < t.rows.length ? go(t, at.row + 1, at.col) : tableOps.rowBelow(t, at));
 
-/** What a line of a table in a quote, a callout or a list has before its row. */
-const rowPrefix = (line: string) => /^[ \t]*(?:>[ \t]?)*[ \t]*/.exec(line)![0];
+/**
+ * What a line of a table inside `quotes` quotes has before its row: each quote's ">" with the spaces around it, as the
+ * callout painter takes them off level by level (">  > | a |" is two; S1208 SY review r4), and a list's indentation.
+ */
+const rowPrefix = (line: string, quotes: number) => new RegExp(`^(?:[ \\t]*>){0,${quotes}}[ \\t]*`).exec(line)![0];
 
 /**
  * Tab, Shift+Tab and Enter in the source of a table in a quote, a callout or a list (S1208 SY review r2). Its text is
@@ -962,14 +967,14 @@ const rowPrefix = (line: string) => /^[ \t]*(?:>[ \t]?)*[ \t]*/.exec(line)![0];
  * The cells are the drawn ones, by the header's columns: one a short row lacks is added to it, and a longer row's
  * extra cells, which are not drawn, are passed over (review r3).
  */
-function moveInSource(view: EditorView, found: { from: number; to: number; start: number }, key: "next" | "previous" | "below"): boolean {
+function moveInSource(view: EditorView, found: { from: number; to: number; start: number; quotes: number }, key: "next" | "previous" | "below"): boolean {
   const { state } = view, { doc } = state, sel = state.selection.main;
   if (state.readOnly) return false;
   const first = doc.lineAt(found.from).number, last = doc.lineAt(found.to);
   // A row's text after its prefix, where that starts, and its cells.
   const rowAt = (n: number) => {
     const line = doc.line(n);
-    const skip = n === first ? found.start - line.from : rowPrefix(line.text).length;
+    const skip = n === first ? found.start - line.from : rowPrefix(line.text, found.quotes).length;
     const text = line.text.slice(skip);
     return { text, at: line.from + skip, cells: splitRow(text) };
   };
@@ -978,7 +983,7 @@ function moveInSource(view: EditorView, found: { from: number; to: number; start
   /** To the cell at `row` (0 the header) and `col`, adding what the note lacks for it. */
   const to = (row: number, col: number) => {
     if (row >= rows) {
-      const insert = `\n${rowPrefix(last.text)}|`;
+      const insert = `\n${rowPrefix(last.text, found.quotes)}|`;
       return send({ changes: { from: last.to, insert: insert + "  |".repeat(cols) }, selection: { anchor: last.to + insert.length + col * 3 + 1 } });
     }
     const { text, at, cells } = rowAt(row === 0 ? first : first + row + 1);

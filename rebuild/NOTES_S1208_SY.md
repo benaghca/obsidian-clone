@@ -232,3 +232,21 @@ Both findings had one cause in `moveInSource` (`tables.ts`): it went by the cell
 **Real app** (WebKitGTK, real clicks and keys)
 - Enter into a short row then Tab, and Tab then Enter in a long row at the note's end: only the typed cells changed, and undo restored the note.
 - Enter from inside the extra cell went to the last drawn column of a new row.
+
+## Review r4 fixes
+
+**Nested quotes with more than one space between their marks (`>  > | a |`)** (`tables.ts`, `rowPrefix` and `tableAt`)
+- The keys guessed where a row's quote prefix ends from its spacing, and read the inner `>` as a cell. Tab then replaced it, Enter took the cell beside a missing one, and a new row lost it.
+- `tableAt` now also gives how many quotes the table is in, from the parsed note. `rowPrefix` takes off that many `>` marks, each with the spaces around it. A new row copies the whole prefix.
+
+**Tests** (`test-s1208-sy.mjs`)
+- All the R2 and R3 key cases also run with the `>  > ` prefix.
+- The review's three-column table, in all three kinds of callout: Enter into the missing last cell, Tab from the header, and Enter twice to add a row. Each checks the whole note, the caret and undo.
+
+**Checks, through gheavy**
+- On bdd5801e the three review cases fail with the `>  > ` prefix: `| 4 | X`, `>  X | 1 | 2 | 3 |`, and no new row.
+- The four-column "Enter into a missing cell" case passes there with that prefix, because the extra cell shifts both rows alike. It does not prove this fix; the three-column case does.
+- On this branch: tsc is clean and all of vitest passes (2317 tests). test-s1208-sy (491 checks), test-s1208-sw, test-table-links, test-s1208-su and test-s1208-ss pass. Only a code comment was reflowed after these runs.
+- The full `npm test` was not run again.
+
+**Real app** (WebKitGTK, real clicks and keys): in the review's note, clicked 3 and typed Q, Enter, X, Enter, Y. The blank cell was filled, the new row kept `>  > `, and undo restored the note.

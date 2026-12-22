@@ -18,6 +18,8 @@
 // Review r3: they went by the cells written, not the drawn columns. Enter above a cell a short row lacks selected its
 //   neighbour, Tab passed the blank over, and Enter from a cell past the header's columns put the caret outside the
 //   new row (outside the note at its end).
+// Review r4: with more than one space between nested quote marks (">  > | a |") the inner ">" was read as a cell. The
+//   R2 and R3 cases run with that prefix too.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click, check }) => {
@@ -169,7 +171,7 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
   }
 
   // --- R2. Tab, Shift+Tab and Enter after a click in a callout table's cell.
-  for (const [kind, quote, head] of [['callout', '> ', '> [!note] T\n>\n'], ['nested callout', '> > ', '> [!note] Outer\n> > [!note] T\n> >\n']]) {
+  for (const [kind, quote, head] of [['callout', '> ', '> [!note] T\n>\n'], ['nested callout', '> > ', '> [!note] Outer\n> > [!note] T\n> >\n'], ['indented nested callout', '>  > ', '> [!note] Outer\n>  > [!note] T\n>  >\n']]) {
     const note = (...rows) => `Top\n\n${head}${['| a | b | c |', '| --- | --- | --- |', ...rows].map((r) => quote + r).join('\n')}\n\nend\n`;
     const before = note('| 1 | 2 | 3 |', '| 4 | 5', '| 7 | 8 | 9 |');
     let n = 0;
@@ -210,7 +212,7 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
 
   // --- R3. Cells a short row lacks, and cells past the header's columns.
   const keysIn = async (label, before, row, col, keys, after) => {
-    await open(`SY/${label}.md`, before);
+    await open(`SY/${label.replace(':', '')}.md`, before);
     const at = () => run((row, col) => {
       const td = document.querySelectorAll('.workspace-tabs.mod-active .cm-callout tr')[row]?.cells[col];
       if (!td) return null;
@@ -232,7 +234,7 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
     for (let i = 0; i < 10 && await doc() !== before; i++) { await chord('z'); await sleep(150); }
     check(await doc() === before, `${label}: undo gives the note back (${JSON.stringify(await doc())})`);
   };
-  for (const [kind, quote, head] of [['callout', '> ', '> [!note] T\n>\n'], ['nested callout', '> > ', '> [!note] Outer\n> > [!note] T\n> >\n']]) {
+  for (const [kind, quote, head] of [['callout', '> ', '> [!note] T\n>\n'], ['nested callout', '> > ', '> [!note] Outer\n> > [!note] T\n> >\n'], ['indented nested callout', '>  > ', '> [!note] Outer\n>  > [!note] T\n>  >\n']]) {
     const lines = (rows, end) => `Top\n\n${head}${rows.map((r) => quote + r).join('\n')}${end}`;
     const short = (...rows) => lines(['| a | b | c | d |', '| --- | --- | --- | --- |', ...rows], '\n\nend\n');
     const before = short('| 1 | 2 | 3 | 4 |', '| 5 | 6', '| 7 | 8 | 9 | 0 |');
@@ -243,6 +245,14 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
       ['Shift+Tab into a missing cell', 3, 0, ['Q', 'Shift+Tab', 'X'], short('| 1 | 2 | 3 | 4 |', '| 5 | 6 |  | X |', '| Q7 | 8 | 9 | 0 |')],
       ['Enter at the end of a row with no closing pipe', 1, 1, ['Enter', 'X', 'Enter', 'Y'], short('| 1 | 2 | 3 | 4 |', '| 5 | X', '| 7 | Y | 9 | 0 |')],
     ]) await keysIn(`${kind}, ${name}`, before, row, col, keys, after);
+    // Review r4's table: from the last of three columns, where the inner ">" read as a cell put Enter on the 5.
+    const three = (...rows) => lines(rows, '\n\nend\n'), rule = '| --- | --- | --- |';
+    const r4 = three('| a | b | c |', rule, '| 1 | 2 | 3 |', '| 4 | 5');
+    for (const [name, row, col, keys, after] of [
+      ['Three columns: Enter into the missing last cell', 1, 2, ['Q', 'Enter', 'X'], three('| a | b | c |', rule, '| 1 | 2 | Q3 |', '| 4 | 5 | X |')],
+      ['Three columns: Tab from the header', 0, 2, ['Q', 'Tab', 'X'], three('| a | b | Qc |', rule, '| X | 2 | 3 |', '| 4 | 5')],
+      ['Three columns: Enter twice adds a row', 1, 2, ['Enter', 'Q', 'Enter', 'X'], three('| a | b | c |', rule, '| 1 | 2 | 3 |', '| 4 | 5 | Q |', '|  |  | X |')],
+    ]) await keysIn(`${kind}, ${name}`, r4, row, col, keys, after);
     for (const [where, end] of [['at the note end', ''], ['above a paragraph', '\n\nend\n']]) {
       const long = (...rows) => lines(['| a | b |', '| --- | --- |', ...rows], end);
       const one = long('| 1 | 2 | 3 |'), two = long('| 1 | 2 | 3 |', '| 4 | 5 |');
