@@ -14,7 +14,7 @@ import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
 import { cellLinkSuggest, cellMenuShown, inCellMenu, selectedOptionShown } from "./wikilinkComplete";
 import { footnotePaintOf, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
-import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release } from "./render";
+import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release, sourceSpan } from "./render";
 
 export type Align = "left" | "center" | "right" | "";
 
@@ -203,15 +203,17 @@ export class TableWidget extends BlockWidget {
     let restored = false;
     let seen = "";
     const start = () => view.posAtDOM(dom);
-    const cellPos = (td: HTMLElement) => {
+    /** Where a cell's text starts in the table's text. */
+    const cellOffset = (td: HTMLElement) => {
       const row = (td.parentElement as HTMLTableRowElement).rowIndex;
       const n = row === 0 ? 0 : row + 1;
       const lines = widget.text.split("\n");
       const line = lines[n];
       const cell = splitRow(line)[(td as HTMLTableCellElement).cellIndex];
       const offset = cell && cell.from !== cell.to ? cell.from : Math.min(cell?.from ?? line.length, line.lastIndexOf("|", (cell?.from ?? line.length) - 1) + 2);
-      return start() + lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + offset;
+      return lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + offset;
     };
+    const cellPos = (td: HTMLElement) => start() + cellOffset(td);
     /**
      * The re-pad due as the caret leaves the table's cells (Escape, an arrow out, a click elsewhere), as Tab and
      * Enter re-pad: the row stayed padded wider in the source (S1208 SS; Obsidian keeps a table aligned however a
@@ -561,7 +563,9 @@ export class TableWidget extends BlockWidget {
       if (view.state.field(tableSource, false) != null) view.dispatch({ effects: editTableSource.of(null) });
       const td = (e.target as Element).closest<HTMLTableCellElement>("td, th") ?? table.rows[0].cells[0];
       dismissedAt = null;
-      if (view.state.sliceDoc(start(), start() + widget.text.length) !== widget.text) { editAt(view, start()); return; }
+      // A table drawn in a callout: the clicked cell's text in the note's quoted lines, not the callout's first line,
+      // where typed keys went into its title (S1208 SY). An embed's table still goes to the embed.
+      if (view.state.sliceDoc(start(), start() + widget.text.length) !== widget.text) { editAt(view, sourceSpan(view, dom, cellOffset(td))?.to ?? start()); return; }
       const row = (td.parentElement as HTMLTableRowElement).rowIndex;
       const col = td.cellIndex;
       if (!splitRow(widget.text.split("\n")[row === 0 ? 0 : row + 1])[col]) {

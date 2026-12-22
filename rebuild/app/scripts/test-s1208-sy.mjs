@@ -7,6 +7,8 @@
 //    so the rest of the row was escaped into it ("| 3 \| 4 \|"). It goes in as typed.
 // SW 8. Emptying the first cell of a table written without outer pipes left " | 2", which is one cell "2" (an outer
 //    pipe is optional), so the row moved left under the wrong headers. The table's lines get their leading pipe.
+// C. A click in a cell of a table drawn in a callout put the caret on the callout's first line, so typed keys went
+//    into its title. It goes to the cell's text in the quoted lines.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click, check }) => {
@@ -98,4 +100,19 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
   await press('End'); await press('Backspace'); await sleep(300);
   await click(await clickText('After')); await sleep(400);
   check(JSON.stringify(await drawn()) === JSON.stringify([['', 'b'], ['1', '2'], ['3', '4']]), `emptying the header's first cell keeps the table (${JSON.stringify(await drawn())}, ${JSON.stringify(await doc())})`);
+
+  // --- C. A cell of a table in a callout.
+  const callout = '# Mixed\n\n> [!note] Table inside\n> Some body text here.\n> | a | b |\n> | --- | --- |\n> | 1 | 2 |\n\nend\n';
+  await open('SY/Callout table.md', callout);
+  const calloutCell = (text) => run((text) => {
+    const td = [...document.querySelectorAll('.workspace-tabs.mod-active .cm-callout td')].find((td) => td.textContent.trim() === text);
+    if (!td) return null;
+    const r = td.getBoundingClientRect();
+    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+  }, text);
+  check(await until(async () => !!(await calloutCell('2'))), 'the table in the callout is drawn');
+  await click(await calloutCell('2')); await sleep(300);
+  check(await run(() => ws.view.state.selection.main.head) === callout.indexOf('2 |'), `a click in its cell "2" puts the caret at that cell's text (${await run(() => ws.view.state.selection.main.head)})`);
+  await type('Q'); await sleep(200);
+  check(await doc() === callout.replace('| 2 |', '| Q2 |'), `typing goes into that cell (${JSON.stringify(await doc())})`);
 });
