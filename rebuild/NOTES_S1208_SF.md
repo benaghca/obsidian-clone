@@ -4751,7 +4751,81 @@ snapshot at 1450.
   empty one;
 - a note whose promotion fails is left out of that pass's budget.
 
+## Review r42 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r42.md` (static, of 5a819505). No blocker,
+two should-fix, one nit. Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 414 passed, 0 failed, 7 ignored; 421 test names: r41's 420 plus the new Linux test; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+All three findings had one cause: r41 left a whole unsettled note out of the budget, and only
+for a failed `promote_one`. One simpler rule now replaces that.
+
+The rule: in a maintenance pass, only the **pending body** of an unsettled note is left out of
+the budget (neither counted nor evicted). Its snapshots still count, and its kept and damaged
+files are still reported. The duplicate the budget could charge twice is always that body (a
+dated pending copy beside a snapshot of the same text), so leaving out the body alone is enough.
+
+### Should-fix 1: a skipped folder still allowed early eviction (Linux)
+
+Linux `promote_all` told folders apart with `classify(..).ok()`. An error skipped the note's
+folder silently, with no promotion and no exclusion, and pruning then evicted 1100. Now the
+folder is looked up strictly (`lookup`). On an error it is logged and named in `unsettled`, and
+`prune_notes_except` leaves out the pending bodies of every note in or beneath it.
+
+Test (Linux, run): `a_moved_snapshot_that_cannot_be_looked_up_is_never_copied_on_linux` gains
+the mode `folder-lookup-once`, where A.md's lookup in the parent fails once during the 1550 pass.
+After that pass, old is still pending and 1100 stays. The next pass at 1550 settles it, and the
+same clock (1300) and save assertions (B at 1850 a snapshot, C at 1860 pending) hold.
+
+### Should-fix 2: a keep that always fails exempted a note's snapshots (Linux)
+
+With r41's whole-note exclusion, an undated body that can never be kept (no no-replace moves)
+failed promotion on every pass. Each time, all of that note's snapshots were dropped from the
+budget, while every save added another one. Under the new rule only the pending body is left
+out. An undated body is already a Leftover charge, so it never counted, and the snapshots are
+budgeted as ever.
+
+Test (Linux, run): `a_body_that_cannot_be_kept_never_frees_its_snapshots_from_the_budget_on_linux`
+covers an undated `pending.snap` with no-replace moves refused for the whole test. It makes four
+saves (1000 to 4000), each followed by maintenance with room for two entries. Each save is a
+snapshot of its own, each pass leaves exactly the two newest, and the undated body stays whole in
+the slot.
+
+### Nit: unsettled notes dropped out of the disk-use warnings
+
+r41 filtered unsettled notes before the leftovers were split off, so their kept and damaged files
+vanished from `report_apart`. Under the new rule only Pending charges are removed, and Leftover
+charges always reach the report.
+
+### Checks
+
+The first Windows checks warned that the new test helper `snap_ids_in` was unused there. It is now
+`#[cfg(not(windows))]`. The Linux tests and both Windows checks were then run again, and those
+reruns are the results above (same 421 test names).
+
+### Documentation
+
+`WINDOWS.md`: on Linux, the pending version of a note whose promotion fails, or of any note in a
+folder whose kind cannot be told, is left out of that pass's budget. Its snapshots still count,
+and its kept-apart files are still logged.
+
 ## Line counts
+
+Review r42 commit against 5a819505 (`git diff --numstat 5a819505 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 5 | 2 |
+| `src-tauri/src/history.rs` (tests included) | 72 | 18 |
+| **total** | **77** | **20** |
+
+Net +57 for r42 (only an unsettled note's pending body leaves the budget; a folder whose kind cannot be told is unsettled; one new test, one extended), plus this notes file.
 
 Review r41 commit against 214502df (`git diff --numstat 214502df -- rebuild/app`):
 

@@ -440,9 +440,12 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     with both its times; after the text, the new text with both earlier times; after the due
     time, the new text and due time with the earlier capture. Earlier times may come from before
     the current interval, left by a merge or a changed interval. A note whose
-    promotion fails is logged, and the rest of the pass goes on; that note is left out of the
+    promotion fails is logged, and the rest of the pass goes on. On Linux that note's pending
+    version, and that of every note in a folder whose kind cannot be told, is left out of the
     pass's budget, neither counted nor evicted, so a pending version still beside a copy of
-    itself never pushes other text out, and the next pass settles it.
+    itself never pushes other text out, and the next pass settles it. Their snapshots still
+    count, and files kept apart beside them are still logged, so a version that can never be
+    kept whole never lets that note's snapshots grow past the budget.
     None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
     logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those
     as snapshots when they are text, otherwise as damaged files.
