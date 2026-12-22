@@ -22,6 +22,7 @@ import { QueryWidget, queryBlockSource } from "./queryBlock";
 import { MathBlockWidget } from "./math";
 import { mathTex } from "./mathSyntax";
 import { duringFragmentPaint, footnoteBlockKey, footnotePaintFor, footnotesField, fragmentPaintActive, rememberFragment, setFootnotePaint } from "./footnoteView";
+import { finding } from "./findMarks";
 import { frontmatterField } from "./frontmatter";
 import { filesChanged } from "./livePreview";
 import { embedChain, paintWith, readingMode } from "./render";
@@ -189,12 +190,13 @@ const blocksField = StateField.define<Blocks>({
   provide: (f) => EditorView.decorations.from(f, (v) => v.deco),
 });
 
-// The field follows the editor's focus (a pane you're not typing in shows its blocks drawn).
+// The field follows the editor's focus, or its find panel's (a pane you're not typing in shows its blocks drawn).
 const focusSync = ViewPlugin.define((view) => ({
   update(u) {
-    if (u.state.field(blocksField).focused !== view.hasFocus) {
+    const focused = () => view.hasFocus || finding(view);
+    if (u.state.field(blocksField).focused !== focused()) {
       queueMicrotask(() => {
-        if (view.state.field(blocksField, false)?.focused === !view.hasFocus) view.dispatch({ effects: focusEffect.of(view.hasFocus) });
+        if (view.state.field(blocksField, false)?.focused === !focused()) view.dispatch({ effects: focusEffect.of(focused()) });
       });
     }
   },

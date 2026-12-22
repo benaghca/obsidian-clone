@@ -7,7 +7,7 @@ import { EditorSelection } from "@codemirror/state";
 import type { ViewMode } from "./editor/editor";
 import type { LayoutJSON } from "./layout";
 import { mediaKind } from "./media";
-import { memoryOf, parseViewEntry, type Tab, type ViewType } from "./tabs";
+import { FILE_VIEWS, memoryOf, parseViewEntry, type Tab, type ViewType } from "./tabs";
 
 export interface SavedTab {
   path: string | null;
@@ -16,6 +16,8 @@ export interface SavedTab {
   mode: ViewMode;
   pinned: boolean;
   backlinks?: boolean;
+  /** "Link with tab...": tabs saved with the same number are linked. */
+  link?: number;
   back: string[];
   forward: string[];
   scroll?: number;
@@ -37,6 +39,7 @@ export interface SavedWorkspace {
 export function saveTab(tab: Tab): SavedTab {
   const saved: SavedTab = { path: tab.path, mode: tab.mode, pinned: tab.pinned, back: tab.back.slice(-20), forward: tab.forward.slice(-20) };
   if (tab.backlinks) saved.backlinks = true;
+  if (tab.link) saved.link = tab.link;
   if (tab.type) {
     saved.type = tab.type;
     if (tab.type !== "graph") saved.file = tab.viewFile ?? null;
@@ -49,16 +52,17 @@ export function saveTab(tab: Tab): SavedTab {
   return saved;
 }
 
-/** A saved tab, filled into a new `blank` one; null when its note no longer exists. */
-export function loadTab(saved: SavedTab, blank: () => Tab, isNote: (path: unknown) => path is string): Tab | null {
+/** A saved tab, filled into a new `blank` one; null when its note, or the file its view shows (`isFile`), no longer exists. */
+export function loadTab(saved: SavedTab, blank: () => Tab, isNote: (path: unknown) => path is string, isFile: (path: string) => boolean = () => true): Tab | null {
   if (!saved || typeof saved !== "object") return null;
   const keptHistory = (entry: unknown): string | null => {
     if (isNote(entry)) return entry;
     if (typeof entry !== "string") return null;
-    if (parseViewEntry(entry)) return entry;
+    const view = parseViewEntry(entry);
+    if (view) return FILE_VIEWS.has(view.type) && !(view.file && isFile(view.file)) ? null : entry;
     // An older layout stored a recording or PDF as a raw path in the history stacks.
     const kind = mediaKind(entry);
-    return kind ? `\0${kind}\0${entry}` : null;
+    return kind && isFile(entry) ? `\0${kind}\0${entry}` : null;
   };
   const history = (entries: unknown): string[] => Array.isArray(entries)
     ? entries.flatMap((entry) => {
@@ -78,11 +82,14 @@ export function loadTab(saved: SavedTab, blank: () => Tab, isNote: (path: unknow
     if (type === "localgraph" || type === "backlinks") tab.viewFile = isNote(saved.file) ? saved.file : null;
     if (type === "image" || type === "canvas" || type === "base" || type === "drawing" || type === "audio" || type === "video" || type === "pdf") {
       tab.viewFile = typeof saved.file === "string" ? saved.file : !saved.type && typeof saved.path === "string" ? saved.path : null;
+      // Its file is gone: an empty, editable board under the old name would pass for the board emptied (S1208 TC).
+      if (tab.viewFile && !isFile(tab.viewFile)) return null;
     }
   }
   tab.mode = saved.mode === "source" || saved.mode === "reading" ? saved.mode : "live";
   tab.pinned = saved.pinned === true;
   tab.backlinks = saved.backlinks === true;
+  if (Number.isSafeInteger(saved.link) && saved.link! > 0) tab.link = saved.link;
   tab.back = history(saved.back);
   tab.forward = history(saved.forward);
   if (path && typeof saved.scroll === "number") {

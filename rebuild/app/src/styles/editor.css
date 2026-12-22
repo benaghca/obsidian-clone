@@ -606,6 +606,13 @@ sup.cm-footnote-ref a.cm-footnote {
   max-width: min(450px, calc(100vw - 16px));
   padding: 8px 12px;
 }
+/* Matches inside a drawn block (editor/findMarks.ts), in the colours CodeMirror gives those in the text. */
+::highlight(grove-find) {
+  background-color: #ffff0054;
+}
+::highlight(grove-find-current) {
+  background-color: #ff6a0054;
+}
 .cm-search-replace {
   display: none;
   margin-top: 4px;

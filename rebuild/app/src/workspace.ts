@@ -22,7 +22,7 @@ import { listeners } from "./listeners";
 import { createNote, fileSettings, keepConflictCopy } from "./fileOps";
 import { NoteEditors } from "./noteEditors";
 import { loadTab, type SavedTab, type SavedWorkspace, saveTab } from "./savedLayout";
-import { type CaretPlace, type Group, linkTabs, type OpenWhere, parseViewEntry, pushBack, stepHistory, type Tab, tabFollowsMove, tabForgets, unlinkTab, type ViewType } from "./tabs";
+import { adoptLinks, type CaretPlace, entryFile, entryFollowsMove, type Group, linkTabs, type OpenWhere, parseViewEntry, pushBack, stepHistory, type Tab, tabFollowsMove, tabForgets, unlinkTab, type ViewType } from "./tabs";
 import { Vault } from "./vault";
 
 /**
@@ -421,7 +421,7 @@ export class Workspace {
   }
 
   canUndoClose() {
-    return this.closed.some((c) => c.saved.type || (c.saved.path && this.vault.hasNote(c.saved.path)));
+    return this.closed.some((c) => this.loadTab(c.saved));
   }
 
   /** Obsidian's "Undo close tab": reopen the last closed tab where it was (or in the active pane). */
@@ -903,7 +903,7 @@ export class Workspace {
 
   private loadTab(saved: SavedTab): Tab | null {
     const isNote = (p: unknown): p is string => typeof p === "string" && this.vault.hasNote(p);
-    return loadTab(saved, () => this.blankTab(), isNote);
+    return loadTab(saved, () => this.blankTab(), isNote, (path) => this.vault.hasFile(path));
   }
 
   /** The split tree, sizes, each group's tabs and active tab, and the active pane. */
@@ -925,6 +925,7 @@ export class Workspace {
     keepRecent();
     const layout = Layout.fromJSON<Tab, SavedTab>(root, (s) => this.loadTab(s), active);
     if (!layout || !layout.tabs().some((t) => t.path || t.type)) return false;
+    adoptLinks(layout.tabs());
     await Promise.all(layout.groups().map((g) => (g.active.path ? this.editors.load(g.active.path) : null)));
     const types = layout.groups().map((g) => g.active.type);
     const notes: string[] = [];
@@ -959,8 +960,11 @@ export class Workspace {
   /** A file or folder moved (see fileOps.ts): tabs, their history, closed tabs and recents follow. */
   async followMove(swap: (path: string) => string, epoch?: number) {
     for (const tab of this.layout.tabs()) tabFollowsMove(tab, swap);
-    for (const c of this.closed) {
-      if (c.saved.path) c.saved.path = swap(c.saved.path);
+    for (const { saved } of this.closed) {
+      if (saved.path) saved.path = swap(saved.path);
+      if (saved.file) saved.file = swap(saved.file);
+      saved.back = saved.back.map((e) => entryFollowsMove(e, swap));
+      saved.forward = saved.forward.map((e) => entryFollowsMove(e, swap));
     }
     this.recent = this.recent.map(swap);
     this.moves.emit(swap);
@@ -974,7 +978,12 @@ export class Workspace {
   /** Files were deleted: tabs showing them go empty, and they leave every history. */
   async forget(under: (path: string) => boolean, epoch?: number) {
     this.recent = this.recent.filter((p) => !under(p));
-    this.closed = this.closed.filter((c) => !c.saved.path || !under(c.saved.path));
+    const gone = (file?: string | null) => !!file && under(file);
+    this.closed = this.closed.filter(({ saved }) => !gone(saved.path) && !gone(saved.file));
+    for (const { saved } of this.closed) {
+      saved.back = saved.back.filter((e) => !gone(entryFile(e)));
+      saved.forward = saved.forward.filter((e) => !gone(entryFile(e)));
+    }
     for (const tab of this.layout.tabs()) tabForgets(tab, under);
     this.forgets.emit(under);
     if (!this.vault.dropPaths?.(under, epoch)) await this.vault.refreshFiles();

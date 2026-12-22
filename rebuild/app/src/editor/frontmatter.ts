@@ -274,6 +274,9 @@ export const STORED_TYPES: Record<PropertyType, string> = {
   unknown: "unknown",
 };
 
+/** Two names for one property: Obsidian's names ignore case, and `readProperties` refuses a note with both. */
+export const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
 const isText = (p: Property) => p.type === "text" || p.type === "date" || p.type === "datetime";
 
 /**
@@ -383,7 +386,7 @@ export function removeProperty(fm: Frontmatter, p: Property): Change {
 export function rewriteProperty(doc: Text, key: string, to: string | null): Change | null {
   const fm = readFrontmatter(doc);
   const p = fm?.props?.find((q) => q.key === key);
-  if (!fm || !p || (to !== null && fm.props!.some((q) => q.key === to))) return null;
+  if (!fm || !p || (to !== null && fm.props!.some((q) => q !== p && sameName(q.key, to)))) return null;
   return to === null ? removeProperty(fm, p) : renameKey(fm, p, to);
 }
 
@@ -407,7 +410,7 @@ export const replaceLines = (fm: Frontmatter, p: Property, lines: string): Chang
 export function aliasEdit(doc: Text): (Change & { caret: number }) | null {
   const fm = readFrontmatter(doc);
   if (fm && !fm.props) return null;
-  const existing = fm?.props?.find((p) => p.key === "aliases");
+  const existing = fm?.props?.find((p) => sameName(p.key, "aliases"));
   if (existing && fm) {
     if (!Array.isArray(existing.value)) return null;
     const start = fm.starts[existing.line];
@@ -420,7 +423,7 @@ export function aliasEdit(doc: Text): (Change & { caret: number }) | null {
       return { from: end, to: end, insert, caret: end + insert.length };
     }
     const items = existing.value.filter((v) => v !== "");
-    const insert = ["aliases:", ...items.map((v) => `  - ${yamlString(v)}`), "  - "].join("\n");
+    const insert = [`${writtenKey(fm, existing)}:`, ...items.map((v) => `  - ${yamlString(v)}`), "  - "].join("\n");
     return { from: start, to: end, insert, caret: start + insert.length };
   }
   const lines = "aliases:\n  - ";

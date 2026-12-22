@@ -29,6 +29,7 @@ import { icon } from "../shell/icons";
 import { DrawingEmbedWidget } from "../drawing/embed";
 import { mediaKind } from "../media";
 import { BaseWidget, editingEmbed, embedSize, IMAGE_EXT, ImageWidget, MediaWidget, NoteEmbedWidget, PdfWidget, pdfEmbedFile } from "./embeds";
+import { finding } from "./findMarks";
 import { type HighlightColor, highlightColor } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
@@ -634,7 +635,7 @@ paintWith((state) => codeMarks(state, [{ from: 0, to: state.doc.length }]));
 const pointerUp = StateEffect.define<null>();
 
 /** Markup comes back around the selection in the focused editor, never in Reading view. */
-const revealAround = (view: EditorView) => (view.state.facet(readingMode) || !view.hasFocus ? [] : view.state.selection.ranges);
+const revealAround = (view: EditorView) => (view.state.facet(readingMode) || !(view.hasFocus || finding(view)) ? [] : view.state.selection.ranges);
 
 /** A press at the left edge of newly revealed bold text belongs after its hidden opening marks. */
 function strongTextStart(state: EditorState, pos: number, revealed: readonly { from: number; to: number }[]) {
