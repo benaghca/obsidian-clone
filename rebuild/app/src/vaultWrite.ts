@@ -767,11 +767,31 @@ interface Flight {
   dropped: boolean;
   /** The text being sent, while it is. */
   sending?: string;
+  /** Moved, and its stored record not yet confirmed to name where it is now (S1208 RY review r32). */
+  unstored?: boolean;
   saved: NoteHandoff;
   done: Promise<void>;
 }
 const flights = new Set<Flight>();
 const replaysAt = (vault: string, path: string) => [...flights].filter((flight) => flight.vault === vault && flight.path === path && !flight.dropped);
+
+/**
+ * A moved replay's stored record rewritten in place to name where it is now: a restart while it is
+ * out replays the moved note, never the old name. Only while its key holds exactly this job's text
+ * (its key is kept live while it flies); another payload there is that payload's, and a key holding
+ * nothing has no record of it to replay (retired, or never stored). True once confirmed by reading
+ * it back. A refusal is tried again by each durable commit (persistOwn),
+ * which reports failure until then, so a restart meanwhile isn't counted safe (S1208 RY review r30, r32).
+ */
+function storeFlightPath(flight: Flight): boolean {
+  const { saved } = flight;
+  if (!itemKind(saved.key)) return true;
+  let held: string | null = null;
+  try { held = storage()?.getItem(saved.key) ?? null; } catch { return false; }
+  if (held === null) return true;
+  if (held !== owned.get(saved)) return false;
+  return ownItem(saved, saved.key, { ...noteRecord(saved), path: flight.path });
+}
 
 /**
  * A replay's record whose note was deleted: retired with the verified accounting of a landing
@@ -810,13 +830,7 @@ export function retargetHandoff(vault: string, under: (path: string) => boolean,
   }
   for (const flight of flights) if (!flight.dropped && flight.vault === vault && under(flight.path)) {
     flight.path = swap(flight.path);
-    // A restart while it is out replays its stored record: that names the moved note now, rewritten
-    // in place (its key is kept live while it flies) only while it holds exactly this job's text.
-    const { saved } = flight;
-    if (!itemKind(saved.key)) continue;
-    let held: string | null = null;
-    try { held = storage()?.getItem(saved.key) ?? null; } catch { held = null; }
-    if (held !== null && held === owned.get(saved)) ownItem(saved, saved.key, { ...noteRecord(saved), path: flight.path });
+    flight.unstored = !storeFlightPath(flight);
   }
   // Each record is moved with its new one written and confirmed before the old one goes, never
   // onto another payload's key (moveRecord, review r17, r18). One a newer snapshot at the
@@ -952,6 +966,11 @@ function persistOwn(): boolean {
   settleOwed();
   // A landed replacement whose superseded record could still replay is not kept (review r20).
   let ok = !owed.length;
+  // A moved replay whose record still names the old path: a restart now would replay it there.
+  for (const flight of flights) if (flight.unstored && !flight.dropped) {
+    if (storeFlightPath(flight)) flight.unstored = false;
+    else ok = false;
+  }
   const live = new Set<string>();
   const put = (key: string, value: object, job: object) => {
     live.add(key);
@@ -1828,6 +1847,9 @@ export async function flushHandoff(): Promise<boolean> {
           const at = noteKey(saved.vault, flight.path);
           saved.path = flight.path;
           if (!notes.has(at)) notes.set(at, saved);
+          // Committed now, as a requeue after a merge is: a move's rewrite still unconfirmed is
+          // made from the queue, at the path it is at (S1208 RY review r32).
+          persistOwn();
         } finally {
           flight.sending = undefined;
         }

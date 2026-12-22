@@ -24,7 +24,7 @@ import { createSaveNotices, saveFailureReason } from "./saveNotices";
 import { writesSealed } from "./saveSeal";
 import { notice } from "./shell/notice";
 import { bumpPathGen, pageOwnsDisk, pageVault, pathGen, sourceVault } from "./vaultRoot";
-import { authoritativeNote, changedSinceRead, isDiskConflict, keepConflictCopy, keptOtherVersion, queuedNote, writeVaultNote } from "./vaultWrite";
+import { authoritativeNote, changedSinceRead, isDiskConflict, keepConflictCopy, keptOtherVersion, noteReplaying, queuedNote, writeVaultNote } from "./vaultWrite";
 import { countsField } from "./editor/counts";
 import { gateEffects, gateOf } from "./editor/embeds";
 import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
@@ -1032,6 +1032,16 @@ export class NoteEditors {
       this.dirty.add(path);
       this.scheduleSave(path);
       return false;
+    }
+    // A replay of the queue still out at this note (one moved here from another path included) goes
+    // first. Saved ahead of it, this text would be merged over by it and its older text written back
+    // on top (S1208 RY review r32). It waits for nothing of this editor's: its landing only starts
+    // the editor's reconciling. Then all is checked again: the path, the editor, whether it is dirty.
+    const out = noteReplaying(slot.vault || sourceVault(), path);
+    if (out) {
+      await out;
+      if (slot.path === path && !this.dirty.has(path)) return true;
+      return this.write(slot, merges);
     }
     // A direct write accepted after this edit owns the path. Do not put the older text back.
     // Leave it dirty when that write is still queued, so a delete will not skip it.

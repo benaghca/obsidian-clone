@@ -683,6 +683,8 @@ const newPage: Record<string, () => Promise<Page>> = {
   "reuse kept": () => import("../vaultWrite.ts?window=r31-reuse-kept"),
   // @ts-expect-error Vite query instance
   "reuse fails": () => import("../vaultWrite.ts?window=r31-reuse-fails"),
+  // @ts-expect-error Vite query instance
+  "refused rewrite": () => import("../vaultWrite.ts?window=r32-refused-rewrite"),
 };
 
 for (const copy of ["kept", "fails"] as const) {
@@ -834,6 +836,66 @@ test("a cell edit to the moved note, open in this window, while the old name's r
   const want = NOTE("2026-12-21", false, "Body of A.");
   expect(editors.doc("Moved.md")?.toString()).toBe(want);
   expect(disks[A].get("Moved.md")).toBe(want);
+  expect(disks[A].get("Pair (conflicted copy).md")).toBe(theirs);
+  expect(disks[A].has("Pair.md")).toBe(false);
+});
+
+test("storage refusing the rewrite of a moved replay's record while its conflict copy waits, then a new note at the old name queued once it works again: no commit counts as safe until the record names Moved.md, and a restart replays both to their own files", async () => {
+  const { theirs } = await replayOnHeldCopy();
+  readOnly = true;
+  movePair();
+  // Refused: the stored record still names the old path, and a commit (a close's) says it isn't safe.
+  expect(recordsOf("Pair.md")).toHaveLength(1);
+  expect(recordsOf("Moved.md")).toHaveLength(0);
+  expect(preserveAccepted(A)).toBe(false);
+  expect(recordsOf("Pair.md")).toHaveLength(1);
+  // Storage works again. A new note is made at the old name, and its date set from the table while writes are sealed.
+  readOnly = false;
+  const fresh = "---\ndue: 2026-12-30\n---\nA new note.\n";
+  put(A, "Pair.md", fresh);
+  sealWrites();
+  await writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-31");
+  expect(preserveAccepted(A)).toBe(true);
+  const ours = fresh.replace("2026-12-30", "2026-12-31"), moved = NOTE("2026-12-15", false, "Body of A.");
+  expect(recordsOf("Moved.md").map((raw) => JSON.parse(raw).text)).toEqual([moved]);
+  expect(recordsOf("Pair.md").map((raw) => JSON.parse(raw).text)).toEqual([ours]);
+  // The restart, the copy still held: a new page reads the stored queue.
+  unsealWrites();
+  const next = await newPage["refused rewrite"]();
+  expect(next.queuedNote(A, "Moved.md")).toBe(moved);
+  expect(next.queuedNote(A, "Pair.md")).toBe(ours);
+  next.setConflictCopier(async (path, text) => {
+    put(A, `${path.slice(0, -3)} (restart copy).md`, text);
+    return `${path.slice(0, -3)} (restart copy).md`;
+  });
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disks[A].get("Moved.md")).toBe(moved);
+  expect(disks[A].get("Moved (restart copy).md")).toBe(theirs);
+  expect(disks[A].get("Pair.md")).toBe(ours);
+  next.resetHandoffForTests();
+});
+
+test("a date set in the moved note's own Properties while the old name's replay waits on its first conflict copy: the editor's save waits for that replay, and the editor and the file end on the date set", async () => {
+  const editors = new NoteEditors({} as never, { shown() {}, loaded() {}, changed() {}, saved: vi.fn() });
+  const open = { editors, vault: { written: vi.fn() } } as unknown as Workspace;
+  const { theirs, release, flush } = await replayOnHeldCopy("kept", open, "the first copy");
+  movePair();
+  await editors.load("Moved.md");
+  // The 21st, as the note's own date field commits it: a property transaction in its editor.
+  const doc = editors.doc("Moved.md")!.toString(), at = doc.indexOf("2026-12-15");
+  expect(editors.change("Moved.md", { changes: { from: at, to: at + 10, insert: "2026-12-21" }, userEvent: "input.property" })).toBe(true);
+  const saved = editors.flush();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  // Not saved ahead of the replay: the note still has the 20th, and no copy of the editor's was made.
+  expect(disks[A].get("Moved.md")).toBe(theirs);
+  release();
+  expect(await flush).toBe(true);
+  expect(await saved).toBe(true);
+  const want = NOTE("2026-12-21", false, "Body of A.");
+  await vi.waitFor(() => expect(editors.doc("Moved.md")?.toString()).toBe(want));
+  expect(await editors.flush()).toBe(true);
+  expect(disks[A].get("Moved.md")).toBe(want);
+  expect([...disks[A].keys()].filter((path) => path.includes("conflicted")).sort()).toEqual(["Pair (conflicted copy).md"]);
   expect(disks[A].get("Pair (conflicted copy).md")).toBe(theirs);
   expect(disks[A].has("Pair.md")).toBe(false);
 });
