@@ -520,6 +520,7 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
       try { await api.createNote('RYB/Stamp.md', '---\ndue: 2026-12-02\n---\nStamp\n'); } finally { Date.now = now; }
       for (const name of ['Unopened', 'Loaded']) await api.createNote(`RYB/${name}.md`, `---\ndue: 2026-12-02\n---\n${name}\n`);
       await api.createNote('RYB/Pair.md', '---\ndue: 2026-12-02\ndone: false\n---\nPair\n');
+      await api.createNote('RYB/Box.md', '---\ndone: false\n---\nBox\n');
       await api.createNote('RYB/Cells.base', base);
       await ws.vault.refreshFiles();
       await ws.open('RYB/Loaded.md');
@@ -619,6 +620,57 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     const shownPair = await run((date, box) => ({ due: document.querySelector(date)?.value, done: document.querySelector(box)?.checked }), pairDate, pairBox);
     check(!pairLoaded && typedPair.focused && typedPair.shows === '2026-12-15' && mid.reads === 1 && closedPair?.Pair === '---\ndue: 2026-12-15\ndone: true\n---\nPair\n' && shownPair.due === '2026-12-15' && shownPair.done === true,
       `15 typed in a Base's date cell (Pair, note not open), then a click on the row's checkbox while the date's read is held: both written, the body as it was (typed: ${JSON.stringify(typedPair)}, after the click: ${JSON.stringify(mid)}, at destroy: ${JSON.stringify(closedPair?.Pair)}, the table then: ${JSON.stringify(shownPair)})`);
+    // Review r29: a click on Box's checkbox (its note not open, nothing queued) writes the note directly;
+    // that write is held while the note opens beside the table, unchecked as on disk then. From the write's
+    // landing until just after a second click, every read of the note is held (a reload of the editor
+    // would read it). The second click unchecks the box: the open editor has taken the written note
+    // already, so the uncheck is made on it and saved, not lost against the editor's older text.
+    const boxCell = `.bases-table tr[data-path="RYB/Box.md"] td[data-property="done"] input[type="checkbox"]`;
+    await run(async () => {
+      const { api } = await import('/src/api.ts');
+      const write = api.writeNote, read = api.readNote;
+      api.writeNote = async (path, ...rest) => {
+        const held = window.__ryWriteHeld;
+        if (!held || path !== held.path || held.writes++) return write.call(api, path, ...rest);
+        await held.until;
+        const done = await write.call(api, path, ...rest);
+        window.__ryReadHeld = { path, reads: 0, until: new Promise((resolve) => { window.__ryReadGo = resolve; }) };
+        return done;
+      };
+      api.readNote = async (path, ...rest) => {
+        const held = window.__ryReadHeld;
+        if (held && path === held.path) { held.reads++; const text = await read.call(api, path, ...rest); await held.until; return text; }
+        return read.call(api, path, ...rest);
+      };
+      window.__ryWriteHeld = { path: 'RYB/Box.md', writes: 0, until: new Promise((resolve) => { window.__ryWriteGo = resolve; }) };
+    });
+    const boxAt = async () => {
+      await run((selector) => document.querySelector(selector)?.scrollIntoView({ block: 'center', inline: 'center' }), boxCell);
+      const b = await rect(boxCell);
+      return { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+    };
+    const boxLoaded = await run(() => ws.editors.isLoaded('RYB/Box.md'));
+    await tap(await boxAt());
+    await sleep(200);
+    const heldBox = await run(() => window.__ryWriteHeld.writes);
+    await run(async () => { await ws.open('RYB/Box.md', { where: 'right' }); });
+    await sleep(500);
+    const openedBox = await run(() => ws.editors.doc('RYB/Box.md')?.toString());
+    const second = await boxAt();
+    await run(() => { window.__ryWriteGo(); window.__ryWriteHeld = null; });
+    await tap(second);
+    await sleep(300);
+    const heldReads = await run(() => { const n = window.__ryReadHeld?.reads; window.__ryReadHeld = null; window.__ryReadGo?.(); return n; });
+    // Saves wait a moment after the last change.
+    let boxNow;
+    for (let i = 0; i < 60; i++) {
+      boxNow = await run(async (selector) => { const { api } = await import('/src/api.ts'); return { disk: await api.readNote('RYB/Box.md'), editor: ws.editors.doc('RYB/Box.md')?.toString(), shown: document.querySelector(selector)?.checked }; }, boxCell);
+      if (boxNow.disk.includes('done: false') && boxNow.editor?.includes('done: false')) break;
+      await sleep(50);
+    }
+    const unchecked = '---\ndone: false\n---\nBox\n';
+    check(!boxLoaded && heldBox === 1 && openedBox === unchecked && boxNow.disk === unchecked && boxNow.editor === unchecked && boxNow.shown === false,
+      `a click on Box's checkbox (note not open), its write held while the note opens beside the table, then a second click as the write lands, the note's reads held meanwhile: the uncheck is saved, in the editor and on disk (opened as: ${JSON.stringify(openedBox)}, reads held: ${heldReads}, then: ${JSON.stringify(boxNow)})`);
     await run(async () => { await ws.open('RY typed.md'); });
     await sleep(300);
   }

@@ -13,7 +13,7 @@ import { NoteEditors } from "../noteEditors";
 import { popPathHold, pushPathHold, resetHoldsForTests } from "../holdDrain";
 import { sealWrites, unsealWrites } from "../saveSeal";
 import { bumpPathGen, resetBackendRootForTests, setBackendRoot, setPageVault } from "../vaultRoot";
-import { authoritativeNote, flushHandoff, handoffPending, pendingNote, queuedNote, resetHandoffForTests, retargetHandoff, writeVaultNote } from "../vaultWrite";
+import { authoritativeNote, discardHandoff, flushHandoff, handoffPending, pendingNote, queuedNote, resetHandoffForTests, retargetHandoff, setConflictCopier, writeVaultNote } from "../vaultWrite";
 import type { Workspace } from "../workspace";
 import { pendingWork } from "../editGate";
 import { cellTarget, commitCell, writeCell } from "./cells";
@@ -37,7 +37,7 @@ function put(vault: string, path: string, text: string): void {
   versions.set(`${vault}\0${path}`, (versions.get(`${vault}\0${path}`) ?? 0) + 1);
 }
 
-const ws = { editors: { doc: () => undefined, isLoaded: () => false, reload: async () => {} }, vault: { written: vi.fn() } } as unknown as Workspace;
+const ws = { editors: { doc: () => undefined, isLoaded: () => false, wrote: async () => {} }, vault: { written: vi.fn() } } as unknown as Workspace;
 // Storage that refuses every change, as a full or locked store does.
 let readOnly = false;
 
@@ -77,6 +77,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  setConflictCopier(null);
   unsealWrites();
   resetHandoffForTests();
   resetHoldsForTests();
@@ -474,3 +475,161 @@ for (const order of ["the editor loads while the change's write is out", "the ed
     expect(disks[A].get("Pair.md")).toBe(NOTE("2026-12-15", false, body));
   });
 }
+
+test("the date set back to the 2nd while storage already refuses every change, the 15th stored under the same key: owed until storage works, then retired; after a reload the 15th never replays, an unrelated record does", async () => {
+  await queuedDate();
+  const fifteenth = () => [...stored.values()].filter((raw) => raw.includes('"path":"Pair.md"') && raw.includes("2026-12-15"));
+  expect(fifteenth()).toHaveLength(1);
+  // Storage refuses before the change: its own record can't be stored, nor the 15th's dropped.
+  readOnly = true;
+  await writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-02");
+  expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A."));
+  expect(queuedNote(A, "Pair.md")).toBeUndefined();
+  expect(fifteenth()).toHaveLength(1);
+  // Nothing else is queued: what is pending is the 15th's retirement.
+  expect(handoffPending(A)).toBe(true);
+  // Storage works again. An unrelated save is queued under a seal, and its replay fails for now.
+  readOnly = false;
+  const write = vi.mocked(api.writeNote).getMockImplementation()!;
+  let otherFails = true;
+  vi.mocked(api.writeNote).mockImplementation(async (...args: Parameters<typeof api.writeNote>) => {
+    if (args[0] === "Other.md" && otherFails) throw IO();
+    return write(...args);
+  });
+  put(A, "Other.md", "Other.\n");
+  sealWrites();
+  expect(await writeVaultNote("Other.md", "Other, typed.\n", undefined, undefined, A, undefined, undefined, undefined, "Other.\n")).toBe("queued");
+  unsealWrites();
+  expect(await flushHandoff()).toBe(false);
+  expect(fifteenth()).toHaveLength(0);
+  // @ts-expect-error Vite query instance: a new page reading the stored queue
+  const next = (await import("../vaultWrite.ts?window=r29-reload")) as typeof import("../vaultWrite");
+  expect(next.queuedNote(A, "Pair.md")).toBeUndefined();
+  expect(next.queuedNote(A, "Other.md")).toBe("Other, typed.\n");
+  otherFails = false;
+  expect(await next.flushHandoff()).toBe(true);
+  expect(disks[A].get("Other.md")).toBe("Other, typed.\n");
+  expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A."));
+});
+
+for (const kind of ["a date", "a list"] as const) {
+  test(`another window saves the same property (${kind}) between a cell's read and its write: the conflict is reported, the other value kept`, async () => {
+    const path = kind === "a date" ? "Pair.md" : "List.md";
+    if (kind === "a list") put(A, "List.md", "---\nitems:\n  - a\n---\nBody.\n");
+    const release = holdNextRead();
+    const cell = kind === "a date"
+      ? writeCell(ws, cellTarget(path), "due", "date", "2026-12-15")
+      : writeCell(ws, cellTarget(path), "items", "list", ["a", "c"]);
+    await vi.waitFor(() => expect(api.readNote).toHaveBeenCalledTimes(1));
+    const theirs = kind === "a date" ? PAIR("Body of A.").replace("2026-12-02", "2026-12-20") : "---\nitems:\n  - a\n  - b\n---\nBody.\n";
+    put(A, path, theirs);
+    release();
+    await expect(cell).rejects.toThrow("was changed elsewhere meanwhile");
+    expect(disks[A].get(path)).toBe(theirs);
+    expect(queuedNote(A, path)).toBeUndefined();
+  });
+}
+
+test("another window changes another property between a cell's read and its write: the cell's value is set again on it, both kept", async () => {
+  const release = holdNextRead();
+  const date = writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-15");
+  await vi.waitFor(() => expect(api.readNote).toHaveBeenCalledTimes(1));
+  put(A, "Pair.md", NOTE("2026-12-02", true, "Body of A."));
+  release();
+  await date;
+  expect(disks[A].get("Pair.md")).toBe(NOTE("2026-12-15", true, "Body of A."));
+});
+
+for (const typing of ["", " typed"] as const) {
+  test(`a direct checkbox write lands while the note is open in this window${typing ? ", with typing in it meanwhile" : ""}: the editor takes it, and an uncheck made at once is saved`, async () => {
+    vi.useFakeTimers(); // the editor's own save timer: the flush below saves
+    const editors = new NoteEditors({} as never, { shown() {}, loaded() {}, changed() {}, saved: vi.fn() });
+    const open = { editors, vault: { written: vi.fn() } } as unknown as Workspace;
+    // No queued date: the checkbox reads the note and writes it directly. The write is held.
+    const release = holdNextWrite();
+    const box = writeCell(open, cellTarget("Pair.md"), "done", "checkbox", true);
+    await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(1));
+    // The note opens meanwhile, unchecked as on disk then; perhaps typed in.
+    await editors.load("Pair.md");
+    expect(editors.doc("Pair.md")?.toString()).toBe(PAIR("Body of A."));
+    if (typing) editors.change("Pair.md", { changes: { from: PAIR("Body of A.").length - 1, insert: typing }, userEvent: "input.type" });
+    const reads = vi.mocked(api.readNote).mock.calls.length;
+    // The write lands, and the table unchecks the box at once, before anything else runs.
+    release();
+    const uncheck = writeCell(open, cellTarget("Pair.md"), "done", "checkbox", false);
+    await box;
+    await uncheck;
+    // The editor took the written note without reading it, typing kept; the uncheck was made on it.
+    expect(vi.mocked(api.readNote).mock.calls.length).toBe(reads);
+    expect(editors.doc("Pair.md")?.toString()).toBe(NOTE("2026-12-02", false, `Body of A.${typing}`));
+    expect(await editors.flush()).toBe(true);
+    vi.useRealTimers();
+    expect(disks[A].get("Pair.md")).toBe(NOTE("2026-12-02", false, `Body of A.${typing}`));
+  });
+}
+
+for (const op of ["moved, the copy released after the rename", "moved, the copy released before the rename (the path held)", "deleted"] as const) {
+  test(`a queued cell change's replay waiting on its conflict copy while the note is ${op}: the old name is never written again`, async () => {
+    await queuedDate();
+    // Another window set the same date line: the replay's merge conflicts, and keeps that version as a copy.
+    const theirs = PAIR("Body of A.").replace("2026-12-02", "2026-12-20");
+    put(A, "Pair.md", theirs);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    setConflictCopier(async (_path, text) => {
+      await gate;
+      put(A, "Pair (conflicted copy).md", text);
+      return "Pair (conflicted copy).md";
+    });
+    const flush = flushHandoff();
+    await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(1));
+    // The move or delete, as fileOps does it: hold, change on disk, retarget or discard, release.
+    const under = (path: string) => path === "Pair.md";
+    pushPathHold(under);
+    if (op === "moved, the copy released before the rename (the path held)") {
+      // Merged while the path is held: queued again, merged, not written.
+      release();
+      expect(await flush).toBe(false);
+      expect(pendingNote(A, "Pair.md")).toMatchObject({ text: NOTE("2026-12-15", false, "Body of A."), base: theirs });
+    }
+    if (op === "deleted") {
+      disks[A].delete("Pair.md");
+      discardHandoff(A, under);
+    } else {
+      disks[A].set("Moved.md", disks[A].get("Pair.md")!);
+      disks[A].delete("Pair.md");
+      retargetHandoff(A, under, (path) => (under(path) ? "Moved.md" : path));
+    }
+    popPathHold(under);
+    if (op === "moved, the copy released before the rename (the path held)") expect(await flushHandoff()).toBe(true);
+    else {
+      release();
+      expect(await flush).toBe(true);
+    }
+    expect(disks[A].has("Pair.md")).toBe(false);
+    if (op === "deleted") {
+      expect(disks[A].has("Moved.md")).toBe(false);
+      expect(queuedNote(A, "Pair.md")).toBeUndefined();
+    } else {
+      // The queued line kept where both changed it; the other version is the copy.
+      expect(disks[A].get("Moved.md")).toBe(NOTE("2026-12-15", false, "Body of A."));
+      expect(disks[A].get("Pair (conflicted copy).md")).toBe(theirs);
+    }
+    expect(handoffPending(A)).toBe(false);
+  });
+}
+
+test("a cell's read handed over after the note was deleted: nothing is written, the old name stays absent", async () => {
+  const release = holdNextRead();
+  const box = writeCell(ws, cellTarget("Pair.md"), "done", "checkbox", true);
+  await vi.waitFor(() => expect(api.readNote).toHaveBeenCalledTimes(1));
+  const under = (path: string) => path === "Pair.md";
+  pushPathHold(under);
+  disks[A].delete("Pair.md");
+  discardHandoff(A, under);
+  popPathHold(under);
+  release();
+  await expect(box).rejects.toThrow("was deleted");
+  expect(disks[A].has("Pair.md")).toBe(false);
+  expect(api.writeNote).not.toHaveBeenCalled();
+});

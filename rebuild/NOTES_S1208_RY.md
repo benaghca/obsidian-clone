@@ -29,7 +29,7 @@ There were two causes, one per engine. Both are confirmed with real input.
 
 ## What changed
 
-As of review r28 (what each review changed is under "Review r1 fixes" to "Review r28 fixes").
+As of review r29 (what each review changed is under "Review r1 fixes" to "Review r29 fixes").
 
 **`src/editor/dateTyping.ts` (new):** `typeDates(input, commit)` follows typing in a date or datetime field.
 - **While the field moves itself, it is left alone.** Grove counts the digits and learns which part they land in.
@@ -148,9 +148,9 @@ First round, at 8c076c3. The counts after review r1 are under "Review r1 fixes".
 
 ## Net line change
 
-Against `c6fd9f4`, after review r28:
-- **App source:** `dateTyping.ts` +785 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +5, `propertiesView.ts` +4/-1, `main.ts` +9/-5, `bases/cells.ts` +131/-13, `editGate.ts` +12/-6, `vaultWrite.ts` +133/-26, `vaultRoot.ts` +9, `quitFlush.ts` +12/-1.
-- **Tests:** `dateTyping.test.ts` +1546 (new), `test-s1208-ry.mjs` +739 (new), `bases/cells.test.ts` +476 (new), `saveLoss.test.ts` +22/-1, `saveBoundary.test.ts` +4/-2, `real-app-date.sh` +782 (new).
+Against `c6fd9f4`, after review r29:
+- **App source:** `dateTyping.ts` +785 (new), `properties.ts` +44/-4, `properties.css` +22, `noteEditors.ts` +29/-2, `propertiesView.ts` +4/-1, `main.ts` +9/-5, `bases/cells.ts` +163/-13, `editGate.ts` +12/-6, `vaultWrite.ts` +210/-27, `vaultRoot.ts` +9, `quitFlush.ts` +12/-1.
+- **Tests:** `dateTyping.test.ts` +1546 (new), `test-s1208-ry.mjs` +791 (new), `bases/cells.test.ts` +635 (new), `saveLoss.test.ts` +22/-1, `saveBoundary.test.ts` +4/-2, `real-app-date.sh` +782 (new).
 - **`package.json`:** one command added.
 
 ## Known gaps
@@ -180,7 +180,7 @@ Against `c6fd9f4`, after review r28:
 - **Clearing every part clears the property,** as a native empty field does. One part left blank keeps the date.
 - **Digits typed natively in the last part roll within it,** as WebKitGTK's own field does. Grove takes over only once the part is full: after a 6 in the seconds no digit fits, so the 9 is Grove's and makes 69, refused.
 - **The headless Chromium test reads notes through the browser mock backend,** not files on disk: there is no disk there. The WebKitGTK script reads the files. Since r3 it tells a missing line from an empty value.
-- **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked. Since r23 a cell's write is tracked work the close waits for, and a read-only field (a file timestamp) is left to the field (see "Review r23 fixes"). Since r24 cells' writes to one note go one at a time. Since r25 each is bound to the vault that accepted it and follows a rename of its note, and edits the text still queued for the note, if any (see "Review r25 fixes"). Since r26 only a queued text no later write has passed, and each write is made over the text it started from, merged onto the note if another window changed it; a read refused during a switch is retried at a growing pause (see "Review r26 fixes"). Since r28 a change made from a queued text takes its place in the queue and the queue's replay sends it, after any replay of the note still out; whenever the note's state changed before the change commits, the value is set again on what is there now, and an editor that opened the note meanwhile reloads it (see "Review r28 fixes").
+- **A Bases table cell's date field gets `typeDates` too.** Its row redraw (`bases/`) wasn't changed, because BV owns Bases. In WebKitGTK the cell only writes on blur, so typing isn't cut off. In Chromium a cell might still redraw after a part fills. Not checked. Since r23 a cell's write is tracked work the close waits for, and a read-only field (a file timestamp) is left to the field (see "Review r23 fixes"). Since r24 cells' writes to one note go one at a time. Since r25 each is bound to the vault that accepted it and follows a rename of its note, and edits the text still queued for the note, if any (see "Review r25 fixes"). Since r26 only a queued text no later write has passed, and each write is made over the text it started from, merged onto the note if another window changed it; a read refused during a switch is retried at a growing pause (see "Review r26 fixes"). Since r28 a change made from a queued text takes its place in the queue and the queue's replay sends it, after any replay of the note still out; whenever the note's state changed before the change commits, the value is set again on what is there now, and an editor that opened the note meanwhile reloads it (see "Review r28 fixes"). Since r29 a retry whose property was changed elsewhere to another value reports a conflict instead of writing over it; an open editor takes the written text itself, and the next cell write waits for that; a replay out follows a move and stops on a delete (see "Review r29 fixes").
 - **A part left wrong by a draft handed to the field is set only by a change.** The field shows a blank part filled in (AM from the clock, say). Pressing the AM/PM it already shows changes nothing and sends nothing, so the part stays wrong and leaving goes back to the date saved before; the other letter, Up or a click on it then a letter does set it. This needs a draft with a blank part and then a change the field makes itself, which WebKitGTK's didn't for Page Up.
 - **A part cleared in the field and typed again to the very digits it had** is the part the field is on, when that is known (Right to it after a handoff, say). After a click it isn't, and the keys are played from each part the field might be on (below): with 5 in the day and in the minutes, the day set again is right in one way and left as it was in the other, so it stays wrong and leaving goes back. An AM/PM letter needs no such guess: only AM/PM takes a letter.
 - **Digits typed while the field has no value, in a part not known,** are checked by playing the keys over the value before them, not by seeing the part they went into. So:
@@ -198,7 +198,7 @@ Against `c6fd9f4`, after review r28:
 - **End in a datetime field moves the keyboard into the note's body** (WebKitGTK, seen in r10 on e8236b3 and c80bc25; review r11 judged it to predate RY, not checked here on pre-RY code). Keys after it move the caret and type there. Not part of this round; left as found.
 - **A browser reload or close with a date focused** leaves the field and starts the last flush, but the browser doesn't wait for an asynchronous save, as for any other edit. The desktop close (`freezeForClose`) waits.
 - **A Base's table drawn while a cell's write waits its turn** (review r24) shows that cell as the file has it until the write lands. Leaving a cell's field rebuilds the rows (BV's focusout catch-up). With a read of a few milliseconds it wasn't seen; with a held read, a checkbox clicked after a date showed unchecked until both were written.
-- **Cells' writes are ordered within one window only** (review r25). Another window's write to the same note isn't waited for. A cell's read or write that stalls stalls the later cells' writes to that note; the close's deadline then asks. A read refused during a switch is retried every 2s at most for as long as the backend serves another vault (review r26). A cell's change made from a queued record is sent by the queue's replay and retired by its accounting (review r28). A cell's change only queued, its replay failing, is reported as done: the queue keeps it and retries.
+- **Cells' writes are ordered within one window only** (review r25). Another window's write to the same note isn't waited for. A cell's read or write that stalls stalls the later cells' writes to that note; the close's deadline then asks. A read refused during a switch is retried every 2s at most for as long as the backend serves another vault (review r26). A cell's change made from a queued record is sent by the queue's replay and retired by its accounting (review r28). A cell's change only queued, its replay failing, is reported as done: the queue keeps it and retries. A same-property change by another window is caught only when it reaches the note before the cell's write (review r29): a direct write then reports the conflict; a queued change's replay merges as any replay does, keeping the cell's line and the other version as a conflicted copy.
 - **A Bases cell's date field taken off the page** (the base redrawn while it has focus) writes nothing, like the Properties rows. Not seen.
 - **Paste into a date field** does nothing, as before. Obsidian's native field doesn't take a paste either.
 - **Not checked in Obsidian itself;** its behaviour above is from its public help and forum.
@@ -1642,4 +1642,52 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - Five of the six that fail are the ones that fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-web-embeds` and `test-math`.
 - `test-drawing` failed in the chain once ("Offset embed ln fits", a layout wait after 12 checks). Alone it passed all 21, twice on this tree and once on ba16a2db. It is load, and it doesn't touch the note queue.
 - **`real-app-date.sh`:** unchanged this round. Rerun on this tree, all 133 checks pass (`/tmp/grove-s1208-ry-app.05SkzK`). The Bases changes have no native case.
+- Screenshots the run rewrote were restored.
+
+## Review r29 fixes (Codex, 6644d9a0: FAIL)
+
+**What changed (`vaultWrite.ts`, `bases/cells.ts`, `noteEditors.ts`):**
+- **A replaced record's bytes carried forward (`prior`):** a cell's change that takes a queued record's place under the same storage key now carries that record's exact stored text (and any it carried itself). The change's landing retires those bytes too, through the same verified accounting (`settleOrOwe`, `retireLanded`): removed only if storage still holds exactly them, owed and retried while storage refuses. A newer, unrelated payload under the key isn't touched.
+- **A same-property race reported, not overwritten:** a cell's write remembers the property (type and value) its first try started from. A retry that finds the property changed to another value meanwhile (another window's save between the read and the based write) throws "“due” in Pair.md was changed elsewhere meanwhile: yours wasn't saved over it" and writes nothing; the other value stays. A change to another property, or to the body, is still taken and the cell's value set again on it. If the property already holds the cell's value, nothing is written.
+- **The open editor takes the written text (`NoteEditors.wrote`):** once a cell's write lands (directly, or by the queue's replay, whose merged text is now passed to its listener), an editor of the note in this window takes the text as written, with no read: typing kept by the same merge a reload uses (`takeOutside`, now shared with `reload`). A load still reading has its epoch moved on, so it reads again; a reload still reading gives way. With the editor's own save out, it reloads instead, which waits for that save. The cell's next write to the note waits for this (`reconciling`), so it never edits the editor's older text.
+- **A replay out follows a move and stops on a delete (`flights`):** each note replay out is registered with its path. `retargetHandoff` moves it with the queue's records; `discardHandoff` marks it dropped. The replay over a base (`replayOverBase`, as `writeOverBase`) checks after each merge, the conflict copy awaited: dropped, it retires its record and writes nothing; its path held or the vault sealed, it goes back in the queue with its merged text and base, at its path as it is now; otherwise it writes that path. A failed replay is queued again at its current path, or not at all once dropped.
+- **A cell's write whose note was deleted (`onHandoffDiscard`):** a cell target under a deleted path is marked; after its read, the cell throws "Pair.md was deleted: “done” wasn't saved" before any write, so the based write can't create the note again.
+
+**Blocker 1, the 15th replaying after a restart:**
+- **Test (the refusal moved before the change):** the 15th queued and stored; storage then refuses every change, and the cell sets the date back to the 2nd. The 2nd is on disk, nothing is queued, the 15th's record is still stored and the note is pending (`handoffPending`) for its retirement. Storage works again; an unrelated save is queued under a seal and its replay fails; the next flush retires the 15th. A new page reading the stored queue has nothing of Pair and the unrelated save, which then lands; Pair keeps the 2nd.
+- r28's test (the refusal after the change lands) still passes.
+
+**Blocker 2, a retry overwriting a same-property edit:**
+- **Tests:** a date (the 2nd read, the 15th requested, another window saves the 20th before the based write) and a list (`[a]` read, `[a, c]` requested, another window saves `[a, b]`). Each time the cell reports the conflict, the other version stays on disk and nothing is queued.
+- **Beside them:** another window checks the box between the date's read and write: the date is set again on it, both kept. r28's disjoint body test and newer-snapshot test pass unchanged.
+- A queued change's replay is the queue's: where both changed the same lines it keeps the cell's lines and the other version as a conflicted copy (unchanged; the brief's "preserve the conflicting version").
+
+**Should-fix 1, an obsolete open editor:**
+- **Unit tests, real `NoteEditors`:** no queued date; the checkbox's direct write held; the note opens (unchecked), with and without typing in it; the write lands and an uncheck is started at once. The editor reads nothing, ends unchecked with the typing kept, and its save writes that.
+- **Chromium (real clicks):** a click on Box's checkbox in a Base table (note not open, nothing queued), its write held in the page's api; the note opens beside the table; the write is released and a second click unchecks the box, every read of Box held from the landing until 300ms after the click. After r29: the uncheck is saved, in the editor and on disk, with no read of the note (51 checks pass). On 6644d9a0 with the same script: the editor's reload read was held, the uncheck changed nothing, and the editor, disk and table ended checked (assertion failed). Without the read hold the check passed on 6644d9a0 too (its reload read finished before the second click), so the hold is what reproduces it.
+- The earlier editor tests (the editor loading while a queued change's replay is out, and its read handed over after the landing) pass.
+- A failed reload read no longer matters here: the editor isn't reloaded after a cell's write unless its own save is out.
+
+**Should-fix 2, a replay recreating a moved or deleted note:**
+- **Tests, the conflict copy held (`setConflictCopier`):** the 15th queued; another window sets the 20th on the same line; the flush's replay merges and waits on the copy. Then, as fileOps does it (hold, rename or delete on disk, retarget or discard, release):
+  - moved, the copy released after the rename: the merged text is written to Moved.md;
+  - moved, the copy released before the rename (the path held): the replay goes back in the queue merged, follows the move, and the next flush writes Moved.md;
+  - deleted: nothing is written.
+  - Each time Pair.md stays absent, the other version is the conflicted copy, and nothing is pending.
+- **A direct read handed over after a delete:** the cell reports the delete, nothing is written, Pair.md stays absent.
+
+**Mutants (scratch copies, each against the cells tests):**
+- `prior` not passed to the landing's retirement: the storage-refusal-first test fails.
+- The same-property comparison removed: both race tests fail.
+- `NoteEditors.wrote` not called on landing: both new editor tests and both r28 editor tests fail.
+- A replay out not moved by `retargetHandoff`: the after-rename test fails.
+
+**On 6644d9a0:** with this round's `cells.test.ts`, the 9 new tests fail and the 21 earlier ones pass.
+
+**Not reproduced in the real app:** `real-app-date.sh` has no Bases cases, and the release build has no hook to hold a write, a read or a conflict copy, or to refuse storage; another window's save would need a second window and timing within a few milliseconds. The cases were driven in headless Chromium (should-fix 1, real clicks) and in unit tests with the real queue, holds, storage accounting and editor. The real-app run below is the existing 133 checks.
+
+**Full run after r29:** tsc passes, and so do `vitest run` and 117 of the 123 test and posttest commands, `test-s1208-ry.mjs` (51 checks, Box's among them) and every Bases suite among them.
+- Five of the six that fail are the ones that fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-web-embeds` and `test-math`.
+- `test-canvas-cards` failed in the chain ("Six on-screen link cards load a frame"). Alone it passed all 48, twice, on this tree. It doesn't touch the note queue. On a plain extract of 6644d9a0 outside the worktree it failed alone twice after 35 checks; that wasn't looked into further.
+- **`real-app-date.sh`:** rerun on this tree, all 133 checks pass (`/tmp/grove-s1208-ry-app.B0uC84`).
 - Screenshots the run rewrote were restored.

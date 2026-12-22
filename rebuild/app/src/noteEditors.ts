@@ -688,8 +688,30 @@ export class NoteEditors {
       }
     }
     this.reloads.delete(path);
+    if (read === null || !before) return;
+    await this.takeOutside(path, read, before, cleanBefore);
+  }
+
+  /**
+   * A write made outside the editor by this page (a Bases cell's) landed with `text`: taken as a
+   * reload takes a change it read, typing kept, but with no read that could fail or come after
+   * another change. A load still reading reads again, and a reload still reading gives way. With a
+   * save of the editor's own out, a reload instead, which waits for it (S1208 RY review r29).
+   */
+  async wrote(path: string, text: string) {
+    if (!pageOwnsDisk()) return;
+    this.loadEpoch.set(path, (this.loadEpoch.get(path) ?? 0) + 1);
+    if (!this.states.has(path)) return;
+    if (this.slots.get(path)?.job) return this.reload(path);
+    this.reloads.delete(path);
+    const before = this.doc(path);
+    if (before) await this.takeOutside(path, text, before, !this.unsaved(path));
+  }
+
+  /** The note's text on disk now (`read`), into its loaded editor, which held `before` when it was read. */
+  private async takeOutside(path: string, read: string, before: Text, cleanBefore: boolean) {
     const current = this.doc(path);
-    if (read === null || !current) return;
+    if (!current) return;
     // The editor holds "\n" line breaks; a CRLF file with the same text is not a change.
     // Checked before anything else, so a watcher event for an unchanged note reads no layout.
     const text = normalizeLineBreaks(read), was = current.toString();
@@ -698,7 +720,7 @@ export class NoteEditors {
       return;
     }
     if (this.unsaved(path) || current !== before) {
-      await this.absorb(path, text, cleanBefore ? before!.toString() : undefined).catch((err) => {
+      await this.absorb(path, text, cleanBefore ? before.toString() : undefined).catch((err) => {
         // The outside version could not be kept, so it was not merged; the next save finds it again.
         console.error(`Could not merge the outside change to ${path}`, err);
       });

@@ -47,7 +47,14 @@ interface NoteHandoff {
    * over that text, and merges another writer's newer version in (S1208 RA review r2).
    */
   base?: string;
-  notify?: () => void;
+  /**
+   * The exact stored text of a record this one replaced under the same key (a cell's change in a
+   * queued record's place) that storage may still hold: this one's landing must retire it too
+   * (S1208 RY review r29).
+   */
+  prior?: string[];
+  /** Heard once it landed, with the text written (a replay's merged text, say). */
+  notify?: (text: string) => void;
 }
 
 interface ConfigHandoff {
@@ -741,6 +748,21 @@ function seqOf(key: string, body: { seq?: unknown }): number | undefined {
 
 type Retarget = (vault: string, under: (path: string) => boolean, swap: (path: string) => string) => void;
 const retargetWatchers = new Set<Retarget>();
+const discardWatchers = new Set<(vault: string, under: (path: string) => boolean) => void>();
+
+/**
+ * Note replays out, each with the path it writes. A move or delete while one waits between tries
+ * (its conflict copy can take a while) reaches it too: it writes the moved note, or stops, never
+ * the old name (S1208 RY review r29).
+ */
+interface Flight { vault: string; path: string; dropped: boolean }
+const flights = new Set<Flight>();
+
+/** Hear each discard of the queue's paths (a delete), in the same turn (S1208 RY review r29). */
+export function onHandoffDiscard(hear: (vault: string, under: (path: string) => boolean) => void): () => void {
+  discardWatchers.add(hear);
+  return () => { discardWatchers.delete(hear); };
+}
 
 /**
  * Hear each move of the queue's paths, in the same turn (before the hold is released). A writer
@@ -756,6 +778,7 @@ export function retargetHandoff(vault: string, under: (path: string) => boolean,
   for (const hear of [...retargetWatchers]) {
     try { hear(vault, under, swap); } catch (err) { console.error("A writer could not follow a move", err); }
   }
+  for (const flight of flights) if (flight.vault === vault && under(flight.path)) flight.path = swap(flight.path);
   // Each record is moved with its new one written and confirmed before the old one goes, never
   // onto another payload's key (moveRecord, review r17, r18). One a newer snapshot at the
   // destination supersedes just goes.
@@ -814,6 +837,10 @@ function heldBy(job: { key: string }): string | undefined {
 }
 
 export function discardHandoff(vault: string, under: (path: string) => boolean): void {
+  for (const hear of [...discardWatchers]) {
+    try { hear(vault, under); } catch (err) { console.error("A writer could not follow a delete", err); }
+  }
+  for (const flight of flights) if (flight.vault === vault && under(flight.path)) flight.dropped = true;
   const legacy = new Set<string>();
   for (const saved of [...notes.values()]) {
     if (saved.vault !== vault || !under(saved.path)) continue;
@@ -1259,6 +1286,28 @@ export async function writeOverBase(path: string, text: string, base: string): P
   }
 }
 
+/**
+ * A queued note's replay over its base, as writeOverBase, at the flight's path as it is when each try
+ * is sent. After a merge (its conflict copy can take a while): "dropped" if the note was deleted
+ * meanwhile, or the merged text to queue again if the path is held or the vault can't take it now
+ * (S1208 RY review r29).
+ */
+async function replayOverBase(flight: Flight, text: string, base: string): Promise<{ written: string } | "dropped" | { text: string; base: string }> {
+  for (let tries = 0; ; tries++) {
+    try {
+      await api.writeNote(flight.path, text, undefined, undefined, undefined, base);
+      return { written: text };
+    } catch (err) {
+      if (keptOtherVersion(err) !== null) return { written: text };
+      const found = changedSinceRead(err);
+      if (found === null || tries >= 4) throw err;
+      ({ text, base } = await mergeOnto(flight.path, text, base, found));
+      if (flight.dropped) return "dropped";
+      if (!canSubmit(flight.vault, flight.path)) return { text, base };
+    }
+  }
+}
+
 /** `text`'s changes from `base` merged onto `found`, the note's text now; a conflict keeps `found` as a copy. */
 async function mergeOnto(path: string, text: string, base: string, found: string): Promise<{ text: string; base: string }> {
   const local = editorForm(text);
@@ -1278,7 +1327,7 @@ async function mergeOnto(path: string, text: string, base: string, found: string
  * - From the note as read: sent over that text, or queued with it as base if the vault can't take
  *   it now. A queued record that appears meanwhile is left alone.
  */
-export async function writeNoteFrom(path: string, text: string, start: PendingNote, notify?: () => void, source = sourceVault()): Promise<"queued" | "sent" | "stale"> {
+export async function writeNoteFrom(path: string, text: string, start: PendingNote, notify?: (text: string) => void, source = sourceVault()): Promise<"queued" | "sent" | "stale"> {
   const id = noteKey(source, path), from = start.from as NoteHandoff | undefined;
   if (replaying.has(id) || (from ? notes.get(id) !== from || liveNote(source, path) !== from : liveNote(source, path) !== undefined)) return "stale";
   if (from) {
@@ -1291,7 +1340,9 @@ export async function writeNoteFrom(path: string, text: string, start: PendingNo
       const loser: Move | null = itemKind(from.key) ? (owned.has(from) ? { key: from.key, raw: owned.get(from)! } : null) : { key: from.key, note: { vault: from.vault, path: from.path, gen: from.gen } };
       if (loser) keyMoves.set(key, [...(keyMoves.get(key) ?? []).filter((move) => JSON.stringify(move) !== JSON.stringify(loser)), loser]);
     }
-    rememberNote({ vault: source, path, text, gen, notify, key: STORE, ...guards });
+    // Under the same key, storage can refuse this one and keep the record's bytes: its landing retires them too.
+    const prior = from.key === key ? [...(from.prior ?? []), ...(owned.has(from) ? [owned.get(from)!] : [])] : undefined;
+    rememberNote({ vault: source, path, text, gen, notify, key: STORE, ...guards, ...(prior?.length ? { prior } : {}) });
     const queued = notes.get(id);
     if (queued?.gen !== gen || queued.text !== text) throw Error(`The change to ${path} could not be queued`);
     if (!canSubmit(source, path)) return "queued";
@@ -1313,7 +1364,7 @@ export async function writeNoteFrom(path: string, text: string, start: PendingNo
       throw err;
     }
   }
-  try { notify?.(); } catch { /* the bytes landed; a listener can fail on its own */ }
+  try { notify?.(text); } catch { /* the bytes landed; a listener can fail on its own */ }
   return "sent";
 }
 
@@ -1675,19 +1726,42 @@ export async function flushHandoff(): Promise<boolean> {
           return;
         }
         sending.set(id, saved.text);
+        const from = saved.path, flight: Flight = { vault: saved.vault, path: saved.path, dropped: false };
+        flights.add(flight);
         try {
-          await track(saved.base !== undefined && !saved.expected
-            ? writeOverBase(saved.path, saved.text, saved.base)
-            : sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved));
-          try { saved.notify?.(); } catch { /* the bytes landed */ }
-          ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path && (note.gen ?? 0) <= saved.gen)) }));
-          // Nothing it leaves at its key may replay: an older record it names included (review r21).
-          const row: Move | undefined = itemKind(saved.key) ? undefined : { key: saved.key, note: { vault: saved.vault, path: saved.path, gen: saved.gen } };
-          if (!settleOrOwe({ key: saved.key, raw: owned.get(saved), vault: saved.vault, row })) failed = true;
+          const result = saved.base !== undefined && !saved.expected
+            ? await track(replayOverBase(flight, saved.text, saved.base))
+            : (await track(sendNote(saved.path, saved.text, saved.expected, saved.expected ? saved.vault : undefined, saved.approved)), { written: saved.text });
+          if (result === "dropped") {
+            // Deleted while it waited: gone with the note, as a queued record is (discardHandoff).
+            retireKey(saved.key, owned.get(saved), (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === from)) }));
+            return;
+          }
+          if (!("written" in result)) {
+            // Held (a move or delete under way) or sealed after its merge: queued again, merged, at the path as it is now.
+            failed = true;
+            Object.assign(saved, result, { path: flight.path });
+            const at = noteKey(saved.vault, saved.path);
+            if (!notes.has(at)) notes.set(at, saved);
+            persistOwn();
+            return;
+          }
+          saved.path = flight.path;
+          try { saved.notify?.(result.written); } catch { /* the bytes landed */ }
+          ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && (note.path === from || note.path === saved.path) && (note.gen ?? 0) <= saved.gen)) }));
+          // Nothing it leaves at its key may replay: an older record it names included (review r21),
+          // nor a record it replaced under the same key that storage kept (review r29).
+          const row: Move | undefined = itemKind(saved.key) ? undefined : { key: saved.key, note: { vault: saved.vault, path: from, gen: saved.gen } };
+          if (!settleOrOwe({ key: saved.key, raw: owned.get(saved), prior: saved.prior, vault: saved.vault, row })) failed = true;
         } catch {
           failed = true;
-          if (!notes.has(id)) notes.set(id, saved);
-        } finally { sending.delete(id); }
+          const at = noteKey(saved.vault, flight.path);
+          saved.path = flight.path;
+          if (!flight.dropped && !notes.has(at)) notes.set(at, saved);
+        } finally {
+          sending.delete(id);
+          flights.delete(flight);
+        }
       }).finally(() => {
         if (replaying.get(id) === out) replaying.delete(id);
         settled();
@@ -1908,6 +1982,7 @@ export function restoreDurableHandoff(): void {
   later.splice(0);
   sending.clear();
   replaying.clear();
+  flights.clear();
   sendingConfig.clear();
   lanes.clear();
   keyMoves.clear();
@@ -1934,6 +2009,7 @@ export function resetHandoffForTests(): void {
   quiet = Promise.resolve();
   sending.clear();
   replaying.clear();
+  flights.clear();
   sendingConfig.clear();
   captureDirty = () => [];
   conflictCopier = plainCopier;

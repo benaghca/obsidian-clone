@@ -1,6 +1,6 @@
 import { Text } from "@codemirror/state";
 import { api } from "../api";
-import { noteReplaying, onHandoffRetarget, pendingNote, writeNoteFrom, type PendingNote } from "../vaultWrite";
+import { noteReplaying, onHandoffDiscard, onHandoffRetarget, pendingNote, writeNoteFrom, type PendingNote } from "../vaultWrite";
 import { onBackendRootChange, sourceVault } from "../vaultRoot";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { fileName } from "../paths";
@@ -14,8 +14,9 @@ import { noteKey } from "./model";
 /**
  * Where a cell's write goes: the vault it was accepted in, and its note's path, which follows a move of
  * the note while the write waits (the queue's retarget, the same turn the rename's hold is released).
+ * `deleted` once the note is deleted meanwhile: the write is then not made (S1208 RY review r29).
  */
-export type CellTarget = { vault: string; path: string };
+export type CellTarget = { vault: string; path: string; deleted?: boolean };
 const waiting = new Set<CellTarget>();
 
 /** A cell's write accepted now, for `path`: call `writeCell` with it (S1208 RY review r25). */
@@ -42,6 +43,32 @@ onHandoffRetarget((vault, under, swap) => {
     turns.set(to, there ? Promise.all([there, turn]).then(() => {}) : turn);
   }
 });
+
+onHandoffDiscard((vault, under) => {
+  for (const target of waiting) if (target.vault === vault && under(target.path)) target.deleted = true;
+});
+
+/**
+ * Each landed write's reconciling of this window's editor with the note (landed), by vault and path.
+ * A cell's next write to the note waits for it, so it never edits an editor still holding the text
+ * from before (S1208 RY review r29).
+ */
+const reconciling = new Map<string, Promise<void>>();
+const same = (p: Property | undefined, type: PropertyType, value: Property["value"]) => !!p && p.type === type && JSON.stringify(p.value) === JSON.stringify(value);
+
+/**
+ * A cell's write landed with `text`: the vault hears of it, and an editor of the note in this window
+ * takes it as written, typing kept, with no read that could fail or come late (NoteEditors.wrote). One
+ * that opened meanwhile may hold the text from before; a load still reading reads again (S1208 RY
+ * review r28, r29).
+ */
+function landed(ws: Workspace, target: CellTarget, text: string): void {
+  const path = target.path, at = turnKey(target.vault, path);
+  ws.vault.written(path);
+  const done = ws.editors.wrote(path, text).catch((err) => console.error(`Could not show the change to ${path}`, err));
+  reconciling.set(at, done);
+  void done.finally(() => { if (reconciling.get(at) === done) reconciling.delete(at); });
+}
 
 /** Write one cell's value into its note, in turn with the note's other cell writes. */
 export function writeCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"]): Promise<void> {
@@ -95,13 +122,18 @@ async function noteStart(target: CellTarget): Promise<PendingNote> {
  * note as read, which the change is written over. Whenever that state is no longer the note's when the
  * change is committed (a replay, another writer or another window got there first), the cell's value
  * is set again on what is there now, never written from the older text (S1208 RY review r26 to r28).
- * Once written, an editor that opened the note meanwhile takes the note as written, typing kept
- * (its reload): its own load could have read the note before (S1208 RY review r28).
+ * The property itself is compared with the one the first try started from: changed meanwhile to another
+ * value by someone else (another window, the same property), the cell's value isn't written over it,
+ * and the conflict is reported (S1208 RY review r29). Once written, the note's editor in this window
+ * takes it as written (landed); the next cell's write waits for that.
  */
 async function setCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"]) {
+  let first: string | undefined;
   for (let tries = 0; ; tries++) {
+    await reconciling.get(turnKey(target.vault, target.path));
     const open = () => ws.editors.isLoaded(target.path) ? ws.editors.doc(target.path) : undefined;
     const start = open() ? undefined : await noteStart(target);
+    if (target.deleted) throw Error(`${fileName(target.path)} was deleted: “${key}” wasn't saved`);
     // Opened during the read: its editor's text, not the one read.
     const editing = open();
     const doc = editing ?? Text.of(start!.text.split("\n"));
@@ -109,7 +141,10 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
     const fm = readFrontmatter(doc);
     if (fm && !fm.props) throw Error("This note's frontmatter cannot be edited safely");
     const p = fm?.props?.find(p => p.key === key);
-    if (p && p.type === type && JSON.stringify(p.value) === JSON.stringify(value)) return;
+    if (same(p, type, value)) return;
+    const now = JSON.stringify(p ? [p.type, p.value] : null);
+    if (first === undefined) first = now;
+    else if (now !== first) throw Error(`“${key}” in ${fileName(path)} was changed elsewhere meanwhile: yours wasn't saved over it`);
     const changes = p ? setValue(fm!, p, value, type) : addProperty(fm, key, type, value);
     // Tracked work (cellEditor): a closing window's shut gate lets the edit through, and one refused anyway
     // is reported, not dropped (S1208 RY review r23).
@@ -117,11 +152,8 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
       if (!ws.editors.change(path, { changes, userEvent: `${TRACKED_EDIT}.property`, scrollIntoView: false })) throw Error(`Could not change ${fileName(path)}`);
       return;
     }
-    const written = () => {
-      ws.vault.written(target.path);
-      void ws.editors.reload(target.path);
-    };
-    const done = await writeNoteFrom(path, doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), start!, written, target.vault);
+    const done = await writeNoteFrom(path, doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), start!, (text) => landed(ws, target, text), target.vault);
+    if (done === "sent") await reconciling.get(turnKey(target.vault, target.path));
     if (done !== "stale") return;
     if (tries >= 4) throw Error(`${fileName(path)} kept changing: “${key}” wasn't saved`);
   }
