@@ -205,3 +205,30 @@ App code for the whole round, against ab4fb385: +73 / −9, net +64. This replac
 - The full `npm test` was not run again.
 
 **Real app** (WebKitGTK, real clicks and keys): Tab, Shift+Tab, Enter and undo on a populated and an added cell kept the callout intact. The menu was not tried there.
+
+## Review r3 fixes
+
+Both findings had one cause in `moveInSource` (`tables.ts`): it went by the cells written in a row, not by the drawn columns. It now works from the row and the header's column.
+
+**1. A cell a short row lacks**
+- Enter above it, Tab before it and Shift+Tab after it now add it to the row, with the same `missingCell` the click uses, and put the caret in it. Enter used to select the cell beside it, and Tab passed the blank over.
+
+**2. A row longer than the header**
+- The extra cells are not drawn. Tab, Shift+Tab and Enter no longer go to them, and their text is kept.
+- From inside one, Enter goes to the last drawn column of the row below. A new row has the header's columns, so the caret always lands in it.
+
+**Also fixed:** Enter at the end of a row with no closing pipe put an empty quoted line in the middle of the table. It now goes to the cell below. In the last row it is still a plain new line.
+
+**Tests** (`test-s1208-sy.mjs`, R3; each in a callout and a nested callout)
+- Short rows: Enter into the first and the second missing cell, Tab across both, Shift+Tab into one, and Enter at the end of an unclosed row.
+- Long rows, at the note's end and above a paragraph: Tab then Enter, Tab past the extra cell, and Enter, Tab and Shift+Tab from inside it.
+- Each compares the whole note, the caret after typing, and the note after undo.
+
+**Checks, through gheavy**
+- On 8d39484e these fail: Enter into a missing cell (`| 5 | X`), Tab across missing cells (the X lands in the next row), and Tab then Enter in a long row at the note's end (the 3 is replaced) and above a paragraph (the X lands under the table).
+- On this branch: tsc is clean and all of vitest passes (2317 tests). test-s1208-sy (317 checks), test-s1208-sw, test-table-links, test-s1208-su and test-s1208-ss pass.
+- The full `npm test` was not run again.
+
+**Real app** (WebKitGTK, real clicks and keys)
+- Enter into a short row then Tab, and Tab then Enter in a long row at the note's end: only the typed cells changed, and undo restored the note.
+- Enter from inside the extra cell went to the last drawn column of a new row.

@@ -15,6 +15,9 @@
 //   gets the missing cells, after its quote prefix.
 // Review r2: Tab or Enter after such a click rewrote the quoted lines as a top-level table, out of the callout. They
 //   move between the cells of the quoted source (a new row after the last one) and rewrite nothing.
+// Review r3: they went by the cells written, not the drawn columns. Enter above a cell a short row lacks selected its
+//   neighbour, Tab passed the blank over, and Enter from a cell past the header's columns put the caret outside the
+//   new row (outside the note at its end).
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click, check }) => {
@@ -202,6 +205,55 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
       check(await doc() === after, `${kind}, ${name}: only the typed cells change (${JSON.stringify(await doc())})`);
       for (let i = 0; i < 8 && await doc() !== before; i++) { await chord('z'); await sleep(150); }
       check(await doc() === before, `${kind}, ${name}: undo gives the note back (${JSON.stringify(await doc())})`);
+    }
+  }
+
+  // --- R3. Cells a short row lacks, and cells past the header's columns.
+  const keysIn = async (label, before, row, col, keys, after) => {
+    await open(`SY/${label}.md`, before);
+    const at = () => run((row, col) => {
+      const td = document.querySelectorAll('.workspace-tabs.mod-active .cm-callout tr')[row]?.cells[col];
+      if (!td) return null;
+      const r = td.getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    }, row, col);
+    check(await until(async () => !!(await at())), `${label}: the table is drawn`);
+    await click(await at()); await sleep(300);
+    for (const k of keys) {
+      if (k === 'Shift+Tab') await press('Tab', 8);
+      else if (k.length > 1) await press(k);
+      else await type(k);
+      await sleep(120);
+    }
+    // The last key typed is a letter used once: the caret is right after it.
+    const now = await run(() => ({ doc: ws.view.state.doc.toString(), head: ws.view.state.selection.main.head }));
+    check(now.doc === after, `${label}: only the typed cells change (${JSON.stringify(now.doc)})`);
+    check(now.head === after.indexOf(keys.at(-1)) + 1, `${label}: the caret is after the typed letter (${now.head})`);
+    for (let i = 0; i < 10 && await doc() !== before; i++) { await chord('z'); await sleep(150); }
+    check(await doc() === before, `${label}: undo gives the note back (${JSON.stringify(await doc())})`);
+  };
+  for (const [kind, quote, head] of [['callout', '> ', '> [!note] T\n>\n'], ['nested callout', '> > ', '> [!note] Outer\n> > [!note] T\n> >\n']]) {
+    const lines = (rows, end) => `Top\n\n${head}${rows.map((r) => quote + r).join('\n')}${end}`;
+    const short = (...rows) => lines(['| a | b | c | d |', '| --- | --- | --- | --- |', ...rows], '\n\nend\n');
+    const before = short('| 1 | 2 | 3 | 4 |', '| 5 | 6', '| 7 | 8 | 9 | 0 |');
+    for (const [name, row, col, keys, after] of [
+      ['Enter into a missing cell', 1, 2, ['Q', 'Enter', 'X'], short('| 1 | 2 | Q3 | 4 |', '| 5 | 6 | X |', '| 7 | 8 | 9 | 0 |')],
+      ['Enter into the second missing cell', 1, 3, ['Q', 'Enter', 'X'], short('| 1 | 2 | 3 | Q4 |', '| 5 | 6 |  | X |', '| 7 | 8 | 9 | 0 |')],
+      ['Tab across missing cells', 2, 1, ['Q', 'Tab', 'X', 'Tab', 'Y', 'Tab', 'Z'], short('| 1 | 2 | 3 | 4 |', '| 5 | Q6 | X | Y |', '| Z | 8 | 9 | 0 |')],
+      ['Shift+Tab into a missing cell', 3, 0, ['Q', 'Shift+Tab', 'X'], short('| 1 | 2 | 3 | 4 |', '| 5 | 6 |  | X |', '| Q7 | 8 | 9 | 0 |')],
+      ['Enter at the end of a row with no closing pipe', 1, 1, ['Enter', 'X', 'Enter', 'Y'], short('| 1 | 2 | 3 | 4 |', '| 5 | X', '| 7 | Y | 9 | 0 |')],
+    ]) await keysIn(`${kind}, ${name}`, before, row, col, keys, after);
+    for (const [where, end] of [['at the note end', ''], ['above a paragraph', '\n\nend\n']]) {
+      const long = (...rows) => lines(['| a | b |', '| --- | --- |', ...rows], end);
+      const one = long('| 1 | 2 | 3 |'), two = long('| 1 | 2 | 3 |', '| 4 | 5 |');
+      for (const [name, before, col, keys, after] of [
+        ['Tab then Enter', one, 1, ['Tab', 'Enter', 'X'], long('| 1 | 2 | 3 |', '|  |  |', '| X |  |')],
+        ['Tab passes the extra cell', two, 1, ['Q', 'Tab', 'X'], long('| 1 | Q2 | 3 |', '| X | 5 |')],
+        ['Enter in the extra cell', one, 1, ['End', 'ArrowLeft', 'ArrowLeft', 'Enter', 'X'], long('| 1 | 2 | 3 |', '|  | X |')],
+        ['Enter in the extra cell above a row', two, 1, ['End', 'ArrowLeft', 'ArrowLeft', 'Enter', 'X'], long('| 1 | 2 | 3 |', '| 4 | X |')],
+        ['Tab in the extra cell', one, 1, ['End', 'ArrowLeft', 'ArrowLeft', 'Tab', 'X'], long('| 1 | 2 | 3 |', '| X |  |')],
+        ['Shift+Tab in the extra cell', one, 1, ['End', 'ArrowLeft', 'ArrowLeft', 'Shift+Tab', 'X'], long('| 1 | X | 3 |')],
+      ]) await keysIn(`${kind}, extra column ${where}, ${name}`, before, 1, col, keys, after);
     }
   }
 

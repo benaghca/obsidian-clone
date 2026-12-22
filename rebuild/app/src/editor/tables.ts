@@ -5,7 +5,7 @@
 import { acceptCompletion, closeCompletion, completionStatus, currentCompletions, moveCompletionSelection, selectedCompletionIndex } from "@codemirror/autocomplete";
 import { defaultKeymap, invertedEffects, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
-import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, MapMode, Prec, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
+import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, MapMode, Prec, StateEffect, StateField, Text, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { h } from "../shell/dom";
@@ -959,51 +959,55 @@ const rowPrefix = (line: string) => /^[ \t]*(?:>[ \t]?)*[ \t]*/.exec(line)![0];
  * never rewritten: the caret goes to the next cell, the one before it or the one below (its text selected), and past
  * the last row a new one is added after the same prefix. A plain Tab would break the quote (it goes before its ">"),
  * and a plain Enter would split the row. After a row's closing pipe, Enter is a plain one: false.
+ * The cells are the drawn ones, by the header's columns: one a short row lacks is added to it, and a longer row's
+ * extra cells, which are not drawn, are passed over (review r3).
  */
 function moveInSource(view: EditorView, found: { from: number; to: number; start: number }, key: "next" | "previous" | "below"): boolean {
   const { state } = view, { doc } = state, sel = state.selection.main;
   if (state.readOnly) return false;
   const first = doc.lineAt(found.from).number, last = doc.lineAt(found.to);
-  // Each row's cells with the spaces around them (`start`-`end`, between its pipes); the delimiter row has none.
-  const rows: { start: number; end: number; from: number; to: number; closed: boolean }[][] = [];
-  for (let n = first; n <= last.number; n++) {
-    if (n === first + 1) continue;
+  // A row's text after its prefix, where that starts, and its cells.
+  const rowAt = (n: number) => {
     const line = doc.line(n);
     const skip = n === first ? found.start - line.from : rowPrefix(line.text).length;
-    const text = line.text.slice(skip), at = line.from + skip, bars = pipes(text);
-    rows.push(splitRow(text).map(({ from, to }) => {
-      const end = bars.find((b) => b >= to) ?? text.length;
-      return { start: at + (bars.filter((b) => b < from).at(-1) ?? -1) + 1, end: at + end, from: at + from, to: at + to, closed: end < text.length };
-    }));
-  }
-  const cells = rows.flat();
-  const newRow = (col: number) => {
-    const insert = `\n${rowPrefix(last.text)}|`;
-    view.dispatch({
-      changes: { from: last.to, insert: insert + "  |".repeat(rows[0].length) },
-      selection: { anchor: last.to + insert.length + col * 3 + 1 },
-      scrollIntoView: true,
-      userEvent: "input.table",
-    });
-    return true;
+    const text = line.text.slice(skip);
+    return { text, at: line.from + skip, cells: splitRow(text) };
   };
-  let to: (typeof cells)[number] | undefined;
-  if (key === "below") {
-    const r = rows.findIndex((row) => row.some((c) => c.start <= sel.head && sel.head <= c.end));
-    const col = r < 0 ? -1 : rows[r].findIndex((c) => c.start <= sel.head && sel.head <= c.end);
-    if (r < 0 || (!rows[r][col].closed && sel.head >= rows[r][col].to)) return false;
-    if (r === rows.length - 1) return newRow(col);
-    to = rows[r + 1][Math.min(col, rows[r + 1].length - 1)];
-  } else if (key === "next") {
-    to = cells.find((c) => c.start > sel.to);
-    if (!to) return newRow(0);
-  } else to = cells.filter((c) => c.end < sel.from).at(-1);
-  if (to) {
+  const cols = rowAt(first).cells.length, rows = last.number - first;
+  const send = (spec: TransactionSpec) => { view.dispatch({ ...spec, scrollIntoView: true, userEvent: spec.changes ? "input.table" : "select" }); return true; };
+  /** To the cell at `row` (0 the header) and `col`, adding what the note lacks for it. */
+  const to = (row: number, col: number) => {
+    if (row >= rows) {
+      const insert = `\n${rowPrefix(last.text)}|`;
+      return send({ changes: { from: last.to, insert: insert + "  |".repeat(cols) }, selection: { anchor: last.to + insert.length + col * 3 + 1 } });
+    }
+    const { text, at, cells } = rowAt(row === 0 ? first : first + row + 1);
+    const lacks = missingCell(text, col);
+    if (lacks) {
+      const end = at + text.trimEnd().length;
+      return send({ changes: { from: end, insert: lacks.insert }, selection: { anchor: end + lacks.caret } });
+    }
+    const cell = cells[col];
     // An empty cell's caret goes after its first space.
-    const empty = Math.min(to.start + 1, to.end);
-    view.dispatch({ selection: to.from === to.to ? { anchor: empty } : { anchor: to.from, head: to.to }, scrollIntoView: true, userEvent: "select" });
+    const empty = Math.min((pipes(text).filter((b) => b < cell.from).at(-1) ?? -1) + 2, cell.to);
+    return send({ selection: cell.from === cell.to ? { anchor: at + empty } : { anchor: at + cell.from, head: at + cell.to } });
+  };
+
+  const n = doc.lineAt(key === "next" ? sel.to : sel.from).number - first;
+  const onDelimiter = n === 1, row = n < 2 ? 0 : n - 1;
+  const { text, at, cells } = rowAt(first + (onDelimiter ? 0 : n));
+  const pos = (key === "next" ? sel.to : sel.from) - at, bars = pipes(text);
+  // The caret's column: its cell with the spaces around it, or a half before the first cell or after the last.
+  const within = onDelimiter ? -1 : cells.findIndex((c) => pos >= (bars.filter((b) => b < c.from).at(-1) ?? -1) + 1 && pos <= (bars.find((b) => b >= c.to) ?? text.length));
+  const col = within >= 0 ? within : onDelimiter || (cells.length && pos > cells[0].from) ? cells.length - 0.5 : -0.5;
+  if (key === "below") {
+    // At the end of a last row with no closing pipe, too: the next row is typed there.
+    if (within < 0 || (row === rows - 1 && pos >= cells[within].to && !bars.some((b) => b >= cells[within].to))) return false;
+    return to(row + 1, Math.min(within, cols - 1));
   }
-  return true;
+  if (key === "next") return Math.floor(col) + 1 < cols ? to(row, Math.floor(col) + 1) : to(row + 1, 0);
+  const before = Math.min(Math.ceil(col), cols) - 1;
+  return before >= 0 ? to(row, before) : row > 0 ? to(row - 1, cols - 1) : true;
 }
 
 /** The caret is in a drawn table: a table showing its source is plain text, so Enter after a row typed by hand
