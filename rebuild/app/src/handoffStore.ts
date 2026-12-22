@@ -17,9 +17,25 @@ export interface StoredHandoff {
 export function storage(): Storage | null {
   try {
     if (typeof localStorage === "undefined") return null;
-    return localStorage;
+    const disk = localStorage;
+    if (disk) had = true;
+    return disk;
   } catch {
     return null;
+  }
+}
+
+let had = false;
+/**
+ * This page had storage before and is refused it now (its getter throws, or gives none): it may hold
+ * records that can't be seen (S1208 RY review r35). Not where there is no such thing as storage.
+ */
+export function storageLost(): boolean {
+  if (!had) return false;
+  try {
+    return typeof localStorage !== "undefined" && !localStorage;
+  } catch {
+    return true;
   }
 }
 

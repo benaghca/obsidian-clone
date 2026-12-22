@@ -13,7 +13,7 @@ import { NoteEditors } from "../noteEditors";
 import { popPathHold, pushPathHold, resetHoldsForTests } from "../holdDrain";
 import { sealWrites, unsealWrites } from "../saveSeal";
 import { bumpPathGen, resetBackendRootForTests, setBackendRoot, setPageVault } from "../vaultRoot";
-import { authoritativeNote, discardHandoff, flushHandoff, handoffPending, pendingNote, preserveAccepted, queuedNote, resetHandoffForTests, retargetHandoff, setConflictCopier, stageObsidianEdits, writeVaultNote } from "../vaultWrite";
+import { authoritativeNote, discardHandoff, flushHandoff, handoffPending, pendingNote, preserveAccepted, queuedNote, resetHandoffForTests, retargetHandoff, setConflictCopier, commitObsidianLane, obsidianDurable, obsidianPending, stageObsidianEdits, writeVaultNote } from "../vaultWrite";
 import type { Workspace } from "../workspace";
 import { pendingWork } from "../editGate";
 import { cellTarget, commitCell, writeCell } from "./cells";
@@ -45,10 +45,11 @@ let readOnly = false;
  * throws, as a blocked origin's does), every read throws, every removal throws, or the read-back
  * right after a write throws while the write itself took (`readBack` counts those still to fail).
  * One read or listing among many (review r34): `readAt`, the read of `key` after `skip` more, once;
+ * `removeAt`, the next removal of that key, once (review r35);
  * `listAt`, the listing after that many more, stopping past its first key, once (-1: none).
  */
-const fault = { unavailable: false, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1 };
-const noFault = () => ({ unavailable: false, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1 });
+const fault = { unavailable: false, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1, removeAt: "" };
+const noFault = () => ({ unavailable: false, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1, removeAt: "" });
 let justSet: string | null = null;
 
 beforeEach(() => {
@@ -74,7 +75,14 @@ beforeEach(() => {
       return stored.get(key) ?? null;
     },
     setItem: (key: string, value: string) => { if (readOnly) throw new Error("QuotaExceededError"); stored.set(key, value); justSet = key; },
-    removeItem: (key: string) => { if (readOnly || fault.removes) throw new Error("SecurityError"); stored.delete(key); },
+    removeItem: (key: string) => {
+      if (readOnly || fault.removes) throw new Error("SecurityError");
+      if (fault.removeAt !== "" && key === fault.removeAt) {
+        fault.removeAt = "";
+        throw new Error("SecurityError");
+      }
+      stored.delete(key);
+    },
     key: (index: number) => {
       if (index === 0 && fault.listAt > 0) fault.listAt--;
       else if (index === 1 && fault.listAt === 0) {
@@ -748,6 +756,22 @@ const newPage: Record<string, () => Promise<Page>> = {
   // @ts-expect-error Vite query instance
   "load read works": () => import("../vaultWrite.ts?window=r33-load-works"),
   // @ts-expect-error Vite query instance
+  "ack read same": () => import("../vaultWrite.ts?window=r35-ack-read-same"),
+  // @ts-expect-error Vite query instance
+  "ack read fresh": () => import("../vaultWrite.ts?window=r35-ack-read-fresh"),
+  // @ts-expect-error Vite query instance
+  "ack removal same": () => import("../vaultWrite.ts?window=r35-ack-removal-same"),
+  // @ts-expect-error Vite query instance
+  "ack removal fresh": () => import("../vaultWrite.ts?window=r35-ack-removal-fresh"),
+  // @ts-expect-error Vite query instance
+  "ack memory": () => import("../vaultWrite.ts?window=r35-ack-memory"),
+  // @ts-expect-error Vite query instance
+  "ack external": () => import("../vaultWrite.ts?window=r35-ack-external"),
+  // @ts-expect-error Vite query instance
+  "ack unconfirmed": () => import("../vaultWrite.ts?window=r35-ack-unconfirmed"),
+  // @ts-expect-error Vite query instance
+  "storage lost": () => import("../vaultWrite.ts?window=r35-storage-lost"),
+  // @ts-expect-error Vite query instance
   "config read one-shot": () => import("../vaultWrite.ts?window=r34-config-read-one-shot"),
   // @ts-expect-error Vite query instance
   "config order": () => import("../vaultWrite.ts?window=r34-config-order"),
@@ -1370,4 +1394,118 @@ test("a legacy blob's note moved while its replay is out, that write then failin
   expect(await page.flushHandoff()).toBe(true);
   expect(disks[A].get("Moved.md")).toBe(MOVED);
   await nothingLeft("legacy in flight after");
+});
+
+// S1208 RY review r35: a write of two edits lands, and the older one's record can't be confirmed gone.
+const onDisk = (files: Map<string, string>) => JSON.parse(files.get("obsidian/app.json")!) as unknown;
+/** Tab size 2, then 8, both stored. Returns the older one's key. */
+function twoSizes(): string {
+  expect(stageObsidianEdits(A, "app.json", tabSize(2))).toBe(true);
+  const [older] = configKeys();
+  expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(true);
+  return older;
+}
+
+for (const failing of ["read", "removal"] as const) for (const recovery of ["same", "fresh"] as const) {
+  test(`two edits of one .obsidian setting written, the older one's ${failing === "read" ? "acknowledgment read throwing" : "removal refused"} once, recovered by ${recovery === "same" ? "this page's next flush" : "a fresh page"}: the newer stays on disk, and no record is left`, async () => {
+    const files = configBackend(), older = twoSizes();
+    // The older record is read twice to merge; the third read is the acknowledgment's.
+    if (failing === "read") fault.readAt = { key: older, skip: 2 };
+    else fault.removeAt = older;
+    expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+    expect(fault.readAt.key).toBe("");
+    expect(fault.removeAt).toBe("");
+    expect(onDisk(files)).toEqual({ tabSize: 8 });
+    // Both kept, so a restart now ends on the newer; still pending here.
+    expect(configKeys()).toHaveLength(2);
+    expect(obsidianPending(A)).toBe(true);
+    if (recovery === "same") {
+      expect(await flushHandoff()).toBe(true);
+      expect(configKeys()).toEqual([]);
+      expect(obsidianPending(A)).toBe(false);
+      // Retired only: not written, nor confirmed, a second time.
+      expect(api.writeConfig).toHaveBeenCalledTimes(1);
+      expect(api.confirmConfig).not.toHaveBeenCalled();
+    }
+    const next = await restart(`ack ${failing} ${recovery}`);
+    expect(await next.flushHandoff()).toBe(true);
+    expect(onDisk(files)).toEqual({ tabSize: 8 });
+    expect(configKeys()).toEqual([]);
+    next.resetHandoffForTests();
+  });
+}
+
+test("an older .obsidian edit stored and a newer one held only in memory, written together, the older's removal refused: no close is safe until the newer is stored too, and a restart ends on it", async () => {
+  const files = configBackend();
+  stageObsidianEdits(A, "app.json", tabSize(2));
+  const [older] = configKeys();
+  readOnly = true;
+  expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(false);
+  expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+  expect(onDisk(files)).toEqual({ tabSize: 8 });
+  expect(configKeys()).toEqual([older]);
+  expect(obsidianDurable(A)).toBe(false);
+  expect(handoffPending(A)).toBe(true);
+  expect(preserveAccepted(A)).toBe(false);
+  expect(await flushHandoff()).toBe(false);
+  // Writes work again, removals don't yet: a commit stores the newer beside the older.
+  readOnly = false;
+  fault.removes = true;
+  expect(preserveAccepted(A)).toBe(true);
+  expect(configKeys()).toHaveLength(2);
+  expect(handoffPending(A)).toBe(false);
+  fault.removes = false;
+  const next = await restart("ack memory");
+  expect(await next.flushHandoff()).toBe(true);
+  expect(onDisk(files)).toEqual({ tabSize: 8 });
+  expect(configKeys()).toEqual([]);
+  next.resetHandoffForTests();
+});
+
+test("written .obsidian edits whose records haven't gone, then another program changing the setting and a new edit of another one here: only the new edit is written", async () => {
+  const files = configBackend(), older = twoSizes();
+  fault.removeAt = older;
+  await commitObsidianLane(A, "app.json");
+  files.set("obsidian/app.json", JSON.stringify({ tabSize: 4 }));
+  fault.removes = true;
+  stageObsidianEdits(A, "app.json", { values: new Map([["vimMode", true]]), bookmarks: [] });
+  expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+  expect(onDisk(files)).toEqual({ tabSize: 4, vimMode: true });
+  fault.removes = false;
+  expect(await flushHandoff()).toBe(true);
+  expect(configKeys()).toEqual([]);
+  expect(onDisk(files)).toEqual({ tabSize: 4, vimMode: true });
+});
+
+test("a .obsidian edit stored but not read back, then written: its record goes too, and no restart writes it over a later change", async () => {
+  const files = configBackend();
+  justSet = null;
+  fault.readBack = 1;
+  expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(false);
+  expect(configKeys()).toHaveLength(1);
+  expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+  expect(configKeys()).toEqual([]);
+  files.set("obsidian/app.json", JSON.stringify({ tabSize: 4 }));
+  const next = await restart("ack unconfirmed");
+  expect(await next.flushHandoff()).toBe(true);
+  expect(onDisk(files)).toEqual({ tabSize: 4 });
+  next.resetHandoffForTests();
+});
+
+test("storage lost after an older .obsidian edit was stored: a newer one waits, and once storage is back both are written in order", async () => {
+  const files = configBackend();
+  stageObsidianEdits(A, "app.json", tabSize(2));
+  fault.unavailable = true;
+  expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(false);
+  expect(await commitObsidianLane(A, "app.json")).toMatchObject({ ok: false, reason: "read" });
+  expect(files.get("obsidian/app.json")).toBe("{}");
+  expect(handoffPending(A)).toBe(true);
+  fault.unavailable = false;
+  expect(await flushHandoff()).toBe(true);
+  expect(onDisk(files)).toEqual({ tabSize: 8 });
+  expect(configKeys()).toEqual([]);
+  const next = await restart("storage lost");
+  expect(await next.flushHandoff()).toBe(true);
+  expect(onDisk(files)).toEqual({ tabSize: 8 });
+  next.resetHandoffForTests();
 });

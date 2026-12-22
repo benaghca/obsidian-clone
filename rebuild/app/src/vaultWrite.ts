@@ -23,6 +23,7 @@ import {
   writeItem,
   type ItemKind,
   type StoredHandoff,
+  storageLost,
 } from "./handoffStore";
 import { drainAllows, pathHeld } from "./holdDrain";
 import { type Changes, combineChanges, decodeChanges, encodeChanges, isEmpty, noChanges, type SharedFile } from "./settings/obsidian";
@@ -100,6 +101,8 @@ interface ObsLane {
   vault: string;
   file: SharedFile;
   unstored: ObsRecord[];
+  /** Edits a write put on disk whose records haven't all been confirmed gone, oldest first (S1208 RY review r35). */
+  applied: ObsRecord[];
   chain: Promise<unknown>;
 }
 
@@ -697,9 +700,14 @@ function parseObsRecord(key: string, raw: string): ObsRecord | null {
 function obsidianRecords(vault: string, file?: SharedFile, read?: { all: boolean }): ObsRecord[] {
   const out: ObsRecord[] = [];
   const disk = storage();
+  // This page's own copy of a record stands for the stored one; one a write applied is only waiting to go.
+  const mine = new Set<string>();
+  for (const lane of lanes.values()) for (const record of [...lane.unstored, ...lane.applied]) mine.add(record.key);
+  // Storage lost since may hold older edits: written later, they would undo these (review r35).
+  if (!disk && read && storageLost()) read.all = false;
   if (disk) {
     for (const key of storedKeys(disk, read)) {
-      if (itemKind(key) !== "c") continue;
+      if (itemKind(key) !== "c" || mine.has(key)) continue;
       let raw: string | null = null;
       try { raw = disk.getItem(key); } catch { if (read) read.all = false; }
       const record = raw === null ? null : parseObsRecord(key, raw);
@@ -719,26 +727,30 @@ export function pendingObsidianEdits(vault: string, file: SharedFile): Changes |
 /** True when every pending edit this page made to `vault`'s .obsidian files is in the durable record. */
 export function obsidianDurable(vault: string, file?: SharedFile): boolean {
   for (const lane of lanes.values()) {
-    if (lane.vault === vault && (!file || lane.file === file) && lane.unstored.length) return false;
+    if (lane.vault !== vault || (file && lane.file !== file)) continue;
+    // One applied but held only here, an older one still stored: a restart would replay the older alone (review r35).
+    if (lane.unstored.length || lane.applied.some((record) => !record.raw)) return false;
   }
   return true;
 }
 
-/** True when `vault` has .obsidian edits (any window's) not yet on disk. */
+/** True when `vault` has .obsidian edits (any window's) not yet on disk, or applied ones whose records haven't gone. */
 export function obsidianPending(vault: string, file?: SharedFile): boolean {
-  return obsidianRecords(vault, file).length > 0;
+  return lanesApplied(vault, file).length > 0 || obsidianRecords(vault, file).length > 0;
 }
 
 function laneOf(vault: string, file: SharedFile): ObsLane {
   const id = laneId(vault, file);
   let lane = lanes.get(id);
-  if (!lane) lanes.set(id, (lane = { vault, file, unstored: [], chain: Promise.resolve() }));
+  if (!lane) lanes.set(id, (lane = { vault, file, unstored: [], applied: [], chain: Promise.resolve() }));
   return lane;
 }
 
+const recordValue = (record: ObsRecord) => ({ vault: record.vault, name: OBSIDIAN + record.file, text: encodeChanges(record.edits), at: record.at, page: record.page, ord: record.ord });
+
 function storeRecord(record: ObsRecord): boolean {
   knownKeys.add(record.key);
-  const value = { vault: record.vault, name: OBSIDIAN + record.file, text: encodeChanges(record.edits), at: record.at, page: record.page, ord: record.ord };
+  const value = recordValue(record);
   if (!writeItem(record.key, value)) return false;
   record.raw = JSON.stringify(value);
   return true;
@@ -759,19 +771,36 @@ export function stageObsidianEdits(vault: string, file: SharedFile, edits: Chang
   return false;
 }
 
-/** Remove the records a write applied: each stored one only while it still holds what was read. */
+/** The records a write applied are the lane's to retire now; none of them is written again. */
 function acknowledge(lane: ObsLane, applied: readonly ObsRecord[]): void {
-  const disk = storage();
-  for (const record of applied) {
-    const at = lane.unstored.indexOf(record);
-    if (at >= 0) {
-      lane.unstored.splice(at, 1);
-      continue;
-    }
-    try {
-      if (disk && disk.getItem(record.key) === record.raw) dropKey(record.key);
-    } catch { /* left for the next write, which applies it again harmlessly */ }
+  lane.unstored = lane.unstored.filter((record) => !applied.includes(record));
+  lane.applied.push(...applied);
+  retireApplied(lane);
+}
+
+/**
+ * Remove the lane's applied records, oldest first, each only while its key still holds it. It stops
+ * at the first one not confirmed gone (a read that throws, a refused removal): the newer ones stay,
+ * so a restart replays them all, in order, and never an older edit alone over a newer one already
+ * on disk (S1208 RY review r35). Each flush and commit goes on from there.
+ */
+function retireApplied(lane: ObsLane): void {
+  while (lane.applied.length) {
+    const [record] = lane.applied;
+    const disk = storage();
+    if (disk) {
+      let held: string | null;
+      try { held = disk.getItem(record.key); } catch { return; }
+      // One held only here may have been written and not read back: it goes too.
+      if (held !== null && held === (record.raw || JSON.stringify(recordValue(record))) && !dropKey(record.key)) return;
+    } else if (storageLost()) return;
+    lane.applied.shift();
   }
+}
+
+/** The lanes of `vault` with applied records still to go. */
+function lanesApplied(vault: string, file?: SharedFile): ObsLane[] {
+  return [...lanes.values()].filter((lane) => lane.vault === vault && (!file || lane.file === file) && lane.applied.length > 0);
 }
 
 /**
@@ -784,6 +813,7 @@ export function commitObsidianLane(vault: string, file: SharedFile): Promise<"qu
   const lane = laneOf(vault, file);
   const run = async (): Promise<"queued" | Committed> => {
     if (!canSubmit(vault)) return "queued";
+    retireApplied(lane);
     // An edit that can't be read isn't skipped: written after a newer one that was, it would undo
     // it. Nothing is written, and the edits wait for the next try (S1208 RY review r34).
     const read = { all: true };
@@ -809,7 +839,7 @@ export function commitObsidianLane(vault: string, file: SharedFile): Promise<"qu
 
 /** The .obsidian files of `vault` with edits waiting, any window's. */
 function obsidianFiles(vault: string, read: { all: boolean }): SharedFile[] {
-  return [...new Set(obsidianRecords(vault, undefined, read).map((record) => record.file))];
+  return [...new Set([...lanesApplied(vault).map((lane) => lane.file), ...obsidianRecords(vault, undefined, read).map((record) => record.file)])];
 }
 
 function heldBack(path: string): boolean {
@@ -1170,6 +1200,9 @@ function persistOwn(): boolean {
   for (const lane of lanes.values()) {
     lane.unstored = lane.unstored.filter((record) => !storeRecord(record));
     if (lane.unstored.length) ok = false;
+    // Applied ones an older record still stored keeps here: stored too, so a restart ends on the newest (review r35).
+    retireApplied(lane);
+    for (const record of lane.applied) if (!record.raw && !storeRecord(record)) ok = false;
   }
   for (const job of structural) {
     if (!job.key.startsWith(STORE + ".")) continue;
@@ -2109,6 +2142,10 @@ export async function flushHandoff(): Promise<boolean> {
     ...obsidianFiles(vault, lanesRead).map(async (file) => {
       const result = await commitObsidianLane(vault, file);
       if (result === "queued" || !result.ok) {
+        retryLanes = true;
+        if (!obsidianDurable(vault, file)) failed = true;
+      } else if (lanesApplied(vault, file).length) {
+        // Written, but its records haven't all gone (review r35).
         retryLanes = true;
         if (!obsidianDurable(vault, file)) failed = true;
       }
