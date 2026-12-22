@@ -71,6 +71,26 @@ function landed(ws: Workspace, target: CellTarget, text: string, path: string): 
   void done.finally(() => { if (reconciling.get(at) === done) reconciling.delete(at); });
 }
 
+/**
+ * Until no replay of the note is out (one moved there from another path included) and this window's
+ * editor has taken what the last one left: a change made in an open editor before then could be saved
+ * ahead of the replay, which would then write its older text over it (S1208 RY review r31). The caller
+ * reads the target again after this, in the same turn as its change to an open editor.
+ */
+async function settledAt(target: CellTarget): Promise<void> {
+  for (;;) {
+    const out = noteReplaying(target.vault, target.path);
+    if (out) {
+      await out;
+      continue;
+    }
+    const shown = reconciling.get(turnKey(target.vault, target.path));
+    if (!shown) return;
+    await shown;
+    if (reconciling.get(turnKey(target.vault, target.path)) === shown) return;
+  }
+}
+
 /** Write one cell's value into its note, in turn with the note's other cell writes. */
 export function writeCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"]): Promise<void> {
   const at = turnKey(target.vault, target.path);
@@ -131,7 +151,7 @@ async function noteStart(target: CellTarget): Promise<PendingNote> {
 async function setCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"]) {
   let first: string | undefined;
   for (let tries = 0; ; tries++) {
-    await reconciling.get(turnKey(target.vault, target.path));
+    await settledAt(target);
     const open = () => ws.editors.isLoaded(target.path) ? ws.editors.doc(target.path) : undefined;
     const start = open() ? undefined : await noteStart(target);
     if (target.deleted) throw Error(`${fileName(target.path)} was deleted: “${key}” wasn't saved`);

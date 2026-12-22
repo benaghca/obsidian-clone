@@ -1078,11 +1078,28 @@ function stringList(value: unknown): string[] | undefined {
   return value;
 }
 
+/**
+ * The key this page stores a note's record under: the one its queued record has, else the note's own,
+ * or the next numbered one while another job owns that (S1208 RY review r31). A replay moved away
+ * from the path keeps its key while it is out, and a note queued meanwhile under the old name could
+ * otherwise write over the moved note's only record.
+ */
+function noteStoreKey(vault: string, path: string): string {
+  const id = noteKey(vault, path), prev = notes.get(id);
+  if (prev && prev.key.startsWith(STORE + ".") && itemKind(prev.key) === "n") return prev.key;
+  const taken = new Set<string>();
+  for (const [other, note] of notes) if (other !== id) taken.add(note.key);
+  for (const flight of flights) if (noteKey(flight.vault, flight.path) !== id) taken.add(flight.saved.key);
+  let key = ownKey("n", id);
+  for (let n = 1; taken.has(key); n++) key = ownKey("n", `${id}\0~${n}`);
+  return key;
+}
+
 function rememberNote(saved: NoteHandoff, write = true): void {
   const id = noteKey(saved.vault, saved.path);
   const prev = notes.get(id);
   if (prev && prev.gen > saved.gen) return;
-  const key = ownKey("n", id);
+  const key = noteStoreKey(saved.vault, saved.path);
   notes.set(id, { ...saved, key, notify: saved.notify ?? prev?.notify });
   if (write) persistOwn();
 }
@@ -1376,7 +1393,7 @@ export async function writeNoteFrom(path: string, text: string, start: PendingNo
   if (from) {
     const guards = from.expected ? { expected: from.expected, ...(from.approved ? { approved: from.approved } : {}) } : from.base !== undefined ? { base: from.base } : {};
     // Above the record's own generation: one loaded from another page's clock can be higher.
-    const gen = bumpPathGenAbove(path, from.gen), key = ownKey("n", id);
+    const gen = bumpPathGenAbove(path, from.gen), key = noteStoreKey(source, path);
     // A record stored under another key (another page's, or a legacy one) is named by this one, so
     // this one's landing retires it, as a load's newer record does.
     if (from.key !== key) {
