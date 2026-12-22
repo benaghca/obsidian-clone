@@ -19,6 +19,7 @@ import { newBase } from "../bases/new";
 import { copyNote, deleteFile, fileSettings, moveFile, newCanvas, newDrawing, newFolder } from "../fileOps";
 import { copyDrawingPng, exportDrawing } from "../drawing/export";
 import { isDrawingPath } from "../drawing/render";
+import { mediaKind } from "../media";
 import { isNoteFile, noteName, systemPath } from "../paths";
 import { type Group, linkedWith, type Tab, tabTitle, viewIcon } from "../tabs";
 import type { Workspace } from "../workspace";
@@ -106,6 +107,9 @@ export function createMenus(host: MenuHost) {
     action: () => void api.openNoteWindow(path).catch(warn(`open ${path} in a new window`)),
   });
 
+  const isMediaTab = (t: Tab): t is Tab & { viewFile: string } =>
+    (t.type === "image" || t.type === "audio" || t.type === "video" || t.type === "pdf") && !!t.viewFile;
+
   /** File explorer (and bookmarks): right-click on a note, a folder, or the empty space. */
   function file(entry: FileEntry): MenuItems {
     const { path } = entry;
@@ -131,10 +135,13 @@ export function createMenus(host: MenuHost) {
     const isCanvas = /\.canvas$/i.test(path);
     const isDrawing = isDrawingPath(path);
     const opens = isNote || isCanvas || isDrawing;
+    // A picture, audio, video or PDF opens in a tab too, and copies byte for byte, as in Obsidian (S1208 SX).
+    const isImage = IMAGE_EXT.test(path);
+    const isMedia = isImage || mediaKind(path) !== null;
     return [
-      ...(isNote || isCanvas ? [...openFile(path), openInNewWindow(path)] : isDrawing ? openFile(path) : []),
+      ...(isNote || isCanvas || isImage ? [...openFile(path), openInNewWindow(path)] : isDrawing || isMedia ? openFile(path) : []),
       SEPARATOR,
-      opens && { title: "Make a copy", icon: "files", action: () => copyNote(ws, path).catch(warn(`copy ${path}`)) },
+      (opens || isMedia) && { title: "Make a copy", icon: "files", action: () => copyNote(ws, path).catch(warn(`copy ${path}`)) },
       moveItem(path),
       bookmarkItem(path),
       isNote && mergeItem(path),
@@ -508,7 +515,7 @@ export function createMenus(host: MenuHost) {
             action: () => void ws.moveToWindow(t).catch(warn(`move ${t.path} to a new window`)),
           })]
         : []),
-      ...(isActive && !t.path ? [SEPARATOR, ...(t.type === "drawing" && t.viewFile ? drawingViewItems(t, t.viewFile) : t.type ? graphViewItems(t) : splitItems(t))] : []),
+      ...(isActive && !t.path ? [SEPARATOR, ...(t.type === "drawing" && t.viewFile ? drawingViewItems(t, t.viewFile) : isMediaTab(t) ? mediaViewItems(t, t.viewFile) : t.type ? graphViewItems(t) : splitItems(t))] : []),
     ];
   }
 
@@ -559,6 +566,26 @@ export function createMenus(host: MenuHost) {
     ];
   }
 
+  /**
+   * A picture, audio, video or PDF tab's view items (Obsidian's for an image, observed in 1.15.1): splits,
+   * then its file items (S1208 SX). Rename is left to the explorer's and the embed's menus.
+   */
+  function mediaViewItems(t: Tab, path: string): MenuItems {
+    return [
+      ...splitItems(t),
+      IMAGE_EXT.test(path) && openInNewWindow(path),
+      SEPARATOR,
+      moveItem(path),
+      bookmarkItem(path),
+      SEPARATOR,
+      copyPath(path),
+      SEPARATOR,
+      revealItem(path),
+      SEPARATOR,
+      deleteItem(path, "Delete file"),
+    ];
+  }
+
   /** A graph tab's view items: splits, and the local graph's note. */
   function graphViewItems(t: Tab): MenuItems {
     const file = t.type === "localgraph" ? t.viewFile : null;
@@ -575,6 +602,7 @@ export function createMenus(host: MenuHost) {
     const t = ws.active;
     if (t.type === "drawing" && t.viewFile) return drawingViewItems(t, t.viewFile);
     if (t.type === "base") return [...graphViewItems(t), SEPARATOR, commands.menuItem("bases:export-csv", { title: "Export as CSV..." })];
+    if (isMediaTab(t)) return mediaViewItems(t, t.viewFile);
     if (t.type) return graphViewItems(t);
     return t.path ? viewItems(t, t.path) : [];
   }

@@ -55,19 +55,64 @@ export const toggleWrap =
         if (closesAt(from)) return { range: EditorSelection.cursor(from + m) };
         return { changes: { from, insert: marker + marker }, range: EditorSelection.cursor(from + m) };
       }
-      const text = state.sliceDoc(from, to);
-      const inside = text.length >= 2 * m && text.startsWith(marker) && text.endsWith(marker);
-      // The markers inside the selection come off, or those around it, or it is wrapped; it keeps its text.
-      const set = state.changes(
-        inside ? [{ from, to: from + m }, { from: to - m, to }]
-        : outside ? [{ from: from - m, to: from }, { from: to, to: to + m }]
-        : [{ from, insert: marker }, { from: to, insert: marker }],
+      // What is wrapped, as in Obsidian: the selected text of each line, past its quote, list, task or
+      // heading markup and without white space at either end. "** word**" is no emphasis, and one pair
+      // cannot span two list items or paragraphs (S1208 SX). A selection of only white space is wrapped as it is.
+      const parts = wrapParts(state, from, to);
+      if (!parts.length) parts.push({ from, to });
+      // A part's markers, each just inside it or just around it: a line of a wrapped selection selected
+      // again ends with its own closing marker, its opening one outside.
+      const markers = ({ from, to }: { from: number; to: number }) => {
+        const text = state.sliceDoc(from, to);
+        const open = from >= m && isMarker(from - m, from) ? from - m : text.startsWith(marker) ? from : -1;
+        const close = isMarker(to, to + m) ? to : text.endsWith(marker) && to - m >= (open === from ? from + m : from) ? to - m : -1;
+        return open >= 0 && close >= 0 ? [{ from: open, to: open + m }, { from: close, to: close + m }] : null;
+      };
+      // Every part already formatted: its markers come off. Otherwise each part not yet formatted is
+      // wrapped, and the same markers inside it come off, so they do not nest.
+      const off = parts.every((p) => markers(p));
+      const specs = parts.flatMap((p) =>
+        off ? markers(p)!
+        : markers(p) ? []
+        : [{ from: p.from, insert: marker }, ...marksWithin(state, p, marker), { from: p.to, insert: marker }],
       );
-      return { changes: set, range: range.empty ? EditorSelection.cursor(set.mapPos(range.head, 1)) : EditorSelection.range(set.mapPos(from, 1), set.mapPos(to, -1)) };
+      const set = state.changes(specs);
+      const first = parts[0].from, last = parts[parts.length - 1].to;
+      return { changes: set, range: range.empty ? EditorSelection.cursor(set.mapPos(range.head, 1)) : EditorSelection.range(set.mapPos(first, 1), set.mapPos(last, -1)) };
     });
     update({ state, dispatch }, changes);
     return true;
   };
+
+/** The text of each line `from`–`to` touches, past the line's block markup and trimmed; empty parts are left out. */
+function wrapParts(state: EditorState, from: number, to: number): { from: number; to: number }[] {
+  const parts: { from: number; to: number }[] = [];
+  for (let n = state.doc.lineAt(from).number, end = state.doc.lineAt(to).number; n <= end; n++) {
+    const line = state.doc.line(n);
+    const markup = lineMarkup(state, line)?.text ?? line.from;
+    const heading = /^#{1,6}[ \t]+/.exec(state.sliceDoc(markup, line.to))?.[0].length ?? 0;
+    let start = Math.max(from, markup + heading), stop = Math.min(to, line.to);
+    while (start < stop && /\s/.test(state.sliceDoc(start, start + 1))) start++;
+    while (stop > start && /\s/.test(state.sliceDoc(stop - 1, stop))) stop--;
+    if (start < stop) parts.push({ from: start, to: stop });
+  }
+  return parts;
+}
+
+/** The parsed `marker` marks of spans that lie wholly inside `part` ("**bold**" in a selection Ctrl+B wraps), for removal. */
+function marksWithin(state: EditorState, part: { from: number; to: number }, marker: string): { from: number; to: number }[] {
+  const out: { from: number; to: number }[] = [];
+  const tree = ensureSyntaxTree(state, part.to, 50) ?? syntaxTree(state);
+  tree.iterate({
+    from: part.from,
+    to: part.to,
+    enter: (node) => {
+      const span = node.node.parent;
+      if (/Mark$/.test(node.name) && span && span.from >= part.from && span.to <= part.to && state.sliceDoc(node.from, node.to) === marker) out.push({ from: node.from, to: node.to });
+    },
+  });
+  return out;
+}
 
 /** Obsidian's coloured highlights (1.14.4): an emoji just inside the opening ==, ==🔴like this==. */
 export const HIGHLIGHT_COLORS = { red: "🔴", orange: "🟠", yellow: "🟡", green: "🟢", blue: "🔵", purple: "🟣" };

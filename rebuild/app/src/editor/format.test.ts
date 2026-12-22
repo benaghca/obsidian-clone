@@ -263,3 +263,30 @@ test("the same format key at the end of a span it opened steps past its closing 
   // Bold's marker is not read as two italic markers.
   expect(note(toggleWrap("*"), "**bold|** x")).toBe("**bold*|*** x");
 });
+
+// S1208 SX: a selection with a space at either end (" [[Sourdough]]", a mouse drag past a word) was wrapped
+// as it was, "a** [[Sourdough]]** link", which is no bold at all; and a selection over two list items got one
+// pair across both, which no Markdown reads as bold. Obsidian 1.15.1 wraps the text of each line, past its
+// list, quote, task or heading markup, with the spaces outside, and takes the same markers inside off.
+test("a format key wraps each selected line's text, spaces and block markup outside, the same markers inside taken off", () => {
+  const note = (cmd: StateCommand, marked: string) => run(cmd, marked, "    ", markdownSyntax);
+  expect(note(toggleWrap("**"), "a« [[Sourdough]]» link")).toBe("a **«[[Sourdough]]»** link");
+  expect(note(toggleWrap("*"), "a «[[Sourdough]] »link")).toBe("a *«[[Sourdough]]»* link");
+  expect(note(toggleWrap("**"), "say «  hi  » now")).toBe("say   **«hi»**   now");
+  // The same key again takes it off, the spaces staying where they are.
+  expect(note(toggleWrap("**"), "a **«[[Sourdough]]»** link")).toBe("a «[[Sourdough]]» link");
+  // Two list items: each item's text, as Obsidian writes it; the bold inside the first comes off.
+  const items = "«- first with **bold** and *soft*\n- second with a [[Link]] link»";
+  expect(note(toggleWrap("**"), items)).toBe("- **«first with bold and *soft***\n- **second with a [[Link]] link»**");
+  expect(note(toggleWrap("**"), "- **«first with bold and *soft***\n- **second with a [[Link]] link»**")).toBe(
+    "- «first with bold and *soft*\n- second with a [[Link]] link»",
+  );
+  // Quotes, tasks, headings and blank lines between paragraphs.
+  expect(note(toggleWrap("*"), "«> one\n> two»")).toBe("> *«one*\n> *two»*");
+  expect(note(toggleWrap("**"), "«- [ ] task\n# Head»")).toBe("- [ ] **«task**\n# **Head»**");
+  expect(note(toggleWrap("~~"), "«one\n\ntwo»")).toBe("~~«one~~\n\n~~two»~~");
+  // Only the lines' text is selected: a selection starting inside a line keeps its start.
+  expect(note(toggleWrap("**"), "- fi«rst\n- sec»ond")).toBe("- fi**«rst**\n- **sec»**ond");
+  // A selection of only white space is wrapped as it is.
+  expect(note(toggleWrap("**"), "a« »b")).toBe("a**« »**b");
+});
