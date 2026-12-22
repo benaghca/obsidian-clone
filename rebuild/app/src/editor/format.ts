@@ -5,10 +5,10 @@
 // works on a bare EditorState in tests. They run only when invoked, never as
 // part of typing.
 
-import { indentLess, indentMore, isolateHistory } from "@codemirror/commands";
+import { indentLess, indentMore, invertedEffects, isolateHistory } from "@codemirror/commands";
 import { deleteMarkupBackward } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree, indentString, indentUnit, syntaxTree } from "@codemirror/language";
-import { ChangeSet, countColumn, EditorSelection, type EditorState, type Line, type StateCommand, Transaction, type TransactionSpec } from "@codemirror/state";
+import { type ChangeDesc, ChangeSet, countColumn, EditorSelection, type EditorState, type Extension, type Line, StateEffect, StateField, type StateCommand, type Text, Transaction, type TransactionSpec } from "@codemirror/state";
 import type { SyntaxNode, Tree } from "@lezer/common";
 import { frontmatterField, readFrontmatter } from "./frontmatter";
 
@@ -16,6 +16,60 @@ type Target = { state: EditorState; dispatch: (tr: Transaction) => void };
 
 const update = (target: Target, spec: TransactionSpec) =>
   target.dispatch(target.state.update(spec, { scrollIntoView: true, userEvent: "input.format" }));
+
+/** A pair of markers a format key put around `from`–`to`, whose text was `text`. */
+type Wrapped = { marker: string; from: number; to: number; text: string };
+
+/** `w` after `changes`, or null if they touched either marker. */
+function mapWrapped(w: Wrapped, changes: ChangeDesc): Wrapped | null {
+  const m = w.marker.length, from = changes.mapPos(w.from, -1), to = changes.mapPos(w.to, 1);
+  return from - changes.mapPos(w.from - m, 1) === m && changes.mapPos(w.to + m, -1) - to === m ? { ...w, from, to } : null;
+}
+
+const wrote = StateEffect.define<Wrapped[]>({ map: (list, changes) => list.flatMap((w) => mapWrapped(w, changes) ?? []) });
+
+/**
+ * The markers the format keys wrote, for the key to take the same ones off again where their text alone does
+ * not tell them from the note's own: Ctrl+B on the rate of `x*rate` in code gives `x***rate**` (review r3).
+ * A pair is forgotten once its text is edited, other than by a format key. The last 100 are kept.
+ */
+const wrappedField = StateField.define<Wrapped[]>({
+  create: () => [],
+  update(list, tr) {
+    const added = tr.effects.flatMap((e) => (e.is(wrote) ? e.value : []));
+    if (!added.length && (!list.length || !tr.docChanged)) return list;
+    const doc: Text = tr.newDoc, format = tr.isUserEvent("input.format");
+    const kept = list.flatMap((w) => {
+      const now = mapWrapped(w, tr.changes);
+      return now ? [format ? { ...now, text: doc.sliceString(now.from, now.to) } : now] : [];
+    }).filter((w) => !added.some((a) => a.marker === w.marker && a.from === w.from && a.to === w.to));
+    return [...kept, ...added].slice(-100).filter(({ marker, from, to, text }) =>
+      doc.sliceString(from - marker.length, from) === marker && doc.sliceString(to, to + marker.length) === marker && doc.sliceString(from, to) === text);
+  },
+});
+
+/** Undo and redo bring back what was known of the text they bring back. */
+export const wrappedMarks: Extension = [
+  wrappedField,
+  invertedEffects.of((tr) => {
+    const list = tr.startState.field(wrappedField);
+    return tr.docChanged && list.length ? [wrote.of(list)] : [];
+  }),
+];
+
+/** The markers a format key wrote around `part` (inside or outside it), through others it wrote in between. */
+function writtenMarks(state: EditorState, part: { from: number; to: number }, marker: string): { from: number; to: number }[] | null {
+  const list = state.field(wrappedField, false) ?? [];
+  let { from, to } = part;
+  for (;;) {
+    const around = list.filter((w) => (from === w.from || from === w.from - w.marker.length) && (to === w.to || to === w.to + w.marker.length));
+    const own = around.find((w) => w.marker === marker);
+    if (own) return [{ from: own.from - marker.length, to: own.from }, { from: own.to, to: own.to + marker.length }];
+    const next = around.find((w) => w.from - w.marker.length < from || w.to + w.marker.length > to);
+    if (!next) return null;
+    (from = next.from - next.marker.length), (to = next.to + next.marker.length);
+  }
+}
 
 /**
  * Wrap each selection in `marker` (or unwrap it if it already is). With no
@@ -73,9 +127,10 @@ export const toggleWrap =
       // A part's markers: the opening and closing marks of one span the parser matched, each just inside
       // the part or just outside it (a line of a wrapped selection selected again ends with its own closing
       // marker, its opening one outside). Two marks of different spans ("**one** and **two**") are none.
-      // In code, math or white space nothing is parsed as emphasis: there the markers this key put around
-      // the selection are found by their text, if the parser took none of them as marks (review r2).
-      const markers = (p: { from: number; to: number }) => spanMarks(state, tree, p, marker) ?? (inner ? plainMarks(state, tree, p, marker) : null);
+      // The very markers a format key wrote come first. In code, math or white space nothing is parsed as
+      // emphasis: there markers are also found by their text, if the parser took none of them as marks (review r2).
+      const markers = (p: { from: number; to: number }) =>
+        writtenMarks(state, p, marker) ?? spanMarks(state, tree, p, marker) ?? (inner || inLiteral(tree, p) ? plainMarks(state, tree, p, marker) : null);
       // Every part already formatted: its markers come off. Otherwise each part not yet formatted is
       // wrapped, and the same markers inside it come off, so they do not nest.
       const off = parts.every((p) => markers(p));
@@ -86,7 +141,16 @@ export const toggleWrap =
       );
       const set = state.changes(specs);
       const first = parts[0].from, last = parts[parts.length - 1].to;
-      return { changes: set, range: range.empty ? EditorSelection.cursor(set.mapPos(range.head, 1)) : EditorSelection.range(set.mapPos(first, 1), set.mapPos(last, -1)) };
+      const text = set.apply(state.doc);
+      const written = off ? [] : parts.filter((p) => !markers(p)).map((p) => {
+        const from = set.mapPos(p.from, -1) + m, to = set.mapPos(p.to, -1);
+        return { marker, from, to, text: text.sliceString(from, to) };
+      });
+      return {
+        changes: set,
+        effects: written.length ? wrote.of(written) : [],
+        range: range.empty ? EditorSelection.cursor(set.mapPos(range.head, 1)) : EditorSelection.range(set.mapPos(first, 1), set.mapPos(last, -1)),
+      };
     });
     update({ state, dispatch }, changes);
     return true;
@@ -143,6 +207,13 @@ function spanEdges(state: EditorState, tree: Tree, from: number, to: number): { 
 const KEPT_BLOCKS = new Set(["FencedCode", "CodeBlock", "Table", "MathBlock"]);
 const inBlock = (node: SyntaxNode | null): boolean => !!node && (KEPT_BLOCKS.has(node.name) || inBlock(node.parent));
 
+/** Whether `part` lies between the backticks of inline code or the dollars of inline math. */
+function inLiteral(tree: Tree, part: { from: number; to: number }): boolean {
+  let node: SyntaxNode | null = tree.resolveInner(part.from, 1);
+  while (node && node.name !== "InlineCode" && node.name !== "InlineMath") node = node.parent;
+  return !!node && part.from >= node.firstChild!.to && part.to <= node.lastChild!.from;
+}
+
 /** A fence and its language, a math block's $$, a table's pipes and delimiter row. */
 const STRUCTURE = new Set(["CodeMark", "CodeInfo", "MathMark", "TableDelimiter"]);
 
@@ -193,7 +264,7 @@ function spanMarks(state: EditorState, tree: Tree, part: { from: number; to: num
 }
 
 /**
- * Where nothing is parsed as emphasis (code, math, a selection of white space): `marker` runs just around
+ * Where nothing is parsed as emphasis (code and math, inline too, a selection of white space): `marker` runs just around
  * `part`, or at its ends, of the same length on both sides, none taken by the parser as a mark. A lone "*"
  * is an odd run, so "**a**" is not italic.
  */

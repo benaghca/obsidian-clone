@@ -1,6 +1,6 @@
 import { insertNewlineContinueMarkupCommand, markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { indentUnit } from "@codemirror/language";
-import { deleteCharBackward, history, undo } from "@codemirror/commands";
+import { deleteCharBackward, history, redo, undo } from "@codemirror/commands";
 import { EditorSelection, EditorState, type Extension, type StateCommand } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { describe, expect, it, test } from "vitest";
@@ -21,6 +21,7 @@ import {
   toggleHighlight,
   toggleWrap,
   wrapParts,
+  wrappedMarks,
 } from "./format";
 import { linkAt } from "./linkAt";
 import { markdownSyntax, Tag, WikiLink } from "./syntax";
@@ -404,4 +405,69 @@ test("review r2 (2): in code, math or white space the key again takes off the ma
   // Not a pair: the marks of two bold spans around a selected space, or stars in code that are not one run each side.
   expect(note(toggleWrap("**"), "**a**« »**b**")).toBe("**a****« »****b**");
   expect(note(toggleWrap("*"), code("**«a»*"))).toBe(code("***«a»**"));
+});
+
+// SX review r3. (1) A star of the note's own beside the word ("x*rate" in code) made the runs unequal, so the
+// second Ctrl+B wrapped again: the markers the key wrote are remembered. (2) Inline code and inline math are
+// literal text like a code block: their markers were not looked for by text.
+/** Run commands one after another on one state, as in the editor; the marked text after each. */
+function steps(marked: string, ...cmds: StateCommand[]): string[] {
+  const clean = marked.replace(/[«»|]/g, ""), anchor = marked.search(/[«|]/);
+  let state = EditorState.create({
+    doc: clean,
+    selection: EditorSelection.single(anchor, marked.includes("»") ? marked.indexOf("»") - 1 : anchor),
+    extensions: [markdownSyntax, history(), wrappedMarks],
+  });
+  return cmds.map((cmd) => {
+    cmd({ state, dispatch: (tr) => (state = tr.state) });
+    const { from, to } = state.selection.main, doc = state.doc.toString();
+    return from === to ? `${doc.slice(0, from)}|${doc.slice(from)}` : `${doc.slice(0, from)}«${doc.slice(from, to)}»${doc.slice(to)}`;
+  });
+}
+const bold = toggleWrap("**"), italic = toggleWrap("*");
+
+test("review r3 (1): beside the note's own stars in code and math, the key again takes off just what it wrote", () => {
+  const code = (line: string) => `\`\`\`\n${line}\n\`\`\``;
+  for (const wrap of [code, (line: string) => `    ${line}`, (line: string) => `$$\n${line}\n$$`]) {
+    const start = wrap("let n = x*«rate»;"), on = wrap("let n = x***«rate»**;");
+    expect(steps(start, bold, bold, bold, bold)).toEqual([on, start, on, start]);
+    expect(steps(start, italic, italic)).toEqual([wrap("let n = x**«rate»*;"), start]);
+    // Both keys, taken off in the order they went on; the note's star stays.
+    expect(steps(start, bold, italic, bold, italic)).toEqual([on, wrap("let n = x****«rate»***;"), wrap("let n = x**«rate»*;"), start]);
+    const caret = wrap("let n = x*ra|te;");
+    expect(steps(caret, bold, bold)).toEqual([wrap("let n = x***ra|te**;"), caret]);
+  }
+  // The unequal runs of review r2 (2): on, off, and on again, never taking the note's own stars.
+  const uneven = code("**«a»*"), on = code("***«a»**");
+  expect(steps(uneven, italic, italic, italic)).toEqual([on, uneven, on]);
+  // Undo and redo keep it known which markers were written.
+  const start = code("x*«rate»;"), wrapped = code("x***«rate»**;");
+  expect(steps(start, bold, undo, redo, bold)).toEqual([wrapped, start, wrapped, start]);
+  expect(steps(start, bold, bold, undo, bold)).toEqual([wrapped, start, wrapped, start]);
+  // Once the text between them is edited, they are the note's own, and stay.
+  const type: StateCommand = ({ state, dispatch }) => {
+    const { from, to } = state.selection.main;
+    dispatch(state.update({ changes: { from, to, insert: "tax" }, selection: EditorSelection.single(from, from + 3), userEvent: "input.type" }));
+    return true;
+  };
+  expect(steps(start, bold, type, bold)[2]).toBe(code("x*****«tax»****;"));
+});
+
+test("review r3 (2): in inline code and inline math the key again takes off its markers, the delimiters staying", () => {
+  for (const [open, close] of [["`", "`"], ["``", "``"], ["$", "$"], ["\\(", "\\)"]])
+    for (const inside of ["«rate»", "ra|te", "2 «rate» x", "x*«rate»"])
+      for (const marker of ["**", "*", "%%"]) {
+        const start = `Use ${open}${inside}${close} here.`;
+        const [on, off] = steps(start, toggleWrap(marker), toggleWrap(marker));
+        expect(on).toBe(`Use ${open}${inside.replace(/«rate»|ra\|te/, (w) => marker + w + marker)}${close} here.`);
+        expect(off).toBe(start);
+      }
+  // Nothing remembered (a note opened again): read by their text.
+  for (const marker of ["**", "*"]) {
+    r2both(marker, "Use `«rate»` here.", `Use \`${marker}«rate»${marker}\` here.`);
+    r2both(marker, "Use $ra|te$ here.", `Use $${marker}ra|te${marker}$ here.`);
+  }
+  // Prose keeps to parsed pairs: two bold spans are not one, and bold around the code itself is still found.
+  expect(steps("«**one** and **two**»", bold)[0]).toBe("**«one and two»**");
+  expect(steps("«`rate`» x", bold, bold)).toEqual(["**«`rate`»** x", "«`rate`» x"]);
 });

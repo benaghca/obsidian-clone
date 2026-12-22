@@ -280,3 +280,35 @@ Against fd902a86: `format.ts` +67 −21, `format.test.ts` +37. Net source for th
 ### Cleanup
 
 The scratch note was removed, and the vault matches /tmp/grove-s1208-sx-pristine (`diff -rq` is empty). The app, Vite (1480), vinput and sway were stopped and the port is closed. Other rounds' servers were left alone.
+
+## Review r3 fixes
+
+REVIEW_SX_r3.md found two more places where the second press did not take the format off. Both are fixed.
+
+### 1. A star of the note's own beside the word, in code and math
+
+- **Cause.** Ctrl+B on the `rate` of `x*rate` in code gives `x***rate**`. The star runs are unequal, so the text alone does not tell which stars the key wrote, and the second press wrapped again.
+- **Change.** `wrappedField` (format.ts, installed in editor.ts through `wrappedMarks`) remembers the marker pairs the format keys write, mapped through later changes. `writtenMarks` looks there first, so exactly those characters come off.
+  - A pair is forgotten when a marker is touched, or when its text is edited other than by a format key.
+  - Undo and redo restore what was known. The last 100 pairs are kept.
+- **Limit.** The memory belongs to the open editor state. After a note is closed and opened again, an unequal run in code is ambiguous once more, and the key wraps. Equal runs are still read from the text.
+
+### 2. Inline code and inline math
+
+- **Cause.** These are part of an ordinary line, so the search by text (`plainMarks`) was never tried.
+- **Change.** `inLiteral` allows it for a part between the delimiters of `InlineCode` or `InlineMath`. The delimiters are parsed marks, so they are never taken. Ordinary prose still needs a parsed pair or a remembered one.
+
+### Tests and results
+
+All through `gheavy`:
+- "review r3 (1)": fenced code, indented code and block math, with selection and caret; bold and italic together; the unequal run of r2 with its second press; undo and redo; edited text.
+- "review r3 (2)": single and double backticks, `$` and `\(`, with selection and caret, for `**`, `*` and `%%`; also with nothing remembered; prose guards.
+- Both fail on 9f303d5d's `format.ts` (swapped in with an empty `wrappedMarks` export so the file loads, then restored).
+- tsc 0 errors, format.test 30 of 30, full vitest 2322 of 2322, test-s1208-sx 31 of 31, test-s1208-sw 26 of 26.
+
+### Real-app re-check
+
+Private headless sway, real keys, the file read from disk after each autosave. ST's debug build was used read-only, with this worktree's Vite on 1480.
+- `let n = x*rate;` in a js fence, `rate` selected: Ctrl+B `x***rate**`, again `x*rate`, again `x***rate**`, Ctrl+Z, Ctrl+Y, Ctrl+B `x*rate`.
+- `` `rate` `` and `$rate$`: two presses with the word selected and with the caret in it. Each gave the original back.
+- The file ended byte-equal to where it started. The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
