@@ -682,18 +682,19 @@ test("a marker keeps whole characters, and in a script that breaks between any t
 });
 
 // The ranges the keep marks cover, for the text before a resolved marker, with Intl.Segmenter and with the fallback.
-function keeps(text: string) {
+function keeps(text: string, withFallback = true) {
   const full = `${text}\n\n[^a]: x\n`;
   const run = (native: boolean) => {
     scan.native = native;
     try { return widgets(editor(full, full.length - 2).lp.decorations, full.length).filter((w) => w.class === "cm-footnote-keep").map((w) => ({ from: w.from, to: w.to, text: full.slice(w.from, w.to) })); } finally { scan.native = true; }
   };
-  const native = run(true), fallback = run(false);
+  const native = run(true), fallback = withFallback ? run(false) : native;
   // The fallback only breaks where it can prove a break, so its marks cover at least what the native ones do, and start on a
   // boundary Intl.Segmenter agrees with.
   const boundaries = new Set<number>([full.length]);
   let at = 0;
   for (const part of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(full)) { boundaries.add(at); at += part.segment.length; }
+  for (const range of native) expect(boundaries.has(range.from), `the native mark starts on a native boundary (${range.from}, ${JSON.stringify(range.text.slice(0, 12))})`).toBe(true);
   expect(fallback.length, "the fallback marks the same places").toBe(native.length);
   fallback.forEach((range, i) => {
     expect(range.text.endsWith(native[i].text), `the fallback's mark holds the native one (${JSON.stringify(range.text.slice(0, 12))})`).toBe(true);
@@ -737,6 +738,23 @@ test("a marker's range starts and ends on whole user-visible characters, also at
   expect(keep(`${"x".repeat(500)}[^a]`)).toEqual([`${"x".repeat(24)}[^a]`]);
   expect(keep(`${"я".repeat(401)}[^a]`)).toEqual([`${"я".repeat(24)}[^a]`]);
   expect(keep(`${"é".repeat(401)}[^a]`)).toEqual([`${"é".repeat(24)}[^a]`]);
+  // Marked text too: a break before a letter that follows a mark is proved (no context joins them), so the window restarts
+  // within its first characters and the suffix is kept, in Thai and in decomposed Latin.
+  expect(keep(`${"ก้".repeat(225)}[^a]`)).toEqual(["ก้[^a]"]);
+  expect(keep(`${"e\u0301".repeat(225)}[^a]`)).toEqual([`${"e\u0301".repeat(24)}[^a]`]);
+  // Hangul LV and a Kirat Rai vowel are one character where the segmenter knows Unicode 16 (LV × V): the range holds both or,
+  // on an older one, starts at the vowel; never inside the cluster.
+  const kirat = splitClusters("가\u{16D63}").length === 1;
+  expect(keep(`${"e\u0301".repeat(225)}가\u{16D63}${"x".repeat(23)}[^a]`)).toEqual([`${kirat ? "가" : ""}\u{16D63}${"x".repeat(23)}[^a]`]);
+  // A window where every earlier place is joined (Prepend letters join what follows) and the first candidate is inside that
+  // cluster: Hangul LV and the vowel, a conjunct whose mark comes before the consonant, a ZWJ before a pictograph. None of
+  // them is a restart; the letters after the cluster are.
+  // (The fallback cannot prove the break after the vowel, a supplementary letter, so it restarts one letter later: shorter
+  // than the native mark, which `keeps` rejects; that case checks the native path alone.)
+  const prepends = "\u0600".repeat(400);
+  expect(keeps(`${prepends}가\u{16D63}${"x".repeat(23)}[^a]`, false)).toEqual([`${"x".repeat(23)}[^a]`]);
+  expect(keep(`${prepends}क्\u0301क${"x".repeat(23)}[^a]`)).toEqual([`${"x".repeat(23)}[^a]`]);
+  expect(keep(`${prepends}👩\u200d👩${"x".repeat(23)}[^a]`)).toEqual([`${"x".repeat(23)}[^a]`]);
   expect(keep(`${"x".repeat(600)}${flag.repeat(3)}🇺[^a]`)).toEqual([`${"x".repeat(20)}${flag.repeat(3)}🇺[^a]`]);
   // ...and a window with no such place (flags, joined emoji or marks alone) gives no mark, rather than a guess that could cut a
   // flag, a joined emoji or a base with its marks. A letter after it is a place.
@@ -744,16 +762,17 @@ test("a marker's range starts and ends on whole user-visible characters, also at
   expect(keep(`${flag.repeat(150)}x[^a]`)).toEqual(["x[^a]"]);
   expect(keep(`${flag.repeat(150)}\u0301[^a]`)).toEqual([]);
   expect(keep(`${flag.repeat(150)}\uff9e[^a]`)).toEqual([]);
-  expect(keep(`${flag.repeat(150)}\u0301abc[^a]`)).toEqual(["bc[^a]"]);
-  expect(keep(`${flag.repeat(150)}\uff9eabc[^a]`)).toEqual(["bc[^a]"]);
+  expect(keep(`${flag.repeat(150)}\u0301abc[^a]`)).toEqual(["abc[^a]"]);
+  expect(keep(`${flag.repeat(150)}\uff9eabc[^a]`)).toEqual(["abc[^a]"]);
   expect(keep(`${"👩\u200d".repeat(250)}👩[^a]`)).toEqual([]);
   expect(keep(`${"👩\u200d".repeat(150)}👩[^a]`)).toEqual([]);
-  expect(keep(`${"👩\u200d".repeat(150)}x[^a]`)).toEqual([]);
+  // A letter after a joiner cannot continue an emoji sequence or a conjunct: it is a restart, and kept with the marker.
+  expect(keep(`${"👩\u200d".repeat(150)}x[^a]`)).toEqual(["x[^a]"]);
   expect(keep(`${"y".repeat(100)}\u0600a${"\u0301".repeat(399)}[^a]`)).toEqual([]);
   // A long run of marks, with supplementary variation selectors or not, then letters: the letters are kept.
   expect(keep(`👩${"\u0301".repeat(500)}\u200d👩${"x".repeat(23)}[^a]`)).toEqual([`${"x".repeat(23)}[^a]`]);
   expect(keep(`👩${"\u{E0100}".repeat(300)}\u0301\u200d👩${"x".repeat(23)}[^a]`)).toEqual([`${"x".repeat(23)}[^a]`]);
-  expect(keep(`👩${"\u0301".repeat(2500)}abc${"x".repeat(20)}[^a]`)).toEqual([`bc${"x".repeat(20)}[^a]`]);
+  expect(keep(`👩${"\u0301".repeat(2500)}abc${"x".repeat(20)}[^a]`)).toEqual([`abc${"x".repeat(20)}[^a]`]);
 });
 
 test("without Intl.Segmenter a break is made only where one is proved: clusters may be longer, never split", () => {
@@ -762,6 +781,10 @@ test("without Intl.Segmenter a break is made only where one is proved: clusters 
     "🇺🇸🇺🇸🇺", "👍🏽e\u0301❤\ufe0f", `${tagged}x`, "👨\u200d👩\u200d👧!", "a\u200d👩", "क्\u200dषx", "क्\u200cष", "क्अ", "क्a",
     "\u1112\u1161\u11abx", "\u1100\u1161\u1100\u1161", "\u1100가", "\u0600a", "\u0600\u0600a", "\u{110BD}a", "👩\u0903\u200d👩", "👩\u0301\u200d👩",
     "ก\u0e33x", "a\uff9eb", "ab cd", "e\u0301\u0301x", "x \u0301y", "日本語、テスト", "!?,.:;", "1,234.5",
+    // CR LF is one character; a Hangul syllable can join a vowel after it (Kirat Rai, Unicode 16); a mark or joiner breaks
+    // only before a letter no context joins to it (not a conjunct's consonant, not a pictograph).
+    "\r\n", "a\r\nb", "가\u{16D63}", "\u0600\u0600가\u{16D63}x", "ก้ก้", "e\u0301e\u0301", "👩\u200dx", "a\u0301क", "क्\u0301क", "क्\u200dक",
+    "👩\u0301\u200d👩", "a\u{E0100}b", "👍🏽x",
   ];
   for (const text of corpus) {
     const native = splitClusters(text, true), fallback = splitClusters(text, false);
@@ -774,5 +797,5 @@ test("without Intl.Segmenter a break is made only where one is proved: clusters 
     for (const b of fallbackBreaks) expect(nativeBreaks.has(b), `${JSON.stringify(text)}: the fallback broke at ${b}, native did not`).toBe(true);
   }
   // Where nothing is in doubt the two agree.
-  for (const text of ["ab cd", "日本語", "😀😀x", "1,234.5"]) expect(splitClusters(text, false), text).toEqual(splitClusters(text, true));
+  for (const text of ["ab cd", "日本語", "😀😀x", "1,234.5", "ก้ก้", "e\u0301e\u0301x", "👩\u200dx"]) expect(splitClusters(text, false), text).toEqual(splitClusters(text, true));
 });

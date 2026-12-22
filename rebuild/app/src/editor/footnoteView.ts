@@ -465,17 +465,43 @@ const graphemes = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.
 /** Whether the scan uses `Intl.Segmenter` (the tests turn it off to check the fallback). */
 export const scan = { native: true };
 
+/** Letters, numbers, punctuation, symbols and spaces (not line breaks: CR LF is one cluster). */
+const BASE = /[\p{L}\p{N}\p{P}\p{S}\p{Zs}\t]/u;
 /** Characters that never start a cluster of their own after a base: marks, joiners, variation selectors, skin tones, tags,
  *  and the letters that act as spacing marks (Thai and Lao sara am, halfwidth voiced marks) or conjoining jamo. */
 const CONTINUES = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u0e33\u0eb3\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/u;
-/** Whether the text breaks between two adjacent code points whatever comes before or after them. Only the plain cases are
- *  proved: a base (a letter, number, punctuation, symbol or space, not a Prepend letter or a conjoining jamo) followed by
- *  a letter, number, punctuation, symbol or space that does not continue a cluster; two flag halves never. */
+/** Marks, joiners and skin tones: what can sit between the parts of a conjunct or an emoji ZWJ sequence. */
+const MARK = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u200c\u200d]/u;
+/** Characters no context can join to a mark or a joiner before them: not a consonant of a script that forms conjuncts, not a
+ *  pictograph. Letters of these scripts, ASCII and spaces. */
+const AFTER_MARK = /[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Armenian}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\x20-\x7e\p{Zs}]/u;
+/** Whether the text breaks between two adjacent code points whatever comes before or after them, by the rules alone (the
+ *  fallback without `Intl.Segmenter`). Only the plain cases are proved: a base (a letter, number, punctuation, symbol or
+ *  space, not a Prepend letter, a conjoining jamo or a Hangul syllable, which can join a vowel after it in newer Unicode
+ *  versions) followed by a letter, number, punctuation, symbol or space that does not continue a cluster, two flag halves
+ *  never; and a mark or joiner followed by a letter of a script that forms no conjuncts and is no pictograph. */
 function breaksBetween(a: string, b: string): boolean {
+  if (!BASE.test(b) || CONTINUES.test(b)) return false;
+  if (MARK.test(a)) return AFTER_MARK.test(b);
   const ca = a.codePointAt(0)!;
-  if (!/[\p{L}\p{N}\p{P}\p{S}\s]/u.test(a) || CONTINUES.test(a) || ca === 0xd4e || (ca >= 0x10000 && /\p{L}/u.test(a) && !/\p{Script=Han}/u.test(a))) return false;
-  if (!/[\p{L}\p{N}\p{P}\p{S}\s]/u.test(b) || CONTINUES.test(b)) return false;
+  if (!BASE.test(a) || CONTINUES.test(a) || ca === 0xd4e || (ca >= 0xac00 && ca <= 0xd7a3) || (ca >= 0x10000 && /\p{L}/u.test(a) && !/\p{Script=Han}/u.test(a))) return false;
   return !(/\p{Regional_Indicator}/u.test(a) && /\p{Regional_Indicator}/u.test(b));
+}
+/** The contexts that can join two code points the segmenter breaks between when they stand alone (UAX #29): a consonant and
+ *  a virama before a mark or joiner and a consonant (an Indic conjunct, GB9c), and a pictograph before a joiner and a
+ *  pictograph (an emoji ZWJ sequence, GB11). Flag halves are the other rule with context, and it only turns a join into a
+ *  break, so a pair the segmenter joins is never taken for a break. */
+const JOINING = ["\u0915\u094d", "\u{1F469}"];
+function segmentsAt(text: string, at: number): boolean {
+  return graphemes!.segment(text).containing(at)?.index === at;
+}
+/** Whether a boundary falls between `a` and `b` whatever came before them: asked of `Intl.Segmenter` itself, alone and after
+ *  each context that could join them, where there is one; by `breaksBetween` where there is not. A lone surrogate (the half
+ *  of a code point a window cut) proves nothing: the segmenter breaks after it, but the text does not. */
+function provedBreak(a: string, b: string, native: boolean): boolean {
+  if (!graphemes || !native) return breaksBetween(a, b);
+  if (/\p{Cs}/u.test(a) || /\p{Cs}/u.test(b)) return false;
+  return segmentsAt(a + b, a.length) && JOINING.every((c) => segmentsAt(c + a + b, c.length + a.length));
 }
 /** User-visible characters of a run that starts on a boundary. `Intl.Segmenter` where there is one. Without it (or with
  *  `native` false, for the tests) a break is made only where `breaksBetween` proves it: clusters can be longer than the real
@@ -494,10 +520,11 @@ export function splitClusters(text: string, native = true): string[] {
 /** The word before a marker and the punctuation right after it, so a line never breaks between them and the number
  *  (the widget's buffers leave a break opportunity on both sides of it). Capped: a long unbroken token may still break.
  *  The range is made of whole user-visible characters, and where a script breaks between any two of them only the one
- *  beside the marker belongs to it: the rest of the run can still wrap. The text is segmented from a boundary that is
- *  proved: the line's start, or, when the 400 units before the marker begin mid-line, the first place in them where
- *  `breaksBetween` holds (so a flag, a joined emoji or a base with marks is never cut by where the window happens to start).
- *  A window with no such place (flags, joined emoji or marks alone) gives no mark on the near side. */
+ *  beside the marker belongs to it: the rest of the run can still wrap. When the 400 units before the marker begin mid-line
+ *  they are read from the first place in them that `provedBreak` shows to be a boundary (asked of `Intl.Segmenter` where
+ *  there is one), so a flag, a joined emoji, a conjunct or a base with marks is never cut by where the window happens to
+ *  start; ordinary text, marked or not, restarts within its first few characters. A window with no such place (flags or
+ *  joined emoji alone) gives no mark on the near side. */
 function wordAround(doc: Text, from: number, to: number): { from: number; to: number } | null {
   const line = doc.lineAt(from);
   const lo = Math.max(line.from, from - 400);
@@ -505,7 +532,7 @@ function wordAround(doc: Text, from: number, to: number): { from: number; to: nu
   if (lo > line.from) {
     const points = Array.from(text);
     let at = -1, units = 0;
-    for (let i = 1; i < points.length && at < 0; i++) { units += points[i - 1].length; if (breaksBetween(points[i - 1], points[i])) at = units; }
+    for (let i = 1; i < points.length && at < 0; i++) { units += points[i - 1].length; if (provedBreak(points[i - 1], points[i], scan.native)) at = units; }
     text = at < 0 ? "" : text.slice(at);
   }
   const before = splitClusters(text, scan.native);

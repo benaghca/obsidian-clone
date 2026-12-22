@@ -237,8 +237,9 @@ export function menuRoom(paneWidth: number, scale: number): number {
   return Math.max(1, Math.floor(paneWidth / scale) - 8);
 }
 
-/** The width caps of the menus open on a pane (a table cell's editor and the note's share it): the pane carries the latest, and
- *  when one menu ends the cap of another still open is handed back. */
+/** The width caps of the menus open on a pane (a table cell's editor and the note's share it), in the order they opened: the
+ *  pane carries the latest one's (it sizes a new menu's first frame), and when one menu ends the cap of another still open is
+ *  handed back. A measure of an older menu updates its own entry and tooltip, not the pane. */
 const roomOwners = new WeakMap<HTMLElement, Map<object, string>>();
 
 /** The pane the editor sits in (it clips what overflows): the menu is kept inside it, and as narrow as it needs. */
@@ -333,14 +334,15 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     const scale = dom.offsetWidth ? dom.getBoundingClientRect().width / dom.offsetWidth : 1;
     return { pane, value: `${menuRoom(pane.getBoundingClientRect().width, scale || 1)}px` };
   }
-  private writeRoom(room: { pane: HTMLElement; value: string } | null) {
+  /** `opening`: this menu is (re)appearing, so it becomes the pane's latest. A menu with no entry yet is opening too. */
+  private writeRoom(room: { pane: HTMLElement; value: string } | null, opening = false) {
     if (!room) return;
     this.roomPane = room.pane;
     const caps = roomOwners.get(room.pane) ?? new Map<object, string>();
-    caps.delete(this);
+    if (opening || !caps.has(this)) caps.delete(this);
     caps.set(this, room.value);
     roomOwners.set(room.pane, caps);
-    if (room.pane.style.getPropertyValue("--link-menu-room") !== room.value) room.pane.style.setProperty("--link-menu-room", room.value);
+    if ([...caps.keys()].pop() === this && room.pane.style.getPropertyValue("--link-menu-room") !== room.value) room.pane.style.setProperty("--link-menu-room", room.value);
   }
   private apply(tip: HTMLElement, shift: number) {
     // Rounded, so that measuring the box it just moved gives the same number back (the watch would not settle).
@@ -413,9 +415,11 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
       });
     }
     if (query == null) { this.release(); return; }
-    // Measured when a bracket query begins (no query before this update: `== null`, an empty query is a query), as the pane
-    // may have changed since; while the query goes on, request() re-measures in the measure phase.
-    if (bracketQuery(update.startState) == null) this.writeRoom(this.measureRoom());
+    // Measured when a menu appears: a bracket query begins (no query before this update: `== null`, an empty query is a
+    // query), or its list comes back after Escape or an empty list released the cap (no pane held, options again), so the new
+    // tooltip's first frame has this editor's cap and not another menu's. While it stays open, request() re-measures in the
+    // measure phase.
+    if (bracketQuery(update.startState) == null || (!this.roomPane && options.length)) this.writeRoom(this.measureRoom(), true);
     this.request();
   }
 });

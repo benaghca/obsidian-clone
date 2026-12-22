@@ -252,5 +252,82 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   const tex = await run(() => { const tip = document.querySelector('.cm-tooltip.cm-math-suggest'); return { w: Math.round(tip.getBoundingClientRect().width), max: getComputedStyle(tip).maxWidth }; });
   check(tex.w > 150 && parseFloat(tex.max) >= 400, `and its list is not held to the old cap (${tex.w}px wide, max-width ${tex.max})`);
   await press('Escape');
+
+  // ---- Two menus open on one pane at different scales: a nested link editor as a table cell has (`cellLinkSuggest` of the note,
+  // its menu drawn in the note's editor) drawn at 2x, beside the note's editor at 1x, in a 400px pane (caps of about 192px and
+  // 392px). A real cell's editor ends when the note's document changes, and a blur closes a menu, so no real flow holds two menus
+  // open; this editor sits in the pane outside the note's document. Its menu is typed with real keys; the note's is opened by a
+  // typing transaction while the nested editor keeps the focus. Each menu keeps the cap it measured; the pane carries the one
+  // opened last, an older menu's measure does not take it back, a menu that comes back inside its query draws its first frame at
+  // its own cap, and when either closes the other is still open at its own size.
+  await open('Notes/Overlap.md', 'Overlap.\n\ntail\n', 300);
+  await run(() => { ws.setMode('live'); const leaf = ws.view.dom.closest('.workspace-leaf'); leaf.style.flex = 'none'; leaf.style.width = '400px'; });
+  await sleep(300);
+  await run(async () => {
+    const { cellLinkSuggest } = await import('/src/editor/wikilinkComplete.ts');
+    const host = document.createElement('div');
+    host.className = 'overlap-probe';
+    host.style.cssText = 'transform: scale(2); transform-origin: 0 0; width: 150px; height: 24px; background: #fff; position: relative; z-index: 5;';
+    ws.view.dom.parentElement.insertBefore(host, ws.view.dom);
+    const View = ws.view.constructor, State = ws.view.state.constructor;
+    window.probeView = new View({ state: State.create({ doc: '', extensions: [cellLinkSuggest(ws.view)] }), parent: host });
+  });
+  await sleep(200);
+  await click(await run(() => { const r = document.querySelector('.overlap-probe .cm-content').getBoundingClientRect(); return { x: r.left + 10, y: r.top + r.height / 2 }; }));
+  await sleep(150);
+  check(await run(() => !!document.activeElement?.closest('.overlap-probe') && Math.abs(document.querySelector('.overlap-probe .cm-editor').getBoundingClientRect().width / document.querySelector('.overlap-probe .cm-editor').offsetWidth - 2) < 0.05), 'overlap: the caret is in the nested editor, drawn at 2x');
+  await type('[[Gro');
+  const CELL_TIP = '.cm-tooltip.cm-link-suggest.cm-cell-suggest', NOTE_TIP = '.cm-tooltip.cm-link-suggest:not(.cm-cell-suggest)';
+  const caps = () => run((cellTip, noteTip) => {
+    const own = sel => { const t = document.querySelector(sel); return t && t.querySelector('li') && t.getBoundingClientRect().top > -1000 ? { cap: t.style.getPropertyValue('--link-menu-room'), max: getComputedStyle(t).maxWidth, w: Math.round(t.getBoundingClientRect().width) } : null; };
+    return { pane: ws.view.dom.closest('.workspace-leaf').style.getPropertyValue('--link-menu-room'), cell: own(cellTip), note: own(noteTip), inCell: !!document.activeElement?.closest('.overlap-probe') };
+  }, CELL_TIP, NOTE_TIP);
+  // The nested editor's cap is the pane's width at its measured scale (about 2: 192px or 193px, as the scale rounds).
+  check(await wait(async () => /^19[0-4]px$/.test((await caps()).cell?.cap ?? '')), `overlap: the nested editor's menu opens with its own cap of about 192px (${JSON.stringify(await caps())})`);
+  const cellCap = (await caps()).cell.cap;
+  // The note's menu opens: its first shown frame is at its own 392px, where it stays.
+  const noteFrames = async (edit) => {
+    await run((noteTip) => {
+      const rec = window.noteFrames = { start: performance.now(), frames: [] };
+      const loop = () => {
+        const tip = document.querySelector(noteTip);
+        if (tip?.querySelector('li') && tip.getBoundingClientRect().top > -1000) { const r = tip.getBoundingClientRect(); rec.frames.push({ max: getComputedStyle(tip).maxWidth, l: r.left, w: r.width }); }
+        if (performance.now() - rec.start < 600) requestAnimationFrame(loop);
+      };
+      requestAnimationFrame(loop);
+    }, NOTE_TIP);
+    await edit();
+    await sleep(700);
+    return run(() => window.noteFrames.frames);
+  };
+  const noteType = text => () => run(text => { const v = ws.view, at = v.state.doc.length; v.dispatch({ changes: { from: at, insert: text }, selection: { anchor: at + text.length }, userEvent: 'input.type' }); }, text);
+  const noteDelete = n => () => run(n => { const v = ws.view, at = v.state.doc.length; v.dispatch({ changes: { from: at - n, to: at }, selection: { anchor: at - n }, userEvent: 'delete.backward' }); }, n);
+  let frames = await noteFrames(noteType('[[Gro'));
+  check(frames.length > 0 && frames[0].max === '392px' && Math.abs(frames[0].l - frames[frames.length - 1].l) <= 1 && Math.abs(frames[0].w - frames[frames.length - 1].w) <= 1, `overlap: the note's menu shows first at its own 392px cap, where it stays (${JSON.stringify(frames[0])} then ${JSON.stringify(frames[frames.length - 1])})`);
+  let now = await caps();
+  check(now.cell?.cap === cellCap && now.cell.max === cellCap && now.note?.cap === '392px' && now.note.max === '392px' && now.pane === '392px' && now.inCell, `overlap: both menus are open, each at the cap it measured, and the pane carries the latest (${JSON.stringify(now)})`);
+  // A measure of the older menu (a style change on an ancestor of the cell's editor only) leaves the pane with the latest.
+  await run(() => { document.querySelector('.overlap-probe').style.outline = '0px solid transparent'; });
+  await sleep(300);
+  now = await caps();
+  check(now.pane === '392px' && now.cell?.cap === cellCap && now.note?.cap === '392px', `overlap: the cell menu's own measure does not take the pane back from the note's menu (${JSON.stringify(now)})`);
+  // The note's list empties (its tooltip goes, its cap is handed back to the cell's), then comes back inside the same query: its
+  // new tooltip's first frame is at the note's own cap again, not the cell's.
+  await noteType('zzq')();
+  check(await wait(async () => { const c = await caps(); return !c.note && c.pane === cellCap; }), `overlap: with no matches the note's menu is gone and the pane has the cell's cap back (${JSON.stringify(await caps())})`);
+  await noteDelete(3)();
+  frames = await noteFrames(noteType('v'));
+  check(frames.length > 0 && frames[0].max === '392px' && Math.abs(frames[0].w - frames[frames.length - 1].w) <= 1, `overlap: the note's menu comes back at its own 392px cap in its first frame (${JSON.stringify(frames[0])} then ${JSON.stringify(frames[frames.length - 1])})`);
+  // Either one closes: the other is still open at its own size, and the pane has its cap.
+  await noteDelete(6)();
+  check(await wait(async () => { const c = await caps(); return !c.note && c.cell?.cap === cellCap && c.cell.max === cellCap && c.pane === cellCap; }), `overlap: the note's menu closes, the cell's stays at its cap and the pane has its cap (${JSON.stringify(await caps())})`);
+  await noteType('[[Gro')();
+  check(await wait(async () => { const c = await caps(); return c.note?.cap === '392px' && c.cell?.cap === cellCap && c.pane === '392px'; }), `overlap: the note's menu opens again beside the cell's (${JSON.stringify(await caps())})`);
+  // (A real cell's Backspace is tables.ts's; this nested editor has no keymap, so the query is deleted by a transaction.)
+  await run(() => { const v = window.probeView; v.dispatch({ changes: { from: 0, to: v.state.doc.length }, userEvent: 'delete.backward' }); });
+  check(await wait(async () => { const c = await caps(); return !c.cell && c.inCell && c.note?.cap === '392px' && c.note.max === '392px' && c.pane === '392px'; }), `overlap: deleting the nested editor's query closes its menu, the note's stays at 392px (${JSON.stringify(await caps())})`);
+  await noteDelete(5)();
+  check(await wait(async () => { const c = await caps(); return !c.note && c.pane === ''; }), `overlap: with both closed the pane carries no cap (${JSON.stringify(await caps())})`);
+  await run(() => { window.probeView.destroy(); document.querySelector('.overlap-probe').remove(); });
 });
 console.log('test-s1208-sn: all passed');

@@ -337,3 +337,62 @@ same boundary rules, so the scan was rebuilt on one rule instead of another list
 Checks through gheavy on the final tree: `tsc --noEmit`, `vitest run`, `test-s1208-sn`, `test-table-links`, `test-canvas-cards`,
 `test-canvas-editing`, `test-canvas-board-menu`, `test-r27c`, `test-round22b`, `test-math-typing`, `test-reading` pass. No
 real-app session this round (the scan and which tooltip holds the cap).
+
+## Review r9 fixes
+
+Review (Codex, `06fbf252`): FAIL with no blocker, two should-fixes, one nit. The previous builder stopped partway through this
+round; its uncommitted change to footnoteView.ts was read and partly kept: line breaks are no longer a base for the fallback (so
+CR LF is never split) and a Hangul syllable never proves a break after it. Its other part, segmenting a line whole from its
+start when the marker is within 2000 units (with a 256-unit keep cap), was dropped: it left the window restart, which every line
+past 2000 units and the fallback still use, as it was, and the restart below makes it unnecessary.
+
+- **The restart dropped the keep mark on marked text.** With `Intl.Segmenter` the restart is now asked of the segmenter itself
+  (`provedBreak`, footnoteView.ts): a place in the window is a restart when the segmenter breaks there with the two code points
+  alone, and also after each context that can join two code points it breaks between when they stand alone. UAX #29 has two
+  such contexts: a consonant and a virama before a mark or joiner and a consonant (GB9c, an Indic conjunct) and a pictograph
+  before a joiner and a pictograph (GB11, an emoji ZWJ sequence). Flag pairing is the other rule with context, and it only turns
+  a join into a break, so a pair the segmenter joins is never taken. A lone surrogate (the half of a code point the window
+  start cut) is never a restart. Without the segmenter `breaksBetween` also proves a break after a mark or joiner before a letter
+  of a script that forms no conjuncts and is no pictograph (Latin, Greek, Cyrillic, Armenian, Han, kana, Thai, Lao, ASCII,
+  spaces). So ordinary marked text restarts within its first characters and keeps its suffix: `"ก้"×225` keeps `ก้[^a]`,
+  `"é"×225` keeps the last 24, `"👩‍"×150 + "x"` keeps `x[^a]`, and the decorated flag and 2,500-mark cases now keep
+  `abc` (the `a` after a mark is a proved restart). Exact-range cases where every earlier place is joined (400 Prepend letters
+  first) and the first candidate lies inside a cluster: a conjunct whose mark comes before the consonant (`क्́क`), a ZWJ
+  before a pictograph, and Hangul LV with the Kirat Rai vowel. In each, the letters after the cluster are kept and the cluster is
+  not. The last one checks the native path alone: the fallback cannot prove the break after the vowel (a supplementary letter),
+  so it restarts one letter later, which is shorter than the native mark.
+- **The predicate could split a native grapheme.** CR LF is one cluster in the fallback (line breaks are no base). Hangul LV +
+  U+16D63, where the segmenter knows Unicode 16 (Node 26 here has ICU 78, Unicode 17): with the native restart, the segmenter
+  joins them and no restart falls between them. In the fallback, a Hangul syllable proves no break after it. Tests: the corpus adds
+  `\r\n`, `a\r\nb`, `가\u{16D63}`, Prepend-led Hangul, marks before Latin, Thai and Devanagari letters, ZWJ before a letter and
+  before a pictograph, a supplementary variation selector and a skin tone (every fallback break must be a native break), and
+  `"é"×225 + "가\u{16D63}" + 23 × x` keeps both halves (or, on an older segmenter, starts at the vowel). Every native mark is
+  now also checked to start on a native boundary, which is how the lone-surrogate case (150 flags then `x`, a window that starts
+  in the middle of a code point) was found during the round.
+- **Nit: overlapping menus.** Only the menu opened last writes the pane's cap (`writeRoom(room, opening)`, wikilinkComplete.ts):
+  an older menu's measure updates its own entry and its own tooltip, so it can no longer take the pane back and give a newer
+  menu's next first frame the wrong width. A menu that comes back inside its query (after Escape, or when its list emptied and
+  filled again) counts as opening again and writes the pane before its new tooltip draws. Before, only the start of a query did.
+  Browser test (`test-s1208-sn.mjs`): a nested link editor as a table cell has (`cellLinkSuggest` of the note, its menu drawn in
+  the note's editor), drawn at 2x in the note's 400px pane, outside the note's document. A real cell ends when the note's
+  document changes, and a blur closes a menu, so no real flow holds two menus open. Its menu is typed with real keys (cap 192px),
+  then the note's is opened by a typing transaction while the nested editor keeps the focus (392px). The checks: the note's
+  first shown frame is at 392px where it stays; both menus carry their own caps and the pane the latest; a measure of the nested
+  editor's menu leaves the pane at 392px; the note's list empties (pane back to 192px) and comes back at 392px in its first
+  frame; either menu closes and the other stays open at its own cap with the pane holding it; with both closed the pane has none.
+
+Counter-checks (through gheavy, with 06fbf252's footnoteView.ts and wikilinkComplete.ts swapped in and restored after): the
+footnote vitest fails on the Thai suffix (`expected [] to deeply equal ['ก้[^a]']`) and on CR LF in the corpus (`the fallback
+broke at 1`); the browser test fails on "the cell menu's own measure does not take the pane back" (pane 192px). The
+reopened-first-frame check passes on 06fbf252 as well (the tooltip's own cap is written before it paints either way), so it
+guards the new opening write without telling the revisions apart.
+
+Checks through gheavy on the final tree: `tsc --noEmit`, `test-s1208-sn` (all checks, the 11 overlap checks included),
+`test-table-links`, `test-canvas-cards`, `test-r27c`, `test-round22b` and `test-reading` pass. `vitest run` passes 2,233 of
+2,234: the one failure was the 10,000-row sort at 72ms against its 50ms ceiling (bases, untouched; it failed the same way under
+load in r1 and r6), and `src/bases/edge.test.ts` passes on a rerun alone. `test-math-typing` failed once on "Tab accepts the
+picked command" (Tab took `\forall` before the list had filtered to `\fr`; the TeX list returns before the changed line) and
+passed twice on a rerun alone. A browser-test run rewrites `round24-shots/grove-partb.*`; those were put back and are not part
+of the commit. No real-app session this round: the changes are the scan's internals and which menu writes the pane's cap, and
+the browser test drives both menus with real keys and clicks. Net since 06fbf252: footnoteView.ts +37/-10, wikilinkComplete.ts
++12/-8, footnotes.test.ts +30/-7, test-s1208-sn.mjs +77.
