@@ -146,6 +146,12 @@ export const tableSource = StateField.define<number | null>({
   update(value, tr) {
     if (value !== null) value = tr.changes.mapPos(value, -1);
     for (const e of tr.effects) if (e.is(editTableSource)) value = e.value;
+    // A key typed in the note that makes a table around the caret, or joins its line to one (the delimiter row's
+    // last dash, a row's first "|" under a table), shows that table's source: drawn, it would take the caret into a
+    // cell and the rest of the typed row with it (S1208 SY). As in Obsidian, keys typed in a cell stay in the cell.
+    if (value === null && tr.docChanged && tr.isUserEvent("input.type") && !tr.annotation(cellEdit) && !tableAt(tr.startState, tr.startState.selection.main.head)) {
+      value = tableAt(tr.state, tr.state.selection.main.head)?.from ?? null;
+    }
     return value !== null && tableAt(tr.state, tr.state.selection.main.head)?.from === value ? value : null;
   },
 });
@@ -901,8 +907,13 @@ export const previousCell: TableOp = (t, { row, col }) => (col > 0 ? go(t, row, 
 /** Enter: the cell below, or a new row under the last one. */
 export const cellBelow: TableOp = (t, at) => (at.row + 1 < t.rows.length ? go(t, at.row + 1, at.col) : tableOps.rowBelow(t, at));
 
-const inTable = (fn: (view: EditorView) => boolean) => (view: EditorView) =>
-  completionStatus(view.state) !== "active" && view.state.selection.ranges.length === 1 && !!tableAt(view.state, view.state.selection.main.head) && fn(view);
+/** The caret is in a drawn table: a table showing its source is plain text, so Enter after a row typed by hand
+ *  starts the next line as written (S1208 SY). */
+const inTable = (fn: (view: EditorView) => boolean) => (view: EditorView) => {
+  if (completionStatus(view.state) === "active" || view.state.selection.ranges.length !== 1) return false;
+  const found = tableAt(view.state, view.state.selection.main.head);
+  return !!found && view.state.field(tableSource, false) !== found.from && fn(view);
+};
 
 /** Keeps drawn tables in step with the note, in Live Preview and Reading view: a table is kept
  *  across Ctrl+E, so switching to Reading view must close the cell being edited. */
