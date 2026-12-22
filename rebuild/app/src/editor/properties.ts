@@ -259,8 +259,9 @@ class Block {
     this.el.addEventListener("keydown", (e) => {
       const t = e.target as HTMLElement;
       const key = e.key.toLowerCase();
-      // Undo and redo on a row or a checkbox are the note's (a field being typed in has its own).
-      if ((key === "z" || key === "y") && (e.ctrlKey || e.metaKey) && !t.isContentEditable && (!(t instanceof HTMLInputElement) || t.type === "checkbox")) {
+      // Undo and redo on a row, a checkbox or a list's empty new-item field are the note's (a field being typed in has its own).
+      const typing = t instanceof HTMLInputElement ? t.type !== "checkbox" : t.isContentEditable && !(t.dataset.part === "add" && !t.textContent);
+      if ((key === "z" || key === "y") && (e.ctrlKey || e.metaKey) && !typing) {
         if (runScopeHandlers(this.view, e, "editor")) e.preventDefault();
         return;
       }

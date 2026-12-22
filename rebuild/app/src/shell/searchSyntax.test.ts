@@ -185,6 +185,7 @@ describe("search syntax", () => {
     expect(searchVault({ "N.md": "a" }, "/(?=a)/")).toEqual({});
     expect(regexNotice(parseQuery("/(?=a)/"))).toBe("This regular expression uses syntax Grove cannot run.");
     expect(regexNotice(parseQuery("/foo/"))).toBeNull();
+    expect(regexNotice(parseQuery("path:Notes /[/"))).toBe("This regular expression is not valid.");
     expect(regexNotice(parseQuery("/(?:a)/"))).toBeNull();
   });
 

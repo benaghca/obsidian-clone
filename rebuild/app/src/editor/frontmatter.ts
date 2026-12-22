@@ -130,8 +130,8 @@ function scalar(raw: string): Scalar | null {
   return { kind: "string", text: v };
 }
 
-/** `[a, "b, c"]` on one line: its items, or null if any is more than a scalar. */
-function flowList(v: string): string[] | null {
+/** `[a, "b, c"]` on one line: its items as written, or null when it is not one. */
+function flowItems(v: string): string[] | null {
   if (!/^\[.*\]$/.test(v)) return null;
   const body = v.slice(1, -1);
   if (!body.trim()) return [];
@@ -152,6 +152,13 @@ function flowList(v: string): string[] | null {
   }
   if (quote) return null;
   items.push(item);
+  return items;
+}
+
+/** The items of a list on one line, or null if any is more than a scalar. */
+function flowList(v: string): string[] | null {
+  const items = flowItems(v);
+  if (!items) return null;
   const out: string[] = [];
   for (const raw of items) {
     const s = scalar(raw);
@@ -339,9 +346,9 @@ export function yamlString(s: string): string {
 const yamlKey = (key: string) => (/^[^\s#\-?:,[\]{}&*!|>'"%@`][^:]*$/.test(key) && key === key.trim() && !/\s#/.test(key) ? key : JSON.stringify(key));
 
 /** A property's lines as Grove writes them (Obsidian's style: lists as `  - item` lines). */
-export function formatProperty(key: string, type: PropertyType, value: Property["value"]): string {
+export function formatProperty(key: string, type: PropertyType, value: Property["value"], item: (text: string) => string = yamlString): string {
   const k = yamlKey(key);
-  if (Array.isArray(value)) return value.length ? [`${k}:`, ...value.map((v) => `  - ${yamlString(v)}`)].join("\n") : `${k}: []`;
+  if (Array.isArray(value)) return value.length ? [`${k}:`, ...value.map((v) => `  - ${item(v)}`)].join("\n") : `${k}: []`;
   if (typeof value === "boolean") return `${k}: ${value}`;
   if (value === "") return `${k}:`;
   // Numbers, dates and times are written as typed (the inputs only produce valid ones).
@@ -359,9 +366,24 @@ const lastLineEnd = (fm: Frontmatter, p: Property) => fm.starts[p.line + p.count
 /** The key as written on a property's line (quoted or not). */
 const writtenKey = (fm: Frontmatter, p: Property) => KEY_LINE.exec(fm.lines[p.line])![1];
 
+/**
+ * How a list's items are written when it is edited: a number, date or true/false already in it stays one
+ * (`1`, not `"1"`), as in Obsidian. Any other item is text.
+ */
+function itemWriter(fm: Frontmatter, p: Property): (text: string) => string {
+  const inline = KEY_LINE.exec(fm.lines[p.line])?.[2];
+  const own = inline ? flowItems(inline) ?? [] : fm.lines.slice(p.line + 1, p.line + p.count).map((l) => ITEM_LINE.exec(l)?.[2] ?? "");
+  const kept = new Map<string, string>();
+  for (const raw of own) {
+    const s = scalar(raw);
+    if (s && s.kind !== "string" && s.kind !== "null") kept.set(s.text, raw.trim());
+  }
+  return (text) => kept.get(text) ?? yamlString(text);
+}
+
 /** Set a property's value (written as `type`): its lines are replaced, the key kept as written. */
 export function setValue(fm: Frontmatter, p: Property, value: Property["value"], type = p.type): Change {
-  const lines = formatProperty(p.key, type, value);
+  const lines = formatProperty(p.key, type, value, itemWriter(fm, p));
   const insert = writtenKey(fm, p) + lines.slice(lines.indexOf(":", yamlKey(p.key).length));
   return { from: fm.starts[p.line], to: lastLineEnd(fm, p), insert };
 }

@@ -213,7 +213,9 @@ export function createSearchView(ws: Workspace): { el: HTMLElement; search(query
     copied = { ...request, notes: found };
     // As Obsidian: each name match counts once more in the total, though not in its file's own count.
     const total = found.reduce((sum, n) => sum + n.count + nameCount(n.path, q, caseSensitive), 0);
-    countLabel.textContent = `${total.toLocaleString()} result${total === 1 ? "" : "s"}`;
+    // A query on names or paths alone (file:, path:) finds files and no matches in them: "0 results" over a list read as wrong.
+    const [n, unit] = total || !found.length ? [total, "result"] : [found.length, "file"];
+    countLabel.textContent = `${n.toLocaleString()} ${unit}${n === 1 ? "" : "s"}`;
     results.replaceChildren();
     if (!found.length) {
       results.append(h("div", { class: "pane-empty" }, notice ?? "No matches found."));

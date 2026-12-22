@@ -218,3 +218,9 @@ test("Add alias writes a blank list item and leaves the caret after it", () => {
   // The name as the note has it, not a second "aliases" beside it (S1208 TC).
   expect(marked("---\nAliases: [one]\n---\n")).toBe("---\nAliases:\n  - one\n  - |\n---\n");
 });
+
+test("editing a list keeps its numbers, dates and booleans as they are, and writes new items as text (S1208 TC)", () => {
+  const fm = read('---\nnums: [1, 2.5, "3"]\nmix:\n  - 7\n  - true\n  - 2026-01-02\n  - words\n---\n');
+  expect(setValue(fm, prop(fm, "nums"), ["1", "3", "4"]).insert).toBe('nums:\n  - 1\n  - "3"\n  - "4"');
+  expect(setValue(fm, prop(fm, "mix"), ["7", "true", "2026-01-02", "words", "new"]).insert).toBe("mix:\n  - 7\n  - true\n  - 2026-01-02\n  - words\n  - new");
+});

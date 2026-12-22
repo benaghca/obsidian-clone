@@ -13,6 +13,9 @@
 // 8. After a click on the regular expression toggle, Ctrl+H replaced the pattern with the matched text.
 // 9. A Markdown link in angle brackets opened an empty new note named "<...>", and a rename missed it, as it missed one
 //    to a name with parentheses or one with a title.
+// 10. The search view said "0 results" over the files a file: or path: search listed, and "No matches found." for a
+//     regular expression that is not one.
+// 11. The right sidebar's icons ran under the window's own buttons: minimize lay over Calendar.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click }) => {
@@ -103,6 +106,14 @@ await withBrowser(async ({ send, run, press, chord, click }) => {
   await press('Enter');
   await sleep(150);
   check((await saved('TC/A.md', 'rating: 9')).includes('rating: 9') && (await focusAt()).key === 'rating', `Enter in a number writes it and stays on the property (${JSON.stringify(await focusAt())})`);
+
+  // ---- 4b. undo after an item's x, which leaves the focus in the empty new-item field ----
+  const items = await saved('TC/A.md', '- two');
+  await click('.cm-editor .properties [data-key="tags"] .property-pill-remove');
+  await until(async () => !(await disk('TC/A.md')).includes('- one'), 40);
+  const removed = await disk('TC/A.md');
+  await chord('z');
+  check(!removed.includes('- one') && (await saved('TC/A.md', '- one')) === items, `Ctrl+Z after removing a list item brings it back (${JSON.stringify(await focusAt())})`);
 
   // ---- 3. names ignore case ----
   await click('.cm-editor .properties-add');
@@ -209,6 +220,25 @@ await withBrowser(async ({ send, run, press, chord, click }) => {
   await run(async () => { await (await import('/src/fileOps.ts')).renameFile(ws, 'TC/Trip plan (v1).md', 'Route (v2)'); });
   await until(async () => !(await disk('TC/Links.md')).includes('v1'), 40);
   check((await disk('TC/Links.md')).includes('[angle](<Route (v2).md>)\n\n[raw](Route%20%28v2%29.md)'), `a rename updates both links (${JSON.stringify(await disk('TC/Links.md'))})`);
+
+  // ---- 10. the search view's count and notice ----
+  const search = async (query) => { await press('f', 10); await sleep(200); await chord('a'); await type(query); await sleep(500); return run(() => ({ count: document.querySelector('.search-results-count-label').textContent, files: document.querySelectorAll('.search-view .search-result').length, empty: document.querySelector('.search-results .pane-empty')?.textContent ?? null })); };
+  let found = await search('file:"Route (v2)"');
+  check(found.count === '1 file', `a file: search counts the files it lists (${JSON.stringify(found)})`);
+  found = await search('/[/');
+  check(found.empty === 'This regular expression is not valid.', `a broken pattern says so (${JSON.stringify(found)})`);
+
+  // ---- 11. the right sidebar's icons keep clear of the window buttons ----
+  const icons = await run(async () => {
+    const app = document.querySelector('.app-container');
+    app.classList.add('is-frameless'); app.classList.remove('is-right-sidebar-collapsed');
+    app.style.setProperty('--titlebar-buttons-width', '92px');
+    await new Promise((r) => setTimeout(r, 500));
+    const dock = document.querySelector('.mod-right-split').getBoundingClientRect();
+    return [...document.querySelectorAll('.mod-right-split .workspace-tab-header')].map((e) => { const r = e.getBoundingClientRect(); const x = r.left + r.width / 2;
+      return { room: Math.round(dock.right - 92 - r.right), hit: e.contains(document.elementFromPoint(x, r.top + r.height / 2)) }; });
+  });
+  check(icons.length === 8 && icons.every((i) => i.room >= 0 && i.hit), `all eight can be clicked beside the window buttons (${JSON.stringify(icons)})`);
 
   if (failed.length) throw new Error(`${failed.length} check(s) failed:\n${failed.join('\n')}`);
 });

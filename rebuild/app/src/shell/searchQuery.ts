@@ -372,18 +372,30 @@ export function unsupportedRegex(source: string): boolean {
 }
 
 const REGEX_NOTICE = "This regular expression uses syntax Grove cannot run.";
+const REGEX_BROKEN = "This regular expression is not valid.";
+
+/** Not a pattern at all, such as `/[/`. Compiled only to ask; it is never run (needsIndex says why). */
+function brokenRegex(source: string): boolean {
+  try {
+    new RegExp(source);
+    return false;
+  } catch {
+    return true;
+  }
+}
 
 /** A sentence when the query contains a regular expression the matcher will not run. */
 export function regexNotice(q: Query | null): string | null {
-  const visit = (node: Query | null): boolean => {
-    if (!node) return false;
-    if (node.op === "and" || node.op === "or") return node.parts.some(visit);
+  const visit = (node: Query | null): string | null => {
+    if (!node) return null;
+    if (node.op === "and" || node.op === "or") return node.parts.map(visit).find(Boolean) ?? null;
     if (node.op === "not" || node.op === "line" || node.op === "section" || node.op === "block") return visit(node.part);
     if (node.op === "task") return visit(node.part);
     if (node.op === "prop") return visit(node.value);
-    return node.op === "regex" && unsupportedRegex(node.source);
+    if (node.op !== "regex") return null;
+    return unsupportedRegex(node.source) ? REGEX_NOTICE : brokenRegex(node.source) ? REGEX_BROKEN : null;
   };
-  return visit(q) ? REGEX_NOTICE : null;
+  return visit(q);
 }
 
 /** A line of a note (1-based), as the backend's search returns it. */
