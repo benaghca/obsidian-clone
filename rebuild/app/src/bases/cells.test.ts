@@ -633,3 +633,136 @@ test("a cell's read handed over after the note was deleted: nothing is written, 
   expect(disks[A].has("Pair.md")).toBe(false);
   expect(api.writeNote).not.toHaveBeenCalled();
 });
+
+/** The queued 15th's replay over the 20th another window set on the same line, its conflict copy held until released (or failing). */
+async function replayOnHeldCopy(copy: "kept" | "fails" = "kept", w: Workspace = ws) {
+  sealWrites();
+  await writeCell(w, cellTarget("Pair.md"), "due", "date", "2026-12-15");
+  unsealWrites();
+  const theirs = PAIR("Body of A.").replace("2026-12-02", "2026-12-20");
+  put(A, "Pair.md", theirs);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  setConflictCopier(async (_path, text) => {
+    await gate;
+    if (copy === "fails") throw IO();
+    put(A, "Pair (conflicted copy).md", text);
+    return "Pair (conflicted copy).md";
+  });
+  const flush = flushHandoff();
+  await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(1));
+  return { theirs, release, flush };
+}
+const isPair = (path: string) => path === "Pair.md";
+/** A rename of Pair.md to Moved.md, as fileOps makes it: hold, rename on disk, retarget, release. */
+function movePair(): void {
+  pushPathHold(isPair);
+  disks[A].set("Moved.md", disks[A].get("Pair.md")!);
+  disks[A].delete("Pair.md");
+  retargetHandoff(A, isPair, (path) => (isPair(path) ? "Moved.md" : path));
+  popPathHold(isPair);
+}
+/** The stored records naming `path`. */
+const recordsOf = (path: string) => [...stored.values()].filter((raw) => raw.includes(`"path":${JSON.stringify(path)}`));
+
+/** A new page each, reading the stored queue (Vite query instances). */
+type Page = typeof import("../vaultWrite");
+const newPage: Record<string, () => Promise<Page>> = {
+  // @ts-expect-error Vite query instance
+  "kept works": () => import("../vaultWrite.ts?window=r30-kept-works"),
+  // @ts-expect-error Vite query instance
+  "kept refuses": () => import("../vaultWrite.ts?window=r30-kept-refuses"),
+  // @ts-expect-error Vite query instance
+  "fails works": () => import("../vaultWrite.ts?window=r30-fails-works"),
+  // @ts-expect-error Vite query instance
+  "fails refuses": () => import("../vaultWrite.ts?window=r30-fails-refuses"),
+};
+
+for (const copy of ["kept", "fails"] as const) {
+  for (const storage of ["works", "refuses the removal at first"] as const) {
+    test(`a queued cell change's replay waiting on its conflict copy while the note is deleted, the copy then ${copy === "kept" ? "kept" : "failing"}, storage ${storage}: its record is retired, and no reload writes the old name`, async () => {
+      const { release, flush } = await replayOnHeldCopy(copy);
+      expect(recordsOf("Pair.md")).toHaveLength(1);
+      pushPathHold(isPair);
+      if (storage !== "works") readOnly = true;
+      disks[A].delete("Pair.md");
+      discardHandoff(A, isPair);
+      popPathHold(isPair);
+      // Retired as the delete is made: a restart while the copy still waits has nothing of Pair to replay.
+      expect(recordsOf("Pair.md")).toHaveLength(storage === "works" ? 0 : 1);
+      release();
+      expect(await flush).toBe(storage === "works");
+      expect(disks[A].has("Pair.md")).toBe(false);
+      if (storage !== "works") {
+        // Owed: the note is pending while its record is still stored.
+        expect(handoffPending(A)).toBe(true);
+        expect(recordsOf("Pair.md")).toHaveLength(1);
+        readOnly = false;
+        expect(await flushHandoff()).toBe(true);
+      }
+      expect(handoffPending(A)).toBe(false);
+      expect(recordsOf("Pair.md")).toHaveLength(0);
+      // A new page reading the stored queue: nothing of Pair replays.
+      const next = await newPage[`${copy} ${storage === "works" ? "works" : "refuses"}`]();
+      expect(next.queuedNote(A, "Pair.md")).toBeUndefined();
+      expect(await next.flushHandoff()).toBe(true);
+      expect(disks[A].has("Pair.md")).toBe(false);
+    });
+  }
+}
+
+test("a queued cell change's replay waiting on its conflict copy while the note is moved: its stored record names the moved note at once, so a restart meanwhile wouldn't write the old name", async () => {
+  const { release, flush } = await replayOnHeldCopy();
+  movePair();
+  expect(recordsOf("Pair.md")).toHaveLength(0);
+  expect(recordsOf("Moved.md")).toHaveLength(1);
+  expect(JSON.parse(recordsOf("Moved.md")[0]).text).toBe(NOTE("2026-12-15", false, "Body of A."));
+  release();
+  expect(await flush).toBe(true);
+  expect(disks[A].has("Pair.md")).toBe(false);
+  expect(recordsOf("Moved.md")).toHaveLength(0);
+});
+
+test("a cell edit to the moved note while the old name's replay waits on its conflict copy: it waits for that replay, and its value is the one on disk", async () => {
+  const { theirs, release, flush } = await replayOnHeldCopy();
+  movePair();
+  // The note isn't open: the 21st is set from the table.
+  const later = writeCell(ws, cellTarget("Moved.md"), "due", "date", "2026-12-21");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(disks[A].get("Moved.md")).toBe(theirs);
+  expect(api.writeNote).toHaveBeenCalledTimes(1);
+  release();
+  expect(await flush).toBe(true);
+  await later;
+  expect(disks[A].get("Moved.md")).toBe(NOTE("2026-12-21", false, "Body of A."));
+  expect(disks[A].get("Pair (conflicted copy).md")).toBe(theirs);
+  expect(disks[A].has("Pair.md")).toBe(false);
+});
+
+test("a queued cell change's replay lands at the moved note while that note is open and a new note at the old name is open too: only the moved note's editor takes it, and the next cell edit is saved", async () => {
+  const editors = new NoteEditors({} as never, { shown() {}, loaded() {}, changed() {}, saved: vi.fn() });
+  const open = { editors, vault: { written: vi.fn() } } as unknown as Workspace;
+  const { theirs, release, flush } = await replayOnHeldCopy("kept", open);
+  movePair();
+  // The moved note opens with the text being written to it (the replay's, as for a note not moved);
+  // a new note made at the old name opens too, with its own text, not the moved note's.
+  await editors.load("Moved.md");
+  expect(editors.doc("Moved.md")?.toString()).toBe(NOTE("2026-12-15", false, "Body of A."));
+  const fresh = "---\ndue: 2026-12-30\n---\nA new note.\n";
+  put(A, "Pair.md", fresh);
+  await editors.load("Pair.md");
+  expect(editors.doc("Pair.md")?.toString()).toBe(fresh);
+  release();
+  expect(await flush).toBe(true);
+  await vi.waitFor(() => expect(editors.doc("Moved.md")?.toString()).toBe(NOTE("2026-12-15", false, "Body of A.")));
+  expect(disks[A].get("Pair (conflicted copy).md")).toBe(theirs);
+  expect(editors.doc("Pair.md")?.toString()).toBe(fresh);
+  // The table checks the moved note's box: made in its editor, on the text written, and saved.
+  await writeCell(open, cellTarget("Moved.md"), "done", "checkbox", true);
+  expect(editors.doc("Moved.md")?.toString()).toBe(NOTE("2026-12-15", true, "Body of A."));
+  expect(await editors.flush()).toBe(true);
+  expect(disks[A].get("Moved.md")).toBe(NOTE("2026-12-15", true, "Body of A."));
+  expect(disks[A].get("Pair.md")).toBe(fresh);
+  expect(editors.doc("Pair.md")?.toString()).toBe(fresh);
+});
+

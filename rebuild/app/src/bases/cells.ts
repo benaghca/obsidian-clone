@@ -57,13 +57,14 @@ const reconciling = new Map<string, Promise<void>>();
 const same = (p: Property | undefined, type: PropertyType, value: Property["value"]) => !!p && p.type === type && JSON.stringify(p.value) === JSON.stringify(value);
 
 /**
- * A cell's write landed with `text`: the vault hears of it, and an editor of the note in this window
+ * A cell's write landed with `text` at `path` (where the queue's replay wrote it: a move while it
+ * waited changed it, S1208 RY review r30): the vault hears of it, and an editor of the note in this window
  * takes it as written, typing kept, with no read that could fail or come late (NoteEditors.wrote). One
  * that opened meanwhile may hold the text from before; a load still reading reads again (S1208 RY
  * review r28, r29).
  */
-function landed(ws: Workspace, target: CellTarget, text: string): void {
-  const path = target.path, at = turnKey(target.vault, path);
+function landed(ws: Workspace, target: CellTarget, text: string, path: string): void {
+  const at = turnKey(target.vault, path);
   ws.vault.written(path);
   const done = ws.editors.wrote(path, text).catch((err) => console.error(`Could not show the change to ${path}`, err));
   reconciling.set(at, done);
@@ -152,7 +153,7 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
       if (!ws.editors.change(path, { changes, userEvent: `${TRACKED_EDIT}.property`, scrollIntoView: false })) throw Error(`Could not change ${fileName(path)}`);
       return;
     }
-    const done = await writeNoteFrom(path, doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), start!, (text) => landed(ws, target, text), target.vault);
+    const done = await writeNoteFrom(path, doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n"))).toString(), start!, (text, at) => landed(ws, target, text, at), target.vault);
     if (done === "sent") await reconciling.get(turnKey(target.vault, target.path));
     if (done !== "stale") return;
     if (tries >= 4) throw Error(`${fileName(path)} kept changing: “${key}” wasn't saved`);
