@@ -10,6 +10,25 @@
 .bases-toolbar-search { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .bases-search-input { flex: 0 1 160px; width: 160px; min-width: 60px; height: 24px; padding: 0 6px; border: 0; border-radius: 4px; background: var(--background-modifier-form-field); box-shadow: var(--input-shadow); color: inherit; font: inherit; font-size: 12px; outline: none; }
 .bases-search-input[hidden] { display: none; }
+/* A pane narrower than the whole toolbar (a split, a sidebar): its actions show icons only, as in an
+   embed, and the view's name and the count shorten, as Obsidian's do. Every control stays in reach;
+   a 250px pane cut off Sort, Group, Filter, Properties and New (S1208 SW). The controls are laid out
+   as one row of the toolbar's own items: the view's name and the count keep at least their icons
+   (28px) and grow to their full width as room allows; what still does not fit goes to a second row
+   rather than past the pane's edge, and an open search box takes a row of its own (SW review r1:
+   a sorted view with its search open needs more than 250px in one row). */
+.bases-view { container-type: inline-size; }
+@container (max-width: 620px) {
+  .bases-toolbar { flex-wrap: wrap; height: auto; min-height: 29px; gap: 0 2px; }
+  .bases-toolbar-actions, .bases-toolbar-search { display: contents; }
+  .bases-toolbar-actions > :first-child { margin-left: auto; }
+  .bases-toolbar-actions button { flex: none; font-size: 0; gap: 0; }
+  .bases-toolbar-actions .bases-badge { font-size: 11px; margin-left: 2px; }
+  .bases-toolbar-actions .bases-group-detail { display: none; }
+  .bases-toolbar > .bases-view-name, .bases-toolbar > .bases-count { flex: 1 1 28px; min-width: 28px; max-width: max-content; overflow: hidden; }
+  .bases-toolbar > button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .bases-search-input { order: 1; flex: 1 1 100%; width: auto; min-width: 0; margin: 0 0 4px; }
+}
 .bases-edit-property { min-width: 200px; }
 .bases-badge { border-radius: 4px; background: var(--background-modifier-hover); padding: 0 4px; font-size: 11px; }
 .bases-notice { color: var(--text-muted); font-size: 12px; padding: 4px 8px 10px; overflow-wrap: anywhere; }
