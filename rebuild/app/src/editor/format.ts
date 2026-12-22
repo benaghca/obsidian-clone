@@ -30,6 +30,19 @@ export const toggleWrap =
     const isMarker = (from: number, to: number) =>
       state.sliceDoc(from, to) === marker &&
       (m > 1 || (state.sliceDoc(from - 1, from) !== marker && state.sliceDoc(to, to + 1) !== marker));
+    // Whether `pos` starts the closing marker of a span the parser matched with an opener before it: an
+    // emphasis, strikethrough, code, math or comment ending in this marker. A list's bullet, a star in code
+    // or an escaped one is no opener, and a span's opening marker is no closer.
+    const closesAt = (pos: number) => {
+      if (state.sliceDoc(pos, pos + m) !== marker) return false;
+      const tree = ensureSyntaxTree(state, Math.min(state.doc.length, pos + m), 50) ?? syntaxTree(state);
+      for (let node: SyntaxNode | null = tree.resolveInner(pos, 1); node; node = node.parent) {
+        const close = node.lastChild;
+        if (node.from < pos && node.to === pos + m && close && close !== node.firstChild && close.from === pos && /Mark$/.test(close.name)) return true;
+        if (node.from < pos) break;
+      }
+      return false;
+    };
     const changes = state.changeByRange((range) => {
       const word = range.empty ? state.wordAt(range.head) : null;
       const target = word && word.from < range.head && range.head < word.to ? word : range;
@@ -37,6 +50,9 @@ export const toggleWrap =
       const outside = from >= m && isMarker(from - m, from) && isMarker(to, to + m);
       if (target.empty) {
         if (outside) return { changes: { from: from - m, to: to + m }, range: EditorSelection.cursor(from - m) };
+        // At the end of a span (Ctrl+B, a word, Ctrl+B): the caret steps past its closing marker, as in
+        // Obsidian, and nothing is inserted.
+        if (closesAt(from)) return { range: EditorSelection.cursor(from + m) };
         return { changes: { from, insert: marker + marker }, range: EditorSelection.cursor(from + m) };
       }
       const text = state.sliceDoc(from, to);

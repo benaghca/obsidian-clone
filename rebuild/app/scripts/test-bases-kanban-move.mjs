@@ -217,14 +217,16 @@ await withBrowser(async({run,point,send,press,check})=>{
  await run(async embed=>{await k5api.createNote('NO/Z.md',"---\nstatus: 'todo'\n---\nz\n");await k5api.createNote('KQ Plan.md',embed);await ws.vault.refreshFiles();await ws.open('KQ Plan.md');},embed);
  await wait(()=>run(()=>document.querySelectorAll('.bases-embed .bases-kanban').length===2),'two blocks');
  await wait(()=>run(sel=>!!document.querySelector(sel),`.bases-embed ${card('KQ/C.md')}`),'embedded card');
- await run(()=>{document.querySelector('.bases-embed .bases-kanban').scrollLeft=0;});
+ // The board scrolls sideways inside its embed (the note keeps the pane's width, S1208 SQ): show the
+ // card, as a user would, and drop on the part of the todo column still in view.
+ await run(()=>{const board=document.querySelector('.bases-embed .bases-kanban');const card=board.querySelector('.bases-kanban-card[data-path="KQ/C.md"]');board.scrollLeft=0;board.scrollLeft=Math.max(0,card.getBoundingClientRect().right-board.getBoundingClientRect().right+8);});
  await sleep(80);
  const hit=await run(()=>{
   const board=document.querySelector('.bases-embed .bases-kanban');
   const card=board.querySelector('.bases-kanban-card[data-path="KQ/C.md"]');
   const column=[...board.querySelectorAll('.bases-kanban-col')].find(c=>c.dataset.groupId==='s:"todo"');
   const a=card.getBoundingClientRect(),b=column.querySelector('.bases-kanban-body').getBoundingClientRect();
-  return {ax:a.x+a.width/2,ay:a.y+12,bx:b.x+20,by:b.y+30};
+  return {ax:a.x+a.width/2,ay:a.y+12,bx:Math.max(b.x,board.getBoundingClientRect().x)+20,by:b.y+30};
  });
  const before=await read('KQ/C.md');
  await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:hit.ax,y:hit.ay});

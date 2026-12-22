@@ -76,6 +76,7 @@ export class Workspace {
   private opens = new WeakMap<Group, symbol>();
   private changes = listeners<[Change, Group?]>();
   private moves = listeners<[(path: string) => string]>();
+  private forgets = listeners<[(path: string) => boolean]>();
   private headingJumps = listeners<[EditorView, number]>();
   private selections = listeners<[EditorView]>();
   private shownKey = "";
@@ -950,6 +951,11 @@ export class Workspace {
     return this.moves.on(fn);
   }
 
+  /** Called with a test for the deleted paths after anything is deleted; returns a function that stops. */
+  onForget(fn: (under: (path: string) => boolean) => void): () => void {
+    return this.forgets.on(fn);
+  }
+
   /** A file or folder moved (see fileOps.ts): tabs, their history, closed tabs and recents follow. */
   async followMove(swap: (path: string) => string, epoch?: number) {
     for (const tab of this.layout.tabs()) tabFollowsMove(tab, swap);
@@ -970,6 +976,7 @@ export class Workspace {
     this.recent = this.recent.filter((p) => !under(p));
     this.closed = this.closed.filter((c) => !c.saved.path || !under(c.saved.path));
     for (const tab of this.layout.tabs()) tabForgets(tab, under);
+    this.forgets.emit(under);
     if (!this.vault.dropPaths?.(under, epoch)) await this.vault.refreshFiles();
     this.presentAll();
     this.settle();
