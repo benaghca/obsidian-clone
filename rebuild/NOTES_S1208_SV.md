@@ -789,3 +789,47 @@ Main changed no Rust, so the debug binary from Dec 18 still matches. Vault `/tmp
    - Then "Update 2 links in 1 file" was asked (`int-07`). Update made Beta `See [[Gamma]] and [[Gamma#Top|the top]].`, and the status bar reads 2 backlinks (`int-08`).
 
 **Stopped by pid:** the app (`session.sh quit`), sway and vinput (`session.sh down`), and Vite 1184089 (cwd checked). Port 1490 is free.
+
+## Integration with main 1449167a
+
+Brief: `INTEGRATE_MAIN_SV2.md`. Local main moved from 942d6cbe to 1449167a: SU (table backslash guard, pipe escape, right-click margin) and SN (hover previews and instant menus).
+
+### Merge
+
+`git merge --no-ff 1449167a` in `/mnt/build/grove-s1208-sv` gave a conflict in `rebuild/app/package.json` and auto-merged `src/appCommands.ts` and `src/shell/pane.ts`. The merge commit is 6e75d47c.
+
+- **`package.json`**
+  - Both sides changed only the `test` line. Main added `test-s1208-su` and `test-s1208-sn`; SV had `test-s1208-sv`.
+  - Resolved as `git show 1449167a:rebuild/app/package.json` with `node scripts/test-s1208-sv.mjs` inserted once, after `test-s1208-st`.
+  - `git diff 1449167a -- package.json` is that one insertion. In the 131 test commands, sv, su, sn, sw, sq and st each appear once; posttest is main's, unchanged.
+- **`src/appCommands.ts`**
+  - Main (SU): imports `cellInsertion` and `guardEffects` from `editor/tables`; a template goes into a drawn table cell, escaped; `typingElsewhere` ignores an element no longer on the page.
+  - SV: `file()` counts an open base as the open file, and "Rename file" (F2) focuses the title only when a note is open.
+  - The merged file has each of these once. Separate lines, no interaction: F2 is gated by `hasFile`, not `canEdit`/`typingElsewhere`.
+- **`src/shell/pane.ts`**
+  - Main (SU): the scroller's margin mousedown returns for any button but the primary one.
+  - SV: the base-link `contextmenu` listener and `baseLinkPath`. The merged file has both, plus SQ's `stopRenameMoves`.
+  - The mousedown handler only acts on presses on the scroller, sizer or editor root, never on a link, and a right-click now leaves it at once. SV's link menu is unaffected.
+- **Main's other change near SV: `shell/hoverPreview.ts` (SN).** `editorOf` finds the editor from inside a widget via `.cm-editor`. For a link in a base tab there is no `.cm-editor`, so it falls back to the element, as before. It only changes previews inside a note's editor in reading mode (SN's area).
+
+The merge touches no user-facing SV flow (base link menu, F2 on a base, link updates on rename or move), so as the brief allows there was no new real-app session. `test-s1208-sv` below drives those flows with real pointer and key events.
+
+### Merged-tree verification (6e75d47c, through gheavy)
+
+The script was `/tmp/grove-s1208-sv-out/int2.sh`, run with `~/workspaces/remote/bc-share/grove-1208/gheavy /tmp/grove-s1208-sv-out/int2.sh`, 2026-12-22 02:47–02:50 PST. Each step ran on its own with its exit code recorded.
+
+| Command | Result |
+|---|---|
+| `npx tsc --noEmit` | exit 0 (660 ms) |
+| `npx vitest run` | exit 1: 2337 passed, 1 failed (below) |
+| `node scripts/test-s1208-sv.mjs` | exit 0, 30 PASS, 0 FAIL |
+| `node scripts/test-s1208-su.mjs` | exit 0, 200 PASS, 0 FAIL |
+| `node scripts/test-s1208-sn.mjs` | exit 0, 61 PASS, 0 FAIL, "test-s1208-sn: all passed" |
+| `npm run audit:offline` | exit 0, "Offline audit passed: 279 source files, dist/, CSP, capabilities and dependencies checked." |
+
+**The vitest failure was a timing flake.**
+- `src/drawing/scene.test.ts > speed > parses a 5,000-element drawing in under 25 ms` failed with "expected 25.030792999999903 to be less than 25".
+- Neither side of this merge touched the file; it was last changed in 64885026.
+- Rerun alone through gheavy (`/tmp/grove-s1208-sv-out/int2b.sh`, `npx vitest run src/drawing/scene.test.ts` three times), it passed 37 of 37 each time.
+
+The suites rewrote no tracked files, and `git status` is clean.
