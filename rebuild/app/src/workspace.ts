@@ -9,14 +9,14 @@ import { EditorView } from "@codemirror/view";
 import { api } from "./api";
 import { writeVaultNote } from "./vaultWrite";
 import type { ViewMode } from "./editor/editor";
-import { headingPos } from "./editor/headings";
+import { headingPos, isBlockTarget } from "./editor/headings";
 import type { EditorHost, EmbedHost, PropertyHost } from "./editor/host";
 import { isDrawingPath } from "./drawing/render";
 import { IMAGE_EXT } from "./editor/embeds";
 import { mediaKind } from "./media";
 import { kindReady, notesReady, preloadKinds } from "./viewLoad";
 import { createEditorHost } from "./editorHost";
-import { type Edge, Layout } from "./layout";
+import { type Edge, Layout, type LayoutNode } from "./layout";
 import { formatLink, type LinkStyle, newNoteTarget, resolveLink } from "./links/internal";
 import { listeners } from "./listeners";
 import { createNote, fileSettings, keepConflictCopy } from "./fileOps";
@@ -40,6 +40,11 @@ interface ClosedTab {
   saved: SavedTab;
   group: Group;
   index: number;
+  /**
+   * When its group closed with it: the node that took its place (a group, or a split of several), the
+   * group nearest to where it was, and the edge of that node the group was on.
+   */
+  beside?: { group: Group; node: LayoutNode<Tab>; edge: Edge };
 }
 
 const CLOSED_MAX = 20;
@@ -71,8 +76,13 @@ export class Workspace {
   private opens = new WeakMap<Group, symbol>();
   private changes = listeners<[Change, Group?]>();
   private moves = listeners<[(path: string) => string]>();
+  private forgets = listeners<[(path: string) => boolean]>();
+  private headingJumps = listeners<[EditorView, number]>();
+  private selections = listeners<[EditorView]>();
   private shownKey = "";
   private closed: ClosedTab[] = [];
+  /** A closed pane's successor: the group that took its place, then the pane Undo close tab made for it. */
+  private replaced = new WeakMap<Group, Group>();
   /** A new empty tab's tab it was opened from: closing it while still empty goes back there. */
   private origins = new WeakMap<Tab, Tab>();
 
@@ -86,6 +96,7 @@ export class Workspace {
       },
       loaded: () => this.settle(),
       changed: () => this.emit("doc"),
+      selected: (view) => this.selections.emit(view),
       saved: (path) => this.vault.written(path),
       keepCopy: (path, text) => keepConflictCopy(this, path, text),
       copied: () => void this.vault.refreshFiles(),
@@ -362,7 +373,15 @@ export class Workspace {
       }
       if (this.layout.groups().length > 1) {
         this.editors.drop(group);
-        this.layout.removeGroup(group);
+        const split = group.parent!, at = split.children.indexOf(group), after = at > 0;
+        const edge: Edge = split.direction === "vertical" ? (after ? "right" : "left") : (after ? "bottom" : "top");
+        const node = split.children[after ? at - 1 : at + 1];
+        const next = this.layout.removeGroup(group);
+        // Undo close tab brings the pane back on that side of its neighbour, as Obsidian does.
+        if (next) {
+          this.replaced.set(group, next);
+          for (const c of this.closed) if (c.group === group) c.beside = { group: next, node, edge };
+        }
         layoutChanged = true;
       } else {
         const blank = this.blankTab();
@@ -411,11 +430,18 @@ export class Workspace {
       const item = this.closed.pop()!;
       const tab = this.loadTab(item.saved);
       if (!tab) continue;
-      const group = this.layout.groups().includes(item.group) ? item.group : this.activeGroup;
+      const alive = (group: Group) => this.layout.groups().includes(group);
+      // Its pane closed with it: it comes back in a pane of its own, beside the one that took its place.
+      // A neighbour closed since then is followed to its successor (the pane that took its place, or
+      // the one Undo close tab made for it).
+      let near: Group | undefined = item.beside?.group;
+      for (let hops = 0; near && !alive(near) && hops < CLOSED_MAX * 2; hops++) near = this.replaced.get(near);
+      const beside = !alive(item.group) && item.beside && near && alive(near) ? { ...item.beside, group: near } : null;
+      const group = alive(item.group) ? item.group : beside?.group ?? this.activeGroup;
+      const previous = this.opens.get(group);
+      const mine = Symbol();
       if (!tab.type) {
         if (!tab.path) continue;
-        const previous = this.opens.get(group);
-        const mine = Symbol();
         this.opens.set(group, mine);
         if (!(await this.editors.load(tab.path))) {
           this.restoreOpen(group, mine, previous);
@@ -426,6 +452,42 @@ export class Workspace {
           this.closed.push(item);
           return;
         }
+      }
+      if (beside) {
+        // The new pane paints at once, as a split does, so what it needs is loaded first; its neighbour
+        // is not navigating, and its open token goes back as it was.
+        this.opens.set(group, mine);
+        if (!this.tabReady(tab)) await this.prepareTab(tab);
+        if (!alive(group) || this.opens.get(group) !== mine) {
+          this.closed.push(item);
+          return;
+        }
+        this.restoreOpen(group, mine, previous);
+        // Several panes that took its space together (a split) are put back beside it as a whole, when
+        // that split is still in the layout as it was; otherwise the nearest group stands in.
+        // A split merged away by a later close keeps its parent pointer but is no longer among that
+        // parent's children, so every link up to the root is checked.
+        const { node } = beside;
+        let top: LayoutNode<Tab> = node, attached = true;
+        for (; top.parent; top = top.parent) if (!top.parent.children.includes(top)) { attached = false; break; }
+        const whole = node.kind === "split" && attached && top === this.layout.root && (node.direction === "vertical") !== (beside.edge === "left" || beside.edge === "right");
+        // A whole root split is wrapped: the root object stays the root (the view draws the root by it)
+        // and its panes move into a new inner split. Tabs still waiting to come back beside that
+        // column of panes are pointed at the inner split, which holds it now.
+        const wrapped = whole && !node.parent;
+        const added = this.layout.split(whole ? node : group, beside.edge, [tab]);
+        if (wrapped && node.kind === "split") {
+          const inner = node.children.find((c) => c !== added);
+          if (inner) for (const c of this.closed) if (c.beside?.node === node) c.beside.node = inner;
+        }
+        // The pane's other closed tabs now come back into it, and tabs closed beside it find it.
+        for (const c of this.closed) if (c.group === item.group) c.group = added;
+        this.replaced.set(item.group, added);
+        this.layout.activeGroup = added;
+        this.editors.present(added);
+        this.settle(true);
+        if (tab.path) requestAnimationFrame(() => this.editors.viewOf(added).focus());
+        return;
       }
       this.layout.addTab(group, tab, item.index);
       this.select(group, tab);
@@ -649,10 +711,13 @@ export class Workspace {
     const selection = line && opts.ch ? { anchor: clamp(opts.ch[0]), head: clamp(opts.ch[1]) } : { anchor: pos };
     // Within the note on screen the jump glides; into a just-switched note
     // it lands at once, so the first frame already shows the target.
-    if (alreadyShown) this.jumpTo(selection);
+    // A heading lands at the top of the view (Obsidian); a line, a match or a block (#^id) lands in the middle.
+    const y = line || isBlockTarget(opts.heading!) ? "center" : "start";
+    if (alreadyShown) this.jumpTo(selection, y);
     else {
-      view.dispatch({ selection, effects: EditorView.scrollIntoView(selection.anchor, { y: "center" }) });
+      view.dispatch({ selection, effects: EditorView.scrollIntoView(selection.anchor, y === "start" ? { y, yMargin: 0 } : { y }) });
       view.focus();
+      if (y === "start") this.headingJumps.emit(view, selection.anchor);
     }
   }
 
@@ -668,11 +733,25 @@ export class Workspace {
     this.show(group, tab, layoutChanged);
   }
 
-  /** Put the caret (or a selection) in the active pane's note and glide it into view. */
-  jumpTo(selection: { anchor: number; head?: number }) {
+  /** Put the caret (or a selection) in the active pane's note and glide it into view (a heading: to the top). */
+  jumpTo(selection: { anchor: number; head?: number }, y: "center" | "start" = "center") {
     this.view.dispatch({ selection });
-    void this.editors.glide(this.activeGroup, selection.anchor);
+    void this.editors.glide(this.activeGroup, selection.anchor, y);
     this.view.focus();
+    if (y === "start") this.headingJumps.emit(this.view, selection.anchor);
+  }
+
+  /**
+   * Called after a jump to a heading (an outline click or a heading link) with the editor and the
+   * heading's position, once the caret is on it. The scroll may not change (the outline uses this).
+   */
+  onHeadingJump(fn: (view: EditorView, pos: number) => void): () => void {
+    return this.headingJumps.on(fn);
+  }
+
+  /** Called when an editor's selection is set or its text changes, from any source (keys, pointer, commands). */
+  onSelection(fn: (view: EditorView) => void): () => void {
+    return this.selections.on(fn);
   }
 
   /**
@@ -829,7 +908,7 @@ export class Workspace {
 
   /** The split tree, sizes, each group's tabs and active tab, and the active pane. */
   saveLayout(): SavedWorkspace {
-    return { v: 1, root: this.layout.toJSON((t) => this.saveTab(t)), active: this.layout.groups().indexOf(this.activeGroup) };
+    return { v: 1, root: this.layout.toJSON((t) => this.saveTab(t)), active: this.layout.groups().indexOf(this.activeGroup), recent: this.recent.slice(0, 50) };
   }
 
   /**
@@ -838,7 +917,12 @@ export class Workspace {
    */
   async restoreLayout(saved: unknown): Promise<boolean> {
     if (!saved || typeof saved !== "object" || (saved as SavedWorkspace).v !== 1) return false;
-    const { root, active } = saved as SavedWorkspace;
+    const { root, active, recent } = saved as SavedWorkspace;
+    // Recents come back in their saved order, even when no tab does (the switcher lists only those
+    // that still exist). Painting the restored panes must not reorder them: put them back after.
+    const kept = Array.isArray(recent) ? recent.filter((path): path is string => typeof path === "string") : [];
+    const keepRecent = () => { if (kept.length) this.recent = [...new Set([...kept, ...this.recent])].slice(0, 50); };
+    keepRecent();
     const layout = Layout.fromJSON<Tab, SavedTab>(root, (s) => this.loadTab(s), active);
     if (!layout || !layout.tabs().some((t) => t.path || t.type)) return false;
     await Promise.all(layout.groups().map((g) => (g.active.path ? this.editors.load(g.active.path) : null)));
@@ -853,6 +937,7 @@ export class Workspace {
     this.editors.dropAll();
     this.layout = layout;
     this.presentAll();
+    keepRecent();
     this.shownKey = "";
     this.settle(true);
     if (this.active.path) this.view.focus();
@@ -864,6 +949,11 @@ export class Workspace {
   /** Called with a path-mapping function after anything is renamed or moved; returns a function that stops. */
   onMove(fn: (swap: (path: string) => string) => void): () => void {
     return this.moves.on(fn);
+  }
+
+  /** Called with a test for the deleted paths after anything is deleted; returns a function that stops. */
+  onForget(fn: (under: (path: string) => boolean) => void): () => void {
+    return this.forgets.on(fn);
   }
 
   /** A file or folder moved (see fileOps.ts): tabs, their history, closed tabs and recents follow. */
@@ -886,6 +976,7 @@ export class Workspace {
     this.recent = this.recent.filter((p) => !under(p));
     this.closed = this.closed.filter((c) => !c.saved.path || !under(c.saved.path));
     for (const tab of this.layout.tabs()) tabForgets(tab, under);
+    this.forgets.emit(under);
     if (!this.vault.dropPaths?.(under, epoch)) await this.vault.refreshFiles();
     this.presentAll();
     this.settle();

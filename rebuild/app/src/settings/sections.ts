@@ -22,6 +22,7 @@ import { button, dropdown, extraButton, group, row, slider, type SliderOptions, 
 import { installedFonts } from "./fonts";
 import { createHotkeysPage, showHotkeysFor } from "./hotkeys";
 import { openSettings, refreshSettingsNav, type SettingsSection } from "./modal";
+import { OBSIDIAN_FOLDER_NOTE } from "./obsidian";
 import { PLUGINS } from "./plugins";
 import { APPEARANCE, type FileName, isFontName, type PluginId, type SettingsOf } from "./schema";
 import { settings } from "./store";
@@ -117,7 +118,7 @@ function general(ctx: SettingsContext): HTMLElement[] {
               "div",
               null,
               settings.obsidian
-                ? "Settings Obsidian has too are read from and saved to this vault's .obsidian folder, so Obsidian and Grove always match. Grove's own are plain JSON files in its .grove folder."
+                ? OBSIDIAN_FOLDER_NOTE
                 : "This vault's settings are plain JSON files in its .grove folder, so they travel with the vault.",
             ),
             h("div", { class: "setting-item-path" }, config),

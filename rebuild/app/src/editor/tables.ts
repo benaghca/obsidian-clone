@@ -2,16 +2,17 @@
 // editor; its changes and selection go to the note's existing undo history.
 // Row/column actions still use the same padded table formatter below.
 
-import { completionStatus } from "@codemirror/autocomplete";
-import { defaultKeymap, isolateHistory } from "@codemirror/commands";
+import { acceptCompletion, closeCompletion, completionStatus, currentCompletions, moveCompletionSelection, selectedCompletionIndex } from "@codemirror/autocomplete";
+import { defaultKeymap, invertedEffects, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
-import { ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, Transaction } from "@codemirror/state";
+import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, MapMode, Prec, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { h } from "../shell/dom";
 import { autoConvertHTML, clipboard } from "./clipboard";
 import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
+import { cellLinkSuggest, cellMenuShown, inCellMenu, selectedOptionShown } from "./wikilinkComplete";
 import { footnotePaintOf, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
 import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release } from "./render";
 
@@ -25,6 +26,87 @@ function pipes(line: string, end = line.length): number[] {
     else if (line[i] === "|") at.push(i);
   }
   return at;
+}
+
+/** Whether text ends in an odd run of backslashes, which would escape a pipe right after it. */
+const escapesEnd = (text: string) => /(^|[^\\])(\\\\)*\\$/.test(text);
+
+/**
+ * A cell ending in a typed backslash keeps one space before its closing pipe: right before it, the backslash would
+ * escape the pipe, and the row would read as one cell ("|C:\|keep|"), to the drawing, the re-pad, Tab and the
+ * Markdown alike (S1208 SU review r7). The space goes again when the cell stops ending so, if the cell has no space
+ * after its opening pipe either (an unpadded row, as typed). The change for a cell `from`–`to` of `doc` whose text
+ * goes from `was` to `now`, or null.
+ */
+function guardChange(doc: Text, from: number, to: number, was: string, now: string) {
+  const next = doc.sliceString(to, to + 2);
+  if (escapesEnd(now)) return next[0] === "|" ? { from: to, to, insert: " " } : null;
+  return escapesEnd(was) && next === " |" && doc.sliceString(from - 1, from) === "|" ? { from: to, to: to + 1, insert: "" } : null;
+}
+
+/**
+ * Those spaces, by position, kept with the changes that write them: an undo or redo puts the record back with the
+ * text. The same two characters can be a backslash and its space (a redo of a typed "\") or a backslash and a space
+ * typed or pasted after it ("\ "), and the history's caret after a redo can't tell them apart: the record does
+ * (S1208 SU review r9). `on`: a guard at `at` goes on the record; or off it. Positions are in the document after the
+ * transaction's changes, and a marker whose space a change deletes goes with it.
+ */
+const cellGuard = StateEffect.define<{ at: number; on: boolean }>({
+  // Mapped through a change that deletes its space (the history joining "\" and a Space typed after it into one
+  // undo), it says nothing any more: dropped (review r10).
+  map: ({ at, on }, mapping) => {
+    const to = mapping.mapPos(at, 1, MapMode.TrackAfter);
+    return to === null ? undefined : { at: to, on };
+  },
+});
+const cellGuards = StateField.define<readonly number[]>({
+  create: () => [],
+  update(value, tr) {
+    // A guard goes off the record with its space.
+    let next = tr.docChanged ? value.flatMap((p) => tr.changes.mapPos(p, 1, MapMode.TrackAfter) ?? []) : value;
+    for (const e of tr.effects) {
+      if (!e.is(cellGuard)) continue;
+      if (e.value.on && !next.includes(e.value.at)) next = [...next, e.value.at];
+      else if (!e.value.on && next.includes(e.value.at)) next = next.filter((p) => p !== e.value.at);
+    }
+    return next;
+  },
+});
+/**
+ * What an undo puts back on the record: worked out from how the record changed, not by flipping the effects, so a
+ * history event that joins several changes ("\" then Space, typed together) carries only what the group did. An
+ * inverted "on" for a guard the Space replaced, mapped through the backslash's undo, which deletes that space, drops
+ * out; flipped effects instead kept a stray "on", and the redo put the user's space on the record (review r10).
+ * Positions are in the document before the change: where the undo leaves them.
+ */
+const guardHistory = invertedEffects.of((tr) => {
+  const was = tr.startState.field(cellGuards, false) ?? [], now = tr.state.field(cellGuards, false) ?? [];
+  if (was === now || (!was.length && !now.length)) return [];
+  const kept = was.map((p) => tr.changes.mapPos(p, 1, MapMode.TrackAfter));
+  const back = tr.changes.invertedDesc;
+  return [
+    ...was.filter((_p, i) => kept[i] === null || !now.includes(kept[i]!)).map((p) => cellGuard.of({ at: p, on: true })),
+    ...now.filter((p) => !kept.includes(p)).flatMap((p) => {
+      const at = back.mapPos(p, 1, MapMode.TrackAfter);
+      return at === null ? [] : [cellGuard.of({ at, on: false })];
+    }),
+  ];
+});
+
+/** The record for a guard written at `added`, after the change (one the change deletes goes off it by itself). */
+export function guardEffects(added: number | null) {
+  return added === null ? [] : [cellGuard.of({ at: added, on: true })];
+}
+
+/** Whether `from`–`to` of `doc` is a whole cell of its row, spaces aside: between unescaped pipes or the line's ends. */
+function delimited(doc: Text, { from, to }: { from: number; to: number }) {
+  const line = doc.lineAt(from);
+  if (to > line.to) return false;
+  const bars = pipes(line.text);
+  let a = from - line.from, b = to - line.from;
+  while (a > 0 && /[ \t]/.test(line.text[a - 1])) a--;
+  while (b < line.text.length && /[ \t]/.test(line.text[b])) b++;
+  return (a === 0 || bars.includes(a - 1)) && (b === line.text.length || bars.includes(b));
 }
 
 /**
@@ -69,7 +151,18 @@ export const tableSource = StateField.define<number | null>({
 });
 
 const tableDOM = new WeakMap<HTMLElement, (widget: TableWidget) => void>();
+/** A change typed in a table cell (the only kind that makes a re-pad due when the cell is left). */
+const cellEdit = Annotation.define<boolean>();
 const tableSync = new WeakMap<EditorView, Set<(u?: ViewUpdate) => void>>();
+/**
+ * The bounds of the cell being edited, kept with the note text they hold in. Text from outside the cell (a template
+ * from the palette, which takes the keyboard from it) goes there while the note is unchanged: parsed again from the
+ * row, they'd lose a typed trailing space ("New " + "Jersey"; S1208 SU review r5).
+ */
+const cellBounds = new WeakMap<Text, { from: number; to: number }>();
+
+/** The keys a [[ menu on screen takes in a cell; the layout is read only for these (never while typing). */
+const MENU_KEYS = new Set(["Escape", "Enter", "Tab", "ArrowUp", "ArrowDown", "PageUp", "PageDown"]);
 
 export class TableWidget extends BlockWidget {
   updateDOM(dom: HTMLElement) {
@@ -90,6 +183,19 @@ export class TableWidget extends BlockWidget {
     let dismissedAt: number | null = null;
     let pending = false;
     let held: AbortController | null = null;
+    /** The table's text when the caret came into it; null while no cell is being edited. */
+    let visit: string | null = null;
+    /** Whether the cell editor has the keyboard (kept when its DOM is taken out of the page while focused). */
+    let owned = false;
+    /**
+     * A change not typed in a cell (an undo or redo, an outside edit from disk or another window, a re-pad) came
+     * in: if it changed this table, what it left is where the visit starts from, not an edit to re-pad. `seen` is
+     * the table's text at the last sync, to tell whether it did (an undo elsewhere in the note leaves it alone).
+     */
+    let foreign = false;
+    /** An undo or redo came in since the last sync: the selection it put back may hold a cell's end spaces. */
+    let restored = false;
+    let seen = "";
     const start = () => view.posAtDOM(dom);
     const cellPos = (td: HTMLElement) => {
       const row = (td.parentElement as HTMLTableRowElement).rowIndex;
@@ -100,29 +206,82 @@ export class TableWidget extends BlockWidget {
       const offset = cell && cell.from !== cell.to ? cell.from : Math.min(cell?.from ?? line.length, line.lastIndexOf("|", (cell?.from ?? line.length) - 1) + 2);
       return start() + lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + offset;
     };
+    /**
+     * The re-pad due as the caret leaves the table's cells (Escape, an arrow out, a click elsewhere), as Tab and
+     * Enter re-pad: the row stayed padded wider in the source (S1208 SS; Obsidian keeps a table aligned however a
+     * cell is left). Only the padding changes, and it is an undo step of its own, as Tab's re-pad is: Ctrl+Z
+     * first takes back the leaving (the caret back in the cell), then the typing. Kept out of the history, its
+     * insertions would outlive an older edit undone around them (the paste that made the table), leaving stray
+     * pipes and spaces (review r2). Only typing in this visit's cells makes it due: a cell left as it was, an edit
+     * undone before leaving, or a change from elsewhere (disk, another window) leaves the file alone (review r3).
+     * Ends the visit. The changes are in the document as it is; null when none is due.
+     */
+    const padding = () => {
+      const was = visit;
+      visit = null;
+      if (!dom.isConnected) return null;
+      const from = start(), text = widget.text, { state } = view;
+      if (was === null || was === text) return null;
+      if (state.readOnly || state.facet(readingMode) || state.sliceDoc(from, from + text.length) !== text) return null;
+      const after = formatTable(parseTable(text));
+      const changes = padChanges(from, text, after);
+      return changes?.length ? { changes, length: after.length } : null;
+    };
+    const realign = () => {
+      const pad = padding();
+      if (pad) view.dispatch({ changes: pad.changes, annotations: isolateHistory.of("full") });
+    };
     const leave = (dir: number) => {
       const from = start();
-      const end = from + widget.text.length;
+      const pad = padding();
       // Leaving forward from a table that ends the note (only blank lines, or none, after it) puts
       // the caret at the start of the line after the first blank line, adding the line breaks the
       // note's end lacks for that (two after a bare table, one after a single final newline).
       // The end of the table's last line is inside its drawn source, where the next keys would edit
       // pipes and cells out of sight; and a line right under a table is one more row of it.
+      // The re-pad and those line breaks are one change, so one Ctrl+Z takes back the leaving (review r3).
       const { doc } = view.state;
-      const at = Math.min(end, doc.length);
+      const shift = pad ? pad.length - widget.text.length : 0;
+      const at = Math.min(from + widget.text.length, doc.length);
+      const end = at + shift;
       const tail = dir > 0 ? doc.sliceString(at) : null;
       const last = tail !== null && /^[ \t\n]*$/.test(tail);
       const second = last ? tail.indexOf("\n", tail.indexOf("\n") + 1) : -1;
       const insert = last && second < 0 ? (tail.includes("\n") ? "\n" : "\n\n") : "";
-      const anchor = dir < 0 ? Math.max(0, from - 1) : !last ? end + 1 : second >= 0 ? at + second + 1 : doc.length + insert.length;
-      view.dispatch({ changes: insert ? { from: doc.length, insert } : [], selection: { anchor } });
+      const anchor = dir < 0 ? Math.max(0, from - 1) : !last ? end + 1 : second >= 0 ? end + second + 1 : doc.length + shift + insert.length;
+      const changes = [...(pad?.changes ?? []), ...(insert ? [{ from: doc.length, to: doc.length, insert }] : [])];
+      view.dispatch({ changes, selection: { anchor }, annotations: pad ? isolateHistory.of("full") : undefined });
       dismissedAt = anchor;
       view.focus();
       sync();
       return true;
     };
+    /**
+     * Close the cell editor. An undo or redo can take away the table, or the caret out of the cell, while
+     * the cell has the keyboard: focus fell to the page, where Ctrl+Shift+Z and the arrows reach nothing
+     * (S1208 SS). If nothing else took it, it goes back to the note, as in Obsidian.
+     */
+    const dropCell = (focused: boolean) => {
+      inner?.destroy();
+      inner = null;
+      owned = false;
+      if (focused) queueMicrotask(() => {
+        const at = document.activeElement;
+        // Not when the user is leaving for another pane (a press on its tab header activates it and keeps focus
+        // where it was): focusing this note would make its pane the active one again.
+        const pane = view.dom.closest(".workspace-tabs");
+        if ((!at || at === document.body) && view.dom.isConnected && (!pane || pane.classList.contains("mod-active"))) view.focus();
+      });
+    };
     const sync = () => {
       if (!dom.isConnected) return;
+      if (foreign) {
+        foreign = false;
+        if (visit !== null && widget.text !== seen) visit = widget.text;
+      }
+      seen = widget.text;
+      const undone = restored;
+      restored = false;
       const { state } = view;
       if (inner && inner.state.facet(autoConvertHTML) !== state.facet(autoConvertHTML)) {
         syncing = true;
@@ -130,17 +289,30 @@ export class TableWidget extends BlockWidget {
         syncing = false;
       }
       const sel = state.selection.main;
-      if (!dirty && range && inner?.hasFocus && !state.facet(readingMode) && sel.head !== dismissedAt && sel.anchor === range.from + inner.state.selection.main.anchor && sel.head === range.from + inner.state.selection.main.head && state.sliceDoc(range.from, range.to) === inner.state.doc.toString()) return;
+      // The place a cell was left only keeps it closed while the caret stays there: a press outside the cell
+      // records the caret before the press moves it, and coming back there later (Ctrl+Home to a table that
+      // starts the note) must open the cell again (S1208 SU review r1).
+      if (dismissedAt !== null && sel.head !== dismissedAt) dismissedAt = null;
+      if (!dirty && range && inner?.hasFocus && !state.facet(readingMode) && sel.head !== dismissedAt && sel.anchor === range.from + inner.state.selection.main.anchor && sel.head === range.from + inner.state.selection.main.head && state.sliceDoc(range.from, range.to) === inner.state.doc.toString()) {
+        // Already in step (typing in the cell): its bounds still go with the new note text (review r5).
+        cellBounds.set(state.doc, { ...range });
+        return;
+      }
       const from = start();
       const found = tableAt(state, sel.head);
       const direct = state.sliceDoc(from, from + widget.text.length) === widget.text;
       const editing = direct && state.field(tableSource, false) !== from && sel.head !== dismissedAt && !state.readOnly && !state.facet(readingMode) && (view.hasFocus || inner?.hasFocus);
-      const row = editing && found?.from === from && sel.from >= from && sel.to <= from + widget.text.length ? found.cell.row : -1;
+      // Several ranges stay the note's own: a cell holds one (review r1).
+      const row = editing && state.selection.ranges.length === 1 && found?.from === from && sel.from >= from && sel.to <= from + widget.text.length ? found.cell.row : -1;
       const col = found?.cell.col ?? -1;
-      const target = table.rows[row]?.cells[col] ?? null;
+      // A caret after a row's closing pipe (a note reopened there, Ctrl+End) is in its last cell: drawn over, it had
+      // no cell to show it, and typed keys went nowhere (S1208 SU). Only a caret: a selection ending there (the whole
+      // table) stays the note's (review r1).
+      const cellAt = (r: number) => { const cells = table.rows[r]?.cells; return cells?.[sel.empty ? Math.min(col, cells.length - 1) : col] ?? null; };
+      const target = cellAt(row);
       if (active !== target) {
-        inner?.destroy();
-        inner = null;
+        dropCell(!!inner?.hasFocus);
+        if (!target) visit = null;
         active = target;
         range = null;
         dirty = true;
@@ -185,15 +357,30 @@ export class TableWidget extends BlockWidget {
         dirty = false;
       }
       // A newly drawn table may already contain the note's caret (undo or arrow entry).
-      active = row >= 0 ? table.rows[row]?.cells[col] ?? null : null;
+      active = row >= 0 ? cellAt(row) : null;
       if (!active) return;
-      range ??= { from: cellPos(active), to: from + Number(active.dataset.end) };
+      if (!range) {
+        const drawn = { from: cellPos(active), to: from + Number(active.dataset.end) };
+        // The drawing trims a cell's spaces. An undo or redo that put the selection back in them (an undo of a template
+        // that also added properties, after a typed trailing space) keeps them in the cell, up to its pipes.
+        if (undone) {
+          const line = state.doc.lineAt(drawn.from);
+          const bars = pipes(line.text).map((p) => line.from + p);
+          const left = Math.max(line.from - 1, ...bars.filter((p) => p < drawn.from)) + 1;
+          const right = Math.min(line.to, ...bars.filter((p) => p >= drawn.to));
+          if (sel.from >= left && sel.from < drawn.from) drawn.from = sel.from;
+          if (sel.to <= right && sel.to > drawn.to) drawn.to = sel.to;
+        }
+        range = drawn;
+      }
+      cellBounds.set(state.doc, { ...range });
       const at = range.from;
       const text = state.sliceDoc(at, range.to);
       const clamp = (p: number) => Math.max(0, Math.min(text.length, p - at));
       const selection = EditorSelection.single(clamp(sel.anchor), clamp(sel.head));
       syncing = true;
       if (!inner) {
+        visit ??= widget.text;
         active.style.minWidth = `${active.getBoundingClientRect().width - 17}px`;
         active.replaceChildren();
         inner = new EditorView({
@@ -210,7 +397,36 @@ export class TableWidget extends BlockWidget {
             // ArrowDown, which count as handled even at the cell's edge): the arrows leave the cell.
             Prec.highest(EditorView.domEventHandlers({ blur() { queueMicrotask(sync); }, keydown(e, cellView) {
               e.stopPropagation();
+              // A [[ menu on screen has these keys first: Escape closes it, Enter and Tab pick, the arrows move.
+              // (Taken here, not left to the menu's keymap: that one ignores keys for 75 ms after it changes,
+              // and the cell's own handling of the same keys would then move the caret or leave the cell.)
+              // "On screen" is the tooltip itself: CodeMirror keeps the old list, dimmed, while a source (the
+              // aliases) is still working on a longer query, and then reports no completions. Plain keys only:
+              // Shift+Enter, Shift+Tab, Shift+arrows keep their meaning in the cell.
+              if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && MENU_KEYS.has(e.key) && cellMenuShown(cellView)) {
+                const live = currentCompletions(cellView.state).length > 0;
+                if (e.key === "Escape" && closeCompletion(cellView)) return true;
+                if (e.key === "ArrowDown" || e.key === "ArrowUp") { moveCompletionSelection(e.key === "ArrowDown")(cellView); return true; }
+                if (e.key === "PageDown" || e.key === "PageUp") { moveCompletionSelection(e.key === "PageDown", "page")(cellView); return true; }
+                if (e.key === "Enter" || e.key === "Tab") {
+                  // Only a choice that shows is inserted: a list can show its first rows while the highlighted one is
+                  // out of sight (a card's clip); then the key keeps its meaning in the cell.
+                  if (live && selectedCompletionIndex(cellView.state) != null && selectedOptionShown(cellView)) { acceptCompletion(cellView); return true; }
+                  if (!live) return true;
+                }
+              }
               if (e.key === "Escape") return leave(1);
+              // Ctrl+End and Ctrl+Home leave the table (re-padded, as any way out) for the note's end or start, as in
+              // Obsidian; under a table that ends the note, Ctrl+End stops on the line Escape makes (S1208 SU). Whether
+              // this table is the note's end or start decides, not a table found there (review r1).
+              if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "End" || e.key === "Home")) {
+                const down = e.key === "End";
+                const from = start(), { doc } = view.state;
+                const edge = down ? !doc.sliceString(from + widget.text.length).trim() : from === 0;
+                leave(down ? 1 : -1);
+                if (!edge) { view.dispatch({ selection: { anchor: down ? view.state.doc.length : 0 }, scrollIntoView: true }); sync(); }
+                return true;
+              }
               if ((e.ctrlKey || e.metaKey) && /^(z|y)$/i.test(e.key) && runScopeHandlers(view, e, "editor")) return true;
               const go = (op: TableOp) => { editTable(view, op, true); sync(); return true; };
               if (e.key === "Tab") return go(e.shiftKey ? previousCell : nextCell);
@@ -236,17 +452,30 @@ export class TableWidget extends BlockWidget {
               return true;
             } })),
             pairingExtensions(),
+            cellLinkSuggest(view),
             keymap.of(defaultKeymap.filter((binding) => binding.key !== "Alt-ArrowUp" && binding.key !== "Alt-ArrowDown" && binding.key !== "Mod-Enter")),
           ] }),
           dispatchTransactions(trs, cellView) {
             cellView.update(trs);
             if (syncing) return;
             for (const tr of trs) {
+              // The [[ menu's own updates (a late result, closing on blur) change neither text nor caret, and
+              // can arrive after the cell was left and `range` cleared: nothing to carry to the note.
+              if (!tr.docChanged && !tr.selection) continue;
               const at = range!.from;
               const changes: { from: number; to: number; insert: string }[] = [];
               tr.changes.iterChanges((f, t, _f, _t, insert) => changes.push({ from: at + f, to: at + t, insert: insert.toString() }));
+              const guard = tr.docChanged ? guardChange(view.state.doc, at, range!.to, tr.startState.doc.toString(), tr.state.doc.toString()) : null;
+              if (guard) changes.push(guard);
+              const effects = guard?.insert ? guardEffects(at + tr.state.doc.length) : [];
               const s = tr.state.selection.main;
-              view.dispatch({ changes, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.annotation(Transaction.userEvent) ?? (tr.docChanged ? "input.type" : "select"), annotations: tr.docChanged ? undefined : isolateHistory.of("after") });
+              // A move of the cell's caret is a plain "select" for the note: a "select.pointer" (a click in the cell)
+              // let the note write the page's selection after its drawn table, out of the cell that has the
+              // keyboard, and WebKit then dropped typed keys (S1208 SU).
+              view.dispatch({ changes, effects, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.docChanged ? tr.annotation(Transaction.userEvent) ?? "input.type" : "select", annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
+              // The cell holds what was typed: not the space kept before the closing pipe, but a space typed after a backslash.
+              const typed = tr.state.doc.toString();
+              if (range && tr.docChanged && view.state.sliceDoc(at, at + typed.length) === typed) range = { from: at, to: at + typed.length };
             }
           },
         });
@@ -257,14 +486,36 @@ export class TableWidget extends BlockWidget {
       if (editing) inner.focus();
     };
     const schedule = (u?: ViewUpdate) => {
-      if (u?.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) dismissedAt = null;
+      if (u?.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) { dismissedAt = null; restored = true; }
+      if (u?.transactions.some((tr) => tr.docChanged && !tr.annotation(cellEdit))) foreign = true;
       if (range && u?.docChanged) {
         const old = range;
         let within = true;
-        u.changes.iterChangedRanges((f, t) => { if (f < old.from || t > old.to) within = false; });
+        // Up to the cell's closing pipe: the space kept before it after a typed backslash goes with the backslash.
+        let end = old.to;
+        while (end < u.startState.doc.length && /[ \t]/.test(u.startState.doc.sliceString(end, end + 1))) end++;
+        u.changes.iterChangedRanges((f, t) => { if (f < old.from || t > end) within = false; });
+        const next = { from: u.changes.mapPos(old.from, -1), to: u.changes.mapPos(old.to, 1) };
+        // A change inside the cell (typing, or undoing and redoing it) keeps the cell's bounds: found again in the
+        // drawing, they'd lose a typed trailing space or take in the next cell after a typed backslash (review
+        // r4). But a cell's text has no line break or unescaped pipe: a change leaving one in it (a redo writing a
+        // cell a short row lacked, with its closing pipe) changed the row's cells, so the cell is found again in
+        // the redrawn table (review r3).
+        const text = within ? u.state.sliceDoc(next.from, next.to) : "";
+        if (pipes(text).length || text.includes("\n")) within = false;
+        // A space between a trailing backslash and the closing pipe is the pipe's, not the cell's, when it is a guard
+        // on record (a redo of a typed "\", an undo of a letter typed after one). A space typed or pasted after the
+        // backslash stays in the cell, whatever the undo or redo did around it (reviews r8, r9). Typing gives the
+        // cell's bounds itself.
+        if (within && text.endsWith(" ") && escapesEnd(text.slice(0, -1)) && u.state.sliceDoc(next.to, next.to + 1) === "|" && u.state.field(cellGuards, false)?.includes(next.to - 1)) next.to--;
+        // The cell still ends where the row's cells do: at an unescaped pipe or the line's end, spaces aside, and starts
+        // after one or the line's start. A change outside the cell that escapes its closing pipe (a space before it
+        // taken away from disk, "|C:\ |keep|" back to "|C:\|keep|") makes the rest of the row part of it: the cell
+        // is found again in the redrawn row (review r8).
+        if (within && !delimited(u.state.doc, next)) within = false;
         // Ordinary typing changes only the nested editor, keeping every other cell DOM intact.
         if (within && inner) dirty = false;
-        range = within ? { from: u.changes.mapPos(old.from, -1), to: u.changes.mapPos(old.to, 1) } : null;
+        range = within ? next : null;
       }
       if (!pending) {
         pending = true;
@@ -318,22 +569,111 @@ export class TableWidget extends BlockWidget {
       view.state.facet(editorHost)?.contextMenu?.(view, { x: e.clientX, y: e.clientY }, pos, false);
     });
     const outside = (e: MouseEvent) => {
-      if (inner && !dom.contains(e.target as Node) && !(e.target as Element).closest(".menu")) {
-        queueMicrotask(() => { dismissedAt = view.state.selection.main.head; sync(); });
+      // The cell's [[ menu is drawn under the note's editor, outside the table, but a press on it (an option, the
+      // list's scrollbar) is the cell's own: leaving the cell here would destroy it before the pick is applied.
+      if (inner && !dom.contains(e.target as Node) && !(e.target as Element).closest(".menu") && !inCellMenu(inner, e.target as Node)) {
+        // Re-padded now, before the press moves the caret: undoing it puts the caret back in the cell.
+        realign();
+        queueMicrotask(() => {
+          if (!dom.isConnected || !inner) return;
+          dismissedAt = view.state.selection.main.head;
+          sync();
+        });
       }
     };
     window.addEventListener("mousedown", outside, true);
+    const focusMoved = (e: FocusEvent) => { owned = !!inner && inner.dom.contains(e.target as Node); };
+    document.addEventListener("focusin", focusMoved, true);
     onDestroy(dom, () => {
       window.removeEventListener("mousedown", outside, true);
+      document.removeEventListener("focusin", focusMoved, true);
       listeners.delete(schedule);
       held?.abort();
-      inner?.destroy();
+      // Its DOM may be out of the page already, so the cell's own focus cannot be asked here: whether it
+      // had the keyboard was kept as focus moved.
+      dropCell(owned);
       if (painted) release(painted);
     });
     // posAtDOM is available after CodeMirror has attached the widget.
     schedule();
     return dom;
   }
+}
+
+/** A cell's text as stored: unescaped pipes escaped, line breaks as `<br>` (what cellTransaction does with typing). */
+function cellSource(text: string): string {
+  let out = "";
+  let slashes = 0;
+  for (const c of text.replace(/\r\n?/g, "\n")) {
+    out += c === "|" && slashes % 2 === 0 ? "\\|" : c === "\n" ? "<br>" : c;
+    slashes = c === "\\" ? slashes + 1 : 0;
+  }
+  return out;
+}
+
+/**
+ * Where text put into a drawn table cell from outside it (a template's body) goes: the cell holding `sel` as the
+ * drawing shows it, or a range inside that one cell. A caret goes where the cell editor puts it: on the delimiter
+ * row, at the end of the header's cell; past a row's last cell, in its last column (review r1); in a cell a short
+ * row lacks, in that cell, written with the text (review r2). `text` gives the cell's whole new text, escaped as a
+ * cell's is with the text around the insertion (a backslash before it, a pipe after it), and a space before the
+ * closing pipe if the text would end by escaping it; `caret` is just after the inserted text. null outside a
+ * top-level drawn table, for a selection across cells or rows, or the table's source being edited.
+ */
+export function cellInsertion(state: EditorState, sel: { from: number; to: number }): { from: number; to: number; text: (body: string) => { insert: string; caret: number; guarded?: boolean } } | null {
+  const found = tableAt(state, sel.from);
+  if (!found?.top || sel.to > found.to || state.field(tableSource, false) === found.from) return null;
+  // The cell being edited, as the cell editor has it (a cell with text: an empty or missing one is found below).
+  const open = cellBounds.get(state.doc);
+  if (open && open.from < open.to && open.from <= sel.from && sel.to <= open.to) return insertion(state.doc.lineAt(open.from), open.from, open.to, sel);
+  const header = state.doc.lineAt(found.from);
+  const columns = splitRow(header.text).length;
+  const at = state.doc.lineAt(sel.from);
+  const colOf = (pos: number) => Math.max(0, pipes(at.text, pos - at.from).length - (at.text.trimStart().startsWith("|") ? 1 : 0));
+  let line = at;
+  let col = Math.min(found.cell.col, columns - 1);
+  if (sel.from !== sel.to) {
+    col = colOf(sel.from);
+    if (state.doc.lineAt(sel.to).number !== at.number || at.number === header.number + 1 || colOf(sel.to) !== col || col >= columns) return null;
+  } else if (found.cell.row === 0) line = header;
+  const cells = splitRow(line.text);
+  const cell = cells[col];
+  if (!cell) {
+    if (sel.from !== sel.to) return null;
+    // The drawing shows the cells a short row lacks, empty: write them up to this one.
+    const end = line.text.trimEnd().length;
+    const fill = (pipes(line.text).includes(end - 1) ? "" : " |") + "  |".repeat(col - cells.length);
+    return {
+      from: line.from + end,
+      to: line.from + end,
+      text: (body) => {
+        const text = cellSource(body);
+        return { insert: `${fill} ${text} |`, caret: fill.length + 1 + text.length };
+      },
+    };
+  }
+  const from = cell.from === cell.to ? Math.min(cell.from, line.text.lastIndexOf("|", cell.from - 1) + 2) : cell.from;
+  return insertion(line, line.from + from, line.from + Math.max(from, cell.to), sel);
+}
+
+/** Text put into the cell `from`–`to` of `line` in place of `sel` (clamped to the cell): see cellInsertion. */
+function insertion(line: { from: number; text: string }, from: number, to: number, sel: { from: number; to: number }) {
+  const clamp = (pos: number) => Math.max(from, Math.min(to, pos)) - line.from;
+  const before = line.text.slice(from - line.from, clamp(sel.from));
+  const after = line.text.slice(clamp(sel.to), to - line.from);
+  // The space a typed backslash keeps before the closing pipe is replaced too, and written again if still needed.
+  const guard = guardChange(Text.of([line.text]), from - line.from, to - line.from, line.text.slice(from - line.from, to - line.from), "");
+  const end = guard ? to + 1 : to;
+  return {
+    from,
+    to: end,
+    text: (body: string) => {
+      let insert = cellSource(before + body + after);
+      const guarded = escapesEnd(insert) && line.text[end - line.from] === "|";
+      if (guarded) insert += " ";
+      return { insert, caret: cellSource(before + body).length, guarded };
+    },
+  };
 }
 
 /** Escape delimiter pipes (also after deleting their escape) and keep pasted lines in one cell. */
@@ -396,6 +736,57 @@ export function formatTable({ rows, cols }: Table): string {
   return out.join("\n");
 }
 
+/**
+ * The changes that turn a table's text into `after`, its re-padded form, touching only the padding. Each row is
+ * cut into cells by the table's own rules: an escaped pipe, also one inside an inline code span, stays in its
+ * cell (an unescaped one splits the row there, code span or not, as in GFM). Every cell must read the same in
+ * both, except the delimiter row's dashes, which may grow or shrink with the same alignment. Only the gaps
+ * between cells (spaces and pipes) and those dashes change, so text typed in a cell is never replaced and the
+ * undo history of that typing keeps its place. Null when the two do not line up that way.
+ */
+export function padChanges(from: number, before: string, after: string): { from: number; to: number; insert: string }[] | null {
+  const a = before.split("\n"), b = after.split("\n");
+  if (a.length !== b.length) return null;
+  const changes: { from: number; to: number; insert: string }[] = [];
+  // The smallest change turning x into y, at `at` (their common start and end are kept).
+  const diff = (at: number, x: string, y: string) => {
+    if (x === y) return;
+    let start = 0;
+    while (start < x.length && start < y.length && x[start] === y[start]) start++;
+    let end = 0;
+    while (end < x.length - start && end < y.length - start && x[x.length - 1 - end] === y[y.length - 1 - end]) end++;
+    changes.push({ from: at + start, to: at + x.length - end, insert: y.slice(start, y.length - end) });
+  };
+  const GAP = /^[ \t]*\|?[ \t]*$/;
+  const DASHES = /^:?-+:?$/;
+  let pos = from;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i], y = b[i];
+    const xs = splitRow(x), ys = splitRow(y);
+    if (xs.length !== ys.length || !xs.length) return null;
+    let xAt = 0, yAt = 0;
+    for (let k = 0; k <= xs.length; k++) {
+      const xEnd = k < xs.length ? xs[k].from : x.length, yEnd = k < ys.length ? ys[k].from : y.length;
+      const gx = x.slice(xAt, xEnd), gy = y.slice(yAt, yEnd);
+      // Between two cells, exactly the one pipe on each side; the row's outer pipes may be added.
+      const inside = k > 0 && k < xs.length;
+      if (!GAP.test(gx) || !GAP.test(gy) || (inside && !(gx.includes("|") && gy.includes("|"))) || (!inside && gx.includes("|") && !gy.includes("|"))) return null;
+      diff(pos + xAt, gx, gy);
+      if (k === xs.length) break;
+      const cx = x.slice(xs[k].from, xs[k].to), cy = y.slice(ys[k].from, ys[k].to);
+      if (cx !== cy) {
+        const same = (s: string, t: string) => s.startsWith(":") === t.startsWith(":") && s.endsWith(":") === t.endsWith(":");
+        if (i !== 1 || !DASHES.test(cx) || !DASHES.test(cy) || !same(cx, cy)) return null;
+        diff(pos + xs[k].from, cx, cy);
+      }
+      xAt = xs[k].to;
+      yAt = ys[k].to;
+    }
+    pos += x.length + 1;
+  }
+  return changes;
+}
+
 /** A cell, by row (0 is the header) and column. */
 export interface Cell {
   row: number;
@@ -440,8 +831,12 @@ export const tableOps = {
   sortDesc: (t, at) => ({ table: withRows(t, [t.rows[0], ...t.rows.slice(1).sort((a, b) => b[at.col].localeCompare(a[at.col]))]), to: at }),
 } satisfies Record<string, TableOp>;
 
-/** The table around `pos` (its lines' extent) and the cell `pos` is in; null outside a table. */
-export function tableAt(state: EditorState, pos: number): { from: number; to: number; cell: Cell } | null {
+/**
+ * The table around `pos` (its lines' extent) and the cell `pos` is in; null outside a table. `top`: a top-level
+ * table, the only kind the note draws with cells to edit (one in a quote, a callout or a list is drawn whole or
+ * shows its source; S1208 SU review r2).
+ */
+export function tableAt(state: EditorState, pos: number): { from: number; to: number; cell: Cell; top: boolean } | null {
   const table = (side: -1 | 1) => {
     let node: SyntaxNode | null = syntaxTree(state).resolveInner(pos, side);
     while (node && node.name !== "Table") node = node.parent;
@@ -455,7 +850,7 @@ export function tableAt(state: EditorState, pos: number): { from: number; to: nu
   const n = line.number - state.doc.lineAt(from).number;
   // The column: the pipes before the caret, not counting a leading one.
   const col = pipes(line.text, pos - line.from).length - (line.text.trimStart().startsWith("|") ? 1 : 0);
-  return { from, to, cell: { row: n < 2 ? 0 : n - 1, col: Math.max(0, col) } };
+  return { from, to, cell: { row: n < 2 ? 0 : n - 1, col: Math.max(0, col) }, top: node.parent?.name === "Document" };
 }
 
 /** The table at `pos`, read, with the cell `pos` is in. */
@@ -513,10 +908,32 @@ const inTable = (fn: (view: EditorView) => boolean) => (view: EditorView) =>
  *  across Ctrl+E, so switching to Reading view must close the cell being edited. */
 export const tableUpdates = EditorView.updateListener.of((u) => { if (u.docChanged || u.selectionSet || u.focusChanged || u.startState.facet(autoConvertHTML) !== u.state.facet(autoConvertHTML) || u.startState.facet(readingMode) !== u.state.facet(readingMode)) tableSync.get(u.view)?.forEach((sync) => sync(u)); });
 
+/**
+ * A click below a table that ends the note (S1208 SU) would put the caret at the end of the table's source, under
+ * its drawing, where typed keys went nowhere (or above the table). As in Obsidian, the click starts a line under the
+ * table instead, after a blank line, since a line right under a table is one of its rows (GFM). One undo step.
+ */
+const belowTable = EditorState.transactionFilter.of((tr) => {
+  const sel = tr.selection?.main;
+  const { state } = tr;
+  const end = state.doc.length;
+  if (!sel || tr.docChanged || !tr.isUserEvent("select.pointer") || tr.selection!.ranges.length > 1 || !sel.empty || sel.head !== end || state.readOnly || state.facet(readingMode)) return tr;
+  const last = state.doc.lineAt(end);
+  // The table's last row is the note's last line, or the line before an empty last line.
+  const row = last.text === "" && last.number > 1 ? state.doc.line(last.number - 1) : last;
+  const table = row.text.trim() ? tableAt(state, row.to) : null;
+  if (!table?.top || table.to !== row.to || state.field(tableSource, false) === table.from) return tr;
+  const insert = row === last ? "\n\n" : "\n";
+  return { changes: { from: end, insert }, selection: { anchor: end + insert.length }, scrollIntoView: true, userEvent: "input.table" };
+});
+
 /** The keys, ahead of list continuation and indenting, while the caret is in a table. */
 export const tableKeys = [
   tableSource,
+  cellGuards,
+  guardHistory,
   tableUpdates,
+  belowTable,
   Prec.highest(keymap.of([
     { key: "Tab", run: inTable((v) => editTable(v, nextCell, true)) },
     { key: "Shift-Tab", run: inTable((v) => editTable(v, previousCell, true)) },

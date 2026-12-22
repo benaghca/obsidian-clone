@@ -183,7 +183,7 @@ await withBrowser(async ({ send, run, click, move, point, press, check }) => {
       const style = getComputedStyle(footer);
       const text = footer.textContent ?? '';
       const wide = popup.offsetWidth >= 420;
-      const oneLine = style.whiteSpace === 'nowrap' && footer.scrollWidth <= popup.clientWidth + 1;
+      const oneLine = footer.offsetHeight < 3 * parseFloat(style.lineHeight) && footer.scrollWidth <= popup.clientWidth + 1;
       return wide && oneLine && text.includes('to link heading') && text.includes('to link blocks') && text.includes('to change display text');
     }), mode + ': the widened suggester keeps the hint on one line');
     await press('Escape');

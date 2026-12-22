@@ -4978,7 +4978,65 @@ with an unreadable one left apart.
 The first Linux run passed (416) before the "fault was used up" assertion was added. All checks
 were then run again, and those results are above.
 
+## Integration with main 78f0527b
+
+Instructions: `/mnt/build/grove-s1208-sf-review/INTEGRATE_MAIN_SF.md`, after review r46 passed
+(2ff2c260). `git merge 78f0527b` into `rebuild/s1208-sf`: main was 275 commits ahead of the merge
+base dbcbdbfb. Nothing was pushed, and main itself was not touched.
+
+### Conflict: `src-tauri/src/vault.rs` (`Vault::open_expecting`)
+
+There was one conflict, at the root resolution:
+- SF had replaced `root.canonicalize()` with `fsutil::canonical(&root)`, so on Windows the root
+  takes the plain `C:\…` / `\\server\share\…` form wherever that names the same place (review r1).
+- Main (S1208 SI r8, r10) kept `canonicalize()` and added two checks after it: refuse a root that
+  is not valid Unicode, and refuse a new folder that now resolves somewhere other than `expect`.
+
+Resolved as `fsutil::canonical` followed by both of main's checks, unchanged.
+
+### Follow-on fix in the auto-merged `src-tauri/src/lib.rs`
+
+Main's new Create flow resolves the parent (`unicode_root`) and the folder it made (`made_in`) with
+`canonicalize()`, and passes the folder made to `Vault::open_expecting` as `expect`. On Windows
+that gives the `\\?\` form, which would never equal the parent checked or the plain root the open
+now resolves, so every Create would be refused there. Both now use `fsutil::canonical`, which is
+the same as `canonicalize()` on Linux, so Linux behaviour is unchanged.
+
+Otherwise `lib.rs` keeps both sides: what it adds to main is SF's changes plus these two calls.
+`src-tauri/src/tests/queue_exit.rs` keeps SF's one-line change (the write reply's extra layer) on
+top of main's.
+
+### Warnings from main
+
+Main leaves some functions unused, which cargo now reports as dead code:
+- on every target: `fsutil::create_vault_dir` and `Vault::open` (Create no longer uses them;
+  `open` is reported together with the SF-baseline `note_version`/`write_config`);
+- on Windows only: `pdf_export::pdf_file_name` and `default_dir` (main's Export to PDF is
+  Linux-only; Windows falls back to `window.print()`).
+
+They are left as main has them. So the warning baseline is now 6 on Linux and 8 on Windows,
+where it was 5 everywhere.
+
+### `WINDOWS.md`
+
+Two items were added to the limitations list:
+- Export to PDF uses the browser's print dialog on Windows.
+- Create resolves the parent, the folder made and the vault opened in the same form.
+
+### Checks (all through gheavy, one at a time)
+
+| check | result |
+|---|---|
+| Linux `cargo test --offline` | 433 passed, 0 failed, 8 ignored; 441 test names: r45's 423, none lost, plus 18 from main; 6 warnings, all dead code: the 5 baseline (`note_version`/`write_config` now reported with `open`) plus `create_vault_dir`, both new ones from main |
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | clean; 8 dead-code warnings (the 6 above plus `pdf_file_name`, `default_dir`), plus the usual 2 "GNU compiler is not supported" lines |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (windres shim) | clean; the same 8 warnings |
+
 ## Line counts
+
+Integration commit (merge of main 78f0527b) against 2ff2c260: 164 files under `rebuild/app`,
++19274 -503, nearly all main's. Changes beyond either side: the `vault.rs` resolution (one
+`fsutil::canonical` call kept in main's block), two `fsutil::canonical` calls with comments in
+`lib.rs`, and 5 lines in `WINDOWS.md`.
 
 Review r45 commit against bde41dac (`git diff --numstat bde41dac -- rebuild/app`):
 

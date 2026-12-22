@@ -4,6 +4,12 @@
 .cm-content {
   font-family: var(--font-text);
 }
+/* Wrapped text takes the pane's measure. CodeMirror lets the content shrink but keeps its
+   minimum at its widest block's: the Properties block's number field alone (an input's own
+   width) held a 270px pane's lines at 358px, cut off under a sideways scrollbar. */
+.cm-content.cm-lineWrapping {
+  min-width: 0;
+}
 
 /* Inline spans cover Reading view's words, leaving the surrounding space alone. */
 .is-reading-mode .cm-reading-text {
@@ -248,14 +254,22 @@
 }
 .cm-editor .cm-tooltip.cm-link-suggest {
   width: max-content;
-  max-width: min(480px, calc(100vw - 16px));
+  max-width: min(480px, calc(100vw - 16px), var(--link-menu-room, 480px));
   overflow: hidden;
 }
 .cm-editor .cm-tooltip.cm-link-suggest > ul {
+  min-width: min(250px, calc(var(--link-menu-room, 250px) - 2px)); /* less the menu's own border */
   max-height: 300px;
   padding: 6.5px 4px;
   margin: 0;
   font-family: var(--font-interface);
+}
+/* The TeX list is not the link menu: it keeps its own size whatever the pane. */
+.cm-editor .cm-tooltip.cm-link-suggest.cm-math-suggest {
+  max-width: min(480px, calc(100vw - 16px));
+}
+.cm-editor .cm-tooltip.cm-link-suggest.cm-math-suggest > ul {
+  min-width: 250px;
 }
 .cm-editor .cm-tooltip.cm-link-suggest > ul > li {
   padding: 6px 12px;
@@ -330,12 +344,19 @@
   color: var(--text-muted);
 }
 .cm-link-suggest-footer {
-  padding: 8px 12px;
+  /* 12px at any real width; in a pane so small that the room is a few dozen pixels the padding gives way to the text */
+  padding: 8px min(12px, calc(var(--link-menu-room, 96px) / 8));
+  overflow-wrap: anywhere;
   border-top: 1px solid var(--background-modifier-border);
   font-size: var(--font-ui-smaller);
   line-height: 15.6px;
   color: var(--text-muted);
-  white-space: nowrap;
+}
+/* Each hint stays whole; in a narrow pane they wrap onto lines of their own, and one wider than the menu wraps inside. */
+.cm-link-suggest-footer > span {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .cm-link-suggest-footer b {
   font-weight: 600;
@@ -532,6 +553,9 @@
 sup.cm-footnote-ref {
   line-height: 0;
 }
+.cm-footnote-keep {
+  white-space: nowrap;
+}
 sup.cm-footnote-ref a.cm-footnote {
   color: var(--text-accent);
   cursor: pointer;
@@ -580,6 +604,22 @@ sup.cm-footnote-ref a.cm-footnote {
 .cm-search.is-replacing [name=toggle-replace] .svg-icon {
   transform: rotate(90deg);
 }
+.cm-editor .cm-panel.cm-search .cm-search-text-button {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: var(--radius-s);
+  color: var(--text-normal);
+  background: var(--interactive-normal);
+  box-shadow: var(--input-shadow);
+  font-size: var(--font-ui-small);
+  cursor: pointer;
+}
+.cm-editor .cm-panel.cm-search .cm-search-text-button:hover {
+  background: var(--interactive-hover);
+}
+.cm-editor .cm-panel.cm-search .cm-search-text-button:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+}
 
 /* Reading view's rhythm (editor/render.ts rhythm): blocks 16px apart however
    many blank lines are between them, 40px above a heading. Headings keep Live
@@ -619,17 +659,19 @@ sup.cm-footnote-ref a.cm-footnote {
 }
 /* CodeMirror's autocomplete list is at least 250px. The empty heading row is not. */
 .cm-editor .cm-tooltip.cm-link-suggest:has(> ul > li.is-empty) {
-  min-width: 94px;
+  min-width: min(94px, var(--link-menu-room, 94px));
 }
 .cm-editor .cm-tooltip.cm-link-suggest:has(> ul > li.is-empty) > ul {
   min-width: 0;
   width: max-content;
+  max-width: 100%;
 }
 .cm-editor .cm-tooltip.cm-link-suggest:has(.mod-link-heading, .mod-link-block)::after {
   content: "↵ to accept";
   display: block;
   box-sizing: border-box;
-  padding: 8px 12px;
+  padding: 8px min(12px, calc(var(--link-menu-room, 96px) / 8));
+  overflow-wrap: anywhere;
   border-top: 1px solid var(--background-modifier-border);
   font-size: var(--font-ui-smaller);
   line-height: 15.6px;

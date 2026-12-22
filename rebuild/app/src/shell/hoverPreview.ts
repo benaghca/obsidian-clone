@@ -21,6 +21,11 @@ import { resolveLink } from "../links/internal";
 import type { Workspace } from "../workspace";
 import { h } from "./dom";
 
+
+/** The editor an element belongs to. CodeMirror's own lookup only knows the editor's lines, marks and widgets, not the
+ *  elements inside a widget (a footnote marker's link), so it starts from the editor's root. */
+const editorOf = (el: Element) => EditorView.findFromDOM(el.closest<HTMLElement>(".cm-editor") ?? (el as HTMLElement));
+
 export function installHoverPreviews(ws: Workspace) {
   type Layer = { key: string; popup: HTMLElement; origin: string | null; source: EditorView; dispose: () => void };
   const layers: Layer[] = [];
@@ -155,7 +160,9 @@ export function installHoverPreviews(ws: Workspace) {
 
   const hoverModifier = (event: { ctrlKey: boolean; metaKey: boolean }) =>
     /Mac|iPhone|iPad/.test(navigator.platform) ? event.metaKey : event.ctrlKey;
-  let pointerX = 0, pointerY = 0, pointerSeen = false, buttons = 0;
+  let pointerX = 0, pointerY = 0, pointerSeen = false, buttons = 0, scrolled = false;
+  // Anything scrolled since the last pointer move (see the move listener below).
+  document.addEventListener("scroll", () => { scrolled = true; }, { capture: true, passive: true });
   const rememberButtons = (event: PointerEvent) => {
     if (event.pointerType !== "mouse" && event.pointerType !== "pen") return;
     buttons = event.buttons;
@@ -179,7 +186,11 @@ export function installHoverPreviews(ws: Workspace) {
       drop(at + 1);
       unpend();
     };
-    document.addEventListener("keydown", (event) => {
+    // On the window, in its capture phase: an app shortcut (Ctrl+O, Ctrl+H) is taken there and stopped
+    // (commands.handleKeydown), so a listener on the document never saw it, and the preview its Ctrl
+    // had started over a link opened behind the quick switcher (S1208 SR). Stopping propagation does
+    // not stop other listeners on the same window.
+    window.addEventListener("keydown", (event) => {
       if (!["Control", "Meta", "Shift", "Alt"].includes(event.key)) close();
     }, { capture: true, signal });
     document.addEventListener("input", close, { capture: true, signal });
@@ -199,7 +210,7 @@ export function installHoverPreviews(ws: Workspace) {
     const inside = layerOf(el);
     const parent = layers[inside] as Layer | undefined;
     const depth = inside + 1;
-    const view = parent ? null : EditorView.findFromDOM(el);
+    const view = parent ? null : editorOf(el);
     const allowed = modified || !!view?.state.facet(readingMode);
     if (!allowed && layers.length <= depth) return leave(depth);
     const fnEl = el.closest<HTMLElement>("[data-fn]");
@@ -271,10 +282,17 @@ export function installHoverPreviews(ws: Workspace) {
 
   document.addEventListener("pointermove", (event) => {
     if (event.pointerType !== "mouse" && event.pointerType !== "pen") return;
+    // After a scroll the engine sends a move at the same spot, for whatever now lies under a still
+    // pointer. Paging through a note must not open the preview of a link that scrolled under it
+    // (S1208 SR). Such a move (same spot, same buttons, no Ctrl, a scroll since the last move) starts
+    // nothing; Ctrl on a still pointer still previews (keydown below), and so does a real move.
+    const still = scrolled && pointerSeen && event.clientX === pointerX && event.clientY === pointerY && event.buttons === buttons && !hoverModifier(event);
+    scrolled = false;
     pointerX = event.clientX;
     pointerY = event.clientY;
     pointerSeen = true;
     buttons = event.buttons;
+    if (still) return;
     // A drag or pan owns the pointer. Don't start a preview under it.
     if (event.buttons && !layers.length && !pending) return;
     const raw = event.target as HTMLElement | null;
@@ -298,7 +316,7 @@ export function installHoverPreviews(ws: Workspace) {
     if (layerOf(el) >= 0) return true;
     const node = el as HTMLElement;
     if (node.closest("[data-href], [data-preview-path], [data-embed-href], [data-fn]")) return true;
-    const view = EditorView.findFromDOM(node);
+    const view = editorOf(node);
     if (!view) return false;
     const pos = view.posAtCoords({ x: pointerX, y: pointerY });
     const found = pos === null ? null : linkAt(view.state, pos);

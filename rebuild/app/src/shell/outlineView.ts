@@ -13,11 +13,13 @@
 
 import { ensureSyntaxTree } from "@codemirror/language";
 import type { Text } from "@codemirror/state";
+import type { EditorView } from "@codemirror/view";
 import { frontmatterField } from "../editor/frontmatter";
 import { type Heading, headingsFromTree, outlineDepths } from "../editor/outline";
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
 import { autoScrollGlyph, icon } from "./icons";
+import { scrollbarHit } from "./scrollbar";
 import { afterPaint, type SideView } from "./sideView";
 
 const IDLE_MS = 300;
@@ -163,19 +165,49 @@ export function createOutlineView(ws: Workspace): SideView {
 
   function jump(i: number) {
     const hd = headings[i];
-    if (hd) ws.jumpTo({ anchor: Math.min(hd.from, ws.view.state.doc.length) });
+    if (!hd) return;
+    ws.jumpTo({ anchor: Math.min(hd.from, ws.view.state.doc.length) }, "start");
   }
 
-  /** The last heading at or above the line at the top of the note. Highlight always; scroll only while auto-scroll is on. */
+  /**
+   * The last heading jumped to (outline click or heading link) while the outline is shown, as long as that jump
+   * stands: its editor and the heading's position. It ends when the caret leaves the heading (any selection
+   * change), when the user scrolls the note themselves (wheel, touch, a scroll key outside the editor and fields,
+   * all three also at the scroll limit; a scrollbar drag or click), when the pane shows another note, and when
+   * the outline is hidden. A scroll the user did not make (CodeMirror keeping its place as line heights settle)
+   * does not end it, and nor does a key the editor or a field takes without moving the caret, or a press on the
+   * note's side padding.
+   */
+  let jumped: { view: EditorView; pos: number } | null = null;
+
+  function endJump() {
+    if (!jumped) return;
+    jumped = null;
+    if (active) requestAnimationFrame(follow);
+  }
+
+  /**
+   * The last heading at or above the line at the top of the note. Highlight always; scroll only while auto-scroll is on.
+   * A heading in the last screenful cannot reach the top: after a jump to one, while the view cannot scroll any
+   * further (or the note has no scroll range at all), that heading is marked instead, when it is on screen.
+   */
   function follow() {
     if (!active || !headings.length) return;
     const view = ws.view;
     // The note scrolls in .view-content. .cm-scroller is overflow: visible, so its scrollTop stays 0.
     const scroller = view.dom.closest<HTMLElement>(".view-content") ?? view.scrollDOM;
-    const docTop = view.documentTop - scroller.getBoundingClientRect().top;
+    const box = scroller.getBoundingClientRect();
+    const docTop = view.documentTop - box.top;
     const pos = docTop >= 0 ? 0 : view.lineBlockAtHeight(-docTop).from;
     let current = 0;
     for (let n = 0; n < headings.length; n++) if (headings[n].from <= pos) current = n;
+    if (jumped && (jumped.view !== view || view.state.selection.main.head !== jumped.pos)) jumped = null;
+    const atEnd = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+    if (jumped && atEnd) {
+      const at = headings.findIndex((hd) => hd.from === jumped!.pos);
+      const top = at > current ? view.lineBlockAt(headings[at].from).top + view.documentTop : NaN;
+      if (top >= box.top - 1 && top < box.bottom) current = at;
+    }
     let marked: HTMLElement | null = null;
     for (const row of list.querySelectorAll<HTMLElement>(".outline-item")) {
       const on = Number(row.dataset.index) === current;
@@ -183,22 +215,85 @@ export function createOutlineView(ws: Workspace): SideView {
       if (on) marked = row;
     }
     if (!followOn || !marked) return;
-    const box = list.getBoundingClientRect();
+    const shown = list.getBoundingClientRect();
     const r = marked.getBoundingClientRect();
-    if (r.top < box.top) list.scrollTop -= box.top - r.top;
-    else if (r.bottom > box.bottom) list.scrollTop += r.bottom - box.bottom;
+    if (r.top < shown.top) list.scrollTop -= shown.top - r.top;
+    else if (r.bottom > shown.bottom) list.scrollTop += r.bottom - shown.bottom;
   }
 
   function watchScroll() {
     const next = active ? ws.view.dom.closest<HTMLElement>(".view-content") ?? ws.view.scrollDOM : null;
     if (next === scroller) return;
     scroller?.removeEventListener("scroll", follow);
+    scroller?.removeEventListener("wheel", endJump);
+    scroller?.removeEventListener("touchmove", endJump);
+    scroller?.removeEventListener("keydown", onKey);
+    scroller?.removeEventListener("pointerdown", onPress);
     scroller = next;
     scroller?.addEventListener("scroll", follow, { passive: true });
+    // The user's own scroll gestures end a jump, even at the scroll limit where the offset does not change.
+    scroller?.addEventListener("wheel", endJump, { passive: true });
+    scroller?.addEventListener("touchmove", endJump, { passive: true });
+    scroller?.addEventListener("keydown", onKey);
+    scroller?.addEventListener("pointerdown", onPress);
+  }
+
+  /** A press on the scroller's scrollbar (a drag or a click on its track) ends a jump; one on its side padding does not. */
+  function onPress(e: PointerEvent) {
+    if (scroller && e.target === scroller && scrollbarHit(scroller, e)) endJump();
+  }
+
+  /** Keys whose default action scrolls the page when the focus is not in a field: what a reader uses to scroll. */
+  const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "]);
+  /** Fields that take these keys for typing, a caret move, a value or a selection of their own (not the
+   *  input types that are only pressed). */
+  const FIELDS = "textarea, select, input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=reset], [type=image], [type=color], [type=file])";
+  /** Controls that Space presses instead of scrolling. */
+  const PRESSED_BY_SPACE =
+    "button, summary, input, [role=button], [role=checkbox], [role=switch], [role=menuitem], [role=tab], [role=option]";
+
+  /**
+   * A key in the note ends the jump when it is a keyboard scroll, judged by what the key means where it was
+   * pressed, not by whether something moved afterwards (a layout correction can move the view at any time, and
+   * a smooth scroll can start late). The key's target is the focused element, and that decides:
+   * - an editing host (the editor in Live Preview or Source, the inline title) or a field such as find: the key
+   *   is the field's. CodeMirror keeps the caret in view, so a key that scrolls there moves the caret, and the
+   *   caret rule decides; a key that moves nothing (Home at the heading's start, typing in find) keeps the jump.
+   *   `isContentEditable` is the element's own state, so a widget CodeMirror draws inside its editable content
+   *   (`contenteditable=false`) is not counted as the editor;
+   * - CodeMirror's content when it is only read (Reading view), the surface itself: a plain scroll key ends the
+   *   jump at once, also at the scroll limit where nothing moves (CodeMirror or the browser does the scrolling,
+   *   so its own `preventDefault` says nothing here);
+   * - anything else is a control: a widget's button or heading inside the note's content (Reading view's Copy,
+   *   the Properties heading), a link. A plain scroll key whose default action is still to come scrolls the
+   *   note, so it ends the jump, however late that scroll lands; not when a handler took the key
+   *   (`defaultPrevented`, as the Properties heading does with Space to fold) or Space presses the control.
+   * Keys with Ctrl, Alt or Meta, Shift other than Shift+Space, and a modifier pressed alone never end it here.
+   * The left and right arrows are left out: a sideways scroll does not change which heading is on screen.
+   */
+  function onKey(e: KeyboardEvent) {
+    if (!jumped || e.isComposing) return;
+    const plain = !e.ctrlKey && !e.altKey && !e.metaKey && (!e.shiftKey || e.key === " ");
+    if (!plain || !SCROLL_KEYS.has(e.key)) return;
+    const target = e.target as HTMLElement;
+    if (target.isContentEditable || target.matches(FIELDS)) return;
+    if (target.matches(".cm-content")) return endJump();
+    if (e.defaultPrevented || (e.key === " " && target.closest(PRESSED_BY_SPACE))) return;
+    endJump();
   }
 
   query.addEventListener("input", paint);
+  // After the jump's scroll (CodeMirror measures and scrolls in the frame the dispatch asked for).
+  ws.onHeadingJump((view, pos) => {
+    if (!active) return;
+    jumped = { view, pos };
+    requestAnimationFrame(follow);
+  });
+  ws.onSelection((view) => {
+    if (jumped && view === jumped.view && view.state.selection.main.head !== jumped.pos) endJump();
+  });
   ws.on((change) => {
+    if (change === "show" || change === "pane") jumped = null;
     if (!active) return;
     watchScroll();
     if (change === "doc") {
@@ -216,6 +311,8 @@ export function createOutlineView(ws: Workspace): SideView {
     setActive(next) {
       if (next === active) return;
       active = next;
+      // Hidden, the outline stops noticing scrolls: a jump made before does not survive it.
+      if (!active) jumped = null;
       watchScroll();
       if (active) {
         shownDoc = null;

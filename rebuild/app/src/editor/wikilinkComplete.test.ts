@@ -1,7 +1,7 @@
-import { Text } from "@codemirror/state";
+import { EditorState, Text } from "@codemirror/state";
 import { markdownLanguage } from "@codemirror/lang-markdown";
 import { expect, test } from "vitest";
-import { linkBlocks } from "./wikilinkComplete";
+import { inCell, inCode, linkBlocks } from "./wikilinkComplete";
 import { embedSection } from "./embeds";
 import { headingPos } from "./headings";
 import { formatLink } from "../links/internal";
@@ -49,4 +49,18 @@ test("heading embeds use the same block-ID and pipe normalization as navigation"
   const text = '# Has id ^keep\n\nFirst.\n\n# Pipe | split\n\nSecond.';
   expect(embedSection(text, 'Has id')?.text).toBe('# Has id ^keep\n\nFirst.');
   expect(embedSection(text, 'Pipe split')?.text).toBe('# Pipe | split\n\nSecond.');
+});
+
+test("a table cell's text is classified with the notes' inline grammar: spans after an HTML tag, links holding a backtick", () => {
+  const code = (text: string, query = "[[") => inCode(EditorState.create({ doc: text, extensions: [inCell.of(true)] }), text.lastIndexOf(query));
+  expect(code("`code[[We`")).toBe(true);
+  expect(code("`code[[We")).toBe(false);
+  expect(code("`draft [[Tick`")).toBe(true);
+  expect(code("<div> `code[[We`")).toBe(true);
+  expect(code("<div> `draft [[Tick`")).toBe(true);
+  expect(code("<div> `draft [[Tick")).toBe(false);
+  expect(code("[[Tick`note]] [[Quo`")).toBe(false);
+  expect(code("[[Budget Plan\\|Bu`d]] [[Quo`")).toBe(false);
+  expect(code("[[Tick`note]] `x [[Quo`")).toBe(true);
+  expect(code("plain [[We")).toBe(false);
 });

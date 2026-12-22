@@ -32,7 +32,8 @@ pub(crate) async fn run<R: Runtime>(
         "open_vault" => {
             let state = arg::<State<'_, AppState>, R>(&message, &acl, "open_vault", "state")?;
             let path = arg::<String, R>(&message, &acl, "open_vault", "path")?;
-            settle(open_vault(ticket, state, path).await)
+            let exact = arg::<Option<bool>, R>(&message, &acl, "open_vault", "exact")?;
+            settle(open_vault(ticket, state, path, exact).await)
         }
         "create_vault" => {
             let state = arg::<State<'_, AppState>, R>(&message, &acl, "create_vault", "state")?;

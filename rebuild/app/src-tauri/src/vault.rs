@@ -457,10 +457,27 @@ fn open_for_bytes(path: &Path) -> std::io::Result<fs::File> {
 
 impl Vault {
     pub fn open(root: PathBuf) -> Result<Self, String> {
+        Self::open_expecting(root, None)
+    }
+
+    /// `open`, but when `expect` is given (S1208 SI review r10: a folder Create just made, by its
+    /// real path), a root that now resolves anywhere else is refused before any sweep or recovery.
+    pub fn open_expecting(root: PathBuf, expect: Option<&Path>) -> Result<Self, String> {
         if !root.is_dir() {
             return Err(format!("not a folder: {}", root.display()));
         }
+        // S1208 SF review r1: resolved through fsutil::canonical, so on Windows the root is the plain
+        // form wherever that names the same place (main's checks below then use that form).
         let root = fsutil::canonical(&root).map_err(|e| e.to_string())?;
+        // S1208 SI review r8: the root is named as text (VaultInfo, config.json), so a real path
+        // that is not valid Unicode is refused here, on this one resolution, before any sweep,
+        // recovery or scan touches it.
+        if root.to_str().is_none() {
+            return Err(format!("Grove cannot open a folder whose path is not valid Unicode: {}", root.display()));
+        }
+        if let Some(expect) = expect.filter(|expect| *expect != root) {
+            return Err(format!("the new folder {} now resolves to {}; nothing was opened", expect.display(), root.display()));
+        }
         if let Err(error) = fsutil::sweep_temps(&root) {
             eprintln!("Could not clean abandoned Grove temp files: {error}");
         }

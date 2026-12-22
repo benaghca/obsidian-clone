@@ -4,7 +4,7 @@ import type { EditorView, ViewUpdate } from "@codemirror/view";
 import type { MarkdownParser } from "@lezer/markdown";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { editingEmbed, MediaWidget, NoteEmbedWidget, PdfWidget, pdfGate, waitingOf } from "./embeds";
-import { checkedTaskText, LivePreview, wordClick } from "./livePreview";
+import { checkedTaskText, definedLabels, LivePreview, wordClick } from "./livePreview";
 import { readingMode } from "./render";
 import { markdownSyntax, Tag, WikiLink } from "./syntax";
 
@@ -94,6 +94,48 @@ test("an audio or video embed is a player, a PDF is the document, and a script s
   expect(pdfs.map((widget) => widget.src)).toEqual(["a.pdf", "a.pdf"]);
   expect(widgets.some((widget) => widget.name === NoteEmbedWidget.name)).toBe(true);
   expect(widgets.some((widget) => widget.src === "run.sh")).toBe(false);
+});
+
+// S1208 SW (SR item 8): with the caret at the start of an embed's line, the line read "!" and a
+// drawn link. Obsidian shows the whole source there, as Grove does from inside the brackets.
+test("a caret on an embed's ! shows the embed's whole source, as one inside its brackets does", () => {
+  const text = "first line\n![[Sourdough]]\nafter line";
+  const embed = text.indexOf("!");
+  for (const caret of [embed, embed + 1, embed + 5, text.indexOf("]]") + 2]) expect(editor(text, caret).shown()).toEqual(["[[", "]]"]);
+  // Off the line, the embed is drawn in place of its source; a link elsewhere is still drawn.
+  expect(editor(text, 0).shown()).toEqual([]);
+  expect(editor("a [[Sourdough]] b", 0).shown()).toEqual([]);
+});
+
+// S1208 SW: "[draft] text", "[x]" and a callout's "[!note]" being edited were drawn as links (teal);
+// Obsidian shows a bracketed word with no definition in the note as text.
+test("a bracketed word with no definition is text; a defined or full reference link, and an inline link, stay links", () => {
+  // The links drawn on the first line (a definition's own URL, further down, is styled too).
+  const linked = (text: string, caret = text.length) => {
+    const { lp, view } = editor(text, caret);
+    const out: string[] = [];
+    lp.decorations.between(0, view.state.doc.line(1).to, (from, to, d) => void (/\bcm-link\b/.test(d.spec.class ?? "") && out.push(view.state.sliceDoc(from, to))));
+    return out;
+  };
+  expect(linked("[draft] text and [x] here\n")).toEqual([]);
+  expect(linked("> [!note] Key idea\n> Body.\n", 15)).toEqual([]);
+  expect(linked("See [Ref] here.\n\n[ref]: https://example.com\n")).toEqual(["Ref"]);
+  expect(linked("See [text][label] here.\n")).toEqual(["text"]);
+  expect(linked("See [site](https://example.com) here.\n")).toEqual(["site"]);
+  // SW review r1: the definitions are the parser's. One in a quote or a list defines the label; one in a
+  // code block is a sample and does not. Labels match whatever their case and spacing.
+  expect(linked("See [ref] here.\n\n> [ref]: https://example.com\n")).toEqual(["ref"]);
+  expect(linked("See [ref] here.\n\n- item\n\n  [ref]: https://example.com\n")).toEqual(["ref"]);
+  expect(linked("See [ref] here.\n\n```\n[ref]: https://example.com\n```\n")).toEqual([]);
+  expect(linked("See [ref] here.\n\n    [ref]: https://example.com\n")).toEqual([]);
+  expect(linked("See [My  Ref] here.\n\n[my ref]: https://example.com\n")).toEqual(["My  Ref"]);
+  // Read once per parse: a caret move keeps the labels found, an edit reads them again.
+  const state = EditorState.create({ doc: "See [ref].\n\n[ref]: https://example.com\n", extensions: [markdownSyntax] });
+  const moved = state.update({ selection: { anchor: 3 } }).state;
+  expect(definedLabels(moved)).toBe(definedLabels(state));
+  expect([...definedLabels(state)]).toEqual(["ref"]);
+  const edited = state.update({ changes: { from: 0, insert: "x" } }).state;
+  expect(definedLabels(edited)).not.toBe(definedLabels(state));
 });
 
 test("the PDF embeds a paste writes are the ones Live Preview draws as PDFs, by its own parse", () => {

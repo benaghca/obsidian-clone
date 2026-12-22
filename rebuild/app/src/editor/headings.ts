@@ -8,6 +8,9 @@ export const headingLabel = (text: string) => text.replace(/^#{1,6}[ \t]*/, "").
 /** Obsidian drops pipes and collapses spaces in heading link targets. */
 export const headingTarget = (text: string) => text.replace(/\|/g, "").replace(/\s+/g, " ").trim();
 
+/** Whether a link's "#..." target names a block ("^id", or "A#^id") rather than a heading. */
+export const isBlockTarget = (heading: string) => headingTarget(heading.split("#").pop()!).startsWith("^");
+
 /**
  * Start of the first heading line whose text matches (case-insensitively);
  * "A#B" means B. For "^id", the block carrying an inline or standalone ID.
@@ -18,7 +21,7 @@ export const headingTarget = (text: string) => text.replace(/\|/g, "").replace(/
 export function headingPos(doc: Text, heading: string): number | null {
   const want = headingTarget(heading.split("#").pop()!).toLowerCase();
   if (!want || want === "^") return null;
-  if (want.startsWith("^")) return blockPos(doc, want);
+  if (isBlockTarget(heading)) return blockPos(doc, want);
   let pos = 0;
   for (const text of doc.iterLines()) {
     if (text.startsWith("#")) {

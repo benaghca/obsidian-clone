@@ -4,6 +4,7 @@ import { writeAttachments } from "../editor/saveAttachments";
 import { createNoteState } from "../editor/editor";
 import { IMAGE_EXT } from "../editor/embeds";
 import type { EditorHost } from "../editor/host";
+import { cellMenuShown, noteMenuShown } from "../editor/wikilinkComplete";
 import { loneWebUrl } from "../links/external";
 import { noteName, parentDir } from "../paths";
 import { confirmDialog } from "../shell/confirm";
@@ -259,6 +260,13 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
   return { connect, reset, addItems, boardMenu, createMenu, dispose() { gone = true; reset(); cancelDrag?.(); toolbar.remove(); document.removeEventListener("click", menuClick, true); window.removeEventListener("grove:explorer-drag", explorerDrag); el.removeEventListener("click", click, true); el.removeEventListener("dblclick", doubleClick); el.removeEventListener("dblclick", controlDouble, true); } };
 }
 
+function escapeGoesToMenu(target: EventTarget | null): boolean {
+  const dom = (target as Element | null)?.closest?.<HTMLElement>(".cm-editor");
+  const editor = dom && EditorView.findFromDOM(dom);
+  if (!editor) return false;
+  return editor.dom.classList.contains("cm-table-cell") ? cellMenuShown(editor) : noteMenuShown(editor);
+}
+
 // A temporary note editor owns only the card's Markdown, never a vault note.
 export function editTextCard(card: HTMLElement, content: HTMLElement, text: string, host: EditorHost,
   changed: (text: string) => void, finished: (paint: boolean) => void) {
@@ -273,7 +281,10 @@ export function editTextCard(card: HTMLElement, content: HTMLElement, text: stri
     EditorView.updateListener.of(update => { if (update.docChanged) changed(update.state.doc.toString()); }),
   ] }) });
   view.dom.addEventListener("keydown", e => {
-    if (e.key !== "Escape") return;
+    // A completion menu takes the first Escape; the card ends with the next. Which menu is the one the editor under
+    // the keystroke will itself close: a table cell's own menu while it shows (it leaves the cell otherwise), the
+    // note editor's while it is open.
+    if (e.key !== "Escape" || escapeGoesToMenu(e.target)) return;
     e.preventDefault(); e.stopPropagation(); stop(); card.closest<HTMLElement>(".canvas-view")?.focus();
   }, { capture: true, signal: events.signal });
   document.addEventListener("pointerdown", e => { if (!card.contains(e.target as Node) && !isCardControl(e.target)) stop(); }, { capture: true, signal: events.signal });
