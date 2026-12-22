@@ -283,6 +283,19 @@
   min-height: 31.5px;
   line-height: 19.5px;
 }
+/* The menu is no wider than its pane: in a narrow split a long name wraps onto a second line, as in Obsidian, instead
+   of being cut at the menu's edge. A heading or alias row keeps its one-line height and ends the name in an ellipsis. */
+.cm-editor .cm-tooltip.cm-link-suggest > ul > li .cm-completionLabel {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.cm-editor .cm-tooltip.cm-link-suggest > ul > li:is(.mod-link-heading, .mod-link-alias) .cm-completionLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .cm-editor .cm-tooltip.cm-link-suggest > ul > li.mod-link-heading {
   height: 31.5px;
 }
