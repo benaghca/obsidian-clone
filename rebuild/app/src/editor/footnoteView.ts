@@ -8,7 +8,7 @@
 // frame so a nested [^id] keeps the note's number.
 
 import { syntaxTree } from "@codemirror/language";
-import { EditorState, StateField, type Range } from "@codemirror/state";
+import { EditorState, StateField, type Range, type Text } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
 import { h } from "../shell/dom";
 import {
@@ -458,6 +458,113 @@ function goBack(view: EditorView, n: number, ordinal: number, scope: ParentNode 
 
 const formatting = Decoration.mark({ class: "cm-formatting" });
 const defLabel = Decoration.mark({ class: "cm-footnote-def" });
+const BREAKS_ANYWHERE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+const keepTogether = Decoration.mark({ class: "cm-footnote-keep", inclusiveEnd: true });
+
+const graphemes = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+/** Whether the scan uses `Intl.Segmenter` (the tests turn it off to check the fallback). */
+export const scan = { native: true };
+
+/** Letters, numbers, punctuation, symbols and spaces (not line breaks: CR LF is one cluster). */
+const BASE = /[\p{L}\p{N}\p{P}\p{S}\p{Zs}\t]/u;
+/** Characters that never start a cluster of their own after a base: marks, joiners, variation selectors, skin tones, tags,
+ *  and the letters that act as spacing marks (Thai and Lao sara am, halfwidth voiced marks) or conjoining jamo. */
+const CONTINUES = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u0e33\u0eb3\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/u;
+/** Marks, joiners and skin tones: what can sit between the parts of a conjunct or an emoji ZWJ sequence. */
+const MARK = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u200c\u200d]/u;
+/** Characters no context can join to a mark or a joiner before them: not a consonant of a script that forms conjuncts, not a
+ *  pictograph. Letters of these scripts, ASCII and spaces. */
+const AFTER_MARK = /[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Armenian}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\x20-\x7e\p{Zs}]/u;
+/** Whether the text breaks between two adjacent code points whatever comes before or after them, by the rules alone (the
+ *  fallback without `Intl.Segmenter`). Only the plain cases are proved: a base (a letter, number, punctuation, symbol or
+ *  space, not a Prepend letter, a conjoining jamo or a Hangul syllable, which can join a vowel after it in newer Unicode
+ *  versions) followed by a letter, number, punctuation, symbol or space that does not continue a cluster, two flag halves
+ *  never; and a mark or joiner followed by a letter of a script that forms no conjuncts and is no pictograph. */
+function breaksBetween(a: string, b: string): boolean {
+  if (!BASE.test(b) || CONTINUES.test(b)) return false;
+  if (MARK.test(a)) return AFTER_MARK.test(b);
+  const ca = a.codePointAt(0)!;
+  if (!BASE.test(a) || CONTINUES.test(a) || ca === 0xd4e || (ca >= 0xac00 && ca <= 0xd7a3) || (ca >= 0x10000 && /\p{L}/u.test(a) && !/\p{Script=Han}/u.test(a))) return false;
+  return !(/\p{Regional_Indicator}/u.test(a) && /\p{Regional_Indicator}/u.test(b));
+}
+/** The contexts that can join two code points the segmenter breaks between when they stand alone (UAX #29): a consonant and
+ *  a virama before a mark or joiner and a consonant (an Indic conjunct, GB9c), and a pictograph before a joiner and a
+ *  pictograph (an emoji ZWJ sequence, GB11). Flag halves are the other rule with context, and it only turns a join into a
+ *  break, so a pair the segmenter joins is never taken for a break. */
+const JOINING = ["\u0915\u094d", "\u{1F469}"];
+function segmentsAt(text: string, at: number): boolean {
+  return graphemes!.segment(text).containing(at)?.index === at;
+}
+/** Whether a boundary falls before `points[i]` whatever came before the window `points` was cut from. With `Intl.Segmenter`
+ *  the segmenter itself is asked. A pair it joins is not a break (flag pairing could make one, from out of sight). The rules
+ *  that look back (GB9c, GB11) reach only through the run of marks and joiners right before `points[i]` and the character
+ *  before that run: when that character is in the window, the segmenter is asked with the real text from it, which is exact
+ *  (`कु` before `क` breaks: no virama). When the run reaches the window's start, the context is out of sight and it is asked
+ *  after each context that could join (JOINING). Without the segmenter `breaksBetween` decides. A lone surrogate (the half of
+ *  a code point the window cut) proves nothing: the segmenter breaks after it, but the text does not. */
+function provedBreak(points: string[], i: number, native: boolean): boolean {
+  const a = points[i - 1], b = points[i];
+  if (!graphemes || !native) return breaksBetween(a, b);
+  if (/\p{Cs}/u.test(a) || /\p{Cs}/u.test(b) || !segmentsAt(a + b, a.length)) return false;
+  let k = i - 1;
+  while (k >= 0 && MARK.test(points[k])) k--;
+  if (k >= 0 && !/\p{Cs}/u.test(points[k])) {
+    const head = points.slice(k, i).join("");
+    return segmentsAt(head + b, head.length);
+  }
+  return JOINING.every((c) => segmentsAt(c + a + b, c.length + a.length));
+}
+/** User-visible characters of a run that starts on a boundary. `Intl.Segmenter` where there is one. Without it (or with
+ *  `native` false, for the tests) a break is made only where `breaksBetween` proves it: clusters can be longer than the real
+ *  ones, never split one. */
+export function splitClusters(text: string, native = true): string[] {
+  if (graphemes && native) return Array.from(graphemes.segment(text), (part) => part.segment);
+  const out: string[] = [];
+  for (const ch of text) {
+    const last = out[out.length - 1];
+    if (last && !breaksBetween([...last].pop()!, ch)) out[out.length - 1] += ch;
+    else out.push(ch);
+  }
+  return out;
+}
+
+/** The word before a marker and the punctuation right after it, so a line never breaks between them and the number
+ *  (the widget's buffers leave a break opportunity on both sides of it). Capped: a long unbroken token may still break.
+ *  The range is made of whole user-visible characters, and where a script breaks between any two of them only the one
+ *  beside the marker belongs to it: the rest of the run can still wrap. When the 400 units before the marker begin mid-line
+ *  they are read from the first place in them that `provedBreak` shows to be a boundary (asked of `Intl.Segmenter`, with the
+ *  window's own text before it where that settles it, where there is one), so a flag, a joined emoji, a conjunct or a base
+ *  with marks is never cut by where the window happens to start; ordinary text, marked or not, restarts within its first few
+ *  characters. A window with no such place (flags or joined emoji alone) gives no mark on the near side. */
+function wordAround(doc: Text, from: number, to: number): { from: number; to: number } | null {
+  const line = doc.lineAt(from);
+  const lo = Math.max(line.from, from - 400);
+  let text = doc.sliceString(lo, from);
+  if (lo > line.from) {
+    const points = Array.from(text);
+    let at = -1, units = 0;
+    for (let i = 1; i < points.length && at < 0; i++) { units += points[i - 1].length; if (provedBreak(points, i, scan.native)) at = units; }
+    text = at < 0 ? "" : text.slice(at);
+  }
+  const before = splitClusters(text, scan.native);
+  const after = splitClusters(doc.sliceString(to, Math.min(line.to, to + 100)), scan.native);
+  // The window can cut a cluster at its far end: that one is not used.
+  if (to + 100 < line.to) after.pop();
+  let start = before.length, behind = 0, end = 0;
+  for (let n = 0; start > 0 && n < 24; n++) {
+    const c = before[start - 1], breaks = BREAKS_ANYWHERE.test(c);
+    if (/^\s/.test(c) || (breaks && n > 0)) break;
+    start--;
+    behind += c.length;
+    if (breaks) break;
+  }
+  for (let n = 0; end < after.length && n < 12; n++) {
+    if (/^\s/.test(after[end]) || BREAKS_ANYWHERE.test(after[end])) break;
+    end++;
+  }
+  const ahead = after.slice(0, end).join("").length;
+  return behind || ahead ? { from: from - behind, to: to + ahead } : null;
+}
 const defHide = Decoration.replace({ block: true });
 
 class FootnoteRefWidget extends WidgetType {
@@ -701,7 +808,11 @@ export function footnoteDecorations(
       const note = noteByNumber(index, ref.n);
       if (!note) continue;
       if (!active && reveal(ref.from, ref.to)) out.push(formatting.range(ref.from, ref.to));
-      else out.push(Decoration.replace({ widget: new FootnoteRefWidget(ref.n, ref.ordinal, { body: note.body, index, note }, sig, embedded) }).range(ref.from, ref.to));
+      else {
+        const keep = wordAround(state.doc, ref.from, ref.to);
+        if (keep) out.push(keepTogether.range(keep.from, keep.to));
+        out.push(Decoration.replace({ widget: new FootnoteRefWidget(ref.n, ref.ordinal, { body: note.body, index, note }, sig, embedded) }).range(ref.from, ref.to));
+      }
     }
   }
   if (dim) {

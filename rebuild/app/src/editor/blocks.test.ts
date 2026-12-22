@@ -15,7 +15,7 @@ test("margin clicks use the pointer's line, while clicks below the document reac
   for (const [y, anchor] of [[40, 12], [120, 100]]) {
     editAt(view as unknown as EditorView, { x: 8, y });
     expect(view.posAtCoords).toHaveBeenLastCalledWith({ x: 8, y }, false);
-    expect(view.dispatch).toHaveBeenLastCalledWith({ selection: { anchor }, scrollIntoView: true });
+    expect(view.dispatch).toHaveBeenLastCalledWith({ selection: { anchor }, scrollIntoView: true, userEvent: "select.pointer" });
   }
   expect(view.focus).toHaveBeenCalledTimes(2);
 });
