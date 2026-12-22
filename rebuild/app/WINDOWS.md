@@ -450,7 +450,8 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     from its capture on, or the newest snapshot, already holds takes no place of its own, since
     promoting it adds no entry; one that cannot be compared is not counted either. For an
     older pending version with only a due time, its capture is taken as promotion takes it (the
-    due time less the interval).
+    due time less the interval), while the budget still removes it before any snapshot, as
+    before this port. Its times are read once per walk; one that cannot be read leaves it apart.
     None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
     logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those
     as snapshots when they are text, otherwise as damaged files.

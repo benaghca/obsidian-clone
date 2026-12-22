@@ -2462,21 +2462,35 @@ fn counted_len(root: &Path, dir: &Dir, name: &str) -> Option<u64> {
 
 #[cfg(not(windows))]
 fn pending_captured(dir: &Dir, interval_ms: u64) -> Result<Option<u64>, String> {
+    Ok(pending_dating(dir, interval_ms)?.map(|dating| dating.captured))
+}
+
+/// Linux: what dates `dir`'s pending body, from one read of the record that applies (S1208 SF
+/// review r45), so no two answers about it can come from different reads.
+#[cfg(not(windows))]
+struct Dating {
+    /// The capture: its record, or for an older body with only a due time, the due time less the
+    /// interval (the due time itself when the interval is zero).
+    captured: u64,
+    /// Where the budget sorts the body: its capture record, or 0 when it has none, as on the
+    /// round base, so an older body with only a due time goes first.
+    sort_key: u64,
+}
+
+#[cfg(not(windows))]
+fn pending_dating(dir: &Dir, interval_ms: u64) -> Result<Option<Dating>, String> {
     // Only a capture record that is absent falls back to the due time (S1208 SF review r21): one
     // that is there but cannot be read, or holds no number, is an error, so no other record can
     // date the body. Callers then leave it alone: expiry keeps it, the budget keeps it apart.
     if let Some(text) = read_file_opt(dir, "pending.at")? {
-        return text.trim().parse::<u64>().map(Some).map_err(|_| "a pending capture time holds no number".to_string());
+        let at = text.trim().parse::<u64>().map_err(|_| "a pending capture time holds no number".to_string())?;
+        return Ok(Some(Dating { captured: at, sort_key: at }));
     }
-    // Older pending files stored only the due time. The capture is due minus
-    // the interval, or the due time itself when the interval is zero.
+    // Older pending files stored only the due time.
     let Some(due) = read_clock_file(dir, "pending.due")? else {
         return Ok(None);
     };
-    if interval_ms == 0 {
-        return Ok(Some(due));
-    }
-    Ok(Some(due.saturating_sub(interval_ms)))
+    Ok(Some(Dating { captured: due.saturating_sub(interval_ms), sort_key: 0 }))
 }
 
 /// Linux (S1208 SF review r15, r16): whether `label` is a file only a Windows build writes, which a
@@ -3040,16 +3054,21 @@ fn account_tree(dir: &Dir, rel: &str, out: &mut Vec<Charge>, interval_ms: u64) -
         // A body with no capture time that can be read is kept apart from the budget until
         // promotion keeps it whole (S1208 SF review r20 to r22): nothing dates it, so nothing may
         // evict it.
-        let (id, kind) = match pending_captured(dir, 0).ok().flatten() {
-            Some(id) if mark_state(dir) == Ok(false) => (id, ChargeKind::Pending),
-            _ => (u64::MAX, ChargeKind::Leftover),
+        // Review r45: its sort key and its capture come from one read ([`pending_dating`]); a
+        // read that fails leaves it apart. A body with only a due time sorts first (key 0), as
+        // on the round base.
+        #[cfg(test)]
+        crate::fsutil::fire_step("pending-accounted", Path::new(""));
+        let (dating, kind) = match pending_dating(dir, interval_ms).ok().flatten() {
+            Some(dating) if mark_state(dir) == Ok(false) => (Some(dating), ChargeKind::Pending),
+            _ => (None, ChargeKind::Leftover),
         };
-        // A dated body a snapshot already stands for takes no place of its own (review r43). The
-        // sort key stays the due time for a body with no capture record, as on main; whether a
-        // snapshot stands for it is judged from the capture promotion infers (review r44).
-        let inferred = pending_captured(dir, interval_ms).ok().flatten().unwrap_or(id);
-        if kind != ChargeKind::Pending || !represented(dir, inferred, bytes, &own) {
-            out.push(Charge { rel: rel.to_string(), id, bytes, kind });
+        // A dated body a snapshot already stands for takes no place of its own (review r43),
+        // judged from the capture promotion infers (review r44).
+        match dating {
+            Some(dating) if represented(dir, dating.captured, bytes, &own) => {}
+            Some(dating) => out.push(Charge { rel: rel.to_string(), id: dating.sort_key, bytes, kind }),
+            None => out.push(Charge { rel: rel.to_string(), id: u64::MAX, bytes, kind }),
         }
     }
     Ok(())
@@ -3668,6 +3687,10 @@ fn read_file(dir: &Dir, name: &str) -> Result<String, String> {
 }
 
 fn read_file_opt(dir: &Dir, name: &str) -> Result<Option<String>, String> {
+    #[cfg(all(test, not(windows)))]
+    if fault_once(OsStr::new(name), true) {
+        return Err(format!("{name} could not be read (a test fault)"));
+    }
     match dir.classify(OsStr::new(name)) {
         Err(err) if is_missing(&err) => Ok(None),
         Err(err) => Err(map_io(err)),
@@ -8522,18 +8545,26 @@ mod tests {
         }
     }
 
-    /// S1208 SF review r44 (Linux): an older pending body with only a due time (1900, interval 500,
-    /// so promotion infers its capture as 1400) holding "old", beside 1100 "other", 1400 "old" and
-    /// 1500 "new" (the newest), with room for three entries. 1400 stands for it, though it is not
-    /// the newest and comes before the due time: maintenance with recording off at 1950, or a
-    /// preserve of A.md with "new", never evicts 1100 for it, and the next enabled pass at 1960
-    /// leaves the three snapshots and no pending body. In the control, the only "old" (1300) comes
-    /// before the inferred capture and is not the newest: promotion would list the body again, so
-    /// it is charged, and 1100 goes for it.
+    /// S1208 SF review r44, r45 (Linux): an older pending body with only a due time (1900, interval
+    /// 500, so promotion infers its capture as 1400) holding "old", beside 1100 "other", 1400 "old"
+    /// and 1500 "new" (the newest), with room for three entries. 1400 stands for it, though it is
+    /// not the newest and comes before the due time: maintenance with recording off at 1950, or a
+    /// preserve of A.md with "new", never evicts 1100 for it; nor does such maintenance when the
+    /// accounting's read of the due time fails (review r45: the body is then left apart). The next
+    /// enabled pass at 1960 leaves the three snapshots and no pending body. In the controls, the
+    /// only "old" (1300) comes before the inferred capture and is not the newest, so the body,
+    /// "old" or a distinct "dis", is charged; with no capture record it sorts first (review r45,
+    /// as on the round base), so it, not 1100, goes.
     #[cfg(not(windows))]
     #[test]
     fn a_due_only_pending_body_a_snapshot_holds_is_never_charged_twice_on_linux() {
-        for (case, snap) in [("off", "1400.snap"), ("preserve", "1400.snap"), ("off", "1300.snap")] {
+        for (case, snap, body) in [
+            ("off", "1400.snap", "old\n"),
+            ("preserve", "1400.snap", "old\n"),
+            ("read-fault", "1400.snap", "old\n"),
+            ("off", "1300.snap", "old\n"),
+            ("off", "1300.snap", "dis\n"),
+        ] {
             let vault = tmp_dir("fr-dueonly-v");
             let hist = tmp_dir("fr-dueonly-h");
             let store = Store::at(hist.path.clone(), vault.path.clone());
@@ -8543,22 +8574,32 @@ mod tests {
             fs::write(folder.join(snap), "old\n").unwrap();
             fs::write(folder.join("1500.snap"), "new\n").unwrap();
             fs::write(folder.join("clock"), "1500").unwrap();
-            fs::write(folder.join("pending.snap"), "old\n").unwrap();
+            fs::write(folder.join("pending.snap"), body).unwrap();
             fs::write(folder.join("pending.due"), "1900").unwrap();
             let policy = Policy { interval_ms: 500, max_entries: 3, ..fast() };
+            let off = Policy { enabled: false, ..policy.clone() };
             match case {
-                "off" => maintain(&store, 1950, &Policy { enabled: false, ..policy.clone() }).unwrap(),
-                _ => preserve(&store, "A.md", "new\n", 1950, &policy).unwrap(),
+                "off" => maintain(&store, 1950, &off).unwrap(),
+                "preserve" => preserve(&store, "A.md", "new\n", 1950, &policy).unwrap(),
+                _ => {
+                    crate::fsutil::on_step("pending-accounted", Some(Box::new(|_| fail_once_here(&[("pending.due", true)]))));
+                    let result = maintain(&store, 1950, &off);
+                    crate::fsutil::on_step("pending-accounted", None);
+                    let unused = ONCE_FAULTS.with(|once| once.borrow().len());
+                    fail_once_here(&[]);
+                    result.unwrap();
+                    assert_eq!(unused, 0, "the accounting's read of the due time never failed");
+                }
             }
-            let label = format!("{case} {snap}");
+            let label = format!("{case} {snap} {body:?}");
             let all = files_under(&hist.path);
-            assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "old\n", "{label}: {all:?}");
-            assert_eq!(snapshots_holding(&folder, "new\n"), vec![1500], "{label}: {all:?}");
             if snap == "1300.snap" {
-                assert!(snapshots_holding(&folder, "other\n").is_empty(), "{label}: {all:?}");
+                assert!(!folder.join("pending.snap").exists(), "{label}: {all:?}");
+                assert_eq!(snap_ids_in(&folder), vec![1100, 1300, 1500], "{label}: {all:?}");
                 continue;
             }
-            assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{label}: {all:?}");
+            assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "old\n", "{label}: {all:?}");
+            assert_eq!(snap_ids_in(&folder), vec![1100, 1400, 1500], "{label}: {all:?}");
             maintain(&store, 1960, &policy).unwrap();
             let all = files_under(&hist.path);
             assert!(!folder.join("pending.snap").exists(), "{label}: {all:?}");

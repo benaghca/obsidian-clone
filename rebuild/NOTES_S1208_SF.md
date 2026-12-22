@@ -4915,7 +4915,80 @@ newest. Promotion would list it again, so it is charged, and 1100 is evicted.
 - The `WINDOWS.md` cleanup stays open, to keep the patch small. One sentence is added for the
   inferred capture.
 
+## Review r45 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r45.md` (static, of bde41dac). No blocker,
+two should-fix, one nit. Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 416 passed, 0 failed, 7 ignored; 423 test names, the same as r44's; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Should-fix 1: distinct due-only versions displaced different history than the round base (Linux)
+
+On the round base (dbcbdbfb), the budget sorts a pending body by its `pending.at` alone, and by 0
+when that record is absent. So an older body with only a due time is removed before any snapshot.
+Since an earlier round, Linux accounting has used `pending_captured(dir, 0)`, the due time, as the
+key. A distinct due-only body then sorted after 1100, and 1100 was removed instead. The r44 notes
+and comment wrongly called that order main's.
+
+Now a valid due-only body sorts at 0 again, as on the base. Its inferred capture (the due time
+less the interval) is kept apart and used only to tell whether a snapshot stands for it. A body
+that cannot be dated, or is marked, stays a Leftover, never charged or removed.
+
+### Should-fix 2: a failed second read of the due time could reproduce the r44 eviction (Linux)
+
+Accounting read the records twice: once to tell whether the body is dated, once for the inferred
+capture. If the second read failed, it silently fell back to the due time, and the duplicate was
+charged.
+
+Now `pending_dating` reads the record that applies once (`pending.at`, or else `pending.due`) and
+returns both answers, `captured` and `sort_key`. `pending_captured` is built on it, so promotion,
+expiry and accounting share one parse rule. A read that fails leaves the body apart.
+
+### Tests
+
+Test (Linux, run): `a_due_only_pending_body_a_snapshot_holds_is_never_charged_twice_on_linux` (the
+r44 fixture: 1100 "other", 1400 "old", 1500 "new", pending "old" due 1900, interval 500, cap 3)
+now has five cases:
+- maintenance with recording off, and a preserve of A.md "new": 1100, 1400 and 1500 survive, as
+  before.
+- **read fault** (new): maintenance with recording off, with a one-shot read fault on
+  `pending.due` armed at a new test step `pending-accounted`, just before accounting reads the
+  body's dating. The test asserts the fault was used up. The body is left apart, and 1100, 1400
+  and 1500 survive. The enabled pass at 1960 then clears the body and keeps the three snapshots.
+- **controls** (updated): the only "old" is 1300 (before the inferred capture, not the newest),
+  with pending "old" or a distinct "dis". The body is charged, sorts first, and is the one
+  removed; 1100, 1300 and 1500 all survive. r44's control asserted the opposite.
+
+To support the read-fault case, `read_file_opt` honours the one-shot read faults in tests. No
+other test changed.
+
+### Nit
+
+The `WINDOWS.md` reorganisation stays open, to keep the patch small. Its r44 sentence now says a
+due-only version is still removed before any snapshot, and that its times are read once per walk,
+with an unreadable one left apart.
+
+### Checks
+
+The first Linux run passed (416) before the "fault was used up" assertion was added. All checks
+were then run again, and those results are above.
+
 ## Line counts
+
+Review r45 commit against bde41dac (`git diff --numstat bde41dac -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 2 | 1 |
+| `src-tauri/src/history.rs` (tests included) | 74 | 33 |
+| **total** | **76** | **34** |
+
+Net +42 for r45 (one read dates a pending body for the budget; a due-only body sorts first again, as on the round base; one test reworked), plus this notes file.
 
 Review r44 commit against e6de3f8a (`git diff --numstat e6de3f8a -- rebuild/app`):
 
