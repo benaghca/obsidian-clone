@@ -201,7 +201,7 @@ App code for the whole round, against ab4fb385: +73 / −9, net +64. This replac
 **Checks, through gheavy**
 - On c0e189da the new unit test and the Tab, Enter, added-cell and menu cases fail.
 - On this branch tsc is clean, all of vitest passes (2317 tests), and test-s1208-sw, test-table-links, test-s1208-su, test-s1208-ss, test-r20-bugs and test-embed-typing pass.
-- test-s1208-sy passed every keyboard case, then stopped at the menu case's setup: its note began with the callout, so the caret opened in it and the table was not drawn. The test note now starts with a line of text. The rerun after that change is pending.
+- test-s1208-sy passed every keyboard case, then stopped at the menu case's setup: its note began with the callout, so the caret opened in it and the table was not drawn. The test note now starts with a line of text. The top-level menu case now right-clicks the cell itself. Rerun after both test changes: all 147 checks pass.
 - The full `npm test` was not run again.
 
 **Real app** (WebKitGTK, real clicks and keys): Tab, Shift+Tab, Enter and undo on a populated and an added cell kept the callout intact. The menu was not tried there.

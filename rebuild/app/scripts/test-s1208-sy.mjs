@@ -211,7 +211,7 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
     const two = () => run(() => { const td = [...document.querySelectorAll('.workspace-tabs.mod-active td')].find((td) => td.textContent.trim() === '2'); if (!td) return null; const r = td.getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; });
     check(await until(async () => !!(await two())), `${name}: the table is drawn`);
     await click(await two()); await sleep(300);
-    const caret = await run(() => { const r = ws.view.coordsAtPos(ws.view.state.selection.main.head); return { x: Math.round(r.left + 2), y: Math.round((r.top + r.bottom) / 2) }; });
+    const caret = offered ? await two() : await run(() => { const r = ws.view.coordsAtPos(ws.view.state.selection.main.head); return { x: Math.round(r.left + 2), y: Math.round((r.top + r.bottom) / 2) }; });
     await click(caret, 'right'); await sleep(300);
     const items = await run(() => [...document.querySelectorAll('.menu .menu-item')].map((i) => i.textContent.trim()));
     check(items.length > 0 && items.includes('Row') === offered, `${name}: the menu ${offered ? 'has' : 'leaves out'} the table's Row actions (${JSON.stringify(items)})`);
