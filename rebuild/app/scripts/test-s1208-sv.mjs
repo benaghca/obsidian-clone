@@ -81,6 +81,11 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
     await api.createNote('r6pic.png', 'a picture');
     await api.createNote('r6pic2.png', 'another picture');
     await api.createNote('R6/Gallery.md', 'A: ![shot](r6pic.png)\n\nB: ![[r6pic2.png|200]]\n');
+    await api.createNote('r7pic.png', 'a picture');
+    await api.createNote('r7b.png', 'another picture');
+    await api.createNote('r7gone.png', 'a third picture');
+    await api.createFolder('R7Art');
+    await api.createNote('R7/Gallery.md', 'Moved: ![[../r7pic.png|200]]\n\nControl: ![[../r7b.png|120]]\n\nGone: ![[r7gone.png|90]]\n');
     await api.createNote('SV/Board.canvas', BOARD);
     await ws.vault.refreshFiles();
     await ws.vault.refreshLinks();
@@ -331,6 +336,57 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
   const told9 = await noticed('R6/Gallery.md');
   check(!said9 && asked9 && added9 && told9 && (await r6()) === r6Before && (await exists('r6plan2.png')),
     `B: a note added while Update was asked: the wikilink kept from before is checked, Gallery is left and named (${JSON.stringify({ said9, added9, told9, note: await r6() })})`);
+  await run(() => document.querySelector('.notice-container')?.remove());
+
+  // r7: the vault's list, once the move is in it, is taken as it is. "Move file to..." moves the root "r7pic.png"
+  // into "R7Art"; ![[../r7pic.png|200]] would be written ![[r7pic.png|200]]. With the question open a new root
+  // "r7pic.png" appears, and that is what the link would open (the exact path is tried first). Then "r7gone.png"
+  // is renamed to "r7gone2.png", which is deleted while the question is open: the link would open nothing.
+  // A move of "r7b.png" with nothing new is the control.
+  const r7 = () => run(async () => (await import('/src/api.ts')).api.readNote('R7/Gallery.md'));
+  const moveTo = async (path, folder) => {
+    await reveal(path);
+    await click(row(path), 'right');
+    await until(() => run(() => !!document.querySelector('.menu')));
+    if (!(await clickItem('Move file to...'))) { await closeMenu(); return 'no Move'; }
+    await until(() => run(() => document.activeElement?.classList.contains('prompt-input')));
+    await type(folder);
+    await sleep(200);
+    const picked = await run(() => document.querySelector('.prompt .suggestion-item.is-selected')?.textContent ?? '');
+    await press('Enter');
+    return picked;
+  };
+  const disk = (fn, ...args) => run(async (fn, args) => {
+    const { api } = await import('/src/api.ts');
+    await (fn === 'create' ? api.createNote(args[0], 'a new picture at the old path') : api.deletePath(args[0], true));
+    await ws.vault.refreshFiles();
+    return !!ws.vault.entry(args[0]);
+  }, fn, args);
+  const picked10 = await moveTo('r7b.png', 'R7Art');
+  const asked10 = await until(asking, 40);
+  if (asked10) await click(await center('.modal-container button.mod-cta'));
+  const control = await until(async () => (await r7()).includes('Control: ![[r7b.png|120]]'), 100);
+  check(picked10.includes('R7Art') && asked10 && control && (await exists('R7Art/r7b.png')),
+    `control: "Move file to..." R7Art rewrites ![[../r7b.png|120]] as ![[r7b.png|120]] (${JSON.stringify({ picked10, note: await r7() })})`);
+  await run(() => document.querySelector('.notice-container')?.remove());
+  const r7Before = await r7();
+  const picked11 = await moveTo('r7pic.png', 'R7Art');
+  const asked11 = await until(asking, 40);
+  const replaced = await disk('create', 'r7pic.png');
+  await sleep(300);
+  if (asked11) await click(await center('.modal-container button.mod-cta'));
+  const told11 = await noticed('R7/Gallery.md');
+  check(picked11.includes('R7Art') && asked11 && replaced && told11 && (await r7()) === r7Before && (await exists('R7Art/r7pic.png')),
+    `a new file at the old path while Update was asked: Gallery is left and named (${JSON.stringify({ picked11, replaced, told11, note: await r7() })})`);
+  await run(() => document.querySelector('.notice-container')?.remove());
+  const said12 = await refusedRename('r7gone.png', 'r7gone2.png');
+  const asked12 = await until(asking, 40);
+  const stillThere = await disk('delete', 'r7gone2.png');
+  await sleep(300);
+  if (asked12) await click(await center('.modal-container button.mod-cta'));
+  const told12 = await noticed('R7/Gallery.md');
+  check(!said12 && asked12 && !stillThere && told12 && (await r7()) === r7Before,
+    `the destination deleted while Update was asked: Gallery is left and named (${JSON.stringify({ said12, stillThere, told12, note: await r7() })})`);
   await run(() => document.querySelector('.notice-container')?.remove());
 
   // ---- 3. Ctrl+A on a board.

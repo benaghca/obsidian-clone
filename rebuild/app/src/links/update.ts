@@ -144,22 +144,12 @@ export async function updateLinks(
   const label = `the links to “${noteName(to)}”`;
   const missed: string[] = [];
   let untrack = ask ? null : trackWork(label);
-  // What a written link is checked against: the vault's files as they are now, so a file added
-  // while the question is open counts (S1208 SV review r6), with this move's files at their new
-  // paths and not their old ones in case that list has not caught up with the move. Old links
-  // still resolve in `before`. One array while neither changes, so the lookup indexes it once.
-  let checked: { live: readonly NoteRef[]; size: number; generation: number; files: NoteLike[] } | null = null;
-  const checkFiles = (): NoteLike[] => {
-    const live = ws.vault.fileRefs?.();
-    if (!live) return filesAfter;
-    if (checked?.live === live && checked.size === live.length && checked.generation === generation) return checked.files;
-    const gone = new Set(pairs.map((p) => p.old));
-    for (const p of pairs) gone.delete(p.now);
-    const have = new Set(live.map((f) => f.path));
-    const files = [...live.filter((f) => !gone.has(f.path)), ...pairs.filter((p) => !have.has(p.now)).map((p) => ({ name: noteName(p.now), path: p.now }))];
-    checked = { live, size: live.length, generation, files };
-    return files;
-  };
+  // What a written link is checked against: the vault's files as Grove has them now. The move is
+  // in that list before the update starts (fileOps awaits `followMove`), and a later move settles
+  // before any write, so it is taken as it is: a file added since counts, one at an old path
+  // included, and a destination that is gone fails (S1208 SV review r6, r7). Old links still
+  // resolve in `before`. A workspace without the list (unit tests) uses the projection.
+  const checkFiles = (): NoteLike[] => ws.vault.fileRefs?.() ?? filesAfter;
   /** Whether a link the note's last rewrite writes would open another file, or none, among the files now. */
   const unsafe = (n: Source) => {
     const files = checkFiles();

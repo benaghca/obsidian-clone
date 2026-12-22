@@ -658,3 +658,73 @@ Net line change for r6: app code +35 −10. Tests: +93 −1.
 - **Stopped, each by pid:** Grove (`session.sh quit`), sway and vinput (`session.sh down`), and Vite (pid 866073, cwd checked).
 - **A slip of mine:** the cleanup loop's `pgrep -f` also matched its own shell, whose cwd was the app folder, so it signalled that shell, which ended the command. No other process was touched. Port 1490 is free.
 - **Scratch** is in `/tmp/grove-s1208-sv-*`: the vaults `r6vault`, `r6a-pristine` and `r6b-pristine`, and the shots in `/tmp/grove-s1208-sv-shots`.
+
+## Review r7 fixes
+
+The review (`REVIEW_SV_r7.md`) found one should-fix.
+
+### 1. A file at the old path, or a destination gone, while "Update links?" is open (should-fix)
+
+The r6 check took the vault's live list but always removed this move's old paths and added its new ones. A new file at an old path was hidden, and a destination deleted meanwhile was put back.
+
+**Reproduced first, with real clicks and keys**, on 5a883475's `links/update.ts`, in the private headless sway with the debug app:
+- **Vault C (`/tmp/grove-s1208-sv-r7c-pristine`):** a red root `pic.png`, an empty folder `Art`, and `Gallery.md` with `![[./pic.png|200]]`. The steps:
+  - right-click `pic.png`, then Move file to... (the menu opened at once, `r7-b01`);
+  - type `Art`, which leaves one suggestion, "Art" (`r7-b02`); Enter.
+  - "Update 1 link in 1 file" was asked. A blue `pic.png` was copied into the vault root from the shell. After 4 s the tree showed it (`r7-b04`), and Update was clicked.
+  - Gallery became `![[pic.png|200]]` and showed the **blue** picture, with no notice (`r7-b05`).
+- **Vault D (`r6b-pristine`, Gallery `![[pic.png|200]]`):** right-click `pic.png`, Rename..., Ctrl+A, type `plan.png`, Enter. While asked, `plan.png` was deleted from the shell; after 4 s, Update was clicked.
+  - Gallery became `![[plan.png|200]]`, which shows "“plan.png” could not be found.", with no notice (`r7-b08`, `r7-b09`).
+
+**Fix.** `links/update.ts` +6 −16. The check now takes Grove's installed list (`vault.fileRefs()`) as it is, with no projection:
+- **Why that is safe:** fileOps awaits `followMove` (which installs the moved list) before it calls `fileSettings.renamed` and so `updateLinks`, and r5 already makes a later move settle before any write.
+- **What it means:**
+  - a file at an old path counts;
+  - a destination that is gone makes the link open nothing, so the note is left and named in the failed-notes notice;
+  - old links still resolve against the pre-move snapshot.
+- **In unit tests** a fake vault without `fileRefs` still uses the projection. The r6 per-array cache went with the projection. `indexNotes` already caches per array.
+
+**Real-app re-check** (fixed code, same steps):
+- **C:** Gallery stays `![[./pic.png|200]]`, with the notice "Grove could not update the links to “pic.png” in 1 note: Gallery.md…" (`r7-f02`). The untouched relative link now shows the blue file, the one at the path it names.
+- **D:** Gallery stays `![[pic.png|200]]`, with the notice (`r7-f03`).
+- **Control (C without the new file):** Gallery becomes `![[pic.png|200]]`, no notice, and it shows the red moved picture (`r7-f04`, `r7-f05`).
+- **r6 variant B again** (`plan.png.md` added while asked): Gallery stays as it was, with the notice (`r7-f06`).
+
+**Not done:** Obsidian was not re-run. Refusals write nothing, and the control wrote a plain Obsidian wikilink.
+
+### Regression tests
+
+- **`links/update.test.ts`** (+44). `fileRefs` is replaced while `ask` is open:
+  - The new list has both `Art/pic.png` and a new root `pic.png`. Nothing is written, and `failed` gets `Gallery.md`.
+  - The rename is to `plan.png`, and the new list lacks `plan.png`. Nothing is written, and `failed` gets `Gallery.md`.
+  - Control: the move alone writes `![[pic.png|200]]`.
+- **`test-s1208-sv.mjs`** (+56). The fixtures are `R7/Gallery.md` with three embeds, root pictures, and an empty `R7Art`. Each check is a real right-click, then "Move file to..." with `R7Art` typed key by key and Enter, or Rename... with Ctrl+A, typing and Enter. Then comes a click on Update. While asked, the file is created or deleted with the API, and Grove installs the list with `vault.refreshFiles()`.
+  - Move control: `![[../r7b.png|120]]` becomes `![[r7b.png|120]]`.
+  - New root `r7pic.png` after its move: Gallery is unchanged and named in the notice.
+  - `r7gone2.png` deleted after the rename: Gallery is unchanged and named in the notice.
+
+### Runs (all through gheavy)
+
+| Run | Result |
+|---|---|
+| `tsc --noEmit` | exit 0 |
+| full `vitest run` | 2326 passed, 2 failed, both outside this change |
+| the 2 failures alone (`bases/edge.test.ts`, `editor/config.test.ts`), twice | 22 of 22 passed both times |
+| `test-s1208-sv.mjs` (fixed) | 30 of 30 passed, exit 0 |
+| `vitest` `links/update.test.ts`, 5a883475's `update.ts` | the 2 new collision tests fail; 21 pass |
+| `test-s1208-sv.mjs`, 5a883475's `update.ts` | the 2 R7 collision checks fail: Gallery got `![[r7pic.png|200]]` and `![[r7gone2.png|90]]`; the control passes |
+
+The two full-suite failures are load flakes:
+- the 10,000-row sort timing test, which is known to flake;
+- a multi-caret Enter test that relies on CodeMirror's syntax parse finishing within its time budget.
+
+Tracked files: no tracked screenshot or fixture was rewritten.
+
+Net line change for r7: app code +6 −16. Tests: +100.
+
+### Cleanup
+
+- **A slip of mine:** the first `session.sh up` was piped into `tail`, which Vite kept open, so the command hung. I stopped my shell (1001946) and Vite (1001968, cwd checked), then ran `session.sh down`. I started again with the output going to a file.
+- **Stopped at the end, each by pid:** Grove (`session.sh quit`), sway and vinput (`session.sh down`), and Vite (1004416, cwd checked). Port 1490 is free.
+- **Another round's process** was waiting in gheavy for its own session; it was left alone.
+- **Scratch:** `/tmp/grove-s1208-sv-r7vault`, `/tmp/grove-s1208-sv-r7c-pristine`, and the shots in `/tmp/grove-s1208-sv-shots`.

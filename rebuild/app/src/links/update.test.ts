@@ -436,3 +436,47 @@ test("a note added while Update is asked is checked against the rewrite kept fro
   expect(await updateLinks(plain.ws, "pic.png", "plan.png", before6, ["Gallery.md"], style, async () => true)).toBe(1);
   expect(updateNoteText).toHaveBeenCalledWith(plain.ws, "Gallery.md", "![[plan.png|200]]", "![[pic.png|200]]", "tracked.links");
 });
+
+// S1208 SV review r7: the vault's list, once Grove has installed the move, is taken as it is. A file at the
+// old path can be a new one, and a destination can be gone; the list is replaced while Update is asked.
+const installed = (start: { path: string; name: string }[], text: string) => {
+  let refs = start;
+  const ws = fake({ vault: { notes: [{ path: "Gallery.md", name: "Gallery" }], fileRefs: () => refs }, editors: { text: vi.fn(async () => text) } });
+  return { ws, install: (next: typeof refs) => { refs = next; } };
+};
+const moved7 = [{ path: "Art/pic.png", name: "pic.png" }, { path: "Gallery.md", name: "Gallery" }];
+const before7 = [{ path: "pic.png", name: "pic.png" }, { path: "Gallery.md", name: "Gallery" }];
+
+test("a new file at the old path while Update is asked: the rewritten link would open it, so Gallery is left (S1208 SV r7)", async () => {
+  // ![[./pic.png|200]] opens the root picture; moved to Art, it is written ![[pic.png|200]], and a new root
+  // "pic.png" is what that opens: the lookup tries the exact path before the name.
+  const { ws, install } = installed(moved7, "![[./pic.png|200]]");
+  const failed = vi.fn();
+  const ask = async () => {
+    install([...moved7, { path: "pic.png", name: "pic.png" }]);
+    return true;
+  };
+  expect(await updateLinks(ws, "pic.png", "Art/pic.png", before7, ["Gallery.md"], style, ask, failed)).toBe(0);
+  expect(updateNoteText).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+});
+
+test("the move without a new file there writes ![[pic.png|200]] (S1208 SV r7 control)", async () => {
+  const { ws } = installed(moved7, "![[./pic.png|200]]");
+  const failed = vi.fn();
+  expect(await updateLinks(ws, "pic.png", "Art/pic.png", before7, ["Gallery.md"], style, async () => true, failed)).toBe(1);
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Gallery.md", "![[pic.png|200]]", "![[./pic.png|200]]", "tracked.links");
+  expect(failed).not.toHaveBeenCalled();
+});
+
+test("a destination removed while Update is asked: the link would open nothing, so Gallery is left (S1208 SV r7)", async () => {
+  const { ws, install } = installed([{ path: "plan.png", name: "plan.png" }, { path: "Gallery.md", name: "Gallery" }], "![[pic.png|200]]");
+  const failed = vi.fn();
+  const ask = async () => {
+    install([{ path: "Gallery.md", name: "Gallery" }]);
+    return true;
+  };
+  expect(await updateLinks(ws, "pic.png", "plan.png", before7, ["Gallery.md"], style, ask, failed)).toBe(0);
+  expect(updateNoteText).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+});
