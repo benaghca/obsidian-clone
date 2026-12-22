@@ -2,7 +2,7 @@
 
 **Build and setup**
 - Built from local main ab4fb385 (`cargo build --offline`, dev profile, so it loads the page from Vite).
-- Run in a private headless sway (`scripts/sy-day/`). Input was real: wtype/uinput keys, pointer moves, clicks, right-clicks and drags.
+- Run in a private headless sway (a one-off harness, since removed from the branch). Input was real: wtype/uinput keys, pointer moves, clicks, right-clicks and drags.
 
 **Vaults**
 - Grove: /tmp/grove-s1208-sy-day, 298 files from `scripts/sb-day-vault.mjs`, dated 2026-12-22.

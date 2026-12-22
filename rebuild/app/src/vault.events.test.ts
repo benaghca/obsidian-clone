@@ -795,14 +795,18 @@ it("does not publish another vault's file list when the switch rolls back", asyn
 // the first save, so the graph opened with no links at all.
 it("reads the link index again when the startup read was dropped by adopting the vault as the root", async () => {
   vi.mocked(api.lastVault).mockResolvedValue({ path: "/v", name: "v" });
-  let answer: (links: { outgoing: Record<string, string[]> }) => void = () => {};
-  vi.mocked(api.linkIndex)
-    .mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }))
-    .mockResolvedValue({ outgoing: { "a.md": ["b.md"] } });
+  const replies: ((links: { outgoing: Record<string, string[]> }) => void)[] = [];
+  vi.mocked(api.linkIndex).mockImplementation(() => new Promise((resolve) => { replies.push(resolve); }));
   const { vault } = await openVault();
+  expect(replies).toHaveLength(1);
   setBackendRoot(vault.path);
-  answer({ outgoing: { "a.md": ["b.md"] } });
   await settle();
+  expect(replies).toHaveLength(2);
+  // The dropped read answers last, and must not replace the one asked for after the root change.
+  replies[1]({ outgoing: { "a.md": ["fresh.md"] } });
   await settle();
-  expect(vault.links.outgoing).toEqual({ "a.md": ["b.md"] });
+  replies[0]({ outgoing: { "a.md": ["stale.md"] } });
+  await settle();
+  expect(vault.links.outgoing).toEqual({ "a.md": ["fresh.md"] });
+  expect(replies).toHaveLength(2);
 });

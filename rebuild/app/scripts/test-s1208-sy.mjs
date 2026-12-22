@@ -9,6 +9,10 @@
 //    pipe is optional), so the row moved left under the wrong headers. The table's lines get their leading pipe.
 // C. A click in a cell of a table drawn in a callout put the caret on the callout's first line, so typed keys went
 //    into its title. It goes to the cell's text in the quoted lines.
+// Review r1:
+// - A first cell left holding only spaces moved the row left just as an empty one did ("  | 2").
+// - A click in a cell that a callout table's short row lacks put the caret in the cell before it ("Qtwo"). The row
+//   gets the missing cells, after its quote prefix.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click, check }) => {
@@ -71,7 +75,7 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
   const one = await run(() => { const td = [...document.querySelectorAll('.workspace-tabs.mod-active .cm-table-widget td')].find((td) => td.textContent.trim() === '1'); const r = td.getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; });
   await click(one); await sleep(300);
   await press('Enter'); await sleep(200); await type('X'); await press('Escape'); await sleep(400);
-  check((await doc()).includes('| X ') && !(await doc()).includes('\\|'), `Enter in a drawn cell goes to the cell below (${JSON.stringify(await doc())})`);
+  check(await doc() === '| a   | b   |\n| --- | --- |\n| 1   | 2   |\n| X   | 4   |\n\nAfter', `Enter in a drawn cell goes to the cell below (${JSON.stringify(await doc())})`);
 
   // --- SW 8. The first cell of a table without outer pipes, emptied.
   const cellAt = (text) => run((text) => {
@@ -93,6 +97,25 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
   check(JSON.stringify(await drawn()) === JSON.stringify([['a', 'b'], ['', '2'], ['3', '4']]), `the emptied cell stays under "a" and 2 under "b" (${JSON.stringify(await drawn())})`);
   await chord('z'); await sleep(300); await chord('z'); await sleep(300); await chord('z'); await sleep(300);
   check((await doc()).startsWith(pipeless), `undo gives the table back as written (${JSON.stringify(await doc())})`);
+  // Only spaces left in the cell (review r1): typed over the text, or left when the last letter goes.
+  for (const [name, keys] of [
+    ['a space typed over it', async () => { await chord('a'); await type(' '); }],
+    ['its letter deleted before a typed space', async () => { await press('End'); await type(' '); await press('Home'); await press('Delete'); }],
+  ]) {
+    const path = `SY/Pipeless ${name}.md`;
+    await open(path, `${pipeless}\n\nAfter\n`);
+    check(await until(async () => (await drawn()).length === 3), `${name}: the pipe-less table is drawn`);
+    await click(await cellAt('1')); await sleep(300);
+    await keys(); await sleep(300);
+    const spaced = await run(() => ({ doc: ws.view.state.doc.toString(), head: ws.view.state.selection.main.head, inCell: !!document.activeElement?.closest('.cm-table-cell') }));
+    check(/^\|a \| b\n\|--- \| ---\n\| {2}\| 2\n\|3 \| 4\n\nAfter\n$/.test(spaced.doc) && spaced.inCell, `${name}: the lines get their leading pipe, the space after the row's own (${JSON.stringify(spaced)})`);
+    const rowAt = spaced.doc.indexOf('|  | 2');
+    check(spaced.head > rowAt && spaced.head <= rowAt + 2, `${name}: the caret stays in the cell (${spaced.head - rowAt})`);
+    await click(await clickText('After')); await sleep(400);
+    check(JSON.stringify(await drawn()) === JSON.stringify([['a', 'b'], ['', '2'], ['3', '4']]), `${name}: 2 stays under "b" after leaving (${JSON.stringify(await drawn())})`);
+    for (let i = 0; i < 6 && await doc() !== `${pipeless}\n\nAfter\n`; i++) { await chord('z'); await sleep(250); }
+    check(await doc() === `${pipeless}\n\nAfter\n`, `${name}: undo gives the source back as written (${JSON.stringify(await doc())})`);
+  }
   // The header's first cell: the table stays a table.
   await open('SY/Pipeless header.md', `${pipeless}\n\nAfter\n`);
   check(await until(async () => (await drawn()).length === 3), 'the pipe-less table is drawn');
@@ -115,4 +138,28 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
   check(await run(() => ws.view.state.selection.main.head) === callout.indexOf('2 |'), `a click in its cell "2" puts the caret at that cell's text (${await run(() => ws.view.state.selection.main.head)})`);
   await type('Q'); await sleep(200);
   check(await doc() === callout.replace('| 2 |', '| Q2 |'), `typing goes into that cell (${JSON.stringify(await doc())})`);
+
+  // A cell the row lacks (review r1), with and without a closing pipe, one or two columns short, in a nested quote.
+  for (const [name, quote, header, row, col, after] of [
+    ['one column short', '> ', '| a | b | c |', '| 1 | two', 2, '| 1 | two | Q |'],
+    ['one short, closed', '> ', '| a | b | c |', '| 1 | two |', 2, '| 1 | two | Q |'],
+    ['two short', '> ', '| a | b | c | d |', '| 1 | two', 3, '| 1 | two |  | Q |'],
+    ['no outer pipes', '> ', 'a | b | c', '1 | two', 2, '1 | two | Q |'],
+    ['an escaped pipe at its end', '> ', '| a | b | c |', '| 1 | two\\|', 2, '| 1 | two\\| | Q |'],
+    ['a nested callout', '> > ', '| a | b | c |', '| 1 | two', 2, '| 1 | two | Q |'],
+  ]) {
+    const delimiter = header.replace(/[a-d]/g, '---');
+    const note = (r) => `# Mixed\n\n${quote === '> ' ? '' : '> [!note] Outer\n'}${quote}[!note] Short\n${quote}${header}\n${quote}${delimiter}\n${quote}${r}\n${quote}${header.replace(/[a-d]/g, '9')}\n\nend\n`;
+    await open(`SY/Short ${name}.md`, note(row));
+    const at = () => run((col) => {
+      const td = [...document.querySelectorAll('.workspace-tabs.mod-active .cm-callout tr')][1]?.cells[col];
+      if (!td) return null;
+      const r = td.getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    }, col);
+    check(await until(async () => !!(await at())), `${name}: the callout's table is drawn`);
+    await click(await at()); await sleep(300);
+    await type('Q'); await sleep(200);
+    check(await doc() === note(after), `${name}: Q goes into the clicked blank cell (${JSON.stringify(await doc())})`);
+  }
 });

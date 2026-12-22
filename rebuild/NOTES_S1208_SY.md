@@ -4,7 +4,7 @@ The round: a working day in the real Tauri app built from local main ab4fb385. F
 
 ## How the day was run
 
-- **App:** the real app in a private headless sway, using `scripts/sy-day/` (session.sh, in.sh, ask.sh, obsidian.sh, probe-client.js), copied from su-day.
+- **App:** the real app in a private headless sway, using a one-off harness copied from su-day (`scripts/sy-day/`, removed from the branch in review r1).
   - Input is real: uinput keys, pointer moves, clicks, right-clicks and drags.
   - `ask.sh` reads app state through a dev-only probe page that the Vite config adds.
   - New probe reads: `graph`, `graphStats` and `vaultLinks`.
@@ -140,7 +140,7 @@ Measured against ab4fb385.
 | App code | src/vault.ts, src/editor/tables.ts | +51 / −9 | **+42** |
 | Unit tests | | +47 | |
 | Browser test | test-s1208-sy.mjs, plus its line in package.json | +119 / −1 | |
-| Real-app harness | scripts/sy-day, 6 files copied from su-day plus the graph probe reads | +382 | |
+| Real-app harness | scripts/sy-day | removed in review r1 | 0 |
 
 The findings and these notes are not counted.
 
@@ -150,3 +150,37 @@ The findings and these notes are not counted.
 - **Typing in a row inside a callout.** If typing makes a table inside a callout, that table also counts as typed source, so the table keys don't act on it until the caret leaves. Before, they formatted the quoted table oddly.
 - **Hover preview with Ctrl.** The input driver can't hold Ctrl while moving the pointer, so the hover preview in Live Preview wasn't tried. Reading view's hover preview works.
 - **The click position inside a callout table cell.** The caret goes to the start of the cell's text, not to the clicked character. That is how a click in a drawn cell first lands, before the cell editor takes over.
+
+## Review r1 fixes
+
+**1. A first cell left with only spaces still moved the row left** (`tables.ts`, the cell editor's forward path)
+- The check for an emptied first cell now trims the text, as `splitRow` does.
+- The added pipes go ahead of the cell's own change, so a typed space lands after the row's pipe.
+- The cell keeps its bounds and caret when the pipes are added, so the space stays part of the open cell. Typing 9 after emptying a cell now gives `|9 | 2`, not `| 9| 2`.
+- Browser cases: a space typed over the text, and the last letter deleted before a typed space. Each checks the source, the caret, the columns after leaving, and the exact source after undo.
+
+**2. A click in a cell that a callout table's short row lacks went into the cell before it** (`tables.ts`, `missingCell` and the mousedown handler)
+- The row now gets the separators it lacks, at the end of its quoted line, and the caret goes in the new cell: `> | 1 | two` becomes `> | 1 | two | Q |` after typing Q.
+- Nothing is written unless the note's text at that place is the drawn row.
+- Clicking adds the cell even if nothing is typed. A click in a missing cell of a top-level table does the same.
+- Browser cases, each comparing the whole note: one column short, one short with a closing pipe, two short, no outer pipes, an escaped pipe at the row's end, and a nested callout.
+
+**3. The one-off harness `scripts/sy-day/` is gone from the branch.**
+
+**4. Test nits**
+- The startup link test returns a different graph for each read, checks that the second read was asked for, and answers the dropped one last.
+- The Enter test compares the whole note.
+
+**Checks, through gheavy**
+- On c31b17a1, both new browser cases fail: the source is `  | 2`, and Q gives `Qtwo`.
+- On this branch: tsc is clean and all of vitest passes (150 files, 2316 tests). test-s1208-sy, test-s1208-sw, test-table-links, test-s1208-su and test-s1208-ss pass.
+- test-s1208-sw logs 27 passes, not 28: it logs one per Ctrl+Z, and undo now needs one step fewer.
+- The full `npm test` was not run again.
+
+**Real app** (WebKitGTK, real clicks and keys, from a scratch copy in /tmp with this `tables.ts`; the session is stopped)
+- Short callout row: clicked the blank third cell and typed Q, giving `> | 1 | two | Q |`; undo restored the note.
+- Pipe-less table: replaced "1" with a space, typed 9, deleted it and clicked away. 2 stayed under "b", and undo restored the source exactly.
+
+**Left:** a right-click in a cell of a callout's table still works out its position without the quote prefixes, as before this round. It was found by reading the code and not tried in the app.
+
+App code for the whole round, against ab4fb385: +73 / −9, net +64. This replaces the app code figure in the table above.

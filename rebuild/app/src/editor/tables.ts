@@ -129,6 +129,15 @@ export function splitRow(line: string): { from: number; to: number }[] {
   return cells;
 }
 
+/** What a row too short for column `col` needs after its text to have that cell, and the caret's place in it; null when it has it. */
+function missingCell(line: string, col: number): { insert: string; caret: number } | null {
+  const have = splitRow(line).length;
+  if (col < have) return null;
+  const closed = pipes(line).at(-1) === line.trimEnd().length - 1;
+  const before = (closed ? "" : " |") + "  |".repeat(col - have) + " ";
+  return { insert: before + " |", caret: before.length };
+}
+
 /** Each column's alignment, from the delimiter row ("| :--- | :-: | --: |"). */
 export function alignments(row: string): Align[] {
   return splitRow(row).map(({ from, to }) => {
@@ -476,17 +485,19 @@ export class TableWidget extends BlockWidget {
               const guard = tr.docChanged ? guardChange(view.state.doc, at, range!.to, tr.startState.doc.toString(), tr.state.doc.toString()) : null;
               if (guard) changes.push(guard);
               const effects = guard?.insert ? guardEffects(at + tr.state.doc.length) : [];
-              // A row's first cell emptied in a table written without outer pipes would leave " | 2", one cell "2" (an
-              // outer pipe is optional), and the row would move left. The table's lines get their leading pipe, and the
-              // emptied cell is after this row's (S1208 SY; SW item 8). Obsidian rewrites the whole table here.
+              // A row's first cell left empty, or with only spaces, in a table written without outer pipes would leave
+              // " | 2", one cell "2" (an outer pipe is optional), and the row would move left. The table's lines get their
+              // leading pipe, and the emptied cell is after this row's (S1208 SY; SW item 8). Obsidian rewrites the
+              // whole table here.
               const row = view.state.doc.lineAt(at);
               let shift = 0;
-              if (tr.docChanged && !tr.state.doc.length && !/^\s*\|/.test(row.text) && !view.state.sliceDoc(row.from, at).trim()) {
+              if (tr.docChanged && !tr.state.doc.toString().trim() && !/^\s*\|/.test(row.text) && !view.state.sliceDoc(row.from, at).trim()) {
                 const table = tableAt(view.state, at)!;
                 for (let n = view.state.doc.lineAt(table.from).number; n <= view.state.doc.lineAt(table.to).number; n++) {
                   const line = view.state.doc.line(n);
                   if (/^\s*\|/.test(line.text)) continue;
-                  changes.push({ from: line.from, to: line.from, insert: "|" });
+                  // Ahead of the cell's own change, so a space typed there goes after the pipe.
+                  changes.unshift({ from: line.from, to: line.from, insert: "|" });
                   // The cell moves with the pipes on its own line and the lines above it.
                   if (line.from <= at) shift++;
                 }
@@ -498,7 +509,7 @@ export class TableWidget extends BlockWidget {
               view.dispatch({ changes, effects, selection: EditorSelection.single(at + shift + s.anchor, at + shift + s.head), userEvent: tr.docChanged ? tr.annotation(Transaction.userEvent) ?? "input.type" : "select", annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
               // The cell holds what was typed: not the space kept before the closing pipe, but a space typed after a backslash.
               const typed = tr.state.doc.toString();
-              if (range && tr.docChanged && view.state.sliceDoc(at + shift, at + shift + typed.length) === typed) range = { from: at + shift, to: at + shift + typed.length };
+              if ((range || shift) && tr.docChanged && view.state.sliceDoc(at + shift, at + shift + typed.length) === typed) range = { from: at + shift, to: at + shift + typed.length };
             }
           },
         });
@@ -565,9 +576,20 @@ export class TableWidget extends BlockWidget {
       dismissedAt = null;
       // A table drawn in a callout: the clicked cell's text in the note's quoted lines, not the callout's first line,
       // where typed keys went into its title (S1208 SY). An embed's table still goes to the embed.
-      if (view.state.sliceDoc(start(), start() + widget.text.length) !== widget.text) { editAt(view, sourceSpan(view, dom, cellOffset(td))?.to ?? start()); return; }
       const row = (td.parentElement as HTMLTableRowElement).rowIndex;
       const col = td.cellIndex;
+      if (view.state.sliceDoc(start(), start() + widget.text.length) !== widget.text) {
+        const lines = widget.text.split("\n"), n = row === 0 ? 0 : row + 1;
+        const lacks = missingCell(lines[n], col);
+        if (!lacks) { editAt(view, sourceSpan(view, dom, cellOffset(td))?.to ?? start()); return; }
+        // A cell the row is too short for (the caret went into the cell before it): the row gets it, in the quoted line.
+        const text = lines[n].trimEnd();
+        const end = sourceSpan(view, dom, lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + text.length)?.to;
+        if (end === undefined || view.state.sliceDoc(end - text.length, end) !== text) { editAt(view, start()); return; }
+        view.dispatch({ changes: { from: end, insert: lacks.insert }, selection: { anchor: end + lacks.caret }, scrollIntoView: true, userEvent: "input.table" });
+        view.focus();
+        return;
+      }
       if (!splitRow(widget.text.split("\n")[row === 0 ? 0 : row + 1])[col]) {
         editTable(view, (table) => ({ table, to: { row, col } }), true, start());
         view.focus();
