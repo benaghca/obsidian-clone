@@ -138,7 +138,8 @@ export const editButton = (...before: HTMLElement[]) => h("div", { class: "embed
 /** Put the caret at a document position or pointer coordinates (including the note's margins). */
 export function editAt(view: EditorView, pos: number | { x: number; y: number }) {
   const anchor = typeof pos === "number" ? pos : view.posAtCoords(pos, false) ?? view.state.doc.length;
-  view.dispatch({ selection: { anchor }, scrollIntoView: true });
+  // A press at coordinates is a pointer selection (a table that ends the note acts on it: tableKeys).
+  view.dispatch({ selection: { anchor }, scrollIntoView: true, ...(typeof pos === "number" ? {} : { userEvent: "select.pointer" }) });
   view.focus();
 }
 

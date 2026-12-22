@@ -25,6 +25,7 @@ import { linkAt } from "./editor/linkAt";
 import { insertMathBlock } from "./editor/mathHelp";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
 import { mergeTemplate, newNoteTemplate } from "./editor/templateMerge";
+import { cellInsertion, guardEffects } from "./editor/tables";
 import { openAlias, openNewProperty } from "./editor/properties";
 import {
   BLOCKS,
@@ -106,7 +107,8 @@ export function registerAppCommands(parts: AppParts) {
   // Focus is in some other text field (the inline title, a search box, a
   // field in the Properties block): editor hotkeys leave it alone.
   const typingElsewhere = (el: Element | null = document.activeElement) => {
-    if (!el || el === document.body || el === ws.view.contentDOM || (el.closest(".cm-table-cell") && ws.view.dom.contains(el))) return false;
+    // An element gone from the page (a table cell's editor, closed as the palette took the keyboard) is not typing.
+    if (!el || !el.isConnected || el === document.body || el === ws.view.contentDOM || (el.closest(".cm-table-cell") && ws.view.dom.contains(el))) return false;
     return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || (el as HTMLElement).isContentEditable;
   };
   const canEdit = (focus?: Element | null) => hasNote() && ws.active.mode !== "reading" && !typingElsewhere(focus);
@@ -189,9 +191,18 @@ export function registerAppCommands(parts: AppParts) {
     const view = ws.view;
     const text = await templateText(path, ws.active.path ? noteName(ws.active.path) : "");
     // The body at the cursor, the template's properties merged into the note's: one transaction, one undo step.
-    const merged = mergeTemplate(view.state.doc.toString(), text, view.state.selection.main);
+    // In a drawn table cell the body goes into the cell, escaped as a cell's text (line breaks as <br>), so the table
+    // stays whole, as in Obsidian. Source mode and selections across cells insert it as written (review r1).
+    const sel = view.state.selection.main;
+    const cell = ws.active.mode === "live" && view.state.selection.ranges.length === 1 ? cellInsertion(view.state, sel) : null;
+    let caret = 0;
+    let guarded = false;
+    const merged = mergeTemplate(view.state.doc.toString(), text, cell ?? sel, cell ? (body) => { const made = cell.text(body); caret = made.insert.length - made.caret; guarded = !!made.guarded; return made.insert; } : undefined);
     if (merged.skipped) baseNotice("The template's properties weren't added: this note's properties can't be edited safely.");
-    view.dispatch({ changes: merged.changes, ...(merged.bodyInserted ? { selection: { anchor: merged.cursor } } : {}), scrollIntoView: true, userEvent: "input.template" });
+    // A space the cell's text needs before its closing pipe (a body ending in a backslash) goes on the history's
+    // record with the change; one the change replaces goes off it by itself (tables.ts, guardEffects).
+    const effects = cell && merged.bodyInserted ? guardEffects(guarded ? merged.cursor - 1 : null) : [];
+    view.dispatch({ changes: merged.changes, effects, ...(merged.bodyInserted ? { selection: { anchor: merged.cursor - caret } } : {}), scrollIntoView: true, userEvent: "input.template" });
     view.focus();
   }
 
