@@ -333,3 +333,15 @@ it("a table that typing creates or extends around the caret stays source while t
   state = state.update({ changes: { from: state.doc.length, insert: "\n\nAfter" }, selection: { anchor: state.doc.length + 7 } }).state;
   expect(state.field(tableSource)).toBeNull();
 });
+
+// S1208 SY review r2: the rewrite reads whole lines, so a quoted table lost its "> " and gained a column.
+it("never rewrites a table in a quote, a callout or a list", () => {
+  for (const text of ["> [!note] T\n>\n> | a | b |\n> | --- | --- |\n> | 1 | 2 |", "> | a | b |\n> |---|---|\n> | 1 | 2 |", "- | a | b |\n  |---|---|\n  | 1 | 2 |"]) {
+    const state = EditorState.create({ doc: text, selection: { anchor: text.indexOf("2 |") }, extensions: [markdownSyntax, tableSource] });
+    ensureSyntaxTree(state, text.length, 1000);
+    expect(tableAt(state, text.indexOf("2 |"))?.top).toBe(false);
+    let sent = 0;
+    expect(editTable({ state, dispatch: () => { sent++; } } as unknown as EditorView, nextCell, true)).toBe(false);
+    expect(sent).toBe(0);
+  }
+});

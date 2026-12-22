@@ -13,6 +13,8 @@
 // - A first cell left holding only spaces moved the row left just as an empty one did ("  | 2").
 // - A click in a cell that a callout table's short row lacks put the caret in the cell before it ("Qtwo"). The row
 //   gets the missing cells, after its quote prefix.
+// Review r2: Tab or Enter after such a click rewrote the quoted lines as a top-level table, out of the callout. They
+//   move between the cells of the quoted source (a new row after the last one) and rewrite nothing.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click, check }) => {
@@ -161,5 +163,58 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
     await click(await at()); await sleep(300);
     await type('Q'); await sleep(200);
     check(await doc() === note(after), `${name}: Q goes into the clicked blank cell (${JSON.stringify(await doc())})`);
+  }
+
+  // --- R2. Tab, Shift+Tab and Enter after a click in a callout table's cell.
+  for (const [kind, quote, head] of [['callout', '> ', '> [!note] T\n>\n'], ['nested callout', '> > ', '> [!note] Outer\n> > [!note] T\n> >\n']]) {
+    const note = (...rows) => `Top\n\n${head}${['| a | b | c |', '| --- | --- | --- |', ...rows].map((r) => quote + r).join('\n')}\n\nend\n`;
+    const before = note('| 1 | 2 | 3 |', '| 4 | 5', '| 7 | 8 | 9 |');
+    let n = 0;
+    // `row` counts the drawn rows, the header first; `keys` is what is pressed after the click.
+    for (const [name, row, col, keys, after] of [
+      ['Tab from a populated cell', 1, 1, ['Q', 'Tab', 'X'], note('| 1 | Q2 | X |', '| 4 | 5', '| 7 | 8 | 9 |')],
+      ['Shift+Tab from a populated cell', 1, 1, ['Q', 'Shift+Tab', 'X'], note('| X | Q2 | 3 |', '| 4 | 5', '| 7 | 8 | 9 |')],
+      ['Enter from a populated cell', 1, 1, ['Q', 'Enter', 'X'], note('| 1 | Q2 | 3 |', '| 4 | X', '| 7 | 8 | 9 |')],
+      ['Tab from the header', 0, 2, ['Q', 'Tab', 'X'], note('| X | 2 | 3 |', '| 4 | 5', '| 7 | 8 | 9 |').replace('| c |', '| Qc |')],
+      ['Tab from an added cell', 2, 2, ['Q', 'Tab', 'X'], note('| 1 | 2 | 3 |', '| 4 | 5 | Q |', '| X | 8 | 9 |')],
+      ['Tab from an added cell left blank', 2, 2, ['Tab', 'X'], note('| 1 | 2 | 3 |', '| 4 | 5 |  |', '| X | 8 | 9 |')],
+      ['Shift+Tab back to an added cell', 2, 2, ['Tab', 'Shift+Tab', 'X'], note('| 1 | 2 | 3 |', '| 4 | 5 | X |', '| 7 | 8 | 9 |')],
+      ['Enter from an added cell', 2, 2, ['Q', 'Enter', 'X'], note('| 1 | 2 | 3 |', '| 4 | 5 | Q |', '| 7 | 8 | X |')],
+      ['Tab from the last cell', 3, 2, ['Q', 'Tab', 'X', 'Tab', 'Y'], note('| 1 | 2 | 3 |', '| 4 | 5', '| 7 | 8 | Q9 |', '| X | Y |  |')],
+      ['Enter from the last row', 3, 1, ['Q', 'Enter', 'X'], note('| 1 | 2 | 3 |', '| 4 | 5', '| 7 | Q8 | 9 |', '|  | X |  |')],
+      ['Enter after the last closing pipe', 3, 1, ['End', 'Enter', '|'], note('| 1 | 2 | 3 |', '| 4 | 5', '| 7 | 8 | 9 |', '|')],
+    ]) {
+      await open(`SY/Keys ${kind} ${++n}.md`, before);
+      const at = () => run((row, col) => {
+        const td = document.querySelectorAll('.workspace-tabs.mod-active .cm-callout tr')[row]?.cells[col];
+        if (!td) return null;
+        const r = td.getBoundingClientRect();
+        return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+      }, row, col);
+      check(await until(async () => !!(await at())), `${kind}, ${name}: the table is drawn`);
+      await click(await at()); await sleep(300);
+      for (const k of keys) {
+        if (k === 'Shift+Tab') await press('Tab', 8);
+        else if (k.length > 1) await press(k);
+        else await type(k);
+        await sleep(120);
+      }
+      check(await doc() === after, `${kind}, ${name}: only the typed cells change (${JSON.stringify(await doc())})`);
+      for (let i = 0; i < 8 && await doc() !== before; i++) { await chord('z'); await sleep(150); }
+      check(await doc() === before, `${kind}, ${name}: undo gives the note back (${JSON.stringify(await doc())})`);
+    }
+  }
+
+  // The right-click menu's table actions rewrite the same way: not offered in a callout, still there at top level.
+  for (const [name, text, offered] of [['callout', 'Top\n\n> [!note] T\n>\n> | a | b |\n> | --- | --- |\n> | 1 | 2 |\n\nend\n', false], ['top level', '| a | b |\n| --- | --- |\n| 1 | 2 |\n\nend\n', true]]) {
+    await open(`SY/Menu ${name}.md`, text);
+    const two = () => run(() => { const td = [...document.querySelectorAll('.workspace-tabs.mod-active td')].find((td) => td.textContent.trim() === '2'); if (!td) return null; const r = td.getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; });
+    check(await until(async () => !!(await two())), `${name}: the table is drawn`);
+    await click(await two()); await sleep(300);
+    const caret = await run(() => { const r = ws.view.coordsAtPos(ws.view.state.selection.main.head); return { x: Math.round(r.left + 2), y: Math.round((r.top + r.bottom) / 2) }; });
+    await click(caret, 'right'); await sleep(300);
+    const items = await run(() => [...document.querySelectorAll('.menu .menu-item')].map((i) => i.textContent.trim()));
+    check(items.length > 0 && items.includes('Row') === offered, `${name}: the menu ${offered ? 'has' : 'leaves out'} the table's Row actions (${JSON.stringify(items)})`);
+    await press('Escape'); await sleep(200);
   }
 });

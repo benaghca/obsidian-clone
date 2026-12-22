@@ -184,3 +184,24 @@ The findings and these notes are not counted.
 **Left:** a right-click in a cell of a callout's table still works out its position without the quote prefixes, as before this round. It was found by reading the code and not tried in the app.
 
 App code for the whole round, against ab4fb385: +73 / −9, net +64. This replaces the app code figure in the table above.
+
+## Review r2 fixes
+
+**Tab or Enter after a click in a callout table's cell rewrote the table out of the callout** (`tables.ts`, `menus.ts`)
+- `editTable` now refuses any table that is not top level (in a callout, quote or list).
+- The right-click menu's table actions used the same rewrite, so they are left out for those tables.
+- In such a table's source, Tab and Shift+Tab move between cells and Enter goes to the cell below (`moveInSource`). Existing text is not changed. A plain Tab would go before the `>` and break the callout.
+- Tab past the last cell, or Enter in a cell of the last row, adds a row with the same prefix.
+- Enter after a row's closing pipe, or in a table typed by hand, is still a plain new line.
+
+**Tests**
+- `tables.test.ts`: `editTable` refuses a table in a callout, a quote and a list.
+- `test-s1208-sy.mjs`: 11 click, typing and Tab/Shift+Tab/Enter cases, each in a callout and a nested callout, on populated and added cells. Each compares the whole note, then undo. Plus the menu, in a callout and at top level.
+
+**Checks, through gheavy**
+- On c0e189da the new unit test and the Tab, Enter, added-cell and menu cases fail.
+- On this branch tsc is clean, all of vitest passes (2317 tests), and test-s1208-sw, test-table-links, test-s1208-su, test-s1208-ss, test-r20-bugs and test-embed-typing pass.
+- test-s1208-sy passed every keyboard case, then stopped at the menu case's setup: its note began with the callout, so the caret opened in it and the table was not drawn. The test note now starts with a line of text. The rerun after that change is pending.
+- The full `npm test` was not run again.
+
+**Real app** (WebKitGTK, real clicks and keys): Tab, Shift+Tab, Enter and undo on a populated and an added cell kept the callout intact. The menu was not tried there.

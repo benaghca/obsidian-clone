@@ -879,11 +879,11 @@ export const tableOps = {
 } satisfies Record<string, TableOp>;
 
 /**
- * The table around `pos` (its lines' extent) and the cell `pos` is in; null outside a table. `top`: a top-level
+ * The table around `pos` (its lines' extent, and `start`, after a quote's or list's prefix) and the cell `pos` is in; null outside a table. `top`: a top-level
  * table, the only kind the note draws with cells to edit (one in a quote, a callout or a list is drawn whole or
  * shows its source; S1208 SU review r2).
  */
-export function tableAt(state: EditorState, pos: number): { from: number; to: number; cell: Cell; top: boolean } | null {
+export function tableAt(state: EditorState, pos: number): { from: number; to: number; start: number; cell: Cell; top: boolean } | null {
   const table = (side: -1 | 1) => {
     let node: SyntaxNode | null = syntaxTree(state).resolveInner(pos, side);
     while (node && node.name !== "Table") node = node.parent;
@@ -897,7 +897,7 @@ export function tableAt(state: EditorState, pos: number): { from: number; to: nu
   const n = line.number - state.doc.lineAt(from).number;
   // The column: the pipes before the caret, not counting a leading one.
   const col = pipes(line.text, pos - line.from).length - (line.text.trimStart().startsWith("|") ? 1 : 0);
-  return { from, to, cell: { row: n < 2 ? 0 : n - 1, col: Math.max(0, col) }, top: node.parent?.name === "Document" };
+  return { from, to, start: node.from, cell: { row: n < 2 ? 0 : n - 1, col: Math.max(0, col) }, top: node.parent?.name === "Document" };
 }
 
 /** The table at `pos`, read, with the cell `pos` is in. */
@@ -909,11 +909,14 @@ export function tableModel(state: EditorState, pos: number) {
   return { ...found, table, cell };
 }
 
-/** Rewrite the table at the caret with `op`; the caret goes to its cell (its text selected, `select`). */
+/**
+ * Rewrite the table at the caret with `op`; the caret goes to its cell (its text selected, `select`). Only a top-level
+ * table: one in a quote, a callout or a list would lose its lines' prefixes (S1208 SY review r2).
+ */
 export function editTable(view: EditorView, op: TableOp, select = false, at = view.state.selection.main.head): boolean {
   const { state } = view;
   const found = tableModel(state, at);
-  if (!found || state.readOnly) return false;
+  if (!found?.top || state.readOnly) return false;
   const done = op(found.table, found.cell);
   if (!done) return true;
   const text = formatTable(done.table);
@@ -948,12 +951,70 @@ export const previousCell: TableOp = (t, { row, col }) => (col > 0 ? go(t, row, 
 /** Enter: the cell below, or a new row under the last one. */
 export const cellBelow: TableOp = (t, at) => (at.row + 1 < t.rows.length ? go(t, at.row + 1, at.col) : tableOps.rowBelow(t, at));
 
+/** What a line of a table in a quote, a callout or a list has before its row. */
+const rowPrefix = (line: string) => /^[ \t]*(?:>[ \t]?)*[ \t]*/.exec(line)![0];
+
+/**
+ * Tab, Shift+Tab and Enter in the source of a table in a quote, a callout or a list (S1208 SY review r2). Its text is
+ * never rewritten: the caret goes to the next cell, the one before it or the one below (its text selected), and past
+ * the last row a new one is added after the same prefix. A plain Tab would break the quote (it goes before its ">"),
+ * and a plain Enter would split the row. After a row's closing pipe, Enter is a plain one: false.
+ */
+function moveInSource(view: EditorView, found: { from: number; to: number; start: number }, key: "next" | "previous" | "below"): boolean {
+  const { state } = view, { doc } = state, sel = state.selection.main;
+  if (state.readOnly) return false;
+  const first = doc.lineAt(found.from).number, last = doc.lineAt(found.to);
+  // Each row's cells with the spaces around them (`start`-`end`, between its pipes); the delimiter row has none.
+  const rows: { start: number; end: number; from: number; to: number; closed: boolean }[][] = [];
+  for (let n = first; n <= last.number; n++) {
+    if (n === first + 1) continue;
+    const line = doc.line(n);
+    const skip = n === first ? found.start - line.from : rowPrefix(line.text).length;
+    const text = line.text.slice(skip), at = line.from + skip, bars = pipes(text);
+    rows.push(splitRow(text).map(({ from, to }) => {
+      const end = bars.find((b) => b >= to) ?? text.length;
+      return { start: at + (bars.filter((b) => b < from).at(-1) ?? -1) + 1, end: at + end, from: at + from, to: at + to, closed: end < text.length };
+    }));
+  }
+  const cells = rows.flat();
+  const newRow = (col: number) => {
+    const insert = `\n${rowPrefix(last.text)}|`;
+    view.dispatch({
+      changes: { from: last.to, insert: insert + "  |".repeat(rows[0].length) },
+      selection: { anchor: last.to + insert.length + col * 3 + 1 },
+      scrollIntoView: true,
+      userEvent: "input.table",
+    });
+    return true;
+  };
+  let to: (typeof cells)[number] | undefined;
+  if (key === "below") {
+    const r = rows.findIndex((row) => row.some((c) => c.start <= sel.head && sel.head <= c.end));
+    const col = r < 0 ? -1 : rows[r].findIndex((c) => c.start <= sel.head && sel.head <= c.end);
+    if (r < 0 || (!rows[r][col].closed && sel.head >= rows[r][col].to)) return false;
+    if (r === rows.length - 1) return newRow(col);
+    to = rows[r + 1][Math.min(col, rows[r + 1].length - 1)];
+  } else if (key === "next") {
+    to = cells.find((c) => c.start > sel.to);
+    if (!to) return newRow(0);
+  } else to = cells.filter((c) => c.end < sel.from).at(-1);
+  if (to) {
+    // An empty cell's caret goes after its first space.
+    const empty = Math.min(to.start + 1, to.end);
+    view.dispatch({ selection: to.from === to.to ? { anchor: empty } : { anchor: to.from, head: to.to }, scrollIntoView: true, userEvent: "select" });
+  }
+  return true;
+}
+
 /** The caret is in a drawn table: a table showing its source is plain text, so Enter after a row typed by hand
- *  starts the next line as written (S1208 SY). */
-const inTable = (fn: (view: EditorView) => boolean) => (view: EditorView) => {
+ *  starts the next line as written (S1208 SY). A table in a quote or a list always shows its source here. */
+const inTable = (fn: (view: EditorView) => boolean, inSource?: "next" | "previous" | "below") => (view: EditorView) => {
   if (completionStatus(view.state) === "active" || view.state.selection.ranges.length !== 1) return false;
   const found = tableAt(view.state, view.state.selection.main.head);
-  return !!found && view.state.field(tableSource, false) !== found.from && fn(view);
+  if (!found) return false;
+  const typed = view.state.field(tableSource, false) === found.from;
+  if (!found.top && inSource) return typed && inSource === "below" ? false : moveInSource(view, found, inSource);
+  return !typed && fn(view);
 };
 
 /** Keeps drawn tables in step with the note, in Live Preview and Reading view: a table is kept
@@ -987,9 +1048,9 @@ export const tableKeys = [
   tableUpdates,
   belowTable,
   Prec.highest(keymap.of([
-    { key: "Tab", run: inTable((v) => editTable(v, nextCell, true)) },
-    { key: "Shift-Tab", run: inTable((v) => editTable(v, previousCell, true)) },
-    { key: "Enter", run: inTable((v) => editTable(v, cellBelow, true)) },
+    { key: "Tab", run: inTable((v) => editTable(v, nextCell, true), "next") },
+    { key: "Shift-Tab", run: inTable((v) => editTable(v, previousCell, true), "previous") },
+    { key: "Enter", run: inTable((v) => editTable(v, cellBelow, true), "below") },
     { key: "Shift-Enter", run: inTable((v) => (v.dispatch({ ...v.state.replaceSelection("<br>"), userEvent: "input" }), true)) },
   ])),
 ];
