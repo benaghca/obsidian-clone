@@ -198,6 +198,9 @@ test("All properties' Rename and Delete property in a note, as Obsidian writes t
   expect(rewrite(note, "missing", "x")).toBeNull();
   expect(rewrite(note, "status", "rating")).toBeNull();
   expect(rewrite("---\nstatus: a\nStatus: b\n---\n", "status", null)).toBeNull();
+  // A name in another case is the same name: refused for another property, fine for this one (S1208 TC).
+  expect(rewrite(note, "status", "Rating")).toBeNull();
+  expect(rewrite(note, "status", "Status")).toBe(note.replace("status:", "Status:"));
 });
 
 test("Add alias writes a blank list item and leaves the caret after it", () => {
@@ -212,4 +215,6 @@ test("Add alias writes a blank list item and leaves the caret after it", () => {
   expect(marked("---\naliases:\n  - one\n---\n")).toBe("---\naliases:\n  - one\n  - |\n---\n");
   expect(marked("---\naliases: [one]\n---\n")).toBe("---\naliases:\n  - one\n  - |\n---\n");
   expect(marked("---\naliases: []\n---\n")).toBe("---\naliases:\n  - |\n---\n");
+  // The name as the note has it, not a second "aliases" beside it (S1208 TC).
+  expect(marked("---\nAliases: [one]\n---\n")).toBe("---\nAliases:\n  - one\n  - |\n---\n");
 });

@@ -18,7 +18,7 @@ import { type EditorView, type WidgetType } from "@codemirror/view";
 import { DocInput } from "@codemirror/language";
 import { type ChangedRange, NodeType, type SyntaxNodeRef, Tree, TreeBuffer, TreeFragment } from "@lezer/common";
 import { isRemoteUrl } from "../links/external";
-import { markdownURL } from "../links/internal";
+import { markdownDest } from "../links/internal";
 import { MEDIA_PLAY_FAIL, mediaFailText, mediaKind } from "../media";
 import { dragPointer, h } from "../shell/dom";
 import { icon } from "../shell/icons";
@@ -365,7 +365,7 @@ export function pdfEmbedFile(node: SyntaxNodeRef, slice: (from: number, to: numb
   if (node.name === "Image") {
     const n = node.node, url = n.getChild("URL");
     if (!url || n.getChildren("LinkMark").length < 2) return null;
-    target = markdownURL(slice(url.from, url.to));
+    target = markdownDest(slice(url.from, url.to));
     if (isRemoteUrl(target)) return null;
   } else if (node.name === "WikiLink" && slice(node.from - 1, node.from) === "!") {
     const t = node.node.getChild("WikiLinkTarget");

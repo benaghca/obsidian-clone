@@ -33,7 +33,7 @@ import { finding } from "./findMarks";
 import { type HighlightColor, highlightColor } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
-import { markdownURL } from "../links/internal";
+import { markdownDest } from "../links/internal";
 import { footnoteDecorations, footnotesField } from "./footnoteView";
 import { tableSource } from "./tables";
 import { MathWidget } from "./math";
@@ -424,7 +424,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     if (marks.length < 2) return;
     const textFrom = marks[0].to;
     const textTo = marks[1].from;
-    const href = url ? markdownURL(doc.sliceString(url.from, url.to)) : undefined;
+    const href = url ? markdownDest(doc.sliceString(url.from, url.to)) : undefined;
     // A lone `[^label]` is a footnote reference, never a link. A resolved one is drawn by the
     // footnotes; one with no definition here (a section embed's, defined outside the section) is
     // text, as Obsidian shows it. A reference link, `[^text][label]`, is still a link.
@@ -454,7 +454,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const url = node.getChild("URL");
     const marks = node.getChildren("LinkMark");
     if (!url || marks.length < 2) return;
-    const raw = doc.sliceString(url.from, url.to), href = markdownURL(raw);
+    const raw = doc.sliceString(url.from, url.to), href = markdownDest(raw);
     const alt = doc.sliceString(marks[0].to, marks[1].from);
     if (isRemoteUrl(href)) {
       const line = doc.lineAt(node.from);
