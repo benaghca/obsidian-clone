@@ -675,6 +675,9 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   await typeSlash('SU/R10 space back.md'); await sleep(600);
   await type(' '); await press('Backspace'); await sleep(800);
   check(await doc() === keptRow && await cellText() === 'C:\\', `Space then Backspace after "\\": "C:\\" (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
-  await undo(); await redo(); await type('x'); await sleep(300);
+  await undo();
+  // One undo takes Space and Backspace together: had it taken only the Backspace, the cell would be "C:\ " (4).
+  check(await doc() === keptRow && await cellText() === 'C:\\' && JSON.stringify(await innerSel()) === '[3,3]', `one undo takes Space and Backspace together: "C:\\", caret 3 (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())}, ${JSON.stringify(await innerSel())})`);
+  await redo(); await type('x'); await sleep(300);
   check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\x|keep|\n\nafter\n', `undone, redone and x: "|C:\\x|keep|" (${JSON.stringify(await doc())})`);
 });

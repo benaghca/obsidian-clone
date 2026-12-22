@@ -537,3 +537,69 @@ The review of 47dcd258 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r10.md`) fou
   - `test-s1208-su.mjs`: +38 −0
   - `appCommands.ts`: +3 −3
   - `tables.ts`: +40 −12
+
+## Integration with main 942d6cbe
+
+The review of 0a8a4253 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r11.md`) passed with one nit. Main had moved 30 commits ahead of the round base (1a1a3872..942d6cbe: ST, SQ, SW), so it is merged in here before main takes SU.
+
+**Merge** (in `/mnt/build/grove-s1208-su`, on `rebuild/s1208-su`):
+- `git merge --no-ff --no-commit 942d6cbe`
+  - One conflict: `rebuild/app/package.json`.
+  - `livePreview.ts` and `pane.ts` merged on their own.
+- **package.json:** main's line taken whole, with ` && node scripts/test-s1208-su.mjs` added once, after `test-s1208-ss.mjs`, where SU had it.
+  - Checked with `diff` against main's file with that one entry removed: identical.
+  - `test-s1208-su.mjs` appears once in the list. `test-s1208-sq`, `test-s1208-sw`, `test-s1208-st` and `posttest` are all there.
+- **Commit:** merge `ff52d3f1`, parents 0a8a4253 and 942d6cbe.
+
+**The overlapping files**, each compared with `git diff 942d6cbe -- <file>` against SU's own `git diff 1a1a3872 0a8a4253 -- <file>`. The two diffs are the same line for line, so the merged files differ from main only by SU's lines:
+- **`livePreview.ts`:**
+  - SU's `Escape` case in `decorate`: a `\|` shows only its character until the caret touches it.
+  - Main's SW `[label]` definitions (`definedLabels`) and the embed-caret change are in other places in the file.
+- **`pane.ts`:**
+  - SU's `if (e.button !== 0) return;` on the scroller's mousedown.
+  - Main's ST/SQ title and split changes are elsewhere.
+- **`tables.ts`, `appCommands.ts`, `render.ts`, `templateMerge.ts`:** untouched by main.
+- **SW's cell emptying** lives in `syntax.ts` (`TableEnd`): a table ends on a line with no leading pipe under a header with one; a row that starts with one stays.
+  - SU never takes a pipe away. Its guard adds or removes only the one space before a closing pipe, and removes it only in an unpadded row (`|` right before the cell).
+  - SU's `delimited()` and `splitRow` read pipes at the row's ends as optional, as SW's rows have them.
+
+**SU's guard with SW's cell emptying, with keys on the merged tree:**
+- **Chromium** (`/tmp/grove-s1208-su-r10/merged.mjs`, `merged.log`, through gheavy):
+  - **A table with no outer pipes** (`a | b` / `--- | ---` / `1 | 2`):
+    - `\` at the end of the `1` cell: `1\ | 2`. No guard is needed, because a space already follows.
+    - Then x: `1\x | 2`.
+    - Two undos give `1 | 2`; two redos give `1\x | 2`. Three rows are drawn throughout.
+  - **SW's emptied first cell, then typing in it:**
+    - Backspace on `1` leaves ` | 2`, drawn as an empty cell and 2.
+    - `\` then x give `\x | 2`.
+    - Undo and redo work both ways, the table stays whole, and Escape leaves it as it is.
+  - **A cell holding only a guarded backslash:**
+    - `|\ |keep|`, then Backspace, gives `||keep|`, still a row with an empty cell. y then gives `|y|keep|`.
+    - The undos give `||keep|`, then `|\ |keep|`.
+  - **SW's own case** (emptying `1`, then 9): `9 | 2`.
+  - Escape after an undo or redo does not re-pad. That is SS's existing rule: undo and redo count as changes from elsewhere. `tables.ts` is the same as on SU.
+- **Real app** (private headless sway, `session.sh up`/`app`/`down`; no Rust changes on main, so the debug binary is current):
+  - **The r10 case:** `\` and Space typed together, one undo, one redo: `C:\ ` (4). `from` gives `|C:\ from|keep|`, and Escape saved `| C:\ from | keep |`.
+  - **The pipe-less table:**
+    - A click on `1`, End and Backspace: ` | 2`, drawn `['', '2', '3', '4']`, with the empty cell open.
+    - `\` gives `\ | 2`; x gives `\x | 2`.
+    - A click below re-pads it to `| \x  | 2   |`, still three rows (screenshot `/tmp/grove-s1208-su-shots/merged-emptied.png`).
+
+**Optional nit from r11** (`test-s1208-su.mjs`, the Space and Backspace test): after the single undo, the test now checks that the open cell is `C:\` with the selection at [3, 3]. Had the undo taken only the Backspace, the cell would be `C:\ ` (4).
+
+**Merged-tree verification:**
+- **Tree:** HEAD ff52d3f1 with the nit uncommitted. Everything ran through `~/workspaces/remote/bc-share/grove-1208/gheavy /tmp/grove-s1208-su-logs/int.sh`, one job, from `rebuild/app`.
+- **Results:**
+  - `npx tsc --noEmit`: exit 0.
+  - `npx vitest run`: exit 1. 149 of 150 files and 2313 of 2314 tests passed.
+    - The one failure was `src/drawing/scene.test.ts` "parses a 5,000-element drawing in under 25 ms", which took 25.4 ms: a speed flake.
+    - Rerun alone (`npx vitest run src/drawing/scene.test.ts`, gated): 37 of 37.
+    - The vitest part of the full list below passed 150 of 150 files and 2314 of 2314 tests.
+  - `node scripts/test-s1208-su.mjs`: exit 0, 200 passed.
+  - `node scripts/test-s1208-sw.mjs`: exit 0, 26 passed.
+  - `node scripts/test-s1208-ss.mjs`: exit 0, 100 passed.
+  - `npm run audit:offline`: exit 0, "Offline audit passed: 279 source files, dist/, CSP, capabilities and dependencies checked."
+- **Full npm test list:** package.json's `test` then `posttest`, part by part (144 parts).
+  - Failures: the known four (test-r27a, test-r27g, test-canvas-notes, test-math), plus test-math-typing ("Tab accepts the picked command while the list is open"), a known flake.
+  - `node scripts/test-math-typing.mjs` rerun alone, gated: exit 0.
+- Screenshots the suites rewrote were restored with `git checkout -- rebuild/round*-shots`, and `git status` shows only this note and the nit.
