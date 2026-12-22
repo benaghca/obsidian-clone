@@ -237,6 +237,10 @@ const stalePath = new WeakSet<object>();
 /** How each moved job whose key isn't this page's is tried again (its own key is rewritten by every commit). */
 const restage = new Map<object, () => void>();
 
+function forgetTried(job: object, key: string): void {
+  tried.set(job, (tried.get(job) ?? []).filter((entry) => entry.key !== key));
+}
+
 /** What `job` owns at `key` now: its confirmed text, or an unconfirmed one storage turns out to hold. */
 function ownedNow(job: object, key: string): string | undefined {
   const texts = triedAt(job, key);
@@ -246,7 +250,7 @@ function ownedNow(job: object, key: string): string | undefined {
     try { held = disk ? disk.getItem(key) : null; } catch { held = null; }
     if (held !== null && texts.includes(held)) {
       owned.set(job, held);
-      tried.set(job, (tried.get(job) ?? []).filter((entry) => entry.key !== key));
+      forgetTried(job, key);
     }
   }
   return owned.get(job);
@@ -380,10 +384,47 @@ function ownItem(job: object, key: string, value: object): boolean {
     return false;
   }
   owned.set(job, json);
-  tried.set(job, (tried.get(job) ?? []).filter((entry) => entry.key !== key));
+  forgetTried(job, key);
   stalePath.delete(job);
+  // The very text an earlier attempt here is owed for (oweAttempt) is this job's record now: it stays.
+  for (const entry of [...owed]) if (entry.key === key && entry.raw === undefined && entry.prior?.includes(json)) {
+    entry.prior = entry.prior.filter((text) => text !== json);
+    if (!entry.prior.length && !entry.row && !entry.job) owed.splice(owed.indexOf(entry), 1);
+  }
   settleKey(key);
   return true;
+}
+
+/**
+ * After a move's new record at `key` wasn't confirmed: is it there after all (S1208 RY review r34)?
+ * "there": read again, it is, and it is the job's record now. "no": the key holds something else, so
+ * nothing was written. "unread": still not known. The job then keeps its old record, and whatever of
+ * the attempt is at `key` is owed: retired as soon as the key can be read, by its exact text only, so
+ * it can't replay once the job has landed from its old key. A commit fails while it is owed.
+ */
+function settleAttempt(job: { vault: string }, key: string): "there" | "no" | "unread" {
+  const texts = triedAt(job, key);
+  const disk = storage();
+  let held: string | null | undefined;
+  try { held = disk ? disk.getItem(key) : undefined; } catch { held = undefined; }
+  if (held === undefined) return "unread";
+  if (held === null || held !== texts[texts.length - 1]) {
+    // An older attempt's text there is still the job's, and is written over by the next.
+    if (held === null || !texts.includes(held)) forgetTried(job, key);
+    return "no";
+  }
+  owned.set(job, held);
+  forgetTried(job, key);
+  stalePath.delete(job);
+  settleKey(key);
+  return "there";
+}
+
+function oweAttempt(job: { vault: string }, key: string): void {
+  const prior = triedAt(job, key);
+  // One entry for the key, however often the move is tried.
+  for (const entry of [...owed]) if (entry.key === key && entry.raw === undefined && !entry.row && !entry.job && entry.prior?.every((text) => prior.includes(text))) owed.splice(owed.indexOf(entry), 1);
+  settleOrOwe({ key, raw: undefined, prior, vault: job.vault });
 }
 
 /**
@@ -426,7 +467,7 @@ function holdsPayload(raw: string | null): boolean {
  * rewritten in place with the new path where storage allows, and stays as it was otherwise (the
  * next commit tries again). Returns the key the job owns now.
  */
-function moveRecord(job: object, oldKey: string, store: string, kind: ItemKind, id: string, value: object): string {
+function moveRecord(job: { vault: string }, oldKey: string, store: string, kind: ItemKind, id: string, value: object): string {
   let newKey = itemKey(store, kind, id);
   const disk = storage();
   // A key that can't be read isn't one holding nothing (S1208 RY review r33): no move is made, and
@@ -448,7 +489,8 @@ function moveRecord(job: object, oldKey: string, store: string, kind: ItemKind, 
   for (let n = 1; ; n++) {
     let there: string | null = null;
     try { there = disk.getItem(newKey); } catch { return oldKey; }
-    if (!holdsPayload(there) || ours(newKey, there)) break;
+    // An earlier attempt of this job's own there, not confirmed then, is written over (review r34).
+    if (!holdsPayload(there) || ours(newKey, there) || triedAt(job, newKey).includes(there!)) break;
     // The same move already made by another window that loaded this record: it is this job's.
     let marks: Move[] = [];
     try { marks = movesOf((JSON.parse(there!) as { movedFrom?: unknown }).movedFrom); } catch { marks = []; }
@@ -464,10 +506,14 @@ function moveRecord(job: object, oldKey: string, store: string, kind: ItemKind, 
   const before = keyMoves.get(newKey);
   keyMoves.set(newKey, [...(before ?? []), ...carried, ...retire]);
   if (!ownItem(job, newKey, value)) {
-    if (before) keyMoves.set(newKey, before);
-    else keyMoves.delete(newKey);
-    rewrite();
-    return oldKey;
+    const attempt = settleAttempt(job, newKey);
+    if (attempt !== "there") {
+      if (before) keyMoves.set(newKey, before);
+      else keyMoves.delete(newKey);
+      rewrite();
+      if (attempt === "unread") oweAttempt(job, newKey);
+      return oldKey;
+    }
   }
   keyMoves.delete(oldKey);
   return newKey;
@@ -491,23 +537,25 @@ function movesOf(value: unknown): Move[] {
 
 /**
  * Before anything is loaded: every record's unfinished moves are tried again (review r17). A
- * source still there is suppressed for this load even when it cannot be removed (review r18),
- * and its marker stays with the key. A tombstone whose moves are all finished goes.
+ * source is suppressed for this load whether it could be removed or not (review r18), and an
+ * unfinished one's marker stays with the key. A tombstone whose moves are all finished goes.
+ * The markers, and what they name, are read from `records`, the snapshot the load uses too, so no
+ * later read can hide one (S1208 RY review r34).
  */
-function settleMoves(disk: Storage): { keys: Set<string>; legacy: Move[] } {
+function settleMoves(records: Map<string, string>): { keys: Set<string>; legacy: Move[] } {
   const keys = new Set<string>();
   const legacyRows: Move[] = [];
-  for (const key of storedKeys(disk)) {
+  for (const [key, raw] of records) {
     let saved: { movedFrom?: unknown; vault?: unknown } | null = null;
-    try { saved = JSON.parse(disk.getItem(key) ?? "null"); } catch { saved = null; }
+    try { saved = JSON.parse(raw); } catch { saved = null; }
     if (!saved || typeof saved !== "object" || saved.movedFrom === undefined) continue;
     const list = movesOf(saved.movedFrom).filter((move) => move.key !== key);
     if (!list.length) continue;
     keyMoves.set(key, list);
     const left = settleKey(key);
-    for (const move of left) {
-      if (move.raw !== undefined) keys.add(move.key);
-      else legacyRows.push(move);
+    for (const move of list) {
+      if (move.raw === undefined) legacyRows.push(move);
+      else if (records.get(move.key) === move.raw) keys.add(move.key);
     }
     if (!left.length && typeof saved.vault !== "string") dropKey(key);
   }
@@ -642,15 +690,18 @@ function parseObsRecord(key: string, raw: string): ObsRecord | null {
   };
 }
 
-/** Every edit to `vault`'s .obsidian files (or one of them) not yet acknowledged, read now, oldest first. */
-function obsidianRecords(vault: string, file?: SharedFile): ObsRecord[] {
+/**
+ * Every edit to `vault`'s .obsidian files (or one of them) not yet acknowledged, read now, oldest
+ * first. `read.all` goes false when the list stopped part way or a record couldn't be read.
+ */
+function obsidianRecords(vault: string, file?: SharedFile, read?: { all: boolean }): ObsRecord[] {
   const out: ObsRecord[] = [];
   const disk = storage();
   if (disk) {
-    for (const key of storedKeys(disk)) {
+    for (const key of storedKeys(disk, read)) {
       if (itemKind(key) !== "c") continue;
       let raw: string | null = null;
-      try { raw = disk.getItem(key); } catch { raw = null; }
+      try { raw = disk.getItem(key); } catch { if (read) read.all = false; }
       const record = raw === null ? null : parseObsRecord(key, raw);
       if (record && record.vault === vault && (!file || record.file === file)) out.push(record);
     }
@@ -733,12 +784,20 @@ export function commitObsidianLane(vault: string, file: SharedFile): Promise<"qu
   const lane = laneOf(vault, file);
   const run = async (): Promise<"queued" | Committed> => {
     if (!canSubmit(vault)) return "queued";
-    if (!obsidianRecords(vault, file).length) return { ok: true, wrote: false };
-    let applied: ObsRecord[] = [];
-    const result = await track(commitObsidian(file, () => {
-      applied = obsidianRecords(vault, file);
+    // An edit that can't be read isn't skipped: written after a newer one that was, it would undo
+    // it. Nothing is written, and the edits wait for the next try (S1208 RY review r34).
+    const read = { all: true };
+    const unread: Committed = { ok: false, reason: "read", error: "the edits waiting in the page's storage could not be read" };
+    let applied: ObsRecord[] = obsidianRecords(vault, file, read);
+    if (read.all && !applied.length) return { ok: true, wrote: false };
+    const result = !read.all ? unread : await track(commitObsidian(file, () => {
+      applied = obsidianRecords(vault, file, read);
+      if (!read.all) throw unread;
       return fold(applied);
-    }));
+    })).catch((err: unknown) => {
+      if (err === unread) return unread;
+      throw err;
+    });
     if (result.ok) acknowledge(lane, applied);
     try { reportObsidian(vault, file, result); } catch { /* reporting never stops a write */ }
     return result;
@@ -749,8 +808,8 @@ export function commitObsidianLane(vault: string, file: SharedFile): Promise<"qu
 }
 
 /** The .obsidian files of `vault` with edits waiting, any window's. */
-function obsidianFiles(vault: string): SharedFile[] {
-  return [...new Set(obsidianRecords(vault).map((record) => record.file))];
+function obsidianFiles(vault: string, read: { all: boolean }): SharedFile[] {
+  return [...new Set(obsidianRecords(vault, undefined, read).map((record) => record.file))];
 }
 
 function heldBack(path: string): boolean {
@@ -887,6 +946,8 @@ export function retargetHandoff(vault: string, under: (path: string) => boolean,
   }
   for (const flight of flights) if (!flight.dropped && flight.vault === vault && under(flight.path)) {
     flight.path = swap(flight.path);
+    // Queued again, it still knows the path its legacy row names (review r34).
+    if (!itemKind(flight.saved.key) && !legacyFrom.has(flight.saved)) legacyFrom.set(flight.saved, flight.from);
     stalePath.add(flight.saved);
     storeFlightPath(flight);
   }
@@ -969,12 +1030,19 @@ function moveNoteRecord(saved: NoteHandoff, from: string): void {
   // other jobs still move. Storage that can't be had is too (review r33).
   const disk = storage();
   let free = false;
-  try { free = !!disk && !holdsPayload(disk.getItem(next)); } catch { free = false; }
-  if (free && ownItem(saved, next, noteRecord(saved))) {
+  try {
+    const there = disk ? disk.getItem(next) : null;
+    free = !!disk && (!holdsPayload(there) || triedAt(saved, next).includes(there!));
+  } catch { free = false; }
+  const attempt = !free ? "no" : ownItem(saved, next, noteRecord(saved)) ? "there" : settleAttempt(saved, next);
+  if (attempt === "there") {
     saved.key = next;
     legacyFrom.delete(saved);
-  } else if (before) keyMoves.set(next, before);
+    return;
+  }
+  if (before) keyMoves.set(next, before);
   else keyMoves.delete(next);
+  if (attempt === "unread") oweAttempt(saved, next);
 }
 
 /** The path a legacy blob's row names for a note moved before its own record could be written. */
@@ -1010,7 +1078,12 @@ export function discardHandoff(vault: string, under: (path: string) => boolean):
     if (saved.vault !== vault || !under(saved.path)) continue;
     notes.delete(noteKey(saved.vault, saved.path));
     if (itemKind(saved.key)) discardRecord(saved);
-    else legacy.add(saved.key);
+    else {
+      legacy.add(saved.key);
+      // The row names the path from before a move its own record couldn't follow (review r34).
+      const from = legacyFrom.get(saved);
+      if (from !== undefined) settleOrOwe({ key: saved.key, vault, row: { key: saved.key, note: { vault, path: from, gen: saved.gen } } });
+    }
   }
   for (let i = structural.length - 1; i >= 0; i--) if (structural[i].vault === vault && under(structural[i].path)) {
     const job = structural.splice(i, 1)[0];
@@ -1058,12 +1131,13 @@ function ownKey(kind: ItemKind, id: string): string {
   return itemKey(STORE, kind, id);
 }
 
-function obsidianRecordKey(disk: Storage, key: string): boolean {
+/** Whether `key` holds a .obsidian edit; "unread" when it can't be read, which isn't a no (S1208 RY review r34). */
+function obsidianRecordKey(disk: Storage, key: string): boolean | "unread" {
   try {
     const raw = disk.getItem(key);
     return raw !== null && parseObsRecord(key, raw) !== null;
   } catch {
-    return false;
+    return "unread";
   }
 }
 
@@ -1131,7 +1205,10 @@ function persistOwn(): boolean {
   for (const key of storedKeys(disk, listed)) {
     if (!key.startsWith(STORE + ".")) continue;
     // A .obsidian record lives until a write acknowledges it, whoever's write it is.
-    if (itemKind(key) === "c" && obsidianRecordKey(disk, key)) continue;
+    // One that can't be read may be the only copy of an edit: it stays, and the commit fails (review r34).
+    const obsidian = itemKind(key) === "c" && !live.has(key) && obsidianRecordKey(disk, key);
+    if (obsidian === "unread") ok = false;
+    if (obsidian) continue;
     // A replay still waiting for the backend is the record's only owner (S1208 RA review r15).
     if (live.has(key) || flying.has(key)) continue;
     // A record a newer one still names (a move's source, a superseded payload) goes when that
@@ -1144,6 +1221,8 @@ function persistOwn(): boolean {
     } else if (!dropKey(key)) ok = false;
   }
   if (!listed.all) ok = false;
+  // A move made again above can leave an attempt still to be retired (review r34).
+  if (owed.length) ok = false;
   if (ok && !releaseLosers()) ok = false;
   return ok;
 }
@@ -1155,7 +1234,11 @@ function releaseLosers(): boolean {
   const disk = storage();
   if (!disk) return false;
   let ok = true;
-  for (const key of storedKeys(disk)) {
+  // A list that stopped part way, or an older copy that won't go, leaves one that could replay (review r34).
+  const listed = { all: true };
+  const keys = storedKeys(disk, listed);
+  if (!listed.all) ok = false;
+  for (const key of keys) {
     if (key.startsWith(STORE + ".")) continue;
     if (itemKind(key) === "n") {
       // A read that throws leaves that record as it is, and the commit isn't counted done (review r33).
@@ -1180,7 +1263,7 @@ function releaseLosers(): boolean {
         if (!ownItem(hit, hit.key, noteRecord(hit))) ok = false;
         continue;
       }
-      try { disk.removeItem(key); } catch { /* the other page's newer bytes stay */ }
+      try { disk.removeItem(key); } catch { ok = false; }
       continue;
     }
     if (itemKind(key)) continue;
@@ -1320,29 +1403,33 @@ function loadStored(): void {
   const listed = { all: true };
   const keys = storedKeys(disk, listed);
   if (!listed.all) return;
+  // Read once, all of it: the markers and the records loaded come from the same texts (review r34).
+  const records = new Map<string, string>();
   for (const key of keys) {
-    try { disk.getItem(key); } catch (err) {
+    try {
+      const raw = disk.getItem(key);
+      if (raw !== null) records.set(key, raw);
+    } catch (err) {
       console.error("The saved queue could not be read; it is kept for the next start", err);
       return;
     }
   }
   // Records a move replaced and could not remove are not loaded (review r18).
-  const moved = settleMoves(disk);
+  const moved = settleMoves(records);
   // Legacy rows a stored record names (a moved note, a superseded replacement) are skipped too.
   const legacyMoved = (key: string, note: { vault?: string; path?: string; gen?: number }) =>
     moved.legacy.some((move) => move.key === key && !!legacyHit(move).notes?.(note));
   const legacyBytesMoved = (key: string, row: { vault?: string; path?: string; op?: string; b64?: string }) =>
     moved.legacy.some((move) => move.key === key && !!legacyHit(move).bytes?.(row));
-  for (const key of storedKeys(disk)) {
+  for (const [key, raw] of records) {
     knownKeys.add(key);
     if (moved.keys.has(key)) continue;
     let saved: RawHandoff | null = null;
-    let raw: string | null = null;
-    try { raw = disk.getItem(key); saved = JSON.parse(raw ?? "null") as RawHandoff; } catch { saved = null; }
-    if (!saved || typeof saved !== "object" || raw === null) continue;
+    try { saved = JSON.parse(raw) as RawHandoff; } catch { saved = null; }
+    if (!saved || typeof saved !== "object") continue;
     const kind = itemKind(key);
     // Each job owns the text it was loaded from (review r16).
-    const load = <T extends object>(job: T): T => { owned.set(job, raw!); return job; };
+    const load = <T extends object>(job: T): T => { owned.set(job, raw); return job; };
     if (kind === "n") { takeNote(key, saved, raw); continue; }
     if (kind === "c") {
       if (typeof saved.vault !== "string" || typeof saved.name !== "string" || typeof saved.text !== "string") continue;
@@ -1894,6 +1981,7 @@ export async function flushHandoff(): Promise<boolean> {
   const ack = (job: { key: string }, edit: (body: StoredHandoff) => StoredHandoff) => retireKey(job.key, ownedNow(job, job.key), edit);
   let failed = false;
   let retryLanes = false;
+  const lanesRead = { all: true };
   // The tail stays in propJobs until each edit is sent, so handoffPending still
   // counts it. One tracked promise covers the whole sequence, and each send
   // rechecks the source vault, the seal, and a path hold in that same turn.
@@ -1945,7 +2033,8 @@ export async function flushHandoff(): Promise<boolean> {
       // A legacy blob's row names the path it had before a move its own record couldn't follow.
       const from = legacyFrom.get(saved) ?? saved.path;
       let settled!: () => void;
-      const flight: Flight = { vault: saved.vault, path: from, from, dropped: false, saved, done: new Promise<void>((resolve) => { settled = resolve; }) };
+      // It writes the note where it is now (review r34): `from` only names the row to retire.
+      const flight: Flight = { vault: saved.vault, path: saved.path, from, dropped: false, saved, done: new Promise<void>((resolve) => { settled = resolve; }) };
       flights.add(flight);
       return fly(saved.key, async () => {
         if (pathGen(saved.path) > saved.gen) {
@@ -2017,7 +2106,7 @@ export async function flushHandoff(): Promise<boolean> {
     // Each .obsidian file's lane: every window's edits, oldest first, merged onto the file as it
     // is now. A refusal keeps them all in the lane (and its durable records) for the next try;
     // it holds a close or a switch up only if some edit isn't in the durable record.
-    ...obsidianFiles(vault).map(async (file) => {
+    ...obsidianFiles(vault, lanesRead).map(async (file) => {
       const result = await commitObsidianLane(vault, file);
       if (result === "queued" || !result.ok) {
         retryLanes = true;
@@ -2135,7 +2224,7 @@ export async function flushHandoff(): Promise<boolean> {
     })),
   ]);
   if (owed.some((entry) => entry.vault === vault)) failed = true;
-  if (failed || retryLanes || waiting) scheduleRetry();
+  if (failed || retryLanes || waiting || !lanesRead.all) scheduleRetry();
   else if (!handoffPending(vault)) clearRetry();
   return !failed && !waiting;
 }

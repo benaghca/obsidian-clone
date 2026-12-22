@@ -13,14 +13,14 @@ import { NoteEditors } from "../noteEditors";
 import { popPathHold, pushPathHold, resetHoldsForTests } from "../holdDrain";
 import { sealWrites, unsealWrites } from "../saveSeal";
 import { bumpPathGen, resetBackendRootForTests, setBackendRoot, setPageVault } from "../vaultRoot";
-import { authoritativeNote, discardHandoff, flushHandoff, handoffPending, pendingNote, preserveAccepted, queuedNote, resetHandoffForTests, retargetHandoff, setConflictCopier, writeVaultNote } from "../vaultWrite";
+import { authoritativeNote, discardHandoff, flushHandoff, handoffPending, pendingNote, preserveAccepted, queuedNote, resetHandoffForTests, retargetHandoff, setConflictCopier, stageObsidianEdits, writeVaultNote } from "../vaultWrite";
 import type { Workspace } from "../workspace";
 import { pendingWork } from "../editGate";
 import { cellTarget, commitCell, writeCell } from "./cells";
 
 vi.mock("../api", () => ({
   isTauri: false,
-  api: { readNote: vi.fn(), writeNote: vi.fn() },
+  api: { readNote: vi.fn(), writeNote: vi.fn(), readConfigVersioned: vi.fn(), writeConfig: vi.fn(), confirmConfig: vi.fn() },
 }));
 
 const A = "/vaults/A", B = "/vaults/B";
@@ -44,8 +44,11 @@ let readOnly = false;
  * The other ways storage fails (S1208 RY review r33): the page can't have it at all (its getter
  * throws, as a blocked origin's does), every read throws, every removal throws, or the read-back
  * right after a write throws while the write itself took (`readBack` counts those still to fail).
+ * One read or listing among many (review r34): `readAt`, the read of `key` after `skip` more, once;
+ * `listAt`, the listing after that many more, stopping past its first key, once (-1: none).
  */
-const fault = { unavailable: false, reads: false, removes: false, readBack: 0, readOf: "" };
+const fault = { unavailable: false, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1 };
+const noFault = () => ({ unavailable: false, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1 });
 let justSet: string | null = null;
 
 beforeEach(() => {
@@ -54,21 +57,32 @@ beforeEach(() => {
   stored.clear();
   versions.clear();
   readOnly = false;
-  Object.assign(fault, { unavailable: false, reads: false, removes: false, readBack: 0, readOf: "" });
+  Object.assign(fault, noFault());
   justSet = null;
   const disk = {
     getItem: (key: string) => {
       if (fault.reads || (fault.readOf !== "" && key === fault.readOf)) throw new Error("SecurityError: the operation is insecure");
       if (fault.readBack > 0 && key === justSet) {
         fault.readBack--;
-        justSet = null;
+        if (!fault.readBack) justSet = null;
+        throw new Error("SecurityError: the operation is insecure");
+      }
+      if (fault.readAt.key !== "" && key === fault.readAt.key && fault.readAt.skip-- === 0) {
+        fault.readAt = { key: "", skip: 0 };
         throw new Error("SecurityError: the operation is insecure");
       }
       return stored.get(key) ?? null;
     },
     setItem: (key: string, value: string) => { if (readOnly) throw new Error("QuotaExceededError"); stored.set(key, value); justSet = key; },
     removeItem: (key: string) => { if (readOnly || fault.removes) throw new Error("SecurityError"); stored.delete(key); },
-    key: (index: number) => [...stored.keys()][index] ?? null,
+    key: (index: number) => {
+      if (index === 0 && fault.listAt > 0) fault.listAt--;
+      else if (index === 1 && fault.listAt === 0) {
+        fault.listAt = -1;
+        throw new Error("SecurityError: the operation is insecure");
+      }
+      return [...stored.keys()][index] ?? null;
+    },
     get length() { return stored.size; },
     clear: () => { stored.clear(); },
   };
@@ -684,11 +698,11 @@ async function replayOnHeldCopy(copy: "kept" | "fails" = "kept", w: Workspace = 
 }
 const isPair = (path: string) => path === "Pair.md";
 /** A rename of Pair.md to Moved.md, as fileOps makes it: hold, rename on disk, retarget, release. */
-function movePair(): void {
+function movePair(page: Pick<Page, "retargetHandoff"> = { retargetHandoff }): void {
   pushPathHold(isPair);
   disks[A].set("Moved.md", disks[A].get("Pair.md")!);
   disks[A].delete("Pair.md");
-  retargetHandoff(A, isPair, (path) => (isPair(path) ? "Moved.md" : path));
+  page.retargetHandoff(A, isPair, (path) => (isPair(path) ? "Moved.md" : path));
   popPathHold(isPair);
 }
 /** The stored records naming `path`. */
@@ -733,6 +747,48 @@ const newPage: Record<string, () => Promise<Page>> = {
   "load read throws": () => import("../vaultWrite.ts?window=r33-load-read"),
   // @ts-expect-error Vite query instance
   "load read works": () => import("../vaultWrite.ts?window=r33-load-works"),
+  // @ts-expect-error Vite query instance
+  "config read one-shot": () => import("../vaultWrite.ts?window=r34-config-read-one-shot"),
+  // @ts-expect-error Vite query instance
+  "config order": () => import("../vaultWrite.ts?window=r34-config-order"),
+  // @ts-expect-error Vite query instance
+  "load second read": () => import("../vaultWrite.ts?window=r34-load-second-read"),
+  // @ts-expect-error Vite query instance
+  "load second list": () => import("../vaultWrite.ts?window=r34-load-second-list"),
+  // @ts-expect-error Vite query instance
+  "load second read next": () => import("../vaultWrite.ts?window=r34-load-second-read-next"),
+  // @ts-expect-error Vite query instance
+  "load second list next": () => import("../vaultWrite.ts?window=r34-load-second-list-next"),
+  // @ts-expect-error Vite query instance
+  "attempt read back": () => import("../vaultWrite.ts?window=r34-attempt-read-back"),
+  // @ts-expect-error Vite query instance
+  "attempt read back after": () => import("../vaultWrite.ts?window=r34-attempt-read-back-after"),
+  // @ts-expect-error Vite query instance
+  "attempt unread": () => import("../vaultWrite.ts?window=r34-attempt-unread"),
+  // @ts-expect-error Vite query instance
+  "attempt unread after": () => import("../vaultWrite.ts?window=r34-attempt-unread-after"),
+  // @ts-expect-error Vite query instance
+  "attempt refused": () => import("../vaultWrite.ts?window=r34-attempt-refused"),
+  // @ts-expect-error Vite query instance
+  "attempt refused after": () => import("../vaultWrite.ts?window=r34-attempt-refused-after"),
+  // @ts-expect-error Vite query instance
+  "attempt foreign": () => import("../vaultWrite.ts?window=r34-attempt-foreign"),
+  // @ts-expect-error Vite query instance
+  "legacy base": () => import("../vaultWrite.ts?window=r34-legacy-base"),
+  // @ts-expect-error Vite query instance
+  "legacy base after": () => import("../vaultWrite.ts?window=r34-legacy-base-after"),
+  // @ts-expect-error Vite query instance
+  "legacy plain": () => import("../vaultWrite.ts?window=r34-legacy-plain"),
+  // @ts-expect-error Vite query instance
+  "legacy plain after": () => import("../vaultWrite.ts?window=r34-legacy-plain-after"),
+  // @ts-expect-error Vite query instance
+  "legacy deleted": () => import("../vaultWrite.ts?window=r34-legacy-deleted"),
+  // @ts-expect-error Vite query instance
+  "legacy deleted after": () => import("../vaultWrite.ts?window=r34-legacy-deleted-after"),
+  // @ts-expect-error Vite query instance
+  "legacy in flight": () => import("../vaultWrite.ts?window=r34-legacy-in-flight"),
+  // @ts-expect-error Vite query instance
+  "legacy in flight after": () => import("../vaultWrite.ts?window=r34-legacy-in-flight-after"),
 };
 
 for (const copy of ["kept", "fails"] as const) {
@@ -1121,4 +1177,197 @@ test("a restart that can't read the moved record while the one it replaced is st
   expect(disks[A].get("Moved.md")).toBe(NOTE("2026-12-15", false, "Body of A."));
   expect(disks[A].has("Pair.md")).toBe(false);
   after.resetHandoffForTests();
+});
+
+// S1208 RY review r34. The .obsidian edits' files, as the backend keeps them.
+function configBackend(): Map<string, string> {
+  const files = new Map<string, string>([["obsidian/app.json", "{}"]]);
+  vi.mocked(api.readConfigVersioned).mockImplementation((async (name: string) => ({ text: files.get(name) ?? null, version: 0, kept: [] })) as never);
+  vi.mocked(api.writeConfig).mockImplementation((async (name: string, text: string) => { files.set(name, text); }) as never);
+  vi.mocked(api.confirmConfig).mockImplementation((async () => {}) as never);
+  return files;
+}
+const tabSize = (value: number) => ({ values: new Map<string, unknown>([["tabSize", value]]), bookmarks: [] });
+const configKeys = () => [...stored.keys()].filter((key) => key.includes(".c."));
+
+test("a pending .obsidian edit whose record can't be read once while an unrelated note is committed: the commit fails and the record stays, the next commit succeeds, and a fresh page applies the edit", async () => {
+  const files = configBackend();
+  expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(true);
+  const [key] = configKeys(), raw = stored.get(key);
+  await queuedDate();
+  fault.readAt = { key, skip: 0 };
+  expect(preserveAccepted(A)).toBe(false);
+  expect(fault.readAt.key).toBe("");
+  expect(stored.get(key)).toBe(raw);
+  expect(preserveAccepted(A)).toBe(true);
+  expect(stored.get(key)).toBe(raw);
+  const next = await restart("config read one-shot");
+  expect(await next.flushHandoff()).toBe(true);
+  expect(JSON.parse(files.get("obsidian/app.json")!)).toEqual({ tabSize: 8 });
+  expect(configKeys()).toEqual([]);
+  next.resetHandoffForTests();
+});
+
+test("two pending edits of one .obsidian setting, the older one's record unreadable once: the newer isn't written ahead of it, and the file ends on the newer", async () => {
+  const files = configBackend();
+  stageObsidianEdits(A, "app.json", tabSize(2));
+  stageObsidianEdits(A, "app.json", tabSize(8));
+  const [older] = configKeys();
+  const next = await restart("config order");
+  // Once as the lane reads its edits to write them, after the flush lists the files.
+  fault.readAt = { key: older, skip: 1 };
+  await next.flushHandoff();
+  expect(fault.readAt.key).toBe("");
+  expect(files.get("obsidian/app.json")).toBe("{}");
+  expect(configKeys()).toHaveLength(2);
+  await next.flushHandoff();
+  await next.flushHandoff();
+  expect(JSON.parse(files.get("obsidian/app.json")!)).toEqual({ tabSize: 8 });
+  expect(configKeys()).toEqual([]);
+  next.resetHandoffForTests();
+});
+
+const FRESH = "---\ndue: 2026-12-30\n---\nA new note.\n";
+const MOVED = NOTE("2026-12-15", false, "Body of A.");
+/** Nothing at Moved.md replays over a later change, and nothing is written at the old name. */
+async function nothingLeft(name: string, pair?: string): Promise<void> {
+  expect(recordsOf("Moved.md")).toEqual([]);
+  expect(recordsOf("Pair.md")).toEqual([]);
+  const later = NOTE("2026-12-25", false, "Body of A.");
+  if (disks[A].has("Moved.md")) put(A, "Moved.md", later);
+  const next = await restart(name);
+  expect(next.queuedNote(A, "Moved.md")).toBeUndefined();
+  expect(next.queuedNote(A, "Pair.md")).toBeUndefined();
+  expect(await next.flushHandoff()).toBe(true);
+  if (disks[A].has("Moved.md")) expect(disks[A].get("Moved.md")).toBe(later);
+  expect(disks[A].get("Pair.md")).toBe(pair);
+  next.resetHandoffForTests();
+}
+
+for (const what of ["read", "list"] as const) {
+  test(`a restart whose second ${what === "read" ? "read of the moved record throws" : "listing stops part way"}, the record it replaced still stored and a new note at the old name: the old path never loads, and the moved edit does`, async () => {
+    await queuedDate();
+    fault.removes = true;
+    movePair();
+    fault.removes = false;
+    put(A, "Pair.md", FRESH);
+    const movedKey = [...stored].find(([, raw]) => raw.includes(`"path":"Moved.md"`))![0];
+    expect(recordsOf("Pair.md")).toHaveLength(1);
+    if (what === "read") fault.readAt = { key: movedKey, skip: 1 };
+    else fault.listAt = 2;
+    let next = await restart(`load second ${what}`);
+    Object.assign(fault, noFault());
+    expect(next.queuedNote(A, "Pair.md")).toBeUndefined();
+    // Loaded now, or kept whole for the next start.
+    if (next.queuedNote(A, "Moved.md") === undefined) next = await restart(`load second ${what} next`);
+    expect(next.queuedNote(A, "Pair.md")).toBeUndefined();
+    expect(next.queuedNote(A, "Moved.md")).toBe(MOVED);
+    expect(await next.flushHandoff()).toBe(true);
+    expect(disks[A].get("Moved.md")).toBe(MOVED);
+    expect(disks[A].get("Pair.md")).toBe(FRESH);
+    expect(recordsOf("Pair.md")).toEqual([]);
+    next.resetHandoffForTests();
+  });
+}
+
+for (const [name, reads, removes] of [["attempt read back", 1, false], ["attempt unread", 2, false], ["attempt refused", 2, true]] as const) {
+  test(`the preceding page's queued note moved, its new record written but ${reads === 1 ? "not read back once" : `not read back twice${removes ? ", and not removable" : ""}`}, then landed: no record of it is left to replay over a later edit`, async () => {
+    await queuedDate();
+    const page = await restart(name);
+    justSet = null;
+    fault.readBack = reads;
+    fault.removes = removes;
+    movePair(page);
+    expect(fault.readBack).toBe(0);
+    if (removes) {
+      // Whatever is left of the attempt is still owed: pending, and no commit is safe.
+      expect(page.handoffPending(A)).toBe(true);
+      expect(page.preserveAccepted(A)).toBe(false);
+      fault.removes = false;
+    }
+    expect(page.preserveAccepted(A)).toBe(true);
+    expect(await page.flushHandoff()).toBe(true);
+    expect(page.handoffPending(A)).toBe(false);
+    expect(disks[A].get("Moved.md")).toBe(MOVED);
+    await nothingLeft(`${name} after`);
+  });
+}
+
+test("the preceding page's queued note moved, its unconfirmed new record replaced by another window's before it could be cleaned up: that one survives", async () => {
+  await queuedDate();
+  const page = await restart("attempt foreign");
+  const before = new Set(stored.keys());
+  justSet = null;
+  fault.readBack = 2;
+  fault.removes = true;
+  movePair(page);
+  fault.removes = false;
+  const attempt = [...stored.keys()].find((key) => !before.has(key))!;
+  expect(JSON.parse(stored.get(attempt)!).path).toBe("Moved.md");
+  const foreign = JSON.stringify({ vault: A, path: "Moved.md", text: NOTE("2026-12-28", false, "Body of A."), gen: 9000 });
+  stored.set(attempt, foreign);
+  expect(await page.flushHandoff()).toBe(true);
+  expect(page.handoffPending(A)).toBe(false);
+  expect(disks[A].get("Moved.md")).toBe(MOVED);
+  expect(stored.get(attempt)).toBe(foreign);
+  page.resetHandoffForTests();
+});
+
+/** A queued date in an old single-record blob of the preceding page. */
+const LEGACY = "grove.saveHandoff.oldpage";
+const legacyDate = (base?: string) => stored.set(LEGACY, JSON.stringify({ notes: [{ vault: A, path: "Pair.md", text: MOVED, gen: 9000, ...(base !== undefined ? { base } : {}) }] }));
+
+for (const kind of ["base", "plain"] as const) {
+  test(`a legacy blob's note (${kind === "base" ? "over its base" : "no base, its first send failing"}) moved while storage refuses its own record, a new note at the old name: it lands in Moved.md, the new note untouched`, async () => {
+    legacyDate(kind === "base" ? PAIR("Body of A.") : undefined);
+    const page = await restart(`legacy ${kind}`);
+    readOnly = true;
+    movePair(page);
+    put(A, "Pair.md", FRESH);
+    expect(page.preserveAccepted(A)).toBe(false);
+    if (kind === "plain") vi.mocked(api.writeNote).mockImplementationOnce(async () => { throw IO(); });
+    expect(await page.flushHandoff()).toBe(false);
+    if (kind === "plain") expect(page.queuedNote(A, "Moved.md")).toBe(MOVED);
+    expect(page.queuedNote(A, "Pair.md")).toBeUndefined();
+    readOnly = false;
+    expect(await page.flushHandoff()).toBe(true);
+    expect(vi.mocked(api.writeNote).mock.calls.every(([path]) => path === "Moved.md")).toBe(true);
+    expect(disks[A].get("Moved.md")).toBe(MOVED);
+    expect(disks[A].get("Pair.md")).toBe(FRESH);
+    expect([...disks[A].keys()].sort()).toEqual(["Moved.md", "Pair.md"]);
+    expect(stored.has(LEGACY)).toBe(false);
+    await nothingLeft(`legacy ${kind} after`, FRESH);
+  });
+}
+
+test("a legacy blob's note moved while storage refuses its own record, then deleted: its row is retired, and no restart writes the old name", async () => {
+  legacyDate();
+  const page = await restart("legacy deleted");
+  readOnly = true;
+  movePair(page);
+  const isMoved = (path: string) => path === "Moved.md";
+  pushPathHold(isMoved);
+  disks[A].delete("Moved.md");
+  page.discardHandoff(A, isMoved);
+  popPathHold(isMoved);
+  expect(page.handoffPending(A)).toBe(true);
+  readOnly = false;
+  expect(await page.flushHandoff()).toBe(true);
+  expect(page.handoffPending(A)).toBe(false);
+  await nothingLeft("legacy deleted after");
+});
+
+test("a legacy blob's note moved while its replay is out, that write then failing: queued again at Moved.md, and its landing retires the row naming the old path", async () => {
+  legacyDate();
+  const page = await restart("legacy in flight");
+  const release = holdNextWrite();
+  const flush = page.flushHandoff();
+  await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledTimes(1));
+  movePair(page);
+  release(IO());
+  expect(await flush).toBe(false);
+  expect(page.queuedNote(A, "Moved.md")).toBe(MOVED);
+  expect(await page.flushHandoff()).toBe(true);
+  expect(disks[A].get("Moved.md")).toBe(MOVED);
+  await nothingLeft("legacy in flight after");
 });
