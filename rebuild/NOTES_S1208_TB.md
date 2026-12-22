@@ -58,7 +58,7 @@ Unit tests: `switcherItems.test.ts`, `canvas/clip.test.ts`, `drawing/clip.test.t
 Every command of `npm test` and `posttest` (148), each on its own through `gheavy`: 143 passed. `test-r27a`,
 `test-r27g`, `test-canvas-notes` and `test-math` failed, as on main (known). `test-table-links` failed because it
 stands in for the properties index's `notes`, which the moved alias reader no longer went through; the reader goes
-through it again. RERUN_HERE `tsc --noEmit`: no errors. Rewritten screenshots restored.
+through it again. **Not rerun after that last edit** (the gate stayed busy): run `bash /tmp/grove-s1208-tb-tools/last.sh` through `gheavy` (tsc, `test-table-links`, `test-s1208-tb`). Before it, `tsc --noEmit` had no errors. Rewritten screenshots restored.
 
 ## Left for later
 
