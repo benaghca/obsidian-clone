@@ -356,14 +356,18 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     // Old-name links can stop resolving as soon as renamePath returns.
     const targets = before.filter((n) => under(n.path)).map((n) => n.path);
     const sources = targets.length ? await api.linkSources(targets) : [];
-    if (staleRoot(vault)) {
+    const switched = () => {
+      if (!staleRoot(vault)) return false;
       releaseSaves(ws, under);
       console.warn("Could not rename while a vault switch is saving");
-      return false;
-    }
+      return true;
+    };
+    if (switched()) return false;
     // With the same files and linking notes the update will use: a link it would write to a moved
     // file other than a note must still open that file. Nothing has moved yet (S1208 SV review r3, r4).
     const wrong = await wrongRewrite(ws, from, to, before, sources);
+    // Its reads wait, so the vault is checked again here, in the same turn as renamePath (review r5).
+    if (switched()) return false;
     if (wrong) {
       const now = `“${fileName(wrong.to)}” at “${wrong.to}”`;
       throw new LinkRedirect(wrong.lands

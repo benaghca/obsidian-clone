@@ -1,6 +1,7 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { api } from "./api";
 import { fileSettings, moveFile, renameError, renameFile } from "./fileOps";
+import { sealWrites, unsealWrites } from "./saveSeal";
 import type { Workspace } from "./workspace";
 
 vi.mock("./shell/notice", () => ({ notice: vi.fn() }));
@@ -278,4 +279,26 @@ test("a written wikilink whose folder holds [ ] | or # is refused; a unique name
   }
   // A Markdown link encodes the path, so it is fine there.
   await renames(() => renameFile(linking(["Site [A]/pic.png", "Other/plan.png", "Gallery.md"], ["Site [A]", "Other"], "![shot](pic.png)"), "Site [A]/pic.png", "plan.png"), "Site [A]/pic.png", "Site [A]/plan.png");
+});
+
+test("a vault switch that seals writes while the link check reads stops the rename before it moves (S1208 SV r5)", async () => {
+  // The check's reads wait, so the vault is checked again after them, in the same turn as renamePath.
+  const vaultWs = linking(["Pics/pic.png", "Gallery.md"], ["Pics"], "![[pic.png|200]]");
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  vaultWs.editors.text = async () => {
+    sealWrites();
+    return "![[pic.png|200]]";
+  };
+  vi.mocked(api.linkSources).mockResolvedValueOnce(["Gallery.md"]);
+  try {
+    await renameFile(vaultWs, "Pics/pic.png", "photo.png");
+    expect(api.renamePath).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith("Could not rename while a vault switch is saving");
+  } finally {
+    unsealWrites();
+    warn.mockRestore();
+  }
+  // Released: the same rename goes ahead once the switch is over.
+  vaultWs.editors.text = async () => "![[pic.png|200]]";
+  await renames(() => renameFile(vaultWs, "Pics/pic.png", "photo.png"), "Pics/pic.png", "Pics/photo.png");
 });

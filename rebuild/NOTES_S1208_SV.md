@@ -137,6 +137,11 @@ These are also in the findings file.
    - Steps: open a 240×160 PNG in its own tab.
    - It is drawn at its own width but the pane's full height (`r3-f13`).
    - Seen during review r3. SV did not touch the picture view, so it is logged here, not fixed.
+9. **"Relative path" links to a same-folder file whose name the vault root also has.**
+   - The relative format writes a same-folder link bare: `![[photo.png]]` from `Renamed/Plan.md` to `Renamed/photo.png`.
+   - Grove's lookup tries an exact vault path first, so it opens the root `photo.png`.
+   - Since review r4, such a move is refused before anything moves. Since r5, a note the updater would write that way is left as it is and reported.
+   - Writing `./photo.png` in that case would let the move go ahead. That changes the link format, so it is logged here, not done.
 
 No item fell into SU's, RY's, SF's, SQ's or SN's files. S2 was not touched.
 
@@ -500,3 +505,86 @@ Still deferred, as logged: the lookup decodes `%XX` in existing wikilinks (item 
 ### Cleanup
 
 Stopped, each by pid: Grove (`session.sh quit`), sway and vinput (`session.sh down`), and Vite (pid 343102, cwd checked). Port 1490 is free. Scratch is in `/tmp/grove-s1208-sv-*` (vaults `r4vault`, `r4pristine` and `r4md`; shots in `/tmp/grove-s1208-sv-shots`).
+
+## Review r5 fixes
+
+The review (`REVIEW_SV_r5.md`) found one should-fix and one nit.
+
+### 1. The updater could still write a redirect from a text the check never saw (should-fix)
+
+r4 checked each linking note's text once, before the move. The updater reads each note again, and rewrites again after a change on disk or a later move. None of those rewrites were checked, and a note the check could not read was skipped.
+
+**Reproduced first, with real clicks and keys**, on f6f0026d's `fileOps.ts` and `links/update.ts`, in the private headless sway with the debug app. The vault was `/tmp/grove-s1208-sv-r5vault`: a red `Site%20A/pic.png`, a green `Site A/plan.png`, and `Gallery.md` with only `![shot](pic.png)`.
+- Gallery's tab was closed with its ×, so the updater reads it from disk.
+- Expand `Site%20A`, right-click `pic.png`, Rename..., Ctrl+A, type `plan.png`, Enter. The check passed (the Markdown link is written encoded), the file moved, and "Update links?" opened.
+- With the question open, Gallery was changed on disk from the shell to `![[pic.png|200]]`. After 4 s, Update was clicked.
+- Gallery became `![[Site%20A/plan.png|200]]`. Reopened, it showed the green picture (`r5-b05`).
+
+**Not reproduced in the app:** a transient failed read during the check followed by a successful read in the updater. A real read cannot be made to fail on cue in the app. That case is covered by a unit test.
+
+**Fix.** `links/update.ts` +38 −16:
+- **One shared check.** `misread(link, from, files)` is the per-link check from r4: a wikilink target holding `[ ] | #`, or a lookup that finds another file or none. Both callers use it:
+  - `wrongRewrite` (before the move);
+  - `updateLinks`' one `rewrite` step.
+- **Every rewrite is checked.** `rewrite` is the only place the updater computes a rewrite: on the first read, the re-read after a change on disk, the reread after a move during a read, and the recompute after a later move. Each runs with the `written` callback, from the note's current path and against the files as they are after the move.
+- **An unsafe note is left as it is.** It is marked `unsafe`, and its result counts no links.
+  - In the first pass it joins the unread notes.
+  - At write time it joins `missed`.
+  - Either way, once the update is accepted, it is named in the existing notice through `failed`: "Grove could not update the links to “plan.png” in 1 note: Gallery.md. Their links may still point at “pic.png”." `main.ts` is unchanged.
+- **Nothing else changes.** The check before the move still refuses what it can see. The updater's check covers what it could not.
+
+**Real-app re-check** (fixed code, same steps, fresh vault):
+- **Gallery changed while asked:** Gallery stays `![[pic.png|200]]`, the file is `Site%20A/plan.png`, and the notice above names `Gallery.md` (`r5-f02`).
+- **Control (no change during the question):** Gallery becomes `![shot](Site%2520A/plan.png)` and, opened, shows the red picture (`r5-f05`, `r5-f06`).
+
+### 2. The vault is checked again after the check's reads (nit)
+
+In `relocateHeld`, the `staleRoot` test and its release path are now one `switched()` step. It runs before `wrongRewrite`, as before, and again after it. The second run is in the same turn as `api.renamePath`, as the comment there says. `fileOps.ts` +7 −3.
+
+### An existing test changed
+
+"folder, subfolder, note and image moves write what the per-pair code wrote, in every link format" failed on the fix: 1530 links instead of 1972 for `Moved → Renamed`, relative. A temporary log showed every rejected link was the same case. In relative format, a note inside the moved folder linking to its own `photo.png` gets `![[photo.png]]`, and Grove's lookup opens the vault's root `photo.png` (item 9 above). That is a real redirect.
+- In the app, r4's check before the move already refuses such a move. The test calls `updateLinks` directly, so it hit the updater's new check.
+- The test still checks that the per-pair reference reproduces the historical hashes and counts.
+- It now also checks that the updater writes exactly the reference text for every note it writes.
+- Every note it leaves is reported through `failed`, and each such note is confirmed independently: one of its wikilinks went to a moved file and, as written, resolves to another.
+
+### Regression tests
+
+- **`links/update.test.ts`** (+96 −9), with the r4 pair (`Site%20A/pic.png` → `plan.png` beside `Site A/plan.png`):
+  - control: `![shot](pic.png)` alone is written `![shot](Site%2520A/plan.png)` and nothing is reported;
+  - Gallery changed on disk to `![[pic.png|200]]` while `ask` is open (with the change mark): nothing is written, and `failed` gets `Gallery.md`;
+  - the check's read fails, so `wrongRewrite` returns null, then the updater reads `![[pic.png|200]]`: nothing is written, and `failed` gets `Gallery.md`;
+  - a later move, while asked, brings `Other/z.png` to `Site A/plan.png`, so the recomputed rewrite would write the path: nothing is written, and the note is reported.
+- **`fileOps.test.ts`** (+23): a vault switch that seals writes during the check's read stops the rename before `renamePath`, and logs the usual warning. Once unsealed, the same rename goes ahead, so the hold was released.
+- **`test-s1208-sv.mjs`** (+36): an `R5/` set (`Site%20A/r5pic.png`, `Site A/r5plan.png`, `Site%20A/r5pic2.png`, `Site A/r5plan2.png`, `Gallery.md` with two Markdown links). Real right-click, Rename..., Ctrl+A, key-by-key typing, Enter, and a click on Update:
+  - control: `r5pic.png` → `r5plan.png` writes `![shot](R5/Site%2520A/r5plan.png)`, which resolves to the file;
+  - `r5pic2.png` → `r5plan2.png`, with Gallery changed on disk to a wikilink (`api.writeNote` and `vault.written`, as the other suites simulate an outside edit) while Update is asked: Gallery is left exactly as changed, and the notice names `R5/Gallery.md`.
+
+### Runs (all through gheavy)
+
+| Run | Result |
+|---|---|
+| `tsc --noEmit` | exit 0 |
+| full `vitest run` (final tree) | 150 files, 2323 tests passed |
+| `test-s1208-sv.mjs` (fixed) | 25 of 25 passed, exit 0 |
+| `vitest` `fileOps.test.ts` + `links/update.test.ts`, f6f0026d's two files | the 4 new tests fail (seal recheck, changed while asked, failed first read, later move); 33 pass |
+| `test-s1208-sv.mjs`, f6f0026d's two files | only the changed-while-asked check fails: Gallery got `![[R5/Site%20A/r5plan2.png|200]]`; the control passes |
+
+Earlier runs, all fixed before the final ones:
+- **A slip of mine:** my first edit of `relocateHeld` dropped the `linkSources` line, so the first "fixed" run failed everywhere ("sources is not defined"). The line was restored. The old-code half of that run was unaffected, and its results are the ones above.
+- **The hash test:** see above.
+- **Sort timing:** "sorts 10,000 rows inside the 50ms ceiling" (`bases/edge.test.ts`) failed once under load. It passed when rerun alone, and in the final full run.
+
+Tracked files: no tracked screenshot or fixture was rewritten.
+
+Net line change for r5: app code +45 −19. Tests: +155 −9.
+
+### Cleanup
+
+Stopped, each by pid:
+- Grove (`session.sh quit`);
+- sway and vinput (`session.sh down`);
+- Vite (pid 637022, cwd checked).
+
+Port 1490 is free. Scratch is in `/tmp/grove-s1208-sv-*`: the vaults `r5vault` and `r5pristine`, and the shots in `/tmp/grove-s1208-sv-shots`.

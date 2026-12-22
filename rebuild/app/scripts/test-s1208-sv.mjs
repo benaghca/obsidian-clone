@@ -73,6 +73,11 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
     await api.createNote('R4/Site [B]/r4b.png', 'a picture in a bracketed folder');
     await api.createNote('R4/Other/plan4.png', 'a picture called plan4');
     await api.createNote('R4/Gallery.md', 'Old: ![[Old/r4pic.png|200]]\n\nB: ![[r4b.png|120]]\n');
+    await api.createNote('R5/Site%20A/r5pic.png', 'the picture');
+    await api.createNote('R5/Site A/r5plan.png', 'another picture called r5plan');
+    await api.createNote('R5/Site%20A/r5pic2.png', 'the second picture');
+    await api.createNote('R5/Site A/r5plan2.png', 'another picture called r5plan2');
+    await api.createNote('R5/Gallery.md', 'Kept: ![shot](r5pic.png)\n\nChanged: ![shot](r5pic2.png)\n');
     await api.createNote('SV/Board.canvas', BOARD);
     await ws.vault.refreshFiles();
     await ws.vault.refreshLinks();
@@ -253,6 +258,37 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
   const said5 = await refusedRename('R4/Site [B]/r4b.png', 'plan4.png');
   check(said5.includes('“R4/Site [B]/plan4.png”, which would not open it') && (await exists('R4/Site [B]/r4b.png')) && (await r4()) === r4Before,
     `renaming "Site [B]/r4b.png" to plan4.png beside "Other/plan4.png" is refused, file and embed unchanged (${JSON.stringify({ said5, note: await r4() })})`);
+
+  // r5: the update checks the text it writes, not only the text the check before the move read. A Markdown link
+  // alone is written encoded and goes ahead. For the second picture, Gallery is changed on disk to a wikilink while
+  // "Update links?" is open: ![[R5/Site%20A/r5plan2.png|200]] would open "Site A/r5plan2.png", so Gallery is left
+  // as it is and the notice names it.
+  const r5 = () => run(async () => (await import('/src/api.ts')).api.readNote('R5/Gallery.md'));
+  const asking = () => run(() => !!document.querySelector('.modal-container button.mod-cta'));
+  const said6 = await refusedRename('R5/Site%20A/r5pic.png', 'r5plan.png');
+  const asked6 = await until(asking, 40);
+  if (asked6) await click(await center('.modal-container button.mod-cta'));
+  const kept = await until(async () => (await r5()).includes('![shot](R5/Site%2520A/r5plan.png)'), 100);
+  const lands6 = await run(async () => (await import('/src/links/internal.ts')).resolveLink('R5/Site%2520A/r5plan.png', 'R5/Gallery.md', ws.vault.fileRefs()));
+  check(!said6 && asked6 && kept && lands6 === 'R5/Site%20A/r5plan.png',
+    `a Markdown link alone: the rename goes ahead and its encoded link opens the file (${JSON.stringify({ said6, note: await r5(), lands6 })})`);
+  await run(() => document.querySelector('.notice-container')?.remove());
+  const said7 = await refusedRename('R5/Site%20A/r5pic2.png', 'r5plan2.png');
+  const asked7 = await until(asking, 40);
+  const changed = await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const text = (await api.readNote('R5/Gallery.md')).replace('![shot](r5pic2.png)', '![[r5pic2.png|200]]');
+    await api.writeNote('R5/Gallery.md', text);
+    ws.vault.written('R5/Gallery.md');
+    return text;
+  });
+  await sleep(300);
+  if (asked7) await click(await center('.modal-container button.mod-cta'));
+  const told = await until(() => run(() => [...document.querySelectorAll('.notice')].some((n) => n.textContent.includes('R5/Gallery.md'))), 100);
+  const note7 = await r5();
+  check(!said7 && asked7 && told && note7 === changed && !note7.includes('Site%20A/r5plan2') && (await exists('R5/Site%20A/r5plan2.png')),
+    `Gallery changed to a wikilink while Update was asked is left as it is and named in the notice (${JSON.stringify({ said7, told, note: note7, notice: await run(() => [...document.querySelectorAll('.notice')].map((n) => n.textContent)) })})`);
+  await run(() => document.querySelector('.notice-container')?.remove());
 
   // ---- 3. Ctrl+A on a board.
   await run(() => ws.open('SV/Board.canvas'));
