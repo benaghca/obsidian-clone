@@ -5002,6 +5002,10 @@ that gives the `\\?\` form, which would never equal the parent checked or the pl
 now resolves, so every Create would be refused there. Both now use `fsutil::canonical`, which is
 the same as `canonicalize()` on Linux, so Linux behaviour is unchanged.
 
+That was not enough on its own: the plain form depends on each path's own length, so a short
+parent and a child of 248 characters or more came out in different forms, and Create refused the
+folder it had just made. See "Integration review r1 fix" below.
+
 Otherwise `lib.rs` keeps both sides: what it adds to main is SF's changes plus these two calls.
 `src-tauri/src/tests/queue_exit.rs` keeps SF's one-line change (the write reply's extra layer) on
 top of main's.
@@ -5021,7 +5025,8 @@ where it was 5 everywhere.
 
 Two items were added to the limitations list:
 - Export to PDF uses the browser's print dialog on Windows.
-- Create resolves the parent, the folder made and the vault opened in the same form.
+- Create resolves the parent, the folder made and the vault opened by the same rule (corrected in
+  "Integration review r1 fix": the same rule does not always give the same form).
 
 ### Checks (all through gheavy, one at a time)
 
@@ -5031,7 +5036,56 @@ Two items were added to the limitations list:
 | `cargo check --lib --tests --target x86_64-pc-windows-msvc` | clean; 8 dead-code warnings (the 6 above plus `pdf_file_name`, `default_dir`), plus the usual 2 "GNU compiler is not supported" lines |
 | `cargo check --lib --tests --target x86_64-pc-windows-gnu` (windres shim) | clean; the same 8 warnings |
 
+## Integration review r1 fix
+
+Instructions: `/mnt/build/grove-s1208-sf-review/FIX_SF_int1.md` (review of 7a434631: FAIL, one
+should-fix).
+
+### Windows Create at the plain-path length limit
+
+`fsutil::canonical` gives the plain form only below 248 UTF-16 units. With a parent below the limit
+and a new folder at or above it, `made_in` got `C:\...` for the parent checked and `\\?\C:\...` for
+the folder made, so their parents never compared equal and Create refused its own folder.
+
+- `fsutil::plain_form(real)` is the conversion split out of `canonical`. It works on an already
+  resolved path and never looks at the disk; off Windows it changes nothing.
+- `made_in` puts the made folder's parent through `plain_form` before comparing it with the parent
+  checked (`is_child_made`). The path is not followed again, and the leaf name is still compared.
+- `made_in` still returns the full canonical child, which is what `Vault::open_expecting` resolves
+  to and compares with.
+
+### Tests
+
+- `a_plain_windows_parent_can_have_a_child_too_long_for_the_plain_form` (new, runs on Linux): a
+  child of 247 converts, one of 248 does not, and the parent converts in both cases.
+- `a_folder_made_at_the_plain_path_limit_is_in_its_checked_parent_on_windows` (new, Windows only):
+  at 247 and 248 the right parent is accepted, and a different parent or name is refused. **It is
+  only type-checked here; it has not been run on Windows.**
+- `a_root_that_moved_while_it_was_created_is_refused` (existing, runs on Linux) covers a parent that
+  really changed, through `made_in` itself.
+
+The `WINDOWS.md` Create item now states the length rule.
+
+### Checks (all through gheavy, one at a time)
+
+| check | result |
+|---|---|
+| Linux `cargo test --offline` | 434 passed, 0 failed, 8 ignored; 442 test names: the integration's 441, none lost, plus the new one; the same 6 warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | clean; the same 8 warnings, plus the usual 2 "GNU compiler is not supported" lines |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (windres shim) | clean; the same 8 warnings |
+
 ## Line counts
+
+Integration review r1 fix against 7a434631 (`git diff --numstat 7a434631 -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 4 | 3 |
+| `src-tauri/src/fsutil.rs` (tests included) | 22 | 3 |
+| `src-tauri/src/lib.rs` (tests included) | 31 | 3 |
+| **total** | **57** | **9** |
+
+Net +48, plus this notes file.
 
 Integration commit (merge of main 78f0527b) against 2ff2c260: 164 files under `rebuild/app`,
 +19274 -503, nearly all main's. Changes beyond either side: the `vault.rs` resolution (one

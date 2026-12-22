@@ -355,6 +355,13 @@ fn one_folder_name(name: &std::ffi::OsStr) -> bool {
     matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(part)), None) if part == name)
 }
 
+/// Whether `made`, a real path, is `target`'s name in the folder `checked`. The parent is given its
+/// form apart from the child (S1208 SF integration review r1): on Windows a child too long for the
+/// plain form keeps `\\?\`, and so would its parent, though `checked` is plain.
+fn is_child_made(checked: &std::path::Path, target: &std::path::Path, made: &std::path::Path) -> bool {
+    made.parent().map(fsutil::plain_form).as_deref() == Some(checked) && made.file_name() == target.file_name()
+}
+
 /// The folder just made at `target`, by its real path, if that is still a child of `checked`. If
 /// the parent was replaced (by a link elsewhere) between the check and the mkdir, the folder is
 /// refused: it is left where it was made, empty, and named so the user can find it.
@@ -362,12 +369,11 @@ fn made_in(checked: &std::path::Path, target: &std::path::Path) -> Result<std::p
     // Review r10: where the path resolves now is all that is known; a link swapped in after the
     // mkdir can point at a folder that was already there.
     // Resolved as `unicode_root` and `Vault::open` resolve ([`fsutil::canonical`]; S1208 SF
-    // integration): on Windows the `\\?\` form would never equal the parent checked, nor the root
-    // the open expects.
+    // integration), so it equals the root the open expects.
     let made = fsutil::canonical(target).map_err(|e| {
         format!("{} was made but cannot be found again ({e}); a folder may have been left there; nothing was opened", target.display())
     })?;
-    if made.parent() != Some(checked) || made.file_name() != target.file_name() {
+    if !is_child_made(checked, target, &made) {
         return Err(format!(
             "the folder changed while it was being created: {} now resolves to {}; a folder may have been left at either; nothing was opened",
             target.display(),
@@ -1151,6 +1157,28 @@ mod tests {
         assert!(err.starts_with("parent is not a folder"), "{err}");
         assert_eq!(super::new_vault_dir("  "), Err("empty path".to_string()));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// S1208 SF integration review r1 (Windows): the folder made is accepted in the parent checked
+    /// at 247 units, the longest plain path, and at 248, where only the child keeps `\\?\`; one in
+    /// another parent, or by another name, is refused at both.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_made_at_the_plain_path_limit_is_in_its_checked_parent_on_windows() {
+        use std::path::{Path, PathBuf};
+        for child_len in [247, 248] {
+            let fill = child_len - r"C:\".len() - r"\New".len();
+            let real = |letter: &str, name: &str| {
+                crate::fsutil::plain_form(&PathBuf::from(format!(r"\\?\C:\{}\{name}", letter.repeat(fill))))
+            };
+            let checked = PathBuf::from(format!(r"C:\{}", "p".repeat(fill)));
+            let target = checked.join("New");
+            let made = real("p", "New");
+            assert_eq!(made.as_path() == Path::new(&target), child_len == 247);
+            assert!(super::is_child_made(&checked, &target, &made), "{child_len}");
+            assert!(!super::is_child_made(&checked, &target, &real("q", "New")), "{child_len}");
+            assert!(!super::is_child_made(&checked, &target, &real("p", "Old")), "{child_len}");
+        }
     }
 
     /// Review r9: a parent replaced by a link between the check and the mkdir (done here in

@@ -670,9 +670,10 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
 - Spellcheck uses WebView2's own; Linux-only graphics settings (frame pacing, vblank) do nothing.
 - **Export to PDF** uses the browser's own print dialog (`window.print()`); the "Print to File"
   setup that offers `<note name>.pdf` in Documents is Linux-only.
-- **Create vault**: the new folder's parent, the folder made, and the vault opened are all
-  resolved the same way (the plain `C:\…` or `\\server\share\…` form wherever that names the
-  same place), so the check that the folder made is the one opened compares like with like.
+- **Create vault**: the new folder's parent, the folder made, and the vault opened are each
+  resolved to the plain `C:\…` or `\\server\share\…` form wherever that names the same place. A
+  path of 248 characters or more keeps the `\\?\` form, which its parent may not need, so the
+  check that the folder was made in the parent checked converts the made folder's parent on its own.
 - File names Windows cannot hold are refused when you create or rename: a trailing dot or
   space, `* ? " < > |`, and device names such as `CON`, `NUL`, `COM1`. Renaming a note to the
   same name in another case (`note` to `Note`) works.

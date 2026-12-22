@@ -264,12 +264,17 @@ fn ensure_inside(root: &Path, full: &Path) -> Result<(), String> {
 /// names the same place ([`plain_windows_path`]); otherwise it stays as it is, so the path Grove
 /// reads and writes through is never another one (S1208 SF review r1).
 pub fn canonical(path: &Path) -> io::Result<PathBuf> {
-    let real = path.canonicalize()?;
+    Ok(plain_form(&path.canonicalize()?))
+}
+
+/// The form [`canonical`] gives a path already resolved, without looking at the disk again:
+/// Windows: its plain form where that names the same place, else as it is. Elsewhere, as it is.
+pub fn plain_form(real: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(plain) = real.to_str().and_then(plain_windows_path) {
-        return Ok(PathBuf::from(plain));
+        return PathBuf::from(plain);
     }
-    Ok(real)
+    real.to_path_buf()
 }
 
 /// The plain form of a `\\?\` path: `\\?\C:\a` is `C:\a`, `\\?\UNC\srv\share\a` is
@@ -2664,6 +2669,20 @@ mod tests {
         if cfg!(unix) {
             assert_eq!(normalize_rel("Note.md.").unwrap(), "Note.md.");
             assert_eq!(normalize_rel("CON.md").unwrap(), "CON.md");
+        }
+    }
+
+    /// S1208 SF integration review r1: a parent can take the plain form while its child, a few
+    /// units longer, cannot (247 units is the longest plain path), so a child's own parent has to
+    /// be given its form apart from the child (`made_in` in lib.rs).
+    #[test]
+    fn a_plain_windows_parent_can_have_a_child_too_long_for_the_plain_form() {
+        for (child_len, child_is_plain) in [(247, true), (248, false)] {
+            let parent = format!(r"C:\{}", "p".repeat(child_len - r"C:\".len() - r"\New".len()));
+            let child = format!(r"{parent}\New");
+            assert_eq!(child.len(), child_len);
+            assert_eq!(plain_windows_path(&format!(r"\\?\{child}")), child_is_plain.then_some(child));
+            assert_eq!(plain_windows_path(&format!(r"\\?\{parent}")), Some(parent));
         }
     }
 
