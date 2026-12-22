@@ -1933,6 +1933,11 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - When the page can't have storage at all, a lane still writes the edits this page holds, so settings save where storage is blocked. If storage comes back, an older stored edit could then be applied after a newer one.
 - A property or create replay's record that can't be retired on landing isn't owed, as before.
 
-**Run after r34:** tsc passes, the 64 cell tests pass, and so do the 10 save suites and `obsidianStore.test.ts` (286 tests).
+**Mutants (scratch copies, each against the cells tests), eight new:** an unreadable .obsidian key taken as disposable; the lane skipping an unreadable edit; the markers read again instead of from the snapshot; the attempted key not read again; the attempt not owed; a flight writing the legacy name; a legacy row not retired on a delete; a moved legacy flight forgetting its row. Each fails its own tests. The 14 from r30 to r33 were run again and still fail theirs. The second-listing test has no mutant of its own; it fails on 66a8ecc9.
 
-**Not run on this tree yet:** the mutants, the whole `vitest run`, the test and posttest chain, `test-s1208-ry.mjs` in Chromium and `real-app-date.sh`. Their last results are r33's.
+**Full run after r34:** tsc passes, and so do `vitest run` (142 files, 2357 tests, Bases' 64 cell tests among them) and 117 of the 123 test and posttest commands, `test-s1208-ry.mjs` (51 checks) among them.
+- Five of the six that fail are the ones that fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-web-embeds` and `test-math`.
+- `test-bases-card-links` timed out in the chain at "List embedded: a notice when the found note cannot be loaded", as it did in r32. Run alone, it passed all 112 checks, twice, on this tree.
+- **`real-app-date.sh`:** all 133 checks pass (`/tmp/grove-s1208-ry-app.Xk9dQA`).
+- The storage failures were driven in unit tests only: neither the browser nor the real app can make storage fail on demand.
+- Screenshots the runs rewrote were restored.
