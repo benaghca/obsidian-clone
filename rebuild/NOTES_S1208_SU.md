@@ -396,3 +396,65 @@ The review of 155ab26a (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r8.md`) foun
 - **Full `npm test` list, run part by part** (126 parts, with `node_modules/.bin` on the PATH this time): vitest passed 150 files and 2309 tests. Only the known failures on main failed: test-r27a, test-r27g, test-canvas-notes, test-math.
 - Tracked screenshots were restored.
 - **Lines since 155ab26a:** `test-s1208-su.mjs` +47 / −0; `tables.ts` +25 / −3.
+
+## Review r9 fixes
+
+The review of 238fbd59 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r9.md`) found one should-fix problem. An undo or redo that writes the backslash and a deliberate space in one change still dropped the space.
+
+**Reproduced first** on 238fbd59, unchanged. Every case started in `|C:|keep|`, after a click in `C:` and End.
+- **Chromium** (key events; the paste is a paste event on the cell, as the cell's own clipboard handling receives it):
+  - **R2, undo of a whole-cell replacement:** `\`, Space, a pause, Ctrl+A, X, a pause, Ctrl+Z. The note's selection came back over all of `C:\ ` (23–27), but the cell was `C:\` with 0–3 selected. End then `from` saved `|C:\from|keep|`.
+  - **R3, redo of a paste:** `\ ` pasted in one go, then Ctrl+Z and Ctrl+Shift+Z. The cell was `C:\` (caret 3), and `from` saved `|C:\from|keep|`.
+- **The real app** (private headless sway, wtype keys, and for R3 `wl-copy` on the private socket then a real Ctrl+V):
+  - R2 saved `|C:\from|keep|`.
+  - R3 saved `|C:\from|keep|`.
+
+**Why the caret can't decide.**
+- CodeMirror's history gives a redo the selection from before the change, mapped to the end of what the redo writes.
+- So every redo of `\ ` leaves the caret after the space: the redo of a typed bare `\` (whose space is the pipe's), and the redo of a pasted `\ ` (whose space is the user's).
+- I measured note position 27 for both: R1 for the typed backslash, R4 for a pasted bare one, and R3.
+- r8's rule ("written together with the backslash") had to guess, and guessed wrong for R2 and R3.
+
+**Fix: guard spaces are kept on record with the history, as the r7 review first suggested.**
+- **The record:** a small state field in Live Preview holds the positions of guard spaces. A position leaves the record when its space is deleted.
+- **What writes to it:** every change that writes or takes away a guard carries an effect saying so: typing, Backspace or paste in a cell, and "Insert template" over a cell (`appCommands.ts` passes the effect with the template's change).
+- **Undo and redo:** an `invertedEffects` entry stores the inverse in the history, so they put the record back with the text.
+  - A redo of `\` writes its space back on record.
+  - An undo of `d` typed after `\` writes the guard back on record.
+  - An undo of a whole-cell replacement, a redo of a pasted `\ `, and an undo of a word after `\ ` write a space that was never a guard.
+- **The rule:** the open cell leaves a space out only when it is a guard on record, wherever the history puts the caret. r8's caret rule is gone.
+
+**Now**, in Chromium and the real app, with the same keys:
+- **R2:** after the undo the cell is `C:\ ` with all four characters selected (0–4), and End then `from` gives `|C:\ from|keep|`.
+- **R3:** after the undo and redo the cell is `C:\ ` (caret 4), and `from` gives `|C:\ from|keep|`.
+- **Still as before:**
+  - the redo of a typed bare backslash, and of a pasted one, give `C:\` (caret 3), and `from` gives `|C:\from|keep|`;
+  - the r8 cases (outside change: `C:\|keep`, then `|C:\|keXep|`; undo of `to` then `from`: `|C:\ from|keep|`) are unchanged.
+- **A template ending in a backslash ("Win path", `C:\dir\`), real app:** `|C:\dir\ |keep|` with `C:\dir\` open. After an undo and a redo the cell is still `C:\dir\`.
+  - The redo restores a selection over the template's text, so the next letter replaces it. 238fbd59 does exactly the same: that is the history's usual behaviour for a redone replacement, not this change.
+
+**Tests:**
+- `test-s1208-su.mjs` has a "Review r9" block:
+  - R2 and R3, each checking the inner selection and the exact Markdown after continued typing;
+  - the pasted bare backslash's undo and redo;
+  - the template's undo and redo.
+- The r8 checks (the bare-backslash redo, the undo of `d`, the undo and redo of a typed space) and all earlier SU checks stay.
+
+**Results** (each through gheavy, one at a time):
+- **The old code fails the new checks:** I swapped 238fbd59's `tables.ts` and `appCommands.ts` back in and ran SU. It exited 1 with 180 passing and four failing, all in the r9 block:
+  - R2 after the undo gave `C:\` (0–3), then `|C:\from|keep|`;
+  - R3 after the undo and redo gave `C:\` (3), then `|C:\from|keep|`.
+- The new sources were then restored, and `cmp` confirmed they matched.
+- **New code:**
+  - tsc: exit 0.
+  - `test-s1208-su.mjs`: exit 0, 184 passed.
+  - `test-s1208-ss.mjs`: exit 0, 100 passed.
+- **Full npm test list, part by part (126 parts):**
+  - Failed: the known four (test-r27a, test-r27g, test-canvas-notes, test-math), plus vitest.
+  - vitest reported 149 of 150 files and 2308 of 2309 tests passing. The one failure was `src/bases/edge.test.ts` "sorts 10,000 rows inside the 50ms ceiling", which took 51.2 ms: the known speed flake.
+  - Rerun alone, that file passed 7 of 7.
+- Screenshots were restored with `git checkout -- rebuild/round*-shots`.
+- **Lines against 238fbd59:**
+  - `tables.ts`: +41 −15
+  - `appCommands.ts`: +7 −3
+  - `test-s1208-su.mjs`: +44

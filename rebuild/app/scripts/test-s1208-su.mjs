@@ -43,6 +43,8 @@
 // Review r8: an outside change taking that space away again ("|C:\|keep|", one cell) left the open cell as "C:\"
 // with the caret clamped there, so X split the value ("|C:\X|keep|"); the cell is found again when its closing pipe
 // is escaped. Undoing a word after a typed "\ " dropped the space ("|C:\from|keep|"); it stays.
+// Review r9: an undo or redo writing the backslash and a typed or pasted space together (an undo of a whole-cell
+// replacement, a redo of a paste) still dropped the space. Guard spaces are on record with the history instead.
 // 6. A backslash escape showed its backslash: a pipe typed in a cell read `\|` in the drawn table. It shows
 //    only its character until the caret touches it, as in Obsidian.
 import { withBrowser, sleep } from './browser.mjs';
@@ -595,4 +597,46 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   check(await doc() === keptRow && await cellText() === 'C:\\ ', `redoing it gives "C:\\ " (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
   await type('x'); await sleep(200);
   check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\ x|keep|\n\nafter\n', `x then goes after the space (${JSON.stringify(await doc())})`);
+  // --- Review r9
+  const innerSel = () => run(() => { const c = document.querySelector('.workspace-tabs.mod-active .cm-table-cell .cm-content'); const v = c?.cmTile?.root?.view ?? c?.cmView?.view; return v ? [v.state.selection.main.anchor, v.state.selection.main.head] : null; });
+  const pasteCell = (text) => run((text) => {
+    const c = document.querySelector('.workspace-tabs.mod-active .cm-table-cell .cm-content');
+    const data = new DataTransfer(); data.setData('text/plain', text);
+    c.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, text);
+  const spaced = 'para\n\n|a|b|\n|---|---|\n|C:\\ from|keep|\n\nafter\n';
+  // A typed "\ ", the whole cell replaced by X, then undo: the restored selection is all of "C:\ ".
+  await typeSlash('SU/R9 whole.md');
+  await type(' '); await sleep(800);
+  await chord('a'); await type('X'); await sleep(800);
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|X|keep|\n\nafter\n', `select-all and X replace "C:\\ " (${JSON.stringify(await doc())})`);
+  await undo();
+  check(await doc() === keptRow && await cellText() === 'C:\\ ' && JSON.stringify(await innerSel()) === '[0,4]', `undo gives back "C:\\ " in the open cell, all of it selected (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())}, ${JSON.stringify(await innerSel())})`);
+  await press('End'); await type('from'); await sleep(200);
+  check(await doc() === spaced, `End and "from" then give "|C:\\ from|keep|" (${JSON.stringify(await doc())})`);
+  // "\ " pasted in one go, undone and redone: the space is the paste's.
+  await open('SU/R9 paste.md', pathRow);
+  await click(await cell('C:')); await sleep(300);
+  await press('End'); await pasteCell('\\ '); await sleep(800);
+  check(await doc() === keptRow && await cellText() === 'C:\\ ', `a pasted "\\ " stays in the cell (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  await undo(); await redo();
+  check(await doc() === keptRow && await cellText() === 'C:\\ ' && JSON.stringify(await innerSel()) === '[4,4]', `undone and redone, the open cell is "C:\\ ", caret after the space (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())}, ${JSON.stringify(await innerSel())})`);
+  await type('from'); await sleep(200);
+  check(await doc() === spaced, `"from" then gives "|C:\\ from|keep|" (${JSON.stringify(await doc())})`);
+  // A bare backslash pasted, undone and redone: its space is the pipe's.
+  await open('SU/R9 paste bare.md', pathRow);
+  await click(await cell('C:')); await sleep(300);
+  await press('End'); await pasteCell('\\'); await sleep(800);
+  await undo(); await redo();
+  check(await doc() === keptRow && await cellText() === 'C:\\' && JSON.stringify(await innerSel()) === '[3,3]', `a pasted bare backslash undone and redone: "C:\\", caret after it (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())}, ${JSON.stringify(await innerSel())})`);
+  await type('from'); await sleep(200);
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\from|keep|\n\nafter\n', `"from" then goes right after the backslash (${JSON.stringify(await doc())})`);
+  // A template ending in a backslash, undone and redone: its space is the pipe's too.
+  await open('SU/R9 template.md', pathRow);
+  await click(await cell('C:')); await sleep(300);
+  await chord('a'); await sleep(150);
+  await insert('Win path');
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\dir\\ |keep|\n\nafter\n' && await cellText() === 'C:\\dir\\', `the Win path template over "C:": "|C:\\dir\\ |keep|", "C:\\dir\\" open (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  await undo(); await redo();
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\dir\\ |keep|\n\nafter\n' && await cellText() === 'C:\\dir\\', `undone and redone, the open cell is "C:\\dir\\" (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
 });

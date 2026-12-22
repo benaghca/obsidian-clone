@@ -25,7 +25,7 @@ import { linkAt } from "./editor/linkAt";
 import { insertMathBlock } from "./editor/mathHelp";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
 import { mergeTemplate, newNoteTemplate } from "./editor/templateMerge";
-import { cellInsertion } from "./editor/tables";
+import { cellInsertion, guardEffects } from "./editor/tables";
 import { openAlias, openNewProperty } from "./editor/properties";
 import {
   BLOCKS,
@@ -196,9 +196,13 @@ export function registerAppCommands(parts: AppParts) {
     const sel = view.state.selection.main;
     const cell = ws.active.mode === "live" && view.state.selection.ranges.length === 1 ? cellInsertion(view.state, sel) : null;
     let caret = 0;
-    const merged = mergeTemplate(view.state.doc.toString(), text, cell ?? sel, cell ? (body) => { const made = cell.text(body); caret = made.insert.length - made.caret; return made.insert; } : undefined);
+    let guarded = false;
+    const merged = mergeTemplate(view.state.doc.toString(), text, cell ?? sel, cell ? (body) => { const made = cell.text(body); caret = made.insert.length - made.caret; guarded = !!made.guarded; return made.insert; } : undefined);
     if (merged.skipped) baseNotice("The template's properties weren't added: this note's properties can't be edited safely.");
-    view.dispatch({ changes: merged.changes, ...(merged.bodyInserted ? { selection: { anchor: merged.cursor - caret } } : {}), scrollIntoView: true, userEvent: "input.template" });
+    // A space the cell's text needs before its closing pipe (a body ending in a backslash), or one it replaced, goes
+    // on the history's record with the change (tables.ts, guardEffects).
+    const effects = cell && merged.bodyInserted ? guardEffects(guarded ? merged.cursor - 1 : null, cell.unguarded ?? null) : [];
+    view.dispatch({ changes: merged.changes, effects, ...(merged.bodyInserted ? { selection: { anchor: merged.cursor - caret } } : {}), scrollIntoView: true, userEvent: "input.template" });
     view.focus();
   }
 

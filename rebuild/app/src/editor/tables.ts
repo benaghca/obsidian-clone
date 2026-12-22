@@ -3,9 +3,9 @@
 // Row/column actions still use the same padded table formatter below.
 
 import { acceptCompletion, closeCompletion, completionStatus, currentCompletions, moveCompletionSelection, selectedCompletionIndex } from "@codemirror/autocomplete";
-import { defaultKeymap, isolateHistory } from "@codemirror/commands";
+import { defaultKeymap, invertedEffects, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
-import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
+import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, MapMode, Prec, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { h } from "../shell/dom";
@@ -42,6 +42,30 @@ function guardChange(doc: Text, from: number, to: number, was: string, now: stri
   const next = doc.sliceString(to, to + 2);
   if (escapesEnd(now)) return next[0] === "|" ? { from: to, to, insert: " " } : null;
   return escapesEnd(was) && next === " |" && doc.sliceString(from - 1, from) === "|" ? { from: to, to: to + 1, insert: "" } : null;
+}
+
+/**
+ * Those spaces, by position, kept with the changes that write them: an undo or redo puts the record back with the
+ * text. The same two characters can be a backslash and its space (a redo of a typed "\") or a backslash and a space
+ * typed or pasted after it ("\ "), and the history's caret after a redo can't tell them apart: the record does
+ * (S1208 SU review r9). `on`: written, at its place after the change; or taken away, at its place before it (only so
+ * its undo writes it back on record; the change itself takes it off).
+ */
+const cellGuard = StateEffect.define<{ at: number; on: boolean }>({ map: ({ at, on }, mapping) => ({ at: mapping.mapPos(at, 1), on }) });
+const cellGuards = StateField.define<readonly number[]>({
+  create: () => [],
+  update(value, tr) {
+    // A guard goes off the record with its space.
+    let next = tr.docChanged ? value.flatMap((p) => tr.changes.mapPos(p, 1, MapMode.TrackAfter) ?? []) : value;
+    for (const e of tr.effects) if (e.is(cellGuard) && e.value.on && !next.includes(e.value.at)) next = [...next, e.value.at];
+    return next;
+  },
+});
+const guardHistory = invertedEffects.of((tr) => tr.effects.filter((e) => e.is(cellGuard)).map((e) => cellGuard.of({ at: e.value.at, on: !e.value.on })));
+
+/** The record for a guard written at `added` (after the change) and one taken away at `removed` (before it). */
+export function guardEffects(added: number | null, removed: number | null) {
+  return [...(added === null ? [] : [cellGuard.of({ at: added, on: true })]), ...(removed === null ? [] : [cellGuard.of({ at: removed, on: false })])];
 }
 
 /** Whether `from`–`to` of `doc` is a whole cell of its row, spaces aside: between unescaped pipes or the line's ends. */
@@ -413,11 +437,12 @@ export class TableWidget extends BlockWidget {
               tr.changes.iterChanges((f, t, _f, _t, insert) => changes.push({ from: at + f, to: at + t, insert: insert.toString() }));
               const guard = tr.docChanged ? guardChange(view.state.doc, at, range!.to, tr.startState.doc.toString(), tr.state.doc.toString()) : null;
               if (guard) changes.push(guard);
+              const effects = !guard ? [] : guard.insert ? guardEffects(at + tr.state.doc.length, null) : guardEffects(null, guard.from);
               const s = tr.state.selection.main;
               // A move of the cell's caret is a plain "select" for the note: a "select.pointer" (a click in the cell)
               // let the note write the page's selection after its drawn table, out of the cell that has the
               // keyboard, and WebKit then dropped typed keys (S1208 SU).
-              view.dispatch({ changes, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.docChanged ? tr.annotation(Transaction.userEvent) ?? "input.type" : "select", annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
+              view.dispatch({ changes, effects, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.docChanged ? tr.annotation(Transaction.userEvent) ?? "input.type" : "select", annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
               // The cell holds what was typed: not the space kept before the closing pipe, but a space typed after a backslash.
               const typed = tr.state.doc.toString();
               if (range && tr.docChanged && view.state.sliceDoc(at, at + typed.length) === typed) range = { from: at, to: at + typed.length };
@@ -448,15 +473,11 @@ export class TableWidget extends BlockWidget {
         // the redrawn table (review r3).
         const text = within ? u.state.sliceDoc(next.from, next.to) : "";
         if (pipes(text).length || text.includes("\n")) within = false;
-        // A space between a trailing backslash and the closing pipe that this undo or redo wrote is the pipe's, not the
-        // cell's: written with the backslash (a redo of it), or with the caret put back before it (an undo of a letter
-        // typed in its place). A space it left alone, or wrote with the caret after it (a redo of a space typed after
-        // the backslash), was typed in the cell and stays (review r8). Typing gives the cell's bounds itself.
-        if (within && text.endsWith(" ") && escapesEnd(text.slice(0, -1)) && u.state.sliceDoc(next.to, next.to + 1) === "|") {
-          let wrote = 0;
-          u.changes.iterChanges((_fa, _ta, fb, tb) => { if (fb < next.to && tb >= next.to) wrote = fb < next.to - 1 ? 2 : 1; });
-          if (wrote === 2 || (wrote === 1 && u.state.selection.main.to < next.to)) next.to--;
-        }
+        // A space between a trailing backslash and the closing pipe is the pipe's, not the cell's, when it is a guard
+        // on record (a redo of a typed "\", an undo of a letter typed after one). A space typed or pasted after the
+        // backslash stays in the cell, whatever the undo or redo did around it (reviews r8, r9). Typing gives the
+        // cell's bounds itself.
+        if (within && text.endsWith(" ") && escapesEnd(text.slice(0, -1)) && u.state.sliceDoc(next.to, next.to + 1) === "|" && u.state.field(cellGuards, false)?.includes(next.to - 1)) next.to--;
         // The cell still ends where the row's cells do: at an unescaped pipe or the line's end, spaces aside, and starts
         // after one or the line's start. A change outside the cell that escapes its closing pipe (a space before it
         // taken away from disk, "|C:\ |keep|" back to "|C:\|keep|") makes the rest of the row part of it: the cell
@@ -569,7 +590,7 @@ function cellSource(text: string): string {
  * closing pipe if the text would end by escaping it; `caret` is just after the inserted text. null outside a
  * top-level drawn table, for a selection across cells or rows, or the table's source being edited.
  */
-export function cellInsertion(state: EditorState, sel: { from: number; to: number }): { from: number; to: number; text: (body: string) => { insert: string; caret: number } } | null {
+export function cellInsertion(state: EditorState, sel: { from: number; to: number }): { from: number; to: number; unguarded?: number | null; text: (body: string) => { insert: string; caret: number; guarded?: boolean } } | null {
   const found = tableAt(state, sel.from);
   if (!found?.top || sel.to > found.to || state.field(tableSource, false) === found.from) return null;
   // The cell being edited, as the cell editor has it (a cell with text: an empty or missing one is found below).
@@ -616,10 +637,13 @@ function insertion(line: { from: number; text: string }, from: number, to: numbe
   return {
     from,
     to: end,
+    /** Where a guard this replaces was (for the record: guardEffects). */
+    unguarded: guard ? to : null,
     text: (body: string) => {
       let insert = cellSource(before + body + after);
-      if (escapesEnd(insert) && line.text[end - line.from] === "|") insert += " ";
-      return { insert, caret: cellSource(before + body).length };
+      const guarded = escapesEnd(insert) && line.text[end - line.from] === "|";
+      if (guarded) insert += " ";
+      return { insert, caret: cellSource(before + body).length, guarded };
     },
   };
 }
@@ -878,6 +902,8 @@ const belowTable = EditorState.transactionFilter.of((tr) => {
 /** The keys, ahead of list continuation and indenting, while the caret is in a table. */
 export const tableKeys = [
   tableSource,
+  cellGuards,
+  guardHistory,
   tableUpdates,
   belowTable,
   Prec.highest(keymap.of([
