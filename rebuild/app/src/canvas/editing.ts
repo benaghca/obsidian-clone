@@ -405,6 +405,13 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
     const remove = e.key === "Delete" || e.key === "Backspace";
     const direction = ({ ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] } as Record<string, number[]>)[e.key];
     if (direction && (e.altKey || e.ctrlKey || e.metaKey)) return;
+    // Ctrl+A selects every card and no edge, as in Obsidian, instead of the page's text (S1208 SV).
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a") {
+      e.preventDefault(); e.stopPropagation();
+      if (cancel) return;
+      selectedEdges.clear(); for (const n of nodes) selected.add(n.id); selection();
+      return;
+    }
     if (!undo && !remove && !direction && e.key !== "Escape") return;
     e.preventDefault(); e.stopPropagation();
     if (cancel) { cancel(); return; }
