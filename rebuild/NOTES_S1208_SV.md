@@ -728,3 +728,64 @@ Net line change for r7: app code +6 −16. Tests: +100.
 - **Stopped at the end, each by pid:** Grove (`session.sh quit`), sway and vinput (`session.sh down`), and Vite (1004416, cwd checked). Port 1490 is free.
 - **Another round's process** was waiting in gheavy for its own session; it was left alone.
 - **Scratch:** `/tmp/grove-s1208-sv-r7vault`, `/tmp/grove-s1208-sv-r7c-pristine`, and the shots in `/tmp/grove-s1208-sv-shots`.
+
+## Integration with main 942d6cbe
+
+Review r8 of dc355af2 passed (`REVIEW_SV_r8.md`). Then `INTEGRATE_MAIN_SV.md`: merge local main 942d6cbe (SQ and SW on top of aecca256) and verify the merged tree.
+
+### Merge
+
+`git merge --no-ff 942d6cbe` in `/mnt/build/grove-s1208-sv` gave a conflict in `rebuild/app/package.json`; `src/shell/pane.ts` merged automatically. The merge commit is b4f14f56.
+
+- **`package.json`**
+  - Both sides changed only the `test` list. Main added `test-s1208-sq` and `test-s1208-sw`; SV added `test-s1208-sv`.
+  - Resolved as main's file with `node scripts/test-s1208-sv.mjs` inserted once, right after `test-s1208-st` (where SV had it). `git diff 942d6cbe -- package.json` is that one insertion. sq, sv and sw each appear once among 129 commands.
+  - A slip of mine: my first resolution spliced the wrong lines, leaving a marker and dropping `posttest`. `node -e 'require("./package.json")'` rejected it, and I rebuilt the file from `git show 942d6cbe:rebuild/app/package.json` before committing.
+- **`src/shell/pane.ts`**
+  - **What each side changed.**
+    - Main (SQ): the inline-title rename queue, which listens to `ws.onMove`, `ws.onForget` and `vault.onDiskChange`, plus the title's keydown, blur, focus and input handling and `dispose`.
+    - SV: one `contextmenu` listener on the leaf for `.bases-view a.internal-link`, which calls `showMenu(menus().link(...))` synchronously, plus `baseLinkPath`.
+  - **The handlers don't overlap.** Main adds no contextmenu handling in pane.ts, and the inline title is never inside `.bases-view`.
+  - **Order of a rename.**
+    - Main's queue renames through `renameFile`.
+    - Its `onMove` listener runs inside `followMove` (`moves.emit`), before the moved list is installed.
+    - SV's updater starts after `followMove` (fileOps awaits it before `fileSettings.renamed`), and main.ts doesn't await it.
+    - So the title queue is never held by "Update links?", and SV's check still reads the installed list (review r7).
+  - **`vault.ts` and `workspace.ts`.** Main only adds listener hooks (`onDiskChange`, `onForget`); `followMove`'s order is unchanged.
+
+### Merged-tree verification (b4f14f56, all through gheavy, one job)
+
+The script was `/tmp/grove-s1208-sv-out/int.sh`. It ran 2026-12-22 00:14–00:50 PST after waiting for the lock. Each step ran on its own with its exit code recorded:
+- `npx tsc --noEmit`;
+- `npx vitest run`;
+- `node scripts/test-s1208-sv.mjs` and `node scripts/test-s1208-sw.mjs`;
+- `npm run audit:offline`;
+- then every command of package.json's `test` and `posttest` lists, split on ` && ` and each run as `timeout 1200 bash -c "<command>"`. `vitest run` in the list was not repeated.
+
+| Step | Result |
+|---|---|
+| `tsc --noEmit` | exit 0 (TypeScript 7.0.2, under 1 s; `--listFilesOnly` lists 402 `src/` files) |
+| `vitest run` | 150 files, 2332 tests passed |
+| `test-s1208-sv` | exit 0, 30 PASS |
+| `test-s1208-sw` | exit 0, 26 PASS |
+| `audit:offline` | exit 0: "Offline audit passed: 279 source files, dist/, CSP, capabilities and dependencies checked." |
+| full list, 143 commands | 139 exit 0; 4 fail: the known baselines |
+
+The four baseline failures:
+- `test-r27a`: "status bar is a right-hand cluster";
+- `test-r27g`: "pills are 13px normal text…";
+- `test-canvas-notes`: "Failed to resolve module specifier \"@codemirror/state\"";
+- `test-math`: "KaTeX fonts are loaded from the app itself".
+
+The suite rewrote 60 tracked files, all under `rebuild/round23-shots` … `round33-shots`. They were restored with `git checkout -- rebuild/round*-shots`, and `git status` is clean.
+
+### Real app on the merged tree (private headless sway, debug binary)
+
+Main changed no Rust, so the debug binary from Dec 18 still matches. Vault `/tmp/grove-s1208-sv-int-vault`: `Alpha.md`, `Beta.md` with `See [[Alpha]] and [[Alpha#Top|the top]].`, and `Notes.base`, a table of `file.name` for `.md` files.
+
+1. **Base link menu.** Open Notes, then right-click the "Alpha" link. The screenshot taken right after the press, with no wait, shows the whole file menu (`int-02`). Rename..., Ctrl+A, type `Alpha2`, Enter: "Update 2 links in 1 file" (`int-04`). Update made Beta `See [[Alpha2]] and [[Alpha2#Top|the top]].`, and the base row reads Alpha2 (`int-05`).
+2. **Main's inline title with SV's question.** Open Alpha2, then click the title, Ctrl+A, type `Gamma`, Enter, and type `Hello ` at once.
+   - The note became `Gamma.md` with `Hello First note.`: the keys went to the body, as SQ intends.
+   - Then "Update 2 links in 1 file" was asked (`int-07`). Update made Beta `See [[Gamma]] and [[Gamma#Top|the top]].`, and the status bar reads 2 backlinks (`int-08`).
+
+**Stopped by pid:** the app (`session.sh quit`), sway and vinput (`session.sh down`), and Vite 1184089 (cwd checked). Port 1490 is free.
