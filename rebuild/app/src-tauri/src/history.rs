@@ -702,13 +702,21 @@ fn record_locked(
     // this save is a snapshot of its own (`held_back`), as when a body cannot be kept.
     let slot = OsStr::new("pending.snap");
     let mut held_back = false;
+    // Review r41: a recovery or keep that fails holds the slot back for this save whatever a
+    // later look finds (a marker another program removed meanwhile releases nothing).
     if mark_state(&note) != Ok(false) {
         if let Err(err) = recover_merge(&note) {
             eprintln!("file recovery: {err}");
+            held_back = true;
         }
         forget_ledger(&store.history_root);
-        held_back = mark_state(&note) != Ok(false);
+        #[cfg(test)]
+        crate::fsutil::fire_step("save-recovered", Path::new(""));
+        held_back = held_back || mark_state(&note) != Ok(false);
     }
+    // Review r41: whether the slot holds a body is told once, strictly, and that answer decides the
+    // order of installation below (`filled`); a slot that cannot be told is held back.
+    let mut filled = false;
     match lookup(&note, slot) {
         Err(err) => {
             eprintln!("file recovery: {err}");
@@ -719,12 +727,16 @@ fn record_locked(
                 && !(matches!(pending_captured(&note, policy.interval_ms), Ok(Some(_)))
                     && read_clock_file(&note, "pending.due").ok().flatten().is_some()) =>
         {
-            if let Err(err) = keep_undated(&note) {
-                eprintln!("file recovery: a pending version nothing dates could not be kept whole ({err})");
-            }
-            held_back = lookup(&note, slot) != Ok(None);
+            held_back = match keep_undated(&note) {
+                Ok(()) => lookup(&note, slot) != Ok(None),
+                Err(err) => {
+                    eprintln!("file recovery: a pending version nothing dates could not be kept whole ({err})");
+                    true
+                }
+            };
             forget_ledger(&store.history_root);
         }
+        Ok(Some(Kind::File)) => filled = true,
         _ => {}
     }
     let ids = snap_ids(&note)?;
@@ -778,7 +790,6 @@ fn record_locked(
         // r35), so a failed rename or a stop leaves what main leaves there: the old body and times
         // before the first; the new body with both old times after it; the new body and due time
         // with the old capture after the second.
-        let filled = note.classify(OsStr::new("pending.snap")).ok() == Some(Kind::File);
         let (due_text, at_text) = (at.to_string(), now.to_string());
         let mut staged: Vec<(String, &str)> = Vec::new();
         for (name, bytes) in [("pending.snap", new.as_bytes()), ("pending.due", due_text.as_bytes()), ("pending.at", at_text.as_bytes())] {
@@ -1745,10 +1756,22 @@ fn scan_locked(store: &Store, now: u64, policy: &Policy) -> Result<Vec<(String, 
     expire_tree(&notes, cutoff, policy.interval_ms)?;
     #[cfg(all(test, windows))]
     crate::fsutil::fire_step("expiry-passed", Path::new(""));
+    #[cfg(windows)]
     if policy.enabled {
         promote_all(&notes, now, policy)?;
     }
+    #[cfg(windows)]
     prune_notes(&notes, now, policy, &store.history_root)?;
+    // Linux (S1208 SF review r41): a note whose promotion did not finish is left out of this
+    // pass's budget, so a pending body still beside a copy of itself is never charged twice.
+    #[cfg(not(windows))]
+    {
+        let mut unsettled = Vec::new();
+        if policy.enabled {
+            promote_all(&notes, "", now, policy, &mut unsettled)?;
+        }
+        prune_notes_except(&notes, now, policy, &store.history_root, &unsettled)?;
+    }
     let Some(notes) = open_notes(&root, false)? else {
         return Ok(Vec::new());
     };
@@ -1868,13 +1891,15 @@ fn collect_marked(dir: &Dir, rel: &str, legacy: bool, out: &mut Vec<(String, u64
 }
 
 #[cfg(not(windows))]
-fn promote_all(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
+fn promote_all(dir: &Dir, rel: &str, now: u64, policy: &Policy, unsettled: &mut Vec<String>) -> Result<(), String> {
     let names = dir.entries().map_err(map_io)?;
     // A note whose promotion fails is logged and left as it is (S1208 SF review r20, as on
-    // Windows); the others, and the pruning after, still run.
+    // Windows); the others, and the pruning after, still run. Review r41: it is named in
+    // `unsettled`, which this pass's budget leaves out ([`prune_notes_except`]).
     if names.iter().any(|name| name == "pending.snap" || name == CLAIM) {
         if let Err(err) = promote_one(dir, now, policy) {
             eprintln!("file recovery: a pending version in {} was left for a later pass ({err})", path_in(dir, ""));
+            unsettled.push(rel.to_string());
         }
     }
     for name in names {
@@ -1884,7 +1909,8 @@ fn promote_all(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
         }
         if dir.classify(&name).ok() == Some(Kind::Dir) {
             let child = dir.open_dir_child(&name).map_err(map_io)?;
-            promote_all(&child, now, policy)?;
+            let child_rel = if rel.is_empty() { label.into_owned() } else { format!("{rel}/{label}") };
+            promote_all(&child, &child_rel, now, policy, unsettled)?;
         }
     }
     Ok(())
@@ -1929,7 +1955,9 @@ fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
     // A body a merge may have left beside its times is kept whole first (S1208 SF review r38);
     // while it cannot be, it stays in the slot, undated.
     recover_merge(dir)?;
-    if dir.classify(OsStr::new("pending.snap")).ok() != Some(Kind::File) {
+    // A body that cannot be looked up is not taken for none (S1208 SF review r41): the note is
+    // left for a later pass, and out of this pass's budget.
+    if lookup(dir, OsStr::new("pending.snap"))? != Some(Kind::File) {
         return Ok(());
     }
     // A body with no capture time that can be used (none came with it, or its record cannot be
@@ -1956,6 +1984,10 @@ fn promote_one(dir: &Dir, now: u64, policy: &Policy) -> Result<(), String> {
     if captured < now.saturating_sub(policy.retention_ms) {
         clear_pending(dir)?;
         return Ok(());
+    }
+    #[cfg(test)]
+    if fault_once(OsStr::new("pending.snap"), true) {
+        return Err(format!("{} could not be read (a test fault)", path_in(dir, "pending.snap")));
     }
     let text = match read_file_opt(dir, "pending.snap")? {
         Some(text) => text,
@@ -2140,11 +2172,21 @@ struct Charge {
 /// when that total is already known.
 #[cfg(not(windows))]
 fn prune_notes(notes: &Dir, now: u64, policy: &Policy, history_root: &Path) -> Result<(), String> {
+    prune_notes_except(notes, now, policy, history_root, &[])
+}
+
+/// Linux [`prune_notes`], with the notes named in `unsettled` (folders relative to `notes`, whose
+/// promotion did not finish in this pass; S1208 SF review r41) left out of the budget: neither
+/// counted nor evicted, so a pending body still beside a copy of itself is never charged twice.
+/// The known total is then let go, for the next full walk to count again.
+#[cfg(not(windows))]
+fn prune_notes_except(notes: &Dir, now: u64, policy: &Policy, history_root: &Path, unsettled: &[String]) -> Result<(), String> {
     let cutoff = now.saturating_sub(policy.retention_ms);
     expire_tree(notes, cutoff, policy.interval_ms)?;
     drop_obsolete_meta(notes)?;
     let mut charges = Vec::new();
     account_tree(notes, "", &mut charges)?;
+    charges.retain(|charge| !unsettled.contains(&charge.rel));
     let (apart, mut charges): (Vec<_>, Vec<_>) = charges.into_iter().partition(|charge| charge.kind == ChargeKind::Leftover);
     report_apart(history_root, &apart, policy.max_total_bytes);
     charges.sort_by_key(|charge| charge.id);
@@ -2173,7 +2215,11 @@ fn prune_notes(notes: &Dir, now: u64, policy: &Policy, history_root: &Path) -> R
     }
     drop_obsolete_meta(notes)?;
     remove_empty(notes)?;
-    remember_ledger(history_root, &charges[index..]);
+    if unsettled.is_empty() {
+        remember_ledger(history_root, &charges[index..]);
+    } else {
+        forget_ledger(history_root);
+    }
     Ok(())
 }
 
@@ -8310,11 +8356,13 @@ mod tests {
     /// be looked up then (throughout, or just once), or its first read fails (review r40: the very
     /// scan that tells whether the newest snapshot holds the text), it keeps the body whole rather
     /// than listing a second copy or setting the clock: 1100 stays, the clock stays at 1300, and
-    /// the save at 1850 (550 on) is a snapshot at once.
+    /// the save at 1850 (550 on) is a snapshot at once. Review r41: when the pending body itself
+    /// cannot be looked up or read, the note is left out of that pass's budget, and the next pass
+    /// settles it the same way.
     #[cfg(not(windows))]
     #[test]
     fn a_moved_snapshot_that_cannot_be_looked_up_is_never_copied_on_linux() {
-        for fault in ["none", "lookup", "lookup-once", "read-once"] {
+        for fault in ["none", "lookup", "lookup-once", "read-once", "slot-lookup-once", "slot-read-once"] {
             let vault = tmp_dir("fr-movedfault-v");
             let hist = tmp_dir("fr-movedfault-h");
             let store = Store::at(hist.path.clone(), vault.path.clone());
@@ -8326,24 +8374,92 @@ mod tests {
                 "lookup" => fail_lookups_here(&["1400.snap"]),
                 "lookup-once" => fail_once_here(&[("1400.snap", false)]),
                 "read-once" => fail_once_here(&[("1400.snap", true)]),
+                "slot-lookup-once" => fail_once_here(&[("pending.snap", false)]),
+                "slot-read-once" => fail_once_here(&[("pending.snap", true)]),
                 _ => {}
             }
             let policy = Policy { interval_ms: 500, ..fast() };
-            let result = maintain(&store, 1550, &Policy { max_entries: 2, ..policy.clone() });
+            let tight = Policy { max_entries: 2, ..policy.clone() };
+            let result = maintain(&store, 1550, &tight);
             fail_lookups_here(&[]);
             fail_once_here(&[]);
             result.unwrap();
+            // Review r41: a pass whose promotion of the note did not finish leaves the note out of
+            // its budget; the next pass, with the fault gone, settles it.
+            if fault.starts_with("slot") {
+                let all = files_under(&hist.path);
+                assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "old\n", "{fault}: {all:?}");
+                assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{fault}: {all:?}");
+                maintain(&store, 1550, &tight).unwrap();
+            }
             let all = files_under(&hist.path);
             assert!(!folder.join("pending.snap").exists(), "{fault}: {all:?}");
             assert_eq!(snapshots_holding(&folder, "old\n"), vec![1400], "{fault}: {all:?}");
             assert_eq!(snapshots_holding(&folder, "other\n"), vec![1100], "{fault}: {all:?}");
-            assert_eq!(kept_holding(&folder, "old\n").len(), usize::from(fault != "none"), "{fault}: {all:?}");
+            let kept = usize::from(matches!(fault, "lookup" | "lookup-once" | "read-once"));
+            assert_eq!(kept_holding(&folder, "old\n").len(), kept, "{fault}: {all:?}");
             assert_eq!(fs::read_to_string(folder.join("clock")).unwrap().trim(), "1300", "{fault}");
             record(&store, "A.md", None, "B\n", 1850, &policy).unwrap();
             record(&store, "A.md", None, "C\n", 1860, &policy).unwrap();
             assert_eq!(snapshots_holding(&folder, "B\n"), vec![1850], "{fault}: {:?}", files_under(&hist.path));
             assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "C\n", "{fault}");
         }
+    }
+
+    /// S1208 SF review r41 (Linux): a save whose recovery of a marked slot fails holds the slot back
+    /// even when the marker is gone by the time it looks again (another program removed it): the
+    /// fresh body beside 1000 stays in the slot with its times, and the save (at 9500000, with no
+    /// clock or a recent one) is a snapshot of its own.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_failed_recovery_holds_the_slot_back_for_the_save_on_linux() {
+        for clock in [None, Some("9499000")] {
+            let vault = tmp_dir("fr-mlatch-v");
+            let hist = tmp_dir("fr-mlatch-h");
+            let store = Store::at(hist.path.clone(), vault.path.clone());
+            let folder = hist.path.join("notes").join("B.md");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("pending.snap"), "fresh\n").unwrap();
+            fs::write(folder.join("pending.at"), "1000").unwrap();
+            fs::write(folder.join("pending.due"), "1000").unwrap();
+            fs::write(folder.join(MERGING), "").unwrap();
+            if let Some(clock) = clock {
+                fs::write(folder.join("clock"), clock).unwrap();
+            }
+            fail_once_here(&[("pending.snap", false)]);
+            let marker = folder.join(MERGING);
+            crate::fsutil::on_step("save-recovered", Some(Box::new(move |_| fs::remove_file(&marker).unwrap())));
+            let saved = record(&store, "B.md", None, "save\n", 9_500_000, &Policy { interval_ms: 60_000, ..fast() });
+            crate::fsutil::on_step("save-recovered", None);
+            fail_once_here(&[]);
+            saved.unwrap();
+            let all = files_under(&hist.path);
+            assert!(!folder.join(MERGING).exists(), "{clock:?}: {all:?}");
+            assert_eq!(fs::read_to_string(folder.join("pending.snap")).unwrap(), "fresh\n", "{clock:?}: {all:?}");
+            assert_eq!(fs::read_to_string(folder.join("pending.at")).unwrap(), "1000", "{clock:?}");
+            assert_eq!(fs::read_to_string(folder.join("pending.due")).unwrap(), "1000", "{clock:?}");
+            assert_eq!(snapshots_holding(&folder, "save\n"), vec![9_500_000], "{clock:?}: {all:?}");
+        }
+    }
+
+    /// S1208 SF review r41 (Linux): a save inside the interval over a dated pending body ("old",
+    /// captured 1400, due 1500) whose slot cannot be looked up is a snapshot of its own (1450): the
+    /// new times never go in first beside the old text, which keeps its own times.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_save_never_takes_an_unknown_slot_for_an_empty_one_on_linux() {
+        let vault = tmp_dir("fr-unknownslot-v");
+        let hist = tmp_dir("fr-unknownslot-h");
+        let store = Store::at(hist.path.clone(), vault.path.clone());
+        let folder = hist.path.join("notes").join("A.md");
+        old_pending(&folder, "1100.snap");
+        fail_once_here(&[("pending.snap", false)]);
+        let saved = record(&store, "A.md", None, "new\n", 1450, &Policy { interval_ms: 500, ..fast() });
+        fail_once_here(&[]);
+        saved.unwrap();
+        let all = files_under(&hist.path);
+        old_pair_kept(&folder);
+        assert_eq!(snapshots_holding(&folder, "new\n"), vec![1450], "{all:?}");
     }
 
     /// S1208 SF review r40 (Linux): a save never clears or replaces a slot whose merge marker is

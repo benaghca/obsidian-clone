@@ -4663,7 +4663,105 @@ lookup failing; its first read failing. In every case:
 - the listing and the newest-snapshot comparison come from one strict scan, and an unreadable
   snapshot keeps the body whole and the clock unchanged.
 
+## Review r41 fixes
+
+Review: `/mnt/build/grove-s1208-sf-review/REVIEW_SF_r41.md` (static, of 214502df). One blocker,
+two should-fix. Results after the fixes:
+
+| check | result |
+|---|---|
+| `cargo check --lib --tests --target x86_64-pc-windows-msvc` | 0 errors; the 5 baseline warnings |
+| `cargo check --lib --tests --target x86_64-pc-windows-gnu` (scratch windres shim, as before) | 0 errors; the 5 baseline warnings |
+| Linux `cargo test` | 413 passed, 0 failed, 7 ignored; 420 test names: r40's 418 plus the two new Linux tests; the 5 baseline warnings |
+| `npm test` | not rerun: no page, script or package file changed (backend only) |
+
+### Blocker 1: a failed recovery could still release the slot (Linux)
+
+`record_locked` logged a failed `recover_merge` and then decided only from a second marker
+probe. Another program could remove the marker in between, so a failed recovery released the
+slot. The save could then clear the unkept fresh body or rename over it. A failed `keep_undated`
+was handled the same way: a later absence check replaced its error.
+
+Now each error holds the slot back for this save, whatever a later look finds:
+- a failed recovery;
+- a failed keep.
+
+The slot is released only when recovery succeeded and the marker is then surely gone. A test step,
+`save-recovered`, sits between the recovery and that recheck.
+
+Test (Linux, run): `a_failed_recovery_holds_the_slot_back_for_the_save_on_linux`. Fresh sits
+beside 1000 with the marker, and a save of "save" at 9500000 runs with no clock and with a recent
+one. The body's lookup fails once, so recovery fails, and the step removes the marker before the
+recheck. Fresh stays in the slot with both 1000 records, the marker is gone, and "save" is a
+snapshot at 9500000.
+
+### Should-fix 1: restart could evict 1100 before the strict scan (Linux)
+
+A failed lookup of `pending.snap` in `promote_one` was taken for "no body", and the early return
+looked like success. A failed read of the body made `promote_all` log the error and go on. Either
+way the pruning in the same pass counted 1100, 1400 and the dated pending copy of 1400 against
+two places, and deleted 1100.
+
+Now:
+- `promote_one` looks the body up strictly (`lookup`), so a failure is an error.
+- Linux `promote_all` collects each note whose promotion failed.
+- Maintenance prunes with `prune_notes_except`, which leaves those notes out of the pass's budget:
+  they are neither counted nor evicted.
+- After such a pass the ledger is let go (`forget_ledger`) rather than remembered with a partial
+  total.
+- `prune_notes` (used after imports) is `prune_notes_except` with no exclusions.
+- Windows is unchanged.
+
+Test (Linux, run): `a_moved_snapshot_that_cannot_be_looked_up_is_never_copied_on_linux` gains
+two modes on the restart fixture. In both, the slot body fails once during the 1550 pass:
+- its lookup;
+- its read (a test hook before the body read in promotion).
+
+After that pass, old is still pending and 1100 stays. A second pass at 1550 settles the note.
+The same assertions as the other modes then hold:
+- no pending body, old only at 1400, 1100 still there;
+- no kept file;
+- the clock at 1300;
+- B at 1850 is a snapshot and C at 1860 goes pending.
+
+### Should-fix 2: a second body classification could reverse the install order (Linux)
+
+The install order inside the interval came from a second, non-strict `classify` of
+`pending.snap`. If that call failed (EIO), an occupied slot was taken for an empty one. Both new
+times then went in first, so a stop or a failed final rename dated the old text as the new
+capture.
+
+Now the one strict lookup at the head of the save decides both:
+- whether to hold the slot back (an error holds it back, and the save takes the independent
+  snapshot path);
+- whether the slot is filled, which sets the install order.
+
+There is no second classification.
+
+Test (Linux, run): `a_save_never_takes_an_unknown_slot_for_an_empty_one_on_linux`. A dated
+pending "old" is captured at 1400, due 1500, beside 1100. A save of "new" at 1450, inside the
+interval, runs with the slot's lookup failing once. "old" keeps its own times, and "new" is a
+snapshot at 1450.
+
+### Documentation
+
+`WINDOWS.md`:
+- a failed recovery or keep holds the slot back whatever a later look finds;
+- whether the slot holds a version is looked up once, and an unknown slot is never taken for an
+  empty one;
+- a note whose promotion fails is left out of that pass's budget.
+
 ## Line counts
+
+Review r41 commit against 214502df (`git diff --numstat 214502df -- rebuild/app`):
+
+| file | + | - |
+|---|---|---|
+| `rebuild/app/WINDOWS.md` | 10 | 4 |
+| `src-tauri/src/history.rs` (tests included) | 131 | 15 |
+| **total** | **141** | **19** |
+
+Net +122 for r41 (a failed recovery or keep holds the slot back; an unfinished promotion is left out of the pass budget; one strict slot lookup sets the install order; two new tests, one extended), plus this notes file.
 
 Review r40 commit against e79d9dea (`git diff --numstat e79d9dea -- rebuild/app`):
 

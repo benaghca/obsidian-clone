@@ -351,7 +351,9 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     stays marked. The merge reports the error, and the marker goes only once that is done. While
     the marker is there (a stop part way, or a cleanup that failed), or whether it is there cannot
     be told (a lookup that fails), nothing dates, expires or evicts a version in that slot, and a
-    save neither clears nor replaces it: the save is written as a snapshot of its own. The next
+    save neither clears nor replaces it: the save is written as a snapshot of its own. A save
+    whose recovery of the slot, or whose keeping of a version, fails holds the slot back the same
+    way, whatever it finds when it looks again. The next
     maintenance pass or save that can tell keeps the version whole as a numbered kept file,
     whatever its times say, and only then removes the marker. Retiring the time records beside a
     version kept that way is best effort: one that cannot be looked up then stays, beside an empty
@@ -429,14 +431,18 @@ junctions and folder handles), the file watcher, and the app itself in WebView2.
     new text with the earlier due time, or with the new due time and the earlier capture.
     Temporary files a failed write leaves are removed where possible; the next save of that note
     tries again to list and remove any left, and goes on if it cannot. No time record is removed
-    first. Into an empty slot the times are renamed before the text, so old times never date the
-    new text. Over a pending version the text goes first, then the due time, then the capture
+    first. Whether the slot holds a pending version is looked up once, and a slot that cannot be
+    told is never taken for an empty one: the save is then a snapshot of its own, and the slot is
+    left as it is. Into an empty slot the times are renamed before the text, so old times never
+    date the new text. Over a pending version the text goes first, then the due time, then the capture
     time, which is main's order, so a rename that fails (some filesystems need space for one) or
     a stop leaves what main leaves at that point: before the first rename, the earlier version
     with both its times; after the text, the new text with both earlier times; after the due
     time, the new text and due time with the earlier capture. Earlier times may come from before
     the current interval, left by a merge or a changed interval. A note whose
-    promotion fails is logged, and the rest of the pass goes on.
+    promotion fails is logged, and the rest of the pass goes on; that note is left out of the
+    pass's budget, neither counted nor evicted, so a pending version still beside a copy of
+    itself never pushes other text out, and the next pass settles it.
     None of this stops a listing, a maintenance pass or a merge: a file the import cannot handle is
     logged and left. Linux pending versions are text in `pending.snap`. A Windows build keeps those
     as snapshots when they are text, otherwise as damaged files.
