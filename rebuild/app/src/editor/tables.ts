@@ -48,24 +48,54 @@ function guardChange(doc: Text, from: number, to: number, was: string, now: stri
  * Those spaces, by position, kept with the changes that write them: an undo or redo puts the record back with the
  * text. The same two characters can be a backslash and its space (a redo of a typed "\") or a backslash and a space
  * typed or pasted after it ("\ "), and the history's caret after a redo can't tell them apart: the record does
- * (S1208 SU review r9). `on`: written, at its place after the change; or taken away, at its place before it (only so
- * its undo writes it back on record; the change itself takes it off).
+ * (S1208 SU review r9). `on`: a guard at `at` goes on the record; or off it. Positions are in the document after the
+ * transaction's changes, and a marker whose space a change deletes goes with it.
  */
-const cellGuard = StateEffect.define<{ at: number; on: boolean }>({ map: ({ at, on }, mapping) => ({ at: mapping.mapPos(at, 1), on }) });
+const cellGuard = StateEffect.define<{ at: number; on: boolean }>({
+  // Mapped through a change that deletes its space (the history joining "\" and a Space typed after it into one
+  // undo), it says nothing any more: dropped (review r10).
+  map: ({ at, on }, mapping) => {
+    const to = mapping.mapPos(at, 1, MapMode.TrackAfter);
+    return to === null ? undefined : { at: to, on };
+  },
+});
 const cellGuards = StateField.define<readonly number[]>({
   create: () => [],
   update(value, tr) {
     // A guard goes off the record with its space.
     let next = tr.docChanged ? value.flatMap((p) => tr.changes.mapPos(p, 1, MapMode.TrackAfter) ?? []) : value;
-    for (const e of tr.effects) if (e.is(cellGuard) && e.value.on && !next.includes(e.value.at)) next = [...next, e.value.at];
+    for (const e of tr.effects) {
+      if (!e.is(cellGuard)) continue;
+      if (e.value.on && !next.includes(e.value.at)) next = [...next, e.value.at];
+      else if (!e.value.on && next.includes(e.value.at)) next = next.filter((p) => p !== e.value.at);
+    }
     return next;
   },
 });
-const guardHistory = invertedEffects.of((tr) => tr.effects.filter((e) => e.is(cellGuard)).map((e) => cellGuard.of({ at: e.value.at, on: !e.value.on })));
+/**
+ * What an undo puts back on the record: worked out from how the record changed, not by flipping the effects, so a
+ * history event that joins several changes ("\" then Space, typed together) carries only what the group did. An
+ * inverted "on" for a guard the Space replaced, mapped through the backslash's undo, which deletes that space, drops
+ * out; flipped effects instead kept a stray "on", and the redo put the user's space on the record (review r10).
+ * Positions are in the document before the change: where the undo leaves them.
+ */
+const guardHistory = invertedEffects.of((tr) => {
+  const was = tr.startState.field(cellGuards, false) ?? [], now = tr.state.field(cellGuards, false) ?? [];
+  if (was === now || (!was.length && !now.length)) return [];
+  const kept = was.map((p) => tr.changes.mapPos(p, 1, MapMode.TrackAfter));
+  const back = tr.changes.invertedDesc;
+  return [
+    ...was.filter((_p, i) => kept[i] === null || !now.includes(kept[i]!)).map((p) => cellGuard.of({ at: p, on: true })),
+    ...now.filter((p) => !kept.includes(p)).flatMap((p) => {
+      const at = back.mapPos(p, 1, MapMode.TrackAfter);
+      return at === null ? [] : [cellGuard.of({ at, on: false })];
+    }),
+  ];
+});
 
-/** The record for a guard written at `added` (after the change) and one taken away at `removed` (before it). */
-export function guardEffects(added: number | null, removed: number | null) {
-  return [...(added === null ? [] : [cellGuard.of({ at: added, on: true })]), ...(removed === null ? [] : [cellGuard.of({ at: removed, on: false })])];
+/** The record for a guard written at `added`, after the change (one the change deletes goes off it by itself). */
+export function guardEffects(added: number | null) {
+  return added === null ? [] : [cellGuard.of({ at: added, on: true })];
 }
 
 /** Whether `from`–`to` of `doc` is a whole cell of its row, spaces aside: between unescaped pipes or the line's ends. */
@@ -437,7 +467,7 @@ export class TableWidget extends BlockWidget {
               tr.changes.iterChanges((f, t, _f, _t, insert) => changes.push({ from: at + f, to: at + t, insert: insert.toString() }));
               const guard = tr.docChanged ? guardChange(view.state.doc, at, range!.to, tr.startState.doc.toString(), tr.state.doc.toString()) : null;
               if (guard) changes.push(guard);
-              const effects = !guard ? [] : guard.insert ? guardEffects(at + tr.state.doc.length, null) : guardEffects(null, guard.from);
+              const effects = guard?.insert ? guardEffects(at + tr.state.doc.length) : [];
               const s = tr.state.selection.main;
               // A move of the cell's caret is a plain "select" for the note: a "select.pointer" (a click in the cell)
               // let the note write the page's selection after its drawn table, out of the cell that has the
@@ -590,7 +620,7 @@ function cellSource(text: string): string {
  * closing pipe if the text would end by escaping it; `caret` is just after the inserted text. null outside a
  * top-level drawn table, for a selection across cells or rows, or the table's source being edited.
  */
-export function cellInsertion(state: EditorState, sel: { from: number; to: number }): { from: number; to: number; unguarded?: number | null; text: (body: string) => { insert: string; caret: number; guarded?: boolean } } | null {
+export function cellInsertion(state: EditorState, sel: { from: number; to: number }): { from: number; to: number; text: (body: string) => { insert: string; caret: number; guarded?: boolean } } | null {
   const found = tableAt(state, sel.from);
   if (!found?.top || sel.to > found.to || state.field(tableSource, false) === found.from) return null;
   // The cell being edited, as the cell editor has it (a cell with text: an empty or missing one is found below).
@@ -637,8 +667,6 @@ function insertion(line: { from: number; text: string }, from: number, to: numbe
   return {
     from,
     to: end,
-    /** Where a guard this replaces was (for the record: guardEffects). */
-    unguarded: guard ? to : null,
     text: (body: string) => {
       let insert = cellSource(before + body + after);
       const guarded = escapesEnd(insert) && line.text[end - line.from] === "|";

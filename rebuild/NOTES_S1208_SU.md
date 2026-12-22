@@ -458,3 +458,82 @@ The review of 238fbd59 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r9.md`) foun
   - `tables.ts`: +41 −15
   - `appCommands.ts`: +7 −3
   - `test-s1208-su.mjs`: +44
+
+## Review r10 fixes
+
+The review of 47dcd258 (`/mnt/build/grove-s1208-su-review/REVIEW_SU_r10.md`) found one should-fix problem: a backslash and a Space typed together were undone in one step, and the redo then dropped the space.
+
+**Reproduction on 47dcd258, with real keys** (`/tmp/grove-s1208-su-r10/repro.mjs`, `repro-old.log`):
+- **Chromium** (key events through the DevTools protocol, no wait between the two keys): in the first cell of `|C:|keep|`, End, `\` and Space, wait 800 ms.
+  - The cell is `C:\ ` with the caret at 4.
+  - One undo gives `|C:|keep|` with `C:` open.
+  - One redo gives `|C:\ |keep|`, but the open cell is `C:\` with the caret at 3.
+  - `from` then gives `|C:\from|keep|`.
+- **Real app** (private headless sway, the input driver typing 30 ms apart): the same steps give the same results.
+  - After the redo the cell is `C:\` (3), and `from` gives `|C:\from|keep|`.
+  - Escape saved `| C:\from | keep |`.
+- **Related cases on the same code, which came out correct:**
+  - `\ from` typed together, undone and redone, then x: `|C:\ fromx|keep|`.
+  - `\d` typed together, undone and redone, then x: `|C:\dx|keep|`.
+  - `\`, a pause, then Space and Backspace typed together, undone and redone, then x: `|C:\x|keep|`.
+
+**Why.**
+- CodeMirror joins two adjacent typing changes into one history event.
+- It maps the second change's inverse effects through the first change's undo, then appends the first change's own inverse effects.
+- r9 made those inverses by flipping each effect, with positions taken from different documents:
+  - the backslash's "guard on" became a "guard off" at 3;
+  - the Space's "guard off" became a "guard on" at 3, mapped to 2.
+- One undo carried both. The redo flipped them again. The record ignored the "off", so the guard went back on at 3, where the user's space now is. The open cell then left that space out, and the next letter took its place.
+
+**Fix** (`tables.ts`):
+- **The inverse is worked out from the record itself.** The `invertedEffects` entry compares the record before and after each change:
+  - a guard the change deleted or took off goes back on with the undo, at its position before the change;
+  - a guard the change wrote, on text the undo keeps, goes off. A guard whose space the undo deletes needs nothing.
+  - An event that joins several changes therefore carries only what the group did.
+- **A marker whose space is deleted is dropped.** When the history maps a stored effect through a change that deletes its space (the joined "\" and Space), the effect is dropped instead of moving to the next character.
+- **"Off" now takes a guard off the record.** It used to be ignored.
+- **Simpler forward path.** The forward path and "Insert template" now write only "on" effects. A guard their change deletes leaves the record with its space, so the `unguarded` field of `cellInsertion` is gone. `appCommands.ts` passes only the new guard.
+
+**Now**, with the same keys, Chromium and the real app agree:
+- **The review's case:** one undo gives `|C:|keep|`. One redo gives `C:\ ` with the caret at 4, and `from` gives `|C:\ from|keep|`. In the real app, Escape saved `| C:\ from | keep |`.
+- **Still as before:**
+  - **Bare backslash** (`\` typed alone, undone and redone): `C:\` (3), then `|C:\from|keep|`.
+  - **Following letters undone:** undoing that `from` gives `C:\` (3) with the guard back. Undoing a `d` typed after it does the same.
+  - **The r9 cases:** a whole cell replaced and undone gives `C:\ ` (0–4), then End and `from` give `|C:\ from|keep|`. A pasted `\ ` undone and redone gives `C:\ ` (4), then `|C:\ from|keep|`.
+  - **The "Win path" template:** `|C:\dir\ |keep|`. Undone and redone, it is the same, with `C:\dir\` open.
+- **New grouped cases, as they should be:**
+  - `\d` typed together, undone and redone, then x: `|C:\dx|keep|`.
+  - `ab\` typed together, undone and redone: `C:ab\` (5), then `|C:ab\from|keep|`.
+
+**Tests:** `test-s1208-su.mjs` has a "Review r10" block covering four cases. All earlier SU checks stay.
+- `\` and Space typed with no wait between them:
+  - it gives `C:\ ` (4);
+  - one undo gives `|C:|keep|`;
+  - one redo gives `C:\ ` (4);
+  - `from` gives the exact row `|C:\ from|keep|`.
+- `\d` typed together, undone and redone, then x.
+- `ab\` typed together, undone and redone: the caret and the exact row after `from`.
+- A `\`, then Space and Backspace typed together, undone and redone, then x.
+
+**Results** (each through gheavy, one at a time):
+- **The old code fails the new checks.** With 47dcd258's `tables.ts` and `appCommands.ts` swapped back in, SU exits 1: 195 pass and 4 fail, all in the r10 block.
+  - The review's case: after the redo the cell is `C:\` (3), and `from` gives `|C:\from|keep|`.
+  - The grouped `ab\` fails too, the other way round. The redo's flipped "guard on" carried the backslash's own position, not the space's, because a stored inverse is read in the document before the change. So the redo left the guard as a cell space: `C:ab\ ` (6), then `|C:ab\ from|keep|`.
+    - A single redo of a bare `\` happened to land right, which is why r9's checks passed.
+    - Deriving the inverse from the record fixes both.
+  - The new sources were then restored, and `cmp` confirmed they matched.
+- **The Chromium repro on the new code** (`/tmp/grove-s1208-su-r10/repro-new.log`):
+  - R5 after the redo: `C:\ ` (4), then `|C:\ from|keep|`.
+  - The other cases (`\ from`, `\d`, a `\` then Space and Backspace, and a bare `\`) come out as before.
+- **New code:**
+  - tsc: exit 0.
+  - `test-s1208-su.mjs`: exit 0, 199 passed.
+  - `test-s1208-ss.mjs`: exit 0, 100 passed.
+- **Full npm test list, part by part (126 parts):**
+  - Failed: only the known four (test-r27a, test-r27g, test-canvas-notes, test-math).
+  - vitest: 150 of 150 files, 2309 of 2309 tests.
+- Screenshots were restored with `git checkout -- rebuild/round*-shots`.
+- **Lines against 47dcd258:**
+  - `test-s1208-su.mjs`: +38 −0
+  - `appCommands.ts`: +3 −3
+  - `tables.ts`: +40 −12

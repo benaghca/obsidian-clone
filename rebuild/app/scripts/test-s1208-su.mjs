@@ -45,6 +45,8 @@
 // is escaped. Undoing a word after a typed "\ " dropped the space ("|C:\from|keep|"); it stays.
 // Review r9: an undo or redo writing the backslash and a typed or pasted space together (an undo of a whole-cell
 // replacement, a redo of a paste) still dropped the space. Guard spaces are on record with the history instead.
+// Review r10: "\" and Space typed together (one undo step), undone and redone, still dropped the space: the joined
+// history event flipped a stale guard back on. The record's undo now follows what each change did to it.
 // 6. A backslash escape showed its backslash: a pipe typed in a cell read `\|` in the drawn table. It shows
 //    only its character until the caret touches it, as in Obsidian.
 import { withBrowser, sleep } from './browser.mjs';
@@ -639,4 +641,40 @@ await withBrowser(async ({ send, run, key, press, chord, click, check }) => {
   check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\dir\\ |keep|\n\nafter\n' && await cellText() === 'C:\\dir\\', `the Win path template over "C:": "|C:\\dir\\ |keep|", "C:\\dir\\" open (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
   await undo(); await redo();
   check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\dir\\ |keep|\n\nafter\n' && await cellText() === 'C:\\dir\\', `undone and redone, the open cell is "C:\\dir\\" (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  // --- Review r10: keys typed together are one undo step
+  // "\" and Space within 500 ms, then a pause: one undo takes both, one redo gives both back, and the space is the user's.
+  await open('SU/R10 grouped.md', pathRow);
+  await click(await cell('C:')); await sleep(300);
+  await press('End'); await type('\\ '); await sleep(800);
+  check(await doc() === keptRow && await cellText() === 'C:\\ ' && JSON.stringify(await innerSel()) === '[4,4]', `"\\" and Space typed together: "C:\\ ", caret 4 (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())}, ${JSON.stringify(await innerSel())})`);
+  await undo();
+  check(await doc() === pathRow && await cellText() === 'C:', `one undo takes both keys away (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  await redo();
+  check(await doc() === keptRow && await cellText() === 'C:\\ ' && JSON.stringify(await innerSel()) === '[4,4]', `one redo gives "C:\\ " back, caret 4 (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())}, ${JSON.stringify(await innerSel())})`);
+  await type('from'); await sleep(300);
+  check(await doc() === spaced, `"from" then gives "|C:\\ from|keep|" (${JSON.stringify(await doc())})`);
+  // "\" and d together, undone and redone: no space; x goes after the d.
+  await open('SU/R10 grouped d.md', pathRow);
+  await click(await cell('C:')); await sleep(300);
+  await press('End'); await type('\\d'); await sleep(800);
+  await undo();
+  check(await doc() === pathRow, `one undo takes "\\d" away (${JSON.stringify(await doc())})`);
+  await redo(); await type('x'); await sleep(300);
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\dx|keep|\n\nafter\n', `redone and x: "|C:\\dx|keep|" (${JSON.stringify(await doc())})`);
+  // Letters and "\" together, undone and redone: the space is the pipe's again.
+  await open('SU/R10 grouped bare.md', pathRow);
+  await click(await cell('C:')); await sleep(300);
+  await press('End'); await type('ab\\'); await sleep(800);
+  await undo();
+  check(await doc() === pathRow, `one undo takes "ab\\" away (${JSON.stringify(await doc())})`);
+  await redo();
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:ab\\ |keep|\n\nafter\n' && await cellText() === 'C:ab\\' && JSON.stringify(await innerSel()) === '[5,5]', `redone: "C:ab\\", caret 5 (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())}, ${JSON.stringify(await innerSel())})`);
+  await type('from'); await sleep(300);
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:ab\\from|keep|\n\nafter\n', `"from" then goes right after the backslash (${JSON.stringify(await doc())})`);
+  // A typed "\" (pause), then Space and Backspace together: undone and redone, the guard is still the pipe's.
+  await typeSlash('SU/R10 space back.md'); await sleep(600);
+  await type(' '); await press('Backspace'); await sleep(800);
+  check(await doc() === keptRow && await cellText() === 'C:\\', `Space then Backspace after "\\": "C:\\" (${JSON.stringify(await doc())}, ${JSON.stringify(await cellText())})`);
+  await undo(); await redo(); await type('x'); await sleep(300);
+  check(await doc() === 'para\n\n|a|b|\n|---|---|\n|C:\\x|keep|\n\nafter\n', `undone, redone and x: "|C:\\x|keep|" (${JSON.stringify(await doc())})`);
 });
