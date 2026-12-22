@@ -83,6 +83,9 @@ await withBrowser(async ({ send, run, key, press, chord, click, point, move, che
   check(await until(async () => ['note', 'cell'].includes(await focus()), 10), `the keyboard is still in the note after the redos (focus: ${await focus()})`);
 
   // --- 7. Leaving a cell re-pads the table; Ctrl+Z still undoes the typing ---
+  // The redo above leaves the caret after the last row's closing pipe, which is in its last cell (S1208 SU):
+  // Escape gives the note the keyboard, so Ctrl+A selects the whole note rather than the cell's text.
+  await press('Escape'); await sleep(150);
   await chord('a'); await press('Backspace');
   await palette('Insert table');
   await type('Task'); await press('Tab'); await type('Owner'); await press('Tab');
