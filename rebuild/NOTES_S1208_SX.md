@@ -98,3 +98,115 @@ These are in the findings, numbered as there.
 
   Every one of those edits had been written in Obsidian's format: Markdown, YAML front matter, JSON Canvas, Bases YAML, and PNG bytes.
 - Screenshots the suite rewrote under `rebuild/round*-shots` were restored before committing.
+
+## Review r1 fixes
+
+The review (REVIEW_SX_r1.md) failed the round on three should-fix items in the format keys, plus two nits. All are fixed here. Each new test fails on e66b70cc's `format.ts` and passes now.
+
+### 1. A format counts as on only where the parser matched both its marks as one span
+
+- **Cause.** Whether a selected part was "already formatted" was read from its text: a marker at both ends, inside or just outside. Three things passed that check wrongly:
+  - Ctrl+I on "- **bold**" saw the `*` of `**` at both ends and took one star off each side, giving "- *bold*".
+  - "**one** and **two**" looked bold from end to end, so Ctrl+B joined the wrong marks and gave "- one** and **two".
+  - Over "- **bold**" and "- plain", the first line looked italic, so only the second line was wrapped.
+- **Change.** `spanMarks` (format.ts) asks the parse tree instead. A part is on only when a node starts at the part's start, or one marker length before it, and ends at its end, or one marker length after. That node's first and last children must be two distinct `*Mark` nodes whose text is exactly the marker. `marksWithin` now uses the same tree.
+- **Selection edges in the app.** The real-app re-check found one more case. In Live Preview, a span's marks are hidden until the caret reaches the span, so Home, Shift+End on "- **bold**" selects "- **bold", stopping before the hidden closing `**`. The first Ctrl+I then wrapped "**bold" (it looked right on disk), and the second press saw a part that cut the span and wrapped again, giving "- ****bold****".
+
+  New `spanEdges` widens a part over the marks at its edge when the span they belong to starts (or ends) inside the part. Shift+Home after hidden opening marks is handled the same way.
+
+  Obsidian 1.15.1 with the same keys gives "- ***bold***" and then "- **bold**", and for Ctrl+B "- **one and two**" and then "- one and two". Grove now does the same.
+- **Tests.** `format.test.ts` "review r1 (1)" covers:
+  - on and off for "- **bold**" and for the two-line list;
+  - Ctrl+B over "**one** and **two**", both ways;
+  - the Shift+End and Shift+Home selections from the app;
+  - nested emphasis around links: `**[[Link]]**` italicized, `[[Link]] and *soft*` bolded, `**[[Link]]**` with `*`, and `*[[Link]] **bold***` toggled off.
+
+  On e66b70cc it fails with `'- «*bold*»'` where `'- *«**bold**»*'` is expected. With `spanEdges` bypassed it fails on the app case (`'- *«**bold»***'`).
+- **An older test changed language.** The interior-caret test ("bold, italic and comment at an interior caret") used plain GFM, which has no `%%` comment syntax. With span-based detection, a `%%` pair in that language is never a span, so the test turned "a %%wo|rd%% b" into "a %%%%wo|rd%%%% b". It now runs in `markdownSyntax`, the language the note editor actually uses (the only caller of `toggleWrap` is the editor commands on `ws.view`). Its expectations are unchanged.
+
+### 2. A selection of only protected blocks is left byte for byte
+
+- **Cause.** When no line's text could be wrapped (`wrapParts` returned nothing), the whole selection was wrapped as it was. So Ctrl+A, Ctrl+B in a note of only properties and a code block gave "**---…```**".
+- **Change.** With no parts, a selection is wrapped only if `interior` holds:
+  - it lies on one line;
+  - it starts at or after that line's text (past indentation, quote, list or task markup and heading marks);
+  - it is not in the properties;
+  - it overlaps no structural node (`CodeMark`, `CodeInfo`, `MathMark`, `TableDelimiter`).
+
+  Otherwise nothing changes. A word inside a table cell, a math line or indented code is still wrapped, as before.
+- **Tests.** "review r1 (2)":
+  - five protected-only notes (properties, a fence, a table, math, and all of them together), each under `**`, `*`, `` ` `` and `%%`, all left unchanged;
+  - single selections of a fence line, its info string, a table's pipes, `$$`, a list marker, a heading mark and a property line, all left unchanged;
+  - interior selections in a cell, in math and in indented code, still wrapped.
+
+  On e66b70cc it fails with "**---\ntags:…" for the properties-and-code note.
+
+### 3. A parse that stops short of the selection changes nothing
+
+- **Cause.** `ensureSyntaxTree(state, to, 50) ?? syntaxTree(state)` fell back to whatever tree existed. Lines past the parsed part then looked like paragraphs, and a code block there would have been wrapped.
+- **Change.** `toggleWrap` asks `ensureSyntaxTree(state, to, 200)` once and passes that tree to `wrapParts`, `spanMarks`, `marksWithin` and `interior`. If the parse doesn't reach `to` (null, or `tree.length < to`), the key does nothing.
+- **Tests.** "review r1 (3)": `wrapParts` with a tree parsed from only the first 5 characters returns null. A full tree returns only the two paragraph parts around a fenced block. On e66b70cc `wrapParts` took no tree, so the test fails.
+
+### Nits
+
+- **The split check** (`test-s1208-sx.mjs`) now reads the panes from the DOM, ordered by position:
+  - **Open in new tab:** the same panes, and the copy's pane gains a "pic" tab, which is active.
+  - **Open to the right:** a new pane to the right of the copy's pane holds only "pic" and has the focus, and the copy's pane keeps "pic 1".
+
+  A same-pane open fails both checks.
+- **Menu latency:** a capture `contextmenu` listener and a MutationObserver installed in the page time the menu's appearance from the right-click. It must appear within 50 ms (0.8 ms in the run), with `animation-name: none` and a 0 s transition. Before, the check only waited for the menu to exist.
+- **Overlap logs.** `S1208_SX_FINDINGS.md` has a new section, "Open-round overlaps, carried forward", with each item's owner and steps:
+  - SR 13, ArrowDown into a drawn table (SU; S1208_SR_FINDINGS.md item 13);
+  - SW 8, an empty first cell without outer pipes (SU; S1208_SW_FINDINGS.md item 8);
+  - SR 7 / SS 14, typing `|` or `#` in open wikilink completion (SN; S1208_SP_FINDINGS.md item 5).
+
+  None was touched.
+
+### Results
+
+All runs went through `gheavy`.
+- tsc: 0 errors.
+- format.test: 26 of 26. The three review tests fail on e66b70cc's `format.ts` (it was swapped in and restored).
+- Before `spanEdges`: full vitest 2318 of 2318, test-s1208-sx 31 of 31 (with the new nit checks), test-s1208-sw 26 of 26.
+- After `spanEdges`: tsc 0 errors, test-s1208-sx 31 of 31, test-s1208-sw 26 of 26. The full vitest passed 2317 of 2318. The one failure was the timing check `shell/unlinked.test.ts` "is quick on a long note" (336 ms against a 300 ms limit, in code this round doesn't touch). Rerun alone, that file passed 4 of 4.
+- The screenshots under `rebuild/round*-shots` that the suite rewrote were restored.
+
+### Real-app re-check
+
+Private headless sway, real keys through vinput, files read from disk after the autosave.
+- Home, Shift+End on "- **bold**", Ctrl+I: "- ***bold***". Ctrl+I again: "- **bold**". Before `spanEdges` the second press gave "- ****bold****"; that is how the edge case was found.
+- Two items with Shift+Down, Shift+End, Ctrl+I: "- ***bold***" and "- *plain*". Again: back to the original.
+- Ctrl+B over "- **one** and **two**": "- **one and two**". Again: "- one and two". The same as Obsidian 1.15.1, run offline with the same keys.
+- Ctrl+A (all 41 bytes) in a note of only properties and a code block, then Ctrl+B and Ctrl+I: the file is byte for byte unchanged.
+- Table-only note:
+  - With the whole note selected, Ctrl+B and Ctrl+I left the table bytes unchanged.
+  - Leaving the table with Ctrl+End adds a line under a table that ends the note. That is tables.ts's deliberate leave (SU's area), and one Ctrl+Z restored the file exactly.
+  - When the note opens, the caret is in the first cell, where Ctrl+A selects only that cell's text. Ctrl+B there bolds the cell text, the interior case meant to be wrapped.
+- Right-click on a picture in the explorer: the menu showed on the first frame after the press (12 ms, no hitches), with its eight items.
+
+**The app binary.** The shared debug binary in `/mnt/build/cargo/grove-s1208-sq` was rebuilt at 01:41 by another round, with the stock devUrl `localhost:1420`. On restart it loaded round SY's Vite on 1420, not this worktree. It was not rebuilt over. The re-check instead ran SV's existing debug build (`/mnt/build/cargo/grove-s1208-sv`, devUrl 1490, used read-only), with this worktree's Vite on 1490. `git diff rebuild/s1208-sx rebuild/s1208-sv -- rebuild/app/src-tauri` is empty, so the Rust side is the same. A page served on 1490 was confirmed through the web process's connections.
+
+### Size
+
+Against e66b70cc:
+- `format.ts`: +91 −24;
+- `format.test.ts`: +67 −3;
+- `test-s1208-sx.mjs`: +36 −4;
+- the findings: +8.
+
+Net source for the whole round against 942d6cbe: +212 −17 in 5 non-test files (`format.ts` +131 −11).
+
+### Merge note
+
+SX touches SV's `fileOps.ts` only for imports and copying. When SV merges:
+- keep SV's base open/copy and Rename for every file;
+- keep SX's media open/copy and the picture's Open in new window;
+- keep the shared `isNoteFile` import once.
+
+`format.ts` is SX's alone.
+
+### Cleanup
+
+- The scratch notes were removed from both vaults. The Grove vault matches /tmp/grove-s1208-sx-pristine again (`diff -rq` is empty).
+- The app, Obsidian, Vite (1490), vinput and sway were stopped, and ports 1448 and 1490 are closed.
+- Round SY's own app and Vite were left alone.

@@ -173,6 +173,14 @@ Not fixed: the link can be typed, so the flow is slower but not broken. The sugg
 
 After `diagram-0 1.png` was deleted outside Grove, the next start restored its tab as an empty pane with the old title and no message (y01). Closing it is one Ctrl+W. Not compared with Obsidian, as it needs a deleted file under a saved workspace.
 
+## Open-round overlaps, carried forward (logged, not touched)
+
+The brief names these as belonging to open rounds. They were not re-tested or changed this round (added in review r1).
+
+- **SR item 13 (SU, table editing): ArrowDown into a drawn table from past the header row's length lands below the table.** Steps in `S1208_SR_FINDINGS.md` item 13: caret at the end of `above table` (column 11), ArrowDown, type `Z`. The `Z` lands on the blank line below the table, shown as a new row. `enter` in `editor/blocks.ts` clamps the column to the header row's source end rather than the last cell's content. This round's Backspace guard sits beside that keymap but does not change `enter`.
+- **SW item 8 (SU, table editing): emptying the first cell of a table without outer pipes moves the row's other text one column left.** Steps in `S1208_SW_FINDINGS.md` item 8: `a | b` / `--- | ---` / `1 | 2` / `3 | 4`, click cell `1`, Backspace, click below the table. The row is written ` | 2`, which GFM reads as one cell. The write is in `editor/tables.ts`.
+- **SR item 7 / SS item 14 (SN, wikilink completion): typing `|` or `#` while the `[[` menu is open keeps the partial text.** Steps in `S1208_SP_FINDINGS.md` item 5, as SR item 7 repeats them: type `[[Bayes`, then `|odds]]`. The result is the unresolved `[[Bayes|odds]]`. The menu is `editor/wikilinkComplete.ts`.
+
 ## The same as Obsidian (no change)
 
 - `[ref]` inside a callout is plain text in both.

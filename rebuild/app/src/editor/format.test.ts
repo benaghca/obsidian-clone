@@ -20,6 +20,7 @@ import {
   toggleCheckbox,
   toggleHighlight,
   toggleWrap,
+  wrapParts,
 } from "./format";
 import { linkAt } from "./linkAt";
 import { markdownSyntax, Tag, WikiLink } from "./syntax";
@@ -221,10 +222,12 @@ test("Enter closes a new code fence and keeps its language, indent and caret", (
 
 
 test("bold, italic and comment at an interior caret toggle the word and preserve its caret", () => {
+  // In a note's own language, which parses %%comments%% (SX review r1: a span is read from the parse).
+  const note = (cmd: StateCommand, marked: string) => run(cmd, marked, "    ", markdownSyntax);
   for (const marker of ["**", "*", "%%"]) {
-    expect(run(toggleWrap(marker), "a wo|rd b")).toBe(`a ${marker}wo|rd${marker} b`);
-    expect(run(toggleWrap(marker), `a ${marker}wo|rd${marker} b`)).toBe("a wo|rd b");
-    expect(run(toggleWrap(marker), "a | b")).toBe(`a ${marker}|${marker} b`);
+    expect(note(toggleWrap(marker), "a wo|rd b")).toBe(`a ${marker}wo|rd${marker} b`);
+    expect(note(toggleWrap(marker), `a ${marker}wo|rd${marker} b`)).toBe("a wo|rd b");
+    expect(note(toggleWrap(marker), "a | b")).toBe(`a ${marker}|${marker} b`);
   }
 });
 
@@ -303,4 +306,65 @@ test("a format key wraps each selected line's text, spaces and block markup outs
   expect(note(toggleWrap("**"), "«---\ntags:\n  - a\n---\nBody line\n- item»")).toBe("---\ntags:\n  - a\n---\n**«Body line**\n- **item»**");
   // A selection wholly inside a block is wrapped as before.
   expect(note(toggleWrap("**"), "```\nlet «a» = 1;\n```")).toBe("```\nlet **«a»** = 1;\n```");
+});
+
+// SX review r1. (1) Only marks the parser matched as one span count as the format being on: Ctrl+I on a
+// whole "- **bold**" item read its outer stars as an italic pair and took the bold off; Ctrl+B over
+// "- **one** and **two**" took one mark of each span. (2) A selection of nothing but properties, code,
+// a table or math was wrapped whole ("**---"); now it is left byte for byte. (3) A parse that stops short of
+// the selection changes nothing.
+test("review r1 (1): a format is on only where the parser matched both its marks as one span", () => {
+  const note = (cmd: StateCommand, marked: string) => run(cmd, marked, "    ", markdownSyntax);
+  const both = (marker: string, before: string, after: string, back = before) => {
+    expect(note(toggleWrap(marker), before)).toBe(after);
+    expect(note(toggleWrap(marker), after)).toBe(back);
+  };
+  // (The selection comes back on the item's text, past its bullet.)
+  both("*", "«- **bold**»", "- *«**bold**»*", "- «**bold**»");
+  both("*", "«- **bold**\n- plain»", "- *«**bold***\n- *plain»*", "- «**bold**\n- plain»");
+  expect(note(toggleWrap("**"), "«- **one** and **two**»")).toBe("- **«one and two»**");
+  expect(note(toggleWrap("**"), "- **«one and two»**")).toBe("- «one and two»");
+  // In the app Shift+End stops before marks Live Preview hides ("- **bold" of "- **bold**"), and Shift+Home
+  // after them: the span the selection stops in is still the one formatted, and the key again takes it off.
+  both("*", "«- **bold»**", "- *«**bold**»*", "- «**bold**»");
+  expect(note(toggleWrap("**"), "«- **one** and **two»**")).toBe("- **«one and two»**");
+  both("*", "**«bold** tail»", "*«**bold** tail»*", "«**bold** tail»");
+  // Nested emphasis around links.
+  both("*", "«**[[Link]]**»", "*«**[[Link]]**»*");
+  both("**", "a «[[Link]] and *soft*» b", "a **«[[Link]] and *soft*»** b");
+  expect(note(toggleWrap("*"), "**«[[Link]]»**")).toBe("***«[[Link]]»***");
+  expect(note(toggleWrap("*"), "*«[[Link]] **bold**»*")).toBe("«[[Link]] **bold**»");
+});
+
+test("review r1 (2): a selection of only properties, code, tables or math is left byte for byte", () => {
+  // Ctrl+A in a note of only protected blocks, no paragraph, no final newline: nothing changes.
+  const select = (doc: string, from = 0, to = doc.length, marker = "**") => {
+    let state = EditorState.create({ doc, selection: EditorSelection.single(from, to), extensions: [markdownSyntax] });
+    toggleWrap(marker)({ state, dispatch: (tr) => (state = tr.state) });
+    return state.doc.toString();
+  };
+  for (const doc of ["---\ntags:\n  - a\n---\n\n```js\nlet a = 1;\n```", "| a | b |\n| - | - |\n| 1 | 2 |", "$$\nx = 1\n$$", "    code\n    more", "---\nstatus: x\n---"])
+    for (const marker of ["**", "*", "`", "%%"]) expect(select(doc, 0, doc.length, marker)).toBe(doc);
+  // A fence line, a table's pipes or a line's own markup selected alone: nothing changes either.
+  expect(select("```js\nx\n```", 0, 5)).toBe("```js\nx\n```");
+  expect(select("```js\nx\n```", 3, 5)).toBe("```js\nx\n```");
+  expect(select("| a | b |\n| - | - |\n| 1 | 2 |", 2, 7)).toBe("| a | b |\n| - | - |\n| 1 | 2 |");
+  expect(select("$$\nx\n$$", 0, 2)).toBe("$$\nx\n$$");
+  expect(select("- item", 0, 2)).toBe("- item");
+  expect(select("# Head", 0, 2)).toBe("# Head");
+  expect(select("---\ntags: a\n---\nBody", 4, 11)).toBe("---\ntags: a\n---\nBody");
+  // Inside one line's text, a block's content is still wrapped as it was.
+  expect(select("| a | b |\n| - | - |\n| 1 | 2 |", 2, 3)).toBe("| **a** | b |\n| - | - |\n| 1 | 2 |");
+  expect(select("$$\nx = 1\n$$", 7, 8)).toBe("$$\nx = **1**\n$$");
+  expect(select("    code here", 4, 8)).toBe("    **code** here");
+});
+
+test("review r1 (3): a parse that stops short of the selection changes nothing", () => {
+  // A parse that stops before the selection's end gives no parts: past it, "code" would read as a paragraph.
+  const doc = "Para\n```\ncode\n```\nEnd";
+  const state = EditorState.create({ doc, extensions: [markdownSyntax] });
+  const partial = markdownSyntax.language.parser.parse(doc.slice(0, 5));
+  expect(partial.length).toBeLessThan(doc.length);
+  expect(wrapParts(state, 0, doc.length, partial)).toBeNull();
+  expect(wrapParts(state, 0, doc.length, markdownSyntax.language.parser.parse(doc))).toEqual([{ from: 0, to: 4 }, { from: doc.indexOf("End"), to: doc.length }]);
 });

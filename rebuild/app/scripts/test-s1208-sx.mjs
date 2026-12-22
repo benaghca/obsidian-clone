@@ -108,11 +108,24 @@ await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
   await sleep(300);
   const row = '.nav-files-container:not(.bookmarks-list) .nav-file-title[data-path="SX/pic.png"]';
   check(await run((row) => !!document.querySelector(row), row), 'Reveal file in navigation shows the picture in the file list');
+  // SX review r1: how soon the menu is there after the right-click, and that it does not animate in.
+  await run(() => {
+    window.__sxMenu = { context: null, shown: null };
+    document.addEventListener('contextmenu', () => { window.__sxMenu.context = performance.now(); }, { capture: true, once: true });
+    const seen = new MutationObserver(() => {
+      if (document.querySelector('.menu')) { window.__sxMenu.shown = performance.now(); seen.disconnect(); }
+    });
+    seen.observe(document.body, { childList: true, subtree: true });
+  });
   await click(row, 'right');
   await sleep(100);
-  const opened = await run(() => !!document.querySelector('.menu'));
+  const opened = await run(() => {
+    const menu = document.querySelector('.menu'), style = menu && getComputedStyle(menu);
+    return { menu: !!menu, after: window.__sxMenu.shown - window.__sxMenu.context, animation: style?.animationName, transition: style?.transitionDuration };
+  });
   const treeMenu = await menuItems();
-  check(opened, 'a right-click on the picture in the file list opens its menu at once');
+  check(opened.menu && opened.after >= 0 && opened.after < 50 && opened.animation === 'none' && /^0s(, 0s)*$/.test(opened.transition),
+    `a right-click on the picture in the file list opens its menu at once, with no animation (${JSON.stringify(opened)})`);
   for (const item of ['Open in new tab', 'Open to the right', 'Open in new window', 'Make a copy', 'Move file to...', 'Copy path', 'Delete'])
     check(treeMenu.includes(item), `the picture's file-list menu has "${item}" (${JSON.stringify(treeMenu)})`);
   await choose('Make a copy');
@@ -124,10 +137,29 @@ await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
   });
   check(copied.same && copied.listed.includes('SX/pic 1.png') && !copied.listed.some((p) => p.endsWith('.md')), `Make a copy writes "pic 1.png" with the picture's own bytes, no ".md" (${JSON.stringify(copied)})`);
   check(copied.active === 'SX/pic 1.png', `and opens the copy (${copied.active})`);
+  // Each pane, left to right: its tabs' files and which is active (SX review r1: the open items are
+  // checked by where the picture lands, not only by its being open).
+  const panes = () => run(() => [...document.querySelectorAll('.mod-root .workspace-tabs')]
+    .map((pane) => ({
+      left: Math.round(pane.getBoundingClientRect().left),
+      tabs: [...pane.querySelectorAll('.workspace-tab-header')].map((t) => t.textContent.trim()),
+      active: pane.querySelector('.workspace-tab-header.is-active')?.textContent.trim() ?? null,
+      focused: pane.classList.contains('mod-active'),
+    }))
+    .sort((a, b) => a.left - b.left));
+  const before = await panes();
+  await click(row, 'right');
+  await sleep(100);
+  await choose('Open in new tab');
+  await sleep(500);
+  const tabbed = await panes();
+  check(tabbed.length === before.length && tabbed[0].tabs.includes('pic 1') && tabbed[0].tabs.includes('pic') && tabbed[0].tabs.length === before[0].tabs.length + 1 && tabbed[0].active === 'pic',
+    `Open in new tab adds a tab for the picture beside the copy's, in the same pane (${JSON.stringify(tabbed)})`);
   await click(row, 'right');
   await sleep(100);
   await choose('Open to the right');
   await sleep(500);
-  const right = await run(() => ws.layout.tabs().filter((t) => t.viewFile === 'SX/pic.png').length);
-  check(right >= 1 && (await run(() => ws.active.viewFile)) === 'SX/pic.png', `Open to the right opens the picture beside (${right})`);
+  const split = await panes();
+  check(split.length === tabbed.length + 1 && split[0].tabs.includes('pic 1') && split[1].left > split[0].left && split[1].tabs.length === 1 && split[1].tabs[0] === 'pic' && split[1].focused && !split[0].focused,
+    `Open to the right opens the picture in a new pane right of the one holding the copy (${JSON.stringify(split)})`);
 });

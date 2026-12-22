@@ -8,8 +8,8 @@
 import { indentLess, indentMore, isolateHistory } from "@codemirror/commands";
 import { deleteMarkupBackward } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree, indentString, indentUnit, syntaxTree } from "@codemirror/language";
-import { ChangeSet, countColumn, EditorSelection, type EditorState, type StateCommand, Transaction, type TransactionSpec } from "@codemirror/state";
-import type { SyntaxNode } from "@lezer/common";
+import { ChangeSet, countColumn, EditorSelection, type EditorState, type Line, type StateCommand, Transaction, type TransactionSpec } from "@codemirror/state";
+import type { SyntaxNode, Tree } from "@lezer/common";
 import { frontmatterField, readFrontmatter } from "./frontmatter";
 
 type Target = { state: EditorState; dispatch: (tr: Transaction) => void };
@@ -47,8 +47,8 @@ export const toggleWrap =
       const word = range.empty ? state.wordAt(range.head) : null;
       const target = word && word.from < range.head && range.head < word.to ? word : range;
       const { from, to } = target;
-      const outside = from >= m && isMarker(from - m, from) && isMarker(to, to + m);
       if (target.empty) {
+        const outside = from >= m && isMarker(from - m, from) && isMarker(to, to + m);
         if (outside) return { changes: { from: from - m, to: to + m }, range: EditorSelection.cursor(from - m) };
         // At the end of a span (Ctrl+B, a word, Ctrl+B): the caret steps past its closing marker, as in
         // Obsidian, and nothing is inserted.
@@ -57,24 +57,29 @@ export const toggleWrap =
       }
       // What is wrapped, as in Obsidian: the selected text of each line, past its quote, list, task or
       // heading markup and without white space at either end. "** word**" is no emphasis, and one pair
-      // cannot span two list items or paragraphs (S1208 SX). A selection of only white space is wrapped as it is.
-      const parts = wrapParts(state, from, to);
-      if (!parts.length) parts.push({ from, to });
-      // A part's markers, each just inside it or just around it: a line of a wrapped selection selected
-      // again ends with its own closing marker, its opening one outside.
-      const markers = ({ from, to }: { from: number; to: number }) => {
-        const text = state.sliceDoc(from, to);
-        const open = from >= m && isMarker(from - m, from) ? from - m : text.startsWith(marker) ? from : -1;
-        const close = isMarker(to, to + m) ? to : text.endsWith(marker) && to - m >= (open === from ? from + m : from) ? to - m : -1;
-        return open >= 0 && close >= 0 ? [{ from: open, to: open + m }, { from: close, to: close + m }] : null;
-      };
+      // cannot span two list items or paragraphs (S1208 SX). Nothing changes until the note is parsed
+      // through the selection: a line past the parse would look like a paragraph, a code block's too.
+      const tree = ensureSyntaxTree(state, to, 200);
+      const parts = tree && wrapParts(state, from, to, tree);
+      if (!parts) return { range };
+      // No line's text selected (a selection of white space, or in a code block, a table or a math block):
+      // a selection inside one line's text is wrapped as it is; one that takes in the properties, a fence,
+      // a table's pipes or a line's markup is left as it is (review r1).
+      if (!parts.length) {
+        if (!interior(state, tree, from, to)) return { range };
+        parts.push({ from, to });
+      }
+      // A part's markers: the opening and closing marks of one span the parser matched, each just inside
+      // the part or just outside it (a line of a wrapped selection selected again ends with its own closing
+      // marker, its opening one outside). Two marks of different spans ("**one** and **two**") are none.
+      const markers = (p: { from: number; to: number }) => spanMarks(state, tree, p, marker);
       // Every part already formatted: its markers come off. Otherwise each part not yet formatted is
       // wrapped, and the same markers inside it come off, so they do not nest.
       const off = parts.every((p) => markers(p));
       const specs = parts.flatMap((p) =>
         off ? markers(p)!
         : markers(p) ? []
-        : [{ from: p.from, insert: marker }, ...marksWithin(state, p, marker), { from: p.to, insert: marker }],
+        : [{ from: p.from, insert: marker }, ...marksWithin(state, tree, p, marker), { from: p.to, insert: marker }],
       );
       const set = state.changes(specs);
       const first = parts[0].from, last = parts[parts.length - 1].to;
@@ -84,33 +89,95 @@ export const toggleWrap =
     return true;
   };
 
-/** The text of each line `from`–`to` touches, past the line's block markup and trimmed; empty parts are left out. */
-function wrapParts(state: EditorState, from: number, to: number): { from: number; to: number }[] {
+/** Where a line's own text starts: past its indentation, quote, list or task markup and heading marks. */
+function textStart(state: EditorState, line: Line): number {
+  const markup = lineMarkup(state, line)?.text ?? line.from;
+  const heading = /^#{1,6}[ \t]+/.exec(state.sliceDoc(markup, line.to))?.[0].length ?? 0;
+  return markup + heading + (/^[ \t]*/.exec(state.sliceDoc(markup + heading, line.to))?.[0].length ?? 0);
+}
+
+/**
+ * The text of each line `from`–`to` touches, past the line's block markup and trimmed; empty parts are
+ * left out. Null when `tree` (a parse) does not reach `to`: past it, a line would not be known to be code.
+ * Exported for its test.
+ */
+export function wrapParts(state: EditorState, from: number, to: number, tree: Tree): { from: number; to: number }[] | null {
+  if (tree.length < to) return null;
   const parts: { from: number; to: number }[] = [];
   // Lines of the properties, a code block, a table or a math block are left as they are: markers there
   // would break the block (Obsidian 1.15.1 skips all but indented code, which Grove leaves alone too).
   const fm = state.field(frontmatterField, false) ?? readFrontmatter(state.doc);
-  const tree = ensureSyntaxTree(state, to, 50) ?? syntaxTree(state);
   for (let n = state.doc.lineAt(from).number, end = state.doc.lineAt(to).number; n <= end; n++) {
     const line = state.doc.line(n);
     if (fm && line.from <= fm.end) continue;
-    const markup = lineMarkup(state, line)?.text ?? line.from;
-    const heading = /^#{1,6}[ \t]+/.exec(state.sliceDoc(markup, line.to))?.[0].length ?? 0;
-    let start = Math.max(from, markup + heading), stop = Math.min(to, line.to);
+    let start = Math.max(from, textStart(state, line)), stop = Math.min(to, line.to);
     while (start < stop && /\s/.test(state.sliceDoc(start, start + 1))) start++;
     while (stop > start && /\s/.test(state.sliceDoc(stop - 1, stop))) stop--;
-    if (start < stop && !inBlock(tree.resolveInner(start, 1))) parts.push({ from: start, to: stop });
+    if (start < stop && !inBlock(tree.resolveInner(start, 1))) parts.push(spanEdges(state, tree, start, stop));
   }
   return parts;
+}
+
+/**
+ * `from`–`to` taken out over the marks it stops at, of spans that begin or end inside it: Live Preview hides
+ * a span's marks until the caret reaches it, so Shift+End on "- **bold**" stops at "- **bold" (review r1).
+ */
+function spanEdges(state: EditorState, tree: Tree, from: number, to: number): { from: number; to: number } {
+  const pair = (node: SyntaxNode | null) => {
+    const span = node?.parent, open = span?.firstChild, close = span?.lastChild;
+    return span && open && close && open !== close && /Mark$/.test(open.name) && /Mark$/.test(close.name) &&
+      state.sliceDoc(open.from, open.to) === state.sliceDoc(close.from, close.to) ? { span, open, close } : null;
+  };
+  for (let moved = true; moved; ) {
+    moved = false;
+    const end = pair(tree.resolveInner(to, 1));
+    if (end && end.close.from === to && end.span.from >= from) (to = end.span.to), (moved = true);
+    const start = pair(tree.resolveInner(from, -1));
+    if (start && start.open.to === from && start.span.to <= to) (from = start.span.from), (moved = true);
+  }
+  return { from, to };
 }
 
 const KEPT_BLOCKS = new Set(["FencedCode", "CodeBlock", "Table", "MathBlock"]);
 const inBlock = (node: SyntaxNode | null): boolean => !!node && (KEPT_BLOCKS.has(node.name) || inBlock(node.parent));
 
+/** A fence and its language, a math block's $$, a table's pipes and delimiter row. */
+const STRUCTURE = new Set(["CodeMark", "CodeInfo", "MathMark", "TableDelimiter"]);
+
+/** Whether `from`–`to` lies inside one line's own text, out of the properties and clear of any block's marks. */
+function interior(state: EditorState, tree: Tree, from: number, to: number): boolean {
+  const line = state.doc.lineAt(from);
+  if (to > line.to || from < textStart(state, line)) return false;
+  const fm = state.field(frontmatterField, false) ?? readFrontmatter(state.doc);
+  if (fm && line.from <= fm.end) return false;
+  let clear = true;
+  tree.iterate({ from, to, enter: (node) => {
+    if (STRUCTURE.has(node.name) && node.from < Math.max(to, from + 1) && node.to > from) clear = false;
+  } });
+  return clear;
+}
+
+/**
+ * The marks of the span `part` is formatted with: a node the parser matched whose first and last children
+ * are `marker` marks, starting at the part or just before it and ending at it or just after it.
+ */
+function spanMarks(state: EditorState, tree: Tree, part: { from: number; to: number }, marker: string): { from: number; to: number }[] | null {
+  const m = marker.length;
+  const isMark = (node: SyntaxNode | null) => !!node && /Mark$/.test(node.name) && node.to - node.from === m && state.sliceDoc(node.from, node.to) === marker;
+  for (const start of [part.from, part.from - m]) {
+    if (start < 0) continue;
+    for (let node: SyntaxNode | null = tree.resolveInner(start, 1); node && node.from === start; node = node.parent) {
+      const open = node.firstChild, close = node.lastChild;
+      if ((node.to === part.to || node.to === part.to + m) && open !== close && isMark(open) && isMark(close) && open!.from === start && close!.to === node.to)
+        return [{ from: open!.from, to: open!.to }, { from: close!.from, to: close!.to }];
+    }
+  }
+  return null;
+}
+
 /** The parsed `marker` marks of spans that lie wholly inside `part` ("**bold**" in a selection Ctrl+B wraps), for removal. */
-function marksWithin(state: EditorState, part: { from: number; to: number }, marker: string): { from: number; to: number }[] {
+function marksWithin(state: EditorState, tree: Tree, part: { from: number; to: number }, marker: string): { from: number; to: number }[] {
   const out: { from: number; to: number }[] = [];
-  const tree = ensureSyntaxTree(state, part.to, 50) ?? syntaxTree(state);
   tree.iterate({
     from: part.from,
     to: part.to,
