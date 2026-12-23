@@ -381,12 +381,16 @@ fn build_window(
     let closed_label = label.to_string();
     let outside = app.clone();
     window.on_window_event(move |event| {
-        // Files dropped on the window: its page may read them now, and is told how (S1208 TE, `outside`).
+        // Files dropped on the window (S1208 TE, `outside`). Its page is told at once, so it can
+        // hold the place they were dropped at, and again when it may read them: looking at files
+        // on a slow drive takes a while.
         if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) = event {
-            let (app, label, paths, at) = (outside.clone(), closed_label.clone(), paths.clone(), *position);
+            let (app, label) = (outside.clone(), closed_label.clone());
+            let handed = app.state::<crate::outside::OutsideFiles>().name(paths);
+            let _ = app.emit_to(label.as_str(), "outside-drop", (&handed, position.x, position.y));
             std::thread::spawn(move || {
-                let handed = app.state::<crate::outside::OutsideFiles>().give(&label, &paths);
-                let _ = app.emit_to(label.as_str(), "outside-drop", (handed, at.x, at.y));
+                app.state::<crate::outside::OutsideFiles>().allow(&label, &handed);
+                let _ = app.emit_to(label.as_str(), "outside-drop-ready", handed.grant);
             });
         }
         if matches!(event, tauri::WindowEvent::Destroyed) {

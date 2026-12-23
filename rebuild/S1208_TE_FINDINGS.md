@@ -110,6 +110,7 @@ Tasks, nested items and quotes also match Obsidian.
 
 - **The context menu's Paste takes nothing copied in another app**, neither text nor files, in the private session. WebKitGTK refuses `execCommand("paste")` and then the page's clipboard read (`NotAllowedError`), without a word to the user. Ctrl+V works. The menu's paste code is the same as on b0678776.
 - **Canvas (TB's area): files dropped or pasted from a file manager.** They still do nothing on a board. `readOutside` in `src/editor/outsideFiles.ts` is ready for it.
+- **Dropping files from a slow drive stalls the window** until the drive has answered once for each file. That is Tauri 2.12's own `is_file()` on each dropped path, on the main thread, before an app can stop it. The drop still goes where it was made.
 - **Table cells: no attachments.** Pasting an image or a file into a cell does nothing, as before.
 - **20 MB limit.** Obsidian has none. Grove's reads for embeds stop at the same size, so raising it is a change on both sides.
 - **A file dragged from the vault's own folder is copied** (`x 1.png`) instead of linked.

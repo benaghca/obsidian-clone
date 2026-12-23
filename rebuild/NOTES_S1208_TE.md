@@ -134,9 +134,9 @@ The clipboard was read when the page asked, up to 2 seconds after the key. Now t
 
 ### 2. A file replaced before it was read, and a file listed twice
 - **Identity:** a grant records each file's size, modified time and, on Linux and macOS, device, inode and change time. It is compared before the file is opened, and again on the open file after reading. A file that differs is refused, and the notice says "it changed after it was pasted or dropped".
-- **Limits:** the record is taken when the files are handed over. For a paste that is when the page asks, just after the key, so a file replaced in between is taken as it is by then. On Windows only size and modified time are compared.
+- **Limits:** the record is taken when the files are handed over. For a paste that is when the page asks, just after the key, so a file replaced in between is taken as it is by then. (Windows compared only size and modified time here; see "Review r3 fixes".)
 - **Duplicates:** a path listed twice in one paste or drop is granted, and embedded, once. Two pastes of the same file are still two grants.
-- Dropped files are looked at off the GTK thread, so a dead network drive does not freeze the window.
+- Grove looks at dropped files off the GTK thread. Tauri still looks at them on it, so a slow drive does stall the window ("Review r3 fixes").
 
 ### 3. Big imports
 `writeAttachments` reads one file at a time and writes a batch before it would pass 64 MB. If writes are held (a vault switch, a rename), no more is read until they land. Order, the single embed and its single undo are unchanged. A file that cannot be read is named in a notice, and the others still go in.
@@ -168,3 +168,45 @@ Private headless sway, debug build:
 - The rest of `npm test` was not run again.
 
 Size against b0678776, under `rebuild/app`: source +1055/-105 (Rust unit tests included), page tests and mock +640/-8, generated permissions +22.
+
+## Review r3 fixes
+
+### 1. A replaced file on Windows
+A grant on Windows now also records the file's volume and file id, its `ChangeTime` and when it was made, read from the open file with the existing `win.rs` functions. It is compared on the file that was opened to be read, before anything is read, on every system.
+- A drive that gives no usable file id is refused: "its drive does not say which file it is".
+- After reading, Windows compares size and modified time only. Reading an online-only file downloads it, which may move its `ChangeTime`.
+- The replacement test has no platform condition any more. It also checks that the replacement has the same size and date.
+
+### 2. A slow drop could go into another note
+- **At the drop:** the backend numbers the drop and sends `outside-drop` with the number, the paths and the pointer. The page finds the note and holds the place then. A link dragged from a browser goes in then too.
+- **When the files have been looked at:** `outside-drop-ready` carries the same number, and only then can they be read and saved.
+- If the note was left meanwhile, the files are saved, nothing goes into the other note, and a notice names them. Back on the note, they go in where they were dropped.
+- `writeAttachments` fixes its vault before it waits for the files, so a vault switch during a slow drop or paste does not redirect them.
+
+### New tests
+- **Rust:** a drop is named before it can be read, and two drops looked at in reverse order each keep their own files.
+- **`test-s1208-te.mjs` section 9:** the events go through the page's real listeners, on the stand-in for Tauri's bridge. A drop, then another note opened before the files are ready; the same but back on the first note; two drops in one note ready in reverse order, with typing meanwhile; two drops on two notes in reverse order.
+
+### On Windows
+There is no Windows machine here. The seven `outside.rs` tests were built for `x86_64-pc-windows-gnu` (linked with zig, scratch wrappers outside the repo) and run under Wine without a display: 7 passed, the replacement test among them. `cargo check --lib --tests` for `x86_64-pc-windows-msvc` has no errors. Real NTFS, FAT and OneDrive files were not tried.
+
+### In the real app
+Private headless sway, with a scratch preload that makes each lookup on one folder take 4 seconds off the main thread:
+
+| Step | Result |
+| --- | --- |
+| Slow drop on line 2, then text typed on line 1 | Typing works at once; the embed goes on line 2 |
+| Slow drop, then a new note | The new note keeps only its text; the notice names the file |
+| Slow drop, then a quick drop from another window | The quick one lands first, the slow one later, both in |
+| Quick drop, Ctrl+V of a file | As before |
+
+**Not fixed:** Tauri itself calls `is_file()` on every dropped path on the main thread, before an app can stop it. With the lookups slowed there too, the window took no input until they were done. Nothing went to the wrong place. Logged in the findings.
+
+### Tests
+All on the final code:
+- `tsc` clean, vitest 2360 passed in 151 files. An earlier run failed only the drawing parser's speed check (26.4 ms against 25), as in r2.
+- `cargo test`: 443 passed, 8 ignored.
+- `test-s1208-te` 91 checks, `test-s1208-si` 72, `test-s1208-sp` 85, `test-paste` 94, all passing. `audit:offline`, with a fresh build, clean.
+- The rest of `npm test` was not run again.
+
+Size against b0678776, under `rebuild/app`: source +1140/-105 (Rust unit tests included), page tests and mock +709/-8, generated permissions +22.

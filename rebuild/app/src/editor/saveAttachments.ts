@@ -20,9 +20,10 @@ export const BATCH_MAX = 64 * 1024 * 1024;
 /**
  * Save `files` under the attachment folder and return the paths that landed, in order.
  * `pasted` stamps a nameless clipboard image; a drop keeps the file's name.
+ * They go in the vault that is open now, even when `files` take a while to come.
  * One refresh after the writes. A file over 20 MB is skipped, and a notice says so.
  */
-export async function writeAttachments(ws: Workspace, from: string | null, files: Incoming, pasted = true): Promise<string[]> {
+export async function writeAttachments(ws: Workspace, from: string | null, files: Incoming | Promise<Incoming>, pasted = true): Promise<string[]> {
   const source = sourceVault();
   const saved: string[] = [];
   let batch: Read[] = [];
@@ -35,7 +36,7 @@ export async function writeAttachments(ws: Workspace, from: string | null, files
     batch = [];
     size = 0;
   };
-  for await (const file of files) {
+  for await (const file of await files) {
     if (file.size > ATTACHMENT_MAX) {
       skipped(file.name, "it is larger than 20 MB");
       continue;

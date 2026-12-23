@@ -170,7 +170,7 @@ async function saveAttachments(ws: Workspace, view: EditorView, files: Incoming 
   const sel = view.state.selection.main;
   // Typing goes on while the files are read and written: the place follows it.
   const place = at == null ? holdRange(view, sel.from, sel.to) : holdRange(view, at, at);
-  const saved = await Promise.resolve(files).then((read) => writeAttachments(ws, from, read, !keepNames)).catch((err) => {
+  const saved = await writeAttachments(ws, from, files, !keepNames).catch((err) => {
     console.warn("Grove could not save the attachments", err);
     return [];
   });

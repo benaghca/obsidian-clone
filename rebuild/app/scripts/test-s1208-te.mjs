@@ -91,6 +91,7 @@ await withBrowser(async ({ send, run, key, press, click, move, check }) => {
     const handed = (await import('/src/mock/backend.ts')).mockHand(items);
     const r = ws.view.coordsAtPos(ws.view.state.doc.line(2).to);
     m?.dropOutside(handed, r.left + 40, (r.top + r.bottom) / 2);
+    m?.dropReady(handed.grant);
   }, items);
   await drop(['/home/me/dropped.png']);
   check(await until(async () => (await doc()) === 'before \nafter![[dropped.png]]\n'), `a dropped file is embedded on the line under the pointer (${JSON.stringify(await doc())})`);
@@ -271,16 +272,22 @@ await withBrowser(async ({ send, run, key, press, click, move, check }) => {
   await send('Page.enable');
   await send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
     let backend, id = 0;
+    const callbacks = {}, heard = {};
     window.__opened = [];
+    /** What the backend tells the window. */
+    window.__tell = (event, payload) => heard[event].forEach((handler) => callbacks[handler]({ event, id: 0, payload }));
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
-      transformCallback: () => ++id, unregisterCallback() {}, convertFileSrc: (path) => path,
-      invoke: async (cmd, args) => {
+      transformCallback: (callback) => { callbacks[++id] = callback; return id; }, unregisterCallback() {}, convertFileSrc: (path) => path,
+      invoke: async (cmd, args, options) => {
+        if (cmd === 'plugin:event|listen') (heard[args.event] ??= []).push(args.handler);
         if (cmd.startsWith('plugin:')) return cmd === 'plugin:event|listen' ? ++id : null;
         if (cmd === 'last_vault') return null;
         if (cmd === 'open_vault') { window.__opened.push(args.path); if (args.path === '/media/usb/Gone') throw 'not a folder: /media/usb/Gone'; }
         backend ??= import('/src/mock/backend.ts').then((m) => m.createMockBackend());
+        // The app sends a file's bytes as they are, with its path beside them.
+        if (cmd === 'write_file_bytes') args = { path: decodeURIComponent(options.headers['x-grove-path']), bytes: args };
         return (await backend).invoke(cmd, args);
       },
     };
@@ -319,4 +326,66 @@ await withBrowser(async ({ send, run, key, press, click, move, check }) => {
   await press('Enter');
   check(await until(async () => (await prompt()).opened.at(-1) === '/home/me/Notes'), 'the other vault opens from the prompt');
   check(await until(async () => { const { footer } = await prompt(); return footer && footer !== 'Open a vault'; }), 'and the footer names a vault');
+
+  // --- 9. Drops whose files take a while to be looked at: the backend names a drop at once, and says later that its
+  // files may be read (review r3). Each goes where it was dropped, or nowhere.
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createFolder('TE'); settings.set('app.json', 'attachmentFolderPath', 'TE/files'); });
+  /** Drag files over the end of a line and drop them there; the grant's number. */
+  const dropAt = (line, path) => run(async (line, path) => {
+    const { mockHand } = await import('/src/mock/backend.ts');
+    const r = ws.view.coordsAtPos(ws.view.state.doc.line(line).to), x = r.left + 40, y = (r.top + r.bottom) / 2;
+    const data = new DataTransfer();
+    data.setData('text/uri-list', '');
+    document.elementFromPoint(x, y).dispatchEvent(new DragEvent('dragover', { dataTransfer: data, clientX: x, clientY: y, bubbles: true, cancelable: true }));
+    const handed = mockHand([path]);
+    window.__tell('outside-drop', [handed, 0, 0]);
+    return handed.grant;
+  }, line, path);
+  const ready = (grant) => run((grant) => window.__tell('outside-drop-ready', grant), grant);
+  const open = async (path) => {
+    await run((path) => ws.open(path), path);
+    check(await until(() => run((path) => ws.active.path === path, path)), `${path} is open`);
+    await sleep(200);
+  };
+  const text = (path) => run(async (path) => (await import('/src/api.ts')).api.readNote(path), path);
+  await outside({ '/home/me/one.png': '1', '/home/me/two.png': '2', '/home/me/three.png': '3', '/home/me/four.png': '4', '/home/me/five.png': '5' });
+  // Another note is in the pane by the time the files may be read.
+  await create('TE/DropB.md', 'b one\nb two\n');
+  await create('TE/DropA.md', 'a one\na two\n');
+  let grant = await dropAt(1, '/home/me/one.png');
+  await sleep(100);
+  check(await doc() === 'a one\na two\n' && !(await files()).includes('TE/files/one.png'), 'nothing is read before the backend says so');
+  await open('TE/DropB.md');
+  await ready(grant);
+  check(await until(async () => /Saved “one\.png”, but “DropA” was left/.test(await notices())), `a drop on a note that was left says where its file is (${JSON.stringify(await notices())})`);
+  check(await doc() === 'b one\nb two\n' && await text('TE/DropB.md') === 'b one\nb two\n', `and the note opened meanwhile gets nothing (${JSON.stringify(await doc())})`);
+  check(await text('TE/DropA.md') === 'a one\na two\n' && (await files()).includes('TE/files/one.png'), 'the file is in the vault');
+  await run(() => document.querySelectorAll('.notice').forEach((n) => n.click()));
+  // Back on the note it was dropped on, it goes in there.
+  await open('TE/DropA.md');
+  grant = await dropAt(2, '/home/me/two.png');
+  await open('TE/DropB.md');
+  await open('TE/DropA.md');
+  await ready(grant);
+  check(await until(async () => (await doc()) === 'a one\na two![[two.png]]\n'), `back on its note, the drop goes in where it was made (${JSON.stringify([await doc(), await notices()])})`);
+  // Two drops, the second ready first, with a line typed above both meanwhile.
+  await create('TE/DropTwo.md', 'first\nmiddle\nlast\n');
+  const slow = await dropAt(1, '/home/me/three.png'), quick = await dropAt(3, '/home/me/four.png');
+  check(slow !== quick, 'each drop has its own number');
+  await select(0);
+  await type('X');
+  await ready(quick);
+  check(await until(async () => (await doc()) === 'Xfirst\nmiddle\nlast![[four.png]]\n'), `the second drop goes in where it was made (${JSON.stringify(await doc())})`);
+  await ready(slow);
+  check(await until(async () => (await doc()) === 'Xfirst![[three.png]]\nmiddle\nlast![[four.png]]\n'), `and so does the first, after it (${JSON.stringify(await doc())})`);
+  // The same with each on a note of its own.
+  await create('TE/DropC.md', 'c\n');
+  const onC = await dropAt(1, '/home/me/five.png');
+  await open('TE/DropB.md');
+  const onB = await dropAt(2, '/home/me/two.png');
+  await ready(onB);
+  check(await until(async () => (await doc()) === 'b one\nb two![[two 1.png]]\n'), `a drop on the second note goes in there (${JSON.stringify(await doc())})`);
+  await open('TE/DropC.md');
+  await ready(onC);
+  check(await until(async () => (await doc()) === 'c![[five.png]]\n'), `and the first note gets its own (${JSON.stringify(await doc())})`);
 });

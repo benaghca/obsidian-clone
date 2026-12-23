@@ -15,6 +15,8 @@
 use crate::vault::IMAGE_MAX_BYTES;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+#[cfg(unix)]
 use std::fs::Metadata;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -38,33 +40,62 @@ pub struct Handed {
     pub paths: Vec<String>,
 }
 
+/// Which file it is, and when anything about it last changed, a time programs do not normally set: a file
+/// swapped for one of the same size and date differs here. Device, inode and `ctime`.
+#[cfg(unix)]
+type Id = (u64, u64, i64, i64);
+/// The same on Windows: volume and file id, `ChangeTime`, and when it was made (FAT has no
+/// `ChangeTime`, and its ids are places in a folder, which a new file can take over).
+#[cfg(windows)]
+type Id = (crate::win::Key, Option<i64>, Option<SystemTime>);
+
 /// Which file a path was, and which version of it.
 #[derive(Clone, Copy, PartialEq)]
 struct Stamp {
     size: u64,
     modified: Option<SystemTime>,
-    /// Device, inode, and the change time no program can set: a file swapped for one of the same
-    /// size and date differs here.
-    #[cfg(unix)]
-    file: (u64, u64, i64, i64),
+    id: Id,
 }
 
 impl Stamp {
-    fn of(meta: &Metadata) -> Self {
+    /// The file at `path` now. `None` when it is not there, or its drive does not say which file it is.
+    fn at(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
         #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            size: meta.len(),
-            modified: meta.modified().ok(),
-            #[cfg(unix)]
-            file: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        return Self::of(&meta);
+        // Windows tells a file's id only of an open one.
+        #[cfg(windows)]
+        return meta.is_file().then(|| File::open(path).ok()).flatten().and_then(|file| Self::open(&file));
+    }
+
+    fn open(file: &File) -> Option<Self> {
+        #[cfg(unix)]
+        return Self::of(&file.metadata().ok()?);
+        #[cfg(windows)]
+        {
+            let meta = file.metadata().ok()?;
+            let id = (crate::win::file_key(file).ok()?, crate::win::change_time(file).ok(), meta.created().ok());
+            Some(Self { size: meta.len(), modified: meta.modified().ok(), id })
         }
+    }
+
+    #[cfg(unix)]
+    fn of(meta: &Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let id = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+        Some(Self { size: meta.len(), modified: meta.modified().ok(), id })
+    }
+
+    /// Whether the open file this was taken of was not written while it was read. Not by its id on
+    /// Windows, where reading an online-only file downloads it, which may move its `ChangeTime`.
+    fn unwritten(&self, now: &Self) -> bool {
+        if cfg!(windows) { (self.size, self.modified) == (now.size, now.modified) } else { self == now }
     }
 }
 
 struct Grant {
     id: u64,
-    /// Not read yet, each with what it was when handed over (`None`: not there).
+    /// Not read yet, each with what it was when handed over (`None`: [`Stamp::at`] could not say).
     files: Vec<(PathBuf, Option<Stamp>)>,
     used: Instant,
 }
@@ -105,30 +136,40 @@ impl OutsideFiles {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The window may read each of `items` that is a file's path, once, however often it is
-    /// listed. The rest (a web link dragged from a browser) is only passed on. Looks at each file,
-    /// so not on the GTK thread: a dead network drive would hold it.
-    pub fn give(&self, window: &str, items: &[PathBuf]) -> Handed {
-        let mut seen = HashSet::new();
-        let items: Vec<&PathBuf> = items.iter().filter(|path| seen.insert(*path)).collect();
-        let files: Vec<_> = items
-            .iter()
-            .filter(|path| path.is_absolute())
-            .map(|path| ((*path).clone(), std::fs::metadata(path).ok().map(|meta| Stamp::of(&meta))))
-            .collect();
+    /// Number a paste or drop, and name what it holds, each thing once however often it is listed.
+    /// Nothing may be read until [`OutsideFiles::allow`]. Touches no file.
+    pub fn name(&self, items: &[PathBuf]) -> Handed {
         let mut state = self.lock();
         state.last += 1;
-        let id = state.last;
+        let mut seen = HashSet::new();
+        let paths = items.iter().filter(|path| seen.insert(*path)).filter_map(|path| path.to_str().map(String::from)).collect();
+        Handed { grant: state.last, paths }
+    }
+
+    /// The window may read each file of `handed`, once. The rest (a web link dragged from a
+    /// browser) was only passed on. Looks at each file, so not on the GTK thread: a dead network
+    /// drive would hold it.
+    pub fn allow(&self, window: &str, handed: &Handed) {
+        let paths = handed.paths.iter().map(PathBuf::from).filter(|path| path.is_absolute());
+        let files: Vec<_> = paths.map(|path| { let stamp = Stamp::at(&path); (path, stamp) }).collect();
+        let mut state = self.lock();
         let grants = &mut state.windows.entry(window.into()).or_default().grants;
         grants.retain(|grant| grant.used.elapsed() < GRANT_LASTS);
         if !files.is_empty() {
-            push(grants, Grant { id, files, used: Instant::now() });
+            push(grants, Grant { id: handed.grant, files, used: Instant::now() });
         }
-        Handed { grant: id, paths: items.iter().filter_map(|path| path.to_str().map(String::from)).collect() }
+    }
+
+    /// [`OutsideFiles::name`] and [`OutsideFiles::allow`] at once.
+    fn give(&self, window: &str, items: &[PathBuf]) -> Handed {
+        let handed = self.name(items);
+        self.allow(window, &handed);
+        handed
     }
 
     /// The user pressed a paste key in the window: send the files the clipboard offers now, or
     /// `None` when it offers no file list.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Paste keys are watched on Linux only.
     pub fn pressed(&self, window: &str) -> Sender<Option<Vec<PathBuf>>> {
         let (tx, copied) = channel();
         push(&mut self.lock().windows.entry(window.into()).or_default().presses, Press { at: Instant::now(), copied });
@@ -180,7 +221,6 @@ impl OutsideFiles {
     pub fn read(&self, window: &str, grant: u64, path: &str) -> Result<Vec<u8>, String> {
         let path = Path::new(path);
         let given = self.take(window, grant, path).ok_or("it was not pasted or dropped here")?;
-        let same = |meta: &Metadata| if Some(Stamp::of(meta)) == given { Ok(()) } else { Err("it changed after it was pasted or dropped") };
         // Checked before the open: opening a named pipe would wait for a writer.
         let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
         if meta.is_dir() {
@@ -189,12 +229,18 @@ impl OutsideFiles {
         if !meta.is_file() {
             return Err("it is not a file".into());
         }
-        same(&meta)?;
+        const CHANGED: &str = "it changed after it was pasted or dropped";
+        let mut file = File::open(path).map_err(|err| err.to_string())?;
+        // Of the open file, so what is checked is what is read, whatever happens to the path.
+        let stamp = Stamp::open(&file).ok_or("its drive does not say which file it is")?;
+        if given != Some(stamp) {
+            return Err(CHANGED.into());
+        }
         let mut bytes = Vec::new();
-        let mut file = std::fs::File::open(path).map_err(|err| err.to_string())?;
         Read::take(&mut file, IMAGE_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|err| err.to_string())?;
-        // And of the file that was opened, once it is read: it may have been swapped or written since.
-        same(&file.metadata().map_err(|err| err.to_string())?)?;
+        if !Stamp::open(&file).is_some_and(|now| stamp.unwritten(&now)) {
+            return Err(CHANGED.into());
+        }
         if bytes.len() as u64 > IMAGE_MAX_BYTES {
             return Err("it is larger than 20 MB".into());
         }
@@ -225,6 +271,7 @@ pub fn is_paste_key(key: gtk::gdk::keys::Key, code: u16, state: gtk::gdk::Modifi
 
 /// The local files a `text/uri-list` names. Comments, other schemes, another host's files and
 /// names that are not Unicode (the page could not ask for them) are left out.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Paste keys are watched on Linux only.
 pub fn files_in(list: &str) -> Vec<PathBuf> {
     list.lines()
         .map(str::trim)
@@ -347,10 +394,9 @@ mod tests {
         std::fs::write(&other, "B.PNG").unwrap();
         std::fs::File::options().write(true).open(&other).unwrap().set_modified(date).unwrap();
         std::fs::rename(&other, &b).unwrap();
-        #[cfg(unix)]
+        let swapped = std::fs::metadata(&b).unwrap();
+        assert_eq!((swapped.len(), swapped.modified().unwrap()), (5, date), "only its identity tells");
         assert_eq!(files.read("main", given.grant, &b_text).unwrap_err(), CHANGED);
-        #[cfg(not(unix))]
-        let _ = b_text;
         // The same file, written again.
         std::fs::write(&c, "something else").unwrap();
         assert_eq!(files.read("main", given.grant, &c_text).unwrap_err(), CHANGED);
@@ -359,6 +405,24 @@ mod tests {
         assert_eq!(files.read("main", given.grant, late.to_str().unwrap()).unwrap_err(), CHANGED);
         let now = files.give("main", &[b.clone()]);
         assert_eq!(files.read("main", now.grant, b.to_str().unwrap()).unwrap(), b"B.PNG", "handed over anew");
+    }
+
+    #[test]
+    fn a_drop_is_named_before_its_files_may_be_read() {
+        let dir = tmp_dir("outside-named");
+        let ([a, b, _], [a_text, b_text, _]) = three(&dir.path);
+        let files = OutsideFiles::default();
+        let first = files.name(&[a.clone(), a]);
+        let second = files.name(&[b]);
+        assert_eq!((&first.paths, &second.paths), (&vec![a_text.clone()], &vec![b_text.clone()]));
+        assert_eq!(files.read("main", first.grant, &a_text).unwrap_err(), NOT_HANDED, "not yet");
+        // Looked at in the other order: each still reads its own.
+        files.allow("main", &second);
+        assert_eq!(files.read("main", first.grant, &a_text).unwrap_err(), NOT_HANDED);
+        files.allow("main", &first);
+        assert_eq!(files.read("main", first.grant, &b_text).unwrap_err(), NOT_HANDED);
+        assert_eq!(files.read("main", first.grant, &a_text).unwrap(), b"a.png");
+        assert_eq!(files.read("main", second.grant, &b_text).unwrap(), b"b.png");
     }
 
     #[test]

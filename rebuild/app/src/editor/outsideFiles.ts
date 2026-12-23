@@ -4,13 +4,15 @@
 // others (src-tauri/src/outside.rs); here they become the same File objects the browser would have given.
 //
 // Tauri takes a drop with a uri-list before the page sees it, and the backend tells the window
-// what was dropped (`outside-drop`). The page's part is to accept the drag (clipboard.ts `dragover`):
+// what was dropped (`outside-drop`), and later that the files may be read (`outside-drop-ready`):
+// the backend looks at each first, which takes a while on a slow drive. The note and the place are
+// held from the drop on. The page's part is to accept the drag (clipboard.ts `dragover`):
 // a drag nothing accepts is never dropped.
 
 import { EditorView } from "@codemirror/view";
 import { api, type Handed, isTauri } from "../api";
 import { safeName } from "./attachments";
-import { editorHost } from "./host";
+import { editorHost, type Incoming } from "./host";
 import { skipped } from "./saveAttachments";
 
 /**
@@ -45,7 +47,13 @@ function noteAt(x: number, y: number): EditorView | null {
   return found;
 }
 
-/** What was dropped at a point: files are saved and embedded there; a web link dragged from a browser goes in as text. */
+/** Drops whose files may not be read yet, by grant. */
+const waiting = new Map<number, () => void>();
+
+/**
+ * What was dropped at a point: files are saved and embedded there once they may be read
+ * (`dropReady`); a web link dragged from a browser goes in as text.
+ */
 export function dropOutside(handed: Handed, x: number, y: number) {
   const items = handed.paths;
   const view = noteAt(x, y);
@@ -58,7 +66,14 @@ export function dropOutside(handed: Handed, x: number, y: number) {
     view.dispatch({ changes: { from: at, insert }, selection: { anchor: at + insert.length }, userEvent: "input.drop", scrollIntoView: true });
     return;
   }
-  void view.state.facet(editorHost)!.saveAttachments!(view, readOutside(handed), at, true);
+  const files = new Promise<Incoming>((resolve) => waiting.set(handed.grant, () => resolve(readOutside(handed))));
+  void view.state.facet(editorHost)!.saveAttachments!(view, files, at, true);
+}
+
+/** The files of a drop may be read now. */
+export function dropReady(grant: number) {
+  waiting.get(grant)?.();
+  waiting.delete(grant);
 }
 
 /** Listen for drops from outside (the desktop app only). */
@@ -68,7 +83,8 @@ export async function installOutsideDrops() {
   let over: { x: number; y: number } | null = null;
   document.addEventListener("dragover", (e) => { over = { x: e.clientX, y: e.clientY }; }, { capture: true, passive: true });
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");
-  // The webview's own listener: a drop is told only to the window it was made on.
+  // The webview's own listeners: a drop is told only to the window it was made on.
+  await getCurrentWebview().listen<number>("outside-drop-ready", ({ payload }) => dropReady(payload));
   await getCurrentWebview().listen<[Handed, number, number]>("outside-drop", ({ payload: [handed, x, y] }) => {
     // Where the page got no drag events (Windows), the window's own position, in device pixels.
     const p = over ?? { x: x / devicePixelRatio, y: y / devicePixelRatio };
