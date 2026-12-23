@@ -565,6 +565,9 @@ export class TableWidget extends BlockWidget {
     tableSync.set(view, listeners);
     listeners.add(schedule);
     tableDOM.set(dom, (next) => { widget = next; dirty = true; schedule(); });
+    /** The right button went down in the table: the menu it opens is the pointer's, not the keyboard's. */
+    let pressed = false;
+    dom.addEventListener("mousedown", (e) => { pressed = e.button === 2; }, true);
     dom.addEventListener("mousedown", (e) => {
       if (e.button !== 0 || isLinkEvent(e) || view.state.readOnly || view.state.facet(readingMode)) return;
       if (inner?.dom.contains(e.target as Node)) { e.stopPropagation(); return; }
@@ -618,7 +621,9 @@ export class TableWidget extends BlockWidget {
       const td = (e.target as Element).closest<HTMLElement>("[data-offset]");
       let pos = td ? cellPos(td) : start();
       let at = { x: e.clientX, y: e.clientY };
-      const keyboard = e.button !== 2;
+      // The Menu key and Shift+F10 come with no press; WebKitGTK gives them the right button all the same.
+      const keyboard = !pressed;
+      pressed = false;
       if (!view.state.facet(readingMode)) {
         // As in the note's own text: the caret goes where the press was, unless that is in the selection, which
         // stays, for Cut and Copy (S1208 TH: the press put the caret at the cell's start).
