@@ -492,6 +492,41 @@ export function restoreRecords(scene: Scene, records: ReadonlyMap<number, JsonOb
   scene.elements = views;
 }
 
+/** Image files one edit brought into a drawing, so undo takes them out again and redo puts them back. */
+export interface AddedFiles {
+  added: Record<string, JsonObject>;
+  /** What the document's `files` held when it was no list of files; undefined for no such key. */
+  instead?: { was: Json | undefined };
+}
+
+/** Add the files the drawing doesn't have yet. Null when there are none: its own stay as they are. */
+export function addFiles(scene: Scene, files: Record<string, JsonObject>): AddedFiles | null {
+  const own = isObject(scene.data.files) ? scene.data.files : null;
+  const added = Object.fromEntries(Object.entries(files).filter(([id, f]) =>
+    !(own && Object.hasOwn(own, id)) && typeof f.dataURL === "string" && typeof f.mimeType === "string"));
+  if (!Object.keys(added).length) return null;
+  const change: AddedFiles = own ? { added } : { added, instead: { was: scene.data.files } };
+  putFiles(scene, change, true);
+  return change;
+}
+
+/** Put the files of `change` in the drawing (`on`) or take them out, leaving every other file alone. */
+export function putFiles(scene: Scene, change: AddedFiles, on: boolean) {
+  if (on) {
+    if (!isObject(scene.data.files)) scene.data.files = {};
+    Object.assign(scene.data.files, change.added);
+    for (const [id, file] of viewFiles(change.added)) scene.files.set(id, file);
+    return;
+  }
+  for (const id of Object.keys(change.added)) {
+    if (isObject(scene.data.files)) delete scene.data.files[id];
+    scene.files.delete(id);
+  }
+  if (!change.instead) return;
+  if (change.instead.was === undefined) delete scene.data.files;
+  else scene.data.files = change.instead.was;
+}
+
 /** Put one record back at `slot` and refresh its view. Views are in slot order, so this is a binary search. */
 export function putRecord(scene: Scene, slot: number, raw: JsonObject) {
   const list = scene.data.elements as Json[];

@@ -24,3 +24,42 @@ export function spaceCardBody(content: HTMLElement, state: EditorState) {
   }
   for (const line of lines) if (!covered.has(line) && !line.textContent?.trim()) line.remove();
 }
+
+const PAD = 16, TIGHT_PAD = 5;
+/** Above this a card shows several lines whatever its padding. */
+const SMALL_CARD = 120;
+const fitting = new Map<HTMLElement, { content: HTMLElement; height: number }>();
+let fitFrame = 0;
+/**
+ * A small text card whose text doesn't fit inside its usual padding gives up some of it, top and
+ * bottom, as Obsidian does: a new card (60px) then shows its two lines whole instead of cutting the
+ * second. The size saved in the board is not changed. The cards of one frame are measured together,
+ * before it is painted, so a board of small cards lays out once.
+ */
+export function fitCardText(card: HTMLElement, content: HTMLElement, node: { height: number }) {
+  fitting.set(card, { content, height: node.height });
+  fitFrame ||= requestAnimationFrame(() => {
+    fitFrame = 0;
+    const cards = [...fitting];
+    fitting.clear();
+    for (const [card] of cards) if (card.style.getPropertyValue("--card-pad")) card.style.removeProperty("--card-pad");
+    const pads = cards.flatMap(([card, { content, height }]) => {
+      if (height > SMALL_CARD || !content.isConnected || content.scrollHeight <= content.clientHeight) return [];
+      const text = content.scrollHeight - 2 * PAD;
+      return [[card, Math.max(TIGHT_PAD, Math.floor((content.clientHeight - text) / 2))] as const];
+    });
+    for (const [card, pad] of pads) card.style.setProperty("--card-pad", `${pad}px`);
+  });
+}
+
+/** The height that shows all of a text card's text, with its usual padding and its border. */
+export function cardTextHeight(card: HTMLElement, content: HTMLElement): number {
+  const pad = card.style.getPropertyValue("--card-pad"), { bottom, height } = content.style;
+  card.style.removeProperty("--card-pad");
+  content.style.bottom = content.style.height = "auto";
+  const full = content.offsetHeight + card.offsetHeight - card.clientHeight;
+  content.style.bottom = bottom;
+  content.style.height = height;
+  if (pad) card.style.setProperty("--card-pad", pad);
+  return Math.ceil(full);
+}

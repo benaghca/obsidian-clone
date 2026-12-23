@@ -12,14 +12,42 @@ import { clipboardFiles, isClipboardImage, splitClipboardImage } from "./attachm
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
 import { htmlToMarkdown } from "./htmlToMarkdown";
+import { notice } from "../shell/notice";
 
 export const autoConvertHTML = Facet.define<boolean, boolean>({ combine: values => values[0] ?? true });
 
 const selectedText = (view: EditorView) =>
   view.state.selection.ranges.map((r) => view.state.sliceDoc(r.from, r.to)).join(view.state.lineBreak);
 
-/** Put text on the clipboard (a code block's copy button, Copy path, Copy URL). */
-export const writeClipboard = (text: string) => void navigator.clipboard.writeText(text).catch((err) => console.warn("Grove could not write the clipboard", err));
+/** Put text on the clipboard (a code block's copy button, Copy path, Copy URL). False when it could not be. */
+export async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (err) {
+    console.warn("Grove could not write the clipboard", err);
+    return false;
+  }
+}
+
+let writes = 0;
+/**
+ * Copy `text` from a board or a drawing and, for a cut, take the originals away: only once the
+ * clipboard holds them, and only if `same` says they are still what was copied and still selected.
+ * Says so when nothing was copied or cut. Resolves to whether the clipboard took the text.
+ */
+export async function copyOrCut(text: string, cut?: { same(): boolean; remove(): void }): Promise<boolean> {
+  const mine = ++writes;
+  if (!(await writeClipboard(text))) {
+    notice([cut ? "Nothing was cut: the clipboard could not be written." : "Nothing was copied: the clipboard could not be written."]);
+    return false;
+  }
+  // A later copy or cut (the key held down) has the clipboard now.
+  if (!cut || mine !== writes) return true;
+  if (cut.same()) cut.remove();
+  else notice(["Copied, but not cut: the selection changed meanwhile."]);
+  return true;
+}
 
 /** What a paste carried. `bare` means a paste was seen with neither a file nor text. */
 export interface ClipboardSnapshot {
@@ -64,6 +92,40 @@ export function readClipboard(): Promise<ClipboardSnapshot> {
     document.removeEventListener("paste", onPaste, true);
     if (commanded) { finish({ text: "", files: [], bare: false }); return; }
     void readAsyncClipboard().then(finish);
+  });
+}
+
+/**
+ * What a Ctrl+V pastes on a view that is no text field (a board, a drawing), from its keydown, whose
+ * default must not be prevented. WebKitGTK lets a page read what another app copied only through a
+ * paste the user makes in an editable field, so the key's own paste is caught in a hidden one in
+ * `el`, and the focus goes back. With no paste event it falls back to `readClipboard`.
+ */
+export function readKeyPaste(el: HTMLElement): Promise<ClipboardSnapshot> {
+  return new Promise((resolve) => {
+    const before = document.activeElement;
+    const field = document.createElement("textarea");
+    field.setAttribute("aria-hidden", "true");
+    field.tabIndex = -1;
+    field.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;opacity:0;pointer-events:none";
+    let done = false;
+    const finish = (snap: Promise<ClipboardSnapshot> | ClipboardSnapshot | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      const had = document.activeElement === field;
+      field.remove();
+      if (had) (before instanceof HTMLElement && before.isConnected ? before : el).focus({ preventScroll: true });
+      resolve(snap ?? readClipboard());
+    };
+    field.addEventListener("paste", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(snapshotFromTransfer(event.clipboardData));
+    });
+    const timer = setTimeout(() => finish(null), 150);
+    el.append(field);
+    field.focus({ preventScroll: true });
   });
 }
 

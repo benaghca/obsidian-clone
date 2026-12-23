@@ -194,3 +194,14 @@ Review r3 of fd9ebfbe passed with two nits, both done here.
   text. So it fails when the machine is slow. SE's code, left alone; see the findings.
 - **`unlinked.test.ts`, "is quick on a long note"**: a time limit, in code this branch does not touch.
 - Not run: `cargo test` (the merge and the nits change no Rust), and the real app.
+
+## Main 9b959057 merged in
+
+- **Conflicts:** `package.json` keeps main's test list (with `test-s1208-tb.mjs`) plus `test-s1208-tc.mjs`. In `embeds.ts` it was the
+  import lines: this branch's `markdownDest`, which the file now uses, and TB's line for the media guard.
+- **The media guard** is the same text in both rounds, and is there once in `media.ts`, `embeds.ts` and `pane.ts`. TB's Canvas media
+  card uses it too.
+- **Checks** (all through gheavy): `tsc`, `vitest run` (2376 of 2376, twice), `test-s1208-tc.mjs` (63 of 63), `test-calendar.mjs` and
+  `audit:offline` pass. All of `npm test`, one by one: 147 of 151, with TB's, SY's and SZ's scripts passing; r27a, r27g,
+  canvas-notes and math fail, as before the merge.
+- Not run: `cargo test` (the merge changes no Rust), and the real app.
