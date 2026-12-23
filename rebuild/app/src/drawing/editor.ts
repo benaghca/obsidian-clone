@@ -720,6 +720,7 @@ export function drawingEditor(host: EditorHost) {
     }
     const clip = parseClip(snap.text);
     if (clip) {
+      if (!clip.elements.length) return;
       const c = clipCentre(clip);
       addClip(s, clip, r2(p[0] - c[0]), r2(p[1] - c[1]));
       return;

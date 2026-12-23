@@ -133,6 +133,26 @@ is this round's.
 
 The two NITs of r2 are the ones of r1, and are left as described above.
 
+## Review r3 fixes (REVIEW_TB_r3.md, on bd2d6e50)
+
+A drawing with only deleted elements pasted its whole JSON as a text element, a deleted picture's bytes with it: with
+nothing left to paste, `parseClip` answered as for ordinary text. Now text whose `type` is a drawing's is always read as a
+drawing (`drawing/clip.ts`), and one with nothing live in it pastes nothing (`drawing/editor.ts`). The same goes for one
+whose elements can't be read, or that has no list of them: those went in as text too. No notice is shown.
+
+Tests: `drawing/clip.test.ts` has these cases for both of Excalidraw's types. `test-s1208-tb.mjs` pastes such a drawing
+with real keys, compares the saved file's text before and after, then makes an edit and checks that only the edit is saved.
+
+Results, each through `gheavy`: `tsc --noEmit` clean, `vitest` 2360 of 2360, `test-s1208-tb` 92 of 92. The same script on
+bd2d6e50's app code: 89 pass and 3 fail, the three new checks, and the new unit test fails there too. The rest of
+`npm test` was not run again.
+
+Checked in the real app (WebKitGTK, private sway), pasting from `wl-copy`: the file is the same to the byte after the
+paste, a later move saves only the move, and plain text still pastes as text. No page errors. The session is stopped, Vite
+too.
+
+The two NITs are those of r1 and r2, and are left as described above.
+
 ## Left for later
 
 Findings 8 (menu Paste with another app's text; needs a Rust command) and 9 (SY's fix, check after its merge), the "Left as

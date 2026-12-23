@@ -50,8 +50,20 @@ test("the middle of a copy counts lines that reach left of and above their start
 test("only a drawing's copy is read as one", () => {
   expect(parseClip("Plain { text }")).toBeNull();
   expect(parseClip('{"type":"other","elements":[]}')).toBeNull();
-  expect(parseClip('{"type":"excalidraw/clipboard","elements":[{"id":1}]}')).toBeNull();
+  expect(parseClip('{"type":"excalidraw"')).toBeNull();
   expect(parseClip(JSON.stringify({ type: "excalidraw", elements: [base("a", "rectangle", 0, 0), base("b", "rectangle", 0, 0, { isDeleted: true })] }))!.elements).toHaveLength(1);
+});
+
+test("a drawing with nothing live in it is an empty copy, not text to paste (S1208 TB review r3)", () => {
+  const files = { DELETED: { id: "DELETED", mimeType: "image/png", dataURL: "data:image/png;base64,DELETED", created: 1 } };
+  const empty = { elements: [], files: {} };
+  for (const type of ["excalidraw", "excalidraw/clipboard"]) {
+    expect(parseClip(JSON.stringify({ type, elements: [base("gone", "image", 0, 0, { fileId: "DELETED", isDeleted: true })], files }))).toEqual(empty);
+    expect(parseClip(JSON.stringify({ type, elements: [], files }))).toEqual(empty);
+    // Records that can't be read, or no list of them.
+    expect(parseClip(JSON.stringify({ type, elements: [{ id: 1 }, null], files }))).toEqual(empty);
+    expect(parseClip(JSON.stringify({ type, files }))).toEqual(empty);
+  }
 });
 
 test("a pasted drawing brings only the files its live elements use, after undo and redo too (S1208 TB review r2)", () => {

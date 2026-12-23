@@ -16,7 +16,8 @@
 // 11. Players (review r1): a selected card's seek slider is dragged, not the card. A PDF on two cards that changes on
 //     disk is read again once per card (it froze the page).
 // 12. Enter before the aliases are read (review r2): the first row waits for them; a row gone to or clicked does not.
-// 13. A whole drawing pasted into another (review r2): the picture files its live elements don't use stay out.
+// 13. A whole drawing pasted into another (review r2): the picture files its live elements don't use stay out. One with
+//     nothing live in it pastes nothing (review r3): its JSON was pasted as text, deleted pictures and all.
 //
 // Each part has its own file and starts from it, so on old code one missing feature fails its own checks only.
 import { withBrowser, sleep } from './browser.mjs';
@@ -445,6 +446,37 @@ await withBrowser(async ({ send, run, press, chord, click, double, move, open, p
     const undone = await files();
     await press('Z', 10);
     check(undone === '' && await files() === 'live-picture', `and undo and redo bring no other back (${undone} -> ${await files()})`);
+  });
+
+  await part('pasting a drawing with only deleted elements', async () => {
+    const d = await sketch('TB/Deleted.excalidraw');
+    const raw = () => run(async () => (await import('/src/api.ts')).api.readNote('TB/Deleted.excalidraw'));
+    const copyOf = (type) => run(async (type) => {
+      const gone = { ...window.tbElement('image', { x: 0, y: 0, width: 40, height: 40, fileId: 'deleted-picture', status: 'saved' }), isDeleted: true };
+      const text = JSON.stringify({ type, version: 2, elements: [gone], appState: {}, files: { 'deleted-picture': { id: 'deleted-picture', mimeType: 'image/png', dataURL: `data:image/png;base64,${btoa('deleted-picture')}`, created: 1 } } });
+      await navigator.clipboard.writeText(text);
+      return await navigator.clipboard.readText() === text;
+    }, type);
+    // An edit first, so that a save writes the drawing out again instead of the text it was read from.
+    await d.pick();
+    await press('ArrowRight');
+    await sleep(600);
+    const before = await raw();
+    for (const type of ['excalidraw', 'excalidraw/clipboard']) {
+      const ready = await copyOf(type);
+      await click({ x: at.x, y: at.y + 200 });
+      await paste();
+      await sleep(900);
+      check(ready && await raw() === before, `a drawing with only a deleted picture (${type}) pastes nothing: the file is as it was`);
+    }
+    // The next edit saves that edit and nothing else.
+    await d.pick();
+    await press('ArrowRight');
+    await sleep(900);
+    const after = await raw(), was = JSON.parse(before), now = JSON.parse(after);
+    const moved = now.elements[0]?.x === was.elements[0].x + 1;
+    for (const data of [was, now]) for (const e of data.elements) for (const key of ['x', 'version', 'versionNonce', 'updated']) delete e[key];
+    check(moved && JSON.stringify(now) === JSON.stringify(was) && !/deleted-picture|data:image/.test(after), `and a later edit saves only itself (${now.elements.length} elements)`);
   });
 
   // ----- 5, 6 -----

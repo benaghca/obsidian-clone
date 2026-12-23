@@ -20,14 +20,17 @@ export function clipText(scene: Scene, elements: readonly DrawingElement[]): str
   return JSON.stringify({ type: TYPE, elements: raws, files: filesOf(raws, scene.data.files) });
 }
 
-/** The elements in clipboard text and the files they use, or null when it is not a copy from a drawing (a whole `.excalidraw` file counts). */
+/**
+ * The elements in clipboard text and the files they use, or null when it is not a copy from a drawing
+ * (a whole `.excalidraw` file counts). A drawing with nothing live in it is an empty clip, not null:
+ * null is pasted as text, and that would be the whole drawing, its deleted pictures' bytes too.
+ */
 export function parseClip(text: string): DrawingClip | null {
   if (!/^\s*\{/.test(text)) return null;
   let data: unknown;
   try { data = JSON.parse(text); } catch { return null; }
-  if (!isObject(data) || (data.type !== TYPE && data.type !== "excalidraw") || !Array.isArray(data.elements)) return null;
-  const elements = data.elements.filter((e): e is JsonObject => isObject(e) && typeof e.id === "string" && typeof e.type === "string" && e.isDeleted !== true);
-  if (!elements.length) return null;
+  if (!isObject(data) || (data.type !== TYPE && data.type !== "excalidraw")) return null;
+  const elements = (Array.isArray(data.elements) ? data.elements : []).filter((e): e is JsonObject => isObject(e) && typeof e.id === "string" && typeof e.type === "string" && e.isDeleted !== true);
   return { elements, files: filesOf(elements, data.files) };
 }
 
