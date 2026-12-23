@@ -595,7 +595,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const task = item.getChild("Task");
     const taskMarker = task?.getChild("TaskMarker");
     if (task && taskMarker) {
-      // Any mark in the box ticks it ("[/]", "[-]"); only "[x]" strikes the text, as in Obsidian (S1208 TH).
+      // Any character ticks the box; only x strikes the text through, as in Obsidian.
       const box = doc.sliceString(taskMarker.from + 1, taskMarker.to - 1);
       const checked = box !== " ";
       if (bulleted) decos.push(checkbox[+checked].range(node.from, taskMarker.to));

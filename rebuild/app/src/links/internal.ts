@@ -252,7 +252,8 @@ export function linkTargets(files: readonly { path: string; is_dir: boolean }[],
   };
 }
 
-const WIKILINK = /(!?)\[\[([^\]|#\n]*)(#[^\]|\n]*)?(\|[^\]\n]*)?\]\]/g;
+/** In a table the "|" is written "\|" (`[[Note\|alias]]`, `![[pic.png\|300]]`): its backslash is no part of the target (S1208 TH). */
+const WIKILINK = /(!?)\[\[([^\]|#\n]*?)(#[^\]|\n]*?)?(\\?\|[^\]\n]*)?\]\]/g;
 /**
  * A Markdown link: "!", its text, then its destination, in `<angle brackets>` (group 3, spaces allowed) or not
  * (group 4, where "Report (1).md" keeps its own parentheses). A "title" may follow. As the index reads them (index/parse.rs).

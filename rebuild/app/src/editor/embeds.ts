@@ -14,7 +14,7 @@
 // with `this` as the note it is in.
 
 import { EditorSelection, type EditorState, StateEffect, StateField, type Text, type Transaction } from "@codemirror/state";
-import { type EditorView, type WidgetType } from "@codemirror/view";
+import { type EditorView, ViewPlugin, type ViewUpdate, type WidgetType } from "@codemirror/view";
 import { DocInput } from "@codemirror/language";
 import { type ChangedRange, NodeType, type SyntaxNodeRef, Tree, TreeBuffer, TreeFragment } from "@lezer/common";
 import { isRemoteUrl } from "../links/external";
@@ -133,6 +133,65 @@ export const embedStopped = (path: string, top: string | null, chain: readonly s
   chain.length + 1 >= MAX_DEPTH || path === top || chain.includes(path);
 
 
+interface Playing {
+  /** What its embed draws from: the same embed drawn again has the same. */
+  key: string;
+  /** Its embed's place in the note, and what is written there. */
+  at: number;
+  source: string;
+  stop(): void;
+  /** Its embed is not drawn now. */
+  out: boolean;
+}
+/**
+ * The embeds' players that are playing. A recording stopped, and lost its place, once the notes typed under it (or a
+ * scroll) took its line out of what CodeMirror draws (S1208 TH). Such a player waits out of sight in the editor for
+ * its embed to be drawn again, and goes when it ends, when its embed is taken out or edited, and with the note.
+ */
+class Players {
+  readonly playing = new Map<HTMLElement, Playing>();
+  constructor(readonly view: EditorView) {}
+  private there = (p: Playing) => this.view.state.sliceDoc(p.at, p.at + p.source.length) === p.source;
+  /** `dom` is no longer drawn: whether its player waits for it. */
+  keep(dom: HTMLElement) {
+    const p = this.playing.get(dom);
+    if (!p || !this.there(p)) return false;
+    p.out = true;
+    dom.style.display = "none";
+    this.view.dom.append(dom);
+    return true;
+  }
+  /** The waiting player of an embed drawn again. */
+  take(key: string) {
+    for (const [dom, p] of this.playing) {
+      if (!p.out || p.key !== key) continue;
+      p.out = false;
+      dom.style.display = "";
+      return dom;
+    }
+    return null;
+  }
+  /** It stopped playing. */
+  end(dom: HTMLElement) {
+    const p = this.playing.get(dom);
+    this.playing.delete(dom);
+    if (!p?.out) return;
+    dom.remove();
+    p.stop();
+  }
+  update(u: ViewUpdate) {
+    if (!u.docChanged) return;
+    for (const [dom, p] of [...this.playing]) {
+      p.at = u.changes.mapPos(p.at, 1);
+      if (p.out && !this.there(p)) this.end(dom);
+    }
+  }
+  destroy() {
+    for (const dom of [...this.playing.keys()]) this.end(dom);
+  }
+}
+const players = ViewPlugin.fromClass(Players);
+
 /** "Edit this block" on an image: its source shows, path selected, until the selection moves. */
 export const editEmbed = StateEffect.define<number>();
 export const editingEmbed = StateField.define<number | null>({
@@ -141,6 +200,7 @@ export const editingEmbed = StateField.define<number | null>({
     for (const e of tr.effects) if (e.is(editEmbed)) return e.value;
     return tr.docChanged || tr.selection ? null : value;
   },
+  provide: () => players,
 });
 
 /**
@@ -266,6 +326,9 @@ export class ImageWidget extends DrawnWidget {
   }
 }
 
+/** What a player's DOM does when its embed is no longer drawn. */
+const leaving = new WeakMap<HTMLElement, () => void>();
+
 /** An audio or video embed: a player, not a note. Clicks stay on the controls. */
 export class MediaWidget extends DrawnWidget {
   constructor(
@@ -287,6 +350,12 @@ export class MediaWidget extends DrawnWidget {
     const { path, size, kind } = this;
     if (!path || !host) return missingBox(`“${this.src}” could not be found.`);
     if (!canPlayMedia()) return missingBox(`${fileName(path)}: ${NO_PLAYER}`);
+    const key = JSON.stringify(this);
+    const waiting = view.plugin(players)?.take(key);
+    if (waiting) {
+      onDestroy(waiting, leaving.get(waiting)!);
+      return waiting;
+    }
     const el = document.createElement(kind);
     el.controls = true;
     el.preload = "metadata";
@@ -330,12 +399,21 @@ export class MediaWidget extends DrawnWidget {
     });
     load();
     const unwatch = host.watch(path, load);
-    onDestroy(dom, () => {
+    const stop = () => {
       unwatch();
       el.pause();
       el.removeAttribute("src");
       held?.release();
+      held = null;
+    };
+    const all = view.plugin(players);
+    el.addEventListener("play", () => {
+      const span = sourceSpan(view, dom, this.length);
+      if (span) all?.playing.set(dom, { key, at: span.from, source: view.state.sliceDoc(span.from, span.to), stop, out: false });
     });
+    el.addEventListener("pause", () => all?.end(dom));
+    leaving.set(dom, () => void (all?.keep(dom) || stop()));
+    onDestroy(dom, leaving.get(dom)!);
     return dom;
   }
 }

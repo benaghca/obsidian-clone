@@ -5,7 +5,7 @@
 
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { Tag as HighlightTag, styleTags, tags as t } from "@lezer/highlight";
-import type { BlockContext, InlineContext, LeafBlock, Line, MarkdownConfig } from "@lezer/markdown";
+import type { BlockContext, InlineContext, Line, MarkdownConfig } from "@lezer/markdown";
 import { FootnoteSyntax } from "./footnotes";
 import { MathSyntax } from "./mathSyntax";
 
@@ -16,6 +16,7 @@ export const hashtag = HighlightTag.define();
 const BRACKET_OPEN = 91; // [
 const BRACKET_CLOSE = 93; // ]
 const PIPE = 124; // |
+const BACKSLASH = 92;
 const HASH = 35; // #
 const BANG = 33; // !
 const NEWLINE = 10;
@@ -44,7 +45,8 @@ export const WikiLink: MarkdownConfig = {
           if (ch === PIPE && pipe < 0) pipe = i;
           if (ch === BRACKET_CLOSE) {
             if (cx.char(i + 1) !== BRACKET_CLOSE) return -1;
-            const targetEnd = pipe < 0 ? i : pipe;
+            // In a table the pipe is written "\|", so that it ends no cell: its backslash is not the note's name.
+            const targetEnd = pipe < 0 ? i : pipe > pos + 2 && cx.char(pipe - 1) === BACKSLASH ? pipe - 1 : pipe;
             if (targetEnd === pos + 2) return -1;
             const children = [cx.elt("WikiLinkMark", pos, pos + 2), cx.elt("WikiLinkTarget", pos + 2, targetEnd)];
             if (pipe >= 0) {
@@ -157,27 +159,6 @@ export const Comment: MarkdownConfig = {
   ],
 };
 
-/**
- * A task whose box holds another character than GFM's " ", "x" or "X" ("- [/] half done", "- [-] cancelled"):
- * a task all the same, as in Obsidian (S1208 TH). The same nodes as GFM's own (@lezer/markdown's TaskList).
- */
-export const CustomTask: MarkdownConfig = {
-  parseBlock: [
-    {
-      name: "CustomTask",
-      after: "SetextHeading",
-      leaf: (cx, leaf) => (/^\[[^\]\s]\][ \t]/.test(leaf.content) && cx.parentType().name === "ListItem" ? {
-        nextLine: () => false,
-        finish(cx: BlockContext, leaf: LeafBlock) {
-          const from = leaf.start, text = from + 3;
-          cx.addLeafElement(leaf, cx.elt("Task", from, from + leaf.content.length, [cx.elt("TaskMarker", from, text), ...cx.parser.parseInline(leaf.content.slice(3), text)]));
-          return true;
-        },
-      } : null),
-    },
-  ],
-};
-
 /** Whether `text` holds a pipe that is not escaped. */
 function hasPipe(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
@@ -212,5 +193,30 @@ export const TableEnd: MarkdownConfig = {
   ],
 };
 
+/**
+ * A task with any one character in its box (`- [-]`, `- [/]`, `- [?]`), as in Obsidian: lezer's own takes only
+ * space, x and X. Named as lezer's, so it stands in for it (S1208 TD).
+ */
+const AnyTask: MarkdownConfig = {
+  parseBlock: [
+    {
+      name: "TaskList",
+      leaf: (cx, leaf) =>
+        /^\[[^\]\n]\][ \t]/.test(leaf.content) && cx.parentType().name === "ListItem"
+          ? {
+              nextLine: () => false,
+              finish(cx, leaf) {
+                cx.addLeafElement(leaf, cx.elt("Task", leaf.start, leaf.start + leaf.content.length, [
+                  cx.elt("TaskMarker", leaf.start, leaf.start + 3),
+                  ...cx.parser.parseInline(leaf.content.slice(3), leaf.start + 3),
+                ]));
+                return true;
+              },
+            }
+          : null,
+    },
+  ],
+};
+
 /** Markdown with every extension above: the notes' language, in the editor and in rendered embeds. */
-export const markdownSyntax = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag, Highlight, Comment, CustomTask, MarkerStyles, FootnoteSyntax, MathSyntax, TableEnd], addKeymap: false, pasteURLAsLink: false });
+export const markdownSyntax = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag, Highlight, Comment, MarkerStyles, FootnoteSyntax, MathSyntax, TableEnd, AnyTask], addKeymap: false, pasteURLAsLink: false });

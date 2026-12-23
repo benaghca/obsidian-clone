@@ -267,6 +267,9 @@
 .media-embed.is-video video {
   max-height: 70vh;
 }
+.media-player:not([hidden]) {
+  display: contents;
+}
 .view-content.media-view {
   display: flex;
   align-items: center;
