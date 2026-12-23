@@ -390,21 +390,22 @@ test("review r2 (1): the key again takes a format off through the spans nested i
 });
 
 test("review r2 (2): in code, math or white space the key again takes off the markers it put there", () => {
-  const note = r2note, both = r2both;
   for (const marker of ["**", "*", "`", "%%"]) {
-    both(marker, "```\nlet «a» = 1;\n```", `\`\`\`\nlet ${marker}«a»${marker} = 1;\n\`\`\``);
-    both(marker, "    «code» here", `    ${marker}«code»${marker} here`);
-    both(marker, "$$\nx = «1»\n$$", `$$\nx = ${marker}«1»${marker}\n$$`);
-    both(marker, "a« »b", `a${marker}« »${marker}b`);
+    const key = toggleWrap(marker);
+    for (const [start, on] of [
+      ["```\nlet «a» = 1;\n```", `\`\`\`\nlet ${marker}«a»${marker} = 1;\n\`\`\``],
+      ["    «code» here", `    ${marker}«code»${marker} here`],
+      ["$$\nx = «1»\n$$", `$$\nx = ${marker}«1»${marker}\n$$`],
+    ]) expect(steps(start, key, key)).toEqual([on, start]);
+    // Around white space in prose, also read from the text.
+    r2both(marker, "a« »b", `a${marker}« »${marker}b`);
   }
   // Bold, then italic, in code: each key again takes off its own.
   const code = (marked: string) => `\`\`\`\nlet ${marked} = 1;\n\`\`\``;
-  expect(note(toggleWrap("*"), code("**«a»**"))).toBe(code("***«a»***"));
-  expect(note(toggleWrap("*"), code("***«a»***"))).toBe(code("**«a»**"));
-  expect(note(toggleWrap("**"), code("***«a»***"))).toBe(code("*«a»*"));
-  // Not a pair: the marks of two bold spans around a selected space, or stars in code that are not one run each side.
-  expect(note(toggleWrap("**"), "**a**« »**b**")).toBe("**a****« »****b**");
-  expect(note(toggleWrap("*"), code("**«a»*"))).toBe(code("***«a»**"));
+  expect(steps(code("«a»"), bold, italic, italic, bold)).toEqual([code("**«a»**"), code("***«a»***"), code("**«a»**"), code("«a»")]);
+  expect(steps(code("«a»"), bold, italic, bold, italic)).toEqual([code("**«a»**"), code("***«a»***"), code("*«a»*"), code("«a»")]);
+  // Not a pair: the marks of two bold spans around a selected space.
+  expect(r2note(toggleWrap("**"), "**a**« »**b**")).toBe("**a****« »****b**");
 });
 
 // SX review r3. (1) A star of the note's own beside the word ("x*rate" in code) made the runs unequal, so the
@@ -462,43 +463,13 @@ test("review r3 (2): in inline code and inline math the key again takes off its 
         expect(on).toBe(`Use ${open}${inside.replace(/«rate»|ra\|te/, (w) => marker + w + marker)}${close} here.`);
         expect(off).toBe(start);
       }
-  // Nothing remembered (a note opened again): read by their text.
-  for (const marker of ["**", "*"]) {
-    r2both(marker, "Use `«rate»` here.", `Use \`${marker}«rate»${marker}\` here.`);
-    r2both(marker, "Use $ra|te$ here.", `Use $${marker}ra|te${marker}$ here.`);
-  }
   // Prose keeps to parsed pairs: two bold spans are not one, and bold around the code itself is still found.
   expect(steps("«**one** and **two**»", bold)[0]).toBe("**«one and two»**");
   expect(steps("«`rate`» x", bold, bold)).toEqual(["**«`rate`»** x", "«`rate`» x"]);
 });
 
-// SX review r4. (1) Ctrl+I on the rate of "x*rate*y" in code or math took both multiplication signs. (2) A bold
-// span over a soft line break was split into lines before it was looked for, so Ctrl+B added stars to it.
-test("review r4 (1): signs between operands in code and math stay; the key takes off only what it wrote there", () => {
-  const wraps: ((t: string) => string)[] = [
-    (t) => `Use \`${t}\` here.`, (t) => `Use $${t}$ here.`,
-    (t) => `\`\`\`\nn = ${t};\n\`\`\``, (t) => `    n = ${t};`, (t) => `$$\nn = ${t}\n$$`,
-  ];
-  for (const wrap of wraps)
-    for (const word of ["«rate»", "ra|te"]) {
-      const both = (marker: string, before: string, after: string) => {
-        const [a, b] = [before, after].map((t) => wrap(t.replace("rate", word)));
-        expect(steps(a, toggleWrap(marker), toggleWrap(marker), toggleWrap(marker))).toEqual([b, a, b]);
-      };
-      both("*", "x*rate*y", "x**rate**y");
-      both("**", "x*rate*y", "x***rate***y");
-      both("**", "x**rate**y", "x****rate****y");
-      both("*", "(x)*rate*(y)", "(x)**rate**(y)");
-      both("*", "2*rate* y", "2**rate** y");
-      // Standing alone, a balanced pair is still read from its text.
-      expect(steps(wrap(`x + *${word}* + y`), italic)).toEqual([wrap(`x + ${word} + y`)]);
-      expect(steps(wrap(`f(**${word}**)`), bold)).toEqual([wrap(`f(${word})`)]);
-    }
-  expect(steps("Use `x«*rate*»y` here.", italic)).toEqual(["Use `x*«*rate*»*y` here."]);
-  expect(steps("Use `\"**«rate»**\"` here.", bold)).toEqual(["Use `\"«rate»\"` here."]);
-  expect(steps("Use `\"s\"*«n»*k` here.", italic)).toEqual(["Use `\"s\"**«n»**k` here."]);
-});
-
+// SX review r4. A bold span over a soft line break was split into lines before it was looked for, so Ctrl+B
+// added stars to it.
 test("review r4 (2): one span over a soft line break comes off whole; items and separate spans do not pair", () => {
   for (const [inner, outer, off] of [
     ["**«first\nsecond»**", "«**first\nsecond**»", "«first\nsecond»"],
@@ -521,38 +492,8 @@ test("review r4 (2): one span over a soft line break comes off whole; items and 
   expect(steps("- **«one\n- two»**", bold)).toEqual(["- ****«one**\n- **two»****"]);
 });
 
-// SX review r5. (1) With spaces around them the signs of "x * rate * y" were still taken for markers. (2) A
-// larger selection that stopped at a hidden mark of a span over a soft line break left that span's stars in.
-test("review r5 (1): signs with spaces around them, between operands in code and math, stay too", () => {
-  const wraps: ((t: string) => string)[] = [
-    (t) => `Use \`${t}\` here.`, (t) => `Use $${t}$ here.`,
-    (t) => `\`\`\`js\n${t}\n\`\`\``, (t) => `> \`\`\`\n> ${t}\n> \`\`\``, (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
-  ];
-  for (const wrap of wraps)
-    for (const [marker, sign] of [["*", "*"], ["**", "**"], ["*", "***"]]) {
-      const key = toggleWrap(marker);
-      // PICKED is what is selected (or the word with the caret in it), S the sign: on, off, on again.
-      const stays = (line: string, picked: string) => {
-        const start = wrap(line.replace("PICKED", picked).replaceAll("S", sign));
-        const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
-        expect(steps(start, key, key, key)).toEqual([on, start, on]);
-      };
-      for (const line of ["t = x PICKED y", "f(x) PICKED (y)", "x PICKED -y", "2 PICKED .5", "\"s\" PICKED \"k\"", "x PICKED \\pi", "i++ PICKED y"])
-        for (const picked of ["«S rate S»", "«SrateS»", "S«rate»S", "Sra|teS"]) stays(line, picked);
-      stays("a = x PICKED", "«S rate S»");
-      // Alone, quoted, or with a value on one side only, a pair is still read from its text.
-      for (const word of ["«rate»", "ra|te"])
-        for (const line of ["W", "\"W\"", "f( W )", "let W = 1", "x + W + y", "t = W;", "[ W, 2 ]", "say( \"W\" )", "see W."])
-          expect(steps(wrap(line.replace("W", marker + word + marker)), key)).toEqual([wrap(line.replace("W", word))]);
-    }
-  // The values may be on the lines before and after.
-  for (const [open, close] of [["```\n", "\n```"], ["$$\n", "\n$$"]]) {
-    expect(steps(`${open}t = x «* rate *»\n  y${close}`, italic)).toEqual([`${open}t = x *«* rate *»*\n  y${close}`]);
-    expect(steps(`${open}t = x\n  *«rate»* y${close}`, italic)).toEqual([`${open}t = x\n  **«rate»** y${close}`]);
-    expect(steps(`${open}t = x *«rate»*\n  y${close}`, italic)).toEqual([`${open}t = x **«rate»**\n  y${close}`]);
-  }
-});
-
+// SX review r5. A larger selection that stopped at a hidden mark of a span over a soft line break left that
+// span's stars in.
 test("review r5 (2): a larger selection that stops at a hidden mark of a span over a soft line break takes its marks off", () => {
   for (const [start, on, off] of [
     ["«x **first\nsecond»**", "**«x first**\n**second»**", "«x first\nsecond»"],
@@ -567,88 +508,8 @@ test("review r5 (2): a larger selection that stops at a hidden mark of a span ov
   expect(steps("**a «first\nsecond»** y", bold)[0]).toBe("**a **«first**\n**second»**** y");
 });
 
-// SX review r6. A comment between a sign and its operand ("x *rate* /* units */ y") read as no value, so both signs
-// went. So did a comment's own stars, and signs after what only looked like punctuation ("x?", "f'", "x\,").
-test("review r6: signs beside a comment, and a comment's own stars, stay in code and math", () => {
-  const wraps: ((t: string) => string)[] = [
-    (t) => `Use \`${t}\` here.`, (t) => `\`\`\`js\n${t}\n\`\`\``, (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
-  ];
-  for (const wrap of wraps)
-    for (const marker of ["*", "**"]) {
-      const key = toggleWrap(marker);
-      const stays = (start: string) => {
-        const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
-        expect(steps(start, key, key, key)).toEqual([on, start, on]);
-      };
-      for (const line of [
-        "t = x PICKED /* units */ y", "t = x /* units */ PICKED y", "x /* a, */ PICKED /* b */ y", "x/* a */ PICKED /* b */y",
-        "t = x PICKED // units", "x PICKED % units", "x PICKED <!-- u --> y", "x <!-- u --> PICKED y",
-        "x? PICKED y", "p^ PICKED y", "pi<double> PICKED y", "x PICKED <number>y", "x PICKED ::y", "f' PICKED y", "\"it's\" PICKED 'k'", "x\\, PICKED \\, y",
-      ])
-        for (const picked of ["S«rate»S", "Sra|teS", "«SrateS»", "«S rate S»"]) stays(wrap(line.replace("PICKED", () => picked.replaceAll("S", marker))));
-      for (const line of ["/*«rate»*/ y", "/*ra|te*/ y", "/«* rate *»/ y", "x = /**«rate»**/ y"]) stays(wrap(line));
-      // Alone, quoted, or with a value on one side only, a pair is still read from its text.
-      for (const word of ["«rate»", "ra|te"])
-        for (const line of ["W", "\"W\"", "'W'", "let W = 1", "// W", "f(\"it's\", W)", "a = \"x\" + \"W\"", "x ? W : y", "a > W;", "b / W"])
-          expect(steps(wrap(line.replace("W", marker + word + marker)), key)).toEqual([wrap(line.replace("W", word))]);
-    }
-  // A comment that ends the line before, or starts the line after.
-  for (const line of ["t = x // units:\n  *«rate»* y", "t = x # units,\n  *«rate»* y", "t = x *«rate»*\n  // units\n  y"])
-    expect(steps(`\`\`\`\n${line}\n\`\`\``, italic, italic)).toEqual([line.replace("«rate»", "*«rate»*"), line].map((t) => `\`\`\`\n${t}\n\`\`\``));
-});
-
-// SX review r7. (1) A regex after the signs read as no value, so a comment (or a value) before them did not keep
-// them. (2) A selected space skipped the check, so the space in "/* */" took the comment's own stars.
-test("review r7: a comment keeps the signs beside it whatever follows, and white space keeps a comment's stars", () => {
-  const wraps: ((t: string) => string)[] = [
-    (t) => `Use \`${t}\` here.`, (t) => `\`\`\`js\n${t}\n\`\`\``, (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
-  ];
-  for (const wrap of wraps) {
-    const stays = (marker: string, line: string) => {
-      const key = toggleWrap(marker), start = wrap(line);
-      const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
-      expect(steps(start, key, key, key)).toEqual([on, start, on]);
-    };
-    for (const marker of ["*", "**"]) {
-      for (const line of [
-        "t = x /* units */ PICKED /foo/.test(s)", "t = x PICKED /foo/.test(s)", "t = x PICKED / foo/.test(s)", "t = /* units */ PICKED = y",
-        "t = x PICKED < T>y", "t = pi< double > PICKED y", "t = x ? PICKED y", "t = x~ PICKED y",
-      ])
-        for (const picked of ["S«rate»S", "Sra|teS", "«SrateS»", "«S rate S»"]) stays(marker, line.replace("PICKED", () => picked.replaceAll("S", marker)));
-      // White space between a comment's stars, or between two operators.
-      for (const line of ["x /S« »S/ + y", "x /S«  »S/ + y", "/S« »S/", "x /«S S»/ + y", "xS« »Sy", "x S« »S y"]) stays(marker, line.replaceAll("S", marker));
-      // Alone, white space between a pair still toggles, in prose with text around it too.
-      expect(steps(wrap(`= ${marker}« »${marker};`), toggleWrap(marker))).toEqual([wrap("= « »;")]);
-      expect(steps(`a${marker}« »${marker}b`, toggleWrap(marker))).toEqual(["a« »b"]);
-    }
-    // An empty comment, the caret in it: a pair goes in, and comes out again.
-    expect(steps(wrap("x /**|**/ y"), bold, bold)).toEqual([wrap("x /****|****/ y"), wrap("x /**|**/ y")]);
-    expect(steps(wrap("x | y"), bold, bold)).toEqual([wrap("x **|** y"), wrap("x | y")]);
-  }
-});
-
-// SX review r8. (1) "!!enabled" after the signs read as no value, so both went. (2) An empty pair written beside a
-// slash in code was taken for a comment's stars, so the second press added another instead of taking it out.
-test("review r8 (1): signs before a negation, and a pointer's star, stay in code and math", () => {
-  const wraps: ((t: string) => string)[] = [
-    (t) => `Use \`${t}\` here.`, (t) => `\`\`\`js\n${t}\n\`\`\``, (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
-  ];
-  for (const wrap of wraps)
-    for (const marker of ["*", "**"]) {
-      const key = toggleWrap(marker);
-      for (const line of ["t = x PICKED !!enabled", "t = x PICKED ! enabled", "t = x PICKED !enabled", "t = x PICKED ! ! (a)", "t = x PICKED .pi", "t = x PICKED &&y", "t = PICKED y", "f(PICKED 2)", "a + PICKED b"])
-        for (const picked of ["S«rate»S", "Sra|teS", "«SrateS»", "«S rate S»"]) {
-          const start = wrap(line.replace("PICKED", () => picked.replaceAll("S", marker)));
-          const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
-          expect(steps(start, key, key, key)).toEqual([on, start, on]);
-        }
-      // With a value on one side only a pair is still read from its text: "!=" is no negation.
-      for (const word of ["«rate»", "ra|te"])
-        for (const line of ["W", "x W != y", "let W = 1", "W text", "a = 1; W text", "t = W;", "\"W text\"", "x + W + y"])
-          expect(steps(wrap(line.replace("W", marker + word + marker)), key)).toEqual([wrap(line.replace("W", word))]);
-    }
-});
-
+// SX review r8. An empty pair written beside a slash in code was taken for a comment's stars, so the second press
+// added another instead of taking it out.
 test("review r8 (2): an empty pair the key wrote comes out again beside a slash; a comment's own stars stay", () => {
   const wraps: ((t: string) => string)[] = [(t) => `Use \`${t}\` here.`, (t) => `\`\`\`js\n${t}\n\`\`\``, (t) => t];
   for (const wrap of wraps) {
@@ -668,31 +529,72 @@ test("review r8 (2): an empty pair the key wrote comes out again beside a slash;
     expect(steps(start, bold, italic, italic, bold)).toEqual([wrap("t = x /**|** y"), wrap("t = x /***|*** y"), wrap("t = x /**|** y"), start]);
     expect(steps(start, bold, italic, bold, italic)).toEqual([wrap("t = x /**|** y"), wrap("t = x /***|*** y"), wrap("t = x /*|* y"), start]);
   }
-  // Nothing remembered: a comment's stars stay, and markers that are no stars come out.
+  // Nothing remembered: whatever is there stays.
   const code = (t: string) => `\`\`\`js\n${t}\n\`\`\``;
   expect(steps(code("x /**|**/ y"), bold, bold)).toEqual([code("x /****|****/ y"), code("x /**|**/ y")]);
-  expect(steps(code("x /~~|~~ y"), toggleWrap("~~"))).toEqual([code("x /| y")]);
+  expect(steps(code("x /~~|~~ y"), toggleWrap("~~"), toggleWrap("~~"))).toEqual([code("x /~~~~|~~~~ y"), code("x /~~|~~ y")]);
 });
 
-// SX review r9. A pointer's star and a multiplication went before a signed factor ("t = *rate* -1"): only a name, a
-// number or a bracket after them counted.
-test("review r9: a pointer's star and the sign after it stay before any factor, a signed one too", () => {
-  const wraps: ((t: string) => string)[] = [
-    (t) => `Use \`${t}\` here.`, (t) => `\`\`\`c\n${t}\n\`\`\``, (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
-  ];
-  for (const wrap of wraps)
-    for (const marker of ["*", "**"]) {
+// SX review r10. Reviews r4 to r9 each found an expression whose operators the key took for markers. In code and math
+// it now takes off only what it is remembered to have written; these are all of those expressions.
+const CODE: ((t: string) => string)[] = [
+  (t) => `Use \`${t}\` here.`, (t) => `Use $${t}$ here.`, (t) => `\`\`\`c\n${t}\n\`\`\``, (t) => `> \`\`\`\n> ${t}\n> \`\`\``,
+  (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
+];
+test("review r10 (1): in code and math the key adds a pair, and takes off that pair only", () => {
+  for (const wrap of CODE)
+    for (const marker of ["*", "**", "~~", "%%"]) {
       const key = toggleWrap(marker);
-      for (const factor of ["-1", "-scale", "- scale", "+1", "+scale", "--i", "++i", "-(a)", "-*q", ".5", "::scale", "~mask", "!on", "&y"])
-        for (const line of [`t = PICKED ${factor};`, `f(a, PICKED ${factor})`, `a + PICKED ${factor};`])
-          for (const picked of ["S«rate»S", "Sra|teS", "«SrateS»", "«S rate S»"]) {
-            const start = wrap(line.replace("PICKED", () => picked.replaceAll("S", marker)));
-            const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
-            expect(steps(start, key, key, key)).toEqual([on, start, on]);
-          }
-      // With a value on one side only, or before a sign that stands between two, a pair is still read from its text.
-      for (const word of ["«rate»", "ra|te"])
-        for (const line of ["W", "W -1", "let W = 1", "t = W;", "t = W + y;", "t = W / 2;", "t = W && y;", "t = W < y;", "x W -= 1"])
-          expect(steps(wrap(line.replace("W", marker + word + marker)), key)).toEqual([wrap(line.replace("W", word))]);
+      for (const line of [
+        // Plain pairs, which no longer come off either.
+        "W", "\"W\"", "let W = 1", "f( W )", "x + W + y", "word W word",
+        // Review r4 and r5: operands beside the signs, or past white space.
+        "xWy", "(x)W(y)", "2W y", "t = x W y", "\"s\" W \"k\"", "x W \\pi", "i++ W y",
+        // Review r6 and r7: comments, regexes, types, primes.
+        "x W /* units */ y", "x /* units */ W y", "x W // units", "/W/ y", "x /* units */ W /foo/.test(s)", "pi<double> W y", "x? W y", "f' W y",
+        // Review r8 to r10: negations, pointers, signed factors.
+        "t = x W !!enabled", "t = W y", "t = W -1;", "t = W -scale;", "t = W ++ i;", "t = W + scale;", "t = W && y",
+      ])
+        // The word, the caret in it, the signs with it, the same with spaces inside, and only white space.
+        for (const picked of ["S«rate»S", "Sra|teS", "«SrateS»", "«S rate S»", "S« »S"]) {
+          const start = wrap(`a ${line.replace("W", () => picked.replaceAll("S", marker))}`);
+          const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
+          expect(steps(start, key, key, key)).toEqual([on, start, on]);
+          expect(steps(start, key, undo, redo, key, undo)).toEqual([on, start, on, start, on]);
+        }
     }
+});
+
+test("review r10 (2): in code and math \"==\" is an operator; only a highlight the command wrote comes off", () => {
+  const plain = toggleHighlight(null), red = toggleHighlight("red"), blue = toggleHighlight("blue");
+  for (const wrap of CODE) {
+    for (const line of ["a == «b»; c == d", "a == b|c; c == d", "a ==«b»== c", "a == | == c"]) {
+      const start = wrap(line), on = (emoji: string) => start.replace(/«[^»]*»|b\|c|\|/, (w) => `==${emoji}${w}==`);
+      expect(steps(start, plain, plain, plain)).toEqual([on(""), start, on("")]);
+      expect(steps(start, red, blue, blue)).toEqual([on("🔴"), on("🔵"), start]);
+      expect(steps(start, red, undo, redo).slice(1, 2)).toEqual([start]);
+    }
+  }
+  // Prose: a highlight comes off as before, also around code, and code's own "==" is no part of one.
+  expect(steps("x ==«b»== y", plain)).toEqual(["x «b» y"]);
+  expect(steps("x ==`«b»`== y", plain)).toEqual(["x `«b»` y"]);
+  expect(steps("`a == b` «and» ==x==", plain, plain)).toEqual(["`a == b` ==«and»== ==x==", "`a == b` «and» ==x=="]);
+});
+
+test("review r10 (3): in prose existing markers still come off, the ones around code and math too", () => {
+  for (const marker of ["**", "*", "~~"]) {
+    for (const word of ["«rate»", "ra|te", "«`rate`»", "«$rate$»"])
+      for (const line of ["W", "a W b", "- W", "> a W b"])
+        expect(steps(line.replace("W", marker + word + marker), toggleWrap(marker))).toEqual([line.replace("W", word)]);
+    expect(steps(`a ${marker}\`«rate»\`${marker} b`, toggleWrap(marker))).toEqual(["a `«rate»` b"]);
+  }
+  expect(steps("a **|** b", bold)).toEqual(["a | b"]);
+  // A table's cell is prose as well (steps() reads "|" as the caret).
+  const cell = (text: string) => `| ${text} | b |\n| - | - |`;
+  let state = EditorState.create({ doc: cell("a **rate**"), selection: EditorSelection.single(6, 10), extensions: [markdownSyntax, wrappedMarks] });
+  bold({ state, dispatch: (tr) => (state = tr.state) });
+  expect(state.doc.toString()).toBe(cell("a rate"));
+  // The delimiters of inline code and math are parsed marks: their own keys take them off.
+  expect(steps("a `«rate»` b", toggleWrap("`"))).toEqual(["a «rate» b"]);
+  expect(steps("a $«rate»$ b", toggleWrap("$"))).toEqual(["a «rate» b"]);
 });

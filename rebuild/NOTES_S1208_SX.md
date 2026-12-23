@@ -506,3 +506,37 @@ Private headless sway, real mouse and keys, the file read from disk after each a
 - In a C fence: `t = *rate* -1;` and `t = *ratu* -scale;` with Ctrl+I, `t = **ratp** -scale;` with Ctrl+B. In inline code: `t = *rato* -1` with Ctrl+I.
 - Each first press added a pair and each second press took it off. The file ended byte-equal to where it started.
 - The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
+
+## Review r10 fixes: in code and math, only remembered markers come off
+
+This replaces the operator-guessing of r4 to r9, and the "Limit" paragraphs of those sections. Chris chose the rule after r9; REVIEW_SX_r10.md had found two more expressions the guessing got wrong (`t = *rate* ++ i;` and `t = *rate* + scale;`).
+
+### The rule
+
+- In inline code, fenced and indented code, and inline and block math, a format key takes off **only the markers it is remembered to have written** in the open editor (`wrappedField`). Anything else there is the note's own text, and the key adds a pair around the selection. Pressing it again takes that pair off, so the text is exactly as before.
+- In prose nothing changes: parsed pairs come off, and so do pairs around selected white space.
+- Parsed delimiters are not code's own text. Toggle code on the whole content of an inline code span, or toggle inline math on that of inline math, still takes the backticks or dollars off. Bold around a code span still comes off.
+- **Cost.** After a note is closed and opened again, or once text between the markers is edited, a pair in code or math is no longer remembered. The key then adds another pair, even to a plain `**word**`.
+
+### Code
+
+- `betweenOperands`, `literalAt`, `openQuote`, `plainMarks` and `inLiteral` are gone from `format.ts`. `spaceMarks` keeps the part of `plainMarks` that prose needs, for white space only. `inCode` tells code and math from prose; where the note is not parsed yet it says code, so nothing is deleted.
+- **Highlight.** "Toggle highlight" paired any two `==` on a line, so with the caret between them in `a == b; c == d` it deleted both comparisons. It now follows the same rule: its own `==` are remembered, others in code and math are ignored. An `==` inside inline code no longer pairs with a highlight beside it in prose.
+- **Not changed.** "Clear formatting" still strips markers from whatever is selected, in code too. It is an explicit removal and not a toggle, but it can take operators in selected code.
+
+### Tests and results
+
+All through `gheavy`:
+- The guessing tests of r4 (1), r5 (1), r6, r7, r8 (1) and r9 are replaced by "review r10 (1)". It runs a selection of their expressions, the two of r10 and plain pairs, in six kinds of code and math, with `*`, `**`, `~~` and `%%`. Five selections each: the word, the caret in it, the signs with it, spaces inside, and only white space. Three presses, and undo and redo.
+- "review r10 (2)": highlights in code, math and prose, plain and coloured. "review r10 (3)": prose, list, quote, table cell, and markers around code and math.
+- r2 (2), r3 (2) and r8 (2) now expect unremembered markers in code to stay.
+- On d575e4a1's `format.ts` (swapped in, then restored) r8 (2), r10 (1) and r10 (2) fail. r10 (3) passes on both, as prose did not change.
+- tsc 0 errors, format.test 36 of 36, full vitest 2328 of 2328 (fewer tests than r9, as six became three), test-s1208-sx 39 of 39, test-s1208-sw 26 of 26.
+
+### Real-app re-check
+
+Private headless sway, real mouse and keys, the file read from disk after each autosave. ST's debug build was used read-only, with this worktree's Vite on 1480. The note was freshly opened, the word double-clicked, then the key pressed twice.
+- In a C fence: `t = *rate* ++ i;` and `t = *ratu* + scale;` with Ctrl+I, `t = **ratp** word;` with Ctrl+B. In inline code: a plain `*rato*` with Ctrl+I. Each first press added a pair and each second press took it off.
+- In prose: `*ratz*` with Ctrl+I came off, and the second press put it back.
+- The file ended byte-equal to where it started. Highlight was checked in unit tests only.
+- The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
