@@ -17,6 +17,8 @@
 //     regular expression that is not one.
 // 11. The right sidebar's icons ran under the window's own buttons: minimize lay over Calendar.
 // 12. File recovery opened on the first note by path, not the open one, once more than 40 notes had snapshots.
+// 13. A sound or video file ended WebKitGTK's page where GStreamer has no audio output; links in angle brackets now
+//     reach the same player (review r1). No player is made where the page cannot play WAV.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click }) => {
@@ -175,6 +177,28 @@ await withBrowser(async ({ send, run, press, chord, click }) => {
       { path: null, type: 'canvas', file: 'TC/Moved.canvas', mode: 'live', pinned: false, back: [], forward: [] }] } }).then(() => ws.tabs.length === 1 && ws.active.path === 'TC/A.md')), 'a restored layout drops a board whose file is gone');
   });
 
+  await part('5b. Back and Forward pass over a file taken away outside Grove', async () => {
+    const remove = async (path) => { await run(async (path) => { await (await import('/src/api.ts')).api.deletePath(path); await ws.vault.refreshFiles(); }, path); await sleep(150); };
+    const here = () => run(() => ws.active.viewFile ?? ws.active.path);
+    const caret = (at) => run((at) => ws.view.dispatch({ selection: { anchor: at } }), at);
+    await run(async (board) => { const { api } = await import('/src/api.ts'); await api.createNote('TC/Ext.canvas', board); await api.createNote('TC/Ext2.canvas', board);
+      for (const n of [1, 2, 3]) await api.createNote(`TC/Step ${n}.md`, `Step number ${n}, with some text.\n`); await ws.vault.refreshFiles(); }, '{"nodes":[],"edges":[]}');
+    await run(() => ws.newTab()); await sleep(100);
+    await openNote('TC/Step 1.md'); await caret(5);
+    await openNote('TC/Ext.canvas'); await openNote('TC/Step 2.md'); await caret(9); await openNote('TC/Step 3.md');
+    await remove('TC/Ext.canvas');
+    const walked = [];
+    for (const dir of [-1, -1, 1, 1]) { await run((dir) => ws.travel(dir), dir); await sleep(200); walked.push(`${await here()}@${await run(() => ws.view.state.selection.main.head)}`); }
+    check(walked[0] === 'TC/Step 2.md@9' && walked[1] === 'TC/Step 1.md@5' && walked[2].startsWith('TC/Step 2.md') && walked[3].startsWith('TC/Step 3.md'), `the removed board is passed over both ways, and each note has its own caret (${walked.join(', ')})`);
+    await openNote('TC/Ext2.canvas');
+    await remove('TC/Ext2.canvas');
+    check(await here() === 'TC/Ext2.canvas', 'a board still on screen when its file goes is left alone');
+    await openNote('TC/Step 1.md');
+    await run(() => ws.travel(-1)); await sleep(200);
+    check(await here() === 'TC/Step 3.md', `and is not gone back to (${await here()})`);
+    await run(() => ws.closeTab(ws.active)); await sleep(150);
+  });
+
   await part('6. linked tabs', async () => {
     await run(async () => { ws.split(ws.active, 'right'); await new Promise((r) => setTimeout(r, 200)); const [l, r] = ws.layout.tabs(); ws.setLink(r, l); });
     await run(async () => { await ws.restoreLayout(JSON.parse(JSON.stringify(ws.saveLayout()))); });
@@ -193,25 +217,132 @@ await withBrowser(async ({ send, run, press, chord, click }) => {
     await until(() => run(() => !!document.querySelector('.cm-search [name=search]')));
     await type('alpha');
     const marks = () => run(() => {
-      const at = (name) => [...(CSS.highlights?.get(name) ?? [])].map((r) => `${r.toString()}@${r.startContainer.parentElement.closest('td, .callout, .property-value')?.tagName ?? '?'}`);
-      const now = [...(CSS.highlights?.get('grove-find-current') ?? [])][0];
+      const text = (r) => { const range = document.createRange(); range.setStart(r.startContainer, r.startOffset); range.setEnd(r.endContainer, r.endOffset); return range; };
+      const place = (r) => [['td', 'cell'], ['.callout', 'callout'], ['.properties', 'properties']].find(([sel]) => r.startContainer.parentElement.closest(sel))?.[1] ?? '?';
+      const at = (name) => [...(CSS.highlights?.get(name) ?? [])].map((r) => `${text(r).toString()} in ${place(r)}`);
+      const first = [...(CSS.highlights?.get('grove-find-current') ?? [])][0];
+      const now = first && text(first);
       const pane = document.querySelector('.cm-editor').closest('.view-content').getBoundingClientRect(), rect = now?.getBoundingClientRect();
       return { all: at('grove-find'), current: at('grove-find-current'), seen: !!rect && rect.top >= pane.top && rect.bottom <= pane.bottom,
         line: document.querySelector('.cm-searchMatch-selected')?.closest('.cm-line')?.textContent ?? null, count: document.querySelector('.cm-search-count')?.textContent };
     });
     let m = await marks();
-    check(m.line === 'First alpha.' && m.all.includes('alpha@TD') && m.all.includes('alpha@DIV'), `matches in the table, callout and Properties are marked (${JSON.stringify(m)})`);
+    check(m.line === 'First alpha.' && ['cell', 'callout', 'properties'].every((where) => m.all.includes(`alpha in ${where}`)), `matches in the table, callout and Properties are marked (${JSON.stringify(m)})`);
     await press('Enter'); await sleep(200); m = await marks();
-    check(m.current.join() === 'alpha@TD', `the table's match is marked as the current one (${JSON.stringify(m)})`);
+    check(m.current.join() === 'alpha in cell', `the table's match is marked as the current one (${JSON.stringify(m)})`);
     await press('Enter'); await sleep(200); m = await marks();
     check(m.line?.includes('alpha callout'), `the callout opens on its match (${JSON.stringify(m)})`);
     await press('Enter'); await sleep(200); m = await marks();
     check(m.line?.includes('Target alpha'), `a link opens on a match in its hidden target (${JSON.stringify(m)})`);
     await press('Enter'); await sleep(500); m = await marks();
-    check(m.current.join() === 'alpha@TD' && m.seen, `a match far down a long table is scrolled into view (${JSON.stringify(m)})`);
+    check(m.current.join() === 'alpha in cell' && m.seen, `a match far down a long table is scrolled into view (${JSON.stringify(m)})`);
+  });
+
+  // What is marked as current is what Replace edits: its text and its place, or, when the match is in text the block
+  // does not show, the cell, property or block that holds it.
+  const agrees = () => run(() => {
+    const sel = ws.view.state.selection.main, doc = ws.view.state.doc.toString();
+    const mark = [...(CSS.highlights?.get('grove-find-current') ?? [])][0], box = document.querySelector('.is-find-current');
+    const hit = doc.slice(sel.from, sel.to);
+    const holds = (el) => {
+      const cell = el.closest('[data-offset]');
+      if (cell) { const base = ws.view.posAtDOM(cell.closest('.cm-table-widget')); return base + +cell.dataset.offset <= sel.from && sel.to <= base + +cell.dataset.end; }
+      const key = el.closest('.property')?.dataset.key;
+      return key ? doc.slice(0, sel.from).split('\n').findLast((l) => /^\S+:/.test(l) || l.startsWith('---')).startsWith(key) || doc.slice(sel.from).startsWith(key) : !!el.closest('.cm-table-widget');
+    };
+    if (mark) { const range = document.createRange(); range.setStart(mark.startContainer, mark.startOffset); range.setEnd(mark.endContainer, mark.endOffset); return { ok: !box && range.toString() === hit && holds(mark.startContainer.parentElement), how: 'text', hit, shown: range.toString() }; }
+    if (box) return { ok: holds(box), how: 'outline', hit, shown: box.textContent };
+    const line = document.querySelector('.cm-searchMatch-selected')?.textContent;
+    return { ok: line === hit, how: 'line', hit, shown: line ?? null };
+  });
+  const findIn = async (path, text, pattern, regex = false) => {
+    await run(async (path, text) => { const { api } = await import('/src/api.ts'); await api.createNote(path, text); await ws.vault.refreshFiles(); }, path, text);
+    await openNote(path);
+    await run(() => { ws.view.dispatch({ selection: { anchor: 0 } }); ws.view.focus(); });
+    await chord('f');
+    await until(() => run(() => !!document.querySelector('.cm-search [name=search]')));
+    await chord('a'); await press('Backspace');
+    if (await run(() => document.querySelector('.cm-search input[name=re]').checked) !== regex) await click('.cm-search .cm-search-option:nth-of-type(2)');
+    await type(pattern);
+  };
+  const walk = async () => {
+    const n = await run(() => +document.querySelector('.cm-search-count').textContent.split(' / ')[1]);
+    const seen = [];
+    for (let i = 0; i < n; i++) { seen.push(await agrees()); await press('Enter'); await sleep(120); }
+    return seen;
+  };
+
+  await part('7b. the current match shown is the one Replace edits', async () => {
+    await findIn('TC/Look.md', 'Top\n\n| alpha | beta |\n| --- | --- |\n| alpha | beta |\n| beta | alpha x |\n', 'alpha(?= *[|])|^beta', true);
+    let seen = await walk();
+    check(seen.length === 2 && seen.every((s) => s.ok && s.how === 'text' && s.shown === 'alpha'), `a pattern that reads the pipes marks the cells it matches in the source (${JSON.stringify(seen)})`);
+    await press('Enter'); await sleep(120);
+    const before = await run(() => { const mark = [...CSS.highlights.get('grove-find-current')][0], td = mark.startContainer.parentElement.closest('td, th'); return [td.parentElement.rowIndex, td.cellIndex]; });
+    await chord('h'); await sleep(200); await chord('a'); await type('gamma'); await press('Enter'); await sleep(250);
+    const cells = await run(() => [...document.querySelectorAll('.cm-table-widget tr')].map((tr) => [...tr.cells].map((c) => c.textContent)));
+    check(cells[before[0]][before[1]] === 'gamma' && cells.flat().filter((c) => c === 'gamma').length === 1, `Replace changes the cell that was marked (${JSON.stringify({ before, cells })})`);
+    await press('Escape');
+
+    await findIn('TC/Hidden.md', '---\nalpha: one\nother: alphabet, alpha\nlist:\n  - alphabet\n  - alpha\n---\nTop\n\n| a | b |\n| --- | --- |\n| [[Note alpha\\|alpha]] alpha | **alpha** and al**pha** |\n| \\| alpha | `alpha` |\n', 'alpha');
+    seen = await walk();
+    check(seen.length === 11 && seen.every((s) => s.ok), `every match in Properties and in cells with links and marks is shown where it is (${JSON.stringify(seen)})`);
+    check(seen.some((s) => s.how === 'outline') && seen.filter((s) => s.how === 'text').length >= 8, 'text is marked wherever it is drawn, and only hidden matches outline their place');
+    await press('Escape'); await sleep(150);
+    check(await run(() => !document.querySelector('.is-find-current')), 'closing the panel takes the outline away');
+  });
+
+  await part('7c. a dense table', async () => {
+    const ROWS = 2000, COLS = 5, row = `|${' alpha |'.repeat(COLS)}`;
+    await run(() => {
+      const Real = window.StaticRange;
+      window.made = 0;
+      window.StaticRange = class extends Real { constructor(init) { super(init); window.made++; } };
+      const add = Highlight.prototype.add; window.added = 0;
+      Highlight.prototype.add = function (r) { window.added++; return add.call(this, r); };
+    });
+    await findIn('TC/Dense.md', `Top\n\n${row}\n|${' --- |'.repeat(COLS)}\n${Array(ROWS - 1).fill(row).join('\n')}\n`, 'alpha');
+    // The browser gets the marks on screen and around it, not the table's 10,000, and more as the pane scrolls.
+    const seen = async () => { await sleep(400); return run(() => {
+      const pane = document.querySelector('.cm-editor').closest('.view-content').getBoundingClientRect();
+      const lit = new Set(['grove-find', 'grove-find-current'].flatMap((n) => [...(CSS.highlights.get(n) ?? [])]).map((r) => r.startContainer.parentElement.closest('td, th')));
+      const cells = [...document.querySelectorAll('.cm-table-widget :is(td, th)')].filter((c) => { const r = c.getBoundingClientRect(); return r.bottom > pane.top && r.top < pane.bottom; });
+      return { made: window.made, cells: cells.length, unlit: cells.filter((c) => !lit.has(c)).length, given: lit.size, count: document.querySelector('.cm-search-count').textContent };
+    }); };
+    const paint = [await seen()];
+    for (const part of [0.5, 1, 0]) { await run((part) => { const p = document.querySelector('.cm-editor').closest('.view-content'); p.scrollTop = p.scrollHeight * part - (part === 1 ? innerHeight * 1.5 : 0); }, part); paint.push(await seen()); }
+    check(paint[0].count === `1 / ${ROWS * COLS}` && paint.every((p) => p.cells > 50 && !p.unlit && p.given < 1500), `every cell on screen is marked, at the top, middle and end (${JSON.stringify(paint)})`);
+    const step = await run(async () => {
+      const button = document.querySelector('.cm-search [name=next]'); const times = [];
+      // The first may scroll back to the match, and lights the rows there.
+      button.click(); await new Promise((r) => setTimeout(r, 400));
+      window.made = window.added = 0; const table = document.querySelector('.cm-table-widget');
+      for (let i = 0; i < 20; i++) { const t = performance.now(); button.click(); await Promise.resolve(); times.push(performance.now() - t); await new Promise((r) => setTimeout(r)); }
+      return { made: window.made, added: window.added, redrawn: table !== document.querySelector('.cm-table-widget'), median: times.sort((a, b) => a - b)[10] };
+    });
+    check(step.made === 0 && step.added <= 200 && !step.redrawn, `20 steps draw no table and make no range again, and move only the current mark (${JSON.stringify(step)})`);
+    check((await agrees()).ok, 'and the current mark is on the match');
+    // CodeMirror's own scroll goes to the table's end; the steps before this one began at the table's top.
+    const onScreen = () => run(() => { const r = [...CSS.highlights.get('grove-find-current')][0].startContainer.parentElement.getBoundingClientRect(), p = document.querySelector('.cm-editor').closest('.view-content').getBoundingClientRect(); return r.top >= p.top && r.bottom <= p.bottom; });
+    const shown = [await onScreen()];
+    for (const key of ['Enter', 'Enter']) { await press(key); await sleep(300); shown.push(await onScreen()); }
+    await run(() => { const p = document.querySelector('.cm-editor').closest('.view-content'); p.scrollTop = p.scrollHeight; }); await sleep(300);
+    await press('Enter'); await sleep(300); shown.push(await onScreen());
+    check(shown.every(Boolean), `each step leaves the current match on screen, from the table's top and from its end (${shown})`);
+    const rebuilt = await run(async () => {
+      const { place } = await import('/src/editor/findMarks.ts');
+      const matches = [], runs = []; const node = document.createTextNode('alpha');
+      for (let i = 0; i < 200000; i++) { matches.push({ from: i * 8, to: i * 8 + 5 }); runs.push({ node, from: i * 8, to: i * 8 + 5 }); }
+      const t = performance.now(); const out = place(runs, matches, 0, Infinity);
+      return { n: out.length, none: out.filter((r) => !r).length, ms: Math.round(performance.now() - t) };
+    });
+    check(rebuilt.n === 200000 && !rebuilt.none && rebuilt.ms < 3000, `matches and text are paired in one pass: 200,000 of each (${JSON.stringify(rebuilt)}; pairing them pairwise would be 40 billion steps)`);
+    await press('Escape');
   });
 
   await part('8. the toggle keeps the pattern and the keyboard', async () => {
+    await openNote('TC/Find.md');
+    await run(() => { ws.view.dispatch({ selection: { anchor: 0 } }); ws.view.focus(); });
+    await chord('f'); await sleep(200);
     await chord('a');
     await type('(\\d{4})-(\\d\\d)-(\\d\\d)');
     await click('.cm-search .cm-search-option:nth-of-type(2)');
@@ -266,9 +397,16 @@ await withBrowser(async ({ send, run, press, chord, click }) => {
       await new Promise((r) => setTimeout(r, 500));
       const dock = document.querySelector('.mod-right-split').getBoundingClientRect();
       return [...document.querySelectorAll('.mod-right-split .workspace-tab-header')].map((e) => { const r = e.getBoundingClientRect(); const x = r.left + r.width / 2;
-        return { room: Math.round(dock.right - 92 - r.right), hit: e.contains(document.elementFromPoint(x, r.top + r.height / 2)) }; });
+        return { x, y: r.top + r.height / 2, room: Math.round(dock.right - 92 - r.right), hit: e.contains(document.elementFromPoint(x, r.top + r.height / 2)) }; });
     });
-    check(icons.length === 8 && icons.every((i) => i.room >= 0 && i.hit), `all eight can be clicked beside the window buttons (${JSON.stringify(icons)})`);
+    check(icons.length === 8 && icons.every((i) => i.room >= 0 && i.hit), `all eight are clear of the window buttons (${JSON.stringify(icons)})`);
+    const chosen = [];
+    for (let i = 0; i < icons.length; i++) {
+      await click(icons[i]);
+      chosen.push(await run((i) => document.querySelectorAll('.mod-right-split .workspace-tab-header')[i].classList.contains('is-active'), i));
+      await sleep(100);
+    }
+    check(chosen.every(Boolean), `and a click on each opens its view (${chosen.join()})`);
   });
 
   await part('12. File recovery opens on the open note, however many notes have snapshots', async () => {
@@ -288,6 +426,32 @@ await withBrowser(async ({ send, run, press, chord, click }) => {
     r = await recovery();
     check(!r.more && new Set(r.files).size === r.files.length && Array.from({ length: 46 }, (_, i) => `TC/R${i + 10}.md`).every((p) => r.files.includes(p)), `"Show more files" lists every note once (${r.files.length})`);
     await press('Escape');
+  });
+
+  // ---- last: the player check is asked once a page, so this page has none from here on ----
+  await part('13. no player where the page says it cannot play WAV', async () => {
+    await run(() => {
+      HTMLMediaElement.prototype.canPlayType = () => '';
+      window.players = 0;
+      for (const name of ['load', 'play']) { const real = HTMLMediaElement.prototype[name]; HTMLMediaElement.prototype[name] = function () { window.players++; return real.call(this); }; }
+    });
+    await run(async () => {
+      const { api } = await import('/src/api.ts');
+      const wav = new Uint8Array([82, 73, 70, 70, 36, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32]);
+      await api.writeFileBytes('TC/voice note.wav', wav);
+      await api.createNote('TC/Sound.md', 'Top\n\n![[voice note.wav]]\n\n![](<voice note.wav>)\n\n![x](voice%20note.wav)\n');
+      await ws.vault.refreshFiles();
+    });
+    await openNote('TC/Sound.md');
+    await sleep(300);
+    for (const mode of ['live', 'reading']) {
+      await run((mode) => ws.setMode(mode), mode); await sleep(250);
+      const shown = await run(() => ({ notices: [...document.querySelectorAll('.cm-editor .cm-content *')].filter((e) => !e.children.length && e.textContent.includes("can't play here")).length, players: document.querySelectorAll('.cm-editor audio, .cm-editor video').length, loads: window.players }));
+      check(shown.notices === 3 && !shown.players && !shown.loads, `![[x.wav]], ![](<x.wav>) and ![x](x.wav) each say so and load nothing, in ${mode} mode (${JSON.stringify(shown)})`);
+    }
+    await openNote('TC/voice note.wav');
+    await sleep(300);
+    check(await run(() => !document.querySelector('.workspace-leaf audio, .workspace-tabs audio') && !window.players && document.body.textContent.includes("can't play here")), 'and so does its own tab');
   });
 
   if (failed.length) throw new Error(`${failed.length} check(s) failed:\n${failed.join('\n')}`);

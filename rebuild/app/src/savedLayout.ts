@@ -52,9 +52,25 @@ export function saveTab(tab: Tab): SavedTab {
   return saved;
 }
 
+/** What a saved tab shows, if it can still be shown: null when its note, or the file its view shows, is gone. Makes nothing. */
+export function savedTarget(saved: SavedTab, isNote: (path: unknown) => path is string, isFile: (path: string) => boolean): { type?: ViewType; path: string | null; viewFile?: string | null } | null {
+  if (!saved || typeof saved !== "object") return null;
+  const named = saved.type === "graph" || saved.type === "localgraph" || saved.type === "backlinks" || FILE_VIEWS.has(saved.type) ? saved.type : undefined;
+  // An older layout stored a recording or PDF as a note path. Open it as that file.
+  const type = named ?? (!saved.type && typeof saved.path === "string" ? mediaKind(saved.path) ?? undefined : undefined);
+  if (!type) return saved.path === null ? { path: null } : isNote(saved.path) ? { path: saved.path } : null;
+  if (type === "graph") return { type, path: null };
+  if (type === "localgraph" || type === "backlinks") return { type, path: null, viewFile: isNote(saved.file) ? saved.file : null };
+  const file = typeof saved.file === "string" ? saved.file : !saved.type && typeof saved.path === "string" ? saved.path : null;
+  // Its file is gone: an empty, editable board under the old name would pass for the board emptied (S1208 TC).
+  return file && !isFile(file) ? null : { type, path: null, viewFile: file };
+}
+
 /** A saved tab, filled into a new `blank` one; null when its note, or the file its view shows (`isFile`), no longer exists. */
 export function loadTab(saved: SavedTab, blank: () => Tab, isNote: (path: unknown) => path is string, isFile: (path: string) => boolean = () => true): Tab | null {
-  if (!saved || typeof saved !== "object") return null;
+  const target = savedTarget(saved, isNote, isFile);
+  if (!target) return null;
+  const { type, path, viewFile } = target;
   const keptHistory = (entry: unknown): string | null => {
     if (isNote(entry)) return entry;
     if (typeof entry !== "string") return null;
@@ -70,21 +86,11 @@ export function loadTab(saved: SavedTab, blank: () => Tab, isNote: (path: unknow
       return kept ? [kept] : [];
     })
     : [];
-  const named = saved.type === "graph" || saved.type === "localgraph" || saved.type === "image" || saved.type === "canvas" || saved.type === "base" || saved.type === "backlinks" || saved.type === "drawing" || saved.type === "audio" || saved.type === "video" || saved.type === "pdf" ? saved.type : undefined;
-  // An older layout stored a recording or PDF as a note path. Open it as that file.
-  const type = named ?? (!saved.type && typeof saved.path === "string" ? mediaKind(saved.path) ?? undefined : undefined);
-  const path = type || saved.path === null ? null : isNote(saved.path) ? saved.path : undefined;
-  if (path === undefined) return null; // its note is gone
   const tab = blank();
   tab.path = path;
   if (type) {
     tab.type = type;
-    if (type === "localgraph" || type === "backlinks") tab.viewFile = isNote(saved.file) ? saved.file : null;
-    if (type === "image" || type === "canvas" || type === "base" || type === "drawing" || type === "audio" || type === "video" || type === "pdf") {
-      tab.viewFile = typeof saved.file === "string" ? saved.file : !saved.type && typeof saved.path === "string" ? saved.path : null;
-      // Its file is gone: an empty, editable board under the old name would pass for the board emptied (S1208 TC).
-      if (tab.viewFile && !isFile(tab.viewFile)) return null;
-    }
+    if (viewFile !== undefined) tab.viewFile = viewFile;
   }
   tab.mode = saved.mode === "source" || saved.mode === "reading" ? saved.mode : "live";
   tab.pinned = saved.pinned === true;

@@ -26,8 +26,8 @@ No new packages or crates, no Rust change. Not touched: `tables.ts`, `format.ts`
 Canvas, Drawing and Graph code.
 
 ## Known limits
-- In a drawn block, the current match is told apart only when the block shows each of its matches as text. Otherwise (a
-  property's name in its field, a link's hidden target in a table cell) all its visible matches are marked, none as current.
+- A match in text a drawn block does not show (a property's name, a link's target in a cell) outlines its cell, row or block
+  when it is the current one, and is otherwise only counted (review r1, below).
 - Links with parentheses nested two deep are still missed by a rename.
 - One `tsc` was run outside gheavy by mistake early in the round; its output was discarded.
 
@@ -56,3 +56,71 @@ All through gheavy.
 
 ## Net change
 App source without tests: +363 −73 lines over 21 files; no Rust.
+
+## Review r1 fixes
+
+Review of a30e79e3: FAIL with 1 blocker, 4 should-fix, 3 nits. All done.
+
+**1. Blocker: sound and video files.** TB's guard is taken over word for word (`canPlayMedia` and `NO_PLAYER` in `media.ts`, its two
+uses in `embeds.ts` and `shell/pane.ts`, its unit test), so the branches merge without a conflict there; TB's third use, a board's
+media card, is in TB's own new file. On this machine, which has no `gst-plugins-good`: a note with `![[voz.wav]]`, `![](<voz.wav>)`
+and `![x](voz.wav)`, in Live Preview and Reading view, and the file's own tab, show the message; no core dump. This was the note
+that crashed the page during the day.
+
+**2. A list's items keep their own types.** `[1, "1", drop]` shows two alike. `withoutItem` and `withItem` (`frontmatter.ts`) remember
+which item of the old list each item of the new one is, and `setValue` writes each from its own source. A list that comes
+without that record (none does now), or whose note changed since, matches equal texts in order. The record is kept by array, so a
+Bases cell gets it too, with `bases/cells.ts` (RY's) untouched.
+
+**3. Back and Forward pass over a file that is gone.** `travel` drops such steps with their carets (`dropStep`, `tabs.ts`), before it
+goes and again after a view's code has loaded. A board still on screen is left alone.
+
+**4. Find marks a match by its place in the note, never by searching the drawn text again.** The painter (`render.ts`) already wrote
+every run of text as an exact slice of its source; it now remembers where, and `textSpan` gives a run's place in the note through
+the same path the PDF gate uses (`sourceSpan`). A property's value is found in its own lines, in order, as a whole value. A match
+that no drawn text shows is not guessed at: when it is the current one its cell, property or block is outlined. With
+`alpha(?= *[|])|^beta` the marked cell is the one Replace changes, in the browser test and in the real app.
+
+**5. Cost.** Matches and text are paired in one pass over two ordered lists. A step to the next match moves one mark and makes none.
+WebKit goes through every mark it holds for each piece of text it draws, so it is only given those on screen and a pane's height
+around it, found by binary search and again on scroll.
+
+The dense-table test then showed that none of this helped a step: the table itself was built again twice for each one, and its marks
+with it. Main does the same (checked on 90adb415). Live Preview's text span ended exactly where the table starts, so CodeMirror took
+the table as changed whenever its viewport moved. The span now stops before that line break (`livePreview.ts`, one line).
+
+With the table left standing, CodeMirror's own scroll won over Find's and left the pane at the table's end, the current match out of
+sight. `scrollToFind` now answers CodeMirror's `scrollHandler`, so there is one scroll and it goes to the match. Seen in the real app
+first; the test now checks that the match is on screen after each step.
+
+Real app (debug build, software rendering), a table of 10,000 cells that all match, CPU until idle:
+
+| | typing `alpha` | one step |
+|---|---|---|
+| all marks given to the browser, table redrawn | 3840 ms | 616 ms |
+| marks on screen only, table redrawn | 2460 ms | 506 ms |
+| **now** | **240-270 ms** | **20-31 ms** |
+
+**6. Nits.** `canUndoClose` asks `savedTarget`, which makes no tab and which `loadTab` uses too. The test tells the callout's mark from
+the Properties block's, and clicks each of the eight sidebar icons. Every build, type-check and test of this fix ran through gheavy.
+
+**Also found:** the find panel's options (match case, regular expression, whole word) looked off while on, once the pointer had left
+them: a stronger rule reset their background. Fixed in `editor.css`.
+
+**Checks** (all through gheavy, on the final code):
+
+| Check | Result |
+|---|---|
+| `tsc --noEmit` | passes |
+| `vitest run` | 2346 of 2346, in the last four runs; the one before them had 1 failure, below |
+| `test-s1208-tc.mjs` | 56 of 56; 10 fail on a30e79e3 |
+| `test-calendar.mjs` | passes |
+| `audit:offline` | passes |
+| all of `npm test`, one by one | 143 of 148 |
+
+- The new unit tests for lists, Back and Forward, the text span and the media guard each fail on a30e79e3.
+- Of the 5 in `npm test`, r27a, r27g, canvas-notes and math fail as on main. `test-bases-card-links` is unsteady on main too: 2 of 6
+  runs fail there and 2 of 6 here, at the same place (it reads the board right after a tab switch, before it is drawn).
+- The one vitest failure was `config.test.ts`, "Enter with several carets" (S1208 SE's, code not touched here), once in five runs of
+  the final code. Its cause was not found; it may be CodeMirror's time limit for parsing, as the test has a 2,000-line note.
+- Not run: `cargo test` (no Rust changed in this fix), and the real app after the last edit of the test script (no app code changed since).

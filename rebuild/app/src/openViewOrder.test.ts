@@ -1,6 +1,6 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { Layout } from "./layout";
-import type { Tab } from "./tabs";
+import { pushBack, type Tab } from "./tabs";
 import { Workspace } from "./workspace";
 
 const gate = vi.hoisted(() => {
@@ -343,6 +343,7 @@ test("pdf, audio, and video open as views and do not load a note", async () => {
   const host = Object.assign(Object.create(Workspace.prototype), {
     opens: new WeakMap(),
     recent: [] as string[],
+    vault: { hasFile: () => true },
     layout: { groups: () => [group], activeGroup: group },
     editors: {
       load,
@@ -399,4 +400,34 @@ test("pdf, audio, and video open as views and do not load a note", async () => {
   expect(load).toHaveBeenCalledWith("Note.md");
   expect(tab.path).toBe("Note.md");
   expect(tab.type).toBeUndefined();
+});
+
+test("Back and Forward pass over a file taken away outside Grove, its caret with it, also while its view loads (S1208 TC)", async () => {
+  const docs = new Map([["Now.md", "now"], ["One.md", "one"], ["Two.md", "two"]]);
+  const files = new Set(["Board.canvas", "Late.canvas"]);
+  const { host, group, tabs } = noteHost(["Now.md"], "Now.md", docs);
+  const at: number[] = [];
+  Object.assign(host, { vault: { hasFile: (p: string) => files.has(p) }, emit: () => {} });
+  host.editors.shows = () => true;
+  host.editors.viewOf = () => ({ state: { doc: { length: 9 }, selection: { main: { anchor: 5, head: 5 } } }, focus() {}, dispatch: (spec: { selection: { anchor: number } }) => at.push(spec.selection.anchor) });
+  const tab = tabs[0]!;
+  // One.md (caret 2), then a board, Two.md (caret 3), another board, then Now.md.
+  tab.path = "One.md"; pushBack(tab, { anchor: 2, head: 2 });
+  tab.path = null; tab.type = "canvas"; tab.viewFile = "Board.canvas"; pushBack(tab);
+  tab.path = "Two.md"; tab.type = undefined; tab.viewFile = undefined; pushBack(tab, { anchor: 3, head: 3 });
+  tab.path = null; tab.type = "canvas"; tab.viewFile = "Late.canvas"; pushBack(tab);
+  tab.path = "Now.md"; tab.type = undefined; tab.viewFile = undefined;
+  // Late.canvas goes while its code loads: the step before it is taken, with its own caret.
+  files.delete("Board.canvas");
+  const traveling = Workspace.prototype.travel.call(host as never, -1);
+  expect(tab.path).toBe("Now.md");
+  files.delete("Late.canvas");
+  await flush();
+  await traveling;
+  expect([group.active.path, group.active.type, at.at(-1)]).toEqual(["Two.md", undefined, 3]);
+  await Workspace.prototype.travel.call(host as never, -1);
+  expect([group.active.path, at.at(-1), tab.back]).toEqual(["One.md", 2, []]);
+  await Workspace.prototype.travel.call(host as never, 1);
+  await Workspace.prototype.travel.call(host as never, 1);
+  expect([group.active.path, tab.forward]).toEqual(["Now.md", []]);
 });

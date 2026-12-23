@@ -21,8 +21,8 @@ import { formatLink, type LinkStyle, newNoteTarget, resolveLink } from "./links/
 import { listeners } from "./listeners";
 import { createNote, fileSettings, keepConflictCopy } from "./fileOps";
 import { NoteEditors } from "./noteEditors";
-import { loadTab, type SavedTab, type SavedWorkspace, saveTab } from "./savedLayout";
-import { adoptLinks, type CaretPlace, entryFile, entryFollowsMove, type Group, linkTabs, type OpenWhere, parseViewEntry, pushBack, stepHistory, type Tab, tabFollowsMove, tabForgets, unlinkTab, type ViewType } from "./tabs";
+import { loadTab, savedTarget, type SavedTab, type SavedWorkspace, saveTab } from "./savedLayout";
+import { adoptLinks, type CaretPlace, dropStep, entryFile, entryFollowsMove, type Group, linkTabs, type OpenWhere, parseViewEntry, pushBack, stepHistory, type Tab, tabFollowsMove, tabForgets, unlinkTab, type ViewType } from "./tabs";
 import { Vault } from "./vault";
 
 /**
@@ -35,6 +35,9 @@ import { Vault } from "./vault";
  * - "mode": a tab switched between editing and reading.
  */
 export type Change = "files" | "tabs" | "layout" | "pane" | "show" | "doc" | "links" | "mode";
+
+/** The file a history step's view shows (a recording or PDF may be stored as its bare path); null for a note or a graph. */
+const fileViewOf = (step: string) => (parseViewEntry(step) || mediaKind(step) ? entryFile(step) : null);
 
 interface ClosedTab {
   saved: SavedTab;
@@ -421,7 +424,8 @@ export class Workspace {
   }
 
   canUndoClose() {
-    return this.closed.some((c) => this.loadTab(c.saved));
+    const known = this.known();
+    return this.closed.some((c) => savedTarget(c.saved, ...known));
   }
 
   /** Obsidian's "Undo close tab": reopen the last closed tab where it was (or in the active pane). */
@@ -794,10 +798,20 @@ export class Workspace {
   }
 
   /** Back (-1) and forward (1) walk the active pane's own history. */
-  async travel(dir: 1 | -1) {
+  async travel(dir: 1 | -1): Promise<void> {
     const group = this.activeGroup;
     const tab = group.active;
-    const entry = (dir < 0 ? tab.back : tab.forward).at(-1);
+    const steps = () => (dir < 0 ? tab.back : tab.forward);
+    // A board, base or picture taken away outside Grove is passed over: its view would come up empty under its name.
+    // One still on screen is left alone.
+    const gone = (step: string) => {
+      const file = fileViewOf(step);
+      return !!file && !this.vault.hasFile(file);
+    };
+    const had = steps().length;
+    while (steps().length && gone(steps().at(-1)!)) dropStep(tab, dir);
+    if (steps().length !== had) this.emit("tabs");
+    const entry = steps().at(-1);
     if (!entry) return;
     const previous = this.opens.get(group);
     const mine = Symbol();
@@ -813,6 +827,11 @@ export class Workspace {
       if (!kindReady(parsed.type)) {
         await preloadKinds([parsed.type]);
         if (stale()) return;
+        // Taken away while the view's code loaded.
+        if (gone(entry)) {
+          this.restoreOpen(group, mine, previous);
+          return this.travel(dir);
+        }
       }
     } else {
       // A note already in memory, with its base chunks warm, steps back in
@@ -901,9 +920,13 @@ export class Workspace {
     return saveTab(tab);
   }
 
+  /** What a saved tab's note and file are looked up with. */
+  private known() {
+    return [(path: unknown): path is string => typeof path === "string" && this.vault.hasNote(path), (path: string) => this.vault.hasFile(path)] as const;
+  }
+
   private loadTab(saved: SavedTab): Tab | null {
-    const isNote = (p: unknown): p is string => typeof p === "string" && this.vault.hasNote(p);
-    return loadTab(saved, () => this.blankTab(), isNote, (path) => this.vault.hasFile(path));
+    return loadTab(saved, () => this.blankTab(), ...this.known());
   }
 
   /** The split tree, sizes, each group's tabs and active tab, and the active pane. */

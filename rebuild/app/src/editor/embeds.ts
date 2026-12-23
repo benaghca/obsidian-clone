@@ -19,7 +19,7 @@ import { DocInput } from "@codemirror/language";
 import { type ChangedRange, NodeType, type SyntaxNodeRef, Tree, TreeBuffer, TreeFragment } from "@lezer/common";
 import { isRemoteUrl } from "../links/external";
 import { markdownDest } from "../links/internal";
-import { MEDIA_PLAY_FAIL, mediaFailText, mediaKind } from "../media";
+import { canPlayMedia, MEDIA_PLAY_FAIL, mediaFailText, mediaKind, NO_PLAYER } from "../media";
 import { dragPointer, h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { fileName, noteName } from "../paths";
@@ -286,6 +286,7 @@ export class MediaWidget extends DrawnWidget {
     const host = editor?.embeds;
     const { path, size, kind } = this;
     if (!path || !host) return missingBox(`“${this.src}” could not be found.`);
+    if (!canPlayMedia()) return missingBox(`${fileName(path)}: ${NO_PLAYER}`);
     const el = document.createElement(kind);
     el.controls = true;
     el.preload = "metadata";

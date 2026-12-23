@@ -262,7 +262,9 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const visible = { from: Math.max(from, bodyFrom), to };
     // Reading view's I-beam span, in Live Preview too (unstyled there): the lines keep one
     // shape in both views, so Ctrl+E redraws no embed, image or formula inside them.
-    mark("cm-reading-text", visible.from, visible.to);
+    // It stops short of the line break before a drawn block: ending where the block starts, a viewport
+    // that moved had CodeMirror build the block again (a big table, twice for each step of Find).
+    mark("cm-reading-text", visible.from, doc.lineAt(visible.to).from === visible.to ? visible.to - 1 : visible.to);
     if (reading) decos.push(...rhythm(state, visible.from, visible.to, bodyFrom, own ? "lines" : "classes"));
     const lineClass = (cls: string, from: number, to: number) => {
       const start = Math.max(from, visible.from);

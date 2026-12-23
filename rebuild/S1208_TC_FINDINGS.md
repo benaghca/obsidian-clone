@@ -6,9 +6,9 @@ Each fix was seen failing in the app first, then re-checked there. "Obsidian" is
 recorded by an earlier round; it was not run in this one.
 
 ## Crash
-### 0. A sound file in a note freezes the window (TB's finding 1, logged)
+### 0. A sound file in a note kills the page (TB's finding 1) — fixed with TB's guard
 Opening a note with `![[voice.wav]]` killed the page (SIGABRT in `coredumpctl`; the window stays, frozen), on a machine
-without `gst-plugins-good`. TB has fixed it (`canPlayMedia`). Not touched here, so audio embeds were not covered further.
+without `gst-plugins-good`. Fix 3 below made `![](<voice.wav>)` reach the same player (review r1), so TB's guard is taken over here.
 
 ## Data loss
 ### 1. A property still being typed is lost when a key changes the note — fixed
@@ -58,6 +58,10 @@ path, with Restore ready to press, and nothing said the open note had snapshots 
 14. **Search said "0 results" over a list** for `file:` and `path:` (now "6 files"), and "No matches found." for `/[/` (now
     "This regular expression is not valid.").
 
+15. **An active find option looked off** once the pointer had left it (fixed, found in review r1).
+16. **Find redrew a whole table twice for each step** (about half a second in a table of 10,000 cells, on main too). Fixed, found in
+    review r1.
+
 ## Logged, not fixed
 - **RY overlap:** RY's `leaveDate` is fix 1 for date fields. `commitPropertyDraft` covers every field, so at the merge
   `leaveDate`'s two calls in `noteEditors.ts` can go. The date and number code is left as on main.
@@ -79,5 +83,5 @@ path, with Restore ready to press, and nothing said the open note had snapshots 
   back to the first text byte for byte, and one Ctrl+Z to undo the restore.
 
 ## Not covered
-Audio and video embeds past the crash above; drags of tabs between panes (earlier rounds); a mouse paste into the find panel,
+Playing audio and video (this machine cannot; it now says so); drags of tabs between panes (earlier rounds); a mouse paste into the find panel,
 which the input driver cannot do (`test-s1208-sb.mjs` covers it).

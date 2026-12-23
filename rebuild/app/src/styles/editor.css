@@ -554,8 +554,10 @@
   opacity: 0;
   cursor: inherit;
 }
-.cm-search :is(button, label):hover,
-.cm-search-option:has(:checked) {
+/* As strong as the reset above, which kept an option that is on looking off. */
+.cm-editor .cm-panel.cm-search :is(button, label):hover,
+.cm-editor .cm-panel.cm-search .cm-search-option:has(:checked) {
+  color: var(--icon-color-hover);
   background: var(--background-modifier-hover);
 }
 .cm-search-option:has(:focus-visible) {
@@ -612,6 +614,12 @@ sup.cm-footnote-ref a.cm-footnote {
 }
 ::highlight(grove-find-current) {
   background-color: #ff6a0054;
+}
+/* The match is in here, in text the block does not show (a link's target, a property's name in its field). */
+.is-find-current {
+  outline: 2px solid #ff6a00b0;
+  outline-offset: -2px;
+  border-radius: 2px;
 }
 .cm-search-replace {
   display: none;

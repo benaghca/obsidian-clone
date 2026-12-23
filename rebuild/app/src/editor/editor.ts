@@ -14,7 +14,7 @@ import { codeHighlight } from "./codeHighlight";
 import { configExtensions, keepingOddSpaces } from "./config";
 import { type Counts, countsField } from "./counts";
 import { type PdfGate, pdfStartGate } from "./embeds";
-import { clearFindMarks, finding, markFinds } from "./findMarks";
+import { clearFindMarks, finding, markFinds, scrollToFind } from "./findMarks";
 import { indentList, markdownHome } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { type EditorHost, editorHost } from "./host";
@@ -235,7 +235,7 @@ const searchCounter = ViewPlugin.define((view) => {
       const count = panel.querySelector(".cm-search-count")!;
       const at = searchMatchIndex(matches, selection);
       count.textContent = `${at + 1} / ${matches.length}`;
-      markFinds(view, next, matches, matches[at], u.selectionSet);
+      markFinds(view, matches, at);
     });
   }, destroy: () => clearFindMarks(view) };
 });
@@ -290,6 +290,7 @@ export function createNoteState({ doc, host, extensions = [], history: withHisto
       contextMenu,
       clipboard,
       search({ top: true }),
+      EditorView.scrollHandler.of(scrollToFind),
       searchCounter,
       wikilinkCompletion,
       mathHelpers,

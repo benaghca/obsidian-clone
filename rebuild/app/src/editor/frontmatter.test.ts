@@ -1,6 +1,6 @@
 import { Text } from "@codemirror/state";
 import { expect, test } from "vitest";
-import { addLines, addProperty, aliasEdit, asType, type Change, fits, type Frontmatter, type Property, readFrontmatter, removeProperty, renameKey, rewriteProperty, setValue, yamlString } from "./frontmatter";
+import { addLines, addProperty, aliasEdit, asType, type Change, fits, type Frontmatter, type Property, readFrontmatter, removeProperty, renameKey, rewriteProperty, setValue, withItem, withoutItem, yamlString } from "./frontmatter";
 
 const NOTE = `---
 title: Hello world
@@ -223,4 +223,22 @@ test("editing a list keeps its numbers, dates and booleans as they are, and writ
   const fm = read('---\nnums: [1, 2.5, "3"]\nmix:\n  - 7\n  - true\n  - 2026-01-02\n  - words\n---\n');
   expect(setValue(fm, prop(fm, "nums"), ["1", "3", "4"]).insert).toBe('nums:\n  - 1\n  - "3"\n  - "4"');
   expect(setValue(fm, prop(fm, "mix"), ["7", "true", "2026-01-02", "words", "new"]).insert).toBe("mix:\n  - 7\n  - true\n  - 2026-01-02\n  - words\n  - new");
+});
+
+test("two list items that look alike keep their own types, whichever is removed (S1208 TC)", () => {
+  const cases: [string[], string][] = [[['1', '"1"'], "1"], [["true", '"true"'], "true"], [["2026-01-02", "'2026-01-02'"], "2026-01-02"]];
+  const quoted = (raw: string) => (/^['"]/.test(raw) ? JSON.stringify(raw.slice(1, -1)) : raw);
+  for (const [pair, text] of cases) for (const raws of [[...pair, "drop"], [...pair].reverse().concat("drop")]) {
+    for (const note of [`---\nitems: [${raws.join(", ")}]\n---\n`, `---\nitems:\n${raws.map((r) => `  - ${r}`).join("\n")}\n---\n`]) {
+      const fm = read(note), p = prop(fm, "items"), items = p.value as string[];
+      expect(items).toEqual([text, text, "drop"]);
+      const lines = (value: string[]) => setValue(fm, p, value).insert.split("\n").slice(1).map((l) => l.replace("  - ", ""));
+      expect(lines(withoutItem(items, 2)), note).toEqual([quoted(raws[0]), quoted(raws[1])]);
+      expect(lines(withoutItem(items, 0)), note).toEqual([quoted(raws[1]), "drop"]);
+      expect(lines(withoutItem(items, 1)), note).toEqual([quoted(raws[0]), "drop"]);
+      // A new item is text, also one that reads like a number there already.
+      expect(lines(withItem(items, text)), note).toEqual([quoted(raws[0]), quoted(raws[1]), "drop", JSON.stringify(text)]);
+      expect(lines(withoutItem(withoutItem(items, 2), 0)).length, note).toBe(1);
+    }
+  }
 });

@@ -1,13 +1,22 @@
 // Find in a note, inside blocks drawn as widgets (a table, the Properties block, a callout being read).
 // CodeMirror marks matches in the note's lines; a drawn block has none, so stepping through the
-// matches showed nothing there and Replace changed text unseen. The same query runs over the block's
-// drawn text and marks it with the CSS Custom Highlight API, which leaves the block's DOM alone.
+// matches showed nothing there and Replace changed text unseen.
+//
+// A match is marked by its place in the note, never by searching the drawn text again: the drawn text
+// lacks the pipes, brackets and names the source has, so the same query can match other words there.
+// Each run of drawn text knows where it is in the note (render.ts `textSpan`; a property's value is
+// found in its own lines). A match that no drawn text shows is not guessed at: when it is the current
+// one, the cell, property or block it is in is outlined. The marks are the CSS Custom Highlight API's,
+// which leaves the block's own DOM alone.
 
-import type { SearchQuery } from "@codemirror/search";
-import { Text } from "@codemirror/state";
+import type { EditorState, Text as DocText } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
+import { type Frontmatter, frontmatterField } from "./frontmatter";
+import { textSpan } from "./render";
 
 type Match = { from: number; to: number };
+/** A run of drawn text and where it is in the note. */
+type Run = { node: Text; from: number; to: number };
 
 /** Whether the focus is in the note's own find panel: its current match then counts as the caret's place. */
 export function finding(view: EditorView): boolean {
@@ -17,85 +26,259 @@ export function finding(view: EditorView): boolean {
 
 const ALL = "grove-find";
 const CURRENT = "grove-find-current";
-const marked = new WeakMap<EditorView, { all: Range[]; current: Range | null }>();
+const OUTLINED = "is-find-current";
+
+/**
+ * What is marked in one drawn block: `marks[i]` is match `first + i`'s, null where the block does not show it.
+ * `lit` are those given to the browser to draw: the ones on screen and a pane's height around it. WebKit goes
+ * through every one it has for each piece of text it draws, so a big table's thousands made each step slow.
+ */
+interface Marked {
+  runs: Run[];
+  first: number;
+  marks: (StaticRange | null)[];
+  drawn: StaticRange[];
+  lit: Set<StaticRange>;
+}
+interface Marks {
+  matches: readonly Match[];
+  doc: DocText;
+  blocks: Map<Element, Marked>;
+  /** The current match, null when none is or it is not in a drawn block. */
+  at: Match | null;
+  /** Its mark (out of ALL while it is current), or the element outlined for it. */
+  current: StaticRange | null;
+  outlined: Element | null;
+  stop(): void;
+}
+const marked = new WeakMap<EditorView, Marks>();
 
 const registry = (name: string) => {
   let set = CSS.highlights.get(name);
   if (!set) CSS.highlights.set(name, (set = new Highlight()));
   return set;
 };
+const erase = (block: Marked) => {
+  for (const mark of block.lit) registry(ALL).delete(mark);
+  block.lit.clear();
+};
 
 export function clearFindMarks(view: EditorView) {
   const old = marked.get(view);
   if (!old) return;
-  for (const range of old.all) registry(ALL).delete(range);
-  if (old.current) registry(CURRENT).delete(old.current);
+  old.stop();
+  dropCurrent(old);
+  old.blocks.forEach(erase);
   marked.delete(view);
 }
 
-/** Mark the matches in the drawn blocks on screen; `current` is the match the find panel is on. */
-export function markFinds(view: EditorView, query: SearchQuery, matches: readonly Match[], current: Match | undefined, reveal: boolean) {
-  clearFindMarks(view);
-  if (typeof Highlight === "undefined" || !matches.length) return;
-  const all: Range[] = [];
-  let on: Range | null = null;
-  for (const el of view.contentDOM.children) {
+function dropCurrent(marks: Marks) {
+  if (marks.current) {
+    registry(CURRENT).delete(marks.current);
+    for (const block of marks.blocks.values()) if (block.lit.has(marks.current)) registry(ALL).add(marks.current);
+  }
+  marks.outlined?.classList.remove(OUTLINED);
+  marks.current = marks.outlined = null;
+}
+
+/** The first match that ends after `pos` (matches are in order, and apart). */
+function firstAfter(matches: readonly Match[], pos: number) {
+  let lo = 0, hi = matches.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (matches[mid].to > pos) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+/**
+ * Mark the matches in the drawn blocks on screen; `at` is the index of the match the find panel is on (-1: none).
+ * A step to another match only moves the current mark: a block is marked again when the matches change or it is redrawn.
+ */
+export function markFinds(view: EditorView, matches: readonly Match[], at: number) {
+  if (typeof Highlight === "undefined") return;
+  const { state } = view;
+  const old = marked.get(view);
+  const light = () => view.requestMeasure({ key: lightUp, read: () => windows(view), write: lightUp });
+  const marks: Marks = { matches, doc: state.doc, blocks: new Map(), at: null, current: null, outlined: null, stop: old?.stop ?? onScroll(view, light) };
+  if (old) dropCurrent(old);
+  const current = matches[at];
+  let holder: { el: Element; from: number; block: Marked } | null = null;
+  for (const el of matches.length ? view.contentDOM.children : []) {
     if (el.matches(".cm-line, .cm-gap")) continue;
     const { from, to } = view.lineBlockAt(view.posAtDOM(el));
-    const inside = matches.filter((m) => m.from >= from && m.to <= to);
-    if (!inside.length) continue;
-    const drawn = findDrawn(el, query);
-    // Which drawn match is the current one is only known when the block shows each of its matches as
-    // text (not, say, one in a link's hidden target, or a property's name in its field).
-    if (drawn.length === inside.length && current) on = drawn[inside.indexOf(current)] ?? on;
-    all.push(...drawn);
+    const first = firstAfter(matches, from);
+    if (first >= matches.length || matches[first].from >= to) continue;
+    const was = old?.blocks.get(el);
+    // The runs stand while the note's text and the block's own nodes do.
+    const runs = was && old!.doc === state.doc && drawnAs(el, was.runs) ? was.runs : runsOf(view, el);
+    let block = was;
+    if (!was || old!.matches !== matches || runs !== was.runs) {
+      if (was) erase(was);
+      const placed = place(runs, matches, first, to);
+      block = { runs, first, marks: placed, drawn: placed.filter((mark) => !!mark), lit: new Set() };
+    }
+    marks.blocks.set(el, block!);
+    if (current && current.from >= from && current.to <= to) holder = { el, from, block: block! };
   }
-  if (on) all.splice(all.indexOf(on), 1);
-  for (const range of all) registry(ALL).add(range);
-  if (on) registry(CURRENT).add(on);
-  marked.set(view, { all, current: on });
-  // CodeMirror scrolled to the block, which can be taller than the pane.
-  const target = on;
-  if (reveal && target) {
-    view.requestMeasure({
-      key: markFinds,
-      read: () => {
-        const rect = target.getBoundingClientRect();
-        const pane = view.dom.closest(".view-content")?.getBoundingClientRect();
-        return !!pane && (rect.top < pane.top + 80 || rect.bottom > pane.bottom - 40);
-      },
-      write: (away) => away && target.startContainer.parentElement?.scrollIntoView({ block: "center" }),
-    });
+  old?.blocks.forEach((block, el) => !marks.blocks.has(el) && erase(block));
+  marked.set(view, marks);
+  light();
+  if (!holder) return;
+  marks.at = current;
+  const mark = holder.block.marks[at - holder.block.first] ?? null;
+  if (mark) {
+    registry(ALL).delete(mark);
+    registry(CURRENT).add(mark);
+    marks.current = mark;
+  } else {
+    marks.outlined = placeOf(state, holder.el, holder.from, current);
+    marks.outlined.classList.add(OUTLINED);
   }
 }
 
-const APART = "td, th, p, li, div, pre, h1, h2, h3, h4, h5, h6";
+/**
+ * Where to scroll for a match in a drawn block: to its mark or outline. CodeMirror knows only the block, which can
+ * be taller than the pane. For an EditorView.scrollHandler, so it takes the place of CodeMirror's own scroll.
+ */
+export function scrollToFind(view: EditorView, range: Match): boolean {
+  const marks = marked.get(view);
+  const target = marks?.current?.startContainer.parentElement ?? marks?.outlined;
+  const pane = view.dom.closest(".view-content")?.getBoundingClientRect();
+  if (!marks?.at || !target?.isConnected || !pane || marks.doc !== view.state.doc || range.from < marks.at.from || range.to > marks.at.to) return false;
+  const rect = target.getBoundingClientRect();
+  target.scrollIntoView({ block: rect.top < pane.top + 80 || rect.bottom > pane.bottom - 40 ? "center" : "nearest", inline: "nearest" });
+  return true;
+}
 
-/** The query's matches in an element's text, each cell, paragraph or item on a line of its own. */
-function findDrawn(el: Element, query: SearchQuery): Range[] {
-  const parts: { node: globalThis.Text; at: number }[] = [];
-  const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-  let text = "";
-  let box: Element | null = null;
-  for (let node = walk.nextNode() as globalThis.Text | null; node; node = walk.nextNode() as globalThis.Text | null) {
-    const own = node.parentElement!.closest(APART);
-    if (box && own !== box) text += "\n";
-    box = own;
-    parts.push({ node, at: text.length });
-    text += node.data.replace(/\n/g, " ");
-  }
-  const place = (pos: number, end: boolean): [Node, number] => {
-    const part = parts.findLast((p) => (end ? p.at < pos : p.at <= pos)) ?? parts[0];
-    return [part.node, Math.min(pos - part.at, part.node.length)];
+/** Call `fn` whenever the pane (or anything around it) scrolls or changes size; returns a function that stops. */
+function onScroll(view: EditorView, fn: () => void) {
+  const scrolled = (e: Event) => (e.target as Node).contains?.(view.dom) && fn();
+  document.addEventListener("scroll", scrolled, { capture: true, passive: true });
+  window.addEventListener("resize", fn);
+  return () => {
+    document.removeEventListener("scroll", scrolled, { capture: true });
+    window.removeEventListener("resize", fn);
   };
-  const out: Range[] = [];
-  const cursor = query.getCursor(Text.of(text.split("\n")));
-  for (let next = cursor.next(); !next.done; next = cursor.next()) {
-    if (next.value.from === next.value.to) continue;
-    const range = document.createRange();
-    range.setStart(...place(next.value.from, false));
-    range.setEnd(...place(next.value.to, true));
-    out.push(range);
+}
+
+/** For each marked block, which of its drawn matches are on screen or within a pane's height of it. They are in order down the page. */
+function windows(view: EditorView): { block: Marked; from: number; to: number; current: StaticRange | null }[] {
+  const marks = marked.get(view);
+  const pane = (view.dom.closest(".view-content") ?? view.dom).getBoundingClientRect();
+  return [...(marks?.blocks.values() ?? [])].map((block) => {
+    const first = (past: (rect: DOMRect) => boolean) => {
+      let lo = 0, hi = block.drawn.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (past(block.drawn[mid].startContainer.parentElement!.getBoundingClientRect())) hi = mid;
+        else lo = mid + 1;
+      }
+      return lo;
+    };
+    return { block, from: first((r) => r.bottom > pane.top - pane.height), to: first((r) => r.top > pane.bottom + pane.height), current: marks!.current };
+  });
+}
+
+function lightUp(found: ReturnType<typeof windows>) {
+  for (const { block, from, to, current } of found) {
+    const want = new Set(block.drawn.slice(from, to));
+    for (const mark of block.lit) if (!want.has(mark)) registry(ALL).delete(mark);
+    for (const mark of want) if (!block.lit.has(mark) && mark !== current) registry(ALL).add(mark);
+    block.lit = want;
+  }
+}
+
+const textLength = (el: Element) => el.textContent!.length;
+const lengths = new WeakMap<Run[], number>();
+const drawnAs = (el: Element, runs: Run[]) => lengths.get(runs) === textLength(el) && runs.every(({ node, from, to }) => node.isConnected && node.length === to - from);
+
+/** The runs of drawn text in a block that are the note's own text, in its order. */
+function runsOf(view: EditorView, el: Element): Run[] {
+  const starts = new Map<HTMLElement, number>();
+  const start = (dom: HTMLElement) => {
+    let pos = starts.get(dom);
+    if (pos === undefined) starts.set(dom, (pos = view.posAtDOM(dom)));
+    return pos;
+  };
+  const runs: Run[] = [];
+  const fm = view.state.field(frontmatterField, false);
+  if (el.matches(".properties")) {
+    for (const row of fm ? el.querySelectorAll<HTMLElement>(".property[data-key]") : []) propertyRuns(fm!, row, runs);
+  } else {
+    const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let node = walk.nextNode() as Text | null; node; node = walk.nextNode() as Text | null) {
+      const span = textSpan(node, start);
+      if (span) runs.push({ node, from: span.from, to: span.to });
+    }
+  }
+  runs.sort((a, b) => a.from - b.from);
+  lengths.set(runs, textLength(el));
+  return runs;
+}
+
+/** A property's lines in the note, from its name to its last line's end. */
+function propertyLines(fm: Frontmatter, key: string | undefined) {
+  const p = fm.props?.find((q) => q.key === key);
+  if (!p) return null;
+  const last = p.line + p.count - 1;
+  return { p, from: fm.starts[p.line], to: fm.starts[last] + fm.lines[last].length };
+}
+
+/**
+ * A property's drawn values, each found in its lines after the name, in order and as a whole value: `alpha` is not the
+ * start of `alphabet`. One written otherwise (an escape, a link's "Note > Heading") is not found, and has no run.
+ */
+function propertyRuns(fm: Frontmatter, row: HTMLElement, runs: Run[]) {
+  const lines = propertyLines(fm, row.dataset.key);
+  if (!lines) return;
+  const { p, from } = lines;
+  const text = fm.lines.slice(p.line, p.line + p.count).join("\n");
+  const edge = (c: string | undefined) => !c || /[\s"',[\]|:-]/.test(c);
+  // After the name, which may be quoted and hold a colon.
+  let at = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^:]*)[ \t]*:/.exec(text)?.[0].length ?? text.length;
+  const walk = document.createTreeWalker(row.querySelector(".property-value") ?? row, NodeFilter.SHOW_TEXT);
+  for (let node = walk.nextNode() as Text | null; node; node = walk.nextNode() as Text | null) {
+    if (!node.length) continue;
+    let k = text.indexOf(node.data, at);
+    while (k >= 0 && !(edge(text[k - 1]) && edge(text[k + node.length]))) k = text.indexOf(node.data, k + 1);
+    if (k < 0) continue;
+    runs.push({ node, from: from + k, to: from + k + node.length });
+    at = k + node.length;
+  }
+}
+
+/** Each match from `first` up to `end`, as a range of drawn text when its two ends are drawn. One pass over both lists, which are in order. */
+export function place(runs: readonly Run[], matches: readonly Match[], first: number, end: number): (StaticRange | null)[] {
+  const out: (StaticRange | null)[] = [];
+  let r = 0;
+  for (let i = first; i < matches.length && matches[i].from < end; i++) {
+    const m = matches[i];
+    while (r < runs.length && runs[r].to <= m.from) r++;
+    let last = r;
+    while (last < runs.length && runs[last].to < m.to) last++;
+    const a = runs[r], b = runs[last];
+    out.push(m.from < m.to && a && b && a.from <= m.from && b.from < m.to
+      ? new StaticRange({ startContainer: a.node, startOffset: m.from - a.from, endContainer: b.node, endOffset: m.to - b.from })
+      : null);
   }
   return out;
+}
+
+/** The part of a drawn block a match it does not show is in: a table's cell, a property's row, or the block. */
+function placeOf(state: EditorState, el: Element, from: number, m: Match): Element {
+  if (el.matches(".properties")) {
+    const fm = state.field(frontmatterField, false);
+    for (const row of fm ? el.querySelectorAll<HTMLElement>(".property[data-key]") : []) {
+      const lines = propertyLines(fm!, row.dataset.key);
+      if (lines && lines.from <= m.from && m.to <= lines.to) return row;
+    }
+  } else if (el.matches(".cm-table-widget")) {
+    // Where each cell is in the table's text (tables.ts).
+    for (const cell of el.querySelectorAll<HTMLElement>("[data-offset]")) {
+      if (from + Number(cell.dataset.offset) <= m.from && m.to <= from + Number(cell.dataset.end)) return cell;
+    }
+  }
+  return el;
 }

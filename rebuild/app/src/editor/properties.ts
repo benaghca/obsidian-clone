@@ -45,6 +45,8 @@ import {
   sameName,
   setValue,
   STORED_TYPES,
+  withItem,
+  withoutItem,
 } from "./frontmatter";
 import { editorHost, type PropertyHost } from "./host";
 import { readingMode } from "./render";
@@ -595,14 +597,14 @@ class Block {
       const label = h("span", { class: link ? "property-link" : undefined }, link ? (link[2] ?? link[1]) : item);
       if (link) label.addEventListener("click", (e) => host?.openLink(link[1].trim(), e.ctrlKey || e.metaKey ? "tab" : false, this.view));
       const remove = h("span", { class: "property-pill-remove", "aria-label": "Remove" }, icon("x"));
-      remove.addEventListener("click", () => set(items.filter((_, k) => k !== i), "add"));
+      remove.addEventListener("click", () => set(withoutItem(items, i), "add"));
       box.append(h("span", { class: `property-pill${type === "tags" ? " is-tag" : ""}` }, label, remove));
     });
     const commit = () => {
       let item = add.textContent!.trim();
       if (type === "tags") item = item.replace(/^#/, "");
       add.textContent = "";
-      if (item) set([...items, item], "add");
+      if (item) set(withItem(items, item), "add");
     };
     const add = editable("", () => {}, () => {}, () => this.values(key, items), (item) => {
       add.textContent = item.text;
@@ -613,7 +615,7 @@ class Block {
       if (e.key === "Enter" || e.key === ",") {
         e.preventDefault();
         commit();
-      } else if (e.key === "Backspace" && !add.textContent && items.length) set(items.slice(0, -1), "add");
+      } else if (e.key === "Backspace" && !add.textContent && items.length) set(withoutItem(items, items.length - 1), "add");
     });
     add.addEventListener("blur", commit);
     box.append(add);

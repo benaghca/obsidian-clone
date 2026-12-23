@@ -114,6 +114,15 @@ export function stepHistory(tab: Tab, dir: -1 | 1, leaving?: CaretPlace): { entr
   return { entry, place };
 }
 
+/** Take away the next step Back (`dir` -1) or Forward (1), with its caret: its file is gone. */
+export function dropStep(tab: Tab, dir: -1 | 1) {
+  const lists = caretLists(tab);
+  const [steps, places] = dir < 0 ? [tab.back, lists.back] : [tab.forward, lists.forward];
+  // Carets line up with the end of the stack (see `stepHistory`).
+  places.pop();
+  steps.pop();
+}
+
 let links = 0;
 
 /** The other tabs linked with `tab`. */

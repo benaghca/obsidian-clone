@@ -346,9 +346,9 @@ export function yamlString(s: string): string {
 const yamlKey = (key: string) => (/^[^\s#\-?:,[\]{}&*!|>'"%@`][^:]*$/.test(key) && key === key.trim() && !/\s#/.test(key) ? key : JSON.stringify(key));
 
 /** A property's lines as Grove writes them (Obsidian's style: lists as `  - item` lines). */
-export function formatProperty(key: string, type: PropertyType, value: Property["value"], item: (text: string) => string = yamlString): string {
+export function formatProperty(key: string, type: PropertyType, value: Property["value"], item: (text: string, i: number) => string = yamlString): string {
   const k = yamlKey(key);
-  if (Array.isArray(value)) return value.length ? [`${k}:`, ...value.map((v) => `  - ${item(v)}`)].join("\n") : `${k}: []`;
+  if (Array.isArray(value)) return value.length ? [`${k}:`, ...value.map((v, i) => `  - ${item(v, i)}`)].join("\n") : `${k}: []`;
   if (typeof value === "boolean") return `${k}: ${value}`;
   if (value === "") return `${k}:`;
   // Numbers, dates and times are written as typed (the inputs only produce valid ones).
@@ -366,24 +366,45 @@ const lastLineEnd = (fm: Frontmatter, p: Property) => fm.starts[p.line + p.count
 /** The key as written on a property's line (quoted or not). */
 const writtenKey = (fm: Frontmatter, p: Property) => KEY_LINE.exec(fm.lines[p.line])![1];
 
+/** For an edited list, which item of the list it was made from each of its items is (-1: a new one). */
+const cameFrom = new WeakMap<readonly string[], number[]>();
+
+function edited(items: string[], from: number[]): string[] {
+  cameFrom.set(items, from);
+  return items;
+}
+/** `items` without item `i`. The others are remembered as the same items, not only the same text: `[1, "1"]` shows two alike. */
+export const withoutItem = (items: readonly string[], i: number) => edited(items.toSpliced(i, 1), items.map((_, k) => k).toSpliced(i, 1));
+/** `items` with a new item, text, at the end. */
+export const withItem = (items: readonly string[], text: string) => edited([...items, text], [...items.map((_, k) => k), -1]);
+
 /**
- * How a list's items are written when it is edited: a number, date or true/false already in it stays one
- * (`1`, not `"1"`), as in Obsidian. Any other item is text.
+ * How each item of a list's new `value` is written: an item it had already as it was (a number, date or true/false
+ * stays one, as in Obsidian), a new one as text. Without a record of which is which, or when the note's list is no
+ * longer the one it was made from, items with the same text are taken in order.
  */
-function itemWriter(fm: Frontmatter, p: Property): (text: string) => string {
+function itemWriter(fm: Frontmatter, p: Property, value: readonly string[]): (text: string, i: number) => string {
   const inline = KEY_LINE.exec(fm.lines[p.line])?.[2];
-  const own = inline ? flowItems(inline) ?? [] : fm.lines.slice(p.line + 1, p.line + p.count).map((l) => ITEM_LINE.exec(l)?.[2] ?? "");
-  const kept = new Map<string, string>();
-  for (const raw of own) {
-    const s = scalar(raw);
-    if (s && s.kind !== "string" && s.kind !== "null") kept.set(s.text, raw.trim());
+  const written = inline ? flowItems(inline) ?? [inline] : fm.lines.slice(p.line + 1, p.line + p.count).filter((l) => l.trim()).map((l) => ITEM_LINE.exec(l)?.[2] ?? "");
+  const own = written.map((raw) => ({ raw: raw.trim(), s: scalar(raw) })).filter(({ s }) => s?.kind !== "null");
+  let from = cameFrom.get(value);
+  if (!from || value.some((text, i) => from![i] >= 0 && own[from![i]]?.s?.text !== text)) {
+    const used = new Set<number>();
+    from = value.map((text) => {
+      const k = own.findIndex(({ s }, i) => !used.has(i) && s?.text === text);
+      if (k >= 0) used.add(k);
+      return k;
+    });
   }
-  return (text) => kept.get(text) ?? yamlString(text);
+  return (text, i) => {
+    const old = own[from[i]];
+    return old?.s && old.s.kind !== "string" ? old.raw : yamlString(text);
+  };
 }
 
 /** Set a property's value (written as `type`): its lines are replaced, the key kept as written. */
 export function setValue(fm: Frontmatter, p: Property, value: Property["value"], type = p.type): Change {
-  const lines = formatProperty(p.key, type, value, itemWriter(fm, p));
+  const lines = formatProperty(p.key, type, value, Array.isArray(value) ? itemWriter(fm, p, value) : undefined);
   const insert = writtenKey(fm, p) + lines.slice(lines.indexOf(":", yamlKey(p.key).length));
   return { from: fm.starts[p.line], to: lastLineEnd(fm, p), insert };
 }
