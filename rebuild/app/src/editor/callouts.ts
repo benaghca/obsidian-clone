@@ -42,18 +42,20 @@ export function calloutKind(type: string): { icon: IconName; color: string } {
   return { icon: kindIcon, color };
 }
 
-/** The callouts of embedded notes and cards folded or unfolded by a click, by where they are in them. The note's own are kept by their block (`folds`). */
-const toggled = new WeakMap<EditorView, Set<string>>();
-/** While a callout paints its body: where the ones in it keep their folds. */
-let around: { folds: Set<string>; key: string } | null = null;
+/** The callouts of embedded notes and cards folded or unfolded by a click, by the notes they are inside of. The note's own are kept by their block (`folds`). */
+const toggled = new WeakMap<EditorView, Map<string, Set<number>>>();
+/** While a callout paints its body: where the ones in it keep their folds, and where an offset into that body is in the outermost one's text. */
+let around: { folds: Set<number>; at(pos: number): number } | null = null;
 
 export class CalloutWidget extends BlockWidget {
-  /** Which callouts of this block a click folded or unfolded: "" itself, the ones in it by their offsets. blocks.ts hands it on when the block's text changes. */
-  folds = new Set<string>();
+  /** Which callouts of this block a click folded or unfolded, by where they are in its text (0: itself). blocks.ts carries it over a change of the text. */
+  folds = new Set<number>();
   toDOM(view: EditorView) {
     const own = !around && !this.chain.length && this.origin >= 0;
-    const folds = around?.folds ?? (own ? this.folds : kept(toggled, view, () => new Set<string>()));
-    const key = own ? "" : `${around?.key ?? this.chain.join("\n")}/${this.origin}`;
+    const folds = around?.folds ?? (own ? this.folds : kept(kept(toggled, view, () => new Map<string, Set<number>>()), this.chain.join("\n"), () => new Set<number>()));
+    const outer = around;
+    const place = (pos: number) => (own ? pos : outer ? outer.at(this.origin + pos) : this.origin + pos);
+    const key = place(0);
     // Its title and body, and where they are in its text (the PDF gate reads them the same way).
     const { header: found, titleAt, body, bodyAt } = calloutParts(this.text);
     const header = found!;
@@ -75,8 +77,7 @@ export class CalloutWidget extends BlockWidget {
     if (body.trim()) {
       // Its tasks can be ticked: line k of the body is line k + 1 of the callout.
       painted = withCalloutFootnotes(this.text, "body", owner, () => decorate(body, view, this.chain, (line) => this.tick(view, dom, line + 1)), at);
-      const outer = around;
-      around = { folds, key };
+      around = { folds, at: (pos) => place(bodyAt(pos)!) };
       try {
         paintLines(painted, content);
       } finally {

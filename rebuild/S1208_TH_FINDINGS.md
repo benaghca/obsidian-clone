@@ -76,7 +76,7 @@ Was: nothing happened until you clicked elsewhere. Chromium keeps keys pressed i
 ## Fixed: rough spots
 
 12. **Custom task states** (`- [/]`, `- [-]`, `- [>]`) were bullets with the brackets as text. Now a ticked box, not struck through, as in Obsidian. A click unticks it. TD's code again, word for word.
-13. **"Sort by column"** put 100 between 10 and 9. Now 9, 10, 100, as in Obsidian.
+13. **"Sort by column"** put 100 between 10 and 9. Now 9, 10, 100, as in Obsidian. The order is by runs of digits, so 1.2 comes before 1.10 and -2 before -10; decimals and negative numbers were not compared with Obsidian.
 14. **A click on text in a callout** put the caret at the start of the line, and in a nested callout on the wrong line. Now it lands on the character clicked. (Obsidian selects the whole callout.)
 15. **A picture's tab** went on showing the old picture after it changed or was deleted on disk. Now it is read again, or says it is gone.
 
@@ -98,6 +98,9 @@ A 300-row, six-column table in the debug build: Tab 76–103 ms, typing in a cel
 
 ### E. Rough spot: typing within half a second of a table command joins its undo step
 Add a column and type at once: one Ctrl+Z takes back both. Nothing is lost.
+
+### F. Rough spot: a table stays painted as selected
+Steps, in the real app: a note with a table, Ctrl+A, click a table cell, Escape, click text outside the table. The caret is there and the note's selection is right, but the table is still painted as selected. cf9a999f does the same. Found during the review r1 re-check; cause not looked into.
 
 ## Checked, the same as Obsidian
 

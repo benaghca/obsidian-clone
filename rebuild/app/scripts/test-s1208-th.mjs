@@ -15,9 +15,11 @@
 //     such an embed was drawn as a missing file.
 //  9. A recording stopped, and lost its place, when its tab went behind another, or when its embed's line was
 //     scrolled out of what is drawn. A picture tab went on showing a picture that had changed or gone on disk.
+// And from review r1: a menu paste whose clipboard answers after its cell was left; a drag over a cell's text, and the
+// table's "Edit this block" on hover; a nested callout's fold when the text above it changes; one recording embedded twice.
 import { withBrowser, sleep } from './browser.mjs';
 
-await withBrowser(async ({ run, send, open, click: clickAt, press, chord, check }) => {
+await withBrowser(async ({ run, send, open, click: clickAt, move, press, chord, check }) => {
   // With CHECK_SOFT=1 on old code, something to click may not be there: the check after it says so.
   const click = async (target, button) => { if (target) await clickAt(target, button); };
   await send('Browser.grantPermissions', { permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
@@ -125,6 +127,68 @@ await withBrowser(async ({ run, send, open, click: clickAt, press, chord, check 
   check(now.doc.slice(now.from, now.to) === 'rice', `the cell menu's Select all selects the cell's text (${JSON.stringify(now.doc.slice(now.from, now.to))})`);
   await press('Escape');
 
+  // A paste whose clipboard answers late, its cell left by then: "milk" was selected, and "9" is shorter.
+  await run(() => {
+    window.__warned = [];
+    const warn = console.warn;
+    console.warn = (...args) => { __warned.push(args.map(String).join(' ')); warn(...args); };
+    navigator.clipboard.readText = () => new Promise((resolve) => { window.__answer = resolve; });
+  });
+  for (const [where, leave] of [['another cell', () => point('td', '9')], ['the text under the table', () => at('Below', 2)]]) {
+    await open(`TH/Late ${where}.md`, TABLE, 400);
+    await double(await point('td', 'milk'));
+    await click(await point('td', 'milk'), 'right');
+    await sleep(100);
+    await choose('Paste as plain text');
+    await click(await leave());
+    await sleep(100);
+    const asked = await run(() => { const asked = !!window.__answer; __answer?.('late'); window.__answer = null; return asked; });
+    await sleep(200);
+    check(asked && await doc() === TABLE && await run(() => !__warned.length), `a paste answered after a click in ${where} changes nothing (${JSON.stringify(await doc())}, ${await run(() => __warned.join())})`);
+    await typeKeys('7');
+    await sleep(100);
+    check(JSON.stringify((await doc()).replace('7', '')) === JSON.stringify(TABLE) || /\| (97|79) +\|/.test(await doc()), `and typing goes on in ${where} (${JSON.stringify(await doc())})`);
+  }
+  await run(() => { delete navigator.clipboard.readText; });
+
+  // A drag over part of a cell's text, with the button held.
+  await open('TH/Drag.md', TABLE.replace('| milk |', '| oat milk |'), 400);
+  const [dragFrom, dragTo] = [await inText('td', 'oat milk', 0), await inText('td', 'oat milk', 4)];
+  await move(dragFrom);
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...dragFrom, button: 'left', buttons: 1, clickCount: 1 });
+  for (let i = 1; i <= 5; i++) {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: dragFrom.x + (dragTo.x - dragFrom.x) * i / 5, y: dragFrom.y, button: 'left', buttons: 1 });
+    await sleep(30);
+  }
+  now = await editor();
+  const held = now.doc.slice(now.from, now.to);
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...dragTo, button: 'left', clickCount: 1 });
+  await move({ x: dragTo.x + 30, y: dragTo.y });
+  now = await editor();
+  check(held === 'oat ' && now.doc.slice(now.from, now.to) === 'oat ', `a drag over a cell's text selects it, and the release ends it (${JSON.stringify([held, now.doc.slice(now.from, now.to)])})`);
+  const dragged = now.doc;
+  await click(await inText('td', 'oat milk', 1), 'right');
+  await sleep(100);
+  await choose('Cut');
+  check(/\| milk +\| 100 \|/.test(await doc()), `a right-click in it and Cut takes it out (${JSON.stringify(await doc())})`);
+  await chord('z');
+  await sleep(150);
+  check(await doc() === dragged, `and one Ctrl+Z puts it back (${JSON.stringify(await doc())})`);
+  await press('Escape');
+
+  // The table's "Edit this block" shows on hover only, and works.
+  const edit = () => run(() => { const e = document.querySelector('.cm-table-widget > .embed-actions'), r = e?.getBoundingClientRect(); return r && { opacity: getComputedStyle(e).opacity, x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  await move(await at('Below', 2));
+  await sleep(300);
+  const unhovered = await edit();
+  await move(await point('td', 'tea'));
+  await sleep(300);
+  const hovered = await edit();
+  check(unhovered?.opacity === '0' && hovered?.opacity === '1', `"Edit this block" shows when the pointer is on the table, and not before (${unhovered?.opacity}, ${hovered?.opacity})`);
+  await click(hovered);
+  await sleep(200);
+  check(await run(() => !document.querySelector('.cm-table-widget') && document.querySelector('.cm-content').textContent.includes('| ---- |')), 'and a click on it shows the source');
+
   // ---- 3. Sorting a column of numbers.
   await open('TH/Sort.md', TABLE, 400);
   await click(await point('td', '100'), 'right');
@@ -187,6 +251,26 @@ await withBrowser(async ({ run, send, open, click: clickAt, press, chord, check 
   await click(await point('.callout-title-inner', 'Folded'));
   await sleep(100);
   check(JSON.stringify(await shut()) === '[true,false,false]', 'and a click on the title folds it again');
+
+  // Two in one callout, the text above them edited: each keeps its own.
+  await open('TH/Nested.md', 'Top\n\n> [!note] Outer\n> outer text\n>\n> > [!info]- Inner\n> > one\n>\n> > [!tip]- Other\n> > two\n\nEnd\n', 400);
+  await click(await at('Top', 1));
+  await click(await point('.callout-title-inner', 'Inner'));
+  await sleep(100);
+  const opened = JSON.stringify(await shut());
+  await click(await inText('.callout', 'outer text', 5));
+  await typeKeys(' much longer');
+  await click(await at('Top', 1));
+  await sleep(150);
+  check(opened === '[false,false,true]' && (await doc()).includes('> outer much longer text') && JSON.stringify(await shut()) === opened, `text typed in a callout above the ones in it leaves each as it was (${opened}, ${JSON.stringify(await shut())})`);
+  await click(await inText('.callout', 'much longer', 5));
+  for (let i = 0; i < 5; i++) await press('Backspace');
+  await click(await at('Top', 1));
+  await sleep(150);
+  check((await doc()).includes('> outer longer text') && JSON.stringify(await shut()) === opened, `and so does text deleted there (${JSON.stringify(await doc())}, ${JSON.stringify(await shut())})`);
+  await run(() => { const v = ws.view, s = v.state.doc.toString(), from = s.indexOf('> > [!info]'); v.dispatch({ changes: { from, to: s.indexOf('> > [!tip]') } }); });
+  await sleep(200);
+  check(JSON.stringify(await shut()) === '[false,true]', `the open one deleted, the other stays folded (${JSON.stringify(await shut())})`);
 
   // ---- 6. Blocks inserted under a line of text.
   for (const [name, want] of [['Insert horizontal rule', 'One\n\n---\n\nTwo\n'], ['Insert table', 'One\n\n|  |  |\n| --- | --- |\n|  |  |\n\nTwo\n']]) {
@@ -303,6 +387,52 @@ await withBrowser(async ({ run, send, open, click: clickAt, press, chord, check 
   await run(() => { const at = ws.view.state.doc.toString().indexOf('![[Talk'); ws.view.dispatch({ changes: { from: at, to: at + 13, insert: '' } }); });
   await sleep(200);
   check(!(await player()).playing && await run(() => document.querySelectorAll('audio').length === 0), 'and it stops when its embed is taken out');
+
+  // The same recording embedded twice, screens apart: each has its own player.
+  const TWICE = `Top\n\n![[Talk.wav]]\n\n${'A line of notes.\n\n'.repeat(80)}Middle\n\n${'A line of notes.\n\n'.repeat(80)}![[Talk.wav]]\n\nEnd\n`;
+  const show = async (needle) => { await run((needle) => { const v = ws.view, s = v.state.doc.toString(); v.dispatch({ selection: { anchor: needle === 'End' ? s.lastIndexOf('End') : s.indexOf(needle) }, scrollIntoView: true }); }, needle); await sleep(500); };
+  // Each player's state, and whether it is the one drawn in the note now.
+  const both = () => run(() => { const drawn = document.querySelector('.cm-content audio'), of = (el) => el && { playing: !el.paused, at: el.currentTime, drawn: el === drawn }; return { first: of(window.__first), second: of(window.__second), drawn: !!drawn, count: document.querySelectorAll('audio').length }; });
+  const playTwice = async (name) => {
+    await open(name, TWICE, 800);
+    await run(() => { window.__first = window.__second = null; });
+    await click(await playButton('.cm-content audio'));
+    await sleep(300);
+    await run(() => { window.__first = document.querySelector('.cm-content audio'); });
+  };
+  const drop = async (which) => { await run((which) => { const s = ws.view.state.doc.toString(), from = which === 'first' ? s.indexOf('![[Talk') : s.lastIndexOf('![[Talk'); ws.view.dispatch({ changes: { from, to: from + 13 } }); }, which); await sleep(300); };
+  for (const [name, way] of [['by way of the middle', ['Middle', 'End']], ['straight', ['End']]]) {
+    await playTwice(`TH/Twice ${name}.md`);
+    for (const stop of way) await show(stop);
+    const there = await both();
+    check(there.first.playing && !there.first.drawn && there.drawn && there.count === 2, `${name} to the second embed of a recording: it has its own player, and the first plays on (${JSON.stringify(there)})`);
+    for (const stop of [...way].reverse().slice(1)) await show(stop);
+    await show('Top');
+    const back = await both();
+    check(back.first.playing && back.first.drawn && back.first.at > there.first.at && back.count === 1, `and back at the first, its controls are there with it (${JSON.stringify(back)})`);
+  }
+  await show('End');
+  await click(await playButton('.cm-content audio'));
+  await sleep(300);
+  await run(() => { window.__second = document.querySelector('.cm-content audio'); });
+  await show('Top');
+  let two = await both();
+  check(two.first.playing && two.first.drawn && two.second.playing && !two.second.drawn && two.count === 2, `both can play, each at its own embed (${JSON.stringify(two)})`);
+  await drop('first');
+  two = await both();
+  check(!two.first.playing && two.second.playing && !two.drawn && two.count === 1, `the first taken out stops alone (${JSON.stringify(two)})`);
+  await show('End');
+  two = await both();
+  check(two.second.playing && two.second.drawn && two.count === 1, `and the second is still at its place (${JSON.stringify(two)})`);
+  await playTwice('TH/Twice again.md');
+  await show('End');
+  await drop('second');
+  two = await both();
+  check(two.first.playing && !two.first.drawn && two.count === 1, `the second taken out leaves the first playing (${JSON.stringify(two)})`);
+  await show('Top');
+  await drop('first');
+  two = await both();
+  check(!two.first.playing && two.count === 0, `and then the first stops with its own (${JSON.stringify(two)})`);
 
   await run(() => ws.open('TH/shot.png'));
   await sleep(300);

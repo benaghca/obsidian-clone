@@ -24,10 +24,10 @@ The round brief is `rebuild/S1208_TH_TASK.md`. The findings, ranked, with steps 
 | 9 | A player keeps playing behind another tab and when scrolled out of view | `shell/pane.ts`, `editor/embeds.ts` (`Players`), `styles/blocks.css` |
 | 10 | File commands and Rename work on an open picture, player or PDF | `appCommands.ts`, `shell/menus.ts` |
 | 11 | Hotkeys work after a click on a player's controls | `media.ts` (`keepHotkeys`) |
-| 13 | Sort by column sorts numbers as numbers | `editor/tables.ts` |
+| 13 | Sort by column orders runs of digits by value (`Intl.Collator`, `numeric: true`): whole numbers sort right; 1.2 comes before 1.10, and -2 before -10 | `editor/tables.ts` |
 | 15 | A picture's tab follows changes and deletion on disk | `shell/pane.ts` |
 
-Net source change: +353 −130 in 15 files (+223), comments included; about 33 of the added lines are TD's hunks. Tests add +372 −2: 321 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
+Net source change, review r1 included: +462 −173 in 15 files (+289), comments included; about 33 of the added lines are TD's hunks. Tests add +502 −2: 451 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
 
 ## Before and after
 
@@ -49,7 +49,7 @@ Net source change: +353 −130 in 15 files (+223), comments included; about 33 o
 | Test | cf9a999f | Now |
 |------|----------|-----|
 | `format.test.ts`, `internal.test.ts` | 5 fail | pass |
-| `scripts/test-s1208-th.mjs` (real key, click and right-click events in headless Chromium) | 41 checks fail, 7 pass, then the run stops | 48 of 48 pass |
+| `scripts/test-s1208-th.mjs` (real key, click and right-click events in headless Chromium) | 41 checks fail, 7 pass, then the run stops (the 48 checks before review r1) | 69 of 69 pass |
 
 It is registered in `npm test` after `test-s1208-sx`. The old-code runs used a copy of cf9a999f under /tmp.
 
@@ -61,7 +61,7 @@ It is registered in `npm test` after `test-s1208-sx`. The old-code runs used a c
 
 ## Results
 
-The full `npm test` chain and `tsc` were run once at the end, on 28f37692, one part at a time through gheavy and going on past failures: 139 parts, 135 passed. Vitest passed 2393 of 2393 tests in 153 files. The four failures are the ones already known on main:
+These are the results before review r1; its own are below. The full `npm test` chain and `tsc` were run once at the end, on 28f37692, one part at a time through gheavy and going on past failures: 139 parts, 135 passed. Vitest passed 2393 of 2393 tests in 153 files. The four failures are the ones already known on main:
 
 - test-r27a ("status bar is a right-hand cluster")
 - test-r27g ("pills are 13px normal text…")
@@ -73,8 +73,31 @@ Only this file was added after that run. The tracked screenshots it rewrote were
 ## Known gaps
 
 - **A. Enter in Reading view splits a list item or quote and saves it.** This is data loss, and is on main now. The code is TD's and TE's; the findings have the steps and a suggested one-line fix.
-- **B–E:** Enter after a custom task gives a plain bullet (TE); a canvas text card's embed is not updated by a rename (TF); Tab in a 300-row table takes 76–103 ms in the debug build; typing right after a table command shares its undo step.
+- **B–F:** Enter after a custom task gives a plain bullet (TE); a canvas text card's embed is not updated by a rename (TF); Tab in a 300-row table takes 76–103 ms in the debug build; typing right after a table command shares its undo step; a table can stay painted as selected (on main too).
 - **Playback in the real app is untested** (above), and so is 11 on Windows.
+
+## Review r1 fixes
+
+1. **Late menu paste.** The cell editor's dispatch does nothing once its cell was left (`tables.ts`). Before, a paste whose clipboard answered late wrote into the cell clicked meanwhile, or threw when the table had been left. The late text is dropped, not put in the old cell.
+2. **The same recording embedded twice.** A player is now apart from its embed's drawing (`Player` and `Slot` in `embeds.ts`). After each redraw, every playing one is put where its own embed is, by the mapped place in the note. CodeMirror can also give one embed's DOM to an equal one within a single update. A check only where a player is taken back would miss that, so the place is checked after every redraw. Only playing players are tracked: a paused one can still lose its place on scrolling away, as before TH.
+3. **Nested callout folds.** They are kept by their place in the outermost callout's text and mapped through each edit (`keepFolds` in `blocks.ts`, `place` in `callouts.ts`). A deleted callout takes its fold with it.
+4. **Hover and drag.** The browser test now presses, moves with the button held and releases over a cell's text, then does a right-click Cut and an undo. It reads the opacity of the table's "Edit this block" before and during hover, and clicks it.
+5. **Numeric sorting.** The claim is narrowed in the table above and in the findings.
+
+**Tests.** `test-s1208-th.mjs` has 21 new checks. On 8a933df3, 6 of them fail: the late paste (3), the nested folds (2), and the second embed taking the first's player (1). The checks for hover, drag, a straight jump to the second embed and deleting each embed also pass there, so they are coverage, not proof of a fix. On the fixed code:
+
+- `tsc` is clean, and all 69 checks pass.
+- Vitest passes 2393 of 2393.
+- 26 related browser suites pass: tables, callouts, embeds, media, paste, reading, PDF, tabs, canvas cards and the day runs.
+- The full chain was not run again.
+
+**Real app** (this branch's build, private sway):
+
+- A drag over `oat ` in a cell selected it. A right-click kept it, Cut removed it, and one Ctrl+Z brought it back.
+- Paste as plain text from a cell's menu went into that cell.
+- "Edit this block" was hidden until the pointer was on the table, and a click showed the source.
+- With one of two nested callouts opened, text typed above them and undone left one open and the other folded.
+- Not re-checked there: the late paste, since the clipboard can't be delayed by hand, and playback. WebKitGTK still has no `gst-plugins-good` here, so 9 and 11 remain checked in Chromium only.
 
 ## Merging
 

@@ -483,7 +483,10 @@ export class TableWidget extends BlockWidget {
               // The [[ menu's own updates (a late result, closing on blur) change neither text nor caret, and
               // can arrive after the cell was left and `range` cleared: nothing to carry to the note.
               if (!tr.docChanged && !tr.selection) continue;
-              const at = range!.from;
+              // A paste that waited for the clipboard outlives its cell (another one clicked, the table left): it has
+              // no place in the note any more (review r1).
+              if (inner !== cellView || !range) return;
+              const at = range.from;
               const changes: { from: number; to: number; insert: string }[] = [];
               tr.changes.iterChanges((f, t, _f, _t, insert) => changes.push({ from: at + f, to: at + t, insert: insert.toString() }));
               const guard = tr.docChanged ? guardChange(view.state.doc, at, range!.to, tr.startState.doc.toString(), tr.state.doc.toString()) : null;

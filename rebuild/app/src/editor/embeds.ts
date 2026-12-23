@@ -13,7 +13,7 @@
 // or ![[X.base]] / ![[X.base#View]]) is drawn by the app (bases/embed.ts),
 // with `this` as the note it is in.
 
-import { EditorSelection, type EditorState, StateEffect, StateField, type Text, type Transaction } from "@codemirror/state";
+import { EditorSelection, type EditorState, MapMode, StateEffect, StateField, type Text, type Transaction } from "@codemirror/state";
 import { type EditorView, ViewPlugin, type ViewUpdate, type WidgetType } from "@codemirror/view";
 import { DocInput } from "@codemirror/language";
 import { type ChangedRange, NodeType, type SyntaxNodeRef, Tree, TreeBuffer, TreeFragment } from "@lezer/common";
@@ -25,7 +25,7 @@ import { icon } from "../shell/icons";
 import { fileName, noteName } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
 import { splitFrontmatter } from "./frontmatter";
-import { type BaseEmbed, editorHost } from "./host";
+import { type BaseEmbed, editorHost, type EmbedHost } from "./host";
 import { codeFenceMask, headingLabel, headingTarget } from "./headings";
 import { zoomImage } from "./imageZoom";
 import { DrawnWidget, editAt, editButton, isLinkEvent, onDestroy, readingMode, release, render, sourceSpan, widgetAction } from "./render";
@@ -133,62 +133,113 @@ export const embedStopped = (path: string, top: string | null, chain: readonly s
   chain.length + 1 >= MAX_DEPTH || path === top || chain.includes(path);
 
 
-interface Playing {
-  /** What its embed draws from: the same embed drawn again has the same. */
+/** An audio or video element with what it holds. It is in a slot, or waits out of sight for its own to be drawn again. */
+interface Player {
+  dom: HTMLElement;
+  slot: Slot | null;
+  stop(): void;
+}
+/** An embed as drawn, with the player shown in it. */
+interface Slot {
+  dom: HTMLElement;
+  /** What the embed draws from, and its length in the note. */
   key: string;
-  /** Its embed's place in the note, and what is written there. */
+  length: number;
+  player: Player;
+  make(): Player;
+}
+/** Where a playing player's embed is in the note, and what is written there. */
+interface Playing {
+  key: string;
   at: number;
   source: string;
-  stop(): void;
-  /** Its embed is not drawn now. */
-  out: boolean;
 }
 /**
  * The embeds' players that are playing. A recording stopped, and lost its place, once the notes typed under it (or a
  * scroll) took its line out of what CodeMirror draws (S1208 TH). Such a player waits out of sight in the editor for
  * its embed to be drawn again, and goes when it ends, when its embed is taken out or edited, and with the note.
+ * The same file can be embedded twice, and CodeMirror gives one embed's DOM to another like it, so after each
+ * drawing every playing player is put where its own embed is (review r1).
  */
 class Players {
-  readonly playing = new Map<HTMLElement, Playing>();
+  readonly slots = new Set<Slot>();
+  readonly playing = new Map<Player, Playing>();
   constructor(readonly view: EditorView) {}
-  private there = (p: Playing) => this.view.state.sliceDoc(p.at, p.at + p.source.length) === p.source;
-  /** `dom` is no longer drawn: whether its player waits for it. */
-  keep(dom: HTMLElement) {
-    const p = this.playing.get(dom);
-    if (!p || !this.there(p)) return false;
-    p.out = true;
-    dom.style.display = "none";
-    this.view.dom.append(dom);
-    return true;
+  private there = (p: Playing) => p.at >= 0 && this.view.state.sliceDoc(p.at, p.at + p.source.length) === p.source;
+  private spanOf = (slot: Slot) => sourceSpan(this.view, slot.dom, slot.length);
+  add(slot: Slot) {
+    this.slots.add(slot);
+    // A callout's or a table's text is painted apart from the editor's own drawing.
+    if (this.playing.size) queueMicrotask(() => this.settle());
   }
-  /** The waiting player of an embed drawn again. */
-  take(key: string) {
-    for (const [dom, p] of this.playing) {
-      if (!p.out || p.key !== key) continue;
-      p.out = false;
-      dom.style.display = "";
-      return dom;
+  /** Its embed is no longer drawn. */
+  remove(slot: Slot) {
+    this.slots.delete(slot);
+    const p = this.playing.get(slot.player);
+    if (p && this.there(p)) this.wait(slot.player);
+    else this.end(slot.player);
+  }
+  play(player: Player) {
+    const span = player.slot && this.spanOf(player.slot);
+    if (span) this.playing.set(player, { key: player.slot!.key, at: span.from, source: this.view.state.sliceDoc(span.from, span.to) });
+  }
+  /** It stopped playing: one that waits is not needed any more. */
+  paused(player: Player) {
+    if (this.playing.delete(player) && !player.slot) this.end(player);
+  }
+  private wait(player: Player) {
+    player.slot = null;
+    player.dom.hidden = true;
+    this.view.dom.append(player.dom);
+  }
+  private end(player: Player) {
+    this.playing.delete(player);
+    player.dom.remove();
+    player.stop();
+  }
+  private settle() {
+    for (const [player, p] of [...this.playing]) {
+      const from = player.slot;
+      const there = this.there(p);
+      const now = from && this.spanOf(from);
+      if (there && from && (!now || now.from === p.at)) continue;
+      const to = there ? [...this.slots].find((s) => s.key === p.key && this.spanOf(s)?.from === p.at) : undefined;
+      if (to) {
+        const other = to.player;
+        fill(to, player);
+        if (from) fill(from, other);
+        else if (this.playing.has(other)) this.wait(other);
+        else this.end(other);
+      } else {
+        if (there) this.wait(player);
+        else this.end(player);
+        if (from) fill(from, from.make());
+      }
     }
-    return null;
-  }
-  /** It stopped playing. */
-  end(dom: HTMLElement) {
-    const p = this.playing.get(dom);
-    this.playing.delete(dom);
-    if (!p?.out) return;
-    dom.remove();
-    p.stop();
   }
   update(u: ViewUpdate) {
     if (!u.docChanged) return;
-    for (const [dom, p] of [...this.playing]) {
-      p.at = u.changes.mapPos(p.at, 1);
-      if (p.out && !this.there(p)) this.end(dom);
+    for (const [player, p] of [...this.playing]) {
+      p.at = p.at < 0 ? -1 : u.changes.mapPos(p.at, 1, MapMode.TrackAfter) ?? -1;
+      if (!player.slot && !this.there(p)) this.end(player);
     }
   }
-  destroy() {
-    for (const dom of [...this.playing.keys()]) this.end(dom);
+  docViewUpdate() {
+    if (this.playing.size) this.settle();
   }
+  destroy() {
+    for (const player of [...this.playing.keys()]) {
+      this.playing.delete(player);
+      if (!player.slot) this.end(player);
+    }
+  }
+}
+/** Show `player` in `slot`. Moved in one go, a playing one plays on. */
+function fill(slot: Slot, player: Player) {
+  slot.player = player;
+  player.slot = slot;
+  player.dom.hidden = false;
+  slot.dom.prepend(player.dom);
 }
 const players = ViewPlugin.fromClass(Players);
 
@@ -326,9 +377,6 @@ export class ImageWidget extends DrawnWidget {
   }
 }
 
-/** What a player's DOM does when its embed is no longer drawn. */
-const leaving = new WeakMap<HTMLElement, () => void>();
-
 /** An audio or video embed: a player, not a note. Clicks stay on the controls. */
 export class MediaWidget extends DrawnWidget {
   constructor(
@@ -350,21 +398,9 @@ export class MediaWidget extends DrawnWidget {
     const { path, size, kind } = this;
     if (!path || !host) return missingBox(`“${this.src}” could not be found.`);
     if (!canPlayMedia()) return missingBox(`${fileName(path)}: ${NO_PLAYER}`);
-    const key = JSON.stringify(this);
-    const waiting = view.plugin(players)?.take(key);
-    if (waiting) {
-      onDestroy(waiting, leaving.get(waiting)!);
-      return waiting;
-    }
-    const el = document.createElement(kind);
-    el.controls = true;
-    el.preload = "metadata";
-    keepHotkeys(el);
-    if (el instanceof HTMLVideoElement) el.playsInline = true;
-    if (size.width) el.style.width = `${size.width}px`;
-    if (kind === "video" && size.height && el instanceof HTMLVideoElement) el.height = size.height;
+    const all = view.plugin(players);
     const actions = editButton();
-    const dom = h("span", { class: `internal-embed block-embed media-embed is-${kind}` }, el, actions);
+    const dom = h("span", { class: `internal-embed block-embed media-embed is-${kind}` }, actions);
     actions.addEventListener("mousedown", (e) => {
       e.preventDefault();
       const at = view.posAtDOM(dom);
@@ -372,51 +408,65 @@ export class MediaWidget extends DrawnWidget {
       view.dispatch({ selection: EditorSelection.range(from, from + this.src.length), effects: editEmbed.of(at) });
       view.focus();
     });
-    let held: ReturnType<typeof host.media> | null = null;
-    let started = false;
-    const fail = (text: string) => {
-      if (held) dom.replaceChildren(text);
-    };
-    const load = () => {
-      started = false;
-      el.pause();
-      el.removeAttribute("src");
-      el.load();
-      held?.release();
-      if (el.parentElement !== dom) dom.replaceChildren(el, actions);
-      const mine = (held = host.media(path));
-      mine.url.then(
-        (url) => {
-          if (held !== mine) return;
-          started = true;
-          el.src = url;
-          dom.classList.add("is-loaded");
-        },
-        (err) => held === mine && fail(mediaFailText(err, kind)),
-      );
-    };
-    el.addEventListener("error", () => {
-      if (held && started) fail(MEDIA_PLAY_FAIL);
-    });
-    load();
-    const unwatch = host.watch(path, load);
-    const stop = () => {
+    const make = () => mediaPlayer(host, path, kind, size, all);
+    const slot: Slot = { dom, key: JSON.stringify(this), length: this.length, player: make(), make };
+    fill(slot, slot.player);
+    all?.add(slot);
+    onDestroy(dom, () => (all ? all.remove(slot) : slot.player.stop()));
+    return dom;
+  }
+}
+
+function mediaPlayer(host: EmbedHost, path: string, kind: "audio" | "video", size: EmbedSize, all: Players | null): Player {
+  const el = document.createElement(kind);
+  el.controls = true;
+  el.preload = "metadata";
+  keepHotkeys(el);
+  if (el instanceof HTMLVideoElement) el.playsInline = true;
+  if (size.width) el.style.width = `${size.width}px`;
+  if (size.height && el instanceof HTMLVideoElement) el.height = size.height;
+  const dom = h("span", { class: "media-player" }, el);
+  let held: ReturnType<EmbedHost["media"]> | null = null;
+  let started = false;
+  const fail = (text: string) => {
+    if (held) dom.replaceChildren(text);
+  };
+  const load = () => {
+    started = false;
+    el.pause();
+    el.removeAttribute("src");
+    el.load();
+    held?.release();
+    if (el.parentElement !== dom) dom.replaceChildren(el);
+    const mine = (held = host.media(path));
+    mine.url.then(
+      (url) => {
+        if (held !== mine) return;
+        started = true;
+        el.src = url;
+      },
+      (err) => held === mine && fail(mediaFailText(err, kind)),
+    );
+  };
+  el.addEventListener("error", () => {
+    if (held && started) fail(MEDIA_PLAY_FAIL);
+  });
+  load();
+  const unwatch = host.watch(path, load);
+  const player: Player = {
+    dom,
+    slot: null,
+    stop() {
       unwatch();
       el.pause();
       el.removeAttribute("src");
       held?.release();
       held = null;
-    };
-    const all = view.plugin(players);
-    el.addEventListener("play", () => {
-      const span = sourceSpan(view, dom, this.length);
-      if (span) all?.playing.set(dom, { key, at: span.from, source: view.state.sliceDoc(span.from, span.to), stop, out: false });
-    });
-    el.addEventListener("pause", () => all?.end(dom));
-    leaving.set(dom, () => void (all?.keep(dom) || stop()));
-    onDestroy(dom, leaving.get(dom)!);
-    return dom;
-  }
+    },
+  };
+  el.addEventListener("play", () => all?.play(player));
+  el.addEventListener("pause", () => all?.paused(player));
+  return player;
 }
 
 type Span = { from: number; to: number };
