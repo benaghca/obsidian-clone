@@ -64,6 +64,8 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
   let finished = false;
   let listed: ListedFile[] = [];
   let noteTotal = 0;
+  /** How many notes the pages read so far held: where the next page starts. */
+  let notesRead = 0;
   let revTotal = 0;
   let session: RecoverySession = createSession(vault);
   let diffLines: { kind: "same" | "add" | "del"; text: string }[] | null = null;
@@ -100,7 +102,7 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
     fileSelect.replaceChildren(...view.files.map((file) => h("option", { value: file.path }, file.label)));
     if (view.selected) fileSelect.value = view.selected;
     fileSelect.hidden = view.files.length === 0;
-    moreFiles.hidden = listed.length >= noteTotal;
+    moreFiles.hidden = notesRead >= noteTotal;
     snapList.replaceChildren(
       ...view.snapshots.map((snap) => {
         const row = h("button", { type: "button", class: snap.id === view.selectedId ? "is-active" : "", role: "option" }, snap.label);
@@ -179,6 +181,7 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
   function rememberNotes(page: RecoveryPage, append: boolean) {
     noteTotal = page.note_total;
     if (!append) listed = [];
+    notesRead = page.note_offset + page.notes.length;
     for (const note of page.notes) {
       if (!listed.some((file) => file.path === note.path)) listed.push({ path: note.path, snapshots: [] });
     }
@@ -197,10 +200,20 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
     if (finished) return;
     rememberNotes(page, offset > 0);
     if (!session.path) {
+      await listActive();
+      if (finished) return;
       const path = pickFile(listed.map((file) => file.path), ws.active.path);
       if (path) session = selectPath(session, path, null);
     }
     paint();
+  }
+
+  /** The open note comes first when it has snapshots but is past the first page (they go by path): the dialog opens on it. */
+  async function listActive() {
+    const path = ws.active.path;
+    if (!path || notesRead >= noteTotal || listed.some((file) => file.path === path)) return;
+    const page = await api.listSnapshots({ vault, noteOffset: 0, noteLimit: 1, path, revisionOffset: 0, revisionLimit: 1 });
+    if (page.revision_total && !listed.some((file) => file.path === path)) listed.unshift({ path, snapshots: [] });
   }
 
   async function loadRevisions(path: string, offset: number) {
@@ -232,7 +245,7 @@ export async function openFileRecovery(ws: Workspace): Promise<void> {
     void loadRevisions(path, 0);
   });
   moreFiles.addEventListener("click", () => {
-    void loadNotes(listed.length).catch((err) => {
+    void loadNotes(notesRead).catch((err) => {
       if (!finished) status.textContent = `Couldn't load snapshots. ${err}`;
     });
   });

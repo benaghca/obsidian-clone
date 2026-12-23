@@ -29,10 +29,11 @@ import { icon } from "../shell/icons";
 import { DrawingEmbedWidget } from "../drawing/embed";
 import { mediaKind } from "../media";
 import { BaseWidget, editingEmbed, embedSize, IMAGE_EXT, ImageWidget, MediaWidget, NoteEmbedWidget, PdfWidget, pdfEmbedFile } from "./embeds";
+import { finding } from "./findMarks";
 import { type HighlightColor, highlightColor } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
-import { markdownURL } from "../links/internal";
+import { markdownDest } from "../links/internal";
 import { footnoteDecorations, footnotesField } from "./footnoteView";
 import { tableSource } from "./tables";
 import { MathWidget } from "./math";
@@ -280,7 +281,9 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const visible = { from: Math.max(from, bodyFrom), to };
     // Reading view's I-beam span, in Live Preview too (unstyled there): the lines keep one
     // shape in both views, so Ctrl+E redraws no embed, image or formula inside them.
-    mark("cm-reading-text", visible.from, visible.to);
+    // It stops short of the line break before a drawn block: ending where the block starts, a viewport
+    // that moved had CodeMirror build the block again (a big table, twice for each step of Find).
+    mark("cm-reading-text", visible.from, doc.lineAt(visible.to).from === visible.to ? visible.to - 1 : visible.to);
     if (reading) decos.push(...rhythm(state, visible.from, visible.to, bodyFrom, own ? "lines" : "classes"));
     const lineClass = (cls: string, from: number, to: number) => {
       const start = Math.max(from, visible.from);
@@ -448,7 +451,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     if (marks.length < 2) return;
     const textFrom = marks[0].to;
     const textTo = marks[1].from;
-    const href = url ? markdownURL(doc.sliceString(url.from, url.to)) : undefined;
+    const href = url ? markdownDest(doc.sliceString(url.from, url.to)) : undefined;
     // A lone `[^label]` is a footnote reference, never a link. A resolved one is drawn by the
     // footnotes; one with no definition here (a section embed's, defined outside the section) is
     // text, as Obsidian shows it. A reference link, `[^text][label]`, is still a link.
@@ -478,7 +481,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const url = node.getChild("URL");
     const marks = node.getChildren("LinkMark");
     if (!url || marks.length < 2) return;
-    const raw = doc.sliceString(url.from, url.to), href = markdownURL(raw);
+    const raw = doc.sliceString(url.from, url.to), href = markdownDest(raw);
     const alt = doc.sliceString(marks[0].to, marks[1].from);
     if (isRemoteUrl(href)) {
       const line = doc.lineAt(node.from);
@@ -659,7 +662,7 @@ paintWith((state) => codeMarks(state, [{ from: 0, to: state.doc.length }]));
 const pointerUp = StateEffect.define<null>();
 
 /** Markup comes back around the selection in the focused editor, never in Reading view. */
-const revealAround = (view: EditorView) => (view.state.facet(readingMode) || !view.hasFocus ? [] : view.state.selection.ranges);
+const revealAround = (view: EditorView) => (view.state.facet(readingMode) || !(view.hasFocus || finding(view)) ? [] : view.state.selection.ranges);
 
 /** A press at the left edge of newly revealed bold text belongs after its hidden opening marks. */
 function strongTextStart(state: EditorState, pos: number, revealed: readonly { from: number; to: number }[]) {

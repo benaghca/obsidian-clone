@@ -385,7 +385,14 @@ test("a rendered embed keeps the line after a definition and the list at the end
   globalThis.Element = DomElement as unknown as typeof Element;
   globalThis.HTMLElement = DomHTMLElement as unknown as typeof HTMLElement;
   globalThis.HTMLInputElement = DomInput as unknown as typeof HTMLInputElement;
-  globalThis.document = { createElement: (tag: string) => new El(tag) } as unknown as Document;
+  globalThis.document = {
+    createElement: (tag: string) => new El(tag),
+    createTextNode: (text: string) => {
+      const node = new El("#text");
+      node.append(text);
+      return node;
+    },
+  } as unknown as Document;
   const paint = (text: string) => {
     const state = EditorState.create({ doc: text, extensions: [markdownSyntax, footnotesField, readingMode.of(true)] });
     const host = { state: EditorState.create({ doc: "host\n" }) } as EditorView;

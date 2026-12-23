@@ -11,6 +11,7 @@ test("hover targets preserve headings, blocks and missing notes at every link ch
     ["[[Note#Heading|alias]]", "Note#Heading"],
     ["[[Note#^block]]", "Note#^block"],
     ["[label](./Note.md#Heading)", "./Note.md#Heading"],
+    ["[label](<Note.md#Two words>)", "Note.md#Two words"],
     ["[[Missing]]", "Missing"],
   ]) {
     const state = EditorState.create({ doc, extensions: markdownSyntax });
