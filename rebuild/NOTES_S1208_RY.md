@@ -2072,3 +2072,23 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - The fifth, `test-canvas-cards`, failed once at "Six on-screen link cards load a frame", the load-timing flake in the SQ, SN and SY notes. Alone, it passed 5 of 5 here and 5 of 5 on e9578448.
 - The storage failures were driven in unit tests only. No test covers the `propOf` change in cards, Kanban or copied results with a mixed-case name.
 - Screenshots the runs rewrote were restored.
+
+## Review int2 fix and merge of main cf9a999f (S1208 SX) (Codex, 15169462: FAIL)
+
+**Merge (`32dd18ea`):** one conflict, the test list in `package.json`: main's list, with `test-s1208-sx.mjs`, plus `test-s1208-ry.mjs`.
+
+**Blocker, a dotted property written to another one.** int1's `propOf` takes a column's ID and strips its `note.`. `cells.ts` gave it a name already stripped, so the column `note.note.due` (the property `note.due`) wrote to `due`, or added a second `note.due` when there was no `due`.
+
+**What changed (`bases/model.ts`, `bases/cells.ts`):** `propNamed` finds a property by its literal name (exact spelling first, then `sameName`). A cell's write, its retries and the list refresh use it. `propOf` is `propNamed` on a column's ID, stripped once, and only display uses it.
+
+**Tests:**
+- `test-s1208-ry.mjs` (5 new, table to file): 15 typed in a `note.note.rydot` cell of notes with `note.rydot` and `rydot`, with `note.rydot` only, and both again as `Note.Rydot`. Also two items added in a row to `note.rylist` beside `rylist`, the second onto the list drawn again after the first.
+- `cells.test.ts` (2 new): the same four notes through `writeCell`.
+- Two mutants (the name stripped again in the write, and in the refresh) each fail. The refresh one fails only in the browser script. The earlier rounds' mutants were not rerun.
+
+**Full run on the merged tree:** tsc, `test-s1208-ry.mjs` (58 checks), `audit:offline` and `real-app-date.sh` (133 checks, `/tmp/grove-s1208-ry-app.jkndL9`) pass.
+- **`vitest run`:** 155 files, 2581 tests. The first run had one failure: `drawing/scene.test.ts` parsed 5,000 elements in 25.35 ms against its 25 ms ceiling, in code this round doesn't touch. The second whole run, in the chain, passed.
+- Of the 153 test and posttest commands, four fail, all already known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
+- **A first real-app run was void** (15 checks failed, `/tmp/grove-s1208-ry-app.JMFCH8`). From `Zoomoutminute` to the end, the pointer helper received exactly every other command, by its log against a good run's, so clicks never reached the app. That fits a second process reading the script's FIFO; which one is unknown. The run counted above used the same source and script.
+- The review's nit stands: no check times how soon a menu opens on hover.
+- Screenshots the runs rewrote were restored.

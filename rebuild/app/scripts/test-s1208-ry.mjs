@@ -541,6 +541,56 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     check(shown === '2026-12-02' && file === '---\nRyday: 2026-12-15\n---\nCased\n', `15 typed in a Base's ryday cell for a note with Ryday: that property is written (shown: ${shown}, file: ${JSON.stringify(file)})`);
   }
 
+  // Integration review int2: a name with `note.` in it. The column `note.note.rydot` is the property `note.rydot`,
+  // never `rydot`: from the table to the note's file, with both there and with only `note.rydot`, in either case.
+  {
+    const dates = [['Both', 'note.rydot', true], ['Only', 'note.rydot', false], ['CasedBoth', 'Note.Rydot', true], ['CasedOnly', 'Note.Rydot', false]];
+    const text = (name, both, day) => `---\n${name}: 2026-12-${day}\n${both ? 'rydot: 2026-12-20\n' : ''}---\nDotted\n`;
+    const list = (items) => `---\nnote.rylist:\n${items.map((item) => `  - ${item}\n`).join('')}rylist:\n  - z\n---\nDotted\n`;
+    await run(async (files) => {
+      const { api } = await import('/src/api.ts');
+      for (const [path, text] of files) await api.createNote(path, text);
+      await ws.vault.refreshFiles();
+      await ws.open('RYD/Dotted.base', { where: 'tab' });
+    }, [
+      ...dates.map(([file, name, both]) => [`RYD/${file}.md`, text(name, both, '02')]),
+      ['RYD/List.md', list(['a'])],
+      ['RYD/Dotted.base', 'filters:\n  and:\n    - file.inFolder("RYD")\n    - file.ext == "md"\nviews:\n  - type: table\n    name: Table\n    order:\n      - file.name\n      - note.note.rydot\n      - note.note.rylist\n'],
+    ]);
+    const cell = (file, key) => `.bases-table tr[data-path="RYD/${file}.md"] td[data-property="note.note.${key}"]`;
+    const there = async (selector) => { for (let i = 0; i < 60 && !(await run((selector) => !!document.querySelector(selector), selector)); i++) await sleep(50); };
+    const file = (path) => run(async (path) => { const { api } = await import('/src/api.ts'); return api.readNote(path); }, path);
+    const becomes = async (path, want) => { for (let i = 0; i < 60 && (await file(path)) !== want; i++) await sleep(50); return file(path); };
+    for (const [name, key, both] of dates) {
+      const input = `${cell(name, 'rydot')} input[type="date"]`;
+      await there(input);
+      const shown = await run((selector) => document.querySelector(selector)?.value ?? null, input);
+      if (shown !== null) {
+        const r = await rect(input);
+        await tap({ x: r.x + 52, y: r.y + r.h / 2 });
+        await type('15');
+        await tap({ x: 900, y: 600 });
+      }
+      const got = await becomes(`RYD/${name}.md`, text(key, both, '15'));
+      check(shown === '2026-12-02' && got === text(key, both, '15'),
+        `15 typed in a note.note.rydot cell of a note with ${key}${both ? ' and rydot' : ' only'}: ${key} is written, nothing else (shown: ${shown}, file: ${JSON.stringify(got)})`);
+    }
+    // Two items added without leaving the cell: the second goes onto the list drawn again after the first.
+    const add = `${cell('List', 'rylist')} [data-part="add"]`;
+    await there(add);
+    const r = await rect(add);
+    await tap({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
+    await type('b');
+    await press('Enter');
+    await becomes('RYD/List.md', list(['a', 'b']));
+    await sleep(150);
+    await type('c');
+    await press('Enter');
+    const got = await becomes('RYD/List.md', list(['a', 'b', 'c']));
+    await tap({ x: 900, y: 600 });
+    check(got === list(['a', 'b', 'c']), `b, then c added in a note.note.rylist cell of a note that also has rylist: both in note.rylist (file: ${JSON.stringify(got)})`);
+  }
+
   // Review r23: dates in a Base's table (RY bases).
   {
     const base = 'filters:\n  and:\n    - file.inFolder("RYB")\nviews:\n  - type: table\n    name: Table\n    order:\n      - file.name\n      - due\n      - file.mtime\n      - done\n';

@@ -9,7 +9,7 @@ import { propertyValue } from "../editor/properties";
 import { h } from "../shell/dom";
 import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
-import { noteKey, propOf } from "./model";
+import { noteKey, propNamed } from "./model";
 
 /**
  * Where a cell's write goes: the vault it was accepted in, and its note's path, which follows a move of
@@ -91,7 +91,7 @@ async function settledAt(target: CellTarget): Promise<void> {
   }
 }
 
-/** Write one cell's value into its note, in turn with the note's other cell writes. */
+/** Write one cell's value into its note, in turn with the note's other cell writes. `key` is the property's name, not a column's ID. */
 export function writeCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"]): Promise<void> {
   const at = turnKey(target.vault, target.path);
   const run = (turns.get(at) ?? Promise.resolve()).then(() => setCell(ws, target, key, type, value));
@@ -162,7 +162,7 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
     const fm = readFrontmatter(doc);
     if (fm && !fm.props) throw Error("This note's frontmatter cannot be edited safely");
     // In any case: `due` added beside `Due` would make the note's properties unreadable. Its spelling stays.
-    const p = propOf(fm?.props, key);
+    const p = propNamed(fm?.props, key);
     if (same(p, type, value)) return;
     const now = JSON.stringify(p ? [p.type, p.value] : null);
     if (first === undefined) first = now;
@@ -241,6 +241,7 @@ function linkedText(ws: Workspace, group: Group, from: string, box: HTMLElement)
 }
 
 export function cellEditor(ws: Workspace, group: Group, path: string, key: string, kind: PropertyType, prop: Property | undefined, changed: () => void, error: (e: unknown) => void) {
+  // The column's ID gives the property's name once, here: what is written is that name as it is.
   key = noteKey(key);
   const p: Property = prop ?? { key, type: kind, value: ["tags", "list", "aliases"].includes(kind) ? [] : kind === "checkbox" ? false : "", line: 0, count: 0 };
   const type = fits(p, kind) ? kind : p.type;
@@ -252,7 +253,7 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
     writing = commitCell(ws, path, key, type, next, writing, async (target) => {
       if (part === "add" && el.isConnected) {
         const doc = ws.editors.doc(target.path) ?? Text.of((await noteStart(target)).text.split("\n"));
-        const latest = propOf(readFrontmatter(doc)?.props, key);
+        const latest = propNamed(readFrontmatter(doc)?.props, key);
         if (latest) {
           const focused = el.contains(document.activeElement); value = latest.value;
           el.replaceChildren(...propertyValue(view, { ...latest, type }, commit).childNodes);

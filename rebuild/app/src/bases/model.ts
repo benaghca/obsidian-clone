@@ -15,11 +15,12 @@ export function baseNoteFiles(files: readonly FileEntry[], excluded: (path: stri
 const FILE_LABELS: Record<string, string> = {"file.name":"file name", "file.basename":"basename", "file.ctime":"created time", "file.mtime":"modified time", "file.ext":"file extension", "file.folder":"folder", "file.path":"file path", "file.size":"file size", "file.tags":"file tags"};
 export const propertyId = (key: string) => /^(file|formula)\./.test(key) ? key : `note.${noteKey(key)}`;
 export const noteKey = (key: string) => key.replace(/^note\./, "");
-/** A note's property for a column: names ignore case, as the Properties block's do; the one spelled as the column first. */
-export function propOf(props: readonly Property[] | null | undefined, key: string): Property | undefined {
-  const name = noteKey(key);
+/** A note's property by its own name, taken literally (`note.due` is a name too): in any case, as the Properties block's are; this spelling first. */
+export function propNamed(props: readonly Property[] | null | undefined, name: string): Property | undefined {
   return props?.find(p => p.key === name) ?? props?.find(p => sameName(p.key, name));
 }
+/** A note's property for a column's ID, whose `note.` isn't part of the name. Never for a name: `note.due` would find `due`. */
+export const propOf = (props: readonly Property[] | null | undefined, id: string) => propNamed(props, noteKey(id));
 export const ROW_HEIGHTS:Record<string,number> = {"":30,medium:60,tall:120,extra:240};
 const canonicalKeys = new Map<string, string>();
 const canonical = (key: string) => {

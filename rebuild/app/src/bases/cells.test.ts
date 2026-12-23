@@ -600,6 +600,17 @@ test("a date cell of a column `due` in a note that has `Due`: that property is c
   expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A.").replace("due: 2026-12-02", "Due: 2026-12-15"));
 });
 
+for (const name of ["note.due", "Note.Due"]) {
+  test(`a cell write to the property \`note.due\` of a note with \`${name}\`, with \`due\` beside it and without: that one is changed, never \`due\`, none added`, async () => {
+    for (const other of ["due: 2026-12-20\n", ""]) {
+      const text = (day: string) => `---\n${name}: 2026-12-${day}\n${other}---\nBody of A.\n`;
+      put(A, "Pair.md", text("02"));
+      await writeCell(ws, cellTarget("Pair.md"), "note.due", "date", "2026-12-15");
+      expect(disks[A].get("Pair.md")).toBe(text("15"));
+    }
+  });
+}
+
 test("another window adds `Due` between the read and the write of a `due` cell whose note had neither: the conflict is reported, theirs kept", async () => {
   put(A, "Pair.md", "---\ndone: false\n---\nBody of A.\n");
   const release = holdNextRead();
