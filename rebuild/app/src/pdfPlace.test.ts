@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
-import { pdfPlace, showPdf } from "./pdfFrame";
+import { showPdf } from "./pdfFrame";
+import { pdfAt, pdfPlace } from "./pdfPlace";
 
 test("a PDF link's page and an embed's height, as Obsidian writes them (S1208 TG)", () => {
   expect(pdfPlace("Manual.pdf#page=5")).toEqual({ page: 5, height: undefined });
@@ -11,9 +12,9 @@ test("a PDF link's page and an embed's height, as Obsidian writes them (S1208 TG
 
 test("the frame goes to a page of the blob, and to a blob only", () => {
   const frame = { src: "" } as HTMLIFrameElement;
-  showPdf(frame, "blob:http://localhost/1", 7);
+  showPdf(frame, pdfAt("blob:http://localhost/1", 7));
   expect(frame.src).toBe("blob:http://localhost/1#page=7");
-  showPdf(frame, "blob:http://localhost/1");
+  showPdf(frame, pdfAt("blob:http://localhost/1"));
   expect(frame.src).toBe("blob:http://localhost/1");
-  expect(() => showPdf(frame, "https://example.com/a.pdf", 2)).toThrow();
+  expect(() => showPdf(frame, pdfAt("https://example.com/a.pdf", 2))).toThrow();
 });

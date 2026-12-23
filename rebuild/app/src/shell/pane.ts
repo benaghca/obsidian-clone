@@ -22,6 +22,7 @@ import { editAt, readingMode } from "../editor/render";
 import { canPlayMedia, MEDIA_PLAY_FAIL, mediaFailText, NO_PLAYER } from "../media";
 import { fileName, isUnder, noteName, parentDir, viewFileExt } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
+import { pdfAt } from "../pdfPlace";
 import { type Group, type Tab, tabTitle, type ViewType } from "../tabs";
 import type { Workspace } from "../workspace";
 import { dragPointer, fieldError, h, iconButton } from "./dom";
@@ -725,7 +726,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
             if (shownPdf?.held !== held) return;
             pdfFrame.title = fileName(path);
             pdfView.replaceChildren(pdfFrame);
-            showPdf(pdfFrame, url, page);
+            showPdf(pdfFrame, pdfAt(url, page));
             page = undefined;
           },
           (err) => {

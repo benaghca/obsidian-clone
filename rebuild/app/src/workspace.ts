@@ -14,7 +14,7 @@ import type { EditorHost, EmbedHost, PropertyHost } from "./editor/host";
 import { isDrawingPath } from "./drawing/render";
 import { IMAGE_EXT } from "./editor/embeds";
 import { mediaKind } from "./media";
-import { pdfPlace } from "./pdfFrame";
+import { pdfPlace } from "./pdfPlace";
 import { kindReady, notesReady, preloadKinds } from "./viewLoad";
 import { createEditorHost } from "./editorHost";
 import { type Edge, Layout, type LayoutNode } from "./layout";

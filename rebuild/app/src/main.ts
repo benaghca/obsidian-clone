@@ -44,7 +44,7 @@ import { discardHandoff, keepSettingsInMemory, replayHandoff, retargetHandoff, s
 import { linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
 import { noteBacklinks, VaultMoved } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
-import { listenToPdfFrames } from "./pdfFrame";
+import { listenToPdfFrames } from "./pdfPlace";
 import { existingDailyNote } from "./settings/dateFormat";
 import { excluder } from "./settings/exclude";
 import { importForeignSettings } from "./settings/importSettings";

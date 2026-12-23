@@ -144,7 +144,7 @@ await withBrowser(async ({ send, run, press, chord, move, click }) => {
     await note('TG/PDFs.md', 'Top\n\n![[Manual.pdf#page=5&height=300]]\n\n![[Manual.pdf]]\n\n[[Manual.pdf#page=7]] end\n');
     await until(() => run(() => document.querySelectorAll('.pdf-embed iframe[src]').length === 2));
     const embeds = await run(() => [...document.querySelectorAll('.pdf-embed iframe')].map((f) => [f.getAttribute('src').replace(/^blob:[^#]*/, 'blob'), f.style.height]));
-    check(JSON.stringify(embeds) === JSON.stringify([['blob#page=5', '300px'], ['blob', '']]), `an embed opens at its page, at its height (${JSON.stringify(embeds)})`);
+    check(JSON.stringify(embeds) === JSON.stringify([['blob#page=5', '300px'], ['blob#page=1', '']]), `an embed opens at its page (the first without one), at its height (${JSON.stringify(embeds)})`);
     await run(() => ws.openLink('TG/Manual.pdf#page=7'));
     await until(() => run(() => !!document.querySelector('.pdf-view iframe[src]')));
     check(await run(() => document.querySelector('.pdf-view iframe')?.src.endsWith('#page=7')), 'a link opens the PDF at its page');

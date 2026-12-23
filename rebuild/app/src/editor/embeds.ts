@@ -23,7 +23,8 @@ import { canPlayMedia, MEDIA_PLAY_FAIL, mediaFailText, mediaKind, NO_PLAYER } fr
 import { dragPointer, h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { fileName, noteName } from "../paths";
-import { createPdfFrame, pdfPlace, showPdf } from "../pdfFrame";
+import { createPdfFrame, showPdf } from "../pdfFrame";
+import { pdfAt, pdfPlace } from "../pdfPlace";
 import { splitFrontmatter } from "./frontmatter";
 import { type BaseEmbed, editorHost } from "./host";
 import { codeFenceMask, headingLabel, headingTarget } from "./headings";
@@ -706,7 +707,8 @@ export class PdfWidget extends DrawnWidget {
         (url) => {
           if (held !== mine) return;
           dom.replaceChildren(frame, actions);
-          showPdf(frame, url, place.page);
+          // Page 1 without one: the viewer would go to where the file was last left, in its tab or another embed.
+          showPdf(frame, pdfAt(url, place.page ?? 1));
           dom.classList.add("is-loaded");
         },
         (err) => held === mine && fail(mediaFailText(err, "pdf")),

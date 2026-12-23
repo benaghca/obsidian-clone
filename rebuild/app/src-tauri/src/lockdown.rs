@@ -197,7 +197,7 @@ fn blob_key(raw: &str) -> Result<String, String> {
 /// Runs in every frame of a window and does nothing outside WebKit's own PDF viewer. The page
 /// cannot hear what is typed in a frame, so with the keyboard in a PDF no hotkey worked. The
 /// viewer keeps the keys it has a use for (find, zoom, copy, and editing in its fields) and hands
-/// every other press with Ctrl, Alt or an F key to the app (`listenToPdfFrames`, src/pdfFrame.ts).
+/// every other press with Ctrl, Alt or an F key to the app (`listenToPdfFrames`, src/pdfPlace.ts).
 /// Nothing typed without a modifier is passed on. Ctrl+F opens its find bar, which it did not.
 /// WebKit also drops the `#page=5` of the blob the frame was sent to, so the viewer asks the app
 /// where to open, before it has read the file.
@@ -1018,7 +1018,15 @@ mod tests {
                 "{place:?} refused a page of a registered blob"
             );
             assert!(
-                !navigation_allowed(&url("blob:https://example.com/not-a-pdf#page=5"), None, &frames, &pdf, true, place, "main"),
+                !navigation_allowed(
+                    &url("blob:https://example.com/not-a-pdf#page=5"),
+                    None,
+                    &frames,
+                    &pdf,
+                    true,
+                    place,
+                    "main"
+                ),
                 "{place:?} allowed a page of an unregistered blob"
             );
             assert!(
