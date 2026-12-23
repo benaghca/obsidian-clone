@@ -152,4 +152,71 @@ describe("drawing history", () => {
     const a = findElement(scene, "a")!;
     expect([a.x, a.angle, a.version]).toEqual([6, 0, 4]);
   });
+
+  // ----- image files (S1208 TB review r1) -----
+  const shot = { id: "shot", mimeType: "image/png", dataURL: "data:image/png;base64,U0VDUkVU", created: 1 };
+  const saved = (scene: Scene) => JSON.parse(serializeScene(scene));
+  const pasteImage = (scene: Scene, history: DrawingHistory, files: Record<string, typeof shot>) => {
+    const tx = history.begin(scene, []);
+    tx.add("image", { fileId: Object.keys(files)[0], status: "saved" });
+    tx.addFiles(files);
+    expect(tx.commit([])).toBe(true);
+  };
+
+  it("undo takes a pasted picture's bytes out of the file, and redo puts them back", () => {
+    const scene = open(), history = new DrawingHistory(stamp());
+    const first = history.begin(scene, []);
+    first.add("rectangle", { width: 5, height: 5 });
+    first.commit([]);
+    pasteImage(scene, history, { shot });
+    expect(saved(scene).files).toEqual({ shot });
+    history.undo(scene);
+    expect(serializeScene(scene)).not.toContain("U0VDUkVU");
+    expect(saved(scene).files).toEqual({});
+    expect(scene.files.size).toBe(0);
+    history.redo(scene);
+    expect(saved(scene).files).toEqual({ shot });
+    expect(scene.files.get("shot")?.dataURL).toBe(shot.dataURL);
+    history.undo(scene);
+    // Another edit drops the redo; the picture is in no later save.
+    const next = history.begin(scene, []);
+    next.update("a", { x: 7 });
+    next.commit([]);
+    expect(history.canRedo).toBe(false);
+    expect(serializeScene(scene)).not.toContain("U0VDUkVU");
+    expect(scene.files.size).toBe(0);
+  });
+
+  it("undo leaves a picture the drawing already had, and a second paste of one leaves the first's", () => {
+    const parsed = parseScene(source.replace('"files": {}', '"files": { "own": { "id": "own", "mimeType": "image/png", "dataURL": "data:,own", "created": 3, "extra": true } }'));
+    if (!parsed.ok) throw new Error(parsed.error);
+    const scene = parsed.scene, history = new DrawingHistory(stamp());
+    const own = structuredClone((scene.data.files as Record<string, unknown>).own);
+    pasteImage(scene, history, { own: { ...shot, id: "own" } });
+    pasteImage(scene, history, { shot });
+    pasteImage(scene, history, { shot });
+    expect(saved(scene).files).toEqual({ own, shot });
+    history.undo(scene);
+    expect(saved(scene).files).toEqual({ own, shot });
+    history.undo(scene);
+    expect(saved(scene).files).toEqual({ own });
+    history.undo(scene);
+    expect(serializeScene(scene)).toBe(scene.source);
+    expect(scene.data.files).toEqual({ own });
+  });
+
+  it("a cancelled paste, and an undo in a drawing with no list of files, leave none behind", () => {
+    const parsed = parseScene(JSON.stringify({ type: "excalidraw", version: 2, elements: [{ id: "a", type: "rectangle", x: 0, y: 0, width: 1, height: 1 }] }));
+    if (!parsed.ok) throw new Error(parsed.error);
+    const scene = parsed.scene, history = new DrawingHistory(stamp());
+    const tx = history.begin(scene, []);
+    tx.add("image", { fileId: "shot" });
+    tx.addFiles({ shot });
+    tx.cancel();
+    expect("files" in scene.data).toBe(false);
+    pasteImage(scene, history, { shot });
+    history.undo(scene);
+    expect("files" in scene.data).toBe(false);
+    expect(scene.files.size).toBe(0);
+  });
 });

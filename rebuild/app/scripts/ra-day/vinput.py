@@ -11,6 +11,8 @@ keymap), then reads commands from a FIFO, one per line:
     type TEXT...          (literal text, rest of the line; \\n = Enter, \\t = Tab)
     key COMBO [COMBO...]  (e.g. ctrl+p  ctrl+shift+t  Escape  Down  Enter  alt+Left)
     delay MS              (between typed keys; default 30)
+    hold MOD | release MOD  (shift, ctrl, alt or super, held across the commands between them:
+                          a Ctrl+hover or a Ctrl+click; S1208 SZ)
     sleep MS
 
     vinput.py FIFO WIDTH HEIGHT KEYMAP.xkb
@@ -135,6 +137,7 @@ def set_mods(m):
     send(KBD, 2, struct.pack("<IIII", m, 0, 0, 0))
 
 def tap(code, mods=()):
+    mods = [m for m in mods if not mask & MODS[m][1]]  # one already held (`hold`) stays held
     for m in mods:
         key(MODS[m][0], True); set_mods(mask | MODS[m][1])
     key(code, True); time.sleep(0.008); key(code, False)
@@ -195,6 +198,9 @@ while True:
             elif cmd == "key":
                 for spec in p:
                     combo(spec); time.sleep(delay)
+            elif cmd in ("hold", "release") and p and p[0].lower() in MODS:
+                code, bit = MODS[p[0].lower()]
+                key(code, cmd == "hold"); set_mods(mask | bit if cmd == "hold" else mask & ~bit)
             elif cmd == "delay":
                 delay = int(p[0]) / 1000
             elif cmd == "sleep":

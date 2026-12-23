@@ -1,8 +1,8 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { updateNoteText } from "../fileOps";
 import type { Workspace } from "../workspace";
-import { rewriteLinks } from "./internal";
-import { updateLinks } from "./update";
+import { resolveLink, rewriteLinks } from "./internal";
+import { updateLinks, wrongRewrite } from "./update";
 
 vi.mock("../fileOps", () => ({ updateNoteText: vi.fn().mockResolvedValue(undefined), isMoving: () => false, movesSettled: async () => {} }));
 /** A workspace with only what a test sets, plus no moves, no saves and no loaded notes. */
@@ -174,9 +174,11 @@ async function moveOnce(from: string, to: string, linkStyle: { format: "shortest
   const old = new Map([...texts.keys()].map((s) => [swap(s), s]));
   vi.mocked(updateNoteText).mockClear();
   const ws = fake({ vault: { notes: after }, editors: { text: async (p: string) => texts.get(old.get(p)!)! } });
-  const links = await updateLinks(ws, from, to, files, [...texts.keys()], linkStyle, null);
+  const failed = vi.fn();
+  const links = await updateLinks(ws, from, to, files, [...texts.keys()], linkStyle, null, failed);
   const written = new Map(vi.mocked(updateNoteText).mock.calls.map(([, path, text]) => [path, text]));
-  return { files, texts, swap, after, links, written };
+  const skipped: string[] = failed.mock.calls.flatMap(([paths]) => paths);
+  return { files, texts, swap, after, links, written, skipped };
 }
 
 test("a 64-note folder move in one pass writes exactly what one pass per moved file wrote", async () => {
@@ -195,13 +197,15 @@ test("a 64-note folder move in one pass writes exactly what one pass per moved f
 // Hashes of what the per-pair code wrote (rebuild/integration 9f78826) for
 // each move and link format. The Wikilinks setting does not change a
 // rewrite (a link keeps its own syntax), so both settings must match.
+// The six moves of "Moved" were 1972 links until S1208 TC: 36 links to "Moved/Other%20(x)/…", with
+// their parentheses as they are, were left on the old folder. Nothing else in those texts changed.
 const BEFORE_P1 = `
-Moved|Renamed|shortest|1972|9867615c58f7f1580e4e875248db4e2271eac411f2961d61e2afe14573fe1f04
-Moved|Renamed|relative|1972|f4f534723de5e888cb1985e121c516c51f83cccfaa31e2364f068872971ff34c
-Moved|Renamed|absolute|1972|67c33dc1e6881b5f569bade1e4e94e5dbf8f7ca5707f18687c01ad44ab1e2f30
-Moved|Elsewhere/Moved|shortest|1972|2f64b8b944cc8eaee00149acea0730a14682d59ccb75abbb537c6eff786aacf1
-Moved|Elsewhere/Moved|relative|1972|5c1e02bc69d69a14d3433e6271c5ef6394dd6c2bfa369401812025e612085bf3
-Moved|Elsewhere/Moved|absolute|1972|8960affbfd605c43498fa4f893159ffb278706f27e1fec2933c2d728bf779903
+Moved|Renamed|shortest|2008|e293c69d33fa7b911accbad0335b716c9be23621f4906fc4ab062d1bc50e360b
+Moved|Renamed|relative|2008|5105cedcb750edfc0b5c630868ce2d351bd164fe23b40d23094a01d7ab5da5d9
+Moved|Renamed|absolute|2008|7720f4e23a617e040d3b8ce480083c18a87eaf26b7f4b609c23bd3706d7660fa
+Moved|Elsewhere/Moved|shortest|2008|faaf7c1eaca99204019f352d775c2cf78002c838620d7c20095c69311210be46
+Moved|Elsewhere/Moved|relative|2008|71f063b9d4942ebde0606413cde78a2e9f3c7038ee11195cfc235136298e8455
+Moved|Elsewhere/Moved|absolute|2008|3ac87a90706cf0c2d254ba3d2b759e78364070bc14b8a91355dbc115bf23fd8e
 Moved/Sub|Sub|shortest|1321|fbd220b5439f9f50fd45504e36ce7d5b82be2aa2df8391b5121006f2af56fa1e
 Moved/Sub|Sub|relative|1321|34379a65456fa6560e5d6bf654565467138087574e23278bfd56a9078255ed00
 Moved/Sub|Sub|absolute|1321|80ecda9b9cc4e70da42e1c8bdf7adfcada75097b050c192d1f77850c0396b686
@@ -214,13 +218,37 @@ Moved/photo.png|Elsewhere/photo 2.png|absolute|142|d2fe418201d293e199a630fdcef1e
 
 test("folder, subfolder, note and image moves write what the per-pair code wrote, in every link format", async () => {
   for (const [from, to, format, count, hash] of BEFORE_P1) for (const wikilinks of [true, false]) {
-    const { links, written } = await moveOnce(from, to, { format: format as "shortest", wikilinks });
-    const calls = [...written].map(([path, text]) => `${path}\0${text}`).sort();
-    expect(links, `${from} → ${to}, ${format}`).toBe(Number(count));
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${links}\0${calls.join("\0")}`));
-    expect([...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join(""), `${from} → ${to}, ${format}, wikilinks ${wikilinks}`).toBe(hash);
+    const linkStyle = { format: format as "shortest", wikilinks };
+    const { files, texts, swap, after, links, written, skipped } = await moveOnce(from, to, linkStyle);
+    const what = `${from} → ${to}, ${format}, wikilinks ${wikilinks}`;
+    // The per-pair code still writes what it wrote then.
+    const ref = new Map<string, { text: string; count: number; src: string }>();
+    for (const [src, text] of texts) {
+      const r = perPairMove(text, src, swap(src), from, to, files, after, linkStyle);
+      if (r.count) ref.set(swap(src), { ...r, src });
+    }
+    const calls = [...ref].map(([path, r]) => `${path}\0${r.text}`).sort();
+    const total = [...ref.values()].reduce((n, r) => n + r.count, 0);
+    expect(total, what).toBe(Number(count));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${total}\0${calls.join("\0")}`));
+    expect([...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join(""), what).toBe(hash);
+    // The update writes the same, except a note where that would write a link to a moved file that the
+    // lookup reads as another file: it is left as it is and reported (S1208 SV r5). With relative links a
+    // note in the moved folder gets ![[photo.png]] for its own picture, which opens the vault's "photo.png".
+    for (const [path, text] of written) expect(text, `${what}: ${path}`).toBe(ref.get(path)?.text);
+    expect([...skipped].sort(), what).toEqual([...ref.keys()].filter((path) => !written.has(path)).sort());
+    const filesAfter = files.map((f) => ({ name: swap(f.path).split("/").pop()!.replace(/\.md$/, ""), path: swap(f.path) }));
+    for (const path of skipped) {
+      const { text, src } = ref.get(path)!;
+      const was = [...texts.get(src)!.matchAll(/\[\[([^\]|#\n]*)/g)].map((m) => resolveLink(m[1], src, files));
+      const now = [...text.matchAll(/\[\[([^\]|#\n]*)/g)].map((m) => resolveLink(m[1], path, filesAfter));
+      expect(was.some((hit, i) => hit && !hit.endsWith(".md") && swap(hit) !== hit && now[i] !== swap(hit)), `${what}: ${path}`).toBe(true);
+    }
+    expect(links, what).toBe([...written.keys()].reduce((n, path) => n + ref.get(path)!.count, 0));
   }
-});
+  // 30 moves, each run through the updater and the per-pair reference: about 4.3 s alone, so the 5 s
+  // default ran out once under the full suite's load (S1208 SV r6).
+}, 30_000);
 
 test("a long move lets other tasks run while it rewrites and writes", async () => {
   // Every read settles at once (a loaded note, or the browser mock), and each note takes 5 ms.
@@ -299,4 +327,158 @@ test("the failure notice names the notes and says their links may still be old",
   const { default: main } = await import("../main.ts?raw");
   expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed(, cancelled)?\)/);
   expect(main).toMatch(/const failed = \(paths: string\[\]\) => notice\(linkFailureLines\(from, to, paths\)/);
+});
+
+// S1208 SV review r5. "Site%20A/pic.png" is renamed to "plan.png" beside "Site A/plan.png": a wikilink would be
+// written ![[Site%20A/plan.png|200]], which the lookup reads as "Site A/plan.png"; a Markdown link is written
+// encoded, "Site%2520A/plan.png", and opens the right file. The check before the move saw one text; the update
+// may read another. Each rewrite it would write is checked again, and an unsafe note is left and reported.
+const pair = [{ path: "Site%20A/pic.png", name: "pic.png" }, { path: "Site A/plan.png", name: "plan.png" }, { path: "Gallery.md", name: "Gallery" }];
+const gallery = (text: () => Promise<string>, vault: object = {}, more: object = {}) =>
+  fake({ vault: { notes: [pair[2]], ...vault }, editors: { text: vi.fn(text) }, ...more });
+const renamePic = (ws: Workspace, ask: (links: number, notes: number) => Promise<boolean>, failed = vi.fn()) =>
+  updateLinks(ws, "Site%20A/pic.png", "Site%20A/plan.png", pair, ["Gallery.md"], style, ask, failed);
+
+test("a Markdown link alone is rewritten encoded and still opens the file (S1208 SV r5 control)", async () => {
+  const failed = vi.fn();
+  expect(await renamePic(gallery(async () => "![shot](pic.png)"), async () => true, failed)).toBe(1);
+  expect(updateNoteText).toHaveBeenCalledWith(expect.anything(), "Gallery.md", "![shot](Site%2520A/plan.png)", "![shot](pic.png)", "tracked.links");
+  expect(failed).not.toHaveBeenCalled();
+});
+
+test("a note changed to a wikilink while Update is asked is left and reported, not redirected (S1208 SV r5)", async () => {
+  let text = "![shot](pic.png)";
+  let modified!: (path: string) => void;
+  const ws = gallery(async () => text, { onModified: (fn: (path: string) => void) => { modified = fn; return () => {}; } });
+  const failed = vi.fn();
+  const ask = async () => {
+    text = "![[pic.png|200]]"; // changed on disk while the question is open
+    modified("Gallery.md");
+    return true;
+  };
+  expect(await renamePic(ws, ask, failed)).toBe(0);
+  expect(updateNoteText).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+});
+
+test("a note the check could not read is checked when the update reads it (S1208 SV r5)", async () => {
+  let reads = 0;
+  const ws = gallery(async () => {
+    if (!reads++) throw new Error("busy"); // the check before the move
+    return "![[pic.png|200]]";
+  });
+  (ws as { linkStyle: () => typeof style }).linkStyle = () => style;
+  expect(await wrongRewrite(ws, "Site%20A/pic.png", "Site%20A/plan.png", pair, ["Gallery.md"])).toBeNull();
+  const failed = vi.fn();
+  expect(await renamePic(ws, async () => true, failed)).toBe(0);
+  expect(updateNoteText).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+});
+
+test("a rewrite redone after a later move is checked too (S1208 SV r5)", async () => {
+  // Safe at first ("plan.png" is unique, so ![[plan.png|200]]); a later move brings "Other/z.png" to
+  // "Site A/plan.png" while Update is asked, and the redone rewrite would write the path.
+  const before = [...pair.slice(0, 1), { path: "Other/z.png", name: "z.png" }, pair[2]];
+  let later!: (move: (path: string) => string) => void;
+  const ws = gallery(async () => "![[pic.png|200]]", {}, { onMove: (fn: typeof later) => { later = fn; return () => {}; } });
+  const failed = vi.fn();
+  const ask = async (links: number) => {
+    expect(links).toBe(1);
+    later((p) => (p === "Other/z.png" ? "Site A/plan.png" : p));
+    return true;
+  };
+  expect(await updateLinks(ws, "Site%20A/pic.png", "Site%20A/plan.png", before, ["Gallery.md"], style, ask, failed)).toBe(0);
+  expect(updateNoteText).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+});
+
+// S1208 SV review r6: a file added while the question is open. Root "pic.png" is renamed to "plan.png"; then
+// the note "plan.png.md" appears, and the lookup tries it first, so ![[plan.png|200]] would open the note.
+// The vault's file list is replaced as Grove installs it; there is no move event.
+const addedNote = (text: () => string, modified?: (fn: (path: string) => void) => void) => {
+  let refs = [{ path: "plan.png", name: "plan.png" }, { path: "Gallery.md", name: "Gallery" }];
+  const ws = fake({
+    vault: {
+      notes: [refs[1]],
+      fileRefs: () => refs,
+      onModified: (fn: (path: string) => void) => { modified?.(fn); return () => {}; },
+    },
+    editors: { text: vi.fn(async () => text()) },
+  });
+  const add = () => { refs = [...refs, { path: "plan.png.md", name: "plan.png" }]; };
+  return { ws, add };
+};
+const before6 = [{ path: "pic.png", name: "pic.png" }, { path: "Gallery.md", name: "Gallery" }];
+
+test("a note added and Gallery changed to a wikilink while Update is asked: Gallery is left and reported (S1208 SV r6)", async () => {
+  let text = "![shot](pic.png)";
+  let changed!: (path: string) => void;
+  const { ws, add } = addedNote(() => text, (fn) => { changed = fn; });
+  const failed = vi.fn();
+  const ask = async () => {
+    add();
+    text = "![[pic.png|200]]";
+    changed("Gallery.md");
+    return true;
+  };
+  expect(await updateLinks(ws, "pic.png", "plan.png", before6, ["Gallery.md"], style, ask, failed)).toBe(0);
+  expect(updateNoteText).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+});
+
+test("a note added while Update is asked is checked against the rewrite kept from before (S1208 SV r6)", async () => {
+  const { ws, add } = addedNote(() => "![[pic.png|200]]");
+  const failed = vi.fn();
+  const ask = async () => { add(); return true; };
+  expect(await updateLinks(ws, "pic.png", "plan.png", before6, ["Gallery.md"], style, ask, failed)).toBe(0);
+  expect(updateNoteText).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+  // Without the added note, the same rename writes ![[plan.png|200]].
+  const plain = addedNote(() => "![[pic.png|200]]");
+  expect(await updateLinks(plain.ws, "pic.png", "plan.png", before6, ["Gallery.md"], style, async () => true)).toBe(1);
+  expect(updateNoteText).toHaveBeenCalledWith(plain.ws, "Gallery.md", "![[plan.png|200]]", "![[pic.png|200]]", "tracked.links");
+});
+
+// S1208 SV review r7: the vault's list, once Grove has installed the move, is taken as it is. A file at the
+// old path can be a new one, and a destination can be gone; the list is replaced while Update is asked.
+const installed = (start: { path: string; name: string }[], text: string) => {
+  let refs = start;
+  const ws = fake({ vault: { notes: [{ path: "Gallery.md", name: "Gallery" }], fileRefs: () => refs }, editors: { text: vi.fn(async () => text) } });
+  return { ws, install: (next: typeof refs) => { refs = next; } };
+};
+const moved7 = [{ path: "Art/pic.png", name: "pic.png" }, { path: "Gallery.md", name: "Gallery" }];
+const before7 = [{ path: "pic.png", name: "pic.png" }, { path: "Gallery.md", name: "Gallery" }];
+
+test("a new file at the old path while Update is asked: the rewritten link would open it, so Gallery is left (S1208 SV r7)", async () => {
+  // ![[./pic.png|200]] opens the root picture; moved to Art, it is written ![[pic.png|200]], and a new root
+  // "pic.png" is what that opens: the lookup tries the exact path before the name.
+  const { ws, install } = installed(moved7, "![[./pic.png|200]]");
+  const failed = vi.fn();
+  const ask = async () => {
+    install([...moved7, { path: "pic.png", name: "pic.png" }]);
+    return true;
+  };
+  expect(await updateLinks(ws, "pic.png", "Art/pic.png", before7, ["Gallery.md"], style, ask, failed)).toBe(0);
+  expect(updateNoteText).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+});
+
+test("the move without a new file there writes ![[pic.png|200]] (S1208 SV r7 control)", async () => {
+  const { ws } = installed(moved7, "![[./pic.png|200]]");
+  const failed = vi.fn();
+  expect(await updateLinks(ws, "pic.png", "Art/pic.png", before7, ["Gallery.md"], style, async () => true, failed)).toBe(1);
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Gallery.md", "![[pic.png|200]]", "![[./pic.png|200]]", "tracked.links");
+  expect(failed).not.toHaveBeenCalled();
+});
+
+test("a destination removed while Update is asked: the link would open nothing, so Gallery is left (S1208 SV r7)", async () => {
+  const { ws, install } = installed([{ path: "plan.png", name: "plan.png" }, { path: "Gallery.md", name: "Gallery" }], "![[pic.png|200]]");
+  const failed = vi.fn();
+  const ask = async () => {
+    install([{ path: "Gallery.md", name: "Gallery" }]);
+    return true;
+  };
+  expect(await updateLinks(ws, "pic.png", "plan.png", before7, ["Gallery.md"], style, ask, failed)).toBe(0);
+  expect(updateNoteText).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
 });

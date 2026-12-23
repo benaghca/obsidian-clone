@@ -16,6 +16,10 @@ import { CORE_PLUGINS, type FileName } from "./schema";
 /** One of Grove's settings files that Obsidian has too (bookmarks.json, hotkeys.json and types.json included). */
 export type SharedFile = Exclude<FileName, "file-recovery.json"> | "hotkeys.json" | "types.json" | "bookmarks.json";
 
+/** The General page's note on where settings live, in a vault that has an .obsidian folder. */
+export const OBSIDIAN_FOLDER_NOTE =
+  "Settings that Obsidian also has are read from and saved to this vault's .obsidian folder, so Obsidian and Grove always match. Grove's own settings are plain JSON files in its .grove folder.";
+
 /** The .obsidian files Grove reads and writes back (the backend's allowlist, fsutil::OBSIDIAN_FILES). */
 export const OBSIDIAN_FILES: readonly SharedFile[] = [
   "app.json",

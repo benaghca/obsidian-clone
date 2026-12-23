@@ -3,7 +3,7 @@
 
 import { acceptCompletion, completionKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, insertNewlineAndIndent } from "@codemirror/commands";
-import { getSearchQuery, search, searchKeymap, searchPanelOpen } from "@codemirror/search";
+import { getSearchQuery, openSearchPanel, search, searchKeymap, searchPanelOpen } from "@codemirror/search";
 import { Compartment, EditorSelection, EditorState, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, type KeyBinding, keymap, layer, RectangleMarker, ViewPlugin } from "@codemirror/view";
 import { h } from "../shell/dom";
@@ -14,6 +14,7 @@ import { codeHighlight } from "./codeHighlight";
 import { configExtensions, keepingOddSpaces } from "./config";
 import { type Counts, countsField } from "./counts";
 import { type PdfGate, pdfStartGate } from "./embeds";
+import { clearFindMarks, finding, markFinds, scrollToFind } from "./findMarks";
 import { indentList, markdownHome, wrappedMarks } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { type EditorHost, editorHost } from "./host";
@@ -138,6 +139,13 @@ export function searchMatchAtOrAfter(matches: ReturnType<typeof searchMatches>, 
   return matches.find((m) => m.from >= from) ?? matches[0];
 }
 
+/** Ctrl+F. From a button or toggle of the open panel it only goes back to the field: CodeMirror would replace the query with the match it selected. */
+export function openFind(view: EditorView): boolean {
+  if (!finding(view)) return openSearchPanel(view);
+  view.dom.querySelector<HTMLInputElement>(".cm-search [name=search]")?.select();
+  return true;
+}
+
 /** Rearrange the stock panel once, preserving its fields, handlers and keyboard scope. */
 function styleSearchPanel(panel: HTMLElement, field: HTMLInputElement) {
   const focused = document.activeElement === field;
@@ -180,6 +188,20 @@ function styleSearchPanel(panel: HTMLElement, field: HTMLInputElement) {
     textButton("replace", "Replace"), textButton("replaceAll", "Replace all"));
   panel.replaceChildren(row, ...(replacement ? [replacement] : []));
   if (focused) { field.focus(); field.setSelectionRange(...selection); }
+  // CodeMirror reads a field on key-up and when it is left. Pasted by mouse or put in by an input method it has
+  // had no key, and a click on a button below no longer leaves it: read it on every input.
+  panel.addEventListener("input", (e) => {
+    const t = e.target as HTMLInputElement;
+    if (t.type !== "checkbox") t.dispatchEvent(new Event("change"));
+  });
+  // A click on a button or toggle leaves the keyboard in the field, so Enter goes on finding.
+  panel.addEventListener("mousedown", (e) => {
+    if (!(e.target as Element).closest("button, label")) return;
+    e.preventDefault();
+    const at = document.activeElement;
+    const back = panel.contains(at) ? (at as HTMLElement) : field;
+    panel.addEventListener("click", () => back.focus(), { once: true });
+  });
 }
 
 const searchCounter = ViewPlugin.define((view) => {
@@ -187,7 +209,7 @@ const searchCounter = ViewPlugin.define((view) => {
   let query: ReturnType<typeof getSearchQuery> | null = null;
   let matches: ReturnType<typeof searchMatches> = [];
   return { update(u) {
-    if (!searchPanelOpen(u.state)) return;
+    if (!searchPanelOpen(u.state)) return clearFindMarks(view);
     const next = getSearchQuery(u.state);
     const changed = !query?.eq(next);
     if (doc !== u.state.doc || changed) {
@@ -211,9 +233,11 @@ const searchCounter = ViewPlugin.define((view) => {
       const panel = field.closest<HTMLElement>(".cm-search")!;
       if (!panel.querySelector(".cm-search-input")) styleSearchPanel(panel, field);
       const count = panel.querySelector(".cm-search-count")!;
-      count.textContent = `${searchMatchIndex(matches, selection) + 1} / ${matches.length}`;
+      const at = searchMatchIndex(matches, selection);
+      count.textContent = `${at + 1} / ${matches.length}`;
+      markFinds(view, matches, at);
     });
-  } };
+  }, destroy: () => clearFindMarks(view) };
 });
 
 interface NoteStateOptions {
@@ -267,6 +291,7 @@ export function createNoteState({ doc, host, extensions = [], history: withHisto
       contextMenu,
       clipboard,
       search({ top: true }),
+      EditorView.scrollHandler.of(scrollToFind),
       searchCounter,
       wikilinkCompletion,
       mathHelpers,
@@ -277,7 +302,7 @@ export function createNoteState({ doc, host, extensions = [], history: withHisto
         { key: "Home", run: markdownHome(), shift: markdownHome(true) },
         ...noteKeymap,
         ...historyKeymap,
-        ...searchKeymap,
+        ...searchKeymap.map((b) => (b.run === openSearchPanel ? { ...b, run: openFind } : b)),
         { key: "Tab", run: indentList(), shift: indentList(true) },
       ]),
       baseTheme,

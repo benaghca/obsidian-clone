@@ -4,7 +4,7 @@ import type { EditorView, ViewUpdate } from "@codemirror/view";
 import type { MarkdownParser } from "@lezer/markdown";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { editingEmbed, MediaWidget, NoteEmbedWidget, PdfWidget, pdfGate, waitingOf } from "./embeds";
-import { checkedTaskText, definedLabels, LivePreview, wordClick } from "./livePreview";
+import { blockIdStart, checkedTaskText, definedLabels, LivePreview, wordClick } from "./livePreview";
 import { readingMode } from "./render";
 import { markdownSyntax, Tag, WikiLink } from "./syntax";
 
@@ -33,6 +33,22 @@ test("a line typed under a checked task is not struck through", () => {
 test("each task strikes its own line", () => {
   expect(struck("- [x] Done\n- [x] Also done")).toEqual(["Done", "Also done"]);
   expect(struck("1. [x] Numbered")).toEqual(["Numbered"]);
+});
+
+test("a block id ends its line, after a space or alone", () => {
+  expect(blockIdStart("text ^id-1")).toBe(4);
+  expect(blockIdStart("text  \t^id-1  ")).toBe(4);
+  expect(blockIdStart("^id-1")).toBe(0);
+  expect(blockIdStart("  ^id-1")).toBe(0);
+  for (const line of ["", "text", "text^id", "a ^id more", "a ^id^two", "a ^"]) expect(blockIdStart(line)).toBe(-1);
+});
+
+test("a long run of spaces is read once when looking for a block id", () => {
+  // Read again from each space, this line took many seconds (S1208 SZ r2).
+  const line = `a${" ".repeat(200_000)}b`;
+  const start = performance.now();
+  expect(blockIdStart(line)).toBe(-1);
+  expect(performance.now() - start).toBeLessThan(1000);
 });
 
 // A stand-in for the editor view: just what Live Preview reads, with
@@ -78,6 +94,20 @@ test("plain paragraph text gets an inline cursor target without covering the lin
     });
     expect(spans).toEqual([[0, text.length]]);
   }
+});
+
+// S1208 TC review r1: the span ended where the table under it starts, so CodeMirror built the table again when its
+// viewport moved: twice for each step of Find.
+test("the text span stops short of the line break before a block", () => {
+  const text = "Top\n\n| a |\n| - |\n";
+  const table = text.indexOf("|");
+  const { view, lp } = editor(text, 0);
+  Object.defineProperty(view, "visibleRanges", { value: [{ from: 0, to: table }] });
+  const ends: number[] = [];
+  lp.build().between(0, text.length, (_from, to, d) => {
+    if (d.spec.class === "cm-reading-text") ends.push(to);
+  });
+  expect(ends).toEqual([table - 1]);
 });
 
 test("an audio or video embed is a player, a PDF is the document, and a script stays a link", () => {
@@ -150,7 +180,7 @@ test("the PDF embeds a paste writes are the ones Live Preview draws as PDFs, by 
     if (d.spec.widget instanceof PdfWidget) drawn.push(view.state.sliceDoc(from, to));
   });
   const held = waitingOf(view.state).map((w) => view.state.sliceDoc(w.from, w.to));
-  expect(held).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![[Doc.pdf#page=2]]", "![scan](Broken.pdf 'Scan')", '![t](T.pdf "T")', "![p](T.pdf (Paren))"]);
+  expect(held).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![[Doc.pdf#page=2]]", "![scan](Broken.pdf 'Scan')", '![t](T.pdf "T")', "![p](T.pdf (Paren))", "![x](<c d.pdf>)"]);
   expect(drawn).toEqual(held);
 });
 

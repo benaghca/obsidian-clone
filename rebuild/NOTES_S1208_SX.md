@@ -580,3 +580,14 @@ REVIEW_SX_r12.md found the code right and one assertion missing: a plain highlig
 - Checked with a mutation: with `format.ts` changed so that a first colour given to a remembered plain highlight replaces the text's own emoji, the new line fails (1 of 36). `format.ts` was then restored and matches 132109e6.
 - All through `gheavy`: tsc 0 errors, full vitest 2328 of 2328, test-s1208-sx 39 of 39, test-s1208-sw 26 of 26.
 - The real app was not run again, since only a test changed.
+
+## Merge of main 36f4cb21
+
+Review r13 passed at 3d884741. Local main (SU, SN, SV, TA, SF, SZ, SY, TB, TC) was merged into this branch.
+
+- **package.json**: main's test list with `test-s1208-sx.mjs` after `test-s1208-sw.mjs`. Checked by script: every test file from both sides is there.
+- **editor.ts, fileOps.ts**: only imports conflicted; both sides' are kept.
+- **menus.ts**: the explorer's file menu has SV's base items and SX's picture, audio, video and PDF items. A base, a drawing, audio, video and a PDF open without "Open in new window".
+- **blocks.ts** merged by itself: SX's Backspace under a table beside TC's find focus.
+- **test-s1208-sv.mjs**: one check changed. It expected an image's menu to have no "Make a copy", which SX adds. It now expects Open in new tab, Open in new window, Make a copy, Rename and Delete.
+- **Checks on the merged tree**, all through `gheavy`: tsc 0 errors, full vitest 2390 of 2390, audit:offline passed, and the browser tests SX 39, SW 27, TC 63, SV 30, SY 557, SU 200 and SN 61, all passing. SV's first run had 29 of 30 (the check above); it was rerun after the change. The real app was not run again.

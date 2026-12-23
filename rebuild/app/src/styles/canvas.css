@@ -61,7 +61,14 @@
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+/* A small card's text may need some of that padding (spacing.ts fitCardText). */
+.canvas-node-text > .canvas-node-content { padding-block: var(--card-pad, 16px); }
 .canvas-node:is(.is-selected, .is-editing) > .canvas-node-content { overflow: auto; }
+/* Where an edited card's [[ menu is drawn (cards.ts editTextCard): a point on the page, not a box. */
+.cm-editor.canvas-card-menus { position: absolute; top: 0; left: 0; width: 0; height: 0; margin: 0; padding: 0; }
+/* That menu is drawn at full size. The link menu writes its room on itself in the card's zoomed pixels (twice the pane at
+   half zoom, half of it at 2x), so the pane's real width replaces it here; hence !important. */
+.canvas-card-menus .cm-tooltip.cm-link-suggest { --link-menu-room: var(--canvas-menu-room) !important; }
 .canvas-node-content img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .canvas-node.is-image > .canvas-node-content { padding: 0; overflow: hidden; }
 .canvas-node-group, .canvas-node-group.is-colored {
@@ -153,6 +160,7 @@
 .canvas-node.is-editing > .canvas-node-content { padding: 0; }
 .canvas-node.is-editing > .canvas-node-content > .cm-editor { min-height: 100%; }
 .canvas-node.is-editing > .canvas-node-content > .cm-editor > .cm-scroller > .cm-content { padding: 16px; min-height: 100%; }
+.canvas-node-text.is-editing > .canvas-node-content > .cm-editor > .cm-scroller > .cm-content { padding-block: var(--card-pad, 16px); }
 .canvas-node.is-editing > .canvas-node-content > .cm-editor > .cm-scroller { overflow: auto; }
 .canvas-node-file.is-editing > .canvas-node-content { padding: 16px; }
 .canvas-note-editor .cm-content { padding: 0 0 16px; min-height: 100%; }
@@ -263,11 +271,18 @@ body.is-canvas-presenting .mod-left-split,
 body.is-canvas-presenting .mod-right-split,
 body.is-canvas-presenting .status-bar,
 body.is-canvas-presenting .titlebar-buttons,
+body.is-canvas-presenting .is-presenting-pane > .view-header,
 body.is-canvas-presenting .mod-root .workspace-tab-header-container,
 body.is-canvas-presenting .workspace-leaf-resize-handle {
   display: none !important;
 }
+/* In a split, the presented pane covers the others, which keep their size and place under it. */
+body.is-canvas-presenting .is-presenting-pane { position: fixed; inset: 0; z-index: 10; }
 .canvas-view.is-presenting { background-image: none; }
+/* The card a show started from looks like any other on its slide: no ring, and no scroller (presentSession.ts). */
+.canvas-view.is-presenting .canvas-node.is-selected { border-color: var(--canvas-ring); box-shadow: 0 .5px 1px .5px rgb(0 0 0 / 10%); }
+.canvas-view.is-presenting .canvas-node.is-selected > .canvas-node-ring { box-shadow: none; }
+.canvas-view.is-presenting .canvas-node > .canvas-node-content { overflow: hidden; }
 .canvas-view.is-presenting .canvas-controls,
 .canvas-view.is-presenting .canvas-selection-menu,
 .canvas-view.is-presenting .canvas-card-menu,
@@ -308,3 +323,13 @@ body.is-canvas-presenting .workspace-leaf-resize-handle {
 }
 .canvas-web-frame { flex: 1 1 auto; width: 100%; min-height: 0; border: 0; }
 .canvas-node:not(.is-selected) .canvas-web-frame { pointer-events: none; }
+
+/* A PDF, audio or video card (mediaCard.ts). As with a page, its viewer takes the pointer once the
+   card is selected, so until then a wheel or a drag over it is the board's. */
+.canvas-node.is-media > .canvas-node-content:not(.is-note) { display: flex; align-items: center; padding: 0; overflow: hidden; }
+.canvas-node.is-media iframe { width: 100%; height: 100%; border: 0; background: var(--background-primary); }
+.canvas-node.is-media audio { width: calc(100% - 16px); margin: auto; }
+.canvas-node.is-media video { width: 100%; height: 100%; background: #000; }
+.canvas-node.is-media:not(.is-selected, .is-presented) :is(iframe, audio, video),
+.canvas-world.is-pressed .canvas-node.is-media :is(iframe, audio, video),
+.canvas-node.is-media.is-presented iframe { pointer-events: none; }

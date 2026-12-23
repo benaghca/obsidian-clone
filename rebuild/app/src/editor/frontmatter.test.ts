@@ -1,6 +1,6 @@
 import { Text } from "@codemirror/state";
 import { expect, test } from "vitest";
-import { addLines, addProperty, aliasEdit, asType, type Change, fits, type Frontmatter, type Property, readFrontmatter, removeProperty, renameKey, rewriteProperty, setValue, yamlString } from "./frontmatter";
+import { addLines, addProperty, aliasEdit, asType, type Change, fits, type Frontmatter, type Property, readFrontmatter, removeProperty, renameKey, rewriteProperty, setValue, shownTexts, withItem, withoutItem, yamlString } from "./frontmatter";
 
 const NOTE = `---
 title: Hello world
@@ -198,6 +198,9 @@ test("All properties' Rename and Delete property in a note, as Obsidian writes t
   expect(rewrite(note, "missing", "x")).toBeNull();
   expect(rewrite(note, "status", "rating")).toBeNull();
   expect(rewrite("---\nstatus: a\nStatus: b\n---\n", "status", null)).toBeNull();
+  // A name in another case is the same name: refused for another property, fine for this one (S1208 TC).
+  expect(rewrite(note, "status", "Rating")).toBeNull();
+  expect(rewrite(note, "status", "Status")).toBe(note.replace("status:", "Status:"));
 });
 
 test("Add alias writes a blank list item and leaves the caret after it", () => {
@@ -212,4 +215,57 @@ test("Add alias writes a blank list item and leaves the caret after it", () => {
   expect(marked("---\naliases:\n  - one\n---\n")).toBe("---\naliases:\n  - one\n  - |\n---\n");
   expect(marked("---\naliases: [one]\n---\n")).toBe("---\naliases:\n  - one\n  - |\n---\n");
   expect(marked("---\naliases: []\n---\n")).toBe("---\naliases:\n  - |\n---\n");
+  // The name as the note has it, not a second "aliases" beside it (S1208 TC).
+  expect(marked("---\nAliases: [one]\n---\n")).toBe("---\nAliases:\n  - one\n  - |\n---\n");
+});
+
+test("editing a list keeps its numbers, dates and booleans as they are, and writes new items as text (S1208 TC)", () => {
+  const fm = read('---\nnums: [1, 2.5, "3"]\nmix:\n  - 7\n  - true\n  - 2026-01-02\n  - words\n---\n');
+  expect(setValue(fm, prop(fm, "nums"), ["1", "3", "4"]).insert).toBe('nums:\n  - 1\n  - "3"\n  - "4"');
+  expect(setValue(fm, prop(fm, "mix"), ["7", "true", "2026-01-02", "words", "new"]).insert).toBe("mix:\n  - 7\n  - true\n  - 2026-01-02\n  - words\n  - new");
+});
+
+test("two list items that look alike keep their own types, whichever is removed (S1208 TC)", () => {
+  const cases: [string[], string][] = [[['1', '"1"'], "1"], [["true", '"true"'], "true"], [["2026-01-02", "'2026-01-02'"], "2026-01-02"]];
+  const quoted = (raw: string) => (/^['"]/.test(raw) ? JSON.stringify(raw.slice(1, -1)) : raw);
+  for (const [pair, text] of cases) for (const raws of [[...pair, "drop"], [...pair].reverse().concat("drop")]) {
+    for (const note of [`---\nitems: [${raws.join(", ")}]\n---\n`, `---\nitems:\n${raws.map((r) => `  - ${r}`).join("\n")}\n---\n`]) {
+      const fm = read(note), p = prop(fm, "items"), items = p.value as string[];
+      expect(items).toEqual([text, text, "drop"]);
+      const lines = (value: string[]) => setValue(fm, p, value).insert.split("\n").slice(1).map((l) => l.replace("  - ", ""));
+      expect(lines(withoutItem(items, 2)), note).toEqual([quoted(raws[0]), quoted(raws[1])]);
+      expect(lines(withoutItem(items, 0)), note).toEqual([quoted(raws[1]), "drop"]);
+      expect(lines(withoutItem(items, 1)), note).toEqual([quoted(raws[0]), "drop"]);
+      // A new item is text, also one that reads like a number there already.
+      expect(lines(withItem(items, text)), note).toEqual([quoted(raws[0]), quoted(raws[1]), "drop", JSON.stringify(text)]);
+      // Two removals, each written: the second list is read from the note the first one left.
+      const after = read(apply(note, setValue(fm, p, withoutItem(items, 2)))), q = prop(after, "items");
+      for (const [gone, left] of [[0, 1], [1, 0]]) {
+        expect(setValue(after, q, withoutItem(q.value as string[], gone)).insert, note).toBe(`items:\n  - ${quoted(raws[left])}`);
+      }
+    }
+  }
+});
+
+test("each value a property shows is at its own scalar in the note, or nowhere (S1208 TC review r2)", () => {
+  const at = (note: string, key = "items") => {
+    const fm = read(note);
+    return shownTexts(fm, prop(fm, key)).map(({ text, from }) => {
+      if (from !== null) expect(note.slice(from, from + text.length)).toBe(text);
+      return [text, from === null ? null : note.slice(0, from).match(/alpha|a/g)?.length ?? 0];
+    });
+  };
+  // Two that look alike: the escaped one has no place, and never takes the other's.
+  for (const note of ['---\nitems: ["\\u0061lpha", alpha]\n---\n', '---\nitems:\n  - "\\u0061lpha"\n  - alpha\n---\n']) {
+    expect(at(note)).toEqual([["alpha", null], ["alpha", 1]]);
+  }
+  expect(at("---\nitems: [ alpha , 'alpha',, \"alpha\" ]  \n---\n")).toEqual([["alpha", 0], ["alpha", 1], ["alpha", 2]]);
+  expect(at("---\nitems:\n\n- alpha\n- \n-   'alpha'  \n---\n")).toEqual([["alpha", 0], ["alpha", 1]]);
+  expect(at("---\nitems: 'it''s alpha'\n---\n")).toEqual([["it's alpha", null]]);
+  expect(at('---\n"items: alpha": alpha\n---\n', "items: alpha")).toEqual([["alpha", 1]]);
+  expect(at("---\ntags: b, bb alpha\n---\n", "tags").map(([text]) => text)).toEqual(["b", "bb", "alpha"]);
+  // More than Grove edits: shown as its YAML.
+  expect(at("---\nitems: {alpha: 1}\n---\n")).toEqual([["{alpha: 1}", 0]]);
+  expect(at("---\nitems:\n  alpha: 1\n  b: 2\n---\n")).toEqual([["alpha: 1\n  b: 2", 0]]);
+  expect(at("---\nitems:\n---\n")).toEqual([]);
 });

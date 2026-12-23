@@ -4,9 +4,12 @@
 import { noteName, parentDir } from "../paths";
 import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
+import { perWorkspace } from "../memo";
 import { h } from "./dom";
+import { icon } from "./icons";
 import { altKey, modKey } from "./keys";
 import { openPrompt, suggestionText } from "./prompt";
+import { propertyIndex } from "./propertyIndex";
 import { type SwitcherItem, switcherItems } from "./switcherItems";
 
 /** Notes, then every other file (canvases, bases, images). An empty query still lists recents only. */
@@ -18,10 +21,19 @@ function switcherNotes(ws: Workspace) {
   return [...notes, ...rest];
 }
 
+/** The aliases as last read. The switcher opens with these at once and takes the current ones when they arrive. */
+const knownAliases = perWorkspace(() => ({ list: [] as { path: string; alias: string }[] }));
+
 // Enter opens in the tab, Ctrl/Cmd+Enter in a new tab, Ctrl/Cmd+Alt+Enter
 // to the right, as in Obsidian (a click works the same with the modifiers).
 export function openQuickSwitcher(ws: Workspace) {
+  const aliases = knownAliases(ws);
+  const loading = propertyIndex(ws).aliases().then((list) => { aliases.list = list; }, (err) => console.warn("Could not read the aliases", err));
   openPrompt<SwitcherItem>({
+    loading,
+    same: (a, b) => a.path === b.path && a.name === b.name,
+    // Aliases change neither the recent notes nor a file name typed whole, which comes before them.
+    settled: (first, query) => !query.trim() || (!!first.path && !first.alias && first.name.toLowerCase() === query.trim().toLowerCase()),
     placeholder: "Find or create a note...",
     emptyText: "No notes found.",
     instructions: [
@@ -33,14 +45,21 @@ export function openQuickSwitcher(ws: Workspace) {
       ["shift ↵", "to create"],
       ["esc", "to dismiss"],
     ],
-    items: (query) => switcherItems(query, switcherNotes(ws), ws.recent, ws.active.path),
+    items: (query) => switcherItems(query, switcherNotes(ws), ws.recent, ws.active.path, aliases.list),
     render(item, row) {
-      suggestionText(row, item.name, item.indices, item.path ? parentDir(item.path) : "");
+      // An alias shows the note it names; any other row its folder.
+      suggestionText(row, item.name, item.indices, !item.path ? "" : item.alias ? item.path.replace(/\.md$/i, "") : parentDir(item.path), item.folderIndices);
+      if (item.alias) row.append(h("div", { class: "suggestion-aux", "aria-label": "Alias" }, icon("forward", 16)));
       if (item.path === null) row.append(h("div", { class: "suggestion-aux" }, h("span", { class: "suggestion-action" }, "Enter to create")));
     },
     choose(item, e) {
-      if (item.path) void ws.open(item.path, { where: whereFromEvent(e) });
-      else void ws.openLink(item.name, whereFromEvent(e));
+      const where = whereFromEvent(e);
+      if (item.path) void ws.open(item.path, { where });
+      // Chosen before the aliases were read (a click): a note already called this is opened, not made again.
+      else void loading.then(() => {
+        const named = aliases.list.find((a) => a.alias.toLowerCase() === item.name.toLowerCase());
+        return named ? ws.open(named.path, { where }) : ws.openLink(item.name, where);
+      });
     },
     onKey(e, selected, query, close, setQuery) {
       if (e.key === "Tab" && !e.shiftKey) {

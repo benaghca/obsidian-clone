@@ -11,11 +11,11 @@ const at = (s: EditorState, text: string, k = 0) => s.doc.toString().indexOf(tex
 it("holds each PDF embed the user writes, one entry per embed, and nothing else", () => {
   let s = start("intro\n\nend");
   s = edit(s, { changes: { from: 6, insert: "![[Doc.pdf]]![[Broken.pdf|300]] and [[Note]] ![](a b.pdf) ![x](<c d.pdf>) ![[pic.png]] ![scan](Scan.pdf 'Scan')" }, userEvent: "input.paste" });
-  // `![x](<c d.pdf>)` is not drawn as a PDF (its URL keeps the <>), so it is not held either.
-  expect(texts(s)).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![scan](Scan.pdf 'Scan')"]);
+  // `![x](<c d.pdf>)` is drawn as a PDF too (S1208 TC), so it is held; `![](a b.pdf)` is not a link.
+  expect(texts(s)).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![x](<c d.pdf>)", "![scan](Scan.pdf 'Scan')"]);
   // Ordinary typing elsewhere adds nothing and moves the entries along.
   s = edit(s, { changes: { from: 0, insert: "More " }, userEvent: "input.type" });
-  expect(texts(s)).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![scan](Scan.pdf 'Scan')"]);
+  expect(texts(s)).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![x](<c d.pdf>)", "![scan](Scan.pdf 'Scan')"]);
 });
 
 it("an edit that makes an embed without touching its source holds it, near or far", () => {

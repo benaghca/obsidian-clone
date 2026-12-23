@@ -267,6 +267,8 @@ export class Vault {
   private linkTimer = 0;
   private filesRequest = 0;
   private linksRequest = 0;
+  /** The link index read now in flight (its request number), or 0. */
+  private linksReading = 0;
   /** Local edits a file-list read that started earlier must not be folded onto. */
   private deltas: { vault: string; request: number; apply: (files: FileEntry[]) => FileEntry[] | null }[] = [];
   /** A confirmation read is already running. A newer edit asks for another after it settles. */
@@ -324,7 +326,11 @@ export class Vault {
     // Rollback bumps the root again, so that reply still cannot install.
     onBackendRootChange(() => {
       this.filesRequest += 1;
+      // A link read in flight is dropped. When the root became this vault (startup adopts the
+      // vault open() just read, after its link read started), nothing else reads it again.
+      const dropped = this.linksReading === this.linksRequest;
       this.linksRequest += 1;
+      if (dropped && this.path && backendRoot() === this.path) queueMicrotask(() => void this.refreshLinks());
       this.deltas = [];
       this.confirmAgain = false;
       this.listEpoch += 1;
@@ -502,7 +508,13 @@ export class Vault {
     const mine = ++this.linksRequest;
     const vault = backendRoot();
     this.linksOwed = false;
-    const links = await api.linkIndex();
+    this.linksReading = mine;
+    let links: LinkIndex;
+    try {
+      links = await api.linkIndex();
+    } finally {
+      if (this.linksReading === mine) this.linksReading = 0;
+    }
     if (mine !== this.linksRequest || backendRoot() !== vault || !pageOwnsDisk()) return;
     this.linkTouch = linkChanges(this.links, links);
     this.linkPrev = this.links;
@@ -554,6 +566,11 @@ export class Vault {
   hasNote(path: string): boolean {
     this.syncNotes();
     return this.notePaths.has(path);
+  }
+
+  /** Whether `path` is a file (a note, board, picture...) in the current file list. */
+  hasFile(path: string): boolean {
+    return this.entry(path)?.is_dir === false;
   }
 
   isFolder(path: string) {

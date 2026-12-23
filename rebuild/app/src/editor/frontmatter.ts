@@ -130,8 +130,8 @@ function scalar(raw: string): Scalar | null {
   return { kind: "string", text: v };
 }
 
-/** `[a, "b, c"]` on one line: its items, or null if any is more than a scalar. */
-function flowList(v: string): string[] | null {
+/** `[a, "b, c"]` on one line: its items as written, or null when it is not one. */
+function flowItems(v: string): string[] | null {
   if (!/^\[.*\]$/.test(v)) return null;
   const body = v.slice(1, -1);
   if (!body.trim()) return [];
@@ -152,6 +152,13 @@ function flowList(v: string): string[] | null {
   }
   if (quote) return null;
   items.push(item);
+  return items;
+}
+
+/** The items of a list on one line, or null if any is more than a scalar. */
+function flowList(v: string): string[] | null {
+  const items = flowItems(v);
+  if (!items) return null;
   const out: string[] = [];
   for (const raw of items) {
     const s = scalar(raw);
@@ -274,6 +281,9 @@ export const STORED_TYPES: Record<PropertyType, string> = {
   unknown: "unknown",
 };
 
+/** Two names for one property: Obsidian's names ignore case, and `readProperties` refuses a note with both. */
+export const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
 const isText = (p: Property) => p.type === "text" || p.type === "date" || p.type === "datetime";
 
 /**
@@ -336,9 +346,9 @@ export function yamlString(s: string): string {
 const yamlKey = (key: string) => (/^[^\s#\-?:,[\]{}&*!|>'"%@`][^:]*$/.test(key) && key === key.trim() && !/\s#/.test(key) ? key : JSON.stringify(key));
 
 /** A property's lines as Grove writes them (Obsidian's style: lists as `  - item` lines). */
-export function formatProperty(key: string, type: PropertyType, value: Property["value"]): string {
+export function formatProperty(key: string, type: PropertyType, value: Property["value"], item: (text: string, i: number) => string = yamlString): string {
   const k = yamlKey(key);
-  if (Array.isArray(value)) return value.length ? [`${k}:`, ...value.map((v) => `  - ${yamlString(v)}`)].join("\n") : `${k}: []`;
+  if (Array.isArray(value)) return value.length ? [`${k}:`, ...value.map((v, i) => `  - ${item(v, i)}`)].join("\n") : `${k}: []`;
   if (typeof value === "boolean") return `${k}: ${value}`;
   if (value === "") return `${k}:`;
   // Numbers, dates and times are written as typed (the inputs only produce valid ones).
@@ -356,9 +366,95 @@ const lastLineEnd = (fm: Frontmatter, p: Property) => fm.starts[p.line + p.count
 /** The key as written on a property's line (quoted or not). */
 const writtenKey = (fm: Frontmatter, p: Property) => KEY_LINE.exec(fm.lines[p.line])![1];
 
+/** What is written after a property's name, on its line. */
+const inlineOf = (fm: Frontmatter, p: Property) => KEY_LINE.exec(fm.lines[p.line])?.[2];
+/** Where a line's value starts in the note: both line patterns end in it, and in spaces. */
+const valueStart = (fm: Frontmatter, line: number, value: string) => fm.starts[line] + fm.lines[line].replace(/[ \t]+$/, "").length - value.length;
+
+/** A property's scalars as written, in order, and where each starts in the note: a list's items, or its one value. */
+function written(fm: Frontmatter, p: Property): { raw: string; from: number }[] {
+  const inline = inlineOf(fm, p);
+  const out: { raw: string; from: number }[] = [];
+  if (inline) {
+    let from = valueStart(fm, p.line, inline);
+    const items = flowItems(inline);
+    if (!items) return [{ raw: inline, from }];
+    for (const raw of items) {
+      from++; // the "[" or "," before it
+      out.push({ raw: raw.trim(), from: from + raw.length - raw.trimStart().length });
+      from += raw.length;
+    }
+    return out;
+  }
+  for (let line = p.line + 1; line < p.line + p.count; line++) {
+    if (!fm.lines[line].trim()) continue;
+    const raw = ITEM_LINE.exec(fm.lines[line])?.[2] ?? "";
+    out.push({ raw, from: valueStart(fm, line, raw) });
+  }
+  return out;
+}
+
+/**
+ * The texts a property's values are shown as, in order, and where each one's own characters start in the note. Null
+ * when it is written otherwise there (an escape in quotes): its characters then have no place of their own.
+ */
+export function shownTexts(fm: Frontmatter, p: Property): { text: string; from: number | null }[] {
+  const inline = inlineOf(fm, p);
+  if (p.type === "unknown") {
+    // Its YAML as one text, from the first character after the name.
+    const text = p.value as string;
+    const line = inline ? p.line : fm.lines.findIndex((l, i) => i > p.line && !!l.trim());
+    const from = inline ? valueStart(fm, line, inline) : fm.starts[line] + fm.lines[line].search(/\S/);
+    return [{ text, from: fm.lines.slice(line, p.line + p.count).join("\n").startsWith(text, from - fm.starts[line]) ? from : null }];
+  }
+  // `tags: a, b` is one value and two tags.
+  const split = p.type === "tags" && !!inline && !flowItems(inline);
+  return written(fm, p).flatMap(({ raw, from }) => {
+    const s = scalar(raw);
+    if (!s || s.kind === "null") return [];
+    const at = raw === s.text ? from : raw.slice(1, -1) === s.text ? from + 1 : null;
+    if (!split) return [{ text: s.text, from: at }];
+    return [...s.text.matchAll(/[^,\s]+/g)].map((m) => ({ text: m[0], from: at === null ? null : at + m.index }));
+  });
+}
+
+/** For an edited list, which item of the list it was made from each of its items is (-1: a new one). */
+const cameFrom = new WeakMap<readonly string[], number[]>();
+
+function edited(items: string[], from: number[]): string[] {
+  cameFrom.set(items, from);
+  return items;
+}
+/** `items` without item `i`. The others are remembered as the same items, not only the same text: `[1, "1"]` shows two alike. */
+export const withoutItem = (items: readonly string[], i: number) => edited(items.toSpliced(i, 1), items.map((_, k) => k).toSpliced(i, 1));
+/** `items` with a new item, text, at the end. */
+export const withItem = (items: readonly string[], text: string) => edited([...items, text], [...items.map((_, k) => k), -1]);
+
+/**
+ * How each item of a list's new `value` is written: an item it had already as it was (a number, date or true/false
+ * stays one, as in Obsidian), a new one as text. Without a record of which is which, or when the note's list is no
+ * longer the one it was made from, items with the same text are taken in order.
+ */
+function itemWriter(fm: Frontmatter, p: Property, value: readonly string[]): (text: string, i: number) => string {
+  const own = written(fm, p).map((w) => ({ ...w, s: scalar(w.raw) })).filter(({ s }) => s?.kind !== "null");
+  let from = cameFrom.get(value);
+  if (!from || value.some((text, i) => from![i] >= 0 && own[from![i]]?.s?.text !== text)) {
+    const used = new Set<number>();
+    from = value.map((text) => {
+      const k = own.findIndex(({ s }, i) => !used.has(i) && s?.text === text);
+      if (k >= 0) used.add(k);
+      return k;
+    });
+  }
+  return (text, i) => {
+    const old = own[from[i]];
+    return old?.s && old.s.kind !== "string" ? old.raw : yamlString(text);
+  };
+}
+
 /** Set a property's value (written as `type`): its lines are replaced, the key kept as written. */
 export function setValue(fm: Frontmatter, p: Property, value: Property["value"], type = p.type): Change {
-  const lines = formatProperty(p.key, type, value);
+  const lines = formatProperty(p.key, type, value, Array.isArray(value) ? itemWriter(fm, p, value) : undefined);
   const insert = writtenKey(fm, p) + lines.slice(lines.indexOf(":", yamlKey(p.key).length));
   return { from: fm.starts[p.line], to: lastLineEnd(fm, p), insert };
 }
@@ -383,7 +479,7 @@ export function removeProperty(fm: Frontmatter, p: Property): Change {
 export function rewriteProperty(doc: Text, key: string, to: string | null): Change | null {
   const fm = readFrontmatter(doc);
   const p = fm?.props?.find((q) => q.key === key);
-  if (!fm || !p || (to !== null && fm.props!.some((q) => q.key === to))) return null;
+  if (!fm || !p || (to !== null && fm.props!.some((q) => q !== p && sameName(q.key, to)))) return null;
   return to === null ? removeProperty(fm, p) : renameKey(fm, p, to);
 }
 
@@ -407,7 +503,7 @@ export const replaceLines = (fm: Frontmatter, p: Property, lines: string): Chang
 export function aliasEdit(doc: Text): (Change & { caret: number }) | null {
   const fm = readFrontmatter(doc);
   if (fm && !fm.props) return null;
-  const existing = fm?.props?.find((p) => p.key === "aliases");
+  const existing = fm?.props?.find((p) => sameName(p.key, "aliases"));
   if (existing && fm) {
     if (!Array.isArray(existing.value)) return null;
     const start = fm.starts[existing.line];
@@ -420,7 +516,7 @@ export function aliasEdit(doc: Text): (Change & { caret: number }) | null {
       return { from: end, to: end, insert, caret: end + insert.length };
     }
     const items = existing.value.filter((v) => v !== "");
-    const insert = ["aliases:", ...items.map((v) => `  - ${yamlString(v)}`), "  - "].join("\n");
+    const insert = [`${writtenKey(fm, existing)}:`, ...items.map((v) => `  - ${yamlString(v)}`), "  - "].join("\n");
     return { from: start, to: end, insert, caret: start + insert.length };
   }
   const lines = "aliases:\n  - ";

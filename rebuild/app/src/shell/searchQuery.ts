@@ -372,18 +372,57 @@ export function unsupportedRegex(source: string): boolean {
 }
 
 const REGEX_NOTICE = "This regular expression uses syntax Grove cannot run.";
+const REGEX_BROKEN = "This regular expression is not valid.";
+
+/**
+ * Not a pattern at all, such as `/[/`: a class or group left open, a `)` too many, or a repeat of nothing. Read here
+ * as the matcher reads it (search.rs `compile_regex`, whose test has the same patterns): JavaScript refuses some that
+ * run, such as `/(?i)alpha/`. Other mistakes only find nothing.
+ */
+function brokenRegex(source: string, flags: string): boolean {
+  // Spaces and "#" mean something else after (?x).
+  if (/\(\?[a-zA-Z]*x/.test(source)) return false;
+  let groups = 0;
+  let classes = 0;
+  let empty = true;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    if (c === "\\") i++;
+    else if (c === "[" && (!classes || flags.includes("u"))) {
+      classes++;
+      if (source[i + 1] === "^") i++;
+      if (source[i + 1] === "]") i++; // the first is itself
+    } else if (classes) {
+      if (c === "]") classes--;
+    } else if (c === "(") {
+      groups++;
+      if (source.startsWith("?:", i + 1)) i += 2;
+      else if (source[i + 1] === "?") i++; // (?i), (?P<name>
+      empty = true;
+      continue;
+    } else if (c === "|") {
+      empty = true;
+      continue;
+    } else if (c === ")") {
+      if (--groups < 0) return true;
+    } else if (empty && "*+?".includes(c)) return true;
+    empty = false;
+  }
+  return groups > 0 || classes > 0;
+}
 
 /** A sentence when the query contains a regular expression the matcher will not run. */
 export function regexNotice(q: Query | null): string | null {
-  const visit = (node: Query | null): boolean => {
-    if (!node) return false;
-    if (node.op === "and" || node.op === "or") return node.parts.some(visit);
+  const visit = (node: Query | null): string | null => {
+    if (!node) return null;
+    if (node.op === "and" || node.op === "or") return node.parts.map(visit).find(Boolean) ?? null;
     if (node.op === "not" || node.op === "line" || node.op === "section" || node.op === "block") return visit(node.part);
     if (node.op === "task") return visit(node.part);
     if (node.op === "prop") return visit(node.value);
-    return node.op === "regex" && unsupportedRegex(node.source);
+    if (node.op !== "regex") return null;
+    return unsupportedRegex(node.source) ? REGEX_NOTICE : brokenRegex(node.source, node.flags) ? REGEX_BROKEN : null;
   };
-  return visit(q) ? REGEX_NOTICE : null;
+  return visit(q);
 }
 
 /** A line of a note (1-based), as the backend's search returns it. */
@@ -882,6 +921,27 @@ export function resultCount(lines: readonly Line[], q: Query | null, matchCase =
       if (s.from >= end) count++;
       end = Math.max(end, s.to);
     }
+  }
+  return count;
+}
+
+/**
+ * The query's words and patterns in a result's file name, counted as one more line. Obsidian adds these to the
+ * results total but not to the file's own count: `sourdough` is 169 in text and 3 in names, 172 results (S1208 SV).
+ */
+export function nameCount(path: string, q: Query | null, matchCase = false): number {
+  const name = noteName(path);
+  const spans: Span[] = [];
+  for (const [l, negated] of leaves(q)) {
+    if (negated || (l.op !== "term" && l.op !== "regex") || l.field !== "any") continue;
+    if (l.op === "regex") { spans.push(...(regexOf(l, q!)?.spans(name) ?? [])); continue; }
+    const hay = l.sensitive ?? matchCase ? name : name.toLowerCase();
+    for (let i = hay.indexOf(l.text); l.text && i >= 0; i = hay.indexOf(l.text, i + l.text.length)) spans.push({ from: i, to: i + l.text.length });
+  }
+  let count = 0, end = -1;
+  for (const s of spans.sort((a, b) => a.from - b.from || a.to - b.to)) {
+    if (s.from >= end) count++;
+    end = Math.max(end, s.to);
   }
   return count;
 }

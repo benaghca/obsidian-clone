@@ -132,18 +132,19 @@ await withBrowser(async ({ run, send, open, move, click, press, chord, check }) 
   await typeKeys('9');
   await sleep(300);
   const retyped = await cells();
-  check(retyped.inCell && retyped.rows?.length === 3 && retyped.rows[1].replace(/\s/g, '') === '9|2' && /\n *9 *\| *2\n3 \| 4\n/.test(retyped.doc), `typing 9 in the emptied cell fills it again (${JSON.stringify(retyped)})`);
+  // S1208 SY: emptying the cell gave the table's lines their leading pipe (" | 2" alone is one cell "2"); they stay.
+  check(retyped.inCell && retyped.rows?.length === 3 && retyped.rows[1].replace(/\s/g, '') === '9|2' && /\n *\|? *9 *\| *2\n\|?3 \| 4\n/.test(retyped.doc), `typing 9 in the emptied cell fills it again (${JSON.stringify(retyped)})`);
   await press('Backspace');
   await sleep(300);
   // Leave the emptied cell with a click on the line below the table: the table is drawn again from the note's
   // parse, where the emptied row once ended it (its line now starts with a pipe, the header's does not).
-  // Which column its 2 is drawn in is the table editor's (tables.ts splitRow reads " | 2" as one cell, as GFM
-  // does); this checks the rows only.
+  // The 2 stays under "b": emptying the cell gave the lines their leading pipe, and leaving re-pads the table
+  // (S1208 SY; " | 2" alone is one cell "2", as GFM reads it).
   const afterLine = await run(() => { const el = [...document.querySelectorAll('.cm-content .cm-line')].find((l) => l.textContent.trim() === 'after'); const r = el.getBoundingClientRect(); return { x: r.x + 40, y: r.y + r.height / 2 }; });
   await click(afterLine);
   await sleep(400);
   const left = await cells();
-  check(!left.inCell && left.rows?.length === 3 && left.rows[1].replace(/[\s|]/g, '') === '2' && left.rows[2] === '3|4' && /\n *\| *2\n3 \| 4\n\nafter/.test(left.doc), `a click below the table leaves the cell; the table is drawn with both rows, the emptied one too (${JSON.stringify(left)})`);
+  check(!left.inCell && left.rows?.length === 3 && left.rows[1] === '|2' && left.rows[2] === '3|4' && /\n\| +\| 2 +\|\n\| 3 +\| 4 +\|\n\nafter/.test(left.doc), `a click below the table leaves the cell; the table is drawn with both rows, the emptied one too (${JSON.stringify(left)})`);
   let undone = left;
   for (let i = 0; i < 6 && undone.doc !== TABLE; i++) {
     await chord('z');

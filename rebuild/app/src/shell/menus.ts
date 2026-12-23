@@ -134,12 +134,14 @@ export function createMenus(host: MenuHost) {
     const isNote = isNoteFile(path);
     const isCanvas = /\.canvas$/i.test(path);
     const isDrawing = isDrawingPath(path);
-    const opens = isNote || isCanvas || isDrawing;
+    // A base opens in a tab and copies as text, as in Obsidian (S1208 SV); a new window shows no base.
+    const isBase = /\.base$/i.test(path);
+    const opens = isNote || isCanvas || isDrawing || isBase;
     // A picture, audio, video or PDF opens in a tab too, and copies byte for byte, as in Obsidian (S1208 SX).
     const isImage = IMAGE_EXT.test(path);
     const isMedia = isImage || mediaKind(path) !== null;
     return [
-      ...(isNote || isCanvas || isImage ? [...openFile(path), openInNewWindow(path)] : isDrawing || isMedia ? openFile(path) : []),
+      ...(isNote || isCanvas || isImage ? [...openFile(path), openInNewWindow(path)] : opens || isMedia ? openFile(path) : []),
       SEPARATOR,
       (opens || isMedia) && { title: "Make a copy", icon: "files", action: () => copyNote(ws, path).catch(warn(`copy ${path}`)) },
       moveItem(path),
@@ -149,7 +151,8 @@ export function createMenus(host: MenuHost) {
       SEPARATOR,
       copyPath(path),
       SEPARATOR,
-      opens && renameItem(() => host.renameInTree(path)),
+      // Every file renames, as in Obsidian: an image or a base too (S1208 SV).
+      renameItem(() => host.renameInTree(path)),
       deleteItem(path),
     ];
   }
@@ -234,7 +237,9 @@ export function createMenus(host: MenuHost) {
     const reading = group.active.mode === "reading";
     const hasSelection = view.state.selection.ranges.some((r) => !r.empty);
     const link = linkAt(view.state, pos);
-    const table = !reading && tableModel(view.state, pos);
+    const model = reading ? null : tableModel(view.state, pos);
+    // Its actions rewrite the table's lines: not one in a quote, a callout or a list (S1208 SY review r2).
+    const table = model?.top && model;
     const cmd = (id: string, overrides?: Partial<MenuEntry>) => commands.menuItem(id, overrides);
     const linked = link?.kind === "internal" ? ws.resolve(link.target) : null;
     const formula = mathAt(view.state, pos);
@@ -630,7 +635,27 @@ export function createMenus(host: MenuHost) {
     ];
   }
 
-  return { file, selection, vault, editor, image, tab, tabList, moreOptions, graphNode };
+  /**
+   * Right-click on a link in a base (observed in Obsidian 1.14.4): where to open the file, then its
+   * file items. The row's own name also offers Delete; a link to another note does not (S1208 SV).
+   */
+  function link(path: string, row = false): MenuItems {
+    return [
+      ...openFile(path),
+      (isNoteFile(path) || /\.canvas$/i.test(path)) && openInNewWindow(path),
+      SEPARATOR,
+      renameItem(() => host.renameInTree(path)),
+      moveItem(path),
+      bookmarkItem(path),
+      SEPARATOR,
+      copyPath(path),
+      SEPARATOR,
+      revealItem(path),
+      ...(row ? [SEPARATOR, deleteItem(path, "Delete file")] : []),
+    ];
+  }
+
+  return { file, selection, vault, editor, image, tab, tabList, moreOptions, graphNode, link };
 }
 
 export type Menus = ReturnType<typeof createMenus>;

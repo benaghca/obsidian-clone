@@ -27,6 +27,7 @@ import { bumpPathGen, pageOwnsDisk, pageVault, pathGen, sourceVault } from "./va
 import { authoritativeNote, changedSinceRead, isDiskConflict, keepConflictCopy, keptOtherVersion, queuedNote, writeVaultNote } from "./vaultWrite";
 import { countsField } from "./editor/counts";
 import { gateEffects, gateOf } from "./editor/embeds";
+import { commitPropertyDraft } from "./editor/properties";
 import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
 import { merge3 } from "./editor/merge3";
 import { fileName } from "./paths";
@@ -285,6 +286,7 @@ export class NoteEditors {
 
   /** Remember where a pane's tab is in its note, and let go of the note. */
   private stash(pane: Pane) {
+    if (pane.path) commitPropertyDraft(pane.view);
     this.rememberPane(pane);
     this.releasePane(pane);
   }

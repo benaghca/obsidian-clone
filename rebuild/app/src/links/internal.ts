@@ -40,6 +40,13 @@ function linkPath(target: string, from: string | null, notes: NoteLike[], format
   return clash ? target : fileName(target);
 }
 
+/** A link `rewriteLinks` writes: its target as written (a Markdown one encoded, with any #fragment) and the path it is for. */
+export interface WrittenLink {
+  wiki: boolean;
+  target: string;
+  to: string;
+}
+
 /** Markdown destinations; renames can retain backslash-escaped parentheses. */
 export const encodeDest = (path: string, escaped = false) => path.replace(/%/g, "%25").replace(/ /g, "%20").replace(/\(/g, escaped ? "\\(" : "%28").replace(/\)/g, escaped ? "\\)" : "%29");
 
@@ -55,6 +62,9 @@ export function linkSpellings(name: string): string[] {
 
 /** Backslash escapes in a Markdown destination are syntax, not part of the URL. */
 export const markdownURL = (text: string) => text.replace(/\\([\\()])/g, "$1");
+
+/** What a Markdown link's destination, as the parser marks it, points at: `<My note.md>` is My note.md. */
+export const markdownDest = (text: string) => markdownURL(/^<.*>$/.test(text) ? text.slice(1, -1) : text);
 
 /**
  * A new link to the note at `target` from the note at `from`, in the style
@@ -243,7 +253,13 @@ export function linkTargets(files: readonly { path: string; is_dir: boolean }[],
 }
 
 const WIKILINK = /(!?)\[\[([^\]|#\n]*)(#[^\]|\n]*)?(\|[^\]\n]*)?\]\]/g;
-const MDLINK = /(!?)\[([^\]\n]*)\]\(((?:\\.|[^\\)\s])+)\)/g;
+/**
+ * A Markdown link: "!", its text, then its destination, in `<angle brackets>` (group 3, spaces allowed) or not
+ * (group 4, where "Report (1).md" keeps its own parentheses). A "title" may follow. As the index reads them (index/parse.rs).
+ */
+const MDLINK = /(!?)\[([^\]\n]*)\]\((?:<([^<>\n]*)>|((?:\\.|\((?:\\.|[^\\()\s])*\)|[^\\()\s])+))(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\s*\)/g;
+/** A path as written inside `<angle brackets>`: only what would end them, or read as an escape, is encoded. */
+const angleDest = (path: string) => path.replace(/%(?=[0-9a-f]{2})/gi, "%25").replace(/</g, "%3C").replace(/>/g, "%3E");
 /** CommonMark fence: 3+ backticks or tildes, at most three spaces of indent. */
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 
@@ -325,30 +341,31 @@ export function rewriteLinks(
   /** Where the linking note is after the move (it may have moved with a folder). */
   fromAfter?: string,
 ): { text: string; count: number };
-export function rewriteLinks(text: string, from: string, moves: readonly LinkMoves[], style: LinkStyle, fromAfter: string): { text: string; count: number };
+export function rewriteLinks(text: string, from: string, moves: readonly LinkMoves[], style: LinkStyle, fromAfter: string, written?: (link: WrittenLink) => void): { text: string; count: number };
 export function rewriteLinks(
   text: string,
   from: string,
-  ...args: [string, string, NoteLike[], NoteLike[], LinkStyle, string?] | [readonly LinkMoves[], LinkStyle, string]
+  ...args: [string, string, NoteLike[], NoteLike[], LinkStyle, string?] | [readonly LinkMoves[], LinkStyle, string, ((link: WrittenLink) => void)?]
 ): { text: string; count: number } {
   let groups: readonly LinkMoves[], style: LinkStyle, fromAfter: string;
-  if (args.length === 3) [groups, style, fromAfter] = args;
+  let written: ((link: WrittenLink) => void) | undefined;
+  if (typeof args[0] !== "string") [groups, style, fromAfter, written] = args as [readonly LinkMoves[], LinkStyle, string, ((link: WrittenLink) => void)?];
   else {
-    const [oldPath, newPath, before, after] = args;
+    const [oldPath, newPath, before, after, linkStyle, to] = args as [string, string, NoteLike[], NoteLike[], LinkStyle, string?];
     groups = [{ moved: new Map([[oldPath, { to: newPath, order: 0 }]]), before, after }];
-    style = args[4];
-    fromAfter = args[5] ?? (from === oldPath ? newPath : from);
+    style = linkStyle;
+    fromAfter = to ?? (from === oldPath ? newPath : from);
   }
   const indexed = groups.map((g) => ({ ...g, index: indexNotes(g.before) }));
   /** The first move after `after` (in order) that `target` resolves to: the new link path, or null. */
-  const next = (target: string, after: number): { path: string; order: number } | null => {
+  const next = (target: string, after: number): { path: string; order: number; to: string } | null => {
     let best: { to: string; order: number; after: NoteLike[] } | null = null;
     for (const g of indexed) {
       const hit = resolveIndexed(g.index, target, from);
       const m = hit === null ? undefined : g.moved.get(hit);
       if (m && m.order > after && (!best || m.order < best.order)) best = { ...m, after: g.after };
     }
-    return best && { path: linkPath(best.to, fromAfter, best.after, style.format), order: best.order };
+    return best && { path: linkPath(best.to, fromAfter, best.after, style.format), order: best.order, to: best.to };
   };
   let count = 0;
   const lines = text.split("\n");
@@ -374,30 +391,38 @@ export function rewriteLinks(
     for (const m of masked.matchAll(WIKILINK)) {
       let target = line.slice(m.index! + m[1].length + 2, m.index! + m[1].length + 2 + m[2].length);
       let steps = 0;
+      let dest = "";
       for (let order = -1; target.trim(); steps++) {
         if (steps && /[\]|#\n]/.test(target)) break; // the next pass would read a different link
         const to = next(target, order);
         if (!to) break;
         target = stripMd(to.path);
         order = to.order;
+        dest = to.to;
       }
       if (!steps) continue;
+      written?.({ wiki: true, target, to: dest });
       const rest = line.slice(m.index! + m[1].length + 2 + m[2].length, m.index! + m[0].length);
       edits.push({ at: m.index!, end: m.index! + m[0].length, text: `${m[1]}[[${target}${rest}`, steps });
     }
     for (const m of masked.matchAll(MDLINK)) {
-      let dest = line.slice(m.index! + m[0].length - m[3].length - 1, m.index! + m[0].length - 1);
+      const angle = m[3] !== undefined;
+      const start = m.index! + m[1].length + m[2].length + (angle ? 4 : 3);
+      const end = start + (m[3] ?? m[4]).length;
+      let dest = line.slice(start, end);
       let steps = 0;
+      let moved = "";
       for (let order = -1; !/^[a-z][a-z0-9+.-]*:/i.test(dest); steps++) { // a URL is not a link
         const hash = dest.indexOf("#");
         const to = next(hash < 0 ? dest : dest.slice(0, hash), order);
         if (!to) break;
-        dest = encodeDest(to.path, /\\[()]/.test(dest)) + (hash < 0 ? "" : dest.slice(hash));
+        dest = (angle ? angleDest(to.path) : encodeDest(to.path, /\\[()]/.test(dest))) + (hash < 0 ? "" : dest.slice(hash));
         order = to.order;
+        moved = to.to;
       }
       if (!steps) continue;
-      const head = line.slice(m.index!, m.index! + m[0].length - m[3].length - 1);
-      edits.push({ at: m.index!, end: m.index! + m[0].length, text: `${head}${dest})`, steps });
+      written?.({ wiki: false, target: dest, to: moved });
+      edits.push({ at: m.index!, end: m.index! + m[0].length, text: line.slice(m.index!, start) + dest + line.slice(end, m.index! + m[0].length), steps });
     }
     if (!edits.length) continue;
     edits.sort((a, b) => a.at - b.at);

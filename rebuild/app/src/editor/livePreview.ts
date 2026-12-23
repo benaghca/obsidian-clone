@@ -29,10 +29,11 @@ import { icon } from "../shell/icons";
 import { DrawingEmbedWidget } from "../drawing/embed";
 import { mediaKind } from "../media";
 import { BaseWidget, editingEmbed, embedSize, IMAGE_EXT, ImageWidget, MediaWidget, NoteEmbedWidget, PdfWidget, pdfEmbedFile } from "./embeds";
+import { finding } from "./findMarks";
 import { type HighlightColor, highlightColor } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
-import { markdownURL } from "../links/internal";
+import { markdownDest } from "../links/internal";
 import { footnoteDecorations, footnotesField } from "./footnoteView";
 import { tableSource } from "./tables";
 import { MathWidget } from "./math";
@@ -154,6 +155,15 @@ const swatch = (color: HighlightColor) => once(`swatch ${color}`, () => Decorati
 const highlight = (color: HighlightColor | null) =>
   color ? once(`highlight ${color}`, () => Decoration.mark({ class: "cm-highlight mod-color", attributes: { style: tint(color) } })) : cached("mark", "cm-highlight");
 
+/** Where a line's block id (`text ^id`) starts, the spaces before it included; -1 without one. The id is matched
+ *  first and the spaces trimmed after, so a long run of spaces is read once. */
+export function blockIdStart(line: string): number {
+  const id = /\^[A-Za-z0-9-]+\s*$/.exec(line);
+  if (!id) return -1;
+  const at = line.slice(0, id.index).trimEnd().length;
+  return at < id.index || !at ? at : -1;
+}
+
 /**
  * The text a checked task strikes through: from after "[x] " to the end of
  * the task's own line. A line typed right below a task belongs to the same
@@ -254,6 +264,16 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   const hideWithSpace = (node: { from: number; to: number }) =>
     hide(node.from, doc.sliceString(node.to, node.to + 1) === " " ? node.to + 1 : node.to);
 
+  // A block's id, which linking to the block writes, is hidden in Reading view, as in Obsidian; the source keeps
+  // it (S1208 SZ). It ends the block's last line (`text ^id`), or is that line, which then takes no room.
+  const hideBlockId = (node: { from: number; to: number }) => {
+    const line = doc.lineAt(node.to);
+    const at = blockIdStart(slice(line.from, node.to));
+    if (at < 0) return;
+    hide(Math.max(node.from, line.from + at), node.to);
+    if (!at) decos.push(cached("line", "cm-blank cm-blank-more").range(line.from));
+  };
+
   // The frontmatter is the Properties block's (properties.ts), never markdown.
   const bodyFrom = (state.field(frontmatterField, false)?.end ?? -1) + 1;
   for (const { from, to } of ranges) {
@@ -261,7 +281,9 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const visible = { from: Math.max(from, bodyFrom), to };
     // Reading view's I-beam span, in Live Preview too (unstyled there): the lines keep one
     // shape in both views, so Ctrl+E redraws no embed, image or formula inside them.
-    mark("cm-reading-text", visible.from, visible.to);
+    // It stops short of the line break before a drawn block: ending where the block starts, a viewport
+    // that moved had CodeMirror build the block again (a big table, twice for each step of Find).
+    mark("cm-reading-text", visible.from, doc.lineAt(visible.to).from === visible.to ? visible.to - 1 : visible.to);
     if (reading) decos.push(...rhythm(state, visible.from, visible.to, bodyFrom, own ? "lines" : "classes"));
     const lineClass = (cls: string, from: number, to: number) => {
       const start = Math.max(from, visible.from);
@@ -282,6 +304,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
 
         if (name.startsWith("ATXHeading") || name.startsWith("SetextHeading")) {
           lineClass(`cm-h cm-h${name.slice(-1)}`, node.from, node.from);
+          if (reading && name.startsWith("ATX")) hideBlockId(node);
           return;
         }
 
@@ -335,6 +358,11 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
             lineClass("cm-math-source-line", node.from, node.to);
             return false;
 
+          case "Paragraph":
+          case "Task":
+            if (reading) hideBlockId(node);
+            return;
+
           case "Comment":
             if (reading) hide(node.from, node.to);
             else mark("cm-comment", node.from, node.to);
@@ -343,6 +371,11 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
             mark("cm-comment", node.from, node.to);
             return false;
 
+          case "Escape":
+            // A backslash escape (`\|`, which a table cell writes for a typed pipe, `\*`) shows only its character
+            // until the caret touches it, as in Obsidian (S1208 SU).
+            if (!touches(node.from, node.to)) hide(node.from, node.from + 1);
+            return;
           case "EmphasisMark":
           case "StrikethroughMark":
           case "HighlightMark":
@@ -418,7 +451,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     if (marks.length < 2) return;
     const textFrom = marks[0].to;
     const textTo = marks[1].from;
-    const href = url ? markdownURL(doc.sliceString(url.from, url.to)) : undefined;
+    const href = url ? markdownDest(doc.sliceString(url.from, url.to)) : undefined;
     // A lone `[^label]` is a footnote reference, never a link. A resolved one is drawn by the
     // footnotes; one with no definition here (a section embed's, defined outside the section) is
     // text, as Obsidian shows it. A reference link, `[^text][label]`, is still a link.
@@ -448,7 +481,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const url = node.getChild("URL");
     const marks = node.getChildren("LinkMark");
     if (!url || marks.length < 2) return;
-    const raw = doc.sliceString(url.from, url.to), href = markdownURL(raw);
+    const raw = doc.sliceString(url.from, url.to), href = markdownDest(raw);
     const alt = doc.sliceString(marks[0].to, marks[1].from);
     if (isRemoteUrl(href)) {
       const line = doc.lineAt(node.from);
@@ -629,7 +662,7 @@ paintWith((state) => codeMarks(state, [{ from: 0, to: state.doc.length }]));
 const pointerUp = StateEffect.define<null>();
 
 /** Markup comes back around the selection in the focused editor, never in Reading view. */
-const revealAround = (view: EditorView) => (view.state.facet(readingMode) || !view.hasFocus ? [] : view.state.selection.ranges);
+const revealAround = (view: EditorView) => (view.state.facet(readingMode) || !(view.hasFocus || finding(view)) ? [] : view.state.selection.ranges);
 
 /** A press at the left edge of newly revealed bold text belongs after its hidden opening marks. */
 function strongTextStart(state: EditorState, pos: number, revealed: readonly { from: number; to: number }[]) {

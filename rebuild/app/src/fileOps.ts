@@ -18,6 +18,7 @@ import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
 import type { NoteRef } from "./editor/host";
 import { fileName, isNoteFile, isUnder, movedPath, parentDir, viewFileExt } from "./paths";
+import { wrongRewrite } from "./links/update";
 import type { OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
 import { conflictCopyStem } from "./editor/merge3";
@@ -205,31 +206,60 @@ function pathTaken(vault: { files: readonly FileEntry[]; matchPath?: (path: stri
   return fileAt(vault, path) !== undefined;
 }
 
+/**
+ * The typed name and where it renames `path` to (null when it is the same name). A file keeps its folder and
+ * extension. A note, board, base or drawing shows only its name, so what is typed is the whole name: "Plans.base"
+ * for a base gives "Plans.base.base", and a dotted name like "v1.2" stays as typed. Any other file shows its
+ * extension, so typing it again ("network.png") does not double it. Before S1208 SV a picture got ".md".
+ */
+function renameTarget(ws: Workspace, path: string, newName: string): { name: string; to: string | null } {
+  let name = newName.trim();
+  const isDir = ws.vault.isFolder(path);
+  const own = isDir || viewFileExt(path) || isNoteFile(path) ? "" : /\.[^.]+$/.exec(fileName(path))?.[0] ?? "";
+  if (own && name.toLowerCase().endsWith(own.toLowerCase())) name = name.slice(0, -own.length);
+  const ext = isDir ? "" : viewFileExt(path) || own || (isNoteFile(path) ? ".md" : "");
+  if (name === (ext ? fileName(path).slice(0, -ext.length) : fileName(path))) return { name, to: null };
+  const dir = parentDir(path);
+  return { name, to: `${dir ? dir + "/" : ""}${name}${ext}` };
+}
+
+const LINK_CHARS = "Links will not work with file names containing any of these characters: # ^ [ ] |";
+
 /** Why a rename is refused, or "" when it can be committed. An empty draft is only an error on commit. */
 export function renameError(ws: Workspace, path: string, newName: string, commit = false): string {
-  const name = newName.trim();
+  const { name, to } = renameTarget(ws, path, newName);
   if (!name || name === "." || name === "..") return commit ? "Enter a file or folder name." : "";
   if (/[\\/:\x00-\x1f]/.test(name)) return "File name cannot contain any of these characters: \\ / :";
-  const isDir = ws.vault.isFolder(path);
-  const ext = isDir ? "" : viewFileExt(path) || ".md";
-  if (name === (isDir ? fileName(path) : fileName(path).slice(0, -ext.length))) return "";
-  const dir = parentDir(path);
-  const to = `${dir ? dir + "/" : ""}${name}${ext}`;
-  const clash = fileAt(ws.vault, to);
+  // Grove's links stop at these, so a renamed attachment's updated embeds would stop working (Obsidian
+  // warns with these words and goes on). Notes are left as they were (S1208 SV review r1).
+  if (!ws.vault.isFolder(path) && !isNoteFile(path)) {
+    if (/[#^[\]|]/.test(name)) return LINK_CHARS;
+    // Grove's link lookup decodes "%20" and the like, so ![[Site%20plan.png]] would show "Site plan.png"
+    // (Obsidian reads it as written). Only a name the lookup would decode is refused: "50%" and "%e9" alone
+    // (not UTF-8, so read as written) are fine (S1208 SV review r2, r3).
+    const escape = /%[0-9a-f]{2}/i.exec(name)?.[0];
+    if (escape && decoded(name) !== name) return `Links will not work with file names containing “${escape}”: links read it as an escaped character.`;
+  }
+  const clash = to && fileAt(ws.vault, to);
   if (clash && clash.path !== path) return "There's already a file with the same name";
   return "";
 }
 
-/** Rename a note/canvas (keeping its folder and extension) or a folder. */
+/** `name` as the link lookup reads it (`bareTarget`): percent escapes decoded, unless they are not UTF-8. */
+function decoded(name: string): string {
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
+
+/** Rename a file (keeping its folder and extension) or a folder. */
 export async function renameFile(ws: Workspace, path: string, newName: string) {
   const problem = renameError(ws, path, newName, true);
   if (problem) throw new Error(problem);
-  const name = newName.trim();
-  const isDir = ws.vault.isFolder(path);
-  const ext = isDir ? "" : viewFileExt(path) || ".md";
-  if (name === (isDir ? fileName(path) : fileName(path).slice(0, -ext.length))) return;
-  const dir = parentDir(path);
-  await relocate(ws, path, `${dir ? dir + "/" : ""}${name}${ext}`);
+  const { to } = renameTarget(ws, path, newName);
+  if (to) await relocate(ws, path, to);
 }
 
 /** Move a note or folder into another folder ("" for the vault root). */
@@ -241,8 +271,16 @@ export async function moveFile(ws: Workspace, path: string, folder: string) {
   const to = folder ? `${folder}/${name}` : name;
   const clash = pathTaken(ws.vault, to);
   const ext = isDir ? "" : /\.[^.]+$/.exec(name)?.[0] ?? "";
-  await relocate(ws, path, clash ? freeName(ws, to.slice(0, to.length - ext.length), ext, true) : to);
+  try {
+    await relocate(ws, path, clash ? freeName(ws, to.slice(0, to.length - ext.length), ext, true) : to);
+  } catch (err) {
+    if (err instanceof LinkRedirect) notice([err.message], 8000); // the move prompt and a drag only log a failed move
+    throw err;
+  }
 }
+
+/** A move refused because a link it would write would open another file, or none (S1208 SV review r3, r4). */
+class LinkRedirect extends Error {}
 
 // A move waits for note writes already sent, and a link update holds its next
 // read or write while a move runs, so neither works on a path that is moving.
@@ -318,10 +356,23 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     // Old-name links can stop resolving as soon as renamePath returns.
     const targets = before.filter((n) => under(n.path)).map((n) => n.path);
     const sources = targets.length ? await api.linkSources(targets) : [];
-    if (staleRoot(vault)) {
+    const switched = () => {
+      if (!staleRoot(vault)) return false;
       releaseSaves(ws, under);
       console.warn("Could not rename while a vault switch is saving");
-      return false;
+      return true;
+    };
+    if (switched()) return false;
+    // With the same files and linking notes the update will use: a link it would write to a moved
+    // file other than a note must still open that file. Nothing has moved yet (S1208 SV review r3, r4).
+    const wrong = await wrongRewrite(ws, from, to, before, sources);
+    // Its reads wait, so the vault is checked again here, in the same turn as renamePath (review r5).
+    if (switched()) return false;
+    if (wrong) {
+      const now = `“${fileName(wrong.to)}” at “${wrong.to}”`;
+      throw new LinkRedirect(wrong.lands
+        ? `A link to ${now} would be written as “${wrong.target}”, which would open “${wrong.lands}”, so nothing was moved.`
+        : `A link to ${now} would be written as “${wrong.target}”, which would not open it, so nothing was moved.`);
     }
     const epoch = ws.vault?.fileEpoch?.() ?? 0;
     await api.renamePath(from, to);

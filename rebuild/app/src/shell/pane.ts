@@ -19,7 +19,7 @@ import { sourceVault } from "../vaultRoot";
 import { trackWork } from "../editGate";
 import { EditorView } from "@codemirror/view";
 import { editAt, readingMode } from "../editor/render";
-import { MEDIA_PLAY_FAIL, mediaFailText } from "../media";
+import { canPlayMedia, MEDIA_PLAY_FAIL, mediaFailText, NO_PLAYER } from "../media";
 import { fileName, isUnder, noteName, parentDir, viewFileExt } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
 import { type Group, type Tab, tabTitle, type ViewType } from "../tabs";
@@ -660,6 +660,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       if (shownMedia && shownMedia.path === path && shownMedia.kind === kind) return;
       stopMedia();
       if (!path || !kind) return;
+      if (!canPlayMedia()) { mediaView.append(h("p", { class: "media-fail" }, NO_PLAYER)); return; }
       const el = document.createElement(kind);
       el.controls = true;
       el.preload = "metadata";
@@ -1071,8 +1072,10 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       fieldError(title, path ? renameError(ws, path, title.textContent ?? "") : "");
     });
     // Margins place the caret beside the line; only space below the text goes to the end. A press on the
-    // scrollbar (which WebKitGTK also gives the scroller as target) leaves the caret alone.
+    // scrollbar (which WebKitGTK also gives the scroller as target) leaves the caret alone, as does any press but
+    // the primary one: a right-click below a table that ends the note must not start a line (S1208 SU review r1).
     scroller.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
       const view = ws.editors.viewOf(group);
       // (The editor's own box reaches into the left margin, for the fold chevron.)
       if ((e.target === scroller && !scrollbarHit(scroller, e)) || e.target === sizer || e.target === view.dom) {
@@ -1082,6 +1085,15 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     });
 
     const leaf = h("div", { class: "workspace-leaf" }, header, scroller, empty, imageView, mediaView, pdfView);
+    // A link in a base (a row's name, a link property) gets its file's menu, as in Obsidian (S1208 SV).
+    leaf.addEventListener("contextmenu", (e) => {
+      const link = (e.target as Element).closest<HTMLElement>(".bases-view a.internal-link:not(.is-unresolved)");
+      if (!link || e.defaultPrevented) return;
+      const path = baseLinkPath(ws, link);
+      if (!path) return;
+      e.preventDefault();
+      showMenu(menus().link(path, !!link.closest('td[data-property="file.name"], .bases-list-name')), { x: e.clientX, y: e.clientY });
+    });
     const el = h("div", { class: "workspace-tabs" }, strip.el, leaf);
     // A press or focus anywhere in a pane makes it the active one.
     const activate = () => ws.focusGroup(group);
@@ -1117,6 +1129,16 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       },
     };
   }
+}
+
+/**
+ * The file a base's link points at. A link property keeps it escaped in `data-preview-path`, maybe with a
+ * `#heading` (bases/linkText.ts); a row's name and a cell's link have it as their address.
+ */
+function baseLinkPath(ws: Workspace, link: HTMLElement): string | null {
+  const preview = link.dataset.previewPath;
+  const path = preview !== undefined ? preview.replace(/#.*$/s, "").replace(/%23/g, "#").replace(/%25/g, "%") : link.getAttribute("href");
+  return path && ws.vault.entry(path) ? path : null;
 }
 
 export type { GroupView };

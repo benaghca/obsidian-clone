@@ -959,3 +959,9 @@ test("a vault without .obsidian keeps everything in .grove, and no .obsidian fil
   await settings.load();
   expect(settings.bookmarks).toEqual([{ type: "file", ctime: 1, path: "A.md" }]);
 });
+
+test("the General page's note on the .obsidian folder reads as a sentence", async () => {
+  const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
+  expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");
+  expect(OBSIDIAN_FOLDER_NOTE).toContain("Grove's own settings are plain JSON files in its .grove folder.");
+});

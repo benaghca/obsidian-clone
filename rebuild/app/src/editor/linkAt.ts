@@ -4,7 +4,7 @@
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState } from "@codemirror/state";
 import { isNotePath } from "../links/external";
-import { markdownURL } from "../links/internal";
+import { markdownDest } from "../links/internal";
 
 /** An internal link's target, with where that target text sits (for "Edit link"). */
 type LinkAt = { kind: "internal"; target: string; from: number; to: number } | { kind: "external"; url: string };
@@ -20,9 +20,10 @@ export function linkAt(state: EditorState, pos: number): LinkAt | null {
       if (node.name === "Link" || node.name === "Image") {
         const url = node.getChild("URL");
         if (!url) continue;
-        const href = markdownURL(state.sliceDoc(url.from, url.to));
+        const href = markdownDest(state.sliceDoc(url.from, url.to));
+        const inside = state.sliceDoc(url.from, url.from + 1) === "<" ? 1 : 0;
         // A [markdown](link) to a note is an internal link.
-        return isNotePath(href) || href.startsWith("#") ? { kind: "internal", target: href, from: url.from, to: url.to } : { kind: "external", url: href };
+        return isNotePath(href) || href.startsWith("#") ? { kind: "internal", target: href, from: url.from + inside, to: url.to - inside } : { kind: "external", url: href };
       }
       if (node.name === "URL" && node.parent?.name !== "Link" && node.parent?.name !== "Image") return { kind: "external", url: state.sliceDoc(node.from, node.to) };
     }

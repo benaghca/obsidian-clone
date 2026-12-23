@@ -789,3 +789,24 @@ it("does not publish another vault's file list when the switch rolls back", asyn
   expect(changed.mock.calls.filter((call) => call[0] === "files")).toHaveLength(filesNotices);
   expect(reload).not.toHaveBeenCalled();
 });
+
+// S1208 SY: open() starts the link index read without waiting, and main.ts then adopts the vault
+// as the backend root. That root change dropped the reply, and nothing read the index again until
+// the first save, so the graph opened with no links at all.
+it("reads the link index again when the startup read was dropped by adopting the vault as the root", async () => {
+  vi.mocked(api.lastVault).mockResolvedValue({ path: "/v", name: "v" });
+  const replies: ((links: { outgoing: Record<string, string[]> }) => void)[] = [];
+  vi.mocked(api.linkIndex).mockImplementation(() => new Promise((resolve) => { replies.push(resolve); }));
+  const { vault } = await openVault();
+  expect(replies).toHaveLength(1);
+  setBackendRoot(vault.path);
+  await settle();
+  expect(replies).toHaveLength(2);
+  // The dropped read answers last, and must not replace the one asked for after the root change.
+  replies[1]({ outgoing: { "a.md": ["fresh.md"] } });
+  await settle();
+  replies[0]({ outgoing: { "a.md": ["stale.md"] } });
+  await settle();
+  expect(vault.links.outgoing).toEqual({ "a.md": ["fresh.md"] });
+  expect(replies).toHaveLength(2);
+});

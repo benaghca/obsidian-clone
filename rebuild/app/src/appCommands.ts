@@ -6,12 +6,12 @@
 
 import { startCompletion } from "@codemirror/autocomplete";
 import { addCursorAbove, addCursorBelow, deleteLine, moveLineDown, moveLineUp } from "@codemirror/commands";
-import { openSearchPanel } from "@codemirror/search";
 import type { EditorView } from "@codemirror/view";
 import { api } from "./api";
 import { writeVaultNote } from "./vaultWrite";
 import type { Bookmarks } from "./bookmarks";
 import { type Command, commands } from "./commands";
+import { openFind } from "./editor/editor";
 import { writeClipboard } from "./editor/clipboard";
 import { foldAllAllowed, toggleFoldAt, unfoldEverything } from "./editor/fold";
 import { openDailyNote } from "./editorHost";
@@ -25,6 +25,7 @@ import { linkAt } from "./editor/linkAt";
 import { insertMathBlock } from "./editor/mathHelp";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
 import { mergeTemplate, newNoteTemplate } from "./editor/templateMerge";
+import { cellInsertion, guardEffects } from "./editor/tables";
 import { openAlias, openNewProperty } from "./editor/properties";
 import {
   BLOCKS,
@@ -94,7 +95,7 @@ const nowTime = () => formatDate(new Date(), templates().timeFormat || "HH:mm");
 export function registerAppCommands(parts: AppParts) {
   const { ws, bookmarks } = parts;
   const hasNote = () => !!ws.active.path;
-  const file = () => ws.active.path ?? (ws.active.type === "canvas" || ws.active.type === "drawing" ? ws.active.viewFile : null);
+  const file = () => ws.active.path ?? (ws.active.type === "canvas" || ws.active.type === "drawing" || ws.active.type === "base" ? ws.active.viewFile : null);
   const drawing = () => (ws.active.type === "drawing" ? ws.active.viewFile ?? null : null);
   /** The active .base tab's view, which exports what it shows (bases/view.ts). */
   const baseView = () => ws.active.type === "base"
@@ -106,7 +107,8 @@ export function registerAppCommands(parts: AppParts) {
   // Focus is in some other text field (the inline title, a search box, a
   // field in the Properties block): editor hotkeys leave it alone.
   const typingElsewhere = (el: Element | null = document.activeElement) => {
-    if (!el || el === document.body || el === ws.view.contentDOM || (el.closest(".cm-table-cell") && ws.view.dom.contains(el))) return false;
+    // An element gone from the page (a table cell's editor, closed as the palette took the keyboard) is not typing.
+    if (!el || !el.isConnected || el === document.body || el === ws.view.contentDOM || (el.closest(".cm-table-cell") && ws.view.dom.contains(el))) return false;
     return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || (el as HTMLElement).isContentEditable;
   };
   const canEdit = (focus?: Element | null) => hasNote() && ws.active.mode !== "reading" && !typingElsewhere(focus);
@@ -189,9 +191,18 @@ export function registerAppCommands(parts: AppParts) {
     const view = ws.view;
     const text = await templateText(path, ws.active.path ? noteName(ws.active.path) : "");
     // The body at the cursor, the template's properties merged into the note's: one transaction, one undo step.
-    const merged = mergeTemplate(view.state.doc.toString(), text, view.state.selection.main);
+    // In a drawn table cell the body goes into the cell, escaped as a cell's text (line breaks as <br>), so the table
+    // stays whole, as in Obsidian. Source mode and selections across cells insert it as written (review r1).
+    const sel = view.state.selection.main;
+    const cell = ws.active.mode === "live" && view.state.selection.ranges.length === 1 ? cellInsertion(view.state, sel) : null;
+    let caret = 0;
+    let guarded = false;
+    const merged = mergeTemplate(view.state.doc.toString(), text, cell ?? sel, cell ? (body) => { const made = cell.text(body); caret = made.insert.length - made.caret; guarded = !!made.guarded; return made.insert; } : undefined);
     if (merged.skipped) baseNotice("The template's properties weren't added: this note's properties can't be edited safely.");
-    view.dispatch({ changes: merged.changes, ...(merged.bodyInserted ? { selection: { anchor: merged.cursor } } : {}), scrollIntoView: true, userEvent: "input.template" });
+    // A space the cell's text needs before its closing pipe (a body ending in a backslash) goes on the history's
+    // record with the change; one the change replaces goes off it by itself (tables.ts, guardEffects).
+    const effects = cell && merged.bodyInserted ? guardEffects(guarded ? merged.cursor - 1 : null) : [];
+    view.dispatch({ changes: merged.changes, effects, ...(merged.bodyInserted ? { selection: { anchor: merged.cursor - caret } } : {}), scrollIntoView: true, userEvent: "input.template" });
     view.focus();
   }
 
@@ -478,10 +489,10 @@ export function registerAppCommands(parts: AppParts) {
     { id: "app:decrease-font-size", name: "Decrease font size", icon: "a-large-small", run: () => setFontSize(-1) },
 
     // ----- the open file -----
-    // A board or drawing is the current file too: Obsidian offers these for a canvas (S1208 SS).
+    // A board, drawing or base is the current file too: Obsidian offers these for them (S1208 SS, SV).
     conditionalAction("workspace:edit-file-title", "Rename file", "pen-line",
       () => {
-        if (ws.active.type !== "canvas" && ws.active.type !== "drawing") return parts.panes.focusTitle(true);
+        if (ws.active.path) return parts.panes.focusTitle(true);
         showLeft("files");
         parts.left.renameInTree(file()!);
       }, hasFile, [{ key: "f2" }]),
@@ -643,13 +654,13 @@ export function registerAppCommands(parts: AppParts) {
       () => parts.editorMenuAtCaret(), (focus) => hasNote() && !typingElsewhere(focus)),
     conditionalAction("editor:focus", "Focus on last note", undefined,
       () => ws.view.focus(), hasNote),
-    editorCommand("editor:open-search", "Search current file", "search", openSearchPanel, mod("f")),
+    editorCommand("editor:open-search", "Search current file", "search", openFind, mod("f")),
     {
-      ...editorCommand("editor:open-search-replace", "Search & replace in current file", "replace", openSearchPanel, mod("h")),
+      ...editorCommand("editor:open-search-replace", "Search & replace in current file", "replace", openFind, mod("h")),
       // From the find field too (Obsidian): the note's own search panel is not typing elsewhere.
       when: (focus) => canEdit(focus) || (hasNote() && ws.active.mode !== "reading" && !!(focus ?? document.activeElement)?.closest(".cm-search") && ws.view.dom.contains(focus ?? document.activeElement)),
       run: () => {
-        openSearchPanel(ws.view);
+        openFind(ws.view);
         // CodeMirror's panel has one form for both; put the caret in the replace field.
         requestAnimationFrame(() => {
           const panel = ws.view.dom.querySelector(".cm-search");
