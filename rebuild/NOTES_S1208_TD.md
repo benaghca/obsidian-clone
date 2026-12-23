@@ -67,3 +67,18 @@ No file of SY, SX, RY, TB or TC was edited. No new crates or packages, and no Ru
 **Checks, all through `gheavy`:** `tsc`, `vitest` (2403 tests), `test-s1208-td.mjs` and `audit:offline` pass on the committed code. The 15 `posttest` steps, `test-s1208-sb`, `test-table-links`, `test-bases`, `-edit`, `-groups`, `-results`, `-menus` and `-fit` passed just before the last change, which was to `tableLink.ts` and its test alone. `config.test.ts` ("Enter with several carets") failed in one full run, and passed in the next two and by itself; nothing under `src/editor` was changed. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
 
 **Net change of the fixes:** source without tests, +127/−43 (net +84).
+
+## Review r3 fixes
+
+1. **Block scalars whose lines start with `#`.** `blockLines` in `bases/yaml.ts` tells which lines of a base file are a block scalar's text, by the same rule `readYaml` reads them with. `writeView`, `writeTop` and `addView` (`write.ts`) and `writeViewSetting` (`groups.ts`) count those lines as content when they choose where to insert, replace or stop. Blank lines at a scalar's end count only under `+`. Comments after a scalar stay where they are.
+2. **Brackets in a link's label.** `markdownLinks` (`shell/linksTags.ts`) pairs a label's brackets instead of matching them with a regular expression. Escaped brackets, and those in code inside a label, do not count. An image may sit in a link's label; a link may not sit in another link's.
+3. **`unique()`** compares each item with the distinct ones found so far, with the same metered check, and copies nothing.
+4. **The display limit (nit)** counts every value, lists included, so a list of nothing but empty lists stops too.
+
+**Tests:** sort, grouping, adding a view and renaming beside eight forms of block scalar (`|-`, `>-`, `|+`, several lines, comments after it, CRLF, no final newline, on the dash's line), each checking the name read back and that the other lines are byte for byte as they were; replacing a top-level block that ends in one; `unique` on a list full of duplicates, for its result and for no `slice` or `filter` copies; `shownValue`, `shownItems` and `leaves` with a doubled empty list. In the browser, a note with `[plan [v2]](Plan_(draft)-Quokka.md)`: Backlinks and Outgoing links each offer only the name outside the links, and the saved text after Link has the links unchanged.
+
+**Old code against the new tests:** with the five source files of 01a14910, 14 of the unit tests fail, at least one for each of the four items. The browser test was not run on the old code.
+
+**Checks, all through `gheavy`, all passing on the committed code:** `tsc`, `vitest` (2413 tests), `test-s1208-td.mjs`, the 15 `posttest` steps, `test-table-links`, `test-bases`, `-edit`, `-groups`, `-results` and `-menus`, and `audit:offline` with its build. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
+
+**Net change of the fixes:** source without tests, +97/−46 (net +51).

@@ -243,7 +243,7 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
 
   // In a table the link's pipe is escaped, in a closed note and an open one; a name inside a link's destination is not a mention.
   const table = who => `| a | b |\n|---|---|\n| ${who} | keep |\n`, cellLink = '[[Alias note\\|quokka]]';
-  const inLinks = '[plan](Plan_(draft)-Quokka.md) [plan](Plan_\\(draft\\)-Quokka.md)';
+  const inLinks = '[plan](Plan_(draft)-Quokka.md) [plan [v2]](Plan_(draft)-Quokka.md) [plan](Plan_\\(draft\\)-Quokka.md)';
   await add({ 'TD/Shut table.md': table('shut quokka'), 'TD/Open table.md': table('open quokka'), 'TD/In links.md': `${inLinks}\n\nOutside quokka ${inLinks}\n` });
   await run(async () => { await ws.open('TD/Open table.md', { where: 'tab' }); ws.activate(window.aliasTab); });
   const hasRow = text => wait(async () => (await mentions()).some(t => t.includes(text)), 5000);
@@ -257,6 +257,10 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
     const want = table(who.replace('quokka', cellLink));
     check(isOpen === who.startsWith('open') && await wait(async () => await saved(path) === want, 4000), `Link in a table of ${isOpen ? 'an open' : 'a closed'} note escapes the pipe (${JSON.stringify(await saved(path))})`);
   }
+  await sleep(1000);
+  await pressLink('Outside quokka');
+  const linksKept = `${inLinks}\n\nOutside ${linked} ${inLinks}\n`;
+  check(await wait(async () => await saved('TD/In links.md') === linksKept, 4000), `Link beside those links leaves them as they are (${JSON.stringify(await saved('TD/In links.md'))})`);
   const cells = () => run(() => [...ws.view.dom.querySelectorAll('table tr:last-child td')].map(e => e.textContent.trim()));
   await run(() => ws.open('TD/Shut table.md'));
   check(await wait(async () => (await cells()).join('/') === 'shut quokka/keep', 2000), `and the cell beside it stays (${JSON.stringify(await cells())})`);
@@ -269,6 +273,12 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   const outWant = `${table(`out ${cellLink}`)}\n${inLinks}\n`;
   check(await wait(async () => await saved('TD/Out table.md') === outWant, 4000), `its Link button escapes the pipe too (${JSON.stringify(await saved('TD/Out table.md'))})`);
   check(await wait(async () => (await cells()).join('/') === 'out quokka/keep', 2000), `with the cell beside it as it was (${JSON.stringify(await cells())})`);
+
+  await open('TD/Out links.md', `${inLinks} and quokka\n`, 200);
+  await wait(async () => (await linkButtons()).length === 1 && (await linkButtons())[0].includes('and quokka'), 3000);
+  check((await linkButtons()).length === 1, `Outgoing links offers only the name outside them (${JSON.stringify(await linkButtons())})`);
+  await click('.unlinked-mention-link');
+  check(await wait(async () => await saved('TD/Out links.md') === `${inLinks} and ${linked}\n`, 4000), `and its Link button leaves them too (${JSON.stringify(await saved('TD/Out links.md'))})`);
 
   // A Markdown link to a name with parentheses, plain or escaped, opens that note.
   await add({ 'TD/Plan_(draft).md': 'The plan.\n' });

@@ -3,7 +3,7 @@ import { checked, displayValue, FormulaDate, FormulaDuration, FormulaFile, Formu
 import { parseDate } from "./dates";
 import type { Row } from "./model";
 import { DASH, keyLevel, unchanged, writeFilters } from "./write";
-import type { Yaml } from "./yaml";
+import { blockLines, type Yaml } from "./yaml";
 import { h, pressable } from "../shell/dom";
 import { icon } from "../shell/icons";
 import type { Workspace } from "../workspace";
@@ -202,7 +202,7 @@ export const groupRowsAsync = (entries: readonly Entry[], config: GroupBy | null
 export function writeViewSetting(source: string, key: "groupBy" | "summaries", value: Yaml | undefined, viewIndex = 0): string {
   if (unchanged(source, key, value, viewIndex)) return source;
   const eol = source.includes("\r\n") ? "\r\n" : "\n", lines = source.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-  const text = (i: number) => lines[i].replace(/\r?\n$/, ""), significant = (i: number) => !!text(i).trim() && !text(i).trimStart().startsWith("#");
+  const text = (i: number) => lines[i].replace(/\r?\n$/, ""), scalars = blockLines(lines), significant = (i: number) => scalars.has(i) || !!text(i).trim() && !text(i).trimStart().startsWith("#");
   const indent = (i: number) => /^ */.exec(text(i))![0].length;
   const listItem = (i: number, level: number) => indent(i) === level && DASH.test(text(i));
   const block = (level: number) => value === undefined ? "" : (key + writeFilters("", value).slice(7)).split("\n").slice(0, -1).map(line => " ".repeat(level) + line).join(eol) + eol;
@@ -214,7 +214,7 @@ export function writeViewSetting(source: string, key: "groupBy" | "summaries", v
     return prefix + `views:${eol}  - type: table${eol}    name: View${eol}` + block(4) + (views < 0 ? "" : lines.slice(views + 1).join(""));
   }
   let end = views + 1;
-  while (end < lines.length && (!significant(end) || indent(end) > 0 || listItem(end, 0))) end++;
+  while (end < lines.length && (!significant(end) || scalars.has(end) || indent(end) > 0 || listItem(end, 0))) end++;
   const starts: number[] = []; let itemIndent = -1;
   for (let i = views + 1; i < end; i++) if (significant(i) && DASH.test(text(i))) { if (itemIndent < 0) itemIndent = indent(i); if (indent(i) === itemIndent) starts.push(i); }
   const start = starts[viewIndex]; if (start === undefined) throw Error("View does not exist");
@@ -224,7 +224,7 @@ export function writeViewSetting(source: string, key: "groupBy" | "summaries", v
     const inline = at === start, body = text(at).slice(inline ? itemIndent + 2 : level);
     if (!(inline || indent(at) === level) || !new RegExp(`^(?:${key}|"${key}"|'${key}')\\s*:`).test(body)) continue;
     let stop = at + 1, last = stop;
-    while (stop < end && (!significant(stop) || indent(stop) > level || listItem(stop, level))) { if (significant(stop)) last = stop + 1; stop++; }
+    while (stop < end && (!significant(stop) || scalars.has(stop) || indent(stop) > level || listItem(stop, level))) { if (significant(stop)) last = stop + 1; stop++; }
     let replacement = block(level);
     if (inline) replacement = replacement ? " ".repeat(itemIndent) + "- " + replacement.slice(level) : " ".repeat(itemIndent) + "-" + eol;
     if (last === lines.length && !source.endsWith("\n")) replacement = replacement.slice(0, -eol.length);

@@ -162,14 +162,29 @@ describe("more of Obsidian's functions", () => {
     expect(shownItems(pair as Value[])).toEqual([large]);
     expect(leaves(pair)).toEqual([large]);
     for (const kind of ["list", "text", "date"] as const) expect(shownText("formula.x", pair, undefined, kind)).toBe(large);
-    expect([shownValue(["ab", "cd"], 6), shownValue(["ab", "cd"], 5)]).toEqual(["ab,cd", large]);
+    expect([shownValue(["ab", "cd"], 7), shownValue(["ab", "cd"], 6)]).toEqual(["ab,cd", large]);
     expect([shownItems(["ab", "cd"], 6), shownItems(["ab", "cd"], 5)]).toEqual([["ab", "cd"], [large]]);
+    // So does one of nothing but empty lists, which has separators only.
+    let empty: Value = [];
+    for (let i = 0; i < 30; i++) empty = [empty, empty];
+    expect([shownValue(empty), shownItems(empty as Value[]), leaves(empty)]).toEqual([large, [large], [large]]);
+    expect([shownValue([[], []], 3), shownValue([[], []], 2)]).toEqual([",", large]);
     // What fits reads as String() writes it.
     for (const v of [["a", ["b", null, ["c", 1]], true, null], [], [null], "text", 1.5, new FormulaLink("A", "B"), [new FormulaLink("A")]] as Value[]) {
       expect(shownValue(v)).toBe(String(v));
       if (Array.isArray(v)) expect(shownItems(v)).toEqual(v.map(item => String(item)));
     }
     expect(leaves(["a", ["", null, ["b"]], 2])).toEqual(["a", "b", "2"]);
+  });
+  it("finds a list's distinct items without copying it for each", () => {
+    const many = "a".repeat(5000).split(""), slice = vi.spyOn(Array.prototype, "slice"), filter = vi.spyOn(Array.prototype, "filter");
+    let value: Value, copied: number;
+    const unique = expression("many.unique()");
+    try { value = unique({ ...ctx, get: () => many }); copied = [...slice.mock.results, ...filter.mock.results].reduce((sum, r) => sum + (r.value as unknown[]).length, 0); }
+    finally { slice.mockRestore(); filter.mockRestore(); }
+    expect([value, copied]).toEqual([["a"], 0]);
+    expect(run("list('b', 'a', 'b', 1, '1', null, '', null, list(1), list(1)).unique()")).toEqual(["b", "a", 1, "1", null, "", [1]]);
+    expect(String(expression("'abcdefgh'.split('').unique()", { work: 20 })(ctx))).toBe("#ERROR: Formula work limit exceeded");
   });
   it("counts the places of a replacement before it cuts the text, also when the result is short", () => {
     const shrink = expression("body.replace('a', '')", { work: 50 }), body = "a".repeat(100);

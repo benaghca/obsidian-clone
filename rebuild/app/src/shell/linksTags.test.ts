@@ -120,5 +120,8 @@ test("a Markdown link's destination keeps its parentheses, in pairs or escaped (
   expect(of("[plan](Plan_((a)_(b)).md \"A title\")")).toEqual(["Plan_((a)_(b)).md"]);
   expect(of("[plan](Plan_\\(draft.md) [c](<C (1).md> 'T')")).toEqual(["Plan_\\(draft.md", "C (1).md"]);
   expect(of("([in brackets](In.md)) [never closed](Open_(a.md [d](D.md)")).toEqual(["In.md", "D.md"]);
+  // Review r3: a label's brackets too, and an image as a link's label.
+  expect(of("[plan [v2]](Plan_(draft).md) [a [b [c]] \\] d](Deep.md) and [x](X.md)")).toEqual(["Plan_(draft).md", "Deep.md", "X.md"]);
+  expect(of("[![shown](a.md)](Note.md) [one [two](Two.md) three](Three.md) [open [a](A.md)")).toEqual(["a.md", "Note.md", "Two.md", "A.md"]);
   expect(of("[empty]() [none](<>) [cut](Cut")).toEqual([]);
 });

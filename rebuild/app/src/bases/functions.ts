@@ -157,11 +157,10 @@ export function displayValue(v: Value, rt = runtime(), depth = 0): string {
 /** What one value may take up where it is shown or exported. */
 const MAX_SHOWN = 1_000_000;
 function shown(v: Value, room: { left: number }, depth = 0): string {
-  if (!Array.isArray(v)) {
-    const text = String(v);
-    if ((room.left -= text.length + 1) < 0) throw Error("Formula value is too large");
-    return text;
-  }
+  const text = Array.isArray(v) ? "" : String(v);
+  // One for its place too: lists of nothing but empty lists still make separators.
+  if ((room.left -= text.length + 1) < 0) throw Error("Formula value is too large");
+  if (!Array.isArray(v)) return text;
   if (depth > MAX_DEPTH) throw Error("Value nesting is too deep");
   let out = "";
   for (let i = 0; i < v.length; i++) out += (i ? "," : "") + shown(v[i] ?? "", room, depth + 1);
@@ -291,7 +290,11 @@ export function methodFunction(value: Value, name: string, args: Value[], contex
       }
       // Empty and unlike values have no order: they keep their places.
       case "sort": return [...value].sort((a, b) => { rt.step(); return compareValues(a, b) ?? 0; });
-      case "unique": return value.filter((item, i) => !value.slice(0, i).some(other => equalValues(item, other, rt, 0, false)));
+      case "unique": {
+        const found: Value[] = [];
+        for (const item of value) if (!found.some(other => equalValues(item, other, rt, 0, false))) found.push(item);
+        return found;
+      }
     }
   }
   switch (name) {

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { addView, writeView } from "./write";
+import { addView, writeTop, writeView } from "./write";
 import { writeViewSetting } from "./groups";
 import { readYaml } from "./yaml";
 
@@ -66,4 +66,46 @@ it.each([
     }
   }
   expect(views(addView(source, "Three"))).toEqual([...both, { type: "table", name: "Three" }]);
+});
+
+// S1208 TD review r3: `#` in the text of a block scalar is no comment, and an edit beside it goes after all of it.
+it.each([
+  ["|-", "views:\n- type: table\n  name: |-\n    #Inbox\n", "#Inbox", ""],
+  ["|- over several lines", "views:\n  - type: table\n    name: |-\n      One\n\n      # two\n      #three\n", "One\n\n# two\n#three", ""],
+  [">-", "views:\n- type: table\n  name: >-\n    #a\n    #b\n", "#a #b", ""],
+  ["on the dash's line", "views:\n- name: |-\n    #Inbox\n  type: table\n- type: table\n  name: |-\n    #Inbox\n", "#Inbox", ""],
+  ["|+, whose blank lines count", "views:\n- type: table\n  name: |+\n    #Inbox\n\n\n", "#Inbox\n\n\n", ""],
+  ["with comments after it", "views:\n- type: table\n  name: |- # why\n    #Inbox\n\n  # kept\n# and this\n", "#Inbox", "\n  # kept\n# and this\n"],
+  ["with CRLF", "views:\r\n- type: table\r\n  name: |-\r\n    #Inbox\r\n\r\n# kept\r\n", "#Inbox", "\r\n# kept\r\n"],
+  ["last in a file without a final newline", "views:\n- type: table\n  name: |-\n    #Inbox", "#Inbox", ""],
+])("edits beside a block scalar of # lines: %s", (_, source, name, tail) => {
+  const views = (text: string) => readYaml(text).views as Record<string, unknown>[];
+  const before = views(source), i = before.length - 1, sort = [{ property: "file.name", direction: "ASC" as const }];
+  expect(before[i].name).toBe(name);
+  const groupBy = { property: "note.rating", direction: "ASC" };
+  const edits: [string, unknown[]][] = [
+    [writeView(source, "sort", sort, i), [...before.slice(0, i), { ...before[i], sort }]],
+    [writeViewSetting(source, "groupBy", groupBy, i), [...before.slice(0, i), { ...before[i], groupBy }]],
+    [addView(source, "Three"), [...before, { type: "table", name: "Three" }]],
+  ];
+  for (const [out, want] of edits) {
+    expect(views(out)).toEqual(want);
+    // What was there is there still, byte for byte: the edit is one insertion, before the comments at the end.
+    const kept = source.slice(0, source.length - tail.length);
+    expect([out.startsWith(kept), out.endsWith(tail)]).toEqual([true, true]);
+  }
+  // Replaced, the value goes whole.
+  const renamed = writeView(source, "name", "New", i);
+  expect(views(renamed)).toEqual([...before.slice(0, i), { ...before[i], name: "New" }]);
+  expect(renamed.endsWith(tail)).toBe(true);
+  expect(renamed.match(/#Inbox|#a|#three/g)?.length ?? 0).toBe(i);
+});
+
+it("replaces a top-level block that ends in a block scalar of # lines", () => {
+  const source = "properties:\n  note.a:\n    displayName: |-\n      #A\n# kept\nviews:\n- type: table\n  name: One\n";
+  expect(readYaml(source).properties).toEqual({ "note.a": { displayName: "#A" } });
+  const out = writeTop(source, "properties", { "note.a": { displayName: "B" } });
+  expect(out).not.toContain("#A");
+  expect(out).toContain("\n# kept\nviews:\n");
+  expect(readYaml(out).properties).toEqual({ "note.a": { displayName: "B" } });
 });

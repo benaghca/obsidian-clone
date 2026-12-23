@@ -1,6 +1,6 @@
 // Replace only an edited YAML block; never reserialize the file.
 import { yamlString } from "../editor/frontmatter";
-import { readYaml, type Yaml } from "./yaml";
+import { blockLines, readYaml, type Yaml } from "./yaml";
 
 /** Deep equality for parsed YAML. Key order does not matter; list order does. */
 export function yamlEqual(a: Yaml | undefined, b: Yaml | undefined): boolean {
@@ -41,7 +41,8 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
   const eol = source.includes("\r\n") ? "\r\n" : "\n";
   const lines = source.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const text = (i: number) => lines[i].replace(/\r?\n$/, "");
-  const content = (i: number) => text(i).trim() && !text(i).trimStart().startsWith("#");
+  const scalars = blockLines(lines);
+  const content = (i: number) => scalars.has(i) || text(i).trim() && !text(i).trimStart().startsWith("#");
   const indent = (i: number) => /^ */.exec(text(i))![0].length;
   // A list may sit at its key's own indentation (`views:` over `- type: table`).
   const listItem = (i: number, level: number) => indent(i) === level && DASH.test(text(i));
@@ -54,7 +55,7 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
     return prefix + `views:${eol}  - type: table${eol}` + (key==="name"?"":`    name: View${eol}`) + block(4) + suffix;
   }
   let end = views + 1;
-  while (end < lines.length && (!content(end) || indent(end) > 0 || listItem(end, 0))) end++;
+  while (end < lines.length && (!content(end) || scalars.has(end) || indent(end) > 0 || listItem(end, 0))) end++;
   const starts: number[] = [];
   let itemIndent = -1;
   for (let i = views + 1; i < end; i++) if (content(i) && DASH.test(text(i))) {
@@ -72,7 +73,7 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
   }
   if (at >= 0) {
     let stop = at + 1, last = stop;
-    while (stop < end && (!content(stop) || indent(stop) > level || listItem(stop, level))) { if (content(stop)) last = stop + 1; stop++; }
+    while (stop < end && (!content(stop) || scalars.has(stop) || indent(stop) > level || listItem(stop, level))) { if (content(stop)) last = stop + 1; stop++; }
     let replacement = block(level);
     if (inline && !replacement) replacement = " ".repeat(itemIndent) + "-" + eol;
     else if (inline) replacement = " ".repeat(itemIndent) + "- " + replacement.slice(level);
@@ -129,9 +130,10 @@ export function writeTop(source: string, key: "filters" | "properties", value: Y
     const bom = lines[views].startsWith("\uFEFF") ? "\uFEFF" : "";
     return lines.slice(0, views).join("") + bom + block + lines[views].slice(bom.length) + lines.slice(views + 1).join("");
   }
+  const scalars = blockLines(lines);
   let stop = at + 1, last = stop;
   while (stop < lines.length && (/^ +\S/.test(lines[stop]) || !lines[stop].trim() || lines[stop].trimStart().startsWith("#"))) {
-    if (lines[stop].trim() && !lines[stop].trimStart().startsWith("#")) last = stop + 1;
+    if (scalars.has(stop) || lines[stop].trim() && !lines[stop].trimStart().startsWith("#")) last = stop + 1;
     stop++;
   }
   if (block && lines[at].startsWith("\uFEFF")) block = "\uFEFF" + block;
@@ -148,7 +150,8 @@ export function addView(source: string, name: string): string {
   let end = at + 1;
   while (end < lines.length && (/^(?: +\S|-(?:\s|$))/.test(lines[end]) || !lines[end].trim() || lines[end].trimStart().startsWith("#"))) end++;
   const indent = /^ */.exec(lines.slice(at+1,end).find(line => DASH.test(line)) ?? "  ")![0].length;
-  while (end > at + 1 && (!lines[end-1].trim() || lines[end-1].trimStart().startsWith("#"))) end--;
+  const scalars = blockLines(lines);
+  while (end > at + 1 && !scalars.has(end - 1) && (!lines[end-1].trim() || lines[end-1].trimStart().startsWith("#"))) end--;
   const prefix = lines.slice(0,end).join("");
   return prefix + (prefix.endsWith("\n") ? "" : eol) + item(indent) + lines.slice(end).join("");
 }

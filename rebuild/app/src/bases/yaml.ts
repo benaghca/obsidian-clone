@@ -47,6 +47,30 @@ function scalar(raw: string): Yaml {
 }
 /** A `key: |-` or `- >` line: the block scalar it opens (what Obsidian writes for a formula of several lines). */
 const BLOCK = /(?:^-|:)\s+([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?$/;
+const depthOf = (row: string) => row.length - row.trimStart().length;
+/** The block scalar a line opens, if one: its header, and the column of its key. Its text is every line under it deeper than that, blank ones included. */
+function blockAt(body: string, indent: number) {
+  const header = BLOCK.exec(body);
+  return header && { header, key: indent + (/^-\s+./.test(body) && body.includes(":") ? /^-\s+/.exec(body)![0].length : 0) };
+}
+/** A line without its comment. */
+const uncommented = (raw: string) => { const comment = boundary(raw, "#"); return (comment < 0 ? raw : raw.slice(0, comment)).trimEnd(); };
+/**
+ * Which of a file's lines are the text of a block scalar, where `#` starts no comment and a blank line may count:
+ * the blank lines at its end are the value's only under `|+` and `>+`.
+ */
+export function blockLines(lines: readonly string[]): ReadonlySet<number> {
+  const inside = new Set<number>();
+  for (let n = 0; n < lines.length; n++) {
+    let open: ReturnType<typeof blockAt> = null;
+    try { const text = uncommented(lines[n].replace(/^\uFEFF/, "")); open = blockAt(text.trimStart(), depthOf(text)); } catch { /* a line readYaml refuses opens nothing */ }
+    if (!open) continue;
+    let end = n;
+    for (let i = n + 1; i < lines.length && (!lines[i].trim() || depthOf(lines[i]) > open.key); i++) if (lines[i].trim() || open.header[0].includes("+")) end = i;
+    while (n < end) inside.add(++n);
+  }
+  return inside;
+}
 /** The lines under a `|` or `>`, as YAML reads them: `|` keeps the line breaks, `>` folds single ones into spaces. */
 function blockScalar(rows: string[], indent: number, folded: boolean, chomp: string): string {
   const lines = rows.map(row => row.slice(indent));
@@ -73,23 +97,21 @@ export function readYaml(source: string): Record<string, Yaml> {
   for (let n = 0; n < raws.length; n++) {
     const raw = raws[n];
     if (/^ *\t/.test(raw)) throw Error(`Tabs in indentation at line ${n + 1}`);
-    const comment = boundary(raw, "#");
-    const text = (comment < 0 ? raw : raw.slice(0, comment)).trimEnd();
+    const text = uncommented(raw);
     if (!text.trim() || text === "---" || text === "...") continue;
-    const indent = text.length - text.trimStart().length, line = n + 1;
+    const indent = depthOf(text), line = n + 1;
     let body = text.trimStart();
-    const block = BLOCK.exec(body);
-    if (block) {
-      // Its text is every line indented more than its key, blank ones included, and `#` is no comment there.
-      const depth = (row: string) => row.length - row.trimStart().length, key = indent + (/^-\s+./.test(body) && body.includes(":") ? /^-\s+/.exec(body)![0].length : 0);
+    const open = blockAt(body, indent);
+    if (open) {
+      const { header: block, key } = open;
       const rows: string[] = [];
       let width = Number(block[3] ?? block[4] ?? 0) && key + Number(block[3] ?? block[4]);
       while (n + 1 < raws.length) {
         const next = raws[n + 1];
         if (next.trim()) {
-          if (depth(next) <= key) break;
-          width ||= depth(next);
-          if (depth(next) < width) throw Error(`Unexpected indentation at line ${n + 2}`);
+          if (depthOf(next) <= key) break;
+          width ||= depthOf(next);
+          if (depthOf(next) < width) throw Error(`Unexpected indentation at line ${n + 2}`);
         }
         rows.push(next); n++;
       }

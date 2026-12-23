@@ -23,31 +23,54 @@ function withoutInlineCode(line: string): string {
   return parts.join("");
 }
 
-/** A [markdown](link) or image up to its destination, and what may follow it: a title or none, then the end. */
-const MD_LINK = /!?\[(?:\\.|[^\]\\\n])*\]\(\s*/g;
+/** What may follow a [markdown](link)'s destination: a title or none, then the end. */
 const MD_LINK_END = /(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/y;
 
-/** A line's [markdown](links) and images, whole, each with its destination as written: in <>, or bare with its parentheses in pairs or escaped. */
+/** The destination written from `start`, after a link's "(", and where the link ends; null if that is no link. */
+function destinationAt(line: string, start: number): { dest: string; to: number } | null {
+  while (/\s/.test(line[start] ?? "")) start++;
+  let end = start;
+  let dest: string;
+  if (line[start] === "<") {
+    end = line.indexOf(">", start) + 1;
+    dest = line.slice(start + 1, end - 1);
+  } else {
+    for (let depth = 0; end < line.length && !/\s/.test(line[end]); end++) {
+      if (line[end] === "\\") end++;
+      else if (line[end] === "(") depth++;
+      else if (line[end] === ")" && depth-- === 0) break;
+    }
+    dest = line.slice(start, end);
+  }
+  // No ")" follows a bare destination whose "(" was never closed: that is text, not a link.
+  MD_LINK_END.lastIndex = end;
+  return end > start && dest && MD_LINK_END.test(line) ? { dest, to: MD_LINK_END.lastIndex } : null;
+}
+
+/**
+ * A line's [markdown](links) and images, whole, each with its destination as written: in <>, or bare with its
+ * parentheses in pairs or escaped. A label's brackets go in pairs or escaped too, and those in its code don't count.
+ */
 export function markdownLinks(line: string): { from: number; to: number; dest: string }[] {
   const out: { from: number; to: number; dest: string }[] = [];
-  for (const m of line.matchAll(MD_LINK)) {
-    const start = m.index + m[0].length;
-    let end = start;
-    let dest: string;
-    if (line[start] === "<") {
-      end = line.indexOf(">", start) + 1;
-      dest = line.slice(start + 1, end - 1);
-    } else {
-      for (let depth = 0; end < line.length && !/\s/.test(line[end]); end++) {
-        if (line[end] === "\\") end++;
-        else if (line[end] === "(") depth++;
-        else if (line[end] === ")" && depth-- === 0) break;
-      }
-      dest = line.slice(start, end);
+  let open: { from: number; image: boolean }[] = [];
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === "\\") i++;
+    else if (line[i] === "`" && open.length) {
+      const ticks = /^`+/.exec(line.slice(i))![0], rest = line.slice(i + ticks.length);
+      const close = new RegExp(`(?<!\`)${ticks}(?!\`)`).exec(rest);
+      i += ticks.length - 1 + (close ? close.index + ticks.length : 0);
+    } else if (line[i] === "[") {
+      const image = line[i - 1] === "!";
+      open.push({ from: image ? i - 1 : i, image });
+    } else if (line[i] === "]" && open.length) {
+      const label = open.pop()!, link = line[i + 1] === "(" ? destinationAt(line, i + 2) : null;
+      if (!link) continue;
+      out.push({ from: label.from, ...link });
+      i = link.to - 1;
+      // A link holds no other link, an image may be in one: `[![shown](a.png)](Note.md)` is both.
+      if (!label.image) open = open.filter((o) => o.image);
     }
-    // No ")" follows a bare destination whose "(" was never closed: that is text, not a link.
-    MD_LINK_END.lastIndex = end;
-    if (end > start && dest && MD_LINK_END.test(line)) out.push({ from: m.index, to: MD_LINK_END.lastIndex, dest });
   }
   return out;
 }

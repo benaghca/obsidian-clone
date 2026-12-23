@@ -22,6 +22,7 @@ describe("unlinkedMentions", () => {
   it("leaves a Markdown link whose destination has parentheses alone (S1208 TD)", () => {
     expect(found("[plan](Plan_(draft)-Ideas.md) and ideas")).toEqual(["1:ideas>Ideas"]);
     expect(found("[plan](Plan_\\(draft\\)-Ideas.md) and ideas")).toEqual(["1:ideas>Ideas"]);
+    expect(found("[plan [v2]](Plan_(draft)-Ideas.md) and ideas")).toEqual(["1:ideas>Ideas"]);
   });
   it("finds other notes' names as whole words, any case, longest name first", () => {
     expect(found("Some ideas about the project ROADMAP and the Project.")).toEqual([
