@@ -37,7 +37,7 @@ export interface FolderPromptOptions {
   start?: string;
   /**
    * Vaults offered under the path: all of them until the user types, then those whose path has
-   * what is typed. Chosen, they open exactly.
+   * what is typed, and none under an empty path. Chosen, they open exactly.
    */
   known?: readonly VaultRef[];
   /** Enter on an empty path answers "" (the first launch: start with no vault). Otherwise it does nothing. */
@@ -78,9 +78,11 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
     query: opts.query,
     items: (query) => {
       const path = browsed ?? query.trim();
+      // An emptied path offers no vaults, so Enter on it does what the empty text says.
+      if (!path) return [];
       const typed = edited ? path.toLowerCase() : "";
       const known = (opts.known ?? []).filter((vault) => vault.path !== path && vault.path.toLowerCase().includes(typed));
-      return [...(path ? [{ path, exact: browsed !== null }] : []), ...known.map((vault) => ({ path: vault.path, exact: true }))];
+      return [{ path, exact: browsed !== null }, ...known.map((vault) => ({ path: vault.path, exact: true }))];
     },
     render: ({ path }, row) => {
       // Only the path that was tried has the problem, not a vault offered under it.
@@ -96,8 +98,8 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
       problem = "";
       edited = true;
     },
-    onKey: (e, selected, query, close) => {
-      if (!opts.emptyEnter || selected || e.key !== "Enter" || e.isComposing || browsed !== null || query.trim()) return false;
+    onKey: (e, _selected, query, close) => {
+      if (!opts.emptyEnter || e.key !== "Enter" || e.isComposing || browsed !== null || query.trim()) return false;
       close();
       opts.choose("", false);
       return true;

@@ -39,7 +39,27 @@ A day in the real Tauri app, built from local main b0678776, weighted on vaults,
 - `src/editor/counts.ts` and `src/main.ts`: the selection's counts, at most once a frame.
 - `src/shell/hoverPreview.ts`: the wheel over a preview's title or padding.
 
-@@RESULTS@@
+## Before and after
+
+- **Real app:** Ctrl+N during startup took a window from 14 saved tabs to 1 before. After, all tabs were kept through a reload and a cold start, and the new note went to the Inbox. The other fixes were also tried in the app before and after; see the findings.
+- **`scripts/test-s1208-te.mjs` (new, in `npm test`):** 40 checks pass. On b0678776 it fails, including "the saved tabs come back", which leaves only `Untitled.md`.
+- **Unit tests:** the new ones (commands, config, counts, recentVaults) fail on b0678776 and pass here. `heldRange` and `outside.rs` are new modules, so their tests have no old code to run on.
+
+## Tests
+
+- `tsc` clean, vitest 2354 passed in 151 files, `cargo test --lib` 396 passed with 4 ignored, `audit-offline` clean.
+- **Full suite:** all 150 commands of `npm test` and `posttest`, each run on its own so that one failure does not hide the rest. Five failed:
+  - test-r27a, test-r27g, test-canvas-notes and test-math fail the same way on b0678776, with the same single failure in each (status bar, pills, the `@codemirror/state` specifier, KaTeX fonts). `npm test` as one command therefore still stops at test-r27a.
+  - test-s1208-si failed because of this round. After clearing the path in the startup prompt, Enter opened a remembered vault instead of starting with none. Fixed: an emptied path lists no vaults.
+- **After that fix:** tsc, all of vitest, test-s1208-si, -sp, -te, test-paste, test-r27a and audit-offline were run again; only test-r27a failed, as above. The rest of the suite was not run again, and this last fix was checked in the browser, not in the real app.
+
+### Existing tests changed
+- `vault.firstLaunch.test.ts`: the first launch suggests an empty path, not the developer's folder.
+- `test-s1208-si.mjs`: the startup prompt's Browse starts beside the path it came up with. The old check, no start folder on a first launch, is kept with the empty path a first launch now has.
+
+## Size
+
+Against b0678776, under `rebuild/app`: source +644/-71 (net +573), tests and mock +409/-6, generated permissions +22.
 
 ## Known gaps
 
