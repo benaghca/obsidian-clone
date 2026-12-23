@@ -189,6 +189,20 @@ describe("search syntax", () => {
     expect(regexNotice(parseQuery("/(?:a)/"))).toBeNull();
   });
 
+  // S1208 TC review r2: JavaScript refuses some patterns the matcher runs, and the notice stood over their results.
+  // search.rs `the_patterns_searchsyntax_test_calls_broken_are` compiles the same two lists.
+  it("calls a regular expression broken only when the matcher cannot compile it", () => {
+    for (const source of ["(?i)alpha", "(?i:alpha)", "(?P<name>a)", "a**", "a{2}{3}", "^*a", "\\b+a", "()*", "a|", "[](]", "[^](]", "[[(]", "[(*]", "\\[\\(\\)", "(?x) a # ("]) {
+      expect(regexNotice(parseQuery(`/${source}/`)), source).toBeNull();
+    }
+    for (const source of ["[", "[a", "[^]", "[]", "(", "(a", "a)", "((a)", "*a", "a|*", "(+a)", "(?:?a)", "(a[)]"]) {
+      expect(regexNotice(parseQuery(`/${source}/`)), source).toBe("This regular expression is not valid.");
+    }
+    // With `u` a class can hold another.
+    expect(regexNotice(parseQuery("/[a[(]b)]/u"))).toBeNull();
+    expect(regexNotice(parseQuery("/[a[b]/u"))).toBe("This regular expression is not valid.");
+  });
+
   it("keeps class escapes ASCII inside a class and outside one", () => {
     expect(searchVault({ "é.md": "é" }, "/[\\w]/")).toEqual({});
     expect(searchVault({ "é.md": "é" }, "/.*[\\w]/")).toEqual({});

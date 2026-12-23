@@ -797,9 +797,8 @@ export class Workspace {
     return { anchor: main.anchor, head: main.head };
   }
 
-  /** Back (-1) and forward (1) walk the active pane's own history. */
-  async travel(dir: 1 | -1): Promise<void> {
-    const group = this.activeGroup;
+  /** Back (-1) and forward (1) walk the active pane's own history: `group`'s, also when another gets the focus on the way. */
+  async travel(dir: 1 | -1, group = this.activeGroup): Promise<void> {
     const tab = group.active;
     const steps = () => (dir < 0 ? tab.back : tab.forward);
     // A board, base or picture taken away outside Grove is passed over: its view would come up empty under its name.
@@ -830,7 +829,7 @@ export class Workspace {
         // Taken away while the view's code loaded.
         if (gone(entry)) {
           this.restoreOpen(group, mine, previous);
-          return this.travel(dir);
+          return this.travel(dir, group);
         }
       }
     } else {

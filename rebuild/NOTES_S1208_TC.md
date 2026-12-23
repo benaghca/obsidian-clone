@@ -124,3 +124,45 @@ them: a stronger rule reset their background. Fixed in `editor.css`.
 - The one vitest failure was `config.test.ts`, "Enter with several carets" (S1208 SE's, code not touched here), once in five runs of
   the final code. Its cause was not found; it may be CodeMirror's time limit for parsing, as the test has a 2,000-line note.
 - Not run: `cargo test` (no Rust changed in this fix), and the real app after the last edit of the test script (no app code changed since).
+
+## Review r2 fixes
+
+Review of 0a967224: 2 should-fix, 3 nits. All five are done.
+
+**1. A property pill is marked at its own value.** r1 looked for each pill's text in the property's lines, so with
+`["alpha", alpha]` the match in the second value was marked on the first pill. `shownTexts` (`frontmatter.ts`) now gives each
+drawn value the place of its own scalar in the note, and pill i takes value i's place. A value written otherwise than it is shown (an
+escape in quotes) has no place, so nothing in it is marked; when it holds the current match its row is outlined. The same goes for text
+values, links with an alias, `tags: a, b`, and values shown as YAML. The browser test reads which pill is marked and which one
+Replace changes, for the flow and the block form.
+
+**2. A retry stays in its pane.** `travel` takes the pane as an argument and hands it on when it starts over. The tab is the same one
+too: the check just before the retry stops if the pane shows another tab. Tested in both directions, with history in both panes and the
+focus moved while the view's code loads.
+
+**3. Nits.**
+- Forward past a board that went while it was on the forward stack: the next note and its caret, in a unit test and the browser test.
+  This is new coverage; the code was right.
+- Two edits of a list are tested as two writes with the note read again between them, and the surviving values are compared, not
+  counted. The record of which item came from where is not carried over several edits: the Properties block and Bases cells both read
+  the note again after each write.
+- "This regular expression is not valid." is decided by the rules of the Rust matcher, not by JavaScript's, so `/(?i)alpha/` no longer
+  shows it above its results. It covers a class or group left open, a `)` too many, and a repeat of nothing. Other mistakes, such as
+  `/[z-a]/`, find nothing and say nothing. The TypeScript and Rust tests hold the same list of patterns.
+
+**Checks** (all through gheavy, on the final code):
+
+| Check | Result |
+|---|---|
+| `tsc --noEmit` | passes |
+| `vitest run` | 2350 of 2350 in the last three runs; the one before them had 1 failure, below |
+| `test-s1208-tc.mjs` | 62 of 62; 3 fail on 0a967224 |
+| `test-calendar.mjs` | passes |
+| `audit:offline` | passes |
+| `cargo test --offline` | 435 pass, 8 ignored (one test added, no Rust behaviour changed) |
+| all of `npm test`, one by one | 144 of 148 |
+
+- The new unit tests for the two panes and for the regex notice fail on 0a967224.
+- The one vitest failure was the speed limit "parses a 5,000-element drawing in under 25 ms": 25.8 ms, in code not touched here.
+- The 4 in `npm test` are r27a, r27g, canvas-notes and math, which fail on main too.
+- Not run: the real app. These fixes were checked in the browser tests only.

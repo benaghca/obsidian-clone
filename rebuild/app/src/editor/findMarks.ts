@@ -5,13 +5,14 @@
 // A match is marked by its place in the note, never by searching the drawn text again: the drawn text
 // lacks the pipes, brackets and names the source has, so the same query can match other words there.
 // Each run of drawn text knows where it is in the note (render.ts `textSpan`; a property's value is
-// found in its own lines). A match that no drawn text shows is not guessed at: when it is the current
+// at its own scalar, frontmatter.ts `shownTexts`). A match that no drawn text shows is not guessed at: when it is the current
 // one, the cell, property or block it is in is outlined. The marks are the CSS Custom Highlight API's,
 // which leaves the block's own DOM alone.
 
 import type { EditorState, Text as DocText } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
-import { type Frontmatter, frontmatterField } from "./frontmatter";
+import { type Frontmatter, frontmatterField, shownTexts } from "./frontmatter";
+import { textLinks } from "./propertyFields";
 import { textSpan } from "./render";
 
 type Match = { from: number; to: number };
@@ -223,29 +224,44 @@ function propertyLines(fm: Frontmatter, key: string | undefined) {
   const p = fm.props?.find((q) => q.key === key);
   if (!p) return null;
   const last = p.line + p.count - 1;
-  return { p, from: fm.starts[p.line], to: fm.starts[last] + fm.lines[last].length };
+  return { from: fm.starts[p.line], to: fm.starts[last] + fm.lines[last].length };
 }
 
 /**
- * A property's drawn values, each found in its lines after the name, in order and as a whole value: `alpha` is not the
- * start of `alphabet`. One written otherwise (an escape, a link's "Note > Heading") is not found, and has no run.
+ * A property's drawn values, each at its own value's place in the note: of two that look alike (`["\u0061lpha", alpha]`)
+ * a match in one never marks the other. Text that is not there character for character (an escape, a list shown as one
+ * text, a link's "Note > Heading") has no run.
  */
 function propertyRuns(fm: Frontmatter, row: HTMLElement, runs: Run[]) {
-  const lines = propertyLines(fm, row.dataset.key);
-  if (!lines) return;
-  const { p, from } = lines;
-  const text = fm.lines.slice(p.line, p.line + p.count).join("\n");
-  const edge = (c: string | undefined) => !c || /[\s"',[\]|:-]/.test(c);
-  // After the name, which may be quoted and hold a colon.
-  let at = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^:]*)[ \t]*:/.exec(text)?.[0].length ?? text.length;
-  const walk = document.createTreeWalker(row.querySelector(".property-value") ?? row, NodeFilter.SHOW_TEXT);
-  for (let node = walk.nextNode() as Text | null; node; node = walk.nextNode() as Text | null) {
-    if (!node.length) continue;
-    let k = text.indexOf(node.data, at);
-    while (k >= 0 && !(edge(text[k - 1]) && edge(text[k + node.length]))) k = text.indexOf(node.data, k + 1);
-    if (k < 0) continue;
-    runs.push({ node, from: from + k, to: from + k + node.length });
-    at = k + node.length;
+  const p = fm.props?.find((q) => q.key === row.dataset.key);
+  if (!p) return;
+  const values = shownTexts(fm, p);
+  const add = (node: Node | null | undefined, value: { text: string; from: number | null } | undefined, at: number) => {
+    if (!(node instanceof Text) || value?.from == null || at < 0 || !value.text.startsWith(node.data, at)) return;
+    runs.push({ node, from: value.from + at, to: value.from + at + node.length });
+  };
+  const pills = row.querySelectorAll(".property-pill");
+  pills.forEach((pill, i) => {
+    const node = pill.firstElementChild?.firstChild, text = values[i]?.text ?? "", label = node?.textContent ?? "";
+    // A link shows its alias, which ends it, or else its note, which starts it (properties.ts `list`).
+    add(node, values[i], text === label ? 0 : text.endsWith(`|${label}]]`) ? text.length - 2 - label.length : text.startsWith(`[[${label}`) ? 2 : -1);
+  });
+  const field = pills.length || values.length !== 1 ? null : row.querySelector(".property-unknown, .property-text[data-part=value]");
+  if (!field) return;
+  const { text } = values[0];
+  // As written, or in parts around its links (propertyFields.ts `editable`).
+  if (field.textContent === text) return add(field.firstChild, values[0], 0);
+  const links = textLinks(text);
+  let at = 0;
+  for (const node of field.childNodes) {
+    if (node instanceof Text) add(node, values[0], at);
+    const link = node instanceof Text ? links.find((l) => l.from >= at) : links.find((l) => l.from === at);
+    if (node instanceof Text) at = link?.from ?? text.length;
+    else if (link) {
+      const inside = text.slice(link.from, link.to);
+      add(node.firstChild, values[0], inside.endsWith(`|${link.label}]]`) || inside === `[[${link.label}]]` ? link.to - 2 - link.label.length : -1);
+      at = link.to;
+    }
   }
 }
 

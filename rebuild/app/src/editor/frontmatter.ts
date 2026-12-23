@@ -366,6 +366,57 @@ const lastLineEnd = (fm: Frontmatter, p: Property) => fm.starts[p.line + p.count
 /** The key as written on a property's line (quoted or not). */
 const writtenKey = (fm: Frontmatter, p: Property) => KEY_LINE.exec(fm.lines[p.line])![1];
 
+/** What is written after a property's name, on its line. */
+const inlineOf = (fm: Frontmatter, p: Property) => KEY_LINE.exec(fm.lines[p.line])?.[2];
+/** Where a line's value starts in the note: both line patterns end in it, and in spaces. */
+const valueStart = (fm: Frontmatter, line: number, value: string) => fm.starts[line] + fm.lines[line].replace(/[ \t]+$/, "").length - value.length;
+
+/** A property's scalars as written, in order, and where each starts in the note: a list's items, or its one value. */
+function written(fm: Frontmatter, p: Property): { raw: string; from: number }[] {
+  const inline = inlineOf(fm, p);
+  const out: { raw: string; from: number }[] = [];
+  if (inline) {
+    let from = valueStart(fm, p.line, inline);
+    const items = flowItems(inline);
+    if (!items) return [{ raw: inline, from }];
+    for (const raw of items) {
+      from++; // the "[" or "," before it
+      out.push({ raw: raw.trim(), from: from + raw.length - raw.trimStart().length });
+      from += raw.length;
+    }
+    return out;
+  }
+  for (let line = p.line + 1; line < p.line + p.count; line++) {
+    if (!fm.lines[line].trim()) continue;
+    const raw = ITEM_LINE.exec(fm.lines[line])?.[2] ?? "";
+    out.push({ raw, from: valueStart(fm, line, raw) });
+  }
+  return out;
+}
+
+/**
+ * The texts a property's values are shown as, in order, and where each one's own characters start in the note. Null
+ * when it is written otherwise there (an escape in quotes): its characters then have no place of their own.
+ */
+export function shownTexts(fm: Frontmatter, p: Property): { text: string; from: number | null }[] {
+  const inline = inlineOf(fm, p);
+  if (p.type === "unknown") {
+    // Its YAML as one text, from the first character after the name.
+    const text = p.value as string;
+    const line = inline ? p.line : fm.lines.findIndex((l, i) => i > p.line && !!l.trim());
+    const from = inline ? valueStart(fm, line, inline) : fm.starts[line] + fm.lines[line].search(/\S/);
+    return [{ text, from: fm.lines.slice(line, p.line + p.count).join("\n").startsWith(text, from - fm.starts[line]) ? from : null }];
+  }
+  return written(fm, p).flatMap(({ raw, from }) => {
+    const s = scalar(raw);
+    if (!s || s.kind === "null") return [];
+    const at = raw === s.text ? from : raw.slice(1, -1) === s.text ? from + 1 : null;
+    // `tags: a, b` is one value and two tags.
+    if (p.type !== "tags" || !inline || flowItems(inline)) return [{ text: s.text, from: at }];
+    return [...s.text.matchAll(/[^,\s]+/g)].map((m) => ({ text: m[0], from: at === null ? null : at + m.index }));
+  });
+}
+
 /** For an edited list, which item of the list it was made from each of its items is (-1: a new one). */
 const cameFrom = new WeakMap<readonly string[], number[]>();
 
@@ -384,9 +435,7 @@ export const withItem = (items: readonly string[], text: string) => edited([...i
  * longer the one it was made from, items with the same text are taken in order.
  */
 function itemWriter(fm: Frontmatter, p: Property, value: readonly string[]): (text: string, i: number) => string {
-  const inline = KEY_LINE.exec(fm.lines[p.line])?.[2];
-  const written = inline ? flowItems(inline) ?? [inline] : fm.lines.slice(p.line + 1, p.line + p.count).filter((l) => l.trim()).map((l) => ITEM_LINE.exec(l)?.[2] ?? "");
-  const own = written.map((raw) => ({ raw: raw.trim(), s: scalar(raw) })).filter(({ s }) => s?.kind !== "null");
+  const own = written(fm, p).map((w) => ({ ...w, s: scalar(w.raw) })).filter(({ s }) => s?.kind !== "null");
   let from = cameFrom.get(value);
   if (!from || value.some((text, i) => from![i] >= 0 && own[from![i]]?.s?.text !== text)) {
     const used = new Set<number>();

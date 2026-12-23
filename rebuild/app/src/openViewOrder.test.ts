@@ -431,3 +431,47 @@ test("Back and Forward pass over a file taken away outside Grove, its caret with
   await Workspace.prototype.travel.call(host as never, 1);
   expect([group.active.path, tab.forward]).toEqual(["Now.md", []]);
 });
+
+test("a file that goes while Back or Forward loads its view is passed over in the pane that was asked, not the focused one (S1208 TC review r2)", async () => {
+  for (const dir of [-1, 1] as const) {
+    gate.ready.clear();
+    const files = new Set(["Late.canvas"]);
+    const { host, group: a, tabs } = noteHost(["A now.md"], "A now.md", new Map(["A now", "A step", "B now", "B step"].map((n) => [`${n}.md`, n])));
+    Object.assign(host, { vault: { hasFile: (p: string) => files.has(p) }, emit: () => {} });
+    const b = host.layout.split(a, "right", [leaf("B now.md", undefined, 9)]);
+    const list = dir < 0 ? "back" : "forward";
+    tabs[0]![list] = ["A step.md", "\0canvas\0Late.canvas"];
+    b.active[list] = ["B step.md"];
+    host.layout.activeGroup = a;
+    const traveling = Workspace.prototype.travel.call(host as never, dir);
+    host.layout.activeGroup = b;
+    files.delete("Late.canvas");
+    await flush();
+    await traveling;
+    expect([a.active.path, a.active[list]]).toEqual(["A step.md", []]);
+    expect([b.active.path, b.active[list]]).toEqual(["B now.md", ["B step.md"]]);
+    expect(host.layout.activeGroup).toBe(b);
+  }
+});
+
+test("Forward passes over a board that went after Back crossed it (S1208 TC review r2)", async () => {
+  gate.ready.add("canvas");
+  const files = new Set(["Board.canvas"]);
+  const { host, tabs } = noteHost(["Two.md"], "Two.md", new Map([["One.md", "one"], ["Two.md", "two"]]));
+  const tab = tabs[0]!;
+  let caret = 3;
+  Object.assign(host, { vault: { hasFile: (p: string) => files.has(p) }, emit: () => {} });
+  host.editors.shows = () => true;
+  host.editors.viewOf = () => ({ state: { doc: { length: 9 }, selection: { main: { anchor: caret, head: caret } } }, focus() {}, dispatch: (spec: { selection: { anchor: number } }) => (caret = spec.selection.anchor) });
+  tab.path = "One.md"; pushBack(tab, { anchor: 2, head: 2 });
+  tab.path = null; tab.type = "canvas"; tab.viewFile = "Board.canvas"; pushBack(tab);
+  tab.path = "Two.md"; tab.type = undefined; tab.viewFile = undefined;
+  await Workspace.prototype.travel.call(host as never, -1);
+  expect(tab).toMatchObject({ type: "canvas", viewFile: "Board.canvas" });
+  await Workspace.prototype.travel.call(host as never, -1);
+  expect([tab.path, caret]).toEqual(["One.md", 2]);
+  expect(tab.forward).toHaveLength(2);
+  files.delete("Board.canvas");
+  await Workspace.prototype.travel.call(host as never, 1);
+  expect([tab.path, caret, tab.forward]).toEqual(["Two.md", 3, []]);
+});

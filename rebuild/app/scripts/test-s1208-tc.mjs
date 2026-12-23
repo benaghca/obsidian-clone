@@ -190,6 +190,15 @@ await withBrowser(async ({ send, run, press, chord, click }) => {
     const walked = [];
     for (const dir of [-1, -1, 1, 1]) { await run((dir) => ws.travel(dir), dir); await sleep(200); walked.push(`${await here()}@${await run(() => ws.view.state.selection.main.head)}`); }
     check(walked[0] === 'TC/Step 2.md@9' && walked[1] === 'TC/Step 1.md@5' && walked[2].startsWith('TC/Step 2.md') && walked[3].startsWith('TC/Step 3.md'), `the removed board is passed over both ways, and each note has its own caret (${walked.join(', ')})`);
+    // Now one that Back crossed while it was there, and that goes while it is ahead.
+    await run(async (board) => { const { api } = await import('/src/api.ts'); await api.createNote('TC/Ext3.canvas', board); await ws.vault.refreshFiles(); }, '{"nodes":[],"edges":[]}');
+    await openNote('TC/Ext3.canvas'); await openNote('TC/Step 2.md'); await caret(4);
+    const crossed = [];
+    for (let i = 0; i < 2; i++) { await run(() => ws.travel(-1)); await sleep(250); crossed.push(await here()); }
+    await remove('TC/Ext3.canvas');
+    await run(() => ws.travel(1)); await sleep(250);
+    check(crossed.join() === 'TC/Ext3.canvas,TC/Step 3.md' && await here() === 'TC/Step 2.md' && await run(() => ws.view.state.selection.main.head) === 4, `a board that goes while it is ahead is passed over by Forward, and the note after it has its caret (${crossed.join(', ')}, ${await here()}@${await run(() => ws.view.state.selection.main.head)})`);
+    await openNote('TC/Step 3.md');
     await openNote('TC/Ext2.canvas');
     await remove('TC/Ext2.canvas');
     check(await here() === 'TC/Ext2.canvas', 'a board still on screen when its file goes is left alone');
@@ -289,6 +298,34 @@ await withBrowser(async ({ send, run, press, chord, click }) => {
     check(seen.some((s) => s.how === 'outline') && seen.filter((s) => s.how === 'text').length >= 8, 'text is marked wherever it is drawn, and only hidden matches outline their place');
     await press('Escape'); await sleep(150);
     check(await run(() => !document.querySelector('.is-find-current')), 'closing the panel takes the outline away');
+  });
+
+  await part('7b2. two property values that look alike', async () => {
+    const pills = () => run(() => [...document.querySelectorAll('.cm-editor .property[data-key=items] .property-pill')].map((p) => p.textContent));
+    const marked = () => run(() => { const all = [...document.querySelectorAll('.cm-editor .property[data-key=items] .property-pill')];
+      const at = (name) => [...(CSS.highlights.get(name) ?? [])].map((r) => all.indexOf(r.startContainer.parentElement.closest('.property-pill')));
+      return { current: at('grove-find-current'), others: at('grove-find'), row: document.querySelector('.is-find-current')?.dataset.key ?? null, count: document.querySelector('.cm-search-count').textContent }; });
+    const replace = async (text) => { await chord('h'); await sleep(200); await chord('a'); await type(text); await press('Enter'); await sleep(300); };
+    for (const [form, items] of [['flow', ' ["\\u0061lpha", alpha]'], ['block', '\n  - "\\u0061lpha"\n  - alpha']]) {
+      const path = `TC/Alike ${form}.md`;
+      await findIn(path, `---\nitems:${items}\n---\nTop\n`, 'alpha');
+      const before = await pills(), mark = await marked();
+      await replace('gamma');
+      const after = await pills();
+      check(before.join() === 'alpha,alpha' && mark.current.join() === '1' && !mark.others.length && mark.count === '1 / 1' && after.join() === 'alpha,gamma' && (await run(() => ws.view.state.doc.toString())).includes('"\\u0061lpha"'),
+        `${form} list: the second pill is marked, and it is the one Replace changes (${JSON.stringify({ before, mark, after })})`);
+      await press('Escape'); await sleep(150);
+      // A match in the escaped one's own source has no drawn text: its row is outlined, no pill is marked.
+      await findIn(`TC/Alike ${form} 2.md`, `---\nitems:${items}\n---\nTop\n`, '0061lpha');
+      const hidden = await marked();
+      check(!hidden.current.length && !hidden.others.length && hidden.row === 'items' && hidden.count === '1 / 1', `${form} list: a match in an escaped value marks no pill and outlines the row (${JSON.stringify(hidden)})`);
+      await press('Escape'); await sleep(150);
+    }
+    // Links: an alias, a note, a heading; and a text value with a link in it.
+    await findIn('TC/Alike links.md', '---\nitems:\n  - "[[alpha|one]]"\n  - "[[One|alpha]]"\n  - "[[alpha#One]]"\nsaid: go to [[alpha]] or [[Two|alpha]], alpha\ntags: beta alphabet, alpha\n---\nTop\n', 'alpha');
+    const seen = await walk(), shown = await run(() => [...(CSS.highlights.get('grove-find') ?? []), ...(CSS.highlights.get('grove-find-current') ?? [])].map((r) => { const g = document.createRange(); g.setStart(r.startContainer, r.startOffset); g.setEnd(r.endContainer, r.endOffset); return g.toString(); }));
+    check(seen.length === 8 && seen.every((s) => s.ok) && seen.filter((s) => s.how === 'text').length === 7 && shown.length >= 7 && shown.every((t) => t === 'alpha'), `in links, a text value and plain tags every drawn match is marked, and the one behind an alias outlines its row (${JSON.stringify({ seen, shown })})`);
+    await press('Escape'); await sleep(150);
   });
 
   await part('7c. a dense table', async () => {

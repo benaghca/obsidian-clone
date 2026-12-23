@@ -1,6 +1,6 @@
 import { Text } from "@codemirror/state";
 import { expect, test } from "vitest";
-import { addLines, addProperty, aliasEdit, asType, type Change, fits, type Frontmatter, type Property, readFrontmatter, removeProperty, renameKey, rewriteProperty, setValue, withItem, withoutItem, yamlString } from "./frontmatter";
+import { addLines, addProperty, aliasEdit, asType, type Change, fits, type Frontmatter, type Property, readFrontmatter, removeProperty, renameKey, rewriteProperty, setValue, shownTexts, withItem, withoutItem, yamlString } from "./frontmatter";
 
 const NOTE = `---
 title: Hello world
@@ -238,7 +238,34 @@ test("two list items that look alike keep their own types, whichever is removed 
       expect(lines(withoutItem(items, 1)), note).toEqual([quoted(raws[0]), "drop"]);
       // A new item is text, also one that reads like a number there already.
       expect(lines(withItem(items, text)), note).toEqual([quoted(raws[0]), quoted(raws[1]), "drop", JSON.stringify(text)]);
-      expect(lines(withoutItem(withoutItem(items, 2), 0)).length, note).toBe(1);
+      // Two removals, each written: the second list is read from the note the first one left.
+      const after = read(apply(note, setValue(fm, p, withoutItem(items, 2)))), q = prop(after, "items");
+      for (const [gone, left] of [[0, 1], [1, 0]]) {
+        expect(setValue(after, q, withoutItem(q.value as string[], gone)).insert, note).toBe(`items:\n  - ${quoted(raws[left])}`);
+      }
     }
   }
+});
+
+test("each value a property shows is at its own scalar in the note, or nowhere (S1208 TC review r2)", () => {
+  const at = (note: string, key = "items") => {
+    const fm = read(note);
+    return shownTexts(fm, prop(fm, key)).map(({ text, from }) => {
+      if (from !== null) expect(note.slice(from, from + text.length)).toBe(text);
+      return [text, from === null ? null : note.slice(0, from).match(/alpha|a/g)?.length ?? 0];
+    });
+  };
+  // Two that look alike: the escaped one has no place, and never takes the other's.
+  for (const note of ['---\nitems: ["\\u0061lpha", alpha]\n---\n', '---\nitems:\n  - "\\u0061lpha"\n  - alpha\n---\n']) {
+    expect(at(note)).toEqual([["alpha", null], ["alpha", 1]]);
+  }
+  expect(at("---\nitems: [ alpha , 'alpha',, \"alpha\" ]  \n---\n")).toEqual([["alpha", 0], ["alpha", 1], ["alpha", 2]]);
+  expect(at("---\nitems:\n\n- alpha\n- \n-   'alpha'  \n---\n")).toEqual([["alpha", 0], ["alpha", 1]]);
+  expect(at("---\nitems: 'it''s alpha'\n---\n")).toEqual([["it's alpha", null]]);
+  expect(at('---\n"items: alpha": alpha\n---\n', "items: alpha")).toEqual([["alpha", 1]]);
+  expect(at("---\ntags: b, bb alpha\n---\n", "tags").map(([text]) => text)).toEqual(["b", "bb", "alpha"]);
+  // More than Grove edits: shown as its YAML.
+  expect(at("---\nitems: {alpha: 1}\n---\n")).toEqual([["{alpha: 1}", 0]]);
+  expect(at("---\nitems:\n  alpha: 1\n  b: 2\n---\n")).toEqual([["alpha: 1\n  b: 2", 0]]);
+  expect(at("---\nitems:\n---\n")).toEqual([]);
 });
