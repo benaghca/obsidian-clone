@@ -596,3 +596,33 @@ test("review r6: signs beside a comment, and a comment's own stars, stay in code
   for (const line of ["t = x // units:\n  *«rate»* y", "t = x # units,\n  *«rate»* y", "t = x *«rate»*\n  // units\n  y"])
     expect(steps(`\`\`\`\n${line}\n\`\`\``, italic, italic)).toEqual([line.replace("«rate»", "*«rate»*"), line].map((t) => `\`\`\`\n${t}\n\`\`\``));
 });
+
+// SX review r7. (1) A regex after the signs read as no value, so a comment (or a value) before them did not keep
+// them. (2) A selected space skipped the check, so the space in "/* */" took the comment's own stars.
+test("review r7: a comment keeps the signs beside it whatever follows, and white space keeps a comment's stars", () => {
+  const wraps: ((t: string) => string)[] = [
+    (t) => `Use \`${t}\` here.`, (t) => `\`\`\`js\n${t}\n\`\`\``, (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
+  ];
+  for (const wrap of wraps) {
+    const stays = (marker: string, line: string) => {
+      const key = toggleWrap(marker), start = wrap(line);
+      const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
+      expect(steps(start, key, key, key)).toEqual([on, start, on]);
+    };
+    for (const marker of ["*", "**"]) {
+      for (const line of [
+        "t = x /* units */ PICKED /foo/.test(s)", "t = x PICKED /foo/.test(s)", "t = x PICKED / foo/.test(s)", "t = /* units */ PICKED = y",
+        "t = x PICKED < T>y", "t = pi< double > PICKED y", "t = x ? PICKED y", "t = x~ PICKED y",
+      ])
+        for (const picked of ["S«rate»S", "Sra|teS", "«SrateS»", "«S rate S»"]) stays(marker, line.replace("PICKED", () => picked.replaceAll("S", marker)));
+      // White space between a comment's stars, or between two operators.
+      for (const line of ["x /S« »S/ + y", "x /S«  »S/ + y", "/S« »S/", "x /«S S»/ + y", "xS« »Sy", "x S« »S y"]) stays(marker, line.replaceAll("S", marker));
+      // Alone, white space between a pair still toggles, in prose with text around it too.
+      expect(steps(wrap(`= ${marker}« »${marker};`), toggleWrap(marker))).toEqual([wrap("= « »;")]);
+      expect(steps(`a${marker}« »${marker}b`, toggleWrap(marker))).toEqual(["a« »b"]);
+    }
+    // An empty comment, the caret in it: a pair goes in, and comes out again.
+    expect(steps(wrap("x /**|**/ y"), bold, bold)).toEqual([wrap("x /****|****/ y"), wrap("x /**|**/ y")]);
+    expect(steps(wrap("x | y"), bold, bold)).toEqual([wrap("x **|** y"), wrap("x | y")]);
+  }
+});

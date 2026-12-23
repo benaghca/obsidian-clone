@@ -415,3 +415,35 @@ Private headless sway, real mouse and keys, the file read from disk after each a
 - In inline code: `x *rato* /* units */ y` with Ctrl+I.
 - Each first press added a pair and each second press took it off. The file ended byte-equal to where it started.
 - The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
+
+## Review r7 fixes
+
+REVIEW_SX_r7.md found two more ways to delete characters of the note's own in code. Both are fixed, in `format.ts` only.
+
+### 1. A comment on the left, a regex on the right
+
+- **Cause.** A comment counted as a value, but a value was still needed on the other side, and the `/` of `/foo/` was read as "no value".
+- **Change.** A comment right beside the runs (`*/` or `-->` before, `/*`, `//` or `<!--` after) is now enough on its own.
+- **Same cause.** `x *rate* /foo/` lost its signs without any comment. The list of characters that cannot be next to a value is cut to those that cannot be in any language I know of: `/`, `<`, `^` and `||` are off the right side, and `/`, `~`, `?`, `^`, `||` and a plain `>` are off the left.
+- **Limit.** `let **a** / 2`, `let **a** < 2` and `let **a** /* note */` are now ambiguous too. As in r5 and r6, the key takes such a pair off while the editor remembers writing it, and wraps it after the note is closed and opened again.
+
+### 2. White space between a comment's stars
+
+- **Cause.** `plainMarks` skipped the operand check when only white space was selected, so the space of `/* */` took the comment's stars.
+- **Change.** In code and math the check now runs on white space too (`literalAt` is null outside them). Prose keeps the r2 behaviour: `a**« »**b` still toggles.
+- **Same cause.** The space of `x* *y` in code lost both stars; they stay now. With the caret in the empty comment `/****/`, Ctrl+B took the four stars for an empty pair; now a pair goes in, and the next press takes it out. An empty pair touching a slash in code is therefore not removed by the key.
+
+### Tests and results
+
+All through `gheavy`:
+- format.test "review r7": inline code, a js fence, indented code and block math, with `*` and `**`. A regex after the signs, with and without a comment; a comment with an assignment after the signs. The word, the caret in it, and both selections with the signs. White space in `/* */` and `/** **/` and between operators. The text is asserted after three presses. Also the empty comment, and white space alone and in prose as controls.
+- It fails on a418ce0f's `format.ts` (swapped in, then restored).
+- tsc 0 errors, format.test 36 of 36, full vitest 2328 of 2328, test-s1208-sx 39 of 39, test-s1208-sw 26 of 26.
+
+### Real-app re-check
+
+Private headless sway, real mouse and keys, the file read from disk after each autosave. ST's debug build was used read-only, with this worktree's Vite on 1480. Two presses each.
+- In a js fence, the word double-clicked: `x /* units */ *rate* /foo/.test(s)` with Ctrl+I, `x /* units */ **ratp** /foo/.test(s)` with Ctrl+B. In inline code: `x /* units */ *rato* /foo/` with Ctrl+I.
+- In the fence, the space selected by a click and Shift+Right: `/* */` with Ctrl+I, `/** **/` with Ctrl+B.
+- Each first press added a pair and each second press took it off. The file ended byte-equal to where it started.
+- The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.

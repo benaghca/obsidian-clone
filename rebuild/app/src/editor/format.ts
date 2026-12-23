@@ -104,7 +104,9 @@ export const toggleWrap =
       const { from, to } = target;
       if (target.empty) {
         const outside = from >= m && isMarker(from - m, from) && isMarker(to, to + m);
-        if (outside) return { changes: { from: from - m, to: to + m }, range: EditorSelection.cursor(from - m) };
+        // The stars of an empty comment in code ("/****/") are not an empty pair (review r7).
+        const comment = outside && (state.sliceDoc(from - m - 1, from - m) === "/" || state.sliceDoc(to + m, to + m + 1) === "/") && literalAt(syntaxTree(state), from);
+        if (outside && !comment) return { changes: { from: from - m, to: to + m }, range: EditorSelection.cursor(from - m) };
         // At the end of a span (Ctrl+B, a word, Ctrl+B): the caret steps past its closing marker, as in
         // Obsidian, and nothing is inserted.
         if (closesAt(from)) return { range: EditorSelection.cursor(from + m) };
@@ -292,7 +294,9 @@ function plainMarks(state: EditorState, tree: Tree, part: { from: number; to: nu
   const left = run(from, -1), right = run(to, 1);
   const head = run(from, 1), tail = run(to, -1);
   const text = state.sliceDoc(from + head, to - tail);
-  if (/\S/.test(text) && betweenOperands(state, tree, from - left, to + right, /^\s|\s$/.test(text))) return null;
+  // White space outside code and math has no operators around it.
+  const literal = literalAt(tree, from) ?? (/\S/.test(text) ? state.doc.lineAt(from) : null);
+  if (literal && betweenOperands(state, literal, from - left, to + right, /^\s|\s$/.test(text))) return null;
   if (left === right && fits(left) && !parsed(from - left, from) && !parsed(to, to + right))
     return [{ from: from - m, to: from }, { from: to, to: to + m }];
   if (!left && !right && head === tail && fits(head) && from + head < to - tail && !parsed(from, from + head) && !parsed(to - tail, to))
@@ -300,11 +304,11 @@ function plainMarks(state: EditorState, tree: Tree, part: { from: number; to: nu
   return null;
 }
 
-/** The code or math around `pos`, between its fences, backticks or dollars; the line, outside any. */
-function literalAt(state: EditorState, tree: Tree, pos: number): { from: number; to: number } {
+/** The code or math around `pos`, between its fences, backticks or dollars; null outside any. */
+function literalAt(tree: Tree, pos: number): { from: number; to: number } | null {
   let node: SyntaxNode | null = tree.resolveInner(pos, 1);
   while (node && !/^(InlineCode|InlineMath|FencedCode|CodeBlock|MathBlock)$/.test(node.name)) node = node.parent;
-  if (!node) return state.doc.lineAt(pos);
+  if (!node) return null;
   let { from, to } = node;
   for (let child = node.firstChild; child; child = child.nextSibling) {
     if (!/^(CodeMark|CodeInfo|MathMark)$/.test(child.name)) continue;
@@ -331,22 +335,22 @@ function openQuote(text: string): string {
  * touches either one ("x*rate*y"), or the nearest text before and after, past white space and line breaks, is
  * a value on both sides ("x *rate* y"). One side is enough for `spaced` runs, with white space just inside them
  * ("x * rate *"): emphasis is not written so. "let **a** = 1" has a value on one side only, and is a pair.
- * A comment beside the runs may have a value past it, and a slash may make a comment's own "/*" of them: both
- * count as values ("x *rate* /* units *\/ y", review r6).
+ * A comment next to the runs may have a value past it, and a slash touching them may make them the comment's
+ * own "/*": either is enough ("x /* units *\/ *rate* y", review r6 and r7).
  */
-function betweenOperands(state: EditorState, tree: Tree, from: number, to: number, spaced: boolean): boolean {
-  const literal = literalAt(state, tree, from);
+function betweenOperands(state: EditorState, literal: { from: number; to: number }, from: number, to: number, spaced: boolean): boolean {
   const before = state.sliceDoc(literal.from, from), after = state.sliceDoc(to, literal.to);
   if (/[\p{L}\p{M}\p{N}_)\]}/]$/u.test(before) || /^[\p{L}\p{N}_([{\\/]/u.test(after)) return true;
   // A quoted block's "> " at the start of a line is no part of the code.
   const prev = before.replace(/\n[\s>]*$/, "").trimEnd(), next = after.replace(/^\s*\n[\s>]*/, "").trimStart();
+  if (/(\*\/|-->)$/.test(prev) || /^(\/[/*]|<!--)/.test(next)) return true;
   const shut = /["']$/.exec(prev)?.[0], open = /^["']/.exec(next)?.[0];
-  // Anything else is taken for a value, so that an operator is never deleted, unless none can stand there. What
-  // ends a value in some language is one when it touches it: "x?", "p^", "pi<double>", and math's "x\,".
+  // Anything else is taken for a value, so that an operator is never deleted, unless no language has a value end
+  // or start with it: a slash may be a regex's, "?" and "^" may follow a value, "<" and ">" may be a type's.
   const line = prev.slice(prev.lastIndexOf("\n") + 1), comment = /\/[/*]|\*\/|--|[#%]/.test(line);
-  const left = shut ? !openQuote(prev) : comment || !/(^|(^|[^\\])[([{,;:=<~&/]|(^|\s)[?^]|(^|[\s=-])>{1,2}|\|\||(^|[^+])\+|(^|[^-])-)$/.test(prev);
+  const left = shut ? !openQuote(prev) : comment || !/(^|(^|[^\\])[([{,;:=<&]|[=-]>|(^|[^+])\+|(^|[^-])-)$/.test(prev);
   const right = open ? openQuote(before + after.slice(0, after.indexOf(open))) !== open
-    : !/^($|[)\]},;=>^]|:(?![:\p{L}_])|\?(?![\p{L}\p{N}_])|<(?=[\s=<])|\/(?![/*])|&&|\|\||[-+&!]=|\.(?!\d)|!(?![\p{L}\p{N}_(]))/u.test(next);
+    : !/^($|[)\]},;=>]|:(?![:\p{L}_"'])|\?(?![\p{L}\p{N}_])|&&|[-+&!]=|\.(?!\d)|!(?![\p{L}\p{N}_(]))/u.test(next);
   return (left && !!shut && before.endsWith(shut)) || (spaced ? left || right : left && right);
 }
 
