@@ -19,7 +19,7 @@ Branch `rebuild/s1208-tg` from main 36f4cb21. Findings, ranked, with steps: `S12
 | 4, 7 | `lockdown.rs`, `pdfPlace.ts` (new), `workspace.ts`, `pane.ts`, `embeds.ts` | `PDF_FRAME_SCRIPT` in WebKit's viewer; `listenToPdfFrames`; `pdfPlace`; a registered blob may be opened at a `#page` |
 | 5, 6 | `settings/bookmarkTree.ts` (new), `bookmarks.ts`, `shell/bookmarksView.ts` (new, out of `sidebar.ts`), `settings/obsidian.ts`, `appCommands.ts` | Four new bookmark edits, replayed on the file as it is when written, as the old three are |
 | 8 | `editorHost.ts` | No note without its template |
-| 9, 10, 12 | `editor/foldMemory.ts` (new), `noteEditors.ts`, `editor/fold.ts`, `editor.css` | Folds per vault in the webview's storage, as places in the text with its length |
+| 9, 10, 12 | `editor/foldMemory.ts` (new), `noteEditors.ts`, `editor/fold.ts`, `editor.css` | Folds per vault in the webview's storage, as places in the text with its fingerprint (r1) |
 | 11 | `editor/mathSyntax.ts`, `editor/blocks.ts` | A formula block under a list item, up to where the item ends |
 | 13 | `edit.rs`, `props.rs`, `propertyEdit.ts`, `frontmatter.ts` | `typed_items` / `typedItems`, checked by the shared fixtures |
 | 14-16 | `calendarView.ts`, `sidebar.ts` | Today is looked at every half minute; a saved file's own row moves; auto-reveal is stored |
@@ -48,7 +48,7 @@ All through gheavy.
   - `mathSyntax.test.ts`: "math in a list … is not a block" now is one; in a quote it still is not.
   - `test-settings-import.mjs`: makes the imported template first, as no daily note is made without it.
   - `test-pdf.mjs`: reads the blob's address without the `#page=1` after it.
-- **Checks:**
+- **Checks before review r1** (r1's are below):
   - `tsc`, `vite build`, `cargo build`: pass. `cargo test`: 435 passed, 8 ignored.
   - `vitest`: 2398 of 2398 on the last run. The two runs before it had one failure each, the same one: `config.test.ts`, "Enter with
     several carets keeps a nonbreaking space…", the clock flake in TC's notes.
@@ -59,8 +59,64 @@ All through gheavy.
     `test-math` (KaTeX fonts loaded) and `test-canvas-notes` (`@codemirror/state` does not resolve in the page). With `CHECK_SOFT=1`
     every other check in the first three passes, on both. `test-canvas-notes` stops there, so its later checks were not run.
 
-## Net change
+## Net change before r1
 App source without tests, against 36f4cb21: +1085 −131 over 31 files, of which Rust +130 −14 over 3.
 
 ## Known limits
-See "Logged, not fixed" in the findings. The calendar past midnight was not seen in the real app.
+See "Logged, not fixed" in the findings. The calendar past midnight was first seen in the real app in r1 (below).
+
+# Review r1 (`FIX_TG_r1.md`, `REVIEW_TG_r1.md`)
+
+Main cf9a999f (SX) is merged in ab9bc71a: `package.json` has main's list plus `test-s1208-tg.mjs`; `menus.ts` has SX's media menus and TG's
+bookmark menu, which now offers a new window for pictures too, as SX's explorer menu does. All nine findings held up, and all are fixed.
+
+| # | What was wrong | Now |
+|---|---|---|
+| 1 | A drag onto a group whose `items` was missing or no list dropped what was dragged | `bookmarkTree.ts`: the place it goes to is looked at before anything is taken out, on replay too. A missing list is made; one Grove can't read, or an entry that is no group, takes nothing and the edit does nothing |
+| 2 | A group that only looked empty went without a question, with what it held | The question counts what the file holds and says how many are not shown. A removal names what the group held; if that changed, here or on disk before the save, the group stays |
+| 3 | `YYYY/X` opened another day's note; `YYYY/MM/YYYY-DDDD` found no day after January | X and x name the day, and the rest of the name has to agree. The day of the year counts beside a month too. A name with a time but no whole date (`YYYY HHmm`) is no day's note: 1 January opened February's that way as well |
+| 4 | A replayed edit could take the other of two alike entries | A ref has the groups the entry is in, what it holds, and how many are alike; when that does not fit, nothing is done. The only one of its kind is still found wherever it was moved |
+| 5 | A text as long, with the same line breaks, opened folded | A fingerprint of the text (`fingerprint.ts`, 53 bits and the length) instead of its length |
+| 6 | A repaint after midnight kept the old month | Every paint first looks whether the day changed. A month someone went to stays, also December asked for on 1 January |
+| 7 | Verification | Below |
+| nit | A heading's bookmark lost its heading in a new window | A new window is offered for whole files only: it can't open at a heading yet |
+| nit | The test left its clock behind | `withClock` puts `Date` and `setInterval` back in a `finally` |
+
+One thing more, found by the test for 2: after a save, the Bookmarks view went on showing an edit that the file had refused, until the next
+start. It now takes on the list as it was written (`store.ts`, `adoptBookmarks`), so it also shows what another window or Obsidian added.
+
+## Known limits
+- **A removal or an ambiguous edit that is refused while saving** is shown by the view changing back, without a notice. There is a notice when
+  it is refused at once.
+- **A time stamp is read in this computer's time zone**, as Moment does. A note named `YYYY-MM-DD X` in another zone can name two days, and is
+  then no day's note: a new one is made rather than another day's opened.
+
+## Tests
+- **Unit tests** (9 new) for 1-5, among them edits replayed on lists of alike entries, and saves over a file changed in between. All nine fail
+  on ab9bc71a, the merge without the fixes.
+- **`test-s1208-tg.mjs`**: the group cases, the menus, New Year (another note opened after midnight, a month browsed to, the calendar hidden
+  meanwhile). On ab9bc71a the checks for 1, 2 and 6 fail. New cover for what already worked: the fold arrow under a real pointer (absent, shown,
+  kept on the way to it, clicked), and `PDF_FRAME_SCRIPT` itself, read out of `lockdown.rs` and run in a stand-in for WebKit's viewer with
+  real keys: the page it asks for, the find field and what is typed in it, Ctrl+O. Chromium has another viewer, so page
+  selection in the real one is only seen in the app.
+- **The real app** (private headless sway, debug build, a new vault `/tmp/grove-s1208-tg-r1vault`), all seen working: a full group dragged onto a
+  group without a list and an entry onto a broken one, with `bookmarks.json` read after each; Remove on a group with only hidden entries
+  (Cancel, then Remove); a group removed and filled on disk before the save, which stayed and came back in the view; both menus; daily notes in
+  `YYYY/MM/YYYY-DDDD` and `YYYY/X` made, found again, dotted, previous and next; New Year with the page's clock moved (a note opened, 32 s
+  left alone, November browsed); the fold arrow, a restart, a text as long put in its place; PDF embeds at pages 1 and 5, a link to page
+  7, find with its matches and Enter to the next, Ctrl+O from the viewer. No page errors.
+- **Final run, all through gheavy, on 62e1d536** (only these notes and the findings changed after it):
+  - `tsc`: pass. `vitest`: 2421 of 2421. `cargo test --offline`: 435 passed, 8 ignored. `npm run audit:offline`: pass.
+  - The whole `npm test` list, each command alone so that a failure does not hide the rest: 148 of 153 passed, `test-s1208-tg` among them.
+    `npm test` itself stops at the first failure below, as it does on cf9a999f.
+  - **Failing before TG, four:** `test-r27a` (status bar cluster), `test-r27g` (pill style), `test-math` (KaTeX fonts loaded) and
+    `test-canvas-notes` (`@codemirror/state` does not resolve in the page). Run on cf9a999f's own sources too, each fails at the same check.
+    With `CHECK_SOFT=1` every other check in the first three passes, on both. `test-canvas-notes` stops there, so its later checks were
+    not run on either.
+  - **Failed once, one:** `test-bases-card-links`, at "Board embedded", after 'Ctx/Vanish.md is open in a background tab'. The script
+    scrolls to a link right after a tab switch without waiting for the Base to be drawn (line 295), and the link was not there yet. Alone
+    it passed here and on cf9a999f, once each. The script is not TG's and is left as it is.
+  - None of the five is a failure of TG's own tests.
+
+## Net change with r1
+App source without tests, against cf9a999f: +1219 −145 over 34 files, of which Rust +130 −14 over 3 (none of it from r1).

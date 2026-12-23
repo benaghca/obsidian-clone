@@ -56,7 +56,7 @@ They are kept per vault on this machine, as Obsidian keeps them. A note changed 
 13. **A Kanban move turned a list's numbers into text** (`[1, 2]` moved to the column `1, 3` became `["1", "3"]`), in
     `edit.rs` `set_property` and its TypeScript twin alike: TC's finding 12 for closed and open notes.
 14. **The calendar marked yesterday as today** once the app was left open past midnight. Checked with a moved clock in the browser
-    test, not in the app.
+    test and, in r1, in the app.
 15. **Sorted by modified time, the explorer did not follow a save** until something else redrew it.
 16. **The explorer's auto-reveal was off again** after each restart.
 
