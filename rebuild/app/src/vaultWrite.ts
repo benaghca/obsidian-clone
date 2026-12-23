@@ -23,7 +23,6 @@ import {
   writeItem,
   type ItemKind,
   type StoredHandoff,
-  storageLost,
 } from "./handoffStore";
 import { drainAllows, pathHeld } from "./holdDrain";
 import { type Changes, combineChanges, decodeChanges, encodeChanges, isEmpty, noChanges, type SharedFile } from "./settings/obsidian";
@@ -699,12 +698,13 @@ function parseObsRecord(key: string, raw: string): ObsRecord | null {
  */
 function obsidianRecords(vault: string, file?: SharedFile, read?: { all: boolean }): ObsRecord[] {
   const out: ObsRecord[] = [];
-  const disk = storage();
+  const got = { lost: false };
+  const disk = storage(got);
   // This page's own copy of a record stands for the stored one; one a write applied is only waiting to go.
   const mine = new Set<string>();
   for (const lane of lanes.values()) for (const record of [...lane.unstored, ...lane.applied]) mine.add(record.key);
   // Storage lost since may hold older edits: written later, they would undo these (review r35).
-  if (!disk && read && storageLost()) read.all = false;
+  if (got.lost && read) read.all = false;
   if (disk) {
     for (const key of storedKeys(disk, read)) {
       if (itemKind(key) !== "c" || mine.has(key)) continue;
@@ -780,20 +780,22 @@ function acknowledge(lane: ObsLane, applied: readonly ObsRecord[]): void {
 
 /**
  * Remove the lane's applied records, oldest first, each only while its key still holds it. It stops
- * at the first one not confirmed gone (a read that throws, a refused removal): the newer ones stay,
- * so a restart replays them all, in order, and never an older edit alone over a newer one already
- * on disk (S1208 RY review r35). Each flush and commit goes on from there.
+ * at the first one not confirmed gone (storage refused, a read that throws, a refused removal): the
+ * newer ones stay, so a restart replays them all, in order, and never an older edit alone over a
+ * newer one already on disk (S1208 RY review r35, r36). Each flush and commit goes on from there.
  */
 function retireApplied(lane: ObsLane): void {
   while (lane.applied.length) {
     const [record] = lane.applied;
-    const disk = storage();
+    const got = { lost: false };
+    const disk = storage(got);
+    if (got.lost) return;
     if (disk) {
       let held: string | null;
       try { held = disk.getItem(record.key); } catch { return; }
       // One held only here may have been written and not read back: it goes too.
       if (held !== null && held === (record.raw || JSON.stringify(recordValue(record))) && !dropKey(record.key)) return;
-    } else if (storageLost()) return;
+    }
     lane.applied.shift();
   }
 }

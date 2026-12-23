@@ -14,29 +14,24 @@ export interface StoredHandoff {
   props?: { vault: string; path: string; edit: unknown }[];
 }
 
-export function storage(): Storage | null {
+let had = false;
+/**
+ * The page's storage, or null. `got.lost` goes true when this page had storage before and this very
+ * access was refused it (the getter threw, or gave none): it may hold records that can't be seen
+ * (S1208 RY review r35). Told from the one access, never by asking again: it may work the next time
+ * (review r36). Not where there is no such thing as storage.
+ */
+export function storage(got?: { lost: boolean }): Storage | null {
   try {
     if (typeof localStorage === "undefined") return null;
     const disk = localStorage;
-    if (disk) had = true;
-    return disk;
-  } catch {
-    return null;
-  }
-}
-
-let had = false;
-/**
- * This page had storage before and is refused it now (its getter throws, or gives none): it may hold
- * records that can't be seen (S1208 RY review r35). Not where there is no such thing as storage.
- */
-export function storageLost(): boolean {
-  if (!had) return false;
-  try {
-    return typeof localStorage !== "undefined" && !localStorage;
-  } catch {
-    return true;
-  }
+    if (disk) {
+      had = true;
+      return disk;
+    }
+  } catch { /* refused */ }
+  if (got && had) got.lost = true;
+  return null;
 }
 
 /** The handoff's keys. `listed.all` goes false when the list stopped part way (S1208 RY review r33). */

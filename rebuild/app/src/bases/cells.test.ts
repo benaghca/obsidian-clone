@@ -46,10 +46,11 @@ let readOnly = false;
  * right after a write throws while the write itself took (`readBack` counts those still to fail).
  * One read or listing among many (review r34): `readAt`, the read of `key` after `skip` more, once;
  * `removeAt`, the next removal of that key, once (review r35);
+ * `denied`, the page's access to storage itself after that many more, once (-1: none) (review r36);
  * `listAt`, the listing after that many more, stopping past its first key, once (-1: none).
  */
-const fault = { unavailable: false, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1, removeAt: "" };
-const noFault = () => ({ unavailable: false, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1, removeAt: "" });
+const fault = { unavailable: false, denied: -1, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1, removeAt: "" };
+const noFault = () => ({ unavailable: false, denied: -1, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1, removeAt: "" });
 let justSet: string | null = null;
 
 beforeEach(() => {
@@ -99,6 +100,7 @@ beforeEach(() => {
     configurable: true,
     get: () => {
       if (fault.unavailable) throw new Error("SecurityError: access to localStorage is denied");
+      if (fault.denied >= 0 && fault.denied-- === 0) throw new Error("SecurityError: access to localStorage is denied");
       return disk;
     },
   });
@@ -769,6 +771,12 @@ const newPage: Record<string, () => Promise<Page>> = {
   "ack external": () => import("../vaultWrite.ts?window=r35-ack-external"),
   // @ts-expect-error Vite query instance
   "ack unconfirmed": () => import("../vaultWrite.ts?window=r35-ack-unconfirmed"),
+  // @ts-expect-error Vite query instance
+  "ack denied same": () => import("../vaultWrite.ts?window=r36-ack-denied-same"),
+  // @ts-expect-error Vite query instance
+  "ack denied fresh": () => import("../vaultWrite.ts?window=r36-ack-denied-fresh"),
+  // @ts-expect-error Vite query instance
+  "merge denied": () => import("../vaultWrite.ts?window=r36-merge-denied"),
   // @ts-expect-error Vite query instance
   "storage lost": () => import("../vaultWrite.ts?window=r35-storage-lost"),
   // @ts-expect-error Vite query instance
@@ -1505,6 +1513,63 @@ test("storage lost after an older .obsidian edit was stored: a newer one waits, 
   expect(onDisk(files)).toEqual({ tabSize: 8 });
   expect(configKeys()).toEqual([]);
   const next = await restart("storage lost");
+  expect(await next.flushHandoff()).toBe(true);
+  expect(onDisk(files)).toEqual({ tabSize: 8 });
+  next.resetHandoffForTests();
+});
+
+// S1208 RY review r36: the page is refused storage for one access only, and has it again the next time it asks.
+for (const recovery of ["same", "fresh"] as const) {
+  test(`two edits of one .obsidian setting written, storage refused for the one access that retires the older, recovered by ${recovery === "same" ? "this page's next flush" : "a fresh page"}: both records stay until then, and the newer stays on disk`, async () => {
+    const files = configBackend(), older = twoSizes(), both = configKeys();
+    // From the write on, the next access is the older record's retirement.
+    const write = vi.mocked(api.writeConfig).getMockImplementation()!;
+    vi.mocked(api.writeConfig).mockImplementationOnce((async (...args: Parameters<typeof api.writeConfig>) => {
+      await write(...args);
+      fault.denied = 0;
+    }) as never);
+    expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+    expect(fault.denied).toBe(-1);
+    expect(onDisk(files)).toEqual({ tabSize: 8 });
+    expect(both).toContain(older);
+    expect(configKeys()).toEqual(both);
+    expect(obsidianPending(A)).toBe(true);
+    if (recovery === "same") {
+      expect(await flushHandoff()).toBe(true);
+      expect(onDisk(files)).toEqual({ tabSize: 8 });
+      expect(configKeys()).toEqual([]);
+      expect(obsidianPending(A)).toBe(false);
+      expect(api.writeConfig).toHaveBeenCalledTimes(1);
+    }
+    const next = await restart(`ack denied ${recovery}`);
+    expect(await next.flushHandoff()).toBe(true);
+    expect(onDisk(files)).toEqual({ tabSize: 8 });
+    expect(configKeys()).toEqual([]);
+    next.resetHandoffForTests();
+  });
+}
+
+test("an older .obsidian edit stored and a newer one held only in memory, storage refused for the one access that merges them: nothing is written, and the next flush writes both in order", async () => {
+  const files = configBackend();
+  stageObsidianEdits(A, "app.json", tabSize(2));
+  readOnly = true;
+  expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(false);
+  readOnly = false;
+  // The merge that is written reads the records again once the file has been read.
+  const read = vi.mocked(api.readConfigVersioned).getMockImplementation()!;
+  vi.mocked(api.readConfigVersioned).mockImplementationOnce((async (...args: Parameters<typeof api.readConfigVersioned>) => {
+    const out = await read(...args);
+    fault.denied = 0;
+    return out;
+  }) as never);
+  expect(await commitObsidianLane(A, "app.json")).toMatchObject({ ok: false, reason: "read" });
+  expect(fault.denied).toBe(-1);
+  expect(files.get("obsidian/app.json")).toBe("{}");
+  expect(configKeys()).toHaveLength(1);
+  expect(await flushHandoff()).toBe(true);
+  expect(onDisk(files)).toEqual({ tabSize: 8 });
+  expect(configKeys()).toEqual([]);
+  const next = await restart("merge denied");
   expect(await next.flushHandoff()).toBe(true);
   expect(onDisk(files)).toEqual({ tabSize: 8 });
   next.resetHandoffForTests();
