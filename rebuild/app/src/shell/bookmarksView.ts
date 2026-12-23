@@ -16,6 +16,7 @@ import { dragPointer, editInPlace, h, iconButton } from "./dom";
 import { icon, type IconName } from "./icons";
 import { type MenuItems, SEPARATOR, showMenu } from "./menu";
 import type { Menus } from "./menus";
+import { notice } from "./notice";
 import { dragGhost, THRESHOLD } from "./tabDrag";
 import { treeScrollSpeed } from "./treeDrag";
 
@@ -69,6 +70,7 @@ export function createBookmarksView(ws: Workspace, bookmarks: Bookmarks, menus: 
   const foldId = (node: BookmarkNode) => /\["ctime",(\d+)\]/.exec(node.ref.sig)?.[1] ?? node.ref.sig;
   const isOpen = (node: BookmarkNode) => !folded.has(foldId(node));
   const saveFolds = () => store(foldKey(ws.vault.path), [...folded]);
+  const countShown = (node: BookmarkNode): number => (node.children ?? []).reduce((n, child) => n + 1 + countShown(child), 0);
   const groupsOf = (nodes: BookmarkNode[]): BookmarkNode[] => nodes.flatMap((n) => (n.children ? [n, ...groupsOf(n.children)] : []));
 
   /** What the active tab shows, if it is a file. */
@@ -121,23 +123,24 @@ export function createBookmarksView(ws: Workspace, bookmarks: Bookmarks, menus: 
   }
 
   async function remove(node: BookmarkNode) {
-    if (node.children?.length) {
+    if (node.holds) {
+      const hidden = node.holds - countShown(node);
       const answer = await confirmDialog({
         title: "Remove group",
-        message: `Remove “${node.label}” and the bookmarks in it? The files they point to are not touched.`,
+        message: `Remove “${node.label}” and the bookmarks in it? ${hidden ? `${hidden} of them ${hidden === 1 ? "is" : "are"} not shown here: the file is missing, or Grove does not know the kind. ` : ""}The files they point to are not touched.`,
         confirm: "Remove",
         warning: true,
       });
       if (!answer.ok) return;
     }
-    bookmarks.edit({ op: "drop", item: node.ref });
+    if (!bookmarks.edit({ op: "drop", item: node.ref })) notice([`“${node.label}” changed meanwhile and was not removed.`]);
   }
 
   function menuFor(row: Row): MenuItems {
     const { node } = row;
     const isFile = node.kind === "file" || node.kind === "heading" || node.kind === "block";
     return [
-      ...(isFile ? menus().open(node.path!, (where) => open(node, where)) : []),
+      ...(isFile ? menus().open(node.path!, node.subpath, (where) => open(node, where)) : []),
       SEPARATOR,
       { title: "Rename...", icon: "pen-line", action: () => rename(row) },
       !!node.children && { title: "New group", icon: "folder-plus", action: () => newGroup(node) },

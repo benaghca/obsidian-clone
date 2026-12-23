@@ -3,13 +3,24 @@
 // (shell/bookmarksView.ts) names one entry with a `BookmarkRef`, and its changes
 // are replayed onto whatever bookmarks.json holds when they are written, so an
 // entry another window or Obsidian took away meanwhile is simply not changed.
+// An edit that can't tell which of two alike entries was meant, or would take
+// away more than was on screen when it was asked for, changes nothing either.
 // Free of the DOM and of I/O.
+
+import { fingerprint } from "../fingerprint";
 
 export type Item = Record<string, unknown>;
 
-/** One entry: everything it says but a group's contents, and which one it is among entries that say the same. */
+/** One entry, told from every other. */
 export interface BookmarkRef {
+  /** Everything it says but a group's contents. */
   sig: string;
+  /** How many entries say that, in the whole list. */
+  all: number;
+  /** For when there are more: the groups it is in, what it holds, how many are alike in that too, and which of those it is. */
+  in: string;
+  holds: string;
+  of: number;
   nth: number;
 }
 
@@ -24,32 +35,58 @@ export type BookmarkTreeOp =
 
 const isItem = (v: unknown): v is Item => !!v && typeof v === "object" && !Array.isArray(v);
 const childrenOf = (item: Item): unknown[] | null => (Array.isArray(item.items) ? item.items : null);
+/** What a group holds, or null when nothing can go in: another kind of entry, or a list Grove can't read. A missing list is an empty one. */
+const roomIn = (item: Item): unknown[] | null => (item.type !== "group" ? null : item.items == null ? [] : childrenOf(item));
 
 export const isTreeOp = (op: { op: string }): op is BookmarkTreeOp => ["insert", "place", "title", "drop"].includes(op.op);
 
 const signature = (item: Item) => JSON.stringify(Object.keys(item).filter((k) => k !== "items").sort().map((k) => [k, item[k]]));
 
+const holdsOf = (item: Item) => (item.items == null ? "" : fingerprint(JSON.stringify(item.items)));
+
 /** Every entry, groups included, in the list's order, with its ref. */
 export function walkBookmarks(items: readonly unknown[], visit: (item: Item, ref: BookmarkRef, parent: Item | null) => void) {
-  const seen = new Map<string, number>();
-  const walk = (list: readonly unknown[], parent: Item | null) => {
+  const found: { item: Item; ref: BookmarkRef; parent: Item | null }[] = [];
+  const counts = new Map<string, number>();
+  const count = (key: string) => {
+    const n = counts.get(key) ?? 0;
+    counts.set(key, n + 1);
+    return n;
+  };
+  const alike = (ref: BookmarkRef) => JSON.stringify([ref.sig, ref.in, ref.holds]);
+  const walk = (list: readonly unknown[], parent: Item | null, path: string) => {
     for (const item of list) {
       if (!isItem(item)) continue;
-      const sig = signature(item);
-      const nth = seen.get(sig) ?? 0;
-      seen.set(sig, nth + 1);
-      visit(item, { sig, nth }, parent);
+      const ref: BookmarkRef = { sig: signature(item), all: 0, in: path, holds: holdsOf(item), of: 0, nth: 0 };
+      count(ref.sig);
+      ref.nth = count(alike(ref));
+      found.push({ item, ref, parent });
       const inner = childrenOf(item);
-      if (inner) walk(inner, item);
+      if (inner) walk(inner, item, fingerprint(path + ref.sig));
     }
   };
-  walk(items, null);
+  walk(items, null, "");
+  for (const { item, ref, parent } of found) {
+    ref.all = counts.get(ref.sig)!;
+    ref.of = counts.get(alike(ref))!;
+    visit(item, ref, parent);
+  }
 }
 
+/** The entry `ref` names, or null when it is gone or can't be told from another. The only one that says what it says is it, wherever it is now. */
 function find(items: readonly unknown[], ref: BookmarkRef | null): Item | null {
   let found: Item | null = null;
-  if (ref) walkBookmarks(items, (item, own) => { if (own.sig === ref.sig && own.nth <= ref.nth) found = item; });
+  if (ref) walkBookmarks(items, (item, own) => {
+    if (own.sig !== ref.sig || own.all !== ref.all) return;
+    if (own.all === 1 || (own.in === ref.in && own.holds === ref.holds && own.of === ref.of && own.nth === ref.nth)) found = item;
+  });
   return found;
+}
+
+/** How many entries a group holds, in groups inside it too. A list Grove can't read counts as one. */
+export function countBookmarks(item: Item): number {
+  const inner = childrenOf(item);
+  return inner ? inner.reduce<number>((n, it) => n + 1 + (isItem(it) ? countBookmarks(it) : 0), 0) : item.items == null ? 0 : 1;
 }
 
 /** What makes two entries the same bookmark, whatever they are titled. */
@@ -66,7 +103,8 @@ export function applyTreeOp(items: unknown[], op: BookmarkTreeOp): unknown[] {
       const inner = childrenOf(next);
       return [inner ? { ...next, items: replace(inner, fn) } : next];
     });
-  if (op.op === "drop") return replace(items, (it) => (it === item ? null : it));
+  // A group goes with what it held when that was asked, and nothing that came in since.
+  if (op.op === "drop") return holdsOf(item!) === op.item.holds ? replace(items, (it) => (it === item ? null : it)) : items;
   if (op.op === "title") {
     const title = op.title.trim();
     if (!title && item!.type === "group") return items;
@@ -76,8 +114,9 @@ export function applyTreeOp(items: unknown[], op: BookmarkTreeOp): unknown[] {
       return title ? { ...rest, title } : rest;
     });
   }
-  const into = find(items, op.into);
-  // The group went meanwhile: a new entry still goes in, at the end; one being moved stays where it is.
+  const group = find(items, op.into);
+  const into = group && roomIn(group) ? group : null;
+  // The group went meanwhile, or nothing can go in it: a new entry still goes in, at the end; one being moved stays where it is.
   if (op.into && !into && op.op === "place") return items;
   let before: Item | null = null;
   let moved: Item;
@@ -103,7 +142,7 @@ export function applyTreeOp(items: unknown[], op: BookmarkTreeOp): unknown[] {
         out.push(moved);
         placed = true;
       }
-      const inner = isItem(raw) ? childrenOf(raw) : null;
+      const inner = isItem(raw) ? (raw === into ? roomIn(raw) : childrenOf(raw)) : null;
       out.push(inner ? { ...(raw as Item), items: build(inner, raw as Item) } : raw);
     }
     if (!placed) out.push(moved);

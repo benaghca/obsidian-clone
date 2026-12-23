@@ -16,7 +16,9 @@ const LONG: Record<string, string> = {
 };
 const expand = (format: string) => format.replace(/\[[^\]]*\]|LTS|LT|L{1,4}|l{1,4}/g, (m) => LONG[m] ?? m);
 /** Tokens a time of day fills in: a daily note's name does not have to agree with them. */
-const TIME_TOKEN = /^(?:HH|H|hh|h|kk|k|mm|m|ss|s|S+|A|a|ZZ|Z|X|x)$/;
+const TIME_TOKEN = /^(?:HH|H|hh|h|kk|k|mm|m|ss|s|S+|A|a|ZZ|Z)$/;
+/** Seconds or milliseconds since 1970: a moment, so a day too. */
+const STAMP = /^[Xx]$/;
 const YEAR_TOKEN = /^(?:YYYY|Y|y{1,4})$/;
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -120,7 +122,9 @@ const patterns = new Map<string, { parse(name: string): number | null }>();
  * A pattern matching names written in a format, with the date parts
  * captured, for telling daily notes apart and putting them in order. A name
  * is that day's only if every date part agrees with it: the year in
- * `YYYY/MM/YYYY-MM-DD` both times, the weekday, the week number.
+ * `YYYY/MM/YYYY-MM-DD` both times, the weekday, the week number. The day is
+ * a time stamp's (X, x), here where this is run, when the format has one;
+ * else the day of the year's (DDDD); else the month's and the day's.
  */
 export function dateNamePattern(format: string): { parse(name: string): number | null } {
   let pattern = patterns.get(format);
@@ -137,6 +141,7 @@ function buildPattern(written: string): { parse(name: string): number | null } {
   const tokens: string[] = [];
   let src = "";
   let last = 0;
+  let timed = false;
   for (const m of format.matchAll(TOKENS)) {
     src += escape(format.slice(last, m.index));
     last = m.index! + m[0].length;
@@ -146,11 +151,13 @@ function buildPattern(written: string): { parse(name: string): number | null } {
       continue;
     }
     if (TIME_TOKEN.test(tok)) {
-      src += tok === "A" || tok === "a" ? "(?:AM|PM|am|pm)" : tok[0] === "Z" ? "[+-]\\d\\d:?\\d\\d" : /^[SXx]/.test(tok) ? "\\d+" : "\\d{1,2}";
+      timed = true;
+      src += tok === "A" || tok === "a" ? "(?:AM|PM|am|pm)" : tok[0] === "Z" ? "[+-]\\d\\d:?\\d\\d" : tok[0] === "S" ? "\\d+" : "\\d{1,2}";
       continue;
     }
     tokens.push(tok);
-    if (YEAR_TOKEN.test(tok) || tok === "GGGG" || tok === "gggg") src += "(\\d{4})";
+    if (STAMP.test(tok)) src += "(-?\\d+)";
+    else if (YEAR_TOKEN.test(tok) || tok === "GGGG" || tok === "gggg") src += "(\\d{4})";
     else if (tok === "MMMM" || tok === "MMM") src += `(${MONTHS.map((n) => (tok === "MMM" ? n.slice(0, 3) : n)).join("|")})`;
     else if (tok.endsWith("o")) src += "(\\d{1,3}(?:st|nd|rd|th))";
     else if (tok === "DDDD") src += "(\\d{3})";
@@ -165,38 +172,53 @@ function buildPattern(written: string): { parse(name: string): number | null } {
   const monthAt = tokens.findIndex((t) => t === "MM" || t === "M" || t === "Mo" || t === "MMMM" || t === "MMM");
   const dayAt = tokens.findIndex((t) => t === "DD" || t === "D" || t === "Do");
   const monthNumber = /^M(?:M|o)?$/.test(tokens[monthAt] ?? "");
-  // The day of the year stands in for a month and a day the format does not have.
-  const yearDayAt = monthAt < 0 && dayAt < 0 ? tokens.findIndex((t) => t.startsWith("DDD")) : -1;
+  const yearDayAt = tokens.findIndex((t) => t.startsWith("DDD"));
+  const stampAt = tokens.findIndex((t) => STAMP.test(t));
+  // A month's note with a time in its name is not the first of the month's. (Without a time its one path is found as it is.)
+  if (stampAt < 0 && (yearAt < 0 || (timed && yearDayAt < 0 && (monthAt < 0 || dayAt < 0)))) return { parse: () => null };
   // What else has to agree with the day: a repeat of the year, month or day
   // token must be the same value; anything else is written out and compared.
-  // The year, month and day themselves are proven by the calendar check below.
+  // The year, month and day themselves are proven by the calendar check below,
+  // unless a stamp or the day of the year named the day.
   // Do's suffix must match. M, D, W and w are compared in partAgrees.
   const checks: [at: number, same: number][] = [];
   tokens.forEach((tok, i) => {
     const first = tokens.indexOf(tok);
-    if (i === yearAt || (i === monthAt && tok !== "M" && tok !== "Mo") || (i === dayAt && tok === "DD")) return;
+    const byMonth = stampAt < 0 && yearDayAt < 0;
+    if (i === (stampAt < 0 ? yearAt : stampAt) || (byMonth && ((i === monthAt && tok !== "M" && tok !== "Mo") || (i === dayAt && tok === "DD")))) return;
     checks.push([i, first < i && (first === yearAt || first === monthAt || first === dayAt) ? first : -1]);
   });
   return {
     parse(name) {
-      if (yearAt < 0) return null;
       const m = regex.exec(name);
       if (!m) return null;
-      const y = Number(m[yearAt + 1]);
-      const mo = monthAt < 0 ? 0 : monthNumber ? parseInt(m[monthAt + 1], 10) - 1 : MONTHS.findIndex((n) => n.startsWith(m[monthAt + 1]));
-      const d = yearDayAt >= 0 ? parseInt(m[yearDayAt + 1], 10) : dayAt < 0 ? 1 : parseInt(m[dayAt + 1], 10);
-      // Date rolls 2026-02-29 to 1 March and 2026-13-40 into 2027. A daily
-      // note name has to be that calendar day, or it is not one.
-      const date = new Date(y, mo, d);
-      if (date.getFullYear() !== y || (yearDayAt < 0 && (date.getMonth() !== mo || date.getDate() !== d))) return null;
+      const date = stampAt >= 0 ? stampDay(m[stampAt + 1], tokens[stampAt]) : namedDay(m);
+      if (!date) return null;
       // Every other date part as that day writes it ("2026/09/2026-10-03" is not 3 October).
       for (const [i, same] of checks) {
         const tok = tokens[i];
-        if (!partAgrees(m[i + 1], same < 0 ? formatToken(date, tok) : m[same + 1], tok)) return null;
+        if (STAMP.test(tok) ? stampDay(m[i + 1], tok)?.getTime() !== date.getTime() : !partAgrees(m[i + 1], same < 0 ? formatToken(date, tok) : m[same + 1], tok)) return null;
       }
       return date.getTime();
     },
   };
+
+  function namedDay(m: RegExpExecArray): Date | null {
+    const y = Number(m[yearAt + 1]);
+    const mo = monthAt < 0 || yearDayAt >= 0 ? 0 : monthNumber ? parseInt(m[monthAt + 1], 10) - 1 : MONTHS.findIndex((n) => n.startsWith(m[monthAt + 1]));
+    const d = yearDayAt >= 0 ? parseInt(m[yearDayAt + 1], 10) : dayAt < 0 ? 1 : parseInt(m[dayAt + 1], 10);
+    // Date rolls 2026-02-29 to 1 March and 2026-13-40 into 2027. A daily
+    // note name has to be that calendar day, or it is not one.
+    const date = new Date(y, mo, d);
+    if (date.getFullYear() !== y || (yearDayAt < 0 && (date.getMonth() !== mo || date.getDate() !== d))) return null;
+    return date;
+  }
+}
+
+/** The day a time stamp falls on here, or null when it is no time at all. */
+function stampDay(captured: string, tok: string): Date | null {
+  const at = new Date(Number(captured) * (tok === "X" ? 1000 : 1));
+  return Number.isNaN(at.getTime()) ? null : new Date(at.getFullYear(), at.getMonth(), at.getDate());
 }
 
 /**

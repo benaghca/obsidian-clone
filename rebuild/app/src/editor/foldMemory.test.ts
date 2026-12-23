@@ -30,11 +30,19 @@ test("a note opens folded as it was left, folds inside folds too, for that vault
 test("a note changed while it was closed, and anything unreadable in storage, opens unfolded", () => {
   rememberFolds("/v", "A.md", fold(open(), [9, 15]));
   expect(folds(withFolds("/v", "A.md", open(`${DOC}!`)))).toEqual([]);
-  const n = DOC.length;
+  const n = JSON.stringify(JSON.parse(kept.get("grove.folds:/v")!)[0][1][0]);
   for (const junk of ["{", "7", '[["A.md",7]]', `[["A.md",[${n},"x",9]]]`, `[["A.md",[${n},9,4]]]`, `[["A.md",[${n},-1,5]]]`, `[["A.md",[${n},9,9999]]]`, `[["A.md",[${n},11,15]]]`, `[["A.md",[${n},9]]]`]) {
     kept.set("grove.folds:/v", junk);
     expect(folds(withFolds("/v", "A.md", open())), junk).toEqual([]);
   }
+});
+
+test("a note replaced by a text as long, with the same line breaks, opens unfolded (S1208 TG r1)", () => {
+  const was = "# A\nbody";
+  rememberFolds("/v", "A.md", fold(open(was), [3, 8]));
+  expect(folds(withFolds("/v", "A.md", open(was)))).toEqual([[3, 8]]);
+  expect(folds(withFolds("/v", "A.md", open("abc\ntext")))).toEqual([]);
+  expect(folds(withFolds("/v", "A.md", open("# A\nbodY")))).toEqual([]);
 });
 
 test("folds follow a renamed note and go with a deleted one", () => {

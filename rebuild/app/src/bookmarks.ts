@@ -7,7 +7,7 @@
 
 import { listeners } from "./listeners";
 import { fileName, noteName } from "./paths";
-import { type BookmarkRef, type Item, walkBookmarks } from "./settings/bookmarkTree";
+import { type BookmarkRef, countBookmarks, type Item, walkBookmarks } from "./settings/bookmarkTree";
 import type { BookmarkOp } from "./settings/obsidian";
 import { settings } from "./settings/store";
 import { readStored } from "./storage";
@@ -47,6 +47,8 @@ export interface BookmarkNode {
   query?: string;
   url?: string;
   children?: BookmarkNode[];
+  /** How many entries a group holds in the file, those not shown (a file that is gone, a kind Grove does not know) included. */
+  holds?: number;
 }
 
 const text = (v: unknown) => (typeof v === "string" ? v : "");
@@ -135,15 +137,20 @@ export class Bookmarks {
       if (!about || (about.path && !this.ws.vault.entry(about.path))) return;
       const siblings = parent ? groups.get(parent)?.children : top;
       if (!siblings) return;
-      const node = { ...about, ref, label: text(item.title) || about.name };
+      const node: BookmarkNode = { ...about, ref, label: text(item.title) || about.name };
       siblings.push(node);
-      if (item.type === "group") groups.set(item, node);
+      if (item.type !== "group") return;
+      node.holds = countBookmarks(item);
+      groups.set(item, node);
     });
     return top;
   }
 
-  edit(op: BookmarkOp) {
+  /** False when the list had changed so that nothing could be done. */
+  edit(op: BookmarkOp): boolean {
+    const was = settings.bookmarks;
     settings.editBookmarks([op]);
+    return settings.bookmarks !== was;
   }
 
   /** Bookmark a heading or a search, or make a group, at the end of `into`. */

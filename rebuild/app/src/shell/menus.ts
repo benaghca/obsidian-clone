@@ -107,9 +107,9 @@ export function createMenus(host: MenuHost) {
     action: () => void api.openNoteWindow(path).catch(warn(`open ${path} in a new window`)),
   });
 
-  /** Open items for a bookmark's file, which `go` opens (at its heading, say). */
-  const open = (path: string, go: (where: "tab" | "right") => void): MenuEntry[] =>
-    [...openItems(go), ...(isNoteFile(path) || /\.canvas$/i.test(path) || IMAGE_EXT.test(path) ? [openInNewWindow(path)] : [])];
+  /** Open items for a bookmark's file, which `go` opens. A window of its own opens a file at its start, so a heading or block (`subpath`) has none. */
+  const open = (path: string, subpath: string | undefined, go: (where: "tab" | "right") => void): MenuEntry[] =>
+    [...openItems(go), ...(!subpath && (isNoteFile(path) || /\.canvas$/i.test(path) || IMAGE_EXT.test(path)) ? [openInNewWindow(path)] : [])];
 
   const isMediaTab = (t: Tab): t is Tab & { viewFile: string } =>
     (t.type === "image" || t.type === "audio" || t.type === "video" || t.type === "pdf") && !!t.viewFile;

@@ -205,3 +205,58 @@ test("daily notes named by the day of the year are told apart, and read back", (
     expect(existingDailyNote([dailyNotePath(d, spec)], new Date(2026, 9, 4), spec), format).toBeNull();
   }
 });
+
+test("a time stamp in a daily note's name says which day it is (S1208 TG r1)", () => {
+  const feb = new Date(2026, 1, 23, 18, 30, 5, 250), jan = new Date(2026, 0, 1, 9), later = new Date(2026, 1, 23, 23, 59, 59, 999);
+  const midnight = (t: Date) => new Date(t.getFullYear(), t.getMonth(), t.getDate()).getTime();
+  for (const format of ["YYYY/X", "YYYY/x", "X", "x", "[Day] X", "YYYY-MM-DD X", "x/YYYY/MMMM/Do dddd", "YYYY/MM/X", "YYYY-DDDD-X", "GGGG-[W]WW/X", "YYYYMMDD-HHmmss-x", "X x"]) {
+    const daily = { folder: "Daily", format };
+    const paths = [jan, feb].map((t) => dailyNotePath(t, daily));
+    // Each day finds its own note, at any time of day, and no other day's.
+    expect(existingDailyNote([paths[1]], jan, daily), format).toBeNull();
+    expect(existingDailyNote([paths[0]], feb, daily), format).toBeNull();
+    expect(existingDailyNote(paths, later, daily), format).toBe(paths[1]);
+    expect(existingDailyNote(paths, new Date(2026, 0, 1), daily), format).toBe(paths[0]);
+    // The calendar's dots, and previous and next.
+    const list = dailyNoteList([paths[1], paths[0]], daily);
+    expect(list, format).toEqual([{ path: paths[0], time: midnight(jan) }, { path: paths[1], time: midnight(feb) }]);
+    expect(adjacentDailyNote(list, paths[0], 1), format).toBe(paths[1]);
+    expect(adjacentDailyNote(list, paths[1], -1), format).toBe(paths[0]);
+  }
+  // Before 1970, and the last moment of a day.
+  for (const t of [new Date(1969, 5, 1, 12), later]) expect(dateNamePattern("X").parse(formatDate(t, "X"))).toBe(midnight(t));
+  // The rest of the name has to be that day too.
+  const x = formatDate(feb, "X");
+  expect(dateNamePattern("YYYY/X").parse(`2025/${x}`)).toBeNull();
+  expect(dateNamePattern("YYYY-MM-DD X").parse(`2026-02-24 ${x}`)).toBeNull();
+  expect(dateNamePattern("YYYY-M-D X").parse(`2026-02-23 ${x}`)).toBe(midnight(feb));
+  expect(dateNamePattern("X/x").parse(`${x}/${jan.getTime()}`)).toBeNull();
+  expect(dateNamePattern("x").parse("99999999999999999999")).toBeNull();
+});
+
+test("a name with a time but no whole date is no day's note: 1 January does not open February's", () => {
+  for (const format of ["YYYY HHmm", "YYYY-MM HHmmss", "YYYY [at] LT"]) {
+    const daily = { folder: "", format };
+    expect(existingDailyNote([dailyNotePath(new Date(2026, 1, 23, 9, 15), daily)], new Date(2026, 1, 1, 8), daily), format).toBeNull();
+    expect(existingDailyNote([dailyNotePath(new Date(2026, 1, 23, 9, 15), daily)], new Date(2026, 0, 1, 8), daily), format).toBeNull();
+  }
+});
+
+test("the day of the year beside a month, a quarter or a day of the month", () => {
+  for (const format of ["YYYY/MM/YYYY-DDDD", "YYYY/MMMM/DDD", "YYYY/M/DDDo", "YYYY/[Q]Q/DDDD", "YYYY/DDDD-DD", "YYYY-MM-DD DDDD"]) {
+    const daily = { folder: "Daily", format };
+    const days = [new Date(2024, 0, 1), new Date(2024, 0, 31), new Date(2024, 1, 29), new Date(2024, 9, 3), new Date(2024, 11, 31), new Date(2025, 1, 23)];
+    const paths = days.map((t) => dailyNotePath(t, daily));
+    const list = dailyNoteList([...paths].reverse(), daily);
+    expect(list, format).toEqual(days.map((t, i) => ({ path: paths[i], time: t.getTime() })));
+    days.forEach((t, i) => {
+      expect(existingDailyNote(paths, t, daily), format).toBe(paths[i]);
+      expect(existingDailyNote(paths.filter((p) => p !== paths[i]), t, daily), format).toBeNull();
+      expect(adjacentDailyNote(list, paths[i], 1), format).toBe(paths[i + 1] ?? null);
+    });
+  }
+  // Another month's folder, and a day the year does not have.
+  expect(dateNamePattern("YYYY/MM/YYYY-DDDD").parse("2026/03/2026-054")).toBeNull();
+  expect(dateNamePattern("YYYY/MM/YYYY-DDDD").parse("2026/01/2026-366")).toBeNull();
+  expect(dateNamePattern("YYYY/MM/YYYY-DDDD").parse("2026/12/2026-000")).toBeNull();
+});

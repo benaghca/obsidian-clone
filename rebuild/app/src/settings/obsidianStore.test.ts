@@ -962,6 +962,40 @@ test("bookmarks: the view's tree has groups, titles, headings and searches, with
   expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items.map((i: { path?: string; title?: string }) => i.title ?? i.path)).toEqual(["Inbox/Start.md", "People", "To do"]);
 });
 
+test("bookmarks: what another app does to a group between an edit and its save is never lost with it (S1208 TG r1)", async () => {
+  const file = (path: string) => ({ type: "file", ctime: 7, path });
+  const open = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }));
+    await settings.load();
+    const bookmarks = new Bookmarks({ vault: { path: "/vault-a", files: [], entry: (path: string) => (path === "Gone.md" ? undefined : { path, is_dir: false }) }, onMove: () => {} } as never);
+    bookmarks.load();
+    return bookmarks;
+  };
+  const written = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }));
+    await settle();
+    return JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  };
+  await openVault();
+  const work = { type: "group", ctime: 1, title: "Work" };
+  // An empty group removed here, filled there.
+  let bookmarks = await open([file("A.md"), { ...work, items: [] }]);
+  expect(bookmarks.edit({ op: "drop", item: bookmarks.tree()[1].ref })).toBe(true);
+  const filled = [file("A.md"), { ...work, items: [file("New.md")] }];
+  expect(await written(filled)).toEqual(filled);
+  // And the view has it again.
+  expect(settings.bookmarks).toEqual(filled);
+  // An entry moved into a group here, which there can't be read any more.
+  bookmarks = await open([file("A.md"), { ...work, items: [] }]);
+  bookmarks.edit({ op: "place", item: bookmarks.tree()[0].ref, into: bookmarks.tree()[1].ref, before: null });
+  const broken = [file("A.md"), { ...work, items: "?" }];
+  expect(await written(broken)).toEqual(broken);
+  // A group says how much it holds, shown or not.
+  bookmarks = await open([{ ...work, items: [file("Gone.md"), { type: "plugin-thing" }, { type: "group", ctime: 2, title: "In", items: [file("A.md")] }] }]);
+  expect(bookmarks.tree()[0]).toMatchObject({ holds: 4, children: [{ holds: 1 }] });
+  expect(bookmarks.tree()[0].children).toHaveLength(1);
+});
+
 test("graph settings go to Obsidian's graph.json; the local graph's stay in .grove", async () => {
   await openVault();
   settings.set("graph.json", "showArrow", true);

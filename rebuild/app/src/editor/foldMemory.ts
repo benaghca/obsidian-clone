@@ -1,15 +1,16 @@
 // Which parts of each note are folded, remembered on this machine per vault, as
 // Obsidian does: a note opens after a restart folded as it was left. Kept as
-// places in the text, with the text's length: a note changed elsewhere while
-// it was closed opens unfolded rather than folded in the wrong place.
+// places in the text, with the text's fingerprint: a note changed elsewhere
+// while it was closed opens unfolded rather than folded in the wrong place.
 
 import { foldedRanges, foldEffect } from "@codemirror/language";
 import type { EditorState } from "@codemirror/state";
+import { fingerprint } from "../fingerprint";
 import { readStored, store } from "../storage";
 
 /** Notes remembered per vault, the latest folded last. */
 const KEEP = 500;
-type Folds = [length: number, ...places: number[]];
+type Folds = [text: string, ...places: number[]];
 const key = (vault: string) => `grove.folds:${vault}`;
 
 function read(vault: string): Map<string, Folds> {
@@ -21,25 +22,30 @@ const write = (vault: string, folds: Map<string, Folds>) => store(key(vault), [.
 
 /** Remember what is folded in `state`, the note at `path`. */
 export function rememberFolds(vault: string, path: string, state: EditorState) {
-  const now: Folds = [state.doc.length];
-  foldedRanges(state).between(0, state.doc.length, (from, to) => void now.push(from, to));
+  const places: number[] = [];
+  foldedRanges(state).between(0, state.doc.length, (from, to) => void places.push(from, to));
   const folds = read(vault);
   const was = folds.get(path);
-  if (now.length === 1 ? !was : JSON.stringify(now) === JSON.stringify(was)) return;
+  // With nothing folded, now or before, the text is not looked at.
+  if (!places.length && !was) return;
+  const now: Folds = [fingerprint(state.doc.toString()), ...places];
+  if (places.length && JSON.stringify(now) === JSON.stringify(was)) return;
   folds.delete(path);
-  if (now.length > 1) folds.set(path, now);
+  if (places.length) folds.set(path, now);
   write(vault, folds);
 }
 
 /** `state` folded as the note at `path` was left. */
 export function withFolds(vault: string, path: string, state: EditorState): EditorState {
-  const [length, ...places] = read(vault).get(path) ?? [-1];
-  if (length !== state.doc.length) return state;
+  const saved = read(vault).get(path);
+  if (!saved) return state;
+  const [text, ...places] = saved;
+  if (text !== fingerprint(state.doc.toString())) return state;
   const ranges: { from: number; to: number }[] = [];
   for (let i = 0; i + 1 < places.length; i += 2) {
     const [from, to] = [places[i], places[i + 1]];
     // From the end of a line, as every fold is. Whatever else is stored must not keep the note from opening.
-    if (Number.isInteger(from) && Number.isInteger(to) && from >= 0 && from < to && to <= length && state.doc.lineAt(from).to === from) ranges.push({ from, to });
+    if (Number.isInteger(from) && Number.isInteger(to) && from >= 0 && from < to && to <= state.doc.length && state.doc.lineAt(from).to === from) ranges.push({ from, to });
   }
   // CodeMirror takes them in order, and gives folds inside folds in none.
   ranges.sort((a, b) => a.from - b.from);

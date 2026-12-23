@@ -12,9 +12,13 @@
 // 8. A daily note whose template is missing was made blank, without a word.
 // 9. The calendar went on marking yesterday after midnight.
 // 10. Sorted by modified time, the explorer did not follow a save.
+//
+// Added after review r1: bookmark groups Grove can't fill or shows as empty, the fold arrow under the pointer, the
+// script Grove puts in WebKit's PDF viewer (run here in a stand-in for it), and the calendar over New Year.
+import { readFile } from 'node:fs/promises';
 import { withBrowser, sleep } from './browser.mjs';
 
-await withBrowser(async ({ send, run, press, chord, move, click }) => {
+await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
   const failed = [];
   const check = (ok, label) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${label}`); if (!ok) failed.push(label); };
   const until = async (test, tries = 60) => { for (let i = 0; i < tries; i++) { if (await test()) return true; await sleep(50); } return false; };
@@ -130,6 +134,49 @@ await withBrowser(async ({ send, run, press, chord, move, click }) => {
     check(JSON.stringify(saved) === JSON.stringify([['file', 'TG/Two.md'], ['file', 'First'], ['group', 'Work'], ['search', 'tag:#none'], ['group', 'Later'], ['file', 'TG/Two.md']]), `all of it in Obsidian's form (${JSON.stringify(saved)})`);
   });
 
+  await part('3b. groups that hold more than they show, or nothing Grove can read', async () => {
+    const raw = () => run(() => window.settings.bookmarks);
+    // As if bookmarks.json had been read with these.
+    const reset = (items) => run((items) => {
+      const { settings } = window;
+      settings.bookmarkList = items; settings.changed('bookmarks.json', 'items');
+      grove.run('bookmarks:open');
+    }, items);
+    const full = { type: 'group', ctime: 11, title: 'Full', items: [{ type: 'file', ctime: 12, path: 'TG/Two.md' }, { type: 'plugin-thing', ctime: 13, data: 1 }] };
+    for (const [name, bare, want] of [
+      ['without a list', { type: 'group', ctime: 14, title: 'Bare' }, [{ type: 'group', ctime: 14, title: 'Bare', items: [full] }]],
+      ['with a list Grove can\'t read', { type: 'group', ctime: 14, title: 'Bare', items: 'text' }, [full, { type: 'group', ctime: 14, title: 'Bare', items: 'text' }]],
+    ]) {
+      await reset([full, bare]); await sleep(100);
+      const to = await boxOf(BM, 'Bare');
+      await drag(await boxOf(BM, 'Full'), { x: to.x, y: to.y });
+      check(JSON.stringify(await raw()) === JSON.stringify(want), `a full group dropped on one ${name} is still there (${JSON.stringify(await raw())})`);
+    }
+    const dialog = () => run(() => document.querySelector('.mod-confirm .modal-content')?.textContent ?? null);
+    const remove = async (name) => { await clickText(BM, name, 'right'); await clickText('.menu .menu-item', 'Remove'); };
+    const hidden = { type: 'group', ctime: 15, title: 'Hidden', items: [{ type: 'file', ctime: 16, path: 'Gone.md' }, { type: 'plugin-thing', ctime: 17 }] };
+    await reset([hidden]); await sleep(100);
+    await remove('Hidden');
+    check(/2 of them are not shown/.test(await dialog() ?? ''), `Remove asks first about a group whose entries are not shown (${await dialog()})`);
+    await clickText('.mod-confirm button', 'Cancel'); await sleep(250);
+    check(JSON.stringify(await raw()) === JSON.stringify([hidden]), 'and Cancel keeps it as it was');
+    await remove('Hidden');
+    await run(() => {
+      // Another window adds to it while the question is up.
+      window.settings.bookmarkList = window.settings.bookmarks.map((g) => ({ ...g, items: [...g.items, { type: 'file', ctime: 18, path: 'TG/One.md' }] }));
+      window.settings.changed('bookmarks.json', 'items');
+    });
+    await clickText('.mod-confirm button', 'Remove'); await sleep(250);
+    check((await raw())[0]?.items.length === 3 && await run(() => /was not removed/.test(document.querySelector('.notice-container')?.textContent ?? '')), `what came in meanwhile is not removed unasked, and a notice says so (${JSON.stringify(await raw())})`);
+    await remove('Hidden'); await clickText('.mod-confirm button', 'Remove'); await sleep(250);
+    check((await raw()).length === 0, 'asked again, it goes');
+
+    await reset([{ type: 'file', ctime: 19, path: 'TG/One.md' }, { type: 'file', ctime: 20, path: 'TG/One.md', subpath: '#Tasks' }]); await sleep(100);
+    const menu = async (name) => { await clickText(BM, name, 'right'); const items = await run(() => [...document.querySelectorAll('.menu .menu-item')].map((e) => e.textContent.trim())); await press('Escape'); return items; };
+    const [whole, heading] = [await menu('One'), await menu('One#Tasks')];
+    check(whole.includes('Open in new window') && !heading.includes('Open in new window') && heading.includes('Open in new tab'), `a new window, which opens a note at its start, is offered for whole notes only (${heading.join(', ')})`);
+  });
+
   await part('4 and 5. PDF pages and keys', async () => {
     await run(async () => {
       const { api } = await import('/src/api.ts');
@@ -163,6 +210,69 @@ await withBrowser(async ({ send, run, press, chord, move, click }) => {
     check(await run(() => document.activeElement?.closest('.prompt') !== null), 'Ctrl+O handed on by a PDF opens the switcher, with the keyboard in it');
   });
 
+  await part('5b. the script in WebKit\'s PDF viewer', async () => {
+    // Chromium has another viewer, so a stand-in for WebKit's: a frame in a frame at a blob, with a find field. The
+    // script is the backend's own text, told that it is in that viewer; the page it talks to is the app.
+    const rust = await readFile(new URL('../src-tauri/src/lockdown.rs', import.meta.url), 'utf8');
+    const script = /const PDF_FRAME_SCRIPT: &str = r#"([\s\S]*?)"#;/.exec(rust)?.[1];
+    check(!!script, 'the script is there');
+    const contexts = [];
+    const off = on('Runtime.executionContextCreated', ({ context }) => contexts.push(context.id));
+    const make = (loaded) => run(async (loaded) => {
+      document.querySelector('#stand-in')?.remove();
+      const outer = document.createElement('iframe');
+      outer.id = 'stand-in';
+      outer.style.cssText = 'position:fixed;right:0;bottom:0;width:300px;height:200px;z-index:9999';
+      outer.src = `${URL.createObjectURL(new Blob(['<body></body>'], { type: 'text/html' }))}#page=5`;
+      document.body.append(outer);
+      await new Promise((r) => outer.addEventListener('load', r, { once: true }));
+      const inner = outer.contentDocument.createElement('iframe');
+      outer.contentDocument.body.append(inner);
+      const win = inner.contentWindow, field = win.document.createElement('input');
+      field.hidden = true;
+      win.document.body.append(field);
+      win.standIn = true;
+      window.viewer = { win, field, went: [], app: { initialBookmark: null, findBar: { open() { field.hidden = false; field.focus(); } }, pdfViewer: { pagesCount: loaded ? 9 : 0 }, pdfLinkService: { setHash: (h) => window.viewer.went.push(h) } } };
+      window.told = [];
+      window.addEventListener('message', (e) => { if (e.source === win) window.told.push(e.data); });
+      if (loaded) win.PDFViewerApplication = window.viewer.app;
+    }, loaded);
+    const inViewer = async (expression) => {
+      for (const contextId of [...contexts].reverse()) {
+        const own = await send('Runtime.evaluate', { expression: 'window.standIn === true', contextId, returnByValue: true }).catch(() => null);
+        if (own?.result?.value) return send('Runtime.evaluate', { expression, contextId, returnByValue: true });
+      }
+      throw new Error('no stand-in');
+    };
+    const start = () => inViewer(`((location) => { ${script} })({ protocol: 'webkit-pdfjs-viewer:' })`);
+    const press2 = async (key, code, vk, modifiers = 0, text) => {
+      await send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, modifiers, text });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, modifiers });
+      await sleep(60);
+    };
+    await make(false); await start(); await sleep(60);
+    await run(() => { window.viewer.win.PDFViewerApplication = window.viewer.app; }); await sleep(100);
+    check(await run(() => window.viewer.app.initialBookmark === 'page=5' && !window.viewer.went.length), 'the viewer asks the app where to open, and is told before it has read the file');
+    await inViewer(`postMessage({ grovePlace: 'page=9' }, '*')`); await sleep(100);
+    check(await run(() => window.viewer.app.initialBookmark === 'page=5'), 'and is told by nobody else');
+    await make(true); await start(); await sleep(100);
+    check(JSON.stringify(await run(() => window.viewer.went)) === '["page=5"]', 'a viewer that had read the file already goes to the page');
+
+    await run(() => { window.told = []; window.viewer.win.focus(); });
+    await press2('f', 'KeyF', 70, 2);
+    check(await run(() => !window.viewer.field.hidden && window.viewer.win.document.activeElement === window.viewer.field), 'Ctrl+F opens the find field, with the keyboard in it');
+    for (const ch of 'abc') await press2(ch, `Key${ch.toUpperCase()}`, ch.toUpperCase().charCodeAt(0), 0, ch);
+    await press2('a', 'KeyA', 65, 2); await press2('Backspace', 'Backspace', 8, 2); await press2('ArrowLeft', 'ArrowLeft', 37, 2);
+    check(await run(() => window.viewer.field.value !== undefined && !window.told.length && !document.querySelector('.prompt')), `what is typed and edited there stays there (${JSON.stringify(await run(() => window.told))})`);
+    await run(() => { window.viewer.field.value = ''; });
+    for (const ch of 'xy') await press2(ch, `Key${ch.toUpperCase()}`, ch.toUpperCase().charCodeAt(0), 0, ch);
+    check(await run(() => window.viewer.field.value) === 'xy', 'letters go into the field');
+    await press2('o', 'KeyO', 79, 2); await sleep(150);
+    check(await run(() => window.told.length === 1 && window.told[0].groveKey?.key === 'o' && document.activeElement?.closest('.prompt') !== null), 'Ctrl+O there opens the switcher, with the keyboard in it');
+    off();
+    await run(() => { document.querySelector('#stand-in').remove(); delete window.viewer; });
+  });
+
   await part('6. folds', async () => {
     const FOLDS = '# A\n\nintro\n\n## B\n\n- x\n  - y\n\n### B1\n\ntext\n\n## C\n\nmore\n';
     const lines = () => run(() => [...document.querySelectorAll('.workspace-tabs.mod-active .cm-content .cm-line')].map((l) => l.textContent.replace(/^#+ /, '').trim()).filter(Boolean));
@@ -173,6 +283,34 @@ await withBrowser(async ({ send, run, press, chord, move, click }) => {
     check(mark, 'the … is in the theme\'s colours');
     await click('.cm-foldPlaceholder'); await sleep(150);
     check(JSON.stringify(await lines()) === JSON.stringify(['A', 'intro', 'B…', 'C…']), `and the headings in it, which show folded when it is opened (${JSON.stringify(await lines())})`);
+    // The arrow in the margin: there only while the pointer is on the line, and it works.
+    await run(() => grove.run('editor:unfold-all')); await sleep(150);
+    const arrow = () => run(() => {
+      const el = [...document.querySelectorAll('.workspace-tabs.mod-active .cm-fold-indicator')].find((e) => e.getClientRects().length && e.getBoundingClientRect().width + e.firstElementChild.getBoundingClientRect().width > 0);
+      const r = el?.querySelector('.svg-icon').getBoundingClientRect();
+      return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2, folded: el.classList.contains('is-collapsed') } : null;
+    });
+    const lineAt = (text) => boxOf('.workspace-tabs.mod-active .cm-content .cm-line', text);
+    const away = await run(() => { const r = document.querySelector('.workspace-tabs.mod-active .cm-content').getBoundingClientRect(); return { x: r.x + r.width / 2, y: innerHeight - 40 }; });
+    await move(away); await sleep(120);
+    check(await arrow() === null, 'no fold arrow shows until the pointer is on a line that folds');
+    const plain = await lineAt('intro');
+    await move({ x: plain.x, y: plain.y }); await sleep(120);
+    check(await arrow() === null, 'nor on one that does not');
+    const heading = await run(() => { const el = [...document.querySelectorAll('.workspace-tabs.mod-active .cm-content .cm-line')].find((e) => /^(## )?B$/.test(e.textContent.trim())); const r = el.getBoundingClientRect(); return { x: r.x + 20, y: r.y + r.height / 2 }; });
+    await move(heading); await sleep(120);
+    const at = await arrow();
+    check(at !== null && !at.folded, 'on a heading it does');
+    for (let i = 1; i <= 5; i++) await move({ x: heading.x + ((at.x - heading.x) * i) / 5, y: heading.y + ((at.y - heading.y) * i) / 5 });
+    await sleep(120);
+    check((await arrow()) !== null, 'and it stays while the pointer goes to it');
+    await click({ x: at.x, y: at.y }); await sleep(200);
+    check(JSON.stringify(await lines()) === JSON.stringify(['A', 'intro', 'B…', 'C', 'more']), `a click on it folds the section (${JSON.stringify(await lines())})`);
+    await move(away); await sleep(120);
+    const kept = await arrow();
+    check(kept?.folded === true, 'a folded heading keeps its arrow');
+    await click({ x: kept.x, y: kept.y }); await sleep(200);
+    check((await lines()).includes('B1') && !(await lines()).some((l) => l.includes('…')), 'and a click on that opens it');
     // The mock's own note, there again after a reload.
     await run(async () => { await ws.open('Welcome.md'); grove.run('editor:fold-all'); }); await sleep(700);
     const before = await lines();
@@ -215,7 +353,17 @@ await withBrowser(async ({ send, run, press, chord, move, click }) => {
     check(again === 'TG daily/2026-02-03.md', 'with the template put right the day is made');
   });
 
-  await part('9. the calendar past midnight', async () => {
+  // A clock that can be set, and timers that can be hurried; both are the window's own again whatever happens.
+  const withClock = async (body) => {
+    await run(() => {
+      const Real = Date;
+      window.realClock = { Date: Real, setInterval: window.setInterval };
+      window.clockOffset = 0;
+      window.Date = class extends Real { constructor(...a) { if (a.length) super(...a); else super(Real.now() + window.clockOffset); } static now() { return Real.now() + window.clockOffset; } };
+    });
+    try { await body(); } finally { await run(() => { Object.assign(window, window.realClock); delete window.realClock; delete window.clockOffset; }); }
+  };
+  await part('9. the calendar past midnight', () => withClock(async () => {
     const today = await run(async () => {
       const every = window.setInterval;
       window.setInterval = (fn, ms, ...a) => every.call(window, fn, ms === 30000 ? 50 : ms, ...a);
@@ -224,16 +372,45 @@ await withBrowser(async ({ send, run, press, chord, move, click }) => {
       return document.querySelector('.calendar-day.is-today')?.dataset.day;
     });
     const next = await run(async () => {
-      const Real = Date, day = 86400000;
-      window.Date = class extends Real { constructor(...a) { if (a.length) super(...a); else super(Real.now() + day); } static now() { return Real.now() + day; } };
+      window.clockOffset = 86400000;
       const want = new Date();
       await new Promise((r) => setTimeout(r, 400));
       const shown = [...document.querySelectorAll('.calendar-day.is-today')].map((d) => d.dataset.day);
-      window.Date = Real;
       return { want: `${want.getFullYear()}-${String(want.getMonth() + 1).padStart(2, '0')}-${String(want.getDate()).padStart(2, '0')}`, shown };
     });
     check(!!today && next.shown.length === 1 && next.shown[0] === next.want, `today moves on by itself (${today} -> ${JSON.stringify(next)})`);
-  });
+    // The hurried timer goes with this showing of the calendar.
+    await run(() => { grove.run('outline:open'); });
+  }));
+  await part('9b. the calendar over New Year', () => withClock(async () => {
+    const clock = (...at) => run((at) => { window.clockOffset = new window.realClock.Date(...at).getTime() - window.realClock.Date.now(); }, at);
+    const eve = () => clock(2026, 11, 31, 23, 59, 50), newYear = () => clock(2027, 0, 1, 0, 0, 10);
+    const shown = () => run(() => [document.querySelector('.calendar-title').textContent, document.querySelector('.calendar-day.is-today')?.dataset.day ?? null].join(' '));
+    const button = async (label) => { await click(`.calendar-head [aria-label="${label}"]`); await sleep(60); };
+    let turn = 0;
+    const switchNote = async () => { const path = ['Welcome.md', 'TG/Math.md'][turn++ % 2]; await run((path) => ws.open(path), path); await sleep(150); if (!await run((path) => ws.active.path === path, path)) throw new Error(`${path} did not open`); };
+    const evening = async () => { await eve(); await run(() => grove.run('daily-notes:open-calendar')); await button('Today'); };
+
+    await evening();
+    check(await shown() === 'December 2026 2026-12-31', `the evening before (${await shown()})`);
+    await newYear(); await switchNote();
+    check(await shown() === 'January 2027 2027-01-01', `another note opened after midnight, before the calendar looked at the clock: it goes on to January (${await shown()})`);
+
+    await evening(); await button('Previous month'); await newYear(); await switchNote();
+    check((await shown()).startsWith('November 2026'), `a month someone went to stays (${await shown()})`);
+
+    await evening(); await button('Next month'); await newYear(); await button('Previous month');
+    check((await shown()).startsWith('December 2026'), `December asked for after midnight is December (${await shown()})`);
+    await switchNote();
+    check((await shown()).startsWith('December 2026'), `and stays (${await shown()})`);
+
+    for (const stale of [true, false]) {
+      await evening(); await run(() => { grove.run('outline:open'); });
+      if (stale) await switchNote();
+      await newYear(); await run(() => { grove.run('daily-notes:open-calendar'); }); await sleep(100);
+      check(await shown() === 'January 2027 2027-01-01', `hidden over midnight${stale ? ', with notes opened meanwhile' : ''}, it comes back at January (${await shown()})`);
+    }
+  }));
 
   await part('10. the explorer by modified time', async () => {
     for (const name of ['P', 'Q', 'R']) { await note(`TG sort/${name}.md`, name); await sleep(20); }
