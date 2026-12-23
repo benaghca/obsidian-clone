@@ -5,7 +5,7 @@
 
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { Tag as HighlightTag, styleTags, tags as t } from "@lezer/highlight";
-import type { BlockContext, InlineContext, Line, MarkdownConfig } from "@lezer/markdown";
+import type { BlockContext, InlineContext, LeafBlock, Line, MarkdownConfig } from "@lezer/markdown";
 import { FootnoteSyntax } from "./footnotes";
 import { MathSyntax } from "./mathSyntax";
 
@@ -157,6 +157,27 @@ export const Comment: MarkdownConfig = {
   ],
 };
 
+/**
+ * A task whose box holds another character than GFM's " ", "x" or "X" ("- [/] half done", "- [-] cancelled"):
+ * a task all the same, as in Obsidian (S1208 TH). The same nodes as GFM's own (@lezer/markdown's TaskList).
+ */
+export const CustomTask: MarkdownConfig = {
+  parseBlock: [
+    {
+      name: "CustomTask",
+      after: "SetextHeading",
+      leaf: (cx, leaf) => (/^\[[^\]\s]\][ \t]/.test(leaf.content) && cx.parentType().name === "ListItem" ? {
+        nextLine: () => false,
+        finish(cx: BlockContext, leaf: LeafBlock) {
+          const from = leaf.start, text = from + 3;
+          cx.addLeafElement(leaf, cx.elt("Task", from, from + leaf.content.length, [cx.elt("TaskMarker", from, text), ...cx.parser.parseInline(leaf.content.slice(3), text)]));
+          return true;
+        },
+      } : null),
+    },
+  ],
+};
+
 /** Whether `text` holds a pipe that is not escaped. */
 function hasPipe(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
@@ -192,4 +213,4 @@ export const TableEnd: MarkdownConfig = {
 };
 
 /** Markdown with every extension above: the notes' language, in the editor and in rendered embeds. */
-export const markdownSyntax = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag, Highlight, Comment, MarkerStyles, FootnoteSyntax, MathSyntax, TableEnd], addKeymap: false, pasteURLAsLink: false });
+export const markdownSyntax = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag, Highlight, Comment, CustomTask, MarkerStyles, FootnoteSyntax, MathSyntax, TableEnd], addKeymap: false, pasteURLAsLink: false });

@@ -14,7 +14,7 @@ import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
 import { cellLinkSuggest, cellMenuShown, inCellMenu, selectedOptionShown } from "./wikilinkComplete";
 import { footnotePaintOf, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
-import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release, sourceSpan } from "./render";
+import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release, sourceSpan, textPosAt } from "./render";
 
 export type Align = "left" | "center" | "right" | "";
 
@@ -175,6 +175,9 @@ const tableSync = new WeakMap<EditorView, Set<(u?: ViewUpdate) => void>>();
  * row, they'd lose a typed trailing space ("New " + "Jersey"; S1208 SU review r5).
  */
 const cellBounds = new WeakMap<Text, { from: number; to: number }>();
+const cellEditors = new WeakMap<EditorView, EditorView>();
+/** The editor of the table cell being edited in `view`: what cuts, copies and pastes there (a paste is escaped to stay in its cell). */
+export const cellEditor = (view: EditorView) => cellEditors.get(view) ?? null;
 
 /** The keys a [[ menu on screen takes in a cell; the layout is read only for these (never while typing). */
 const MENU_KEYS = new Set(["Escape", "Enter", "Tab", "ArrowUp", "ArrowDown", "PageUp", "PageDown"]);
@@ -279,6 +282,7 @@ export class TableWidget extends BlockWidget {
      * (S1208 SS). If nothing else took it, it goes back to the note, as in Obsidian.
      */
     const dropCell = (focused: boolean) => {
+      if (inner && cellEditors.get(view) === inner) cellEditors.delete(view);
       inner?.destroy();
       inner = null;
       owned = false;
@@ -513,6 +517,7 @@ export class TableWidget extends BlockWidget {
             }
           },
         });
+        cellEditors.set(view, inner);
       } else if (inner.state.doc.toString() !== text || !inner.state.selection.eq(selection)) {
         inner.dispatch({ changes: inner.state.doc.toString() === text ? [] : { from: 0, to: inner.state.doc.length, insert: text }, selection });
       }
@@ -611,9 +616,25 @@ export class TableWidget extends BlockWidget {
       e.preventDefault();
       e.stopPropagation();
       const td = (e.target as Element).closest<HTMLElement>("[data-offset]");
-      const pos = td ? cellPos(td) : start();
-      if (!view.state.facet(readingMode)) { dismissedAt = null; editAt(view, pos); }
-      view.state.facet(editorHost)?.contextMenu?.(view, { x: e.clientX, y: e.clientY }, pos, false);
+      let pos = td ? cellPos(td) : start();
+      let at = { x: e.clientX, y: e.clientY };
+      const keyboard = e.button !== 2;
+      if (!view.state.facet(readingMode)) {
+        // As in the note's own text: the caret goes where the press was, unless that is in the selection, which
+        // stays, for Cut and Copy (S1208 TH: the press put the caret at the cell's start).
+        const hit = inner && td === active ? inner.posAtCoords(at) : null;
+        const drawn = textPosAt(view, at.x, at.y);
+        if (!inner || td !== active) { dismissedAt = null; editAt(view, pos); sync(); }
+        if (inner && range && td === active) {
+          const s = inner.state.selection.main;
+          const to = keyboard ? null : hit ?? (drawn === null ? null : Math.max(0, Math.min(drawn - range.from, inner.state.doc.length)));
+          if (to !== null && (to < s.from || to > s.to)) inner.dispatch({ selection: { anchor: to } });
+          pos = range.from + (to ?? inner.state.selection.main.head);
+          const caret = keyboard ? inner.coordsAtPos(inner.state.selection.main.head) : null;
+          if (caret) at = { x: caret.left, y: caret.bottom };
+        }
+      }
+      view.state.facet(editorHost)?.contextMenu?.(view, at, pos, keyboard);
     });
     const outside = (e: MouseEvent) => {
       // The cell's [[ menu is drawn under the note's editor, outside the table, but a press on it (an option, the
@@ -857,6 +878,9 @@ const columns = (t: Table, fn: <T>(list: T[], fresh: T) => T[]): Table => ({
 });
 const align = (t: Table, col: number, a: Align) => ({ ...t, cols: t.cols.with(col, { ...t.cols[col], align: a }) });
 
+/** 9 before 10 before 100, as Obsidian sorts a column (S1208 TH). */
+const byText = new Intl.Collator(undefined, { numeric: true }).compare;
+
 export const tableOps = {
   rowAbove: (t, { row, col }) => ({ table: withRows(t, t.rows.toSpliced(row, 0, emptyRow(t))), to: { row, col } }),
   rowBelow: (t, { row, col }) => ({ table: withRows(t, t.rows.toSpliced(row + 1, 0, emptyRow(t))), to: { row: row + 1, col } }),
@@ -874,8 +898,9 @@ export const tableOps = {
   alignLeft: (t, at) => ({ table: align(t, at.col, "left"), to: at }),
   alignCenter: (t, at) => ({ table: align(t, at.col, "center"), to: at }),
   alignRight: (t, at) => ({ table: align(t, at.col, "right"), to: at }),
-  sortAsc: (t, at) => ({ table: withRows(t, [t.rows[0], ...t.rows.slice(1).sort((a, b) => a[at.col].localeCompare(b[at.col]))]), to: at }),
-  sortDesc: (t, at) => ({ table: withRows(t, [t.rows[0], ...t.rows.slice(1).sort((a, b) => b[at.col].localeCompare(a[at.col]))]), to: at }),
+  sortAsc: (t, at) => ({ table: withRows(t, [t.rows[0], ...t.rows.slice(1).sort((a, b) => byText(a[at.col], b[at.col]))]), to: at }),
+  sortDesc: (t, at) => ({ table: withRows(t, [t.rows[0], ...t.rows.slice(1).sort((a, b) => byText(b[at.col], a[at.col]))]), to: at }),
+  clearCell: (t, { row, col }) => ({ table: withRows(t, t.rows.with(row, t.rows[row].with(col, ""))), to: { row, col } }),
 } satisfies Record<string, TableOp>;
 
 /**
@@ -900,6 +925,13 @@ export function tableAt(state: EditorState, pos: number): { from: number; to: nu
   let quotes = 0;
   for (let up = node.parent; up; up = up.parent) if (up.name === "Blockquote") quotes++;
   return { from, to, start: node.from, quotes, cell: { row: n < 2 ? 0 : n - 1, col: Math.max(0, col) }, top: node.parent?.name === "Document" };
+}
+
+/** Whether the selection is in a table drawn with cells to edit: a command on its lines would break the table there (S1208 TH). */
+export function inDrawnTable(state: EditorState): boolean {
+  const { from, to } = state.selection.main;
+  const found = tableAt(state, from);
+  return !!found?.top && to <= found.to && state.field(tableSource, false) !== found.from;
 }
 
 /** The table at `pos`, read, with the cell `pos` is in. */

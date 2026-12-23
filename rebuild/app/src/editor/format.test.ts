@@ -119,9 +119,38 @@ test("line kinds: headings, lists, tasks and quotes replace each other and toggl
   expect(run(setLineKind("bullet"), "# |Title")).toBe("- |Title");
   expect(run(setLineKind("task"), "- |item")).toBe("- [ ] |item");
   expect(run(setLineKind("numbered"), "«a\nb»")).toBe("1. «a\n2. b»");
-  expect(run(setLineKind("quote"), "  - |x")).toBe("  > |x");
+  // The line keeps its own markup in the quote, as in Obsidian 1.15.1 (S1208 TH).
+  expect(run(setLineKind("quote"), "  - |x")).toBe(">   - |x");
+  expect(run(setLineKind("quote"), ">   - |x")).toBe("  - |x");
+  expect(run(setLineKind("quote"), "«a\n\t- b»")).toBe("> «a\n> \t- b»");
   expect(run(setLineKind("body"), "> |quoted")).toBe("|quoted");
   expect(run(setLineKind("bullet"), "|")).toBe("- |");
+});
+
+test("a quoted line stays in its quote or callout as its kind changes (S1208 TH)", () => {
+  expect(run(setLineKind("bullet"), "> te|xt")).toBe("> - te|xt");
+  expect(run(setLineKind("bullet"), "> - te|xt")).toBe("> te|xt");
+  expect(run(setLineKind("task"), "> > te|xt")).toBe("> > - [ ] te|xt");
+  expect(run(setLineKind("numbered"), "> «a\n> b»")).toBe("> 1. «a\n> 2. b»");
+  expect(run(setLineKind("h2"), "> te|xt")).toBe("> ## te|xt");
+  expect(run(setLineKind("body"), "> ## te|xt")).toBe("> te|xt");
+  expect(run(setLineKind("quote"), "> > te|xt")).toBe("> te|xt");
+  expect(run(toggleCheckbox, "> te|xt")).toBe("> - [ ] te|xt");
+  expect(run(toggleCheckbox, "> - [ ] te|xt")).toBe("> - [x] te|xt");
+  expect(run(toggleCheckbox, "> [!todo]\n> - [x] te|xt")).toBe("> [!todo]\n> - [ ] te|xt");
+});
+
+test("the checkbox key keeps a numbered task's number and unticks a custom state (S1208 TH)", () => {
+  expect(run(toggleCheckbox, "1. [ ] d|o")).toBe("1. [x] d|o");
+  expect(run(toggleCheckbox, "2) [x] d|o")).toBe("2) [ ] d|o");
+  expect(run(toggleCheckbox, "5. d|o")).toBe("5. [ ] d|o");
+  expect(run(toggleCheckbox, "- [/] d|o")).toBe("- [ ] d|o");
+  expect(run(toggleCheckbox, "\t* [-] d|o")).toBe("\t* [ ] d|o");
+  expect(run(setLineKind("task"), "- [/] d|o")).toBe("d|o");
+  expect(run(setLineKind("bullet"), "1. [?] d|o")).toBe("- d|o");
+  // A link or a wikilink starting an item is not a task's box.
+  expect(run(toggleCheckbox, "- [a](b) d|o")).toBe("- [ ] [a](b) d|o");
+  expect(run(toggleCheckbox, "- [[a]] d|o")).toBe("- [ ] [[a]] d|o");
 });
 
 test("toggle checkbox status: plain → task → checked → unchecked", () => {
@@ -134,6 +163,14 @@ test("toggle checkbox status: plain → task → checked → unchecked", () => {
 test("blocks go on their own line", () => {
   expect(run(insertBlock("```\n\n```", 4), "text|")).toBe("text\n```\n|\n```");
   expect(run(insertBlock("---\n", 4), "|")).toBe("---\n|");
+  // A rule right under a line made it a heading, and Obsidian draws no table there (S1208 TH).
+  const { table, rule, callout } = BLOCKS;
+  expect(run(insertBlock(rule.text, rule.caret), "te|xt\nmore")).toBe("text\n\n---\n|\nmore");
+  expect(run(insertBlock(rule.text, rule.caret), "text\n|")).toBe("text\n\n---\n|");
+  expect(run(insertBlock(table.text, table.caret), "te|xt")).toBe(`text\n\n| |${table.text.slice(2)}`);
+  expect(run(insertBlock(table.text, table.caret), "text\n\n|\n\nmore")).toBe(`text\n\n| |${table.text.slice(2)}\n\nmore`);
+  // The line below would be read as the callout's own.
+  expect(run(insertBlock(callout.text, callout.caret), "te|xt\nmore")).toBe("text\n\n> [!NOTE]\n> |\n\nmore");
 });
 
 test("links: markdown link around the selection, wikilink with the caret inside", () => {

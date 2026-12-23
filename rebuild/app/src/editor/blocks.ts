@@ -129,6 +129,13 @@ function remap(list: Block[], tr: Transaction): Block[] {
   return [...kept, ...scan(tr.state, lo, Math.min(hi, tree.length))].sort((a, b) => a.from - b.from);
 }
 
+/** A callout drawn again from changed text stays folded or unfolded as it was (S1208 TH). `at`: where the change left each block of `was`. */
+function keepFolds(list: Block[], was: Block[], at: (pos: number) => number) {
+  if (list === was) return;
+  const old = new Map(was.flatMap((b) => (b.widget instanceof CalloutWidget ? [[at(b.from), b.widget.folds] as const] : [])));
+  if (old.size) for (const b of list) if (b.widget instanceof CalloutWidget) b.widget.folds = old.get(b.from) ?? b.widget.folds;
+}
+
 /** A kept callout or table keeps its widget until the footnotes it shows change. Its origin moves with the block. */
 function refreshFootnotes(state: EditorState, block: Block): Block {
   const widget = block.widget;
@@ -179,6 +186,7 @@ const blocksField = StateField.define<Blocks>({
       list = [...list.filter((b) => b.to < scanned), ...scan(tr.state, scanned, length)].sort((a, b) => a.from - b.from);
       scanned = length;
     }
+    keepFolds(list, value.list, (pos) => tr.changes.mapPos(pos, 1));
     const same =
       list === value.list &&
       focused === value.focused &&

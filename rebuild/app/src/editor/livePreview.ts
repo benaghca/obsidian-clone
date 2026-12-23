@@ -595,13 +595,15 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const task = item.getChild("Task");
     const taskMarker = task?.getChild("TaskMarker");
     if (task && taskMarker) {
-      const checked = /x/i.test(doc.sliceString(taskMarker.from, taskMarker.to));
+      // Any mark in the box ticks it ("[/]", "[-]"); only "[x]" strikes the text, as in Obsidian (S1208 TH).
+      const box = doc.sliceString(taskMarker.from + 1, taskMarker.to - 1);
+      const checked = box !== " ";
       if (bulleted) decos.push(checkbox[+checked].range(node.from, taskMarker.to));
       else {
         mark("cm-list-number", node.from, node.to);
         decos.push(checkbox[+checked].range(taskMarker.from, taskMarker.to));
       }
-      if (checked) {
+      if (/x/i.test(box)) {
         const done = checkedTaskText(doc, task, taskMarker);
         mark("cm-task-done", done.from, done.to);
       }

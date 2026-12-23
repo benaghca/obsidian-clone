@@ -248,6 +248,14 @@ export function textSpan(node: Text, start: (dom: HTMLElement) => number): { fro
   return from == null ? null : toNote(run!.p.home!.dom, from, from + node.length, start);
 }
 
+/** Where in `view`'s note the painted character at these coordinates is; null when no painted text of the note is there. */
+export function textPosAt(view: EditorView, x: number, y: number): number | null {
+  const at = document.caretRangeFromPoint(x, y);
+  if (!(at?.startContainer instanceof Text)) return null;
+  const span = textSpan(at.startContainer, (dom) => view.posAtDOM(dom));
+  return span && Math.min(span.from + at.startOffset, span.to);
+}
+
 /** `from`–`to` in the text of the widget `el`, through each painter it sits in, in the note. */
 function toNote(el: HTMLElement, from: number, to: number, start: (dom: HTMLElement) => number) {
   for (let depth = 0; depth < 16; depth++) {
