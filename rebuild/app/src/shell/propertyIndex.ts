@@ -10,7 +10,7 @@
 import { api, type NoteProperties } from "../api";
 import { fixedType, type PropertyType, readFrontmatter, STORED_TYPES } from "../editor/frontmatter";
 import type { PropertyHost } from "../editor/host";
-import { compareNames } from "../paths";
+import { compareNames, noteName } from "../paths";
 import { settings } from "../settings/store";
 import { kept, perWorkspace } from "../memo";
 import type { Workspace } from "../workspace";
@@ -100,6 +100,22 @@ export const propertyIndex = perWorkspace((ws: Workspace) => {
     return dedupe(out);
   }
 
+  /** Every note's frontmatter aliases that a link can show ([[ suggestions, the quick switcher). */
+  async function aliases(): Promise<{ path: string; name: string; alias: string }[]> {
+    const out: { path: string; name: string; alias: string }[] = [];
+    for (const [path, note] of await index.notes()) {
+      for (const prop of note.props) {
+        if (prop.type !== "aliases" && prop.key !== "aliases") continue;
+        const values = Array.isArray(prop.value) ? prop.value : typeof prop.value === "string" ? [prop.value] : [];
+        for (const alias of values) {
+          const text = alias.trim();
+          if (text && !/[\n|\]]/.test(text)) out.push({ path, name: noteName(path), alias: text });
+        }
+      }
+    }
+    return out;
+  }
+
   /** What the Properties block asks of the vault. */
   const host: PropertyHost = {
     typeOf: chosenType,
@@ -108,7 +124,8 @@ export const propertyIndex = perWorkspace((ws: Workspace) => {
     values,
   };
 
-  return { notes, names, values, host };
+  const index = { notes, names, values, aliases, host };
+  return index;
 });
 
 

@@ -112,21 +112,7 @@ export function createEditorHost(ws: Workspace): EditorHost & { embeds: EmbedHos
       const recent = recentNotes(candidates, ws.recent.map(path => path.toLowerCase()));
       return [...recent, ...candidates.values()];
     },
-    async linkAliases() {
-      const found = await propertyIndex(ws).notes();
-      const out: { path: string; name: string; alias: string }[] = [];
-      for (const [path, note] of found) {
-        for (const prop of note.props) {
-          if (prop.type !== "aliases" && prop.key !== "aliases") continue;
-          const values = Array.isArray(prop.value) ? prop.value : typeof prop.value === "string" ? [prop.value] : [];
-          for (const alias of values) {
-            const text = alias.trim();
-            if (text && !/[\n|\]]/.test(text)) out.push({ path, name: noteName(path), alias: text });
-          }
-        }
-      }
-      return out;
-    },
+    linkAliases: () => propertyIndex(ws).aliases(),
     formatLink: (target, view, display, subpath) => ws.linkTo(target, ws.editors.pathOf(view), display, subpath),
     async linkDocument(target, view) {
       const current = ws.editors.pathOf(view);

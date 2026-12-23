@@ -325,7 +325,8 @@ export function canvasNavigation(el: HTMLElement, world: HTMLElement, tab: Tab, 
   el.addEventListener("keydown", e => {
     if ((e.target as Element).closest("input, textarea, [contenteditable=true], [contenteditable=plaintext-only], .cm-editor, .canvas-node.is-base .bases-view, .canvas-controls, .canvas-card-menu, .canvas-selection-menu")) return;
     if (held) return;
-    if (e.code === "Space" || e.key === " ") { e.preventDefault(); space = true; el.classList.add("is-grabbable"); }
+    // In a player, Space plays and pauses.
+    if ((e.code === "Space" || e.key === " ") && !(e.target as Element).closest("audio, video")) { e.preventDefault(); space = true; el.classList.add("is-grabbable"); }
     if (e.shiftKey && e.code === "Digit1") { e.preventDefault(); fit(); }
   });
   const releaseSpace = () => { space = false; el.classList.remove("is-grabbable"); };

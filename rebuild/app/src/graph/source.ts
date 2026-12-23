@@ -23,7 +23,8 @@ const needsBackend = (q: Query | null) => {
 };
 const queriesOf = (cfg: GraphSettings) => {
   const query = parseQuery(cfg.search);
-  const groups = cfg.colorGroups.map(g => ({ text: g.query, query: parseQuery(g.query), color: g.color }));
+  // A group with nothing typed yet colours nothing, as in Obsidian.
+  const groups = cfg.colorGroups.filter(g => g.query.trim()).map(g => ({ text: g.query, query: parseQuery(g.query), color: g.color }));
   return { query, groups, backend: [...new Set([
     ...(needsBackend(query) ? [cfg.search] : []),
     ...groups.filter(g => needsBackend(g.query)).map(g => g.text),
