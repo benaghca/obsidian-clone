@@ -17,7 +17,10 @@
 //     scrolled out of what is drawn. A picture tab went on showing a picture that had changed or gone on disk.
 import { withBrowser, sleep } from './browser.mjs';
 
-await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
+await withBrowser(async ({ run, send, open, click: clickAt, press, chord, check }) => {
+  // With CHECK_SOFT=1 on old code, something to click may not be there: the check after it says so.
+  const click = async (target, button) => { if (target) await clickAt(target, button); };
+  await send('Browser.grantPermissions', { permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
   const typeKeys = async (text) => { for (const ch of text) { await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch }); await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }); } };
   const editor = () => run(() => { const v = ws.editors.viewOf(ws.activeGroup), s = v.state.selection.main; return { doc: v.state.doc.toString(), from: s.from, to: s.to, cell: document.activeElement?.closest('.cm-table-cell')?.textContent ?? null }; });
   const doc = async () => (await editor()).doc;
@@ -34,7 +37,9 @@ await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
   }, selector, text);
   // Just right of character `offset` of a drawn text.
   const inText = (selector, text, offset) => run((selector, text, offset) => {
-    const walk = document.createTreeWalker([...document.querySelectorAll(selector)].find((e) => e.textContent.includes(text)), NodeFilter.SHOW_TEXT);
+    const root = [...document.querySelectorAll(selector)].find((e) => e.textContent.includes(text));
+    if (!root) return null;
+    const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     while (walk.nextNode()) {
       const i = walk.currentNode.data.indexOf(text);
       if (i < 0) continue;
@@ -47,6 +52,7 @@ await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
     return null;
   }, selector, text, offset);
   const double = async (p) => {
+    if (!p) return;
     await click(p);
     for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...p, button: 'left', buttons: 1, clickCount: 2 });
     await sleep(100);
@@ -134,9 +140,9 @@ await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
   await open('TH/Tasks.md', 'Top\n\n- [ ] open\n- [x] done\n- [/] half\n1. [ ] numbered\n\n> - [ ] quoted\n', 400);
   const boxes = () => run(() => [...document.querySelectorAll('.cm-content .cm-task-checkbox')].map((b) => ({ checked: b.checked, struck: !!b.closest('.cm-line').querySelector('.cm-task-done') })));
   let drawn = await boxes();
-  check(drawn.length === 5 && drawn[2].checked && !drawn[2].struck && drawn[1].struck, `a custom state is drawn as a ticked box, its text not struck (${JSON.stringify(drawn)})`);
+  check(drawn.length === 5 && drawn[2]?.checked && !drawn[2].struck && drawn[1].struck, `a custom state is drawn as a ticked box, its text not struck (${JSON.stringify(drawn)})`);
   await click(await at('Top', 1));
-  const half = await run(() => { const r = document.querySelectorAll('.cm-content .cm-task-checkbox')[2].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  const half = await run(() => { const r = document.querySelectorAll('.cm-content .cm-task-checkbox')[2]?.getBoundingClientRect(); return r && { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
   await click(half);
   await sleep(150);
   now = await editor();
@@ -160,7 +166,7 @@ await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
   await sleep(100);
   check(JSON.stringify(await shut()) === '[false,false,false]', `a click on a title opens it (${JSON.stringify(await shut())})`);
   for (const i of [0, 1]) {
-    await click(await run((i) => { const r = document.querySelectorAll('.callout .cm-task-checkbox')[i].getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, i));
+    await click(await run((i) => { const r = document.querySelectorAll('.callout .cm-task-checkbox')[i]?.getBoundingClientRect(); return r && r.width && { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, i));
     await sleep(200);
   }
   check((await doc()).includes('> - [x] task') && (await doc()).includes('> > - [x] deep') && JSON.stringify(await shut()) === '[false,false,false]', `ticking tasks in them leaves both open (${JSON.stringify(await shut())})`);
@@ -216,6 +222,7 @@ await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
   await run(() => document.activeElement?.blur());
 
   // ---- 8. A link and a sized embed in a table, whose pipe is escaped.
+  await run(() => settings.set('app.json', 'alwaysUpdateLinks', true));
   const linked = 'Refs\n\n| pic | note |\n| --- | --- |\n| ![[photo.png\\|40]] | [[Bread\\|the bread]] |\n';
   await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('TH/Bread.md', 'Flour\n'); await ws.vault.refreshFiles(); });
   await open('TH/Refs.md', linked, 600);
@@ -254,7 +261,7 @@ await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
     return true;
   });
   await sleep(600);
-  const playButton = (selector) => run((selector) => { const r = document.querySelector(selector).getBoundingClientRect(); return { x: r.x + 28, y: r.y + r.height / 2 }; }, selector);
+  const playButton = (selector) => run((selector) => { const r = document.querySelector(selector)?.getBoundingClientRect(); return r && { x: r.x + 28, y: r.y + r.height / 2 }; }, selector);
   await click(await playButton('.media-view audio'));
   await sleep(500);
   await run(() => { window.__player = document.querySelector('.media-view audio'); });
@@ -264,7 +271,7 @@ await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
   await chord('t');
   await sleep(500);
   const behind = await player();
-  check(behind.playing && behind.at > started.at, `it plays on behind another tab (${JSON.stringify(behind)})`);
+  check(await run(() => ws.active.type !== 'audio') && behind.playing && behind.at > started.at, `it plays on behind another tab (${JSON.stringify(behind)})`);
   await run(() => ws.cycleTab(-1));
   await sleep(300);
   check(await run(() => document.querySelector('.media-view audio') === __player && __player.getBoundingClientRect().height > 0) && (await player()).at > behind.at, 'and is there, at its place, when its tab comes back');
@@ -303,7 +310,7 @@ await withBrowser(async ({ run, send, open, click, press, chord, check }) => {
     const canvas = new OffscreenCanvas(80, 20), g = canvas.getContext('2d');
     g.fillStyle = '#2c6'; g.fillRect(0, 0, 80, 20);
     const { api } = await import('/src/api.ts');
-    await api.writeFileBytes('TH/shot.png', new Uint8Array(await (await canvas.convertToBlob({ type: 'image/png' })).arrayBuffer()));
+    await api.replaceFileBytes('TH/shot.png', new Uint8Array(await (await canvas.convertToBlob({ type: 'image/png' })).arrayBuffer()));
     ws.vault.written?.('TH/shot.png');
   });
   await sleep(800);

@@ -7,6 +7,7 @@ import { describe, expect, it, test } from "vitest";
 import {
   closeCodeFence,
   backspaceList,
+  BLOCKS,
   insertBlock,
   indentList,
   insertEmbed,

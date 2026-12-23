@@ -19,7 +19,7 @@ import { sourceVault } from "../vaultRoot";
 import { trackWork } from "../editGate";
 import { EditorView } from "@codemirror/view";
 import { editAt, readingMode } from "../editor/render";
-import { canPlayMedia, MEDIA_PLAY_FAIL, mediaFailText, NO_PLAYER } from "../media";
+import { canPlayMedia, keepHotkeys, MEDIA_PLAY_FAIL, mediaFailText, NO_PLAYER } from "../media";
 import { fileName, isUnder, noteName, parentDir, viewFileExt } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
 import { type Group, type Tab, tabTitle, type ViewType } from "../tabs";
@@ -668,6 +668,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       const el = document.createElement(kind);
       el.controls = true;
       el.preload = "metadata";
+      keepHotkeys(el);
       if (el instanceof HTMLVideoElement) el.playsInline = true;
       let held: ReturnType<typeof ws.embeds.media> | null = null;
       let armed = false;

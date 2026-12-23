@@ -55,6 +55,16 @@ export function canPlayMedia(ask: () => string = () => document.createElement("a
   return playable ??= ask() !== "";
 }
 
+/**
+ * Chromium keeps keys pressed in a player's own buttons from the page: after a click on play, Ctrl+T,
+ * Ctrl+W and every other hotkey did nothing (S1208 TH). Once the button has done its work the keyboard goes to the
+ * player itself, whose keys reach the page and which still takes Space and the arrows.
+ */
+export function keepHotkeys(el: HTMLMediaElement) {
+  const take = () => { if (document.activeElement === el) el.focus({ preventScroll: true }); };
+  for (const type of ["play", "pause", "seeked", "volumechange"]) el.addEventListener(type, take);
+}
+
 /** What a failed byte read shows. A file over the cap says so; anything else is not shown. */
 export function mediaFailText(err: unknown, kind: MediaKind): string {
   const msg = typeof err === "string" ? err : err instanceof Error ? err.message : "";

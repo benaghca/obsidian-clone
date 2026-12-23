@@ -19,7 +19,7 @@ import { DocInput } from "@codemirror/language";
 import { type ChangedRange, NodeType, type SyntaxNodeRef, Tree, TreeBuffer, TreeFragment } from "@lezer/common";
 import { isRemoteUrl } from "../links/external";
 import { markdownDest } from "../links/internal";
-import { canPlayMedia, MEDIA_PLAY_FAIL, mediaFailText, mediaKind, NO_PLAYER } from "../media";
+import { canPlayMedia, keepHotkeys, MEDIA_PLAY_FAIL, mediaFailText, mediaKind, NO_PLAYER } from "../media";
 import { dragPointer, h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { fileName, noteName } from "../paths";
@@ -359,6 +359,7 @@ export class MediaWidget extends DrawnWidget {
     const el = document.createElement(kind);
     el.controls = true;
     el.preload = "metadata";
+    keepHotkeys(el);
     if (el instanceof HTMLVideoElement) el.playsInline = true;
     if (size.width) el.style.width = `${size.width}px`;
     if (kind === "video" && size.height && el instanceof HTMLVideoElement) el.height = size.height;
