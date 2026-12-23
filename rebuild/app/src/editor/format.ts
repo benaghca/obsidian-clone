@@ -103,14 +103,17 @@ export const toggleWrap =
       const target = word && word.from < range.head && range.head < word.to ? word : range;
       const { from, to } = target;
       if (target.empty) {
+        // An empty pair the key wrote comes off again, whatever is beside it (review r8).
+        const own = writtenMarks(state, target, marker);
+        if (own) return { changes: own, range: EditorSelection.cursor(state.changes(own).mapPos(from)) };
         const outside = from >= m && isMarker(from - m, from) && isMarker(to, to + m);
         // The stars of an empty comment in code ("/****/") are not an empty pair (review r7).
-        const comment = outside && (state.sliceDoc(from - m - 1, from - m) === "/" || state.sliceDoc(to + m, to + m + 1) === "/") && literalAt(syntaxTree(state), from);
+        const comment = outside && marker[0] === "*" && (state.sliceDoc(from - m - 1, from - m) === "/" || state.sliceDoc(to + m, to + m + 1) === "/") && literalAt(syntaxTree(state), from);
         if (outside && !comment) return { changes: { from: from - m, to: to + m }, range: EditorSelection.cursor(from - m) };
         // At the end of a span (Ctrl+B, a word, Ctrl+B): the caret steps past its closing marker, as in
         // Obsidian, and nothing is inserted.
         if (closesAt(from)) return { range: EditorSelection.cursor(from + m) };
-        return { changes: { from, insert: marker + marker }, range: EditorSelection.cursor(from + m) };
+        return { changes: { from, insert: marker + marker }, effects: wrote.of([{ marker, from: from + m, to: from + m, text: "" }]), range: EditorSelection.cursor(from + m) };
       }
       // What is wrapped, as in Obsidian: the selected text of each line, past its quote, list, task or
       // heading markup and without white space at either end. "** word**" is no emphasis, and one pair
@@ -335,6 +338,7 @@ function openQuote(text: string): string {
  * touches either one ("x*rate*y"), or the nearest text before and after, past white space and line breaks, is
  * a value on both sides ("x *rate* y"). One side is enough for `spaced` runs, with white space just inside them
  * ("x * rate *"): emphasis is not written so. "let **a** = 1" has a value on one side only, and is a pair.
+ * In "t = *p* y" the first star may be a pointer's: a value after is enough where an expression goes on (review r8).
  * A comment next to the runs may have a value past it, and a slash touching them may make them the comment's
  * own "/*": either is enough ("x /* units *\/ *rate* y", review r6 and r7).
  */
@@ -350,8 +354,9 @@ function betweenOperands(state: EditorState, literal: { from: number; to: number
   const line = prev.slice(prev.lastIndexOf("\n") + 1), comment = /\/[/*]|\*\/|--|[#%]/.test(line);
   const left = shut ? !openQuote(prev) : comment || !/(^|(^|[^\\])[([{,;:=<&]|[=-]>|(^|[^+])\+|(^|[^-])-)$/.test(prev);
   const right = open ? openQuote(before + after.slice(0, after.indexOf(open))) !== open
-    : !/^($|[)\]},;=>]|:(?![:\p{L}_"'])|\?(?![\p{L}\p{N}_])|&&|[-+&!]=|\.(?!\d)|!(?![\p{L}\p{N}_(]))/u.test(next);
-  return (left && !!shut && before.endsWith(shut)) || (spaced ? left || right : left && right);
+    : !/^($|[)\]},;=>]|:(?![:\p{L}_"'])|\?(?![\p{L}\p{N}_])|[-+&!]=|\.(?![\p{L}\p{N}_]))/u.test(next);
+  const pointer = right && /[^;"']$/.test(prev) && /^[\p{L}\p{N}_("'[{\\*@$!~]/u.test(next);
+  return (left && !!shut && before.endsWith(shut)) || pointer || (spaced ? left || right : left && right);
 }
 
 /**

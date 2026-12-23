@@ -447,3 +447,37 @@ Private headless sway, real mouse and keys, the file read from disk after each a
 - In the fence, the space selected by a click and Shift+Right: `/* */` with Ctrl+I, `/** **/` with Ctrl+B.
 - Each first press added a pair and each second press took it off. The file ended byte-equal to where it started.
 - The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
+
+## Review r8 fixes
+
+REVIEW_SX_r8.md found two problems. Both are fixed, in `format.ts` only.
+
+### 1. A negation after the signs
+
+- **Cause.** `betweenOperands` read a `!` followed by another `!` or by white space as "no value", so `x *rate* !!enabled` lost both signs.
+- **Change.** On the right, `!` counts as a value unless it starts `!=`.
+- **Same cause, found while fixing.** `.pi` (a name after a dot) and `&&y` after the signs now count as values too. In `t = *p* y`, `f(*p* 2)` and `a + *p* b` the first star may be a pointer's, so a value after the signs is enough when an expression goes on before them (`pointer`).
+- **Limit.** As in r5 to r7, a pair in such a place (`= **a** word`, `**a** && b` after a value) comes off while the editor remembers writing it. After the note is closed and opened again, the key wraps it.
+
+### 2. An empty pair beside a slash
+
+- **Cause.** The r7 guard for `/****/` took a pair the key had just written beside a slash for a comment's stars. Empty pairs were not remembered, so the second press added another pair.
+- **Change.** An empty pair is remembered like any other (`wrote`), and `writtenMarks` is asked first. The guard for a comment's own stars stays for pairs that are not remembered, and only for star markers.
+- An empty italic pair (`*|*`) is now taken out by the second press as well. Before, its two stars read as one bold marker and the key added more.
+- **Limit.** Once something is typed in the pair, it is no longer remembered (r3).
+
+### Tests and results
+
+All through `gheavy`:
+- format.test "review r8 (1)": inline code, a js fence, indented code and block math, with `*` and `**`. `!!enabled`, `! enabled`, `!enabled`, `.pi`, `&&y` and the pointer cases. The word, the caret in it, and both selections with the signs. The text is asserted after three presses. Controls: `!=`, and pairs with a value on one side only.
+- format.test "review r8 (2)": inline code, a js fence and prose, with `**`, `*`, `%%` and `~~`. The caret after a slash, before one, between the two of `//`, and away from any; undo and redo; bold and italic together in either order. Unremembered: `/****/` keeps its stars, and `~~` comes out.
+- Both fail on 5641b7e2's `format.ts` (swapped in, then restored).
+- tsc 0 errors, format.test 38 of 38, full vitest 2330 of 2330, test-s1208-sx 39 of 39, test-s1208-sw 26 of 26.
+
+### Real-app re-check
+
+Private headless sway, real mouse and keys, the file read from disk after each autosave. ST's debug build was used read-only, with this worktree's Vite on 1480. Two presses each.
+- In a js fence, the word double-clicked: `x *rate* !!enabled` with Ctrl+I, `x **ratp** !!enabled` with Ctrl+B. In inline code: `x *rato* !!enabled` with Ctrl+I.
+- In the fence, the caret placed by a click: after the slash of `x / y`, and between the slashes of `// note`, with Ctrl+B.
+- Each first press added a pair and each second press took it off. The file ended byte-equal to where it started.
+- The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.

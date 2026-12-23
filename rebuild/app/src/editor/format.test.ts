@@ -626,3 +626,50 @@ test("review r7: a comment keeps the signs beside it whatever follows, and white
     expect(steps(wrap("x | y"), bold, bold)).toEqual([wrap("x **|** y"), wrap("x | y")]);
   }
 });
+
+// SX review r8. (1) "!!enabled" after the signs read as no value, so both went. (2) An empty pair written beside a
+// slash in code was taken for a comment's stars, so the second press added another instead of taking it out.
+test("review r8 (1): signs before a negation, and a pointer's star, stay in code and math", () => {
+  const wraps: ((t: string) => string)[] = [
+    (t) => `Use \`${t}\` here.`, (t) => `\`\`\`js\n${t}\n\`\`\``, (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
+  ];
+  for (const wrap of wraps)
+    for (const marker of ["*", "**"]) {
+      const key = toggleWrap(marker);
+      for (const line of ["t = x PICKED !!enabled", "t = x PICKED ! enabled", "t = x PICKED !enabled", "t = x PICKED ! ! (a)", "t = x PICKED .pi", "t = x PICKED &&y", "t = PICKED y", "f(PICKED 2)", "a + PICKED b"])
+        for (const picked of ["S«rate»S", "Sra|teS", "«SrateS»", "«S rate S»"]) {
+          const start = wrap(line.replace("PICKED", () => picked.replaceAll("S", marker)));
+          const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
+          expect(steps(start, key, key, key)).toEqual([on, start, on]);
+        }
+      // With a value on one side only a pair is still read from its text: "!=" is no negation.
+      for (const word of ["«rate»", "ra|te"])
+        for (const line of ["W", "x W != y", "let W = 1", "W text", "a = 1; W text", "t = W;", "\"W text\"", "x + W + y"])
+          expect(steps(wrap(line.replace("W", marker + word + marker)), key)).toEqual([wrap(line.replace("W", word))]);
+    }
+});
+
+test("review r8 (2): an empty pair the key wrote comes out again beside a slash; a comment's own stars stay", () => {
+  const wraps: ((t: string) => string)[] = [(t) => `Use \`${t}\` here.`, (t) => `\`\`\`js\n${t}\n\`\`\``, (t) => t];
+  for (const wrap of wraps) {
+    for (const marker of ["**", "*", "%%", "~~"])
+      for (const line of ["t = x /| y", "t = x |/ y", "x /|/ y", "t = x | y"]) {
+        const key = toggleWrap(marker), start = wrap(line), on = start.replace("|", `${marker}|${marker}`);
+        expect(steps(start, key, key, key)).toEqual([on, start, on]);
+        // Redo leaves the caret after the pair; back between its markers, the key still knows them.
+        const back: StateCommand = ({ state, dispatch }) => {
+          dispatch(state.update({ selection: EditorSelection.cursor(on.indexOf("|")) }));
+          return true;
+        };
+        expect(steps(start, key, undo, redo, back, key).slice(3)).toEqual([on, start]);
+      }
+    // Both keys, taken out in either order.
+    const start = wrap("t = x /| y");
+    expect(steps(start, bold, italic, italic, bold)).toEqual([wrap("t = x /**|** y"), wrap("t = x /***|*** y"), wrap("t = x /**|** y"), start]);
+    expect(steps(start, bold, italic, bold, italic)).toEqual([wrap("t = x /**|** y"), wrap("t = x /***|*** y"), wrap("t = x /*|* y"), start]);
+  }
+  // Nothing remembered: a comment's stars stay, and markers that are no stars come out.
+  const code = (t: string) => `\`\`\`js\n${t}\n\`\`\``;
+  expect(steps(code("x /**|**/ y"), bold, bold)).toEqual([code("x /****|****/ y"), code("x /**|**/ y")]);
+  expect(steps(code("x /~~|~~ y"), toggleWrap("~~"))).toEqual([code("x /| y")]);
+});
