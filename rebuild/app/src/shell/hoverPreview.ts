@@ -21,6 +21,11 @@ import { resolveLink } from "../links/internal";
 import type { Workspace } from "../workspace";
 import { h } from "./dom";
 
+
+/** The editor an element belongs to. CodeMirror's own lookup only knows the editor's lines, marks and widgets, not the
+ *  elements inside a widget (a footnote marker's link), so it starts from the editor's root. */
+const editorOf = (el: Element) => EditorView.findFromDOM(el.closest<HTMLElement>(".cm-editor") ?? (el as HTMLElement));
+
 export function installHoverPreviews(ws: Workspace) {
   type Layer = { key: string; popup: HTMLElement; origin: string | null; source: EditorView; dispose: () => void };
   const layers: Layer[] = [];
@@ -64,6 +69,7 @@ export function installHoverPreviews(ws: Workspace) {
     const host = source.state.facet(editorHost);
     if (!host) return stop();
     const [name, sub] = splitSubpath(target);
+    // No name: the note at `from` itself (a "#Heading" link, or a side panel's row, whose path is not a link).
     const path = name ? ws.resolve(name, from) : from;
     if (path && !isNoteFile(path)) return stop();
     const origin = path ?? from;
@@ -76,7 +82,9 @@ export function installHoverPreviews(ws: Workspace) {
           const [note, anchor] = splitSubpath(href);
           // `source` is the chain's root editor, so every depth opens where the first preview would.
           // A missing note is created from the note this preview shows, in the root editor's pane.
-          host.openLink(`${note ? resolve(note) ?? note : origin ?? ""}${anchor ? `#${anchor}` : ""}`, where, source, origin ?? undefined);
+          // One found is opened as "this note" from its own path: a "#" or "%" in a file's name is not read as a link's.
+          const found = note ? resolve(note) : origin;
+          host.openLink(`${found ? "" : note}${anchor ? `#${anchor}` : ""}`, where, source, found ?? origin ?? undefined);
           close();
         },
         linkExists: (href) => !!resolve(href),
@@ -84,7 +92,10 @@ export function installHoverPreviews(ws: Workspace) {
       }),
     ] }) });
     // Decode Markdown anchors without making malformed percent escapes an error.
-    try { target = `${path ?? name}#${decodeURIComponent(sub)}`; } catch { target = `${path ?? name}#${sub}`; }
+    let anchor = sub;
+    try { anchor = decodeURIComponent(sub); } catch { /* as written */ }
+    // The path goes to the widget as it is; only the anchor is link text.
+    target = `${path ? "" : name}${anchor ? `#${anchor}` : ""}`;
     const widget = new NoteEmbedWidget(target, path, [], true);
     const dom = widget.toDOM(context);
     const popup = h("div", { class: "hover-popover is-reading-mode", role: "dialog", "aria-label": "Page preview" }, dom);
@@ -155,7 +166,9 @@ export function installHoverPreviews(ws: Workspace) {
 
   const hoverModifier = (event: { ctrlKey: boolean; metaKey: boolean }) =>
     /Mac|iPhone|iPad/.test(navigator.platform) ? event.metaKey : event.ctrlKey;
-  let pointerX = 0, pointerY = 0, pointerSeen = false, buttons = 0;
+  let pointerX = 0, pointerY = 0, pointerSeen = false, buttons = 0, scrolled = false;
+  // Anything scrolled since the last pointer move (see the move listener below).
+  document.addEventListener("scroll", () => { scrolled = true; }, { capture: true, passive: true });
   const rememberButtons = (event: PointerEvent) => {
     if (event.pointerType !== "mouse" && event.pointerType !== "pen") return;
     buttons = event.buttons;
@@ -179,7 +192,11 @@ export function installHoverPreviews(ws: Workspace) {
       drop(at + 1);
       unpend();
     };
-    document.addEventListener("keydown", (event) => {
+    // On the window, in its capture phase: an app shortcut (Ctrl+O, Ctrl+H) is taken there and stopped
+    // (commands.handleKeydown), so a listener on the document never saw it, and the preview its Ctrl
+    // had started over a link opened behind the quick switcher (S1208 SR). Stopping propagation does
+    // not stop other listeners on the same window.
+    window.addEventListener("keydown", (event) => {
       if (!["Control", "Meta", "Shift", "Alt"].includes(event.key)) close();
     }, { capture: true, signal });
     document.addEventListener("input", close, { capture: true, signal });
@@ -199,7 +216,7 @@ export function installHoverPreviews(ws: Workspace) {
     const inside = layerOf(el);
     const parent = layers[inside] as Layer | undefined;
     const depth = inside + 1;
-    const view = parent ? null : EditorView.findFromDOM(el);
+    const view = parent ? null : editorOf(el);
     const allowed = modified || !!view?.state.facet(readingMode);
     if (!allowed && layers.length <= depth) return leave(depth);
     const fnEl = el.closest<HTMLElement>("[data-fn]");
@@ -225,6 +242,8 @@ export function installHoverPreviews(ws: Workspace) {
     }
     const sidebar = el.closest<HTMLElement>("[data-preview-path]");
     const link = el.closest<HTMLElement>("[data-href]");
+    // A side panel's row names a file, whose path may hold a "#"; a Base's link is escaped link text.
+    const exact = sidebar && sidebar.dataset.previewLink === undefined ? sidebar.dataset.previewPath! : null;
     let target = sidebar?.dataset.previewPath ?? link?.dataset.href;
     let rect = (sidebar ?? link)?.getBoundingClientRect();
     if (!target && view) {
@@ -242,7 +261,7 @@ export function installHoverPreviews(ws: Workspace) {
       const href = embed?.dataset.embedHref;
       if (embed && href) { target = href; rect = embed.getBoundingClientRect(); }
     }
-    if (!target || !rect || !(isNotePath(target) || target.startsWith("#"))) return leave(depth);
+    if (!target || !rect || !(exact || isNotePath(target) || target.startsWith("#"))) return leave(depth);
     // A nested link resolves from the note its preview shows and opens through the root editor.
     const source = parent?.source ?? view ?? ws.view;
     // The pane editor is not the card. File cards use the note; text cards use the canvas file.
@@ -250,7 +269,7 @@ export function installHoverPreviews(ws: Workspace) {
     const cardFrom = el.closest<HTMLElement>(".canvas-node")?.dataset.path || null;
     // A Base cell's links are written in its row's note, not the note or base on screen.
     const rowFrom = (link && el.closest<HTMLElement>("[data-link-from]")?.dataset.linkFrom) || null;
-    const from = parent ? parent.origin : sidebar ? null : rowFrom || editorFrom || cardFrom;
+    const from = exact ?? (parent ? parent.origin : sidebar ? null : rowFrom || editorFrom || cardFrom);
     const next = `${depth}\n${from}\n${target}\n${rect.x},${rect.y}`;
     // On the link that opened layer `depth`: keep it, and let anything deeper close.
     if (layers[depth]?.key === next) return leave(depth + 1);
@@ -265,16 +284,23 @@ export function installHoverPreviews(ws: Workspace) {
     pending = window.setTimeout(() => {
       pending = 0;
       pendingKey = "";
-      show(next, target!, from, source, rect!, sidebar?.closest(".workspace-split.mod-sidedock")?.getBoundingClientRect());
+      show(next, exact ? "" : target!, from, source, rect!, sidebar?.closest(".workspace-split.mod-sidedock")?.getBoundingClientRect());
     }, 350);
   }
 
   document.addEventListener("pointermove", (event) => {
     if (event.pointerType !== "mouse" && event.pointerType !== "pen") return;
+    // After a scroll the engine sends a move at the same spot, for whatever now lies under a still
+    // pointer. Paging through a note must not open the preview of a link that scrolled under it
+    // (S1208 SR). Such a move (same spot, same buttons, no Ctrl, a scroll since the last move) starts
+    // nothing; Ctrl on a still pointer still previews (keydown below), and so does a real move.
+    const still = scrolled && pointerSeen && event.clientX === pointerX && event.clientY === pointerY && event.buttons === buttons && !hoverModifier(event);
+    scrolled = false;
     pointerX = event.clientX;
     pointerY = event.clientY;
     pointerSeen = true;
     buttons = event.buttons;
+    if (still) return;
     // A drag or pan owns the pointer. Don't start a preview under it.
     if (event.buttons && !layers.length && !pending) return;
     const raw = event.target as HTMLElement | null;
@@ -298,7 +324,7 @@ export function installHoverPreviews(ws: Workspace) {
     if (layerOf(el) >= 0) return true;
     const node = el as HTMLElement;
     if (node.closest("[data-href], [data-preview-path], [data-embed-href], [data-fn]")) return true;
-    const view = EditorView.findFromDOM(node);
+    const view = editorOf(node);
     if (!view) return false;
     const pos = view.posAtCoords({ x: pointerX, y: pointerY });
     const found = pos === null ? null : linkAt(view.state, pos);

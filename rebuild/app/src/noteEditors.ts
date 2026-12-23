@@ -88,6 +88,8 @@ interface EditorEvents {
   loaded(): void;
   /** A note's text changed in an editor. */
   changed(): void;
+  /** An editor's selection was set or its text changed (the outline ends a heading jump when the caret leaves it). */
+  selected?(view: EditorView): void;
   /** A note's disk text changed (save or external reload). */
   saved(path: string): void;
   /**
@@ -166,6 +168,17 @@ export class NoteEditors {
   private pane(group: Group): Pane {
     return kept(this.panes, group, () => {
       const view = new EditorView({ dispatchTransactions: (trs, v) => this.dispatch(trs, v) });
+      // A note in Reading view is focused without scrolling. WebKitGTK's user agent says
+      // "Version/60.5", so CodeMirror's Safari 26 workaround never passes preventScroll: it focuses
+      // plainly and restores the scroll, and WebKit then scrolls the content's top edge to the top
+      // a moment later, hiding the inline title of every note opened in Reading view (S1208 SK).
+      // Editable content keeps CodeMirror's own focus: the browser scrolls to its caret, which the
+      // view keeps in sight.
+      const focus = view.focus.bind(view);
+      view.focus = () => {
+        if (!view.contentDOM.isContentEditable && document.activeElement !== view.contentDOM) view.contentDOM.focus({ preventScroll: true });
+        focus();
+      };
       const pane = { group, view, scroller: null, tab: null, path: null };
       this.paneOfView.set(view, pane);
       return pane;
@@ -461,9 +474,12 @@ export class NoteEditors {
     return view.lineBlockAtHeight(-docTop).from;
   }
 
-  /** Scroll a document position to the middle of a group's editor. */
-  glide(group: Group, pos: number) {
-    this.pane(group).view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: "center" }) });
+  /**
+   * Scroll a document position into a group's editor: to the middle, or for a heading
+   * (`y: "start"`) to the top, as Obsidian does, so the section reads from its heading down.
+   */
+  glide(group: Group, pos: number, y: "center" | "start" = "center") {
+    this.pane(group).view.dispatch({ effects: EditorView.scrollIntoView(pos, y === "start" ? { y, yMargin: 0 } : { y }) });
   }
 
   /** Every transaction of every pane's editor comes through here. */
@@ -471,6 +487,7 @@ export class NoteEditors {
     // Frozen: an edit is not applied. CodeMirror puts back any DOM the browser changed.
     if (editsFrozen() && trs.some((tr) => tr.docChanged && !admitted(tr))) return;
     view.update(trs);
+    if (trs.some((tr) => tr.selection || tr.docChanged)) this.events.selected?.(view);
     // A PDF embed held or shown in one pane is held or shown in every pane of the note.
     const gate = trs.flatMap((tr) => (tr.annotation(copied) ? [] : gateEffects(tr)));
     if (!trs.some((tr) => tr.docChanged || gateEffects(tr).length)) return;

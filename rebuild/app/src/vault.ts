@@ -5,7 +5,7 @@
 // which notes aren't excluded, whether a link target exists. The workspace
 // (workspace.ts) holds one, as `ws.vault`.
 
-import { api, type FileEntry, isTauri, type LinkIndex } from "./api";
+import { api, type FileEntry, isTauri, type LinkIndex, type VaultInfo } from "./api";
 import type { NoteRef } from "./editor/host";
 import { backendRoot, onBackendRootChange, pageOwnsDisk } from "./vaultRoot";
 import { linkTargets } from "./links/internal";
@@ -176,6 +176,33 @@ function reduceBatch(batch: { kind: string; paths: string[] }[]) {
   return { refresh, touch: touch.live(tombs), reload: reload.live(tombs), media, structure };
 }
 
+/** A folder answer: the path, and whether it is to be opened exactly (browsed, or the backend's). */
+export type FolderAnswer = { path: string; exact: boolean };
+/** Ask for the vault folder. `problem`: why the last answer failed; `exact`: `suggested` is an exact path. */
+export type AskFolder = (suggested: string, problem?: string, exact?: boolean) => Promise<FolderAnswer | null>;
+
+/**
+ * Open `asked`. While it cannot be opened, ask again with the reason, offering the same path, and
+ * still exactly if it was exact, so an untouched second Enter cannot turn a gone folder into its
+ * trimmed sibling. Null once the question is dismissed (or answered empty).
+ */
+export async function openFirstVault(
+  asked: FolderAnswer | null,
+  askFolder: AskFolder,
+  open: (path: string, exact: boolean) => Promise<VaultInfo> = (path, exact) => api.openVault(path, exact),
+): Promise<VaultInfo | null> {
+  while (asked?.path) {
+    try {
+      return await open(asked.path, asked.exact);
+    } catch (err) {
+      console.warn("Could not open the vault folder", err);
+      const problem = `Could not open that folder (${err instanceof Error ? err.message : String(err)}). Choose another, or press Escape to start without a vault.`;
+      asked = await askFolder(asked.path, problem, asked.exact);
+    }
+  }
+  return null;
+}
+
 export class Vault {
   path = "";
   name = "";
@@ -240,6 +267,8 @@ export class Vault {
   private linkTimer = 0;
   private filesRequest = 0;
   private linksRequest = 0;
+  /** The link index read now in flight (its request number), or 0. */
+  private linksReading = 0;
   /** Local edits a file-list read that started earlier must not be folded onto. */
   private deltas: { vault: string; request: number; apply: (files: FileEntry[]) => FileEntry[] | null }[] = [];
   /** A confirmation read is already running. A newer edit asks for another after it settles. */
@@ -254,6 +283,9 @@ export class Vault {
   /** Listen for a file being modified (on disk, or saved here); returns a function that stops. */
   readonly onModified = this.modified.on;
   private mediaPaths = listeners<[string, number]>();
+  private diskChanges = listeners<[string, readonly string[]]>();
+  /** Each change on disk that is not ours (the watcher's kind and paths), as it arrives, before any batching. */
+  readonly onDiskChange = this.diskChanges.on;
   /**
    * An audio, video, or PDF path was created, removed, or renamed in one disk batch.
    * Fired once per path after that batch's file list is installed, or when that read is
@@ -294,15 +326,33 @@ export class Vault {
     // Rollback bumps the root again, so that reply still cannot install.
     onBackendRootChange(() => {
       this.filesRequest += 1;
+      // A link read in flight is dropped. When the root became this vault (startup adopts the
+      // vault open() just read, after its link read started), nothing else reads it again.
+      const dropped = this.linksReading === this.linksRequest;
       this.linksRequest += 1;
+      if (dropped && this.path && backendRoot() === this.path) queueMicrotask(() => void this.refreshLinks());
       this.deltas = [];
       this.confirmAgain = false;
       this.listEpoch += 1;
     });
   }
 
-  /** Open the last vault; a note's own window (`reuse`) joins the one the backend already has open. */
-  async open(reuse = false) {
+  /**
+   * Open the last vault; a note's own window (`reuse`) joins the one the backend already has open.
+   * With no last vault (the first launch) `askFolder` asks for one, starting from the suggested
+   * path; null leaves the app without a vault. The app passes its folder prompt (with Browse),
+   * which says whether its path is a browsed folder to open exactly. The last vault is a path
+   * the backend gave back, so it is opened exactly too. A folder that cannot be opened (gone
+   * since Browse, or not a folder) asks again with the reason (`openFirstVault`). Dismissed, the
+   * window starts with no vault: nothing is listed or watched, and Manage vaults opens one.
+   */
+  async open(
+    reuse = false,
+    askFolder: AskFolder = async (suggested) => {
+      const path = window.prompt("Vault folder to open", suggested);
+      return path ? { path, exact: false } : null;
+    },
+  ) {
     this.abandon();
     this.suspended = false;
     this.stopChanges?.();
@@ -311,16 +361,17 @@ export class Vault {
     const last = await api.lastVault();
     let info = last;
     if (isTauri && !(reuse && last)) {
-      const path =
-        last?.path ??
-        window.prompt("Vault folder to open", "/home/chris/workspaces/remote/grove-test-vault");
-      info = path ? await api.openVault(path) : null;
+      const asked = last ? { path: last.path, exact: true } : await askFolder("/home/chris/workspaces/remote/grove-test-vault");
+      info = await openFirstVault(asked, askFolder);
     }
     if (listen !== this.listenEpoch) return;
     if (info) {
       this.path = info.path;
       this.name = info.name;
     }
+    // No vault in this process (the question was dismissed): the backend has nothing to list or
+    // watch ("no vault open"), so the window starts empty instead of failing its startup.
+    if (isTauri && !info) return;
     await this.refreshFiles();
     if (listen !== this.listenEpoch) return;
     void this.refreshLinks();
@@ -457,7 +508,13 @@ export class Vault {
     const mine = ++this.linksRequest;
     const vault = backendRoot();
     this.linksOwed = false;
-    const links = await api.linkIndex();
+    this.linksReading = mine;
+    let links: LinkIndex;
+    try {
+      links = await api.linkIndex();
+    } finally {
+      if (this.linksReading === mine) this.linksReading = 0;
+    }
     if (mine !== this.linksRequest || backendRoot() !== vault || !pageOwnsDisk()) return;
     this.linkTouch = linkChanges(this.links, links);
     this.linkPrev = this.links;
@@ -584,6 +641,7 @@ export class Vault {
     // A sealed page, or one whose vault is no longer the backend, must not
     // queue a refresh that would replace its models with the other vault.
     if (this.suspended || !pageOwnsDisk()) return;
+    this.diskChanges.emit(kind, paths);
     const start = this.pending === null;
     (this.pending ??= []).push({ kind, paths });
     if (start && !this.running) this.armFlush();

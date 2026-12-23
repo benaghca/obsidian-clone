@@ -62,6 +62,11 @@
   overflow-wrap: anywhere;
 }
 .canvas-node:is(.is-selected, .is-editing) > .canvas-node-content { overflow: auto; }
+/* Where an edited card's [[ menu is drawn (cards.ts editTextCard): a point on the page, not a box. */
+.cm-editor.canvas-card-menus { position: absolute; top: 0; left: 0; width: 0; height: 0; margin: 0; padding: 0; }
+/* That menu is drawn at full size. The link menu writes its room on itself in the card's zoomed pixels (twice the pane at
+   half zoom, half of it at 2x), so the pane's real width replaces it here; hence !important. */
+.canvas-card-menus .cm-tooltip.cm-link-suggest { --link-menu-room: var(--canvas-menu-room) !important; }
 .canvas-node-content img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .canvas-node.is-image > .canvas-node-content { padding: 0; overflow: hidden; }
 .canvas-node-group, .canvas-node-group.is-colored {
@@ -156,6 +161,8 @@
 .canvas-node.is-editing > .canvas-node-content > .cm-editor > .cm-scroller { overflow: auto; }
 .canvas-node-file.is-editing > .canvas-node-content { padding: 16px; }
 .canvas-note-editor .cm-content { padding: 0 0 16px; min-height: 100%; }
+/* A heading on the first line stays where the painted card had it (first block, no space above). */
+.canvas-note-editor .cm-content > .cm-line.cm-h:first-child { padding-top: 0; }
 
 .canvas-control-group, .canvas-selection-menu { border: 1px solid var(--background-modifier-border); border-radius: 4px; background: var(--background-primary); box-shadow: 0 1px 2px rgb(0 0 0 / 10%); }
 .canvas-selection-menu { position: absolute; z-index: 5; display: flex; padding: 2px; gap: 1px; left: var(--canvas-menu-x); top: var(--canvas-menu-y);

@@ -26,6 +26,11 @@ export interface SavedWorkspace {
   v: 1;
   root: LayoutJSON<SavedTab>;
   active: number;
+  /**
+   * Recently shown files, most recent first (S1208 SP): the quick switcher's empty list after a
+   * restart, as Obsidian keeps `lastOpenFiles`. Missing in older layouts.
+   */
+  recent?: string[];
 }
 
 /** A tab as saved (its memory should be up to date: see NoteEditors.remember). */

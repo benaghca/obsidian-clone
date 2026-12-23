@@ -1,7 +1,7 @@
 // Explorer moves use the tab drag's threshold/ghost and the shared pointer
 // driver. Measure rows at drag start, then only again after auto-expansion;
 // scrolling changes their offset, not their measured content coordinates.
-import type { EditorView } from "@codemirror/view";
+import { BlockType, type EditorView } from "@codemirror/view";
 import type { FileEntry } from "../api";
 import { moveFile } from "../fileOps";
 import { fileName, isUnder, noteName, parentDir } from "../paths";
@@ -35,18 +35,29 @@ function editorUnder(ws: Workspace, x: number, y: number): EditorView | null {
   return null;
 }
 
+/** Whether the pointer is over an embed drawn in the note, or a block drawn in place of source lines (a table). */
+function overDrawnBlock(view: EditorView, x: number, y: number): boolean {
+  const el = document.elementFromPoint(x, y);
+  if (el?.closest(".internal-embed") && view.contentDOM.contains(el)) return true;
+  const at = y - view.documentTop;
+  const block = view.elementAtHeight(at);
+  return block.type === BlockType.WidgetRange && at >= block.top && at < block.bottom;
+}
+
 export function startTreeDrag(
   down: PointerEvent,
   entry: FileEntry,
   list: HTMLElement,
   ws: Workspace,
   expand: (path: string) => void,
+  /** The press became a drag: the tree may be redrawn from here on (`redrawn`). */
+  started: () => void,
   paths: readonly string[] = [entry.path],
 ) {
-  const row = down.currentTarget as HTMLElement;
+  let row: HTMLElement | undefined;
   const focus = document.activeElement as HTMLElement | null;
-  const draggedPaths = paths.length > 1 ? paths : [entry.path];
-  const fileEntries = new Map(ws.vault.files.map((file) => [file.path, file]));
+  let draggedPaths = paths.length > 1 ? paths : [entry.path];
+  let fileEntries = new Map(ws.vault.files.map((file) => [file.path, file]));
   const linking = draggedPaths.some((path) => fileEntries.get(path) && !fileEntries.get(path)!.is_dir);
   // Keep the editor's selection/focus, including on Escape; a click still opens the row.
   down.preventDefault();
@@ -62,16 +73,26 @@ export function startTreeDrag(
   let highlight: HTMLElement | null = null;
   let hover = "", timer = 0, scrollFrame = 0, lastTime = 0, velocity = 0;
   const listening = new AbortController();
+  // A rename under way at the press (its blur commits it) can move what is dragged.
+  const unfollow = ws.onMove((swap) => {
+    entry = { ...entry, path: swap(entry.path) };
+    draggedPaths = draggedPaths.map(swap);
+  });
 
-  function measure() {
+  /** Read the tree as it is drawn now. False when something dragged is no longer in the vault. */
+  function measure(): boolean {
     bounds = list.getBoundingClientRect();
-    const entries = new Map(ws.vault.files.map((f) => [f.path, f]));
+    const entries = fileEntries = new Map(ws.vault.files.map((f) => [f.path, f]));
     measured = [...list.querySelectorAll<HTMLElement>(".tree-item-self[data-path]")].flatMap((row) => {
       const entry = entries.get(row.dataset.path!);
       if (!entry) return [];
       const r = row.getBoundingClientRect();
       return [{ entry, row, top: r.top - bounds.top + list.scrollTop, bottom: r.bottom - bounds.top + list.scrollTop, collapsed: !!row.querySelector(".collapse-icon.is-collapsed") }];
     });
+    row?.classList.remove("is-being-dragged");
+    row = measured.find((m) => m.entry.path === entry.path)?.row;
+    row?.classList.add("is-being-dragged");
+    return draggedPaths.every((path) => entries.has(path));
   }
 
   function paint() {
@@ -101,8 +122,11 @@ export function startTreeDrag(
         destination.textContent = "";
       }
       dropView = view;
-      const pos = view.posAtCoords({ x, y }, false);
-      if (pos != null && pos !== dropAt) {
+      // Over a drawn block (an embed, a table, a callout) the nearest place is the start of its source: the
+      // link would be glued onto the embed's line. Obsidian takes no drop there; nor does this (S1208 SS).
+      const pos = overDrawnBlock(view, x, y) ? null : view.posAtCoords({ x, y }, false);
+      if (pos == null) dropAt = -1;
+      else if (pos !== dropAt) {
         dropAt = pos;
         view.dispatch({ selection: { anchor: pos }, userEvent: "select" });
         if (!tookFocus) {
@@ -149,13 +173,13 @@ export function startTreeDrag(
     x = event.clientX; y = event.clientY;
     if (!ghost) {
       if (Math.hypot(x - down.clientX, y - down.clientY) < THRESHOLD) return;
-      measure();
+      started();
+      if (!measure()) return cancel();
       const title = draggedPaths.length > 1 ? `${draggedPaths.length} items` : entry.is_dir ? entry.name : noteName(entry.path);
       ghost = dragGhost(title, draggedPaths.length > 1 ? "files" : entry.is_dir ? "folder-closed" : "file");
       ghost.classList.add("mod-tree");
       ghost.append(destination);
       document.body.append(ghost);
-      row.classList.add("is-being-dragged");
       if (!document.querySelector(".canvas-view")) document.body.classList.add("is-grabbing");
       // Capture only after the threshold. A drag's eventual click belongs
       // to the list, so it cannot open/toggle the pressed or destination row.
@@ -165,10 +189,11 @@ export function startTreeDrag(
     scroll();
   }, (cancelled) => {
     listening.abort();
+    unfollow();
     clearTimeout(timer);
     cancelAnimationFrame(scrollFrame);
     highlight?.classList.remove("is-being-dragged-over");
-    row.classList.remove("is-being-dragged");
+    row?.classList.remove("is-being-dragged");
     document.body.classList.remove("is-grabbing");
     const dragged = !!ghost;
     if (dragged) window.dispatchEvent(new CustomEvent("grove:explorer-drag", { detail: { entry, paths: draggedPaths, x, y, done: true, cancelled } }));
@@ -203,5 +228,11 @@ export function startTreeDrag(
     event.stopPropagation();
     cancel();
   }, { capture: true, signal: listening.signal });
-  return cancel;
+  /** The tree was drawn again during the drag: go on over the new rows. */
+  const redrawn = () => {
+    if (!ghost) return;
+    if (!measure()) return cancel();
+    paint();
+  };
+  return { cancel, redrawn };
 }

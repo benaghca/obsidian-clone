@@ -27,6 +27,9 @@ interface SuggestOptions {
 
 const MAX = 50;
 
+/** The open popover's close: one shows at a time. */
+let openClose: (() => void) | null = null;
+
 export function suggest(field: HTMLElement, o: SuggestOptions) {
   let box: HTMLElement | null = null;
   let shown: SuggestItem[] = [];
@@ -43,7 +46,15 @@ export function suggest(field: HTMLElement, o: SuggestOptions) {
     if (!ranked.length) return close();
     shown = ranked.slice(0, MAX).map((r) => r.item);
     selected = q || o.selectEmpty !== false ? 0 : -1;
-    box ??= document.body.appendChild(h("div", { class: `suggestion-container${o.className ? ` ${o.className}` : ""}` }));
+    if (!box) {
+      if (openClose && openClose !== close) openClose();
+      openClose = close;
+      box = document.body.appendChild(h("div", { class: `suggestion-container${o.className ? ` ${o.className}` : ""}` }));
+      // A redraw can remove the field while it has focus, and then no blur comes. So the
+      // popover also closes when anything else takes the focus or the pointer goes down elsewhere.
+      document.addEventListener("focusin", away, true);
+      document.addEventListener("pointerdown", away, true);
+    }
     box.replaceChildren(
       ...ranked.slice(0, MAX).map(({ item, indices }, i) =>
         h(
@@ -72,11 +83,19 @@ export function suggest(field: HTMLElement, o: SuggestOptions) {
     if (item) o.choose(item);
   }
 
+  function away(e: Event) {
+    const t = e.target as Node | null;
+    if (t !== field && !box?.contains(t)) close();
+  }
+
   function close() {
     seq++;
     box?.remove();
     box = null;
     shown = [];
+    if (openClose === close) openClose = null;
+    document.removeEventListener("focusin", away, true);
+    document.removeEventListener("pointerdown", away, true);
   }
 
   field.addEventListener("focus", () => void update());

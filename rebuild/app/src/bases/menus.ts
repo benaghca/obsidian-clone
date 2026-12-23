@@ -2,7 +2,7 @@ import { TYPE_ICONS, typeItems } from "../editor/propertyFields";
 import type { PropertyType } from "../editor/frontmatter";
 import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
-import { closeMenu, SEPARATOR, showMenu, type MenuItems } from "../shell/menu";
+import { clearMenuHighlight, closeMenu, composing, pointerMoved, SEPARATOR, showMenu, type MenuItems } from "../shell/menu";
 import type { Workspace } from "../workspace";
 import { baseModel, noteKey, propertyId, viewGlyph } from "./model";
 import { addView, writeFilters, writeTop, writeView, type Sort } from "./write";
@@ -73,16 +73,38 @@ export function baseMenus(ws: Workspace, file: BaseFile, current: () => Model, t
   function properties(at: HTMLElement, refresh = false) {
     const search=h("input",{type:"search",placeholder:"Find or create...","aria-label":"Find or create..."});
     const list=h("div",{class:"bases-property-list"});
-    const draw=()=>list.replaceChildren(...keys().filter(key=>current().label(key).toLowerCase().includes(search.value.toLowerCase())).map(key=>{
-      const check=h("input",{type:"checkbox","aria-label":current().label(key)});check.checked=current().columns.some(k=>same(k,key));
-      const toggle=()=>write("order",b=>b.columns.some(k=>same(k,key))?b.columns.filter(k=>!same(k,key)):[...b.columns,key],draw);
-      check.addEventListener("change",toggle);
-      const row=h("label",{class:`bases-property-option${check.checked?"":" is-unchecked"}`,onmousedown:(e:MouseEvent)=>e.stopPropagation(),onclick:(e:MouseEvent)=>e.stopPropagation()},check,icon(kind(key)),h("span",null,current().label(key)),icon("chevron-right"));
-      return row;
-    }));
-    search.addEventListener("input",draw);draw();
+    // One highlight, moved by the pointer and by Down/Up in the field (kept in view); Enter toggles
+    // the highlighted row as a click does. The menu keeps Escape, and an input method its keys.
+    // It is shared with the menu's rows below ("Hide all"): lighting one clears the other.
+    let lit:string|undefined;
+    const light=(row?:HTMLElement,reveal=false)=>{for(const r of list.children)r.classList.toggle("is-selected",r===row);lit=row?.dataset.key;if(row)clearMenuHighlight(list);if(reveal)row?.scrollIntoView({block:"nearest"});};
+    const draw=(keep=false)=>{
+      list.replaceChildren(...keys().filter(key=>current().label(key).toLowerCase().includes(search.value.toLowerCase())).map(key=>{
+        const check=h("input",{type:"checkbox","aria-label":current().label(key)});check.checked=current().columns.some(k=>same(k,key));
+        // The write ends later: by then this popover may be closed (nothing to redraw).
+        const toggle=()=>write("order",b=>b.columns.some(k=>same(k,key))?b.columns.filter(k=>!same(k,key)):[...b.columns,key],()=>{if(list.isConnected)draw(true);});
+        check.addEventListener("change",toggle);
+        const row=h("label",{class:`bases-property-option${check.checked?"":" is-unchecked"}`,"data-key":key,onmousedown:(e:MouseEvent)=>e.stopPropagation(),onclick:(e:MouseEvent)=>e.stopPropagation(),onmousemove:(e:MouseEvent)=>{if(pointerMoved(e)){e.stopPropagation();if(lit!==key)light(row);}}},check,icon(kind(key)),h("span",null,current().label(key)),icon("chevron-right"));
+        return row;
+      }));
+      // A redraw after a write keeps the highlight where it is now: on the toggled row, which may
+      // have moved (a shown property joins the columns at the top), so kept in view; or on none,
+      // when the pointer has since gone to "Hide all". While searching, on the first match.
+      const rows=[...list.children] as HTMLElement[];
+      light(keep?rows.find(r=>r.dataset.key===lit):rows[0],true);
+      // A click put the focus on its checkbox, which this redraw removed: the field takes it back.
+      if(list.isConnected&&document.activeElement!==search)search.focus({preventScroll:true});
+    };
+    search.addEventListener("keydown",e=>{
+      if(composing(e))return;
+      const rows=[...list.children] as HTMLElement[],i=rows.findIndex(r=>r.dataset.key===lit);
+      if((e.key==="ArrowDown"||e.key==="ArrowUp")&&rows.length){e.preventDefault();light(rows[e.key==="ArrowDown"?(i+1)%rows.length:i<=0?rows.length-1:i-1],true);}
+      else if(e.key==="Enter"&&i>=0){e.preventDefault();rows[i].querySelector("input")!.click();}
+    });
+    search.addEventListener("input",()=>draw());draw();
     const content=h("div",{class:"bases-properties-menu",onclick:(e:MouseEvent)=>e.stopPropagation()},h("div",{class:"bases-search"},icon("search",14),search),list);
     if(refresh)closeMenu();showMenu([{title:"Properties",content},{title:"Add formula",icon:"plus",disabled:true},{title:"Hide all",icon:"eye-off",action:()=>write("order",()=>[],()=>properties(at,true))}],at,{className:"bases-properties-popover",align:"right"});
+    content.closest(".menu")?.addEventListener("mousemove",e=>{if(pointerMoved(e as MouseEvent)&&!content.contains(e.target as Node))light();});
     search.focus();
   }
   const hide=(key:string)=>write("order",b=>b.columns.filter(k=>!same(k,key)));
@@ -122,7 +144,7 @@ export function baseMenus(ws: Workspace, file: BaseFile, current: () => Model, t
       });
     };
     input.addEventListener("blur",commit);
-    input.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commit();closeMenu();}});
+    input.addEventListener("keydown",e=>{if(e.key==="Enter"&&!composing(e)){e.preventDefault();commit();closeMenu();}});
     const content=h("div",{class:"bases-results-limit bases-edit-property",onclick:(e:MouseEvent)=>e.stopPropagation()},h("span",null,"Display name"),input);
     const cleanup=menuInputEscape(content);
     showMenu([{title:"Display name",content}],at,{className:"bases-edit-property-menu"});
@@ -130,24 +152,30 @@ export function baseMenus(ws: Workspace, file: BaseFile, current: () => Model, t
   }
   function views(at: HTMLElement) {
     const configure=()=>configureView(at,current(),(key,value)=>save((source,b)=>writeView(source,key,value,b.viewIndex)),()=>draw(true));
-    const search=h("input",{type:"search",placeholder:"Search...","aria-label":"Search views"});
+    const search=h("input",{type:"search",placeholder:"Search...","aria-label":"Search views","data-menu-keys":""});
     const content=h("div",{class:"bases-search",onclick:(e:MouseEvent)=>e.stopPropagation()},icon("search",14),search);
     const draw=(refresh=false)=>{
       const base=current();
       if(refresh)closeMenu();
-      showMenu([{title:"Search views",content},...base.views.flatMap((v,i)=>{
+      const shown=base.views.flatMap((v,i)=>{
         const title=typeof mapping(v).name==="string"?String(mapping(v).name):"View";
         if(!title.toLowerCase().includes(search.value.toLowerCase()))return [];
         const viewType = mapping(v).type;
         return [{title,content:h("div",{class:`bases-view-option${i===base.viewIndex?" is-current-view":""}`},icon(viewGlyph(String(viewType ?? "")),14),h("span",{class:"menu-item-title"},title),h("button",{class:"bases-view-options",type:"button","aria-label":"Configure view",onclick:(e:MouseEvent)=>{e.stopPropagation();if(i===current().viewIndex)configure();else void changed(i).then(configure);}},icon("chevron-right",14))),disabled:viewType!=null&&viewType!=="table"&&viewType!=="cards"&&viewType!=="kanban"&&viewType!=="list"&&viewType!=="board",action:()=>void changed(i)}];
-      }),SEPARATOR,{title:"Add view",icon:"plus",action:()=>{
+      });
+      // The keys start on the current view; while searching, on the first view that matches.
+      const start=search.value?shown.findIndex(v=>!v.disabled):shown.findIndex(v=>v.content.classList.contains("is-current-view"));
+      showMenu([{title:"Search views",content},...shown,SEPARATOR,{title:"Add view",icon:"plus",action:()=>{
         save((source,b)=>{
           const names=new Set(b.views.map(v=>mapping(v).name));let n=0;while(names.has(n?`View ${n}`:"View"))n++;
           return addView(source,n?`View ${n}`:"View");
         },configure,b=>b.views.length);
-      }}],at,{className:"bases-view-menu"});search.focus();
+      }}],at,{className:"bases-view-menu",selected:start<0?undefined:start+1});search.focus({preventScroll:true});
     };
-    search.addEventListener("input",()=>draw(true));draw();
+    // Redrawing remounts the field, which would break an input method's composition:
+    // filter on committed text only (compositionend, or an input outside composition).
+    let query="";const filter=()=>{if(search.value!==query){query=search.value;draw(true);}};
+    search.addEventListener("input",e=>{if(!(e as InputEvent).isComposing)filter();});search.addEventListener("compositionend",filter);draw();
   }
   function filters(at: HTMLElement) {
     filterMenu({filters:local=>local?current().view.filters:current().root.filters,

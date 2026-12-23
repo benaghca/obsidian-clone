@@ -77,7 +77,9 @@ await withBrowser(async ({ send, run, press, chord, click, check, open }) => {
   await sleep(200);
   const left = await cellState();
   const focusMain = await run(() => document.activeElement === ws.view.contentDOM);
-  check(!left.inCell && focusMain && left.line === 7 && left.editors === 0 && left.row6 === typed && left.drawn.includes('byz'), `Escape leaves the cell for the line under the table, the note focused and the table drawn with the edit (${JSON.stringify(left)})`);
+  // Leaving the edited cell re-pads the table (S1208 SS): the row keeps its cells, its padding may change.
+  const cells = (row) => row.replace(/ +/g, ' ');
+  check(!left.inCell && focusMain && left.line === 7 && left.editors === 0 && cells(left.row6) === cells(typed) && left.drawn.includes('byz'), `Escape leaves the cell for the line under the table, the note focused and the table drawn with the edit (${JSON.stringify(left)})`);
 
   // ---- B. the caret walks the whole note
   await open('Walk.md', SPECIMEN, 400);

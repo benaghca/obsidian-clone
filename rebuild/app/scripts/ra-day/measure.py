@@ -10,7 +10,7 @@ granularity, so it is an upper bound on what a person would see.
 """
 import hashlib, os, subprocess, sys, time
 
-if not os.environ.get("WAYLAND_DISPLAY", "").startswith("/tmp/grove-s1208-ra-"):
+if not os.environ.get("WAYLAND_DISPLAY", "").startswith("/tmp/grove-s1208-"):
     sys.exit("WAYLAND_DISPLAY must be the private socket path")
 region, settle, label = sys.argv[1], int(sys.argv[2]) / 1000, sys.argv[3]
 cmd = sys.argv[sys.argv.index("--") + 1:]

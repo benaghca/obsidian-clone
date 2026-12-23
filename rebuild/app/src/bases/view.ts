@@ -33,6 +33,10 @@ import { settings } from "../settings/store";
 /** How long a burst of typing waits before the open base rebuilds. Matches the note save delay. */
 const DOC_QUIET_MS = 300;
 const SOON_MS = 20;
+/** A base's automatic column widths read the cell text of this many rows (a screenful) when it opens... */
+const OPEN_TEXT_ROWS = 40;
+/** ...and widen for it up to this many px. A fit (double-click on the column edge) takes every row, unbounded. */
+const OPEN_TEXT_MAX = 320;
 
 export interface BaseNeeds { folders: string[]; tags: string[] }
 
@@ -697,11 +701,19 @@ export function createBase(ws: Workspace, o: BaseOptions) {
           const th = h("th", { "data-property": key, oncontextmenu: (e: MouseEvent) => menus.header(e, key) }, h("div", { class: "bases-header" }, icon(key === "file.name" ? "info" : key.startsWith("formula.") ? "square-function" : TYPE_ICONS[type(key)], 14), h("span", null, model!.label(key)), sort ? icon(sort.direction === 1 ? "chevron-up" : "chevron-down", 14) : null));
           controls.attach(th,key);return th;
         })));
-        // Header, date and pill widths. Cell text is measured on fit, not here, so opening a base stays header-sized.
+        // Header, date and pill widths, widened to the cell text of the first screenful of rows up to
+        // OPEN_TEXT_MAX: header-sized columns cut names and links short (S1208 SS; Obsidian fits them).
+        // The rest of the rows are measured on a fit (double-click), so a large base opens as fast.
         const measure = document.createElement("canvas").getContext("2d")!;
         measure.font = `13.125px ${getComputedStyle(table).fontFamily}`;
         const textWidth = (sample: string) => measure.measureText(sample).width;
-        automatic = model!.columns.map(key => columnWidth(textWidth, columnSpec(key)));
+        const firstRows = drawn.slice(0, OPEN_TEXT_ROWS);
+        automatic = model!.columns.map(key => {
+          const spec = columnSpec(key), header = columnWidth(textWidth, spec);
+          const text: string[] = [];
+          for (const entry of firstRows) { const sample = renderedSample(key, entry); if (sample?.kind === "text" && sample.text) text.push(sample.text); }
+          return text.length ? Math.max(header, Math.min(OPEN_TEXT_MAX, columnWidth(textWidth, { ...spec, text }))) : header;
+        });
         columns.replaceChildren(...model!.columns.map(()=>h("col")));applySizes();
         if (!await groupedView.update(model!, drawn, types, () => gone || dirty)) continue;
         counted(); paint(true);

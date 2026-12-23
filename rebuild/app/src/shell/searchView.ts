@@ -10,9 +10,9 @@ import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
 import { icon, moreOptionsGlyph } from "./icons";
-import { showMenu, type MenuEntry } from "./menu";
+import { composing, showMenu, type MenuEntry } from "./menu";
 import { searchReader, searchResults, type SearchRequest } from "./searchRead";
-import { explainQuery, highlightsOf, parseQuery, regexNotice, spansOf } from "./searchQuery";
+import { explainQuery, highlightsOf, nameCount, parseQuery, regexNotice, spansOf } from "./searchQuery";
 
 /** Native spans win when the command sent some. An empty list is a plain query: highlight every word. */
 export function lineHighlights(
@@ -211,7 +211,8 @@ export function createSearchView(ws: Workspace): { el: HTMLElement; search(query
       return result;
     };
     copied = { ...request, notes: found };
-    const total = found.reduce((sum, n) => sum + n.count, 0);
+    // As Obsidian: each name match counts once more in the total, though not in its file's own count.
+    const total = found.reduce((sum, n) => sum + n.count + nameCount(n.path, q, caseSensitive), 0);
     countLabel.textContent = `${total.toLocaleString()} result${total === 1 ? "" : "s"}`;
     results.replaceChildren();
     if (!found.length) {
@@ -236,6 +237,14 @@ export function createSearchView(ws: Workspace): { el: HTMLElement; search(query
     void run();
   }
   input.addEventListener("input", () => void run());
+  // Escape leaves the field for the note and keeps the query and its results, so a search is not
+  // lost by a stray key (<input type="search"> clears itself on Escape). The clear button clears.
+  input.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || composing(e) || e.defaultPrevented || document.querySelector(".menu")) return;
+    e.preventDefault();
+    if (ws.active.path) ws.view.focus();
+    else input.blur();
+  });
 
   const el = h(
     "div",

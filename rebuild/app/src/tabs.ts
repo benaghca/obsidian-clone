@@ -171,8 +171,15 @@ export function tabForgets(tab: Tab, under: (path: string) => boolean) {
     lists.forward = forward.nextPlaces;
   }
   if (tab.path && under(tab.path)) tab.path = null;
-  if (tab.viewFile && under(tab.viewFile)) tab.viewFile = null;
+  if (tab.viewFile && under(tab.viewFile)) {
+    // A file's own view (a board, base, drawing, image...) goes empty with it, as a note's tab does: it read
+    // as a nameless board tab over the empty page (S1208 SS). A graph or backlinks pane keeps its kind.
+    if (tab.type && FILE_VIEWS.has(tab.type)) tab.type = undefined;
+    tab.viewFile = null;
+  }
 }
+
+const FILE_VIEWS = new Set<ViewType>(["image", "canvas", "base", "drawing", "audio", "video", "pdf"]);
 
 /** The icon a view's tab shows (a note's tab has none). */
 export const viewIcon = (tab: Tab) => (tab.type === "base" ? "table" : tab.type === "canvas" ? "layout-dashboard" : tab.type === "drawing" ? "pencil" : tab.type === "image" ? "image" : tab.type === "audio" || tab.type === "video" ? "play" : tab.type === "pdf" ? "file-text" : tab.type === "backlinks" ? "link" : tab.type ? "git-fork" : null);

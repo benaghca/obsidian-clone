@@ -21,7 +21,17 @@ fn invoke(
     cmd: &str,
     body: serde_json::Value,
 ) {
-    let result = get_ipc_response(
+    if let Err(err) = try_invoke(window, cmd, body) {
+        panic!("{cmd} failed: {err}");
+    }
+}
+
+fn try_invoke(
+    window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+    cmd: &str,
+    body: serde_json::Value,
+) -> Result<tauri::ipc::InvokeResponseBody, serde_json::Value> {
+    get_ipc_response(
         window,
         tauri::webview::InvokeRequest {
             cmd: cmd.into(),
@@ -32,10 +42,7 @@ fn invoke(
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
         },
-    );
-    if let Err(err) = result {
-        panic!("{cmd} failed: {err}");
-    }
+    )
 }
 
 /// Save, rename, and a watcher flush, through the real commands, with no window.
@@ -289,4 +296,142 @@ fn in_flight_write_then_rename_keeps_ipc_submission_order() {
     expect_ok(&rename, "rename_path");
     assert!(!dir.path.join("Note.md").exists(), "rename ran before the queued write");
     assert_eq!(fs::read_to_string(dir.path.join("Queued.md")).unwrap(), body);
+}
+
+/// File recovery's Clear history and the Preserve before a restore go through the write ingress
+/// like a save (S1208 RW: both failed in the app with "vault write queue is closed"). Clear runs
+/// after a save accepted before it, so that save's snapshot is cleared too; Preserve answers once
+/// its snapshot is kept, so the restore that follows it never runs ahead of it.
+#[test]
+fn file_recovery_clear_and_preserve_run_through_ipc() {
+    // File recovery keeps its snapshots outside the vault, so the config dir is beside it.
+    let dir = tmp_dir("s8-smoke-recovery");
+    let config_dir = dir.path.join("cfg");
+    let vault_dir = dir.path.join("vault");
+    fs::create_dir_all(&vault_dir).unwrap();
+    let app = smoke_app(&config_dir);
+    let saver = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("saver window");
+    expect_ok(
+        &dispatch(
+            &saver,
+            "open_vault",
+            serde_json::json!({ "path": vault_dir.display().to_string() }),
+        ),
+        "open_vault",
+    );
+    let root = {
+        let state = app.state::<AppState>();
+        let guard = crate::lock(&state.inner);
+        guard.vault.as_ref().expect("vault open").root.clone()
+    };
+    let vault = crate::model::VaultInfo::from_path(&root).path;
+    let store = crate::history::Store::new(&config_dir, &root);
+    let policy = crate::history::Policy::default();
+    let notes = || crate::history::list_notes(&store, crate::history::now_ms(), &policy, 0, 40).unwrap().total;
+
+    // There is history to clear: the first save of a note is kept as a snapshot.
+    expect_ok(
+        &dispatch(
+            &saver,
+            "write_note",
+            serde_json::json!({ "path": "Note.md", "content": "draft\n" }),
+        ),
+        "write_note",
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while notes() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(notes(), 1, "the first save was kept as a snapshot");
+
+    // A save accepted ahead of Clear: Clear's answer comes after that save's history work.
+    let save = dispatch(
+        &saver,
+        "write_note",
+        serde_json::json!({ "path": "Note.md", "content": "first version\n" }),
+    );
+    let clear = dispatch(&saver, "clear_file_recovery", serde_json::json!({ "vault": vault }));
+    expect_ok(&save, "write_note");
+    expect_ok(&clear, "clear_file_recovery");
+    assert_eq!(notes(), 0, "Clear history left snapshots of the save accepted before it");
+
+    // Preserve: once it answers, the kept text is a snapshot of the note.
+    let kept = "text kept before a restore\n";
+    expect_ok(
+        &dispatch(
+            &saver,
+            "preserve_snapshot",
+            serde_json::json!({ "vault": vault, "path": "Note.md", "text": kept }),
+        ),
+        "preserve_snapshot",
+    );
+    let page = crate::history::list_revisions(&store, crate::history::now_ms(), &policy, "Note.md", 0, 30).unwrap();
+    assert!(
+        page.snapshots.iter().any(|s| crate::history::read(&store, "Note.md", s.id).as_deref() == Ok(kept)),
+        "Preserve answered before its snapshot was kept ({} snapshots)",
+        page.snapshots.len()
+    );
+    assert_eq!(fs::read_to_string(vault_dir.join("Note.md")).unwrap(), "first version\n", "Preserve does not change the note");
+}
+
+/// S1208 SI review r7: through the real open and create commands. A Unicode link to a folder whose
+/// name is not Unicode is refused by both, before anything is installed or remembered, and the
+/// refused create leaves no new folder behind in the real parent. Linux only (byte file names);
+/// under /tmp/grove-s1208-si-unit-smoke-*.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_unicode_link_to_a_folder_that_is_not_unicode_is_not_opened_or_created_in() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = std::path::PathBuf::from(format!("/tmp/grove-s1208-si-unit-smoke-{}", std::process::id()));
+    let odd = root.join(std::ffi::OsStr::from_bytes(b"Odd\xff"));
+    fs::create_dir_all(&odd).unwrap();
+    std::os::unix::fs::symlink(&odd, root.join("Link")).unwrap();
+    // A dead Grove temp file, which an open would sweep: refused first, it must stay (review r8).
+    let temp = odd.join(format!(".Note.md.99999999.1{}", crate::fsutil::TEMP_MARK));
+    fs::write(&temp, "left by a crash").unwrap();
+    let cfg = root.join("cfg");
+    let (watch_tx, _watch_rx) = mpsc::channel();
+    let app = smoke_commands(mock_builder())
+        .manage(AppState {
+            inner: Arc::new(RwLock::new(Inner { config_dir: cfg.clone(), vault: None })),
+            write_queue: WriteQueue::default(),
+            watch_tx,
+            search_gen: crate::search_scan::SearchSlots::default(),
+        })
+        .build(mock_context(noop_assets()))
+        .expect("mock app");
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().expect("window");
+    let link = root.join("Link").to_str().unwrap().to_string();
+
+    for body in [serde_json::json!({ "path": link, "exact": true }), serde_json::json!({ "path": link })] {
+        let err = try_invoke(&window, "open_vault", body).expect_err("the link must not open");
+        assert!(err.to_string().contains("not valid Unicode"), "{err}");
+    }
+    let err = try_invoke(&window, "create_vault", serde_json::json!({ "path": format!("{link}/New") })).expect_err("nothing is created through the link");
+    assert!(err.to_string().contains("not valid Unicode"), "{err}");
+    assert!(!odd.join("New").exists(), "a refused create leaves no folder behind");
+    assert!(temp.is_file(), "the refused open swept nothing in the folder it did not open");
+    assert!(!cfg.join("config.json").exists(), "nothing was remembered");
+    assert!(crate::lock(&app.state::<AppState>().inner).vault.is_none(), "nothing was installed");
+
+    // The control: a Unicode folder beside it opens through the same command.
+    let plain = root.join("Plain");
+    fs::create_dir_all(&plain).unwrap();
+    invoke(&window, "open_vault", serde_json::json!({ "path": plain.to_str().unwrap(), "exact": true }));
+    assert!(cfg.join("config.json").is_file());
+
+    // Review r10, through the real create command: a path that ends in `.` makes nothing (Path
+    // would drop the `.` and make `New`); a trailing separator is an ordinary name.
+    for dotted in [format!("{}/New/.", plain.display()), format!("{}/New/./", plain.display())] {
+        let err = try_invoke(&window, "create_vault", serde_json::json!({ "path": dotted })).expect_err("a path ending in . makes nothing");
+        assert!(err.to_string().contains("ends in"), "{err}");
+    }
+    assert!(!plain.join("New").exists(), "no New was made for New/.");
+    invoke(&window, "create_vault", serde_json::json!({ "path": format!("{}/New/", plain.display()) }));
+    assert!(plain.join("New").is_dir(), "New/ makes New");
+    drop(window);
+    drop(app);
+    fs::remove_dir_all(&root).unwrap();
 }

@@ -2017,3 +2017,21 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - **`real-app-date.sh`:** all 133 checks pass (`/tmp/grove-s1208-ry-app.UDEvxQ`).
 - The storage failures were driven in unit tests only: neither the browser nor the real app can make storage fail on demand.
 - Screenshots the runs rewrote were restored.
+
+## Merge of main b0678776 into RY (after the r38 review: PASS)
+
+**Conflicts:** `package.json`, `main.ts` and `vaultWrite.ts`. In the first two, both sides are kept: main's whole test list plus `test-s1208-ry.mjs`, and the combined imports. `properties.ts`, `noteEditors.ts`, `properties.css` and `vaultRoot.ts` merged by themselves and were checked by diff.
+
+**`vaultWrite.ts`, where RY's replays meet main's SK and SI rules:**
+- Two pages' records of a note are ordered by their bases (main's `ancestry`), under RY's store keys. A change made from the queued record itself (`writeNoteFrom`) is that record's successor (`follows`). Without this it could be taken for an independent edit, and be refused or leave a conflicted copy.
+- A record is passed over as already superseded only if it is this page's own: boards and drawings by `landedHolds`, notes by the path's generation.
+- An unbased board's replay (`replayUnbasedBoard`) checks after its read whether it was moved, deleted or held, as a note's replay does.
+- `mergeOnto` also handles boards, and serves both the direct write and the replay.
+- Records kept as copies, and structural creates, retire through RY's `ownedNow`, `ourTexts` and `settleOrOwe`.
+
+**Tests (`replayBase.test.ts`, 4 new):** a change made from another window's queued record, to other text and back to its base text; an unbased board moved or deleted while its replay reads it. Three mutants (no `follows`, no path check, no dropped check) each fail their own tests. The earlier rounds' mutants were not rerun on the merged source.
+
+**Full run on the merged tree:** tsc passes, `vitest run` passes (152 files, 2528 tests), `test-s1208-ry.mjs` passes (51 checks), and `real-app-date.sh` passes (133 checks, `/tmp/grove-s1208-ry-app.jTux31`).
+- Of the test and posttest commands, four fail, all already known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
+- A first real-app run was void: the binary was built without the `devUrl` for port 1427, so the app showed only "Could not connect". The run counted above used a rebuilt binary.
+- Screenshots the runs rewrote were restored.

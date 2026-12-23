@@ -687,6 +687,14 @@ impl Index {
         }
         self.changed_during_rescan(rel);
         let full = root.join(rel);
+        // Windows: a folder on the way that is a link or junction is not read through (S1208 SF
+        // review r6); the path is dropped, as a link at its own name is.
+        #[cfg(windows)]
+        if crate::fsutil::through_link(root, rel) {
+            self.remove_tree(rel);
+            self.settle_links();
+            return;
+        }
         match fs::symlink_metadata(&full) {
             Ok(md) if md.file_type().is_symlink() => self.remove_tree(rel),
             Ok(md) if md.is_dir() => {

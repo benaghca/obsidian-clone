@@ -18,7 +18,7 @@ import {
   type ViewUpdate,
   WidgetType,
 } from "@codemirror/view";
-import type { SyntaxNode } from "@lezer/common";
+import type { SyntaxNode, Tree } from "@lezer/common";
 import { writeClipboard } from "./clipboard";
 import { codeLabel, codeMarks } from "./codeHighlight";
 import { isNotePath, isRemoteUrl } from "../links/external";
@@ -154,6 +154,15 @@ const swatch = (color: HighlightColor) => once(`swatch ${color}`, () => Decorati
 const highlight = (color: HighlightColor | null) =>
   color ? once(`highlight ${color}`, () => Decoration.mark({ class: "cm-highlight mod-color", attributes: { style: tint(color) } })) : cached("mark", "cm-highlight");
 
+/** Where a line's block id (`text ^id`) starts, the spaces before it included; -1 without one. The id is matched
+ *  first and the spaces trimmed after, so a long run of spaces is read once. */
+export function blockIdStart(line: string): number {
+  const id = /\^[A-Za-z0-9-]+\s*$/.exec(line);
+  if (!id) return -1;
+  const at = line.slice(0, id.index).trimEnd().length;
+  return at < id.index || !at ? at : -1;
+}
+
 /**
  * The text a checked task strikes through: from after "[x] " to the end of
  * the task's own line. A line typed right below a task belongs to the same
@@ -183,6 +192,35 @@ interface Look {
   own?: boolean;
 }
 
+/** A link label as CommonMark matches it: case and runs of white space do not count. */
+const linkLabel = (text: string) => text.trim().toLowerCase().replace(/\s+/g, " ");
+const definitionsOf = new WeakMap<Tree, Set<string>>();
+const CONTAINERS = new Set(["Document", "Blockquote", "BulletList", "OrderedList", "ListItem"]);
+/**
+ * The labels the note's link reference definitions (`[label]: url`) define, as the parser reads them: one in a
+ * quote or a list counts, one in a code block does not. Read once per parse tree (a caret move keeps it), and
+ * only once a bare `[label]` is drawn.
+ */
+export function definedLabels(state: EditorState): Set<string> {
+  const tree = syntaxTree(state);
+  let labels = definitionsOf.get(tree);
+  if (!labels) {
+    const found = new Set<string>();
+    tree.iterate({
+      // A definition is a block in the note, a quote or a list item: nothing else is entered.
+      enter: (node) => {
+        if (node.name === "LinkReference") {
+          const label = node.node.getChild("LinkLabel");
+          if (label) found.add(linkLabel(state.sliceDoc(label.from + 1, label.to - 1)));
+        }
+        return CONTAINERS.has(node.name);
+      },
+    });
+    definitionsOf.set(tree, (labels = found));
+  }
+  return labels;
+}
+
 /**
  * The Live Preview decorations of `ranges` of `state`. Markup comes back
  * around the selection only in the focused editor, as in Obsidian: a pane
@@ -193,6 +231,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   const doc = state.doc;
   const touches = (from: number, to: number) => sel.some((r) => r.from <= to && r.to >= from);
   const touchesLines = (from: number, to: number) => touches(doc.lineAt(from).from, doc.lineAt(to).to);
+  const referenced = (text: string) => definedLabels(state).has(linkLabel(text));
   const decos: Range<Decoration>[] = [];
   // Links to missing notes are faded, as in Obsidian: wikilinks in both
   // views, markdown links to notes only in Reading view. One set lookup per
@@ -224,6 +263,16 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   const hideWithSpace = (node: { from: number; to: number }) =>
     hide(node.from, doc.sliceString(node.to, node.to + 1) === " " ? node.to + 1 : node.to);
 
+  // A block's id, which linking to the block writes, is hidden in Reading view, as in Obsidian; the source keeps
+  // it (S1208 SZ). It ends the block's last line (`text ^id`), or is that line, which then takes no room.
+  const hideBlockId = (node: { from: number; to: number }) => {
+    const line = doc.lineAt(node.to);
+    const at = blockIdStart(slice(line.from, node.to));
+    if (at < 0) return;
+    hide(Math.max(node.from, line.from + at), node.to);
+    if (!at) decos.push(cached("line", "cm-blank cm-blank-more").range(line.from));
+  };
+
   // The frontmatter is the Properties block's (properties.ts), never markdown.
   const bodyFrom = (state.field(frontmatterField, false)?.end ?? -1) + 1;
   for (const { from, to } of ranges) {
@@ -252,6 +301,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
 
         if (name.startsWith("ATXHeading") || name.startsWith("SetextHeading")) {
           lineClass(`cm-h cm-h${name.slice(-1)}`, node.from, node.from);
+          if (reading && name.startsWith("ATX")) hideBlockId(node);
           return;
         }
 
@@ -305,6 +355,11 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
             lineClass("cm-math-source-line", node.from, node.to);
             return false;
 
+          case "Paragraph":
+          case "Task":
+            if (reading) hideBlockId(node);
+            return;
+
           case "Comment":
             if (reading) hide(node.from, node.to);
             else mark("cm-comment", node.from, node.to);
@@ -313,6 +368,11 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
             mark("cm-comment", node.from, node.to);
             return false;
 
+          case "Escape":
+            // A backslash escape (`\|`, which a table cell writes for a typed pipe, `\*`) shows only its character
+            // until the caret touches it, as in Obsidian (S1208 SU).
+            if (!touches(node.from, node.to)) hide(node.from, node.from + 1);
+            return;
           case "EmphasisMark":
           case "StrikethroughMark":
           case "HighlightMark":
@@ -389,6 +449,13 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const textFrom = marks[0].to;
     const textTo = marks[1].from;
     const href = url ? markdownURL(doc.sliceString(url.from, url.to)) : undefined;
+    // A lone `[^label]` is a footnote reference, never a link. A resolved one is drawn by the
+    // footnotes; one with no definition here (a section embed's, defined outside the section) is
+    // text, as Obsidian shows it. A reference link, `[^text][label]`, is still a link.
+    if (!url && /^\[\^[^\s\]]+\]$/.test(doc.sliceString(node.from, node.to))) return;
+    // A word in brackets (`[draft]`, a callout's `[!note]` being edited) with no definition for it in
+    // the note is text, as Obsidian shows it; `[text][label]` and a defined `[label]` stay links.
+    if (!url && !node.getChild("LinkLabel") && !referenced(doc.sliceString(textFrom, textTo))) return;
     if (!url || touches(node.from, node.to)) {
       for (const m of marks) mark("cm-formatting cm-formatting-link", m.from, m.to);
       mark("cm-link", textFrom, textTo, href);
@@ -490,10 +557,12 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const target = node.getChild("WikiLinkTarget");
     if (!target) return;
     const alias = node.getChild("WikiLinkAlias");
-    if (doc.sliceString(node.from - 1, node.from) === "!" && decorateEmbed(node, target, alias)) return;
+    const bang = doc.sliceString(node.from - 1, node.from) === "!";
+    if (bang && decorateEmbed(node, target, alias)) return;
     const href = doc.sliceString(target.from, target.to).trim();
     const cls = missing(href) ? "cm-wikilink is-unresolved" : "cm-wikilink";
-    if (touches(node.from, node.to)) {
+    // An embed's source starts at its "!": a caret there (the start of its line) shows all of it.
+    if (touches(bang ? node.from - 1 : node.from, node.to)) {
       for (const m of node.getChildren("WikiLinkMark")) mark("cm-formatting cm-formatting-link", m.from, m.to);
       mark(cls, target.from, target.to, href);
       if (alias) mark(cls, alias.from, alias.to, href);
@@ -578,21 +647,8 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   }
 
   decos.push(...footnoteDecorations(state, view, ranges, sel, reading, state.field(tableSource, false) ?? null));
-  // The caret at the end (or start) of a line: if a block-level embed is drawn there, the widget
-  // buffer between it and the caret keeps its box on this line (blocks.css hides it elsewhere, so
-  // that no empty line shows beside the embed). Without it the caret has no place there, and the
-  // browser puts the selection at the note's start, where typed keys would then go.
-  for (const r of sel) {
-    if (r.from !== r.to) continue;
-    const line = doc.lineAt(r.to);
-    if (line.from === line.to) continue;
-    if (r.to === line.to) decos.push(caretAfter.range(line.from));
-    else if (r.to === line.from) decos.push(caretBefore.range(line.from));
-  }
   return decos;
 }
-const caretAfter = Decoration.line({ class: "cm-caret-after" });
-const caretBefore = Decoration.line({ class: "cm-caret-before" });
 
 
 // Rendered text (callout bodies, table cells, embedded notes) looks like Reading view.
@@ -686,6 +742,31 @@ const livePreviewPlugin = ViewPlugin.fromClass(LivePreview, {
     },
   },
 });
+
+/**
+ * Whether a note or base embed is drawn on [from, to]: in place of its source, or under it while the
+ * caret is on its line. These are the embeds that switch between the two (images and other media stay
+ * drawn under the caret), so lineBoundary.ts steps onto their lines and keeps Home and End on them.
+ */
+export function noteEmbedDrawnOn(view: EditorView, from: number, to: number): boolean {
+  let found = false;
+  view.plugin(livePreviewPlugin)?.decorations.between(from, to, (_from, _to, deco) => {
+    const widget = deco.spec.widget;
+    if (widget instanceof NoteEmbedWidget || widget instanceof BaseWidget) found = true;
+    return found ? false : undefined;
+  });
+  return found;
+}
+
+/** The spans in `from`–`to` whose source a note or base embed's drawing replaces (the caret is not on their lines). */
+export function noteEmbedsReplacing(view: EditorView, from: number, to: number): { from: number; to: number }[] {
+  const spans: { from: number; to: number }[] = [];
+  view.plugin(livePreviewPlugin)?.decorations.between(from, to, (start, end, deco) => {
+    const widget = deco.spec.widget;
+    if (end > start && (widget instanceof NoteEmbedWidget || widget instanceof BaseWidget)) spans.push({ from: start, to: end });
+  });
+  return spans;
+}
 
 /**
  * A double-click selects the word its first click put the caret in. That
@@ -783,4 +864,47 @@ const readingGaps = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
-export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];
+/**
+ * The caret beside a block-level embed (a note, PDF, web page, ...). blocks.css hides the widget
+ * buffers next to such an embed, so that no empty line shows beside it; that leaves the caret no
+ * place there, and the browser moves it (Chromium to the note's start), where typed keys would go.
+ * So the embed just before the caret gets `is-caret-after` and the one just after it
+ * `is-caret-before`, and the buffer between it and the caret keeps its box. The class goes on the
+ * widget's own element, which CodeMirror leaves alone: a line decoration would draw the embed
+ * again (reloading a PDF or web page) each time the caret came to or left its line's edge. It runs
+ * only where the caret is shown, in the focused Live Preview editor (`revealAround`): a selection
+ * left beside an embed when the focus moves away, or in Reading view, opens no room there. It runs
+ * where CodeMirror reads the content's attributes (it adds none), each update before the caret is
+ * put in the DOM, as WebKitGTK moves a caret it is given where nothing has a box at once (Chromium
+ * only after a key press); and again after each redraw, as a viewport change found by measuring
+ * reads the attributes before it draws (the embed drawn again then gets its class before the caret).
+ */
+const besideCaret = new WeakMap<EditorView, HTMLElement[]>();
+function markCaretEmbeds(view: EditorView) {
+  const marked = besideCaret.get(view) ?? [];
+  for (const el of marked) el.classList.remove("is-caret-after", "is-caret-before");
+  marked.length = 0;
+  besideCaret.set(view, marked);
+  const decos = view.plugin(livePreviewPlugin)?.decorations;
+  if (!decos) return;
+  for (const r of revealAround(view)) {
+    if (!r.empty) continue;
+    const sides: [number, string][] = [];
+    decos.between(r.head, r.head, (from, to, d) => {
+      if (from < to && d.spec.widget) sides.push([from, to === r.head ? "is-caret-after" : from === r.head ? "is-caret-before" : ""]);
+    });
+    if (!sides.some(([, cls]) => cls)) continue;
+    const at = view.domAtPos(r.head).node;
+    const line = (at instanceof Element ? at : at.parentElement)?.closest(".cm-line");
+    for (const el of line?.querySelectorAll<HTMLElement>(":scope > .block-embed, :scope > .cm-reading-text > .block-embed") ?? []) {
+      const side = sides.find(([from]) => from === view.posAtDOM(el));
+      if (side?.[1]) { el.classList.add(side[1]); marked.push(el); }
+    }
+  }
+}
+const caretEmbeds = [
+  EditorView.contentAttributes.of((view) => (markCaretEmbeds(view), null)),
+  ViewPlugin.define(() => ({ docViewUpdate: markCaretEmbeds })),
+];
+
+export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, caretEmbeds, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];

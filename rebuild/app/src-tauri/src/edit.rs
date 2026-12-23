@@ -420,13 +420,32 @@ impl crate::vault::Vault {
         if !is_note_path(path) {
             return Ok(EditResult::refused("Not a note"));
         }
+        // The note's stats before and after the read. Windows: the entry itself, relative to its
+        // held folder (S1208 SF review r6); Linux follows the path, as before.
+        let stat = |full: &std::path::Path| -> std::io::Result<fs::Metadata> {
+            #[cfg(windows)]
+            return crate::win::metadata_no_follow(full);
+            #[cfg(not(windows))]
+            fs::metadata(full)
+        };
         for _ in 0..3 {
             let (rel, full) = match fsutil::resolve_in_vault(&self.root, path) {
                 Ok(p) => p,
                 Err(e) => return Ok(EditResult::refused(e)),
             };
-            // Atomic rename must not replace a symlink itself with a different file.
-            let md = match fs::symlink_metadata(&full) {
+            // Windows: the folders the note is in are held for the edit (S1208 SF review r4).
+            let _anchor = match fsutil::anchor(&self.root, fsutil::folder_of(&self.root, &full), false) {
+                Ok(anchor) => anchor,
+                Err(e) => return Ok(EditResult::refused(e)),
+            };
+            // Atomic rename must not replace a symlink itself with a different file. Windows reads
+            // every stat and the note itself relative to the held folder, never through a link
+            // (S1208 SF review r6); Linux as before.
+            #[cfg(windows)]
+            let entry = crate::win::metadata_no_follow(&full);
+            #[cfg(not(windows))]
+            let entry = fs::symlink_metadata(&full);
+            let md = match entry {
                 Ok(md) if md.is_file() => md,
                 Ok(_) => return Ok(EditResult::refused("Not a regular note file")),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -434,8 +453,7 @@ impl crate::vault::Vault {
                 }
                 Err(e) => return Ok(EditResult::refused(e.to_string())),
             };
-            if full
-                .canonicalize()
+            if fsutil::canonical(&full)
                 .ok()
                 .and_then(|p| fsutil::rel_of(&self.root, &p))
                 .is_none()
@@ -445,8 +463,19 @@ impl crate::vault::Vault {
             if md.len() > MAX_BYTES as u64 {
                 return Ok(EditResult::refused("Note exceeds 16 MB"));
             }
-            let file = match fs::File::open(&full) {
+            #[cfg(windows)]
+            let opened = crate::win::open_no_follow(&full, false);
+            #[cfg(not(windows))]
+            let opened = fs::File::open(&full);
+            let file = match opened {
                 Ok(file) => file,
+                Err(e) => return Ok(EditResult::refused(e.to_string())),
+            };
+            // Windows keeps no file identity or change time in `Metadata` (S1208 SF review r1):
+            // the handle read from gives them, and the path is checked against it below.
+            #[cfg(windows)]
+            let read_id = match crate::win::identity(&file) {
+                Ok(id) => id,
                 Err(e) => return Ok(EditResult::refused(e.to_string())),
             };
             let mut bytes = Vec::with_capacity(md.len() as usize);
@@ -462,11 +491,15 @@ impl crate::vault::Vault {
             };
             // Compare the post-read identity with the pre-read one too: a read spanning
             // an external truncate/replace is not a trustworthy snapshot.
-            let read_stamp = match fs::metadata(&full) {
+            let read_stamp = match stat(&full) {
                 Ok(md) => md,
                 Err(_) => continue,
             };
             if !same_file(&md, &read_stamp) {
+                continue;
+            }
+            #[cfg(windows)]
+            if !crate::win::path_has(&full, read_id) {
                 continue;
             }
             let mut prepared = edit_property(&text, edit);
@@ -483,11 +516,15 @@ impl crate::vault::Vault {
                     f(&full);
                 }
             });
-            let final_stamp = match fs::metadata(&full) {
+            let final_stamp = match stat(&full) {
                 Ok(md) => md,
                 Err(_) => continue,
             };
             if !same_file(&read_stamp, &final_stamp) {
+                continue;
+            }
+            #[cfg(windows)]
+            if !crate::win::path_has(&full, read_id) {
                 continue;
             }
             prepared.result.stamp(fsutil::mtime_ms(&final_stamp));
@@ -495,6 +532,19 @@ impl crate::vault::Vault {
                 return Ok(prepared.result);
             }
             let updated = prepared.text.as_ref().expect("done edit has text");
+            // Windows: published only while the note still holds the bytes read, through a held
+            // aside, so a version another program writes meanwhile is never replaced (S1208 SF
+            // review r2). `None`: it changed; read it again.
+            #[cfg(windows)]
+            let receipt = match fsutil::replace_if_unchanged(&full, text.as_bytes(), updated.as_bytes()) {
+                Ok(Some(receipt)) => receipt,
+                Ok(None) => continue,
+                Err(error) => {
+                    self.index.refresh_path(&self.root, &rel);
+                    return Err(error.to_string());
+                }
+            };
+            #[cfg(not(windows))]
             let receipt = match fsutil::atomic_write_durable(&full, updated.as_bytes()) {
                 Ok(receipt) => receipt,
                 // A directory-fsync error can occur after rename. Reconcile whichever
@@ -704,6 +754,40 @@ mod tests {
             .contains("external3"));
         no_temps(&dir.path);
     }
+    /// S1208 SF review r2: after the read, another program puts a version of the same length in
+    /// place and sets the modified time back, by replacing the file or by writing into it. Size
+    /// and modified time match; the identity check (Linux: inode and ctime; Windows: file index
+    /// and ChangeTime) sees it, and the edit is made on that version, which is kept.
+    #[test]
+    fn a_same_length_version_with_the_old_modified_time_is_not_overwritten() {
+        for replace in [true, false] {
+            let dir = tmp_dir(&format!("k2-same-length-{replace}"));
+            let mut vault = Vault::open(dir.path.clone()).unwrap();
+            vault.create_note("A.md", "---\nstatus: todo\n---\naaaa").unwrap();
+            let mut once = true;
+            BEFORE_STAT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |path| {
+                    if !once {
+                        return;
+                    }
+                    once = false;
+                    let mtime = fs::metadata(path).unwrap().modified().unwrap();
+                    let target = if replace { path.with_file_name("other.tmp") } else { path.to_path_buf() };
+                    fs::write(&target, "---\nstatus: todo\n---\nbbbb").unwrap();
+                    fs::OpenOptions::new().write(true).open(&target).unwrap().set_modified(mtime).unwrap();
+                    if replace {
+                        fs::rename(&target, path).unwrap();
+                    }
+                    assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), mtime);
+                }))
+            });
+            let result = vault.set_property("A.md", &edit("status: todo", "doing"), false).unwrap();
+            BEFORE_STAT.with(|h| *h.borrow_mut() = None);
+            assert_eq!(status(&result), "done");
+            assert_eq!(fs::read_to_string(dir.path.join("A.md")).unwrap(), "---\nstatus: doing\n---\nbbbb");
+        }
+    }
+
     #[test]
     fn rejects_invalid_paths_bytes_and_large_notes_without_writing() {
         let dir = tmp_dir("k2-refuse");
@@ -806,11 +890,8 @@ mod tests {
         let dir = tmp_dir("k2-sweep");
         fs::create_dir_all(dir.path.join("nested/.grove")).unwrap();
         // A dead process's temp, in atomic_write's exact name format (u32::MAX is never a live PID).
-        let old = format!(
-            "nested/.grove/.workspace.json.{}.123{}",
-            u32::MAX,
-            fsutil::TEMP_MARK
-        );
+        // Windows names its temps with this machine too (S1208 SF review r6).
+        let old = format!("nested/.grove/{}", fsutil::dead_temp("workspace.json", 123));
         fs::write(dir.path.join(&old), "old").unwrap();
         let live = format!(".note.md.{}.123{}", std::process::id(), fsutil::TEMP_MARK);
         fs::write(dir.path.join(&live), "active").unwrap();

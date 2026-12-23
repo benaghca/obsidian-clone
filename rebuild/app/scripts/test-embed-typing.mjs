@@ -236,10 +236,13 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await watchFocus();
   await press('End');
   await type(' ![[Broken.pdf');
+  // The first Escape closes the [[ menu and keeps the cell; the second leaves it.
+  await press('Escape');
   await press('Escape');
   await click('.cm-content .cm-line:last-child');
   await press('End');
-  await stillTyping(`intro\n\n| a | b |\n| --- | --- |\n| x | y ![[Broken.pdf]] |\n\nend${steady}|`, 'typed in a table cell');
+  // Leaving the edited cell re-pads the table (S1208 SS), as Tab and Enter do.
+  await stillTyping(`intro\n\n| a   | b                 |\n| --- | ----------------- |\n| x   | y ![[Broken.pdf]] |\n\nend${steady}|`, 'typed in a table cell');
   check(await count('.cm-content table .pdf-embed .pdf-embed-hold') === 1, 'typed in a table cell: Broken.pdf waits in its box inside the table');
   await reset('intro\n\n> [!note] Box\n> body\n\nend');
   check(await wait('.cm-content .callout'), 'the callout is drawn');
@@ -391,11 +394,19 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   check(await wait('.cm-content table'), 'the table is drawn');
   await click('.cm-content table tbody td:first-child');
   await press('End');
+  const cellOf = () => run(() => { const td = document.activeElement?.closest('.cm-table-cell')?.closest('td, th'); return td ? td.cellIndex : -1; });
   await type(' ![[Doc.pdf');
+  // Escape closes the [[ menu and keeps the cell (Tab would pick from the menu); Tab then goes to the next cell.
+  await press('Escape');
+  check(await cellOf() === 0, 'Escape closed the menu and left the caret in the first cell');
   await press('Tab');
+  check(await cellOf() === 1, 'Tab then moved to the second cell');
   await press('End');
   await type(' ![[Broken.pdf');
   await press('Escape');
+  check(await cellOf() === 1, 'Escape closed the second menu and left the caret in the second cell');
+  await press('Escape');
+  check(await cellOf() === -1, 'a second Escape left the cell');
   await click('.cm-content > .cm-line:last-child');
   check(await wait('.cm-content table .pdf-embed .pdf-embed-hold') && await count('.cm-content table .pdf-embed .pdf-embed-hold') === 2, 'both PDFs typed into the table wait');
   await clickOn(await showOf('Doc.pdf', '.cm-content table'));
@@ -421,7 +432,8 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   check(await wait('.cm-content table iframe[title="Remark.pdf"]') && await boxes() === 0, 'the table drawn again: Remark.pdf is in its viewer, not held');
   await clickOn('.cm-content > .cm-line:first-child');
   // ArrowRight from the end of "intro" onto Doc.pdf's line, and End: ArrowDown passes a line that is
-  // only a block-level embed (Reading view's rhythm leaves the caret no place beside it on the way).
+  // only a block-level embed (its widget buffers are hidden, in Live Preview as in Reading view, so
+  // the caret has no place beside it on the way).
   await press('End'); await press('ArrowRight'); await press('End');
   await press('Enter');
   await type('after');
@@ -442,7 +454,7 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await press('End');
   await click('.cm-content > .cm-line:last-child');
   await press('End');
-  await stillTyping(`intro\n\n| a | b |\n| --- | --- |\n| x | y ![scan](Broken.pdf 'Scan') |\n\nend${steady}|`, "![scan](Broken.pdf 'Scan') typed in a table cell");
+  await stillTyping(`intro\n\n| a   | b                            |\n| --- | ---------------------------- |\n| x   | y ![scan](Broken.pdf 'Scan') |\n\nend${steady}|`, "![scan](Broken.pdf 'Scan') typed in a table cell");
   check(await count('.cm-content table .pdf-embed .pdf-embed-hold') === 1, "![scan](Broken.pdf 'Scan') typed in a table cell: it waits in its box inside the table");
   // Pasted into a cell, then the cell left: the table paints it straight away.
   await reset('intro\n\n| a | b |\n| --- | --- |\n| x | y |\n\nend');
@@ -455,7 +467,7 @@ await withBrowser(async ({ send, run, press, click, check, open }) => {
   await press('Escape');
   await click('.cm-content > .cm-line:last-child');
   await press('End');
-  await stillTyping(`intro\n\n| a | b |\n| --- | --- |\n| x | y ![scan](Broken.pdf 'Scan') |\n\nend${steady}|`, "![scan](Broken.pdf 'Scan') pasted into a table cell");
+  await stillTyping(`intro\n\n| a   | b                            |\n| --- | ---------------------------- |\n| x   | y ![scan](Broken.pdf 'Scan') |\n\nend${steady}|`, "![scan](Broken.pdf 'Scan') pasted into a table cell");
   check(await count('.cm-content table .pdf-embed .pdf-embed-hold') === 1, "![scan](Broken.pdf 'Scan') pasted into a table cell: it waits in its box inside the table");
   // Pasted at the end of a callout's body with a paragraph after it, the caret ending outside the
   // callout: the callout paints it straight away.

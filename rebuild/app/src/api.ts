@@ -190,10 +190,20 @@ async function openExternal(url: string): Promise<void> {
 }
 
 export const api = {
-  openVault: (path: string) => call<VaultInfo>("open_vault", { path }),
+  /**
+   * A typed path is trimmed by the backend. `exact` (a folder the system's chooser answered, or a
+   * path the backend gave back) opens that folder as given, or fails: never a trimmed sibling.
+   */
+  openVault: (path: string, exact = false) => call<VaultInfo>("open_vault", exact ? { path, exact } : { path }),
   /** A new empty folder (its parent must exist). Opens it, like `openVault`. */
   createVault: (path: string) => call<VaultInfo>("create_vault", { path }),
   lastVault: () => call<VaultInfo | null>("last_vault"),
+  /**
+   * The system's own folder chooser (GTK's on Linux, the Windows shell's on Windows), over the
+   * window. The chosen folder's absolute path, or null when it was cancelled. Starts in `start`
+   * if that folder exists.
+   */
+  pickFolder: (title: string, start?: string) => call<string | null>("pick_folder", start ? { title, start } : { title }),
   listFiles: () => call<FileEntry[]>("list_files"),
   readNote: (path: string, vault?: string) => call<string>("read_note", vault !== undefined ? { path, vault } : { path }),
   /** Image, audio, video, or PDF bytes (at most 20 MB), for an embed or a file view. */
@@ -328,6 +338,22 @@ export const api = {
   allowPdfBlob: (url: string) => call<void>("allow_pdf_blob", { url }),
   /** Drop one PDF blob registration. Call this after clearing the iframe `src`. */
   releasePdfBlob: (url: string) => call<void>("release_pdf_blob", { url }),
+  /**
+   * Export to PDF's print dialog, offering `<name>.pdf`. The Linux app opens WebKitGTK's dialog
+   * on "Print to File" itself and resolves once it is cancelled or the file is written. Elsewhere
+   * `window.print()` (it returns when its dialog closes), with the note name as the page title,
+   * which Chromium and WebView2 offer as the file name.
+   */
+  printPdf: async (name: string) => {
+    if (isTauri && (await call<boolean>("print_pdf", { name }))) return;
+    const title = document.title;
+    document.title = name;
+    try {
+      window.print();
+    } finally {
+      document.title = title;
+    }
+  },
   /** "Open in new window": the note in a window of its own (the browser preview only logs; `?note=` shows that window). */
   openNoteWindow: async (path: string) => {
     // Percent-encoded in full: the backend accepts nothing else in the URL.

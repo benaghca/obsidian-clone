@@ -58,6 +58,10 @@ const GAP = [false, true].map((heading) => Decoration.widget({ widget: new GapWi
  *  as if they were not there, blank lines around them included. */
 const HIDDEN_IN_READING = new Set(["CommentBlock", "FootnoteDef"]);
 
+/** A block's id on its own line, under the block (a fence, a table, a quote): hidden in Reading view too (livePreview.ts). */
+const loneBlockId = (state: EditorState, n: SyntaxNode) =>
+  n.name === "Paragraph" && state.sliceDoc(n.from, n.from + 1) === "^" && /^\^[A-Za-z0-9-]+\s*$/.test(state.sliceDoc(n.from, n.to));
+
 /** The rhythm marks of the lines from `from` to `to` (`bodyFrom`: where the markdown starts, after the
  *  frontmatter). `marks`: "classes", every mark as a line class (rendered text); "lines", the line classes
  *  but for blocks right under another (an editor's view plugin); "gaps", only their spacer widgets (block
@@ -68,7 +72,7 @@ export function rhythm(state: EditorState, from: number, to: number, bodyFrom = 
   const doc = state.doc;
   if (bodyFrom > doc.length) return [];
   const top = syntaxTree(state).topNode;
-  const hidden = state.facet(readingMode) ? (n: SyntaxNode) => HIDDEN_IN_READING.has(n.name) : () => false;
+  const hidden = state.facet(readingMode) ? (n: SyntaxNode) => HIDDEN_IN_READING.has(n.name) || loneBlockId(state, n) : () => false;
   const lo = doc.lineAt(Math.max(from, bodyFrom)).number;
   const hi = doc.lineAt(Math.min(Math.max(to, bodyFrom), doc.length)).number;
   const out: Range<Decoration>[] = [];
@@ -138,7 +142,8 @@ export const editButton = (...before: HTMLElement[]) => h("div", { class: "embed
 /** Put the caret at a document position or pointer coordinates (including the note's margins). */
 export function editAt(view: EditorView, pos: number | { x: number; y: number }) {
   const anchor = typeof pos === "number" ? pos : view.posAtCoords(pos, false) ?? view.state.doc.length;
-  view.dispatch({ selection: { anchor }, scrollIntoView: true });
+  // A press at coordinates is a pointer selection (a table that ends the note acts on it: tableKeys).
+  view.dispatch({ selection: { anchor }, scrollIntoView: true, ...(typeof pos === "number" ? {} : { userEvent: "select.pointer" }) });
   view.focus();
 }
 

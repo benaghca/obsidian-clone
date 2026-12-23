@@ -6,14 +6,16 @@ import { registerSeal } from "./vaultRoot";
 
 let sealed = false;
 
-registerSeal(() => sealed);
+const sealChanged = registerSeal(() => sealed);
 
 export function sealWrites(): void {
   sealed = true;
+  sealChanged();
 }
 
 export function unsealWrites(): void {
   sealed = false;
+  sealChanged();
 }
 
 export function writesSealed(): boolean {
