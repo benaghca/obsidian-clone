@@ -6,12 +6,12 @@
 
 import { startCompletion } from "@codemirror/autocomplete";
 import { addCursorAbove, addCursorBelow, deleteLine, moveLineDown, moveLineUp } from "@codemirror/commands";
-import { openSearchPanel } from "@codemirror/search";
 import type { EditorView } from "@codemirror/view";
 import { api } from "./api";
 import { writeVaultNote } from "./vaultWrite";
 import type { Bookmarks } from "./bookmarks";
 import { type Command, commands } from "./commands";
+import { openFind } from "./editor/editor";
 import { writeClipboard } from "./editor/clipboard";
 import { foldAllAllowed, toggleFoldAt, unfoldEverything } from "./editor/fold";
 import { openDailyNote } from "./editorHost";
@@ -654,13 +654,13 @@ export function registerAppCommands(parts: AppParts) {
       () => parts.editorMenuAtCaret(), (focus) => hasNote() && !typingElsewhere(focus)),
     conditionalAction("editor:focus", "Focus on last note", undefined,
       () => ws.view.focus(), hasNote),
-    editorCommand("editor:open-search", "Search current file", "search", openSearchPanel, mod("f")),
+    editorCommand("editor:open-search", "Search current file", "search", openFind, mod("f")),
     {
-      ...editorCommand("editor:open-search-replace", "Search & replace in current file", "replace", openSearchPanel, mod("h")),
+      ...editorCommand("editor:open-search-replace", "Search & replace in current file", "replace", openFind, mod("h")),
       // From the find field too (Obsidian): the note's own search panel is not typing elsewhere.
       when: (focus) => canEdit(focus) || (hasNote() && ws.active.mode !== "reading" && !!(focus ?? document.activeElement)?.closest(".cm-search") && ws.view.dom.contains(focus ?? document.activeElement)),
       run: () => {
-        openSearchPanel(ws.view);
+        openFind(ws.view);
         // CodeMirror's panel has one form for both; put the caret in the replace field.
         requestAnimationFrame(() => {
           const panel = ws.view.dom.querySelector(".cm-search");

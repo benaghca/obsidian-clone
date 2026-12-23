@@ -32,7 +32,7 @@ import { merge3 } from "./editor/merge3";
 import { fileName } from "./paths";
 import { calloutHeader } from "./editor/callouts";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
-import { leaveDate } from "./editor/properties";
+import { commitPropertyDraft, leaveDate } from "./editor/properties";
 import { historyAfter } from "./editor/reloadHistory";
 import type { EditorHost } from "./editor/host";
 import { editsFrozen, freezeEdits, TRACKED_EDIT } from "./editGate";
@@ -288,6 +288,7 @@ export class NoteEditors {
 
   /** Remember where a pane's tab is in its note, and let go of the note. */
   private stash(pane: Pane) {
+    if (pane.path) commitPropertyDraft(pane.view);
     this.rememberPane(pane);
     this.releasePane(pane);
   }

@@ -41,6 +41,19 @@ export function mediaMime(path: string): string {
 }
 
 export const MEDIA_PLAY_FAIL = "This file can't be played here.";
+export const NO_PLAYER = "Audio and video can't play here. Install GStreamer's gst-plugins-good, then restart Grove.";
+
+let playable: boolean | undefined;
+/**
+ * Whether a player may be given a file. WebKitGTK plays through GStreamer, and where its audio
+ * output (`autoaudiosink`, in gst-plugins-good) is missing the first file loaded aborts the page's
+ * process: the window freezes, what was typed since the last save is lost, and the note that did it
+ * is opened again at the next start (S1208 TB). The page can't ask for that element, but WAV support
+ * is in the same package, and every other engine plays WAV. Asking loads nothing.
+ */
+export function canPlayMedia(ask: () => string = () => document.createElement("audio").canPlayType("audio/wav")): boolean {
+  return playable ??= ask() !== "";
+}
 
 /** What a failed byte read shows. A file over the cap says so; anything else is not shown. */
 export function mediaFailText(err: unknown, kind: MediaKind): string {

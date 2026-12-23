@@ -2035,3 +2035,16 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - Of the test and posttest commands, four fail, all already known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
 - A first real-app run was void: the binary was built without the `devUrl` for port 1427, so the app showed only "Could not connect". The run counted above used a rebuilt binary.
 - Screenshots the runs rewrote were restored.
+
+## Merge of main 36f4cb21 into RY (S1208 TB and TC)
+
+**Conflicts:** `package.json` and `editor/properties.ts`. `package.json` is main's list plus `test-s1208-ry.mjs`. `properties.ts` keeps both sides: RY's `leaveDate`, typed dates and kept date row, and TC's `commitPropertyDraft`, focus rule (`left`), undo on a row and names compared without case. `noteEditors.ts` and `saveBoundary.test.ts` merged by themselves and were checked by diff; the two imports from `editor/properties` are now one.
+
+**Where the two met:** when a field is left for nowhere, TC's `dispatch` gives the focus back a moment later, because its redraw removed the field. RY keeps a date field's row through its own write, so there it took the focus back into a date just left, perhaps with the pane showing another note by then (`leaveDate`). `dispatch` no longer does that while the date field being written is still on the page.
+- **New check in `test-s1208-ry.mjs`:** a date left for nowhere is written and stays left. Without the guard it fails (the focus is back in the field).
+
+**Full run on the merged tree:** tsc passes, `test-s1208-ry.mjs` passes (52 checks), `real-app-date.sh` passes (133 checks, `/tmp/grove-s1208-ry-app.P8zSkH`, binary rebuilt for main's `search.rs`), and main's `test-s1208-tb.mjs` and `test-s1208-tc.mjs` pass.
+- **`vitest run`:** 155 files, 2561 tests. The first run had one failure: `bases/edge.test.ts` sorted 10,000 rows in 50.2 ms against its 50 ms ceiling (also seen under r37; this merge doesn't touch that code). The second whole run, in the chain, passed.
+- Of the 152 test and posttest commands, four fail, all already known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
+- The earlier rounds' mutants were not rerun on the merged source.
+- Screenshots the runs rewrote were restored.

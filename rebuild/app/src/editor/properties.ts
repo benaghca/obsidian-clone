@@ -22,7 +22,7 @@
 // values, the vault's tags).
 
 import { Facet, Prec, StateEffect, StateField, type EditorState, type Range } from "@codemirror/state";
-import { Decoration, type DecorationSet, EditorView, keymap, ViewPlugin, WidgetType } from "@codemirror/view";
+import { Decoration, type DecorationSet, EditorView, keymap, runScopeHandlers, ViewPlugin, WidgetType } from "@codemirror/view";
 import { confirmDialog } from "../shell/confirm";
 import { h, keyButton } from "../shell/dom";
 import { dateGlyph, icon } from "../shell/icons";
@@ -42,8 +42,11 @@ import {
   removeProperty,
   renameKey,
   replaceLines,
+  sameName,
   setValue,
   STORED_TYPES,
+  withItem,
+  withoutItem,
 } from "./frontmatter";
 import { editorHost, type PropertyHost } from "./host";
 import { readingMode } from "./render";
@@ -182,6 +185,17 @@ export function leaveDate(view?: EditorView) {
   if (el instanceof HTMLInputElement && dateViews.has(el) && (!view || dateViews.get(el) === view)) el.blur();
 }
 
+/**
+ * `view` is about to show another note: a property still being typed for this one (in its block or
+ * the File properties view) is written first, as leaving its field does. The swap takes the field
+ * off the page, and what was typed in it was lost.
+ */
+export function commitPropertyDraft(view: EditorView) {
+  const field = globalThis.document?.activeElement as HTMLElement | null | undefined;
+  const block = field?.closest?.<HTMLElement>(".properties");
+  if (block && blocks.get(block)?.view === view) field!.blur();
+}
+
 /** The File properties view's rows: `view`'s note's properties, as its block shows them but without the heading (`render` again when they change). */
 export function propertyRows(view: EditorView): { el: HTMLElement; render(): void } {
   const block = new Block(view, false);
@@ -238,12 +252,14 @@ class Block {
   private focusNext: FocusAt | null = null;
   /** The date field whose own value is being written (render keeps its row). */
   private writing: HTMLInputElement | null = null;
+  /** Set while a field here is being left (its blur writes what was typed): where the focus goes, if known. */
+  private left: { to: HTMLElement | null } | null = null;
   /** Values shown in their chosen type after "Display as ...?" (that type, by name). */
   private readonly updated = new Map<string, PropertyType>();
 
   /** `heading`: the "Properties" heading that folds it (the File properties view has none). */
   constructor(
-    private readonly view: EditorView,
+    readonly view: EditorView,
     heading = true,
   ) {
     this.rows = h("div", { class: "properties-rows" });
@@ -261,13 +277,26 @@ class Block {
     // whole note and the next keys would land in its body.
     this.el.addEventListener("keydown", (e) => {
       const t = e.target as HTMLElement;
-      if (e.key.toLowerCase() !== "a" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+      const key = e.key.toLowerCase();
+      // Undo and redo on a row, a checkbox or a list's empty new-item field are the note's (a field being typed in has its own).
+      const typing = t instanceof HTMLInputElement ? t.type !== "checkbox" : t.isContentEditable && !(t.dataset.part === "add" && !t.textContent);
+      if ((key === "z" || key === "y") && (e.ctrlKey || e.metaKey) && !typing) {
+        if (runScopeHandlers(this.view, e, "editor")) e.preventDefault();
+        return;
+      }
+      if (key !== "a" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
       if (t instanceof HTMLInputElement) t.select();
       else if (t.isContentEditable) getSelection()?.selectAllChildren(t);
       else return;
       e.preventDefault();
       e.stopPropagation();
     });
+    // Before the field's own listeners, which write what was typed. A number or date field being left tells
+    // of its change first, when it no longer has the focus but where that goes isn't known. The window losing
+    // focus is not a leave: the field, or its redrawn row, has it again on return.
+    this.el.addEventListener("blur", (e) => (this.left = document.hasFocus() ? { to: e.relatedTarget as HTMLElement | null } : null), true);
+    this.el.addEventListener("change", (e) => e.target !== document.activeElement && (this.left = { to: null }), true);
+    this.el.addEventListener("focusout", () => (this.left = null));
     blocks.set(this.el, this);
   }
 
@@ -295,8 +324,8 @@ class Block {
 
   /** Suggestions for a name field: the vault's names the note doesn't have yet, with their types' icons. */
   private names = async (): Promise<SuggestItem[]> => {
-    const own = new Set(this.fm?.props?.map((p) => p.key));
-    return ((await this.vault?.names()) ?? []).filter((n) => !own.has(n.key)).map((n) => ({ text: n.key, icon: TYPE_ICONS[n.type] }));
+    const own = new Set(this.fm?.props?.map((p) => p.key.toLowerCase()));
+    return ((await this.vault?.names()) ?? []).filter((n) => !own.has(n.key.toLowerCase())).map((n) => ({ text: n.key, icon: TYPE_ICONS[n.type] }));
   };
 
   /** Suggestions for a value: what the name has elsewhere in the vault (less what is there already). */
@@ -305,10 +334,24 @@ class Block {
     return ((await this.vault?.values(key)) ?? []).filter((v) => !skip.has(v.toLowerCase())).map((text) => ({ text }));
   };
 
+  /**
+   * Write a change, then focus `focus`. Not when the change comes from leaving a field: the focus is
+   * then on its way to what was clicked, tabbed to or opened (the quick switcher), and taking it back
+   * would send the next keys here. When that was a part of the row redrawn just now (Enter goes from a
+   * value to its row), the same part of the new row has it; when it ended up nowhere, `focus` does.
+   * A date field's own write keeps its row (render), so a date left for nowhere stays left: the pane
+   * may be about to show another note (leaveDate).
+   */
   private dispatch(change: Change, focus: FocusAt | null) {
-    this.focusNext = focus;
+    const left = this.left;
+    this.left = null;
+    this.focusNext = left ? null : focus;
     this.view.dispatch({ changes: change, userEvent: "input.property" });
     this.focusNext = null;
+    if (!focus || !left) return;
+    if (left.to) {
+      if (!left.to.isConnected) this.focus({ key: focus.key, part: left.to.dataset.part ?? "row" });
+    } else if (!this.writing?.isConnected) setTimeout(() => (!document.activeElement || document.activeElement === document.body) && this.focus(focus));
   }
 
   /** Draw the rows for the note's frontmatter now, keeping the ones that didn't change (and their focus). */
@@ -359,8 +402,8 @@ class Block {
     this.el.classList.remove("is-collapsed");
     folded.delete(this.view);
     const fm = this.fm;
-    const existing = fm?.props?.find((p) => p.key === "aliases");
-    if (existing) this.focus({ key: "aliases", part: "add" });
+    const existing = fm?.props?.find((p) => sameName(p.key, "aliases"));
+    if (existing) this.focus({ key: existing.key, part: "add" });
     else this.dispatch(addProperty(fm, "aliases", "aliases", []), { key: "aliases", part: "add" });
   }
 
@@ -374,11 +417,11 @@ class Block {
         this.pending = null;
         row?.remove();
         const fm = this.fm;
-        const existing = fm?.props?.find((p) => p.key === key);
+        const existing = fm?.props?.find((p) => sameName(p.key, key));
         if (!key) {
           if (!fm) this.view.dispatch({ effects: showEmpty.of(false) });
           this.render();
-        } else if (existing) this.focus({ key, part: "value" });
+        } else if (existing) this.focus({ key: existing.key, part: "value" });
         else this.dispatch(addProperty(fm, key), { key, part: "value" });
       });
       this.pending = h("div", { class: "property is-new", "data-key": "" }, h("div", { class: "property-key" }, h("span", { class: "property-icon" }, icon(TYPE_ICONS.text)), input), h("div", { class: "property-value" }));
@@ -412,7 +455,7 @@ class Block {
     iconEl.addEventListener("click", () => showMenu(this.menu(p), iconEl));
     const input = keyInput(key, this.names, (next) => {
       const at = this.current(key);
-      if (!at || !next || next === key || this.fm?.props?.some((q) => q.key === next)) input.value = key;
+      if (!at || !next || next === key || at.fm.props!.some((q) => q !== at.p && sameName(q.key, next))) input.value = key;
       else this.dispatch(renameKey(at.fm, at.p, next), { key: next, part: "value" });
     });
     // A value that doesn't fit the type chosen for its name: Obsidian's warning, which offers to show it in that type.
@@ -498,7 +541,7 @@ class Block {
     const added: string[] = [];
     for (const p of pasted) {
       const own = lines.slice(p.line, p.line + p.count).join("\n");
-      const old = fm?.props?.find((q) => q.key === p.key);
+      const old = fm?.props?.find((q) => sameName(q.key, p.key));
       if (old) changes.push(replaceLines(fm!, old, own));
       else added.push(own);
     }
@@ -596,14 +639,14 @@ class Block {
       const label = h("span", { class: link ? "property-link" : undefined }, link ? (link[2] ?? link[1]) : item);
       if (link) label.addEventListener("click", (e) => host?.openLink(link[1].trim(), e.ctrlKey || e.metaKey ? "tab" : false, this.view));
       const remove = h("span", { class: "property-pill-remove", "aria-label": "Remove" }, icon("x"));
-      remove.addEventListener("click", () => set(items.filter((_, k) => k !== i), "add"));
+      remove.addEventListener("click", () => set(withoutItem(items, i), "add"));
       box.append(h("span", { class: `property-pill${type === "tags" ? " is-tag" : ""}` }, label, remove));
     });
     const commit = () => {
       let item = add.textContent!.trim();
       if (type === "tags") item = item.replace(/^#/, "");
       add.textContent = "";
-      if (item) set([...items, item], "add");
+      if (item) set(withItem(items, item), "add");
     };
     const add = editable("", () => {}, () => {}, () => this.values(key, items), (item) => {
       add.textContent = item.text;
@@ -614,7 +657,7 @@ class Block {
       if (e.key === "Enter" || e.key === ",") {
         e.preventDefault();
         commit();
-      } else if (e.key === "Backspace" && !add.textContent && items.length) set(items.slice(0, -1), "add");
+      } else if (e.key === "Backspace" && !add.textContent && items.length) set(withoutItem(items, items.length - 1), "add");
     });
     add.addEventListener("blur", commit);
     box.append(add);

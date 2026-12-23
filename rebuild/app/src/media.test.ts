@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MEDIA_PLAY_FAIL, mediaBytesMatch, mediaFailText, mediaKind, mediaMime } from "./media";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -59,4 +59,10 @@ describe("media files", () => {
     expect(mediaFailText("not a media file: clip.mp3", "audio")).toBe("This file can't be shown.");
     expect(MEDIA_PLAY_FAIL).toBe("This file can't be played here.");
   });
+});
+
+it("a player is offered only where WAV plays: elsewhere WebKitGTK's page would abort (S1208 TB)", async () => {
+  const fresh = async () => { vi.resetModules(); return (await import("./media")).canPlayMedia; };
+  expect((await fresh())(() => "")).toBe(false);
+  expect((await fresh())(() => "maybe")).toBe(true);
 });

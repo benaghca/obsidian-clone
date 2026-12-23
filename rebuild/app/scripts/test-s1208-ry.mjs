@@ -101,6 +101,17 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
   const left = await run(() => document.activeElement?.classList.contains('property') ? document.activeElement.dataset.key : document.activeElement?.tagName);
   check((await saved('RY enter.md', 'due', '2026-11-02')) === '2026-11-02' && left === 'due', `Enter keeps the typed month and leaves the field for its row (saved ${await read('RY enter.md', 'due')}, focus ${left})`);
 
+  // Left with nowhere to go, as before the pane shows another note: the date is written and doesn't take the focus back
+  // (merge with S1208 TC, whose block gives the focus back when a redraw removed the field; this row isn't redrawn).
+  await open('RY left.md', 'due: 2026-12-02');
+  at = await parts(field('date'));
+  await tap(at.month);
+  await type('11');
+  await run(() => document.activeElement.blur());
+  await sleep(150);
+  const nowhere = await run(() => document.activeElement?.tagName);
+  check((await saved('RY left.md', 'due', '2026-11-02')) === '2026-11-02' && nowhere === 'BODY', `a date left for nowhere is written and stays left (saved ${await read('RY left.md', 'due')}, focus ${nowhere})`);
+
   await open('RY cleared.md', 'due: 2026-12-02');
   at = await parts(field('date'));
   await tap(at.month);

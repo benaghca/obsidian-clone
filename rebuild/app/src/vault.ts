@@ -568,6 +568,11 @@ export class Vault {
     return this.notePaths.has(path);
   }
 
+  /** Whether `path` is a file (a note, board, picture...) in the current file list. */
+  hasFile(path: string): boolean {
+    return this.entry(path)?.is_dir === false;
+  }
+
   isFolder(path: string) {
     return this.entry(path)?.is_dir === true;
   }

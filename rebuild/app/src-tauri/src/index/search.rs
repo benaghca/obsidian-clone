@@ -2680,6 +2680,24 @@ code alpha
         assert_eq!(shown["N.md"].iter().map(|l| l.line).collect::<Vec<_>>(), vec![1, 2]);
     }
 
+    /// The search view reads a pattern itself to say it is not valid (searchQuery.ts `brokenRegex`). Same lists as
+    /// searchSyntax.test.ts, S1208 TC review r2.
+    #[test]
+    fn the_patterns_searchsyntax_test_calls_broken_are() {
+        for source in [
+            "(?i)alpha", "(?i:alpha)", "(?P<name>a)", "a**", "a{2}{3}", "^*a", r"\b+a", "()*", "a|", "[](]", "[^](]", "[[(]", "[(*]",
+            r"\[\(\)", "(?x) a # (",
+        ] {
+            assert_eq!(regex_status(source, "i"), RegexStatus::Ready, "{source}");
+        }
+        for source in ["[", "[a", "[^]", "[]", "(", "(a", "a)", "((a)", "*a", "a|*", "(+a)", "(?:?a)", "(a[)]"] {
+            assert_eq!(regex_status(source, "i"), RegexStatus::Invalid, "{source}");
+        }
+        assert_eq!(regex_status("[a[(]b)]", "u"), RegexStatus::Ready);
+        assert_eq!(regex_status("[a[b]", "u"), RegexStatus::Invalid);
+        assert_eq!(Index::from_notes(&[("N.md", "ALPHA\n")]).search_notes("/(?i)alpha/", true).len(), 1);
+    }
+
     #[test]
     fn highlights_use_utf16_columns_and_a_linear_matcher() {
         let accent = Index::from_notes(&[("N.md", "é c\n")]);
