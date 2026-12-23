@@ -48,10 +48,12 @@ function scalar(raw: string): Yaml {
 /** A `key: |-` or `- >` line: the block scalar it opens (what Obsidian writes for a formula of several lines). */
 const BLOCK = /(?:^-|:)\s+([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?$/;
 const depthOf = (row: string) => row.length - row.trimStart().length;
+/** How far past its dash an item's inline key starts (`-   name: x`: 4), where its mapping's other keys go too; 0 if none does. */
+const inlineKey = (body: string) => { const dash = /^-\s+/.exec(body)?.[0].length ?? 0; return dash && boundary(body.slice(dash), ":") >= 0 ? dash : 0; };
 /** The block scalar a line opens, if one: its header, and the column of its key. Its text is every line under it deeper than that, blank ones included. */
 function blockAt(body: string, indent: number) {
   const header = BLOCK.exec(body);
-  return header && { header, key: indent + (/^-\s+./.test(body) && body.includes(":") ? /^-\s+/.exec(body)![0].length : 0) };
+  return header && { header, key: indent + inlineKey(body) };
 }
 /** A line without its comment. */
 const uncommented = (raw: string) => { const comment = boundary(raw, "#"); return (comment < 0 ? raw : raw.slice(0, comment)).trimEnd(); };
@@ -118,8 +120,9 @@ export function readYaml(source: string): Record<string, Yaml> {
       body = body.slice(0, block.index + block[0].search(/[|>]/)) + JSON.stringify(blockScalar(rows, width, block[1] === ">", block[2] ?? block[5] ?? ""));
     }
     // A list's inline mapping starts at the same indentation as its following keys.
-    if (/^-\s+/.test(body) && boundary(body.slice(2), ":") >= 0) {
-      lines.push({ indent, text: "-", line }, { indent: indent + 2, text: body.slice(2).trimStart(), line });
+    const inline = inlineKey(body);
+    if (inline) {
+      lines.push({ indent, text: "-", line }, { indent: indent + inline, text: body.slice(inline), line });
     } else lines.push({ indent, text: body, line });
   }
   let at = 0;

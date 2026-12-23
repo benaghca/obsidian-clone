@@ -120,13 +120,13 @@ export function createOutgoingView(ws: Workspace): SideView {
     if (key === shownUnlinked) return;
     shownUnlinked = key;
     unlinked.body.replaceChildren();
-    pagedRows(unlinked.body, mentions, card, PAGE);
+    pagedRows(unlinked.body, mentions, (m) => card(m, path!), PAGE);
     if (!mentions.length) unlinked.body.append(h("div", { class: "search-empty-state" }, path ? "No unlinked mentions found." : "No file is open."));
     unlinked.count.textContent = mentions.length ? mentions.length.toLocaleString() : "";
   }
 
-  /** One mention: the line with the name highlighted (click to go there), and a button that links it. */
-  function card(m: UnlinkedMention) {
+  /** One mention in the note at `source`: the line with the name highlighted (click to go there), and a button that links it. */
+  function card(m: UnlinkedMention, source: string) {
     const button = h(
       "div",
       {
@@ -134,7 +134,7 @@ export function createOutgoingView(ws: Workspace): SideView {
         title: `Link to ${noteName(m.path)}`,
         onclick: (e: MouseEvent) => {
           e.stopPropagation();
-          linkMention(m);
+          linkMention(m, source);
         },
       },
       icon("link", 14),
@@ -144,10 +144,7 @@ export function createOutgoingView(ws: Workspace): SideView {
       "div",
       {
         class: "search-result-file-match unlinked-mention",
-        onclick: () => {
-          const path = ws.active.path;
-          if (path) void ws.open(path, { line: m.line, ch: [m.from, m.to] });
-        },
+        onclick: () => void ws.open(source, { line: m.line, ch: [m.from, m.to] }),
       },
       h(
         "div",
@@ -158,15 +155,22 @@ export function createOutgoingView(ws: Workspace): SideView {
     );
   }
 
-  /** Turn a mention into a link (as the link settings write them) in the open note, if the line still reads the same. */
-  function linkMention(m: UnlinkedMention) {
+  /**
+   * Turn a mention into a link (as the link settings write them), if its note is still the open one and the
+   * mention still one there: the rows stay while the next ones are worked out, and by then the same line may be code.
+   */
+  function linkMention(m: UnlinkedMention, source: string) {
+    if (ws.active.path !== source) return schedule(0);
     const view = ws.view;
     const doc = view.state.doc;
-    if (m.line > doc.lines) return schedule(0);
+    const note = doc.toString();
+    const now: UnlinkedMention[] = [];
+    const scan = scanUnlinked(note, [m], source, now);
+    while (!scan.next().done);
+    if (!now.some((n) => n.line === m.line && n.from === m.from && n.to === m.to && n.text === m.text)) return schedule(0);
     const line = doc.line(m.line);
-    if (line.text !== m.text) return schedule(0);
     const text = m.text.slice(m.from, m.to);
-    const insert = linkAt(doc.toString(), line.from + m.from, ws.linkTo(m.path, ws.active.path, text));
+    const insert = linkAt(note, line.from + m.from, ws.linkTo(m.path, ws.active.path, text));
     view.dispatch({ changes: { from: line.from + m.from, to: line.from + m.to, insert }, userEvent: "input.link" });
     schedule(0);
   }

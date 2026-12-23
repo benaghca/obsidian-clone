@@ -136,32 +136,40 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   check(await wait(() => run(() => document.querySelectorAll('.cm-foldPlaceholder').length === 1 && !document.body.classList.contains('is-printing')), 1000), 'which is folded again after');
   await mode('live');
 
-  // Chromium prints the held export, with headings all down its pages. Without the rule some end a page alone.
+  // Chromium prints the held export of a note with headings all down its pages: with the rule, and without it as the control.
   const parts = Array.from({ length: 70 }, (_, i) => i + 1);
-  await open('TD/Print.md', parts.map(i => `## Heading ${i} of it\n\nUnder ${i} of it. ${'Words to fill lines. '.repeat(i % 7 * 5)}\n`).join('\n'), 300);
-  await run(async () => { const { api } = await import('/src/api.ts'); window.holding = false; api.printPdf = () => new Promise(done => { window.release = done; window.holding = true; }); });
-  await run(() => grove.run('workspace:export-pdf'));
-  check(await wait(() => run(() => window.holding), 3000), 'the export reaches the print');
-  // What the editor has drawn for the print, read right after CodeMirror's own listener. Not read from the PDF: Chromium
-  // counts the pages before that listener runs and leaves out what comes after them, with or without the rule.
-  await run(() => { window.drawn = []; matchMedia('print').addEventListener('change', e => { if (e.matches) window.drawn.push(document.querySelector('.print-target .cm-content').textContent); }); });
-  const stranded = async () => {
+  const sections = parts.map(i => `## Heading ${i} of it\n\nUnder ${i} of it. ${'Words to fill lines. '.repeat(i % 7 * 5)}\n`).join('\n');
+  await run(async () => { const { api } = await import('/src/api.ts'); api.printPdf = () => new Promise(done => { window.release = done; window.holding = true; }); });
+  const print = async () => {
     const pages = (await pdfTextInChild(Buffer.from((await send('Page.printToPDF', { printBackground: true })).data, 'base64'), 20000)).pages.map(squash);
     const page = text => pages.findIndex(p => p.includes(squash(text)));
-    const at = parts.map(i => [page(`Heading ${i} of it`), page(`Under ${i} of it.`)]);
-    return { pages: pages.length, seen: at.filter(p => p[0] >= 0 && p[1] >= 0).length, alone: parts.filter((_, i) => at[i][0] >= 0 && at[i][1] >= 0 && at[i][0] !== at[i][1]) };
+    const at = parts.map(i => [i, page(`Heading ${i} of it`), page(`Under ${i} of it.`)]);
+    const seen = at.filter(([, h, t]) => h >= 0 && t >= 0);
+    return { pages: pages.length, lost: parts.filter(i => !seen.some(([n]) => n === i)), alone: seen.filter(([, h, t]) => h !== t).map(([i]) => i) };
   };
-  const kept = await stranded();
-  await run(() => document.head.append(Object.assign(document.createElement('style'), { id: 'td-no-room', textContent: '.print-target .cm-h { break-inside: auto !important; } .print-target .cm-h::after { display: none !important; }' })));
-  const drawn = await run(() => window.drawn[0] ?? '');
-  const undrawn = parts.filter(i => !drawn.includes(`Under ${i} of it.`));
-  const loose = await stranded();
-  await run(() => { document.getElementById('td-no-room').remove(); window.release(); });
-  check(loose.seen > 40 && loose.alone.length > 0, `without the rule this note leaves headings at the foot of a page (${JSON.stringify(loose)})`);
-  check(undrawn.length === 0, `a note with many headings is drawn to its end for the print (${undrawn.length} of ${parts.length} sections missing)`);
-  check(kept.seen > 40 && kept.alone.length === 0, `a printed heading is on the page of the text under it (${JSON.stringify(kept)})`);
-  check(await wait(() => run(() => !document.body.classList.contains('is-printing')), 2000), 'and the export ends');
-  await mode('live');
+  const exported = async (path, rule) => {
+    await open(path, sections, 300);
+    if (!rule) await run(() => document.head.append(Object.assign(document.createElement('style'), { id: 'td-no-room', textContent: '.print-target .cm-h { break-inside: auto !important; } .print-target .cm-h::after { display: none !important; }' })));
+    await run(() => { window.holding = false; });
+    await run(() => grove.run('workspace:export-pdf'));
+    check(await wait(() => run(() => window.holding), 3000), `the export ${rule ? 'with' : 'without'} the rule reaches the print`);
+    // What the editor has drawn for the print, read right after CodeMirror's own listener.
+    await run(() => { window.drawn = []; matchMedia('print').addEventListener('change', e => { if (e.matches) window.drawn.push(document.querySelector('.print-target .cm-content')?.textContent ?? ''); }); });
+    // Chromium counts the pages before that listener runs and leaves out what comes after them: only the second has every page.
+    const first = await print(), drawn = await run(() => window.drawn[0] ?? ''), whole = await print();
+    await run(() => { document.getElementById('td-no-room')?.remove(); window.release(); });
+    check(await wait(() => run(() => !document.body.classList.contains('is-printing')), 2000), 'and ends');
+    await mode('live');
+    return { first, whole, undrawn: parts.filter(i => !drawn.includes(`Under ${i} of it.`)) };
+  };
+  const kept = await exported('TD/Print.md', true), loose = await exported('TD/Print control.md', false);
+  check(loose.whole.alone.length > 0, `without the rule this note leaves headings at the foot of a page (${JSON.stringify(loose)})`);
+  check(kept.undrawn.length === 0, `a note with many headings is drawn to its end for the print (${kept.undrawn.length} of ${parts.length} sections missing)`);
+  check(!kept.first.alone.length && !kept.whole.alone.length, `a printed heading is on the page of the text under it (${JSON.stringify(kept)})`);
+  // The same pages, but a heading that moves on with its text takes room: the rule's last sections go past the cut sooner.
+  check(kept.first.pages === loose.first.pages, `Chromium cuts both first PDFs at the same page (${kept.first.pages} and ${loose.first.pages})`);
+  const more = kept.whole.lost.filter(i => !loose.whole.lost.includes(i));
+  check(!more.length && loose.whole.lost.length === 0, `the PDF has every section the control has, all ${parts.length} (${JSON.stringify(more)} lost)`);
 
   // ---- 7. Links and mentions.
   await add({ 'TD/Alias note.md': '---\naliases: [Quokka]\n---\nBody.\n', 'TD/Says.md': '---\nabout: Quokka\n---\nA quokka here.\n' });
@@ -243,7 +251,7 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
 
   // In a table the link's pipe is escaped, in a closed note and an open one; a name inside a link's destination is not a mention.
   const table = who => `| a | b |\n|---|---|\n| ${who} | keep |\n`, cellLink = '[[Alias note\\|quokka]]';
-  const inLinks = '[plan](Plan_(draft)-Quokka.md) [plan [v2]](Plan_(draft)-Quokka.md) [plan](Plan_\\(draft\\)-Quokka.md)';
+  const inLinks = '[plan](Plan_(draft)-Quokka.md) [plan [v2]](Plan_(draft)-Quokka.md) [plan](Plan_\\(draft\\)-Quokka.md) [plan [v2]](Plan_(draft)-Quokka.md "A \\"draft\\"")';
   await add({ 'TD/Shut table.md': table('shut quokka'), 'TD/Open table.md': table('open quokka'), 'TD/In links.md': `${inLinks}\n\nOutside quokka ${inLinks}\n` });
   await run(async () => { await ws.open('TD/Open table.md', { where: 'tab' }); ws.activate(window.aliasTab); });
   const hasRow = text => wait(async () => (await mentions()).some(t => t.includes(text)), 5000);
@@ -279,6 +287,49 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   check((await linkButtons()).length === 1, `Outgoing links offers only the name outside them (${JSON.stringify(await linkButtons())})`);
   await click('.unlinked-mention-link');
   check(await wait(async () => await saved('TD/Out links.md') === `${inLinks} and ${linked}\n`, 4000), `and its Link button leaves them too (${JSON.stringify(await saved('TD/Out links.md'))})`);
+
+  const titled = '[plan [v2]](Plan_(draft)-Quokka.md "A \\"draft\\"")';
+  await open('TD/Titled.md', `${titled} and quokka\n`, 200);
+  await wait(async () => (await linkButtons()).length === 1 && (await linkButtons())[0].includes('and quokka') && (await outgoing()).length === 1, 3000);
+  check((await outgoing()).join() === 'Plan_(draft)-Quokka', `Outgoing links lists a link whose title has quotes in it (${JSON.stringify(await outgoing())})`);
+  await click('.unlinked-mention-link');
+  check(await wait(async () => await saved('TD/Titled.md') === `${titled} and ${linked}\n`, 4000), `and Link leaves it as it is (${JSON.stringify(await saved('TD/Titled.md'))})`);
+
+  // The rows stay while the next note's are worked out: Link on one of them changes neither note.
+  const first = 'Top\nThat quokka here\nEnd\n', second = '```\nThat quokka here\n```\n';
+  await add({ 'TD/Row two.md': second });
+  await open('TD/Row one.md', first, 200);
+  const rowShown = () => wait(async () => (await linkButtons()).join() === 'That quokka here', 3000);
+  check(await rowShown(), 'a note has one mention');
+  const hold = () => run(async () => {
+    const { propertyIndex } = await import('/src/shell/propertyIndex.ts');
+    const index = propertyIndex(ws), real = index.aliases, held = [];
+    window.asked = 0;
+    index.aliases = () => new Promise(done => { window.asked++; held.push(done); });
+    window.answer = () => { index.aliases = real; for (const done of held) done(real()); };
+  });
+  await hold();
+  await run(() => ws.open('TD/Row two.md'));
+  check(await wait(() => run(() => ws.active.path === 'TD/Row two.md' && window.asked > 0), 2000) && await rowShown(), 'its row is still there while the next note looks the aliases up');
+  await click('.unlinked-mention-link'); await sleep(300);
+  check(await doc() === second, `Link on it leaves the note now open alone (${JSON.stringify(await doc())})`);
+  await run(() => window.answer());
+  check(await wait(async () => (await linkButtons()).length === 0, 3000), 'and the row goes');
+  await sleep(2500);
+  check(await saved('TD/Row one.md') === first && await saved('TD/Row two.md') === second, 'both files are as they were');
+  // The same in one note, when the line above makes the mention's line code; an edit that does not still links.
+  await run(() => ws.open('TD/Row one.md'));
+  check(await rowShown(), 'back in the first note its mention is there');
+  await hold();
+  const type = (from, to, insert) => run((from, to, insert) => ws.view.dispatch({ changes: { from, to, insert } }), from, to, insert);
+  await type(0, 3, '```');
+  await click('.unlinked-mention-link'); await sleep(300);
+  check(await doc() === first.replace('Top', '```'), `Link does nothing once the line is in a code block (${JSON.stringify(await doc())})`);
+  await type(0, 3, 'Tip');
+  await click('.unlinked-mention-link');
+  const tipped = first.replace('Top', 'Tip').replace('quokka', linked);
+  check(await wait(async () => await saved('TD/Row one.md') === tipped, 4000), `and links when it is text again (${JSON.stringify(await saved('TD/Row one.md'))})`);
+  await run(() => window.answer());
 
   // A Markdown link to a name with parentheses, plain or escaped, opens that note.
   await add({ 'TD/Plan_(draft).md': 'The plan.\n' });

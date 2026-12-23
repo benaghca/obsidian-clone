@@ -123,5 +123,7 @@ test("a Markdown link's destination keeps its parentheses, in pairs or escaped (
   // Review r3: a label's brackets too, and an image as a link's label.
   expect(of("[plan [v2]](Plan_(draft).md) [a [b [c]] \\] d](Deep.md) and [x](X.md)")).toEqual(["Plan_(draft).md", "Deep.md", "X.md"]);
   expect(of("[![shown](a.md)](Note.md) [one [two](Two.md) three](Three.md) [open [a](A.md)")).toEqual(["a.md", "Note.md", "Two.md", "A.md"]);
+  // Review r4: a title's own quotes escaped, and one in parentheses.
+  expect(of(String.raw`[plan [v2]](Plan_(draft).md "A \"draft\"") [b](B.md 'it\'s') [c](C.md (a \) title)) [d](D.md "a \\") [e](E.md "open\")`)).toEqual(["Plan_(draft).md", "B.md", "C.md", "D.md"]);
   expect(of("[empty]() [none](<>) [cut](Cut")).toEqual([]);
 });

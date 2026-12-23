@@ -109,3 +109,36 @@ it("replaces a top-level block that ends in a block scalar of # lines", () => {
   expect(out).toContain("\n# kept\nviews:\n");
   expect(readYaml(out).properties).toEqual({ "note.a": { displayName: "B" } });
 });
+
+// S1208 TD review r4: a view's keys are where the one on its dash's line is, however far that is.
+it.each([
+  ["a block scalar", "views:\n-   name: |-\n      #Inbox\n", "#Inbox", 4],
+  ["an indented list", "views:\n  -   name: One\n      type: table\n  - name: Two\n", "One", 6],
+  ["CRLF, and a comment under it", "views:\r\n-  name: One\r\n# kept\r\n", "One", 3],
+])("edits a view with more space after its dash: %s", (_, source, name, column) => {
+  const views = (text: string) => readYaml(text).views as Record<string, unknown>[];
+  const before = views(source), eol = source.includes("\r\n") ? "\r\n" : "\n", pad = " ".repeat(column);
+  expect(before[0].name).toBe(name);
+  const groupBy = { property: "note.rating", direction: "ASC" }, sort = [{ property: "file.name", direction: "ASC" as const }];
+  const renamed = writeView(source, "name", "New");
+  expect(views(renamed)).toEqual([{ ...before[0], name: "New" }, ...before.slice(1)]);
+  expect(renamed.split(eol)[1]).toBe(source.split(eol)[1].slice(0, column) + "name: New");
+  for (const [out, change, first] of [
+    [writeView(source, "sort", sort), { sort }, "sort:"],
+    [writeViewSetting(source, "groupBy", groupBy), { groupBy }, "groupBy:"],
+  ] as const) {
+    expect(views(out)).toEqual([{ ...before[0], ...change }, ...before.slice(1)]);
+    expect(out.split(eol)).toContain(pad + first);
+  }
+  // On the dash's line, what groups.ts writes is replaced and removed there too.
+  const grouped = "views:\n-   groupBy:\n      property: note.a\n      direction: ASC\n    name: One\n";
+  expect(writeViewSetting(grouped, "groupBy", groupBy)).toBe(grouped.replace("note.a", "note.rating"));
+  expect(views(writeViewSetting(grouped, "groupBy", undefined))).toEqual([{ name: "One" }]);
+});
+
+it("takes a comment on a view's dash for no key", () => {
+  const source = "views:\n- # name: x\n   type: table\n";
+  const out = writeView(source, "name", "New");
+  expect(out).toBe(source + "   name: New\n");
+  expect(readYaml(out).views).toEqual([{ type: "table", name: "New" }]);
+});

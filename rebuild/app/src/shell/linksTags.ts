@@ -23,8 +23,8 @@ function withoutInlineCode(line: string): string {
   return parts.join("");
 }
 
-/** What may follow a [markdown](link)'s destination: a title or none, then the end. */
-const MD_LINK_END = /(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/y;
+/** What may follow a [markdown](link)'s destination: a title (its own quotes escaped) or none, then the end. */
+const MD_LINK_END = /(?:\s+(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^()\\\n])*\)))?\s*\)/y;
 
 /** The destination written from `start`, after a link's "(", and where the link ends; null if that is no link. */
 function destinationAt(line: string, start: number): { dest: string; to: number } | null {

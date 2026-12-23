@@ -25,6 +25,10 @@ test("a Markdown link whose destination has parentheses is a link to its end (S1
     const line = `[${label}](Plan_(draft)-Quokka.md) and Quokka`;
     expect(mentionSpans(line, "Quokka")).toEqual([{ from: line.length - 6, to: line.length }]);
   }
+  for (const title of [String.raw`"A \"draft\""`, String.raw`'A \'Quokka\' draft'`, String.raw`(A \) Quokka)`]) {
+    const line = `[plan [v2]](Plan_(draft)-Quokka.md ${title}) and Quokka`;
+    expect(mentionSpans(line, "Quokka")).toEqual([{ from: line.length - 6, to: line.length }]);
+  }
   expect(mentionSpans("[what is not one](my Quokka notes)", "Quokka")).toEqual([]);
 });
 

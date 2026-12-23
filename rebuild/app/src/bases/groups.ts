@@ -2,7 +2,7 @@ import { compareNames } from "../paths";
 import { checked, displayValue, FormulaDate, FormulaDuration, FormulaFile, FormulaLink, isEmpty, isFormulaError, type Context, type Value } from "./functions";
 import { parseDate } from "./dates";
 import type { Row } from "./model";
-import { DASH, keyLevel, unchanged, writeFilters } from "./write";
+import { DASH, keyLevel, unchanged, writeFilters, writesKey } from "./write";
 import { blockLines, type Yaml } from "./yaml";
 import { h, pressable } from "../shell/dom";
 import { icon } from "../shell/icons";
@@ -221,12 +221,11 @@ export function writeViewSetting(source: string, key: "groupBy" | "summaries", v
   end = starts[viewIndex + 1] ?? end;
   const level = keyLevel(lines, start, end);
   for (let at = start; at < end; at++) {
-    const inline = at === start, body = text(at).slice(inline ? itemIndent + 2 : level);
-    if (!(inline || indent(at) === level) || !new RegExp(`^(?:${key}|"${key}"|'${key}')\\s*:`).test(body)) continue;
+    if (!writesKey(lines, at, start, level, key)) continue;
     let stop = at + 1, last = stop;
     while (stop < end && (!significant(stop) || scalars.has(stop) || indent(stop) > level || listItem(stop, level))) { if (significant(stop)) last = stop + 1; stop++; }
     let replacement = block(level);
-    if (inline) replacement = replacement ? " ".repeat(itemIndent) + "- " + replacement.slice(level) : " ".repeat(itemIndent) + "-" + eol;
+    if (at === start) replacement = replacement ? text(at).slice(0, level) + replacement.slice(level) : " ".repeat(itemIndent) + "-" + eol;
     if (last === lines.length && !source.endsWith("\n")) replacement = replacement.slice(0, -eol.length);
     return lines.slice(0, at).join("") + replacement + lines.slice(last).join("");
   }

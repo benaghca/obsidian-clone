@@ -32,7 +32,7 @@ No file of SY, SX, RY, TB or TC was edited. No new crates or packages, and no Ru
 ## Known gaps
 
 - The wheel fix is for WebKit's clamp, which Chromium does not have. The test checks its two causes (the height held, the heading's look kept); the distances were measured in the real app.
-- **Chromium cuts off the end of a long PDF.** It counts the pages before CodeMirror draws the rest of the note, and leaves out what comes after them: 11 of 70 sections in a probe with this round's print rules switched off. The Linux app prints with WebKit and is not affected; the Windows build prints through `window.print()` in WebView2, so it probably is. Not checked on Windows, and not fixed.
+- **Chromium cuts off the end of a long PDF.** It counts the pages before CodeMirror draws the rest of the note, and leaves out what comes after them: in a 70-section note, 11 sections without this round's heading rule and 13 with it, both cut at page 11. A heading that moves on with its text takes room, so the rule costs two more there. The Linux app prints with WebKit and is not affected; the Windows build prints through `window.print()` in WebView2, so it probably is. Not checked on Windows, and not fixed.
 - "Copy to clipboard" in a base's results menu (`bases/results.ts`) still says "Copied" whatever the clipboard answers, as it did before the round.
 - The rest is under "Logged, not fixed" in the findings.
 
@@ -82,3 +82,20 @@ No file of SY, SX, RY, TB or TC was edited. No new crates or packages, and no Ru
 **Checks, all through `gheavy`, all passing on the committed code:** `tsc`, `vitest` (2413 tests), `test-s1208-td.mjs`, the 15 `posttest` steps, `test-table-links`, `test-bases`, `-edit`, `-groups`, `-results` and `-menus`, and `audit:offline` with its build. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
 
 **Net change of the fixes:** source without tests, +97/−46 (net +51).
+
+## Review r4 fixes
+
+1. **More space after a view's dash.** `inlineKey` in `bases/yaml.ts` gives the column of the key on a dash's line, for the mapping and for a block scalar in it. `keyLevel` and the new `writesKey` (`bases/write.ts`) do the same for the writers, `groups.ts` included. `-   name: |-` is renamed in place with its spaces kept, and sort and grouping go in the column of the view's other keys.
+2. **Quotes in a link's title.** `markdownLinks` takes a title with escaped quotes, and one in parentheses.
+3. **Old Outgoing rows.** Each row has the path of its note. Link does nothing if another note is open, and otherwise looks for the mention again with the pane's own scanner, so a line that is now code or a property is left alone. A click on the row itself opens the row's note, not whichever is open.
+4. **PDF test (nit).** The old control was the second print of the same export, with everything drawn already, so its 70 sections and the rule's 57 could not be compared. Each now has its own export, printed twice. In the second print the sections are compared by number, and both have all 70. In the first, both must stop at the same page.
+
+**Changed behaviour:** a view whose first key has more space after its dash and whose other keys are two columns past the dash (`-   name: One` over `  type: table`) is not valid YAML. Grove used to read it, and now reports an error. The valid form, with the keys in one column, used to be the error. Grove's own sort and group writes could make the invalid form out of a view with a single key; such a file needs its columns lined up by hand.
+
+**Tests:** rename, sort and grouping with a block scalar, an indented list and CRLF, each for the values and the column; `groupBy` on the dash's line replaced and removed; a comment on the dash's line. Titles in all three forms, in the link list and both mention scanners. In the browser: a nested label with a quoted title in both panes, with the saved text and the outgoing list; with the alias lookup held, Link on the previous note's row while the same line is in the open note's code block (neither file changes), and after the line above makes it code in one note (nothing), then text again (it links).
+
+**Old code against the new tests:** with the five source files of 0c564fb1, 6 unit tests and 9 browser checks fail, at least one for each of the three should-fix items. The old Link wrote into the link's destination and into the other note's code block.
+
+**Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2417 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass, and so do `test-table-links`, `test-bases`, `-edit`, `-groups`, `-results` and `-menus` and 14 of the 15 `posttest` steps. The other, `test-bases-card-links`, failed once ("List embedded: a notice when the found note cannot be loaded", a 3-second wait after a click) and passed whole when run again alone; it passed in the final runs before this one too. The cause was not looked into. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
+
+**Net change of the fixes:** source without tests, +44/−33 (net +11).

@@ -28,12 +28,19 @@ export function unchanged(source: string, key: string, value: Yaml | undefined, 
 }
 /** A block list's item, also with its dash alone on the line. */
 export const DASH = /^ *-(?:\s|$)/;
-/** The column of a view's keys: two past its dash, or, under a dash alone on its line, where the first key is. */
+/** An item's dash and the space up to what is on its line, a comment aside. */
+const LEAD = /^ *-\s+(?=[^\s#])/;
+/** The column of a view's keys: where the one on its dash's line is, or, under a dash alone on its line, the first. */
 export function keyLevel(lines: readonly string[], start: number, end: number): number {
-  const level = /^ */.exec(lines[start])![0].length + 2;
-  if (!/^ *-\s*(?:#.*)?\s*$/.test(lines[start])) return level;
+  const lead = LEAD.exec(lines[start]);
+  if (lead) return lead[0].length;
   const first = lines.slice(start + 1, end).find(line => /^\s*[^\s#]/.test(line));
-  return first ? /^ */.exec(first)![0].length : level;
+  return first ? /^ */.exec(first)![0].length : /^ */.exec(lines[start])![0].length + 2;
+}
+/** Whether line `at` of the view at `start` writes `key`, in the column of its keys (`level`): its dash's line too. */
+export function writesKey(lines: readonly string[], at: number, start: number, level: number, key: string): boolean {
+  const lead = (at === start ? LEAD : /^ */).exec(lines[at])?.[0].length;
+  return lead === level && new RegExp(`^(?:${key}|"${key}"|'${key}')\\s*:`).test(lines[at].slice(level));
 }
 export interface Sort { property: string; direction: "ASC" | "DESC" }
 export function writeView(source: string, key: "order" | "sort" | "filters" | "columnSize" | "limit" | "name" | "rowHeight" | "type" | "markers", value: Yaml | Sort[] | undefined, viewIndex = 0): string {
@@ -66,17 +73,15 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
   if (start === undefined) throw Error("View does not exist");
   end = starts[viewIndex + 1] ?? end;
   const level = keyLevel(lines, start, end);
-  let at = -1, inline = false;
-  for (let i = start; i < end; i++) {
-    const body = i === start ? text(i).slice(itemIndent + 2) : text(i).slice(level);
-    if ((i === start || indent(i) === level) && new RegExp(`^(?:${key}|"${key}"|'${key}')\\s*:`).test(body)) { at = i; inline = i === start; break; }
-  }
-  if (at >= 0) {
+  let at = start;
+  while (at < end && !writesKey(lines, at, start, level, key)) at++;
+  if (at < end) {
+    const inline = at === start;
     let stop = at + 1, last = stop;
     while (stop < end && (!content(stop) || scalars.has(stop) || indent(stop) > level || listItem(stop, level))) { if (content(stop)) last = stop + 1; stop++; }
     let replacement = block(level);
     if (inline && !replacement) replacement = " ".repeat(itemIndent) + "-" + eol;
-    else if (inline) replacement = " ".repeat(itemIndent) + "- " + replacement.slice(level);
+    else if (inline) replacement = text(at).slice(0, level) + replacement.slice(level);
     if (last === lines.length && !source.endsWith("\n")) replacement = replacement.slice(0, -eol.length);
     return lines.slice(0, at).join("") + replacement + lines.slice(last).join("");
   }
