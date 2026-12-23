@@ -1,5 +1,5 @@
 // K2 reference: compare-and-swap one property's lines, never a whole stale note.
-import { fits, formatProperty, readProperties, yamlString, type Change, type Property, type PropertyType } from "./frontmatter";
+import { fits, formatProperty, readProperties, typedItems, yamlString, type Change, type Property, type PropertyType } from "./frontmatter";
 import type { NoteProperties } from "../api";
 
 export interface PropertyEdit {
@@ -70,7 +70,8 @@ function target(edit: PropertyEdit, b: Block | null, p?: Property): { lines: str
     const old = sourceOf(b, p), inline = old.slice(colon(old) + 1).trim();
     if (list && Array.isArray(value) && value.length) {
       const indent = /^([ \t]*)-/.exec(old.split("\n").slice(1).find(l => l.trim()) ?? "")?.[1] ?? "  ";
-      lines = inline.startsWith("[") ? `${key}: [${value.map(v => /[,\[\]]/.test(v) ? JSON.stringify(v) : yamlString(v)).join(", ")}]` : [`${key}:`, ...value.map(v => `${indent}- ${yamlString(v)}`)].join("\n");
+      const typed = typedItems(old, value);
+      lines = inline.startsWith("[") ? `${key}: [${value.map((v, i) => typed[i] ?? (/[,\[\]]/.test(v) ? JSON.stringify(v) : yamlString(v))).join(", ")}]` : [`${key}:`, ...value.map((v, i) => `${indent}- ${typed[i] ?? yamlString(v)}`)].join("\n");
     } else if (typeof value === "string" && value && ["text", "date", "datetime"].includes(type)) {
       const styled = inline.startsWith("'") && !/[\r\n]/.test(value) ? `'${value.replaceAll("'", "''")}'` : inline.startsWith('"') ? JSON.stringify(value) : null;
       if (styled && one(`${key}: ${styled}`, edit.key)) lines = `${key}: ${styled}`;

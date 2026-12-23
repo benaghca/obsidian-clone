@@ -204,16 +204,19 @@ fn format_target(
     let mut lines = match &value {
         Value::List(values) if values.is_empty() => format!("{key}: []"),
         Value::List(values) => {
+            let typed = props::typed_items(written.as_deref().unwrap_or(""), values);
+            let items = values.iter().zip(typed);
             if inline.starts_with('[') {
                 format!(
                     "{key}: [{}]",
-                    values
-                        .iter()
-                        .map(|v| if v.contains([',', '[', ']']) {
-                            serde_json::to_string(v).unwrap()
-                        } else {
-                            yaml_string(v)
-                        })
+                    items
+                        .map(|(v, typed)| typed.unwrap_or_else(|| {
+                            if v.contains([',', '[', ']']) {
+                                serde_json::to_string(v).unwrap()
+                            } else {
+                                yaml_string(v)
+                            }
+                        }))
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
@@ -226,9 +229,11 @@ fn format_target(
                     .unwrap_or("  ");
                 format!(
                     "{key}:\n{}",
-                    values
-                        .iter()
-                        .map(|v| format!("{indent}- {}", yaml_string(v)))
+                    items
+                        .map(|(v, typed)| format!(
+                            "{indent}- {}",
+                            typed.unwrap_or_else(|| yaml_string(v))
+                        ))
                         .collect::<Vec<_>>()
                         .join("\n")
                 )

@@ -243,7 +243,24 @@ const smartLists = Prec.high(
   ]),
 );
 
+// The third backtick that starts a line's code fence is one backtick. CodeMirror pairs it unless the fence also
+// starts its paragraph, so under a line of text or in a list ("Example:", then ```js) a stray ` stayed behind
+// the caret, Enter did not close the fence, and the rest of the note became code (S1208 TG).
+const FENCE_START = /^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)*`{2,}$/;
+const fenceTyping = EditorView.inputHandler.of((view, _from, _to, text) => {
+  const { state } = view;
+  if (text !== "`" || state.readOnly) return false;
+  const starts = state.selection.ranges.every((r) => {
+    const line = state.doc.lineAt(r.head);
+    return r.empty && r.head === line.to && FENCE_START.test(line.text);
+  });
+  if (!starts) return false;
+  view.dispatch(state.replaceSelection(text), { userEvent: "input.type", scrollIntoView: true });
+  return true;
+});
+
 const brackets = (pairBrackets: boolean, pairMarkdown: boolean) => [
+  fenceTyping,
   EditorState.languageData.of(() => [{ closeBrackets: { brackets: [
     ...(pairBrackets ? ["(", "[", "{", '\"'] : []), ...(pairMarkdown ? ["`", "*"] : []),
   ] } }]),

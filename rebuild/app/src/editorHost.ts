@@ -27,6 +27,7 @@ import { kept } from "./memo";
 import { createNote } from "./fileOps";
 import { mediaMime } from "./media";
 import { fileName, isNoteFile, noteName } from "./paths";
+import { baseNotice } from "./bases/notice";
 import { dailyNotePath, existingDailyNote, fillTemplate } from "./settings/dateFormat";
 import { settings } from "./settings/store";
 import type { Workspace } from "./workspace";
@@ -44,7 +45,7 @@ const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 // Daily notes being created, by path, so a second open of the same day while
 // the first is still writing (startup and a click, two clicks) opens that note.
-const creatingDaily = new Map<string, Promise<FileEntry>>();
+const creatingDaily = new Map<string, Promise<FileEntry | null>>();
 
 /**
  * Open the daily note for `date`, creating it from the daily-notes template
@@ -66,14 +67,21 @@ export async function openDailyNote(ws: Workspace, date: Date, where: OpenWhere 
   if (!creating) {
     creating = (async () => {
       const templates = settings.get("templates.json");
-      const template = daily.template.trim() ? ws.resolve(daily.template.trim(), null) : null;
-      const raw = template ? await ws.editors.text(template).catch(() => "") : "";
+      const name = daily.template.trim();
+      const template = name ? ws.resolve(name, null) : null;
+      const raw = template ? await ws.editors.text(template).catch(() => null) : name ? null : "";
+      // A blank note would stand as that day's note from then on, the template never filled in (Obsidian makes none either).
+      if (raw === null) {
+        baseNotice(`No daily note was made: its template “${name}” ${template ? "can't be read" : "was not found"} (Settings → Daily notes).`);
+        return null;
+      }
       const text = fillTemplate(raw, noteName(path), date, templates.dateFormat || "YYYY-MM-DD", templates.timeFormat || "HH:mm");
       return createNote(ws, path, text);
     })().finally(() => creatingDaily.delete(key));
     creatingDaily.set(key, creating);
   }
-  await ws.open((await creating).path, { where });
+  const made = await creating;
+  if (made) await ws.open(made.path, { where });
 }
 
 /** The property date, at the current time of day so a template's {{time}} is not midnight. */

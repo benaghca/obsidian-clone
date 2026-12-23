@@ -1,14 +1,23 @@
 // Dates in the formats Obsidian's Daily notes and Templates settings use
-// (Moment.js tokens; the common ones: YYYY YY M MM MMM MMMM D DD Do d dd ddd
-// dddd H HH h hh m mm s ss A a Q W WW GGGG GG w ww gggg gg, text in
-// [brackets] kept as is). Free of the DOM; English names, and the English
+// (Moment.js tokens: every one but the eras, the time zone's name and years
+// of five digits; text in [brackets] is kept as is). A letter that is a token
+// for Moment is one here too, or the same setting would name a day's note
+// differently in the two apps. Free of the DOM; English names, and the English
 // locale's weeks for w and gggg (they start on Sunday; week 1 holds 1 January).
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const TOKENS = /\[([^\]]*)\]|YYYY|YY|GGGG|GG|gggg|gg|MMMM|MMM|MM|M|Do|DD|D|dddd|ddd|dd|d|HH|H|hh|h|mm|m|ss|s|A|a|Q|WW|W|ww|w/g;
+const TOKENS = /\[([^\]]*)\]|YYYY|YY|Y|y{1,4}|GGGG|GG|gggg|gg|MMMM|MMM|MM|Mo|M|DDDD|DDDo|DDD|Do|DD|D|dddd|ddd|dd|do|d|E|e|HH|H|hh|h|kk|k|mm|m|ss|s|S{1,9}|A|a|Qo|Q|WW|Wo|W|ww|wo|w|ZZ|Z|X|x/g;
+/** The ready-made formats of the English locale, written out before anything else is read. */
+const LONG: Record<string, string> = {
+  LTS: "h:mm:ss A", LT: "h:mm A",
+  L: "MM/DD/YYYY", LL: "MMMM D, YYYY", LLL: "MMMM D, YYYY h:mm A", LLLL: "dddd, MMMM D, YYYY h:mm A",
+  l: "M/D/YYYY", ll: "MMM D, YYYY", lll: "MMM D, YYYY h:mm A", llll: "ddd, MMM D, YYYY h:mm A",
+};
+const expand = (format: string) => format.replace(/\[[^\]]*\]|LTS|LT|L{1,4}|l{1,4}/g, (m) => LONG[m] ?? m);
 /** Tokens a time of day fills in: a daily note's name does not have to agree with them. */
-const TIME_TOKEN = /^(?:HH|H|hh|h|mm|m|ss|s|A|a)$/;
+const TIME_TOKEN = /^(?:HH|H|hh|h|kk|k|mm|m|ss|s|S+|A|a|ZZ|Z|X|x)$/;
+const YEAR_TOKEN = /^(?:YYYY|Y|y{1,4})$/;
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const ordinal = (n: number) => {
@@ -35,14 +44,24 @@ const isoWeek = (d: Date) => week(d, 1, 3);
 const localeWeek = (d: Date) => week(d, 0, 6);
 
 export function formatDate(d: Date, format: string): string {
-  return format.replace(TOKENS, (tok, literal: string | undefined) => (literal !== undefined ? literal : formatToken(d, tok)));
+  return expand(format).replace(TOKENS, (tok, literal: string | undefined) => (literal !== undefined ? literal : formatToken(d, tok)));
+}
+
+const dayOfYear = (d: Date) => Math.round((Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - Date.UTC(d.getFullYear(), 0, 1)) / 86400000) + 1;
+/** The offset from UTC, "+01:00" or "+0100". */
+function offset(d: Date, colon: string): string {
+  const min = -d.getTimezoneOffset();
+  return `${min < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(min) / 60))}${colon}${pad(Math.abs(min) % 60)}`;
 }
 
 /** One token of a format, as `d` writes it. */
 function formatToken(d: Date, tok: string): string {
+  if (tok[0] === "S") return String(d.getMilliseconds()).padStart(3, "0").padEnd(9, "0").slice(0, tok.length);
+  if (tok[0] === "y") return String(d.getFullYear()).padStart(tok.length, "0");
   const h12 = d.getHours() % 12 || 12;
   switch (tok) {
     case "YYYY": return String(d.getFullYear());
+    case "Y": return String(d.getFullYear());
     case "YY": return pad(d.getFullYear() % 100);
     case "GGGG": return String(isoWeek(d).year);
     case "GG": return pad(isoWeek(d).year % 100);
@@ -52,15 +71,23 @@ function formatToken(d: Date, tok: string): string {
     case "MMM": return MONTHS[d.getMonth()].slice(0, 3);
     case "MM": return pad(d.getMonth() + 1);
     case "M": return String(d.getMonth() + 1);
+    case "Mo": return ordinal(d.getMonth() + 1);
+    case "DDDD": return String(dayOfYear(d)).padStart(3, "0");
+    case "DDD": return String(dayOfYear(d));
+    case "DDDo": return ordinal(dayOfYear(d));
     case "Do": return ordinal(d.getDate());
     case "DD": return pad(d.getDate());
     case "D": return String(d.getDate());
     case "dddd": return DAYS[d.getDay()];
     case "ddd": return DAYS[d.getDay()].slice(0, 3);
     case "dd": return DAYS[d.getDay()].slice(0, 2);
-    case "d": return String(d.getDay());
+    case "d": case "e": return String(d.getDay());
+    case "do": return ordinal(d.getDay());
+    case "E": return String(d.getDay() || 7);
     case "HH": return pad(d.getHours());
     case "H": return String(d.getHours());
+    case "kk": return pad(d.getHours() || 24);
+    case "k": return String(d.getHours() || 24);
     case "hh": return pad(h12);
     case "h": return String(h12);
     case "mm": return pad(d.getMinutes());
@@ -70,10 +97,17 @@ function formatToken(d: Date, tok: string): string {
     case "A": return d.getHours() < 12 ? "AM" : "PM";
     case "a": return d.getHours() < 12 ? "am" : "pm";
     case "Q": return String(Math.floor(d.getMonth() / 3) + 1);
+    case "Qo": return ordinal(Math.floor(d.getMonth() / 3) + 1);
     case "WW": return pad(isoWeek(d).week);
     case "W": return String(isoWeek(d).week);
+    case "Wo": return ordinal(isoWeek(d).week);
     case "ww": return pad(localeWeek(d).week);
     case "w": return String(localeWeek(d).week);
+    case "wo": return ordinal(localeWeek(d).week);
+    case "Z": return offset(d, ":");
+    case "ZZ": return offset(d, "");
+    case "X": return String(Math.floor(d.getTime() / 1000));
+    case "x": return String(d.getTime());
     default: return tok;
   }
 }
@@ -97,7 +131,8 @@ export function dateNamePattern(format: string): { parse(name: string): number |
   return pattern;
 }
 
-function buildPattern(format: string): { parse(name: string): number | null } {
+function buildPattern(written: string): { parse(name: string): number | null } {
+  const format = expand(written);
   // The date tokens in the order they are captured. Literals and times are not captured.
   const tokens: string[] = [];
   let src = "";
@@ -111,23 +146,27 @@ function buildPattern(format: string): { parse(name: string): number | null } {
       continue;
     }
     if (TIME_TOKEN.test(tok)) {
-      src += tok === "A" || tok === "a" ? "(?:AM|PM|am|pm)" : "\\d{1,2}";
+      src += tok === "A" || tok === "a" ? "(?:AM|PM|am|pm)" : tok[0] === "Z" ? "[+-]\\d\\d:?\\d\\d" : /^[SXx]/.test(tok) ? "\\d+" : "\\d{1,2}";
       continue;
     }
     tokens.push(tok);
-    if (tok === "YYYY" || tok === "GGGG" || tok === "gggg") src += "(\\d{4})";
+    if (YEAR_TOKEN.test(tok) || tok === "GGGG" || tok === "gggg") src += "(\\d{4})";
     else if (tok === "MMMM" || tok === "MMM") src += `(${MONTHS.map((n) => (tok === "MMM" ? n.slice(0, 3) : n)).join("|")})`;
-    else if (tok === "Do") src += "(\\d{1,2}(?:st|nd|rd|th))";
+    else if (tok.endsWith("o")) src += "(\\d{1,3}(?:st|nd|rd|th))";
+    else if (tok === "DDDD") src += "(\\d{3})";
+    else if (tok === "DDD") src += "(\\d{1,3})";
     else if (tok === "dddd" || tok === "ddd" || tok === "dd") src += `(${DAYS.map((n) => (tok === "dddd" ? n : n.slice(0, tok.length))).join("|")})`;
     else if (tok.length === 2) src += "(\\d{2})";
     else src += "(\\d{1,2})";
   }
   src += escape(format.slice(last));
   const regex = new RegExp(`^${src}$`);
-  const yearAt = tokens.indexOf("YYYY");
-  const monthAt = tokens.findIndex((t) => t === "MM" || t === "M" || t === "MMMM" || t === "MMM");
+  const yearAt = tokens.findIndex((t) => YEAR_TOKEN.test(t));
+  const monthAt = tokens.findIndex((t) => t === "MM" || t === "M" || t === "Mo" || t === "MMMM" || t === "MMM");
   const dayAt = tokens.findIndex((t) => t === "DD" || t === "D" || t === "Do");
-  const monthNumber = tokens[monthAt] === "MM" || tokens[monthAt] === "M";
+  const monthNumber = /^M(?:M|o)?$/.test(tokens[monthAt] ?? "");
+  // The day of the year stands in for a month and a day the format does not have.
+  const yearDayAt = monthAt < 0 && dayAt < 0 ? tokens.findIndex((t) => t.startsWith("DDD")) : -1;
   // What else has to agree with the day: a repeat of the year, month or day
   // token must be the same value; anything else is written out and compared.
   // The year, month and day themselves are proven by the calendar check below.
@@ -135,7 +174,7 @@ function buildPattern(format: string): { parse(name: string): number | null } {
   const checks: [at: number, same: number][] = [];
   tokens.forEach((tok, i) => {
     const first = tokens.indexOf(tok);
-    if (i === yearAt || (i === monthAt && tok !== "M") || (i === dayAt && tok === "DD")) return;
+    if (i === yearAt || (i === monthAt && tok !== "M" && tok !== "Mo") || (i === dayAt && tok === "DD")) return;
     checks.push([i, first < i && (first === yearAt || first === monthAt || first === dayAt) ? first : -1]);
   });
   return {
@@ -144,12 +183,12 @@ function buildPattern(format: string): { parse(name: string): number | null } {
       const m = regex.exec(name);
       if (!m) return null;
       const y = Number(m[yearAt + 1]);
-      const mo = monthAt < 0 ? 0 : monthNumber ? Number(m[monthAt + 1]) - 1 : MONTHS.findIndex((n) => n.startsWith(m[monthAt + 1]));
-      const d = dayAt < 0 ? 1 : parseInt(m[dayAt + 1], 10);
+      const mo = monthAt < 0 ? 0 : monthNumber ? parseInt(m[monthAt + 1], 10) - 1 : MONTHS.findIndex((n) => n.startsWith(m[monthAt + 1]));
+      const d = yearDayAt >= 0 ? parseInt(m[yearDayAt + 1], 10) : dayAt < 0 ? 1 : parseInt(m[dayAt + 1], 10);
       // Date rolls 2026-02-29 to 1 March and 2026-13-40 into 2027. A daily
       // note name has to be that calendar day, or it is not one.
       const date = new Date(y, mo, d);
-      if (date.getFullYear() !== y || date.getMonth() !== mo || date.getDate() !== d) return null;
+      if (date.getFullYear() !== y || (yearDayAt < 0 && (date.getMonth() !== mo || date.getDate() !== d))) return null;
       // Every other date part as that day writes it ("2026/09/2026-10-03" is not 3 October).
       for (const [i, same] of checks) {
         const tok = tokens[i];

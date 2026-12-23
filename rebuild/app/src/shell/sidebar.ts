@@ -8,10 +8,11 @@ import { commands } from "../commands";
 import { slideHeight } from "../motion";
 import { deleteFile, fileSettings, newFolder, renameError, renameFile } from "../fileOps";
 import { listeners } from "../listeners";
-import { explorerName, isNoteFile, noteName, parentDir, SORT_ORDERS, type SortOrder } from "../paths";
+import { explorerName, isNoteFile, parentDir, SORT_ORDERS, type SortOrder } from "../paths";
 import { readStored, store } from "../storage";
 import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
+import { createBookmarksView } from "./bookmarksView";
 import { confirmDialog, isConfirmOpen } from "./confirm";
 import { editInPlace, fieldError, h, iconButton } from "./dom";
 import { icon } from "./icons";
@@ -25,6 +26,7 @@ import { startTreeDrag } from "./treeDrag";
 import { selectGesture, selectionRange, topLevelPaths, treeKeyAction } from "./treeSelect";
 import { mountVaultSwitcher } from "./vaultSwitcher";
 
+const AUTO_REVEAL = "grove.explorer-auto-reveal";
 export type LeftView = "files" | "search" | "bookmarks";
 
 export type LeftSidebar = ReturnType<typeof createSidebar>;
@@ -39,7 +41,7 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
     bookmarks: createBookmarksView(ws, bookmarks, menus, (path) => {
       select("files");
       explorer.reveal(path);
-    }),
+    }, searchFor),
   };
   const tabs = viewTabs(
     [
@@ -54,6 +56,11 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
   function select(name: LeftView) {
     tabs.show(name);
     if (name === "search") views.search.querySelector("input")?.focus();
+  }
+
+  function searchFor(query: string) {
+    select("search");
+    searchView.search(query);
   }
 
   const vaultSwitcher = mountVaultSwitcher(ws);
@@ -101,10 +108,9 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
       explorer.focusActive();
     },
     /** Show the search view running this query. */
-    searchFor(query: string) {
-      select("search");
-      searchView.search(query);
-    },
+    searchFor,
+    /** What the search view's field holds. */
+    searchQuery: () => views.search.querySelector("input")!.value.trim(),
     get sortOrder() {
       return explorer.sortOrder;
     },
@@ -144,10 +150,12 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   /** Show file explorer parks on the active file. The next plain arrow draws the ring there. */
   let armed = false;
   const placed = new Map<string, { node: TreeNode; depth: number }>();
+  let tree: TreeNode[] = [];
   let drag: ReturnType<typeof startTreeDrag> | undefined;
   const sorted = listeners();
   let sortOrder: SortOrder = "alphabetical";
-  let autoReveal = false;
+  // Kept across restarts, as Obsidian keeps it.
+  let autoReveal = readStored(AUTO_REVEAL, false) === true;
   const list = h("div", { class: "nav-files-container" });
   list.tabIndex = 0;
 
@@ -160,11 +168,15 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   });
   const revealButton = iconButton(icon("gallery-vertical"), "Auto-reveal current file", () => {
     autoReveal = !autoReveal;
-    revealButton.classList.toggle("is-active", autoReveal);
-    revealButton.setAttribute("aria-pressed", String(autoReveal));
+    store(AUTO_REVEAL, autoReveal);
+    showAutoReveal();
     if (autoReveal && ws.active.path) reveal(ws.active.path);
   });
-  revealButton.setAttribute("aria-pressed", "false");
+  const showAutoReveal = () => {
+    revealButton.classList.toggle("is-active", autoReveal);
+    revealButton.setAttribute("aria-pressed", String(autoReveal));
+  };
+  showAutoReveal();
   // Starts as Expand all. The label follows `allCollapsed`, not whether a
   // folder happens to be open right now.
   const collapseButton = iconButton(icon("chevrons-up-down"), "Expand all", () =>
@@ -477,7 +489,8 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     rows.clear();
     placed.clear();
     const frag = document.createDocumentFragment() as unknown as HTMLElement;
-    renderNodes(buildTree(ws.vault.files, sortOrder), 0, frag);
+    tree = buildTree(ws.vault.files, sortOrder);
+    renderNodes(tree, 0, frag);
     // A field whose folder is closed now has no row to go to.
     if (renaming && !frag.contains(renaming.label)) { fieldError(renaming.label, ""); renaming = null; }
     list.replaceChildren(frag);
@@ -546,6 +559,23 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     expanded.clear();
     for (const path of next) expanded.add(path);
     rememberFolds();
+  });
+
+  // By modified time, a file just saved goes first (or last) among its folder's files, as in Obsidian. It is
+  // already there while one note is being typed in; otherwise only its own row moves.
+  ws.vault.onModified((path) => {
+    if (!sortOrder.startsWith("byModified")) return;
+    let siblings = tree;
+    for (let at = path.indexOf("/"); at >= 0; at = path.indexOf("/", at + 1)) siblings = siblings.find((n) => n.entry.path === path.slice(0, at))?.children ?? [];
+    const from = siblings.findIndex((n) => n.entry.path === path && !n.entry.is_dir);
+    const to = sortOrder.endsWith("Reverse") ? siblings.length - 1 : siblings.findIndex((n) => !n.entry.is_dir);
+    if (from < 0 || from === to) return;
+    if (held || renaming) { redrawLater = true; return; }
+    siblings.splice(to, 0, ...siblings.splice(from, 1));
+    const row = rows.get(path);
+    const after = siblings[to + 1];
+    if (row) row.parentElement!.insertBefore(row, after ? rows.get(after.entry.path) ?? null : null);
+    drag?.redrawn();
   });
 
   ws.on((change) => {
@@ -726,39 +756,4 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     setSortOrder,
     onSortChange: sorted.on,
   };
-}
-
-/** Bookmarked notes and folders: a click opens a note or reveals a folder. */
-function createBookmarksView(ws: Workspace, bookmarks: Bookmarks, menus: () => Menus, revealFolder: (path: string) => void) {
-  const list = h("div", { class: "nav-files-container bookmarks-list" });
-  function render() {
-    const paths = bookmarks.list();
-    list.replaceChildren(
-      ...paths.map((path) => {
-        const entry = ws.vault.entry(path)!;
-        const row = h(
-          "div",
-          {
-            class: "tree-item-self bookmark",
-            "data-path": path,
-            onclick: (e: MouseEvent) => {
-              if (entry.is_dir) revealFolder(path);
-              else void ws.open(path, { where: whereFromEvent(e) });
-            },
-            oncontextmenu: (e: MouseEvent) => contextMenu(e, menus().file(entry), row),
-          },
-          h("div", { class: "tree-item-icon" }, icon(entry.is_dir ? "folder-closed" : "file-text", 16)),
-          h("div", { class: "tree-item-inner" }, entry.is_dir ? entry.name : noteName(path)),
-        );
-        row.classList.toggle("is-active", path === ws.active.path);
-        return row;
-      }),
-    );
-    if (!paths.length) list.append(h("div", { class: "pane-empty" }, "No bookmarks yet."));
-  }
-  bookmarks.onChange(render);
-  ws.on((change) => {
-    if (change === "files" || change === "tabs") render();
-  });
-  return h("div", { class: "nav-files" }, list);
 }

@@ -106,7 +106,11 @@ export function createMenus(host: MenuHost) {
     action: () => void api.openNoteWindow(path).catch(warn(`open ${path} in a new window`)),
   });
 
-  /** File explorer (and bookmarks): right-click on a note, a folder, or the empty space. */
+  /** Open items for a bookmark's file, which `go` opens (at its heading, say). */
+  const open = (path: string, go: (where: "tab" | "right") => void): MenuEntry[] =>
+    [...openItems(go), ...(isNoteFile(path) || /\.canvas$/i.test(path) ? [openInNewWindow(path)] : [])];
+
+  /** File explorer: right-click on a note, a folder, or the empty space. */
   function file(entry: FileEntry): MenuItems {
     const { path } = entry;
     if (entry.is_dir) {
@@ -627,7 +631,7 @@ export function createMenus(host: MenuHost) {
     ];
   }
 
-  return { file, selection, vault, editor, image, tab, tabList, moreOptions, graphNode, link };
+  return { file, open, selection, vault, editor, image, tab, tabList, moreOptions, graphNode, link };
 }
 
 export type Menus = ReturnType<typeof createMenus>;

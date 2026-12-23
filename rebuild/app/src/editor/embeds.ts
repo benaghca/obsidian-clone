@@ -23,7 +23,7 @@ import { canPlayMedia, MEDIA_PLAY_FAIL, mediaFailText, mediaKind, NO_PLAYER } fr
 import { dragPointer, h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { fileName, noteName } from "../paths";
-import { createPdfFrame, showPdf } from "../pdfFrame";
+import { createPdfFrame, pdfPlace, showPdf } from "../pdfFrame";
 import { splitFrontmatter } from "./frontmatter";
 import { type BaseEmbed, editorHost } from "./host";
 import { codeFenceMask, headingLabel, headingTarget } from "./headings";
@@ -675,7 +675,10 @@ export class PdfWidget extends DrawnWidget {
     const frame = createPdfFrame(fileName(path));
     // A |width is the most it takes: never wider than the note (see blocks.css).
     if (size.width) frame.style.maxWidth = `${size.width}px`;
-    if (size.height) frame.style.height = `${size.height}px`;
+    // "#page=2&height=300" after the name: the page it opens at, and its height, as in Obsidian.
+    const place = pdfPlace(this.src);
+    const height = size.height ?? place.height;
+    if (height) frame.style.height = `${height}px`;
     const actions = editButton();
     const dom = h("span", { class: "internal-embed block-embed pdf-embed" }, actions);
     actions.addEventListener("mousedown", (e) => {
@@ -703,7 +706,7 @@ export class PdfWidget extends DrawnWidget {
         (url) => {
           if (held !== mine) return;
           dom.replaceChildren(frame, actions);
-          showPdf(frame, url);
+          showPdf(frame, url, place.page);
           dom.classList.add("is-loaded");
         },
         (err) => held === mine && fail(mediaFailText(err, "pdf")),

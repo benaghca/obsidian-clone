@@ -44,6 +44,7 @@ import { discardHandoff, keepSettingsInMemory, replayHandoff, retargetHandoff, s
 import { linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
 import { noteBacklinks, VaultMoved } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
+import { listenToPdfFrames } from "./pdfFrame";
 import { existingDailyNote } from "./settings/dateFormat";
 import { excluder } from "./settings/exclude";
 import { importForeignSettings } from "./settings/importSettings";
@@ -524,6 +525,7 @@ async function addWindowControls() {
 // italics, as in Obsidian, not CodeMirror's select-parent). Plain typing
 // returns at the first check inside.
 window.addEventListener("keydown", (e) => commands.handleKeydown(e), true);
+listenToPdfFrames();
 // No browser context menu anywhere in the app chrome; text fields keep theirs.
 document.addEventListener("contextmenu", (e) => {
   const target = e.target as HTMLElement;

@@ -4,7 +4,7 @@
 // pointer moves, never per keystroke), and stays beside folded lines. A
 // folded stretch shows as "…" after its first line.
 
-import { codeFolding, foldable, foldEffect, foldedRanges, unfoldEffect } from "@codemirror/language";
+import { codeFolding, foldable, foldEffect, foldedRanges, forceParsing, unfoldEffect } from "@codemirror/language";
 import { type EditorState, Facet, type Line, type Range, StateEffect } from "@codemirror/state";
 import { BlockType, Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, WidgetType } from "@codemirror/view";
 import { h } from "../shell/dom";
@@ -50,15 +50,22 @@ export function toggleFoldAt(view: EditorView, line: Line): boolean {
   return true;
 }
 
-/** Fold every heading and list that can fold (outermost first, as Obsidian's "Fold all headings and lists"). */
+const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s/;
+
+/**
+ * Fold every heading and list that can fold, those inside a folded one too, as Obsidian's "Fold all headings
+ * and lists": opening a section then shows its headings, still folded.
+ */
 export function foldAllAllowed(view: EditorView): boolean {
+  // A long note just opened is parsed only as far as it has been looked at.
+  forceParsing(view, view.state.doc.length, 500);
   const { state } = view;
   const effects: StateEffect<unknown>[] = [];
   for (let pos = 0; pos < state.doc.length; ) {
     const line = state.doc.lineAt(pos);
-    const range = foldRangeAt(state, line);
+    const range = HEADING.test(line.text) || LIST_ITEM.test(line.text) ? foldRangeAt(state, line) : null;
     if (range && !foldedOn(state, line)) effects.push(foldEffect.of(range));
-    pos = (range ? state.doc.lineAt(range.to).to : line.to) + 1;
+    pos = line.to + 1;
   }
   if (effects.length) view.dispatch({ effects });
   return effects.length > 0;

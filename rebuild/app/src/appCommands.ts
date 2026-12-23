@@ -6,6 +6,7 @@
 
 import { startCompletion } from "@codemirror/autocomplete";
 import { addCursorAbove, addCursorBelow, deleteLine, moveLineDown, moveLineUp } from "@codemirror/commands";
+import { syntaxTree } from "@codemirror/language";
 import type { EditorView } from "@codemirror/view";
 import { api } from "./api";
 import { writeVaultNote } from "./vaultWrite";
@@ -21,11 +22,13 @@ import { copyNote, createDrawing, deleteFile, newCanvas, newDrawing, newNote } f
 import { openFileRecovery } from "./fileRecovery/modal";
 import { copyDrawingPng, exportDrawing } from "./drawing/export";
 import { hasWaitingPdf, showWaitingPdfs } from "./editor/embeds";
+import { headingLabel, headingTarget } from "./editor/headings";
 import { linkAt } from "./editor/linkAt";
 import { insertMathBlock } from "./editor/mathHelp";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
 import { mergeTemplate, newNoteTemplate } from "./editor/templateMerge";
 import { cellInsertion, guardEffects } from "./editor/tables";
+import { headingsFromTree } from "./editor/outline";
 import { openAlias, openNewProperty } from "./editor/properties";
 import {
   BLOCKS,
@@ -354,6 +357,13 @@ export function registerAppCommands(parts: AppParts) {
   commands.suspended = () => isPromptOpen() || isMenuOpen();
 
   const lineAtCaret = () => ws.view.state.doc.lineAt(ws.view.state.selection.main.head);
+  /** The heading of the section the caret is in, as a link writes it ("" outside any). */
+  const headingAtCaret = () => {
+    if (!hasNote()) return "";
+    const { doc, selection } = ws.view.state;
+    const heading = headingsFromTree(syntaxTree(ws.view.state), doc).findLast((it) => it.from <= selection.main.head);
+    return heading ? headingTarget(headingLabel(doc.lineAt(heading.from).text)) : "";
+  };
 
   const action = (id: string, name: string, icon: IconName | undefined, run: Command["run"], hotkeys?: Command["hotkeys"]): Command =>
     ({ id, name, icon, run, hotkeys });
@@ -532,6 +542,11 @@ export function registerAppCommands(parts: AppParts) {
         const paths = new Set(ws.groups().flatMap((g) => g.tabs.flatMap((t) => (t.path ? [t.path] : []))));
         for (const p of paths) if (!bookmarks.has(p)) bookmarks.toggle(p);
       }, () => ws.groups().some((g) => g.tabs.some((t) => t.path && !bookmarks.has(t.path)))),
+
+    pluginAction("bookmarks", "bookmarks:bookmark-current-heading", "Bookmarks: Bookmark heading under cursor", "bookmark-plus",
+      () => bookmarks.add({ type: "file", path: note(), subpath: `#${headingAtCaret()}` }), () => !!headingAtCaret()),
+    pluginAction("bookmarks", "bookmarks:bookmark-current-search", "Bookmarks: Bookmark current search", "bookmark-plus",
+      () => bookmarks.add({ type: "search", query: parts.left.searchQuery() }), () => !!parts.left.searchQuery()),
 
     // ----- views -----
     { id: "file-explorer:open", name: "Files: Show file explorer", icon: "files", run: () => { showLeft("files"); parts.left.focusFiles(); } },

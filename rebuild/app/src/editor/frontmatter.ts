@@ -452,6 +452,28 @@ function itemWriter(fm: Frontmatter, p: Property, value: readonly string[]): (te
   };
 }
 
+/**
+ * How a list's items are written by an edit that has only their texts (editor/propertyEdit.ts: a Kanban move, a
+ * template's properties merged in), given the property's `lines` as they are: an item it had already as it was, so a
+ * number, date or true/false stays one. A new one is text, unless every item there is of one such kind and it is
+ * too: `[1, 2]` moved to a column `1, 3` stays numbers. Null: write the item as text. Rust's twin: props::typed_items.
+ */
+export function typedItems(lines: string, value: readonly string[]): (string | null)[] {
+  const [first, ...rest] = lines.split("\n");
+  const inline = KEY_LINE.exec(first)?.[2];
+  const raws = inline ? (flowItems(inline) ?? [inline]) : rest.filter((l) => l.trim()).map((l) => ITEM_LINE.exec(l)?.[2] ?? "");
+  const own = raws.map((raw) => ({ raw: raw.trim(), s: scalar(raw) })).filter(({ s }) => s && s.kind !== "null");
+  const kind = own[0]?.s!.kind;
+  const alike = kind !== "string" && own.every(({ s }) => s!.kind === kind) ? kind : null;
+  const used = new Set<number>();
+  return value.map((text) => {
+    const k = own.findIndex(({ s }, i) => !used.has(i) && s!.text === text);
+    if (k < 0) return alike && scalar(text)?.kind === alike ? text : null;
+    used.add(k);
+    return own[k].s!.kind === "string" ? null : own[k].raw;
+  });
+}
+
 /** Set a property's value (written as `type`): its lines are replaced, the key kept as written. */
 export function setValue(fm: Frontmatter, p: Property, value: Property["value"], type = p.type): Change {
   const lines = formatProperty(p.key, type, value, Array.isArray(value) ? itemWriter(fm, p, value) : undefined);

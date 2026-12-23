@@ -42,6 +42,9 @@ export function createCalendarView(ws: Workspace): SideView {
   let active = false;
   let stale = true;
   let opening = false;
+  /** The day marked as today when the grid was last painted. */
+  let today = now;
+  let clock = 0;
   /** The note list and settings the dots were last counted from. */
   let counted: { notes: typeof ws.vault.notes; folder: string; format: string; days: Set<number> } | null = null;
 
@@ -64,6 +67,17 @@ export function createCalendarView(ws: Workspace): SideView {
     const next = dailyNoteDays(ws.vault.notes, folder, format);
     counted = { notes: ws.vault.notes, folder, format, days: next };
     return next;
+  }
+
+  /**
+   * Left open past midnight, today moves on, and the grid with it if it was showing today's month. Looked at
+   * every half minute rather than timed for midnight: a timer does not count the hours a laptop was asleep.
+   */
+  function follow() {
+    const next = new Date();
+    if (next.toDateString() === today.toDateString()) return;
+    if (year === today.getFullYear() && month === today.getMonth()) show(next);
+    else paint();
   }
 
   function mark() {
@@ -91,7 +105,7 @@ export function createCalendarView(ws: Workspace): SideView {
     const weekStart: WeekStart = daily.weekStart === "sunday" ? "sunday" : "monday";
     const present = days();
     const open = dailyNoteTime(ws.active.path, daily.folder, daily.format);
-    const today = new Date();
+    today = new Date();
     title.textContent = monthTitle(year, month);
     names.replaceChildren(...weekdayLabels(weekStart).map((label) => h("span", {}, label)));
     const buttons: HTMLButtonElement[] = [];
@@ -137,7 +151,11 @@ export function createCalendarView(ws: Workspace): SideView {
     setActive(next: boolean) {
       if (next === active) return;
       active = next;
-      if (active && stale) paint();
+      clearInterval(clock);
+      if (!active) return;
+      if (stale) paint();
+      follow();
+      clock = window.setInterval(follow, 30_000);
     },
   };
 }

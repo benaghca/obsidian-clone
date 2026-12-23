@@ -252,7 +252,8 @@ fn scalar(raw: &str) -> Option<Scalar> {
     Some(Scalar { kind, text })
 }
 
-fn flow_list(v: &str) -> Option<Vec<String>> {
+/// `[a, "b, c"]` on one line: its items as written, or None when it is not one.
+fn flow_items(v: &str) -> Option<Vec<&str>> {
     if !v.starts_with('[') || !v.ends_with(']') || v.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
     {
         return None;
@@ -281,14 +282,60 @@ fn flow_list(v: &str) -> Option<Vec<String>> {
         return None;
     }
     parts.push(&body[start..]);
+    Some(parts)
+}
+
+fn flow_list(v: &str) -> Option<Vec<String>> {
     let mut items = Vec::new();
-    for part in parts {
+    for part in flow_items(v)? {
         let s = scalar(part)?;
         if s.kind != ScalarKind::Null {
             items.push(s.text);
         }
     }
     Some(items)
+}
+
+/// How a list's items are written by an edit that has only their texts (a Kanban move), given the
+/// property's `lines` as they are: an item it had already as it was, so a number, date or
+/// true/false stays one. A new one is text, unless every item there is of one such kind and it is
+/// too: `[1, 2]` moved to a column `1, 3` stays numbers. None: write the item as text. The TS twin
+/// is typedItems in editor/frontmatter.ts.
+pub(crate) fn typed_items(lines: &str, value: &[String]) -> Vec<Option<String>> {
+    let mut rest = lines.split('\n');
+    let first = rest.next().and_then(|l| patterns().key.captures(l));
+    let inline = first
+        .as_ref()
+        .and_then(|m| m.get(2))
+        .map(|m| m.as_str())
+        .filter(|v| !v.is_empty());
+    let raws: Vec<&str> = match inline {
+        Some(v) => flow_items(v).unwrap_or_else(|| vec![v]),
+        None => rest
+            .filter_map(|l| patterns().item.captures(l)?.get(2).map(|m| m.as_str()))
+            .collect(),
+    };
+    let own: Vec<(&str, Scalar)> = raws
+        .into_iter()
+        .filter_map(|raw| Some((trim(raw), scalar(raw)?)))
+        .filter(|(_, s)| s.kind != ScalarKind::Null)
+        .collect();
+    let alike = own
+        .first()
+        .map(|(_, s)| &s.kind)
+        .filter(|kind| **kind != ScalarKind::String && own.iter().all(|(_, s)| s.kind == **kind));
+    let mut used = vec![false; own.len()];
+    value
+        .iter()
+        .map(|text| {
+            let Some(k) = (0..own.len()).find(|&i| !used[i] && own[i].1.text == *text) else {
+                return (alike.is_some() && scalar(text).as_ref().map(|s| &s.kind) == alike)
+                    .then(|| text.clone());
+            };
+            used[k] = true;
+            (own[k].1.kind != ScalarKind::String).then(|| own[k].0.to_string())
+        })
+        .collect()
 }
 
 fn fixed_type(key: &str) -> Option<PropertyType> {

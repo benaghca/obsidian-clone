@@ -167,14 +167,16 @@ impl PdfBlobs {
         }
     }
 
-    /// Whether `window` still holds `url`.
+    /// Whether `window` still holds `url`. A `#page=5` after it names a place in the same blob.
     pub fn holds(&self, window: &str, url: &Url) -> bool {
         if url.scheme() != "blob" {
             return false;
         }
+        let mut blob = url.clone();
+        blob.set_fragment(None);
         self.lock()
             .urls
-            .get(url.as_str())
+            .get(blob.as_str())
             .and_then(|holders| holders.get(window))
             .is_some_and(|count| *count > 0)
     }
@@ -191,6 +193,49 @@ fn blob_key(raw: &str) -> Result<String, String> {
     }
     Ok(url.as_str().to_string())
 }
+
+/// Runs in every frame of a window and does nothing outside WebKit's own PDF viewer. The page
+/// cannot hear what is typed in a frame, so with the keyboard in a PDF no hotkey worked. The
+/// viewer keeps the keys it has a use for (find, zoom, copy, and editing in its fields) and hands
+/// every other press with Ctrl, Alt or an F key to the app (`listenToPdfFrames`, src/pdfFrame.ts).
+/// Nothing typed without a modifier is passed on. Ctrl+F opens its find bar, which it did not.
+/// WebKit also drops the `#page=5` of the blob the frame was sent to, so the viewer asks the app
+/// where to open, before it has read the file.
+const PDF_FRAME_SCRIPT: &str = r#"(() => {
+  if (location.protocol !== "webkit-pdfjs-viewer:") return;
+  addEventListener("message", (e) => {
+    const place = e.source === top && e.data?.grovePlace;
+    if (typeof place !== "string") return;
+    const wait = setInterval(() => {
+      const viewer = window.PDFViewerApplication;
+      if (!viewer) return;
+      clearInterval(wait);
+      viewer.initialBookmark = place;
+      if (viewer.pdfViewer?.pagesCount) viewer.pdfLinkService?.setHash(place);
+    }, 5);
+  });
+  top.postMessage({ groveAsks: "place" }, "*");
+  addEventListener("keydown", (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.isComposing || (!mod && !e.altKey && !/^F\d/.test(e.key))) return;
+    const key = e.key.toLowerCase();
+    if (/^(control|shift|alt|meta|altgraph)$/.test(key)) return;
+    if (mod && !e.altKey) {
+      if (key === "f" && !e.shiftKey) {
+        window.PDFViewerApplication?.findBar?.open();
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+      if ((e.shiftKey ? /^[gz=+]$/ : /^[acgvxyz0=+-]$/).test(key)) return;
+      if (/^(input|textarea)$/i.test(e.target?.tagName ?? "") && /^(arrow|home|end|backspace|delete|enter)/.test(key)) return;
+    }
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const { code, ctrlKey, metaKey, altKey, shiftKey, repeat } = e;
+    top.postMessage({ groveKey: { key: e.key, code, ctrlKey, metaKey, altKey, shiftKey, repeat } }, "*");
+  }, true);
+})();"#;
 
 /// Shown when this window cannot navigate a PDF frame. The page uses it instead of a blank iframe.
 pub const PDF_VIEWER_UNAVAILABLE: &str = "PDF viewer is not available in this window";
@@ -374,6 +419,7 @@ fn build_window(
             eprintln!("grove: blocked new window for {url}");
             NewWindowResponse::Deny
         })
+        .initialization_script_for_all_frames(PDF_FRAME_SCRIPT)
         .build()?;
     pdf.open_window(label);
     let closed = frame_flags.clone();
@@ -964,6 +1010,16 @@ mod tests {
             assert!(
                 navigation_allowed(&viewer, None, &frames, &pdf, true, place, "main"),
                 "{place:?}"
+            );
+            // A page of it is the same blob; a page of another blob is not.
+            let page = url(&format!("{raw}#page=5"));
+            assert!(
+                navigation_allowed(&page, None, &frames, &pdf, true, place, "main"),
+                "{place:?} refused a page of a registered blob"
+            );
+            assert!(
+                !navigation_allowed(&url("blob:https://example.com/not-a-pdf#page=5"), None, &frames, &pdf, true, place, "main"),
+                "{place:?} allowed a page of an unregistered blob"
             );
             assert!(
                 !navigation_allowed(&other, None, &frames, &pdf, true, place, "main"),

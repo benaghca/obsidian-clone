@@ -113,9 +113,27 @@ test("\\[ in prose is an escaped bracket, not a block", () => {
   expect(math("\\[ x \\]")).toEqual(["MathBlock: x "]);
 });
 
-test("math in a list or a quote is not a block", () => {
-  expect(math("- item\n  $$\n  a\n  $$")).toEqual([]);
+test("math under a list item is a block, up to where the item ends; in a quote it is not (S1208 TG)", () => {
+  expect(math("- item\n  $$\n  a\n  $$\n- next")).toEqual(["MathBlock:\n  a\n  "]);
+  expect(math("- item\n\n  $$a$$\n\n  more")).toEqual(["MathBlock:a"]);
+  expect(math("1. item\n   - inner\n     $$\n     a\n     $$")).toEqual(["MathBlock:\n     a\n     "]);
+  expect(math("- item\n\t$$\n\ta\n\t$$")).toEqual(["MathBlock:\n\ta\n\t"]);
+  // The closer has left the item, the opener is on the bullet's line, or a quote is around it.
+  expect(math("- item\n  $$\n  a\n$$").filter((m) => m.includes("  a"))).toEqual([]);
+  expect(math("- $$\n  a\n  $$")).toEqual([]);
   expect(math("> $$\n> a\n> $$")).toEqual([]);
+  expect(math("> - item\n>   $$\n>   a\n>   $$")).toEqual([]);
+});
+
+test("a formula under a list item parses the same as it is typed as afresh", () => {
+  const a = "- item\n  $$\n  f = a\n  + b x\n";
+  incremental(a, { from: a.length, insert: "  $$" }, true);
+  incremental(a + "  $$", { from: a.length, to: a.length + 4, insert: "" }, false);
+  incremental(a + "  $$\n- next\n\ntext", { from: a.length + 2, to: a.length + 4, insert: "" }, false);
+  const b = "- one\n- two\n  $$\n  a\n  $$\n- three";
+  incremental(b, { from: b.indexOf("$$"), to: b.indexOf("$$") + 2, insert: "" }, false);
+  incremental("- one\n- two\n  $$\n  a\n  \n- three", { from: 24, insert: "$$" }, false);
+  incremental("- one\n  $$\n  a\n$$", { from: 15, insert: "  " }, true);
 });
 
 test("mathAt finds the formula touching a position", () => {

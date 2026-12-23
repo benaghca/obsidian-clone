@@ -476,7 +476,8 @@
   width: 14px;
   height: 14px;
 }
-.cm-foldPlaceholder {
+/* Over CodeMirror's own style for it, a light grey box in either theme. */
+.cm-editor .cm-line .cm-foldPlaceholder {
   margin: 0 4px;
   padding: 0 4px;
   border: 0;

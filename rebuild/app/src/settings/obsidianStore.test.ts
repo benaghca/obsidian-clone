@@ -938,6 +938,30 @@ test("bookmarks: Obsidian's groups, searches and heading bookmarks survive an ad
   untouchedExcept("bookmarks.json");
 });
 
+test("bookmarks: a rename carries a note's heading bookmark too, when that is its only one (S1208 TG)", async () => {
+  await openVault();
+  let moved: (swap: (path: string) => string) => void = () => {};
+  new Bookmarks({ vault: { path: "/vault-a", files: [], entry: () => null }, onMove: (fn: typeof moved) => { moved = fn; } } as never);
+  moved((path) => (path === "People/Ada.md" ? "People/Ada Park.md" : path));
+  await settle();
+  const [, people] = JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  expect(people.items).toEqual([{ type: "folder", ctime: 1733600000002, path: "People" }, { type: "file", ctime: 1733600000003, path: "People/Ada Park.md", subpath: "#Notes" }]);
+});
+
+test("bookmarks: the view's tree has groups, titles, headings and searches, without what is gone", async () => {
+  await openVault();
+  const entry = (path: string) => (path === "People/Ada.md" ? { path, is_dir: false } : undefined);
+  const bookmarks = new Bookmarks({ vault: { path: "/vault-a", files: [], entry }, onMove: () => {} } as never);
+  bookmarks.load();
+  const named = (nodes: ReturnType<typeof bookmarks.tree>): unknown => nodes.map((n) => [n.kind, n.label, ...(n.children ? [named(n.children)] : [])]);
+  // The folder "People" and the note "Inbox/Start.md" are not in this vault: left out, and kept in the file.
+  expect(named(bookmarks.tree())).toEqual([["group", "People", [["heading", "Ada#Notes"]]], ["search", "tag:#todo"]]);
+  bookmarks.edit({ op: "title", item: bookmarks.tree()[1].ref, title: "To do" });
+  await settle();
+  expect(named(bookmarks.tree())).toEqual([["group", "People", [["heading", "Ada#Notes"]]], ["search", "To do"]]);
+  expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items.map((i: { path?: string; title?: string }) => i.title ?? i.path)).toEqual(["Inbox/Start.md", "People", "To do"]);
+});
+
 test("graph settings go to Obsidian's graph.json; the local graph's stay in .grove", async () => {
   await openVault();
   settings.set("graph.json", "showArrow", true);

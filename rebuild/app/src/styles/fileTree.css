@@ -113,9 +113,34 @@
   margin-right: 6px;
   color: var(--icon-color);
 }
-.tree-item-self.bookmark,
 .tree-item-self.outgoing-link-item {
   padding-left: 8px;
+}
+/* Bookmarks: an icon where a group has its arrow, a step in per group. */
+.bookmarks-list {
+  position: relative;
+}
+.tree-item-self.bookmark {
+  padding-left: calc(8px + var(--depth, 0) * 17px);
+}
+.tree-item-self.bookmark > .collapse-icon {
+  position: static;
+  width: 16px;
+  justify-content: center;
+  margin-right: 6px;
+}
+.tree-item-self.bookmark.is-drop-into {
+  background: var(--background-modifier-active-hover);
+  color: var(--text-accent);
+}
+.bookmark-drop-line {
+  position: absolute;
+  left: calc(16px + var(--depth, 0) * 17px);
+  right: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--interactive-accent);
+  pointer-events: none;
 }
 /* "Reveal file in navigation" briefly lights the row (an overlay that fades) */
 .tree-item-self.is-revealed::after {

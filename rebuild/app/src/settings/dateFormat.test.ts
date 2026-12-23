@@ -177,3 +177,31 @@ test("previous and next daily note cross month and year folders", () => {
   const top = paths.map((p) => p.replace(/^Journal\//, ""));
   expect(adjacentDailyNote(dailyNoteList(top, { folder: "", format: daily.format }), "2026/12/2026-12-31.md", 1)).toBe("2027/01/2027-01-01.md");
 });
+
+test("the rest of Moment's tokens: day of the year, ISO weekday, ordinals, ready-made formats, fractions (S1208 TG)", () => {
+  expect(formatDate(d, "YYYY-DDDD DDD DDDo")).toBe("2026-276 276 276th");
+  expect(formatDate(new Date(2026, 0, 23), "YYYY-DDDD DDD")).toBe("2026-023 23");
+  expect(formatDate(d, "E e d do Mo Qo wo Wo")).toBe("6 6 6 6th 10th 4th 40th 40th");
+  expect(formatDate(new Date(2026, 9, 4), "E e")).toBe("7 0");
+  expect(formatDate(d, "L | LL | LLL | LLLL")).toBe("10/03/2026 | October 3, 2026 | October 3, 2026 2:05 PM | Saturday, October 3, 2026 2:05 PM");
+  expect(formatDate(d, "l | ll | lll | llll | LT | LTS")).toBe("10/3/2026 | Oct 3, 2026 | Oct 3, 2026 2:05 PM | Sat, Oct 3, 2026 2:05 PM | 2:05 PM | 2:05:09 PM");
+  expect(formatDate(new Date(2026, 9, 3, 0, 5, 9, 70), "k kk S SS SSS SSSS")).toBe("24 24 0 07 070 0700");
+  expect(formatDate(d, "X x")).toBe(`${Math.floor(d.getTime() / 1000)} ${d.getTime()}`);
+  expect(formatDate(d, "Z ZZ")).toMatch(/^([+-]\d\d):(\d\d) \1\2$/);
+  expect(formatDate(d, "Y yyyy")).toBe("2026 2026");
+  expect(formatDate(d, "[LL DDDD] dddd")).toBe("LL DDDD Saturday");
+});
+
+test("daily notes named by the day of the year are told apart, and read back", () => {
+  const daily = { folder: "Daily", format: "YYYY-DDDD" };
+  const jan = new Date(2026, 0, 23), feb = new Date(2026, 1, 23);
+  expect(dailyNotePath(jan, daily)).toBe("Daily/2026-023.md");
+  // It was "2026-2323" for both, so 23 February opened (and wrote in) January's note.
+  expect(existingDailyNote([dailyNotePath(jan, daily)], feb, daily)).toBeNull();
+  expect(dailyNoteList(["Daily/2026-054.md", "Daily/2026-023.md", "Daily/2026-366.md", "Daily/2026-000.md"], daily).map((n) => n.time)).toEqual([jan.getTime(), feb.getTime()]);
+  for (const format of ["YYYY-MM-DD E", "GGGG-[W]WW-E YYYY-MM-DD", "YYYY Mo Do", "LL", "YYYY-MM-DD HHmmss SSS Z"]) {
+    const spec = { folder: "", format };
+    expect(existingDailyNote([dailyNotePath(d, spec)], new Date(2026, 9, 3, 9), spec), format).toBe(dailyNotePath(d, spec));
+    expect(existingDailyNote([dailyNotePath(d, spec)], new Date(2026, 9, 4), spec), format).toBeNull();
+  }
+});
