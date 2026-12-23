@@ -407,12 +407,13 @@ export function shownTexts(fm: Frontmatter, p: Property): { text: string; from: 
     const from = inline ? valueStart(fm, line, inline) : fm.starts[line] + fm.lines[line].search(/\S/);
     return [{ text, from: fm.lines.slice(line, p.line + p.count).join("\n").startsWith(text, from - fm.starts[line]) ? from : null }];
   }
+  // `tags: a, b` is one value and two tags.
+  const split = p.type === "tags" && !!inline && !flowItems(inline);
   return written(fm, p).flatMap(({ raw, from }) => {
     const s = scalar(raw);
     if (!s || s.kind === "null") return [];
     const at = raw === s.text ? from : raw.slice(1, -1) === s.text ? from + 1 : null;
-    // `tags: a, b` is one value and two tags.
-    if (p.type !== "tags" || !inline || flowItems(inline)) return [{ text: s.text, from: at }];
+    if (!split) return [{ text: s.text, from: at }];
     return [...s.text.matchAll(/[^,\s]+/g)].map((m) => ({ text: m[0], from: at === null ? null : at + m.index }));
   });
 }

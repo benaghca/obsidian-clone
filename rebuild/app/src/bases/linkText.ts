@@ -50,7 +50,8 @@ async function follow(ws: Workspace, group: Group, from: string, name: string, s
  * A property's text with its [[links]] drawn as links, for the cards, list and Kanban views (the table
  * has its own cell). A click on a link opens the note, resolved from the row's note `from`; the link is
  * an anchor, so Tab reaches it and Enter follows it. A link to a note has `data-preview-path` (the path,
- * with `%` and `#` escaped so the preview's resolver reads it back as the same file), which gives
+ * with `%` and `#` escaped so the preview's resolver reads it back as the same file; `data-preview-link`
+ * says so, as the paths in the side panels are literal), which gives
  * Ctrl+hover the page preview; a link to no note has none, so no other note is previewed in its place.
  * It is not `data-href`: inside a Base embedded in a note, Live Preview takes mouse events on a
  * `[data-href]` for its own link handling, moves the caret into the block and redraws it as source,
@@ -64,7 +65,7 @@ export function linkNodes(ws: Workspace, group: Group, from: string, text: strin
   for (const m of text.matchAll(LINK)) {
     const [, raw, sub = "", alias] = m;
     const name = raw.trim(), path = name ? ws.resolve(name, from) : from;
-    const link = h("a", { class: path ? "internal-link" : "internal-link is-unresolved", "data-preview-path": path ? `${path.replace(/%/g, "%25").replace(/#/g, "%23")}${sub}` : undefined, tabindex: String(tabIndex) }, alias ?? (sub ? `${name}${name ? " > " : ""}${sub.slice(1)}` : name));
+    const link = h("a", { class: path ? "internal-link" : "internal-link is-unresolved", "data-preview-path": path ? `${path.replace(/%/g, "%25").replace(/#/g, "%23")}${sub}` : undefined, "data-preview-link": path ? "" : undefined, tabindex: String(tabIndex) }, alias ?? (sub ? `${name}${name ? " > " : ""}${sub.slice(1)}` : name));
     link.setAttribute("href", "#");
     const open = (e: MouseEvent) => { e.preventDefault(); void follow(ws, group, from, name, sub, e.button === 1 ? "tab" : whereFromEvent(e)); };
     link.addEventListener("click", open);

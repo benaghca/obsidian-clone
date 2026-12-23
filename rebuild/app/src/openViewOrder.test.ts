@@ -1,6 +1,6 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { Layout } from "./layout";
-import { pushBack, type Tab } from "./tabs";
+import { pushBack, stepHistory, type Tab } from "./tabs";
 import { Workspace } from "./workspace";
 
 const gate = vi.hoisted(() => {
@@ -440,7 +440,15 @@ test("a file that goes while Back or Forward loads its view is passed over in th
     Object.assign(host, { vault: { hasFile: (p: string) => files.has(p) }, emit: () => {} });
     const b = host.layout.split(a, "right", [leaf("B now.md", undefined, 9)]);
     const list = dir < 0 ? "back" : "forward";
-    tabs[0]![list] = ["A step.md", "\0canvas\0Late.canvas"];
+    const tab = tabs[0]!, place = { anchor: 2, head: 4 };
+    const note = (path: string) => Object.assign(tab, { path, type: undefined, viewFile: undefined });
+    const board = () => Object.assign(tab, { path: null, type: "canvas", viewFile: "Late.canvas" });
+    if (dir < 0) { note("A step.md"); pushBack(tab, place); board(); pushBack(tab); }
+    else { note("A now.md"); pushBack(tab); board(); pushBack(tab); note("A step.md"); stepHistory(tab, -1, place); board(); stepHistory(tab, -1); }
+    note("A now.md");
+    expect(tab[list]).toEqual(["A step.md", "\0canvas\0Late.canvas"]);
+    const placed: unknown[] = [], focused: unknown[] = [];
+    host.editors.viewOf = ((g: unknown) => ({ state: { doc: { length: 9 } }, dispatch: (spec: { selection: unknown }) => placed.push([g, spec.selection]), focus: () => focused.push(g) })) as never;
     b.active[list] = ["B step.md"];
     host.layout.activeGroup = a;
     const traveling = Workspace.prototype.travel.call(host as never, dir);
@@ -451,6 +459,9 @@ test("a file that goes while Back or Forward loads its view is passed over in th
     expect([a.active.path, a.active[list]]).toEqual(["A step.md", []]);
     expect([b.active.path, b.active[list]]).toEqual(["B now.md", ["B step.md"]]);
     expect(host.layout.activeGroup).toBe(b);
+    // The step's own caret is put back, and the keyboard stays where it went (review r3).
+    expect(placed).toEqual([[a, place]]);
+    expect(focused).toEqual([]);
   }
 });
 

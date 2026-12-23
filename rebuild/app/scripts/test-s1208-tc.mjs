@@ -206,6 +206,23 @@ await withBrowser(async ({ send, run, press, chord, click }) => {
     await run(() => ws.travel(-1)); await sleep(200);
     check(await here() === 'TC/Step 3.md', `and is not gone back to (${await here()})`);
     await run(() => ws.closeTab(ws.active)); await sleep(150);
+    // Back in a pane that no longer has the focus (it moved while the step loaded): the step's own caret, not the note's last one.
+    await run(() => ws.newTab()); await sleep(100);
+    for (const [n, at] of [[1, 5], [2, 0], [1, 12], [2, 0]]) { await openNote(`TC/Step ${n}.md`); await caret(at); }
+    for (let i = 0; i < 2; i++) { await run(() => ws.travel(-1)); await sleep(200); }
+    await run(() => { window.paneA = ws.activeGroup; ws.split(ws.active, 'right'); }); await sleep(250);
+    await openNote('TC/A.md');
+    const other = await run(async () => {
+      const a = window.paneA, b = ws.activeGroup;
+      ws.view.focus();
+      await ws.travel(-1, a);
+      await new Promise((r) => setTimeout(r, 250));
+      const seen = { a: a.active.path, caret: ws.editors.viewOf(a).state.selection.main.head, b: b.active.path, active: ws.activeGroup === b && a !== b, focus: ws.editors.viewOf(b).hasFocus };
+      ws.closeTabs([...b.tabs, a.active]);
+      return seen;
+    });
+    await sleep(250);
+    check(JSON.stringify(other) === JSON.stringify({ a: 'TC/Step 1.md', caret: 5, b: 'TC/A.md', active: true, focus: true }), `a step in a pane without the focus has its own caret, and the focus stays (${JSON.stringify(other)})`);
   });
 
   await part('6. linked tabs', async () => {

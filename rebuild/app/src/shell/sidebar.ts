@@ -91,8 +91,7 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
     /** Start an inline rename of a row. */
     renameInTree(path: string) {
       select("files");
-      explorer.reveal(path);
-      explorer.startRename(path);
+      void explorer.rename(path);
     },
     /** Create an "Untitled" folder and start renaming it. */
     newFolderIn: (parent: string) => void explorer.newFolderIn(parent),
@@ -145,7 +144,7 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   /** Show file explorer parks on the active file. The next plain arrow draws the ring there. */
   let armed = false;
   const placed = new Map<string, { node: TreeNode; depth: number }>();
-  let cancelDrag: (() => void) | undefined;
+  let drag: ReturnType<typeof startTreeDrag> | undefined;
   const sorted = listeners();
   let sortOrder: SortOrder = "alphabetical";
   let autoReveal = false;
@@ -222,13 +221,52 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     return paths.length > 1 ? paths : [entry.path];
   }
 
+  // The row being renamed: its name field, and `settle`, which commits or cancels it. A redraw waits while the
+  // field has the keyboard; one refused and left open moves, draft and error, into the new row.
+  let renaming: { path: string; label: HTMLElement; settle: () => Promise<void> } | null = null;
+  let redrawLater = false;
+
+  // The row a press is on. Pressing it takes the keyboard from an open name field, which would redraw the tree
+  // under the pointer and lose the click; a redraw waits until the click is done, or a drag starts (S1208 SZ r2).
+  // `path` follows a rename that lands meanwhile; `from` is the path the row was drawn with.
+  let held: { from: string; path: string } | null = null;
+  function hold(path: string) {
+    const mine = held = { from: path, path };
+    const listening = new AbortController();
+    // The click comes right after the pointerup, in the same task.
+    const release = () => {
+      listening.abort();
+      setTimeout(() => { if (held === mine) letGo(); });
+    };
+    for (const type of ["pointerup", "pointercancel", "blur"]) window.addEventListener(type, release, listening);
+  }
+  function letGo() {
+    held = null;
+    if (redrawLater) render();
+  }
   function startRename(path: string) {
     const label = rows.get(path)?.querySelector<HTMLElement>(".tree-item-inner");
-    if (label) editInPlace(label, (name) => renameFile(ws, path, name), (name) => renameError(ws, path, name));
+    if (!label || renaming?.label === label) return label?.focus();
+    // Taken off when the edit ends: Escape leaves the row in place for the next rename.
+    const drawWaiting = () => { if (redrawLater) render(); };
+    const settle = editInPlace(label, (name) => renameFile(ws, path, name), (name) => renameError(ws, path, name), () => {
+      if (renaming?.label === label) renaming = null;
+      label.removeEventListener("blur", drawWaiting);
+      drawWaiting();
+    });
+    renaming = { path, label, settle };
+    label.addEventListener("blur", drawWaiting);
+  }
+
+  async function rename(path: string) {
+    if (renaming && renaming.path !== path) await renaming.settle();
+    reveal(path);
+    startRename(path);
   }
 
   async function newFolderIn(parent: string) {
     try {
+      await renaming?.settle();
       const path = await newFolder(ws, parent);
       if (parent) expandTo(path);
       startRename(path);
@@ -250,11 +288,15 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
             icon("chevron-down", 14),
           )
         : null;
+      const field = renaming?.path === entry.path ? renaming.label : null;
+      const problem = field?.nextElementSibling?.classList.contains("rename-error") ? field.nextElementSibling : null;
       const self = h(
         "div",
         {
           class: `tree-item-self${entry.is_dir ? " nav-folder-title mod-collapsible" : " nav-file-title"}${selected.has(entry.path) ? " is-selected" : ""}`,
           "data-path": entry.path,
+          // Ctrl+hover previews a note, as from search results and backlinks (Obsidian's file explorer does).
+          "data-preview-path": !entry.is_dir && isNoteFile(entry.path) ? entry.path : undefined,
           onclick: (e: MouseEvent) => {
             if ((e.target as HTMLElement).isContentEditable) return;
             cursor = entry.path;
@@ -280,9 +322,11 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
             else void ws.open(entry.path, { where: whereFromEvent(e) });
           },
           onpointerdown: (e: PointerEvent) => {
-            if (e.button !== 0 || (e.target as HTMLElement).isContentEditable) return;
-            cancelDrag?.();
-            cancelDrag = startTreeDrag(e, entry, list, ws, (path) => openFolders.get(path)?.(), draggedPaths(entry));
+            if (e.button > 1 || (e.target as HTMLElement).isContentEditable) return;
+            hold(entry.path);
+            if (e.button) return;
+            drag?.cancel();
+            drag = startTreeDrag(e, entry, list, ws, (path) => openFolders.get(path)?.(), letGo, draggedPaths(entry));
           },
           onauxclick: (e: MouseEvent) => {
             if (e.button === 1 && !entry.is_dir) void ws.open(entry.path, { where: "tab" });
@@ -293,7 +337,8 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
           },
         },
         chevron ?? (/\.base$/i.test(entry.path) ? h("div", { class: "tree-item-icon" }, icon("table", 14)) : /\.canvas$/i.test(entry.path) ? h("div", { class: "tree-item-icon" }, icon("layout-dashboard", 14)) : /\.excalidraw$/i.test(entry.path) ? h("div", { class: "tree-item-icon" }, icon("pencil", 14)) : null),
-        h("div", { class: "tree-item-inner" }, label),
+        field ?? h("div", { class: "tree-item-inner" }, label),
+        problem,
         !entry.is_dir && !isNoteFile(entry.path)
           ? h("div", { class: "nav-file-tag" }, entry.path.split(".").pop()!)
           : null,
@@ -348,6 +393,7 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
         }
       }
       for (const field of box.querySelectorAll<HTMLElement>("[aria-invalid]")) fieldError(field, "");
+      if (renaming && box.contains(renaming.label)) renaming = null;
       box.remove();
     });
   }
@@ -405,7 +451,11 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   }
 
   function render() {
-    cancelDrag?.();
+    // A redraw would take the keyboard from the name being typed: in the app the watcher reports a new
+    // folder just after its rename starts (S1208 SZ). The tree is drawn once the field closes or loses focus.
+    if (held) { redrawLater = true; return; }
+    if (renaming && document.activeElement === renaming.label && ws.vault.entry(renaming.path)) { redrawLater = true; return; }
+    redrawLater = false;
     const live = new Set(ws.vault.files.map((file) => file.path));
     const previous = visiblePaths();
     const oldIndex = cursor == null ? -1 : previous.indexOf(cursor);
@@ -422,16 +472,20 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     pruneExpanded();
     if (loaded) allCollapsed = expanded.size === 0;
     openFolders.clear();
-    for (const field of list.querySelectorAll<HTMLElement>("[aria-invalid]")) fieldError(field, "");
+    if (renaming && !ws.vault.entry(renaming.path)) renaming = null;
+    for (const field of list.querySelectorAll<HTMLElement>("[aria-invalid]")) if (field !== renaming?.label) fieldError(field, "");
     rows.clear();
     placed.clear();
     const frag = document.createDocumentFragment() as unknown as HTMLElement;
     renderNodes(buildTree(ws.vault.files, sortOrder), 0, frag);
+    // A field whose folder is closed now has no row to go to.
+    if (renaming && !frag.contains(renaming.label)) { fieldError(renaming.label, ""); renaming = null; }
     list.replaceChildren(frag);
     markActive();
     paintSelection();
     syncCollapseButton();
     rememberFolds();
+    drag?.redrawn();
   }
 
   let activeRow: HTMLElement | undefined;
@@ -485,6 +539,7 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   }
 
   ws.onMove((swap) => {
+    if (held) held.path = swap(held.path);
     if (!expanded.size) return;
     const next = new Set<string>();
     for (const path of expanded) next.add(swap(path));
@@ -605,6 +660,15 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     if (typingTarget(event.target)) return;
     if (document.activeElement !== list) list.focus({ preventScroll: true });
   });
+  // The pressed row's file was renamed or deleted during the press: the click goes to the row it has now, if any.
+  for (const type of ["click", "auxclick"]) list.addEventListener(type, (event) => {
+    if (!held || (held.path === held.from && ws.vault.entry(held.path))) return;
+    if ((event.target as HTMLElement).closest<HTMLElement>("[data-path]")?.dataset.path !== held.from) return;
+    event.stopPropagation();
+    const { path } = held;
+    letGo();
+    rows.get(path)?.dispatchEvent(new MouseEvent(type, event));
+  }, true);
   list.addEventListener("focus", () => {
     landCursor();
     paintSelection();
@@ -654,7 +718,7 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     focusActive,
     collapseAll,
     expandAll,
-    startRename,
+    rename,
     newFolderIn,
     get sortOrder() {
       return sortOrder;

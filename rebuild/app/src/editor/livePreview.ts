@@ -155,6 +155,15 @@ const swatch = (color: HighlightColor) => once(`swatch ${color}`, () => Decorati
 const highlight = (color: HighlightColor | null) =>
   color ? once(`highlight ${color}`, () => Decoration.mark({ class: "cm-highlight mod-color", attributes: { style: tint(color) } })) : cached("mark", "cm-highlight");
 
+/** Where a line's block id (`text ^id`) starts, the spaces before it included; -1 without one. The id is matched
+ *  first and the spaces trimmed after, so a long run of spaces is read once. */
+export function blockIdStart(line: string): number {
+  const id = /\^[A-Za-z0-9-]+\s*$/.exec(line);
+  if (!id) return -1;
+  const at = line.slice(0, id.index).trimEnd().length;
+  return at < id.index || !at ? at : -1;
+}
+
 /**
  * The text a checked task strikes through: from after "[x] " to the end of
  * the task's own line. A line typed right below a task belongs to the same
@@ -255,6 +264,16 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   const hideWithSpace = (node: { from: number; to: number }) =>
     hide(node.from, doc.sliceString(node.to, node.to + 1) === " " ? node.to + 1 : node.to);
 
+  // A block's id, which linking to the block writes, is hidden in Reading view, as in Obsidian; the source keeps
+  // it (S1208 SZ). It ends the block's last line (`text ^id`), or is that line, which then takes no room.
+  const hideBlockId = (node: { from: number; to: number }) => {
+    const line = doc.lineAt(node.to);
+    const at = blockIdStart(slice(line.from, node.to));
+    if (at < 0) return;
+    hide(Math.max(node.from, line.from + at), node.to);
+    if (!at) decos.push(cached("line", "cm-blank cm-blank-more").range(line.from));
+  };
+
   // The frontmatter is the Properties block's (properties.ts), never markdown.
   const bodyFrom = (state.field(frontmatterField, false)?.end ?? -1) + 1;
   for (const { from, to } of ranges) {
@@ -285,6 +304,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
 
         if (name.startsWith("ATXHeading") || name.startsWith("SetextHeading")) {
           lineClass(`cm-h cm-h${name.slice(-1)}`, node.from, node.from);
+          if (reading && name.startsWith("ATX")) hideBlockId(node);
           return;
         }
 
@@ -337,6 +357,11 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
             // Drawn in place of its lines by blocks.ts; while the caret is inside, its lines are source.
             lineClass("cm-math-source-line", node.from, node.to);
             return false;
+
+          case "Paragraph":
+          case "Task":
+            if (reading) hideBlockId(node);
+            return;
 
           case "Comment":
             if (reading) hide(node.from, node.to);

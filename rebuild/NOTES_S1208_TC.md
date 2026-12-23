@@ -166,3 +166,31 @@ focus moved while the view's code loads.
 - The one vitest failure was the speed limit "parses a 5,000-element drawing in under 25 ms": 25.8 ms, in code not touched here.
 - The 4 in `npm test` are r27a, r27g, canvas-notes and math, which fail on main too.
 - Not run: the real app. These fixes were checked in the browser tests only.
+
+## Main b0678776 merged in
+
+Review r3 of fd9ebfbe passed with two nits, both done here.
+
+- **Merge:** the one conflict was the test list in `package.json`, now main's list plus `test-s1208-tc.mjs`. `embeds.ts`,
+  `livePreview.ts`, `livePreview.test.ts`, `render.ts` and `vault.ts` merged on their own; both sides' changes were read and are apart.
+  SY's tables keep the cell places (`data-offset`, `data-end`) that Find's outline reads.
+- **Nit 1:** `shownTexts` looks once, not once per tag, at whether tags are written as one plain value.
+- **Nit 2:** a step of Back or Forward whose pane lost the focus on the way puts the step's own caret back there; only the focus call is
+  left out. A unit test (delayed, two panes, both directions) and a browser check with real editors; both fail with the change undone.
+
+**Checks** (all through gheavy, on the final code):
+
+| Check | Result |
+|---|---|
+| `tsc --noEmit` | passes |
+| `vitest run` | 2355 of 2355 in 5 of 7 runs; 1 failure in each of the other two, below |
+| `test-s1208-tc.mjs` | 63 of 63 |
+| `test-calendar.mjs`, `audit:offline` | pass |
+| `test-s1208-sy.mjs`, `-sz`, `-sw` | pass |
+| all of `npm test`, one by one | 146 of 150; r27a, r27g, canvas-notes and math fail, as before the merge |
+
+- **`config.test.ts`, "Enter with several carets"** (seen in r1 too): the cause is now known. Enter gives itself 5 ms (`COPY_MS`,
+  `config.ts`) and reads the note as it is after that. On main, the same test with a clock that runs past the 5 ms fails with the same
+  text. So it fails when the machine is slow. SE's code, left alone; see the findings.
+- **`unlinked.test.ts`, "is quick on a long note"**: a time limit, in code this branch does not touch.
+- Not run: `cargo test` (the merge and the nits change no Rust), and the real app.

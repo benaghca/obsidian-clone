@@ -862,7 +862,7 @@ export class Workspace {
     tab.path = parsed ? null : step.entry;
     if (group.active === tab) this.editors.present(group);
     this.settle();
-    if (group !== this.activeGroup || !tab.path) return;
+    if (!tab.path) return;
     const view = this.editors.viewOf(group);
     const place = step.place;
     if (place) {
@@ -872,7 +872,8 @@ export class Workspace {
         scrollIntoView: true,
       });
     }
-    view.focus();
+    // Not when another pane got the focus on the way.
+    if (group === this.activeGroup) view.focus();
   }
 
   /**

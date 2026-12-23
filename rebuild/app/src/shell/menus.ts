@@ -230,7 +230,9 @@ export function createMenus(host: MenuHost) {
     const reading = group.active.mode === "reading";
     const hasSelection = view.state.selection.ranges.some((r) => !r.empty);
     const link = linkAt(view.state, pos);
-    const table = !reading && tableModel(view.state, pos);
+    const model = reading ? null : tableModel(view.state, pos);
+    // Its actions rewrite the table's lines: not one in a quote, a callout or a list (S1208 SY review r2).
+    const table = model?.top && model;
     const cmd = (id: string, overrides?: Partial<MenuEntry>) => commands.menuItem(id, overrides);
     const linked = link?.kind === "internal" ? ws.resolve(link.target) : null;
     const formula = mathAt(view.state, pos);

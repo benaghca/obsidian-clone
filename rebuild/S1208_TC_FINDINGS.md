@@ -68,6 +68,9 @@ path, with Restore ready to press, and nothing said the open note had snapshots 
 - **RY's area:** `bases/cells.ts` `setCell` finds a property by exact case, so a base column `status` on a note with `Status` may
   add a second one (from reading the code; not tried).
 - **`src-tauri/src/edit.rs`** (`set_property`: Kanban moves) quotes a list's numbers as 12 did (from reading; not tried).
+- **SE's area:** the `config.test.ts` test "Enter with several carets keeps a nonbreaking space" fails now and then on a busy machine, on main
+  too: `readForMarkup` stops after 5 ms of real time (`COPY_MS`), and Enter then leaves out the new `> ` or `- `. The test could hold the
+  clock still, as SE's other copy tests do.
 
 ## Checked and fine
 - **Find and replace:** case, next and previous, replace one, replace all with `$1` groups, each taken back by one Ctrl+Z.
