@@ -219,6 +219,35 @@ pub fn read_clipboard_image() -> Result<Option<Image>, String> {
     }
 }
 
+const URI_LIST: &str = "text/uri-list";
+
+fn uri_list_with(wayland: bool, mut run: impl FnMut(&str, &[&str], u64) -> ToolOut) -> Option<String> {
+    let tool = tool(wayland);
+    let mut text = |args: &[&str]| match run(tool.prog, args, LIST_CAP) {
+        ToolOut::Bytes(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        _ => None,
+    };
+    if !text(tool.list)?.lines().any(|line| line.trim() == URI_LIST) {
+        return None;
+    }
+    let mut args = tool.read.to_vec();
+    args.push(URI_LIST);
+    text(&args)
+}
+
+/// The clipboard's `text/uri-list` (files copied in a file manager), or `None`. On macOS and
+/// Windows the webview hands copied files to the page.
+pub fn read_uri_list() -> Option<String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        uri_list_with(std::env::var_os("WAYLAND_DISPLAY").is_some(), run_tool)
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        None
+    }
+}
+
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
 /// How a PNG is put on the clipboard: the program, its arguments, and the error when it
@@ -320,6 +349,21 @@ pub fn command_body() -> Result<ClipboardBody, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_uri_list_is_read_only_when_offered() {
+        let mut calls = Vec::new();
+        let got = uri_list_with(true, |prog, args, _| {
+            calls.push(format!("{prog} {}", args.join(" ")));
+            ToolOut::Bytes(if calls.len() == 1 { b"text/plain\ntext/uri-list\n".to_vec() } else { b"file:///tmp/a.png\r\n".to_vec() })
+        });
+        assert_eq!(got.as_deref(), Some("file:///tmp/a.png\r\n"));
+        assert_eq!(calls, ["wl-paste --list-types", "wl-paste --no-newline --type text/uri-list"]);
+        let mut asked = 0;
+        assert!(uri_list_with(false, |_, _, _| { asked += 1; ToolOut::Bytes(b"image/png\n".to_vec()) }).is_none());
+        assert_eq!(asked, 1);
+        assert!(uri_list_with(true, |_, _, _| ToolOut::Missing).is_none());
+    }
     use tauri::ipc::IpcResponse;
 
     fn owned(args: &[&str]) -> Vec<String> {

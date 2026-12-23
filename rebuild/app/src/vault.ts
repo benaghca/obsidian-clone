@@ -14,6 +14,7 @@ import { listeners } from "./listeners";
 import { addEntry, dropEntries, listTokens, mapEntries } from "./listPatch";
 import { mediaKind } from "./media";
 import { isNoteFile, noteName } from "./paths";
+import { readRecents } from "./shell/recentVaults";
 
 const LINK_INDEX_DELAY = 1000;
 /** A hidden webview may never paint. The same batch still flushes this soon, once. */
@@ -339,8 +340,8 @@ export class Vault {
 
   /**
    * Open the last vault; a note's own window (`reuse`) joins the one the backend already has open.
-   * With no last vault (the first launch) `askFolder` asks for one, starting from the suggested
-   * path; null leaves the app without a vault. The app passes its folder prompt (with Browse),
+   * With no last vault and none remembered (the first launch) `askFolder` asks for one, with an
+   * empty path; null leaves the app without a vault. The app passes its folder prompt (with Browse),
    * which says whether its path is a browsed folder to open exactly. The last vault is a path
    * the backend gave back, so it is opened exactly too. A folder that cannot be opened (gone
    * since Browse, or not a folder) asks again with the reason (`openFirstVault`). Dismissed, the
@@ -361,7 +362,11 @@ export class Vault {
     const last = await api.lastVault();
     let info = last;
     if (isTauri && !(reuse && last)) {
-      const asked = last ? { path: last.path, exact: true } : await askFolder("/home/chris/workspaces/remote/grove-test-vault");
+      // The backend forgets a last vault whose folder is gone (moved, renamed, on a drive that is
+      // not connected). The vault opened most recently here is then tried, so the prompt comes up
+      // with its path and the reason, not as if this were the first launch (S1208 TE).
+      const known = last ?? readRecents()[0];
+      const asked = known ? { path: known.path, exact: true } : await askFolder("");
       info = await openFirstVault(asked, askFolder);
     }
     if (listen !== this.listenEpoch) return;

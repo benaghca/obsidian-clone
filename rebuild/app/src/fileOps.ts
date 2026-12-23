@@ -35,6 +35,8 @@ export const fileSettings = {
   confirmDelete: (_path: string): Promise<boolean> => Promise.resolve(true),
   /** Asked before merging one note into another; false cancels. */
   confirmMerge: (_from: string, _into: string): Promise<boolean> => Promise.resolve(true),
+  /** Set in a window with no vault: tells the user why nothing was created. */
+  noVault: null as (() => void) | null,
   /** Told after a move, with the files (`Vault.fileRefs`) and link-source paths from before it (to update links). */
   renamed: (_from: string, _to: string, _before: NoteRef[], _sources: readonly string[]) => {},
 };
@@ -54,6 +56,10 @@ async function publish(ws: Workspace, entry: FileEntry, epoch?: number): Promise
 }
 
 export async function createNote(ws: Workspace, path: string, content = "", source = sourceVault(), bindVault?: string): Promise<FileEntry> {
+  if (fileSettings.noVault) {
+    fileSettings.noVault();
+    throw new Error("no vault open");
+  }
   const epoch = ws.vault?.fileEpoch?.() ?? 0;
   // The vault captured by the caller is checked in the same turn as the create.
   // `bindVault` is set only by a restore, so ordinary creates omit it.

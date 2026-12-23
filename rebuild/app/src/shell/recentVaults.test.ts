@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { addRecent, readRecents, rememberVault, type VaultRef } from "./recentVaults";
+import { addRecent, forgetVault, readRecents, rememberVault, type VaultRef, vaultPlace } from "./recentVaults";
 
 const vault = (path: string, name = path): VaultRef => ({ path, name });
 
@@ -51,4 +51,20 @@ test("a remembered path ending in a space reads back exactly", () => {
     { path: "/tmp/grove-s1208-si-r/Vault ", name: "Vault " },
     { path: "/tmp/grove-s1208-si-r/Vault", name: "Vault" },
   ]);
+});
+
+test("a vault taken off the list is gone from it, and only that one (S1208 TE)", () => {
+  for (const path of ["/tmp/a/Notes", "/tmp/b/Notes", "/tmp/b/Notes "]) rememberVault(vault(path, "Notes"));
+  forgetVault("/tmp/b/Notes");
+  expect(readRecents().map((v) => v.path)).toEqual(["/tmp/b/Notes ", "/tmp/a/Notes"]);
+});
+
+test("where a vault is, short enough for a menu (S1208 TE)", () => {
+  expect(vaultPlace("/home/me/Notes")).toBe("/home/me");
+  expect(vaultPlace("/home/me/Notes/")).toBe("/home/me");
+  expect(vaultPlace("/Notes")).toBe("/");
+  expect(vaultPlace("C:\\Users\\me\\Notes")).toBe("C:\\Users\\me");
+  const long = vaultPlace("/home/me/Documents/archive/2026/projects/client/Notes");
+  expect(long).toBe("…/archive/2026/projects/client");
+  expect(long.length).toBeLessThanOrEqual(36);
 });

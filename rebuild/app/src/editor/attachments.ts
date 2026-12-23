@@ -9,6 +9,9 @@
 import { formatLink, type LinkStyle, type NoteLike } from "../links/internal";
 import { fileName, parentDir, trimSlashes } from "../paths";
 
+/** The type a drag or paste from a file manager carries; all of it that WebKitGTK shows the page. */
+export const URI_LIST = "text/uri-list";
+
 const GENERIC = /^image\.(png|jpe?g|gif|webp|bmp|avif)$/i;
 const IMAGE_FILE = /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i;
 /** Mimes `read_clipboard_image` packs. `jpeg` is saved as `jpg` by `attachmentName`. */

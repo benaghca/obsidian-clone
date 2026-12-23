@@ -379,10 +379,16 @@ fn build_window(
     let closed = frame_flags.clone();
     let closed_pdf = pdf.clone();
     let closed_label = label.to_string();
+    let outside = app.clone();
     window.on_window_event(move |event| {
+        // Files dropped on the window: its page may read them now (S1208 TE, `outside`).
+        if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+            outside.state::<crate::outside::OutsideFiles>().give(&closed_label, paths.iter().cloned());
+        }
         if matches!(event, tauri::WindowEvent::Destroyed) {
             closed.remove(&closed_label);
             closed_pdf.close_window(&closed_label);
+            outside.state::<crate::outside::OutsideFiles>().forget(&closed_label);
         }
     });
     install_main_frame_guard(&window, guard_dev, pdf_frames);

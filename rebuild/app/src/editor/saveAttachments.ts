@@ -7,13 +7,17 @@ import { queuedBytes, reservedPaths, submitBytes } from "../vaultWrite";
 import { settings } from "../settings/store";
 import type { Workspace } from "../workspace";
 import { attachmentPaths } from "./attachments";
+import { notice } from "../shell/notice";
+
+/** One file that was not added, and why. */
+export const skipped = (name: string, why: string) => notice([`“${name}” was not added: ${why}.`], 10000);
 
 const ATTACHMENT_MAX = 20 * 1024 * 1024;
 
 /**
  * Save `files` under the attachment folder and return the paths that landed.
  * `pasted` stamps a nameless clipboard image; a drop keeps the file's name.
- * One refresh after the writes. A file over 20 MB is skipped.
+ * One refresh after the writes. A file over 20 MB is skipped, and a notice says so.
  */
 export async function writeAttachments(ws: Workspace, from: string | null, files: File[], pasted = true): Promise<string[]> {
   const source = sourceVault();
@@ -22,7 +26,7 @@ export async function writeAttachments(ws: Workspace, from: string | null, files
   for (const file of files) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     if (bytes.byteLength > ATTACHMENT_MAX) {
-      console.warn("Grove skipped an attachment over 20 MB", file.name);
+      skipped(file.name, "it is larger than 20 MB");
       continue;
     }
     incoming.push({ name: file.name, type: file.type, bytes });
@@ -59,6 +63,7 @@ export async function writeAttachments(ws: Workspace, from: string | null, files
       saved.push(paths[i]);
     } catch (err) {
       console.warn("Grove could not save an attachment", paths[i], err);
+      skipped(incoming[i].name || paths[i], "it could not be saved");
     }
   }
   if (saved.length && !deferred) await ws.vault.refreshFiles();

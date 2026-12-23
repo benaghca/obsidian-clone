@@ -26,7 +26,7 @@ import { type AppParts, registerAppCommands } from "./appCommands";
 import { Bookmarks } from "./bookmarks";
 import { commands, fromStored } from "./commands";
 import { setEditorConfig } from "./editor/config";
-import { countsField } from "./editor/counts";
+import { countsField, selectionCounts } from "./editor/counts";
 import { frontmatterField } from "./editor/frontmatter";
 import { openDailyNote } from "./editorHost";
 import { filesChanged } from "./editor/livePreview";
@@ -57,6 +57,7 @@ import { askFirstVault } from "./shell/folderPrompt";
 import { installTooltips, h, iconButton } from "./shell/dom";
 import { icon, type IconName } from "./shell/icons";
 import { installHoverPreviews } from "./shell/hoverPreview";
+import { installOutsideDrops } from "./editor/outsideFiles";
 import { type MenuItems, showMenu } from "./shell/menu";
 import { createMenus } from "./shell/menus";
 import { createTabLinks } from "./shell/tabLinks";
@@ -92,6 +93,7 @@ setConflictCopier(async (path, text) => {
   return copy;
 });
 installHoverPreviews(ws);
+void installOutsideDrops().catch((err) => console.warn("Could not listen for dropped files", err));
 const bookmarks = new Bookmarks(ws);
 ws.propertyHost = propertyIndex(ws).host;
 
@@ -110,6 +112,7 @@ const parts = {
   },
 } as AppParts;
 registerAppCommands(parts);
+commands.hold();
 installHitchMeter();
 // Modals (settings, confirmations) have the keyboard too: hotkeys wait.
 const suspended = commands.suspended;
@@ -264,6 +267,8 @@ function renderEditorStatus() {
 const statusBar = h("div", { class: "status-bar" }, backlinks, propertyCount, editorStatus, wordCount);
 const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
 
+/** Whether the counts shown are the selection's. */
+let countedSelection = false;
 function renderCounts() {
   const path = ws.active.path;
   // A tab whose note is still loading shows no counts until it is on screen.
@@ -272,7 +277,9 @@ function renderCounts() {
     statusBar.hidden = !path || [backlinks, propertyCount, editorStatus, wordCount].every((el) => el.hidden);
     return;
   }
-  const { words: w, chars: c } = counts;
+  const selection = selectionCounts(ws.view.state);
+  countedSelection = !!selection;
+  const { words: w, chars: c } = selection ?? counts;
   words.textContent = plural(w, "word");
   chars.textContent = plural(c, "character");
   const props = ws.view.state.field(frontmatterField, false)?.props?.length ?? 0;
@@ -280,6 +287,18 @@ function renderCounts() {
   propertyCount.textContent = `${props.toLocaleString()} ${props === 1 ? "property" : "properties"}`;
   statusBar.hidden = !path || [backlinks, propertyCount, editorStatus, wordCount].every((el) => el.hidden);
 }
+// Once a frame: a drag over a long note sets the selection many times.
+let countingSelection = 0;
+ws.onSelection((view) => {
+  if (view !== ws.view || countingSelection) return;
+  const selected = view.state.selection.ranges.some((r) => !r.empty);
+  // Plain typing and caret moves change nothing here ("doc" has the note's counts).
+  if (!selected && !countedSelection) return;
+  countingSelection = requestAnimationFrame(() => {
+    countingSelection = 0;
+    renderCounts();
+  });
+});
 let backlinkRequest = 0;
 let countAgain = 0;
 // A switch that rolls back leaves the page on this vault: read the count again.
@@ -640,25 +659,33 @@ window.addEventListener("beforeunload", () => {
   void flushOpenSaves(() => ws.editors.flush());
 });
 
-await ws.vault.open(!!popoutNote, askFirstVault);
-if (ws.vault.path) {
-  setBackendRoot(ws.vault.path);
-  setPageVault(ws.vault.path);
-  rememberVault({ path: ws.vault.path, name: ws.vault.name });
-} else if (isTauri) {
-  // No vault (the first launch was dismissed): settings live in this window's memory only.
-  keepSettingsInMemory(() => notice(["No vault is open, so this setting applies to this window only and is not saved. Settings are kept in a vault: open or create one from the vault menu at the bottom of the sidebar."]));
-}
-await replayHandoff();
-// The vault's own settings (its .grove folder) before the first note shows.
-await settings.load();
-// A vault Grove hasn't set up yet takes Cinder's folders (once, in the main window); an Obsidian vault is read live.
-if (!popoutNote) await importForeignSettings();
-bookmarks.load();
-if (popoutNote) await ws.open(popoutNote);
-else {
-  await restoreLayout();
-  await openDailyOnStartup();
+try {
+  await ws.vault.open(!!popoutNote, askFirstVault);
+  if (ws.vault.path) {
+    setBackendRoot(ws.vault.path);
+    setPageVault(ws.vault.path);
+    rememberVault({ path: ws.vault.path, name: ws.vault.name });
+  } else if (isTauri) {
+    // Every "new note" would fail without a word (S1208 TE).
+    sidebar.showNoVault();
+    fileSettings.noVault = () => notice(["No vault is open, so there is nowhere to put a new file.", "Open or create a vault from “Open a vault” at the bottom of the sidebar."]);
+    // No vault (the first launch was dismissed): settings live in this window's memory only.
+    keepSettingsInMemory(() => notice(["No vault is open, so this setting applies to this window only and is not saved. Settings are kept in a vault: open or create one from the vault menu at the bottom of the sidebar."]));
+  }
+  await replayHandoff();
+  // The vault's own settings (its .grove folder) before the first note shows.
+  await settings.load();
+  // A vault Grove hasn't set up yet takes Cinder's folders (once, in the main window); an Obsidian vault is read live.
+  if (!popoutNote) await importForeignSettings();
+  bookmarks.load();
+  if (popoutNote) await ws.open(popoutNote);
+  else {
+    await restoreLayout();
+    await openDailyOnStartup();
+  }
+} finally {
+  // Also when something above failed: the window is not left without commands.
+  commands.start();
 }
 syncTitle();
 warmHeavyViews();

@@ -253,6 +253,13 @@ export const api = {
    */
   readClipboardImage: () =>
     call<ArrayBuffer | null>("read_clipboard_image").then((packed) => (packed ? new Uint8Array(packed) : null)),
+  /**
+   * The files copied in a file manager, as absolute paths for `readOutsideFile` (S1208 TE:
+   * WebKitGTK gives such a paste no files). Empty when the clipboard holds none.
+   */
+  clipboardFiles: () => call<string[]>("clipboard_files"),
+  /** A file just pasted or dropped on this window (any other is refused), at most 20 MB. Rejects with why not. */
+  readOutsideFile: (path: string) => call<ArrayBuffer>("read_outside_file", { path }),
   createNote: (path: string, content: string, vault?: string) =>
     call<FileEntry>("create_note", vault !== undefined ? { path, content, vault } : { path, content }),
   createFolder: (path: string) => call<FileEntry>("create_folder", { path }),

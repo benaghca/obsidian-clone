@@ -9,6 +9,7 @@
 import { api } from "../api";
 import { h } from "./dom";
 import { notice } from "./notice";
+import { readRecents, type VaultRef } from "./recentVaults";
 import { hints, isModalOpen, openPrompt, suggestionText } from "./prompt";
 
 export interface FolderPromptOptions {
@@ -34,6 +35,11 @@ export interface FolderPromptOptions {
   problem?: string;
   /** The folder the chooser starts in, if it exists. */
   start?: string;
+  /**
+   * Vaults offered under the path: all of them until the user types, then those whose path has
+   * what is typed. Chosen, they open exactly.
+   */
+  known?: readonly VaultRef[];
   /** Enter on an empty path answers "" (the first launch: start with no vault). Otherwise it does nothing. */
   emptyEnter?: boolean;
   /** Shown under an empty path. */
@@ -62,6 +68,7 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
   // Any edit by the user drops it, and the path is then the typed text, trimmed as always.
   let browsed: string | null = opts.exact && opts.query ? opts.query : null;
   let problem = opts.problem ?? "";
+  let edited = false;
   openPrompt<{ path: string; exact: boolean }>({
     returnFocus: opts.returnFocus,
     fallbackFocus: opts.fallbackFocus,
@@ -70,23 +77,27 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
     emptyText: opts.emptyText ?? "Type a folder path, or Browse",
     query: opts.query,
     items: (query) => {
-      if (browsed !== null) return [{ path: browsed, exact: true }];
-      const path = query.trim();
-      return path ? [{ path, exact: false }] : [];
+      const path = browsed ?? query.trim();
+      const typed = edited ? path.toLowerCase() : "";
+      const known = (opts.known ?? []).filter((vault) => vault.path !== path && vault.path.toLowerCase().includes(typed));
+      return [...(path ? [{ path, exact: browsed !== null }] : []), ...known.map((vault) => ({ path: vault.path, exact: true }))];
     },
     render: ({ path }, row) => {
+      // Only the path that was tried has the problem, not a vault offered under it.
+      if (!problem || path !== (browsed ?? opts.query?.trim())) return suggestionText(row, path, []);
       suggestionText(row, path, [], problem);
       // The reason holds a path and what to do: it wraps, all of it in view (review r8).
-      if (problem) row.querySelector(".suggestion-note")?.classList.add("folder-prompt-problem");
+      row.querySelector(".suggestion-note")?.classList.add("folder-prompt-problem");
     },
     choose: ({ path, exact }) => opts.choose(path, exact),
     onDismiss: opts.dismiss,
     onEdit: () => {
       browsed = null;
       problem = "";
+      edited = true;
     },
-    onKey: (e, _selected, query, close) => {
-      if (!opts.emptyEnter || e.key !== "Enter" || e.isComposing || browsed !== null || query.trim()) return false;
+    onKey: (e, selected, query, close) => {
+      if (!opts.emptyEnter || selected || e.key !== "Enter" || e.isComposing || browsed !== null || query.trim()) return false;
       close();
       opts.choose("", false);
       return true;
@@ -110,6 +121,7 @@ export function openFolderPrompt(opts: FolderPromptOptions): boolean {
                 } else {
                   browsed = opts.mode === "create" ? inFolder(picked, prompt.query()) : picked;
                   problem = "";
+                  edited = true;
                   prompt.setQuery(browsed);
                 }
               }
@@ -145,6 +157,8 @@ export function askFirstVault(suggested: string, problem?: string, exact = false
       query: suggested,
       exact,
       problem,
+      start: parentFolder(suggested),
+      known: readRecents(),
       emptyEnter: true,
       emptyText: "Type a folder path, or Browse. Enter with no path starts without a vault.",
       // Typed paths arrive trimmed, browsed ones exactly as chosen; "" is an empty Enter.

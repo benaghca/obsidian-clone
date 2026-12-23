@@ -66,6 +66,14 @@ export function setMockClipboardImage(packed: Uint8Array | null): void {
   mockClipboardReads = 0;
 }
 
+/** Files outside the vault, by absolute path: their bytes, or why they can't be read. `copied` ones are on the clipboard. */
+let mockOutside: { copied: string[]; files: Record<string, string | { error: string }>; delay: number } = { copied: [], files: {}, delay: 0 };
+
+/** Arm `clipboard_files` and `read_outside_file`, each answering after `delay` ms (S1208 TE). */
+export function setMockOutside(files: Record<string, string | { error: string }>, copied: string[] = Object.keys(files), delay = 0): void {
+  mockOutside = { files, copied, delay };
+}
+
 /** How many times the open mock has answered `read_clipboard_image` since it was armed. */
 export function mockClipboardImageReads(): number {
   return mockClipboardReads;
@@ -560,7 +568,13 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       return info;
     },
     last_vault: () => ({ path: vault.path, name: vault.name }),
-    list_files: () => listFiles(),
+    // A big vault's listing takes a while; what it answers is the vault as it was asked. A test sets
+    // the wait in sessionStorage, so it is there while the page starts (S1208 TE).
+    list_files: () => {
+      const wait = typeof sessionStorage === "undefined" ? 0 : Number(sessionStorage.getItem("grove-mock-list-wait") ?? 0);
+      const listed = listFiles();
+      return wait ? new Promise((resolve) => setTimeout(() => resolve(listed), wait)) : listed;
+    },
     read_note: ({ path, vault }) => {
       if (vault !== undefined) sameVault(vault);
       return need(path).content;
@@ -598,6 +612,14 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       if (count <= 1) mockPdfBlobs.delete(href);
       else mockPdfBlobs.set(href, count - 1);
       return null;
+    },
+    clipboard_files: () => new Promise((resolve) => setTimeout(resolve, mockOutside.delay)).then(() => [...mockOutside.copied]),
+    read_outside_file: async ({ path }) => {
+      await new Promise((resolve) => setTimeout(resolve, mockOutside.delay));
+      const file = mockOutside.files[String(path)];
+      if (file === undefined) throw new Error("it was not pasted or dropped here");
+      if (typeof file !== "string") throw new Error(file.error);
+      return new TextEncoder().encode(file).buffer;
     },
     read_clipboard_image: () => {
       mockClipboardReads += 1;

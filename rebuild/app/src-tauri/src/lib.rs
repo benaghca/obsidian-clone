@@ -35,6 +35,7 @@ mod frame_pacing;
 mod index;
 mod link_reads;
 mod lockdown;
+mod outside;
 mod model;
 mod pdf_export;
 mod queue;
@@ -130,6 +131,7 @@ pub fn run() {
             app.manage(lockdown::FrameOrigins::new());
             app.manage(lockdown::PdfBlobs::new());
             app.manage(lockdown::PdfFrameFlags::new());
+            app.manage(outside::OutsideFiles::default());
             let handle: AppHandle = app.handle().clone();
             std::thread::Builder::new()
                 .name("vault-watch".into())
@@ -141,7 +143,7 @@ pub fn run() {
         })
         .invoke_handler(wrap_handler(tauri::generate_handler![
             open_vault, create_vault, last_vault, list_files, read_note, read_file_bytes,
-            read_clipboard_image, write_clipboard_image, set_property, write_note, write_file_bytes,
+            read_clipboard_image, write_clipboard_image, clipboard_files, read_outside_file, set_property, write_note, write_file_bytes,
             create_note, create_folder, rename_path, delete_path, search, search_notes,
             search_lines, search_match, search_embedded, link_index, link_changes, backlinks, link_sources, frontmatter,
             properties, tags, read_config, write_config, read_foreign_config,
@@ -719,6 +721,24 @@ fn write_file_bytes<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Windo
         emit_other_windows(&window, if existed { model::ChangeKind::Modify } else { model::ChangeKind::Create }, entry.path.clone());
         Ok(entry)
     }
+}
+
+/// The files copied in a file manager that a paste into this window means, as paths the page may
+/// then read with `read_outside_file`. Empty when the clipboard holds none. Off the GTK thread:
+/// the read waits on the app that owns the clipboard.
+#[tauri::command(async)]
+fn clipboard_files<R: tauri::Runtime>(window: tauri::Window<R>, outside: State<'_, outside::OutsideFiles>) -> Vec<String> {
+    let files = clipboard::read_uri_list().map(|list| outside::files_in(&list)).unwrap_or_default();
+    let names = files.iter().filter_map(|path| path.to_str().map(String::from)).collect();
+    outside.give(window.label(), files);
+    names
+}
+
+/// The bytes of a file just pasted (`clipboard_files`) or dropped on this window, at most 20 MB.
+/// Any other path is refused. The error says why, to follow "was not added: ".
+#[tauri::command(async)]
+fn read_outside_file<R: tauri::Runtime>(window: tauri::Window<R>, outside: State<'_, outside::OutsideFiles>, path: String) -> Result<tauri::ipc::Response, String> {
+    outside.read(window.label(), &path).map(tauri::ipc::Response::new)
 }
 
 /// "Browse" beside a vault folder path: the system's own folder chooser over this window
@@ -1407,7 +1427,7 @@ mod tests {
         for name in [
             "open_vault", "create_vault", "write_note", "set_property", "write_file_bytes",
             "create_note", "create_folder", "rename_path", "delete_path", "write_config",
-            "read_clipboard_image", "write_clipboard_image",
+            "read_clipboard_image", "write_clipboard_image", "clipboard_files", "read_outside_file",
         ] {
             let plain = format!("\nfn {name}(");
             let generic = format!("\nfn {name}<");

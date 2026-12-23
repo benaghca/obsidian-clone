@@ -8,9 +8,10 @@ import { isolateHistory } from "@codemirror/commands";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { EditorSelection, Facet } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
-import { clipboardFiles, isClipboardImage, splitClipboardImage } from "./attachments";
+import { clipboardFiles, isClipboardImage, splitClipboardImage, URI_LIST } from "./attachments";
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
+import { heldRanges } from "./heldRange";
 import { htmlToMarkdown } from "./htmlToMarkdown";
 
 export const autoConvertHTML = Facet.define<boolean, boolean>({ combine: values => values[0] ?? true });
@@ -155,6 +156,16 @@ export async function copySelection(view: EditorView, cut: boolean) {
   if (cut) view.dispatch(view.state.replaceSelection(""), { userEvent: "delete.cut" });
 }
 
+/** Files copied in a file manager: WebKitGTK's paste event only says that there is a list of them. */
+async function pasteCopiedFiles(view: EditorView): Promise<void> {
+  // Loaded here for the same reason as `api` below.
+  const files = import("./outsideFiles").then((m) => m.copiedFiles()).catch((err) => {
+    console.warn("Grove could not read the copied files", err);
+    return [];
+  });
+  await view.state.facet(editorHost)?.saveAttachments?.(view, files, null, true);
+}
+
 /** Clipboard images the paste event didn't carry, saved as attachments. */
 async function pasteImages(view: EditorView): Promise<boolean> {
   const files = await readAsyncClipboardImages();
@@ -164,14 +175,14 @@ async function pasteImages(view: EditorView): Promise<boolean> {
 
 /** WebKitGTK's empty paste: no file and no text, so ask `read_clipboard_image`. */
 async function pasteImageFallback(view: EditorView, data: DataTransfer | null): Promise<void> {
-  try {
-    if (data && [...data.types].some((t) => t.startsWith("image/"))) {
-      if (await pasteImages(view)) return;
-    }
-    await pasteNativeImage(view);
-  } catch (err) {
-    console.warn("Grove could not read the clipboard image", err);
-  }
+  const typed = !!data && [...data.types].some((t) => t.startsWith("image/"));
+  const files = (async () => {
+    const images = typed ? await readAsyncClipboardImages() : [];
+    if (images.length) return images;
+    const file = await readClipboardImageFile();
+    return file ? [file] : [];
+  })();
+  await view.state.facet(editorHost)?.saveAttachments?.(view, files);
 }
 
 async function pasteNativeImage(view: EditorView): Promise<boolean> {
@@ -257,8 +268,15 @@ function insertUrl(view: EditorView, text: string): boolean {
   return false;
 }
 
+/** Whether copied HTML is an image and nothing to read ("Copy image" in a browser). */
+const onlyImage = (html: string) => {
+  const { body } = new DOMParser().parseFromString(html, "text/html");
+  return !!body.querySelector("img") && !body.textContent?.trim();
+};
+
 /** One paste handler, shared by native keyboard and context-menu paste. */
 export const clipboard = [
+  heldRanges,
   keymap.of([{ key: "Mod-Shift-v", run: view => { void paste(view, true); return true; } }]),
   EditorView.domEventHandlers({
     paste(event, view) {
@@ -272,7 +290,9 @@ export const clipboard = [
       // A file that arrives with text stays a plain paste, as before: CodeMirror
       // inserts the text and the HTML converter does not run. A file or image
       // with no text is saved as an attachment.
-      if (files.length && (text || html)) return false;
+      // An image copied in a web page comes with an HTML <img> and no text: that is the image,
+      // saved as Obsidian saves it (S1208 TE; it pasted nothing).
+      if (files.length && (text || (html && !(files.every(isClipboardImage) && onlyImage(html))))) return false;
       if (files.length) {
         void view.state.facet(editorHost)?.saveAttachments?.(view, files);
         return true;
@@ -280,7 +300,8 @@ export const clipboard = [
       // No file and no text. An image type still tries the page clipboard first;
       // an empty event (WebKitGTK) goes straight to the native read.
       if (!text && !html) {
-        void pasteImageFallback(view, data);
+        if ([...data.types].includes(URI_LIST)) void pasteCopiedFiles(view);
+        else void pasteImageFallback(view, data);
         return true;
       }
       if (insertRich(view, html, text)) return true;
@@ -289,7 +310,8 @@ export const clipboard = [
     },
     dragover(event, view) {
       const types = event.dataTransfer?.types;
-      if (!types || ![...types].includes("Files")) return false;
+      // WebKitGTK says "Files" for no drag: files from a file manager are a uri-list (outsideFiles.ts).
+      if (!types || ![...types].some((type) => type === "Files" || type === URI_LIST)) return false;
       event.dataTransfer!.dropEffect = view.state.readOnly ? "none" : "copy";
       return true;
     },
@@ -297,7 +319,7 @@ export const clipboard = [
       const files = event.dataTransfer ? [...event.dataTransfer.files] : [];
       if (!files.length) return false;
       if (view.state.readOnly) return true;
-      const at = view.posAtCoords({ x: event.clientX, y: event.clientY });
+      const at = view.posAtCoords({ x: event.clientX, y: event.clientY }, false);
       void view.state.facet(editorHost)?.saveAttachments?.(view, files, at, true);
       return true;
     },
