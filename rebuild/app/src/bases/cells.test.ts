@@ -47,10 +47,11 @@ let readOnly = false;
  * One read or listing among many (review r34): `readAt`, the read of `key` after `skip` more, once;
  * `removeAt`, the next removal of that key, once (review r35);
  * `denied`, the page's access to storage itself after that many more, once (-1: none) (review r36);
+ * `nothing`, a refused access gives undefined instead of throwing (review r37);
  * `listAt`, the listing after that many more, stopping past its first key, once (-1: none).
  */
-const fault = { unavailable: false, denied: -1, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1, removeAt: "" };
-const noFault = () => ({ unavailable: false, denied: -1, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1, removeAt: "" });
+const fault = { unavailable: false, denied: -1, nothing: false, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1, removeAt: "" };
+const noFault = () => ({ unavailable: false, denied: -1, nothing: false, reads: false, removes: false, readBack: 0, readOf: "", readAt: { key: "", skip: 0 }, listAt: -1, removeAt: "" });
 let justSet: string | null = null;
 
 beforeEach(() => {
@@ -99,8 +100,10 @@ beforeEach(() => {
   Object.defineProperty(globalThis, "localStorage", {
     configurable: true,
     get: () => {
-      if (fault.unavailable) throw new Error("SecurityError: access to localStorage is denied");
-      if (fault.denied >= 0 && fault.denied-- === 0) throw new Error("SecurityError: access to localStorage is denied");
+      if (fault.unavailable || (fault.denied >= 0 && fault.denied-- === 0)) {
+        if (fault.nothing) return undefined;
+        throw new Error("SecurityError: access to localStorage is denied");
+      }
       return disk;
     },
   });
@@ -773,6 +776,12 @@ const newPage: Record<string, () => Promise<Page>> = {
   "ack unconfirmed": () => import("../vaultWrite.ts?window=r35-ack-unconfirmed"),
   // @ts-expect-error Vite query instance
   "ack denied same": () => import("../vaultWrite.ts?window=r36-ack-denied-same"),
+  // @ts-expect-error Vite query instance
+  "ack nothing same": () => import("../vaultWrite.ts?window=r37-ack-nothing-same"),
+  // @ts-expect-error Vite query instance
+  "ack nothing fresh": () => import("../vaultWrite.ts?window=r37-ack-nothing-fresh"),
+  // @ts-expect-error Vite query instance
+  "merge nothing": () => import("../vaultWrite.ts?window=r37-merge-nothing"),
   // @ts-expect-error Vite query instance
   "ack denied fresh": () => import("../vaultWrite.ts?window=r36-ack-denied-fresh"),
   // @ts-expect-error Vite query instance
@@ -1518,14 +1527,16 @@ test("storage lost after an older .obsidian edit was stored: a newer one waits, 
   next.resetHandoffForTests();
 });
 
-// S1208 RY review r36: the page is refused storage for one access only, and has it again the next time it asks.
-for (const recovery of ["same", "fresh"] as const) {
-  test(`two edits of one .obsidian setting written, storage refused for the one access that retires the older, recovered by ${recovery === "same" ? "this page's next flush" : "a fresh page"}: both records stay until then, and the newer stays on disk`, async () => {
+// S1208 RY review r36: the page is refused storage for one access only (the getter
+// throws, or gives nothing: review r37), and has it again the next time it asks.
+for (const how of ["denied", "nothing"] as const) for (const recovery of ["same", "fresh"] as const) {
+  test(`two edits of one .obsidian setting written, storage ${how === "denied" ? "refused" : "giving nothing"} for the one access that retires the older, recovered by ${recovery === "same" ? "this page's next flush" : "a fresh page"}: both records stay until then, and the newer stays on disk`, async () => {
     const files = configBackend(), older = twoSizes(), both = configKeys();
     // From the write on, the next access is the older record's retirement.
     const write = vi.mocked(api.writeConfig).getMockImplementation()!;
     vi.mocked(api.writeConfig).mockImplementationOnce((async (...args: Parameters<typeof api.writeConfig>) => {
       await write(...args);
+      fault.nothing = how === "nothing";
       fault.denied = 0;
     }) as never);
     expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
@@ -1541,7 +1552,7 @@ for (const recovery of ["same", "fresh"] as const) {
       expect(obsidianPending(A)).toBe(false);
       expect(api.writeConfig).toHaveBeenCalledTimes(1);
     }
-    const next = await restart(`ack denied ${recovery}`);
+    const next = await restart(`ack ${how} ${recovery}`);
     expect(await next.flushHandoff()).toBe(true);
     expect(onDisk(files)).toEqual({ tabSize: 8 });
     expect(configKeys()).toEqual([]);
@@ -1549,28 +1560,44 @@ for (const recovery of ["same", "fresh"] as const) {
   });
 }
 
-test("an older .obsidian edit stored and a newer one held only in memory, storage refused for the one access that merges them: nothing is written, and the next flush writes both in order", async () => {
-  const files = configBackend();
-  stageObsidianEdits(A, "app.json", tabSize(2));
-  readOnly = true;
-  expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(false);
-  readOnly = false;
-  // The merge that is written reads the records again once the file has been read.
-  const read = vi.mocked(api.readConfigVersioned).getMockImplementation()!;
-  vi.mocked(api.readConfigVersioned).mockImplementationOnce((async (...args: Parameters<typeof api.readConfigVersioned>) => {
-    const out = await read(...args);
-    fault.denied = 0;
-    return out;
-  }) as never);
-  expect(await commitObsidianLane(A, "app.json")).toMatchObject({ ok: false, reason: "read" });
-  expect(fault.denied).toBe(-1);
-  expect(files.get("obsidian/app.json")).toBe("{}");
-  expect(configKeys()).toHaveLength(1);
-  expect(await flushHandoff()).toBe(true);
-  expect(onDisk(files)).toEqual({ tabSize: 8 });
-  expect(configKeys()).toEqual([]);
-  const next = await restart("merge denied");
-  expect(await next.flushHandoff()).toBe(true);
-  expect(onDisk(files)).toEqual({ tabSize: 8 });
-  next.resetHandoffForTests();
-});
+for (const how of ["denied", "nothing"] as const) {
+  test(`an older .obsidian edit stored and a newer one held only in memory, storage ${how === "denied" ? "refused" : "giving nothing"} for the one access that merges them: nothing is written, and the next flush writes both in order`, async () => {
+    const files = configBackend();
+    stageObsidianEdits(A, "app.json", tabSize(2));
+    readOnly = true;
+    expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(false);
+    readOnly = false;
+    // The merge that is written reads the records again once the file has been read.
+    const read = vi.mocked(api.readConfigVersioned).getMockImplementation()!;
+    vi.mocked(api.readConfigVersioned).mockImplementationOnce((async (...args: Parameters<typeof api.readConfigVersioned>) => {
+      const out = await read(...args);
+      fault.nothing = how === "nothing";
+      fault.denied = 0;
+      return out;
+    }) as never);
+    expect(await commitObsidianLane(A, "app.json")).toMatchObject({ ok: false, reason: "read" });
+    expect(fault.denied).toBe(-1);
+    expect(files.get("obsidian/app.json")).toBe("{}");
+    expect(configKeys()).toHaveLength(1);
+    expect(await flushHandoff()).toBe(true);
+    expect(onDisk(files)).toEqual({ tabSize: 8 });
+    expect(configKeys()).toEqual([]);
+    const next = await restart(`merge ${how}`);
+    expect(await next.flushHandoff()).toBe(true);
+    expect(onDisk(files)).toEqual({ tabSize: 8 });
+    next.resetHandoffForTests();
+  });
+}
+
+for (const how of ["throws", "gives nothing"] as const) {
+  test(`a page that never had storage (its getter ${how}): a .obsidian edit is kept in memory and still written, and nothing waits after it`, async () => {
+    const files = configBackend();
+    resetHandoffForTests();
+    fault.unavailable = true;
+    fault.nothing = how === "gives nothing";
+    expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(false);
+    expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+    expect(onDisk(files)).toEqual({ tabSize: 8 });
+    expect(obsidianPending(A)).toBe(false);
+  });
+}

@@ -13,6 +13,7 @@ import { retryDelay } from "./fileSave";
 import {
   ackRecord,
   dropKey,
+  forgetStorageForTests,
   HANDOFF_PREFIX,
   itemKey,
   itemKind,
@@ -2375,6 +2376,7 @@ export function resetHandoffForTests(): void {
   captureConfig = () => [];
   clearRetry();
   const disk = storage();
+  forgetStorageForTests();
   if (!disk) return;
   for (const key of storedKeys(disk)) {
     try { disk.removeItem(key); } catch { /* already gone */ }

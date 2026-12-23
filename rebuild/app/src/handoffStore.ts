@@ -17,21 +17,24 @@ export interface StoredHandoff {
 let had = false;
 /**
  * The page's storage, or null. `got.lost` goes true when this page had storage before and this very
- * access was refused it (the getter threw, or gave none): it may hold records that can't be seen
- * (S1208 RY review r35). Told from the one access, never by asking again: it may work the next time
- * (review r36). Not where there is no such thing as storage.
+ * access was refused it: the getter threw, or gave nothing. It may hold records that can't be seen
+ * (S1208 RY review r35). The getter is asked once: it may answer otherwise the next time (review
+ * r36, r37). A page that never had storage has lost none.
  */
 export function storage(got?: { lost: boolean }): Storage | null {
-  try {
-    if (typeof localStorage === "undefined") return null;
-    const disk = localStorage;
-    if (disk) {
-      had = true;
-      return disk;
-    }
-  } catch { /* refused */ }
+  let disk: Storage | null | undefined;
+  try { disk = globalThis.localStorage; } catch { /* refused */ }
+  if (disk) {
+    had = true;
+    return disk;
+  }
   if (got && had) got.lost = true;
   return null;
+}
+
+/** As a page that never had storage: each test is a page of its own. */
+export function forgetStorageForTests(): void {
+  had = false;
 }
 
 /** The handoff's keys. `listed.all` goes false when the list stopped part way (S1208 RY review r33). */
