@@ -1,5 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
-import { compileFormula, expression, FormulaDate, FormulaDuration, FormulaError, FormulaLink, isFormulaError, type Context, type Value } from "./expression";
+import { compileFormula, expression, FormulaDate, FormulaDuration, FormulaError, FormulaLink, isFormulaError, shownItems, shownValue, type Context, type Value } from "./expression";
+import { leaves } from "./linkText";
+import { shownText } from "./results";
 const time = Date.UTC(2024, 0, 31, 12, 34, 56, 123);
 const data = new Map<string, Value>([["title", "  Mixed Case  "], ["tags", ["work/project", "later"]], ["empty", ""], ["file.name", "Task"], ["file.path", "Tasks/Task.md"], ["file.folder", "Tasks"], ["file.mtime", "2024-01-31T12:34:56.123Z"], ["file.links", ["Other.md"]], ["file.properties", ["title", "empty"]]]);
 const ctx: Context = { get: key => data.get(key) ?? null, now: () => time, hasTag: tag => tag.replace(/^#/, "") === "work", hasLink: link => link === "Other.md", hasProperty: key => ["title", "empty", "nullProperty"].includes(key) };
@@ -115,7 +117,7 @@ describe("more of Obsidian's functions", () => {
   ])("%s", (source, value) => expect(run(source)).toEqual(value));
   it("refuses a repeat that would fill memory", () => expect(isFormulaError(compileFormula("'abc'.repeat(1000000)")(ctx))).toBe(true));
   it("refuses a flat, replace or split too large before it is made", () => {
-    const big = Array.from({ length: 10_000 }, (_, i) => i);
+    const big = Array.from({ length: 200 }, (_, i) => i);
     const lists = { ...ctx, get: (key: string) => key === "big" ? big : ctx.get(key) };
     const flat = vi.spyOn(Array.prototype, "flat"), join = vi.spyOn(Array.prototype, "join");
     try {
@@ -132,6 +134,58 @@ describe("more of Obsidian's functions", () => {
   ])("counts all that %s makes against one limit", (source, size) => {
     expect(String(expression(source, { size })(ctx))).toBe("#ERROR: Formula size limit exceeded");
     expect(isFormulaError(expression(source)(ctx))).toBe(false);
+  });
+  // S1208 TD review r2. A list held twice by the next one is two lists where it is shown.
+  it("counts a list each time it is held, at every level", () => {
+    const doubling = "'x'.repeat(30).split('').reduce(list(acc, acc), 'x')";
+    expect(String(expression(doubling)(ctx))).toBe("#ERROR: Formula size limit exceeded");
+    const twice = (n: number) => `'x'.repeat(${n}).split('').reduce(list(acc, acc), 'x')`;
+    // 4 rounds: 16 letters, and 2 + 4 + 8 + 16 items.
+    expect(isFormulaError(expression(twice(4), { size: 46 })(ctx))).toBe(false);
+    expect(String(expression(twice(4), { size: 45 })(ctx))).toBe("#ERROR: Formula size limit exceeded");
+    const nested = "list(1,2,3,4).map(list(1,2,3,4).map(list(1,2,3,4)))";
+    expect(isFormulaError(expression(nested, { size: 200 })(ctx))).toBe(false);
+    expect(String(expression(nested, { size: 83 })(ctx))).toBe("#ERROR: Formula size limit exceeded");
+    // What another formula made is counted where it is used.
+    const held: Value = Array.from({ length: 100 }, () => "0123456789");
+    const get = () => held;
+    expect(String(expression("list(1,2,3).map(formula.held)", { size: 3000 })({ ...ctx, get }))).toBe("#ERROR: Formula size limit exceeded");
+    expect(isFormulaError(expression("list(1,2,3).map(formula.held)", { size: 4000 })({ ...ctx, get }))).toBe(false);
+    expect(String(expression("'x'.repeat(60).split('').reduce(list(acc, 1), 0)")(ctx))).toBe("#ERROR: Value nesting is too deep");
+    expect(isFormulaError(expression("'x'.repeat(50).split('').reduce(list(acc, 1), 0)")(ctx))).toBe(false);
+  });
+  it("shows and exports only what fits, whatever a value holds", () => {
+    let pair: Value = "x";
+    for (let i = 0; i < 30; i++) pair = [pair, pair];
+    const large = "#ERROR: Formula value is too large";
+    expect(shownValue(pair)).toBe(large);
+    expect(shownItems(pair as Value[])).toEqual([large]);
+    expect(leaves(pair)).toEqual([large]);
+    for (const kind of ["list", "text", "date"] as const) expect(shownText("formula.x", pair, undefined, kind)).toBe(large);
+    expect([shownValue(["ab", "cd"], 6), shownValue(["ab", "cd"], 5)]).toEqual(["ab,cd", large]);
+    expect([shownItems(["ab", "cd"], 6), shownItems(["ab", "cd"], 5)]).toEqual([["ab", "cd"], [large]]);
+    // What fits reads as String() writes it.
+    for (const v of [["a", ["b", null, ["c", 1]], true, null], [], [null], "text", 1.5, new FormulaLink("A", "B"), [new FormulaLink("A")]] as Value[]) {
+      expect(shownValue(v)).toBe(String(v));
+      if (Array.isArray(v)) expect(shownItems(v)).toEqual(v.map(item => String(item)));
+    }
+    expect(leaves(["a", ["", null, ["b"]], 2])).toEqual(["a", "b", "2"]);
+  });
+  it("counts the places of a replacement before it cuts the text, also when the result is short", () => {
+    const shrink = expression("body.replace('a', '')", { work: 50 }), body = "a".repeat(100);
+    const split = vi.spyOn(String.prototype, "split");
+    let value: Value, calls: number;
+    try { value = shrink({ ...ctx, get: () => body }); calls = split.mock.calls.length; } finally { split.mockRestore(); }
+    expect([String(value), calls]).toEqual(["#ERROR: Formula work limit exceeded", 0]);
+    expect(String(expression("list(1,2,3).map(body.replace('a', ''))", { work: 250 })({ ...ctx, get: () => body }))).toBe("#ERROR: Formula work limit exceeded");
+    expect(["'aXbX'.replace('X', '')", "'abc'.replace('', '-')", "''.replace('', '-')", "''.replace('a', '-')", "'aaa'.replace('aa', 'b')"].map(source => run(source))).toEqual(["ab", "a-b-c", "", "", "ba"]);
+  });
+  it("takes the place of a map's item before keeping it", () => {
+    let asked = 0;
+    const get = (key: string) => key === "items" ? [1, 2, 3, 4, 5, 6] : (asked++, null);
+    expect(String(expression("items.map(other)", { size: 3 })({ ...ctx, get }))).toBe("#ERROR: Formula size limit exceeded");
+    expect(asked).toBe(4);
+    expect(isFormulaError(expression("items.map(other)", { size: 6 })({ ...ctx, get }))).toBe(false);
   });
   it("limits the steps, and leaves room for a long text built up by reduce", () => {
     expect(String(expression("list(1,2,3).map(value + 1)", { work: 8 })(ctx))).toBe("#ERROR: Formula work limit exceeded");

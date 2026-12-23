@@ -22,6 +22,7 @@ import { icon } from "./icons";
 import { linkSpans, nameSpans, type Span } from "./mentions";
 import { showMenu } from "./menu";
 import { propertyIndex } from "./propertyIndex";
+import { linkAt } from "./tableLink";
 import { afterPaint, bindResultKeys, collapseResultsButton, hitColumns, highlighted, linesAround, noteText, pagedRows, resultGroup, section, type SideView } from "./sideView";
 
 interface Mention {
@@ -354,7 +355,8 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     const still = nameSpans(line, names).some((s) => s.from === span.from && s.to === span.to);
     if (!still) return;
     const word = line.slice(span.from, span.to);
-    const insert = ws.linkTo(target, m.from, word);
+    const at = lines.slice(0, m.line - 1).reduce((sum, l) => sum + l.length + 1, span.from);
+    const insert = linkAt(note, at, ws.linkTo(target, m.from, word));
     if (doc) {
       const { from } = doc.line(m.line);
       if (!ws.editors.change(m.from, { changes: { from: from + span.from, to: from + span.to, insert } })) console.warn(`${m.from} was not changed: Grove is closing`);

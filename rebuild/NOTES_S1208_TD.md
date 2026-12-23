@@ -52,3 +52,18 @@ No file of SY, SX, RY, TB or TC was edited. No new crates or packages, and no Ru
 **Checks, all through `gheavy`, all passing:** `tsc`, `vitest` (2395 tests), `test-s1208-td.mjs`, the 15 `posttest` steps, `audit:offline` with its build, and `test-s1208-sb`, `test-s1208-sp`, `test-table-links`, `test-bases`, `-edit`, `-groups`, `-results` and `-menus`. The rest of the `test` list was not run again.
 
 **Net change of the fixes:** source without tests, +137/−43 (net +94).
+
+## Review r2 fixes
+
+1. **A formula that grows by doubling (blocker).** Every list a formula makes is measured as if written out (`spread` in `bases/functions.ts`): a list held twice counts twice, at every level, and is looked at once. Past the size limit, or 50 levels, the formula is an error. Table cells and column widths, cards, exports and sort keys write a value through `shownValue` and `shownItems`, and cards take a list apart with `leaves`; all three stop at a limit and show `#ERROR: Formula value is too large`.
+2. **Work and places.** `replace` counts its matches as steps before it cuts the text. `map` (and `filter`) takes an item's place before keeping it. `flat` counts the items it looks at.
+3. **Link in a table.** Both Link buttons write `[[Note\|Name]]` there (`shell/tableLink.ts`, which asks the notes' own parser), in open and closed notes. A closed note with Windows line ends, or spaces after the delimiter row, is read right too. The Backlinks pane also marks such a link in its row, which it did not.
+4. **Mentions.** `markdownLinks` (`shell/linksTags.ts`) gives a link's whole span, and both mention scanners leave it out. Link in the Backlinks pane checks with the same function.
+
+**Tests:** small limits for the doubling `reduce`, nested `map`, a value from another formula, a shrinking `replace` and `map`'s places; the display functions with a list of a billion items written out. In the browser: Link in a table of a closed note, an open note and the note in view, each with the saved text, and the cell beside it for the first and the last; mentions beside plain and escaped parentheses in both panes; a base with the doubling formula, as a table and as cards.
+
+**Changed behaviour:** `replace` with more than 100,000 matches in one evaluation is now an error, and so is a list that would be more than 1,000,000 items and characters written out. A card shows an error for a property list of more than 10,000 items.
+
+**Checks, all through `gheavy`:** `tsc`, `vitest` (2403 tests), `test-s1208-td.mjs` and `audit:offline` pass on the committed code. The 15 `posttest` steps, `test-s1208-sb`, `test-table-links`, `test-bases`, `-edit`, `-groups`, `-results`, `-menus` and `-fit` passed just before the last change, which was to `tableLink.ts` and its test alone. `config.test.ts` ("Enter with several carets") failed in one full run, and passed in the next two and by itself; nothing under `src/editor` was changed. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
+
+**Net change of the fixes:** source without tests, +127/−43 (net +84).

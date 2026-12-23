@@ -2,17 +2,26 @@ import { createNote, fileSettings } from "../fileOps";
 import { h } from "../shell/dom";
 import { whereFromEvent, type Group, type Tab } from "../tabs";
 import type { Workspace } from "../workspace";
-import type { Value } from "./expression";
+import { shownItems, type Value } from "./expression";
 import { newNotePath } from "./linkPath";
 import { baseNotice } from "./notice";
 
 const LINK = /!?\[\[([^\]|#\n]*)(#[^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
 
+/** The most items a card draws of one list: as many as a formula may give at one level. */
+const MAX_LEAVES = 10_000;
+
 /** The non-empty items of a list at every nesting level, as strings: a link is never drawn across two items. */
-export function leaves(value: Value, depth = 0): string[] {
-  if (value === null || value === "") return [];
-  if (!Array.isArray(value) || depth > 50) return [String(value)];
-  return value.flatMap((item) => leaves(item, depth + 1));
+export function leaves(value: Value, most = MAX_LEAVES): string[] {
+  const out: Value[] = [];
+  let seen = 0;
+  const add = (item: Value, depth: number): boolean => {
+    if (++seen > most * 2 || out.length >= most || depth > 50) return false;
+    if (Array.isArray(item)) return item.every((inner) => add(inner, depth + 1));
+    if (item !== null && item !== "") out.push(item);
+    return true;
+  };
+  return add(value, 0) ? shownItems(out) : ["#ERROR: Formula value is too large"];
 }
 
 /**

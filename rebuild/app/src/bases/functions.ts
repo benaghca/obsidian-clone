@@ -34,13 +34,13 @@ export class FormulaFile {
 /** What one evaluation may do: its steps, and the characters and list items of all the values it makes. */
 export interface Limits { work: number; size: number }
 const LIMITS: Limits = { work: 100_000, size: 1_000_000 };
-const MAX_TEXT = 100_000, MAX_LIST = 10_000;
+const MAX_TEXT = 100_000, MAX_LIST = 10_000, MAX_DEPTH = 50;
 export interface Runtime {
   left: number; room: number; time: number | undefined; clock: () => number;
-  step(): void;
+  step(count?: number): void;
   /** Refuses a value of `size` before it is made: too large itself, or for what is left. */
   fits(size: number, most: number): void;
-  /** Counts a value that was made. */
+  /** Counts a value that was made, and refuses a list that would be too large or too deep written out. */
   made(v: Value): Value;
 }
 /** The clock is read at most once, at the first now()/today(): most expressions never pay for it. */
@@ -51,16 +51,38 @@ class Work implements Runtime {
   left: number;
   room: number;
   time: number | undefined = undefined;
-  constructor(readonly clock: () => number, limits: Limits) { this.left = limits.work; this.room = limits.size; }
-  step() { if (--this.left < 0) throw Error("Formula work limit exceeded"); }
+  constructor(readonly clock: () => number, readonly limits: Limits) { this.left = limits.work; this.room = limits.size; }
+  step(count = 1) { if ((this.left -= count) < 0) throw Error("Formula work limit exceeded"); }
   fits(size: number, most: number) {
     if (size > most) throw Error("Formula value is too large");
     if (size > this.room) throw Error("Formula size limit exceeded");
   }
   made(v: Value) {
     if (typeof v === "string" || Array.isArray(v)) { this.fits(v.length, Infinity); this.room -= v.length; }
+    if (Array.isArray(v) && spread(v).size > this.limits.size) throw Error("Formula size limit exceeded");
     return v;
   }
+}
+/**
+ * A list's items and characters at every level, as if written out: a list held twice counts twice, though it is
+ * looked at once. Lists never change once made, so each is measured once.
+ */
+interface Spread { size: number; depth: number }
+const spreads = new WeakMap<Value[], Spread>();
+function spread(list: Value[]): Spread {
+  const known = spreads.get(list);
+  if (known) return known;
+  let size = 0, depth = 1;
+  for (const item of list) {
+    size++;
+    if (typeof item === "string") size += item.length;
+    else if (item instanceof FormulaLink) size += item.path.length + (item.display?.length ?? 0);
+    else if (Array.isArray(item)) { const inner = spread(item); size += inner.size; depth = Math.max(depth, inner.depth + 1); }
+  }
+  if (depth > MAX_DEPTH) throw Error("Value nesting is too deep");
+  const out = { size, depth };
+  spreads.set(list, out);
+  return out;
 }
 const nowOf = (rt: Runtime) => rt.time ??= rt.clock();
 export const isFormulaError = (value: unknown): value is FormulaError => value instanceof FormulaError;
@@ -86,7 +108,7 @@ function duration(v: Value): FormulaDuration | null { return v instanceof Formul
 
 export function equalValues(a: Value, b: Value, rt = runtime(), depth = 0, emptyEquivalent = true): boolean {
   rt.step(); checked(a); checked(b);
-  if (depth > 50) throw Error("Value nesting is too deep");
+  if (depth > MAX_DEPTH) throw Error("Value nesting is too deep");
   if (a === b || emptyEquivalent && isEmpty(a) && isEmpty(b)) return true;
   if (a instanceof FormulaDate || b instanceof FormulaDate) {
     const x = a instanceof FormulaDate || typeof a === "string" ? date(a) : null;
@@ -128,8 +150,33 @@ function joinValues(values: Value[], separator: string, rt: Runtime, depth: numb
 }
 export function displayValue(v: Value, rt = runtime(), depth = 0): string {
   rt.step(); checked(v);
-  if (depth > 50) throw Error("Value nesting is too deep");
+  if (depth > MAX_DEPTH) throw Error("Value nesting is too deep");
   return Array.isArray(v) ? joinValues(v, ", ", rt, depth + 1) : v === null ? "" : text(checked(String(v)));
+}
+
+/** What one value may take up where it is shown or exported. */
+const MAX_SHOWN = 1_000_000;
+function shown(v: Value, room: { left: number }, depth = 0): string {
+  if (!Array.isArray(v)) {
+    const text = String(v);
+    if ((room.left -= text.length + 1) < 0) throw Error("Formula value is too large");
+    return text;
+  }
+  if (depth > MAX_DEPTH) throw Error("Value nesting is too deep");
+  let out = "";
+  for (let i = 0; i < v.length; i++) out += (i ? "," : "") + shown(v[i] ?? "", room, depth + 1);
+  return out;
+}
+const refused = (error: unknown) => `#ERROR: ${(error as Error).message}`;
+/** `String(value)` for a cell, a card or an export; the error instead for a list too large to write out. */
+export function shownValue(v: Value, most = MAX_SHOWN): string {
+  if (!Array.isArray(v)) return String(v);
+  try { return shown(v, { left: most }); } catch (error) { return refused(error); }
+}
+/** `String(item)` for each item of a list, all of them within the one limit. */
+export function shownItems(list: Value[], most = MAX_SHOWN): string[] {
+  const room = { left: most };
+  try { return list.map(item => shown(item, room)); } catch (error) { return [refused(error)]; }
 }
 
 export function arithmetic(op: string, a: Value, b: Value, rt = runtime()): Value {
@@ -237,6 +284,7 @@ export function methodFunction(value: Value, name: string, args: Value[], contex
       case "reverse": return [...value].reverse();
       case "flat": {
         let size = 0;
+        rt.step(value.length);
         for (const item of value) size += Array.isArray(item) ? item.length : 1;
         rt.fits(size, MAX_LIST);
         return value.flat() as Value[];
@@ -251,9 +299,12 @@ export function methodFunction(value: Value, name: string, args: Value[], contex
     case "title": return checked(text(value).toLowerCase().replace(/(^|[^\p{L}\p{N}'’])(\p{L})/gu, (_, before: string, letter: string) => before + letter.toUpperCase()));
     case "replace": {
       const source = text(value), from = text(args[0]), to = text(args[1]);
-      const parts = source.split(from), found = parts.length - 1;
+      // Every place is counted before the text is cut there. No text to find is found between all the characters.
+      let found = 0;
+      if (from) for (let at = source.indexOf(from); at >= 0; at = source.indexOf(from, at + from.length)) { rt.step(); found++; }
+      else rt.step(found = Math.max(0, source.length - 1));
       rt.fits(source.length + found * (to.length - from.length), MAX_TEXT);
-      return parts.join(to);
+      return source.split(from).join(to);
     }
     case "slice": return text(value).slice(whole(args[0]), args.length > 1 ? whole(args[1]) : undefined);
     // One item past the most a list may hold is enough to refuse it.

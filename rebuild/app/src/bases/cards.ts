@@ -8,7 +8,7 @@ import { h } from "../shell/dom";
 import { propertyIndex } from "../shell/propertyIndex";
 import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
-import type { Value } from "./expression";
+import { shownItems, shownValue, type Value } from "./expression";
 import { leaves, linkNodes } from "./linkText";
 import { baseModel, noteKey } from "./model";
 
@@ -98,7 +98,7 @@ export function cardLayout(input: CardLayoutInput): CardLayoutResult {
 export function resolveCoverPath(ws: Workspace, rawValue: Value, fromPath: string): string | null {
   let raw = "";
   if (typeof rawValue === "string") raw = rawValue.trim();
-  else if (Array.isArray(rawValue) && rawValue.length > 0) raw = String(rawValue[0] ?? "").trim();
+  else if (Array.isArray(rawValue) && rawValue.length > 0) raw = shownValue(rawValue[0] ?? "").trim();
   if (!raw) return null;
   if (raw.startsWith("![[") && raw.endsWith("]]")) raw = raw.slice(3, -2).trim();
   else if (raw.startsWith("[[") && raw.endsWith("]]")) raw = raw.slice(2, -2).trim();
@@ -174,12 +174,12 @@ export function createCardGrid(ws: Workspace, group: Group, scroller: HTMLElemen
     const box = h("div", {
       class: "bases-card-value",
       "data-property": key,
-      "data-value": value === null ? "" : Array.isArray(value) ? value.join(", ") : String(value),
+      "data-value": value === null ? "" : Array.isArray(value) ? shownItems(value.map(item => item ?? "")).join(", ") : String(value),
       "data-type": kind,
     });
     if (value === null || value === "") return box;
     if (kind === "date" || kind === "datetime") {
-      const text = /Z$/.test(String(value)) ? formatDate(new Date(String(value)), "YYYY-MM-DDTHH:mm:ss") : String(value);
+      const shown = shownValue(value), text = /Z$/.test(shown) ? formatDate(new Date(shown), "YYYY-MM-DDTHH:mm:ss") : shown;
       box.textContent = text;
     } else if (typeof value === "boolean") {
       const checkbox = h("input", { type: "checkbox", "aria-label": model.label(key) });

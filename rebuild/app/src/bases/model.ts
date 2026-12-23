@@ -2,7 +2,7 @@ import type { FileEntry } from "../api";
 import type { Property } from "../editor/frontmatter";
 import { compareNames, isNoteFile, noteName, parentDir } from "../paths";
 import { parseDate } from "./dates";
-import { expression, isFormulaError, testExpression, type Context, type Expression, type Value } from "./expression";
+import { expression, isFormulaError, shownValue, testExpression, type Context, type Expression, type Value } from "./expression";
 import { mapping, readYaml, type Yaml } from "./yaml";
 import { parseGroupBy, sortWork } from "./groups";
 import { parseSummaryPlan } from "./summaries";
@@ -46,7 +46,7 @@ interface SortKey { missing: boolean; value: Value; time?: number; dateLike: boo
 function sortKey(value: Value): SortKey {
   const missing = value === null || value === "" || Array.isArray(value) && !value.length;
   const dateLike = typeof value === "string" && DATE_LIKE.test(value);
-  return { missing, value, dateLike, time: dateLike ? parseDate(value as string)?.time : undefined, text: String(value ?? "") };
+  return { missing, value, dateLike, time: dateLike ? parseDate(value as string)?.time : undefined, text: shownValue(value ?? "") };
 }
 /** The table's order between two values that are both filled: numbers, ISO dates, then text by locale. */
 function compareKeys(a: SortKey, b: SortKey): number {

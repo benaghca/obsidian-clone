@@ -241,6 +241,35 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   const says = `---\nabout: Quokka\n---\nA ${linked} here.\nTyped meanwhile.\n`;
   check(await wait(async () => await saved('TD/Says.md') === says, 4000) && await run(() => ws.editors.doc('TD/Says.md').toString()) === says, `a note opened and typed in meanwhile keeps that too (${JSON.stringify(await saved('TD/Says.md'))})`);
 
+  // In a table the link's pipe is escaped, in a closed note and an open one; a name inside a link's destination is not a mention.
+  const table = who => `| a | b |\n|---|---|\n| ${who} | keep |\n`, cellLink = '[[Alias note\\|quokka]]';
+  const inLinks = '[plan](Plan_(draft)-Quokka.md) [plan](Plan_\\(draft\\)-Quokka.md)';
+  await add({ 'TD/Shut table.md': table('shut quokka'), 'TD/Open table.md': table('open quokka'), 'TD/In links.md': `${inLinks}\n\nOutside quokka ${inLinks}\n` });
+  await run(async () => { await ws.open('TD/Open table.md', { where: 'tab' }); ws.activate(window.aliasTab); });
+  const hasRow = text => wait(async () => (await mentions()).some(t => t.includes(text)), 5000);
+  check(await hasRow('shut quokka') && await hasRow('open quokka') && await hasRow('Outside quokka'), 'the tables and the text outside the links have mentions');
+  const inside = await run(() => [...document.querySelectorAll('.backlink-view .backlink-section:last-child .search-result-file-match-text')].filter(e => e.textContent.includes('Plan_')).map(e => [...e.querySelectorAll('.search-result-file-matched-text')].map(m => m.textContent).join()));
+  check(inside.join('/') === 'quokka', `a name in a link's destination with parentheses is not one (${JSON.stringify(inside)})`);
+  for (const [who, path] of [['shut quokka', 'TD/Shut table.md'], ['open quokka', 'TD/Open table.md']]) {
+    await sleep(1000);
+    const isOpen = await run(path => !!ws.editors.doc(path), path);
+    await pressLink(who);
+    const want = table(who.replace('quokka', cellLink));
+    check(isOpen === who.startsWith('open') && await wait(async () => await saved(path) === want, 4000), `Link in a table of ${isOpen ? 'an open' : 'a closed'} note escapes the pipe (${JSON.stringify(await saved(path))})`);
+  }
+  const cells = () => run(() => [...ws.view.dom.querySelectorAll('table tr:last-child td')].map(e => e.textContent.trim()));
+  await run(() => ws.open('TD/Shut table.md'));
+  check(await wait(async () => (await cells()).join('/') === 'shut quokka/keep', 2000), `and the cell beside it stays (${JSON.stringify(await cells())})`);
+  await open('TD/Out table.md', `${table('out quokka')}\n${inLinks}\n`, 200);
+  await run(() => grove.run('outgoing-links:open'));
+  const linkButtons = () => run(() => [...document.querySelectorAll('.unlinked-mention')].map(e => e.querySelector('.unlinked-mention-text').textContent));
+  await wait(async () => (await linkButtons()).some(t => t.includes('out quokka')), 3000);
+  check((await linkButtons()).length === 1, `Outgoing links has the table's mention alone (${JSON.stringify(await linkButtons())})`);
+  await click('.unlinked-mention-link');
+  const outWant = `${table(`out ${cellLink}`)}\n${inLinks}\n`;
+  check(await wait(async () => await saved('TD/Out table.md') === outWant, 4000), `its Link button escapes the pipe too (${JSON.stringify(await saved('TD/Out table.md'))})`);
+  check(await wait(async () => (await cells()).join('/') === 'out quokka/keep', 2000), `with the cell beside it as it was (${JSON.stringify(await cells())})`);
+
   // A Markdown link to a name with parentheses, plain or escaped, opens that note.
   await add({ 'TD/Plan_(draft).md': 'The plan.\n' });
   for (const [i, dest] of ['Plan_(draft).md', 'Plan_\\(draft\\).md'].entries()) {
@@ -285,4 +314,12 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   await run(() => { const s = document.querySelector('.bases-config [aria-label="Layout"]'); s.value = 'cards'; s.dispatchEvent(new Event('change', { bubbles: true })); });
   await sleep(150);
   check(await layout() === 'cards' && !(await shown()), "and not among a card view's");
+  // A list that doubles 30 times would be a billion items written out: the base opens and says so.
+  const huge = "formulas:\n  pairs: \"'x'.repeat(30).split('').reduce(list(acc, acc), 'x')\"\nviews:\n";
+  for (const type of ['table', 'cards']) {
+    await add({ [`TD/Huge ${type}.base`]: `${huge}- type: ${type}\n  name: One\n  order:\n  - file.name\n  - formula.pairs\n` });
+    await run(type => ws.open(`TD/Huge ${type}.base`), type);
+    const value = () => run(() => [...document.querySelectorAll('[data-property="formula.pairs"][data-value]')].find(e => e.getClientRects().length)?.textContent);
+    check(await wait(async () => await value() === '#ERROR: Formula size limit exceeded', 3000), `a formula whose list doubles 30 times is an error in ${type} (${await value()})`);
+  }
 });

@@ -1,7 +1,7 @@
 // Parse the entire expression before evaluation. Only explicit AST nodes,
 // whitelisted functions and Context getters are executable: no eval/JS access.
 import { arithmetic, checked, compareValues, equalValues, fileProperties, FormulaError, FormulaFile, globalFunction, isFormulaError, member, methodFunction, runtime, truthy, validateCall, valueProperties, type Context, type Limits, type Runtime, type Value } from "./functions";
-export { FormulaError, FormulaFile, FormulaLink, FormulaDate, FormulaDuration, isFormulaError, displayValue } from "./functions";
+export { FormulaError, FormulaFile, FormulaLink, FormulaDate, FormulaDuration, isFormulaError, displayValue, shownItems, shownValue } from "./functions";
 export type { Context, Value } from "./functions";
 export const compare = compareValues;
 export interface Expression {
@@ -179,6 +179,8 @@ function each(node: Extract<Node, { type: "method" }>, c: Context, rt: Runtime):
   if (!Array.isArray(list)) throw Error(`${node.name} requires a list`);
   let acc = node.name === "reduce" ? evaluate(node.args[1], c, rt) : null;
   const out: Value[] = [];
+  // An item's place is taken before it is kept, and given back at the end, when the whole list is counted.
+  const keep = (item: Value) => { rt.fits(1, Infinity); rt.room--; out.push(item); };
   list.forEach((value, index) => {
     const item: Context = {
       get: key => key === "value" ? value : key === "index" ? index : key === "acc" && node.name === "reduce" ? acc : c.get(key),
@@ -191,9 +193,10 @@ function each(node: Extract<Node, { type: "method" }>, c: Context, rt: Runtime):
       if (node.args[0].type === "binary" && typeof acc === "string") rt.room += Math.min(acc.length, typeof result === "string" ? result.length : 0);
       acc = result;
     }
-    else if (node.name === "map") out.push(result);
-    else if (truthy(result)) out.push(value);
+    else if (node.name === "map") keep(result);
+    else if (truthy(result)) keep(value);
   });
+  rt.room += out.length;
   return node.name === "reduce" ? acc : checked(out);
 }
 function evaluate(node: Node, c: Context, rt: Runtime): Value {

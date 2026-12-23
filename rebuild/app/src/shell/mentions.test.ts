@@ -15,6 +15,20 @@ test("unlinked mentions: whole words, any case, outside links", () => {
   expect(cut(line, mentionSpans(line, "Welcome"))).toEqual(["Welcome", "welcome"]);
 });
 
+test("a Markdown link whose destination has parentheses is a link to its end (S1208 TD)", () => {
+  for (const dest of ["Plan_(draft)-Quokka.md", "Plan_\\(draft\\)-Quokka.md", "<Plan (draft) Quokka.md>", 'Plan_(draft).md "A (small) Quokka"']) {
+    const line = `Quokka: [plan](${dest}) and quokka`;
+    const found = mentionSpans(line, "Quokka");
+    expect([cut(line, found), found[1].from]).toEqual([["Quokka", "quokka"], line.length - 6]);
+  }
+  expect(mentionSpans("[what is not one](my Quokka notes)", "Quokka")).toEqual([]);
+});
+
+test("a table's link to this note, its pipe escaped, is a linked mention (S1208 TD)", () => {
+  const line = "| [[Welcome\\|hi]] | [[Other\\|Welcome]] |";
+  expect(cut(line, linkSpans(line, isWelcome))).toEqual(["[[Welcome\\|hi]]"]);
+});
+
 test("tags are not mentions", () => {
   const line = "Loose ideas, most of them for #ideas/later and #ideas.";
   expect(cut(line, mentionSpans(line, "Ideas"))).toEqual(["ideas"]);

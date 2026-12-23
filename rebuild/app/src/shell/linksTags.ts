@@ -27,9 +27,9 @@ function withoutInlineCode(line: string): string {
 const MD_LINK = /!?\[(?:\\.|[^\]\\\n])*\]\(\s*/g;
 const MD_LINK_END = /(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/y;
 
-/** The destinations of a line's [markdown](links), as written: in <>, or bare with its parentheses in pairs or escaped. */
-function markdownDestinations(line: string): string[] {
-  const out: string[] = [];
+/** A line's [markdown](links) and images, whole, each with its destination as written: in <>, or bare with its parentheses in pairs or escaped. */
+export function markdownLinks(line: string): { from: number; to: number; dest: string }[] {
+  const out: { from: number; to: number; dest: string }[] = [];
   for (const m of line.matchAll(MD_LINK)) {
     const start = m.index + m[0].length;
     let end = start;
@@ -47,7 +47,7 @@ function markdownDestinations(line: string): string[] {
     }
     // No ")" follows a bare destination whose "(" was never closed: that is text, not a link.
     MD_LINK_END.lastIndex = end;
-    if (end > start && dest && MD_LINK_END.test(line)) out.push(dest);
+    if (end > start && dest && MD_LINK_END.test(line)) out.push({ from: m.index, to: MD_LINK_END.lastIndex, dest });
   }
   return out;
 }
@@ -65,7 +65,7 @@ export function wikilinkTargets(text: string, markdown = false): string[] {
       const target = m[1].replace(/\\\|/g, "|").split("|")[0].split("#")[0].trim();
       if (target) out.push(target);
     }
-    if (markdown) for (const dest of markdownDestinations(plain)) {
+    if (markdown) for (const { dest } of markdownLinks(plain)) {
       const target = isNotePath(dest) ? dest.split("#")[0].trim() : "";
       if (target) out.push(target);
     }

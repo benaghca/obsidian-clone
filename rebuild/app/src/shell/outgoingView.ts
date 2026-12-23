@@ -16,6 +16,7 @@ import { icon } from "./icons";
 import { wikilinkTargets } from "./linksTags";
 import { propertyIndex } from "./propertyIndex";
 import { afterPaint, highlighted, pagedRows, section, type SideView } from "./sideView";
+import { linkAt } from "./tableLink";
 import { scanUnlinked, type UnlinkedMention } from "./unlinked";
 
 const DELAY = 300;
@@ -165,7 +166,7 @@ export function createOutgoingView(ws: Workspace): SideView {
     const line = doc.line(m.line);
     if (line.text !== m.text) return schedule(0);
     const text = m.text.slice(m.from, m.to);
-    const insert = ws.linkTo(m.path, ws.active.path, text);
+    const insert = linkAt(doc.toString(), line.from + m.from, ws.linkTo(m.path, ws.active.path, text));
     view.dispatch({ changes: { from: line.from + m.from, to: line.from + m.to, insert }, userEvent: "input.link" });
     schedule(0);
   }

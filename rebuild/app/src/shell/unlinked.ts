@@ -11,6 +11,7 @@
 import { splitFrontmatter } from "../editor/frontmatter";
 import type { NoteRef } from "../editor/host";
 import { kept } from "../memo";
+import { markdownLinks } from "./linksTags";
 
 export interface UnlinkedMention {
   /** The note mentioned. */
@@ -41,7 +42,7 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 /** What to skip on a line, each with a cheap test for whether the line can have it at all. */
 const SKIP: [RegExp, (line: string) => boolean][] = [
   [/!?\[\[[^\]\n]*\]\]/g, (l) => l.includes("[[")], // [[wikilinks]] and embeds
-  [/!?\[[^\]\n]*\]\([^)\n]*\)/g, (l) => l.includes("](")], // [markdown](links)
+  [/!?\[[^\]\n]*\]\([^)\n]*\)/g, (l) => l.includes("](")], // what looks like a [markdown](link); markdownLinks reads those with parentheses whole
   [/`[^`\n]*`/g, (l) => l.includes("`")], // inline code
   [/(?:https?:\/\/|mailto:|www\.)[^\s)>\]]+/gi, (l) => l.includes(":") || l.includes("www.")], // bare addresses
   [/(?<=^|\s)#[\p{L}\p{N}_/-]+/gu, (l) => l.includes("#")], // #tags
@@ -101,7 +102,7 @@ export function* scanUnlinked(text: string, notes: NoteRef[], selfPath: string |
     let taken: [number, number][] | null = null;
     const isTaken = (from: number, to: number) => {
       if (!taken) {
-        taken = [];
+        taken = line.includes("](") ? markdownLinks(line).map(({ from, to }) => [from, to]) : [];
         for (const [re, can] of SKIP) if (can(line)) for (const m of line.matchAll(re)) taken.push([m.index, m.index + m[0].length]);
       }
       return taken.some(([a, b]) => from < b && to > a);
