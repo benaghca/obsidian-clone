@@ -42,3 +42,63 @@ Branch `rebuild/s1208-tf`, from main 9b959057 (TB merged). The findings, ranked 
 - **TE** changes the start of `main.ts` and one line of `sidebar.ts`; this branch changes `restoreLayout` and
   `rememberLayout` there.
 
+
+## Regression tests
+
+`scripts/test-s1208-tf.mjs` (new, in `npm test` after `test-s1208-tb.mjs`) drives headless Chromium with real mouse and key
+events. The rest are cases in existing unit files and the shared search fixture.
+
+| Test | On 9b959057 | Here |
+|---|---|---|
+| `test-s1208-tf.mjs` | 7 checks pass, 36 fail (several parts stop at their first missing feature) | 65 pass |
+| `fixtures/parity/search.json`, comparisons (TypeScript) | 7 of the 8 new cases fail | all pass, in Rust too |
+| `canvas/document.test.ts`, text card to file | 1 fails | passes |
+| `tabs.test.ts`, places of canvases and drawings | 2 fail | pass |
+| `graph/graph.test.ts`, `drawing/history.test.ts` | don't load: they need the new modules | pass |
+
+The 7 checks that pass on 9b959057 are guards for what already worked.
+
+## Existing tests changed
+
+The full run stopped in four older scripts because of this round. One was partly a fault of mine:
+
+- `test-drawing-tools.mjs`: the new fit moves the camera, so the empty spot it clicked lay outside the window; it clicks
+  nearer now. The same script then showed that "Reset zoom" after a fit left the camera on a fraction of a pixel, which
+  9b959057 didn't. **Fixed in `drawing/view.ts`**: the fit moves the drawing by whole units.
+- `test-canvas-editing.mjs`: Alt held before the press now copies (finding 12), so the snapping check presses Alt during the
+  drag. This is a change in behaviour, and the one for Chris to decide.
+- `test-canvas-board-menu.mjs`: a text card's menu has "Convert to file...".
+- `test-r27q.mjs`: it measured the clear button of an empty search field, which 9b959057 showed until something was typed. The
+  button is hidden there now; the script checks that and measures it with a query.
+
+## Full suite
+
+All 151 commands of `npm test` and `posttest`, each run by itself so that one failure doesn't hide the rest: 141 passed. The
+other ten:
+
+- The four scripts above. All pass now, to their ends.
+- `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`: known on main. Each stops at the same check on 9b959057.
+- `vitest` (one Enter test in `editor/config.test.ts`) and `test-math-typing`: passed when run again alone, on code this
+  branch doesn't touch.
+
+The suite was not run again in full after the change to `drawing/view.ts`. After it: `tsc` clean; `test-s1208-tf`,
+`test-s1208-tb`, all four drawing scripts, the two canvas scripts, `test-r27q` and `test-math-typing` pass; `vitest` 2379 of
+2380, the one being the 300 ms limit in `unlinked.test.ts` (309 ms on a loaded machine; it passes alone).
+`cargo test --lib index::` 90 passed, 4 ignored.
+
+## Checked in the real app, and not
+
+- With real hover, click and typing: every finding in the list, including a restart for the layout, and the fit and
+  "Reset zoom" again after the last change.
+- Only in headless Chromium: the middle click on a result, the wheel on a crowded tab strip, "Copy search results".
+- 5,000 notes with 131,948 results open: typing took 8 ms at the median and 17 ms at most, no frame over 50 ms.
+
+## Size
+
+App code: 887 lines added, 141 removed, in 32 files (unit tests among them).
+
+## Left for later
+
+- Search and replace across the vault isn't here; Obsidian has none.
+- What belongs to TC and TD is at the end of the findings, not changed here.
+- The day's app, Vite, sway and Obsidian are stopped. The test vaults and logs are still under `/tmp/grove-s1208-tf-*`.

@@ -108,7 +108,8 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
       if (viewH >= TOOLBAR_ROOM * 5 && (viewH - height * scale) / 2 < TOOLBAR_ROOM) top = TOOLBAR_ROOM;
       scale = fitted();
     }
-    state = { path, cx: x + width / 2 - left / 2 / scale, cy: y + height / 2 - top / 2 / scale, scale };
+    // Moved by whole units, so that at 100% the drawing's own whole coordinates still fall on whole pixels.
+    state = { path, cx: x + width / 2 - Math.round(left / 2 / scale), cy: y + height / 2 - Math.round(top / 2 / scale), scale };
     draw();
   }
 
