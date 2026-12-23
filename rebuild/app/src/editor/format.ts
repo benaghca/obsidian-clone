@@ -57,12 +57,13 @@ export const wrappedMarks: Extension = [
   }),
 ];
 
-/** The markers a format key wrote around `part` (inside or outside it), through others it wrote in between. */
+/** The markers a format key wrote around `part` (inside or outside it, or its edge within
+ * one: the parser may pair only some of a run's stars), through others it wrote in between. */
 function writtenMarks(state: EditorState, part: { from: number; to: number }, marker: string): { from: number; to: number }[] | null {
   const list = state.field(wrappedField, false) ?? [];
   let { from, to } = part;
   for (;;) {
-    const around = list.filter((w) => (from === w.from || from === w.from - w.marker.length) && (to === w.to || to === w.to + w.marker.length));
+    const around = list.filter((w) => w.from - w.marker.length <= from && from <= w.from && w.to <= to && to <= w.to + w.marker.length);
     const own = around.find((w) => w.marker === marker);
     if (own) return [{ from: own.from - marker.length, to: own.from }, { from: own.to, to: own.to + marker.length }];
     const next = around.find((w) => w.from - w.marker.length < from || w.to + w.marker.length > to);
@@ -183,7 +184,7 @@ export function wrapParts(state: EditorState, from: number, to: number, tree: Tr
     let start = Math.max(from, textStart(state, line, tree)), stop = Math.min(to, line.to);
     while (start < stop && /\s/.test(state.sliceDoc(start, start + 1))) start++;
     while (stop > start && /\s/.test(state.sliceDoc(stop - 1, stop))) stop--;
-    if (start < stop && !inBlock(tree.resolveInner(start, 1))) parts.push(spanEdges(state, tree, start, stop));
+    if (start < stop && !inBlock(tree.resolveInner(start, 1))) parts.push(spanEdges(state, tree, start, stop, { from, to }));
   }
   return parts;
 }
@@ -191,8 +192,9 @@ export function wrapParts(state: EditorState, from: number, to: number, tree: Tr
 /**
  * `from`–`to` taken out over the marks it stops at, of spans that begin or end inside it: Live Preview hides
  * a span's marks until the caret reaches it, so Shift+End on "- **bold**" stops at "- **bold" (review r1).
+ * A line of a larger selection `all` counts a span that begins or ends in another of its lines (review r5).
  */
-function spanEdges(state: EditorState, tree: Tree, from: number, to: number): { from: number; to: number } {
+function spanEdges(state: EditorState, tree: Tree, from: number, to: number, all: { from: number; to: number }): { from: number; to: number } {
   const pair = (node: SyntaxNode | null) => {
     const span = node?.parent, marks = span && markPair(state, span);
     return marks ? { span: span!, ...marks } : null;
@@ -200,9 +202,9 @@ function spanEdges(state: EditorState, tree: Tree, from: number, to: number): { 
   for (let moved = true; moved; ) {
     moved = false;
     const end = pair(tree.resolveInner(to, 1));
-    if (end && end.close.from === to && end.span.from >= from) (to = end.span.to), (moved = true);
+    if (end && end.close.from === to && end.span.from >= Math.min(from, all.from)) (to = end.span.to), (moved = true);
     const start = pair(tree.resolveInner(from, -1));
-    if (start && start.open.to === from && start.span.to <= to) (from = start.span.from), (moved = true);
+    if (start && start.open.to === from && start.span.to <= Math.max(to, all.to)) (from = start.span.from), (moved = true);
   }
   return { from, to };
 }
@@ -269,7 +271,7 @@ function spanMarks(state: EditorState, tree: Tree, part: { from: number; to: num
 /**
  * Where nothing is parsed as emphasis (code and math, inline too, a selection of white space): `marker` runs just around
  * `part`, or at its ends, of the same length on both sides, none taken by the parser as a mark. A lone "*"
- * is an odd run, so "**a**" is not italic. Runs against an operand ("x*rate*y") may be the note's own
+ * is an odd run, so "**a**" is not italic. Runs by operands ("x*rate*y", "x * rate * y") may be the note's own
  * multiplication or power signs: those come off only if a format key is known to have written them (review r4).
  */
 function plainMarks(state: EditorState, tree: Tree, part: { from: number; to: number }, marker: string): { from: number; to: number }[] | null {
@@ -288,21 +290,50 @@ function plainMarks(state: EditorState, tree: Tree, part: { from: number; to: nu
   const fits = (n: number) => n >= m && (m > 1 || n % 2 === 1);
   const { from, to } = part;
   const left = run(from, -1), right = run(to, 1);
-  if (/\S/.test(state.sliceDoc(from, to)) && besideOperand(state, from - left, to + right)) return null;
+  const head = run(from, 1), tail = run(to, -1);
+  const text = state.sliceDoc(from + head, to - tail);
+  if (/\S/.test(text) && betweenOperands(state, tree, from - left, to + right, /^\s|\s$/.test(text))) return null;
   if (left === right && fits(left) && !parsed(from - left, from) && !parsed(to, to + right))
     return [{ from: from - m, to: from }, { from: to, to: to + m }];
-  const head = run(from, 1), tail = run(to, -1);
   if (!left && !right && head === tail && fits(head) && from + head < to - tail && !parsed(from, from + head) && !parsed(to - tail, to))
     return [{ from, to: from + m }, { from: to - m, to }];
   return null;
 }
 
-/** Whether a value ends right before `from` or starts right after `to`: a letter, a digit, a bracket, a string's end. */
-function besideOperand(state: EditorState, from: number, to: number): boolean {
-  const line = state.doc.lineAt(from), before = line.text.slice(0, from - line.from), after = state.sliceDoc(to, to + 2);
-  const quote = /["']$/.exec(before)?.[0];
-  // A quote ends a string if it is the second of a pair on its line; else the markers are the string's own text.
-  return /[\p{L}\p{M}\p{N}_)\]}]$/u.test(before) || /^[\p{L}\p{N}_([{\\]/u.test(after) || (!!quote && before.split(quote).length % 2 === 1);
+/** The code or math around `pos`, between its fences, backticks or dollars; the line, outside any. */
+function literalAt(state: EditorState, tree: Tree, pos: number): { from: number; to: number } {
+  let node: SyntaxNode | null = tree.resolveInner(pos, 1);
+  while (node && !/^(InlineCode|InlineMath|FencedCode|CodeBlock|MathBlock)$/.test(node.name)) node = node.parent;
+  if (!node) return state.doc.lineAt(pos);
+  let { from, to } = node;
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    if (!/^(CodeMark|CodeInfo|MathMark)$/.test(child.name)) continue;
+    if (child.to <= pos) from = child.to;
+    else if (child.from >= pos) to = Math.min(to, child.from);
+  }
+  return { from, to };
+}
+
+/**
+ * Whether the marker runs that end at `from` and `to` may be operators of the code or math they are in: a value
+ * touches either one ("x*rate*y"), or the nearest text before and after, past white space and line breaks, is
+ * a value on both sides ("x *rate* y"). One side is enough for `spaced` runs, with white space just inside them
+ * ("x * rate *"): emphasis is not written so. "let **a** = 1" has a value on one side only, and is a pair.
+ */
+function betweenOperands(state: EditorState, tree: Tree, from: number, to: number, spaced: boolean): boolean {
+  const literal = literalAt(state, tree, from);
+  const before = state.sliceDoc(literal.from, from), after = state.sliceDoc(to, literal.to);
+  if (/[\p{L}\p{M}\p{N}_)\]}]$/u.test(before) || /^[\p{L}\p{N}_([{\\]/u.test(after)) return true;
+  // A quoted block's "> " at the start of a line is no part of the code.
+  const prev = before.replace(/\n[\s>]*$/, "").trimEnd(), next = after.replace(/^\s*\n[\s>]*/, "").trimStart();
+  // A quote ends a string if it is the second of a pair on its line, and starts one if it is the first.
+  const paired = (text: string, quote: string) => text.slice(text.lastIndexOf("\n") + 1).split(quote).length % 2 === 1;
+  const shut = /["']$/.exec(prev)?.[0], open = /^["']/.exec(next)?.[0];
+  // Anything else is taken for a value, so that an operator is never deleted, unless none can stand there.
+  const left = shut ? paired(prev, shut) : !/(^|[([{,;:=<>/^?~&]|\|\||(^|[^+])\+|(^|[^-])-)$/.test(prev);
+  const right = open ? paired(before + after.slice(0, after.indexOf(open)), open)
+    : !/^($|[)\]},;:=<>/%^?]|&&|\|\||[-+&!]=|\.(?!\d)|!(?![\p{L}\p{N}_(]))/u.test(next);
+  return (left && !!shut && before.endsWith(shut)) || (spaced ? left || right : left && right);
 }
 
 /**

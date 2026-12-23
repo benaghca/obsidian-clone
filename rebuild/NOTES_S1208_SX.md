@@ -350,3 +350,40 @@ Private headless sway, real mouse and keys, the file read from disk after each a
 - `**first line` / `second line**` selected with Shift+Down and Shift+End: Ctrl+B takes the pair off; again gives one pair on each line.
 - Backspace under a row ending `path\\|`, then 5: `path\\5|`. Under a row ending `path\|`: `path\|5`. The paragraph below did not change.
 - The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
+
+## Review r5 fixes
+
+REVIEW_SX_r5.md found two remaining edge cases of the r4 items. Both are fixed, in `format.ts` only.
+
+### 1. Operators with spaces around them, in code and math
+
+- **Cause.** r4 looked only at the character touching each run, so the spaces of `x * rate * y` and `x *rate* y` hid the operands, and the key deleted both signs.
+- **Change.** `betweenOperands` (replaces `besideOperand`) also looks at the nearest text past white space and line breaks, inside the same code or math (`literalAt`: between its fences, backticks or dollars).
+  - A value on both sides means the signs may be operators, and they stay unless the key is remembered to have written them.
+  - With white space just inside the signs (`x * rate *`), a value on one side is enough, as emphasis is not written so.
+  - Text that is not clearly an operator, a separator, a bracket or a string's own quote counts as a value, so in doubt nothing is deleted.
+- **Kept.** Standalone and quoted pairs, and a pair with a value on one side only (`let **a** = 1`, required by the r2 tests), still come off from the text.
+- **Limit.** `word **bold** word` in code looks the same as `x **rate** y`. After the note is closed and opened again, the key wraps such a pair instead of taking it off.
+
+### 2. A larger selection that stops at a hidden mark of a span over a soft break
+
+- **Cause.** `spanEdges` took a line's part out over a hidden mark only if the span's other end was on that same line. The closing stars of `x **first\nsecond**` stayed outside the selection, so the span's marks were kept and more were added.
+- **Change.** `spanEdges` is given the whole selection, and counts a span that begins or ends anywhere in it. A span that goes on past the selection is still left alone.
+- **Also found.** With an italic nested in the bold (`x ***first\nsecond***`), the second press wrapped the first line again: the parser pairs one star of a written `**` with the italic's, so the line's edge fell inside the written marker. `writtenMarks` now accepts an edge anywhere within a marker it remembers.
+
+### Tests and results
+
+All through `gheavy`:
+- format.test "review r5 (1)": inline code, inline math, a fence, a quoted fence, indented code and block math. Selections with the signs, spaced and tight, the word alone, and the caret in it. `*`, `**` and `***` signs. The text is asserted after three presses. Also standalone, quoted and one-sided pairs, and values on the neighbouring lines.
+- format.test "review r5 (2)": hidden closer and hidden opener, in a paragraph, a quote and a list item, over two and three lines, and with a nested italic, two presses each; a span that goes on past the selection.
+- Both fail on b1466abe's `format.ts` (swapped in, then restored).
+- tsc 0 errors, format.test 34 of 34, full vitest 2326 of 2326, test-s1208-sx 39 of 39, test-s1208-sw 26 of 26.
+
+### Real-app re-check
+
+Private headless sway, real mouse and keys, the file read from disk after each autosave. ST's debug build was used read-only, with this worktree's Vite on 1480.
+- `let n = x * rate * y;` in a js fence, `* rate *` selected with Shift+Right: Ctrl+I `x ** rate ** y`, again `x * rate * y`.
+- `x *rato* y` in inline code, the word double-clicked: Ctrl+I `x **rato** y`, again `x *rato* y`.
+- `x **first` / `second**` selected up to the closing stars: Ctrl+B `**x first**` / `**second**`, again no stars. In this build Shift+End took the stars in, so Shift+Left twice moved the end back before them.
+- `**third` / `fourth** y` selected from after the opening stars: Ctrl+B `**third**` / `**fourth y**`, again no stars.
+- The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.

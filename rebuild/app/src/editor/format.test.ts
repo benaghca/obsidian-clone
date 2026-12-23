@@ -520,3 +520,49 @@ test("review r4 (2): one span over a soft line break comes off whole; items and 
   expect(steps("«**one** a\nb **two**»", bold)).toEqual(["**«one a**\n**b two»**"]);
   expect(steps("- **«one\n- two»**", bold)).toEqual(["- ****«one**\n- **two»****"]);
 });
+
+// SX review r5. (1) With spaces around them the signs of "x * rate * y" were still taken for markers. (2) A
+// larger selection that stopped at a hidden mark of a span over a soft line break left that span's stars in.
+test("review r5 (1): signs with spaces around them, between operands in code and math, stay too", () => {
+  const wraps: ((t: string) => string)[] = [
+    (t) => `Use \`${t}\` here.`, (t) => `Use $${t}$ here.`,
+    (t) => `\`\`\`js\n${t}\n\`\`\``, (t) => `> \`\`\`\n> ${t}\n> \`\`\``, (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
+  ];
+  for (const wrap of wraps)
+    for (const [marker, sign] of [["*", "*"], ["**", "**"], ["*", "***"]]) {
+      const key = toggleWrap(marker);
+      // PICKED is what is selected (or the word with the caret in it), S the sign: on, off, on again.
+      const stays = (line: string, picked: string) => {
+        const start = wrap(line.replace("PICKED", picked).replaceAll("S", sign));
+        const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
+        expect(steps(start, key, key, key)).toEqual([on, start, on]);
+      };
+      for (const line of ["t = x PICKED y", "f(x) PICKED (y)", "x PICKED -y", "2 PICKED .5", "\"s\" PICKED \"k\"", "x PICKED \\pi", "i++ PICKED y"])
+        for (const picked of ["«S rate S»", "«SrateS»", "S«rate»S", "Sra|teS"]) stays(line, picked);
+      stays("a = x PICKED", "«S rate S»");
+      // Alone, quoted, or with a value on one side only, a pair is still read from its text.
+      for (const word of ["«rate»", "ra|te"])
+        for (const line of ["W", "\"W\"", "f( W )", "let W = 1", "x + W + y", "t = W;", "[ W, 2 ]", "say( \"W\" )", "see W."])
+          expect(steps(wrap(line.replace("W", marker + word + marker)), key)).toEqual([wrap(line.replace("W", word))]);
+    }
+  // The values may be on the lines before and after.
+  for (const [open, close] of [["```\n", "\n```"], ["$$\n", "\n$$"]]) {
+    expect(steps(`${open}t = x «* rate *»\n  y${close}`, italic)).toEqual([`${open}t = x *«* rate *»*\n  y${close}`]);
+    expect(steps(`${open}t = x\n  *«rate»* y${close}`, italic)).toEqual([`${open}t = x\n  **«rate»** y${close}`]);
+    expect(steps(`${open}t = x *«rate»*\n  y${close}`, italic)).toEqual([`${open}t = x **«rate»**\n  y${close}`]);
+  }
+});
+
+test("review r5 (2): a larger selection that stops at a hidden mark of a span over a soft line break takes its marks off", () => {
+  for (const [start, on, off] of [
+    ["«x **first\nsecond»**", "**«x first**\n**second»**", "«x first\nsecond»"],
+    ["**«first\nsecond** y»", "**«first**\n**second y»**", "«first\nsecond y»"],
+    ["«x **first\nmid\nlast»**", "**«x first**\n**mid**\n**last»**", "«x first\nmid\nlast»"],
+    ["> «x **first\n> second»**", "> **«x first**\n> **second»**", "> «x first\n> second»"],
+    ["- **«first\n  second** y»", "- **«first**\n  **second y»**", "- «first\n  second y»"],
+    ["«x ***first\nsecond»***", "**«x *first**\n**second*»**", "«x *first\nsecond*»"],
+  ]) expect(steps(start, bold, bold)).toEqual([on, off]);
+  expect(steps("«x *first\nsecond»*", italic, italic)).toEqual(["*«x first*\n*second»*", "«x first\nsecond»"]);
+  // A span that goes on past the selection keeps its marks.
+  expect(steps("**a «first\nsecond»** y", bold)[0]).toBe("**a **«first**\n**second»**** y");
+});
