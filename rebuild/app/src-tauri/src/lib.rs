@@ -45,6 +45,9 @@ mod vault;
 #[doc(hidden)]
 pub mod vblank;
 mod watch;
+/// Windows forms of the Linux file system calls (`renameat2`, `openat`, `/proc`).
+#[cfg(windows)]
+mod win;
 mod write_dispatch;
 
 use crate::index::NoteProperties;
@@ -290,7 +293,9 @@ fn win32_drops_a_trailing_dot_or_space(path: &str) -> bool {
 /// roots as text (`VaultInfo`, config.json), and a lossy name could find another folder. Create
 /// checks the new folder's parent with it; `Vault::open` checks the root the same way.
 fn unicode_root(raw: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let root = raw.canonicalize().map_err(|e| e.to_string())?;
+    // Resolved as `Vault::open` resolves its root ([`fsutil::canonical`]; S1208 SF integration),
+    // so on Windows both are the same form and the checks below compare like with like.
+    let root = fsutil::canonical(raw).map_err(|e| e.to_string())?;
     if root.to_str().is_none() {
         return Err(format!("Grove cannot open a folder whose path is not valid Unicode: {}", root.display()));
     }
@@ -350,16 +355,25 @@ fn one_folder_name(name: &std::ffi::OsStr) -> bool {
     matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(part)), None) if part == name)
 }
 
+/// Whether `made`, a real path, is `target`'s name in the folder `checked`. The parent is given its
+/// form apart from the child (S1208 SF integration review r1): on Windows a child too long for the
+/// plain form keeps `\\?\`, and so would its parent, though `checked` is plain.
+fn is_child_made(checked: &std::path::Path, target: &std::path::Path, made: &std::path::Path) -> bool {
+    made.parent().map(fsutil::plain_form).as_deref() == Some(checked) && made.file_name() == target.file_name()
+}
+
 /// The folder just made at `target`, by its real path, if that is still a child of `checked`. If
 /// the parent was replaced (by a link elsewhere) between the check and the mkdir, the folder is
 /// refused: it is left where it was made, empty, and named so the user can find it.
 fn made_in(checked: &std::path::Path, target: &std::path::Path) -> Result<std::path::PathBuf, String> {
     // Review r10: where the path resolves now is all that is known; a link swapped in after the
     // mkdir can point at a folder that was already there.
-    let made = target.canonicalize().map_err(|e| {
+    // Resolved as `unicode_root` and `Vault::open` resolve ([`fsutil::canonical`]; S1208 SF
+    // integration), so it equals the root the open expects.
+    let made = fsutil::canonical(target).map_err(|e| {
         format!("{} was made but cannot be found again ({e}); a folder may have been left there; nothing was opened", target.display())
     })?;
-    if made.parent() != Some(checked) || made.file_name() != target.file_name() {
+    if !is_child_made(checked, target, &made) {
         return Err(format!(
             "the folder changed while it was being created: {} now resolves to {}; a folder may have been left at either; nothing was opened",
             target.display(),
@@ -499,6 +513,28 @@ enum WriteOutcome {
     /// An ordinary save was written, and another writer's version that replaced the base just
     /// before it is kept as the conflicted copy `copy` (S1208 RA review r3).
     Kept { rel: String, copy: String },
+    /// As `Kept`, but that version stays at the hidden aside `aside`: the page is told its name,
+    /// and no window is told of a new note (Windows only; S1208 SF review r8).
+    KeptHidden { rel: String, aside: String },
+}
+
+/// Announce the versions a change kept ([`vault::Vault::take_kept`]; Windows only, S1208 SF review
+/// r6, r7, r8): each conflicted copy to every window, this one too (only Grove knows of it until a
+/// watcher sees it), except `told`, which the reply itself names. A hidden aside is not a note and
+/// is never announced as one: one a version stays at because no copy could be made, and one that
+/// could not be removed though its version needed no keeping, are each logged with their name; the
+/// next vault open's recovery judges them again.
+fn announce_kept<R: tauri::Runtime>(window: &tauri::Window<R>, kept: Vec<vault::KeptAt>, told: Option<&str>) {
+    for kept in kept {
+        match kept {
+            vault::KeptAt::Copy(copy) if Some(copy.as_str()) == told => {}
+            vault::KeptAt::Copy(copy) => {
+                let _ = window.emit("vault-changed", model::VaultChanged { kind: model::ChangeKind::Create, paths: vec![copy] });
+            }
+            vault::KeptAt::Aside(aside) => eprintln!("A version Grove's change displaced is kept at {aside} (no conflicted copy could be made); the next vault open keeps it as a copy"),
+            vault::KeptAt::Left(aside) => eprintln!("A note's earlier copy, which matched what Grove read, could not be removed and is left at {aside}; the next vault open tries again"),
+        }
+    }
 }
 
 fn disk_conflict_message(version: Option<vault::DiskVersion>, text: Option<&str>) -> String {
@@ -523,56 +559,86 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
     let (tx, rx) = std::sync::mpsc::channel();
     let approved: Vec<String> = approved.unwrap_or_default().iter().map(|text| history::normalize_editor(text)).collect();
     let fut = write_vault(&state, ticket, move |v| {
-        if let Some(asked) = vault.as_deref() {
-            if !v.serves(asked) {
-                return Err("file recovery is for a different vault".into());
-            }
-        }
-        let mut kept = None;
-        let outcome = match expected {
-            None => match base {
-                None => {
-                    v.write_note(&path, &content)?;
-                    vault::NoteWrite::Saved
+        // Every version the change kept is reported, whatever its outcome (S1208 SF review r7).
+        let outcome = (|| -> Result<WriteOutcome, String> {
+            if let Some(asked) = vault.as_deref() {
+                if !v.serves(asked) {
+                    return Err("file recovery is for a different vault".into());
                 }
-                Some(base) => match v.write_note_based(&path, &content, &base)? {
-                    vault::BasedWrite::Saved => vault::NoteWrite::Saved,
-                    vault::BasedWrite::Changed(text) => return Ok(WriteOutcome::Changed(text)),
-                    vault::BasedWrite::Kept(copy) => {
-                        kept = Some(copy);
+            }
+            let mut kept = None;
+            let outcome = match expected {
+                None => match base {
+                    None => {
+                        v.write_note(&path, &content)?;
                         vault::NoteWrite::Saved
                     }
+                    Some(base) => match v.write_note_based(&path, &content, &base)? {
+                        vault::BasedWrite::Saved => vault::NoteWrite::Saved,
+                        vault::BasedWrite::Changed(text) => return Ok(WriteOutcome::Changed(text)),
+                        vault::BasedWrite::Kept(copy) => {
+                            kept = Some((copy, false));
+                            vault::NoteWrite::Saved
+                        }
+                        vault::BasedWrite::KeptHidden(aside) => {
+                            kept = Some((aside, true));
+                            vault::NoteWrite::Saved
+                        }
+                    },
                 },
-            },
-            Some(version) => {
-                let root = v.root.clone();
-                let config = config_dir.clone();
-                v.write_note_expected(&path, &content, Some(version), &approved, &mut |rel, text| {
-                    history::preserve(&history::Store::new(&config, &root), rel, text, history::now_ms(), &history::policy_from_vault(&root))
-                })?
+                Some(version) => {
+                    let root = v.root.clone();
+                    let config = config_dir.clone();
+                    // Windows: each version the restore stores stays protected (held, attached and
+                    // kept from pruning) until the restore has finished with the version it set aside
+                    // (S1208 SF review r9); these drop only once `write_note_expected` returns.
+                    #[cfg(windows)]
+                    let mut safeguards = Vec::new();
+                    #[cfg(windows)]
+                    let written = v.write_note_expected(&path, &content, Some(version), &approved, &mut |rel, text| {
+                        history::preserve_guarded(&history::Store::new(&config, &root), rel, text, history::now_ms(), &history::policy_from_vault(&root)).map(|guard| safeguards.push(guard))
+                    })?;
+                    #[cfg(not(windows))]
+                    let written = v.write_note_expected(&path, &content, Some(version), &approved, &mut |rel, text| {
+                        history::preserve(&history::Store::new(&config, &root), rel, text, history::now_ms(), &history::policy_from_vault(&root))
+                    })?;
+                    written
+                }
+            };
+            match outcome {
+                vault::NoteWrite::Saved => {
+                    let (rel, previous) = match v.take_recovery_previous() {
+                        Some(pair) => pair,
+                        None => (path.clone(), None),
+                    };
+                    history::submit_save(config_dir, v.root.clone(), rel.clone(), content, previous);
+                    Ok(match kept {
+                        Some((copy, false)) => WriteOutcome::Kept { rel, copy },
+                        Some((aside, true)) => WriteOutcome::KeptHidden { rel, aside },
+                        None => WriteOutcome::Saved(rel),
+                    })
+                }
+                vault::NoteWrite::Conflict { preserved: Some(text), version } => {
+                    history::submit_preserve(config_dir, v.root.clone(), path, text.clone(), tx);
+                    Ok(WriteOutcome::Conflict { version, text: Some(text) })
+                }
+                vault::NoteWrite::Conflict { preserved: None, version } => Ok(WriteOutcome::Conflict { version, text: None }),
             }
-        };
-        match outcome {
-            vault::NoteWrite::Saved => {
-                let (rel, previous) = match v.take_recovery_previous() {
-                    Some(pair) => pair,
-                    None => (path.clone(), None),
-                };
-                history::submit_save(config_dir, v.root.clone(), rel.clone(), content, previous);
-                Ok(match kept {
-                    Some(copy) => WriteOutcome::Kept { rel, copy },
-                    None => WriteOutcome::Saved(rel),
-                })
-            }
-            vault::NoteWrite::Conflict { preserved: Some(text), version } => {
-                history::submit_preserve(config_dir, v.root.clone(), path, text.clone(), tx);
-                Ok(WriteOutcome::Conflict { version, text: Some(text) })
-            }
-            vault::NoteWrite::Conflict { preserved: None, version } => Ok(WriteOutcome::Conflict { version, text: None }),
-        }
+        })();
+        Ok((outcome, v.take_kept()))
     });
     async move {
-        match fut.await? {
+        let (outcome, kept) = fut.await?;
+        let told = match &outcome {
+            Ok(WriteOutcome::Kept { copy, .. }) => Some(copy.clone()),
+            _ => None,
+        };
+        // Windows: the copy the reply names is announced as created only while it is still the file
+        // kept there (S1208 SF review r9: [`vault::Vault::take_kept`] lists only those); elsewhere
+        // as before.
+        let told_there = !cfg!(windows) || kept.iter().any(|item| matches!(item, vault::KeptAt::Copy(copy) if Some(copy) == told.as_ref()));
+        announce_kept(&window, kept, told.as_deref());
+        match outcome? {
             WriteOutcome::Saved(path) => {
                 emit_other_windows(&window, model::ChangeKind::Modify, path);
                 Ok(())
@@ -588,11 +654,17 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
             }
             WriteOutcome::Conflict { text: None, .. } => Err("note-changed-on-disk: couldn't preserve the file on disk".into()),
             WriteOutcome::Changed(text) => Err(format!("note-changed-since-read\n{text}")),
-            // Saved; the reply names the copy so the page can say where the other version is.
             WriteOutcome::Kept { rel, copy } => {
                 emit_other_windows(&window, model::ChangeKind::Modify, rel);
-                emit_other_windows(&window, model::ChangeKind::Create, copy.clone());
+                if told_there {
+                    emit_other_windows(&window, model::ChangeKind::Create, copy.clone());
+                }
                 Err(format!("note-saved-other-kept\n{copy}"))
+            }
+            // The page names where the other version is; no window lists a hidden file.
+            WriteOutcome::KeptHidden { rel, aside } => {
+                emit_other_windows(&window, model::ChangeKind::Modify, rel);
+                Err(format!("note-saved-other-kept\n{aside}"))
             }
         }
     }
@@ -602,17 +674,31 @@ fn write_note<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, 
 #[tauri::command(async)]
 fn set_property<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, path: String, edit: edit::PropertyEdit, dry_run: Option<bool>) -> impl Future<Output = Result<edit::EditResult, String>> {
     let dry_run = dry_run.unwrap_or(false);
-    let fut = write_vault(&state, ticket, move |v| v.set_property(&path, &edit, dry_run).map(|r| (r, path)));
+    // A conflicted copy a retry kept is announced (S1208 SF review r7; Windows only).
+    let fut = write_vault(&state, ticket, move |v| {
+        let result = v.set_property(&path, &edit, dry_run);
+        Ok((result, path, v.take_kept()))
+    });
     async move {
-        let (result, path) = fut.await?;
+        let (result, path, kept) = fut.await?;
+        announce_kept(&window, kept, None);
+        let result = result?;
         if !dry_run && result.done() { emit_other_windows(&window, model::ChangeKind::Modify, path); }
         Ok(result)
     }
 }
 
-fn enqueue_write_file_bytes(state: &AppState, ticket: WriteTicket, headers: &tauri::http::HeaderMap, body: &tauri::ipc::InvokeBody) -> Reply<Result<(FileEntry, bool), String>> {
+/// The write's result, and the versions it kept ([`vault::Vault::take_kept`]), drained by this
+/// command itself (S1208 SF review r10: an attachment replacement that kept the old file as a copy
+/// is announced here, never by a later command).
+type FileBytesWrite = (Result<(FileEntry, bool), String>, Vec<vault::KeptAt>);
+
+fn enqueue_write_file_bytes(state: &AppState, ticket: WriteTicket, headers: &tauri::http::HeaderMap, body: &tauri::ipc::InvokeBody) -> Reply<Result<FileBytesWrite, String>> {
     match path_from_headers(headers).and_then(|path| Ok((path, bytes_from_body(body)?.to_vec(), replace_from_headers(headers)))) {
-        Ok((path, bytes, replace)) => write_vault(state, ticket, move |v| if replace { v.replace_file_bytes(&path, &bytes) } else { v.write_file_bytes(&path, &bytes).map(|entry| (entry, false)) }),
+        Ok((path, bytes, replace)) => write_vault(state, ticket, move |v| {
+            let result = if replace { v.replace_file_bytes(&path, &bytes) } else { v.write_file_bytes(&path, &bytes).map(|entry| (entry, false)) };
+            Ok((result, v.take_kept()))
+        }),
         Err(err) => Reply::ready(Err(err)),
     }
 }
@@ -627,7 +713,9 @@ fn enqueue_write_file_bytes(state: &AppState, ticket: WriteTicket, headers: &tau
 fn write_file_bytes<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Window<R>, state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> impl Future<Output = Result<FileEntry, String>> {
     let fut = enqueue_write_file_bytes(&state, ticket, request.headers(), request.body());
     async move {
-        let (entry, existed) = fut.await?;
+        let (result, kept) = fut.await?;
+        announce_kept(&window, kept, None);
+        let (entry, existed) = result?;
         emit_other_windows(&window, if existed { model::ChangeKind::Modify } else { model::ChangeKind::Create }, entry.path.clone());
         Ok(entry)
     }
@@ -1069,6 +1157,28 @@ mod tests {
         assert!(err.starts_with("parent is not a folder"), "{err}");
         assert_eq!(super::new_vault_dir("  "), Err("empty path".to_string()));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// S1208 SF integration review r1 (Windows): the folder made is accepted in the parent checked
+    /// at 247 units, the longest plain path, and at 248, where only the child keeps `\\?\`; one in
+    /// another parent, or by another name, is refused at both.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_made_at_the_plain_path_limit_is_in_its_checked_parent_on_windows() {
+        use std::path::{Path, PathBuf};
+        for child_len in [247, 248] {
+            let fill = child_len - r"C:\".len() - r"\New".len();
+            let real = |letter: &str, name: &str| {
+                crate::fsutil::plain_form(&PathBuf::from(format!(r"\\?\C:\{}\{name}", letter.repeat(fill))))
+            };
+            let checked = PathBuf::from(format!(r"C:\{}", "p".repeat(fill)));
+            let target = checked.join("New");
+            let made = real("p", "New");
+            assert_eq!(made.as_path() == Path::new(&target), child_len == 247);
+            assert!(super::is_child_made(&checked, &target, &made), "{child_len}");
+            assert!(!super::is_child_made(&checked, &target, &real("q", "New")), "{child_len}");
+            assert!(!super::is_child_made(&checked, &target, &real("p", "Old")), "{child_len}");
+        }
     }
 
     /// Review r9: a parent replaced by a link between the check and the mkdir (done here in

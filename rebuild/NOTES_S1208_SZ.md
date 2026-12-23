@@ -204,3 +204,22 @@ test-s1208-sn 61 and test-canvas-drops 65 checks, all exit 0. The full `npm test
 on 998d1f99.
 
 **Net app source since 42e5295d:** 3 files, 78 lines added, 18 removed (unit test not included).
+
+## Integration with main 90adb415
+
+Review r3 (`REVIEW_SZ_r3.md` on 2bccc4f1): PASS, 1 nit. Main brought SF (vault and history safety), SV (rename and
+base link menus) and TA (Canvas `[[` menu).
+
+- **Conflict:** only `package.json`'s `test` line. It is main's list with `test-s1208-sz.mjs` added at the end: 130
+  scripts, every one from both sides, each once. No other file changed on both sides, so SZ's sources are as reviewed
+  except for the nit.
+- **r3 nit** (`shell/sidebar.ts`): the rename's blur listener has a name and is taken off when the edit ends, so
+  renames ended with Escape no longer pile listeners up on a row. It stays through refused blurs in one edit.
+- **Tests:** `test-s1208-sz.mjs` has 3 new checks (67 in all): a waiting change is drawn at each of two refused blurs
+  in one edit, and three renames ended with Escape leave no blur listener. The last one fails with the removal taken
+  out.
+
+**Through gheavy, on the merged tree:** tsc exit 0; vitest 2340 of 2340; test-s1208-sz 67, test-explorer-drag 65,
+test-s1208-sn 61, test-s1208-sv 30 and test-s1208-ta 50 checks, all exit 0; `audit:offline` (with its production
+build) passed. Not run on the merged tree: the full `npm test`, the Rust tests (SZ has no Rust change) and the real
+app.

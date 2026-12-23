@@ -247,12 +247,15 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
   function startRename(path: string) {
     const label = rows.get(path)?.querySelector<HTMLElement>(".tree-item-inner");
     if (!label || renaming?.label === label) return label?.focus();
+    // Taken off when the edit ends: Escape leaves the row in place for the next rename.
+    const drawWaiting = () => { if (redrawLater) render(); };
     const settle = editInPlace(label, (name) => renameFile(ws, path, name), (name) => renameError(ws, path, name), () => {
       if (renaming?.label === label) renaming = null;
-      if (redrawLater) render();
+      label.removeEventListener("blur", drawWaiting);
+      drawWaiting();
     });
     renaming = { path, label, settle };
-    label.addEventListener("blur", () => { if (redrawLater) render(); });
+    label.addEventListener("blur", drawWaiting);
   }
 
   async function rename(path: string) {

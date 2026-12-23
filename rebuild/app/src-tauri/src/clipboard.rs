@@ -5,9 +5,14 @@
 //! off the GTK thread. Wayland uses `wl-paste`, X11 uses `xclip`, both through `std::process`
 //! only. The mime and the arguments come from a fixed list. A copy uses `wl-copy` or `xclip`,
 //! which keep serving the image in the background after they read it.
+//!
+//! On Windows (and macOS) the webview handles the clipboard; the tool code is kept for the tests.
+#![cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 
 use crate::vault::IMAGE_MAX_BYTES;
+#[cfg(all(unix, not(target_os = "macos")))]
 use std::io::Read;
+#[cfg(all(unix, not(target_os = "macos")))]
 use std::process::{Command, Stdio};
 
 /// Largest accepted type list. An image uses [`IMAGE_MAX_BYTES`].

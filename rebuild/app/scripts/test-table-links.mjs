@@ -672,7 +672,8 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await press('Escape');
 
   // A plain text card (no table): Escape goes to the menu only while one is on screen. A query that is still pending
-  // (no list yet) does not take it: the first Escape ends the card.
+  // (no list yet) does not take it: the first Escape ends the card. The card's menu is drawn in the pane, over the board
+  // (S1208 TA), not inside the card.
   const PLAIN = { nodes: [{ id: 'p', type: 'text', x: 0, y: 0, width: 260, height: 120, text: 'hello' }], edges: [] };
   await open('Plain.canvas', PLAIN, 400);
   await sleep(400);
@@ -681,17 +682,17 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await sleep(500);
   await press('End');
   await type(' [[We');
-  await until(() => run(() => !!document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest li')), 'the menu opens in the plain card');
+  await until(() => run(() => !!document.querySelector('.canvas-card-menus .cm-tooltip.cm-link-suggest li')), 'the menu opens in the plain card');
   await settle();
   await press('Escape');
-  await until(() => run(() => !document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest')), 'the first Escape closes the plain card\'s menu');
+  await until(() => run(() => !document.querySelector('.canvas-card-menus .cm-tooltip.cm-link-suggest')), 'the first Escape closes the plain card\'s menu');
   check(await editing(), 'in a plain card a visible menu takes the first Escape: the card stays in editing');
   // The aliases are asked for slowly and the query matches no note name: the status is pending, no list exists.
   await run(async () => { const { propertyIndex } = await import('/src/shell/propertyIndex.ts'); const index = propertyIndex(ws); window.realNotes = index.notes; window.aliasState = { started: 0, done: false }; index.notes = function () { window.aliasState.started++; return new Promise(resolve => setTimeout(() => { window.aliasState.done = true; resolve(window.realNotes.call(this)); }, 8000)); }; });
   try {
     await type(' [[Zq');
     await sleep(400);
-    const pendingNow = await run(() => ({ ...window.aliasState, list: !!document.querySelector('.canvas-node.is-editing .cm-tooltip.cm-link-suggest li') }));
+    const pendingNow = await run(() => ({ ...window.aliasState, list: !!document.querySelector('.canvas-card-menus .cm-tooltip.cm-link-suggest li') }));
     check(pendingNow.started >= 1 && !pendingNow.done && !pendingNow.list, `the alias query was started and has not answered, and no list shows (${JSON.stringify(pendingNow)})`);
     await press('Escape');
     await until(async () => !(await editing()), 'the first Escape ends the plain card while its query is pending', 3000);

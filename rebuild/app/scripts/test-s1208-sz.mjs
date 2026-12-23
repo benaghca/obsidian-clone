@@ -119,6 +119,38 @@ await withBrowser(async ({ send, run, click, move, point, check, press, open }) 
   await press('Escape');
   check(await wait(async () => !(await field()) && await has('Untitled') && await has('Untitled 1')), 'and both rows keep their names');
 
+  // Two refused blurs in one edit: a change that waited is drawn at each.
+  await renameRow('Untitled 1');
+  await wait(async () => (await field())?.focused);
+  await send('Input.insertText', { text: 'Fresh SZ' });
+  for (const file of ['AAB refused 1.md', 'AAB refused 2.md']) {
+    await click(FIELD);
+    await addFile(file);
+    const waited = (await field())?.focused && !(await has(file));
+    await click('.cm-content');
+    check(waited && await wait(async () => await has(file) && !!(await field())?.error, 1500), `a change that waited is drawn when the refused name loses the keyboard (${file})`);
+  }
+  await click(FIELD);
+  await press('Escape');
+  await wait(async () => !(await field()));
+
+  // Rename and Escape again and again on one row leaves nothing listening on it.
+  await run(() => {
+    const label = document.querySelector('.nav-files-container [data-path="Untitled 1"] .tree-item-inner'), on = new Set();
+    window.__szLabel = { label, on };
+    label.addEventListener = function (type, fn, more) { if (type === 'blur') on.add(fn); return EventTarget.prototype.addEventListener.call(this, type, fn, more); };
+    label.removeEventListener = function (type, fn, more) { if (type === 'blur') on.delete(fn); return EventTarget.prototype.removeEventListener.call(this, type, fn, more); };
+  });
+  let listening = 0;
+  for (let i = 0; i < 3; i++) {
+    await renameRow('Untitled 1');
+    await wait(async () => (await field())?.focused);
+    listening = Math.max(listening, await run(() => window.__szLabel.on.size));
+    await press('Escape');
+    await wait(async () => !(await field()));
+  }
+  check(listening === 2 && await run(() => window.__szLabel.label.isConnected && window.__szLabel.on.size === 0), 'three renames ended with Escape leave no blur listener on the row');
+
   // ---- 2d. The list changed while a name field had the keyboard: the next press on a row is not lost.
   const ROW = path => `.nav-files-container .tree-item-self[data-path="${path}"]`;
   const mouse = (type, p, more = {}) => send('Input.dispatchMouseEvent', { type, ...p, button: 'left', clickCount: 1, ...more });
