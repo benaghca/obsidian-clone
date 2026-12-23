@@ -518,6 +518,29 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
       `a click on the name, Tab into a datetime showing February 10, then 2032026: February 3, written on leaving (on the name: ${out}, in the field after Tab: ${back}, typed: ${JSON.stringify(mid)}, saved: ${left})`);
   }
 
+  // Integration review int1: a column `ryday` of a note that has `Ryday` (no type chosen for either) is that
+  // property: its date is shown in a date field, and 15 typed in the day changes it, adding no second name.
+  {
+    await run(async () => {
+      const { api } = await import('/src/api.ts');
+      await api.createNote('RYC/Cased.md', '---\nRyday: 2026-12-02\n---\nCased\n');
+      await api.createNote('RYC/Cased.base', 'filters:\n  and:\n    - file.inFolder("RYC")\n    - file.ext == "md"\nviews:\n  - type: table\n    name: Table\n    order:\n      - file.name\n      - ryday\n');
+      await ws.vault.refreshFiles();
+      await ws.open('RYC/Cased.base', { where: 'tab' });
+    });
+    const cased = '.bases-table tr[data-path="RYC/Cased.md"] td[data-property="ryday"] input[type="date"]';
+    for (let i = 0; i < 60 && !(await run((selector) => !!document.querySelector(selector), cased)); i++) await sleep(50);
+    const shown = await run((selector) => document.querySelector(selector)?.value ?? null, cased);
+    if (shown !== null) {
+      const r = await rect(cased);
+      await tap({ x: r.x + 52, y: r.y + r.h / 2 });
+      await type('15');
+      await tap({ x: 900, y: 600 });
+    }
+    const file = await saved('RYC/Cased.md', 'Ryday', '2026-12-15').then(() => run(async () => { const { api } = await import('/src/api.ts'); return api.readNote('RYC/Cased.md'); }));
+    check(shown === '2026-12-02' && file === '---\nRyday: 2026-12-15\n---\nCased\n', `15 typed in a Base's ryday cell for a note with Ryday: that property is written (shown: ${shown}, file: ${JSON.stringify(file)})`);
+  }
+
   // Review r23: dates in a Base's table (RY bases).
   {
     const base = 'filters:\n  and:\n    - file.inFolder("RYB")\nviews:\n  - type: table\n    name: Table\n    order:\n      - file.name\n      - due\n      - file.mtime\n      - done\n';

@@ -963,9 +963,9 @@ function storeFlightPath(flight: Flight): void {
 }
 
 /**
- * A replay's record whose note was deleted: retired with the verified accounting of a landing
+ * A replay's record whose note was deleted, or that a later write passed: retired with the verified accounting of a landing
  * (its own bytes, the bytes it replaced, a legacy row), owed and retried while storage refuses, so
- * no restart replays it into a new file at the old name (S1208 RY review r30). True once settled.
+ * no restart replays it into a new file at the old name, or over the later write (S1208 RY review r30). True once settled.
  */
 function dropRecord(saved: NoteHandoff, from: string): boolean {
   const raw = ownedNow(saved, saved.key);
@@ -2232,7 +2232,10 @@ export async function flushHandoff(): Promise<boolean> {
       flights.add(flight);
       return fly(saved.key, async () => {
         if (passed(saved)) {
-          ack(saved, (body) => ({ ...body, notes: (body.notes ?? []).filter((note) => !(note.vault === saved.vault && note.path === saved.path)) }));
+          // Never sent, so its record is all that is left of it: retired as a landing's is, and owed while
+          // storage refuses. A restart can't tell it was passed, and would write it over the newer save
+          // (S1208 RY integration review int1).
+          if (!dropRecord(saved, from)) failed = true;
           return;
         }
         flight.sending = saved.text;

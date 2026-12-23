@@ -21,7 +21,7 @@ import { createKanban } from "./kanban";
 import { createList } from "./list";
 import { columnControls, columnWidth, type ColumnSample, type ColumnWidthInput } from "./columns";
 import { cellEditor } from "./cells";
-import { baseModel, baseNoteFiles, noteKey, propertyId, viewGlyph, type Row } from "./model";
+import { baseModel, baseNoteFiles, noteKey, propertyId, propOf, viewGlyph, type Row } from "./model";
 import type { Reads, Value } from "./expression";
 import { linkEntryOf } from "../links/linkDelta";
 import { mapping, readYaml, type Yaml } from "./yaml";
@@ -375,11 +375,12 @@ export function createBase(ws: Workspace, o: BaseOptions) {
   });
   // Leaving a cell's field catches up on rebuilds held back while it had focus; other focus moves (Search, toolbar buttons) change no rows.
   el.addEventListener("focusout", e => { if (field(e.target)) setTimeout(() => { if (!gone && !editing()) schedule(); }, 0); });
-  function type(key: string, value?: Value): PropertyType {
+  /** `prop`: the row's property, whose own type counts when no note spells its name as the column does. */
+  function type(key: string, value?: Value, prop?: Property): PropertyType {
     if (key === "file.mtime" || key === "file.ctime") return "datetime";
     if (key === "file.tags") return "tags";
     if (key === "file.size" || typeof value === "number") return "number";
-    return types.get(noteKey(key)) ?? (Array.isArray(value) ? "list" : typeof value === "boolean" ? "checkbox" : "text");
+    return types.get(noteKey(key)) ?? prop?.type ?? (Array.isArray(value) ? "list" : typeof value === "boolean" ? "checkbox" : "text");
   }
   function columnSpec(key: string): ColumnWidthInput {
     const kind = type(key);
@@ -397,11 +398,11 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     let value: Value;
     try { value = entry.context.get(key); }
     catch (error) { return { kind: "text", text: error instanceof Error ? error.message : String(error) }; }
-    const prop = entry.row.props.find(p => p.key === noteKey(key));
+    const prop = propOf(entry.row.props, key);
     const want = index.host.typeOf(noteKey(key));
     if (prop && want && fits(prop, want)) value = asType(prop, want);
     if (value instanceof Error) return { kind: "text", text: String(value) };
-    const kind = type(key, value);
+    const kind = type(key, value, prop);
     if (!/^(file|formula)\./.test(key) && kind !== "unknown") {
       const p: Property = prop ?? { key: noteKey(key), type: kind, value: ["tags", "list", "aliases"].includes(kind) ? [] : kind === "checkbox" ? false : "", line: 0, count: 0 };
       const shown = fits(p, kind) ? kind : p.type;
@@ -460,9 +461,9 @@ export function createBase(ws: Workspace, o: BaseOptions) {
   }
   function cell(key: string, entry: typeof selected[number]) {
     let value = entry.context.get(key);
-    const p = entry.row.props.find(p => p.key === noteKey(key)), want = index.host.typeOf(noteKey(key));
+    const p = propOf(entry.row.props, key), want = index.host.typeOf(noteKey(key));
     if (p && want && fits(p, want)) value = asType(p, want);
-    const kind = type(key, value), td = h("td", { "data-property": key, "data-value": value === null ? "" : String(value), "data-type": kind });
+    const kind = type(key, value, p), td = h("td", { "data-property": key, "data-value": value === null ? "" : String(value), "data-type": kind });
     if (!/^(file|formula)\./.test(key) && kind !== "unknown") {
       td.classList.add("property"); td.tabIndex = -1;
       td.append(cellEditor(ws, group, entry.row.file.path, key, kind, p, schedule, error));

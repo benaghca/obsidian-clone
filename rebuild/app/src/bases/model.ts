@@ -1,5 +1,5 @@
 import type { FileEntry } from "../api";
-import type { Property } from "../editor/frontmatter";
+import { sameName, type Property } from "../editor/frontmatter";
 import { compareNames, isNoteFile, noteName, parentDir } from "../paths";
 import { parseDate } from "./dates";
 import { expression, isFormulaError, testExpression, type Context, type Expression, type Value } from "./expression";
@@ -15,6 +15,11 @@ export function baseNoteFiles(files: readonly FileEntry[], excluded: (path: stri
 const FILE_LABELS: Record<string, string> = {"file.name":"file name", "file.basename":"basename", "file.ctime":"created time", "file.mtime":"modified time", "file.ext":"file extension", "file.folder":"folder", "file.path":"file path", "file.size":"file size", "file.tags":"file tags"};
 export const propertyId = (key: string) => /^(file|formula)\./.test(key) ? key : `note.${noteKey(key)}`;
 export const noteKey = (key: string) => key.replace(/^note\./, "");
+/** A note's property for a column: names ignore case, as the Properties block's do; the one spelled as the column first. */
+export function propOf(props: readonly Property[] | null | undefined, key: string): Property | undefined {
+  const name = noteKey(key);
+  return props?.find(p => p.key === name) ?? props?.find(p => sameName(p.key, name));
+}
 export const ROW_HEIGHTS:Record<string,number> = {"":30,medium:60,tall:120,extra:240};
 const canonicalKeys = new Map<string, string>();
 const canonical = (key: string) => {
@@ -161,9 +166,8 @@ export function baseModel(source: string, viewIndex = 0) {
       } else if (key.startsWith("file.")) {
         value = fileFact(row, key);
       } else {
-        const name = noteKey(key);
         // CAS preserves the written key's case; read that same property after a move.
-        const p = row.props.find(p => p.key === name) ?? row.props.find(p => p.key.toLowerCase() === name.toLowerCase());
+        const p = propOf(row.props, key);
         if (p && p.type !== "unknown") value = p.type === "number" && p.value !== "" ? Number(p.value) : p.value;
       }
       values.set(key, value); return value;

@@ -9,7 +9,7 @@ import { propertyValue } from "../editor/properties";
 import { h } from "../shell/dom";
 import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
-import { noteKey } from "./model";
+import { noteKey, propOf } from "./model";
 
 /**
  * Where a cell's write goes: the vault it was accepted in, and its note's path, which follows a move of
@@ -161,7 +161,8 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
     const path = target.path;
     const fm = readFrontmatter(doc);
     if (fm && !fm.props) throw Error("This note's frontmatter cannot be edited safely");
-    const p = fm?.props?.find(p => p.key === key);
+    // In any case: `due` added beside `Due` would make the note's properties unreadable. Its spelling stays.
+    const p = propOf(fm?.props, key);
     if (same(p, type, value)) return;
     const now = JSON.stringify(p ? [p.type, p.value] : null);
     if (first === undefined) first = now;
@@ -251,7 +252,7 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
     writing = commitCell(ws, path, key, type, next, writing, async (target) => {
       if (part === "add" && el.isConnected) {
         const doc = ws.editors.doc(target.path) ?? Text.of((await noteStart(target)).text.split("\n"));
-        const latest = readFrontmatter(doc)?.props?.find(p => p.key === key);
+        const latest = propOf(readFrontmatter(doc)?.props, key);
         if (latest) {
           const focused = el.contains(document.activeElement); value = latest.value;
           el.replaceChildren(...propertyValue(view, { ...latest, type }, commit).childNodes);

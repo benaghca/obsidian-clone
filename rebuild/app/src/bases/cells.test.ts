@@ -565,6 +565,54 @@ test("the date set back to the 2nd while storage already refuses every change, t
   expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A."));
 });
 
+for (const [how, fail, load] of [
+  // @ts-expect-error Vite query instance: a new page reading the stored queue
+  ["refuses every change", () => { readOnly = true; }, () => import("../vaultWrite.ts?window=int1-changes")],
+  // @ts-expect-error Vite query instance: a new page reading the stored queue
+  ["throws on every read", () => { fault.reads = true; }, () => import("../vaultWrite.ts?window=int1-reads")],
+] as const) {
+  test(`a queued 15th passed by a newer save of the 2nd, flushed while storage ${how}: pending until storage works, then retired; it is never sent, and a restart leaves the 2nd`, async () => {
+    await queuedDate();
+    const fifteenth = () => [...stored.values()].filter((raw) => raw.includes('"path":"Pair.md"') && raw.includes("2026-12-15"));
+    // The newer save lands before the flush, which then skips the 15th's record.
+    expect(await writeVaultNote("Pair.md", PAIR("Body of A."), undefined, undefined, A)).toBe("sent");
+    expect(fifteenth()).toHaveLength(1);
+    fail();
+    expect(await flushHandoff()).toBe(false);
+    expect(handoffPending(A)).toBe(true);
+    expect(fifteenth()).toHaveLength(1);
+    readOnly = false;
+    Object.assign(fault, noFault());
+    expect(await flushHandoff()).toBe(true);
+    expect(handoffPending(A)).toBe(false);
+    expect(fifteenth()).toHaveLength(0);
+    const next = (await load()) as typeof import("../vaultWrite");
+    expect(await next.flushHandoff()).toBe(true);
+    expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A."));
+    expect(vi.mocked(api.writeNote).mock.calls.filter(([, text]) => text.includes("2026-12-15"))).toEqual([]);
+    next.resetHandoffForTests();
+  });
+}
+
+test("a date cell of a column `due` in a note that has `Due`: that property is changed, its spelling kept, none added", async () => {
+  put(A, "Pair.md", PAIR("Body of A.").replace("due:", "Due:"));
+  await writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-15");
+  expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A.").replace("due: 2026-12-02", "Due: 2026-12-15"));
+});
+
+test("another window adds `Due` between the read and the write of a `due` cell whose note had neither: the conflict is reported, theirs kept", async () => {
+  put(A, "Pair.md", "---\ndone: false\n---\nBody of A.\n");
+  const release = holdNextRead();
+  const cell = writeCell(ws, cellTarget("Pair.md"), "due", "date", "2026-12-15");
+  await vi.waitFor(() => expect(api.readNote).toHaveBeenCalledTimes(1));
+  const theirs = "---\ndone: false\nDue: 2026-12-20\n---\nBody of A.\n";
+  put(A, "Pair.md", theirs);
+  release();
+  await expect(cell).rejects.toThrow("was changed elsewhere meanwhile");
+  expect(disks[A].get("Pair.md")).toBe(theirs);
+  expect(queuedNote(A, "Pair.md")).toBeUndefined();
+});
+
 for (const kind of ["a date", "a list"] as const) {
   test(`another window saves the same property (${kind}) between a cell's read and its write: the conflict is reported, the other value kept`, async () => {
     const path = kind === "a date" ? "Pair.md" : "List.md";

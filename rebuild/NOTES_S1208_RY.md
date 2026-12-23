@@ -2048,3 +2048,27 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - Of the 152 test and posttest commands, four fail, all already known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
 - The earlier rounds' mutants were not rerun on the merged source.
 - Screenshots the runs rewrote were restored.
+
+## Review int1 fixes (Codex, e9578448: FAIL)
+
+**Blocker, a passed record left in the queue.** When a later write had passed a queued note, the flush skipped it but ignored whether its record could be removed. If storage refused, the flush still reported success and the record stayed. A restart can't tell it was passed, and wrote it over the newer save.
+
+**What changed (`vaultWrite.ts`):** a skipped record retires through `dropRecord`, as a deleted note's does: verified, owed while storage refuses, and counted as failed until settled.
+
+**Should-fix, Bases names compared with case.** A `due` column editing a note with `Due` added a second property, which left the note's properties uneditable.
+
+**What changed (`bases/`):**
+- `propOf` (`model.ts`) finds a note's property for a column: the exact spelling first, then `sameName`. `cells.ts` uses it for the first lookup, the retries and the refresh after a list add. The note's spelling is kept.
+- The table, cards, Kanban and copied results looked properties up by exact spelling too, and now use `propOf`, so what is shown is what is edited.
+- When no note spells the name as the column does, the table takes the cell's type from the row's own property. Otherwise a `Due` date in a `due` column opened as a text field.
+
+**Tests:**
+- `cells.test.ts` (4 new): a passed record flushed while storage refuses changes, or throws on reads. It stays pending, is retired once storage works, is never sent, and a fresh module load leaves the newer date. Also a `due` cell on a note with `Due`, and `Due` added by another window between the read and the write: the conflict is reported and theirs is kept.
+- `test-s1208-ry.mjs` (1 new): 15 typed in a Base's `ryday` cell for a note with `Ryday`.
+- Four mutants (removal unverified, exact lookup in `cells.ts`, exact lookup in the table, no type fallback) each fail these tests. The earlier rounds' mutants were not rerun.
+
+**Full run:** tsc passes, and so do `vitest run` (155 files, 2565 tests), `test-s1208-ry.mjs` (53 checks) and `real-app-date.sh` (133 checks, `/tmp/grove-s1208-ry-app.eCBk9R`).
+- Of the 152 test and posttest commands, five fail. Four are known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
+- The fifth, `test-canvas-cards`, failed once at "Six on-screen link cards load a frame", the load-timing flake in the SQ, SN and SY notes. Alone, it passed 5 of 5 here and 5 of 5 on e9578448.
+- The storage failures were driven in unit tests only. No test covers the `propOf` change in cards, Kanban or copied results with a mixed-case name.
+- Screenshots the runs rewrote were restored.
