@@ -15,7 +15,7 @@ import { configExtensions, keepingOddSpaces } from "./config";
 import { type Counts, countsField } from "./counts";
 import { type PdfGate, pdfStartGate } from "./embeds";
 import { clearFindMarks, finding, markFinds, scrollToFind } from "./findMarks";
-import { indentList, markdownHome } from "./format";
+import { indentList, markdownHome, wrappedMarks } from "./format";
 import { frontmatterField } from "./frontmatter";
 import { type EditorHost, editorHost } from "./host";
 import { lineBoundaryKeys } from "./lineBoundary";
@@ -283,6 +283,7 @@ export function createNoteState({ doc, host, extensions = [], history: withHisto
       markdownSyntax,
       codeHighlight,
       frontmatterField,
+      wrappedMarks,
       pdfStartGate(gate),
       // Settings → Editor: line numbers, folding, spellcheck, pairing, lists, indentation.
       configExtensions(),

@@ -5,17 +5,72 @@
 // works on a bare EditorState in tests. They run only when invoked, never as
 // part of typing.
 
-import { indentLess, indentMore, isolateHistory } from "@codemirror/commands";
+import { indentLess, indentMore, invertedEffects, isolateHistory } from "@codemirror/commands";
 import { deleteMarkupBackward } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree, indentString, indentUnit, syntaxTree } from "@codemirror/language";
-import { ChangeSet, countColumn, EditorSelection, type EditorState, type StateCommand, Transaction, type TransactionSpec } from "@codemirror/state";
-import type { SyntaxNode } from "@lezer/common";
+import { type ChangeDesc, ChangeSet, countColumn, EditorSelection, type EditorState, type Extension, type Line, StateEffect, StateField, type StateCommand, type Text, Transaction, type TransactionSpec } from "@codemirror/state";
+import type { SyntaxNode, Tree } from "@lezer/common";
 import { frontmatterField, readFrontmatter } from "./frontmatter";
 
 type Target = { state: EditorState; dispatch: (tr: Transaction) => void };
 
 const update = (target: Target, spec: TransactionSpec) =>
   target.dispatch(target.state.update(spec, { scrollIntoView: true, userEvent: "input.format" }));
+
+/** A pair of markers a format key put around `from`–`to`, whose text was `text`; a highlight's text starts with the emoji of the `color` it was given. */
+type Wrapped = { marker: string; from: number; to: number; text: string; color?: HighlightColor | null };
+
+/** `w` after `changes`, or null if they touched either marker. */
+function mapWrapped(w: Wrapped, changes: ChangeDesc): Wrapped | null {
+  const m = w.marker.length, from = changes.mapPos(w.from, -1), to = changes.mapPos(w.to, 1);
+  return from - changes.mapPos(w.from - m, 1) === m && changes.mapPos(w.to + m, -1) - to === m ? { ...w, from, to } : null;
+}
+
+const wrote = StateEffect.define<Wrapped[]>({ map: (list, changes) => list.flatMap((w) => mapWrapped(w, changes) ?? []) });
+
+/**
+ * The markers the format keys wrote, for the key to take the same ones off again. In code and math only these
+ * come off: there the text cannot tell a pair from the note's own operators ("t = *p* + y", review r10).
+ * A pair is forgotten once its text is edited, other than by a format key. The last 100 are kept.
+ */
+const wrappedField = StateField.define<Wrapped[]>({
+  create: () => [],
+  update(list, tr) {
+    const added = tr.effects.flatMap((e) => (e.is(wrote) ? e.value : []));
+    if (!added.length && (!list.length || !tr.docChanged)) return list;
+    const doc: Text = tr.newDoc, format = tr.isUserEvent("input.format");
+    const kept = list.flatMap((w) => {
+      const now = mapWrapped(w, tr.changes);
+      return now ? [format ? { ...now, text: doc.sliceString(now.from, now.to) } : now] : [];
+    }).filter((w) => !added.some((a) => a.marker === w.marker && a.from === w.from && a.to === w.to));
+    return [...kept, ...added].slice(-100).filter(({ marker, from, to, text }) =>
+      doc.sliceString(from - marker.length, from) === marker && doc.sliceString(to, to + marker.length) === marker && doc.sliceString(from, to) === text);
+  },
+});
+
+/** Undo and redo bring back what was known of the text they bring back. */
+export const wrappedMarks: Extension = [
+  wrappedField,
+  invertedEffects.of((tr) => {
+    const list = tr.startState.field(wrappedField);
+    return tr.docChanged && list.length ? [wrote.of(list)] : [];
+  }),
+];
+
+/** The markers a format key wrote around `part` (inside or outside it, or its edge within
+ * one: the parser may pair only some of a run's stars), through others it wrote in between. */
+function writtenMarks(state: EditorState, part: { from: number; to: number }, marker: string): { from: number; to: number }[] | null {
+  const list = state.field(wrappedField, false) ?? [];
+  let { from, to } = part;
+  for (;;) {
+    const around = list.filter((w) => w.from - w.marker.length <= from && from <= w.from && w.to <= to && to <= w.to + w.marker.length);
+    const own = around.find((w) => w.marker === marker);
+    if (own) return [{ from: own.from - marker.length, to: own.from }, { from: own.to, to: own.to + marker.length }];
+    const next = around.find((w) => w.from - w.marker.length < from || w.to + w.marker.length > to);
+    if (!next) return null;
+    (from = next.from - next.marker.length), (to = next.to + next.marker.length);
+  }
+}
 
 /**
  * Wrap each selection in `marker` (or unwrap it if it already is). With no
@@ -47,27 +102,215 @@ export const toggleWrap =
       const word = range.empty ? state.wordAt(range.head) : null;
       const target = word && word.from < range.head && range.head < word.to ? word : range;
       const { from, to } = target;
-      const outside = from >= m && isMarker(from - m, from) && isMarker(to, to + m);
       if (target.empty) {
-        if (outside) return { changes: { from: from - m, to: to + m }, range: EditorSelection.cursor(from - m) };
+        // An empty pair the key wrote comes off again; in code and math no other does (review r10).
+        const own = writtenMarks(state, target, marker);
+        if (own) return { changes: own, range: EditorSelection.cursor(state.changes(own).mapPos(from)) };
+        const outside = from >= m && isMarker(from - m, from) && isMarker(to, to + m);
+        if (outside && !inCode(state, from - m)) return { changes: { from: from - m, to: to + m }, range: EditorSelection.cursor(from - m) };
         // At the end of a span (Ctrl+B, a word, Ctrl+B): the caret steps past its closing marker, as in
         // Obsidian, and nothing is inserted.
         if (closesAt(from)) return { range: EditorSelection.cursor(from + m) };
-        return { changes: { from, insert: marker + marker }, range: EditorSelection.cursor(from + m) };
+        return { changes: { from, insert: marker + marker }, effects: wrote.of([{ marker, from: from + m, to: from + m, text: "" }]), range: EditorSelection.cursor(from + m) };
       }
-      const text = state.sliceDoc(from, to);
-      const inside = text.length >= 2 * m && text.startsWith(marker) && text.endsWith(marker);
-      // The markers inside the selection come off, or those around it, or it is wrapped; it keeps its text.
-      const set = state.changes(
-        inside ? [{ from, to: from + m }, { from: to - m, to }]
-        : outside ? [{ from: from - m, to: from }, { from: to, to: to + m }]
-        : [{ from, insert: marker }, { from: to, insert: marker }],
+      // What is wrapped, as in Obsidian: the selected text of each line, past its quote, list, task or
+      // heading markup and without white space at either end. "** word**" is no emphasis, and one pair
+      // cannot span two list items or paragraphs (S1208 SX). Nothing changes until the note is parsed
+      // through the selection: a line past the parse would look like a paragraph, a code block's too.
+      const tree = ensureSyntaxTree(state, to, 200);
+      const lines = tree && wrapParts(state, from, to, tree);
+      if (!lines) return { range };
+      // One span the selection is the text of, over a soft line break, comes off whole (review r4).
+      const whole = lines.length > 1 ? { from: lines[0].from, to: lines[lines.length - 1].to } : null;
+      const parts = whole && spanMarks(state, tree, whole, marker) ? [whole] : lines;
+      // No line's text selected (a selection of white space, or in a code block, a table or a math block):
+      // a selection inside one line's text is wrapped as it is; one that takes in the properties, a fence,
+      // a table's pipes or a line's markup is left as it is (review r1).
+      const inner = !parts.length;
+      if (inner) {
+        if (!interior(state, tree, from, to)) return { range };
+        parts.push({ from, to });
+      }
+      // A part's markers: the opening and closing marks of one span the parser matched, each just inside
+      // the part or just outside it (a line of a wrapped selection selected again ends with its own closing
+      // marker, its opening one outside). Two marks of different spans ("**one** and **two**") are none.
+      // The very markers a format key wrote come first. Around white space nothing is parsed as emphasis: there
+      // markers are also found by their text, in prose only.
+      const markers = (p: { from: number; to: number }) =>
+        writtenMarks(state, p, marker) ?? spanMarks(state, tree, p, marker) ?? (inner ? spaceMarks(state, tree, p, marker) : null);
+      // Every part already formatted: its markers come off. Otherwise each part not yet formatted is
+      // wrapped, and the same markers inside it come off, so they do not nest.
+      const off = parts.every((p) => markers(p));
+      const first = parts[0].from, last = parts[parts.length - 1].to;
+      const specs = parts.flatMap((p) =>
+        off ? markers(p)!
+        : markers(p) ? []
+        : [{ from: p.from, insert: marker }, ...marksWithin(state, tree, p, marker, { from: first, to: last }), { from: p.to, insert: marker }],
       );
-      return { changes: set, range: range.empty ? EditorSelection.cursor(set.mapPos(range.head, 1)) : EditorSelection.range(set.mapPos(from, 1), set.mapPos(to, -1)) };
+      const set = state.changes(specs);
+      const text = set.apply(state.doc);
+      const written = off ? [] : parts.filter((p) => !markers(p)).map((p) => {
+        const from = set.mapPos(p.from, -1) + m, to = set.mapPos(p.to, -1);
+        return { marker, from, to, text: text.sliceString(from, to) };
+      });
+      return {
+        changes: set,
+        effects: written.length ? wrote.of(written) : [],
+        range: range.empty ? EditorSelection.cursor(set.mapPos(range.head, 1)) : EditorSelection.range(set.mapPos(first, 1), set.mapPos(last, -1)),
+      };
     });
     update({ state, dispatch }, changes);
     return true;
   };
+
+/** Where a line's own text starts: past its indentation, quote, list or task markup and heading marks. */
+function textStart(state: EditorState, line: Line, tree: Tree): number {
+  const markup = lineMarkup(state, line, tree)?.text ?? line.from;
+  const heading = /^#{1,6}[ \t]+/.exec(state.sliceDoc(markup, line.to))?.[0].length ?? 0;
+  return markup + heading + (/^[ \t]*/.exec(state.sliceDoc(markup + heading, line.to))?.[0].length ?? 0);
+}
+
+/**
+ * The text of each line `from`–`to` touches, past the line's block markup and trimmed; empty parts are
+ * left out. Null when `tree` (a parse) does not reach `to`: past it, a line would not be known to be code.
+ * Exported for its test.
+ */
+export function wrapParts(state: EditorState, from: number, to: number, tree: Tree): { from: number; to: number }[] | null {
+  if (tree.length < to) return null;
+  const parts: { from: number; to: number }[] = [];
+  // Lines of the properties, a code block, a table or a math block are left as they are: markers there
+  // would break the block (Obsidian 1.15.1 skips all but indented code, which Grove leaves alone too).
+  const fm = state.field(frontmatterField, false) ?? readFrontmatter(state.doc);
+  for (let n = state.doc.lineAt(from).number, end = state.doc.lineAt(to).number; n <= end; n++) {
+    const line = state.doc.line(n);
+    if (fm && line.from <= fm.end) continue;
+    let start = Math.max(from, textStart(state, line, tree)), stop = Math.min(to, line.to);
+    while (start < stop && /\s/.test(state.sliceDoc(start, start + 1))) start++;
+    while (stop > start && /\s/.test(state.sliceDoc(stop - 1, stop))) stop--;
+    if (start < stop && !inBlock(tree.resolveInner(start, 1))) parts.push(spanEdges(state, tree, start, stop, { from, to }));
+  }
+  return parts;
+}
+
+/**
+ * `from`–`to` taken out over the marks it stops at, of spans that begin or end inside it: Live Preview hides
+ * a span's marks until the caret reaches it, so Shift+End on "- **bold**" stops at "- **bold" (review r1).
+ * A line of a larger selection `all` counts a span that begins or ends in another of its lines (review r5).
+ */
+function spanEdges(state: EditorState, tree: Tree, from: number, to: number, all: { from: number; to: number }): { from: number; to: number } {
+  const pair = (node: SyntaxNode | null) => {
+    const span = node?.parent, marks = span && markPair(state, span);
+    return marks ? { span: span!, ...marks } : null;
+  };
+  for (let moved = true; moved; ) {
+    moved = false;
+    const end = pair(tree.resolveInner(to, 1));
+    if (end && end.close.from === to && end.span.from >= Math.min(from, all.from)) (to = end.span.to), (moved = true);
+    const start = pair(tree.resolveInner(from, -1));
+    if (start && start.open.to === from && start.span.to <= Math.max(to, all.to)) (from = start.span.from), (moved = true);
+  }
+  return { from, to };
+}
+
+const KEPT_BLOCKS = new Set(["FencedCode", "CodeBlock", "Table", "MathBlock"]);
+const inBlock = (node: SyntaxNode | null): boolean => !!node && (KEPT_BLOCKS.has(node.name) || inBlock(node.parent));
+
+/** A fence and its language, a math block's $$, a table's pipes and delimiter row. */
+const STRUCTURE = new Set(["CodeMark", "CodeInfo", "MathMark", "TableDelimiter"]);
+
+/** Whether `from`–`to` lies inside one line's own text, out of the properties and clear of any block's marks. */
+function interior(state: EditorState, tree: Tree, from: number, to: number): boolean {
+  const line = state.doc.lineAt(from);
+  if (to > line.to || from < textStart(state, line, tree)) return false;
+  const fm = state.field(frontmatterField, false) ?? readFrontmatter(state.doc);
+  if (fm && line.from <= fm.end) return false;
+  let clear = true;
+  tree.iterate({ from, to, enter: (node) => {
+    if (STRUCTURE.has(node.name) && node.from < Math.max(to, from + 1) && node.to > from) clear = false;
+  } });
+  return clear;
+}
+
+/** A span whose first and last children are marks of the same text (emphasis, code, strikethrough, a comment...). */
+function markPair(state: EditorState, node: SyntaxNode): { open: SyntaxNode; close: SyntaxNode } | null {
+  const open = node.firstChild, close = node.lastChild;
+  return open && close && open !== close && /Mark$/.test(open.name) && /Mark$/.test(close.name) &&
+    open.from === node.from && close.to === node.to && state.sliceDoc(open.from, open.to) === state.sliceDoc(close.from, close.to)
+    ? { open, close } : null;
+}
+
+/**
+ * The marks of the span `part` is formatted with: the nearest span around the part the parser matched with
+ * `marker` marks, the part being its content with or without either mark. Spans of other marks the part is
+ * exactly the content of are passed through ("***[[Link]]***": the italic around the bold around the link,
+ * review r2); any other node around the part ends the search, so marks of two spans are never a pair.
+ */
+function spanMarks(state: EditorState, tree: Tree, part: { from: number; to: number }, marker: string): { from: number; to: number }[] | null {
+  let { from, to } = part;
+  let node: SyntaxNode | null = tree.resolveInner(from, 1);
+  while (node && (node.from > from || node.to < to)) node = node.parent;
+  for (; node; node = node.parent) {
+    const pair = markPair(state, node);
+    const own = pair && state.sliceDoc(pair.open.from, pair.open.to) === marker;
+    if (node.from === from && node.to === to) {
+      // A node that is the part itself: its own marks if they are `marker`'s; a link or a span of other marks is passed.
+      if (own) return [{ from: pair.open.from, to: pair.open.to }, { from: pair.close.from, to: pair.close.to }];
+      continue;
+    }
+    if (!pair || (from !== node.from && from !== pair.open.to) || (to !== node.to && to !== pair.close.from)) return null;
+    if (own) return [{ from: pair.open.from, to: pair.open.to }, { from: pair.close.from, to: pair.close.to }];
+    (from = node.from), (to = node.to);
+  }
+  return null;
+}
+
+/**
+ * Around selected white space, which is never parsed as emphasis: `marker` runs just around it, of the same
+ * length on both sides, none taken by the parser as a mark. A lone "*" is an odd run, so "** **" is not italic.
+ */
+function spaceMarks(state: EditorState, tree: Tree, { from, to }: { from: number; to: number }, marker: string): { from: number; to: number }[] | null {
+  const m = marker.length, c = marker[0];
+  if (marker !== c.repeat(m) || /\S/.test(state.sliceDoc(from, to)) || inCode(state, from)) return null;
+  let n = 0, right = 0;
+  while (state.sliceDoc(from - n - 1, from - n) === c) n++;
+  while (state.sliceDoc(to + right, to + right + 1) === c) right++;
+  if (n !== right || n < m || (m === 1 && n % 2 === 0)) return null;
+  let parsed = false;
+  tree.iterate({ from: from - n, to: to + n, enter: (node) => { if (/Mark$/.test(node.name) && node.from < to + n && node.to > from - n) parsed = true; } });
+  return parsed ? null : [{ from: from - m, to: from }, { from: to, to: to + m }];
+}
+
+/**
+ * Whether the character at `pos` is code's or math's own text, past the fences, backticks or dollars. True as
+ * well where the note is not parsed yet: what is there is not known to be prose.
+ */
+function inCode(state: EditorState, pos: number): boolean {
+  const tree = ensureSyntaxTree(state, Math.min(state.doc.length, pos + 1), 50);
+  if (!tree) return true;
+  let node: SyntaxNode | null = tree.resolveInner(pos, 1);
+  for (; node; node = node.parent) {
+    if (/^(CodeMark|CodeInfo|MathMark)$/.test(node.name)) return false;
+    if (/^(InlineCode|InlineMath|FencedCode|CodeBlock|MathBlock)$/.test(node.name)) return true;
+  }
+  return false;
+}
+
+/**
+ * The parsed `marker` marks in `part` of spans that lie wholly inside the selection's text `all` ("**bold**" in
+ * a selection Ctrl+B wraps), for removal. Such a span may go on into the next part, over a soft line break.
+ */
+function marksWithin(state: EditorState, tree: Tree, part: { from: number; to: number }, marker: string, all: { from: number; to: number }): { from: number; to: number }[] {
+  const out: { from: number; to: number }[] = [];
+  tree.iterate({
+    from: part.from,
+    to: part.to,
+    enter: (node) => {
+      const span = node.node.parent;
+      if (/Mark$/.test(node.name) && span && node.from >= part.from && node.to <= part.to && span.from >= all.from && span.to <= all.to && state.sliceDoc(node.from, node.to) === marker) out.push({ from: node.from, to: node.to });
+    },
+  });
+  return out;
+}
 
 /** Obsidian's coloured highlights (1.14.4): an emoji just inside the opening ==, ==🔴like this==. */
 export const HIGHLIGHT_COLORS = { red: "🔴", orange: "🟠", yellow: "🟡", green: "🟢", blue: "🔵", purple: "🟣" };
@@ -82,7 +325,8 @@ export const highlightColor = (text: string) =>
  * rest, as Obsidian writes them (observed): the selection, or the word at
  * the caret, wrapped in ==, with the colour's emoji first. Inside a
  * highlight, the same command (or plain "Toggle highlight") removes it and
- * another colour recolours it.
+ * another colour recolours it. In code and math "==" is an operator: only a
+ * highlight the command itself wrote there is one (review r10).
  */
 export const toggleHighlight =
   (color: HighlightColor | null): StateCommand =>
@@ -91,28 +335,38 @@ export const toggleHighlight =
     const changes = state.changeByRange((range) => {
       const line = state.doc.lineAt(range.from);
       // The line's ==highlights==, opening and closing marks paired in order.
-      const marks = [...line.text.matchAll(/==/g)].map((m) => line.from + m.index);
-      let around: [number, number] | null = null;
-      for (let i = 0; i + 1 < marks.length; i += 2) if (marks[i] <= range.from && range.to <= marks[i + 1] + 2) around = [marks[i], marks[i + 1]];
+      const marks = [...line.text.matchAll(/==/g)].map((m) => line.from + m.index).filter((pos) => !inCode(state, pos));
+      const own = (state.field(wrappedField, false) ?? []).filter((w) => w.marker === "==" && w.from - 2 <= range.from && range.to <= w.to + 2).pop();
+      let around: [number, number] | null = own ? [own.from - 2, own.to] : null;
+      for (let i = 0; !own && i + 1 < marks.length; i += 2) if (marks[i] <= range.from && range.to <= marks[i + 1] + 2) around = [marks[i], marks[i + 1]];
       let specs: { from: number; to?: number; insert?: string }[];
+      const written: Wrapped[] = [];
       if (around) {
         const [open, close] = around;
-        const current = highlightColor(state.sliceDoc(open + 2, open + 4));
+        // A remembered highlight has the colour the command gave it: another emoji there is the text's own (review r11).
+        const seen = highlightColor(state.sliceDoc(open + 2, open + 4));
+        const current = own && own.color !== seen ? null : seen;
         const had = current ? 2 : 0;
         specs =
           !color || current === color
             ? [{ from: open, to: open + 2 + had }, { from: close, to: close + 2 }]
             : [{ from: open + 2, to: open + 2 + had, insert: emoji }];
+        if (own && color && current !== color) {
+          const text = emoji + state.sliceDoc(open + 2 + had, close);
+          written.push({ marker: "==", from: open + 2, to: open + 2 + text.length, text, color });
+        }
       } else {
         const word = range.empty ? state.wordAt(range.head) : null;
-        if (range.empty && !word) return { changes: { from: range.from, insert: `==${emoji}==` }, range: EditorSelection.cursor(range.from + 2 + emoji.length) };
+        if (range.empty && !word) return { changes: { from: range.from, insert: `==${emoji}==` }, effects: wrote.of([{ marker: "==", from: range.from + 2, to: range.from + 2 + emoji.length, text: emoji, color }]), range: EditorSelection.cursor(range.from + 2 + emoji.length) };
         const { from, to } = word ?? range;
         specs = [{ from, insert: "==" + emoji }, { from: to, insert: "==" }];
+        const text = emoji + state.sliceDoc(from, to);
+        written.push({ marker: "==", from: from + 2, to: from + 2 + text.length, text, color });
       }
       const set = state.changes(specs);
       // The selection keeps its text; a caret stays inside what it was in.
       const map = (pos: number, end: boolean) => set.mapPos(pos, end && pos !== range.from ? -1 : 1);
-      return { changes: set, range: EditorSelection.range(map(range.anchor, range.anchor === range.to), map(range.head, range.head === range.to)) };
+      return { changes: set, effects: written.length ? [wrote.of(written)] : [], range: EditorSelection.range(map(range.anchor, range.anchor === range.to), map(range.head, range.head === range.to)) };
     });
     update({ state, dispatch }, changes);
     return true;
@@ -156,10 +410,10 @@ function kindOf(prefix: string | undefined): LineKind {
  * A line's quote, list and task markers: where its text starts after them, and where its list marker
  * is (null without one). Null for a line without markers, or in code.
  */
-export function lineMarkup(state: EditorState, line: { from: number; text: string }): { text: number; list: number | null } | null {
+export function lineMarkup(state: EditorState, line: { from: number; text: string }, tree: Tree = syntaxTree(state)): { text: number; list: number | null } | null {
   const m = /^([ \t]*(?:>[ \t]*)*)((?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?/.exec(line.text)!;
   if (!m[0].trim()) return null;
-  for (let node = syntaxTree(state).resolveInner(line.from + m[0].length, 1); node.parent; node = node.parent) {
+  for (let node = tree.resolveInner(line.from + m[0].length, 1); node.parent; node = node.parent) {
     if (node.name === "FencedCode" || node.name === "CodeBlock") return null;
   }
   return { text: line.from + m[0].length, list: m[2] ? line.from + m[1].length : null };
