@@ -387,3 +387,31 @@ Private headless sway, real mouse and keys, the file read from disk after each a
 - `x **first` / `second**` selected up to the closing stars: Ctrl+B `**x first**` / `**second**`, again no stars. In this build Shift+End took the stars in, so Shift+Left twice moved the end back before them.
 - `**third` / `fourth** y` selected from after the opening stars: Ctrl+B `**third**` / `**fourth y**`, again no stars.
 - The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
+
+## Review r6 fixes
+
+REVIEW_SX_r6.md found one remaining case of the operator problem. It is fixed, in `format.ts` only.
+
+### A comment beside an operand
+
+- **Cause.** `betweenOperands` read the `/` of `/* units */` as "no value here". So `x *rate* /* units */ y` had a value on one side only, and both signs came off.
+- **Change.** A comment boundary (`/*`, `*/`, `//`) counts as a value, as the operand may be past it. So do `#`, `%`, `--` and `<!--`, which start comments in other languages. On the left this holds for the whole line before the signs, so a comment ending in punctuation (`x // units:` and then `*rate* y`) is covered.
+- **A comment's own stars.** Ctrl+I on the word of `/*rate*/` deleted the comment's stars. A slash touching either run now keeps them.
+- **Same cause, found while fixing.** Other text was wrongly read as "no value": `x?`, `p^`, `pi<double>`, `<number>y`, `::y`, a prime (`f'`), an apostrophe inside another string, and math's `x\,`. These now count as values. Quotes are read in order along the line (`openQuote`) instead of being counted.
+- **Kept.** Standalone and quoted pairs, and pairs with a value on one side only, still come off from the text.
+- **Limit.** As in r5: a pair that could be operators is taken off only while the editor remembers writing it. After the note is closed and opened again, the key wraps it, also beside a comment.
+
+### Tests and results
+
+All through `gheavy`:
+- format.test "review r6": inline code, a js fence, indented code and block math, with `*` and `**`. A comment on the right, the left and both sides, and the other cases above. The word, the caret in it, and both selections with the signs. The text is asserted after three presses. Also comments' own stars, comments on neighbouring lines, and standalone, quoted and one-sided controls.
+- It fails on 0e3baba4's `format.ts` (swapped in, then restored).
+- tsc 0 errors, format.test 35 of 35, full vitest 2327 of 2327, test-s1208-sx 39 of 39, test-s1208-sw 26 of 26.
+
+### Real-app re-check
+
+Private headless sway, real mouse and keys, the file read from disk after each autosave. ST's debug build was used read-only, with this worktree's Vite on 1480. The word was double-clicked, then the key pressed twice.
+- In a js fence: `x *rate* /* units */ y` and `x /* units */ *ratu* y` with Ctrl+I, `x **ratp** /* units */ y` with Ctrl+B.
+- In inline code: `x *rato* /* units */ y` with Ctrl+I.
+- Each first press added a pair and each second press took it off. The file ended byte-equal to where it started.
+- The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.

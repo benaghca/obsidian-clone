@@ -566,3 +566,33 @@ test("review r5 (2): a larger selection that stops at a hidden mark of a span ov
   // A span that goes on past the selection keeps its marks.
   expect(steps("**a «first\nsecond»** y", bold)[0]).toBe("**a **«first**\n**second»**** y");
 });
+
+// SX review r6. A comment between a sign and its operand ("x *rate* /* units */ y") read as no value, so both signs
+// went. So did a comment's own stars, and signs after what only looked like punctuation ("x?", "f'", "x\,").
+test("review r6: signs beside a comment, and a comment's own stars, stay in code and math", () => {
+  const wraps: ((t: string) => string)[] = [
+    (t) => `Use \`${t}\` here.`, (t) => `\`\`\`js\n${t}\n\`\`\``, (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
+  ];
+  for (const wrap of wraps)
+    for (const marker of ["*", "**"]) {
+      const key = toggleWrap(marker);
+      const stays = (start: string) => {
+        const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
+        expect(steps(start, key, key, key)).toEqual([on, start, on]);
+      };
+      for (const line of [
+        "t = x PICKED /* units */ y", "t = x /* units */ PICKED y", "x /* a, */ PICKED /* b */ y", "x/* a */ PICKED /* b */y",
+        "t = x PICKED // units", "x PICKED % units", "x PICKED <!-- u --> y", "x <!-- u --> PICKED y",
+        "x? PICKED y", "p^ PICKED y", "pi<double> PICKED y", "x PICKED <number>y", "x PICKED ::y", "f' PICKED y", "\"it's\" PICKED 'k'", "x\\, PICKED \\, y",
+      ])
+        for (const picked of ["S«rate»S", "Sra|teS", "«SrateS»", "«S rate S»"]) stays(wrap(line.replace("PICKED", () => picked.replaceAll("S", marker))));
+      for (const line of ["/*«rate»*/ y", "/*ra|te*/ y", "/«* rate *»/ y", "x = /**«rate»**/ y"]) stays(wrap(line));
+      // Alone, quoted, or with a value on one side only, a pair is still read from its text.
+      for (const word of ["«rate»", "ra|te"])
+        for (const line of ["W", "\"W\"", "'W'", "let W = 1", "// W", "f(\"it's\", W)", "a = \"x\" + \"W\"", "x ? W : y", "a > W;", "b / W"])
+          expect(steps(wrap(line.replace("W", marker + word + marker)), key)).toEqual([wrap(line.replace("W", word))]);
+    }
+  // A comment that ends the line before, or starts the line after.
+  for (const line of ["t = x // units:\n  *«rate»* y", "t = x # units,\n  *«rate»* y", "t = x *«rate»*\n  // units\n  y"])
+    expect(steps(`\`\`\`\n${line}\n\`\`\``, italic, italic)).toEqual([line.replace("«rate»", "*«rate»*"), line].map((t) => `\`\`\`\n${t}\n\`\`\``));
+});

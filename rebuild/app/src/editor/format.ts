@@ -314,25 +314,39 @@ function literalAt(state: EditorState, tree: Tree, pos: number): { from: number;
   return { from, to };
 }
 
+/** The quote of the string left open at the end of `text`'s last line, or "". A prime ("f'") or an apostrophe opens none. */
+function openQuote(text: string): string {
+  let quote = "";
+  for (let i = text.lastIndexOf("\n") + 1; i < text.length; i++) {
+    const c = text[i];
+    if (c === "\\") i++;
+    else if (quote) quote = c === quote ? "" : quote;
+    else if (c === '"' || (c === "'" && !/[\p{L}\p{N}_)\]}']/u.test(text[i - 1] ?? ""))) quote = c;
+  }
+  return quote;
+}
+
 /**
  * Whether the marker runs that end at `from` and `to` may be operators of the code or math they are in: a value
  * touches either one ("x*rate*y"), or the nearest text before and after, past white space and line breaks, is
  * a value on both sides ("x *rate* y"). One side is enough for `spaced` runs, with white space just inside them
  * ("x * rate *"): emphasis is not written so. "let **a** = 1" has a value on one side only, and is a pair.
+ * A comment beside the runs may have a value past it, and a slash may make a comment's own "/*" of them: both
+ * count as values ("x *rate* /* units *\/ y", review r6).
  */
 function betweenOperands(state: EditorState, tree: Tree, from: number, to: number, spaced: boolean): boolean {
   const literal = literalAt(state, tree, from);
   const before = state.sliceDoc(literal.from, from), after = state.sliceDoc(to, literal.to);
-  if (/[\p{L}\p{M}\p{N}_)\]}]$/u.test(before) || /^[\p{L}\p{N}_([{\\]/u.test(after)) return true;
+  if (/[\p{L}\p{M}\p{N}_)\]}/]$/u.test(before) || /^[\p{L}\p{N}_([{\\/]/u.test(after)) return true;
   // A quoted block's "> " at the start of a line is no part of the code.
   const prev = before.replace(/\n[\s>]*$/, "").trimEnd(), next = after.replace(/^\s*\n[\s>]*/, "").trimStart();
-  // A quote ends a string if it is the second of a pair on its line, and starts one if it is the first.
-  const paired = (text: string, quote: string) => text.slice(text.lastIndexOf("\n") + 1).split(quote).length % 2 === 1;
   const shut = /["']$/.exec(prev)?.[0], open = /^["']/.exec(next)?.[0];
-  // Anything else is taken for a value, so that an operator is never deleted, unless none can stand there.
-  const left = shut ? paired(prev, shut) : !/(^|[([{,;:=<>/^?~&]|\|\||(^|[^+])\+|(^|[^-])-)$/.test(prev);
-  const right = open ? paired(before + after.slice(0, after.indexOf(open)), open)
-    : !/^($|[)\]},;:=<>/%^?]|&&|\|\||[-+&!]=|\.(?!\d)|!(?![\p{L}\p{N}_(]))/u.test(next);
+  // Anything else is taken for a value, so that an operator is never deleted, unless none can stand there. What
+  // ends a value in some language is one when it touches it: "x?", "p^", "pi<double>", and math's "x\,".
+  const line = prev.slice(prev.lastIndexOf("\n") + 1), comment = /\/[/*]|\*\/|--|[#%]/.test(line);
+  const left = shut ? !openQuote(prev) : comment || !/(^|(^|[^\\])[([{,;:=<~&/]|(^|\s)[?^]|(^|[\s=-])>{1,2}|\|\||(^|[^+])\+|(^|[^-])-)$/.test(prev);
+  const right = open ? openQuote(before + after.slice(0, after.indexOf(open))) !== open
+    : !/^($|[)\]},;=>^]|:(?![:\p{L}_])|\?(?![\p{L}\p{N}_])|<(?=[\s=<])|\/(?![/*])|&&|\|\||[-+&!]=|\.(?!\d)|!(?![\p{L}\p{N}_(]))/u.test(next);
   return (left && !!shut && before.endsWith(shut)) || (spaced ? left || right : left && right);
 }
 
