@@ -4,6 +4,7 @@
 // entries whose notes are gone.
 
 import { EditorSelection } from "@codemirror/state";
+import { viewportsOf } from "./canvas/viewports";
 import type { ViewMode } from "./editor/editor";
 import type { LayoutJSON } from "./layout";
 import { mediaKind } from "./media";
@@ -20,6 +21,8 @@ export interface SavedTab {
   forward: string[];
   scroll?: number;
   sel?: [number, number];
+  /** Where a canvas or a drawing was left: its middle and its zoom. */
+  camera?: [cx: number, cy: number, scale: number];
 }
 
 export interface SavedWorkspace {
@@ -41,6 +44,8 @@ export function saveTab(tab: Tab): SavedTab {
     saved.type = tab.type;
     if (tab.type !== "graph") saved.file = tab.viewFile ?? null;
   }
+  const camera = viewportsOf(tab.type)?.get(tab);
+  if (camera && camera.path === tab.viewFile) saved.camera = [camera.cx, camera.cy, camera.scale];
   const memory = memoryOf(tab, tab.path);
   if (memory) {
     if (memory.scrollTop !== null) saved.scroll = Math.round(memory.scrollTop);
@@ -88,6 +93,10 @@ export function loadTab(saved: SavedTab, blank: () => Tab, isNote: (path: unknow
   if (path && typeof saved.scroll === "number") {
     const sel = Array.isArray(saved.sel) ? EditorSelection.single(Number(saved.sel[0]) || 0, Number(saved.sel[1]) || 0) : null;
     tab.memory = { path, scrollTop: saved.scroll, selection: sel };
+  }
+  if (tab.viewFile && Array.isArray(saved.camera) && saved.camera.length === 3 && saved.camera.every(Number.isFinite) && saved.camera[2] > 0) {
+    const [cx, cy, scale] = saved.camera;
+    viewportsOf(tab.type)?.set(tab, { path: tab.viewFile, cx, cy, scale });
   }
   return tab;
 }

@@ -27,6 +27,7 @@ import {
 } from "./geometry";
 import { DrawingHistory, stepIds, type Transaction } from "./history";
 import { isLinear, midpoints, pathMidpoint, pointAt, pointsPatch, snapAngle, strokePatch, worldPoints } from "./linear";
+import { restacked, type Restack } from "./order";
 import { drawingColor, fontFamilyCss } from "./render";
 import { findElement, newElementRecord, type DrawingElement, type Json, type JsonObject, type LinearElement, type Point, type Scene, type TextAlign, type TextElement } from "./scene";
 import { arrowTextPatch, freeTextPatch, labelPatch, labelWidthFor, roughMeasure, type Measure, type TextStyle } from "./text";
@@ -46,6 +47,8 @@ export interface EditorHost {
   scale(): number;
   node(id: string): SVGElement | null;
   repaint(ids: Iterable<string>): void;
+  /** The stacking order changed: put the drawn elements in it. */
+  restack(): void;
   /** The drawing's image files changed (a pasted picture, or its undo): paint with the ones it has now. */
   filesChanged(): void;
   /** The scene changed: save it soon. */
@@ -106,6 +109,7 @@ export const DRAWING_KEYS: [string, string][] = [
   ["Ctrl + A", "Select all"],
   ["Ctrl + C, X, V", "Copy, cut, paste (elements, text or a picture)"],
   ["Ctrl + D", "Duplicate"],
+  ["Ctrl + ] or [", "Bring forward or send backward (with Shift, to the front or the back)"],
   ["Arrow keys", "Nudge by 1 (with Shift, by 10)"],
   ["Delete or Backspace", "Delete the selection"],
   ["Ctrl + Z", "Undo"],
@@ -645,7 +649,8 @@ export function drawingEditor(host: EditorHost) {
     const sel = forward ? history.redo(s) : history.undo(s);
     if (!sel) return;
     revision++;
-    if (next.files) host.filesChanged();
+    if (next.order) host.restack();
+    else if (next.files) host.filesChanged();
     else host.repaint(ids);
     selection = sel;
     host.changed();
@@ -694,6 +699,24 @@ export function drawingEditor(host: EditorHost) {
     const els = s ? copied(s) : [];
     // The files are this drawing's already.
     if (s && els.length) addClip(s, { elements: els.map((e) => e.raw), files: {} }, 10, 10);
+  }
+
+  // ----- stacking order -----
+  /** Move the selection, labels included, in front of or behind the rest. */
+  function restack(to: Restack) {
+    const s = scene();
+    if (!s || gesture || editing) return;
+    dropLiveStyle();
+    const moving = copied(s).map((e) => e.id);
+    const next = restacked(s.elements, new Set(moving), to, labelOwner);
+    if (!next) return;
+    const tx = history.begin(s, selection);
+    const at = new Map(next.map((e, i) => [e.id, i]));
+    // Excalidraw's own place for it is no longer true: without one it gets a new one there.
+    for (const id of moving) tx.update(id, { index: undefined });
+    tx.reorder([...s.elements].sort((a, b) => at.get(a.id)! - at.get(b.id)!));
+    host.restack();
+    finishEdit(tx, []);
   }
 
   // Where the pointer is over the drawing, in the window: a paste goes there, as in Excalidraw.
@@ -1378,6 +1401,11 @@ export function drawingEditor(host: EditorHost) {
       { title: "Paste", icon: "clipboard-paste", hotkey: `${modKey} + V`, action: () => void paste(at) },
       some && { title: "Duplicate", icon: "files", hotkey: `${modKey} + D`, action: duplicate },
       SEPARATOR,
+      some && { title: "Bring to front", icon: "arrow-up-to-line", hotkey: `${modKey} + Shift + ]`, action: () => restack("front") },
+      some && { title: "Bring forward", icon: "arrow-up", hotkey: `${modKey} + ]`, action: () => restack("forward") },
+      some && { title: "Send backward", icon: "arrow-down", hotkey: `${modKey} + [`, action: () => restack("backward") },
+      some && { title: "Send to back", icon: "arrow-down-to-line", hotkey: `${modKey} + Shift + [`, action: () => restack("back") },
+      SEPARATOR,
       { title: "Select all", icon: "mouse-pointer-2", hotkey: `${modKey} + A`, action: selectAll },
       SEPARATOR,
       some && { title: "Delete", icon: "trash-2", danger: true, action: remove },
@@ -1409,6 +1437,10 @@ export function drawingEditor(host: EditorHost) {
       return;
     }
     else if (mod && !event.altKey && !event.shiftKey && !gesture && key === "d" && selection.length) duplicate();
+    else if (mod && !event.altKey && !gesture && (event.code === "BracketRight" || event.code === "BracketLeft") && selection.length) {
+      const up = event.code === "BracketRight";
+      restack(event.shiftKey ? (up ? "front" : "back") : up ? "forward" : "backward");
+    }
     else if (mod || event.altKey || gesture) handled = false;
     else if (event.key === "Delete" || event.key === "Backspace") remove();
     else if (event.key === "Enter" && selection.length === 1) {

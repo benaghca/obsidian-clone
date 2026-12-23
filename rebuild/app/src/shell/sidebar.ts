@@ -25,14 +25,15 @@ import { startTreeDrag } from "./treeDrag";
 import { selectGesture, selectionRange, topLevelPaths, treeKeyAction } from "./treeSelect";
 import { mountVaultSwitcher } from "./vaultSwitcher";
 
-export type LeftView = "files" | "search" | "bookmarks";
+export const LEFT_VIEWS = ["files", "search", "bookmarks"] as const;
+export type LeftView = (typeof LEFT_VIEWS)[number];
 
 export type LeftSidebar = ReturnType<typeof createSidebar>;
 
 /** `menus` is read when a menu opens (it is built after the sidebar). */
-export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => Menus) {
+export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => Menus, isOpen: () => boolean) {
   const explorer = createFileExplorer(ws, menus);
-  const searchView = createSearchView(ws);
+  const searchView = createSearchView(ws, menus);
   const views = {
     files: explorer.el,
     search: searchView.el,
@@ -51,10 +52,22 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
     select,
   );
 
-  function select(name: LeftView) {
+  let current: LeftView = "files";
+  const changes = listeners();
+  searchView.onQuery(changes.emit);
+  function show(name: LeftView) {
+    const changed = name !== current;
+    current = name;
     tabs.show(name);
+    sync();
+    if (changed) changes.emit();
+  }
+  function select(name: LeftView) {
+    show(name);
     if (name === "search") views.search.querySelector("input")?.focus();
   }
+  /** The search reads the notes only while it is on screen (also called when the dock opens or closes). */
+  const sync = () => searchView.setActive(current === "search" && isOpen());
 
   const vaultSwitcher = mountVaultSwitcher(ws);
   // Help sits beside the settings gear, which main appends into this row.
@@ -80,10 +93,20 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
     tabs.content,
     footer,
   );
-  select("files");
+  tabs.show(current);
   return {
     el,
     select,
+    sync,
+    get view() { return current; },
+    get query() { return searchView.query; },
+    /** Called when another view is selected, or the search query changes. */
+    onChange: changes.on,
+    /** The view and the search query the window was closed with. The keyboard stays with the note. */
+    restore(name: LeftView, query: string) {
+      searchView.restore(query);
+      if (!tabs.buttons.get(name)!.hidden) show(name);
+    },
     /** Expand the folders above a path and scroll it into view. */
     reveal: explorer.reveal,
     collapseAll: explorer.collapseAll,

@@ -72,7 +72,7 @@ import { rememberVault } from "./shell/recentVaults";
 import { createSidebar } from "./shell/sidebar";
 import { notice } from "./shell/notice";
 import { createSidedocks } from "./shell/sidedock";
-import { fileName, noteName, parentDir, trimSlashes } from "./paths";
+import { fileName, isNoteFile, noteName, parentDir, trimSlashes } from "./paths";
 import { tabTitle } from "./tabs";
 import { readStored, store } from "./storage";
 import { Workspace } from "./workspace";
@@ -151,12 +151,12 @@ const searchVault = (query: string) => {
   docks.setCollapsed("left", false);
 };
 const panes = createPanes(ws, () => menus, { searchTag: (tag) => searchVault(`tag:${tag}`) });
-const sidebar = createSidebar(ws, bookmarks, () => menus);
+const sidebar = createSidebar(ws, bookmarks, () => menus, () => !docks.isCollapsed("left"));
 const rightSidebar = createRightSidebar(
   ws,
   () => !docks.isCollapsed("right"),
   searchVault,
-  (path, at) => showMenu(menus.graphNode(path), at),
+  (path, at) => showMenu(isNoteFile(path) ? menus.graphNode(path) : menus.link(path, true), at),
 );
 
 // ----- ribbon -----
@@ -480,8 +480,11 @@ settings.on((file) => applySettings(file));
 applySettings(null);
 
 function rememberLayout() {
-  if (!ws.vault.path || popoutNote) return;
+  if (!ws.vault.path || popoutNote || !restored) return;
   saveLayout(ws.vault.path, {
+    leftOpen: !docks.isCollapsed("left"),
+    leftView: sidebar.view,
+    search: sidebar.query,
     rightOpen: !docks.isCollapsed("right"),
     leftWidth: docks.width("left"),
     rightWidth: docks.width("right"),
@@ -491,10 +494,12 @@ function rememberLayout() {
 }
 docks.onChange((side) => {
   if (side === "right") rightSidebar.sync();
+  else sidebar.sync();
   rememberLayout();
 });
 rightSidebar.onSelect(rememberLayout);
 sidebar.onSortChange(rememberLayout);
+sidebar.onChange(rememberLayout);
 
 // Frameless window: the controls float over the top-right corner, above
 // whichever header is rightmost (the tab strip, or the open right sidebar).
@@ -685,6 +690,8 @@ async function restoreLayout() {
   rightSidebar.select(layout.rightView);
   docks.setCollapsed("right", !layout.rightOpen, false);
   sidebar.setSortOrder(layout.fileSort);
+  sidebar.restore(layout.leftView, layout.search);
+  docks.setCollapsed("left", !layout.leftOpen, false);
   // Nothing saved: Welcome.md if the vault has one, or else an empty tab, as Obsidian opens a vault
   // the first time (its first note in sorted order would be an arbitrary pick).
   if (!(await ws.restoreLayout(loadWorkspace(ws.vault.path)))) {
@@ -692,4 +699,5 @@ async function restoreLayout() {
     if (welcome) await ws.open(welcome);
   }
   restored = true;
+  rememberLayout();
 }

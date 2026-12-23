@@ -646,7 +646,33 @@ function regexMatches(path: string, q: Extract<Query, { op: "regex" }>, facts: F
 function propMatches(path: string, q: Extract<Query, { op: "prop" }>, facts: Facts, root: Query): boolean {
   const values = facts.props?.get(path)?.get(q.key);
   const matchCase = facts.matchCase === true;
-  return !!values && (!q.value || values.some((v) => holds(q.value!, v, matchCase, root)));
+  return !!values && (!q.value || values.some((v) => propHolds(q.value!, v, matchCase, root)));
+}
+
+/** `holds` for one value of a property, where `>2` and `<2027-01-01` compare. */
+function propHolds(q: Query, raw: string, matchCase: boolean, root: Query): boolean {
+  if (q.op === "and") return q.parts.every((p) => propHolds(p, raw, matchCase, root));
+  if (q.op === "or") return q.parts.some((p) => propHolds(p, raw, matchCase, root));
+  if (q.op === "not") return !propHolds(q.part, raw, matchCase, root);
+  return (q.op === "term" ? compared(q.text, raw) : null) ?? holds(q, raw, matchCase, root);
+}
+
+const NUMBER = /^-?\d+(\.\d+)?$/;
+const DATE = /^\d{4}-\d{2}-\d{2}(t\d{2}:\d{2}(:\d{2})?)?$/;
+
+/**
+ * A property's number or date against `>2`, `<=2` or `>2027-01-01`, as Obsidian compares them (it has no `>=`).
+ * Null when the term isn't such a comparison: it is then looked for as text. A value of another kind is no match.
+ * The Rust twin is `compared` in index/search.rs.
+ */
+function compared(term: string, raw: string): boolean | null {
+  const m = /^([<>])(=?)(.*)$/s.exec(term);
+  const limit = m?.[3].toLowerCase() ?? "", value = raw.trim().toLowerCase();
+  const kind = NUMBER.test(limit) ? NUMBER : DATE.test(limit) ? DATE : null;
+  if (!m || !kind) return null;
+  if (!kind.test(value)) return false;
+  const [a, b] = kind === NUMBER ? [Number(value), Number(limit)] : [value, limit];
+  return a === b ? m[2] === "=" : m[1] === ">" ? a > b : a < b;
 }
 
 function evalQuery(path: string, q: Query, facts: Facts, scope: readonly Line[] | null, root: Query, depth: number): boolean {

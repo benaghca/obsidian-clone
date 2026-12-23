@@ -22,7 +22,7 @@ import { settings } from "../settings/store";
 import type { Group, Tab } from "../tabs";
 import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
-import { copyCards } from "./clip";
+import { copyCards, pickCards, placeClip } from "./clip";
 import { canvasReadOnly } from "./controls";
 import { canvasCards, editTextCard } from "./cards";
 import { canvasNavigation } from "./navigation";
@@ -164,7 +164,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   let presentation: Pick<ReturnType<typeof attachPresentation>, "start" | "redrawn" | "dispose"> = { start() {}, redrawn() {}, dispose() {} };
   const clear = () => { live = null; refreshFrames = () => {}; cardActions.reset(); stopText?.(false); cleanups.splice(0).reverse().forEach(fn => fn()); world.replaceChildren(); };
   const navigation = canvasNavigation(el, world, tab, path, history, () => draw(), () => presentation.start());
-  const cardActions = canvasCards(el, world, ws, path, (node, edge) => {
+  const addCards = (node: CanvasNode | CanvasNode[], edge?: CanvasEdge | CanvasEdge[]) => {
     if (gone || canvasReadOnly.has(el)) return;
     stopText?.();
     const nodes = Array.isArray(node) ? node : [node];
@@ -175,7 +175,28 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     selectAfterDraw = pasted ? nodes.map(n => n.id) : [nodes[0].id]; editAfterDraw = typing ? nodes[0].id : undefined;
     changed(editCanvas(source, [], undefined, nodes, pasted ? edge : edge ? [edge] : []), true);
     if (!typing) el.focus({ preventScroll: true });
-  }, () => live?.nodes ?? []);
+  };
+  const cardActions = canvasCards(el, world, ws, path, addCards, () => live?.nodes ?? []);
+  /** Copies of the cards `ids`, moved by (dx, dy), with the edges between them. */
+  const cloneCards = (ids: Set<string>, dx: number, dy: number) => {
+    const picked = pickCards(board(), ids);
+    if (!picked) return;
+    const { nodes, edges } = placeClip(picked, { x: Math.min(...picked.nodes.map(n => n.x)) + dx, y: Math.min(...picked.nodes.map(n => n.y)) + dy, atStart: true }, []);
+    addCards(nodes, edges);
+  };
+  /** "Convert to file...": the text card shows the note made of it, in its place and with its edges. */
+  const cardToFile = async ({ id }: CanvasNode) => {
+    stopText?.();
+    const text = () => readCanvas(board()).nodes.find(n => n.id === id && n.type === "text")?.text;
+    const was = text();
+    if (was === undefined) return;
+    const file = await cardActions.noteOf(was, () => text() === was);
+    if (!file || gone || canvasReadOnly.has(el) || text() !== was) return;
+    undo.push(step()); redo = [];
+    selectAfterDraw = [id];
+    changed(editCanvas(source, [{ id, type: "file", file } as CanvasNode]), true);
+    el.focus({ preventScroll: true });
+  };
   // The page's board: another split's unsaved edit is on it before this view draws it, and a cut
   // takes away what the page has.
   const board = () => owned.dirty ? owned.text() : source;
@@ -696,7 +717,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
           edgeDrawing.update(item); refresh();
         }
       });
-    }, selectedIds, (node, anchor, apply) => groupBackground(ws, node, anchor, apply, () => !gone && mine === generation && !canvasReadOnly.has(el)), showGuides, openBoardMenu, openCreateMenu, ids => edgeDrawing.select(ids), { board, copy: ids => copyCards(board(), ids), paste: () => cardActions.paste() }));
+    }, selectedIds, (node, anchor, apply) => groupBackground(ws, node, anchor, apply, () => !gone && mine === generation && !canvasReadOnly.has(el)), showGuides, openBoardMenu, openCreateMenu, ids => edgeDrawing.select(ids), { board, copy: ids => copyCards(board(), ids), paste: () => cardActions.paste(), clone: cloneCards }, node => void cardToFile(node)));
     live = { nodes, edges, present: ids => bodies.present(ids) };
     built = true; building = false;
     const view = navigation.snapshot(); if (view) { bodies.update(); edgeDrawing.mode(view.titles, view.band, view); }

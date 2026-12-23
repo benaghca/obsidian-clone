@@ -1195,7 +1195,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                         && value.as_ref().is_none_or(|inner| {
                             let test = |text: &str| {
                                 let folded = text.to_lowercase();
-                                holds(inner, text, &folded, self.plan)
+                                prop_holds(inner, text, &folded, self.plan)
                             };
                             match &p.value {
                                 PropertyValue::Text(s) => test(s),
@@ -1285,7 +1285,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                         && value.as_ref().is_none_or(|inner| {
                             let test = |text: &str| {
                                 let lower = text.to_lowercase();
-                                holds(inner, text, &lower, self.plan)
+                                prop_holds(inner, text, &lower, self.plan)
                             };
                             match &p.value {
                                 PropertyValue::Text(s) => test(s),
@@ -2366,6 +2366,69 @@ fn holds(q: &Query, raw: &str, lower: &str, plan: &Plan) -> bool {
         }
         _ => false,
     }
+}
+
+/// `holds` for one value of a property, where `>2` and `<2027-01-01` compare.
+fn prop_holds(q: &Query, raw: &str, lower: &str, plan: &Plan) -> bool {
+    match q {
+        Query::And { parts } => parts.iter().all(|p| prop_holds(p, raw, lower, plan)),
+        Query::Or { parts } => parts.iter().any(|p| prop_holds(p, raw, lower, plan)),
+        Query::Not { part } => !prop_holds(part, raw, lower, plan),
+        Query::Term { text, .. } => {
+            compared(text, lower).unwrap_or_else(|| holds(q, raw, lower, plan))
+        }
+        _ => holds(q, raw, lower, plan),
+    }
+}
+
+/// A property's number or date against `>2`, `<=2` or `>2027-01-01`, as Obsidian compares them (it has no `>=`).
+/// None when the term isn't such a comparison: it is then looked for as text. A value of another kind is no match.
+/// The TS twin is `compared` in searchQuery.ts.
+fn compared(term: &str, lower: &str) -> Option<bool> {
+    use std::cmp::Ordering;
+    let (more, rest) = match term.as_bytes().first()? {
+        b'>' => (true, &term[1..]),
+        b'<' => (false, &term[1..]),
+        _ => return None,
+    };
+    let (equal, limit) = rest.strip_prefix('=').map_or((false, rest), |limit| (true, limit));
+    let limit = limit.to_ascii_lowercase();
+    let value = lower.trim_matches(is_js_space);
+    let order = if is_number(&limit) {
+        if !is_number(value) {
+            return Some(false);
+        }
+        value.parse::<f64>().ok()?.partial_cmp(&limit.parse::<f64>().ok()?)?
+    } else if is_date(&limit) {
+        if !is_date(value) {
+            return Some(false);
+        }
+        value.cmp(limit.as_str())
+    } else {
+        return None;
+    };
+    Some(match order {
+        Ordering::Equal => equal,
+        Ordering::Greater => more,
+        Ordering::Less => !more,
+    })
+}
+
+/// `-12` or `3.5`.
+fn is_number(s: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let s = s.strip_prefix('-').unwrap_or(s);
+    match s.split_once('.') {
+        Some((whole, part)) => digits(whole) && digits(part),
+        None => digits(s),
+    }
+}
+
+/// `2027-01-01`, `2027-01-01t10:00` or `2027-01-01t10:00:00`, lowercase as the value is.
+fn is_date(s: &str) -> bool {
+    let shape = b"0000-00-00t00:00:00";
+    matches!(s.len(), 10 | 16 | 19)
+        && s.bytes().zip(shape).all(|(b, &like)| if like == b'0' { b.is_ascii_digit() } else { b == like })
 }
 
 /// C1-A timings, kept separate from the B1-owned general benchmark harness.
