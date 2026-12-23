@@ -5,8 +5,9 @@
 //! files and no text. So the page asks here, and never gets to read the disk at large:
 //!
 //! - Each paste or drop is a grant of its own: the window it was made on may read each of its
-//!   files once, as it was then: a file replaced or changed since is refused ([`Stamp`]). Another
-//!   paste or drop meanwhile leaves it alone.
+//!   files once, as it was then: a file replaced or changed since is refused ([`Stamp`]), or, on
+//!   a drive that cannot tell a replacement, never looked at ([`Held`]). Another paste or drop
+//!   meanwhile leaves it alone.
 //! - A drop is the window system's word. The page's word is not enough for a paste, which would
 //!   tell it what is on the clipboard. The files are what the clipboard offered when the user
 //!   pressed a paste key in the window ([`OutsideFiles::pressed`]); what is on it by the time the
@@ -21,7 +22,8 @@ use std::fs::Metadata;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 /// How long after a paste key the page may ask for the copied files.
@@ -32,6 +34,11 @@ const OWNER_LASTS: Duration = Duration::from_secs(10);
 const GRANT_LASTS: Duration = Duration::from_secs(300);
 /// The most grants, and paste keys, a window has waiting; the oldest goes first.
 const MOST: usize = 16;
+/// The most files held open at once ([`Held`]).
+const HELD_MOST: usize = 4096;
+
+const CHANGED: &str = "it changed after it was pasted or dropped";
+const NO_ID: &str = "its drive does not say which file it is";
 
 /// What the page is told of a paste or drop: the grant to read with, and what it holds.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -40,14 +47,23 @@ pub struct Handed {
     pub paths: Vec<String>,
 }
 
+impl Handed {
+    /// Each thing once, however often it is listed.
+    fn new(grant: u64, items: &[PathBuf]) -> Self {
+        let mut seen = HashSet::new();
+        let paths = items.iter().filter(|path| seen.insert(*path)).filter_map(|path| path.to_str().map(String::from)).collect();
+        Self { grant, paths }
+    }
+}
+
 /// Which file it is, and when anything about it last changed, a time programs do not normally set: a file
 /// swapped for one of the same size and date differs here. Device, inode and `ctime`.
 #[cfg(unix)]
 type Id = (u64, u64, i64, i64);
-/// The same on Windows: volume and file id, `ChangeTime`, and when it was made (FAT has no
-/// `ChangeTime`, and its ids are places in a folder, which a new file can take over).
+/// The same on Windows: volume and file id, and `ChangeTime`. Where a drive has no `ChangeTime`
+/// this is not enough ([`Held`]).
 #[cfg(windows)]
-type Id = (crate::win::Key, Option<i64>, Option<SystemTime>);
+type Id = (crate::win::Key, Option<i64>);
 
 /// Which file a path was, and which version of it.
 #[derive(Clone, Copy, PartialEq)]
@@ -58,23 +74,14 @@ struct Stamp {
 }
 
 impl Stamp {
-    /// The file at `path` now. `None` when it is not there, or its drive does not say which file it is.
-    fn at(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        #[cfg(unix)]
-        return Self::of(&meta);
-        // Windows tells a file's id only of an open one.
-        #[cfg(windows)]
-        return meta.is_file().then(|| File::open(path).ok()).flatten().and_then(|file| Self::open(&file));
-    }
-
+    /// `None` when the drive does not say which file it is.
     fn open(file: &File) -> Option<Self> {
         #[cfg(unix)]
         return Self::of(&file.metadata().ok()?);
         #[cfg(windows)]
         {
             let meta = file.metadata().ok()?;
-            let id = (crate::win::file_key(file).ok()?, crate::win::change_time(file).ok(), meta.created().ok());
+            let id = (crate::win::file_key(file).ok()?, crate::win::change_time(file).ok());
             Some(Self { size: meta.len(), modified: meta.modified().ok(), id })
         }
     }
@@ -86,17 +93,42 @@ impl Stamp {
         Some(Self { size: meta.len(), modified: meta.modified().ok(), id })
     }
 
-    /// Whether the open file this was taken of was not written while it was read. Not by its id on
-    /// Windows, where reading an online-only file downloads it, which may move its `ChangeTime`.
-    fn unwritten(&self, now: &Self) -> bool {
-        if cfg!(windows) { (self.size, self.modified) == (now.size, now.modified) } else { self == now }
+    /// Whether a file that stayed open since this was taken of it was not written meanwhile. Not
+    /// by its change time on Windows, where reading an online-only file downloads it, which may
+    /// move that; nor for a file held open, which may have been deleted.
+    fn unwritten(&self, now: &Self, held: bool) -> bool {
+        if cfg!(windows) || held { (self.size, self.modified) == (now.size, now.modified) } else { self == now }
     }
 }
 
+/// A file kept open from the paste or drop until it is read, and read through that: for a drive
+/// whose ids do not outlast the file. On FAT an id is a place in a folder, which a new file takes
+/// over once the old one is deleted, and there is no `ChangeTime` to tell the two apart. At most
+/// [`HELD_MOST`] at once.
+struct Held(File, Arc<AtomicUsize>);
+
+impl Held {
+    fn new(file: File, held: &Arc<AtomicUsize>) -> Option<Self> {
+        // Counted first; dropped again, and so uncounted, when it is one too many.
+        let before = held.fetch_add(1, Ordering::Relaxed);
+        let this = Self(file, held.clone());
+        (before < HELD_MOST).then_some(this)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.1.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// What a file was when it was handed over, and the file itself where only that can tell.
+struct Given(Stamp, Option<Held>);
+
 struct Grant {
     id: u64,
-    /// Not read yet, each with what it was when handed over (`None`: [`Stamp::at`] could not say).
-    files: Vec<(PathBuf, Option<Stamp>)>,
+    /// Not read yet, each with what it was when handed over, or why it cannot be read.
+    files: Vec<(PathBuf, Result<Given, &'static str>)>,
     used: Instant,
 }
 
@@ -109,6 +141,8 @@ struct Press {
 
 #[derive(Default)]
 struct Window {
+    /// Pastes and drops whose files are being looked at.
+    named: Vec<u64>,
     grants: Vec<Grant>,
     presses: Vec<Press>,
 }
@@ -120,8 +154,25 @@ struct State {
     windows: HashMap<String, Window>,
 }
 
-#[derive(Default)]
-pub struct OutsideFiles(Mutex<State>);
+pub struct OutsideFiles {
+    state: Mutex<State>,
+    /// How many files are held open.
+    held: Arc<AtomicUsize>,
+    /// Whether the id of an open file, with its change time, still tells it from a later file once
+    /// it is closed. `None`: always.
+    lasting: Option<fn(&File) -> bool>,
+}
+
+impl Default for OutsideFiles {
+    fn default() -> Self {
+        #[cfg(unix)]
+        let lasting = None;
+        // NTFS and ReFS.
+        #[cfg(windows)]
+        let lasting: Option<fn(&File) -> bool> = Some(|file| crate::win::version_mark(file).is_ok());
+        Self { state: Mutex::default(), held: Arc::default(), lasting }
+    }
+}
 
 /// Add to a list that keeps its newest [`MOST`].
 fn push<T>(list: &mut Vec<T>, item: T) {
@@ -133,38 +184,72 @@ fn push<T>(list: &mut Vec<T>, item: T) {
 
 impl OutsideFiles {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Number a paste or drop, and name what it holds, each thing once however often it is listed.
-    /// Nothing may be read until [`OutsideFiles::allow`]. Touches no file.
-    pub fn name(&self, items: &[PathBuf]) -> Handed {
+    /// Number a drop on an open window, and name what it holds. Nothing may be read until
+    /// [`OutsideFiles::allow`]. Touches no file.
+    pub fn name(&self, window: &str, items: &[PathBuf]) -> Handed {
         let mut state = self.lock();
         state.last += 1;
-        let mut seen = HashSet::new();
-        let paths = items.iter().filter(|path| seen.insert(*path)).filter_map(|path| path.to_str().map(String::from)).collect();
-        Handed { grant: state.last, paths }
+        let grant = state.last;
+        state.windows.entry(window.into()).or_default().named.push(grant);
+        Handed::new(grant, items)
+    }
+
+    /// What the file at `path` is now, or why it cannot be read later.
+    fn look(&self, path: &Path) -> Result<Given, &'static str> {
+        let meta = std::fs::metadata(path).map_err(|_| CHANGED)?;
+        #[cfg(unix)]
+        if self.lasting.is_none() {
+            return Stamp::of(&meta).map(|stamp| Given(stamp, None)).ok_or(NO_ID);
+        }
+        // Reading says what it is instead. Opening a named pipe would wait for a writer.
+        if !meta.is_file() {
+            return Err(CHANGED);
+        }
+        let file = File::open(path).map_err(|_| "it could not be opened")?;
+        let stamp = Stamp::open(&file).ok_or(NO_ID)?;
+        if self.lasting.is_none_or(|lasting| lasting(&file)) {
+            return Ok(Given(stamp, None));
+        }
+        let held = Held::new(file, &self.held).ok_or("too many files from its drive are waiting")?;
+        Ok(Given(stamp, Some(held)))
     }
 
     /// The window may read each file of `handed`, once. The rest (a web link dragged from a
     /// browser) was only passed on. Looks at each file, so not on the GTK thread: a dead network
-    /// drive would hold it.
+    /// drive would hold it. Nothing comes of it when the window was closed meanwhile.
     pub fn allow(&self, window: &str, handed: &Handed) {
         let paths = handed.paths.iter().map(PathBuf::from).filter(|path| path.is_absolute());
-        let files: Vec<_> = paths.map(|path| { let stamp = Stamp::at(&path); (path, stamp) }).collect();
+        let files: Vec<_> = paths.map(|path| { let given = self.look(&path); (path, given) }).collect();
         let mut state = self.lock();
-        let grants = &mut state.windows.entry(window.into()).or_default().grants;
+        let Some(Window { named, grants, .. }) = state.windows.get_mut(window) else { return };
+        let Some(at) = named.iter().position(|grant| *grant == handed.grant) else { return };
+        named.remove(at);
         grants.retain(|grant| grant.used.elapsed() < GRANT_LASTS);
         if !files.is_empty() {
             push(grants, Grant { id: handed.grant, files, used: Instant::now() });
         }
     }
 
-    /// [`OutsideFiles::name`] and [`OutsideFiles::allow`] at once.
-    fn give(&self, window: &str, items: &[PathBuf]) -> Handed {
-        let handed = self.name(items);
-        self.allow(window, &handed);
-        handed
+    /// How long the window's grant may still hold files open. `None`: it holds none.
+    fn holds(&self, window: &str, id: u64) -> Option<Duration> {
+        let mut state = self.lock();
+        let grants = &mut state.windows.get_mut(window)?.grants;
+        grants.retain(|grant| grant.used.elapsed() < GRANT_LASTS);
+        let grant = grants.iter().find(|grant| grant.id == id)?;
+        let holds = grant.files.iter().any(|(_, given)| matches!(given, Ok(Given(_, Some(_)))));
+        holds.then(|| GRANT_LASTS.saturating_sub(grant.used.elapsed()))
+    }
+
+    /// Wait until the grant holds no file open: read, closed with its window, or lapsed. An open
+    /// file keeps its drive from being ejected, so one that no note took must not wait for the
+    /// next paste or drop to lapse.
+    pub fn let_go(&self, window: &str, id: u64) {
+        while let Some(left) = self.holds(window, id) {
+            std::thread::sleep(left + Duration::from_millis(10));
+        }
     }
 
     /// The user pressed a paste key in the window: send the files the clipboard offers now, or
@@ -176,23 +261,34 @@ impl OutsideFiles {
         tx
     }
 
-    /// The newest paste key pressed in the window just now. Each answers once.
-    fn take_press(&self, window: &str) -> Option<Press> {
+    /// The newest paste key pressed in the window just now, and the number of its paste. Each
+    /// answers once.
+    fn take_press(&self, window: &str) -> Option<(Press, u64)> {
         let mut state = self.lock();
-        let presses = &mut state.windows.get_mut(window)?.presses;
+        let grant = state.last + 1;
+        let Window { named, presses, .. } = state.windows.get_mut(window)?;
         presses.retain(|press| press.at.elapsed() < PRESS_LASTS);
-        presses.pop()
+        let press = presses.pop()?;
+        named.push(grant);
+        state.last = grant;
+        Some((press, grant))
     }
 
     /// The files of a paste: those copied when the user pressed the key for it. A press with no
     /// file list on the clipboard was a paste of something else, and is passed over. Waits for the
     /// clipboard's owner, so not on the GTK thread.
     pub fn paste(&self, window: &str) -> Handed {
-        while let Some(press) = self.take_press(window) {
-            match press.copied.recv_timeout(OWNER_LASTS) {
-                Ok(Some(files)) => return self.give(window, &files),
-                Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
-                Err(RecvTimeoutError::Timeout) => break,
+        while let Some((press, grant)) = self.take_press(window) {
+            let copied = press.copied.recv_timeout(OWNER_LASTS);
+            let late = copied == Err(RecvTimeoutError::Timeout);
+            let files = copied.ok().flatten();
+            let handed = Handed::new(grant, files.as_deref().unwrap_or_default());
+            self.allow(window, &handed);
+            if files.is_some() {
+                return handed;
+            }
+            if late {
+                break;
             }
         }
         Handed::default()
@@ -204,16 +300,16 @@ impl OutsideFiles {
 
     /// Take a file out of the window's grant, with what it was then: whatever comes of reading it,
     /// it is not read again.
-    fn take(&self, window: &str, id: u64, path: &Path) -> Option<Option<Stamp>> {
+    fn take(&self, window: &str, id: u64, path: &Path) -> Option<Result<Given, &'static str>> {
         let mut state = self.lock();
         let grants = &mut state.windows.get_mut(window)?.grants;
         grants.retain(|grant| grant.used.elapsed() < GRANT_LASTS);
         let grant = grants.iter_mut().find(|grant| grant.id == id)?;
         let at = grant.files.iter().position(|(file, _)| file == path)?;
-        let (_, stamp) = grant.files.remove(at);
+        let (_, given) = grant.files.remove(at);
         grant.used = Instant::now();
         grants.retain(|grant| !grant.files.is_empty());
-        Some(stamp)
+        Some(given)
     }
 
     /// The bytes of a file in one of the window's grants, at most [`IMAGE_MAX_BYTES`] (an
@@ -221,24 +317,32 @@ impl OutsideFiles {
     pub fn read(&self, window: &str, grant: u64, path: &str) -> Result<Vec<u8>, String> {
         let path = Path::new(path);
         let given = self.take(window, grant, path).ok_or("it was not pasted or dropped here")?;
-        // Checked before the open: opening a named pipe would wait for a writer.
-        let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
-        if meta.is_dir() {
-            return Err("it is a folder".into());
-        }
-        if !meta.is_file() {
-            return Err("it is not a file".into());
-        }
-        const CHANGED: &str = "it changed after it was pasted or dropped";
-        let mut file = File::open(path).map_err(|err| err.to_string())?;
-        // Of the open file, so what is checked is what is read, whatever happens to the path.
-        let stamp = Stamp::open(&file).ok_or("its drive does not say which file it is")?;
-        if given != Some(stamp) {
-            return Err(CHANGED.into());
-        }
+        let held = matches!(given, Ok(Given(_, Some(_))));
+        let opened;
+        let (stamp, mut file) = match &given {
+            // The file handed over itself, whatever is at its path by now.
+            Ok(Given(stamp, Some(held))) => (*stamp, &held.0),
+            _ => {
+                // Checked before the open: opening a named pipe would wait for a writer.
+                let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
+                if meta.is_dir() {
+                    return Err("it is a folder".into());
+                }
+                if !meta.is_file() {
+                    return Err("it is not a file".into());
+                }
+                let Given(stamp, _) = given?;
+                opened = File::open(path).map_err(|err| err.to_string())?;
+                // Of the open file, so what is checked is what is read, whatever happens to the path.
+                if Stamp::open(&opened).ok_or(NO_ID)? != stamp {
+                    return Err(CHANGED.into());
+                }
+                (stamp, &opened)
+            }
+        };
         let mut bytes = Vec::new();
         Read::take(&mut file, IMAGE_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|err| err.to_string())?;
-        if !Stamp::open(&file).is_some_and(|now| stamp.unwritten(&now)) {
+        if !Stamp::open(file).is_some_and(|now| stamp.unwritten(&now, held)) {
             return Err(CHANGED.into());
         }
         if bytes.len() as u64 > IMAGE_MAX_BYTES {
@@ -297,6 +401,15 @@ mod tests {
     }
 
     const NOT_HANDED: &str = "it was not pasted or dropped here";
+
+    impl OutsideFiles {
+        /// A drop whose files are looked at at once.
+        fn give(&self, window: &str, items: &[PathBuf]) -> Handed {
+            let handed = self.name(window, items);
+            self.allow(window, &handed);
+            handed
+        }
+    }
 
     /// Three small files, as paths and as the text the page has.
     fn three(dir: &Path) -> ([PathBuf; 3], [String; 3]) {
@@ -381,7 +494,6 @@ mod tests {
 
     #[test]
     fn a_file_replaced_after_it_was_handed_over_is_refused() {
-        const CHANGED: &str = "it changed after it was pasted or dropped";
         let dir = tmp_dir("outside-replaced");
         let ([a, b, c], [a_text, b_text, c_text]) = three(&dir.path);
         let late = dir.path.join("late.png");
@@ -412,8 +524,8 @@ mod tests {
         let dir = tmp_dir("outside-named");
         let ([a, b, _], [a_text, b_text, _]) = three(&dir.path);
         let files = OutsideFiles::default();
-        let first = files.name(&[a.clone(), a]);
-        let second = files.name(&[b]);
+        let first = files.name("main", &[a.clone(), a]);
+        let second = files.name("main", &[b]);
         assert_eq!((&first.paths, &second.paths), (&vec![a_text.clone()], &vec![b_text.clone()]));
         assert_eq!(files.read("main", first.grant, &a_text).unwrap_err(), NOT_HANDED, "not yet");
         // Looked at in the other order: each still reads its own.
@@ -423,6 +535,97 @@ mod tests {
         assert_eq!(files.read("main", first.grant, &b_text).unwrap_err(), NOT_HANDED);
         assert_eq!(files.read("main", first.grant, &a_text).unwrap(), b"a.png");
         assert_eq!(files.read("main", second.grant, &b_text).unwrap(), b"b.png");
+    }
+
+    #[test]
+    fn a_window_closed_while_its_drop_is_looked_at_gets_nothing() {
+        let dir = tmp_dir("outside-closed");
+        let ([a, ..], [a_text, ..]) = three(&dir.path);
+        let files = reused_ids();
+        let named = files.name("note-1", &[a.clone()]);
+        files.forget("note-1");
+        files.allow("note-1", &named);
+        assert!(files.lock().windows.is_empty(), "nothing is kept for it");
+        assert_eq!(files.held.load(Ordering::Relaxed), 0);
+        // Nor for another window that has its name by then.
+        let named = files.name("main", &[a.clone()]);
+        files.forget("main");
+        let now = files.name("main", &[a.clone()]);
+        files.allow("main", &named);
+        assert_eq!(files.read("main", named.grant, &a_text).unwrap_err(), NOT_HANDED);
+        files.allow("main", &now);
+        assert!(files.read("main", now.grant, &a_text).is_ok());
+        // A paste whose window closes before the clipboard's owner answers.
+        let offered = files.pressed("note-2");
+        std::thread::scope(|scope| {
+            scope.spawn(|| files.paste("note-2"));
+            while files.lock().windows["note-2"].named.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            files.forget("note-2");
+            offered.send(Some(vec![a])).unwrap();
+        });
+        assert!(!files.lock().windows.contains_key("note-2"));
+        // Pastes of something else leave no number behind.
+        files.pressed("main").send(None).unwrap();
+        files.paste("main");
+        assert!(files.lock().windows["main"].named.is_empty());
+    }
+
+    /// A drive like FAT, where a new file can have the id and the times of one deleted before it.
+    fn reused_ids() -> OutsideFiles {
+        OutsideFiles { lasting: Some(|_| false), ..Default::default() }
+    }
+
+    #[test]
+    fn a_file_whose_id_is_taken_over_is_not_read_in_its_place() {
+        let dir = tmp_dir("outside-reused");
+        let ([a, b, c], [a_text, b_text, c_text]) = three(&dir.path);
+        let files = reused_ids();
+        let open = || files.held.load(Ordering::Relaxed);
+        let given = files.give("main", &[a, b.clone(), c.clone(), dir.path.clone()]);
+        assert_eq!(open(), 3);
+        assert_eq!(files.read("main", given.grant, &a_text).unwrap(), b"a.png");
+        // Deleted, and another made at its path with its size and date. Whatever id it has, what is
+        // read is what was handed over.
+        let date = std::fs::metadata(&b).unwrap().modified().unwrap();
+        // (Windows frees the name of a file that is held open only on some drives.)
+        std::fs::rename(&b, dir.path.join("gone")).unwrap();
+        std::fs::remove_file(dir.path.join("gone")).unwrap();
+        std::fs::write(&b, "B.PNG").unwrap();
+        std::fs::File::options().write(true).open(&b).unwrap().set_modified(date).unwrap();
+        assert_eq!(files.read("main", given.grant, &b_text).unwrap(), b"b.png");
+        // Written in place: it is still the file, and it changed.
+        std::fs::write(&c, "something else").unwrap();
+        assert_eq!(files.read("main", given.grant, &c_text).unwrap_err(), CHANGED);
+        assert_eq!(files.read("main", given.grant, dir.path.to_str().unwrap()).unwrap_err(), "it is a folder");
+        assert_eq!(open(), 0, "each is closed once it is read");
+    }
+
+    #[test]
+    fn files_held_open_are_bounded_and_let_go() {
+        let dir = tmp_dir("outside-held");
+        let ([a, b, _], [a_text, b_text, _]) = three(&dir.path);
+        let files = reused_ids();
+        let open = || files.held.load(Ordering::Relaxed);
+        files.held.store(HELD_MOST - 1, Ordering::Relaxed);
+        let given = files.give("main", &[a.clone(), b]);
+        assert_eq!(open(), HELD_MOST);
+        assert_eq!(files.read("main", given.grant, &b_text).unwrap_err(), "too many files from its drive are waiting");
+        assert!(files.read("main", given.grant, &a_text).is_ok());
+        files.held.store(0, Ordering::Relaxed);
+        // A closed window's.
+        files.give("note-1", &[a.clone()]);
+        assert_eq!(open(), 1);
+        files.forget("note-1");
+        assert_eq!(open(), 0);
+        // One that nothing took lapses by itself.
+        let left = files.give("main", &[a]);
+        assert!(files.holds("main", left.grant).is_some_and(|left| left <= GRANT_LASTS));
+        let Some(long_ago) = Instant::now().checked_sub(GRANT_LASTS - Duration::from_millis(50)) else { return };
+        files.lock().windows.get_mut("main").unwrap().grants[0].used = long_ago;
+        files.let_go("main", left.grant);
+        assert_eq!(open(), 0);
     }
 
     #[test]

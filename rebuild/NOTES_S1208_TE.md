@@ -172,7 +172,7 @@ Size against b0678776, under `rebuild/app`: source +1055/-105 (Rust unit tests i
 ## Review r3 fixes
 
 ### 1. A replaced file on Windows
-A grant on Windows now also records the file's volume and file id, its `ChangeTime` and when it was made, read from the open file with the existing `win.rs` functions. It is compared on the file that was opened to be read, before anything is read, on every system.
+A grant on Windows now also records the file's volume and file id, and its `ChangeTime` (and when it was made, until r4), read from the open file with the existing `win.rs` functions. It is compared on the file that was opened to be read, before anything is read, on every system.
 - A drive that gives no usable file id is refused: "its drive does not say which file it is".
 - After reading, Windows compares size and modified time only. Reading an online-only file downloads it, which may move its `ChangeTime`.
 - The replacement test has no platform condition any more. It also checks that the replacement has the same size and date.
@@ -210,3 +210,32 @@ All on the final code:
 - The rest of `npm test` was not run again.
 
 Size against b0678776, under `rebuild/app`: source +1140/-105 (Rust unit tests included), page tests and mock +709/-8, generated permissions +22.
+
+## Review r4 fixes
+
+### 1. A reused file id on Windows
+On FAT a file id is a place in a folder. A new file can take it over once the old one is deleted, with the same size and times, and FAT has no `ChangeTime` to tell the two apart.
+- **NTFS and ReFS:** as before. The volume, the id and `ChangeTime` are compared on the file opened to be read. When a file was made is no longer recorded; it settled nothing.
+- **Any other drive:** the file is kept open from the drop until it is read, and read through that. If another file has taken its path, what is read is still the file that was dropped, never the new one. A file written in place is refused as changed.
+- **Bounded:** at most 4096 files are held open at once; past that a file is refused with a reason. Each is closed once read, when its window closes, or 5 minutes after its drop was last read from. That needs no later drop, so a USB drive can be ejected again.
+- A drive that gives no file id at all is still refused.
+
+What counts as NTFS or ReFS is the existing `win::version_mark`. Linux and macOS are unchanged. Pasted files are only offered on Linux, so only drops can hold a file open.
+
+### 2. A window closed while its drop is looked at
+A drop is now registered with its window before the worker starts, and so is a paste before it waits for the clipboard. Closing the window forgets the number, and the worker's result is then dropped with any file it held open. A new window with the same name does not get it either.
+
+### New tests (`outside.rs`)
+- `a_file_whose_id_is_taken_over_is_not_read_in_its_place`: on a stand-in for a drive whose ids do not last, a file is deleted and another made at its path with its size and date.
+- `files_held_open_are_bounded_and_let_go`: the limit, a closed window, and one that lapses by itself.
+- `a_window_closed_while_its_drop_is_looked_at_gets_nothing`: `name`, `forget`, `allow`; the same with a new window of that name; and a paste whose window closes before the clipboard answers.
+
+### Tests
+All on the final code:
+- `tsc` clean, vitest 2360 passed in 151 files.
+- `cargo test`: 446 passed, 8 ignored.
+- `test-s1208-te` 91 checks, `test-s1208-si` 72, `test-s1208-sp` 85, `test-paste` 94, all passing. `audit:offline` clean.
+- **Windows:** `cargo check --lib --tests` for `x86_64-pc-windows-msvc` has no errors. The ten `outside.rs` tests that apply there, built for `x86_64-pc-windows-gnu`, pass under Wine.
+- **Not run:** a real FAT, NTFS or OneDrive drive on Windows, the real app again after this change, and the rest of `npm test`.
+
+Size against b0678776, under `rebuild/app`: source +1344/-105 (Rust unit tests included), page tests and mock +709/-8, generated permissions +22.

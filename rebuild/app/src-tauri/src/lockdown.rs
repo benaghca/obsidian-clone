@@ -386,11 +386,12 @@ fn build_window(
         // on a slow drive takes a while.
         if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) = event {
             let (app, label) = (outside.clone(), closed_label.clone());
-            let handed = app.state::<crate::outside::OutsideFiles>().name(paths);
+            let handed = app.state::<crate::outside::OutsideFiles>().name(&label, paths);
             let _ = app.emit_to(label.as_str(), "outside-drop", (&handed, position.x, position.y));
             std::thread::spawn(move || {
                 app.state::<crate::outside::OutsideFiles>().allow(&label, &handed);
                 let _ = app.emit_to(label.as_str(), "outside-drop-ready", handed.grant);
+                app.state::<crate::outside::OutsideFiles>().let_go(&label, handed.grant);
             });
         }
         if matches!(event, tauri::WindowEvent::Destroyed) {
