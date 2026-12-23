@@ -15,7 +15,7 @@ export function closeNotice(el: HTMLElement) {
  * succeeds. `onClick`: run when the notice is clicked; returning false keeps the notice up.
  * `action`: the label of a button for `onClick`, so the keyboard can reach it too.
  */
-export function notice(lines: string[], ms = 6000, onClick?: () => boolean | void, action?: string): HTMLElement {
+export function notice(lines: string[], ms = 6000, onClick?: (e: MouseEvent) => boolean | void, action?: string): HTMLElement {
   let stack = document.querySelector<HTMLElement>(".notice-container");
   if (!stack) {
     stack = h("div", { class: "notice-container" });
@@ -30,8 +30,8 @@ export function notice(lines: string[], ms = 6000, onClick?: () => boolean | voi
   // A click on a notice leaves focus where it was (a note, Settings), so the keyboard is not lost
   // to the page and Escape still reaches an open modal (S1208 SP review r5).
   el.addEventListener("mousedown", (e) => e.preventDefault());
-  el.addEventListener("click", () => {
-    if (onClick?.() !== false) close();
+  el.addEventListener("click", (e) => {
+    if (onClick?.(e) !== false) close();
   });
   closers.set(el, close);
   if (action) el.append(h("button", { class: "notice-action" }, action));

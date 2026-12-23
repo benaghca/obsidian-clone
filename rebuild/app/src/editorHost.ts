@@ -16,8 +16,10 @@ import type { MediaStructureBatch } from "./vault";
 import { isolateHistory } from "@codemirror/commands";
 import type { EditorView } from "@codemirror/view";
 import { embedFor } from "./editor/attachments";
+import { holdRange } from "./editor/heldRange";
 import { writeAttachments } from "./editor/saveAttachments";
-import { editorHost, type BaseEmbed, type EditorHost, type EmbedHost } from "./editor/host";
+import { notice } from "./shell/notice";
+import { editorHost, type BaseEmbed, type EditorHost, type EmbedHost, type Incoming } from "./editor/host";
 import { baseEmbeds } from "./viewLoad";
 import { toggledTask } from "./editor/render";
 import { resolveLink } from "./links/internal";
@@ -147,25 +149,31 @@ export function createEditorHost(ws: Workspace): EditorHost & { embeds: EmbedHos
 }
 
 /** Write each file, refresh the file list, then insert the embeds as one paste. */
-async function saveAttachments(ws: Workspace, view: EditorView, files: File[], at?: number | null, keepNames = false): Promise<boolean> {
+async function saveAttachments(ws: Workspace, view: EditorView, files: Incoming | Promise<Incoming>, at?: number | null, keepNames = false): Promise<boolean> {
   if (view.state.readOnly) return true;
   const from = ws.editors.pathOf(view);
-  if (!from || !files.length) return true;
+  if (!from) return true;
   const sel = view.state.selection.main;
-  const insertAt = at ?? sel.from;
-  const replaceTo = at == null ? sel.to : insertAt;
-  const saved = await writeAttachments(ws, from, files, !keepNames);
-  if (!saved.length || view.state.readOnly || ws.editors.pathOf(view) !== from) return true;
+  // Typing goes on while the files are read and written: the place follows it.
+  const place = at == null ? holdRange(view, sel.from, sel.to) : holdRange(view, at, at);
+  const saved = await writeAttachments(ws, from, files, !keepNames).catch((err) => {
+    console.warn("Grove could not save the attachments", err);
+    return [];
+  });
+  const to = place.take();
+  if (!saved.length) return true;
+  if (!to || view.state.readOnly || ws.editors.pathOf(view) !== from) {
+    // Another note is on screen by now. The files are in the vault; say so instead of losing them.
+    notice([`Saved ${saved.map((path) => `“${fileName(path)}”`).join(", ")}, but “${noteName(from)}” was left before the link could go in.`], 10000);
+    return true;
+  }
   const notes = ws.vault.files.filter((f) => !f.is_dir);
   const text = saved.map((path) => embedFor(path, from, notes, ws.linkStyle())).join(view.state.lineBreak);
-  const doc = view.state.doc.length;
-  const fromPos = Math.min(insertAt, doc);
-  const toPos = Math.min(Math.max(replaceTo, fromPos), doc);
   view.dispatch({
-    changes: { from: fromPos, to: toPos, insert: text },
-    selection: { anchor: fromPos + text.length },
+    changes: { from: to.from, to: to.to, insert: text },
+    // A caret the user has moved or typed with since stays where they are writing.
+    ...(to.touched ? {} : { selection: { anchor: to.from + text.length }, scrollIntoView: true }),
     userEvent: "input.paste",
-    scrollIntoView: true,
     annotations: isolateHistory.of("full"),
   });
   return true;

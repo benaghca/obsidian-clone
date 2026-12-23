@@ -62,3 +62,14 @@ export const countsField = StateField.define<Counts>({
     return { words, chars: tr.newDoc.length - bodyFrom(tr.state) };
   },
 });
+
+/** The selected text's counts, every range together, or null with nothing selected (Obsidian counts the selection too). */
+export function selectionCounts(state: EditorState): Counts | null {
+  let words = 0, chars = 0;
+  for (const range of state.selection.ranges) {
+    if (range.empty) continue;
+    words += countWords(state.sliceDoc(range.from, range.to));
+    chars += range.to - range.from;
+  }
+  return chars ? { words, chars } : null;
+}
