@@ -20,6 +20,8 @@
 //   new row (outside the note at its end).
 // Review r4: with more than one space between nested quote marks (">  > | a |") the inner ">" was read as a cell. The
 //   R2 and R3 cases run with that prefix too.
+// Review r5: Enter on a selection from the callout's title into the table's header went to a body cell, so typing
+//   replaced text outside the selection. The keys move only from a caret or a selection inside one cell.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, press, chord, click, check }) => {
@@ -264,6 +266,51 @@ await withBrowser(async ({ send, run, press, chord, click, check }) => {
         ['Tab in the extra cell', one, 1, ['End', 'ArrowLeft', 'ArrowLeft', 'Tab', 'X'], long('| 1 | 2 | 3 |', '| X |  |')],
         ['Shift+Tab in the extra cell', one, 1, ['End', 'ArrowLeft', 'ArrowLeft', 'Shift+Tab', 'X'], long('| 1 | X | 3 |')],
       ]) await keysIn(`${kind}, extra column ${where}, ${name}`, before, 1, col, keys, after);
+    }
+  }
+
+  // --- R5. Selections wider than a cell are the editor's: Enter replaces them, Tab indents their lines.
+  {
+    const before = 'Top\n\n> [!note] Title\n>\n> | a | b |\n> | --- | --- |\n> | keep | 2 |\n> | low | 4 |\n\nend\n';
+    const span = (a, b) => [before.indexOf(a), before.indexOf(b) + b.length];
+    let n = 0;
+    const select = async (from, to) => {
+      await open(`SY/Select ${++n}.md`, before);
+      await run((from, to) => { ws.view.focus(); ws.view.dispatch({ selection: { anchor: from, head: to } }); }, from, to);
+      await sleep(250);
+    };
+    const back = async (label) => {
+      for (let i = 0; i < 8 && await doc() !== before; i++) { await chord('z'); await sleep(150); }
+      check(await doc() === before, `${label}: undo gives the note back (${JSON.stringify(await doc())})`);
+    };
+    for (const [name, [from, to]] of [
+      ['the title to the header', span('Title', '| a')],
+      ['the header to a body row', span('a | b', 'keep')],
+      ['a body row to the next', span('keep', 'low')],
+      ['two cells of a row', span('keep', '2')],
+    ]) for (const [way, a, b] of [['forward', from, to], ['backward', to, from]]) {
+      const label = `selected ${way}, ${name}`;
+      await select(a, b);
+      await press('Enter'); await type('X'); await sleep(150);
+      const now = await doc(), head = before.slice(0, from).trimEnd(), tail = before.slice(to).trimStart();
+      check(now.startsWith(head) && now.endsWith(tail) && /^\s*\n[ >]*X\s*$/.test(now.slice(head.length, now.length - tail.length)), `${label}, Enter: X replaces the selection and nothing else (${JSON.stringify(now)})`);
+      await back(`${label}, Enter`);
+      await select(a, b);
+      await press('Tab'); await sleep(150);
+      const lines = (await doc()).split('\n'), first = before.slice(0, from).split('\n').length - 1, last = before.slice(0, to).split('\n').length - 1;
+      check(lines.length === before.split('\n').length && before.split('\n').every((l, i) => (i < first || i > last ? lines[i] === l : /^(\t| +)/.test(lines[i]) && lines[i].trimStart() === l)), `${label}, Tab: only the selected lines are indented (${JSON.stringify(lines)})`);
+      await back(`${label}, Tab`);
+    }
+    // Part of one cell selected: the keys still move from it.
+    const [from, to] = span('ee', 'ee');
+    for (const [way, a, b] of [['forward', from, to], ['backward', to, from]]) for (const [key, mods, after] of [
+      ['Enter', 0, before.replace('low', 'X')], ['Tab', 0, before.replace('| 2 |', '| X |')], ['Tab', 8, before.replace('| b |', '| X |')],
+    ]) {
+      const label = `part of a cell selected ${way}, ${mods ? 'Shift+' : ''}${key}`;
+      await select(a, b);
+      await press(key, mods); await type('X'); await sleep(150);
+      check(await doc() === after, `${label}: X goes into the cell it moves to (${JSON.stringify(await doc())})`);
+      await back(label);
     }
   }
 

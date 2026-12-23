@@ -250,3 +250,24 @@ Both findings had one cause in `moveInSource` (`tables.ts`): it went by the cell
 - The full `npm test` was not run again.
 
 **Real app** (WebKitGTK, real clicks and keys): in the review's note, clicked 3 and typed Q, Enter, X, Enter, Y. The blank cell was filled, the new row kept `>  > `, and undo restored the note.
+
+## Review r5 fixes
+
+**Enter on a selection from the callout's title into its table** (`tables.ts`, `moveInSource`)
+- The row came from the selection's start and the cell from its end, so Enter selected a body cell outside the selection and typing replaced it.
+- Tab, Shift+Tab and Enter now move between cells only from a caret or a selection inside one cell. Any wider selection, across lines or cells, goes to the ordinary editor commands: Enter replaces it and Tab indents its lines.
+- That Tab puts the indent before the `>`, as it does for any selected quote lines, so it can break the callout. Undo restores it.
+
+**Tests** (`test-s1208-sy.mjs`, R5)
+- Selected forward and backward: the title to the header, the header to a body row, two body rows, and two cells of one row. Each with Enter then X, and with Tab.
+- Part of one cell selected, forward and backward: Enter, Tab and Shift+Tab still move.
+- Each checks the whole note and undo.
+
+**Checks, through gheavy**
+- On d1ab1262 the title-to-header case fails for both keys: Enter then X replaces `keep`, and Tab indents nothing. Each run stops at its first failure, so the later cases were not tried there.
+- On this branch: tsc is clean and all of vitest passes (2317 tests). test-s1208-sy (557 checks), test-s1208-sw, test-table-links, test-s1208-su and test-s1208-ss pass.
+- The full `npm test` was not run again.
+
+**Real app** (WebKitGTK, real keys): selected from the title line into the header with Shift+Down, then Enter and X. Only the selection was replaced, `keep` was untouched, and undo restored the note.
+
+**Not changed or tested:** a selection that runs into a top-level table from outside it. From reading the code, its Enter and Tab still go to the cell editor.

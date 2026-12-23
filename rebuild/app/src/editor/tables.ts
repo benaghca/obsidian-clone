@@ -965,11 +965,12 @@ const rowPrefix = (line: string, quotes: number) => new RegExp(`^(?:[ \\t]*>){0,
  * the last row a new one is added after the same prefix. A plain Tab would break the quote (it goes before its ">"),
  * and a plain Enter would split the row. After a row's closing pipe, Enter is a plain one: false.
  * The cells are the drawn ones, by the header's columns: one a short row lacks is added to it, and a longer row's
- * extra cells, which are not drawn, are passed over (review r3).
+ * extra cells, which are not drawn, are passed over (review r3). Only for a caret or a selection inside one cell: a
+ * wider one is the editor's to replace or indent, not a place to move from (false; review r5).
  */
 function moveInSource(view: EditorView, found: { from: number; to: number; start: number; quotes: number }, key: "next" | "previous" | "below"): boolean {
   const { state } = view, { doc } = state, sel = state.selection.main;
-  if (state.readOnly) return false;
+  if (state.readOnly || sel.to > doc.lineAt(sel.from).to) return false;
   const first = doc.lineAt(found.from).number, last = doc.lineAt(found.to);
   // A row's text after its prefix, where that starts, and its cells.
   const rowAt = (n: number) => {
@@ -998,12 +999,14 @@ function moveInSource(view: EditorView, found: { from: number; to: number; start
     return send({ selection: cell.from === cell.to ? { anchor: at + empty } : { anchor: at + cell.from, head: at + cell.to } });
   };
 
-  const n = doc.lineAt(key === "next" ? sel.to : sel.from).number - first;
+  const n = doc.lineAt(sel.from).number - first;
   const onDelimiter = n === 1, row = n < 2 ? 0 : n - 1;
   const { text, at, cells } = rowAt(first + (onDelimiter ? 0 : n));
   const pos = (key === "next" ? sel.to : sel.from) - at, bars = pipes(text);
   // The caret's column: its cell with the spaces around it, or a half before the first cell or after the last.
-  const within = onDelimiter ? -1 : cells.findIndex((c) => pos >= (bars.filter((b) => b < c.from).at(-1) ?? -1) + 1 && pos <= (bars.find((b) => b >= c.to) ?? text.length));
+  const cellOf = (p: number) => (onDelimiter ? -1 : cells.findIndex((c) => p >= (bars.filter((b) => b < c.from).at(-1) ?? -1) + 1 && p <= (bars.find((b) => b >= c.to) ?? text.length)));
+  const within = cellOf(pos);
+  if (!sel.empty && (within < 0 || cellOf(sel.from - at) !== cellOf(sel.to - at))) return false;
   const col = within >= 0 ? within : onDelimiter || (cells.length && pos > cells[0].from) ? cells.length - 0.5 : -0.5;
   if (key === "below") {
     // At the end of a last row with no closing pipe, too: the next row is typed there.
