@@ -15,12 +15,14 @@ export type Item = Record<string, unknown>;
 export interface BookmarkRef {
   /** Everything it says but a group's contents. */
   sig: string;
-  /** How many entries say that, in the whole list. */
-  all: number;
-  /** For when there are more: the groups it is in, what it holds, how many are alike in that too, and which of those it is. */
-  in: string;
+  /** A fingerprint of what a group holds. */
   holds: string;
-  of: number;
+  /**
+   * "" for the only one of its kind (`kindOf`): it is found wherever it is by then. For one of several, a
+   * fingerprint of the whole list, and its place among them. No less will do: after a move among its siblings,
+   * or once two groups like its own changed places, the one that is now where it was is another.
+   */
+  whole: string;
   nth: number;
 }
 
@@ -44,42 +46,34 @@ const signature = (item: Item) => JSON.stringify(Object.keys(item).filter((k) =>
 
 const holdsOf = (item: Item) => (item.items == null ? "" : fingerprint(JSON.stringify(item.items)));
 
+/** What an entry is, whatever it is called now: two that differ in their title alone may each have been the other. */
+const kindOf = (item: Item) => signature({ ...item, title: null });
+
 /** Every entry, groups included, in the list's order, with its ref. */
 export function walkBookmarks(items: readonly unknown[], visit: (item: Item, ref: BookmarkRef, parent: Item | null) => void) {
-  const found: { item: Item; ref: BookmarkRef; parent: Item | null }[] = [];
+  const found: { item: Item; kind: string; nth: number; parent: Item | null }[] = [];
   const counts = new Map<string, number>();
-  const count = (key: string) => {
-    const n = counts.get(key) ?? 0;
-    counts.set(key, n + 1);
-    return n;
-  };
-  const alike = (ref: BookmarkRef) => JSON.stringify([ref.sig, ref.in, ref.holds]);
-  const walk = (list: readonly unknown[], parent: Item | null, path: string) => {
+  const walk = (list: readonly unknown[], parent: Item | null) => {
     for (const item of list) {
       if (!isItem(item)) continue;
-      const ref: BookmarkRef = { sig: signature(item), all: 0, in: path, holds: holdsOf(item), of: 0, nth: 0 };
-      count(ref.sig);
-      ref.nth = count(alike(ref));
-      found.push({ item, ref, parent });
-      const inner = childrenOf(item);
-      if (inner) walk(inner, item, fingerprint(path + ref.sig));
+      const kind = kindOf(item), nth = counts.get(kind) ?? 0;
+      counts.set(kind, nth + 1);
+      found.push({ item, kind, nth, parent });
+      walk(childrenOf(item) ?? [], item);
     }
   };
-  walk(items, null, "");
-  for (const { item, ref, parent } of found) {
-    ref.all = counts.get(ref.sig)!;
-    ref.of = counts.get(alike(ref))!;
-    visit(item, ref, parent);
+  walk(items, null);
+  let all: string | null = null;
+  for (const { item, kind, nth, parent } of found) {
+    const whole = counts.get(kind) === 1 ? "" : (all ??= fingerprint(JSON.stringify(items)));
+    visit(item, { sig: signature(item), holds: holdsOf(item), whole, nth }, parent);
   }
 }
 
-/** The entry `ref` names, or null when it is gone or can't be told from another. The only one that says what it says is it, wherever it is now. */
+/** The entry `ref` names, or null when it is gone or can't be told from another. */
 function find(items: readonly unknown[], ref: BookmarkRef | null): Item | null {
   let found: Item | null = null;
-  if (ref) walkBookmarks(items, (item, own) => {
-    if (own.sig !== ref.sig || own.all !== ref.all) return;
-    if (own.all === 1 || (own.in === ref.in && own.holds === ref.holds && own.of === ref.of && own.nth === ref.nth)) found = item;
-  });
+  if (ref) walkBookmarks(items, (item, own) => { if (own.sig === ref.sig && own.whole === ref.whole && own.nth === ref.nth) found = item; });
   return found;
 }
 
@@ -89,8 +83,9 @@ export function countBookmarks(item: Item): number {
   return inner ? inner.reduce<number>((n, it) => n + 1 + (isItem(it) ? countBookmarks(it) : 0), 0) : item.items == null ? 0 : 1;
 }
 
-/** What makes two entries the same bookmark, whatever they are titled. */
-const same = (a: Item, b: Item) => a.type !== "group" && (["type", "path", "subpath", "query", "url"] as const).every((k) => (a[k] ?? "") === (b[k] ?? ""));
+/** What makes two entries the same bookmark, whatever they are titled. For a group that is when it was made: it may have been named, filled and moved since. */
+const same = (a: Item, b: Item) =>
+  a.type === b.type && (a.type === "group" ? a.ctime != null && a.ctime === b.ctime : (["path", "subpath", "query", "url"] as const).every((k) => (a[k] ?? "") === (b[k] ?? "")));
 
 export function applyTreeOp(items: unknown[], op: BookmarkTreeOp): unknown[] {
   const item = op.op === "insert" ? null : find(items, op.item);
@@ -129,6 +124,12 @@ export function applyTreeOp(items: unknown[], op: BookmarkTreeOp): unknown[] {
     moved = item!;
     before = find(items, op.before);
     if (before === item) return items;
+    // What it should go before is not there (any more): in another group it goes to the end, but one that is in this group already has its place.
+    const list = into ? roomIn(into)! : items;
+    if (op.before && !(before && list.includes(before))) {
+      if (list.includes(item)) return items;
+      before = null;
+    }
     let inside = into === item;
     walkBookmarks(childrenOf(item!) ?? [], (it) => { if (it === into) inside = true; });
     if (inside) return items;

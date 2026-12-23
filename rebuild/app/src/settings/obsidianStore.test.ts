@@ -996,6 +996,37 @@ test("bookmarks: what another app does to a group between an edit and its save i
   expect(bookmarks.tree()[0].children).toHaveLength(1);
 });
 
+test("bookmarks: a new group named at once is made once when its edits are written twice; two made in the same moment stay two (S1208 TG r2)", async () => {
+  const storage = fakeStorage();
+  setBackendRoot("/vault-a");
+  await openVault();
+  disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [{ type: "file", ctime: 7, path: "A.md" }] }));
+  await settings.load();
+  const bookmarks = new Bookmarks({ vault: { path: "/vault-a", files: [], entry: (path: string) => ({ path, is_dir: false }) }, onMove: () => {} } as never);
+  bookmarks.load();
+  bookmarks.add({ type: "group", items: [], title: "New group" });
+  bookmarks.edit({ op: "title", item: bookmarks.tree()[1].ref, title: "Work" });
+  bookmarks.edit({ op: "place", item: bookmarks.tree()[0].ref, into: bookmarks.tree()[1].ref, before: null });
+  // Grove's clock stands still here.
+  bookmarks.add({ type: "group", items: [], title: "New group" });
+  bookmarks.edit({ op: "title", item: bookmarks.tree()[1].ref, title: "Play" });
+  const left = handoffKeys(storage).map((key) => [key, storage.map.get(key)!] as const);
+  expect(left).toHaveLength(5);
+  await settle();
+  expect(handoffKeys(storage)).toEqual([]);
+  const text = disk.obsidian!.get("bookmarks.json")!;
+  const items = JSON.parse(text).items as { title: string; ctime: number; items: { path: string }[] }[];
+  expect(items.map((g) => [g.title, g.items.map((i) => i.path)])).toEqual([["Work", ["A.md"]], ["Play", []]]);
+  expect(items[0].ctime).not.toBe(items[1].ctime);
+  // As if Grove had stopped before it could note that they were written: the next start has the same edits again.
+  for (const [key, value] of left) storage.map.set(key, value);
+  restoreDurableHandoff();
+  await settings.load();
+  expect(settings.bookmarks).toEqual(items);
+  expect(await flushHandoff()).toBe(true);
+  expect(disk.obsidian!.get("bookmarks.json")).toBe(text);
+});
+
 test("graph settings go to Obsidian's graph.json; the local graph's stay in .grove", async () => {
   await openVault();
   settings.set("graph.json", "showArrow", true);

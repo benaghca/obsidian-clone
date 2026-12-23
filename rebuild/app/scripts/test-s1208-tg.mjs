@@ -171,6 +171,15 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
     await remove('Hidden'); await clickText('.mod-confirm button', 'Remove'); await sleep(250);
     check((await raw()).length === 0, 'asked again, it goes');
 
+    // Two that are alike in everything, as a copy made outside Grove leaves them.
+    const twin = { type: 'file', ctime: 21, path: 'TG/One.md' };
+    await reset([twin, { type: 'file', ctime: 22, path: 'TG/Two.md' }, twin, { type: 'file', ctime: 23, path: 'TG/Three.md' }]); await sleep(100);
+    for (const want of [['Two', 'One', 'Three', 'One'], ['Two', 'Three', 'One', 'One']]) {
+      const end = await run((sel) => { const r = [...document.querySelectorAll(sel)].at(-1).getBoundingClientRect(); return { x: r.left + 60, y: r.bottom - 3 }; }, BM);
+      await drag(await boxOf(BM, 'One'), end);
+      check(JSON.stringify(await rows()) === JSON.stringify(want), `of two alike, the one that is dragged moves (${JSON.stringify(await rows())})`);
+    }
+
     await reset([{ type: 'file', ctime: 19, path: 'TG/One.md' }, { type: 'file', ctime: 20, path: 'TG/One.md', subpath: '#Tasks' }]); await sleep(100);
     const menu = async (name) => { await clickText(BM, name, 'right'); const items = await run(() => [...document.querySelectorAll('.menu .menu-item')].map((e) => e.textContent.trim())); await press('Escape'); return items; };
     const [whole, heading] = [await menu('One'), await menu('One#Tasks')];

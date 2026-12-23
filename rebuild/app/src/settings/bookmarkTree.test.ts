@@ -133,17 +133,116 @@ test("an edit of one of two entries that say the same is never replayed on the o
     expect(once, JSON.stringify(ops)).not.toEqual(items);
     expect(applyBookmarkOps(once, ops), JSON.stringify(ops)).toEqual(once);
   }
-  // Siblings shifted, or the other one went meanwhile: which one was meant can't be told, so neither is changed.
+  // The list changed meanwhile: which one was meant can't be told for certain, so neither is changed.
   const inG: BookmarkTreeOp = { op: "drop", item: refOf(twice, "A.md", 1) };
-  for (const disk of [[file("A.md"), group("G", 2, [])], [file("A.md"), file("A.md"), group("G", 2, [])], [file("A.md"), group("G", 2, [file("A.md"), file("A.md")])]]) {
+  for (const disk of [[file("A.md"), group("G", 2, [])], [file("A.md"), file("A.md"), group("G", 2, [])], [file("A.md"), group("G", 2, [file("A.md"), file("A.md")])], [twice[1], twice[0]]]) {
     expect(applyTreeOp(disk, inG), JSON.stringify(disk)).toBe(disk);
   }
-  // The two in the other order: still the one in G.
-  expect(applyTreeOp([twice[1], twice[0]], inG)).toEqual([group("G", 2, []), file("A.md")]);
-  // The groups in the other order: still the one that holds B.
-  expect(applyTreeOp(twin().reverse(), { op: "drop", item: refOf(twin(), "G", 1) })).toEqual([twin()[0]]);
   // An entry there is one of is found wherever it was put.
   expect(applyTreeOp([group("H", 3, [file("A.md")])], { op: "title", item: refOf([file("A.md")], "A.md"), title: "T" })).toEqual([group("H", 3, [file("A.md", 1, { title: "T" })])]);
+});
+
+test("a move among alike siblings, replayed, moves no other (S1208 TG r2)", () => {
+  const a = () => file("A.md"), b = file("B.md", 2), c = file("C.md", 3);
+  const items = [a(), b, a(), c];
+  const op: BookmarkTreeOp = { op: "place", item: refOf(items, "A.md", 0), into: null, before: null };
+  const once = applyBookmarkOps(items, [op]);
+  expect(shape(once)).toEqual(["B.md", "A.md", "C.md", "A.md"]);
+  expect(applyBookmarkOps(once, [op])).toEqual(once);
+  // The second one is moved when that is the one meant.
+  expect(shape(applyTreeOp(items, { op: "place", item: refOf(items, "A.md", 1), into: null, before: refOf(items, "B.md") }))).toEqual(["A.md", "A.md", "B.md", "C.md"]);
+});
+
+test("groups that are alike but for what they hold, swapped before the save: nothing goes from the other one", () => {
+  const twin = (...names: string[]) => group("G", 2, names.map((n) => file(n)));
+  const seen = [twin("A.md", "B.md"), twin("A.md", "C.md")];
+  const op: BookmarkTreeOp = { op: "drop", item: refOf(seen, "A.md", 0) };
+  expect(shape(applyTreeOp(seen, op))).toEqual([{ G: ["B.md"] }, { G: ["A.md", "C.md"] }]);
+  const swapped = [...seen].reverse();
+  expect(applyTreeOp(swapped, op)).toBe(swapped);
+  // Alike all through: only the one meant, and once.
+  const same = [twin("A.md"), twin("A.md")];
+  const move: BookmarkTreeOp = { op: "place", item: refOf(same, "A.md", 0), into: null, before: null };
+  const once = applyTreeOp(same, move);
+  expect(shape(once)).toEqual([{ G: [] }, { G: ["A.md"] }, "A.md"]);
+  expect(applyTreeOp(once, move)).toBe(once);
+});
+
+test("two entries that differ in their title only are not taken for each other after a rename", () => {
+  const items = [file("P.md", 1, { title: "one" }), file("P.md", 1, { title: "two" })];
+  const first: BookmarkTreeOp = { op: "title", item: refOf(items, "two"), title: "three" };
+  const then: BookmarkTreeOp = { op: "title", item: refOf(applyTreeOp(items, first), "one"), title: "two" };
+  const once = applyBookmarkOps(items, [first, then]);
+  expect(shape(once)).toEqual(["two", "three"]);
+  expect(applyBookmarkOps(once, [first, then])).toEqual(once);
+});
+
+test("every move, removal and rename in lists full of alike entries: replaying it changes nothing more, and no move loses an entry", () => {
+  const a = () => file("A.md"), b = file("B.md", 2);
+  const lists: Item[][] = [
+    [a(), b, a(), file("C.md", 3)],
+    [a(), a(), a()],
+    [group("G", 2, [a(), b]), group("G", 2, [a(), file("C.md", 3)]), a()],
+    [group("G", 2, [a()]), group("G", 2, [a()]), group("H", 3, [group("G", 2, [a()])])],
+    LIST,
+  ];
+  let done = 0;
+  for (const items of lists) {
+    const refs: BookmarkRef[] = [];
+    walkBookmarks(items, (_, ref) => refs.push(ref));
+    const size = (list: unknown[]) => { let n = 0; walkBookmarks(list, () => n++); return n; };
+    const ops: BookmarkTreeOp[] = refs.flatMap((item) => [
+      { op: "drop", item }, { op: "title", item, title: "T" },
+      ...[null, ...refs].flatMap((into) => [null, ...refs].map((before) => ({ op: "place", item, into, before }) as BookmarkTreeOp)),
+    ] as BookmarkTreeOp[]);
+    for (const op of ops) {
+      const once = applyTreeOp(items, op);
+      if (once !== items) done++;
+      if (op.op !== "drop") expect(size(once)).toBe(size(items));
+      // As it is in the file: read back, not the same objects.
+      const disk = JSON.parse(JSON.stringify(once)) as unknown[];
+      expect(applyTreeOp(disk, op), `${JSON.stringify(items)} ${JSON.stringify(op)}`).toEqual(disk);
+    }
+  }
+  expect(done).toBeGreaterThan(200);
+});
+
+test("a move before an entry that went, or went elsewhere: what is in the group already stays where it is", () => {
+  const seen = [file("A.md"), file("B.md", 2), file("C.md", 3), group("G", 4, [])];
+  const first: BookmarkTreeOp = { op: "place", item: refOf(seen, "C.md"), into: null, before: refOf(seen, "B.md") };
+  const moved = applyTreeOp(seen, first);
+  expect(shape(moved)).toEqual(["A.md", "C.md", "B.md", { G: [] }]);
+  for (const then of [{ op: "drop", item: refOf(moved, "B.md") }, { op: "place", item: refOf(moved, "B.md"), into: refOf(moved, "G"), before: null }] as BookmarkTreeOp[]) {
+    const once = applyBookmarkOps(seen, [first, then]);
+    expect(applyBookmarkOps(once, [first, then])).toEqual(once);
+  }
+  // Into another group it still goes, at the end.
+  const into: BookmarkTreeOp = { op: "place", item: refOf(LIST, "A.md"), into: refOf(LIST, "Work"), before: refOf(LIST, "B.md") };
+  expect(shape(applyTreeOp([LIST[0], group("Work", 2, [file("Z.md", 30)])], into))).toEqual([{ Work: ["Z.md", "A.md"] }]);
+});
+
+test("a new group, named at once, is made once however often that is replayed (S1208 TG r2)", () => {
+  const make: BookmarkTreeOp = { op: "insert", item: { type: "group", ctime: 50, items: [], title: "New group" }, into: null };
+  const made = applyTreeOp(LIST, make);
+  const name: BookmarkTreeOp = { op: "title", item: refOf(made, "New group"), title: "Reading" };
+  const named = applyTreeOp(made, name);
+  const fill: BookmarkTreeOp = { op: "place", item: refOf(named, "A.md"), into: refOf(named, "Reading"), before: null };
+  for (const ops of [[make, name], [make, name, fill]]) {
+    const once = applyBookmarkOps(LIST, ops);
+    expect(applyBookmarkOps(once, ops)).toEqual(once);
+  }
+  // Filled, renamed and moved into another group by then: still that group.
+  const full = [group("Work", 2, [group("Reading list", 50, [file("X.md", 60), { type: "plugin-thing" }])])];
+  expect(applyBookmarkOps(full, [make, name])).toEqual(full);
+  // Made in a group, and renamed on its own.
+  const within: BookmarkTreeOp = { ...make, into: refOf(LIST, "Work") };
+  const inWork = applyTreeOp(LIST, within);
+  const both = [within, { op: "title", item: refOf(inWork, "New group"), title: "Reading" } as BookmarkTreeOp];
+  const once = applyBookmarkOps(LIST, both);
+  expect(shape(once)).toEqual(["A.md", { Work: ["B.md", "C.md#Tasks", { Deep: ["D.md"] }, { Reading: [] }] }, "tag:#x"]);
+  expect(applyBookmarkOps(once, both)).toEqual(once);
+  // Another group, called the same, is another group.
+  expect(applyTreeOp([group("New group", 49, [])], make)).toHaveLength(2);
 });
 
 test("where a drop on a row goes", () => {

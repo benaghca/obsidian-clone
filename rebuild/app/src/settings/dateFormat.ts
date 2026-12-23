@@ -119,12 +119,54 @@ const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 const patterns = new Map<string, { parse(name: string): number | null }>();
 
 /**
- * A pattern matching names written in a format, with the date parts
- * captured, for telling daily notes apart and putting them in order. A name
- * is that day's only if every date part agrees with it: the year in
- * `YYYY/MM/YYYY-MM-DD` both times, the weekday, the week number. The day is
- * a time stamp's (X, x), here where this is run, when the format has one;
- * else the day of the year's (DDDD); else the month's and the day's.
+ * How a token is written: its text, and the fewest and most characters. Padded
+ * tokens have all their digits, and a time is a time of day, or the digits of
+ * a date and a time without a gap could be shared out in more ways than the
+ * format can write. Where the format pads nothing, one leading zero is read too.
+ */
+function tokenText(tok: string): [pattern: string, min: number, max: number] {
+  const names = (all: string[], length?: number): [string, number, number] => [all.map((n) => n.slice(0, length)).join("|"), length ?? 3, length ?? 9];
+  if (tok[0] === "S") return [`\\d{${tok.length}}`, tok.length, tok.length];
+  if (YEAR_TOKEN.test(tok) || tok === "GGGG" || tok === "gggg") return ["\\d{4}", 4, 4];
+  if (tok.length > 1 && tok.endsWith("o")) return ["\\d{1,3}(?:st|nd|rd|th)", 3, 5];
+  switch (tok) {
+    // Up to the year 2286. A digit more would be the time's or the date's beside it.
+    case "X": return ["-?(?:0|[1-9]\\d{0,9})", 1, 11];
+    case "x": return ["-?(?:0|[1-9]\\d{0,12})", 1, 14];
+    case "MMMM": return names(MONTHS);
+    case "MMM": return names(MONTHS, 3);
+    case "dddd": return names(DAYS);
+    case "ddd": case "dd": return names(DAYS, tok.length);
+    case "DDDD": return ["\\d{3}", 3, 3];
+    case "DDD": return ["\\d{1,3}", 1, 3];
+    case "HH": return ["[01]\\d|2[0-3]", 2, 2];
+    case "H": return ["[01]?\\d|2[0-3]", 1, 2];
+    case "kk": return ["0[1-9]|1\\d|2[0-4]", 2, 2];
+    case "k": return ["0?[1-9]|1\\d|2[0-4]", 1, 2];
+    case "hh": return ["0[1-9]|1[0-2]", 2, 2];
+    case "h": return ["0?[1-9]|1[0-2]", 1, 2];
+    case "mm": case "ss": return ["[0-5]\\d", 2, 2];
+    case "m": case "s": return ["[0-5]?\\d", 1, 2];
+    case "A": case "a": return ["AM|PM|am|pm", 2, 2];
+    case "Z": case "ZZ": return ["[+-]\\d\\d:?\\d\\d", 5, 6];
+    default: return tok.length === 2 ? ["\\d{2}", 2, 2] : ["\\d{1,2}", 1, 2];
+  }
+}
+
+/** So many ways to share out one name's characters, and it is given up: only a format of many short tokens in a row gets there. */
+const MOST_READINGS = 5000;
+
+/**
+ * Reads names written in a format, for telling daily notes apart and putting
+ * them in order. A name is that day's only if every date part agrees with it:
+ * the year in `YYYY/MM/YYYY-MM-DD` both times, the weekday, the week number.
+ * The day is a time stamp's (X, x), here where this is run, when the format
+ * has one; else the day of the year's (DDDD); else the month's and the day's.
+ *
+ * A format without gaps (`YYYY-DDDHmm`) can be read in more than one way. Every
+ * way is looked at, and those the format would write itself count before those
+ * with a leading zero or another time zone's hour. When they still name
+ * different days, the name is no day's: a note must not stand in for another's.
  */
 export function dateNamePattern(format: string): { parse(name: string): number | null } {
   let pattern = patterns.get(format);
@@ -137,43 +179,30 @@ export function dateNamePattern(format: string): { parse(name: string): number |
 
 function buildPattern(written: string): { parse(name: string): number | null } {
   const format = expand(written);
-  // The date tokens in the order they are captured. Literals and times are not captured.
+  // The tokens in order, and the format's pieces: a token's place among them, or text kept as it is.
   const tokens: string[] = [];
-  let src = "";
+  const pieces: (string | number)[] = [];
   let last = 0;
-  let timed = false;
   for (const m of format.matchAll(TOKENS)) {
-    src += escape(format.slice(last, m.index));
+    if (m.index! > last) pieces.push(format.slice(last, m.index));
     last = m.index! + m[0].length;
-    const tok = m[0];
-    if (m[1] !== undefined) {
-      src += escape(m[1]);
-      continue;
-    }
-    if (TIME_TOKEN.test(tok)) {
-      timed = true;
-      src += tok === "A" || tok === "a" ? "(?:AM|PM|am|pm)" : tok[0] === "Z" ? "[+-]\\d\\d:?\\d\\d" : tok[0] === "S" ? "\\d+" : "\\d{1,2}";
-      continue;
-    }
-    tokens.push(tok);
-    if (STAMP.test(tok)) src += "(-?\\d+)";
-    else if (YEAR_TOKEN.test(tok) || tok === "GGGG" || tok === "gggg") src += "(\\d{4})";
-    else if (tok === "MMMM" || tok === "MMM") src += `(${MONTHS.map((n) => (tok === "MMM" ? n.slice(0, 3) : n)).join("|")})`;
-    else if (tok.endsWith("o")) src += "(\\d{1,3}(?:st|nd|rd|th))";
-    else if (tok === "DDDD") src += "(\\d{3})";
-    else if (tok === "DDD") src += "(\\d{1,3})";
-    else if (tok === "dddd" || tok === "ddd" || tok === "dd") src += `(${DAYS.map((n) => (tok === "dddd" ? n : n.slice(0, tok.length))).join("|")})`;
-    else if (tok.length === 2) src += "(\\d{2})";
-    else src += "(\\d{1,2})";
+    if (m[1] !== undefined) pieces.push(m[1]);
+    else pieces.push(tokens.push(m[0]) - 1);
   }
-  src += escape(format.slice(last));
-  const regex = new RegExp(`^${src}$`);
-  const yearAt = tokens.findIndex((t) => YEAR_TOKEN.test(t));
-  const monthAt = tokens.findIndex((t) => t === "MM" || t === "M" || t === "Mo" || t === "MMMM" || t === "MMM");
-  const dayAt = tokens.findIndex((t) => t === "DD" || t === "D" || t === "Do");
+  if (last < format.length) pieces.push(format.slice(last));
+  const texts = tokens.map(tokenText);
+  // Most names among a vault's are no daily notes: one look at the whole says so.
+  const whole = new RegExp(`^${pieces.map((p) => (typeof p === "string" ? escape(p) : `(?:${texts[p][0]})`)).join("")}$`);
+  const single = texts.map(([pattern]) => new RegExp(`^(?:${pattern})$`));
+
+  const at = (is: RegExp) => tokens.findIndex((t) => is.test(t));
+  const yearAt = at(YEAR_TOKEN);
+  const monthAt = at(/^M(?:M|o|MM|MMM)?$/);
+  const dayAt = at(/^D[Do]?$/);
   const monthNumber = /^M(?:M|o)?$/.test(tokens[monthAt] ?? "");
-  const yearDayAt = tokens.findIndex((t) => t.startsWith("DDD"));
-  const stampAt = tokens.findIndex((t) => STAMP.test(t));
+  const yearDayAt = at(/^DDD/);
+  const stampAt = at(STAMP);
+  const timed = at(TIME_TOKEN) >= 0;
   // A month's note with a time in its name is not the first of the month's. (Without a time its one path is found as it is.)
   if (stampAt < 0 && (yearAt < 0 || (timed && yearDayAt < 0 && (monthAt < 0 || dayAt < 0)))) return { parse: () => null };
   // What else has to agree with the day: a repeat of the year, month or day
@@ -183,35 +212,76 @@ function buildPattern(written: string): { parse(name: string): number | null } {
   // Do's suffix must match. M, D, W and w are compared in partAgrees.
   const checks: [at: number, same: number][] = [];
   tokens.forEach((tok, i) => {
+    if (TIME_TOKEN.test(tok)) return;
     const first = tokens.indexOf(tok);
     const byMonth = stampAt < 0 && yearDayAt < 0;
     if (i === (stampAt < 0 ? yearAt : stampAt) || (byMonth && ((i === monthAt && tok !== "M" && tok !== "Mo") || (i === dayAt && tok === "DD")))) return;
     checks.push([i, first < i && (first === yearAt || first === monthAt || first === dayAt) ? first : -1]);
   });
+
   return {
     parse(name) {
-      const m = regex.exec(name);
-      if (!m) return null;
-      const date = stampAt >= 0 ? stampDay(m[stampAt + 1], tokens[stampAt]) : namedDay(m);
-      if (!date) return null;
-      // Every other date part as that day writes it ("2026/09/2026-10-03" is not 3 October).
-      for (const [i, same] of checks) {
-        const tok = tokens[i];
-        if (STAMP.test(tok) ? stampDay(m[i + 1], tok)?.getTime() !== date.getTime() : !partAgrees(m[i + 1], same < 0 ? formatToken(date, tok) : m[same + 1], tok)) return null;
-      }
-      return date.getTime();
+      if (!whole.test(name)) return null;
+      const exact = new Set<number>(), near = new Set<number>();
+      let left = MOST_READINGS;
+      const got: string[] = [];
+      const read = (piece: number, from: number) => {
+        if (--left < 0) return;
+        if (piece === pieces.length) {
+          const day = from === name.length ? dayOf(got) : null;
+          if (day) (formatDate(momentOf(got, day), written) === name ? exact : near).add(day.getTime());
+          return;
+        }
+        const p = pieces[piece];
+        if (typeof p === "string") {
+          if (name.startsWith(p, from)) read(piece + 1, from + p.length);
+          return;
+        }
+        for (let n = texts[p][1]; n <= texts[p][2] && from + n <= name.length; n++) {
+          got[p] = name.slice(from, from + n);
+          if (single[p].test(got[p])) read(piece + 1, from + n);
+        }
+      };
+      read(0, 0);
+      const days = exact.size ? exact : near;
+      return left < 0 || days.size !== 1 ? null : [...days][0];
     },
   };
 
-  function namedDay(m: RegExpExecArray): Date | null {
-    const y = Number(m[yearAt + 1]);
-    const mo = monthAt < 0 || yearDayAt >= 0 ? 0 : monthNumber ? parseInt(m[monthAt + 1], 10) - 1 : MONTHS.findIndex((n) => n.startsWith(m[monthAt + 1]));
-    const d = yearDayAt >= 0 ? parseInt(m[yearDayAt + 1], 10) : dayAt < 0 ? 1 : parseInt(m[dayAt + 1], 10);
+  /** The day one reading names, or null when its parts do not agree. */
+  function dayOf(got: string[]): Date | null {
+    const date = stampAt >= 0 ? stampDay(got[stampAt], tokens[stampAt]) : namedDay(got);
+    if (!date) return null;
+    // Every other date part as that day writes it ("2026/09/2026-10-03" is not 3 October).
+    for (const [i, same] of checks) {
+      const tok = tokens[i];
+      if (STAMP.test(tok) ? stampDay(got[i], tok)?.getTime() !== date.getTime() : !partAgrees(got[i], same < 0 ? formatToken(date, tok) : got[same], tok)) return null;
+    }
+    return date;
+  }
+
+  function namedDay(got: string[]): Date | null {
+    const y = Number(got[yearAt]);
+    const mo = monthAt < 0 || yearDayAt >= 0 ? 0 : monthNumber ? parseInt(got[monthAt], 10) - 1 : MONTHS.findIndex((n) => n.startsWith(got[monthAt]));
+    const d = yearDayAt >= 0 ? parseInt(got[yearDayAt], 10) : dayAt < 0 ? 1 : parseInt(got[dayAt], 10);
     // Date rolls 2026-02-29 to 1 March and 2026-13-40 into 2027. A daily
     // note name has to be that calendar day, or it is not one.
     const date = new Date(y, mo, d);
     if (date.getFullYear() !== y || (yearDayAt < 0 && (date.getMonth() !== mo || date.getDate() !== d))) return null;
     return date;
+  }
+
+  /** The moment on `day` one reading names: written out again, it is the name only if the format could have written that. */
+  function momentOf(got: string[], day: Date): Date {
+    const value = (is: RegExp) => { const i = at(is); return i < 0 ? null : got[i]; };
+    const fraction = tokens.reduce((most, t, i) => (t[0] === "S" && got[i].length > most.length ? got[i] : most), "");
+    const ms = Number(fraction.slice(0, 3).padEnd(3, "0"));
+    const x = value(/^x$/), seconds = value(/^X$/);
+    if (x !== null) return new Date(Number(x));
+    if (seconds !== null) return new Date(Number(seconds) * 1000 + ms);
+    const h12 = value(/^hh?$/);
+    const hour = value(/^HH?$/) ?? value(/^kk?$/) ?? (h12 === null ? 0 : (Number(h12) % 12) + (/^p/i.test(value(/^[Aa]$/) ?? "") ? 12 : 0));
+    return new Date(day.getFullYear(), day.getMonth(), day.getDate(), Number(hour) % 24, Number(value(/^mm?$/) ?? 0), Number(value(/^ss?$/) ?? 0), ms);
   }
 }
 

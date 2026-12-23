@@ -260,3 +260,70 @@ test("the day of the year beside a month, a quarter or a day of the month", () =
   expect(dateNamePattern("YYYY/MM/YYYY-DDDD").parse("2026/01/2026-366")).toBeNull();
   expect(dateNamePattern("YYYY/MM/YYYY-DDDD").parse("2026/12/2026-000")).toBeNull();
 });
+
+const midnightOf = (t: Date) => new Date(t.getFullYear(), t.getMonth(), t.getDate()).getTime();
+
+test("a date and a time written without a gap: each day finds its own note at any time, and no other day's (S1208 TG r2)", () => {
+  // 12 January at 12:34 was read as day 121 (1 May), 23:4.
+  expect(dailyNotePath(new Date(2026, 0, 12, 12, 34), { folder: "", format: "YYYY-DDDHHmm" })).toBe("2026-121234.md");
+  const times = [[0, 0, 0, 0], [1, 2, 3, 4], [9, 5, 9, 70], [12, 34, 56, 789], [21, 10, 11, 100], [23, 59, 59, 999]];
+  const days = [[2026, 0, 1], [2026, 0, 12], [2026, 3, 30], [2026, 4, 1], [2026, 9, 3], [2026, 11, 31]];
+  for (const format of ["YYYY-DDDHHmm", "XHHmm", "XSSS", "xSSS", "YYYYDDDHHmmss", "YYYY-DDDHHmmssSSS", "YYYY-MM-DHHmm", "YYYY/MM/DkkmmSS", "YYYY-MM-DhhmmA", "DDDYYYYHHmm", "HHmmDDD-YYYY", "HHDo MMM YYYY", "YYYY-DDDSSS", "XHHmmssSSS", "XH", "XHmm", "XHmmss", "HmmX", "YYYY-DDDDHmm", "YYYYMMDDHms", "YYYY-MM-DD[1]Hmm", "XZZ", "YYYY-DDDX", "Xx"]) {
+    const daily = { folder: "Daily", format };
+    for (const time of times) {
+      const at = days.map(([y, m, day]) => new Date(y, m, day, ...(time as [number, number, number, number])));
+      const paths = at.map((t) => dailyNotePath(t, daily));
+      expect(dailyNoteList([...paths].reverse(), daily), `${format} ${time}`).toEqual(at.map((t, i) => ({ path: paths[i], time: midnightOf(t) })));
+      at.forEach((t, i) => {
+        const later = new Date(t.getFullYear(), t.getMonth(), t.getDate(), 17, 48, 27, 333);
+        expect(existingDailyNote(paths, later, daily), `${format} ${time}`).toBe(paths[i]);
+        // Without its own note, no other's stands in for it.
+        expect(existingDailyNote(paths.filter((_, j) => j !== i), later, daily), `${format} ${time}`).toBeNull();
+        expect(adjacentDailyNote(dailyNoteList(paths, daily), paths[i], 1)).toBe(paths[i + 1] ?? null);
+        expect(adjacentDailyNote(dailyNoteList(paths, daily), paths[i], -1)).toBe(paths[i - 1] ?? null);
+      });
+    }
+  }
+});
+
+test("a name two days could have written is no day's note; none is ever read as a day that did not write it", () => {
+  // 12 January 1:34, or 1 January 21:34.
+  expect(dateNamePattern("YYYY-DDDHmm").parse("2026-12134")).toBeNull();
+  // 11 January, or 1 November.
+  expect(dateNamePattern("YYYY-MD").parse("2026-111")).toBeNull();
+  expect(dateNamePattern("YYYY-MD").parse("2026-131")).toBe(new Date(2026, 0, 31).getTime());
+  // 5 October writes this; 5 January only with a zero Grove would not write.
+  expect(dateNamePattern("YYYYMD").parse("2026105")).toBe(new Date(2026, 9, 5).getTime());
+  const formats = ["YYYY-DDDHmm", "YYYY-DDDH", "YYYYMDHHmm", "YYYYMDHm", "YYYY-MMDHm", "YYYYDDDkms", "HDDDYYYY", "YYYY-DDDhmm", "XHms", "Xms", "xs", "YYYY-MDDD", "DMYYYY", "YYYYWMD", "YYYYDDDS", "YYYY-MM-DDdH", "XS", "mXs"];
+  for (const format of formats) {
+    let read = 0;
+    for (let i = 0; i < 400; i++) {
+      const t = new Date(2026, 0, 1 + ((i * 37) % 365), (i * 7) % 24, (i * 13) % 60, (i * 29) % 60, (i * 131) % 1000);
+      const time = dateNamePattern(format).parse(formatDate(t, format));
+      if (time !== null) read++;
+      expect(time === null || time === midnightOf(t), `${format} ${formatDate(t, format)}`).toBe(true);
+    }
+    expect(read, format).toBeGreaterThan(0);
+  }
+});
+
+test("a time in a daily note's name has the digits its format writes, and is a time of day", () => {
+  const parse = (format: string, name: string) => dateNamePattern(format).parse(name);
+  const day = new Date(2026, 9, 3).getTime();
+  for (const [format, good, bad] of [
+    ["YYYY-MM-DD HHmm", ["0915", "2359", "0000"], ["915", "2460", "2400", "99", "09155"]],
+    ["YYYY-MM-DD kkmm", ["2400", "0100"], ["0000", "2500"]],
+    ["YYYY-MM-DD hhmm A", ["1205 PM", "0105 AM"], ["0005 AM", "1305 PM", "105 AM"]],
+    ["YYYY-MM-DD ss", ["09"], ["9", "60"]],
+    ["YYYY-MM-DD SSS", ["070"], ["70", "0700"]],
+    ["YYYY-MM-DD S", ["7"], ["70"]],
+    // One leading zero is still read where the format writes none, as for M and D.
+    ["YYYY-MM-DD H.mm", ["9.15", "09.15", "21.15"], ["009.15", "24.15"]],
+  ] as [string, string[], string[]][]) {
+    for (const time of good) expect(parse(format, `2026-10-03 ${time}`), `${format} ${time}`).toBe(day);
+    for (const time of bad) expect(parse(format, `2026-10-03 ${time}`), `${format} ${time}`).toBeNull();
+  }
+  // Made in another time zone: the stamp's hour is not the one beside it, and the day still is that day.
+  const noon = new Date(2026, 9, 3, 12);
+  expect(parse("YYYY-MM-DD HHmm X", `2026-10-03 0915 ${formatDate(noon, "X")}`)).toBe(day);
+});

@@ -155,9 +155,14 @@ export class Bookmarks {
 
   /** Bookmark a heading or a search, or make a group, at the end of `into`. */
   add(item: Item, into: BookmarkRef | null = null) {
+    // When it was made is what tells a group from the others (bookmarkTree.ts): no two have the same.
+    const taken = new Set<unknown>();
+    walkBookmarks(settings.bookmarks, (it) => taken.add(it.ctime));
+    let ctime = Date.now();
+    while (taken.has(ctime)) ctime++;
     // The time first, as Obsidian writes it.
     const { type, ...rest } = item;
-    this.edit({ op: "insert", item: { type, ctime: Date.now(), ...rest }, into });
+    this.edit({ op: "insert", item: { type, ctime, ...rest }, into });
   }
 
   has(path: string | null): boolean {

@@ -120,3 +120,42 @@ start. It now takes on the list as it was written (`store.ts`, `adoptBookmarks`)
 
 ## Net change with r1
 App source without tests, against cf9a999f: +1219 −145 over 34 files, of which Rust +130 −14 over 3 (none of it from r1).
+
+# Review r2 (`FIX_TG_r2.md`, `REVIEW_TG_r2.md`)
+
+All three findings held up, and all are fixed. No Rust file changed.
+
+| # | What was wrong | Now |
+|---|---|---|
+| 1 | `YYYY-DDDHHmm` on 12 January at 12:34 writes `2026-121234`, which was read as 1 May, 23:4. `XHHmm` and `XSSS` lost the stamp's boundary the same way | `dateFormat.ts` no longer trusts one greedy match. A padded time and a fraction have exactly the digits their token writes, an hour is an hour, a stamp ends in 2286. Every way to share out the characters is then read; those the format would write itself count first, then those with a leading zero or another time zone's hour. If two days are left, the name is no day's note |
+| 2 | Of `[A, B, A, C]` with alike A's, a replayed move moved the other A; with two groups alike but for what they hold, swapped on disk, a removal took A from the wrong one | An entry with others of its kind is found only while the whole list is as it was when the edit was made (`BookmarkRef.whole`); otherwise the edit does nothing. This replaces r1's group path and counts. "Its kind" leaves the title out, so a rename can't make one pass for the other |
+| 3 | "New group" named at once was made a second time by a replay | A group is known by when it was made, whatever it is called, holds or is in by then. `Bookmarks.add` gives no two entries the same moment |
+
+One more of the same kind, found by a test that replays every possible edit of five small lists: a move before an entry that is no longer there
+put what was already in that group at its end. It now stays where it is.
+
+## Known limits of r2
+- **A format that writes the same name for two days** (`YYYY-DDDHmm`: 12 January 1:34 and 1 January 21:34; `YYYY-MD`: 11 January and 1 November)
+  can't be told apart by any reader. Such a name gets no dot and no previous/next. If today's name is taken by the other day's file, that file is
+  what opens: there is only one place for both.
+- **An edit of an entry that has an exact twin** is dropped when anything else in `bookmarks.json` changed before the save; the view then changes back.
+  Entries without a twin are not affected, and Grove makes no twins itself.
+- **A replay on a list that went on changing** can still change the order: something moved to a group's end goes to the end again, after
+  what was added behind it since. Nothing is lost or doubled.
+- **A time written with fewer digits than its format** (`2026-10-03 915` for `HHmm`) is no day's note any more. Grove and Obsidian never write it.
+
+## Tests of r2
+All through gheavy, on the committed sources.
+- **10 new unit tests and one changed.** On b9c9e5cf's sources all eleven fail; its other 65 tests in the three files pass. They cover: 23 formats
+  without gaps at 6 times on 6 days each (the own note found at another time, no other day's, the calendar's list, previous and next); 18
+  formats that can be ambiguous, 400 moments each, never read as another day; the reviewer's lists for 2 and 3; and the edits of a new group
+  written again after a crash through the real store. That last one stops on b9c9e5cf at two groups made in the same moment, before its replay;
+  the replay itself is seen failing there in `bookmarkTree.test.ts`.
+- **The changed one** (r1's, on alike entries): two alike entries, or groups, that changed places on disk were still told apart. Now neither is changed.
+- `tsc`: pass. `vitest`: 2431 of 2431. `dateFormat.test.ts` also passes in UTC, Sao Paulo, New York, Kolkata, Auckland and London time.
+- `test-s1208-tg` (67 checks, two of them new: dragging one of two alike entries), `test-settings-import`, `test-calendar`, `test-daily-notes`,
+  `test-obsidian-vault` and `audit:offline`: pass.
+- **Not run again:** the rest of the `npm test` list and the real app (last on 62e1d536), and `cargo test`, as no Rust file changed.
+
+## Net change with r2
+App source without tests, against cf9a999f: +1324 −174 over 34 files; r2 alone, against b9c9e5cf, +159 −83 over 3.
