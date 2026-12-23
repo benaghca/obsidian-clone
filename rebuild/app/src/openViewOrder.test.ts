@@ -301,6 +301,8 @@ test("history into an unloaded base note waits to present it", async () => {
     return { doc: { toString: () => docs.get(path)! } };
   });
   host.editors.shows = () => true;
+  host.editors.scrollTop = () => 0;
+  host.editors.scrollTo = () => {};
   host.editors.viewOf = () => ({ state: { doc: { length: 0 }, selection: { main: { anchor: 0, head: 0 } } }, focus() {}, dispatch() {} });
   const traveling = Workspace.prototype.travel.call(host as never, -1);
   expect(group.active.path).toBe("Welcome.md");

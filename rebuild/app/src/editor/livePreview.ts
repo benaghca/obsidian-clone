@@ -137,15 +137,9 @@ class CodeFlairWidget extends WidgetType {
         el.setAttribute("aria-label", "Copy");
       }, 1000);
     };
-    el.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      if (e.button === 0) copy();
-    });
-    el.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" && e.key !== " ") return;
-      e.preventDefault();
-      copy();
-    });
+    // The press keeps the caret; the click is the browser's own, so Space and Enter work on the button too.
+    el.addEventListener("mousedown", (e) => e.preventDefault());
+    el.addEventListener("click", copy);
     return el;
   }
 }

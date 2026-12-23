@@ -44,6 +44,9 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   await click('.copy-code-button', 'right');
   check(await run(() => window.copied.length) === 1, 'a right click copies nothing');
   await press('Escape');
+  await run(() => document.querySelector('.copy-code-button').focus());
+  await press(' ');
+  check(await wait(() => run(() => window.copied.length === 2), 1000), 'Space on the focused button copies too');
   await mode('live');
 
   // ---- 3. A table link with an alias.

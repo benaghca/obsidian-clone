@@ -18,7 +18,16 @@ No file of SY, SX, RY, TB or TC was edited. No new crates or packages, and no Ru
 
 ## Tests
 
-@@TESTS@@
+- **New tests, old code and new.** `scripts/test-s1208-td.mjs` (added to `npm test`): 23 of its checks fail on 67f3a800, and all pass here. The two Row height checks could not run on the old code, which does not open that base. The check that Space presses the Copy button was added later and was not run on the old code. In the six unit test files the round added to or changed, 43 tests fail on 67f3a800 and none here.
+- **Changed expectations.** `if` with two arguments, `list()` of a list, and block scalars in a base now follow Obsidian's documentation, so `cinderCorpus`, `functions`, `expression` and `model` tests say so. The stub editor in `openViewOrder.test.ts` has the new scroll methods.
+- **Full `npm test`, once, step by step past failures: 127 of 134 steps passed.** Three of the seven failures came from this round and are fixed:
+  - `test-s1208-sb`: the Copy button took Space itself and cancelled the button's own click. It now uses the click.
+  - `test-table-links`: the test replaces `index.notes`, which the moved `aliases()` went past. The app was not affected.
+  - `openViewOrder.test.ts`: the stub above.
+- **After those fixes:** `tsc` is clean, all 2383 unit tests pass, and so do the 25 browser tests that touch copying, aliases or properties, those two and this round's included. The other steps were not run again. Copying was checked again in the real app, in both views.
+- **The other four fail the same way on 67f3a800:** `test-r27a` (status bar), `test-r27g` (pills), `test-math` (KaTeX fonts with a linked `node_modules`), `test-canvas-notes` (bare `@codemirror/state`). Run past the failure, the first three have that one failed check and the same number of passes on both; `test-canvas-notes` stops at the same place on both.
+
+**Net change:** source without tests, 31 files, +436/−95 (net +341).
 
 ## Known gaps
 
