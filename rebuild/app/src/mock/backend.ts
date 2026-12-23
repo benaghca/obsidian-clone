@@ -75,8 +75,9 @@ let mockGrant = 0;
 
 /** Hand files over, as a paste or a drop on the window does. */
 export function mockHand(paths: string[]): Handed {
-  mockGrants.set(++mockGrant, [...paths]);
-  return { grant: mockGrant, paths: [...paths] };
+  const each = [...new Set(paths)];
+  mockGrants.set(++mockGrant, [...each]);
+  return { grant: mockGrant, paths: each };
 }
 
 /** Arm `clipboard_files` and `read_outside_file`, each answering after `delay` ms (S1208 TE). */

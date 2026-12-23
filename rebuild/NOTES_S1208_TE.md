@@ -16,10 +16,10 @@ A day in the real Tauri app, built from local main b0678776, weighted on vaults,
 
 ### Files from outside the vault
 - **`src-tauri/src/outside.rs` (new):** two commands.
-  - `clipboard_files` reads the clipboard's `text/uri-list` with `wl-paste` or `xclip`, as the image paste already did, and returns the local files in it.
+  - `clipboard_files` returns the local files that were on the clipboard when the paste key was pressed ("Review r2 fixes").
   - `read_outside_file` returns one file's bytes, at most 20 MB.
   - The page can read only what was pasted or dropped on its own window, each file once ("Review r1 fixes").
-- **`src-tauri/src/lockdown.rs`:** a window's drop event lets its page read the dropped files, and tells it so; paste keys are noted.
+- **`src-tauri/src/lockdown.rs`:** a window's drop event lets its page read the dropped files, and tells it so; a paste key asks the clipboard for its file list.
 - **`src/editor/outsideFiles.ts` (new):** turns those into the `File` objects a browser would have given, and handles the drop event. The drop position comes from the page's own `dragover`, so it is right at any scale or zoom.
 - **`src/editor/clipboard.ts`:** a uri-list paste goes there, a uri-list drag is accepted, and an image that comes with only an HTML `<img>` is saved.
 - **`src/editor/heldRange.ts` (new):** the place of a paste follows edits made while its files are read.
@@ -78,7 +78,7 @@ See "Logged, not fixed" in the findings. The largest is that file drops and past
 - **Per operation:** each paste or drop is a grant with an id. An overlapping one leaves it alone.
 - **Once:** a file leaves its grant when it is read, whether or not the read works. An empty grant is gone.
 - **Bounded:** 16 grants a window. One that nothing was read from for 5 minutes lapses. Another window's grant is refused, and a closed window's are dropped.
-- **A paste needs a paste key:** GTK sees the key press in the window before the page does, and script cannot make one. Each press is good for one paste, within 2 seconds. Without it `clipboard_files` returns nothing and does not read the clipboard.
+- **A paste needs a paste key:** GTK sees the key press in the window before the page does, and script cannot make one. Each press is good for one paste, within 2 seconds. Without it `clipboard_files` returns nothing. (What the press hands over changed in r2, below.)
 - **A drop is the window system's word.** The backend makes the grant and sends it to that window (`outside-drop`).
 
 There is no confirmation dialog. One was built for the context menu's Paste, and removed: in the real app WebKitGTK refuses that command, so it never got as far as asking (see the findings).
@@ -123,3 +123,48 @@ Two vaults whose short labels would still be the same show their full folder.
 - The rest of `npm test` was not run again after the review.
 
 Size against b0678776, under `rebuild/app`: source +924/-89 (Rust unit tests included), page tests and mock +566/-7, generated permissions +22.
+
+## Review r2 fixes
+
+### 1. A paste key could hand over a later copy
+The clipboard was read when the page asked, up to 2 seconds after the key. Now the key press itself asks the clipboard's owner for the file list (`watch_paste_keys` in `lockdown.rs`), and `clipboard_files` returns only that answer. A later copy cannot change it.
+- A key pressed with no file list on the clipboard (plain text) hands over nothing, whatever is copied next.
+- The page waits up to 10 seconds for an owner that is slow to answer.
+- `clipboard.rs` no longer reads file lists with `wl-paste` or `xclip`; that code is gone.
+
+### 2. A file replaced before it was read, and a file listed twice
+- **Identity:** a grant records each file's size, modified time and, on Linux and macOS, device, inode and change time. It is compared before the file is opened, and again on the open file after reading. A file that differs is refused, and the notice says "it changed after it was pasted or dropped".
+- **Limits:** the record is taken when the files are handed over. For a paste that is when the page asks, just after the key, so a file replaced in between is taken as it is by then. On Windows only size and modified time are compared.
+- **Duplicates:** a path listed twice in one paste or drop is granted, and embedded, once. Two pastes of the same file are still two grants.
+- Dropped files are looked at off the GTK thread, so a dead network drive does not freeze the window.
+
+### 3. Big imports
+`writeAttachments` reads one file at a time and writes a batch before it would pass 64 MB. If writes are held (a vault switch, a rename), no more is read until they land. Order, the single embed and its single undo are unchanged. A file that cannot be read is named in a notice, and the others still go in.
+
+### 4. New folder with no vault (optional)
+It shows the same notice as New note.
+
+### New tests
+- **Rust:** a text paste followed by a file copy; a late answer after another copy; a file swapped for one of the same size and date; a file rewritten; a file that was not there yet; a path listed twice, and the same file in two grants.
+- **`saveBoundary.test.ts`:** ten 15 MB files stay within the budget, in order, with one refresh; held writes stop the reading; an unreadable file does not cost the others.
+- **`test-s1208-te.mjs`:** five 18 MB files (90 MB) pasted in order with one undo; New folder's notice.
+
+### In the real app
+Private headless sway, debug build:
+
+| Step | Result |
+| --- | --- |
+| Ctrl+V, Shift+Insert, and a drop of a PNG and a PDF | Both embedded, in order, at the caret or pointer |
+| Ctrl+V of text | The text, once |
+| Ctrl+V of text, files copied at once, the page asks | Nothing handed over |
+| Files copied, no key, the page asks | Nothing handed over |
+| Ctrl+V of A, A, B with the page's paste held back, text copied, the page asks | A and B, once each |
+| Then A read twice, and B replaced and read | A's bytes, refused, refused as changed |
+
+### Tests
+- `tsc` clean, vitest 2360 passed in 151 files. One earlier run failed only the drawing parser's speed check (25.5 ms against 25); it passed in the next full run and alone.
+- `cargo test --lib`: 442 passed, 8 ignored.
+- `test-s1208-te` 71 checks, `test-s1208-si` 72, `test-s1208-sp` 85, `test-paste` 94, all passing. `audit-offline` clean.
+- The rest of `npm test` was not run again.
+
+Size against b0678776, under `rebuild/app`: source +1055/-105 (Rust unit tests included), page tests and mock +640/-8, generated permissions +22.

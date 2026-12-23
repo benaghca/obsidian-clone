@@ -19,7 +19,7 @@ import { embedFor } from "./editor/attachments";
 import { holdRange } from "./editor/heldRange";
 import { writeAttachments } from "./editor/saveAttachments";
 import { notice } from "./shell/notice";
-import { editorHost, type BaseEmbed, type EditorHost, type EmbedHost } from "./editor/host";
+import { editorHost, type BaseEmbed, type EditorHost, type EmbedHost, type Incoming } from "./editor/host";
 import { baseEmbeds } from "./viewLoad";
 import { toggledTask } from "./editor/render";
 import { resolveLink } from "./links/internal";
@@ -163,7 +163,7 @@ export function createEditorHost(ws: Workspace): EditorHost & { embeds: EmbedHos
 }
 
 /** Write each file, refresh the file list, then insert the embeds as one paste. */
-async function saveAttachments(ws: Workspace, view: EditorView, files: File[] | Promise<File[]>, at?: number | null, keepNames = false): Promise<boolean> {
+async function saveAttachments(ws: Workspace, view: EditorView, files: Incoming | Promise<Incoming>, at?: number | null, keepNames = false): Promise<boolean> {
   if (view.state.readOnly) return true;
   const from = ws.editors.pathOf(view);
   if (!from) return true;

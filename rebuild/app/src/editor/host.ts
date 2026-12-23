@@ -52,8 +52,11 @@ export interface EditorHost {
    * The place is held from the call on, while `files` are read and saved (heldRange.ts).
    * True when the event is consumed.
    */
-  saveAttachments?(view: EditorView, files: File[] | Promise<File[]>, at?: number | null, keepNames?: boolean): Promise<boolean>;
+  saveAttachments?(view: EditorView, files: Incoming | Promise<Incoming>, at?: number | null, keepNames?: boolean): Promise<boolean>;
 }
+
+/** Files to save: all there, or read one at a time as each is wanted. */
+export type Incoming = Iterable<File> | AsyncIterable<File>;
 
 /** An image right-clicked in a note: its file and element, where its embed is, and its alt text or alias (from the embed's start). */
 export interface ImageRef {

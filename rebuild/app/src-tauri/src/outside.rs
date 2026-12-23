@@ -5,21 +5,27 @@
 //! files and no text. So the page asks here, and never gets to read the disk at large:
 //!
 //! - Each paste or drop is a grant of its own: the window it was made on may read each of its
-//!   files once. Another paste or drop meanwhile leaves it alone.
+//!   files once, as it was then: a file replaced or changed since is refused ([`Stamp`]). Another
+//!   paste or drop meanwhile leaves it alone.
 //! - A drop is the window system's word. The page's word is not enough for a paste, which would
-//!   tell it what is on the clipboard: the user pressed a paste key in the window just now
-//!   ([`OutsideFiles::pressed`]), or it gets nothing.
+//!   tell it what is on the clipboard. The files are what the clipboard offered when the user
+//!   pressed a paste key in the window ([`OutsideFiles::pressed`]); what is on it by the time the
+//!   page asks is never read.
 
 use crate::vault::IMAGE_MAX_BYTES;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::Metadata;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How long after a paste key the page may ask for the copied files.
 const PRESS_LASTS: Duration = Duration::from_secs(2);
+/// How long the app that owns the clipboard has to answer.
+const OWNER_LASTS: Duration = Duration::from_secs(10);
 /// A grant nothing was read from for this long is gone (a drop where no note takes it).
 const GRANT_LASTS: Duration = Duration::from_secs(300);
 /// The most grants, and paste keys, a window has waiting; the oldest goes first.
@@ -32,17 +38,48 @@ pub struct Handed {
     pub paths: Vec<String>,
 }
 
+/// Which file a path was, and which version of it.
+#[derive(Clone, Copy, PartialEq)]
+struct Stamp {
+    size: u64,
+    modified: Option<SystemTime>,
+    /// Device, inode, and the change time no program can set: a file swapped for one of the same
+    /// size and date differs here.
+    #[cfg(unix)]
+    file: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn of(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            file: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
 struct Grant {
     id: u64,
-    /// Not read yet.
-    files: Vec<PathBuf>,
+    /// Not read yet, each with what it was when handed over (`None`: not there).
+    files: Vec<(PathBuf, Option<Stamp>)>,
     used: Instant,
+}
+
+/// A paste key, and where the files the clipboard offered at that moment arrive (`None`: it
+/// offered no file list).
+struct Press {
+    at: Instant,
+    copied: Receiver<Option<Vec<PathBuf>>>,
 }
 
 #[derive(Default)]
 struct Window {
     grants: Vec<Grant>,
-    presses: Vec<Instant>,
+    presses: Vec<Press>,
 }
 
 #[derive(Default)]
@@ -68,13 +105,20 @@ impl OutsideFiles {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The window may read each of `items` that is a file's path, once. The rest (a web link
-    /// dragged from a browser) is only passed on.
+    /// The window may read each of `items` that is a file's path, once, however often it is
+    /// listed. The rest (a web link dragged from a browser) is only passed on. Looks at each file,
+    /// so not on the GTK thread: a dead network drive would hold it.
     pub fn give(&self, window: &str, items: &[PathBuf]) -> Handed {
+        let mut seen = HashSet::new();
+        let items: Vec<&PathBuf> = items.iter().filter(|path| seen.insert(*path)).collect();
+        let files: Vec<_> = items
+            .iter()
+            .filter(|path| path.is_absolute())
+            .map(|path| ((*path).clone(), std::fs::metadata(path).ok().map(|meta| Stamp::of(&meta))))
+            .collect();
         let mut state = self.lock();
         state.last += 1;
         let id = state.last;
-        let files: Vec<PathBuf> = items.iter().filter(|path| path.is_absolute()).cloned().collect();
         let grants = &mut state.windows.entry(window.into()).or_default().grants;
         grants.retain(|grant| grant.used.elapsed() < GRANT_LASTS);
         if !files.is_empty() {
@@ -83,52 +127,60 @@ impl OutsideFiles {
         Handed { grant: id, paths: items.iter().filter_map(|path| path.to_str().map(String::from)).collect() }
     }
 
-    /// The user pressed a paste key in the window.
-    pub fn pressed(&self, window: &str) {
-        push(&mut self.lock().windows.entry(window.into()).or_default().presses, Instant::now());
+    /// The user pressed a paste key in the window: send the files the clipboard offers now, or
+    /// `None` when it offers no file list.
+    pub fn pressed(&self, window: &str) -> Sender<Option<Vec<PathBuf>>> {
+        let (tx, copied) = channel();
+        push(&mut self.lock().windows.entry(window.into()).or_default().presses, Press { at: Instant::now(), copied });
+        tx
     }
 
-    /// Whether the user pressed a paste key in the window just now. Each press answers once.
-    fn take_press(&self, window: &str) -> bool {
+    /// The newest paste key pressed in the window just now. Each answers once.
+    fn take_press(&self, window: &str) -> Option<Press> {
         let mut state = self.lock();
-        let Some(window) = state.windows.get_mut(window) else { return false };
-        window.presses.retain(|at| at.elapsed() < PRESS_LASTS);
-        !window.presses.is_empty() && { window.presses.remove(0); true }
+        let presses = &mut state.windows.get_mut(window)?.presses;
+        presses.retain(|press| press.at.elapsed() < PRESS_LASTS);
+        presses.pop()
     }
 
-    /// The files `copied` finds on the clipboard, for a paste the user pressed a key for. Without
-    /// one the clipboard is not even read.
-    pub fn paste(&self, window: &str, copied: impl FnOnce() -> Vec<PathBuf>) -> Handed {
-        if !self.take_press(window) {
-            return Handed::default();
+    /// The files of a paste: those copied when the user pressed the key for it. A press with no
+    /// file list on the clipboard was a paste of something else, and is passed over. Waits for the
+    /// clipboard's owner, so not on the GTK thread.
+    pub fn paste(&self, window: &str) -> Handed {
+        while let Some(press) = self.take_press(window) {
+            match press.copied.recv_timeout(OWNER_LASTS) {
+                Ok(Some(files)) => return self.give(window, &files),
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
+                Err(RecvTimeoutError::Timeout) => break,
+            }
         }
-        self.give(window, &copied())
+        Handed::default()
     }
 
     pub fn forget(&self, window: &str) {
         self.lock().windows.remove(window);
     }
 
-    /// Take a file out of the window's grant: whatever comes of reading it, it is not read again.
-    fn take(&self, window: &str, id: u64, path: &Path) -> bool {
+    /// Take a file out of the window's grant, with what it was then: whatever comes of reading it,
+    /// it is not read again.
+    fn take(&self, window: &str, id: u64, path: &Path) -> Option<Option<Stamp>> {
         let mut state = self.lock();
-        let Some(Window { grants, .. }) = state.windows.get_mut(window) else { return false };
+        let grants = &mut state.windows.get_mut(window)?.grants;
         grants.retain(|grant| grant.used.elapsed() < GRANT_LASTS);
-        let Some(grant) = grants.iter_mut().find(|grant| grant.id == id) else { return false };
-        let Some(at) = grant.files.iter().position(|file| file == path) else { return false };
-        grant.files.remove(at);
+        let grant = grants.iter_mut().find(|grant| grant.id == id)?;
+        let at = grant.files.iter().position(|(file, _)| file == path)?;
+        let (_, stamp) = grant.files.remove(at);
         grant.used = Instant::now();
         grants.retain(|grant| !grant.files.is_empty());
-        true
+        Some(stamp)
     }
 
     /// The bytes of a file in one of the window's grants, at most [`IMAGE_MAX_BYTES`] (an
     /// attachment's limit).
     pub fn read(&self, window: &str, grant: u64, path: &str) -> Result<Vec<u8>, String> {
         let path = Path::new(path);
-        if !self.take(window, grant, path) {
-            return Err("it was not pasted or dropped here".into());
-        }
+        let given = self.take(window, grant, path).ok_or("it was not pasted or dropped here")?;
+        let same = |meta: &Metadata| if Some(Stamp::of(meta)) == given { Ok(()) } else { Err("it changed after it was pasted or dropped") };
         // Checked before the open: opening a named pipe would wait for a writer.
         let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
         if meta.is_dir() {
@@ -137,10 +189,12 @@ impl OutsideFiles {
         if !meta.is_file() {
             return Err("it is not a file".into());
         }
+        same(&meta)?;
         let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .and_then(|file| file.take(IMAGE_MAX_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(|err| err.to_string())?;
+        let mut file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+        Read::take(&mut file, IMAGE_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|err| err.to_string())?;
+        // And of the file that was opened, once it is read: it may have been swapped or written since.
+        same(&file.metadata().map_err(|err| err.to_string())?)?;
         if bytes.len() as u64 > IMAGE_MAX_BYTES {
             return Err("it is larger than 20 MB".into());
         }
@@ -266,26 +320,87 @@ mod tests {
     }
 
     #[test]
-    fn a_paste_needs_a_paste_key() {
-        let dir = tmp_dir("outside-paste");
-        let ([a, b, _], [a_text, ..]) = three(&dir.path);
+    fn a_file_listed_twice_is_read_once() {
+        let dir = tmp_dir("outside-twice");
+        let ([a, b, _], [a_text, b_text, _]) = three(&dir.path);
         let files = OutsideFiles::default();
-        let copied = || vec![a.clone(), b.clone()];
-        let refused = |window: &str| files.paste(window, || panic!("the clipboard was read")) == Handed::default();
-        // Only the page asked.
-        assert!(refused("main"));
-        assert_eq!(files.read("main", 0, &a_text).unwrap_err(), NOT_HANDED);
-        // A key press is good for one paste, in its own window, for a moment.
-        files.pressed("main");
-        assert!(refused("note-1"));
-        let given = files.paste("main", copied);
-        assert_eq!(given.paths.len(), 2);
-        assert!(refused("main"));
+        let given = files.give("main", &[a.clone(), b, a.clone()]);
+        assert_eq!(given.paths, [a_text.clone(), b_text]);
+        let again = files.give("main", &[a]);
+        assert!(files.read("main", given.grant, &a_text).is_ok());
+        assert_eq!(files.read("main", given.grant, &a_text).unwrap_err(), NOT_HANDED);
+        assert!(files.read("main", again.grant, &a_text).is_ok(), "another paste of the same file");
+    }
+
+    #[test]
+    fn a_file_replaced_after_it_was_handed_over_is_refused() {
+        const CHANGED: &str = "it changed after it was pasted or dropped";
+        let dir = tmp_dir("outside-replaced");
+        let ([a, b, c], [a_text, b_text, c_text]) = three(&dir.path);
+        let late = dir.path.join("late.png");
+        let files = OutsideFiles::default();
+        let given = files.give("main", &[a, b.clone(), c.clone(), late.clone()]);
+        assert!(files.read("main", given.grant, &a_text).is_ok());
+        // Another file at the same path, of the same size and date.
+        let date = std::fs::metadata(&b).unwrap().modified().unwrap();
+        let other = dir.path.join("other");
+        std::fs::write(&other, "B.PNG").unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(date).unwrap();
+        std::fs::rename(&other, &b).unwrap();
+        #[cfg(unix)]
+        assert_eq!(files.read("main", given.grant, &b_text).unwrap_err(), CHANGED);
+        #[cfg(not(unix))]
+        let _ = b_text;
+        // The same file, written again.
+        std::fs::write(&c, "something else").unwrap();
+        assert_eq!(files.read("main", given.grant, &c_text).unwrap_err(), CHANGED);
+        // One that was not there.
+        std::fs::write(&late, "late").unwrap();
+        assert_eq!(files.read("main", given.grant, late.to_str().unwrap()).unwrap_err(), CHANGED);
+        let now = files.give("main", &[b.clone()]);
+        assert_eq!(files.read("main", now.grant, b.to_str().unwrap()).unwrap(), b"B.PNG", "handed over anew");
+    }
+
+    #[test]
+    fn a_paste_is_what_was_copied_when_its_key_was_pressed() {
+        let dir = tmp_dir("outside-paste");
+        let ([a, b, _], [a_text, b_text, _]) = three(&dir.path);
+        let files = OutsideFiles::default();
+        let nothing = |window: &str| files.paste(window) == Handed::default();
+        assert!(nothing("main"), "only the page asked");
+        // A key press is good for one paste, in its own window.
+        files.pressed("main").send(Some(vec![a.clone()])).unwrap();
+        assert!(nothing("note-1"));
+        let given = files.paste("main");
+        assert_eq!(given.paths, [a_text.clone()]);
+        assert!(nothing("main"));
         assert!(files.read("main", given.grant, &a_text).is_ok());
         assert_eq!(files.read("main", given.grant, &a_text).unwrap_err(), NOT_HANDED, "consumed");
-        files.pressed("main");
-        files.lock().windows.get_mut("main").unwrap().presses[0] -= PRESS_LASTS;
-        assert!(refused("main"), "too long ago");
+        // Text pasted, then files copied and not pasted: the text's key does not give them.
+        files.pressed("main").send(None).unwrap();
+        assert!(nothing("main"));
+        // Text pasted, then files: the files' key does.
+        files.pressed("main").send(None).unwrap();
+        files.pressed("main").send(Some(vec![b])).unwrap();
+        assert_eq!(files.paste("main").paths, [b_text]);
+        assert!(nothing("main"));
+        // The clipboard's owner answers late, after another copy: still what was offered at the key.
+        let offered = files.pressed("main");
+        std::thread::scope(|scope| {
+            let asked = scope.spawn(|| files.paste("main"));
+            std::thread::sleep(Duration::from_millis(50));
+            offered.send(Some(vec![a.clone()])).unwrap();
+            assert_eq!(asked.join().unwrap().paths, [a_text.clone()]);
+        });
+        // An owner that went away, and a list with no files of this machine.
+        drop(files.pressed("main"));
+        assert!(nothing("main"));
+        files.pressed("main").send(Some(vec![])).unwrap();
+        assert!(files.paste("main").paths.is_empty());
+        // Too long ago.
+        files.pressed("main").send(Some(vec![a])).unwrap();
+        files.lock().windows.get_mut("main").unwrap().presses[0].at -= PRESS_LASTS;
+        assert!(nothing("main"));
     }
 
     #[cfg(target_os = "linux")]

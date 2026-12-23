@@ -383,8 +383,11 @@ fn build_window(
     window.on_window_event(move |event| {
         // Files dropped on the window: its page may read them now, and is told how (S1208 TE, `outside`).
         if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) = event {
-            let handed = outside.state::<crate::outside::OutsideFiles>().give(&closed_label, paths);
-            let _ = outside.emit_to(closed_label.as_str(), "outside-drop", (handed, position.x, position.y));
+            let (app, label, paths, at) = (outside.clone(), closed_label.clone(), paths.clone(), *position);
+            std::thread::spawn(move || {
+                let handed = app.state::<crate::outside::OutsideFiles>().give(&label, &paths);
+                let _ = app.emit_to(label.as_str(), "outside-drop", (handed, at.x, at.y));
+            });
         }
         if matches!(event, tauri::WindowEvent::Destroyed) {
             closed.remove(&closed_label);
@@ -402,16 +405,23 @@ fn build_window(
     Ok(())
 }
 
-/// Note each paste key the user presses in the window, before the page hears of it: what lets the
-/// page have the files copied in a file manager (S1208 TE, `outside`). Script cannot make one.
+/// At each paste key the user presses in the window, before the page hears of it, ask the
+/// clipboard's present owner for its file list: the files the page may have for that paste (S1208
+/// TE, `outside`). The request goes out here, so a later copy cannot change what it answers.
+/// Script cannot press a key.
 #[cfg(target_os = "linux")]
 fn watch_paste_keys(window: &tauri::WebviewWindow) {
     let (app, label) = (window.app_handle().clone(), window.label().to_string());
     let _ = window.with_webview(move |webview| {
-        use gtk::{glib::Propagation, prelude::WidgetExt};
-        webview.inner().connect_key_press_event(move |_, event| {
-            if crate::outside::is_paste_key(event.keyval(), event.hardware_keycode(), event.state()) {
-                app.state::<crate::outside::OutsideFiles>().pressed(&label);
+        use crate::outside::{files_in, is_paste_key, OutsideFiles};
+        use gtk::{gdk, glib::Propagation, prelude::WidgetExt};
+        webview.inner().connect_key_press_event(move |view, event| {
+            if is_paste_key(event.keyval(), event.hardware_keycode(), event.state()) {
+                let copied = app.state::<OutsideFiles>().pressed(&label);
+                view.clipboard(&gdk::SELECTION_CLIPBOARD).request_contents(&gdk::Atom::intern("text/uri-list"), move |_, list| {
+                    // Below zero: the clipboard has no such thing.
+                    let _ = copied.send((list.length() >= 0).then(|| files_in(&String::from_utf8_lossy(&list.data()))));
+                });
             }
             Propagation::Proceed
         });

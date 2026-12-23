@@ -13,23 +13,27 @@ import { safeName } from "./attachments";
 import { editorHost } from "./host";
 import { skipped } from "./saveAttachments";
 
-/** Read the files of a paste or drop. One that can't be read is left out, with a notice that says why. */
-export async function readOutside({ grant, paths }: Handed): Promise<File[]> {
-  const files: File[] = [];
+/**
+ * The files of a paste or drop, each read when it is asked for, so that a big batch is not all in
+ * memory at once. One that can't be read is left out, with a notice that says why.
+ */
+export async function* readOutside({ grant, paths }: Handed): AsyncGenerator<File> {
   for (const path of paths) {
     const name = safeName(path) ?? path;
+    let file: File;
     try {
-      files.push(new File([await api.readOutsideFile(grant, path)], name));
+      file = new File([await api.readOutsideFile(grant, path)], name);
     } catch (err) {
       console.warn("Could not read a file from outside the vault", path, err);
       skipped(name, String(err instanceof Error ? err.message : err));
+      continue;
     }
+    yield file;
   }
-  return files;
 }
 
 /** The files a paste with a uri-list means (none for a list of web links). */
-export const copiedFiles = async (): Promise<File[]> => readOutside(await api.clipboardFiles());
+export const copiedFiles = async (): Promise<AsyncGenerator<File>> => readOutside(await api.clipboardFiles());
 
 /** The note editor at a point of the window: the outermost one there that can save attachments. */
 function noteAt(x: number, y: number): EditorView | null {

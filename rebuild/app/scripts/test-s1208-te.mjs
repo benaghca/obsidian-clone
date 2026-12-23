@@ -140,6 +140,16 @@ await withBrowser(async ({ send, run, key, press, click, move, check }) => {
   await sleep(450); // the list is in, A is being read
   await drop(['/home/me/C.png']);
   check(await until(async () => /A\.png.*B\.png.*C\.png/s.test(await doc())), `a drop does not stop a paste still being read (${JSON.stringify([await doc(), await notices()])})`);
+  // More than fits in one batch, each file within the limit: all go in, in order, as one paste (review r2).
+  await create('TE/Big.md', 'x\n');
+  await select(1);
+  await run(async () => (await import('/src/mock/backend.ts')).setMockOutside(Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`/home/me/big ${n}.jpg`, String(n).repeat(18 * 1024 * 1024)]))));
+  await pasteFiles();
+  const big = [1, 2, 3, 4, 5].map((n) => `![[big ${n}.jpg]]`).join('\n');
+  check(await until(async () => (await doc()) === `x${big}\n`, 200), `90 MB of files are pasted in order (${JSON.stringify([await doc(), await notices()])})`);
+  await press('z', 2);
+  await sleep(200);
+  check(await doc() === 'x\n', `and one undo takes them back (${JSON.stringify(await doc())})`);
   // A name a link cannot hold is saved as one it can, and the embed shows the file.
   await create('TE/Names.md', '\n');
   await outside({ '/home/me/Plan #2.png': 'PNG', '/home/me/a|b.png': 'PNG', '/home/me/c]d.png': 'PNG' });
@@ -299,6 +309,10 @@ await withBrowser(async ({ send, run, key, press, click, move, check }) => {
     check(s.value === null && s.opened.length === 1 && await run(() => ws.vault.path) === '', `no vault was opened (${JSON.stringify(s.opened)})`);
     await press('n', 2);
     check(await until(async () => /No vault is open, so there is nowhere to put a new file\./.test(await notices())), `a new note says why there is none (${JSON.stringify(await notices())})`);
+    await run(() => document.querySelectorAll('.notice').forEach((n) => n.click()));
+    await until(async () => !(await notices()));
+    await click('[aria-label="New folder"]');
+    check(await until(async () => /No vault is open/.test(await notices())), `and so does a new folder (${JSON.stringify(await notices())})`);
   }
   await startWithoutVault();
   await press('ArrowDown');

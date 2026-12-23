@@ -728,7 +728,7 @@ fn write_file_bytes<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Windo
 /// paste key here just now (`outside`). Off the GTK thread: it waits on the app that owns the clipboard.
 #[tauri::command(async)]
 fn clipboard_files<R: tauri::Runtime>(window: tauri::Window<R>, outside: State<'_, outside::OutsideFiles>) -> outside::Handed {
-    outside.paste(window.label(), || clipboard::read_uri_list().map(|list| outside::files_in(&list)).unwrap_or_default())
+    outside.paste(window.label())
 }
 
 /// The bytes of a file just pasted (`clipboard_files`) or dropped (`outside-drop`) on this window,
