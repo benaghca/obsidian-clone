@@ -5,7 +5,7 @@
 import { acceptCompletion, closeCompletion, completionStatus, currentCompletions, moveCompletionSelection, selectedCompletionIndex } from "@codemirror/autocomplete";
 import { defaultKeymap, invertedEffects, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
-import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, MapMode, Prec, StateEffect, StateField, Text, Transaction } from "@codemirror/state";
+import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, MapMode, Prec, StateEffect, StateField, Text, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { h } from "../shell/dom";
@@ -14,7 +14,7 @@ import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
 import { cellLinkSuggest, cellMenuShown, inCellMenu, selectedOptionShown } from "./wikilinkComplete";
 import { footnotePaintOf, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
-import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release } from "./render";
+import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release, sourceSpan } from "./render";
 
 export type Align = "left" | "center" | "right" | "";
 
@@ -129,6 +129,15 @@ export function splitRow(line: string): { from: number; to: number }[] {
   return cells;
 }
 
+/** What a row too short for column `col` needs after its text to have that cell, and the caret's place in it; null when it has it. */
+function missingCell(line: string, col: number): { insert: string; caret: number } | null {
+  const have = splitRow(line).length;
+  if (col < have) return null;
+  const closed = pipes(line).at(-1) === line.trimEnd().length - 1;
+  const before = (closed ? "" : " |") + "  |".repeat(col - have) + " ";
+  return { insert: before + " |", caret: before.length };
+}
+
 /** Each column's alignment, from the delimiter row ("| :--- | :-: | --: |"). */
 export function alignments(row: string): Align[] {
   return splitRow(row).map(({ from, to }) => {
@@ -146,6 +155,12 @@ export const tableSource = StateField.define<number | null>({
   update(value, tr) {
     if (value !== null) value = tr.changes.mapPos(value, -1);
     for (const e of tr.effects) if (e.is(editTableSource)) value = e.value;
+    // A key typed in the note that makes a table around the caret, or joins its line to one (the delimiter row's
+    // last dash, a row's first "|" under a table), shows that table's source: drawn, it would take the caret into a
+    // cell and the rest of the typed row with it (S1208 SY). As in Obsidian, keys typed in a cell stay in the cell.
+    if (value === null && tr.docChanged && tr.isUserEvent("input.type") && !tr.annotation(cellEdit) && !tableAt(tr.startState, tr.startState.selection.main.head)) {
+      value = tableAt(tr.state, tr.state.selection.main.head)?.from ?? null;
+    }
     return value !== null && tableAt(tr.state, tr.state.selection.main.head)?.from === value ? value : null;
   },
 });
@@ -197,15 +212,17 @@ export class TableWidget extends BlockWidget {
     let restored = false;
     let seen = "";
     const start = () => view.posAtDOM(dom);
-    const cellPos = (td: HTMLElement) => {
+    /** Where a cell's text starts in the table's text. */
+    const cellOffset = (td: HTMLElement) => {
       const row = (td.parentElement as HTMLTableRowElement).rowIndex;
       const n = row === 0 ? 0 : row + 1;
       const lines = widget.text.split("\n");
       const line = lines[n];
       const cell = splitRow(line)[(td as HTMLTableCellElement).cellIndex];
       const offset = cell && cell.from !== cell.to ? cell.from : Math.min(cell?.from ?? line.length, line.lastIndexOf("|", (cell?.from ?? line.length) - 1) + 2);
-      return start() + lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + offset;
+      return lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + offset;
     };
+    const cellPos = (td: HTMLElement) => start() + cellOffset(td);
     /**
      * The re-pad due as the caret leaves the table's cells (Escape, an arrow out, a click elsewhere), as Tab and
      * Enter re-pad: the row stayed padded wider in the source (S1208 SS; Obsidian keeps a table aligned however a
@@ -468,14 +485,31 @@ export class TableWidget extends BlockWidget {
               const guard = tr.docChanged ? guardChange(view.state.doc, at, range!.to, tr.startState.doc.toString(), tr.state.doc.toString()) : null;
               if (guard) changes.push(guard);
               const effects = guard?.insert ? guardEffects(at + tr.state.doc.length) : [];
+              // A row's first cell left empty, or with only spaces, in a table written without outer pipes would leave
+              // " | 2", one cell "2" (an outer pipe is optional), and the row would move left. The table's lines get their
+              // leading pipe, and the emptied cell is after this row's (S1208 SY; SW item 8). Obsidian rewrites the
+              // whole table here.
+              const row = view.state.doc.lineAt(at);
+              let shift = 0;
+              if (tr.docChanged && !tr.state.doc.toString().trim() && !/^\s*\|/.test(row.text) && !view.state.sliceDoc(row.from, at).trim()) {
+                const table = tableAt(view.state, at)!;
+                for (let n = view.state.doc.lineAt(table.from).number; n <= view.state.doc.lineAt(table.to).number; n++) {
+                  const line = view.state.doc.line(n);
+                  if (/^\s*\|/.test(line.text)) continue;
+                  // Ahead of the cell's own change, so a space typed there goes after the pipe.
+                  changes.unshift({ from: line.from, to: line.from, insert: "|" });
+                  // The cell moves with the pipes on its own line and the lines above it.
+                  if (line.from <= at) shift++;
+                }
+              }
               const s = tr.state.selection.main;
               // A move of the cell's caret is a plain "select" for the note: a "select.pointer" (a click in the cell)
               // let the note write the page's selection after its drawn table, out of the cell that has the
               // keyboard, and WebKit then dropped typed keys (S1208 SU).
-              view.dispatch({ changes, effects, selection: EditorSelection.single(at + s.anchor, at + s.head), userEvent: tr.docChanged ? tr.annotation(Transaction.userEvent) ?? "input.type" : "select", annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
+              view.dispatch({ changes, effects, selection: EditorSelection.single(at + shift + s.anchor, at + shift + s.head), userEvent: tr.docChanged ? tr.annotation(Transaction.userEvent) ?? "input.type" : "select", annotations: tr.docChanged ? cellEdit.of(true) : isolateHistory.of("after") });
               // The cell holds what was typed: not the space kept before the closing pipe, but a space typed after a backslash.
               const typed = tr.state.doc.toString();
-              if (range && tr.docChanged && view.state.sliceDoc(at, at + typed.length) === typed) range = { from: at, to: at + typed.length };
+              if ((range || shift) && tr.docChanged && view.state.sliceDoc(at + shift, at + shift + typed.length) === typed) range = { from: at + shift, to: at + shift + typed.length };
             }
           },
         });
@@ -540,9 +574,22 @@ export class TableWidget extends BlockWidget {
       if (view.state.field(tableSource, false) != null) view.dispatch({ effects: editTableSource.of(null) });
       const td = (e.target as Element).closest<HTMLTableCellElement>("td, th") ?? table.rows[0].cells[0];
       dismissedAt = null;
-      if (view.state.sliceDoc(start(), start() + widget.text.length) !== widget.text) { editAt(view, start()); return; }
+      // A table drawn in a callout: the clicked cell's text in the note's quoted lines, not the callout's first line,
+      // where typed keys went into its title (S1208 SY). An embed's table still goes to the embed.
       const row = (td.parentElement as HTMLTableRowElement).rowIndex;
       const col = td.cellIndex;
+      if (view.state.sliceDoc(start(), start() + widget.text.length) !== widget.text) {
+        const lines = widget.text.split("\n"), n = row === 0 ? 0 : row + 1;
+        const lacks = missingCell(lines[n], col);
+        if (!lacks) { editAt(view, sourceSpan(view, dom, cellOffset(td))?.to ?? start()); return; }
+        // A cell the row is too short for (the caret went into the cell before it): the row gets it, in the quoted line.
+        const text = lines[n].trimEnd();
+        const end = sourceSpan(view, dom, lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + text.length)?.to;
+        if (end === undefined || view.state.sliceDoc(end - text.length, end) !== text) { editAt(view, start()); return; }
+        view.dispatch({ changes: { from: end, insert: lacks.insert }, selection: { anchor: end + lacks.caret }, scrollIntoView: true, userEvent: "input.table" });
+        view.focus();
+        return;
+      }
       if (!splitRow(widget.text.split("\n")[row === 0 ? 0 : row + 1])[col]) {
         editTable(view, (table) => ({ table, to: { row, col } }), true, start());
         view.focus();
@@ -832,11 +879,11 @@ export const tableOps = {
 } satisfies Record<string, TableOp>;
 
 /**
- * The table around `pos` (its lines' extent) and the cell `pos` is in; null outside a table. `top`: a top-level
- * table, the only kind the note draws with cells to edit (one in a quote, a callout or a list is drawn whole or
- * shows its source; S1208 SU review r2).
+ * The table around `pos` (its lines' extent, `start`, after a quote's or list's prefix, and how many `quotes` it is
+ * in) and the cell `pos` is in; null outside a table. `top`: a top-level table, the only kind the note draws with
+ * cells to edit (one in a quote, a callout or a list is drawn whole or shows its source; S1208 SU review r2).
  */
-export function tableAt(state: EditorState, pos: number): { from: number; to: number; cell: Cell; top: boolean } | null {
+export function tableAt(state: EditorState, pos: number): { from: number; to: number; start: number; quotes: number; cell: Cell; top: boolean } | null {
   const table = (side: -1 | 1) => {
     let node: SyntaxNode | null = syntaxTree(state).resolveInner(pos, side);
     while (node && node.name !== "Table") node = node.parent;
@@ -850,7 +897,9 @@ export function tableAt(state: EditorState, pos: number): { from: number; to: nu
   const n = line.number - state.doc.lineAt(from).number;
   // The column: the pipes before the caret, not counting a leading one.
   const col = pipes(line.text, pos - line.from).length - (line.text.trimStart().startsWith("|") ? 1 : 0);
-  return { from, to, cell: { row: n < 2 ? 0 : n - 1, col: Math.max(0, col) }, top: node.parent?.name === "Document" };
+  let quotes = 0;
+  for (let up = node.parent; up; up = up.parent) if (up.name === "Blockquote") quotes++;
+  return { from, to, start: node.from, quotes, cell: { row: n < 2 ? 0 : n - 1, col: Math.max(0, col) }, top: node.parent?.name === "Document" };
 }
 
 /** The table at `pos`, read, with the cell `pos` is in. */
@@ -862,11 +911,14 @@ export function tableModel(state: EditorState, pos: number) {
   return { ...found, table, cell };
 }
 
-/** Rewrite the table at the caret with `op`; the caret goes to its cell (its text selected, `select`). */
+/**
+ * Rewrite the table at the caret with `op`; the caret goes to its cell (its text selected, `select`). Only a top-level
+ * table: one in a quote, a callout or a list would lose its lines' prefixes (S1208 SY review r2).
+ */
 export function editTable(view: EditorView, op: TableOp, select = false, at = view.state.selection.main.head): boolean {
   const { state } = view;
   const found = tableModel(state, at);
-  if (!found || state.readOnly) return false;
+  if (!found?.top || state.readOnly) return false;
   const done = op(found.table, found.cell);
   if (!done) return true;
   const text = formatTable(done.table);
@@ -901,8 +953,81 @@ export const previousCell: TableOp = (t, { row, col }) => (col > 0 ? go(t, row, 
 /** Enter: the cell below, or a new row under the last one. */
 export const cellBelow: TableOp = (t, at) => (at.row + 1 < t.rows.length ? go(t, at.row + 1, at.col) : tableOps.rowBelow(t, at));
 
-const inTable = (fn: (view: EditorView) => boolean) => (view: EditorView) =>
-  completionStatus(view.state) !== "active" && view.state.selection.ranges.length === 1 && !!tableAt(view.state, view.state.selection.main.head) && fn(view);
+/**
+ * What a line of a table inside `quotes` quotes has before its row: each quote's ">" with the spaces around it, as the
+ * callout painter takes them off level by level (">  > | a |" is two; S1208 SY review r4), and a list's indentation.
+ */
+const rowPrefix = (line: string, quotes: number) => new RegExp(`^(?:[ \\t]*>){0,${quotes}}[ \\t]*`).exec(line)![0];
+
+/**
+ * Tab, Shift+Tab and Enter in the source of a table in a quote, a callout or a list (S1208 SY review r2). Its text is
+ * never rewritten: the caret goes to the next cell, the one before it or the one below (its text selected), and past
+ * the last row a new one is added after the same prefix. A plain Tab would break the quote (it goes before its ">"),
+ * and a plain Enter would split the row. After a row's closing pipe, Enter is a plain one: false.
+ * The cells are the drawn ones, by the header's columns: one a short row lacks is added to it, and a longer row's
+ * extra cells, which are not drawn, are passed over (review r3). Only for a caret or a selection inside one cell: a
+ * wider one is the editor's to replace or indent, not a place to move from (false; review r5).
+ */
+function moveInSource(view: EditorView, found: { from: number; to: number; start: number; quotes: number }, key: "next" | "previous" | "below"): boolean {
+  const { state } = view, { doc } = state, sel = state.selection.main;
+  if (state.readOnly || sel.to > doc.lineAt(sel.from).to) return false;
+  const first = doc.lineAt(found.from).number, last = doc.lineAt(found.to);
+  // A row's text after its prefix, where that starts, and its cells.
+  const rowAt = (n: number) => {
+    const line = doc.line(n);
+    const skip = n === first ? found.start - line.from : rowPrefix(line.text, found.quotes).length;
+    const text = line.text.slice(skip);
+    return { text, at: line.from + skip, cells: splitRow(text) };
+  };
+  const cols = rowAt(first).cells.length, rows = last.number - first;
+  const send = (spec: TransactionSpec) => { view.dispatch({ ...spec, scrollIntoView: true, userEvent: spec.changes ? "input.table" : "select" }); return true; };
+  /** To the cell at `row` (0 the header) and `col`, adding what the note lacks for it. */
+  const to = (row: number, col: number) => {
+    if (row >= rows) {
+      const insert = `\n${rowPrefix(last.text, found.quotes)}|`;
+      return send({ changes: { from: last.to, insert: insert + "  |".repeat(cols) }, selection: { anchor: last.to + insert.length + col * 3 + 1 } });
+    }
+    const { text, at, cells } = rowAt(row === 0 ? first : first + row + 1);
+    const lacks = missingCell(text, col);
+    if (lacks) {
+      const end = at + text.trimEnd().length;
+      return send({ changes: { from: end, insert: lacks.insert }, selection: { anchor: end + lacks.caret } });
+    }
+    const cell = cells[col];
+    // An empty cell's caret goes after its first space.
+    const empty = Math.min((pipes(text).filter((b) => b < cell.from).at(-1) ?? -1) + 2, cell.to);
+    return send({ selection: cell.from === cell.to ? { anchor: at + empty } : { anchor: at + cell.from, head: at + cell.to } });
+  };
+
+  const n = doc.lineAt(sel.from).number - first;
+  const onDelimiter = n === 1, row = n < 2 ? 0 : n - 1;
+  const { text, at, cells } = rowAt(first + (onDelimiter ? 0 : n));
+  const pos = (key === "next" ? sel.to : sel.from) - at, bars = pipes(text);
+  // The caret's column: its cell with the spaces around it, or a half before the first cell or after the last.
+  const cellOf = (p: number) => (onDelimiter ? -1 : cells.findIndex((c) => p >= (bars.filter((b) => b < c.from).at(-1) ?? -1) + 1 && p <= (bars.find((b) => b >= c.to) ?? text.length)));
+  const within = cellOf(pos);
+  if (!sel.empty && (within < 0 || cellOf(sel.from - at) !== cellOf(sel.to - at))) return false;
+  const col = within >= 0 ? within : onDelimiter || (cells.length && pos > cells[0].from) ? cells.length - 0.5 : -0.5;
+  if (key === "below") {
+    // At the end of a last row with no closing pipe, too: the next row is typed there.
+    if (within < 0 || (row === rows - 1 && pos >= cells[within].to && !bars.some((b) => b >= cells[within].to))) return false;
+    return to(row + 1, Math.min(within, cols - 1));
+  }
+  if (key === "next") return Math.floor(col) + 1 < cols ? to(row, Math.floor(col) + 1) : to(row + 1, 0);
+  const before = Math.min(Math.ceil(col), cols) - 1;
+  return before >= 0 ? to(row, before) : row > 0 ? to(row - 1, cols - 1) : true;
+}
+
+/** The caret is in a drawn table: a table showing its source is plain text, so Enter after a row typed by hand
+ *  starts the next line as written (S1208 SY). A table in a quote or a list always shows its source here. */
+const inTable = (fn: (view: EditorView) => boolean, inSource?: "next" | "previous" | "below") => (view: EditorView) => {
+  if (completionStatus(view.state) === "active" || view.state.selection.ranges.length !== 1) return false;
+  const found = tableAt(view.state, view.state.selection.main.head);
+  if (!found) return false;
+  const typed = view.state.field(tableSource, false) === found.from;
+  if (!found.top && inSource) return typed && inSource === "below" ? false : moveInSource(view, found, inSource);
+  return !typed && fn(view);
+};
 
 /** Keeps drawn tables in step with the note, in Live Preview and Reading view: a table is kept
  *  across Ctrl+E, so switching to Reading view must close the cell being edited. */
@@ -935,9 +1060,9 @@ export const tableKeys = [
   tableUpdates,
   belowTable,
   Prec.highest(keymap.of([
-    { key: "Tab", run: inTable((v) => editTable(v, nextCell, true)) },
-    { key: "Shift-Tab", run: inTable((v) => editTable(v, previousCell, true)) },
-    { key: "Enter", run: inTable((v) => editTable(v, cellBelow, true)) },
+    { key: "Tab", run: inTable((v) => editTable(v, nextCell, true), "next") },
+    { key: "Shift-Tab", run: inTable((v) => editTable(v, previousCell, true), "previous") },
+    { key: "Enter", run: inTable((v) => editTable(v, cellBelow, true), "below") },
     { key: "Shift-Enter", run: inTable((v) => (v.dispatch({ ...v.state.replaceSelection("<br>"), userEvent: "input" }), true)) },
   ])),
 ];

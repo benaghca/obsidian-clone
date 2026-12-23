@@ -303,3 +303,45 @@ describe("padChanges (S1208 SS: a cell left by Escape or a click re-pads the sou
     expect(padChanges(0, padded, padded)).toEqual([]);
   });
 });
+
+// S1208 SY: typing a table by hand from the note. The key that makes the delimiter row valid drew the table and
+// sent the caret into a header cell, so the rest of the row went into the header ("| a | b-- \| |"); the first "|"
+// of a row typed under a table did the same. As long as the caret stays in it, a table typed into shows its source.
+it("a table that typing creates or extends around the caret stays source while the caret is in it", () => {
+  const type = (doc: string, insert: string, extra = "") => {
+    let state = EditorState.create({ doc: doc + extra, selection: { anchor: doc.length }, extensions: [markdownSyntax, tableSource] });
+    state = state.update({ changes: { from: doc.length, insert }, selection: { anchor: doc.length + insert.length }, userEvent: "input.type" }).state;
+    ensureSyntaxTree(state, state.doc.length);
+    return state;
+  };
+  // The first dash of the delimiter row's last cell makes the table.
+  let state = type("Notes\n\n| a | b |\n| --- | ", "-");
+  expect(tableAt(state, state.selection.main.head)).not.toBeNull();
+  expect(state.field(tableSource)).toBe("Notes\n\n".length);
+  // A row typed under a drawn table: its first "|" joins the table.
+  state = type(`${SOURCE}\n`, "|");
+  expect(state.field(tableSource)).toBe(0);
+  // The caret was in the table already (typing in a cell or in shown source): unchanged.
+  state = type(`${SOURCE.slice(0, 4)}`, "X", SOURCE.slice(4));
+  expect(state.field(tableSource)).toBeNull();
+  // Not typed (a paste, a template): the table draws as before.
+  state = EditorState.create({ doc: `${SOURCE}\n`, selection: { anchor: SOURCE.length + 1 }, extensions: [markdownSyntax, tableSource] });
+  state = state.update({ changes: { from: SOURCE.length + 1, insert: "| c | d | e |" }, selection: { anchor: SOURCE.length + 14 }, userEvent: "input.paste" }).state;
+  expect(state.field(tableSource)).toBeNull();
+  // Leaving the table ends it, and the table draws.
+  state = type(`${SOURCE}\n`, "|");
+  state = state.update({ changes: { from: state.doc.length, insert: "\n\nAfter" }, selection: { anchor: state.doc.length + 7 } }).state;
+  expect(state.field(tableSource)).toBeNull();
+});
+
+// S1208 SY review r2: the rewrite reads whole lines, so a quoted table lost its "> " and gained a column.
+it("never rewrites a table in a quote, a callout or a list", () => {
+  for (const text of ["> [!note] T\n>\n> | a | b |\n> | --- | --- |\n> | 1 | 2 |", "> | a | b |\n> |---|---|\n> | 1 | 2 |", "- | a | b |\n  |---|---|\n  | 1 | 2 |"]) {
+    const state = EditorState.create({ doc: text, selection: { anchor: text.indexOf("2 |") }, extensions: [markdownSyntax, tableSource] });
+    ensureSyntaxTree(state, text.length, 1000);
+    expect(tableAt(state, text.indexOf("2 |"))?.top).toBe(false);
+    let sent = 0;
+    expect(editTable({ state, dispatch: () => { sent++; } } as unknown as EditorView, nextCell, true)).toBe(false);
+    expect(sent).toBe(0);
+  }
+});

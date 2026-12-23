@@ -5,7 +5,7 @@ import { installHoverPreviews } from "./hoverPreview";
 
 type Popup = { contains: (node: unknown) => boolean };
 const mocks = vi.hoisted(() => ({
-  view: null as unknown, draw: vi.fn(), destroy: vi.fn(), target: "",
+  view: null as unknown, draw: vi.fn(), destroy: vi.fn(), target: "", path: null as string | null,
   // Every popover made, and the ones still attached to the body.
   popups: [] as Popup[], open: new Set<Popup>(),
 }));
@@ -22,7 +22,7 @@ vi.mock("@codemirror/view", async (original) => {
   return { ...real, EditorView };
 });
 vi.mock("../editor/embeds", async (original) => ({ ...await original<typeof import("../editor/embeds")>(),
-  NoteEmbedWidget: class { constructor(target: string) { mocks.target = target; } toDOM() { mocks.draw(); return {}; } destroy() {} },
+  NoteEmbedWidget: class { constructor(target: string, path: string | null) { mocks.target = target; mocks.path = path; } toDOM() { mocks.draw(); return {}; } destroy() {} },
 }));
 // Elements inside a popover carry `in: popup`; that is what contains() checks.
 vi.mock("./dom", () => ({ h: () => {
@@ -178,7 +178,8 @@ test("a rendered embed without data-href still previews its target", () => {
   event("pointermove");
   vi.advanceTimersByTime(350);
   expect(mocks.draw).toHaveBeenCalledTimes(1);
-  expect(mocks.target).toBe("Note.md#Head");
+  // The file by its path, apart from the anchor: a "#" in a file's name is not one.
+  expect([mocks.path, mocks.target]).toEqual(["Note.md", "#Head"]);
 });
 
 test("touch does not open a preview, a pen does, and a pressed button does not", () => {

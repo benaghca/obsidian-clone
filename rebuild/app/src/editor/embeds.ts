@@ -819,7 +819,7 @@ export class NoteEmbedWidget extends DrawnWidget {
         if (gone || mine !== generation) return;
         if (painted) release(painted);
         painted = null;
-        content.replaceChildren(missingBox(`“${name}” is not created yet.`));
+        content.replaceChildren(missingBox(`“${name || noteName(path)}” is not created yet.`));
       });
     };
     fill();
