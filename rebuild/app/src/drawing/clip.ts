@@ -8,18 +8,19 @@ const isObject = (v: unknown): v is JsonObject => typeof v === "object" && v !==
 
 export interface DrawingClip { elements: JsonObject[]; files: Record<string, JsonObject> }
 
-/** The clipboard text for `elements` of `scene`, with the image files they use. */
-export function clipText(scene: Scene, elements: readonly DrawingElement[]): string {
-  const files: Record<string, Json> = {};
-  const all = isObject(scene.data.files) ? scene.data.files : {};
-  for (const el of elements) {
-    const id = el.raw.fileId;
-    if (typeof id === "string" && all[id] !== undefined) files[id] = all[id];
-  }
-  return JSON.stringify({ type: TYPE, elements: elements.map((el) => el.raw), files });
+/** The image files in `all` that `elements` use. A drawing keeps a deleted picture's bytes too: those never go along. */
+function filesOf(elements: readonly JsonObject[], all: Json | undefined): Record<string, JsonObject> {
+  const used = new Set(elements.map((e) => e.fileId));
+  return isObject(all) ? Object.fromEntries(Object.entries(all).filter((f): f is [string, JsonObject] => used.has(f[0]) && isObject(f[1]))) : {};
 }
 
-/** The elements in clipboard text, or null when it is not a copy from a drawing (a whole `.excalidraw` file counts). */
+/** The clipboard text for `elements` of `scene`, with the image files they use. */
+export function clipText(scene: Scene, elements: readonly DrawingElement[]): string {
+  const raws = elements.map((el) => el.raw);
+  return JSON.stringify({ type: TYPE, elements: raws, files: filesOf(raws, scene.data.files) });
+}
+
+/** The elements in clipboard text and the files they use, or null when it is not a copy from a drawing (a whole `.excalidraw` file counts). */
 export function parseClip(text: string): DrawingClip | null {
   if (!/^\s*\{/.test(text)) return null;
   let data: unknown;
@@ -27,9 +28,7 @@ export function parseClip(text: string): DrawingClip | null {
   if (!isObject(data) || (data.type !== TYPE && data.type !== "excalidraw") || !Array.isArray(data.elements)) return null;
   const elements = data.elements.filter((e): e is JsonObject => isObject(e) && typeof e.id === "string" && typeof e.type === "string" && e.isDeleted !== true);
   if (!elements.length) return null;
-  const files: Record<string, JsonObject> = {};
-  if (isObject(data.files)) for (const [id, file] of Object.entries(data.files)) if (isObject(file)) files[id] = file;
-  return { elements, files };
+  return { elements, files: filesOf(elements, data.files) };
 }
 
 const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? v : 0;

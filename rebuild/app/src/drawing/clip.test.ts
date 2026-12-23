@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import { clipCentre, clipText, parseClip, placeClip } from "./clip";
-import { parseScene, type JsonObject, type Scene } from "./scene";
+import { DrawingHistory } from "./history";
+import { parseScene, serializeScene, type JsonObject, type Scene } from "./scene";
 
 const base = (id: string, type: string, x: number, y: number, extra: JsonObject = {}): JsonObject => ({ id, type, x, y, width: 100, height: 50, angle: 0, groupIds: [], frameId: null, boundElements: null, seed: 5, version: 9, versionNonce: 3, updated: 1, isDeleted: false, index: "a1", ...extra });
 const scene = (elements: JsonObject[], files: JsonObject = {}): Scene => {
@@ -51,4 +52,35 @@ test("only a drawing's copy is read as one", () => {
   expect(parseClip('{"type":"other","elements":[]}')).toBeNull();
   expect(parseClip('{"type":"excalidraw/clipboard","elements":[{"id":1}]}')).toBeNull();
   expect(parseClip(JSON.stringify({ type: "excalidraw", elements: [base("a", "rectangle", 0, 0), base("b", "rectangle", 0, 0, { isDeleted: true })] }))!.elements).toHaveLength(1);
+});
+
+test("a pasted drawing brings only the files its live elements use, after undo and redo too (S1208 TB review r2)", () => {
+  const file = (id: string) => ({ id, mimeType: "image/png", dataURL: `data:image/png;base64,${id}`, created: 1 });
+  const whole = JSON.stringify({ type: "excalidraw", version: 2, elements: [
+    base("box", "rectangle", 0, 0),
+    base("live", "image", 200, 0, { fileId: "LIVE" }),
+    base("gone", "image", 400, 0, { fileId: "DELETED", isDeleted: true }),
+  ], files: { LIVE: file("LIVE"), DELETED: file("DELETED"), UNUSED: file("UNUSED") } });
+  const clip = parseClip(whole)!;
+  expect(Object.keys(clip.files)).toEqual(["LIVE"]);
+
+  const target = scene([base("own", "rectangle", 0, 0)]), history = new DrawingHistory();
+  const tx = history.begin(target, []);
+  for (const raw of placeClip(clip, 0, 0)) tx.add(String(raw.type), raw);
+  tx.addFiles(clip.files);
+  expect(tx.commit([])).toBe(true);
+  const check = () => {
+    const text = serializeScene(target);
+    expect(JSON.parse(text).files).toEqual({ LIVE: file("LIVE") });
+    expect(text).not.toMatch(/DELETED|UNUSED/);
+    expect([...target.files.keys()]).toEqual(["LIVE"]);
+  };
+  check();
+  history.undo(target);
+  expect(serializeScene(target)).not.toMatch(/LIVE|DELETED|UNUSED/);
+  history.redo(target);
+  check();
+
+  // A copy that has no picture brings no files at all.
+  expect(parseClip(JSON.stringify({ type: "excalidraw", elements: [base("a", "rectangle", 0, 0)], files: { UNUSED: file("UNUSED") } }))!.files).toEqual({});
 });

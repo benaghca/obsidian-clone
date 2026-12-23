@@ -13,8 +13,14 @@ export interface PromptOptions<T> {
   instructions: [string, string][];
   /** The suggestions for a query, best first. Runs on each keystroke, so keep it cheap. */
   items(query: string): T[];
-  /** Something `items` reads is still loading: the list is made again, its selection kept, once this resolves. */
+  /**
+   * Something `items` reads is still loading: the list is made again once this settles. A row the
+   * user went to stays selected. Enter on the first row, not gone to but only the best so far, waits
+   * for it and takes the first row of the new list; Escape, typing or an arrow key calls that off.
+   */
   loading?: Promise<unknown>;
+  /** While `loading`: `first` stays the first row for this query whatever arrives, so Enter needn't wait. */
+  settled?(first: T, query: string): boolean;
   /** The same choice in two lists, for `loading`. */
   same?(a: T, b: T): boolean;
   /** Fill a row for an item. */
@@ -126,13 +132,18 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
   let selected = 0;
   let closed = false;
   let chosen = false;
+  let loading = !!opts.loading;
+  // The selected row is one the user went to (an arrow key, the mouse, Tab), not just the first.
+  let picked = false;
+  // Enter on the first row while the list was still loading.
+  let entered: KeyboardEvent | null = null;
 
   function render() {
     results.replaceChildren(
       ...items.map((item, i) => {
         const row = h("div", {
           class: `suggestion-item${i === selected ? " is-selected" : ""}`,
-          onmousemove: () => select(i),
+          onmousemove: () => { picked ||= i !== selected; select(i); },
           onclick: (e: MouseEvent) => choose(i, e),
         });
         opts.render(item, row);
@@ -157,6 +168,8 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
     items = opts.items(input.value);
     if (keep && previous && keep(previous) && !items.some(keep)) items = [previous, ...items.slice(0, -1)];
     selected = keep ? Math.max(0, items.findIndex(keep)) : 0;
+    picked = !!keep;
+    entered = null;
     render();
   }
 
@@ -165,6 +178,19 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
     update(keep);
     input.focus();
     if (keep) (results.children[selected] as HTMLElement | undefined)?.scrollIntoView({ block: "nearest" });
+  }
+
+  /** Go to the row `by` further on, round the ends. */
+  function step(by: number) {
+    picked = items.length > 0;
+    entered = null;
+    select(items.length ? (selected + by + items.length) % items.length : 0);
+  }
+
+  function enter(e: KeyboardEvent) {
+    const item = items[selected];
+    if (loading && !picked && !(item !== undefined && opts.settled?.(item, input.value))) entered = e;
+    else choose(selected, e);
   }
 
   function choose(i: number, e: KeyboardEvent | MouseEvent) {
@@ -231,11 +257,11 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
     if (opts.onKey?.(e, items[selected], input.value, close, setQuery)) {
       // handled by the caller
     } else if (e.key === "ArrowDown" || (e.ctrlKey && e.key === "n")) {
-      select(items.length ? (selected + 1) % items.length : 0);
+      step(1);
     } else if (e.key === "ArrowUp" || (e.ctrlKey && e.key === "p")) {
-      select(items.length ? (selected - 1 + items.length) % items.length : 0);
+      step(-1);
     } else if (e.key === "Enter" && !e.isComposing) {
-      choose(selected, e);
+      enter(e);
     } else if (e.key === "Escape") {
       close();
     } else return;
@@ -246,12 +272,14 @@ export function openPrompt<T>(opts: PromptOptions<T>) {
   openCount++;
   document.body.append(overlay);
   setQuery(opts.query ?? "");
-  void opts.loading?.then(() => {
+  const loaded = () => {
+    loading = false;
     if (closed) return;
-    // A row the user moved to stays selected; the first row is only the best match so far.
-    const at = selected > 0 ? items[selected] : undefined, same = opts.same;
+    const key = entered, at = picked && !key ? items[selected] : undefined, same = opts.same;
     update(at !== undefined && same ? (item) => same(item, at) : undefined);
-  }, () => {});
+    if (key) choose(0, key);
+  };
+  void opts.loading?.then(loaded, loaded);
 }
 
 /**

@@ -15,6 +15,8 @@
 //     selected beside the cut cards stays. Undoing a pasted picture takes its bytes out of the file.
 // 11. Players (review r1): a selected card's seek slider is dragged, not the card. A PDF on two cards that changes on
 //     disk is read again once per card (it froze the page).
+// 12. Enter before the aliases are read (review r2): the first row waits for them; a row gone to or clicked does not.
+// 13. A whole drawing pasted into another (review r2): the picture files its live elements don't use stay out.
 //
 // Each part has its own file and starts from it, so on old code one missing feature fails its own checks only.
 import { withBrowser, sleep } from './browser.mjs';
@@ -110,6 +112,94 @@ await withBrowser(async ({ send, run, press, chord, click, double, move, open, p
     await press('Escape');
     await sleep(200);
   });
+  if (await run(() => !!document.querySelector('.prompt'))) await press('Escape');
+
+  // ----- 12 -----
+  // The properties read is held until letGo(), so what is typed and entered comes first.
+  await part('quick switcher before the aliases are read', async () => {
+    const title = () => run(() => document.querySelector('.prompt .suggestion-item.is-selected .suggestion-title')?.textContent ?? null);
+    const opened = () => run(() => ws.active.path);
+    const isOpen = () => run(() => !!document.querySelector('.prompt'));
+    const tabs = () => run(() => document.querySelectorAll('.workspace-tab-header').length);
+    let round = 0;
+    // Each round has notes of its own, so its aliases are never known from the round before.
+    const start = async (extra = []) => {
+      const word = `Sync${'abcdefghijk'[round++]}`;
+      await run(async (word, extra) => {
+        const { api } = await import('/src/api.ts');
+        await api.createNote(`TB/${word} archive.md`, `---\naliases:\n  - ${word}\n---\nBody\n`);
+        for (const name of ['log', ...extra]) await api.createNote(`TB/${word} ${name}.md`.replace(/ \.md$/, '.md'), 'Body\n');
+        await ws.vault.refreshFiles();
+        await ws.open('TB/Launch list.md');
+        const own = window.tbProperties ??= api.properties;
+        api.properties = (...args) => new Promise((ok, fail) => { window.tbLetGo = () => { api.properties = own; own(...args).then(ok, fail); }; });
+        window.tbLetGo = null;
+      }, word, extra);
+      await chord('o');
+      await until(isOpen);
+      await type(word);
+      if (!await run(() => !!window.tbLetGo)) throw new Error('the aliases were not asked for');
+      return word;
+    };
+    const letGo = async () => { await run(() => window.tbLetGo()); await sleep(500); };
+
+    let word = await start();
+    check(await title() === `${word} log`, `the list is there before the aliases (${await title()})`);
+    await press('Enter');
+    await letGo();
+    check(await opened() === `TB/${word} archive.md` && !await isOpen(), `Enter before the aliases are read opens the note called that (${await opened()})`);
+
+    word = await start();
+    const before = await tabs();
+    await press('Enter', 2);
+    await letGo();
+    check(await opened() === `TB/${word} archive.md` && await tabs() === before + 1, `so does Ctrl+Enter, in a new tab (${await opened()}, ${before} -> ${await tabs()} tabs)`);
+    // The later parts have the tabs they had.
+    if (await tabs() > before) await run(() => ws.closeTab(ws.active));
+
+    word = await start();
+    await click('.prompt .suggestion-item');
+    await sleep(300);
+    check(await opened() === `TB/${word} log.md`, `a click opens the row clicked, at once (${await opened()})`);
+    await letGo();
+    check(await opened() === `TB/${word} log.md`, 'and the aliases change nothing after it');
+
+    word = await start();
+    await press('ArrowDown');
+    await press('ArrowUp');
+    const gone = await title();
+    await press('Enter');
+    await sleep(300);
+    check(gone === `${word} log` && await opened() === `TB/${word} log.md`, `a row gone to with the arrows opens at once, the first one too (${await opened()})`);
+    await letGo();
+
+    word = await start();
+    await press('ArrowDown');
+    await press('ArrowUp');
+    await letGo();
+    check(await title() === `${word} log`, `and stays selected when the aliases arrive before Enter (${await title()})`);
+    await press('Escape');
+
+    word = await start();
+    await press('Enter');
+    await press('Escape');
+    await letGo();
+    check(await opened() === 'TB/Launch list.md' && !await isOpen(), `Escape calls a waiting Enter off (${await opened()})`);
+
+    word = await start();
+    await press('Enter');
+    await type(' l');
+    await letGo();
+    check(await opened() === 'TB/Launch list.md' && await title() === `${word} log`, `so does typing on (${await opened()}, ${await title()})`);
+    await press('Escape');
+
+    word = await start(['']);
+    await press('Enter');
+    await sleep(300);
+    check(await opened() === `TB/${word}.md`, `a file name typed whole doesn't wait (${await opened()})`);
+    await letGo();
+  });
+  await run(async () => { if (window.tbProperties) (await import('/src/api.ts')).api.properties = window.tbProperties; window.tbLetGo?.(); });
   if (await run(() => !!document.querySelector('.prompt'))) await press('Escape');
 
   // ----- 3 -----
@@ -337,6 +427,26 @@ await withBrowser(async ({ send, run, press, chord, click, double, move, open, p
     check(pasted && data.elements[0].x === 2 && !JSON.stringify(data).includes('data:image'), 'and a later edit saves none of them');
   });
 
+  // ----- 13 -----
+  await part('pasting a whole drawing', async () => {
+    const d = await sketch('TB/Whole.excalidraw');
+    await run(async () => {
+      const file = (id) => ({ id, mimeType: 'image/png', dataURL: `data:image/png;base64,${btoa(id)}`, created: 1 });
+      const image = (fileId, extra) => window.tbElement('image', { x: 0, y: 0, width: 40, height: 40, fileId, status: 'saved', ...extra });
+      const elements = [window.tbElement('ellipse', { x: 60, y: 0, width: 40, height: 40 }), image('live-picture'), { ...image('deleted-picture'), isDeleted: true }];
+      await navigator.clipboard.writeText(JSON.stringify({ type: 'excalidraw', version: 2, elements, appState: {}, files: Object.fromEntries(['live-picture', 'deleted-picture', 'unused-picture'].map((id) => [id, file(id)])) }));
+    });
+    await click({ x: at.x, y: at.y + 200 });
+    await paste();
+    await until(async () => (await d.live()).some((e) => e.type === 'image'), 8);
+    const files = async () => Object.keys((await d.data()).files ?? {}).join();
+    check(await files() === 'live-picture', `a whole drawing pastes with only the pictures it shows (${await files()})`);
+    await chord('z');
+    const undone = await files();
+    await press('Z', 10);
+    check(undone === '' && await files() === 'live-picture', `and undo and redo bring no other back (${undone} -> ${await files()})`);
+  });
+
   // ----- 5, 6 -----
   await part('canvas PDF card and presentation', async () => {
     await run(async (pdf) => {
@@ -499,15 +609,20 @@ await withBrowser(async ({ send, run, press, chord, click, double, move, open, p
     // A box selection that ends over a player.
     await press('Escape');
     const w = await point('[data-node-id="wav"]');
-    await drag({ x: w.x - 300, y: w.y - 90 }, w);
-    const picked = await run(() => document.querySelectorAll('.canvas-node.is-selected').length);
+    // From empty board just off the card's corner: not from the explorer, which would drop a note here.
+    const from = await run(() => { const r = document.querySelector('[data-node-id="wav"]').getBoundingClientRect(), p = { x: r.x - 14, y: r.y - 14 }, e = document.elementFromPoint(p.x, p.y); return e?.closest('.canvas-view') && !e.closest('.canvas-node, .canvas-controls') ? p : null; });
+    if (!from) throw new Error('no empty board beside the audio card');
+    await drag(from, w);
+    const picked = await run(() => { const all = document.querySelectorAll('.canvas-node.is-selected'); return all.length === 1 && all[0].dataset.nodeId === 'wav' ? 1 : 0; });
     await move({ x: w.x + 100, y: w.y + 200 });
     await sleep(150);
     check(picked === 1 && await run(() => !document.querySelector('.canvas-selection') && document.querySelectorAll('.canvas-node.is-selected').length === 1), 'a box selection that ends over a player ends');
     // A card that isn't selected still drags by its player.
     await press('Escape');
-    await click({ x: 640, y: 950 });
     const was = await box('webm'), p = await point('[data-node-id="webm"]');
+    // Empty board, just under the card.
+    await click({ x: p.x, y: await run(() => document.querySelector('[data-node-id="webm"]').getBoundingClientRect().bottom + 40) });
+    check(await run(() => !document.querySelector('.canvas-node.is-selected, .prompt')), 'a click on the empty board selects nothing');
     await drag(p, { x: p.x + 60, y: p.y });
     check(await box('webm') !== was, 'a card not selected yet is dragged as before');
   });

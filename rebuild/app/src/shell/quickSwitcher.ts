@@ -32,6 +32,8 @@ export function openQuickSwitcher(ws: Workspace) {
   openPrompt<SwitcherItem>({
     loading,
     same: (a, b) => a.path === b.path && a.name === b.name,
+    // Aliases change neither the recent notes nor a file name typed whole, which comes before them.
+    settled: (first, query) => !query.trim() || (!!first.path && !first.alias && first.name.toLowerCase() === query.trim().toLowerCase()),
     placeholder: "Find or create a note...",
     emptyText: "No notes found.",
     instructions: [
@@ -53,7 +55,7 @@ export function openQuickSwitcher(ws: Workspace) {
     choose(item, e) {
       const where = whereFromEvent(e);
       if (item.path) void ws.open(item.path, { where });
-      // Entered before the aliases were read: a note already called this is opened, not made again.
+      // Chosen before the aliases were read (a click): a note already called this is opened, not made again.
       else void loading.then(() => {
         const named = aliases.list.find((a) => a.alias.toLowerCase() === item.name.toLowerCase());
         return named ? ws.open(named.path, { where }) : ws.openLink(item.name, where);

@@ -97,6 +97,42 @@ Run again for the review fixes, on the code of this commit: `tsc --noEmit` clean
 `unlinked.test.ts` "is quick on a long note" (320 ms against 300), in code this branch doesn't touch. `tsc` and `vitest` were
 run again on the same code with the machine quiet: all 2358 tests passed. Rewritten screenshots restored.
 
+## Review r2 fixes (REVIEW_TB_r2.md, on 90b159a6)
+
+| Item | Files | What |
+|---|---|---|
+| 1, a pasted drawing brought a deleted picture's bytes | `drawing/clip.ts` | Reading a drawing from the clipboard keeps only the files its live elements use, as copying one already did (one function does both now) |
+| 2, a fast Enter opened the wrong note | `shell/prompt.ts`, `shell/quickSwitcher.ts` | Enter on the first row, while the aliases are still being read, waits for them and takes the first row of the new list, with its Ctrl or Alt as pressed. The menu still opens at once |
+
+What Enter does **not** wait for: a row reached with an arrow key, the mouse or Tab, also when that is the first row
+again; a click; Shift+Enter; an empty query; and a file name typed whole, which is first whatever the aliases are. While
+an Enter waits the menu stays open, and Escape, typing on or an arrow key calls it off. A row gone to stays selected when
+the aliases arrive; before, the first row did not.
+
+Tests: `drawing/clip.test.ts` pastes a whole drawing with a live, a deleted and an unused picture and reads the saved text
+after the paste, undo and redo. `test-s1208-tb.mjs` does the same with real keys, and has a part that holds the
+properties read: Enter, Ctrl+Enter, a click, arrows and back, Escape, typing on, and a whole file name.
+
+Results, each through `gheavy`: `tsc --noEmit` clean, `vitest` 2359 of 2359, `test-s1208-tb` 89 of 89. The same script on
+90b159a6's app code: 82 pass and 7 fail, all of them checks of these two fixes, and the new unit test fails there too.
+The 11 other suites that open the switcher or a prompt passed as well (`test-bases`, `-bases-picker-keys`, `-canvas`,
+`-r21-bugs`, `-r27e`, `-round21b`, `-s1208-pl`, `-sr`, `-sp`, `-ss`, `-sk`). The rest of `npm test` was not run again.
+
+Two steps of the players part clicked and dragged at fixed places in the window. The tab the new Ctrl+Enter check left
+open made the pane narrower, so they hit the board's own buttons and the explorer. They now start from the cards
+themselves, and that tab is closed again.
+
+Checked in the real app (WebKitGTK, private sway), with the read held for 2 or 9 s: Enter, Ctrl+Enter, arrows and back,
+Escape, a click and an empty query; and a whole drawing pasted from `wl-copy`, undone and redone, its saved file read each
+time. No page errors. Unheld, in a vault of 12,000 notes, the first read took about 170 ms, so an Enter waits no longer
+than that there.
+
+**A correction:** two Vite servers of mine (ports 1491 and 1490) were still running after the earlier sessions, although
+I had taken them for stopped: `session.sh down` stops the pid it noted, which is not Vite's. Both are stopped now, and so
+is this round's.
+
+The two NITs of r2 are the ones of r1, and are left as described above.
+
 ## Left for later
 
 Findings 8 (menu Paste with another app's text; needs a Rust command) and 9 (SY's fix, check after its merge), the "Left as
