@@ -46,7 +46,7 @@ The copy button now copies every line, without the list's indent. It also said n
 8. **Tasks:** `- [-]` and `- [/]` were not tasks. They are now ticked boxes, not struck through, as in Obsidian. A tick made while the keyboard was in a sidebar could not be undone with Ctrl+Z; now it can.
 9. **Reading view:** Ctrl+Home stopped below the title and Ctrl+End above the footnotes; both now reach the end. A footnote's ↩ stood on a line of its own; it is now after the text.
 10. **Folded heading:** its "…" was a white box on the dark theme.
-11. **PDF:** a heading could be the last line of a page, away from its text, and a fold arrow under the pointer was printed. Neither happens now.
+11. **PDF:** a heading could be the last line of a page, away from its text, and a fold arrow under the pointer was printed. Neither happens now. (The first fix for the heading cut the end off a PDF with many headings; found and fixed in review r1, see the notes.)
 12. **Settings:** after a search, a click on the section that was already selected left the search results up.
 13. **Search:** `tag:#lab` counted 0 for a note with the tag in its properties. It counts 1.
 14. **Bases:** the text in Configure view's lists was cut in half; Row height was offered for views that have none.

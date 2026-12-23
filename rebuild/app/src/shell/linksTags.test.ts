@@ -113,3 +113,12 @@ test("Markdown links to notes count as links when asked for; web links, code and
   expect(wikilinkTargets(text, true)).toEqual(["Two", "Notes/One.md", "My note.md"]);
   expect(wikilinkTargets(text)).toEqual(["Two"]);
 });
+
+test("a Markdown link's destination keeps its parentheses, in pairs or escaped (S1208 TD review r1)", () => {
+  const of = (text: string) => wikilinkTargets(text, true);
+  expect(of("[plan](Plan_(draft).md) and [b](B.md)")).toEqual(["Plan_(draft).md", "B.md"]);
+  expect(of("[plan](Plan_((a)_(b)).md \"A title\")")).toEqual(["Plan_((a)_(b)).md"]);
+  expect(of("[plan](Plan_\\(draft.md) [c](<C (1).md> 'T')")).toEqual(["Plan_\\(draft.md", "C (1).md"]);
+  expect(of("([in brackets](In.md)) [never closed](Open_(a.md [d](D.md)")).toEqual(["In.md", "D.md"]);
+  expect(of("[empty]() [none](<>) [cut](Cut")).toEqual([]);
+});

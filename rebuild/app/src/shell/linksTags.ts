@@ -23,8 +23,34 @@ function withoutInlineCode(line: string): string {
   return parts.join("");
 }
 
-/** A [markdown](link) or image: its destination, in <> or bare, with a title or none. */
-const MD_LINK = /!?\[(?:\\.|[^\]\\\n])*\]\(\s*(?:<([^>\n]*)>|((?:\\.|[^\\)\s])+))(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
+/** A [markdown](link) or image up to its destination, and what may follow it: a title or none, then the end. */
+const MD_LINK = /!?\[(?:\\.|[^\]\\\n])*\]\(\s*/g;
+const MD_LINK_END = /(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/y;
+
+/** The destinations of a line's [markdown](links), as written: in <>, or bare with its parentheses in pairs or escaped. */
+function markdownDestinations(line: string): string[] {
+  const out: string[] = [];
+  for (const m of line.matchAll(MD_LINK)) {
+    const start = m.index + m[0].length;
+    let end = start;
+    let dest: string;
+    if (line[start] === "<") {
+      end = line.indexOf(">", start) + 1;
+      dest = line.slice(start + 1, end - 1);
+    } else {
+      for (let depth = 0; end < line.length && !/\s/.test(line[end]); end++) {
+        if (line[end] === "\\") end++;
+        else if (line[end] === "(") depth++;
+        else if (line[end] === ")" && depth-- === 0) break;
+      }
+      dest = line.slice(start, end);
+    }
+    // No ")" follows a bare destination whose "(" was never closed: that is text, not a link.
+    MD_LINK_END.lastIndex = end;
+    if (end > start && dest && MD_LINK_END.test(line)) out.push(dest);
+  }
+  return out;
+}
 
 /** The [[link]] targets in a note, in order, skipping fenced and inline code; with `markdown`, those of [links](to notes.md) after each line's. */
 export function wikilinkTargets(text: string, markdown = false): string[] {
@@ -39,8 +65,7 @@ export function wikilinkTargets(text: string, markdown = false): string[] {
       const target = m[1].replace(/\\\|/g, "|").split("|")[0].split("#")[0].trim();
       if (target) out.push(target);
     }
-    if (markdown) for (const m of plain.matchAll(MD_LINK)) {
-      const dest = m[1] ?? m[2];
+    if (markdown) for (const dest of markdownDestinations(plain)) {
       const target = isNotePath(dest) ? dest.split("#")[0].trim() : "";
       if (target) out.push(target);
     }

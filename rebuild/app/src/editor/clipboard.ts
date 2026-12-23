@@ -18,8 +18,16 @@ export const autoConvertHTML = Facet.define<boolean, boolean>({ combine: values 
 const selectedText = (view: EditorView) =>
   view.state.selection.ranges.map((r) => view.state.sliceDoc(r.from, r.to)).join(view.state.lineBreak);
 
-/** Put text on the clipboard (a code block's copy button, Copy path, Copy URL). */
-export const writeClipboard = (text: string) => void navigator.clipboard.writeText(text).catch((err) => console.warn("Grove could not write the clipboard", err));
+/** Put text on the clipboard (a code block's copy button, Copy path, Copy URL). False when it was refused. */
+export async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (err) {
+    console.warn("Grove could not write the clipboard", err);
+    return false;
+  }
+}
 
 /** What a paste carried. `bare` means a paste was seen with neither a file nor text. */
 export interface ClipboardSnapshot {

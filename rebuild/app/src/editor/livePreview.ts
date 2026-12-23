@@ -126,9 +126,9 @@ class CodeFlairWidget extends WidgetType {
       ? h("button", { class: "copy-code-button", "aria-label": "Copy" }, icon("copy"))
       : h("span", { class: "code-block-flair", "aria-label": "Copy" }, codeLabel(this.lang));
     let timer = 0;
-    // A tick (or "Copied") for a second says it worked.
-    const copy = () => {
-      writeClipboard(this.code);
+    // A tick (or "Copied") for a second, once it has worked.
+    const copy = async () => {
+      if (!(await writeClipboard(this.code))) return;
       el.replaceChildren(this.reading ? icon("check") : "Copied");
       el.setAttribute("aria-label", "Copied");
       clearTimeout(timer);
@@ -139,7 +139,7 @@ class CodeFlairWidget extends WidgetType {
     };
     // The press keeps the caret; the click is the browser's own, so Space and Enter work on the button too.
     el.addEventListener("mousedown", (e) => e.preventDefault());
-    el.addEventListener("click", copy);
+    el.addEventListener("click", () => void copy());
     return el;
   }
 }

@@ -168,6 +168,12 @@ body {
   .is-printing .print-target .cm-editor {
     min-height: 0 !important;
   }
+  /* CodeMirror draws as much of the note as this box is tall. It counts the headings' 80 px as height the box does not
+     have, and left out the end of a note with many: the border, laid over what is above, makes the box tall enough. */
+  .is-printing .print-target .cm-content {
+    border-top: 1000000px solid transparent !important;
+    margin-top: -1000000px !important;
+  }
   /* The editor's scroll-past-end space (50vh) is not part of the note: printed, it made a blank last page (S1208 SP). */
   .is-printing .print-target .cm-content {
     padding-bottom: 0 !important;

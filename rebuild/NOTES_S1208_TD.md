@@ -11,7 +11,7 @@ Branch `rebuild/s1208-td` from local main 67f3a800. The day, with steps and befo
 2. **Places (2).** A history entry keeps the exact scroll (`CaretPlace.top`, `workspace.ts`). `NoteEditors.scrollTo` sets it, and once more after the first measure.
 3. **Bases (3, 14).** `bases/yaml.ts` reads block scalars, same-indent lists and unpaired quotes; `write.ts` and `groups.ts` know those lists when they edit. The functions are in `functions.ts`, `expression.ts` (`filter`, `map`, `reduce` work their argument out for each item) and `dates.ts`.
 4. **Links (4, 7).** The backslash of `\|` is not part of a link's target (`editor/syntax.ts`). `wikilinkTargets(text, true)` adds Markdown links. `propertyIndex.aliases()` is shared by the link completion and both panes; `nameSpans` finds any of a note's names.
-5. **PDF (5, 11).** `unfoldForNow` (`editor/fold.ts`) opens the folds for the print and returns the function that puts them back. WebKit ignores `break-after: avoid`, so a printed heading holds 80 px of room for the next lines and gives it back with a negative margin (`styles/base.css`).
+5. **PDF (5, 11).** `unfoldForNow` (`editor/fold.ts`) opens the folds for the print and returns the function that puts them back. WebKit ignores `break-after: avoid`, so a printed heading holds 80 px of room for the next lines and gives it back with a negative margin (`styles/base.css`). CodeMirror counts that room as height, so the note's box is made tall enough for it to draw the whole note (see Review r1 fixes).
 6. **Code, tasks, Reading view, Settings, Search (6, 8-10, 12, 13).** Small changes in `livePreview.ts`, `syntax.ts` (`AnyTask` stands in for lezer's task parser), `render.ts`, `readingPage.ts`, `settings/modal.ts`, `searchView.ts` and the styles.
 
 No file of SY, SX, RY, TB or TC was edited. No new crates or packages, and no Rust changes. Files stay in Obsidian's formats.
@@ -20,7 +20,7 @@ No file of SY, SX, RY, TB or TC was edited. No new crates or packages, and no Ru
 
 - **New tests, old code and new.** `scripts/test-s1208-td.mjs` (added to `npm test`): 23 of its checks fail on 67f3a800, and all pass here. The two Row height checks could not run on the old code, which does not open that base. The check that Space presses the Copy button was added later and was not run on the old code. In the six unit test files the round added to or changed, 43 tests fail on 67f3a800 and none here.
 - **Changed expectations.** `if` with two arguments, `list()` of a list, and block scalars in a base now follow Obsidian's documentation, so `cinderCorpus`, `functions`, `expression` and `model` tests say so. The stub editor in `openViewOrder.test.ts` has the new scroll methods.
-- **Full `npm test`, once, step by step past failures: 127 of 134 steps passed.** Three of the seven failures came from this round and are fixed:
+- **The `test` list of `npm test`, once, step by step past failures: 127 of 134 steps passed.** (This said "full" before; the 15 `posttest` steps were not in it. They were run in review r1, and pass.) Three of the seven failures came from this round and are fixed:
   - `test-s1208-sb`: the Copy button took Space itself and cancelled the button's own click. It now uses the click.
   - `test-table-links`: the test replaces `index.notes`, which the moved `aliases()` went past. The app was not affected.
   - `openViewOrder.test.ts`: the stub above.
@@ -32,5 +32,23 @@ No file of SY, SX, RY, TB or TC was edited. No new crates or packages, and no Ru
 ## Known gaps
 
 - The wheel fix is for WebKit's clamp, which Chromium does not have. The test checks its two causes (the height held, the heading's look kept); the distances were measured in the real app.
-- That a heading stays with its text in a PDF was checked in PDFs from the real app, not by a test.
+- **Chromium cuts off the end of a long PDF.** It counts the pages before CodeMirror draws the rest of the note, and leaves out what comes after them: 11 of 70 sections in a probe with this round's print rules switched off. The Linux app prints with WebKit and is not affected; the Windows build prints through `window.print()` in WebView2, so it probably is. Not checked on Windows, and not fixed.
+- "Copy to clipboard" in a base's results menu (`bases/results.ts`) still says "Copied" whatever the clipboard answers, as it did before the round.
 - The rest is under "Logged, not fixed" in the findings.
+
+## Review r1 fixes
+
+1. **Unlinked mention, Link (blocker).** `backlinksView.ts` looks the aliases up first, then checks that the pane still shows the same note, takes the note's current text, and changes only the mention. An edit made meanwhile stays, also in a note that was closed when Link was clicked and is opened and typed in before the read ends.
+2. **Views under a dash alone.** `bases/write.ts` and `groups.ts` share one test for a view's dash (`DASH`) and one for the column of its keys (`keyLevel`), with a comment after the dash too.
+3. **Formula limits.** `flat`, `replace`, `repeat` and nested `map` are charged for work and output before they allocate. The limits (100,000 steps, 1,000,000 of output) are parameters, and the tests use small ones.
+4. **Outgoing links.** `linksTags.ts` scans Markdown destinations instead of matching them with a regular expression: balanced and escaped parentheses, `<...>` and titles.
+5. **`test-s1208-td.mjs`.** Places start from a nonzero scroll and cover Back, Forward and tab switches in both modes. Both Link buttons are clicked and the saved text read. The Row height controls must be there. A 70-heading note is printed.
+6. **Copy** says "Copied" only once the clipboard has taken the text; a refused write is tested.
+
+**Found by the new print test: this round's own heading rule (e355b853) lost the end of a PDF.** The 80 px of room made each heading look taller to CodeMirror, which stopped drawing early. In the real app a 70-section note was printed whole only up to section 55. A transparent border above the note, laid over by a negative margin, now makes the box tall enough. PDFs from the real app after the fix: all 70 sections on 15 pages, no heading left alone; the long reference whole, 1,440 points in order on 60 pages (56 before, as headings now move with their text); Rich day still 3 pages.
+
+**Old code against the new tests.** With the previous `linkMention`, the three checks for edits made meanwhile fail. With the previous print styles, only the check that the note is drawn to its end fails (14 of 70 sections missing). That check looks at what the editor has drawn, not at the PDF, because of Chromium's limit above.
+
+**Checks, all through `gheavy`, all passing:** `tsc`, `vitest` (2395 tests), `test-s1208-td.mjs`, the 15 `posttest` steps, `audit:offline` with its build, and `test-s1208-sb`, `test-s1208-sp`, `test-table-links`, `test-bases`, `-edit`, `-groups`, `-results` and `-menus`. The rest of the `test` list was not run again.
+
+**Net change of the fixes:** source without tests, +137/−43 (net +94).

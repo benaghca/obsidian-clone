@@ -5,10 +5,13 @@
 // 4. Back, Forward and a tab switch return to the exact place; a note too long to draw whole keeps its height, and the
 //    caret's heading its look, while they are scrolled away (what WebKit cut a wheel's glide short over).
 // 5. Reading view: Ctrl+Home and Ctrl+End reach the ends; a footnote's way back is on its line; the fold marker has the theme's colours.
-// 6. Export to PDF prints folded sections too, and folds them again.
-// 7. Outgoing links lists Markdown links and full unresolved paths; unlinked mentions know aliases and leave properties alone.
+// 6. Export to PDF prints folded sections too, and folds them again; a heading is on the page of the text
+//    under it, and a note with many is drawn to its end.
+// 7. Outgoing links lists Markdown links and full unresolved paths; unlinked mentions know aliases and leave properties alone;
+//    both Link buttons write the link and keep what was typed elsewhere in the note meanwhile.
 // 8. Settings: after a search, the section that was selected opens again. A tag in properties counts as a search result.
 // 9. Bases: a formula of several lines opens; Row height is a table's alone.
+import { pdfTextInChild, squash } from './pdf-text.mjs';
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ send, run, click, move, point, check, press, chord, open }) => {
@@ -47,6 +50,11 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   await run(() => document.querySelector('.copy-code-button').focus());
   await press(' ');
   check(await wait(() => run(() => window.copied.length === 2), 1000), 'Space on the focused button copies too');
+  await wait(() => run(() => document.querySelector('.copy-code-button').getAttribute('aria-label') === 'Copy'), 2000);
+  await run(() => { window.writes = 0; window.keepWrite = navigator.clipboard.writeText; navigator.clipboard.writeText = async () => { window.writes++; throw new Error('refused'); }; });
+  await click('.copy-code-button');
+  check(await run(() => window.writes === 1 && document.querySelector('.copy-code-button').getAttribute('aria-label') === 'Copy'), 'a copy the clipboard refuses does not say "Copied"');
+  await run(() => { navigator.clipboard.writeText = window.keepWrite; });
   await mode('live');
 
   // ---- 3. A table link with an alias.
@@ -66,11 +74,29 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
     await run(() => ws.open('TD/Long.md')); await sleep(200); await mode(m);
     await scrollTo(1111);
     const { top } = await scroller();
+    check(top > 1000, `the note is scrolled first (${m}: ${top})`);
     await run(() => ws.open('TD/Other.md')); await sleep(200);
     await run(() => grove.run('app:go-back'));
     await wait(() => run(() => ws.active.path === 'TD/Long.md')); await sleep(300);
     const back = await scroller();
     check(Math.abs(back.top - top) <= 1, `Back returns to the exact place (${m}: ${top} -> ${back.top})`);
+    // Forward: to Long.md from the note before it, left at another place.
+    await run(() => ws.open('TD/Other.md')); await sleep(200);
+    await run(() => ws.open('TD/Long.md')); await sleep(200);
+    await scrollTo(2222);
+    const left = (await scroller()).top;
+    await run(() => grove.run('app:go-back'));
+    check(await wait(() => run(() => ws.active.path === 'TD/Other.md')), 'Back leaves the long note'); await sleep(200);
+    await run(() => grove.run('app:go-forward'));
+    await wait(() => run(() => ws.active.path === 'TD/Long.md')); await sleep(300);
+    const forward = await scroller();
+    check(left > 2000 && Math.abs(forward.top - left) <= 1, `Forward returns to the exact place (${m}: ${left} -> ${forward.top})`);
+    // A tab switch.
+    await run(() => { window.longTab = ws.active; return ws.open('TD/Other.md', { where: 'tab' }); }); await sleep(200);
+    check(await run(() => ws.active !== window.longTab && ws.active.path === 'TD/Other.md'), 'another tab is in front');
+    await run(() => ws.activate(window.longTab)); await sleep(300);
+    const tab = await scroller();
+    check(await run(() => ws.active.path === 'TD/Long.md') && Math.abs(tab.top - left) <= 1, `a tab switch returns to the exact place (${m}: ${left} -> ${tab.top})`);
   }
   await mode('live');
   await run(() => { ws.view.dispatch({ selection: { anchor: 3 } }); });
@@ -110,6 +136,33 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   check(await wait(() => run(() => document.querySelectorAll('.cm-foldPlaceholder').length === 1 && !document.body.classList.contains('is-printing')), 1000), 'which is folded again after');
   await mode('live');
 
+  // Chromium prints the held export, with headings all down its pages. Without the rule some end a page alone.
+  const parts = Array.from({ length: 70 }, (_, i) => i + 1);
+  await open('TD/Print.md', parts.map(i => `## Heading ${i} of it\n\nUnder ${i} of it. ${'Words to fill lines. '.repeat(i % 7 * 5)}\n`).join('\n'), 300);
+  await run(async () => { const { api } = await import('/src/api.ts'); window.holding = false; api.printPdf = () => new Promise(done => { window.release = done; window.holding = true; }); });
+  await run(() => grove.run('workspace:export-pdf'));
+  check(await wait(() => run(() => window.holding), 3000), 'the export reaches the print');
+  // What the editor has drawn for the print, read right after CodeMirror's own listener. Not read from the PDF: Chromium
+  // counts the pages before that listener runs and leaves out what comes after them, with or without the rule.
+  await run(() => { window.drawn = []; matchMedia('print').addEventListener('change', e => { if (e.matches) window.drawn.push(document.querySelector('.print-target .cm-content').textContent); }); });
+  const stranded = async () => {
+    const pages = (await pdfTextInChild(Buffer.from((await send('Page.printToPDF', { printBackground: true })).data, 'base64'), 20000)).pages.map(squash);
+    const page = text => pages.findIndex(p => p.includes(squash(text)));
+    const at = parts.map(i => [page(`Heading ${i} of it`), page(`Under ${i} of it.`)]);
+    return { pages: pages.length, seen: at.filter(p => p[0] >= 0 && p[1] >= 0).length, alone: parts.filter((_, i) => at[i][0] >= 0 && at[i][1] >= 0 && at[i][0] !== at[i][1]) };
+  };
+  const kept = await stranded();
+  await run(() => document.head.append(Object.assign(document.createElement('style'), { id: 'td-no-room', textContent: '.print-target .cm-h { break-inside: auto !important; } .print-target .cm-h::after { display: none !important; }' })));
+  const drawn = await run(() => window.drawn[0] ?? '');
+  const undrawn = parts.filter(i => !drawn.includes(`Under ${i} of it.`));
+  const loose = await stranded();
+  await run(() => { document.getElementById('td-no-room').remove(); window.release(); });
+  check(loose.seen > 40 && loose.alone.length > 0, `without the rule this note leaves headings at the foot of a page (${JSON.stringify(loose)})`);
+  check(undrawn.length === 0, `a note with many headings is drawn to its end for the print (${undrawn.length} of ${parts.length} sections missing)`);
+  check(kept.seen > 40 && kept.alone.length === 0, `a printed heading is on the page of the text under it (${JSON.stringify(kept)})`);
+  check(await wait(() => run(() => !document.body.classList.contains('is-printing')), 2000), 'and the export ends');
+  await mode('live');
+
   // ---- 7. Links and mentions.
   await add({ 'TD/Alias note.md': '---\naliases: [Quokka]\n---\nBody.\n', 'TD/Says.md': '---\nabout: Quokka\n---\nA quokka here.\n' });
   await open('TD/Links.md', '[md](Target.md) [[Lab/Idea]] [[Other/Idea]]\n\nThe quokka smiled.\n', 200);
@@ -120,13 +173,84 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   check(names.includes('Target') && names.includes('Lab/Idea') && names.includes('Other/Idea'), `Outgoing links has the Markdown link and both unresolved paths (${names})`);
   await click('.outgoing-link-pane .backlink-section:last-child .backlink-header');
   check(await wait(() => run(() => document.querySelector('.unlinked-mention-link')?.textContent === 'Alias note'), 2000), 'an alias in the text is an unlinked mention of its note');
+  const saved = path => run(async path => { const { api } = await import('/src/api.ts'); return api.readNote(path); }, path);
+  const linked = '[[Alias note|quokka]]';
+  await click('.unlinked-mention-link');
+  check(await wait(async () => (await saved('TD/Links.md')).endsWith(`The ${linked} smiled.\n`), 4000), `its Link button links it, and the note is saved (${JSON.stringify(await saved('TD/Links.md'))})`);
+  await add({ 'TD/Open.md': 'First line.\n\nThis quokka smiled.\n' });
   await run(() => ws.open('TD/Alias note.md')); await sleep(200);
   await run(() => grove.run('backlink:open')); await sleep(150);
   await click('.backlink-view .backlink-section:last-child .backlink-header');
   const mentions = () => run(() => [...document.querySelectorAll('.backlink-view .backlink-section:last-child .search-result-file-match-text')].map(e => e.textContent));
   await wait(async () => (await mentions()).length >= 2, 2500);
   const said = await mentions();
-  check(said.some(t => t.includes('A quokka here')) && said.some(t => t.includes('quokka smiled')) && !said.some(t => t.includes('about')), `Unlinked mentions finds the alias, and not in properties (${JSON.stringify(said)})`);
+  check(said.some(t => t.includes('A quokka here')) && said.some(t => t.includes('This quokka smiled')) && !said.some(t => t.includes('about')), `Unlinked mentions finds the alias, and not in properties (${JSON.stringify(said)})`);
+  // Its Link button, on a note that is typed in while the aliases are looked up.
+  const pressLink = async text => {
+    const row = await run(text => {
+      const button = [...document.querySelectorAll('.backlink-view .search-result-file-match-replace-button')].find(b => b.parentElement.textContent.includes(text));
+      button.scrollIntoView({ block: 'nearest' });
+      const r = button.closest('.search-result-file-match').getBoundingClientRect(); return { x: r.x + 20, y: r.y + r.height / 2 };
+    }, text);
+    await move(row);
+    await click(await run(text => { const r = [...document.querySelectorAll('.backlink-view .search-result-file-match-replace-button')].find(b => b.parentElement.textContent.includes(text)).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, text));
+  };
+  await run(async () => { window.aliasTab = ws.active; await ws.open('TD/Open.md', { where: 'tab' }); ws.activate(window.aliasTab); });
+  await sleep(300);
+  check(await wait(async () => (await mentions()).some(t => t.includes('This quokka smiled')), 2500) && await run(() => ws.active.path === 'TD/Alias note.md' && !!ws.editors.doc('TD/Open.md')), 'the mention is of a note open in another tab');
+  await run(async () => {
+    const { propertyIndex } = await import('/src/shell/propertyIndex.ts');
+    const index = propertyIndex(ws), real = index.aliases;
+    // The pane's own lookups are held too.
+    const held = [];
+    window.asked = 0;
+    index.aliases = () => new Promise(done => { window.asked++; held.push(done); });
+    window.answer = () => { index.aliases = real; for (const done of held) done(real()); };
+  });
+  const askedBefore = await run(() => window.asked);
+  await pressLink('This quokka smiled');
+  check(await wait(async () => await run(() => window.asked) > askedBefore, 1000), 'Link looks the aliases up');
+  await run(() => { ws.editors.change('TD/Open.md', { changes: { from: 0, insert: 'Typed meanwhile. ' } }); window.answer(); });
+  const openText = () => run(() => ws.editors.doc('TD/Open.md').toString());
+  const both = `Typed meanwhile. First line.\n\nThis ${linked} smiled.\n`;
+  check(await wait(async () => await openText() === both, 1500), `the link is made and an edit on another line meanwhile is kept (${JSON.stringify(await openText())})`);
+  check(await wait(async () => await saved('TD/Open.md') === both, 4000), 'and both are saved');
+  // And on a note that is opened and typed in while its file is read.
+  await wait(async () => !(await mentions()).some(t => t.includes('This quokka')), 4000); await sleep(1000);
+  check(await wait(async () => (await mentions()).some(t => t.includes('A quokka here')), 2500) && await run(() => !ws.editors.doc('TD/Says.md')), 'the next mention is of a note that is not open');
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const real = api.readNote;
+    window.asked = 0;
+    window.answer = null;
+    api.readNote = (...args) => {
+      if (args[0] !== 'TD/Says.md') return real(...args);
+      api.readNote = real;
+      window.asked++;
+      return real(...args).then(text => new Promise(done => { window.answer = () => done(text); }));
+    };
+  });
+  await pressLink('A quokka here');
+  check(await wait(() => run(() => window.asked === 1 && !!window.answer), 1000), 'Link reads the closed note');
+  await run(async () => {
+    await ws.open('TD/Says.md', { where: 'tab' });
+    ws.editors.change('TD/Says.md', { changes: { from: ws.editors.doc('TD/Says.md').length, insert: 'Typed meanwhile.\n' } });
+    ws.activate(window.aliasTab);
+    window.answer();
+  });
+  const says = `---\nabout: Quokka\n---\nA ${linked} here.\nTyped meanwhile.\n`;
+  check(await wait(async () => await saved('TD/Says.md') === says, 4000) && await run(() => ws.editors.doc('TD/Says.md').toString()) === says, `a note opened and typed in meanwhile keeps that too (${JSON.stringify(await saved('TD/Says.md'))})`);
+
+  // A Markdown link to a name with parentheses, plain or escaped, opens that note.
+  await add({ 'TD/Plan_(draft).md': 'The plan.\n' });
+  for (const [i, dest] of ['Plan_(draft).md', 'Plan_\\(draft\\).md'].entries()) {
+    await open(`TD/Parens ${i}.md`, `See [plan](${dest}).\n`, 200);
+    await run(() => grove.run('outgoing-links:open'));
+    await wait(async () => (await outgoing()).length === 1 && (await outgoing())[0].startsWith('Plan'), 1500);
+    const listed = await outgoing(), files = await run(() => ws.vault.notes.length);
+    await click('.outgoing-link-pane .backlink-section:first-child .outgoing-link-item');
+    check(listed.join() === 'Plan_(draft)' && await wait(() => run(() => ws.active.path === 'TD/Plan_(draft).md'), 1500) && await run(() => ws.vault.notes.length) === files, `Outgoing links lists ${dest} whole and a click opens it (${listed})`);
+  }
 
   // ---- 8. Settings and search.
   await run(() => grove.run('app:open-settings'));
@@ -151,15 +275,14 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   await add({ 'TD/Lines.base': 'formulas:\n  state: |-\n    if(true,\n      "yes",\n      "no")\nviews:\n- type: table\n  name: One\n  order:\n  - file.name\n  - formula.state\n' });
   await run(() => ws.open('TD/Lines.base'));
   check(await wait(() => run(() => document.querySelector('.bases-view, .bases-table, table')?.textContent.includes('yes')), 3000), 'a base with a formula of several lines opens, and works it out');
-  const has = sel => run(sel => !!document.querySelector(sel), sel);
-  if (await has('.bases-view-name')) {
-    await click('.bases-view-name');
-    await move(await point('.bases-view-option'));
-    await click('.bases-view-options');
-    const shown = () => run(() => !!document.querySelector('.bases-config [aria-label="Row height"]')?.getClientRects().length);
-    check(await shown(), "Row height is among a table's settings");
-    await run(() => { const s = document.querySelector('.bases-config [aria-label="Layout"]'); s.value = 'cards'; s.dispatchEvent(new Event('change', { bubbles: true })); });
-    await sleep(150);
-    check(!(await shown()), "and not among a card view's");
-  }
+  check(await run(() => !!document.querySelector('.bases-view-name')), "the base's view menu is there");
+  await click('.bases-view-name');
+  await move(await point('.bases-view-option'));
+  await click('.bases-view-options');
+  const layout = () => run(() => document.querySelector('.bases-config [aria-label="Layout"]')?.value);
+  const shown = () => run(() => !!document.querySelector('.bases-config [aria-label="Row height"]')?.getClientRects().length);
+  check(await layout() === 'table' && await shown(), "Row height is among a table's settings");
+  await run(() => { const s = document.querySelector('.bases-config [aria-label="Layout"]'); s.value = 'cards'; s.dispatchEvent(new Event('change', { bubbles: true })); });
+  await sleep(150);
+  check(await layout() === 'cards' && !(await shown()), "and not among a card view's");
 });

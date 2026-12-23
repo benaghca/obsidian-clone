@@ -333,25 +333,35 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   async function linkMention(m: Mention, target: string) {
     const span = m.spans()[0];
     if (!span || pathOf() !== target) return;
-    const doc = ws.editors.doc(m.from);
-    let note: string;
+    let disk: string | undefined;
     let names: string[];
     try {
       names = await pageRead(() => namesOf(target));
       // From this page's vault only: the edit below is written back to it.
-      note = doc ? doc.toString() : await pageRead(() => api.readNote(m.from, pageVault() || undefined));
+      if (!ws.editors.doc(m.from)) disk = await pageRead(() => api.readNote(m.from, pageVault() || undefined));
     } catch (err) {
       if (!(err instanceof VaultMoved)) console.error("Could not link mention", err);
       return;
     }
+    if (pathOf() !== target) return;
+    // Read after the last wait, and changed in this same turn: the note may have been edited, or opened, meanwhile.
+    const doc = ws.editors.doc(m.from);
+    const note = doc?.toString() ?? disk;
+    if (note === undefined) return;
     const lines = note.split("\n");
     const line = lines[m.line - 1];
     if (line === undefined || m.line <= (splitFrontmatter(lines)?.close ?? -1) + 1) return;
     const still = nameSpans(line, names).some((s) => s.from === span.from && s.to === span.to);
     if (!still) return;
     const word = line.slice(span.from, span.to);
-    lines[m.line - 1] = line.slice(0, span.from) + ws.linkTo(target, m.from, word) + line.slice(span.to);
-    await updateNoteText(ws, m.from, lines.join("\n"), doc ? undefined : note);
+    const insert = ws.linkTo(target, m.from, word);
+    if (doc) {
+      const { from } = doc.line(m.line);
+      if (!ws.editors.change(m.from, { changes: { from: from + span.from, to: from + span.to, insert } })) console.warn(`${m.from} was not changed: Grove is closing`);
+      return;
+    }
+    lines[m.line - 1] = line.slice(0, span.from) + insert + line.slice(span.to);
+    await updateNoteText(ws, m.from, lines.join("\n"), note);
   }
 
   /** The link index or file list changed: refresh after the running one, and at most once per gap. */

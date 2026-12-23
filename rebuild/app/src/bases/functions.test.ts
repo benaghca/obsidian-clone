@@ -114,4 +114,28 @@ describe("more of Obsidian's functions", () => {
     ["date('2024-01-31T12:34:56').date().format('YYYY-MM-DD HH:mm')", "2024-01-31 00:00"],
   ])("%s", (source, value) => expect(run(source)).toEqual(value));
   it("refuses a repeat that would fill memory", () => expect(isFormulaError(compileFormula("'abc'.repeat(1000000)")(ctx))).toBe(true));
+  it("refuses a flat, replace or split too large before it is made", () => {
+    const big = Array.from({ length: 10_000 }, (_, i) => i);
+    const lists = { ...ctx, get: (key: string) => key === "big" ? big : ctx.get(key) };
+    const flat = vi.spyOn(Array.prototype, "flat"), join = vi.spyOn(Array.prototype, "join");
+    try {
+      const nested = expression("big.map(big).flat()")(lists);
+      const replaced = expression("'a'.repeat(1000).replace('a', 'b'.repeat(1000))")(lists);
+      const calls = [flat.mock.calls.length, join.mock.calls.length];
+      expect([String(nested), String(replaced), ...calls]).toEqual(["#ERROR: Formula value is too large", "#ERROR: Formula value is too large", 0, 0]);
+    } finally { flat.mockRestore(); join.mockRestore(); }
+    expect(String(expression("('a'.repeat(20000)).split('')")(ctx))).toBe("#ERROR: Formula value is too large");
+  });
+  it.each([
+    ["list(1,2,3).map('a,b,c,d'.split(','))", 16], ["list('aaaa','aaaa').map(value.replace('a', 'bbb'))", 20], ["list(list(1,2,3),list(4,5,6)).flat()", 12],
+    ["list(1,2,3).map(list(value, value, value))", 10], ["list(1,2,3,4).map('abc' + value)", 16],
+  ])("counts all that %s makes against one limit", (source, size) => {
+    expect(String(expression(source, { size })(ctx))).toBe("#ERROR: Formula size limit exceeded");
+    expect(isFormulaError(expression(source)(ctx))).toBe(false);
+  });
+  it("limits the steps, and leaves room for a long text built up by reduce", () => {
+    expect(String(expression("list(1,2,3).map(value + 1)", { work: 8 })(ctx))).toBe("#ERROR: Formula work limit exceeded");
+    const words = Array.from({ length: 5000 }, () => "0123456789");
+    expect(String(expression("words.reduce(acc + value, '')")({ ...ctx, get: () => words }))).toHaveLength(50_000);
+  });
 });

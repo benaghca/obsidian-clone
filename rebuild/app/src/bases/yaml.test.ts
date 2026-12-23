@@ -41,3 +41,29 @@ it("writes into such a file without losing the rest of it", () => {
   expect(views(added).map((v) => v.name)).toEqual(["One", "Two", "Three"]);
   for (const out of [order, grouped, added]) expect(readYaml(out).properties).toEqual({ "note.rating": { displayName: "Stars" } });
 });
+
+// S1208 TD review r1: a dash may stand alone on its line, and its keys at any column under it.
+it.each([
+  ["", "views:\n  -\n    type: table\n    name: One\n  - type: cards\n    name: Two\n"],
+  [" at the key's own indentation, with a comment", "views:\n- # first\n    type: table\n    name: One\n-\n  type: cards\n  name: Two\n"],
+  [" last in the file", "views:\n  - type: table\n    name: One\n  -\n    type: cards\n    name: Two"],
+  [" with CRLF", "views:\r\n  -\r\n    type: table\r\n    name: One\r\n  -\r\n    type: cards\r\n    name: Two\r\n"],
+])("edits the right view under a bare dash%s", (_, source) => {
+  const views = (text: string) => readYaml(text).views as Record<string, unknown>[];
+  const both = [{ type: "table", name: "One" }, { type: "cards", name: "Two" }];
+  expect(views(source)).toEqual(both);
+  const groupBy = { property: "note.rating", direction: "ASC" };
+  for (const i of [0, 1]) {
+    const other = both[1 - i];
+    for (const [out, change] of [
+      [writeView(source, "name", "New", i), { name: "New" }],
+      [writeView(source, "order", ["file.name"], i), { order: ["file.name"] }],
+      [writeViewSetting(source, "groupBy", groupBy, i), { groupBy }],
+    ] as const) {
+      expect(views(out)[i]).toEqual({ ...both[i], ...change });
+      expect(views(out)[1 - i]).toEqual(other);
+      expect(views(out)).toHaveLength(2);
+    }
+  }
+  expect(views(addView(source, "Three"))).toEqual([...both, { type: "table", name: "Three" }]);
+});

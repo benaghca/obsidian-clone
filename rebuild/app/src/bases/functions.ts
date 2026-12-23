@@ -31,16 +31,36 @@ export class FormulaFile {
   constructor(readonly context: Context) { Object.freeze(this); }
   toString() { return text(this.context.get("file.path")); }
 }
-export interface Runtime { left: number; time: number | undefined; clock: () => number; step(): void }
+/** What one evaluation may do: its steps, and the characters and list items of all the values it makes. */
+export interface Limits { work: number; size: number }
+const LIMITS: Limits = { work: 100_000, size: 1_000_000 };
+const MAX_TEXT = 100_000, MAX_LIST = 10_000;
+export interface Runtime {
+  left: number; room: number; time: number | undefined; clock: () => number;
+  step(): void;
+  /** Refuses a value of `size` before it is made: too large itself, or for what is left. */
+  fits(size: number, most: number): void;
+  /** Counts a value that was made. */
+  made(v: Value): Value;
+}
 /** The clock is read at most once, at the first now()/today(): most expressions never pay for it. */
-export function runtime(clock: number | (() => number) = Date.now): Runtime {
-  return typeof clock === "number" ? new Work(() => clock) : new Work(clock);
+export function runtime(clock: number | (() => number) = Date.now, limits: Partial<Limits> = {}): Runtime {
+  return new Work(typeof clock === "number" ? () => clock : clock, { ...LIMITS, ...limits });
 }
 class Work implements Runtime {
-  left = 100_000;
+  left: number;
+  room: number;
   time: number | undefined = undefined;
-  constructor(readonly clock: () => number) {}
+  constructor(readonly clock: () => number, limits: Limits) { this.left = limits.work; this.room = limits.size; }
   step() { if (--this.left < 0) throw Error("Formula work limit exceeded"); }
+  fits(size: number, most: number) {
+    if (size > most) throw Error("Formula value is too large");
+    if (size > this.room) throw Error("Formula size limit exceeded");
+  }
+  made(v: Value) {
+    if (typeof v === "string" || Array.isArray(v)) { this.fits(v.length, Infinity); this.room -= v.length; }
+    return v;
+  }
 }
 const nowOf = (rt: Runtime) => rt.time ??= rt.clock();
 export const isFormulaError = (value: unknown): value is FormulaError => value instanceof FormulaError;
@@ -49,11 +69,11 @@ export const isEmpty = (v: Value) => v === null || v === "" || Array.isArray(v) 
 export function truthy(v: Value): boolean { checked(v); return !!v; }
 export function checked(v: Value | undefined): Value {
   // Fast path for the common values: this runs on every node of every row.
-  if (v === null || typeof v === "boolean" || typeof v === "number" && Number.isFinite(v) || typeof v === "string" && v.length <= 100_000) return v;
+  if (v === null || typeof v === "boolean" || typeof v === "number" && Number.isFinite(v) || typeof v === "string" && v.length <= MAX_TEXT) return v;
   if (v === undefined) return null;
   if (v instanceof FormulaError) throw v;
   if (typeof v === "number" && !Number.isFinite(v)) throw Error("Number is not finite");
-  if ((typeof v === "string" && v.length > 100_000) || (Array.isArray(v) && v.length > 10_000)) throw Error("Formula value is too large");
+  if ((typeof v === "string" && v.length > MAX_TEXT) || (Array.isArray(v) && v.length > MAX_LIST)) throw Error("Formula value is too large");
   if (v !== null && !["string", "number", "boolean"].includes(typeof v) && !Array.isArray(v) && !(v instanceof FormulaDate || v instanceof FormulaDuration || v instanceof FormulaLink || v instanceof FormulaFile)) throw Error("Unsupported formula value");
   return v;
 }
@@ -101,7 +121,7 @@ function joinValues(values: Value[], separator: string, rt: Runtime, depth: numb
   for (let i = 0; i < values.length; i++) {
     rt.step();
     const piece = displayValue(values[i], rt, depth);
-    if (result.length + (i ? separator.length : 0) + piece.length > 100_000) throw Error("Formula value is too large");
+    if (result.length + (i ? separator.length : 0) + piece.length > MAX_TEXT) throw Error("Formula value is too large");
     result += (i ? separator : "") + piece;
   }
   return result;
@@ -215,7 +235,12 @@ export function methodFunction(value: Value, name: string, args: Value[], contex
     switch (name) {
       case "slice": return value.slice(whole(args[0]), args.length > 1 ? whole(args[1]) : undefined);
       case "reverse": return [...value].reverse();
-      case "flat": return checked(value.flat() as Value[]);
+      case "flat": {
+        let size = 0;
+        for (const item of value) size += Array.isArray(item) ? item.length : 1;
+        rt.fits(size, MAX_LIST);
+        return value.flat() as Value[];
+      }
       // Empty and unlike values have no order: they keep their places.
       case "sort": return [...value].sort((a, b) => { rt.step(); return compareValues(a, b) ?? 0; });
       case "unique": return value.filter((item, i) => !value.slice(0, i).some(other => equalValues(item, other, rt, 0, false)));
@@ -224,13 +249,20 @@ export function methodFunction(value: Value, name: string, args: Value[], contex
   switch (name) {
     // Every word's first letter, the rest as they are lower case.
     case "title": return checked(text(value).toLowerCase().replace(/(^|[^\p{L}\p{N}'’])(\p{L})/gu, (_, before: string, letter: string) => before + letter.toUpperCase()));
-    case "replace": return checked(text(value).split(text(args[0])).join(text(args[1])));
+    case "replace": {
+      const source = text(value), from = text(args[0]), to = text(args[1]);
+      const parts = source.split(from), found = parts.length - 1;
+      rt.fits(source.length + found * (to.length - from.length), MAX_TEXT);
+      return parts.join(to);
+    }
     case "slice": return text(value).slice(whole(args[0]), args.length > 1 ? whole(args[1]) : undefined);
-    case "split": return checked(text(value).split(text(args[0]), args.length > 1 ? whole(args[1]) : undefined));
+    // One item past the most a list may hold is enough to refuse it.
+    case "split": return checked(text(value).split(text(args[0]), Math.min(args.length > 1 ? whole(args[1]) >>> 0 : Infinity, MAX_LIST + 1)));
     case "reverse": return [...text(value)].reverse().join("");
     case "repeat": {
       const times = whole(args[0]);
-      if (times < 0 || text(value).length * times > 100_000) throw Error("Formula value is too large");
+      if (times < 0) throw Error("Formula value is too large");
+      rt.fits(text(value).length * times, MAX_TEXT);
       return text(value).repeat(times);
     }
     case "abs": return Math.abs(number(value));

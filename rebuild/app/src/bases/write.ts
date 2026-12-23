@@ -26,6 +26,15 @@ export function unchanged(source: string, key: string, value: Yaml | undefined, 
   if (view === null || typeof view !== "object" || Array.isArray(view)) return false;
   return yamlEqual(view[key], value);
 }
+/** A block list's item, also with its dash alone on the line. */
+export const DASH = /^ *-(?:\s|$)/;
+/** The column of a view's keys: two past its dash, or, under a dash alone on its line, where the first key is. */
+export function keyLevel(lines: readonly string[], start: number, end: number): number {
+  const level = /^ */.exec(lines[start])![0].length + 2;
+  if (!/^ *-\s*(?:#.*)?\s*$/.test(lines[start])) return level;
+  const first = lines.slice(start + 1, end).find(line => /^\s*[^\s#]/.test(line));
+  return first ? /^ */.exec(first)![0].length : level;
+}
 export interface Sort { property: string; direction: "ASC" | "DESC" }
 export function writeView(source: string, key: "order" | "sort" | "filters" | "columnSize" | "limit" | "name" | "rowHeight" | "type" | "markers", value: Yaml | Sort[] | undefined, viewIndex = 0): string {
   if (unchanged(source, key, value as Yaml, viewIndex)) return source;
@@ -35,7 +44,7 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
   const content = (i: number) => text(i).trim() && !text(i).trimStart().startsWith("#");
   const indent = (i: number) => /^ */.exec(text(i))![0].length;
   // A list may sit at its key's own indentation (`views:` over `- type: table`).
-  const listItem = (i: number, level: number) => indent(i) === level && /^ *-(?:\s|$)/.test(text(i));
+  const listItem = (i: number, level: number) => indent(i) === level && DASH.test(text(i));
   let views = lines.findIndex((_, i) => /^(?:views|"views"|'views')\s*:/.test(text(i)));
   if (views < 0 || /:\s*\[\]\s*(?:#.*)?$/.test(text(views))) {
     if (value === undefined) return source;
@@ -48,14 +57,14 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
   while (end < lines.length && (!content(end) || indent(end) > 0 || listItem(end, 0))) end++;
   const starts: number[] = [];
   let itemIndent = -1;
-  for (let i = views + 1; i < end; i++) if (content(i) && /^ *-\s/.test(text(i))) {
+  for (let i = views + 1; i < end; i++) if (content(i) && DASH.test(text(i))) {
     if (itemIndent < 0) itemIndent = indent(i);
     if (indent(i) === itemIndent) starts.push(i);
   }
   const start = starts[viewIndex];
   if (start === undefined) throw Error("View does not exist");
   end = starts[viewIndex + 1] ?? end;
-  const level = itemIndent + 2;
+  const level = keyLevel(lines, start, end);
   let at = -1, inline = false;
   for (let i = start; i < end; i++) {
     const body = i === start ? text(i).slice(itemIndent + 2) : text(i).slice(level);
@@ -137,8 +146,8 @@ export function addView(source: string, name: string): string {
   if (at < 0) return source + (source && !source.endsWith("\n") ? eol : "") + `views:${eol}  - type: table${eol}    name: View${eol}` + item(2);
   if (/:\s*\[\]\s*(?:#.*)?$/.test(lines[at].trimEnd())) return lines.slice(0,at).join("") + `views:${eol}  - type: table${eol}    name: View${eol}` + item(2) + lines.slice(at+1).join("");
   let end = at + 1;
-  while (end < lines.length && (/^(?: +\S|-\s)/.test(lines[end]) || !lines[end].trim() || lines[end].trimStart().startsWith("#"))) end++;
-  const indent = /^ */.exec(lines.slice(at+1,end).find(line => /^ *-\s/.test(line)) ?? "  ")![0].length;
+  while (end < lines.length && (/^(?: +\S|-(?:\s|$))/.test(lines[end]) || !lines[end].trim() || lines[end].trimStart().startsWith("#"))) end++;
+  const indent = /^ */.exec(lines.slice(at+1,end).find(line => DASH.test(line)) ?? "  ")![0].length;
   while (end > at + 1 && (!lines[end-1].trim() || lines[end-1].trimStart().startsWith("#"))) end--;
   const prefix = lines.slice(0,end).join("");
   return prefix + (prefix.endsWith("\n") ? "" : eol) + item(indent) + lines.slice(end).join("");
