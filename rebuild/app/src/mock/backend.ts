@@ -1,7 +1,7 @@
 // In-memory stand-in for the Tauri backend, used only outside Tauri.
 // Implements the commands in rebuild/CONTRACT.md against sampleVault().
 
-import type { Backlink, FileEntry, NoteProperties, Invoke, LinkIndex, Listen, SearchHit, SearchNote, SearchLine, VaultInfo } from "../api";
+import type { Backlink, FileEntry, Handed, NoteProperties, Invoke, LinkIndex, Listen, SearchHit, SearchNote, SearchLine, VaultInfo } from "../api";
 import { readProperties, splitFrontmatter } from "../editor/frontmatter";
 import { editProperty, type PropertyEdit } from "../editor/propertyEdit";
 import { linkResolver, linkSpellings, markdownURL } from "../links/internal";
@@ -68,6 +68,16 @@ export function setMockClipboardImage(packed: Uint8Array | null): void {
 
 /** Files outside the vault, by absolute path: their bytes, or why they can't be read. `copied` ones are on the clipboard. */
 let mockOutside: { copied: string[]; files: Record<string, string | { error: string }>; delay: number } = { copied: [], files: {}, delay: 0 };
+
+/** What each paste or drop may still read, as the backend's grants: every file once. */
+const mockGrants = new Map<number, string[]>();
+let mockGrant = 0;
+
+/** Hand files over, as a paste or a drop on the window does. */
+export function mockHand(paths: string[]): Handed {
+  mockGrants.set(++mockGrant, [...paths]);
+  return { grant: mockGrant, paths: [...paths] };
+}
 
 /** Arm `clipboard_files` and `read_outside_file`, each answering after `delay` ms (S1208 TE). */
 export function setMockOutside(files: Record<string, string | { error: string }>, copied: string[] = Object.keys(files), delay = 0): void {
@@ -613,10 +623,13 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       else mockPdfBlobs.set(href, count - 1);
       return null;
     },
-    clipboard_files: () => new Promise((resolve) => setTimeout(resolve, mockOutside.delay)).then(() => [...mockOutside.copied]),
-    read_outside_file: async ({ path }) => {
+    clipboard_files: () => new Promise((resolve) => setTimeout(resolve, mockOutside.delay)).then(() => mockHand(mockOutside.copied)),
+    read_outside_file: async ({ grant, path }) => {
+      const left = mockGrants.get(Number(grant)) ?? [];
+      const at = left.indexOf(String(path));
+      if (at >= 0) left.splice(at, 1);
       await new Promise((resolve) => setTimeout(resolve, mockOutside.delay));
-      const file = mockOutside.files[String(path)];
+      const file = at < 0 ? undefined : mockOutside.files[String(path)];
       if (file === undefined) throw new Error("it was not pasted or dropped here");
       if (typeof file !== "string") throw new Error(file.error);
       return new TextEncoder().encode(file).buffer;

@@ -174,6 +174,12 @@ export class CommandRegistry {
     this.early = null;
   }
 
+  /** Run something now, or, while commands are held, when the app is up in place of what was asked before. */
+  whenUp(run: () => void) {
+    if (this.early === undefined) run();
+    else this.early = run;
+  }
+
   /** The app is up: commands run, the one held first. */
   start() {
     const run = this.early;

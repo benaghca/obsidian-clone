@@ -82,10 +82,24 @@ export function splitClipboardImage(packed: Uint8Array): { mime: string; bytes: 
   return bytes.byteLength ? { mime, bytes } : null;
 }
 
+/**
+ * `name` as a link can hold it (S1208 TE review r1). "#" and "^" start a heading or a block, "|" the
+ * shown text, and brackets end the link; Obsidian allows none of them in a linked name either.
+ * "%20" would be read as a space. "Plan #2.png" is saved as "Plan 2.png".
+ */
+function linkable(name: string): string {
+  const spaced = (part: string) => part.replace(/[#^|[\]]|%(?=[0-9a-f]{2})/gi, " ");
+  if (spaced(name) === name) return name;
+  const clean = (part: string) => spaced(part).replace(/ {2,}/g, " ").trim();
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? clean(name.slice(dot + 1)) : "";
+  return (clean(dot > 0 ? name.slice(0, dot) : name) || "Attachment") + (ext && `.${ext}`);
+}
+
 /** The file name to save. A paste of a nameless clipboard image is stamped; a drop keeps the name, including "image.png". */
 export function attachmentName(file: { name: string; type: string }, date: Date, pasted = true): string {
   const given = safeName(file.name);
-  if (given && (!pasted || !genericClipboardName(given))) return given;
+  if (given && (!pasted || !genericClipboardName(given))) return linkable(given);
   const ext = IMAGE_MIME[file.type] ?? (given?.includes(".") ? given.slice(given.lastIndexOf(".") + 1) : "") ?? "png";
   return pastedImageName(date, ext || "png");
 }

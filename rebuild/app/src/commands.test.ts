@@ -191,4 +191,12 @@ test("while the app starts, the last command asked for waits, and runs once when
   expect(ran).toEqual(["new", "close"]);
   expect(press("n")).toBe(true);
   expect(ran).toEqual(["new", "close", "new"]);
+  // A menu item that is no command waits the same way, and only the last thing asked for runs.
+  reg.whenUp(() => ran.push("now"));
+  reg.hold();
+  press("n");
+  reg.whenUp(() => ran.push("menu"));
+  expect(ran.slice(3)).toEqual(["now"]);
+  reg.start();
+  expect(ran.slice(3)).toEqual(["now", "menu"]);
 });

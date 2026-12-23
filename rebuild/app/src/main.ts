@@ -33,7 +33,7 @@ import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { refreshPropertyTypes } from "./editor/properties";
-import { fileSettings, followBoardMove, keepCanvasCopy, keepConflictCopy, newNote } from "./fileOps";
+import { fileSettings, followBoardMove, keepCanvasCopy, keepConflictCopy, newNote, NO_VAULT } from "./fileOps";
 import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
@@ -669,6 +669,8 @@ try {
     // Every "new note" would fail without a word (S1208 TE).
     sidebar.showNoVault();
     fileSettings.noVault = () => notice(["No vault is open, so there is nowhere to put a new file.", "Open or create a vault from “Open a vault” at the bottom of the sidebar."]);
+    // Said there, so it is not an error nobody handled.
+    window.addEventListener("unhandledrejection", (e) => { if (e.reason === NO_VAULT) e.preventDefault(); });
     // No vault (the first launch was dismissed): settings live in this window's memory only.
     keepSettingsInMemory(() => notice(["No vault is open, so this setting applies to this window only and is not saved. Settings are kept in a vault: open or create one from the vault menu at the bottom of the sidebar."]));
   }

@@ -55,10 +55,13 @@ async function publish(ws: Workspace, entry: FileEntry, epoch?: number): Promise
   return entry;
 }
 
+/** What stops a create in a window with no vault, once `fileSettings.noVault` has told the user. */
+export const NO_VAULT = new Error("no vault open");
+
 export async function createNote(ws: Workspace, path: string, content = "", source = sourceVault(), bindVault?: string): Promise<FileEntry> {
   if (fileSettings.noVault) {
     fileSettings.noVault();
-    throw new Error("no vault open");
+    throw NO_VAULT;
   }
   const epoch = ws.vault?.fileEpoch?.() ?? 0;
   // The vault captured by the caller is checked in the same turn as the create.

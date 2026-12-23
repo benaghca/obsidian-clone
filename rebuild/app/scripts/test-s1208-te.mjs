@@ -88,8 +88,9 @@ await withBrowser(async ({ send, run, key, press, click, move, check }) => {
   await outside({ '/home/me/dropped.png': 'PNG' });
   const drop = (items) => run(async (items) => {
     const m = await import('/src/editor/outsideFiles.ts').catch(() => null);
+    const handed = (await import('/src/mock/backend.ts')).mockHand(items);
     const r = ws.view.coordsAtPos(ws.view.state.doc.line(2).to);
-    m?.dropOutside(items, r.left + 40, (r.top + r.bottom) / 2);
+    m?.dropOutside(handed, r.left + 40, (r.top + r.bottom) / 2);
   }, items);
   await drop(['/home/me/dropped.png']);
   check(await until(async () => (await doc()) === 'before \nafter![[dropped.png]]\n'), `a dropped file is embedded on the line under the pointer (${JSON.stringify(await doc())})`);
@@ -123,8 +124,35 @@ await withBrowser(async ({ send, run, key, press, click, move, check }) => {
   check(await doc() === 'keep ![[slow.png]]NEW end\n', `what was typed over the selection meanwhile is kept (${JSON.stringify(await doc())})`);
   await type('!');
   check(await doc() === 'keep ![[slow.png]]NEW! end\n', `and typing goes on where it was (${JSON.stringify(await doc())})`);
+  // The selection is left by its start, and something typed there: only the selection is replaced (review r1).
+  await create('TE/Start.md', 'keep old end\n');
+  await select(5, 8);
+  await pasteFiles();
+  await press('ArrowLeft');
+  await type('NEW');
+  check(await until(async () => (await doc()).includes('slow')), 'the slow file lands again');
+  check(await doc() === 'keep NEW![[slow 1.png]] end\n', `text typed at the start of the selection is kept (${JSON.stringify(await doc())})`);
+  // A drop while a paste is still being read: both get all their files.
+  await create('TE/Overlap.md', 'top\nend\n');
+  await select(3);
+  await outside({ '/home/me/A.png': 'A', '/home/me/B.png': 'B', '/home/me/C.png': 'C' }, ['/home/me/A.png', '/home/me/B.png'], 300);
+  await pasteFiles();
+  await sleep(450); // the list is in, A is being read
+  await drop(['/home/me/C.png']);
+  check(await until(async () => /A\.png.*B\.png.*C\.png/s.test(await doc())), `a drop does not stop a paste still being read (${JSON.stringify([await doc(), await notices()])})`);
+  // A name a link cannot hold is saved as one it can, and the embed shows the file.
+  await create('TE/Names.md', '\n');
+  await outside({ '/home/me/Plan #2.png': 'PNG', '/home/me/a|b.png': 'PNG', '/home/me/c]d.png': 'PNG' });
+  await pasteFiles();
+  check(await until(async () => (await doc()) === '![[Plan 2.png]]\n![[a b.png]]\n![[c d.png]]\n'), `files are embedded under names a link can hold (${JSON.stringify(await doc())})`);
+  const found = await run(() => ['Plan 2.png', 'a b.png', 'c d.png'].map((name) => ws.resolve(name)));
+  check(found.every((path, i) => path === `TE/files/${['Plan 2.png', 'a b.png', 'c d.png'][i]}`), `and those embeds find the saved files (${JSON.stringify(found)})`);
+
   // The user goes to another note before it lands: the file is saved, and that is said.
+  await run(() => ws.open('TE/Typing.md'));
+  await sleep(300);
   await outside({ '/home/me/late.png': 'PNG' }, null, 400);
+  await run(() => ws.view.focus());
   await pasteFiles();
   await run(() => ws.open('TE/Paste.md'));
   check(await until(async () => /Saved “late\.png”, but “Typing” was left/.test(await notices())), `a link that has no place any more is not lost silently (${JSON.stringify(await notices())})`);
@@ -162,18 +190,36 @@ await withBrowser(async ({ send, run, key, press, click, move, check }) => {
   const names = await run(() => ws.vault.notes.map((n) => n.path).filter((p) => !p.startsWith('TE/')).slice(0, 3));
   for (const name of names) await run((name) => ws.open(name, { where: 'tab' }), name);
   await sleep(900); // the layout is saved a moment after it changes
-  // The first listing takes 600 ms, as a big vault's may, and Ctrl+N comes in the middle of it.
-  await run(() => { sessionStorage.setItem('grove-mock-list-wait', '600'); window.__stale = true; });
-  await send('Page.reload');
-  check(await until(() => run(() => !window.__stale && !!window.ws && !!document.querySelector('.workspace-ribbon')).catch(() => false), 200), 'the page is starting');
-  await sleep(150);
-  check(await run(() => ws.vault.files.length) === 0, 'and has no file list yet');
-  await press('n', 2);
-  await sleep(2500);
-  await run(() => sessionStorage.removeItem('grove-mock-list-wait'));
-  const left = await tabs();
-  check(names.every((name) => left.includes(name)), `the saved tabs come back (${JSON.stringify(left)})`);
+  // The first listing takes 600 ms, as a big vault's may, and a new note is asked for in the middle of it.
+  const startSlowly = async (ask) => {
+    await run(() => { sessionStorage.setItem('grove-mock-list-wait', '600'); window.__stale = true; });
+    await send('Page.reload');
+    check(await until(() => run(() => !window.__stale && !!window.ws && !!document.querySelector('.workspace-ribbon')).catch(() => false), 200), 'the page is starting');
+    await ask();
+    await sleep(2500);
+    await run(() => sessionStorage.removeItem('grove-mock-list-wait'));
+    const left = await tabs();
+    check(names.every((name) => left.includes(name)), `the saved tabs come back (${JSON.stringify(left)})`);
+    return left;
+  };
+  let left = await startSlowly(async () => {
+    await sleep(150);
+    check(await run(() => ws.vault.files.length) === 0, 'and has no file list yet');
+    await press('n', 2);
+  });
   check(left.filter((path) => path && /Untitled/.test(path)).length === 1, 'and the note asked for is made, in a tab of its own');
+  // The same from the blank explorer's menu, which means the vault's folder whatever new notes' folder is (review r1).
+  await run(() => { settings.set('app.json', 'newFileLocation', 'folder'); settings.set('app.json', 'newFileFolderPath', 'TE'); });
+  await sleep(900);
+  left = await startSlowly(async () => {
+    const blank = await run(() => { const r = document.querySelector('.nav-files-container').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.bottom - 30 }; });
+    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...blank, button: 'right', clickCount: 1 });
+    const item = await run(() => { const r = [...document.querySelectorAll('.menu-item')].find((el) => el.textContent === 'New note')?.getBoundingClientRect(); return r ? { x: r.x + 20, y: r.y + r.height / 2 } : null; });
+    check(item, 'the explorer has its menu');
+    check(await run(() => ws.vault.files.length) === 0, 'before the file list is in');
+    if (item) await click(item);
+  });
+  check(left.filter((path) => path && /^Untitled( \d+)?\.md$/.test(path)).length === 1 && !left.some((path) => path && path.startsWith('TE/Untitled')), `the menu's note is made in the vault's folder (${JSON.stringify(left)})`);
 
   // --- 4. The vault list.
   const items = () => run(() => [...document.querySelectorAll('.menu-item')].map((el) => el.textContent));
@@ -208,4 +254,55 @@ await withBrowser(async ({ send, run, key, press, click, move, check }) => {
   list = await items();
   check(!list.includes('Work') && list.includes('Notes/home/me'), `only that one goes (${JSON.stringify(list)})`);
   await press('Escape');
+
+  // --- 8. A start in the desktop app whose last vault is gone, with another known (review r1). The page runs as in
+  // Tauri, on a bridge to the mock that has no last vault, and refuses the folder that is gone.
+  await run(() => localStorage.setItem('grove.recent-vaults', JSON.stringify([{ path: '/media/usb/Gone', name: 'Gone' }, { path: '/home/me/Notes', name: 'Notes' }])));
+  await send('Page.enable');
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    let backend, id = 0;
+    window.__opened = [];
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+      transformCallback: () => ++id, unregisterCallback() {}, convertFileSrc: (path) => path,
+      invoke: async (cmd, args) => {
+        if (cmd.startsWith('plugin:')) return cmd === 'plugin:event|listen' ? ++id : null;
+        if (cmd === 'last_vault') return null;
+        if (cmd === 'open_vault') { window.__opened.push(args.path); if (args.path === '/media/usb/Gone') throw 'not a folder: /media/usb/Gone'; }
+        backend ??= import('/src/mock/backend.ts').then((m) => m.createMockBackend());
+        return (await backend).invoke(cmd, args);
+      },
+    };
+  })()` });
+  const prompt = () => run(() => ({
+    value: document.querySelector('.prompt-input')?.value ?? null,
+    rows: [...document.querySelectorAll('.prompt .suggestion-item')].map((el) => el.textContent),
+    footer: document.querySelector('.workspace-drawer-vault-name')?.textContent, opened: window.__opened,
+  }));
+  const startWithoutVault = async () => {
+    await run(() => { window.__stale = true; });
+    await send('Page.reload');
+    await until(() => run(() => !window.__stale && !!document.querySelector('.prompt-input')).catch(() => false), 200);
+    const s = await prompt();
+    check(s.value === '/media/usb/Gone' && s.rows.length === 2 && /not a folder/.test(s.rows[0]) && s.rows[1] === '/home/me/Notes', `the prompt has the missing vault, why, and the other one (${JSON.stringify(s)})`);
+  };
+  for (const how of ['button', 'keyboard']) {
+    await startWithoutVault();
+    if (how === 'button') await click('.prompt .search-input-clear-button');
+    else { await press('a', 2); await press('Backspace'); }
+    let s = await prompt();
+    check(s.value === '' && !s.rows.some((row) => row.includes('/')), `cleared by ${how}, it offers no vault (${JSON.stringify(s)})`);
+    await press('Enter');
+    check(await until(async () => (await prompt()).footer === 'Open a vault'), `Enter starts without one, and the footer offers to open one (${JSON.stringify(await prompt())})`);
+    s = await prompt();
+    check(s.value === null && s.opened.length === 1 && await run(() => ws.vault.path) === '', `no vault was opened (${JSON.stringify(s.opened)})`);
+    await press('n', 2);
+    check(await until(async () => /No vault is open, so there is nowhere to put a new file\./.test(await notices())), `a new note says why there is none (${JSON.stringify(await notices())})`);
+  }
+  await startWithoutVault();
+  await press('ArrowDown');
+  await press('Enter');
+  check(await until(async () => (await prompt()).opened.at(-1) === '/home/me/Notes'), 'the other vault opens from the prompt');
+  check(await until(async () => { const { footer } = await prompt(); return footer && footer !== 'Open a vault'; }), 'and the footer names a vault');
 });

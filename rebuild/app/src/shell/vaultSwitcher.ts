@@ -14,7 +14,7 @@ import { icon } from "./icons";
 import { isMenuOpen, type MenuItems, SEPARATOR, showMenu } from "./menu";
 import { closeNotice, notice } from "./notice";
 import { openFolderPrompt, parentFolder } from "./folderPrompt";
-import { addRecent, forgetVault, readRecents, rememberVault, type VaultRef, vaultPlace } from "./recentVaults";
+import { addRecent, forgetVault, placeAmong, readRecents, rememberVault, type VaultRef } from "./recentVaults";
 
 export function mountVaultSwitcher(ws: Workspace) {
   const name = h("div", { class: "workspace-drawer-vault-name" });
@@ -66,7 +66,7 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent, pressed
     ...recents.map((vault) => ({
       title: vault.name,
       // Two vaults of one name are told apart by where they are.
-      hotkey: recents.some((other) => other !== vault && other.name === vault.name) ? vaultPlace(vault.path) : undefined,
+      hotkey: recents.some((other) => other !== vault && other.name === vault.name) ? placeAmong(vault, recents) : undefined,
       checked: vault.path === here.path,
       action: () => {
         // A recent vault's path is the one the backend gave back: open exactly that folder.
@@ -210,7 +210,7 @@ function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement
             SEPARATOR,
             {
               title: "Remove from list",
-              submenu: others.map((vault) => ({ title: vault.name, hotkey: vaultPlace(vault.path), action: () => forgetVault(vault.path) })),
+              submenu: others.map((vault) => ({ title: vault.name, hotkey: placeAmong(vault, others), action: () => forgetVault(vault.path) })),
             },
           ]
         : []),

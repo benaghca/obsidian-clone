@@ -52,6 +52,13 @@ export function forgetVault(path: string) {
   store(RECENT_KEY, readRecents().filter((item) => item.path !== path));
 }
 
+/** Where `vault` is, for a menu listing `all`: in full when the short form does not tell it from another of its name. */
+export function placeAmong(vault: VaultRef, all: readonly VaultRef[]): string {
+  const place = vaultPlace(vault.path);
+  const same = all.some((other) => other.path !== vault.path && other.name === vault.name && vaultPlace(other.path) === place);
+  return same ? vaultPlace(vault.path, Infinity) : place;
+}
+
 /** Where a vault is, short enough for a menu: the folder it sits in, its last parts when it is long. */
 export function vaultPlace(path: string, max = 36): string {
   const place = path.replace(/[/\\]+$/, "").replace(/[/\\][^/\\]*$/, "") || "/";

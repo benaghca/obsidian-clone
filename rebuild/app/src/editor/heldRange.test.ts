@@ -44,6 +44,20 @@ test("a held selection that is typed over or edited is not replaced any more", (
   expect(kept.take()).toEqual({ from: 4, to: 7, touched: true });
 });
 
+test("what is typed at the start of a held selection is not part of it (review r1)", () => {
+  const e = editor("keep old end"), place = holdRange(e.view, 5, 8);
+  e.change({ from: 5, insert: "N" });
+  e.change({ from: 6, insert: "EW" });
+  expect(place.take()).toEqual({ from: 8, to: 11, touched: true });
+  const after = editor("keep old end"), end = holdRange(after.view, 5, 8);
+  after.change({ from: 8, insert: "NEW" });
+  expect(end.take()).toEqual({ from: 5, to: 8, touched: true });
+  const both = editor("keep old end"), over = holdRange(both.view, 5, 8);
+  both.change({ from: 5, insert: "N" });
+  both.change({ from: 6, to: 9, insert: "X" });
+  expect(over.take()).toEqual({ from: 6, to: 6, touched: true });
+});
+
 test("another note in the editor has no such place", () => {
   const e = editor("one two"), place = holdRange(e.view, 4, 7);
   e.swap("another");

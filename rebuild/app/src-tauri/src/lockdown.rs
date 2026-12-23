@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindowBuilder};
 
 pub const MAIN_WINDOW: &str = "main";
 /// A note's own window ("Open in new window") is `note-<n>`; the capability names them by it.
@@ -381,9 +381,10 @@ fn build_window(
     let closed_label = label.to_string();
     let outside = app.clone();
     window.on_window_event(move |event| {
-        // Files dropped on the window: its page may read them now (S1208 TE, `outside`).
-        if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-            outside.state::<crate::outside::OutsideFiles>().give(&closed_label, paths.iter().cloned());
+        // Files dropped on the window: its page may read them now, and is told how (S1208 TE, `outside`).
+        if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) = event {
+            let handed = outside.state::<crate::outside::OutsideFiles>().give(&closed_label, paths);
+            let _ = outside.emit_to(closed_label.as_str(), "outside-drop", (handed, position.x, position.y));
         }
         if matches!(event, tauri::WindowEvent::Destroyed) {
             closed.remove(&closed_label);
@@ -392,11 +393,29 @@ fn build_window(
         }
     });
     install_main_frame_guard(&window, guard_dev, pdf_frames);
+    #[cfg(target_os = "linux")]
+    watch_paste_keys(&window);
     enable_spellchecker(&window);
     // Off unless GROVE_FRAME_PACING=compositor (piece HZ, fix B).
     #[cfg(target_os = "linux")]
     crate::frame_pacing::install(&window);
     Ok(())
+}
+
+/// Note each paste key the user presses in the window, before the page hears of it: what lets the
+/// page have the files copied in a file manager (S1208 TE, `outside`). Script cannot make one.
+#[cfg(target_os = "linux")]
+fn watch_paste_keys(window: &tauri::WebviewWindow) {
+    let (app, label) = (window.app_handle().clone(), window.label().to_string());
+    let _ = window.with_webview(move |webview| {
+        use gtk::{glib::Propagation, prelude::WidgetExt};
+        webview.inner().connect_key_press_event(move |_, event| {
+            if crate::outside::is_paste_key(event.keyval(), event.hardware_keycode(), event.state()) {
+                app.state::<crate::outside::OutsideFiles>().pressed(&label);
+            }
+            Propagation::Proceed
+        });
+    });
 }
 
 /// Ignore a main-frame document that is not Grove. Subframe documents and subresources are left

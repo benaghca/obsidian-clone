@@ -18,9 +18,9 @@ A day in the real Tauri app, built from local main b0678776, weighted on vaults,
 - **`src-tauri/src/outside.rs` (new):** two commands.
   - `clipboard_files` reads the clipboard's `text/uri-list` with `wl-paste` or `xclip`, as the image paste already did, and returns the local files in it.
   - `read_outside_file` returns one file's bytes, at most 20 MB.
-  - The page can read only what was just pasted or dropped on its own window. Each paste or drop replaces that list, and any other path is refused.
-- **`src-tauri/src/lockdown.rs`:** a window's drop event adds the dropped files to its list.
-- **`src/editor/outsideFiles.ts` (new):** turns those into the `File` objects a browser would have given, and handles Tauri's drop event. The drop position comes from the page's own `dragover`, so it is right at any scale or zoom.
+  - The page can read only what was pasted or dropped on its own window, each file once ("Review r1 fixes").
+- **`src-tauri/src/lockdown.rs`:** a window's drop event lets its page read the dropped files, and tells it so; paste keys are noted.
+- **`src/editor/outsideFiles.ts` (new):** turns those into the `File` objects a browser would have given, and handles the drop event. The drop position comes from the page's own `dragover`, so it is right at any scale or zoom.
 - **`src/editor/clipboard.ts`:** a uri-list paste goes there, a uri-list drag is accepted, and an image that comes with only an HTML `<img>` is saved.
 - **`src/editor/heldRange.ts` (new):** the place of a paste follows edits made while its files are read.
 - **`src/editor/saveAttachments.ts`:** a file that is not added is named in a notice.
@@ -45,22 +45,81 @@ A day in the real Tauri app, built from local main b0678776, weighted on vaults,
 - **`scripts/test-s1208-te.mjs` (new, in `npm test`):** 40 checks pass. On b0678776 it fails, including "the saved tabs come back", which leaves only `Untitled.md`.
 - **Unit tests:** the new ones (commands, config, counts, recentVaults) fail on b0678776 and pass here. `heldRange` and `outside.rs` are new modules, so their tests have no old code to run on.
 
-## Tests
+## Tests (before review r1)
 
 - `tsc` clean, vitest 2354 passed in 151 files, `cargo test --lib` 396 passed with 4 ignored, `audit-offline` clean.
 - **Full suite:** all 150 commands of `npm test` and `posttest`, each run on its own so that one failure does not hide the rest. Five failed:
   - test-r27a, test-r27g, test-canvas-notes and test-math fail the same way on b0678776, with the same single failure in each (status bar, pills, the `@codemirror/state` specifier, KaTeX fonts). `npm test` as one command therefore still stops at test-r27a.
   - test-s1208-si failed because of this round. After clearing the path in the startup prompt, Enter opened a remembered vault instead of starting with none. Fixed: an emptied path lists no vaults.
-- **After that fix:** tsc, all of vitest, test-s1208-si, -sp, -te, test-paste, test-r27a and audit-offline were run again; only test-r27a failed, as above. The rest of the suite was not run again, and this last fix was checked in the browser, not in the real app.
+- **After that fix:** tsc, all of vitest, test-s1208-si, -sp, -te, test-paste, test-r27a and audit-offline were run again; only test-r27a failed, as above. The rest of the suite was not run again. This last fix was checked in the browser only; the real app followed in "Review r1 fixes".
 
 ### Existing tests changed
 - `vault.firstLaunch.test.ts`: the first launch suggests an empty path, not the developer's folder.
 - `test-s1208-si.mjs`: the startup prompt's Browse starts beside the path it came up with. The old check, no start folder on a first launch, is kept with the empty path a first launch now has.
 
-## Size
+## Size (before review r1)
 
 Against b0678776, under `rebuild/app`: source +644/-71 (net +573), tests and mock +409/-6, generated permissions +22.
 
 ## Known gaps
 
 See "Logged, not fixed" in the findings. The largest is that file drops and pastes on a canvas still do nothing (TB's area).
+
+## Review r1 fixes
+
+### 1. Text typed at the start of a held selection was erased
+`heldRange.ts`: a held selection now moves past text typed at its start. That text was never selected, so the embed no longer replaces it. A held caret still stays before what is typed at it. The delayed-paste test has the exact sequence.
+
+### 2. The explorer's menu made files during startup
+`CommandRegistry.whenUp()` holds an action like a command. New note, folder, canvas, base and drawing in the menus of a folder and of the blank explorer go through it, and so does "Make a copy". The chosen folder is kept: the blank explorer means the vault's folder, whatever the folder for new notes is. The delayed-list test now also right-clicks the blank explorer and picks New note.
+
+### 3 and 4. What the page may read from outside the vault
+`outside.rs` was rewritten around grants.
+- **Per operation:** each paste or drop is a grant with an id. An overlapping one leaves it alone.
+- **Once:** a file leaves its grant when it is read, whether or not the read works. An empty grant is gone.
+- **Bounded:** 16 grants a window. One that nothing was read from for 5 minutes lapses. Another window's grant is refused, and a closed window's are dropped.
+- **A paste needs a paste key:** GTK sees the key press in the window before the page does, and script cannot make one. Each press is good for one paste, within 2 seconds. Without it `clipboard_files` returns nothing and does not read the clipboard.
+- **A drop is the window system's word.** The backend makes the grant and sends it to that window (`outside-drop`).
+
+There is no confirmation dialog. One was built for the context menu's Paste, and removed: in the real app WebKitGTK refuses that command, so it never got as far as asking (see the findings).
+
+Rust tests cover overlapping batches, another window, the bounds, refusal without a paste key, and refusal after a file is read.
+
+### 5. Names a link cannot hold
+`attachmentName` replaces `#`, `^`, `|`, `[`, `]`, and a `%` that would read as an escape, with a space, before the unique name is chosen. "Plan #2.png" is saved as "Plan 2.png". Tests resolve each embed to its saved file, as a wikilink and as a Markdown link. Attachments added to a canvas share this function.
+
+### 6. Starting with the last vault missing, in the real app
+Private headless sway, debug build, last vault's folder renamed, other vaults known:
+
+| Step | Result |
+| --- | --- |
+| Start | The missing path, why it did not open, and the other vaults |
+| Clear with the button, Enter | No vault listed or opened. Footer "Open a vault" |
+| Clear with the keyboard, Enter | The same |
+| New note, after each | "No vault is open, so there is nowhere to put a new file." |
+| Browse, Cancel | Back at the prompt, unchanged |
+| Browse, choose a folder | Its path is in the prompt, and Enter opens it |
+| A different recent vault that is also missing | The prompt again, with that path and why |
+| A different recent vault | It opens, with its own tabs |
+
+`test-s1208-te.mjs` now checks the same start in the browser, on a stand-in for Tauri's bridge, including the footer and the notice.
+
+The new-note abort in a window without a vault also no longer counts as an unhandled error (`NO_VAULT` in `fileOps.ts`).
+
+**Also in the real app:**
+- Ctrl+V and Shift+Insert paste "Plan #2.png" and a PDF copied in a file manager. The image shows.
+- A drop embeds where the pointer is. A film over 20 MB is named in a notice.
+- Startup right after a right-click was tested in the browser only.
+- The app once stayed open for 10 seconds after a close request, just after the dev server had reloaded its page over a source edit. Eight later closes, four of them within 4 seconds of a start or straight after a menu paste, all worked. Not explained.
+
+### 7. Vault names (optional)
+Two vaults whose short labels would still be the same show their full folder.
+
+### Tests
+
+- `tsc` clean, vitest 2357 passed in 151 files, `test-s1208-te` 66 checks and `test-s1208-si` 72 checks pass, on the final code.
+- `cargo test --lib`: 441 passed, 8 ignored, on the final Rust code. (The 396 above left out 45 tests by a filter.)
+- `test-s1208-sp` (85) and `test-paste` (94) passed just before the last change, the `NO_VAULT` lines in `fileOps.ts` and `main.ts`.
+- The rest of `npm test` was not run again after the review.
+
+Size against b0678776, under `rebuild/app`: source +924/-89 (Rust unit tests included), page tests and mock +566/-7, generated permissions +22.

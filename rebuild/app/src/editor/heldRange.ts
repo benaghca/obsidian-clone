@@ -22,12 +22,13 @@ export const heldRanges = EditorView.updateListener.of((u: ViewUpdate) => {
   for (const range of held.get(u.view) ?? []) {
     if (range.doc !== u.startState.doc) continue;
     range.touched = true;
-    // Both ends stay before what is typed at them: typing on goes after the embed. Once the held
-    // selection itself is edited (typed over, deleted), nothing is left to replace: mapping would
-    // put its end after the new text.
+    // A held caret stays before what is typed at it: typing on goes after the embed. A held
+    // selection moves past what is typed at its start, which is not part of it and must not be
+    // replaced with it (review r1). Once the selection itself is edited (typed over, deleted),
+    // nothing is left to replace: mapping would put its end after the new text.
     let edited = false;
     u.changes.iterChanges((from, to) => { if (from < range.to && to > range.from) edited = true; }, true);
-    const from = u.changes.mapPos(range.from, -1);
+    const from = u.changes.mapPos(range.from, edited || range.from === range.to ? -1 : 1);
     range.to = edited ? from : Math.max(from, u.changes.mapPos(range.to, -1));
     range.from = from;
     range.doc = u.state.doc;

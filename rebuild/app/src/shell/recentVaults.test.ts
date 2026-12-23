@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { addRecent, forgetVault, readRecents, rememberVault, type VaultRef, vaultPlace } from "./recentVaults";
+import { addRecent, forgetVault, readRecents, placeAmong, rememberVault, type VaultRef, vaultPlace } from "./recentVaults";
 
 const vault = (path: string, name = path): VaultRef => ({ path, name });
 
@@ -67,4 +67,10 @@ test("where a vault is, short enough for a menu (S1208 TE)", () => {
   const long = vaultPlace("/home/me/Documents/archive/2026/projects/client/Notes");
   expect(long).toBe("…/archive/2026/projects/client");
   expect(long.length).toBeLessThanOrEqual(36);
+});
+
+test("two vaults of one name whose places end alike are shown in full (S1208 TE review r1)", () => {
+  const tail = "Documents/archive/2026/projects/client";
+  const all = [vault(`/home/me/${tail}/Notes`, "Notes"), vault(`/media/usb/${tail}/Notes`, "Notes"), vault("/srv/Notes", "Notes"), vault(`/media/usb/${tail}/Work`, "Work")];
+  expect(all.map((v) => placeAmong(v, all))).toEqual([`/home/me/${tail}`, `/media/usb/${tail}`, "/srv", "…/archive/2026/projects/client"]);
 });

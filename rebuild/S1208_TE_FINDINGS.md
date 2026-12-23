@@ -37,7 +37,7 @@ Ranked: crash, data loss, broken daily flow, rough spot. Nothing crashed.
 
 **Obsidian:** a paste of both embeds them under their own names. (Its drop did not register in this harness.)
 
-**After:** both work. The files are saved in the attachment folder under their own names and embedded at the caret, or where they are dropped. A web link dragged from a browser goes in as text.
+**After:** both work. The files are saved in the attachment folder under their own names and embedded at the caret, or where they are dropped. Characters a link cannot hold (`#`, `|`, `[`, `]`, `^`) become a space in the name. A web link dragged from a browser goes in as text.
 
 ### 3. Broken daily flow: an image copied from a web page does not paste
 
@@ -108,6 +108,7 @@ Tasks, nested items and quotes also match Obsidian.
 
 ## Logged, not fixed
 
+- **The context menu's Paste takes nothing copied in another app**, neither text nor files, in the private session. WebKitGTK refuses `execCommand("paste")` and then the page's clipboard read (`NotAllowedError`), without a word to the user. Ctrl+V works. The menu's paste code is the same as on b0678776.
 - **Canvas (TB's area): files dropped or pasted from a file manager.** They still do nothing on a board. `readOutside` in `src/editor/outsideFiles.ts` is ready for it.
 - **Table cells: no attachments.** Pasting an image or a file into a cell does nothing, as before.
 - **20 MB limit.** Obsidian has none. Grove's reads for embeds stop at the same size, so raising it is a change on both sides.

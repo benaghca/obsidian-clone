@@ -723,22 +723,19 @@ fn write_file_bytes<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Windo
     }
 }
 
-/// The files copied in a file manager that a paste into this window means, as paths the page may
-/// then read with `read_outside_file`. Empty when the clipboard holds none. Off the GTK thread:
-/// the read waits on the app that owns the clipboard.
+/// The files copied in a file manager that a paste into this window means, which the page may then
+/// read with `read_outside_file`. Empty when the clipboard holds none, and when the user pressed no
+/// paste key here just now (`outside`). Off the GTK thread: it waits on the app that owns the clipboard.
 #[tauri::command(async)]
-fn clipboard_files<R: tauri::Runtime>(window: tauri::Window<R>, outside: State<'_, outside::OutsideFiles>) -> Vec<String> {
-    let files = clipboard::read_uri_list().map(|list| outside::files_in(&list)).unwrap_or_default();
-    let names = files.iter().filter_map(|path| path.to_str().map(String::from)).collect();
-    outside.give(window.label(), files);
-    names
+fn clipboard_files<R: tauri::Runtime>(window: tauri::Window<R>, outside: State<'_, outside::OutsideFiles>) -> outside::Handed {
+    outside.paste(window.label(), || clipboard::read_uri_list().map(|list| outside::files_in(&list)).unwrap_or_default())
 }
 
-/// The bytes of a file just pasted (`clipboard_files`) or dropped on this window, at most 20 MB.
-/// Any other path is refused. The error says why, to follow "was not added: ".
+/// The bytes of a file just pasted (`clipboard_files`) or dropped (`outside-drop`) on this window,
+/// at most 20 MB, once. Any other path is refused. The error says why, to follow "was not added: ".
 #[tauri::command(async)]
-fn read_outside_file<R: tauri::Runtime>(window: tauri::Window<R>, outside: State<'_, outside::OutsideFiles>, path: String) -> Result<tauri::ipc::Response, String> {
-    outside.read(window.label(), &path).map(tauri::ipc::Response::new)
+fn read_outside_file<R: tauri::Runtime>(window: tauri::Window<R>, outside: State<'_, outside::OutsideFiles>, grant: u64, path: String) -> Result<tauri::ipc::Response, String> {
+    outside.read(window.label(), grant, &path).map(tauri::ipc::Response::new)
 }
 
 /// "Browse" beside a vault folder path: the system's own folder chooser over this window
