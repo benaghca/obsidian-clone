@@ -17,8 +17,8 @@ type Target = { state: EditorState; dispatch: (tr: Transaction) => void };
 const update = (target: Target, spec: TransactionSpec) =>
   target.dispatch(target.state.update(spec, { scrollIntoView: true, userEvent: "input.format" }));
 
-/** A pair of markers a format key put around `from`–`to`, whose text was `text`. */
-type Wrapped = { marker: string; from: number; to: number; text: string };
+/** A pair of markers a format key put around `from`–`to`, whose text was `text`; a highlight's text starts with the emoji of the `color` it was given. */
+type Wrapped = { marker: string; from: number; to: number; text: string; color?: HighlightColor | null };
 
 /** `w` after `changes`, or null if they touched either marker. */
 function mapWrapped(w: Wrapped, changes: ChangeDesc): Wrapped | null {
@@ -343,19 +343,25 @@ export const toggleHighlight =
       const written: Wrapped[] = [];
       if (around) {
         const [open, close] = around;
-        const current = highlightColor(state.sliceDoc(open + 2, open + 4));
+        // A remembered highlight has the colour the command gave it: another emoji there is the text's own (review r11).
+        const seen = highlightColor(state.sliceDoc(open + 2, open + 4));
+        const current = own && own.color !== seen ? null : seen;
         const had = current ? 2 : 0;
         specs =
           !color || current === color
             ? [{ from: open, to: open + 2 + had }, { from: close, to: close + 2 }]
             : [{ from: open + 2, to: open + 2 + had, insert: emoji }];
+        if (own && color && current !== color) {
+          const text = emoji + state.sliceDoc(open + 2 + had, close);
+          written.push({ marker: "==", from: open + 2, to: open + 2 + text.length, text, color });
+        }
       } else {
         const word = range.empty ? state.wordAt(range.head) : null;
-        if (range.empty && !word) return { changes: { from: range.from, insert: `==${emoji}==` }, effects: wrote.of([{ marker: "==", from: range.from + 2, to: range.from + 2 + emoji.length, text: emoji }]), range: EditorSelection.cursor(range.from + 2 + emoji.length) };
+        if (range.empty && !word) return { changes: { from: range.from, insert: `==${emoji}==` }, effects: wrote.of([{ marker: "==", from: range.from + 2, to: range.from + 2 + emoji.length, text: emoji, color }]), range: EditorSelection.cursor(range.from + 2 + emoji.length) };
         const { from, to } = word ?? range;
         specs = [{ from, insert: "==" + emoji }, { from: to, insert: "==" }];
         const text = emoji + state.sliceDoc(from, to);
-        written.push({ marker: "==", from: from + 2, to: from + 2 + text.length, text });
+        written.push({ marker: "==", from: from + 2, to: from + 2 + text.length, text, color });
       }
       const set = state.changes(specs);
       // The selection keeps its text; a caret stays inside what it was in.

@@ -540,3 +540,34 @@ Private headless sway, real mouse and keys, the file read from disk after each a
 - In prose: `*ratz*` with Ctrl+I came off, and the second press put it back.
 - The file ended byte-equal to where it started. Highlight was checked in unit tests only.
 - The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
+
+## Review r11 fixes
+
+REVIEW_SX_r11.md found the star-operator problem resolved, one case left in highlight, and a weak assertion. Both are fixed.
+
+### 1. A colour emoji of the text's own, highlighted in code or math
+
+- **Cause.** A remembered highlight kept its `==` pair but not whether the command had given it a colour. The colour was read from the text, so `"🔴stop"` highlighted plain and then again became `"stop"`, and recolouring replaced the note's own 🔴.
+- **Change.** The remembered entry has the `color` the command inserted (null for a plain one). Only that emoji is taken off or replaced. Recolouring a remembered highlight writes a new entry with the new colour. Undo and redo bring back the entry with its colour.
+- A highlight that is not remembered is only recognised in prose, where the emoji is read from the text as before. A remembered one in prose is now exact too.
+
+### 2. The highlight history test (nit)
+
+- The redo result was dropped. The test now checks the whole document after redo, and presses again to check the exact removal. It also covers undo and redo of a recolour.
+
+### Tests and results
+
+All through `gheavy`:
+- format.test "review r10 (2)", in its six kinds of code and math, has two more lines that start with a colour emoji (🔴 and 🔵). Every line: plain three times; red, blue, blue; removal after redo, plain and red; removal after undoing and after redoing a recolour.
+- It fails on 29503363's `format.ts` (swapped in, then restored).
+- tsc 0 errors, format.test 36 of 36, test-s1208-sx 39 of 39, test-s1208-sw 26 of 26.
+- Full vitest: the first run had 2 failures of 2328, then two full runs passed 2328 of 2328, and the two files passed alone three times.
+  - `shell/unlinked.test.ts` "is quick on a long note": 312 ms against a limit of 300, the known timing flake.
+  - `editor/config.test.ts` "Enter with several carets keeps a nonbreaking space at every one of them": not seen failing in this round before. In its case with a 2000-line note, one caret got no quote mark. It tests Enter, not the format keys, and a parse time limit under load is the likely cause, but that is not proven.
+
+### Real-app re-check
+
+Private headless sway, real mouse and keys, the file read from disk after each autosave. ST's debug build was used read-only, with this worktree's Vite on 1480. The commands were run from the command palette.
+- `status = "🔴stop";` in a js fence, `🔴stop` selected: Toggle highlight gave `"==🔴stop=="`, again `"🔴stop"`.
+- Then plain, Toggle blue highlight `"==🔵🔴stop=="`, Ctrl+Z `"==🔴stop=="`, Ctrl+Y `"==🔵🔴stop=="`, and Toggle blue highlight again `"🔴stop"`.
+- The file ended byte-equal to where it started. The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.

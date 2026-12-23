@@ -568,11 +568,21 @@ test("review r10 (1): in code and math the key adds a pair, and takes off that p
 test("review r10 (2): in code and math \"==\" is an operator; only a highlight the command wrote comes off", () => {
   const plain = toggleHighlight(null), red = toggleHighlight("red"), blue = toggleHighlight("blue");
   for (const wrap of CODE) {
-    for (const line of ["a == «b»; c == d", "a == b|c; c == d", "a ==«b»== c", "a == | == c"]) {
+    // The last two start with a colour's emoji of their own, which is never taken for the highlight's (review r11).
+    for (const line of ["a == «b»; c == d", "a == b|c; c == d", "a ==«b»== c", "a == | == c", "s = \"«🔴stop»\"", "s = \"«🔵stop»\""]) {
       const start = wrap(line), on = (emoji: string) => start.replace(/«[^»]*»|b\|c|\|/, (w) => `==${emoji}${w}==`);
       expect(steps(start, plain, plain, plain)).toEqual([on(""), start, on("")]);
       expect(steps(start, red, blue, blue)).toEqual([on("🔴"), on("🔵"), start]);
-      expect(steps(start, red, undo, redo).slice(1, 2)).toEqual([start]);
+      // Undo and redo keep it known, and which colour it was given. (Redo may leave the caret after an empty pair.)
+      const back = (marked: string): StateCommand => ({ state, dispatch }) => {
+        const anchor = marked.search(/[«|]/);
+        dispatch(state.update({ selection: EditorSelection.single(anchor, marked.includes("»") ? marked.indexOf("»") - 1 : anchor) }));
+        return true;
+      };
+      expect(steps(start, plain, undo, redo, back(on("")), plain).slice(3)).toEqual([on(""), start]);
+      expect(steps(start, red, undo, redo, back(on("🔴")), red).slice(3)).toEqual([on("🔴"), start]);
+      expect(steps(start, red, blue, undo, back(on("🔴")), red).slice(3)).toEqual([on("🔴"), start]);
+      expect(steps(start, red, blue, undo, redo, back(on("🔵")), blue).slice(4)).toEqual([on("🔵"), start]);
     }
   }
   // Prose: a highlight comes off as before, also around code, and code's own "==" is no part of one.
