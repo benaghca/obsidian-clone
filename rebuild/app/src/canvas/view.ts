@@ -22,7 +22,6 @@ import { settings } from "../settings/store";
 import type { Group, Tab } from "../tabs";
 import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
-import { writeClipboard } from "../editor/clipboard";
 import { copyCards } from "./clip";
 import { canvasReadOnly } from "./controls";
 import { canvasCards, editTextCard } from "./cards";
@@ -177,7 +176,9 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     changed(editCanvas(source, [], undefined, nodes, pasted ? edge : edge ? [edge] : []), true);
     if (!typing) el.focus({ preventScroll: true });
   }, () => live?.nodes ?? []);
-  const copy = (ids: Set<string>) => { const text = copyCards(source, ids); if (text !== null) writeClipboard(text); return text !== null; };
+  // The page's board: another split's unsaved edit is on it before this view draws it, and a cut
+  // takes away what the page has.
+  const board = () => owned.dirty ? owned.text() : source;
   const selected = () => [...el.querySelectorAll<HTMLElement>(".canvas-node.is-selected")].flatMap(node => node.dataset.nodeId ? [node.dataset.nodeId] : []);
   presentation = attachPresentation({
     el,
@@ -695,7 +696,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
           edgeDrawing.update(item); refresh();
         }
       });
-    }, selectedIds, (node, anchor, apply) => groupBackground(ws, node, anchor, apply, () => !gone && mine === generation && !canvasReadOnly.has(el)), showGuides, openBoardMenu, openCreateMenu, ids => edgeDrawing.select(ids), { copy, paste: () => cardActions.paste() }));
+    }, selectedIds, (node, anchor, apply) => groupBackground(ws, node, anchor, apply, () => !gone && mine === generation && !canvasReadOnly.has(el)), showGuides, openBoardMenu, openCreateMenu, ids => edgeDrawing.select(ids), { board, copy: ids => copyCards(board(), ids), paste: () => cardActions.paste() }));
     live = { nodes, edges, present: ids => bodies.present(ids) };
     built = true; building = false;
     const view = navigation.snapshot(); if (view) { bodies.update(); edgeDrawing.mode(view.titles, view.band, view); }

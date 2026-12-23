@@ -12,14 +12,42 @@ import { clipboardFiles, isClipboardImage, splitClipboardImage } from "./attachm
 import { frontmatterField } from "./frontmatter";
 import { editorHost } from "./host";
 import { htmlToMarkdown } from "./htmlToMarkdown";
+import { notice } from "../shell/notice";
 
 export const autoConvertHTML = Facet.define<boolean, boolean>({ combine: values => values[0] ?? true });
 
 const selectedText = (view: EditorView) =>
   view.state.selection.ranges.map((r) => view.state.sliceDoc(r.from, r.to)).join(view.state.lineBreak);
 
-/** Put text on the clipboard (a code block's copy button, Copy path, Copy URL). */
-export const writeClipboard = (text: string) => void navigator.clipboard.writeText(text).catch((err) => console.warn("Grove could not write the clipboard", err));
+/** Put text on the clipboard (a code block's copy button, Copy path, Copy URL). False when it could not be. */
+export async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (err) {
+    console.warn("Grove could not write the clipboard", err);
+    return false;
+  }
+}
+
+let writes = 0;
+/**
+ * Copy `text` from a board or a drawing and, for a cut, take the originals away: only once the
+ * clipboard holds them, and only if `same` says they are still what was copied and still selected.
+ * Says so when nothing was copied or cut. Resolves to whether the clipboard took the text.
+ */
+export async function copyOrCut(text: string, cut?: { same(): boolean; remove(): void }): Promise<boolean> {
+  const mine = ++writes;
+  if (!(await writeClipboard(text))) {
+    notice([cut ? "Nothing was cut: the clipboard could not be written." : "Nothing was copied: the clipboard could not be written."]);
+    return false;
+  }
+  // A later copy or cut (the key held down) has the clipboard now.
+  if (!cut || mine !== writes) return true;
+  if (cut.same()) cut.remove();
+  else notice(["Copied, but not cut: the selection changed meanwhile."]);
+  return true;
+}
 
 /** What a paste carried. `bare` means a paste was seen with neither a file nor text. */
 export interface ClipboardSnapshot {

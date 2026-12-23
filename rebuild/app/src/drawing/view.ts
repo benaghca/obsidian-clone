@@ -285,17 +285,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     scale: () => state?.scale ?? 1,
     node: nodeOf,
     repaint,
-    addFiles(files) {
-      if (!scene) return;
-      const doc = scene.data.files;
-      const all = doc && typeof doc === "object" && !Array.isArray(doc) ? doc : (scene.data.files = {});
-      for (const [id, file] of Object.entries(files)) {
-        if (id in all || typeof file.dataURL !== "string" || typeof file.mimeType !== "string") continue;
-        all[id] = file;
-        scene.files.set(id, { id, mimeType: file.mimeType, dataURL: file.dataURL, created: typeof file.created === "number" ? file.created : 0 });
-      }
-      paint(scene, darkSeen);
-    },
+    filesChanged() { if (scene) paint(scene, darkSeen); },
     changed,
   });
   gate.busy = () => editor.busy;

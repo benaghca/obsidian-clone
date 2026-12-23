@@ -18,12 +18,12 @@ export function mediaBody(ws: Workspace, node: CanvasNode, kind: MediaKind, cont
   const path = node.file!;
   let held: ReturnType<typeof ws.embeds.media> | null = null;
   let shown: HTMLElement | null = null;
-  let unwatch = () => {};
+  // One subscription from the first load until the card is let go. A load never renews it: it runs
+  // inside the file's own notification, which would then reach the renewed one again without end.
+  let unwatch: (() => void) | undefined;
 
   const text = (value: string) => { content.classList.add("is-note"); content.textContent = value; };
   const drop = () => {
-    unwatch();
-    unwatch = () => {};
     if (shown instanceof HTMLMediaElement) shown.pause();
     shown?.removeAttribute("src");
     shown = null;
@@ -34,7 +34,6 @@ export function mediaBody(ws: Workspace, node: CanvasNode, kind: MediaKind, cont
   function load() {
     drop();
     const mine = (held = ws.embeds.media(path));
-    unwatch = ws.embeds.watch(path, load);
     mine.url.then((url) => {
       if (held !== mine) return;
       if (kind === "pdf") {
@@ -69,9 +68,13 @@ export function mediaBody(ws: Workspace, node: CanvasNode, kind: MediaKind, cont
     ensure() {
       if (kind === "pdf" && !host.slotted(node.id)) { if (!content.firstChild) text(fileName(path)); return; }
       if (kind !== "pdf" && !canPlayMedia()) { text(NO_PLAYER); return; }
-      if (!held) load();
+      if (held) return;
+      unwatch ??= ws.embeds.watch(path, load);
+      load();
     },
     release() {
+      unwatch?.();
+      unwatch = undefined;
       drop();
       content.replaceChildren();
     },

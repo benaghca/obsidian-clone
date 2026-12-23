@@ -18,8 +18,11 @@ function cardText(n: CanvasNode): string {
   return (n.type === "link" ? n.url : n.label) ?? "";
 }
 
-/** Keep the cards `ids` of the board `source` and return the text for the clipboard, or null for no cards. */
-export function copyCards(source: string, ids: ReadonlySet<string>): string | null {
+/**
+ * Keep the cards `ids` of the board `source`, and return the text for the clipboard, or null for no
+ * cards. `forget` puts back what was kept before, for a clipboard that did not take the text.
+ */
+export function copyCards(source: string, ids: ReadonlySet<string>): { text: string; forget(): void } | null {
   let data: { nodes?: (CanvasNode | null)[]; edges?: (CanvasEdge | null)[] };
   // The board's own records, so fields Grove doesn't know are copied too.
   try { data = JSON.parse(source); } catch { return null; }
@@ -28,8 +31,8 @@ export function copyCards(source: string, ids: ReadonlySet<string>): string | nu
   const edges = (data.edges ?? []).filter((e): e is CanvasEdge => !!e && ids.has(e.fromNode) && ids.has(e.toNode));
   // Never empty: an empty clipboard could not be told from nothing copied.
   const text = nodes.map(cardText).filter((t) => t.trim()).join("\n\n") || "Canvas card";
-  clip = { text, nodes, edges };
-  return text;
+  const before = clip, mine = clip = { text, nodes, edges };
+  return { text, forget: () => { if (clip === mine) clip = before; } };
 }
 
 /** The copied cards, if `text` (what the clipboard holds now) is theirs. */

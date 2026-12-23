@@ -63,22 +63,31 @@ export function switcherItems(query: string, notes: NoteRef[], recent: string[],
   }
   const strong: SwitcherItem[] = [], weak: SwitcherItem[] = [], seen = new Set<string>();
   const exact = (name: string) => name.toLowerCase() === q.toLowerCase();
+  const known = new Set(aliases.length ? notes.map((n) => n.path) : []);
+  const byAlias = aliases.length ? fuzzyRank(q, aliases, (a) => a.alias).filter(({ item }) => known.has(item.path)) : [];
+  // A name typed whole goes first, then an alias typed whole: it is that note's name to whoever
+  // typed it, also when the note's own name matches in part. Both come before every partial match.
+  const whole = new Set(notes.filter((n) => exact(n.name)).map((n) => n.path)), called: SwitcherItem[] = [];
+  for (const { item, indices } of byAlias) {
+    if (!exact(item.alias) || whole.has(item.path) || seen.has(item.path)) continue;
+    seen.add(item.path);
+    called.push({ path: item.path, name: item.alias, indices, alias: true });
+  }
   for (const { item, indices } of fuzzyRank(q, notes, (n) => n.name)) {
+    if (seen.has(item.path)) continue;
     const good = isStrongMatch(item.name, indices) || exact(item.name);
     if (good) seen.add(item.path);
     (good ? strong : weak).push({ path: item.path, name: item.name, indices });
   }
-  // An exact alias goes first: it is that note's name to whoever typed it.
   const named: SwitcherItem[] = [];
-  const known = new Set(aliases.length ? notes.map((n) => n.path) : []);
-  for (const { item, indices } of fuzzyRank(q, aliases, (a) => a.alias)) {
-    if (!known.has(item.path) || seen.has(item.path) || !isStrongMatch(item.alias, indices)) continue;
+  for (const { item, indices } of byAlias) {
+    if (seen.has(item.path) || !isStrongMatch(item.alias, indices)) continue;
     seen.add(item.path);
     named.push({ path: item.path, name: item.alias, indices, alias: true });
   }
-  if (named.length && exact(named[0].name) && !(strong.length && exact(strong[0].name))) strong.unshift(named.shift()!);
   strong.push(...named, ...pathMatches(q, notes, seen).map((m) => { seen.add(m.item.path!); return m.item; }));
-  const out = [...strong, ...weak.filter((w) => !seen.has(w.path!))].slice(0, MAX_RESULTS);
-  if (!strong.length) out.push({ path: null, name: q, indices: [] });
+  const first = strong.filter((i) => whole.has(i.path!)), rest = strong.filter((i) => !whole.has(i.path!));
+  const out = [...first, ...called, ...rest, ...weak.filter((w) => !seen.has(w.path!))].slice(0, MAX_RESULTS);
+  if (!strong.length && !called.length) out.push({ path: null, name: q, indices: [] });
   return out;
 }

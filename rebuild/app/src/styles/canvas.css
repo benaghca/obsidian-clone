@@ -331,4 +331,5 @@ body.is-canvas-presenting .is-presenting-pane { position: fixed; inset: 0; z-ind
 .canvas-node.is-media audio { width: calc(100% - 16px); margin: auto; }
 .canvas-node.is-media video { width: 100%; height: 100%; background: #000; }
 .canvas-node.is-media:not(.is-selected, .is-presented) :is(iframe, audio, video),
+.canvas-world.is-pressed .canvas-node.is-media :is(iframe, audio, video),
 .canvas-node.is-media.is-presented iframe { pointer-events: none; }

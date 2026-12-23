@@ -71,3 +71,15 @@ test("an alias finds its note, and no create row is offered (S1208 TB)", () => {
   // An alias typed whole comes before names that only contain it.
   expect(switcherItems("sync", vault, [], null, [{ path: "Notes/Compost.md", alias: "Sync" }]).map((i) => i.path)[0]).toBe("Notes/Compost.md");
 });
+
+test("an alias typed whole wins over every name that only contains it, its own note's too (S1208 TB review r1)", () => {
+  const sync = [{ name: "Sync archive", path: "Sync archive.md" }, { name: "Sync log", path: "Sync log.md" }];
+  const named = [{ path: "Sync archive.md", alias: "Sync" }];
+  // Sync log is the better match by name, being shorter.
+  expect(switcherItems("Sync", sync, [], null, named).map((i) => [i.path, i.name])).toEqual([["Sync archive.md", "Sync"], ["Sync log.md", "Sync log"]]);
+  // A note of exactly that name still comes first, then the alias.
+  expect(switcherItems("sync", [...sync, { name: "Sync", path: "Old/Sync.md" }], [], null, named).map((i) => i.path)).toEqual(["Old/Sync.md", "Sync archive.md", "Sync log.md"]);
+  // With spaces, a longer name can score higher than the exact one.
+  const two = [{ name: "Weekly team syncup", path: "a.md" }, { name: "Team sync", path: "b.md" }];
+  expect(switcherItems("team sync", two, [], null, [{ path: "a.md", alias: "Team sync" }]).map((i) => i.path)).toEqual(["b.md", "a.md"]);
+});

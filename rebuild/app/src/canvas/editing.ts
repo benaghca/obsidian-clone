@@ -1,3 +1,4 @@
+import { copyOrCut } from "../editor/clipboard";
 import { isNoteFile } from "../paths";
 import { dragPointer, h } from "../shell/dom";
 import { isMac } from "../shell/keys";
@@ -20,7 +21,7 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
   guides: (list: Guide[], radius: number) => void, openBoardMenu: (x: number, y: number) => void,
   openCreateMenu: (box: { x: number; y: number; width: number; height: number }, at: { x: number; y: number }) => void,
   edgeSelection: (ids: Set<string>) => void,
-  clipboard: { copy: (ids: Set<string>) => boolean; paste: () => void }) {
+  clipboard: { board: () => string; copy: (ids: Set<string>) => { text: string; forget(): void } | null; paste: () => void }) {
   const selected = new Set<string>(selectedIds);
   const selectedEdges = new Set<string>();
   const cards = new Map([...world.querySelectorAll<HTMLElement>(".canvas-node")].map(card => [card.dataset.nodeId!, card]));
@@ -175,8 +176,9 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
     suppress = false; pressedLabel = undefined;
     if (e.defaultPrevented || e.button !== 0 || el.classList.contains("is-grabbable")) return;
     const target = e.target as Element;
+    // A selected card's player owns the press: its seek and volume sliders are dragged, not the card (canvas.css).
     // A Base cell owns the click that focuses its text, tag, or list field. The label, card background, and resize handles still drag.
-    if (target.closest(".canvas-controls, .canvas-card-menu, .canvas-selection-menu, .is-editing, a, [data-href], input, button, .canvas-node.is-base td.property, .canvas-node.is-base [contenteditable]")) return;
+    if (target.closest(".canvas-controls, .canvas-card-menu, .canvas-selection-menu, .is-editing, a, [data-href], input, button, audio, video, .canvas-node.is-base td.property, .canvas-node.is-base [contenteditable]")) return;
     // Reconnect handles are drawn over labels, and labels over cards. A press on a
     // handle reconnects; it also remembers the label drawn beneath it (the topmost
     // one), so a double-click there still edits that label.
@@ -202,6 +204,11 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
       }
     }
     e.preventDefault(); el.focus({ preventScroll: true });
+    // This press may select a card with a player under the pointer. The player would keep the release to
+    // itself, and the card would follow the pointer from then on: it takes the pointer after the press.
+    world.classList.add("is-pressed");
+    const press = new AbortController();
+    for (const type of ["pointerup", "pointercancel", "blur"]) window.addEventListener(type, () => { world.classList.remove("is-pressed"); press.abort(); }, { capture: true, signal: press.signal });
     if (dot || end) {
       if (canvasReadOnly.has(el)) return;
       selected.clear(); selectedEdges.clear();
@@ -426,6 +433,8 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
     const remove = e.key === "Delete" || e.key === "Backspace";
     const direction = ({ ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] } as Record<string, number[]>)[e.key];
     if (direction && (e.altKey || e.ctrlKey || e.metaKey)) return;
+    // In a player, the arrows seek and change the volume.
+    if (direction && (e.target as Element).closest("audio, video")) return;
     // Ctrl+A selects every card and no edge, as in Obsidian, instead of the page's text (S1208 SV).
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a") {
       e.preventDefault(); e.stopPropagation();
@@ -445,7 +454,21 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
       e.preventDefault();
       if (cancel) return;
       const ids = new Set(moving().map(n => n.id));
-      if (clipboard.copy(ids) && clip === "x" && !canvasReadOnly.has(el)) { commit([], ids, undefined, selectedEdges); el.focus({ preventScroll: true }); }
+      const copied = clipboard.copy(ids);
+      if (!copied) return;
+      const picked = () => JSON.stringify([[...selected].sort(), [...selectedEdges].sort()]);
+      const board = clipboard.board(), was = picked();
+      void copyOrCut(copied.text, clip === "x" && !canvasReadOnly.has(el) ? {
+        // Drawn again, edited, or picked differently since: what is on the board is not what was cut.
+        same: () => !events.signal.aborted && !cancel && !canvasReadOnly.has(el) && !el.classList.contains("is-presenting")
+          && !world.querySelector(".is-editing") && clipboard.board() === board && picked() === was,
+        // The cards and the edges on them. An edge selected beside them is not on the clipboard, so it stays.
+        remove: () => {
+          const focused = el.contains(document.activeElement);
+          commit([], ids);
+          if (focused) el.focus({ preventScroll: true });
+        },
+      } : undefined).then(ok => { if (!ok) copied.forget(); });
       return;
     }
     if (!undo && !remove && !direction && e.key !== "Escape") return;

@@ -11,7 +11,7 @@
 // Each gesture is one undo step, and each element it changes gets one new
 // version.
 
-import { readClipboard, readClipboardImageFile, readKeyPaste, writeClipboard } from "../editor/clipboard";
+import { copyOrCut, readClipboard, readClipboardImageFile, readKeyPaste } from "../editor/clipboard";
 import { dragPointer, h, keyButton } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
 import { modKey } from "../shell/keys";
@@ -46,8 +46,8 @@ export interface EditorHost {
   scale(): number;
   node(id: string): SVGElement | null;
   repaint(ids: Iterable<string>): void;
-  /** Put image files a paste brought into the drawing's own, and paint with them. */
-  addFiles(files: DrawingClip["files"]): void;
+  /** The drawing's image files changed (a pasted picture, or its undo): paint with the ones it has now. */
+  filesChanged(): void;
   /** The scene changed: save it soon. */
   changed(): void;
 }
@@ -183,6 +183,8 @@ export function drawingEditor(host: EditorHost) {
   let styleTx: Transaction | null = null;
   let editing: Editing | null = null;
   let cancelDrag: (() => void) | undefined;
+  /** Counts the edits, undos, reloads and the closing of this drawing: a cut that waited checks it. */
+  let revision = 0;
 
   const overlay = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   overlay.setAttribute("class", "drawing-overlay");
@@ -516,7 +518,7 @@ export function drawingEditor(host: EditorHost) {
     const committed = tx.commit(next);
     host.repaint(ids);
     selection = next;
-    if (committed) host.changed();
+    if (committed) { revision++; host.changed(); }
     refresh();
     return committed;
   }
@@ -642,7 +644,9 @@ export function drawingEditor(host: EditorHost) {
     const ids = stepIds(next);
     const sel = forward ? history.redo(s) : history.undo(s);
     if (!sel) return;
-    host.repaint(ids);
+    revision++;
+    if (next.files) host.filesChanged();
+    else host.repaint(ids);
     selection = sel;
     host.changed();
     refresh();
@@ -667,8 +671,11 @@ export function drawingEditor(host: EditorHost) {
     const s = scene();
     const els = s ? copied(s) : [];
     if (!s || !els.length) return;
-    writeClipboard(clipText(s, els));
-    if (cut) remove();
+    const at = revision, picked = selection.join("\n");
+    void copyOrCut(clipText(s, els), cut ? {
+      same: () => scene() === s && revision === at && host.ready() && !gesture && !styleTx && !editing && selection.join("\n") === picked,
+      remove,
+    } : undefined);
   }
 
   /** Add copies of `clip` moved by (dx, dy), as one step, and select them. */
@@ -677,7 +684,8 @@ export function drawingEditor(host: EditorHost) {
     const tx = history.begin(s, selection);
     const added = placeClip(clip, dx, dy).map((raw) => tx.add(String(raw.type), raw));
     const bare = new Set(added.map((e) => e.id));
-    if (Object.keys(clip.files).length) host.addFiles(clip.files);
+    tx.addFiles(clip.files);
+    if (Object.keys(clip.files).length) host.filesChanged();
     finishEdit(tx, bare, added.filter((e) => isEditable(e) && !(isLabel(e) && bare.has(labelOwner(e)!))).map((e) => e.id));
   }
 
@@ -1440,6 +1448,7 @@ export function drawingEditor(host: EditorHost) {
       dropLiveStyle();
       finishText(true);
       history.clear();
+      revision++;
       refresh();
     },
     /** Cancel a drag or a live style change, and keep text being typed. The tab calls this before it saves or closes. */
@@ -1450,6 +1459,7 @@ export function drawingEditor(host: EditorHost) {
     get selection() { return [...selection]; },
     dispose() {
       endLive();
+      revision++;
       el.removeEventListener("pointerdown", onPointerDown);
       el.removeEventListener("pointermove", onHover);
       el.removeEventListener("pointerleave", onLeave);

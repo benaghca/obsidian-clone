@@ -35,32 +35,67 @@ The config has had its own cache folder since.
 | 14 | `canvas/controls.ts` | The toolbar of one edge goes beside it when above would cover a card |
 | 15 | `graph/source.ts` | A group with a blank query is left out |
 
-App code without tests: about +770 −70. No new packages or crates, no Rust change.
+App code without tests: about +880 −80 with the review fixes. No new packages or crates, no Rust change.
 
 - Files stay in Obsidian's formats: JSON Canvas as before; pasted drawing elements are ordinary Excalidraw records.
 - Stayed out of SZ (`sidebar.ts`, `dom.ts`, `keys.ts`, `hoverPreview.ts`), SY (`tables.ts`, `vault.ts`), SX (`format.ts`,
   `blocks.ts`, `fileOps.ts`, `menus.ts`), RY (`main.ts`, `vaultWrite.ts`, `bases/cells.ts`) and SF (`src-tauri`).
 
+## Review r1 fixes (REVIEW_TB_r1.md, on 7f118632)
+
+| Item | Files | What |
+|---|---|---|
+| BLOCKER 1, a shared PDF or recording froze the page | `canvas/mediaCard.ts` | A card subscribes to its file once, when it first loads, and unsubscribes only when it is let go. A reload replaces the player or PDF and leaves the subscription alone |
+| BLOCKER 2, a cut deleted although the clipboard refused | `editor/clipboard.ts` (`copyOrCut`), `canvas/clip.ts`, `canvas/view.ts`, `canvas/editing.ts`, `drawing/editor.ts` | The cut waits for the clipboard. Refused: nothing is removed, a notice says so, and the cards copied before are still the ones a paste gives. Document or selection changed while it waited: nothing is removed, and a notice says it was only copied |
+| SHOULD-FIX 1, a cut took unrelated edges | `canvas/editing.ts` | Only the cut cards and the edges on them go |
+| SHOULD-FIX 2, undo left a picture's bytes in the file | `drawing/scene.ts`, `history.ts`, `editor.ts`, `view.ts` | The files a paste adds belong to its undo step: undo and cancel take them out, redo puts them back. A file the drawing already had stays |
+| SHOULD-FIX 3, players and card dragging | `canvas/editing.ts`, `canvas/navigation.ts`, `canvas.css` | A press on audio or video is the player's. So are the arrow keys and Space inside it |
+| SHOULD-FIX 4, an exact alias below a longer file name | `shell/switcherItems.ts` | Order: exact file names, exact aliases, then the rest as before |
+| SHOULD-FIX 5, incomplete regressions | `scripts/test-s1208-tb.mjs` | See below |
+
+Found while fixing 3: a click on an **unselected** audio card left the card following the mouse. The press selected it,
+which made its player clickable, and the player then swallowed the release. Players, PDFs and other frames on cards now
+take no pointer from a press on the board until its release (`.canvas-world.is-pressed`). A box selection that ended over
+a player had the same fault.
+
+Not done, as only the BLOCKERs and SHOULD-FIXes were asked for: the two NITs. An edge **with a label** still skips the
+toolbar placement of finding 14, and `canPlayMedia()` is still a guess from WAV support, tried only on this machine
+(WebKitGTK without `gst-plugins-good`).
+
+Checked in the real app (WebKitGTK, private sway): canvas cut, paste, a double cut and undo; a PDF on two cards changed on
+disk (no freeze); a picture pasted into a drawing, undone, redone and undone again, with the saved file read each time;
+drawing cut and paste; clicking and dragging a PDF card. **Not** checkable there, so only in headless Chromium: the audio
+and video controls (no `gst-plugins-good` here), a clipboard that refuses, and a card and an edge selected together.
+
 ## Regression tests
 
 `scripts/test-s1208-tb.mjs` (real CDP keys, clicks, double-clicks, drags and wheel on the mock vault; every check is
-reported): 36 of 36 pass on the fix, 23 fail on a9703856's app code (a separate copy of that tree). What that old run
-does **not** show: the drawing part stopped at its first paste, so the later drawing checks, the layer check (finding
-10) among them, never ran on the old code; and the wheel-scroll check (11) passes there, because its card was selected
-and so already scrolled. Those two were seen before and after in the real app only. The removed header (12) and the
-selection look on a slide have no check of their own.
+reported). Its parts are now independent, so one that breaks doesn't hide the next. The same script on each tree:
 
-Unit tests: `switcherItems.test.ts`, `canvas/clip.test.ts`, `drawing/clip.test.ts`, `media.test.ts`.
+| App code | Pass | Fail |
+|---|---|---|
+| this commit | 76 | 0 |
+| 7f118632 (before the review) | 53 | 21 |
+| a9703856 (before the round) | 16 | 50 |
+
+The totals differ because a part that breaks stops there. On a9703856 the layer check (10), the wheel on an unselected
+note's slide (11) and the hidden pane headers (12) now run and fail; the headers are also checked before and after the
+show. On 7f118632 the refused, waiting and mixed cuts, the picture undo, the audio card, the box selection over a player
+and the PDF on two cards (page frozen) fail. The selection look on a slide has no check on screen: the script only checks
+that no card is selected as the show starts.
+
+Unit tests: `switcherItems.test.ts`, `canvas/clip.test.ts`, `drawing/clip.test.ts`, `media.test.ts`, and for the review
+`mediaWatch.test.ts`, `editor/clipboard.test.ts` (new) and `drawing/history.test.ts`. With 7f118632's app code 13 of
+them fail (4 in `canvas/clip.test.ts`, three of those only because `copyCards` returns something else now).
 `readOrdering.test.ts` had an empty graph group matching every note; it now expects that group to be left out.
 
 ## Full suite
 
-Every command of `npm test` and `posttest` (148), each on its own through `gheavy`: 143 passed. `test-r27a`,
-`test-r27g`, `test-canvas-notes` and `test-math` failed, as on main (known). `test-table-links` failed because it
-stands in for the properties index's `notes`, which the moved alias reader no longer went through; the reader goes
-through it again. After that last edit,
-`tsc --noEmit`, `test-table-links` and `test-s1208-tb` were rerun through `gheavy` and all passed; the other commands
-were not run again. Rewritten screenshots restored.
+Run again for the review fixes, on the code of this commit: `tsc --noEmit` clean, then every command of `npm test` and
+`posttest` (148), each on its own through `gheavy`: 143 passed. `test-r27a`, `test-r27g`, `test-canvas-notes` and
+`test-math` failed, as on main (known). The fifth was `vitest`: 2357 tests passed and one timing limit was missed,
+`unlinked.test.ts` "is quick on a long note" (320 ms against 300), in code this branch doesn't touch. `tsc` and `vitest` were
+run again on the same code with the machine quiet: all 2358 tests passed. Rewritten screenshots restored.
 
 ## Left for later
 
